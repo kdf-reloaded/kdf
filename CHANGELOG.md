@@ -278,6 +278,10 @@ the previous version used. The safe way:
 
 #### Start-up and configuration
 
+- **A quickstart for operators.** A new guide takes a clean Linux host to a running node: download and check of
+  the release binary, a minimal `MM2.json`, the settings new in this release with their defaults, the start and the
+  version answer, activating a UTXO and an EVM coin under the two-node rule, placing and cancelling an order, where
+  logs and data are kept, and upgrading. See [`docs/OPERATOR_QUICKSTART.md`](docs/OPERATOR_QUICKSTART.md).
 - **The node checks the computer's clock against time servers.** At start, and again every hour
   and after the computer slept or its clock was set, the node asks NTP time servers for the time
   and takes the median of their answers. Swaps rely on the clock for their lock times and
@@ -741,6 +745,11 @@ the previous version used. The safe way:
 
 #### Start-up and configuration
 
+- **The documentation names `netid8762/coins` as the source of the coins file and the seed node list.** The README
+  and the operator quickstart point to [github.com/netid8762/coins](https://github.com/netid8762/coins) for the
+  `coins` file and for `seed-nodes.json`, the seed nodes of netid 8762; before, the README named
+  `KomodoPlatform/coins`. Nothing changes in the node: it has no built-in coins file or seed nodes and reads the
+  `coins` file and the `seednodes` list you give it.
 - **The node reports its version as `R<version>-<short commit hash>`, for example
   `R0.5.0-beta.1-6ea8598`.** The `version` RPC, the version recorded in swap data and the other places where the
   node names its version carried the bare short commit hash before; `R` stands for KDF Reloaded, and the text
@@ -1508,6 +1517,12 @@ the previous version used. The safe way:
   replaced in one step, so a reader does not see it empty (on a file system without hard links a new lock file is
   empty for a moment), and its content keeps the form GLEEC KDF reads. Detail: PR #480; CRD ch.51 R5 and ch.44
   §44.9A (status updates).
+- **The swap report shared with the network no longer names the nodes your coins were read from.** At the end of a
+  legacy swap the node shares a report of the swap with the network. An error text in that report could name a node
+  the coin was read from. Each such name is now replaced by `<node>` in the shared report and in the node's
+  statistics copy of it; the coin and the kind of the failure stay in the text. Your own saved swap record, the log
+  and `my_swap_status` are unchanged and still name the node. Detail: PR #560; CRD ch.51 R50A (status note of
+  2026-11-28).
 
 #### Legacy swaps
 
@@ -1589,6 +1604,12 @@ the previous version used. The safe way:
 - **A failed set-up of the encrypted peer-to-peer transport is reported as an error.** When the node cannot
   prepare the encryption of its peer connections at start-up, it stops with a start-up error that names the
   cause. Detail: PR #552.
+- **Fewer warnings for peers that stay unreachable.** A failed outgoing connection to the same address is a
+  warning at its first failure, then 1 hour, 6 hours and 24 hours later, and then once a day while it keeps
+  failing. The failures in between are logged at debug. Before, it was a warning once per address per hour. A
+  later warning ends with the number of failures logged at debug in between. When a connection to the peer is
+  established, the next failure is a warning at once and the times start again. Only the log changes: dialing and
+  retries work as before. Detail: PR #557.
 
 ### Tests
 
