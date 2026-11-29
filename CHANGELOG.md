@@ -1503,6 +1503,15 @@ the previous version used. The safe way:
   the legacy `get_trade_fee` and `trade_preimage` with that coin on the receiving side (`InternalError`), both
   with the text "the coin has no swap contract: it cannot trade". EVM coins are unchanged. Detail: PRs #469,
   #506; CRD ch.21 §21.11 (D7).
+- **A TRON platform activates without a swap contract, and the trade-figure methods say that a TRON coin is
+  wallet only.** A TRX entry of the coins file that does not say `"wallet_only": true` was refused by
+  `enable_eth_with_tokens` and `task::enable_eth` unless the request named a `swap_contract_address`, although
+  the legacy `enable` activated the same coin without one. While TRON swaps are off, these two methods no longer
+  require a swap contract for a TRON platform, and one that the request gives is accepted and ignored. For a TRX
+  or TRC20 coin, `trade_preimage`, `max_maker_vol`, `max_taker_vol` and the legacy `get_trade_fee` now answer
+  "Coin TRX is wallet only" instead of an internal error such as "the coin has no swap contract: it cannot
+  trade". EVM coins are unchanged: an EVM coin that can trade still needs `swap_contract_address`. Detail:
+  PR #N; CRD ch.21 R21.B3 and R21.10B.9 (status notes of 2026-11-29).
 
 #### Swap and order records
 

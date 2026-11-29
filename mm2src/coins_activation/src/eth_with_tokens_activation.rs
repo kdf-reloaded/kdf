@@ -588,17 +588,32 @@ fn nfts_infos_from_inventory(owned: Vec<NftInfo>) -> HashMap<String, NftInfo> {
         .collect()
 }
 
+/// The family of the platform an activation request names, as [`activation_params`] reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlatformFamily {
+    /// An EVM platform: a swap contract address in the `0x` form, and the swap-contract rule of the coin config.
+    Evm,
+    /// A TRON platform: a swap contract address in the TRON forms (see [`SwapContractAddr`]). `swaps_available` is
+    /// the TRON swap switch, `coins::TRON_SWAPS_AVAILABLE` on the activation routes. While it is `false` the
+    /// platform is a wallet-only coin whatever its coin config says.
+    Tron { swaps_available: bool },
+}
+
 /// The request fields of an EVM coin activation that reach the coin builder, validated (CRD R35.1.2 phase 4:
 /// the swap-contract validation).
 ///
-/// `tron` is whether the platform is a TRON platform, which takes the TRON forms of a swap contract address (see
-/// [`SwapContractAddr`]) and the same wallet-only rule (CRD ch.21 R21.10B.2, F21.B3).
+/// `family` is the family of the platform. An EVM platform, and a TRON platform whose swap switch is on, follow
+/// the swap-contract rule of the coin config: a wallet-only coin accepts and ignores the swap-contract members, a
+/// coin that can trade needs them (CRD ch.21 R21.10B.2, F21.B3, R21.B2). A TRON platform whose swap switch is off
+/// is a wallet-only coin whatever its coin config says: the members are accepted and ignored, none is required,
+/// `swap_v2_contracts` included (CRD ch.21 R21.B3, status note of 2026-11-29).
 fn activation_params(
     ctx: &MmArc,
     platform_conf: &Json,
     request: &EthWithTokensActivationRequest,
-    tron: bool,
+    family: PlatformFamily,
 ) -> Result<EthCoinActivationParams, MmError<ActivationErr>> {
+    let tron = matches!(family, PlatformFamily::Tron { .. });
     let address_of = |member: &str, addr: SwapContractAddr| -> Result<Address, MmError<ActivationErr>> {
         if tron {
             Ok(addr.tron())
@@ -629,7 +644,8 @@ fn activation_params(
             },
         )
         .transpose()?;
-    let wallet_only = is_wallet_only_conf(platform_conf);
+    let tron_without_swaps = matches!(family, PlatformFamily::Tron { swaps_available: false });
+    let wallet_only = tron_without_swaps || is_wallet_only_conf(platform_conf);
     if !wallet_only && request.swap_v2_contracts.is_none() && ctx.conf["use_trading_proto_v2"].as_bool() == Some(true) {
         return MmError::err(ActivationErr::InvalidPayload(
             "swap_v2_contracts is required while trading protocol v2 is enabled".to_owned(),
@@ -654,9 +670,13 @@ fn activation_params(
         swap_gas_fee_policy_source,
         swap_evidence_node: request.swap_evidence_node.clone(),
     };
-    params
-        .validate_swap_contracts(platform_conf)
-        .mm_err(ActivationErr::from)?;
+    // The rule of the coin config, which a TRON platform without swaps does not follow: it has no use for a swap
+    // contract, so none is required and a given one is not checked. It is not bound either (`tron_swap_contracts`).
+    if !tron_without_swaps {
+        params
+            .validate_swap_contracts(platform_conf)
+            .mm_err(ActivationErr::from)?;
+    }
     Ok(params)
 }
 
@@ -729,7 +749,7 @@ impl PlatformWithTokensActivationOps for EthCoin {
             None
         };
 
-        let params = activation_params(&ctx, &platform_conf, &activation_request, false)?;
+        let params = activation_params(&ctx, &platform_conf, &activation_request, PlatformFamily::Evm)?;
 
         // On WASM the rpc mode and the signing policy are both MetaMask or neither (CRD R35.1.4a).
         #[cfg(target_arch = "wasm32")]
@@ -1149,7 +1169,7 @@ async fn enable_eth_platform_coin_trezor(
         )));
     }
 
-    let params = activation_params(&ctx, &platform_conf, &activation_request, false)?;
+    let params = activation_params(&ctx, &platform_conf, &activation_request, PlatformFamily::Evm)?;
 
     let processor = eth_activation_trezor_connect_processor(task_handle);
     coins::eth::eth_coin_activate_with_trezor_hd(

@@ -1002,7 +1002,15 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   GLEEC KDF's. For an entry without it GLEEC KDF passes the wallet-only check
   and refuses the order at its balance-and-fee check, with an answer of the same
   form and no order; Reloaded refuses one check earlier, and its text names the
-  wallet-only ticker. No switch exists: the build constant
+  wallet-only ticker. For the same reason `enable_eth_with_tokens` and
+  `task::enable_eth` need no `swap_contract_address` for a TRON platform while
+  TRON swaps are off, and accept and ignore one that is given; GLEEC KDF
+  requires it for an entry without `"wallet_only": true`. `trade_preimage`,
+  `max_maker_vol`, `max_taker_vol` and the legacy `get_trade_fee` answer that
+  the TRON coin is wallet only, where GLEEC KDF answers `InternalError` from
+  `trade_preimage` for such an entry and has no TRON fee figure in the others
+  (CRD ch.21, the status notes of 2026-11-29 at R21.B3 and after R21.10B.9).
+  No switch exists: the build constant
   `TRON_SWAPS_AVAILABLE` (`coins/lp_coins_ops.rs`) is `false` (CRD ch.21 R-D1,
   R21.10B.9, R21.B3). Gasless TRC20 transfers through GasFree are available:
   the provider setting of the activation, the `gasfree_address` of the

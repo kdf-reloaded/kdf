@@ -11,7 +11,9 @@
 //!
 //! - A TRON coin activates as a wallet-only coin: while `coins::TRON_SWAPS_AVAILABLE` is `false` it reports
 //!   `wallet_only` whatever its coins-config entry says (CRD ch.21 R-D1, R21.B3), and its swap-contract members are
-//!   validated and not bound. With the switch on, a coin that can trade is bound to them (CRD ch.21 R21.B2).
+//!   accepted and ignored: none is required, and a given one is neither checked nor bound (the status note of
+//!   2026-11-29 at R21.B3). With the switch on, the rule of the coins-config entry applies: a coin that can trade
+//!   needs `swap_contract_address` and is bound to the members (CRD ch.21 F21.B3, R21.B2).
 //! - Every refusal of this module comes before any key is read and any node is contacted.
 //! - A node's headers and the API key are secrets: no error of this module renders one. Neither does it render a
 //!   value of the request's `tron_gasless_provider` (CRD ch.63 R9).
@@ -172,17 +174,18 @@ pub(super) fn tron_precheck(request: &EthWithTokensActivationRequest) -> Result<
 }
 
 /// Builds the TRX platform coin of a `enable_eth_with_tokens` or `task::enable_eth` request (CRD ch.21 R-A1,
-/// R21.10B.2): the checks of [`tron_precheck`], the swap-contract rule of F21.B3 and the binding of R21.B2, the
-/// GasFree provider binding of [`tron_gasfree_binding`], the node list, and the coin. The
+/// R21.10B.2): the checks of [`tron_precheck`], the swap-contract rule of F21.B3 and the binding of R21.B2 (neither
+/// applies while `coins::TRON_SWAPS_AVAILABLE` is `false`: the swap-contract members are then accepted and
+/// ignored), the GasFree provider binding of [`tron_gasfree_binding`], the node list, and the coin. The
 /// coin is the HD wallet of the coin's `derivation_path` under a global-HD login (R-A2, R21.10B.4), and the
 /// single-key coin of the node's internal key under an iguana login or for the `IguanaPrivKey` policy. The tokens
 /// of the request are enabled afterwards by the shared tail of the activation.
 ///
 /// # Errors
 ///
-/// The refusals above, `InvalidPayload` for a swap contract that F21.B3 refuses, for a `tron_gasless_provider` that
-/// [`tron_gasfree_binding`] refuses and for a global-HD activation of a coin config without `derivation_path`, and
-/// the build errors of [`tron_coin_from_params`].
+/// The refusals above, `InvalidPayload` for a swap contract that F21.B3 refuses (with the TRON swap switch on
+/// only), for a `tron_gasless_provider` that [`tron_gasfree_binding`] refuses and for a global-HD activation of a
+/// coin config without `derivation_path`, and the build errors of [`tron_coin_from_params`].
 pub(super) async fn enable_tron_platform_coin(
     ctx: &MmArc,
     ticker: &str,
@@ -201,7 +204,9 @@ pub(super) async fn enable_tron_platform_coin(
     .await
 }
 
-/// [`enable_tron_platform_coin`] with the TRON swap switch given, so a test can activate a coin that can trade.
+/// [`enable_tron_platform_coin`] with the TRON swap switch given, so a test can activate a coin that can trade:
+/// with `swaps_available` a platform whose coin config can trade is refused without a swap contract and bound to
+/// the one it is given; without it every platform is wallet-only and no swap-contract member is required.
 pub(super) async fn enable_tron_platform_coin_with_switch(
     ctx: &MmArc,
     ticker: &str,
@@ -211,10 +216,11 @@ pub(super) async fn enable_tron_platform_coin_with_switch(
     swaps_available: bool,
 ) -> Result<EthCoin, MmError<ActivationErr>> {
     tron_precheck(request)?;
-    // F21.B3: ignored for a wallet-only coin, required and non-zero for a trading coin. This validation reads the
-    // coin config alone, so it holds with the swap switch off too. The binding (R21.B2) is `None` for a wallet-only
-    // coin, which every TRON coin is while the switch is off.
-    let evm_params = activation_params(ctx, platform_conf, request, true)?;
+    // F21.B3: ignored for a wallet-only coin, required and non-zero for a trading coin. While the swap switch is
+    // off every TRON coin is wallet-only whatever its coin config says, so the members are ignored and none is
+    // required (CRD ch.21 R21.B3, status note of 2026-11-29); with the switch on the coin config decides. The
+    // binding (R21.B2) is `None` for a wallet-only coin.
+    let evm_params = activation_params(ctx, platform_conf, request, PlatformFamily::Tron { swaps_available })?;
     let swap_contracts = tron_swap_contracts(
         platform_conf,
         evm_params.swap_contract_address,

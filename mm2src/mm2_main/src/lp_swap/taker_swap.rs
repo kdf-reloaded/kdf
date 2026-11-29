@@ -26,8 +26,8 @@ use crate::mm2::lp_swap::{broadcast_p2p_tx_msg, retried_refund_rejection, tx_hel
 use crate::mm2::MM_VERSION;
 use coins::request_fee_scope::with_request_fee_scope;
 use coins::swap_evidence::is_undetermined;
-use coins::{lp_coinfind, CanRefundHtlc, DexFee, FeeApproxStage, FoundSwapTxSpend, MmCoinEnum, PaymentInstructions,
-            TradeFee, TradePreimageValue, ValidatePaymentInput};
+use coins::{is_tron_ticker_without_swaps, lp_coinfind, CanRefundHtlc, DexFee, FeeApproxStage, FoundSwapTxSpend,
+            MmCoinEnum, PaymentInstructions, TradeFee, TradePreimageValue, ValidatePaymentInput};
 use common::custom_futures::FutureTimerExt;
 use common::executor::Timer;
 use common::log::{debug, error, warn};
@@ -3262,6 +3262,10 @@ pub struct TradingVolumeResponse {
 pub enum TradingRpcError {
     #[display(fmt = "No such coin: {}", coin)]
     NoSuchCoin { coin: String },
+    /// The coin cannot trade, so it has no taker volume: a TRON coin while `coins::TRON_SWAPS_AVAILABLE` is `false`
+    /// (CRD ch.21 R21.10B.9, status note of 2026-11-29). Only `max_taker_vol` answers it.
+    #[display(fmt = "Coin {} is wallet only", coin)]
+    CoinIsWalletOnly { coin: String },
     #[display(fmt = "Internal error: {}", _0)]
     Internal(String),
 }
@@ -3269,7 +3273,7 @@ pub enum TradingRpcError {
 impl HttpStatusCode for TradingRpcError {
     fn status_code(&self) -> StatusCode {
         match self {
-            TradingRpcError::NoSuchCoin { .. } => StatusCode::BAD_REQUEST,
+            TradingRpcError::NoSuchCoin { .. } | TradingRpcError::CoinIsWalletOnly { .. } => StatusCode::BAD_REQUEST,
             TradingRpcError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -3291,6 +3295,13 @@ async fn max_taker_vol_v2_impl(
         .await
         .map_to_mm(TradingRpcError::Internal)?
         .or_mm_err(|| TradingRpcError::NoSuchCoin { coin: req.coin.clone() })?;
+    // A TRON coin cannot trade while TRON swaps are off, so it has no taker volume (CRD ch.21 R21.10B.9, status
+    // note of 2026-11-29). Refused with the typed wallet-only answer, as on `max_maker_vol` and `trade_preimage`,
+    // before the balance and the fee figure are asked from the coin. `trade_with` is only a ticker for the DEX fee
+    // rate: no figure is asked from that coin.
+    if is_tron_ticker_without_swaps(&ctx, &req.coin) {
+        return MmError::err(TradingRpcError::CoinIsWalletOnly { coin: req.coin });
+    }
     let other_coin = req.trade_with.as_ref().unwrap_or(&req.coin);
     let max_vol = match calc_max_taker_vol(&ctx, &coin, other_coin, FeeApproxStage::TradePreimage).await {
         Ok(max_vol) => max_vol,
@@ -3333,6 +3344,10 @@ async fn max_taker_vol_impl(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>, 
         Ok(None) => return ERR!("No such coin: {}", req.coin),
         Err(err) => return ERR!("!lp_coinfind({}): {}", req.coin, err),
     };
+    // As in the versioned form: a TRON coin has no taker volume while TRON swaps are off.
+    if is_tron_ticker_without_swaps(&ctx, &req.coin) {
+        return ERR!("Coin {} is wallet only", req.coin);
+    }
     let other_coin = req.trade_with.as_ref().unwrap_or(&req.coin);
     let fut = calc_max_taker_vol(&ctx, &coin, other_coin, FeeApproxStage::TradePreimage);
     let max_vol = match fut.await {

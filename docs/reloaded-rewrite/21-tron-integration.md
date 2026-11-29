@@ -807,6 +807,12 @@ member table of chapter 35 R35.1.1 applies with these TRON points).*
   runs trading protocol v2, each refusal `InvalidPayload` (HTTP 400). The
   members take the EVM `0x` 20-byte hex form; a base58check value fails
   request decoding.
+
+  *Status note (2026-11-29, Reloaded-original).* While TRON swaps are
+  off, Reloaded applies the wallet-only branch of this rule to every
+  TRON platform, whatever its config says: no member is required, and a
+  given one is accepted and ignored. The rule and the reason are in the
+  status note of 2026-11-29 at R21.B3 (§21.11B.3).
 - *`required_confirmations`.* The request value, else the coin config's,
   else 1; a token's `required_confirmations` in `erc20_tokens_requests`
   overrides the token config's, else the platform's effective value.
@@ -1471,6 +1477,52 @@ when `get_raw_transaction`, `sign_raw_transaction`, the legacy `get_trade_fee`,
 R21.10B.21, in the block "EVM-family methods called on a TRX or TRC20 coin" at
 the end of this section. The sentences of R21.10B.9 and R21.10B.10 are
 unchanged.
+
+*Status note (2026-11-29), the methods that ask a swap fee figure refuse
+a TRON coin as wallet-only (Reloaded-original, clean-side, not
+corpus-sourced).* The last sentence of the status note of 2026-11-20
+above, which calls `trade_preimage`, `max_taker_vol`, `max_maker_vol`
+and the legacy `get_trade_fee` unchanged, describes the tree until this
+date. From this date, while `TRON_SWAPS_AVAILABLE` is `false`, these
+four methods refuse a coin whose coins-config protocol is `TRX` or
+`TRC20` with the wallet-only answer, whatever its entry says, before a
+balance or a fee figure is asked from the coin and before any node
+request:
+
+- `trade_preimage`: `CoinIsWalletOnly` naming the ticker, HTTP 400, with
+  the text "Coin TRX is wallet only" for the ticker `TRX`; for the
+  `base` and for the `rel` coin, for `setprice`, `buy` and `sell`, and
+  before either coin is looked up, so a TRON coin that is not active is
+  answered the same way. It is the answer an entry that says
+  `"wallet_only": true` already got.
+- `max_maker_vol`: `CoinIsWalletOnly` naming the ticker, HTTP 400, with
+  the same text. The token is new to this method.
+- `max_taker_vol`, the versioned form: `CoinIsWalletOnly` naming the
+  ticker, HTTP 400, with the same text. The token is new to this method.
+  A `trade_with` member does not change the answer.
+- `max_taker_vol`, the legacy form, and the legacy `get_trade_fee`: the
+  legacy error body (chapter 55 R55.1.10, HTTP 500) with the same text.
+
+The last three methods look the coin up first, so a ticker that is not
+active answers "no such coin" as before. A coin of another family is
+unchanged on all four methods, also one whose entry says `"wallet_only":
+true`: the max-volume methods and `get_trade_fee` never asked about that
+flag and still do not. `orderbook` and `best_orders` are unchanged; they
+read the coins-config `wallet_only` flag alone.
+
+Against the reference: for a TRON entry that says `"wallet_only": true`,
+`trade_preimage` answers the same on both sides (R21.10B.18). For a TRON
+entry that can trade, the reference answers `InternalError` (HTTP 500)
+on `trade_preimage` (R21.10B.18) and has no TRON case on the other three
+methods, whose fee figures come from the EVM gas path that a TRON coin
+has no node for (R21.10B.10, R21.10B.17); Reloaded names the reason
+instead. The difference is in the answer of a call that gives no figure
+on either side. It is local, no peer sees it, and no compatibility
+switch exists (`docs/COMPAT_SWITCHES.md`, "The default-side rule", arm
+2). With the switch on, the four methods ask the coin as before this
+date, and a coin without a swap-contract binding meets the coin-level
+refusal of §21.11 D7 (the status note of 2026-11-22 on the two trade-fee
+refusals).
 
 **D21.10B.1** *TRC20 `fee_limit` policy.* The reference sets `fee_limit` to
 the dry-run energy times the energy price with no margin; Reloaded today
@@ -2228,6 +2280,14 @@ a single flag.
   changes, to "the coin has no swap contract: it cannot trade". The
   other five refusals of D7 are unchanged.
 
+  *Status note (2026-11-29, Reloaded-original).* While
+  `TRON_SWAPS_AVAILABLE` is `false`, `trade_preimage`, `max_maker_vol`,
+  `max_taker_vol` and the legacy `get_trade_fee` no longer reach that
+  refusal for a TRON coin: they answer that the coin is wallet only
+  before they ask it for a figure (the status note of 2026-11-29 after
+  R21.10B.9). The coin-level refusal stays behind them, with its text,
+  as the last line of defense.
+
 **R-D1 (gate invariant).** Because the coin activates with no
 swap-contract binding, no production code path may reach a
 Tron swap/NFT operation; the deferral sites exist to make the
@@ -2440,6 +2500,12 @@ trade. A wallet-only coin accepts and ignores the two members, and while
 TRON coin carries a binding in this state and the last sentence of the
 status note at R21.B3 still describes what a user sees.
 
+*Status note (2026-11-29, Reloaded-original).* From this date the
+members are no longer validated for a TRON coin while
+`TRON_SWAPS_AVAILABLE` is `false`: the mmrpc 2.0 route accepts and
+ignores them and requires none. See the status note of 2026-11-29 at
+R21.B3. With the switch on, the binding is made as this note says.
+
 **R21.B3 (a wallet-only TRON coin never reaches a swap operation).**
 R-D1 continues to hold for a TRON coin activated with `wallet_only:
 true` or without a swap-contract binding; the refusal MUST remain typed
@@ -2463,6 +2529,36 @@ refusals of §21.11 stay in place behind that; a `recover_funds_of_swap`
 asked for by hand for such a record is not stopped by this switch and meets
 them. The swap-contract members of an activation request are still validated
 by the rule of F21.B3 and still not bound.
+
+*Status note (2026-11-29), the swap-contract members of a TRON
+activation while TRON swaps are off (Reloaded-original, clean-side, not
+corpus-sourced).* The last sentence of the note above describes the tree
+until this date. From this date, while `TRON_SWAPS_AVAILABLE` is
+`false`, the mmrpc 2.0 activation of a TRX platform
+(`enable_eth_with_tokens` and `task::enable_eth::*`) applies the
+wallet-only branch of F21.B3 to every TRON coin, whatever its
+coins-config entry says: `swap_contract_address`,
+`fallback_swap_contract` and `swap_v2_contracts` are accepted and
+ignored, and none is required. The zero address is accepted as for an
+entry that says `"wallet_only": true`, `swap_v2_contracts` is not
+required while trading protocol v2 is enabled, and no TRON coin carries
+a binding. A value that is not an address in an accepted form still
+fails request decoding. The reference requires `swap_contract_address`
+for a TRON entry that can trade (F21.B3). Reloaded diverges while it has
+no TRON swap, because a coin that cannot trade has no use for the
+address, and the legacy `enable` / `electrum` route already activated
+such a coin without one. The divergence is additive: Reloaded accepts a
+request the reference refuses, and a request the reference accepts is
+accepted the same way. It ends when TRON swaps are switched on: then
+R21.B2 applies as written, so a TRON entry that can trade is refused
+without `swap_contract_address` with the `InvalidPayload` answer (HTTP
+400) of the EVM rule and is bound to the one it is given. No
+compatibility switch is offered. An EVM platform is unchanged: an entry
+that can trade still answers `InvalidPayload` (HTTP 400) without
+`swap_contract_address` on both routes. The token routes (`enable_erc20`
+and `task::enable_erc20::*`) and the legacy `enable` / `electrum` route
+had no swap-contract requirement for a TRON coin in this state and are
+unchanged.
 
 **R21.B4 (orderbook address).** When TRON swaps are enabled, the
 orderbook address derived from an order's public key for a `TRX` or
@@ -2901,6 +2997,12 @@ one warning when the request names `swap_contract_address`. While
 only visible change of this section is the text of that warning. On the
 mmrpc 2.0 route the validation of F21.B3 reads the coin configuration
 alone and is unchanged.
+
+*Status note (2026-11-29, Reloaded-original).* The last sentence above
+describes the tree until this date. From this date the mmrpc 2.0 route
+does not apply that validation to a TRON platform while
+`TRON_SWAPS_AVAILABLE` is `false`; see the status note of 2026-11-29 at
+R21.B3. With the switch on it applies as R21.11C.8 says.
 
 > **Sending side (added 2026-11-22, Reloaded-original).** R21.11C.9 to
 > R21.11C.14 state the sending side of a TRON V1 swap as built: the
@@ -3628,3 +3730,15 @@ V3. The address encoding, protobuf transaction/contract formats,
   status note after R21.11D.1 on the error of an undetermined read describes
   this repository's code and chapter 51 R100 item 3. No cleared sentence was
   edited.
+- *Clean-context addition (2026-11-29, forbidden corpus not consulted):*
+  the status notes of this date are Reloaded-original: at R21.B3 (the
+  swap-contract members of a TRON activation while TRON swaps are off),
+  after R21.10B.9 (the methods that ask a swap fee figure refuse a TRON
+  coin as wallet-only), and the pointer notes at the swap-contract bullet
+  of R21.10B.2, at the status note "R21.B2 as built", at R21.11C.8 and at
+  the status note on the two trade-fee refusals of D7. They rest on the
+  cleared text of F21.B3, R21.B2, R21.B3, R-D1, R21.10B.2, R21.10B.9,
+  R21.10B.10, R21.10B.17 and R21.10B.18 above, on the maintainer's
+  decision of 2026-11-29, on `docs/COMPAT_SWITCHES.md` and on this
+  repository's own code. What they say of the reference repeats those
+  cleared rules and adds nothing to them. No cleared sentence was edited.

@@ -247,6 +247,65 @@ fn swap_contracts_and_node_urls_are_validated_as_invalid_payload() {
     );
 }
 
+/// The swap-contract rule of an EVM platform does not follow the TRON swap switch (CRD ch.21 R21.B3, status note of
+/// 2026-11-29): on both mmrpc 2.0 routes a coin that can trade is refused without `swap_contract_address`, with
+/// the text of the rule, and passes the check with it.
+#[test]
+fn an_evm_platform_that_can_trade_still_needs_a_swap_contract_on_both_routes() {
+    const TEXT: &str = "swap_contract_address is required for a coin that can trade";
+    let node = healthy_node();
+    let without = || {
+        request(
+            std::slice::from_ref(&node.url),
+            json!({ "swap_contract_address": null }),
+        )
+    };
+    let with = || request(std::slice::from_ref(&node.url), json!({}));
+
+    // `enable_eth_with_tokens`.
+    let ctx = iguana_ctx();
+    let wire = failure(&ctx, without());
+    assert_eq!(
+        wire.0,
+        json!({ "error_type": "InvalidPayload", "error_data": TEXT }),
+        "the one-shot route must refuse an EVM coin that can trade without a swap contract"
+    );
+    assert_eq!(wire.1, StatusCode::BAD_REQUEST, "the refusal must be HTTP 400");
+    assert!(
+        block_on(lp_coinfind(&ctx, PLATFORM)).unwrap().is_none(),
+        "a refused platform must not be registered"
+    );
+    assert!(
+        activate(&ctx, with()).is_ok(),
+        "the one-shot route must pass the check with a swap contract"
+    );
+    assert!(
+        block_on(lp_coinfind(&ctx, PLATFORM)).unwrap().is_some(),
+        "the platform must be registered"
+    );
+
+    // `task::enable_eth::init` and `status`.
+    let ctx = iguana_ctx();
+    let Ok(response) = block_on(init_platform_coin_with_tokens::<EthCoin>(ctx.clone(), without())) else {
+        panic!("init must hand out a task id for the request without a swap contract");
+    };
+    let status = poll_terminal(&ctx, response.task_id);
+    assert_eq!(status["status"], "Error", "the task route must refuse");
+    assert_eq!(
+        status["details"]["error_type"], "InvalidPayload",
+        "the task route must refuse with InvalidPayload"
+    );
+    assert_eq!(
+        status["details"]["error_data"], TEXT,
+        "the task route must refuse with the text of the rule"
+    );
+    let Ok(response) = block_on(init_platform_coin_with_tokens::<EthCoin>(ctx.clone(), with())) else {
+        panic!("init must hand out a task id for the request with a swap contract");
+    };
+    let status = poll_terminal(&ctx, response.task_id);
+    assert_eq!(status["status"], "Ok", "the task route must pass the check");
+}
+
 #[test]
 fn a_wallet_only_coin_needs_no_swap_contract() {
     let ctx = iguana_ctx();
@@ -1526,7 +1585,7 @@ fn initial_swap_gas_fee_policy_precedence_is_request_then_coin_config() {
     let ctx = MmCtxBuilder::new().into_mm_arc();
     let policy_of = |conf: Json, extra: Json| {
         let req = request(&[], extra).request;
-        activation_params(&ctx, &conf, &req, false)
+        activation_params(&ctx, &conf, &req, PlatformFamily::Evm)
             .unwrap_or_else(|e| panic!("activation_params: {}", e))
             .swap_gas_fee_policy
     };

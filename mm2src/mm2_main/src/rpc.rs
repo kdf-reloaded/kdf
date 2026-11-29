@@ -1061,13 +1061,12 @@ mod server_tests {
         }
     }
 
-    /// CRD ch.21 R-D1, R21.10B.9, R21.B3, T21.10B.15: Reloaded has no TRON swap (`coins::TRON_SWAPS_AVAILABLE`), so
-    /// over the wire a real TRX coin and a real TRC20 token are refused by the routes that start a new trade
-    /// (`setprice`, `buy`, `sell` and the v2 `start_swap`), on either side of the pair, with the usual wallet-only
-    /// answer: the legacy error body with HTTP 500, naming the ticker. Neither coin's config says `wallet_only`.
-    /// No order is created.
-    #[test]
-    fn tron_coins_are_refused_by_the_new_trade_routes() {
+    /// A server whose node has a real TRX coin, a real TRC20 token and the test coin `TRADE` active. Neither TRON
+    /// entry of the coins configuration says `wallet_only` (the TRX entry says `false`). Building a TRON coin asks
+    /// no node, and nothing listens at the node address the coins are given, so an answer that needed a node would
+    /// be a failure of the node request. `IDLE-TRC20` (a TRC20 token), `IDLE` and `WALLET` (an entry that says
+    /// `wallet_only`) are configured and not active.
+    fn start_server_with_tron_coins() -> (MmArc, SocketAddr) {
         use coins::eth::tron::tron_coin_from_conf_and_request;
         use coins::{CoinProtocol, CoinsContext, MmCoinEnum, TestCoin};
 
@@ -1077,6 +1076,10 @@ mod server_tests {
             { "coin": "USDT-TRC20", "mm2": 1, "decimals": 6, "protocol": { "type": "TRC20", "protocol_data": {
                 "platform": "TRX", "contract_address": "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t" } } },
             { "coin": "TRADE", "mm2": 1 },
+            { "coin": "IDLE-TRC20", "mm2": 1, "decimals": 6, "protocol": { "type": "TRC20", "protocol_data": {
+                "platform": "TRX", "contract_address": "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t" } } },
+            { "coin": "IDLE", "mm2": 1 },
+            { "coin": "WALLET", "mm2": 1, "wallet_only": true },
         ]);
         let (ctx, addr) = start_server_with_coins(coins.clone());
         crypto::CryptoCtx::init_with_iguana_passphrase(ctx.clone(), "tron trade refusal test passphrase")
@@ -1095,6 +1098,17 @@ mod server_tests {
             common::block_on(coins_ctx.add_coin(MmCoinEnum::from(coin))).unwrap();
         }
         common::block_on(coins_ctx.add_coin(MmCoinEnum::Test(TestCoin::new("TRADE")))).unwrap();
+        (ctx, addr)
+    }
+
+    /// CRD ch.21 R-D1, R21.10B.9, R21.B3, T21.10B.15: Reloaded has no TRON swap (`coins::TRON_SWAPS_AVAILABLE`), so
+    /// over the wire a real TRX coin and a real TRC20 token are refused by the routes that start a new trade
+    /// (`setprice`, `buy`, `sell` and the v2 `start_swap`), on either side of the pair, with the usual wallet-only
+    /// answer: the legacy error body with HTTP 500, naming the ticker. Neither coin's config says `wallet_only`.
+    /// No order is created.
+    #[test]
+    fn tron_coins_are_refused_by_the_new_trade_routes() {
+        let (_ctx, addr) = start_server_with_tron_coins();
 
         for tron in ["TRX", "USDT-TRC20"] {
             for (base, rel, side) in [(tron, "TRADE", "Base"), ("TRADE", tron, "Rel")] {
@@ -1142,6 +1156,209 @@ mod server_tests {
         assert!(status.contains("200"), "{status}: {body}");
         assert_eq!(body["result"]["maker_orders"], json!({}), "{body}");
         assert_eq!(body["result"]["taker_orders"], json!({}), "{body}");
+    }
+
+    /// CRD ch.21 R21.10B.9, status note of 2026-11-29: while Reloaded has no TRON swap
+    /// (`coins::TRON_SWAPS_AVAILABLE`), the methods that ask a swap fee figure refuse a real TRX coin and a real
+    /// TRC20 token with the wallet-only answer, over the wire, although neither coin's config says `wallet_only`:
+    /// `trade_preimage` (for `setprice`, `buy` and `sell`, the TRON coin as base and as rel), `max_maker_vol` and
+    /// the versioned `max_taker_vol` with the typed `CoinIsWalletOnly`, HTTP 400; the legacy `max_taker_vol` and
+    /// `get_trade_fee` with the legacy error body. No node is asked: nothing listens at the node address of the
+    /// coins, and no answer is a failed node request. A coin that is not active, and a coin that is not a TRON
+    /// coin, get the answer they got before.
+    #[test]
+    fn tron_coins_are_refused_by_the_trade_figure_methods() {
+        fn preimage(base: &str, rel: &str, swap_method: &str) -> Json {
+            json!({ "base": base, "rel": rel, "swap_method": swap_method, "price": 1, "volume": 1 })
+        }
+        const { assert!(!coins::TRON_SWAPS_AVAILABLE) };
+        let (_ctx, addr) = start_server_with_tron_coins();
+        let legacy_error_ends_with = |answer: &(String, Json), text: &str| {
+            assert_legacy_error_body(answer);
+            answer.1["error"].as_str().is_some_and(|error| error.ends_with(text))
+        };
+
+        for tron in ["TRX", "USDT-TRC20"] {
+            let wallet_only = format!("Coin {tron} is wallet only");
+
+            for (base, rel) in [(tron, "TRADE"), ("TRADE", tron)] {
+                for swap_method in ["setprice", "buy", "sell"] {
+                    let answer = post_v2(addr, "trade_preimage", Some(preimage(base, rel, swap_method)), 21);
+                    assert_typed_refusal(&answer, 400, "CoinIsWalletOnly", Some("object"), 21);
+                    assert!(
+                        answer.1["error_data"] == json!({ "coin": tron }),
+                        "trade_preimage must name the TRON coin"
+                    );
+                    assert!(
+                        answer.1["error"] == wallet_only.as_str(),
+                        "trade_preimage must answer the wallet-only text"
+                    );
+                }
+            }
+
+            let answer = post_v2(addr, "max_maker_vol", Some(json!({ "coin": tron })), 22);
+            assert_typed_refusal(&answer, 400, "CoinIsWalletOnly", Some("object"), 22);
+            assert!(
+                answer.1["error_data"] == json!({ "coin": tron }),
+                "max_maker_vol must name the TRON coin"
+            );
+            assert!(
+                answer.1["error"] == wallet_only.as_str(),
+                "max_maker_vol must answer the wallet-only text"
+            );
+
+            // The versioned `max_taker_vol`, alone and with the coin it would trade with.
+            for params in [json!({ "coin": tron }), json!({ "coin": tron, "trade_with": "TRADE" })] {
+                let answer = post_v2(addr, "max_taker_vol", Some(params), 23);
+                assert_typed_refusal(&answer, 400, "CoinIsWalletOnly", Some("object"), 23);
+                assert!(
+                    answer.1["error_data"] == json!({ "coin": tron }),
+                    "the versioned max_taker_vol must name the TRON coin"
+                );
+                assert!(
+                    answer.1["error"] == wallet_only.as_str(),
+                    "the versioned max_taker_vol must answer the wallet-only text"
+                );
+            }
+
+            for params in [json!({ "coin": tron }), json!({ "coin": tron, "trade_with": "TRADE" })] {
+                let answer = post_legacy(addr, "max_taker_vol", params);
+                assert!(
+                    legacy_error_ends_with(&answer, &wallet_only),
+                    "the legacy max_taker_vol must answer the wallet-only text"
+                );
+            }
+            let answer = post_legacy(addr, "get_trade_fee", json!({ "coin": tron }));
+            assert!(
+                legacy_error_ends_with(&answer, &wallet_only),
+                "get_trade_fee must answer the wallet-only text"
+            );
+        }
+
+        // A TRON coin that is not active: `trade_preimage` judges by the coins configuration, before the coins are
+        // looked up; the other methods answer that there is no such coin, as before.
+        let answer = post_v2(
+            addr,
+            "trade_preimage",
+            Some(preimage("IDLE-TRC20", "TRADE", "setprice")),
+            24,
+        );
+        assert_typed_refusal(&answer, 400, "CoinIsWalletOnly", Some("object"), 24);
+        assert!(
+            answer.1["error_data"] == json!({ "coin": "IDLE-TRC20" }),
+            "trade_preimage must name the TRON coin that is not active"
+        );
+        let answer = post_v2(addr, "max_maker_vol", Some(json!({ "coin": "IDLE-TRC20" })), 25);
+        assert_typed_refusal(&answer, 404, "NoSuchCoin", Some("object"), 25);
+        let answer = post_v2(addr, "max_taker_vol", Some(json!({ "coin": "IDLE-TRC20" })), 26);
+        assert_typed_refusal(&answer, 400, "NoSuchCoin", Some("object"), 26);
+        for method in ["max_taker_vol", "get_trade_fee"] {
+            let answer = post_legacy(addr, method, json!({ "coin": "IDLE-TRC20" }));
+            assert!(
+                legacy_error_ends_with(&answer, "No such coin: IDLE-TRC20"),
+                "a coin that is not active must be answered as before"
+            );
+        }
+
+        // A pair without a TRON coin is not caught by the TRON rule: `trade_preimage` goes on to look the coins up,
+        // and an entry that says `wallet_only` is refused as before.
+        let answer = post_v2(addr, "trade_preimage", Some(preimage("TRADE", "IDLE", "setprice")), 27);
+        assert_typed_refusal(&answer, 400, "NoSuchCoin", Some("object"), 27);
+        assert!(
+            answer.1["error_data"] == json!({ "coin": "IDLE" }),
+            "trade_preimage must look up the coins of a pair without a TRON coin"
+        );
+        let answer = post_v2(
+            addr,
+            "trade_preimage",
+            Some(preimage("WALLET", "TRADE", "setprice")),
+            28,
+        );
+        assert_typed_refusal(&answer, 400, "CoinIsWalletOnly", Some("object"), 28);
+        assert!(
+            answer.1["error_data"] == json!({ "coin": "WALLET" }),
+            "trade_preimage must keep refusing an entry that says wallet_only"
+        );
+    }
+
+    /// The other side of [`tron_coins_are_refused_by_the_trade_figure_methods`]: a coin that is not a TRON coin
+    /// still gets its figure from `max_maker_vol`, from both forms of `max_taker_vol` and from the legacy
+    /// `get_trade_fee`, and so does a coin whose coins-config entry says `wallet_only`, which these four methods
+    /// never asked about. The requests run through the whole server path on the test thread, so that the coin
+    /// mocks apply.
+    #[test]
+    fn coins_that_are_not_tron_still_get_their_trade_figures() {
+        use coins::{CoinBalance, CoinsContext, MarketCoinOps, MmCoin, MmCoinEnum, TestCoin, TradeFee};
+        use common::mm_number::{BigDecimal, MmNumber};
+        use mocktopus::mocking::{MockResult, Mockable};
+
+        // A balance of 10 and a fee of 0.1 of the coin itself for every fee figure.
+        let fee_of = |coin: &TestCoin| TradeFee {
+            coin: coin.ticker().to_owned(),
+            amount: MmNumber::from("0.1"),
+            paid_from_trading_vol: false,
+        };
+        TestCoin::my_balance
+            .mock_safe(|_| MockResult::Return(Box::new(futures01::future::ok(CoinBalance::new(BigDecimal::from(10))))));
+        TestCoin::min_tx_amount.mock_safe(|_| MockResult::Return(BigDecimal::from(0)));
+        TestCoin::get_trade_fee
+            .mock_safe(move |coin| MockResult::Return(Box::new(futures01::future::ok(fee_of(coin)))));
+        TestCoin::get_sender_trade_fee.mock_safe(move |coin, _, _| {
+            let fee = fee_of(coin);
+            MockResult::Return(Box::pin(async move { Ok(fee) }))
+        });
+        TestCoin::get_fee_to_send_taker_fee.mock_safe(move |coin, _, _| {
+            let fee = fee_of(coin);
+            MockResult::Return(Box::pin(async move { Ok(fee) }))
+        });
+
+        let ctx = MmCtxBuilder::default()
+            .with_conf(json!({
+                "rpc_password": "pw",
+                "netid": mm2_net_config::SUPPORTED_NETIDS[0],
+                "coins": [{ "coin": "TRADE", "mm2": 1 }, { "coin": "WALLET", "mm2": 1, "wallet_only": true }],
+            }))
+            .into_mm_arc();
+        let coins_ctx = CoinsContext::from_ctx(&ctx).unwrap();
+        for ticker in ["TRADE", "WALLET"] {
+            common::block_on(coins_ctx.add_coin(MmCoinEnum::Test(TestCoin::new(ticker)))).unwrap();
+        }
+
+        for ticker in ["TRADE", "WALLET"] {
+            let (status, body) = call_v2(&ctx, "max_maker_vol", json!({ "coin": ticker }), 31);
+            assert_eq!(status, 200, "max_maker_vol must answer a figure");
+            assert!(body["result"]["coin"] == ticker, "max_maker_vol must name the coin");
+            assert!(
+                body["result"]["volume"]["decimal"] == "9.9",
+                "max_maker_vol must answer the balance less the fee"
+            );
+
+            let (status, body) = call_v2(&ctx, "max_taker_vol", json!({ "coin": ticker }), 32);
+            assert_eq!(status, 200, "the versioned max_taker_vol must answer a figure");
+            assert!(
+                body["result"]["coin"] == ticker,
+                "the versioned max_taker_vol must name the coin"
+            );
+            assert!(
+                body["result"]["amount"].is_string(),
+                "the versioned max_taker_vol must answer an amount"
+            );
+
+            let request = json!({ "userpass": "pw", "method": "max_taker_vol", "coin": ticker });
+            let (status, body) = call(&ctx, request);
+            assert_eq!(status, 200, "the legacy max_taker_vol must answer a figure");
+            assert!(body["coin"] == ticker, "the legacy max_taker_vol must name the coin");
+            assert!(
+                body["result"].is_object(),
+                "the legacy max_taker_vol must answer a fraction"
+            );
+
+            let request = json!({ "userpass": "pw", "method": "get_trade_fee", "coin": ticker });
+            let (status, body) = call(&ctx, request);
+            assert_eq!(status, 200, "get_trade_fee must answer a figure");
+            assert!(body["result"]["coin"] == ticker, "get_trade_fee must name the coin");
+            assert!(body["result"]["amount"] == "0.1", "get_trade_fee must answer the fee");
+        }
     }
 
     /// Methods that only the legacy method table knows (CRD ch.43 R43.1A.4): `get_trade_fee`, which stays legacy-only
