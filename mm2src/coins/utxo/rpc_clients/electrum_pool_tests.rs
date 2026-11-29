@@ -5,7 +5,7 @@
 
 use super::electrum_measure::{OutOfDate, NEAR_OFFSET_DEFAULT_MS};
 use super::electrum_pool::{parse_server_order, ElectrumPoolOptions, ElectrumPoolTimings, OpenedByCall, ProbeEnd,
-                           ServerOrder, ServerStateSnapshot};
+                           ProbeFailure, ServerOrder, ServerStateSnapshot};
 use super::electrum_stub_server::{StubBehavior, StubServer};
 use super::*;
 use crate::utxo::UtxoRpcMode;
@@ -1803,7 +1803,7 @@ fn the_contract_history_servers_are_served_failed_or_not_yet_asked() {
         let client = pool_client(&refs, 1, None, test_timings());
         let pool = &client.pool;
         let addr = |i: usize| servers[i].addr();
-        let none: Vec<String> = Vec::new();
+        let none: Vec<(String, ProbeFailure)> = Vec::new();
 
         // Server 4 serves the read.
         pool.route_directed(rpc(CONTRACT_HISTORY, vec![]), &addr(4))
@@ -1817,11 +1817,15 @@ fn the_contract_history_servers_are_served_failed_or_not_yet_asked() {
                 vec![addr(i)]
             );
         }
-        pool.end_contract_history_probe(&addr(2), now_float(), ProbeEnd::Failed);
+        pool.end_contract_history_probe(&addr(2), now_float(), ProbeEnd::Failed(ProbeFailure::NoAnswerInTime));
         pool.end_contract_history_probe(&addr(3), now_float(), ProbeEnd::Unmarked);
         assert_eq!(
             pool.contract_history_servers(),
-            (vec![addr(4)], vec![addr(2)], vec![addr(0), addr(1), addr(3)])
+            (vec![addr(4)], vec![(addr(2), ProbeFailure::NoAnswerInTime)], vec![
+                addr(0),
+                addr(1),
+                addr(3)
+            ])
         );
 
         // The failed server stays failed while a new probe of it runs, and its error leaves it failed.
@@ -1831,12 +1835,20 @@ fn the_contract_history_servers_are_served_failed_or_not_yet_asked() {
         );
         assert_eq!(
             pool.contract_history_servers(),
-            (vec![addr(4)], vec![addr(2)], vec![addr(0), addr(1), addr(3)])
+            (vec![addr(4)], vec![(addr(2), ProbeFailure::NoAnswerInTime)], vec![
+                addr(0),
+                addr(1),
+                addr(3)
+            ])
         );
-        pool.end_contract_history_probe(&addr(2), now_float(), ProbeEnd::Failed);
+        pool.end_contract_history_probe(&addr(2), now_float(), ProbeEnd::Failed(ProbeFailure::NoAnswerInTime));
         assert_eq!(
             pool.contract_history_servers(),
-            (vec![addr(4)], vec![addr(2)], vec![addr(0), addr(1), addr(3)])
+            (vec![addr(4)], vec![(addr(2), ProbeFailure::NoAnswerInTime)], vec![
+                addr(0),
+                addr(1),
+                addr(3)
+            ])
         );
 
         // A new probe of the failed server that gets the history moves it to served.
@@ -1844,7 +1856,10 @@ fn the_contract_history_servers_are_served_failed_or_not_yet_asked() {
             pool.claim_contract_history_probes(now_float(), 0., 0., Some(&addr(2))),
             vec![addr(2)]
         );
-        assert_eq!(pool.contract_history_servers().1, vec![addr(2)]);
+        assert_eq!(pool.contract_history_servers().1, vec![(
+            addr(2),
+            ProbeFailure::NoAnswerInTime
+        )]);
         pool.route_directed(rpc(CONTRACT_HISTORY, vec![]), &addr(2))
             .await
             .unwrap();
@@ -1870,7 +1885,7 @@ fn a_refused_server_is_probed_again_only_after_the_long_gap() {
 
         // A series that failed without an answer: due again after the short gap, not before.
         assert_eq!(claim(0.), vec![addr.clone()]);
-        pool.end_contract_history_probe(&addr, 10., ProbeEnd::Failed);
+        pool.end_contract_history_probe(&addr, 10., ProbeEnd::Failed(ProbeFailure::NoAnswerInTime));
         assert!(claim(69.).is_empty());
         assert_eq!(claim(70.), vec![addr.clone()]);
 
@@ -1881,7 +1896,7 @@ fn a_refused_server_is_probed_again_only_after_the_long_gap() {
         assert_eq!(claim(3700.), vec![addr.clone()]);
 
         // A later series of another kind (a mixed one) takes the short gap back.
-        pool.end_contract_history_probe(&addr, 4000., ProbeEnd::Failed);
+        pool.end_contract_history_probe(&addr, 4000., ProbeEnd::Failed(ProbeFailure::NoAnswerInTime));
         assert!(claim(4059.).is_empty());
         assert_eq!(claim(4060.), vec![addr.clone()]);
 
@@ -1903,6 +1918,44 @@ fn a_refused_server_is_probed_again_only_after_the_long_gap() {
     });
 }
 
+/// A failed series records the kind of its last try; a refused one is an error answer; a served answer clears it; a
+/// later series replaces it.
+#[test]
+fn the_kind_of_a_failed_probe_is_recorded_replaced_and_cleared() {
+    block_on(async {
+        let server = StubServer::start(StubBehavior::Answer).await;
+        server.set_result(CONTRACT_HISTORY, json!([]));
+        let client = pool_client(&[&server], 1, None, test_timings());
+        let pool = &client.pool;
+        let addr = server.addr();
+        let kinds = [
+            ProbeFailure::ErrorAnswer,
+            ProbeFailure::NoAnswerInTime,
+            ProbeFailure::ConnectionFailed,
+            ProbeFailure::Unreadable,
+        ];
+        for kind in kinds {
+            assert_eq!(
+                pool.claim_contract_history_probes(now_float(), 0., 0., Some(&addr)),
+                vec![addr.clone()]
+            );
+            pool.end_contract_history_probe(&addr, now_float(), ProbeEnd::Failed(kind));
+            assert_eq!(pool.contract_history_servers().1, vec![(addr.clone(), kind)]);
+        }
+        pool.claim_contract_history_probes(now_float(), 0., 0., Some(&addr));
+        pool.end_contract_history_probe(&addr, now_float(), ProbeEnd::Refused);
+        assert_eq!(pool.contract_history_servers().1, vec![(
+            addr.clone(),
+            ProbeFailure::ErrorAnswer
+        )]);
+        pool.route_directed(rpc(CONTRACT_HISTORY, vec![]), &addr).await.unwrap();
+        assert_eq!(
+            pool.contract_history_servers(),
+            (vec![addr.clone()], Vec::new(), Vec::new())
+        );
+    });
+}
+
 /// The INFO line of the probes is due at the first result and when a list changes, not when the lists are the same.
 #[test]
 fn the_contract_history_lists_are_logged_at_the_first_result_and_when_they_change() {
@@ -1910,18 +1963,23 @@ fn the_contract_history_lists_are_logged_at_the_first_result_and_when_they_chang
         let server = StubServer::start(StubBehavior::Answer).await;
         let client = pool_client(&[&server], 1, None, test_timings());
         let pool = &client.pool;
-        let lists = |served: &[&str], failed: &[&str]| {
+        let lists_of = |served: &[&str], failed: &[&str], kind: ProbeFailure| {
             (
                 served.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
-                failed.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                failed.iter().map(|s| (s.to_string(), kind)).collect::<Vec<_>>(),
                 Vec::<String>::new(),
             )
         };
+        let lists = |served: &[&str], failed: &[&str]| lists_of(served, failed, ProbeFailure::NoAnswerInTime);
         assert!(pool.contract_history_lists_changed(&lists(&[], &[])));
         assert!(!pool.contract_history_lists_changed(&lists(&[], &[])));
         assert!(pool.contract_history_lists_changed(&lists(&["a"], &[])));
         assert!(!pool.contract_history_lists_changed(&lists(&["a"], &[])));
         assert!(pool.contract_history_lists_changed(&lists(&[], &["a"])));
+        // The same host failed in the same way is the same lists; failed in another way, changed lists.
+        assert!(!pool.contract_history_lists_changed(&lists(&[], &["a"])));
+        assert!(pool.contract_history_lists_changed(&lists_of(&[], &["a"], ProbeFailure::ConnectionFailed)));
+        assert!(!pool.contract_history_lists_changed(&lists_of(&[], &["a"], ProbeFailure::ConnectionFailed)));
     });
 }
 

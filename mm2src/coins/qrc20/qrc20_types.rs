@@ -112,6 +112,8 @@ pub struct Qrc20CoinFields {
 pub(crate) struct CapabilityProbes {
     /// The handles of the probes started; `None` once the instance was disabled.
     handles: std::sync::Mutex<Option<Vec<futures::future::AbortHandle>>>,
+    /// The handle of the repeat task, kept apart so that the eviction of old round handles never ends it.
+    repeat: std::sync::Mutex<Option<futures::future::AbortHandle>>,
 }
 
 impl CapabilityProbes {
@@ -121,6 +123,7 @@ impl CapabilityProbes {
     pub(crate) fn new() -> CapabilityProbes {
         CapabilityProbes {
             handles: std::sync::Mutex::new(Some(Vec::new())),
+            repeat: std::sync::Mutex::new(None),
         }
     }
 
@@ -146,10 +149,38 @@ impl CapabilityProbes {
         }
     }
 
-    /// Aborts the running probes; no probe starts afterwards.
+    /// Keeps the handle of the repeat task about to start. `false` when the instance was disabled: it must not start.
+    pub(crate) fn set_repeat(&self, handle: futures::future::AbortHandle) -> bool {
+        // The same lock order as [`Self::end`]: the round handles first.
+        let rounds = self.handles();
+        if rounds.is_none() {
+            return false;
+        }
+        // One repeat per instance: a second one replaces the first.
+        let previous = self
+            .repeat
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .replace(handle);
+        if let Some(previous) = previous {
+            previous.abort();
+        }
+        true
+    }
+
+    /// Aborts the running probes and the repeat; no probe starts afterwards.
     pub(crate) fn end(&self) {
-        if let Some(handles) = self.handles().take() {
+        let handles = self.handles().take();
+        if let Some(handles) = handles {
             handles.iter().for_each(|handle| handle.abort());
+        }
+        if let Some(repeat) = self
+            .repeat
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            repeat.abort();
         }
     }
 }
