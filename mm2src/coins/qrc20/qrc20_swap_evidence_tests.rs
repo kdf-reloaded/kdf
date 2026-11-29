@@ -8,7 +8,7 @@ use super::qrc20_swap_evidence::{undetermined_text, undetermined_texts};
 use super::swap::ClaimCheck;
 use super::*;
 use crate::swap_evidence::{is_undetermined, Undetermined, UndeterminedReason};
-use crate::utxo::rpc_clients::electrum_pool::ProbeEnd;
+use crate::utxo::rpc_clients::electrum_pool::{ProbeEnd, ProbeFailure};
 use crate::utxo::rpc_clients::electrum_stub_server::{StubBehavior, StubServer};
 use crate::{CanRefundHtlc, SwapEvidencePolicy};
 use common::block_on;
@@ -53,8 +53,10 @@ fn now() -> u64 { now_ms() / 1000 }
 
 /// The scripted servers of a test and the names they are listed under.
 struct Hosts {
-    _resolver: TestResolverGuard,
+    // The settings are removed before the resolver guard is released, so that the next test, which starts when the
+    // guard is released, never has the settings it has just set removed by the end of this one.
     _series: SeriesGuard,
+    _resolver: TestResolverGuard,
     servers: Vec<StubServer>,
 }
 
@@ -96,8 +98,8 @@ impl Hosts {
             servers.push(server);
         }
         Hosts {
-            _resolver: resolver,
             _series: SeriesGuard::set(3, 5., 0.05),
+            _resolver: resolver,
             servers,
         }
     }
@@ -967,8 +969,9 @@ fn one_capable_host_refuses_with_the_text_naming_the_hosts() {
             refusal,
             format!(
                 "QRC20: fewer than two Electrum hosts of QTUM have served blockchain.contract.event.get_history in \
-                 this session (served: {}; failed: {}; not yet asked: none); the check repeats within a minute; \
-                 QRC20 swaps need two such hosts: add one to the server list or set swap_evidence_node",
+                 this session (served: {}; failed: {} (answered every request with an error); not yet asked: none); a failed host \
+                 is asked again in about a minute, one that answered every request with an error in about an hour; QRC20 \
+                 swaps need two such hosts: add one to the server list or set swap_evidence_node",
                 hosts.name(0),
                 hosts.name(1)
             )
@@ -1030,7 +1033,8 @@ fn the_refusal_names_served_failed_and_not_yet_asked_hosts() {
             refusal,
             format!(
                 "QRC20: fewer than two Electrum hosts of QTUM have served blockchain.contract.event.get_history in \
-                 this session (served: {}; failed: {}; not yet asked: {}); the check repeats within a minute; QRC20 \
+                 this session (served: {}; failed: {} (answered every request with an error); not yet asked: {}); a failed host \
+                 is asked again in about a minute, one that answered every request with an error in about an hour; QRC20 \
                  swaps need two such hosts: add one to the server list or set swap_evidence_node",
                 hosts.name(0),
                 hosts.name(1),
@@ -1312,7 +1316,7 @@ fn a_trusted_host_that_answers_the_event_history_with_an_error_is_refused() {
             refusal,
             format!(
                 "QRC20: the trusted Electrum server {} of QTUM did not serve blockchain.contract.event.get_history at \
-                 the last check; QRC20 swaps need the server named by swap_evidence_node to serve \
+                 the last check (answered every request with an error); QRC20 swaps need the server named by swap_evidence_node to serve \
                  blockchain.contract.event.get_history: add a server that serves it to the server list, or name one \
                  of the list that does",
                 hosts.name(0)
@@ -1560,6 +1564,316 @@ fn readiness_of_a_trusting_token() {
         assert_eq!(
             coin.swap_evidence_ready().await,
             Err("QRC20: swap evidence not available (the trusted node is not answering)".to_owned())
+        );
+    });
+}
+
+// ---- The repeat of the capability probe and the kind of a failure ----
+
+/// The tick of the repeat and the gaps of the claim of the token with `ticker`; removed when the test ends.
+struct RepeatGuard(String);
+
+impl RepeatGuard {
+    fn set(ticker: &str, tick_secs: f64, gap_secs: f64, refused_gap_secs: f64) -> RepeatGuard {
+        let mut settings = super::qrc20_swap_evidence::REPEAT_SETTINGS_FOR_TESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        settings.push((ticker.to_owned(), super::qrc20_swap_evidence::RepeatSettings {
+            tick_secs,
+            gap_secs,
+            refused_gap_secs,
+        }));
+        RepeatGuard(ticker.to_owned())
+    }
+}
+
+impl Drop for RepeatGuard {
+    fn drop(&mut self) {
+        super::qrc20_swap_evidence::REPEAT_SETTINGS_FOR_TESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|(ticker, _)| *ticker != self.0);
+    }
+}
+
+/// The delay that makes a try of the series end without an answer.
+const NO_ANSWER: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// A host that fails its first series without an answer and serves later ends as served with nothing asking: no
+/// policy, no refusal and no request in between, only the repeat.
+#[test]
+fn the_repeat_probes_a_failed_host_again_by_itself() {
+    block_on(async {
+        let hosts = Hosts::start(2).await;
+        let _series = SeriesGuard::set(2, 0.1, 0.02);
+        let _repeat = RepeatGuard::set("QRCREP1", 0.03, 0.1, 3600.);
+        hosts.b().set_reply_delay(GET_HISTORY, NO_ANSWER);
+        let ctx = new_ctx();
+        let coin = token_on(&ctx, "QRCREP1", &hosts.urls(), None).await;
+        coin.start_capability_repeat();
+        let client = client_of(&coin);
+        wait_for("the failed series of the second host", || {
+            client.contract_history_servers().1.len() == 1
+        })
+        .await;
+        hosts.b().set_reply_delay(GET_HISTORY, std::time::Duration::ZERO);
+        wait_for("the second host served by the repeat", || {
+            client.contract_history_servers().0.contains(&hosts.name(1))
+        })
+        .await;
+        assert!(client.contract_history_servers().1.is_empty());
+        assert_eq!(coin.swap_evidence_refusal(), None);
+    });
+}
+
+/// While the rule is met the repeat asks nothing.
+#[test]
+fn the_repeat_starts_no_request_while_the_rule_is_met() {
+    block_on(async {
+        let hosts = Hosts::start(2).await;
+        let _repeat = RepeatGuard::set("QRCREP2", 0.02, 0.0, 0.0);
+        let ctx = new_ctx();
+        let coin = token_on(&ctx, "QRCREP2", &hosts.urls(), None).await;
+        coin.start_capability_repeat();
+        let client = client_of(&coin);
+        wait_for("both hosts served", || client.contract_history_servers().0.len() == 2).await;
+        Timer::sleep(0.4).await;
+        assert_eq!(hosts.a().requests(GET_HISTORY), 1);
+        assert_eq!(hosts.b().requests(GET_HISTORY), 1);
+    });
+}
+
+/// A token whose second host never answers in time, so that the repeat keeps probing it: one try per series, a short
+/// gap, a fast tick.
+async fn repeating_token(ticker: &str) -> (Hosts, MmArc, Qrc20Coin, SeriesGuard, RepeatGuard) {
+    let hosts = Hosts::start(2).await;
+    let series = SeriesGuard::set(1, 0.05, 0.02);
+    let repeat = RepeatGuard::set(ticker, 0.02, 0.05, 3600.);
+    hosts.b().set_reply_delay(GET_HISTORY, NO_ANSWER);
+    let ctx = new_ctx();
+    let coin = token_on(&ctx, ticker, &hosts.urls(), None).await;
+    coin.start_capability_repeat();
+    wait_for("the repeat has probed the second host three times", || {
+        hosts.b().requests(GET_HISTORY) >= 3
+    })
+    .await;
+    (hosts, ctx, coin, series, repeat)
+}
+
+#[test]
+fn the_repeat_ends_when_the_token_is_disabled() {
+    block_on(async {
+        let (hosts, _ctx, coin, _series, _repeat) = repeating_token("QRCREP3").await;
+        coin.end_capability_probes();
+        Timer::sleep(0.2).await;
+        let asked = hosts.b().requests(GET_HISTORY);
+        Timer::sleep(0.5).await;
+        assert_eq!(hosts.b().requests(GET_HISTORY), asked);
+    });
+}
+
+#[test]
+fn the_repeat_ends_when_the_token_is_dropped() {
+    block_on(async {
+        let (hosts, _ctx, coin, _series, _repeat) = repeating_token("QRCREP4").await;
+        let weak = std::sync::Arc::downgrade(&coin.0);
+        drop(coin);
+        // The repeat holds the token for the moment of one look at the rule, and no longer.
+        wait_for("the token to be released", || weak.strong_count() == 0).await;
+        Timer::sleep(0.2).await;
+        let asked = hosts.b().requests(GET_HISTORY);
+        Timer::sleep(0.5).await;
+        assert_eq!(hosts.b().requests(GET_HISTORY), asked);
+    });
+}
+
+/// More rounds than the keeper holds do not end the repeat, and a disabled keeper takes no repeat.
+#[test]
+fn more_rounds_than_kept_do_not_end_the_repeat() {
+    use futures::FutureExt;
+    let probes = CapabilityProbes::new();
+    let (repeat, handle) = futures::future::abortable(futures::future::pending::<()>());
+    assert!(probes.set_repeat(handle));
+    for _ in 0..20 {
+        let (_round, round_handle) = futures::future::abortable(futures::future::pending::<()>());
+        assert!(probes.add(round_handle));
+    }
+    assert!(repeat.now_or_never().is_none(), "the repeat is still running");
+    let (repeat, handle) = futures::future::abortable(futures::future::pending::<()>());
+    assert!(probes.set_repeat(handle));
+    probes.end();
+    assert!(
+        matches!(repeat.now_or_never(), Some(Err(_))),
+        "the end aborts the repeat"
+    );
+    let (_, handle) = futures::future::abortable(futures::future::pending::<()>());
+    assert!(!probes.set_repeat(handle), "a disabled keeper takes no repeat");
+}
+
+/// The lists and the refusal of a token whose second host fails every try in one way: `kind` and its phrase.
+async fn failed_second_host(ticker: &str, prepare: impl FnOnce(&Hosts), kind: ProbeFailure, phrase: &str) {
+    let hosts = Hosts::start(2).await;
+    let _series = SeriesGuard::set(2, 0.1, 0.02);
+    prepare(&hosts);
+    let ctx = new_ctx();
+    let coin = token_on(&ctx, ticker, &hosts.urls(), None).await;
+    let client = client_of(&coin);
+    wait_for("the failed list", || client.contract_history_servers().1.len() == 1).await;
+    assert_eq!(client.contract_history_servers().1, vec![(hosts.name(1), kind)]);
+    let refusal = coin.swap_evidence_refusal().unwrap();
+    assert!(
+        refusal.contains(&format!("failed: {} ({phrase}); not yet asked: none)", hosts.name(1))),
+        "the refusal names the kind: {refusal}"
+    );
+    assert!(!refusal.contains("://"), "the refusal holds no URL");
+}
+
+#[test]
+fn a_failed_series_shows_the_kind_of_its_last_try() {
+    block_on(async {
+        failed_second_host(
+            "QRCK1",
+            |hosts| hosts.b().set_error(GET_HISTORY, "unknown method"),
+            ProbeFailure::EveryErrorAnswer,
+            "answered every request with an error",
+        )
+        .await;
+        failed_second_host(
+            "QRCK2",
+            |hosts| hosts.b().set_reply_delay(GET_HISTORY, NO_ANSWER),
+            ProbeFailure::NoAnswerInTime,
+            "no answer in time",
+        )
+        .await;
+        failed_second_host(
+            "QRCK3",
+            |hosts| hosts.b().set_result(GET_HISTORY, json!("not a list")),
+            ProbeFailure::Unreadable,
+            "answer could not be read",
+        )
+        .await;
+    });
+}
+
+#[test]
+fn a_host_that_is_down_shows_connection_failed() {
+    block_on(async {
+        let hosts = Hosts::start(2).await;
+        let _series = SeriesGuard::set(2, 2., 0.02);
+        hosts.b().set_behavior(StubBehavior::Down).await;
+        let ctx = new_ctx();
+        let coin = token_on(&ctx, "QRCK4", &hosts.urls(), None).await;
+        let client = client_of(&coin);
+        wait_for("the failed list", || client.contract_history_servers().1.len() == 1).await;
+        assert_eq!(client.contract_history_servers().1, vec![(
+            hosts.name(1),
+            ProbeFailure::ConnectionFailed
+        )]);
+        let refusal = coin.swap_evidence_refusal().unwrap();
+        assert!(refusal.contains("(connection failed)"), "{refusal}");
+    });
+}
+
+/// A series of error answers and then a timeout shows "no answer in time" and keeps the short gap; three error
+/// answers keep the long gap and show "answered every request with an error".
+#[test]
+fn the_kind_comes_from_the_last_try_and_the_gap_from_all_of_them() {
+    block_on(async {
+        let (hosts, _ctx, coin, _series) = probed_second_host(3, 0.2, 0.3, std::time::Duration::ZERO).await;
+        hosts.b().set_error(GET_HISTORY, "unknown method");
+        let client = client_of(&coin);
+        wait_for("the first try", || hosts.b().requests(GET_HISTORY) >= 1).await;
+        hosts.b().set_reply_delay(GET_HISTORY, NO_ANSWER);
+        wait_for("the failed list", || client.contract_history_servers().1.len() == 1).await;
+        assert_eq!(client.contract_history_servers().1, vec![(
+            hosts.name(1),
+            ProbeFailure::NoAnswerInTime
+        )]);
+        assert_eq!(
+            client.claim_contract_history_probes(0., 3600., Some(&hosts.name(1))),
+            vec![hosts.name(1)]
+        );
+        client.end_contract_history_probe(&hosts.name(1), ProbeEnd::Unmarked);
+    });
+}
+
+/// A timeout and then an error answer on the last try shows "answered with an error" and keeps the short gap.
+#[test]
+fn a_timeout_and_then_an_error_answer_shows_the_error_kind_and_keeps_the_short_gap() {
+    block_on(async {
+        let (hosts, _ctx, coin, _series) = probed_second_host(2, 0.2, 0.3, NO_ANSWER).await;
+        let client = client_of(&coin);
+        wait_for("the first try", || hosts.b().requests(GET_HISTORY) >= 1).await;
+        // The first try ends without an answer at 0.2 s; the second starts at 0.5 s and gets an error answer.
+        Timer::sleep(0.3).await;
+        hosts.b().set_reply_delay(GET_HISTORY, std::time::Duration::ZERO);
+        hosts.b().set_error(GET_HISTORY, "unknown method");
+        wait_for("the failed list", || client.contract_history_servers().1.len() == 1).await;
+        assert_eq!(client.contract_history_servers().1, vec![(
+            hosts.name(1),
+            ProbeFailure::ErrorAnswer
+        )]);
+        assert_eq!(
+            client.claim_contract_history_probes(0., 3600., Some(&hosts.name(1))),
+            vec![hosts.name(1)]
+        );
+        client.end_contract_history_probe(&hosts.name(1), ProbeEnd::Unmarked);
+    });
+}
+
+#[test]
+fn three_error_answers_show_the_error_kind_and_keep_the_long_gap() {
+    block_on(async {
+        let (hosts, _ctx, coin, _series) = probed_second_host(3, 0.4, 0.05, std::time::Duration::ZERO).await;
+        hosts.b().set_error(GET_HISTORY, "unknown method");
+        let client = client_of(&coin);
+        wait_for("the failed list", || client.contract_history_servers().1.len() == 1).await;
+        assert_eq!(client.contract_history_servers().1, vec![(
+            hosts.name(1),
+            ProbeFailure::EveryErrorAnswer
+        )]);
+        assert!(client
+            .claim_contract_history_probes(0., 3600., Some(&hosts.name(1)))
+            .is_empty());
+    });
+}
+
+/// A served answer clears the kind.
+#[test]
+fn a_served_answer_clears_the_kind() {
+    block_on(async {
+        let (hosts, _ctx, coin, _series) = probed_second_host(2, 0.4, 0.05, std::time::Duration::ZERO).await;
+        hosts.b().set_error(GET_HISTORY, "unknown method");
+        let client = client_of(&coin);
+        wait_for("the failed list", || client.contract_history_servers().1.len() == 1).await;
+        hosts.b().clear_error(GET_HISTORY);
+        let address = contract_addr_into_rpc_format(&me(&coin));
+        let token = contract_addr_into_rpc_format(&coin.contract_address);
+        client
+            .blockchain_contract_event_get_history_from(&hosts.name(1), &address, &token, QRC20_TRANSFER_TOPIC)
+            .compat()
+            .await
+            .unwrap();
+        let (served, failed, _) = client.contract_history_servers();
+        assert!(served.contains(&hosts.name(1)) && failed.is_empty());
+    });
+}
+
+/// The refusal of a trusted server that failed shows the kind.
+#[test]
+fn the_trusted_refusal_shows_the_kind() {
+    block_on(async {
+        let hosts = Hosts::start(2).await;
+        let _series = SeriesGuard::set(2, 0.1, 0.02);
+        hosts.a().set_reply_delay(GET_HISTORY, NO_ANSWER);
+        let ctx = new_ctx();
+        let coin = token_on(&ctx, "QRCK5", &hosts.urls(), Some(&hosts.name(0))).await;
+        let client = client_of(&coin);
+        wait_for("the failed list", || client.contract_history_servers().1.len() == 1).await;
+        let refusal = coin.swap_evidence_refusal().unwrap();
+        assert!(
+            refusal.contains("did not serve blockchain.contract.event.get_history at the last check (no answer in time); QRC20 swaps need"),
+            "{refusal}"
         );
     });
 }
