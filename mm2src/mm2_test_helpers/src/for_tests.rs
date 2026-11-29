@@ -250,6 +250,10 @@ impl MarketMakerIt {
         envs: &[(&str, &str)],
     ) -> Result<MarketMakerIt, String> {
         conf["allow_weak_password"] = true.into();
+        // No startup clock probe of public time servers, unless the test asks for one.
+        if conf["ntp_servers"].is_null() {
+            conf["ntp_servers"] = json!([]);
+        }
         let ip = try_s!(Self::myipaddr_from_conf(&mut conf));
         let folder = new_mm2_temp_folder_path(Some(ip));
         let db_dir = match conf["dbdir"].as_str() {
@@ -753,9 +757,30 @@ pub async fn enable_electrum(mm: &MarketMakerIt, coin: &str, tx_history: bool, u
     enable_electrum_json(mm, coin, tx_history, servers).await
 }
 
+/// The `swap_evidence_node` value of an Electrum activation over `urls` (CRD ch.51 R100): the one server when the
+/// list holds fewer than two distinct hosts, so that the coin may trade; `Null` otherwise.
+pub fn swap_evidence_node_for(urls: &[String]) -> Json {
+    let host_of = |url: &String| {
+        url.rsplit_once(':')
+            .map_or(url.as_str(), |(host, _)| host)
+            .to_ascii_lowercase()
+    };
+    let mut hosts: Vec<String> = urls.iter().map(host_of).collect();
+    hosts.sort();
+    hosts.dedup();
+    match urls.first() {
+        Some(first) if hosts.len() < 2 => json!(first),
+        _ => Json::Null,
+    }
+}
+
 /// Asks MM to enable the given currency in electrum mode
 /// fresh list of servers at https://github.com/jl777/coins/blob/master/electrums/.
 pub async fn enable_electrum_json(mm: &MarketMakerIt, coin: &str, tx_history: bool, servers: Vec<Json>) -> Json {
+    let urls: Vec<String> = servers
+        .iter()
+        .filter_map(|server| server["url"].as_str().map(str::to_owned))
+        .collect();
     let electrum = mm
         .rpc(&json! ({
             "userpass": mm.userpass,
@@ -764,6 +789,8 @@ pub async fn enable_electrum_json(mm: &MarketMakerIt, coin: &str, tx_history: bo
             "servers": servers,
             "mm2": 1,
             "tx_history": tx_history,
+            // A one-server list names its server as the evidence node.
+            "swap_evidence_node": swap_evidence_node_for(&urls),
         }))
         .await
         .unwrap();
@@ -779,17 +806,20 @@ pub async fn enable_electrum_json(mm: &MarketMakerIt, coin: &str, tx_history: bo
 
 pub async fn enable_qrc20(mm: &MarketMakerIt, coin: &str, urls: &[&str], swap_contract_address: &str) -> Json {
     let servers: Vec<_> = urls.iter().map(|url| json!({ "url": url })).collect();
-    let electrum = mm
-        .rpc(&json! ({
-            "userpass": mm.userpass,
-            "method": "electrum",
-            "coin": coin,
-            "servers": servers,
-            "mm2": 1,
-            "swap_contract_address": swap_contract_address,
-        }))
-        .await
-        .unwrap();
+    let mut request = json! ({
+        "userpass": mm.userpass,
+        "method": "electrum",
+        "coin": coin,
+        "servers": servers,
+        "mm2": 1,
+        "swap_contract_address": swap_contract_address,
+    });
+    // A QRC20 token enabled over a single server trusts that server for its swap reads (CRD ch.51 R100 item 2);
+    // without the field the token would be refused at order placement and at the swap start.
+    if let [server] = urls {
+        request["swap_evidence_node"] = json!(server);
+    }
+    let electrum = mm.rpc(&request).await.unwrap();
     assert_eq!(
         electrum.0,
         StatusCode::OK,
@@ -854,19 +884,22 @@ pub fn get_passphrase(path: &dyn AsRef<Path>, env: &str) -> Result<String, Strin
 /// Asks MM to enable the given currency in native mode.
 /// Returns the RPC reply containing the corresponding wallet address.
 pub async fn enable_native(mm: &MarketMakerIt, coin: &str, urls: &[&str]) -> Json {
-    let native = mm
-        .rpc(&json! ({
-            "userpass": mm.userpass,
-            "method": "enable",
-            "coin": coin,
-            "urls": urls,
-            // Dev chain swap contract address (EIP-55 checksummed; the ETH enable path
-            // validates the checksum via `valid_addr_from_str`, so a lowercase form is rejected).
-            "swap_contract_address": "0xa09aD3cD7e96586eBd05A2607EE56b56Fb2dB8FD",
-            "mm2": 1,
-        }))
-        .await
-        .unwrap();
+    let mut request = json! ({
+        "userpass": mm.userpass,
+        "method": "enable",
+        "coin": coin,
+        "urls": urls,
+        // Dev chain swap contract address (EIP-55 checksummed; the ETH enable path
+        // validates the checksum via `valid_addr_from_str`, so a lowercase form is rejected).
+        "swap_contract_address": "0xa09aD3cD7e96586eBd05A2607EE56b56Fb2dB8FD",
+        "mm2": 1,
+    });
+    // An EVM coin enabled over a single node trusts that node for its swap reads (CRD ch.51 R100 item 2);
+    // without the field the coin would be refused at order placement and at the swap start.
+    if let [node] = urls {
+        request["swap_evidence_node"] = json!(node);
+    }
+    let native = mm.rpc(&request).await.unwrap();
     assert_eq!(native.0, StatusCode::OK, "'enable' failed: {}", native.1);
     json::from_str(&native.1).unwrap()
 }
@@ -934,6 +967,13 @@ pub async fn enable_bch_with_tokens(
     tx_history: bool,
 ) -> Json {
     let slp_requests: Vec<_> = tokens.iter().map(|ticker| json!({ "ticker": ticker })).collect();
+    let evidence_node = match &mode {
+        UtxoRpcMode::Electrum { servers } => {
+            let urls: Vec<String> = servers.iter().map(|server| server.url.clone()).collect();
+            swap_evidence_node_for(&urls)
+        },
+        UtxoRpcMode::Native => Json::Null,
+    };
 
     let enable = mm
         .rpc(&json! ({
@@ -945,6 +985,7 @@ pub async fn enable_bch_with_tokens(
                 "allow_slp_unsafe_conf": true,
                 "bchd_urls": [],
                 "mode": mode,
+                "swap_evidence_node": evidence_node,
                 "tx_history": tx_history,
                 "slp_tokens_requests": slp_requests,
             }
@@ -1235,78 +1276,6 @@ pub async fn wait_till_history_has_records(mm: &MarketMakerIt, coin: &str, expec
         Timer::sleep(1.).await;
         assert!(now_ms() <= wait_until, "wait_till_history_has_records timed out");
     }
-}
-
-pub async fn orderbook_v2(mm: &MarketMakerIt, base: &str, rel: &str) -> Json {
-    let request = mm
-        .rpc(&json! ({
-            "userpass": mm.userpass,
-            "method": "orderbook",
-            "mmrpc": "2.0",
-            "params": {
-                "base": base,
-                "rel": rel,
-            }
-        }))
-        .await
-        .unwrap();
-    assert_eq!(request.0, StatusCode::OK, "'orderbook' failed: {}", request.1);
-    json::from_str(&request.1).unwrap()
-}
-
-pub async fn best_orders_v2(mm: &MarketMakerIt, coin: &str, action: &str, volume: &str) -> Json {
-    let request = mm
-        .rpc(&json! ({
-            "userpass": mm.userpass,
-            "method": "best_orders",
-            "mmrpc": "2.0",
-            "params": {
-                "coin": coin,
-                "action": action,
-                "volume": volume,
-            }
-        }))
-        .await
-        .unwrap();
-    assert_eq!(request.0, StatusCode::OK, "'best_orders' failed: {}", request.1);
-    json::from_str(&request.1).unwrap()
-}
-
-pub async fn init_z_coin(mm: &MarketMakerIt, coin: &str) -> Json {
-    let request = mm
-        .rpc(&json! ({
-            "userpass": mm.userpass,
-            "method": "init_z_coin",
-            "mmrpc": "2.0",
-            "params": {
-                "ticker": coin,
-                "activation_params": {
-                    "mode": {
-                        "rpc": "Native",
-                    }
-                },
-            }
-        }))
-        .await
-        .unwrap();
-    assert_eq!(request.0, StatusCode::OK, "'init_z_coin' failed: {}", request.1);
-    json::from_str(&request.1).unwrap()
-}
-
-pub async fn init_z_coin_status(mm: &MarketMakerIt, task_id: u64) -> Json {
-    let request = mm
-        .rpc(&json! ({
-            "userpass": mm.userpass,
-            "method": "init_z_coin_status",
-            "mmrpc": "2.0",
-            "params": {
-                "task_id": task_id,
-            }
-        }))
-        .await
-        .unwrap();
-    assert_eq!(request.0, StatusCode::OK, "'init_z_coin_status' failed: {}", request.1);
-    json::from_str(&request.1).unwrap()
 }
 
 pub async fn sign_message(mm: &MarketMakerIt, coin: &str) -> Json {

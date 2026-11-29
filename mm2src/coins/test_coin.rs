@@ -52,7 +52,7 @@ impl MarketCoinOps for TestCoin {
 
     fn base_coin_balance(&self) -> BalanceFut<BigDecimal> { unimplemented!() }
 
-    fn platform_ticker(&self) -> &str { unimplemented!() }
+    fn platform_ticker(&self) -> &str { &self.ticker }
 
     /// Receives raw transaction bytes in hexadecimal format as input and returns tx hash in hexadecimal format
     fn send_raw_tx(&self, tx: &str) -> Box<dyn Future<Item = String, Error = String> + Send> { unimplemented!() }
@@ -201,6 +201,18 @@ impl SwapOps for TestCoin {
         unimplemented!()
     }
 
+    // The trait default, listed so a test can mock it.
+    fn check_if_my_payment_sent_after_failed_send(
+        &self,
+        failed_tx: &TransactionEnum,
+        time_lock: u32,
+        secret_hash: &[u8],
+        search_from_block: u64,
+        swap_contract_address: &Option<BytesJson>,
+    ) -> Option<Box<dyn Future<Item = Option<TransactionEnum>, Error = String> + Send>> {
+        None
+    }
+
     async fn search_for_swap_tx_spend_my(
         &self,
         time_lock: u32,
@@ -212,6 +224,17 @@ impl SwapOps for TestCoin {
         swap_contract_address: &Option<BytesJson>,
     ) -> Result<Option<FoundSwapTxSpend>, String> {
         unimplemented!()
+    }
+
+    async fn search_for_swap_tx_spend_my_on_every_server(
+        &self,
+        time_lock: u32,
+        my_pub: &[u8],
+        other_pub: &[u8],
+        secret_hash: &[u8],
+        tx: &[u8],
+    ) -> Option<FoundSwapTxSpend> {
+        None
     }
 
     async fn search_for_swap_tx_spend_other(
@@ -253,6 +276,11 @@ impl SwapOps for TestCoin {
     async fn ensure_own_payment_watchable(&self) -> Result<(), String> { Ok(()) }
 
     fn extract_secret(&self, secret_hash: &[u8], spend_tx: &[u8]) -> Result<Vec<u8>, String> { unimplemented!() }
+
+    // The coin's own extraction without the secret-hash rule, so a test sees what the swap machine's check does.
+    async fn extract_secret_from_spend(&self, secret_hash: &[u8], spend_tx: &[u8]) -> Result<Vec<u8>, String> {
+        self.extract_secret(secret_hash, spend_tx)
+    }
 
     fn can_refund_htlc(
         &self,
@@ -302,6 +330,19 @@ impl WatcherOps for TestCoin {}
 #[allow(forgetting_references, forgetting_copy_types, invalid_reference_casting)]
 impl MmCoin for TestCoin {
     fn is_asset_chain(&self) -> bool { unimplemented!() }
+
+    /// A test double has two nodes for swap evidence (CRD ch.51 R100); a test that needs another policy mocks this.
+    fn swap_evidence_policy(&self) -> crate::SwapEvidencePolicy {
+        crate::SwapEvidencePolicy::TwoNodes {
+            hosts: vec!["a.test".to_owned(), "b.test".to_owned()],
+        }
+    }
+
+    /// A test double is ready for a swap (maintainer decision of 2026-11-25/26 under CRD ch.51 R100); a test that needs
+    /// another answer mocks this.
+    async fn swap_evidence_ready(&self) -> Result<(), String> { Ok(()) }
+
+    async fn swap_evidence_ready_for_pause(&self) -> Result<(), String> { self.swap_evidence_ready().await }
 
     fn get_raw_transaction(&self, _req: RawTransactionRequest) -> RawTransactionFut { unimplemented!() }
 

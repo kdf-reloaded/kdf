@@ -6,6 +6,1885 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+<!-- How to add an entry: put it under the matching ### group and #### area (add the area heading if it is missing), as a bold one-sentence summary in plain words, then the detail, ending with "Detail: PR #N; CRD ch.X RY". A change that an older version can no longer read or undo, or that needs a step from the user before or after upgrading, also gets an emphasized plain-words item under "### Breaking changes and upgrade notes" at the top of the section. -->
+<!-- The same PR updates every affected document: the CRD chapter, the plan body and its "Plans touched" row, RELOADED_VS_GLEEC.md, docs/GLEEC_COMPATIBILITY.md and "Known limitations" below; a plan's Status line is left to the maintainer. -->
+
+## [0.5.0-beta.1] — 2026-11-29
+
+### Highlights
+
+The most important changes of this release in short.
+
+- **Before a refund or a claim, a swap now needs chain reads that two nodes of the coin agree on, or a node
+  you trust, and a swap starts only when that is possible.** PRs #508, #522, #536, #547.
+- **Swaps are safer: a refund or a claim waits for a clear answer from the chain, and swap and order records
+  survive a crash.** PRs #480, #488, #490, #523.
+- **TRON and Solana are back as wallet-only coins; they cannot be traded yet.** PRs #451, #475.
+- **ZEC can be sent again.** PRs #404, #431.
+- **Tendermint coins gain a transaction history, watch-only activation and WalletConnect signing.** PRs #363,
+  #382, #393.
+- **Most RPC methods that had only the older request form also accept `mmrpc: "2.0"`.** PRs #359, #372, #379,
+  #387.
+- **Read the breaking changes below before you upgrade.** Among them, the shielded wallet database is migrated
+  irreversibly, and ARRR has a new fixed fee and a higher minimum trade.
+
+### Breaking changes and upgrade notes
+
+Read this before you upgrade. It lists every change in this release that an older version can no longer read
+or undo, and every change that needs a step from you.
+
+- **A new swap needs two nodes of the coin that agree, or one node you name as trusted.** Before a swap refunds, or
+  uses the swap's secret, the chain reads that step rests on (the other side's payment, whether a payment was
+  claimed, refunded or not spent, and the chain time of the refund) must agree between two nodes of the coin. Two
+  ports of one host are one node; two hosts of one operator are two nodes. A coin in native mode is served by your
+  own daemon and needs nothing, and by default a coin whose node list names only one host trusts that host (see
+  *Single-host coins* below).
+  - *What changes:* a coin with two or more distinct hosts in its server or node list swaps only on reads two of them
+    agree on. With `swap_evidence_allow_single_host` set to `false`, a coin with fewer than two distinct hosts and no
+    `swap_evidence_node` also starts no new swap: `setprice`, `buy`, `sell` and the swap start refuse it with a
+    reason that names `swap_evidence_node`. A swap that is already running when you upgrade keeps running, but a step
+    whose reads do not agree, or that has too few answers, waits and logs how to fix it; it never refunds or claims
+    on such a read. A refund step waits like this until an hour after the refund first became possible in the current
+    run, and at least until its payment's lock time plus 3700 seconds; a swap still waiting then ends as refund
+    failed, with a text that names the kind of failure and, for reads that did not agree, the fix; after fixing the
+    node list, or once the coin answers again, you run `recover_funds_of_swap`.
+  - *What to do:* list a server on a second host in the activation request, or set the new activation field
+    `swap_evidence_node` to one entry of the coin's own list to trust that node alone. When the trusted node does
+    not answer, the step waits; no other node is asked in its place.
+  - *Single-host coins:* the new top-level `MM2.json` boolean `swap_evidence_allow_single_host`, default `true`,
+    keeps a coin whose configured node list names exactly one host swapping as before. That host is trusted as if
+    `swap_evidence_node` named it, the coin's activation answer carries `"swap_evidence_single_host": true`, and the
+    node logs one warning naming the coin. The same holds for the bchd servers of an SLP token's platform: a BCH
+    platform whose `bchd_urls` name exactly one host trusts it for the token's reads, and its activation answer
+    carries `"swap_evidence_single_bchd_host": true`. The list as configured counts, not the hosts that answer: a
+    coin listed with two or more hosts stays under the two-node rule even while one of them does not answer. Set the
+    switch to `false` to require two hosts or `swap_evidence_node` for every coin. Detail: PR #536; CRD ch.51 status
+    note of 2026-11-24 before §51.7.
+  - *Coin families covered* (the rule is switched on family by family as each family's chain reads move onto it):
+    - TRON (TRX, TRC20). TRON swaps stay off in this release; when they are switched on, their chain reads already
+      follow the rule. Detail: PR #509; CRD ch.21 §21.11D.
+    - **UTXO coins over Electrum, BCH and QTUM.** Affected: every such coin whose Electrum server list names two or
+      more hosts (two ports of one host count as one): its swap steps wait until two servers agree. A coin whose list
+      names fewer than two hosts, for example a coin activated with a single server, trusts that server by default;
+      with `swap_evidence_allow_single_host` set to `false` it no longer starts a swap: `setprice`, `buy`, `sell` and
+      the swap start refuse it, and its running swaps wait at a refund or claim step until two servers agree. To fix
+      it, add a server on a second host to the activation request, or set `swap_evidence_node` to one of the coin's
+      servers to trust that server alone. A coin in native mode reads your own daemon and needs nothing. Detail: PR
+      #522; CRD ch.38 status note of 2026-11-23 before §38.6.4Q.
+    - **EVM coins and ERC20 tokens.** Affected: every such coin whose configured node list names two or more hosts:
+      its swap steps wait until two of its nodes that passed the activation probe agree, and while fewer than two
+      passed it starts no swap: `setprice`, `buy`, `sell` and the swap start refuse it. A coin configured with one
+      host, for example a coin activated with a single node URL, trusts that node by default; with
+      `swap_evidence_allow_single_host` set to `false` it is refused in the same way. A legacy ERC20 `enable` counts
+      its own node list, and a token enabled with its platform counts the platform's. To fix it, add a node on a
+      second host to the activation request, or set `swap_evidence_node` to one of the coin's nodes to trust that
+      node alone. Detail: PR #512; CRD ch.51 §51.6G R100.
+    - **Sia (SC).** A Sia coin reads one walletd node, so there is no second node to add: by default
+      (`swap_evidence_allow_single_host`) the walletd node is trusted as if `swap_evidence_node` named it. With that
+      switch set to `false`, set `swap_evidence_node` to the walletd `server_url`; without the field, SC orders are
+      refused and a running SC swap waits at its next chain read and logs this fix. Detail: PR #514; CRD ch.20 §20.7.
+    - **ZCoin and ARRR (Light mode).** The coin's nodes are its `light_wallet_d_servers`, counted by host: list
+      servers on two hosts, or set `swap_evidence_node` to one of them; a coin configured with one host trusts it by
+      default (`swap_evidence_allow_single_host`). A claim that reveals the swap's secret is still taken from one
+      server. Detail: PR #515; CRD ch.39 (the status note at the end of 39.11.4).
+    - QRC20 tokens over Electrum. The contract state of a payment, its receipt, the claim or refund found in the
+      contract-event history and the chain time of the refund are read from two servers on distinct hosts. A token
+      also needs two hosts that serve the contract-event history (`blockchain.contract.event.get_history`), or, with
+      `swap_evidence_node` or a QTUM platform configured with one host (trusted by default through
+      `swap_evidence_allow_single_host`), needs that server to serve it: each host is asked once after activation,
+      and until enough have answered, the token is refused for swaps with a reason that names the hosts. When checked
+      on 2026-11-23, both QTUM servers of the published coins file answered that request with an error, so with them
+      alone a QRC20 token starts no swap: list servers on two distinct hosts that serve it, or set
+      `swap_evidence_node` to a listed server that serves it. Detail: PR #524; CRD ch.51 §51.6G, ch.38.
+    - **SLP tokens.** Affected: every SLP token whose BCH activation request lists two or more bchd servers on
+      different hosts: the check of the other side's token payment waits until two bchd hosts agree, and the swap's
+      other chain reads follow BCH. A token whose request lists exactly one bchd host trusts that host by default
+      (`swap_evidence_allow_single_host`); with the switch set to `false`, a token with fewer than two bchd hosts no
+      longer starts a swap, and its running swaps wait at a refund or claim step. To fix it, add a bchd server on a
+      second host; `swap_evidence_node` does not replace the second bchd host. Detail: PR #526; CRD ch.51 §51.6G
+      R100.
+  - Detail: PR #508; CRD ch.51 §51.6G R100.
+- **A swap database written by a newer version is refused at start-up.** When the migration state recorded in
+  `MM2.db` is above the highest state this build knows (15), start-up stops with an error that names both numbers,
+  instead of running on a database layout it does not know. No released version of KDF Reloaded or GLEEC KDF records
+  a state above 15, so this matters only when a node goes back from a later version, or from an unreleased
+  development build, that migrated the database further.
+  - *What to do:* start the version that migrated the database, or move `MM2.db` aside (keep it) to start with a new
+    one. The legacy swaps and their statistics are imported again from their saved files; data kept only in the
+    database, namely swaps of the newer swap protocol, the order history and the node statistics, stays in the file
+    you moved aside.
+  - Detail: PR #486; CRD ch.44 R44.2.3 and §44.9A R44.9A.5.
+- **The shielded (ARRR, Pirate) wallet database is migrated irreversibly on the first start of this version, and an
+  older build cannot open the migrated database.** The Zcash libraries were upgraded (see "Changed"), and the new
+  wallet library changes the layout of the wallet database. On the first activation of a shielded coin the node
+  writes a consistent, checked backup named `<TICKER>_RELOADED_WALLET.db.pre-upgrade.<ms>.bak` next to the wallet
+  database, migrates a copy of it, and replaces the original only when the result checks out. If the migration
+  fails, the original is set aside as `.upgrade-failed.<ms>.bak` and the wallet is scanned again from the chain.
+  - *Upgrade risk:* after the migration an older KDF Reloaded build cannot read the wallet database. The node
+    needs free disk space for two copies of the database plus 16 MiB and refuses to activate the coin, without
+    changing anything, when it is short of it.
+  - *Going back to an older build:* stop the node, copy the `.pre-upgrade.<ms>.bak` file over
+    `<TICKER>_RELOADED_WALLET.db`, delete `<TICKER>_RELOADED_WALLET.db-wal` and `<TICKER>_RELOADED_WALLET.db-shm` if
+    they exist, and start the older build. Anything the wallet recorded after the upgrade is not in the backup; the
+    older build scans it again. A wallet of another key (`<TICKER>_RELOADED_WALLET.<fingerprint>.db`, made by a
+    development build) has its own backup named after that file and is restored the same way. Keep the backup until
+    you are sure you stay on this version
+    (`shielded_db_upgrade_backups` in `MM2.json` sets how many backups the node keeps; the default is 1).
+  - *Before you upgrade:* make your own copy of the wallet database file and of the seed or passphrase as for any
+    upgrade; the steps under "Coins that are no longer visible after an upgrade" below apply if a coin is no longer
+    shown afterwards.
+  - Detail: PR #411; CRD ch.39 R39.8.0ba, R39.8.0bc and the status note of 2026-11-18; RELOADED_VS_GLEEC.md.
+- **Under an HD login, `priv_key_policy: IguanaPrivKey` now selects the node's single internal key for Tendermint
+  coins, EVM coins and their tokens, BCH with its SLP tokens, Sia, Lightning and shielded coins such as ARRR.** Until
+  now these families ignored the value: Tendermint and EVM coins used their HD key at `path_to_address`, Sia its fixed
+  single-address HD key, BCH with tokens and Lightning the key derived from the passphrase, and shielded coins the key
+  the HD login derives (at `z_derivation_path` and `account`). A request that asks for `IguanaPrivKey` now gets a
+  different address or Lightning identity.
+  - *Upgrade risk:* if your activation requests already contain `IguanaPrivKey`, the address or Lightning identity of
+    those coins changes after this upgrade, although you changed nothing. Follow the steps under "Coins that are no
+    longer visible after an upgrade" below.
+  - *Unchanged:* an absent value, `ContextPrivKey`, an iguana login, and the UTXO family, which already worked this way.
+  - *Lightning:* under an HD login, `IguanaPrivKey` starts a separate node identity with its own data. The channels of
+    the other identity are not shown. Activation is refused while the other identity still has open channels: the
+    error names that identity; close its channels first under the policy it names. Channels opened before this upgrade
+    belong to the default identity (no `priv_key_policy` or `ContextPrivKey`), even if your requests already said
+    `IguanaPrivKey`.
+  - *Sia and Lightning:* they now read `priv_key_policy`. A hardware value or an unknown value fails the request,
+    where it used to be ignored.
+  - *Shielded coins (ARRR):* under an HD login, `IguanaPrivKey` now activates the coin with the internal key, for the
+    shielded address and the transparent key, and with a wallet database of its own; the HD wallet stays in its own
+    file with its scan state, and the two never mix. If your ARRR activation requests already contain `IguanaPrivKey`,
+    the address changes after this upgrade and the balance of the HD wallet is not shown. To keep the HD wallet, leave
+    `priv_key_policy` out or send `ContextPrivKey`. If coins are not visible after the upgrade, read "Coins that are
+    no longer visible after an upgrade" below and start the previous version again before you move or spend
+    anything. A hardware value fails the request, where it used to be ignored.
+  - Detail: PRs #400, #414; CRD ch.05 R46 and its status notes of 2026-11-17 and 2026-11-18, ch.39 R39.8.0bd.
+- **ZEC sends need the coins entry with `"txversion": 5` and `"consensus_branch_id": "77190ad9"`** (the branch id is
+  accepted with or without `0x`). Since the Zcash network upgrade NU7 the network refuses version-4 transactions. This
+  release builds version-5 ZEC transactions when the ZEC entry says `txversion` 5; with the old entry (`txversion` 4) every
+  ZEC send is still refused by the network. With either entry, a lab
+  test of 0.4.0-beta.1 and of the development build before this change activated ZEC and showed its balance, and the
+  network refused the ZEC withdrawal it sent (version-4 entry: "not supported by the network upgrade Nu7"; version-5
+  entry: an invalid consensus branch id).
+  - *Activation:* a Zcash-family (`overwintered`) entry whose `txversion` is not 4 or 5, and a version-5 entry without
+    `consensus_branch_id`, are now refused with an error that names the field.
+  - Detail: PR #404; CRD ch.39 R39.11.15 and the §39.11.4V status notes.
+- **WalletConnect sessions paired with an earlier version must be paired again.** The node now keeps one relay
+  identity across reconnects and restarts. Sessions made by an earlier version were made under a different identity,
+  so the relay refuses requests on them after the upgrade: remove them in the wallet and pair again.
+  - *Browser (WASM) builds:* the WalletConnect store in the browser is upgraded to a new format at the first start.
+    An earlier version can no longer open it. To go back to an earlier version, clear this site's WalletConnect data
+    in the browser first, then pair again.
+  - Detail: PR #393; CRD ch.22 §22.5.2.
+- **`disable_coin` of a platform coin that has active tokens no longer removes it.** The legacy `disable_coin`
+  now makes such a platform coin passive and answers `passivized: true`: its tokens stay active, and every
+  method that needs an active coin answers as if the platform were not activated. Before, the call removed the
+  platform and left its tokens registered. A script or wallet that disabled a platform to remove it, then
+  activated it again, now finds it still registered, and its `enable` or `electrum` is refused as already
+  activated.
+  - *What to do:* to remove the platform and its tokens, send `"force_disable": true`.
+  - *Versioned form:* the `mmrpc: "2.0"` `disable_coin` does not change. It neither makes a platform passive nor
+    reads `force_disable`: it removes the platform, and its tokens stay registered and active, but the platform no
+    longer collects their history; it does so again once the platform is activated again with `tx_history` and the
+    token named in the request.
+  - *Activating it again:* `enable_eth_with_tokens` and the other platform-with-tokens methods activate a passive
+    platform again (see "Added" below); the legacy `enable` and `electrum` still refuse it as already activated.
+    Disabling a coin now ends its background work (see "Changed" below).
+  - Detail: PR #424; CRD ch.43 §43.1E and §43.1F.
+- **A platform-with-tokens activation that names a token registered for another platform is now refused.**
+  Before, `enable_eth_with_tokens`, `enable_bch_with_tokens`, `enable_tendermint_with_assets`,
+  `experimental::enable_solana_with_assets` and the task forms replaced a registered token of the same ticker by a new
+  one built from the request. Now a token that is registered for this same platform is kept as it is and joins the
+  platform again, for example after the versioned `disable_coin` of the platform or after a token was activated by
+  the legacy `enable`; the request's settings for it are not applied. A token registered for another platform is
+  refused with `TokenIsAlreadyActivated` (HTTP 400) before anything is built.
+  - *What to do:* disable the token first, leave it out of the request, or set `reactivation_registered_token` to
+    `"keep"` in `MM2.json` (see "Added" below).
+  - Detail: PR #432; CRD ch.43 §43.1F R43.1F.4.
+- **RPC answers no longer have `<`, `>` and `&` replaced by `&lt;`, `&gt;` and `&amp;`.** Answers are sent as the
+  handler produced them. A client that decoded those entities itself to get the original text must stop doing so,
+  or it will now change text that really contains such a sequence.
+  - *What you see:* URLs with query strings, memos, error texts and labels in answers arrive with their plain
+    characters.
+  - Detail: PR #421; CRD ch.55 status note of 2026-11-18.
+- **Transaction history now drops transactions that are no longer on the chain, and shows a moved transaction at its
+  new height.** This applies to UTXO coins, Qtum, QRC20 tokens, BCH and SLP. After the upgrade, a stored history row
+  whose transaction the coin's servers no longer list disappears, once two server listings at least one block apart
+  confirm its absence. This can happen to a transaction of a chain branch that was later abandoned. A transaction the
+  servers now report at another height shows that height and its block's time.
+  - *What you see:* an existing history can lose rows or show changed heights. Nothing needs to be done.
+  - Detail: PR #408; CRD ch.38 §38.5C, D38.5C.1 and D38.5C.2.
+- **A Kerrigan (KRGN) coin entry needs `"chain_variant": "KRGN"` in its `protocol` object.** Without it, the
+  coin's Electrum headers cannot be read, so its median block time is almost always unknown, and claims and refunds
+  of a KRGN swap fail, as they did before this release. With the value, the headers are read and claims and refunds
+  follow the same lock-time rule as those of any UTXO coin. A KRGN entry with
+  `"chain_variant": "KRGN"` and `enable_spv_proof` or `spv_conf` is refused at activation; remove those keys.
+  - *What you see:* a KRGN entry without the value still activates, but its claims and refunds keep failing.
+  - Detail: PR #468; CRD ch.37 status note of 2026-11-18.
+- **`account_balance` now answers `page_balance` as an object keyed by ticker, for every HD coin, and the activation
+  report of an EVM platform lists `{}` for the addresses its scan passed over.** Until now `page_balance` was one
+  balance, `{"spendable": "...", "unspendable": "..."}`. It is now an object with one balance per ticker, the same
+  type as the `balance` of one address: `{"RIN": {"spendable": "...", "unspendable": "..."}}`. Each ticker is summed
+  over the addresses of the returned page only, not of the whole account.
+  - *What you see:* a UTXO, QTUM or Sia coin answers its own ticker. An EVM platform ticker answers the platform and
+    every ERC-20 token activated on it, a token with a zero balance included; a TRX ticker answers TRX and its
+    enabled TRC20 tokens; an ERC-20 or TRC20 ticker answers that token only. A page that lists no address (a page
+    past the known range) answers a map with the requested ticker and a zero balance. GLEEC KDF answers `{}` there;
+    the maintainer decided on 2026-11-22 to keep the entry for the requested ticker, as the `total_balance` of an
+    account without a known address already does.
+  - *What to do:* read `page_balance` as an object and take a ticker's balance from `page_balance["<TICKER>"]`; the
+    members `spendable` and `unspendable` no longer sit directly under `page_balance`.
+  - *Activation report of an EVM platform:* the unused addresses that the scan at activation passes over on its way
+    to a used address (not on a TRON platform) carry an empty balance map, `{}`, where they used to carry a zero
+    entry for the platform ticker. A client that reads the platform ticker's balance of every listed address must
+    accept an empty map. A later `account_balance` lists those addresses with the full map and zero values.
+  - Detail: PR #478; CRD ch.49 R49.35, R49.36.
+- **ARRR pays a fixed 0.0001 ARRR per transaction and trades at least 0.001 ARRR; saved ARRR orders follow at
+  start-up.**
+  - *What changes:* with no `txfee` in its coin entry, ARRR pays 0.0001 ARRR (10,000 base units) for every
+    transaction, and its minimum trading volume is 0.001 ARRR in place of 0.0001 ARRR; `setprice`, `buy` and `sell`
+    below it fail with `VolumeTooLow`. Once both coins of a saved order are active after start-up, and when a
+    good-till-cancelled taker order becomes a maker order, an order with ARRR on either side whose minimum volume is
+    below 0.001 ARRR keeps trading with its minimum raised to 0.001 ARRR; one whose whole volume is below it is
+    cancelled. Each such order is named in one log line. An ARRR coin entry with `txfee: 0` or the ZIP 317 fee class
+    is refused at activation.
+  - *What to do:* nothing for the published ARRR entry. Raise any ARRR volume or minimum below 0.001 ARRR in your
+    scripts (saved orders are adjusted at start-up as above), and give an ARRR coin entry with `txfee: 0` or the ZIP
+    317 class a positive `txfee`, or remove it. A `txfee` of 1000 gives the earlier fee and a minimum of 0.0001 ARRR
+    back.
+  - Detail: PR #544; CRD ch.39 R39.6.5f (status note of 2026-11-26); the item under "Changed" / "Shielded coins".
+
+- **The `version` answer is no longer the bare commit hash.** The node reports `R<version>-<short commit hash>`,
+  for example `R0.5.0-beta.1-6ea8598`.
+  - *What changes:* the `version` RPC, the version recorded in swap data and the other places where the node names
+    its version carry the new form.
+  - *What to do:* a script or tool that reads the commit hash from the `version` answer takes the part after the
+    last `-`. See the item under "Changed" / "Start-up and configuration".
+  - Detail: PR #555; CRD ch.45 R45.6.7, status note of 2026-11-28.
+
+#### Coins that are no longer visible after an upgrade
+
+**If coins or Lightning channels you held are no longer visible after an upgrade, follow these steps
+before you move or spend anything.** For some coin families a release can change the rule
+that picks a coin's key or address, for example which key is used for a given `priv_key_policy` under
+an HD login. The node then shows a different address for that coin, and the funds stay at the address
+the previous version used. The safe way:
+1. Note the address the new version shows for that coin.
+2. Start the previous version again, with the same passphrase, `MM2.json` and activation requests.
+3. Move the coins to the address you noted, or close the Lightning channels.
+4. Upgrade again.
+
+### Added
+
+#### Start-up and configuration
+
+- **A quickstart for operators.** A new guide takes a clean Linux host to a running node: download and check of
+  the release binary, a minimal `MM2.json`, the settings new in this release with their defaults, the start and the
+  version answer, activating a UTXO and an EVM coin under the two-node rule, placing and cancelling an order, where
+  logs and data are kept, and upgrading. See [`docs/OPERATOR_QUICKSTART.md`](docs/OPERATOR_QUICKSTART.md).
+- **The node checks the computer's clock against time servers.** At start, and again every hour
+  and after the computer slept or its clock was set, the node asks NTP time servers for the time
+  and takes the median of their answers. Swaps rely on the clock for their lock times and
+  deadlines. A clock more than 10 seconds off stops the node at start with an error that says by
+  how much the clock is off; swaps that were in progress then wait until the node starts with a
+  correct clock, so setting the clock right is urgent. While the node runs, it refuses new orders
+  and new swaps until the clock is right again; running swaps and withdrawals go on. By default
+  the node asks `0.pool.ntp.org` to `3.pool.ntp.org`; `ntp_servers` in `MM2.json` lists other
+  servers, and `[]` turns the check off. When no server answers, the node logs a warning and goes
+  on, unless `ntp_required` is `true`. Browser builds cannot send the queries and skip the check.
+  Detail: PR #348; CRD ch.45 §45.6C.
+- **A setting that keeps a registered token named in a platform-with-tokens activation.** The `MM2.json` member
+  `reactivation_registered_token` is `"refuse"` (default, also when absent or `null`) or `"keep"`. With `"keep"`, a token that is already
+  registered for another platform and is named in `enable_eth_with_tokens` or another platform-with-tokens method is
+  kept silently and joins the platform, as in GLEEC KDF; a token whose coin configuration names another platform is
+  still refused with `PlatformCoinMismatch`. With `"refuse"` it is refused with `TokenIsAlreadyActivated`. Any other
+  value stops the node at start with an error that names the member. Detail: PR #435; CRD ch.43 §43.1F D43.1F.1.
+
+#### RPC interface
+
+- **`task::get_new_address::init`, `::status`, `::user_action` and `::cancel` make the next address of an HD account
+  as a task, by the coin's key policy.** The request is `coin`, `account_id`, an optional `chain` (default
+  `External`) and an optional `gap_limit`. It is served for standard UTXO coins, QTUM, EVM coins and ERC-20 tokens,
+  TRX and TRC20 tokens, and Siacoin; init answers only `NoSuchCoin` and `Internal`, and every other condition (also a
+  coin kind it does not serve, `CoinIsActivatedNotWithHDWallet`) shows in the task's `Error` status. Before it
+  derives an address the task runs the gap check: when the last `gap_limit` known addresses of the chain are all
+  unused it ends with `EmptyAddressesLimitReached` and the `gap_limit` (the wallet's gap limit when the request names
+  none). The direct `get_new_address` is unchanged and runs no gap check.
+  - *Software keys:* the task derives, records and queries without any device state, also when a hardware wallet is
+    connected beside a software login; its states are `Preparing` and `RequestingAccountBalance`, and it ends with
+    the same `{"new_address": ...}` answer as `get_new_address`. A TRX or TRC20 ticker completes this way, and so
+    does a Siacoin.
+  - *Hardware wallet (Trezor) keys:* the task needs the connected device (`HwContextNotInitialized` when none is
+    connected, `FoundUnexpectedDevice` for another device than the coin was activated with), asks the device to show
+    the address, and reports `{"ConfirmAddress": {"expected_address": "<address>"}}` while the device waits for the
+    button. The address is recorded only after the button was pressed. A refusal on the device ends the task with
+    `HwError` `UserCancelled`. If the device shows another address than the one the node derived, the task ends with
+    `DeviceAddressMismatch` and `{expected_address, device_address}` and records nothing; the comparison you make on
+    the device's screen is the check that matters.
+  - *Differences from GLEEC KDF:* GLEEC KDF runs this task on the device path only, so with software keys it ends
+    with `HwContextNotInitialized`; and it ends a device mismatch with `Internal`, accepts the `Internal` chain for
+    EVM coins, and has a scripthash-subscription step that has no counterpart here. The `Internal` chain is refused
+    for EVM and TRON coins with `InvalidBip44Chain`; UTXO and QTUM accept it.
+  - *No rollback:* an address whose balance query fails stays known, as with `get_new_address`; cancelling the task
+    during the balance query does the same, and cancelling it before the device confirmed records nothing.
+  Detail: PR #491; CRD ch.49 §49.2.3 (the status note "the task form of `get_new_address` (as built)"), ch.05 R54;
+  the maintainer decided on 2026-11-22 on the divergences.
+- **New optional activation field `swap_evidence_node`.** It names one node of the coin's own list as the node whose
+  answer alone a swap acts on (see the breaking change about two nodes above). Every coin family that can swap
+  accepts it: UTXO, BCH and SLP, QTUM and QRC20, EVM and ERC20, ZHTLC, Sia and Tendermint, in the legacy and in the
+  task-based activation methods. A value that names no entry of the coin's list is refused with the `error_type`
+  `SwapEvidenceNodeNotInList`, whose data and message name the ticker and the node as host and port only. Detail: PR
+  #508; CRD ch.51 §51.6G R100 item 2.
+- **The legacy `disable_coin` makes a platform coin with active tokens passive, answers `passivized`, and takes
+  `force_disable`.** A platform coin (an EVM, BCH, Tendermint, Solana or standard UTXO coin) that has at least one
+  active token or layer-two coin, activated by a token activation method or as part of a platform-with-tokens
+  activation, is not removed by `disable_coin`. The call cancels the platform's own orders, keeps the platform
+  registered but passive, and answers `{"coin", "cancelled_orders", "passivized": true}`. A passive platform is
+  listed by `get_enabled_coins`, its tokens stay active (a TRC20 or ERC-20 token's `withdraw` and HD methods
+  included, and a TRC20 token's GasFree address), and its history collection goes on, TRON's included; every other
+  method answers as if it were not activated, and a second `disable_coin` for it is refused like one for an unknown
+  coin.
+  With `"force_disable": true` the call removes the platform and all its tokens and answers `passivized: false`;
+  unlike in GLEEC KDF it first checks the platform and every token, and refuses the whole call if any of them has a
+  running swap or an order that is being matched. Every other successful call now also answers `passivized: false`.
+  Only the JSON value `true` forces. A node restart makes every coin inactive, as before. Detail: PR #424; CRD ch.43 §43.1E
+  and §43.1F.
+- **A passive platform coin is activated again by the platform-with-tokens methods.** `enable_eth_with_tokens`,
+  `enable_bch_with_tokens`, `enable_tendermint_with_assets`, `experimental::enable_solana_with_assets` and the task
+  forms `task::enable_eth::init` and `task::enable_tendermint::init`, given the ticker of a passive platform of their
+  own family, make it active again with the instance it already has. The request's nodes, signing policy, swap-contract
+  settings, required confirmations and `tx_history` are not applied, and no history collection is started (a
+  platform first activated without `tx_history` gets none until it is removed and activated again);
+  `get_balances` and, for an HD wallet, the address-scan settings and `path_to_address` shape the answer. The requested
+  tokens are activated, and the answer lists every token the platform was activated with and not disabled since, plus
+  the request's tokens. An active platform, and a passive platform of another family, still answer
+  `PlatformIsAlreadyActivated`. A refused request leaves the platform passive and its token list as it was. Detail: PR
+  #432; CRD ch.43 §43.1F R43.1F.2 to R43.1F.5.
+- **An EVM platform's NFT chain counts as its dependent.** An NFT chain activated by `enable_nft`, or inline by
+  `nft_req`, now keeps its platform from being removed by an unforced `disable_coin`: a platform whose only dependent
+  is its NFT chain becomes passive, and a forced `disable_coin` deactivates the NFT chain with the platform's tokens. A
+  re-activation without `nft_req` keeps the NFT chain. Detail: PR #432; CRD ch.43 R43.1F.8.
+- **The order-management methods `setprice`, `update_maker_order`, `cancel_order`, `cancel_all_orders`,
+  `my_orders` and `order_status` accept `mmrpc: "2.0"` requests.** A versioned request carries the legacy
+  members unchanged inside `params`, gets the legacy result under `result` with the request's `id` echoed,
+  and a typed `error_type` with an HTTP status instead of the legacy error string: a request the client
+  got wrong (unknown coin, unknown order, a volume or price below the minimum, not enough balance) answers
+  400, a failure of the node 500, and a refusal while the computer's clock is off 503. An unknown member
+  inside `params` is ignored. The legacy forms of the six methods and their answers are unchanged, except
+  that a legacy error text no longer carries the inner `file:line]` trace tokens. This is a KDF Reloaded extension; the reference answers
+  `NoSuchMethod` for these names under `mmrpc: "2.0"`. The remaining legacy-only methods follow in later
+  releases (plan `docs/plans/mmrpc-v2-completion.md`). Detail: PR #359; CRD ch.43 §43.1R, D43.1A.1 status note.
+- **The trading methods `buy`, `sell`, `orderbook_depth` and `orders_history_by_filter` accept `mmrpc: "2.0"`
+  requests**, in the same way as the order-management methods above: legacy members inside `params`, legacy
+  result under `result` with `id` echoed, typed `error_type` with an HTTP status (400 for a request the client
+  got wrong, 500 for a node failure, 503 while the computer's clock is off), unknown `params` members ignored,
+  legacy forms and success bodies unchanged, legacy error texts as for the order-management methods (no inner
+  trace tokens). `get_trade_fee` stays legacy-only: the reference documentation marks it
+  deprecated in favor of the versioned `trade_preimage`. Detail: PR #372; CRD ch.43 §43.1R.
+- **The wallet and coin methods `my_balance`, `disable_coin`, `send_raw_transaction`, `validateaddress`,
+  `convertaddress`, `convert_utxo_address`, `kmd_rewards_info`, `coins_needed_for_kick_start`,
+  `set_required_confirmations` and `set_requires_notarization` accept `mmrpc: "2.0"` requests**, in the same
+  way as the order and trading methods above. Their typed errors follow the versioned `withdraw` as the reference
+  answers it: an unknown coin answers `NoSuchCoin` with HTTP 404, a node or network failure `Transport` with 502, a request the client
+  got wrong 400. `disable_coin` names the swaps or orders that block the deactivation inside `error_data`.
+  Legacy forms and success bodies unchanged, legacy error texts as above (no inner trace tokens). Detail:
+  PR #379; CRD ch.43 §43.1R.
+- **The remaining legacy-only methods accept `mmrpc: "2.0"` requests**: `all_swaps_uuids_by_filter`, `import_swaps`,
+  `version`, `stop`, `metrics`, `get_my_peer_id`, `get_directly_connected_peers`, `get_gossip_mesh`,
+  `get_gossip_peer_topics`, `get_gossip_topic_peers`, `get_relay_mesh`, `ban_pubkey`, `list_banned_pubkeys` and
+  `unban_pubkeys`, in the same way as the methods above. With this, every method that only the legacy surface knew
+  has a versioned form, except `recover_funds_of_swap` (waits for the swap architecture decisions),
+  `stats_swap_status`, `get_trade_fee`, `electrum`, `enable`, `help` and `show_priv_key`, which stay legacy-only on
+  purpose, and the test-only `sim_panic`. Detail: PR #387; CRD ch.43 §43.1R.
+
+- **`buy` and `sell` that name only orders the node cannot match fail with a typed error.** From
+  0.4.1 the order book leaves out an order whose maker lacks a capability the node requires (ARRR
+  version 6, BC2 suffix signing), and a `buy` or `sell` whose `match_by` names only such orders is
+  refused at once (see the 0.4.1-beta.1 entry below). On the versioned surface the refusal now has
+  the error type `OrderNotMatchableMissingCapability`, HTTP 400, with the members `coin`,
+  `capability` and `orders`; the legacy surface answers the same text as in 0.4.1. Detail: PR
+  #448; CRD ch.59 R59.4C.6.
+
+#### Shielded coins
+
+- **ARRR and the other shielded coins accept `priv_key_policy`, and each key gets a wallet of its own.**
+  Under an HD login, `IguanaPrivKey` activates the shielded coin with the node's single internal key; leaving
+  the member out keeps the HD key. The shielded balance and history are per key and per `account`: switching
+  the policy or the `account` opens the other wallet instead of failing, and switching back reopens the first
+  one with its scan state, without a rescan. The existing wallet file keeps the name it has and keeps the key
+  it already holds; another key's wallet is stored in files whose names carry a short fingerprint of that key.
+  Amounts a swap step pays or receives appear in the account that was active when that step ran; activate that
+  account to see them. The coin is refused with a message that names the swaps and says what to do, in two
+  cases: when swaps of that coin that are not finished were started with another key (activate with the key they
+  were started with, let them finish or refund, then switch), and when a wallet database of the coin cannot be
+  read while a swap still has to send its payment or fee. Changing `account` alone is allowed.
+  Detail: PR #414; CRD ch.39 R39.8.0bd, T39.8.0k, ch.05 status note of 2026-11-18.
+
+#### Solana coins
+
+- **Solana is back, as a wallet-only coin family: SOL and SPL tokens can be activated and used as a
+  wallet, and cannot be traded.** Earlier releases refused every Solana activation. Now a Solana
+  platform and its SPL tokens activate through `enable_solana_with_tokens` and `enable_spl`, and
+  through the methods GLEEC KDF uses, `experimental::enable_solana_with_assets` and
+  `experimental::enable_solana_token`, in native and browser (WASM) builds, from coins-file entries in
+  either form. A Solana wallet covers balances, an HD wallet under a global-HD login, withdrawals of
+  SOL and SPL tokens, message signing and verification, `show_priv_key` and `disable_coin`; the items
+  below describe each. A Token-2022 token is still refused at activation. The legacy `enable` and
+  `electrum` methods do not activate Solana: they answer that the coin needs
+  `enable_solana_with_tokens` or `enable_spl`, as GLEEC KDF also refuses Solana there. *Orders and
+  swaps stay off:* `setprice`, `buy`, `sell` and `trade_preimage` refuse a pair with a Solana coin or
+  SPL token with "Trading is not supported for coin …", and every swap operation of such a coin
+  answers an error that names it. The transaction history is the next item. Detail: PR #475; CRD
+  ch.40 D40.4.
+
+- **Solana activation reads a swap program and an evidence node.** A `SOLANA` coins-file entry may name
+  the cluster's swap program in `protocol.protocol_data.swap_program_id` (base58). The activation reads that
+  program once: it must exist, be executable and have no upgrade authority, or the coin stays wallet-only.
+  A value that is not a base58 public key makes the entry unparsable (`CoinProtocolParseError`).
+  `enable_solana_with_tokens` and `experimental::enable_solana_with_assets` take an optional
+  `swap_evidence_node`, one URL of the coin's node list, which a swap uses as its one trusted node for the
+  reads before a refund or a secret step; a URL that is not in the list is refused. Solana and SPL tokens
+  still cannot be traded: the SOL side of the swap is built, and SPL and the switch-on follow after 0.5.0. Detail: PR #503;
+  CRD ch.40 §40.6D.
+
+- **Solana and SPL tokens have a transaction history.** With `tx_history: true` at the platform's
+  activation (`enable_solana_with_tokens` or `experimental::enable_solana_with_assets`), the node
+  reads the whole history of the wallet's address and of its token accounts from the coin's Solana
+  nodes, at most four requests per second, then checks for new transactions every minute. Both
+  forms of `my_tx_history` serve it, for the platform and for each SPL token it serves, in native
+  and browser builds (the versioned form is not served in browser builds, as for every coin).
+  Only finalized transactions are listed. A SOL row's `my_balance_change` is the exact change of
+  the address's balance, fee and rent deposits included; the rent is in `fee_details.rent_amount`.
+  A failed transaction whose fee was charged is a row with that fee only. Without `tx_history`
+  nothing changes: `my_tx_history` answers as before. A platform made passive by the legacy
+  `disable_coin` keeps the history setting it had when it is activated again; to turn the history
+  on, remove it with `"force_disable": true` and activate it again. GLEEC KDF has no Solana
+  history. Detail: PR #494; CRD ch.40 §40.6C.
+
+- **Solana and SPL tokens in browser builds.** Browser (WASM) builds now read Solana coins-file
+  entries in both forms and route `enable_solana_with_tokens`, `enable_spl` and the two
+  `experimental::` methods as native builds do, with the same node pool. A Solana coin
+  cannot be traded in browser builds either. Detail: PR #430; CRD ch.40 R40.1.1, T40.1.
+
+- **The Solana activation methods of GLEEC KDF are routed.** `experimental::enable_solana_with_assets`
+  activates a Solana platform with its tokens and `experimental::enable_solana_token` a single SPL
+  token, with the requests, results and errors GLEEC KDF uses, in native builds. They share the
+  activation of `enable_solana_with_tokens` and `enable_spl`: a platform activated through either
+  method takes tokens through either token method, and `disable_coin` treats both the same. A token
+  can also be activated from a `protocol` given in the request; such a token is wallet-only. A coin
+  activated through these methods sends no commitment level, so the node's default applies.
+  `enable_solana_with_tokens` now also refuses an inline token whose platform is another coin
+  (`PlatformCoinMismatch`). Detail: PR #426; CRD ch.40 §40.2, §40.3, R40.3A.3.
+
+- **Solana activates under an HD login, at a path the request chooses.** Under an HD login the
+  Solana key is now derived from the seed phrase at `m/44'/501'/N'/0'` by default, or at
+  `m/44'/501'/N'` when the activation request sends `"hd_path_layout": "bip44"`; N comes from
+  `path_to_address.account_id`. Nothing is stored: a wallet that used `"bip44"` must send it on
+  every activation, or it gets the default address. One seed phrase therefore gives three Solana
+  addresses: as a single-key passphrase, with the default layout, and with `"bip44"`. A request
+  that asks for a hardware wallet is refused and the WalletConnect form is an invalid request; a
+  request that asks for `IguanaPrivKey` under an HD login gets the wallet's single internal key and
+  its address, not the address of a single-key login with the same words. Detail: PR #392; CRD
+  ch.40 §40.1A.
+
+- **Solana entries of a coins file in the form GLEEC KDF uses can be read.** Besides its own
+  forms, KDF Reloaded now reads, in native builds, a Solana platform entry with
+  `"protocol_data": {}` and an SPL token entry of type `SOLANATOKEN` with `platform`, `decimals`, `mint_address` and `program_id`. A
+  `mint_address` or `program_id` that is not a valid public key makes the entry unreadable, and the
+  activation reports a protocol parse error. Detail: PR #361; CRD ch.40 R40.1.2, R40.1.3.
+
+#### TRON coins
+
+- **TRON is back, as a wallet-only coin family: TRX and TRC20 tokens can be activated and used as a wallet, and
+  cannot be traded.** 0.4.0 refused every TRON activation. From this version a TRX coin and its TRC20 tokens
+  activate through `enable_eth_with_tokens`, the `task::enable_eth::*` methods, `enable_erc20` and the
+  `task::enable_erc20::*` methods, the way GLEEC KDF serves TRON, and through the legacy `enable` and `electrum`
+  methods, which is a Reloaded extension. A TRON wallet covers balances and addresses, an HD wallet under a
+  global-HD login, withdrawals with their real fee (TRC20 amounts of any size; a transfer the token contract
+  refuses is not signed), and a transaction history when a TronGrid API key is set; the items below describe each.
+  *Swaps stay off.* Reloaded has no TRON swap, so every TRX and TRC20 coin counts as wallet-only, whatever its
+  coins-file entry says: `setprice`, `buy`, `sell` and `start_swap` refuse it with the usual "… is wallet only"
+  answer, as GLEEC KDF does for a coin configured `"wallet_only": true` (every published TRON entry is), a TRON coin
+  declines to match, an order with a TRON coin saved earlier is kept at startup but not announced or matched, and an
+  unfinished saved swap that names a TRON coin is not resumed at startup (its record is kept). For a TRON entry that
+  does not say `"wallet_only": true`, GLEEC KDF refuses the order at a later check; the answer has the same form, so
+  no setting exists for this. Gasless TRC20 transfers through GasFree work through the task form of `withdraw`: a
+  GasFree provider can be configured, the GasFree address is shown, the task form submits a gasless transfer to the
+  provider and follows it until it settles, and the direct `withdraw` returns a signed authorization (items below).
+  Detail: PR #451; CRD
+  ch.21 D6, R-D1, R21.10B.9, R21.B3 and their status notes of 2026-11-20; ch.55 D55.5.
+- **The TRON node client gives each node a time limit and fails over when a node answers badly.** A node
+  that does not answer within 10 seconds is skipped, and so is a node that answers with an error status
+  (a rate limit included), with something that is not the expected JSON, or with the node's own error form;
+  such an answer is never read as an empty account. The node that answers is asked first by the next
+  request, and several requests of one coin can run at the same time instead of waiting for each other.
+  A node that answers "busy" or "not in sync" (`SERVER_BUSY`, `NO_CONNECTION`, `NOT_ENOUGH_EFFECTIVE_CONNECTION`,
+  `BLOCK_UNSOLIDIFIED`) is skipped too, and the node list is shuffled once at activation and accepts only `http`
+  and `https` URLs. A signed transaction that a node rejects with any other code ends the request with that code. An entry of the
+  TRON `urls` list can now be an object `{"url": "...", "headers": {...}}` whose headers go to that node
+  only, and the new `MM2.json` key `tron_api_key` is sent as the `TRON-PRO-API-KEY` header to TronGrid
+  hosts over HTTPS only. Header values and the key are never logged or shown. Detail: PR #394; CRD ch.21 §21.9 R-N3
+  to R-N9.
+- **TRON has an activation route on the standard platform-with-tokens methods.** `enable_eth_with_tokens`,
+  `task::enable_eth::init` and its status, user-action and cancel calls accept a TRX platform with its TRC20
+  tokens, and `enable_erc20` and `task::enable_erc20::init` accept a TRC20 token, the way GLEEC KDF serves TRON.
+  The node list is read from `nodes` (a `url`, an optional `komodo_proxy` that is read but does not sign
+  requests, and an optional `headers` object); an empty list is refused with `AtLeastOneNodeRequired` and an
+  unparsable URL or a scheme other than `http` and `https` with `InvalidPayload`, before any node is asked.
+  The result lists the balances at the base58check address, with the head block from the TRON node. A TRC20 token
+  whose config has no `decimals` reads them from the contract, on both routes. The Trezor, WalletConnect and MetaMask
+  policies are refused at activation.
+  The legacy `enable` and `electrum` methods keep activating TRON as an extension. A key in the query string of a
+  TRON node URL now works: `https://h/x?key=1` is asked as `https://h/x/wallet/getaccount?key=1`.
+  `task::withdraw` takes TRX and TRC20 coins. Detail: PR #405; CRD ch.21 §21.4, R21.10B.2, R21.10B.4, R21.10B.5;
+  ch.35 R35.1.1; ch.55 D55.5; ch.49 R49.9.
+- **TRON has an HD wallet under a global-HD login.** `enable_eth_with_tokens` and `task::enable_eth::init` derive the
+  TRX address under the `derivation_path` of the coin config (coin type 195, `m/44'/195'`) with `path_to_address`,
+  `gap_limit`, `scan_policy` and `min_addresses_number`, the way every EVM platform does, for the default policy and for
+  `ContextPrivKey`; a config without `derivation_path` is refused with `InvalidPayload`. `IguanaPrivKey` keeps the node's
+  single internal key. The result lists the accounts with base58check addresses, their derivation paths and the balances
+  of TRX and the enabled TRC20 tokens. `get_new_address`, `account_balance`, `task::scan_for_new_addresses::init` and
+  `task::account_balance::init` work for TRX and TRC20 tickers. Asked for TRX,
+  each balance map covers TRX and the enabled TRC20 tokens; asked for a TRC20 ticker, that token only, as for an ERC-20
+  ticker. For either ticker an address counts as used when the chain has created its account or an enabled TRC20 token
+  has a balance there. For a TRC20 ticker GLEEC KDF looks at the account only; receiving a TRC20 token does not create
+  the account, so Reloaded also looks at the token balances and finds an address that holds only a token.
+  `task::create_new_account::init` fails with `Internal` for every TRON coin. `withdraw` and `task::withdraw` take an HD
+  `from` for TRX and TRC20 and sign with the key of that path, and `show_priv_key` answers the key of the activated
+  address. A TRC20 withdraw may name any activated address of the platform's HD wallet in `from`, as an EVM ERC-20
+  withdraw also does since PR #438. A TRON coin on a single key now refuses `from` with `UnexpectedFromAddress`, as an EVM coin
+  does; it was ignored before. The legacy `enable` method keeps the node's internal key under a global-HD login, as the
+  EVM and UTXO legacy routes do in Reloaded, so its TRON address differs from the one the mmrpc 2.0 methods give for the
+  same seed.
+  Detail: PR #428; CRD ch.21 R-A2, R21.10B.4, R21.10B.5, R21.10B.8, T21.10B.8.
+- **`convertaddress` for a TRON coin converts between the base58check and the `41...` hex form.** Its
+  `to_address_format` is `{"format": "base58"}` or `{"format": "hex"}`, `from` may also be `0x41...`, and an EVM `0x`
+  address or an EVM format value is refused; GLEEC KDF answers the EVM `0x` form here. `validateaddress` and
+  `get_my_address` already answered as the CRD states. Detail: PR #412; CRD ch.21 R21.10B.8, D21.10B.2.
+- **A TRON withdrawal works out its real fee, takes it into account in the amount, and fails instead of guessing.**
+  The fee of a TRX or TRC20 withdrawal is now estimated from the real size of the transaction, the sender's free and
+  staked bandwidth and energy, and the chain's current prices. Bandwidth follows the TRON node's own rule: a
+  transaction is paid from the staked bandwidth as a whole, or from the free bandwidth as a whole, or all of it is
+  paid in TRX; the two are never added up, so the estimate is never below what the node charges. Sending TRX to an
+  address the chain has not seen adds the account-creation fee; a TRC20 transfer never does. `max: true` for TRX now
+  sends the balance less the fee (it used to send the whole balance, which the network refused), a zero balance
+  answers `ZeroBalanceToWithdrawMax`, a balance that does not exceed the fee answers `AmountTooLow`, and a TRX amount
+  plus fee above the balance answers `NotSufficientBalance` with the sum. A TRC20 withdrawal whose sender does not
+  hold enough TRX for the fee answers `NotSufficientPlatformBalanceForFee`. If the node cannot be asked for the
+  resources, the prices or the energy of a token transfer, the withdrawal fails with `Transport`; it no longer shows
+  made-up figures or leaves the fee out.
+  The fee limit of a TRC20 transfer is the cost of the energy the transfer needs plus 20%, rounded up, and at most
+  100 TRX; it was a fixed 100 TRX. The fee limit is the most the token transfer's contract call can cost. A transfer
+  whose energy alone would cost more than 100 TRX is refused before anything is signed, with both figures in the
+  error.
+  The members of the TRON fee details changed to the documented ones: `coin`, `bandwidth_used`, `energy_used`,
+  `bandwidth_fee`, `energy_fee`, `total_fee` and, when an account is created, `account_creation_fee`, with the fees as
+  decimal amounts in TRX, as GLEEC KDF reports them. The earlier members in SUN (`total_fee_sun`, `bandwidth_fee_sun`,
+  `energy_fee_sun`, `activation_fee_sun`) are gone. `total_fee` is the expected charge. `spent_by_me` includes the fee
+  for TRX. A `memo` is refused with `UnsupportedError`, and the new optional request member `expiration_seconds` sets
+  how long the transaction stays valid (60 seconds by default); other coins ignore it. An HD `from` is honored
+  throughout: every balance and resource is read for that address.
+  Detail: PR #437; CRD ch.21 R21.10B.7, D21.10B.1 and their status notes of 2026-11-19; RELOADED_VS_GLEEC.md.
+- **A TRC20 withdrawal can send any amount the token balance holds.** The amount of a TRC20 transfer is now encoded
+  as a 256-bit value, so a token's whole balance can be sent whatever its decimals; a token of 18 decimals could send
+  at most about 18.4 whole tokens per withdrawal, and a larger amount answered `InternalError`. Transfers of smaller
+  amounts are built exactly as before. Detail: PR #442; CRD ch.21, the status note of 2026-11-20 after R21.10B.7.
+- **A TRC20 withdrawal the token contract refuses is no longer signed.** Before a TRC20 transfer is built, the TRON
+  node runs it as a trial to learn its energy. When that trial shows that the token contract would refuse the
+  transfer (a frozen or blacklisted address, a paused token, a balance that changed in the meantime), the withdrawal
+  now fails with `UnsupportedError` and the text "the token contract refused this transfer (its dry run reverted)",
+  followed by the node's reason. It used to return a signed transaction with a fee estimate, and broadcasting it
+  would have burned the fee without moving any token. Nothing is signed, and no other node is asked, because the
+  refusal is the contract's and not the node's. GLEEC KDF returns the signed transaction in this case.
+  The fee estimate of a TRC20 withdrawal counts all of the transfer's energy as the sender's. Some token contracts
+  let their deployer pay part of the energy; for such a token the estimate, and the TRX the withdrawal asks the
+  sender to hold, can be higher than what the chain then charges. Detail: PR #450; CRD ch.21 R21.10B.10 to R21.10B.13
+  and the status note of 2026-11-20 after T21.10B.18.
+- **TRON coins have a transaction history when a TronGrid API key is set.** With `tx_history: true` in the
+  activation request and a TronGrid node that has an API key (the node's own `TRON-PRO-API-KEY` header, or the
+  `MM2.json` key `tron_api_key`), TRX and TRC20 coins list their transactions through `my_tx_history`, in both the
+  legacy and the `mmrpc: "2.0"` form. The rows come from TronGrid's account listings, and those requests go to keyed
+  TronGrid hosts over HTTPS only. Addresses are shown in the form that starts with `T`. Under an HD wallet the history
+  covers every known address, and a transfer between two own addresses is one row. A TRX row carries the amount and
+  the fee; a TRC20 row carries the token amount, with the block and the TRX fee read once from a node; an own token
+  transfer also shows as a fee-only row of TRX, so nothing is counted twice. The fee details have the shape of a
+  withdraw result. Only confirmed transactions are listed and a chain reorganization is not followed; a TRC20 row has
+  an empty `tx_hex`; amounts moved by staking, TRC10 assets and internal transactions are not shown. Without a key
+  nothing changes: the legacy method answers an empty list with `NotEnabled` and the versioned one `NotSupportedFor`,
+  as GLEEC KDF does. GLEEC KDF has no TRON history and ignores `tx_history` for TRON. The key is never logged or
+  shown. In a browser build only the legacy method answers, and the keyed history has not been checked in a browser.
+  Detail: PR #440; CRD ch.21 §21.10C.
+- **Support code for gasless TRC20 transfers through GasFree was added.** The
+  code derives a user's GasFree custody address and checks it against the GasFree contract, prepares and signs a
+  transfer authorization, and reads account and fee data from a GasFree provider. The two items below use it: the
+  address part in the reports, and the rest in the gasless withdraw. Detail: PR #433; CRD ch.63 §63.4 to
+  §63.7, R29.
+- **A GasFree provider can be configured when TRON is activated, and the balance answers show the GasFree deposit
+  address.** The platform activation takes a `tron_gasless_provider` object (the provider's URL as scheme and host,
+  its API key and secret, and the provider's address), and a TRC20 token activation takes a `gasless` block with an
+  optional fee cap. A request with these members on a coin that is not a TRON coin, a provider URL with a path, or a
+  fee cap the token cannot express is refused. With a provider configured, `my_balance`, the activation results and
+  the HD address methods show `gasfree_address` next to each address: the address to send a token to before it can be
+  moved without TRX. The address is checked against the GasFree contract first and is left out if the contract
+  disagrees. The API key and secret are never logged or shown. Both can be used now that TRON is switched on: the
+  provider is configured and the GasFree address is reported. A token that sits on the GasFree address is moved with
+  a gasless withdraw in its task form (the next item). The provider object's `status_poll_interval_ms` (3000 by
+  default) is the time between two questions to the provider about a submitted transfer. Detail: PR #441; CRD
+  ch.63 §63.3.1 to §63.3.3, R18, R29.
+- **A TRC20 token can be withdrawn without TRX through a GasFree provider: the task form of `withdraw` submits the
+  transfer and follows it until it settles; the direct `withdraw` only signs it.** The withdraw request takes
+  `fee_method` (`native`, `gasless` or `auto`) and a `gasless` object (`max_fee`, `deadline_seconds`,
+  `fallback_to_native`). With `gasless`, the fee is paid in the token from the GasFree address.
+  *The task form* (`task::withdraw::init`, then `task::withdraw::status`) signs the authorization, hands it to the
+  provider and asks the provider about the transfer every `status_poll_interval_ms`, and at most once a second
+  whatever that setting says, until it is settled. So KDF can now move a token that sits on the GasFree address.
+  While the task runs, its status shows
+  `SubmittingGaslessAuthorization`, then `WaitingForGaslessProvider` (an object with the provider's `trace_id` and
+  `provider_state`) and `WaitingForGaslessSettlement` (an object with `trace_id` and `tx_hash`, which is `null`
+  until the provider names its transaction). The final answer holds the signed authorization, the fee in the token
+  with the provider's `trace_id`, and `tx_hash`, the hash of the provider's transaction; it has no `tx_hex`. The
+  submission is sent once and never repeated. If the submission gets no usable answer (a timeout, a broken
+  connection, a provider error, or an answer that does not match what was signed), the provider may still have
+  accepted the transfer: the error text then says so and asks you to check the GasFree address balance and its
+  history before trying again, because a second withdraw would be a second transfer, and a warning in the log names
+  the coin, the addresses, the amount and the request id. The task ends with an error when the authorization has
+  expired before it could be sent (`QuoteExpired`; nothing is sent), when the provider's answer does not match what
+  was signed (`InvalidProviderResponse`), when the provider reports the transfer as failed (`ProviderRejected`) or
+  does not know its trace id (`TraceNotFound`), and when the transfer has not settled 120 seconds after the
+  authorization's deadline (`Transport`; the outcome is then unknown). Every error after the submission names the
+  trace id, so the transfer can be looked up at the provider. `task::withdraw::cancel` before the submission stops
+  it; after the submission it only stops the waiting, and the transfer may still complete. A cancel, or a stop of the
+  node, while the status is `SubmittingGaslessAuthorization` leaves the outcome unknown; a log line written when the
+  submission is sent carries its request id, which identifies it.
+  *The direct `withdraw`* only signs: its answer holds the signed authorization and the fee in the token instead of
+  a transaction, with no `tx_hex`, no `tx_hash` and a `trace_id` of `null`, and nothing is sent to the provider.
+  With `auto`, the ordinary TRX-paid transfer is tried first and the gasless one only when it cannot be funded. Other
+  coins refuse `gasless` and `auto`. On every coin, a request that carries a `gasless` object without `fee_method`
+  `gasless` or `auto` is now refused (`InvalidFeePolicy`, HTTP 400); until now an unknown `gasless` member was
+  ignored. The new `MM2.json` setting `tron_gasfree_guard_allows_fallback` (default `false`) decides whether a
+  withdraw with `fallback_to_native` may use the TRX-paid transfer when the GasFree contract check refuses. This can
+  be used now that TRON is switched on. The way to move tokens back from the GasFree address is a gasless withdraw to
+  your own address, through the task form. Detail: PRs #445, #495; CRD ch.63 §63.3.4 to §63.3.6, §63.8, §63.8A,
+  §63.8B (D63.9 and its status note), R29; RELOADED_VS_GLEEC.md.
+- **TRON swap groundwork: a swap with a TRX or TRC20 coin on either side will use the 32-byte secret hash.** The
+  legacy swap's choice of the secret-hash width selects SHA-256 over 32 bytes for such a pair, as the TRON swap
+  contract requires; ETH and ERC20 pairs keep the 20-byte hash. TRON swaps stay off, so nothing a user can run
+  changes yet. Detail: PR #499; CRD ch.51 R72 status note, ch.21 R21.B6.
+- **The warning about `swap_contract_address` at a legacy TRON activation has a new text.** A TRON coin is still
+  wallet-only and still ignores the swap contracts of an `enable` or `electrum` request. The log line now reads
+  "swap_contract_address is ignored, the coin is wallet-only". Nothing else changes for a user: the groundwork for
+  TRON swaps added here (the contract interface, the transaction form and the contract binding at activation) is not
+  used by any order or swap while TRON swaps are off. Detail: PR #506; CRD ch.21 §21.11C, R21.B2.
+- **A TRON platform accepts `swap_evidence_node` at activation.** The field names one node of the request's own
+  node list to trust for swap evidence instead of the two-node agreement (see "Breaking changes and upgrade
+  notes"); a value that is not in the list refuses the activation with `SwapEvidenceNodeNotInList`. TRON swaps stay
+  off: the part of a TRON swap that reads the chain (checking the other side's payment and the DEX fee, this node's
+  claim and refund, the refund time, the search for a claim and its secret) is built and waits for the switch-on.
+  Detail: PR #509; CRD ch.21 §21.11D.
+
+#### Tendermint (Cosmos) coins
+
+- **A Tendermint coin now has a transaction history.** `tx_history: true` on a Tendermint platform
+  coin starts reading the account's transactions from a node in the background, and `my_tx_history`
+  (the mmrpc-2.0 method) lists them for the coin and for its tokens: plain sends, token sends,
+  IBC transfers, HTLC creations and claims, delegations, undelegations and reward claims, each with
+  its amounts, fee and memo, and the fee of a token send as a row of the platform coin. While the
+  first read of the chain runs, the history state is `InProgress` with the number of transactions
+  left; it is `Finished` afterwards. A fee-only transaction counts its fee once, a reward claim
+  counts the fee it cost, a transaction touching several validators gets one row per validator, and
+  `tx_hex` is the signed transaction. The history of a refunded HTLC or a completed undelegation has
+  no row, because the chain records no transaction for them. The history of a custom token that is
+  not in the coins file is absent in 0.5.0. A history store written by this node is listed by the other
+  implementation too (checked against a reference release build on 2026-11-15); in this change only
+  Tendermint coins write the index that makes this work. A history database is per coin and shared by
+  every account activated on it, so rows of an earlier account stay and are listed under their own
+  addresses (a known property of the shared database, the same as at GLEEC KDF). A transaction whose
+  block time no node can give is read again by the next pass. Native only in 0.5.0: the
+  browser build has no versioned history store for any coin family. Detail: PR #363;
+  CRD ch.36 §36.14.1; §36.14.7.
+- **A Tendermint coin can be activated from a public key (watch-only).** `activation_params` of
+  `enable_tendermint_with_assets` (and the task form) now accepts `{"type": "WithPubkey", "params":
+  {"pubkey": {"type": "secp256k1" | "ed25519", "value": [bytes]}, "is_ledger_connection": bool}}`. The
+  coin's address is the account of that key (an `ed25519` key by the public Cosmos SDK rule for that
+  key type), and nothing is asked of a node or a wallet at activation. Such a coin holds no private
+  key: balances, the address and the history work as for any coin; `withdraw` and the delegation,
+  undelegation and reward-claim requests do not sign or send anything but answer an unsigned
+  document for the caller's own wallet to sign (no `tx_hex` and no `tx_hash`; a `sign_doc` with
+  `body_bytes`, `auth_info_bytes`, `chain_id` and `account_number`). With `is_ledger_connection: true`
+  a `withdraw` answers the Amino form instead (`legacy_amino_json` and `original_tx_type_url`) with
+  three times the computed fee (for the coin, not for a token), and the staking requests fail. A `memo` in the `withdraw` request is carried in the transaction: `memo` is now a typed member of every withdraw request: a `memo` that is not a string is refused as a malformed request for every coin (it was ignored before); only Tendermint coins and tokens read it. Placing an order with the coin or one
+  of its tokens, message signing, private-key display, and every swap payment, claim and refund are
+  refused (`PrivKeyNotAllowed::WatchOnlyCoin`). A malformed `activation_params` now fails request
+  parsing with `InvalidRequest`. Detail: PR #382; CRD ch.36
+  §36.14.3.
+- **A Tendermint coin can be activated with a WalletConnect wallet, and the wallet signs its
+  withdrawals.** `activation_params` of `enable_tendermint_with_assets` (and the task form) now accepts
+  `{"type": "WalletConnect", "params": {"session_topic": "..."}}` and the form the public docs show,
+  `{"priv_key_policy": {"type": "WalletConnect", "data": "..."}}`; both do the same. The node reads the
+  account and its public key for the coin's chain from the paired session: from the key record the wallet
+  delivered with the session when it has one for that chain, otherwise by asking the wallet once for its
+  accounts. When the key does not give the account the session granted for that chain, the activation
+  fails (`PlatformCoinCreationError`) instead of activating another account. The coin holds no private
+  key. `withdraw` and the delegation, undelegation and reward-claim requests are signed in the wallet (the
+  Ledger-backed account of a wallet signs the Amino form, which covers a plain send only, and a Ledger
+  `withdraw` costs three times the computed fee, for the coin and not for a token). A `withdraw` answers
+  the signed transaction (`tx_hex`, `tx_hash`) and broadcasts nothing; the staking requests broadcast the
+  signed transaction. The wallet's answer must carry the transaction body that was asked to be signed;
+  an echo of another body fails the request. A request the wallet refuses, does not answer within five
+  minutes, or cannot receive because the session is gone fails with the new error `SigningError` (HTTP
+  500) for `withdraw` and for the staking requests, where GLEEC KDF answers a general internal error.
+  Placing an order with such a coin or one of its tokens is refused, as for a watch-only coin, and swaps
+  do not sign through the wallet. The top-level `priv_key_policy` member of the request still refuses the
+  WalletConnect spelling. The fee and the gas limit of such a request come from the node's gas simulation
+  (gas limit = simulated gas x 1.5, fee = limit x gas price; an explicit gas limit is kept), because the fixed
+  limit of 125,000 ran out of gas for a real send and lost the fee; a failed simulation fails the request.
+  A test with a real wallet is still to be run. Detail: PR #393; CRD ch.36
+  R36.14.13--R36.14.15.
+
+### Changed
+
+#### Start-up and configuration
+
+- **The documentation names `netid8762/coins` as the source of the coins file and the seed node list.** The README
+  and the operator quickstart point to [github.com/netid8762/coins](https://github.com/netid8762/coins) for the
+  `coins` file and for `seed-nodes.json`, the seed nodes of netid 8762; before, the README named
+  `KomodoPlatform/coins`. Nothing changes in the node: it has no built-in coins file or seed nodes and reads the
+  `coins` file and the `seednodes` list you give it.
+- **The node reports its version as `R<version>-<short commit hash>`, for example
+  `R0.5.0-beta.1-6ea8598`.** The `version` RPC, the version recorded in swap data and the other places where the
+  node names its version carried the bare short commit hash before; `R` stands for KDF Reloaded, and the text
+  names no operating system. `--version` and the two start-up log lines show the same string, followed by the
+  build date. Release names and git tags keep the form `0.5.0-beta.1`. A script or tool that reads the commit
+  hash from the `version` answer needs to take the part after the last `-`. Detail: PR #555; CRD ch.45 R45.6.7,
+  status note of 2026-11-28.
+
+#### RPC interface
+
+- **Disabling a coin now ends its background work.** When `disable_coin` removes a coin (a coin, a token, a platform
+  with its tokens by `force_disable`, or the clean-up of a failed or cancelled activation), the transaction-history
+  collection of that coin and the block-header sync of a UTXO coin stop, and the balance, fee-estimate and
+  transaction-history streams of the removed ticker end for every client: a client that was subscribed sees the stream
+  stop, as after its own unsubscribe, and subscribes again after the coin is enabled again. Before, history collection
+  of BCH, EVM and Tendermint platforms ran until the node stopped, and a removed coin stayed alive in its streams. A
+  passive platform keeps its work. A removed Lightning coin keeps its background work (graph persistence, peer
+  listener, reconnect and announcement loops) until the node stops; that is a known limitation of this release. Detail:
+  PR #439; CRD ch.43 R43.1E.5 item 4.
+- **A token or layer-two activation waits for a `disable_coin` of its platform, and the other way round.** The token
+  and layer-two activation methods (`enable_erc20`, `enable_nft`, `enable_slp`, `enable_tendermint_token`, the Solana
+  token method, the Lightning activation, and the task forms) now take the activation lock of the platform with the lock of
+  the token, and `disable_coin` takes the lock of the coin it disables, so a platform cannot be disabled in the
+  middle of the activation of its token. A token activation on a platform that is passive is refused with
+  `PlatformCoinIsNotActivated` naming the platform (the Lightning ticker for Lightning). Detail: PR #424; CRD ch.43 D43.1F.2;
+  ch.55 R55.1.12.
+- **A refused platform-with-tokens activation leaves none of its tokens on the platform's token list.** The list a
+  platform reports in its activation answer and its balance stream is now written only once the tokens are registered,
+  so a request that failed after its tokens were built no longer leaves them on the list of the platform. Detail: PR
+  #432; CRD ch.43 D43.1F.2.
+- **A standalone activation task for the ticker of a passive platform is refused at `init`.** `task::enable_utxo::init`
+  and the other standalone activation tasks answer `CoinIsAlreadyActivated` with HTTP 400, as for an active coin,
+  and build nothing. Detail: PR #424; CRD ch.43 R43.1F.9 and D43.1F.4.
+- **A transport failure of `withdraw` answers HTTP 502 instead of 500.** The versioned `withdraw`, `withdraw_nft` and the
+  start of `task::withdraw::init` answer the error `Transport` (a node or server that does not answer, or answers
+  unusably) with status 502, as the reference does; the token and the body are unchanged. A client that treats
+  `withdraw` failures by status class now sees a network fault as 5xx gateway class rather than a server error.
+  Detail: PR #386; CRD ch.43 R43.1D.2, ch.49 status note.
+- **A refused legacy `disable_coin` always carries the lists a client may read.** When running swaps or orders
+  being matched block the deactivation, or the coin is not active, the error body carries `orders` (with
+  `matching` and `cancelled`), `active_swaps` and `swaps` (the same list as `active_swaps`), all present and
+  empty where nothing applies; before, each refusal carried one of them or none. The error text, HTTP 500 and the
+  cancel-first behavior are unchanged. Detail: PR #386; CRD ch.43 R43.1E.3, D43.1E.1 status note.
+- **Hardware-wallet failures of `withdraw` answer the one error `HwError`.** The versioned `withdraw`, `withdraw_nft`
+  and the start of `task::withdraw::init` no longer answer `TrezorDisconnected`, `NoTrezorDeviceAvailable`,
+  `FoundUnexpectedDevice` or `HardwareWalletInternal`. A device condition answers `error_type` `HwError` with
+  HTTP 410 and `error_data` naming the condition with the same words the activation methods use
+  (`NoTrezorDeviceAvailable`, `FoundMultipleDevices`, `FoundUnexpectedDevice`, `InvalidPin`, `ButtonExpected`,
+  `UserCancelled`, `InvalidSignature`, ...), so a client handles hardware failures of every method alike. A
+  connection timeout answers `Timeout` (408). Device failures that have no such word (transport, protocol,
+  invalid key data, internal) answer `InternalError` with HTTP 500, as before under the removed name. Detail:
+  PR #386; CRD ch.50 R50.17 status note, ch.43 R43.1D.2, ch.55 R55.2.17.
+- **The HD account methods answer hardware-wallet failures as `HwError` too.** `task::create_new_account` and the
+  other HD account methods no longer answer `TrezorDisconnected`, `NoTrezorDeviceAvailable`, `FoundUnexpectedDevice`
+  or `HardwareWalletInternal`; a device condition answers `HwError` (410) with the same words as above, and a
+  device that does not answer in time answers `Timeout` with HTTP 408 instead of 500. Device failures without a word
+  answer `Internal` (500). Detail: PR #386; CRD ch.05 §5.9B R35c.
+- **A disabled token no longer stays in its platform's token list.** After `disable_coin` of an ERC-20 or TRC20,
+  SLP or Tendermint token, its platform no longer reports or serves that token, as was already the case for SPL
+  tokens. A single SPL token enabled with `enable_spl` is now listed by its platform, as a token enabled together
+  with the platform already was. Disabling a platform that still has active tokens works as before: the platform
+  is removed and its tokens stay. Detail: PR #418; CRD ch.43 R43.1E.5 status note of 2026-11-18.
+
+- **RPC answers are sent as the handler produced them.** `<`, `>` and `&` in answer strings are no longer replaced
+  with `&lt;`, `&gt;` and `&amp;`, for every method including the `wc_*` ones. The visible effect: URLs with query
+  strings, memos, error texts and labels reach the client with their plain characters. A request body that
+  contains `<`, `>` or `&` is still refused, as before. Every answer now carries `X-Content-Type-Options: nosniff`, and
+  `Content-Type: application/json` where the method set no content type. Detail: PR #421; CRD ch.55 status note of 2026-11-18.
+
+#### Shielded coins
+
+- **The Zcash libraries are upgraded and no longer carry local patches.** ARRR and the other shielded coins now run on
+  the published releases of the Zcash wallet, transaction and proof libraries, unmodified; the three patched copies kept
+  in the source tree are gone. Transactions are built by the node's own assembler over the libraries' public interface.
+  A shielded transaction expires after the same 40 blocks as before, and the Zcash network upgrade NU7 is known to the
+  node, so a transparent-only Zcash transaction under its branch identifier is read by both of the node's readers. The
+  wallet database is migrated once; read "The shielded (ARRR, Pirate) wallet database is migrated irreversibly" under
+  "Breaking changes and upgrade notes" above.
+  Detail: PR #411; CRD ch.39 status notes of 2026-11-18, ch.34 ledger entry of 2026-11-18.
+- **The shielded coin's library stack now also builds with Orchard scanning enabled; no behavior
+  change.** The way the transaction builder is asked for an output-only Ironwood bundle no longer
+  changes a public type that the Zcash wallet library constructs itself, which kept that library from
+  compiling with its Orchard feature on. Transactions are built exactly as before.
+  Detail: PR #375; CRD ch.39 status note of 2026-11-15, ch.34 ledger entry of 2026-11-15.
+- **The backup a shielded wallet database gets before a schema upgrade is now consistent, checked and
+  space-aware.** Until now the backup was a plain file copy, which could miss recent changes that were
+  still waiting in the database's log file, and it was neither checked nor limited in number. Now the
+  node first checks the disk has room for two copies of the database plus 16 MiB and, if not,
+  refuses to activate the coin with an error that gives the bytes needed and available, without
+  writing a backup. It then writes a consistent copy named `<TICKER>_RELOADED_WALLET.db.pre-upgrade.<ms>.bak`
+  and checks it (SQLite integrity check, same table layout as the original); a copy that fails is
+  deleted and the activation fails, with the wallet database's content unchanged (opening it may
+  recover an interrupted write, and closing it may fold its log file into it). The upgrade itself runs on a
+  second copy made from the checked backup. After a successful upgrade only the newest
+  `.pre-upgrade` backup is kept; `shielded_db_upgrade_backups` in `MM2.json` sets that number
+  (default 1, lowest 1). Other `.bak` files are left alone. To go back to an older build, put the
+  backup over the wallet database file as described in `RELOADED_VS_GLEEC.md`.
+  Detail: PR #407; CRD ch.39 R39.8.0bc, T39.8.0j.
+- **ARRR pays one fixed fee of 0.0001 ARRR (10,000 base units) for every transaction, the fees shown before a trade
+  are that fee, and its minimum trading volume is 0.001 ARRR.** With no `txfee` in its coin entry (the published
+  ARRR entry has none), a shielded coin pays 10,000 base units for a withdrawal, a swap payment, the DEX fee, and
+  the spend and refund of a swap payment, in place of 1,000; `trade_preimage` and the swap figures report the same
+  10,000 (the receiver fee was 496 before), so what a trade is quoted equals what it pays. The minimum trading
+  volume, and the default minimum volume of a new order, is ten times that fee: 0.001 ARRR in place of 0.0001 ARRR.
+  A `txfee` in the coin entry still sets the fee and scales the minimum; an entry with `txfee: 0` or the ZIP 317 fee
+  class is refused at activation. Other UTXO coins keep their default. Detail: PR #544; CRD ch.39 R39.6.5f (status
+  note of 2026-11-26).
+
+#### Tendermint (Cosmos) coins
+
+- **Tendermint activation refuses a hardware key policy instead of ignoring it.** A request that
+  names the `Trezor` key policy used to activate the coin with the local key without a word; it now
+  fails before any node is contacted, with a `PlatformCoinCreationError` that says the hardware key
+  policy is not supported for Tendermint coins and to activate with the local key. An absent
+  `priv_key_policy`, `ContextPrivKey` and `IguanaPrivKey` activate as before. Any other value, such
+  as the WalletConnect form, fails request parsing with `InvalidRequest` (HTTP 400) instead of
+  activating with the local key. Detail: PR #358; CRD ch.36 §36.7, status note of 2026-11-15
+- **A Tendermint activation under an HD login now honors `priv_key_policy: IguanaPrivKey`.** It used
+  to ignore the member and activate the key at `path_to_address`. It now activates the coin with the
+  node's single internal key, as the UTXO family does, and `path_to_address` plays no part.
+  An absent `priv_key_policy` and `ContextPrivKey` activate the key at `path_to_address` as before,
+  and an iguana login does not change. Tokens follow the platform coin's key, and the task form
+  behaves the same. Detail: PR #396; CRD ch.36 §36.7, status note of 2026-11-17
+
+#### EVM, BCH, Sia and Lightning coins
+
+- **Under an HD login, `priv_key_policy: IguanaPrivKey` now activates the node's own single address for
+  EVM coins, BCH with its tokens, Sia and Lightning, as the UTXO family does.** Under a global-HD login
+  these families ignored the value (EVM treated it as `ContextPrivKey`, so the coin was an HD coin at
+  `path_to_address`; BCH with tokens ran on the old passphrase-hash key; Sia and Lightning had no such
+  request member). The value now runs the coin on the node's internal key, the key the node uses as its
+  own identity under an HD login, and the activation answers in the single-address form. An absent value
+  and `ContextPrivKey` keep today's behavior, and an iguana login is unchanged. `get_my_address` answers
+  the address of an EVM coin that is active as a single address, instead of the HD address at
+  `path_to_address`, and a token activated with `path_to_address` on such a platform is no longer refused.
+  Sia and Lightning take the new member `priv_key_policy` (default `ContextPrivKey`; a hardware value is
+  refused by both). EVM still takes the value only in the
+  object form, `{"type": "IguanaPrivKey"}`, as before.
+  **Warning for Lightning:** with an HD login, requesting `IguanaPrivKey` starts a separate Lightning
+  identity (its own node key, data directory, backup directory and history). The channels of the other
+  identity are not shown and are not watched while this identity is in use: close or settle them first,
+  or do not stay on the other identity longer than the channels' dispute delay. A counterparty could
+  close such a channel with an old state, and if nobody watches within the dispute delay the penalty
+  cannot be claimed and funds can be lost. Nothing is moved or deleted, and the channels are shown and
+  watched again when the activation goes back to the default policy. A data directory that was opened
+  by another node key is refused instead of being opened. A Lightning activation is also refused while the other identity still has channels that are
+  not closed (pending open, open, or closing without a recorded closing transaction): the error tells you
+  to close them first by activating under the previous `priv_key_policy`. Closed channels, and an empty or
+  missing history of the other identity, allow the activation. Detail: PR #400; CRD ch.05 R46,
+  status note of 2026-11-17.
+- **An ERC-20 withdraw accepts `from` under an HD wallet.** `withdraw` and `task::withdraw::init` of a token take
+  the address from the platform coin's HD wallet (address id or derivation path), check the token balance and the
+  nonce at that address, and sign with its key; `from` of the result is that address. A selector that does not
+  resolve is refused before any node request. A token on a single-key platform still refuses `from`. Under a
+  hardware wallet the task route signs at the selected path. Detail: PR #438; CRD ch.49 R49.34.
+- **The HD address methods answer an ERC-20 token ticker from its platform's HD wallet, with the token's balance
+  only.** `get_new_address`, `account_balance`, `task::account_balance::init` and `task::scan_for_new_addresses::init`
+  asked for a token ticker use the platform's accounts and known addresses, so an address found or created through
+  the token is listed by the platform as well. The scan counts an address as used when its nonce or that token's
+  balance is not zero. Detail: PR #438; CRD ch.49 R49.32.
+- **`task::scan_for_new_addresses::init` serves EVM coins under an HD wallet.** It was answered only for TRON coins
+  and UTXO coins; an EVM platform now answers it. Detail: PR #438; CRD ch.05 R54.
+- **An EVM fee check no longer aborts on a non-EVM transaction; it returns an error.** The check of a
+  swap's dex-fee transaction on an EVM coin or token stopped the running task when it was handed a
+  transaction of another coin family. It now refuses the transaction with an error message. In the
+  same way, a payment event that a node reports without a transaction hash is an error, not an abort.
+  Detail: PR #452.
+
+#### Solana coins
+
+- **Solana nodes are checked before use and spread across users.** A Solana coin's nodes are now put
+  into a random order once when the coin is enabled, so users of one coins file spread over its
+  nodes; set the `MM2.json` string `solana_node_order` to `listed` to keep the listed order, as
+  GLEEC KDF does. A node is asked whether it is healthy (`getHealth`) before it is used when it has
+  not been checked in the last 30 seconds; a node that fails is skipped for 20 seconds, doubling up
+  to 12 hours, and a recovered node that ranks higher is used again. The reads of one withdraw go to
+  one node, and a sent transaction is never rebuilt: a failed broadcast is retried with the same
+  signed bytes, and the error names the transaction's signature. This applies to both Solana
+  activation surfaces. Detail: PR #426; CRD ch.40 R40.1.5.
+
+- **Solana withdraws send the right amounts and say what they cost.** An SPL withdraw with `max` now
+  sends the whole token balance (it used to move the requested amount while the answer showed the
+  whole balance). Creating the recipient's token account is paid in SOL: the rent is checked against
+  the SOL balance together with the fee, a short balance answers the new error
+  `NotSufficientPlatformBalanceForFee` naming SOL, and `fee_details` shows `fee_amount`,
+  `rent_amount` and `total_amount` for SOL and SPL withdraws alike, instead of a single `amount`.
+  A token balance is read from the wallet's own token account for that token, and is zero when the
+  wallet has none. A recipient that is a token account rather than a wallet address is refused. An
+  amount below the coin's minimum transaction amount answers `AmountTooLow`. Activation now checks
+  that the token's mint belongs to its token program, so a node failure while an inline token is
+  checked answers `Transport`; a Token-2022 token is refused at activation until it is supported.
+  Detail: PR #425; CRD ch.40 R40.6B.9-R40.6B.12, D40.6B.2-D40.6B.6; ch.43 R43.1D.2.
+- **`disable_coin` works for Solana coins and SPL tokens.** A token, and a platform without tokens,
+  are removed and can be activated again; a removed token no longer stays in its platform's token
+  records. A platform with active tokens is handled as for every other family: the platform is
+  removed and its tokens stay. A Solana ticker that is not active answers the usual refusal.
+  Detail: PR #413; CRD ch.40 D40.6B.1, T40.6B.20; ch.43 §43.1E.
+
+- **Every wallet request naming a Solana coin or SPL token answers, and Solana swap operations
+  answer an error.** Message signing and verification, address validation, the confirmation settings
+  and `show_priv_key` now answer; `validateaddress` accepts every valid Solana address (any base58
+  text of 32 bytes), and `show_priv_key` gives the 64-byte keypair in base58 that common Solana
+  wallets import. `convertaddress`, `get_raw_transaction`, `get_trade_fee`, `sign_raw_transaction`,
+  the trade-fee part of `max_taker_vol` / `max_maker_vol` and the legacy `my_tx_history` answer an
+  error that names the coin instead of ending the request, and so does every swap operation, also
+  for a swap imported or recovered by hand; switching a coin off follows in a later change. The
+  minimum transaction amount is now one lamport for SOL and one smallest unit of each SPL token.
+  Detail: PR #401; CRD ch.40 D40.6B.1, R40.6B.14, §40.6A.
+
+- **Solana activation errors follow the shapes GLEEC KDF uses, and a token address is checked when
+  its coins entry is parsed.** On `enable_solana_with_tokens` a failed block-height or balance read
+  is now `PlatformCoinCreationError` with the platform ticker instead of `Internal`, and on
+  `enable_spl` a node failure stays `Transport`. An SPL token entry whose `token_contract_address`
+  is not a valid public key is now `TokenProtocolParseError` instead of `Internal`. The Solana
+  platform always counts 9 decimals; a `decimals` value in its coins entry is ignored, and a token
+  takes its decimals from `protocol_data` only. Detail: PR #371; CRD ch.40 §40.3A, R40.6B.2.
+
+- **Solana libraries moved to their 3.x line.** The Solana and SPL token libraries the coin is built on
+  moved from the 2.x line to the 3.x line (`spl-token` 9). Addresses, signatures and the bytes of the
+  transfers the coin builds are unchanged: fixed test vectors check a single-key and an HD key, a
+  signature, a SOL and an SPL transfer, and the token-account address under both token programs. The
+  old `ed25519-dalek` 1.0.1 library leaves the dependency tree, so the dependency policy no longer
+  ignores RUSTSEC-2022-0093.
+  RUSTSEC-2024-0344 is not cleared by this change: `curve25519-dalek` 3.2.0 also came in through the
+  peer-to-peer library's encryption layer, which PR #470 moves to the new library line.
+  Detail: PR #465.
+
+#### UTXO coins and Electrum
+
+- **Signing a Radiant (RXD) transaction with a malformed output script now fails with an error.** Radiant's
+  signature hash is undefined for an output script that cannot be decoded, that pushes a reference it also
+  disallows, that holds more than one state separator, or that has a return before a state separator. The
+  raw-transaction signing request used to sign such a transaction anyway, and Radiant rejected it. It now
+  answers with a signing error that names the output index and the case. Withdrawals and swaps never build
+  such outputs and are not affected, and no other coin is affected. Detail: PR #381; CRD ch.58 R58.3.3, D5.
+- **The log tells when QTUM and its QRC20 tokens open, share and close a set of Electrum connections.** One INFO
+  line is written when a set is created (naming the instance that created it), one each time another instance
+  reuses it, and one when the last instance lets go of it and it closes. Each line names the platform (for example
+  `QTUM`) and the servers as `host:port` only, without the protocol or any user name, password, path or query of a
+  server entry. No line is written per request or on a timer. Detail: PR #476; CRD ch.38 status note of
+  2026-11-22 after D38.6.4Q.1.
+- **Fewer warnings about an Electrum server being behind or ahead of the others.** The warning now appears only
+  when the server has stayed behind or ahead for 5 seconds, and the matching "up to date again" line only after
+  such a warning. On coins whose blocks come in bursts, servers are often a block apart for less than a second,
+  which used to log about ten warnings a day per node. How the node treats such a server is unchanged: it is
+  still passed over for reads and broadcasts at once. Detail: PR #553; CRD ch.38 R38.6.4o, status note of
+  2026-11-28 after item 9.
+
+#### ZEC
+
+- **ZEC pays the Zcash network's standard fee (ZIP 317).** With the version-5 ZEC coins entry (`txversion` 5 and the
+  branch id `77190ad9`), every ZEC transaction pays ZIP 317's conventional fee: 0.00005 ZEC per logical action, at
+  least two actions, where each transparent input of up to 150 bytes and each output of up to 34 bytes counts as one.
+  A withdrawal with up to two inputs and two outputs pays 0.0001 ZEC, a DEX fee or a swap payment with one input
+  0.0001 or 0.00015 ZEC, and a swap claim or refund 0.0001 ZEC instead of 0.0003472. The entry's `txfee` is no
+  longer used for ZEC; KMD, ZER, BTCZ, FLUX and the other Zcash-family coins keep their per-kilobyte fee.
+  - *Previews:* `trade_preimage` and `max_taker_vol` use the same fees, and `get_trade_fee` shows 0.0001 ZEC.
+  - *Explicit fee:* a `fee` given in a withdraw request is used as given. ZIP 317 expects at least the conventional
+    fee; a lower fee can delay the transaction or keep it out of blocks.
+  - *Lower minimum for ZEC orders:* ZEC's minimum trading volume, also the default minimum volume of a new ZEC order,
+    is 0.001 ZEC instead of 0.003472, ten times the new claim fee.
+  - *Version-2 swaps:* the spends and refunds of a resumed version-2 swap keep the earlier fee (0.0003472 ZEC),
+    because the other side of such a swap checks it against that figure.
+
+  Detail: PR #431; CRD ch.39 R39.11.4V.10 status note.
+
+#### Transport, TLS and dependencies
+
+- **The URL library moved to 2.5.9, which clears RUSTSEC-2026-0592.** (also in 0.4.2-beta.1)
+  The `url` crate moved from 2.5.8 to
+  2.5.9, and `form_urlencoded`, which the new version requires, from 1.2.2 to 1.2.3. KDF Reloaded's own code
+  does not call the affected function. The dependency policy needs no exception for this advisory. Detail:
+  PR #492.
+
+- **The peer-to-peer encryption no longer uses the old curve25519 library with the timing advisory.** The
+  encrypted handshake between nodes (Noise) was built on `curve25519-dalek` 3.2, which carries RUSTSEC-2024-0344
+  (the time of one arithmetic step can depend on secret data). It now uses the fixed library line
+  (`x25519-dalek` 2, `curve25519-dalek` 4). The handshake itself is unchanged, byte for byte, and nodes running
+  older versions connect as before. With the Solana libraries already moved off it, the old library is now out
+  of the build, and the dependency policy no longer ignores RUSTSEC-2024-0344. Detail: PR #470; CRD ch.28 OQ2
+  status note of 2026-11-22;
+  `vendor-patches/libp2p-noise-0.43.0/PATCH-NOTES.md`.
+
+#### Swap protocol v2
+
+- **A v2 swap never refunds after its own claim, repeats a chain search after a node error, and takes an EVM secret
+  only when it matches the secret hash.** After the node's own claim of the other side's payment is broadcast, the
+  swap reads its confirmation again every 10 seconds and ends as completed when it is read. It waits until 3700
+  seconds past the lock time of its own payment, and at least 3700 seconds from the start of that wait (a restart
+  starts the wait anew); then it ends as aborted with a reason whose text names the claim transaction. The maker's
+  search for the spend of the taker funding treats an unreachable node, or a node answer that cannot be decoded, as
+  a passing error on every coin family and searches again after 30 seconds. On EVM coins the value read from the
+  spend of the taker payment is used as the secret only when its hash equals the swap's secret hash.
+  - Detail: PR #532; CRD ch.52 R18, R19, R32, R33 and their status notes of 2026-11-23, ch.51 §51.6G R100.
+- **A v2 swap waits when a chain read it rests on is undetermined, and neither refunds nor claims on it.** This
+  holds for the maker's search for the spend of the taker funding, the maker's and the taker's reads of the other
+  side's payment confirmations, the taker's search for the spend of the taker payment, and the refundability check
+  of both sides. An undetermined read is read again at the step's poll interval; it is never taken as "nothing
+  found", "not spent", "not confirmed" or "refundable". The wait lasts until 3700 seconds past the lock time of the
+  node's own payment (for the taker's read of the maker payment's confirmations: of its funding), and at least 3700
+  seconds from the first undetermined read at or after that lock time (a restart starts the wait anew). A read that
+  follows an undetermined one asks the nodes again also after the step's own deadline; a confirmation, or a spend
+  of the taker funding, that is read only then is not acted on and the step takes its refund path. When the
+  wait ends while the read is still undetermined, the swap ends as aborted, with a reason whose text names the read,
+  the coin and the fix: add a server on a second host to the coin's node list or set `swap_evidence_node`, then run
+  `recover_funds_of_swap`. The log has one warning per wait. A read that fails
+  in another way is handled as the step's own rule says.
+  - Detail: PR #533; CRD ch.52 R18, R19, R21, R30, R31, R34 and their status notes of 2026-11-24, ch.51 §51.6G R100.
+- **A v2 refund is built only after the chain shows the counterparty's payment state, and `recover_funds_of_swap`
+  accepts a v2 swap that ended at a refund step's deadline.** Before the maker refunds, it looks for its own claim of
+  the taker payment and goes to that claim when it finds it; a spend of the taker payment that is the taker's own
+  refund, told by the structure of the spend, lets the maker refund, and a claim whose secret cannot be read does
+  not. Before the taker refunds its payment, it looks for the
+  maker's spend of it and claims the maker payment with the secret when the secret matches the hash. The taker
+  refunds its funding only after the search for the funding's spend answers "not spent": with its own secret before
+  the funding's lock time, and by the timelock after it; a funding that became the taker payment is refunded as the
+  taker payment. A read that is undetermined, or that fails, refunds nothing; the step waits until the same deadline
+  as the other v2 waits. Values a refund step needs and its own record does not hold are read from the swap's saved
+  events. A claim that was mined but failed is sent again. `recover_funds_of_swap` makes one attempt of the refund
+  step of a v2 swap that ended at its deadline, with fresh reads, and answers in its existing shapes.
+  - Detail: PR #548; CRD ch.52 R19, R21, R33, R34 and their status notes of 2026-11-26, ch.51 §51.6D, §51.6G R100.
+- **The chain reads of a v2 swap on UTXO and EVM coins ask two nodes.** The search for the spend of the taker
+  funding, the search for the spend of the taker payment, the refundability check and the confirmation reads of the
+  maker payment, the taker payment and the node's own claim are agreed by two nodes of the coin that agree, or taken
+  from the node named by `swap_evidence_node`, under the coin's evidence policy. A read that cannot be agreed is
+  reported as undetermined and is never taken as "timed out", "nothing found", "not spent" or "not confirmed". The
+  confirmation wait of an EVM coin under the agreed-reads policy is agreed by two nodes for legacy swaps as well, as
+  the UTXO confirmation wait already is. A call whose time limit has not passed asks its nodes at least once, and
+  ends as "timed out" only after a read that was determined. A coin with no agreed-reads policy keeps its one node,
+  and a read that failed is an error and not "timed out". A spend of the taker payment that does not spend it at its
+  first input is reported as undetermined.
+  - Detail: PR #549; CRD ch.52 R18 status note of 2026-11-27, ch.51 §51.6G R100.
+
+#### Legacy swaps and orders
+
+- **The confirmation wait of an EVM coin now asks two nodes in legacy swaps too.** On a coin under the
+  two-node rule it is agreed like the UTXO confirmation wait. The change is described with the version-two chain
+  reads, in the item "The chain reads of a v2 swap on UTXO and EVM coins ask two nodes" under "Swap protocol v2".
+  - Detail: PR #549; CRD ch.51 §51.6G R100.
+
+- **A swap starts only when its chain reads can be agreed right now.** Before a swap starts, the node checks that
+  both coins can give the reads the two-node rule needs (see the breaking change "A new swap needs two nodes of the
+  coin that agree"): at least two hosts of the coin that have answered within the last minute, or the trusted node or
+  your own daemon answering. A host not heard from in that time gets one quick check. A maker that cannot meet this
+  does not answer a taker's request, so the taker pays nothing, and while a coin cannot meet it, the maker's orders
+  with that coin stay saved but are not announced; they are announced again when the coin's servers answer, and a log
+  line marks each change. A new order on such a coin is accepted and starts paused. A taker's `buy` or `sell` is
+  refused with `error_type` `SwapEvidenceNotReady` (HTTP 503) and the text "<TICKER>: swap evidence not available
+  (<kind>); try again when the coin's servers answer", where <kind> is "fewer than two hosts answering", "the trusted
+  node is not answering", "the own daemon is not answering", "fewer than two nodes listed", and for a QRC20 token
+  also "fewer than two hosts serve the contract-event history" or "the trusted node does not serve the contract-event
+  history", and a taker swap whose coins cannot meet it stops before the taker fee is paid. This adds no condition to
+  the rule itself; it only keeps a swap from starting that would have to wait. Detail: PR #547; CRD ch.51 §51.6G,
+  status note of 2026-11-26.
+- **The readiness check before a swap asks a silent host three times and names it.** A host not heard from is now asked
+  up to three times in a row, each time with a 5-second limit (was one question with 3 seconds), and a question still
+  open is waited for instead of being taken as a failure. A maker's orders with a coin are paused only after a host the
+  coin needs has failed every attempt, and they stay paused until that host answers again, so one lost answer no longer
+  pauses them and a restart no longer pauses and resumes them in the same second. A swap start is still declined at once
+  while further attempts are pending. The node now logs one line per silent host, as `host[:port]` with no path or
+  query, with its platform and the number of coins affected, at the first failure, when the set of silent hosts changes,
+  and otherwise at most once an hour, and one line when the host answers again. Three new top-level `MM2.json` settings
+  tune this: `swap_evidence_probe_attempts` (default 3), `swap_evidence_probe_timeout_s` (default 5) and
+  `swap_evidence_host_log_interval_s` (default 3600); an invalid value stops the start with an error naming the key.
+  Detail: CRD ch.51 §51.6G, status note of 2026-11-27; [NETWORK_CONFIG](docs/NETWORK_CONFIG.md).
+- **`setprice` tells when the new order starts paused.** When a coin of the pair cannot give the agreed chain reads
+  right now, the new order is still accepted and saved but is not announced yet. The answer now says so with
+  `"paused": true` and `"paused_reason"`, the coin's text, for example "<TICKER>: swap evidence not available (fewer
+  than two hosts answering)". `my_orders` and `order_status` show `"paused": true` for an own maker order that is
+  paused at that moment. When an order is not paused, these members are left out, so answers are unchanged for
+  existing clients. The log also gets one warning per new order that starts paused, naming the pair, the order's
+  uuid and the same reason. Detail: CRD ch.51 §51.6G, status note of 2026-11-28.
+
+### Fixed
+
+#### Orders
+
+- **Saved orders of a coin that cannot be traded are kept, but no longer announced or matched.** After a restart,
+  a saved order of a coin this build cannot trade stays in `my_orders` but is not announced to the order book and
+  is not matched, and one line in the log names it. This covers wallet-only coins, Lightning, Solana, and
+  Tendermint and TRON while their swaps are off. Before, a saved Lightning or Solana order returned to the order
+  book and every match failed, and a saved Tendermint or TRON order was cancelled. The operator can still cancel
+  such an order with `cancel_order`, which still sends its cancel message. A kept taker order still times out as
+  before: fill-or-kill is removed, good-till-cancelled becomes a maker order that is kept and not announced.
+  Detail: PR #485; CRD ch.60 R60.6.5.
+- **A wallet-only coin is refused as wallet-only before the two-node check.** `setprice`, `buy` and `sell` with a
+  coin that cannot trade (a wallet-only coin, every TRON coin while TRON swaps are off) now answer the wallet-only
+  error first. Before, a coin that also had fewer than two nodes was told to add a node or set `swap_evidence_node`
+  (see the R100 item under "Breaking changes and upgrade notes"), which would not have made it tradable.
+  Detail: PR #509.
+
+#### EVM, BCH, Sia and Lightning coins
+
+- **The HD address methods of an EVM platform list its tokens.** `get_new_address`, `account_balance`,
+  `task::account_balance::init` and `task::scan_for_new_addresses::init` asked for the platform coin now answer, per
+  address, the platform and every ERC-20 token activated on it at that moment, including tokens with a zero balance;
+  the total of `task::account_balance::init` sums each. They showed the platform coin only. If one balance cannot be
+  read, the request fails instead of returning a partial list; `get_new_address` still keeps the new address, as it
+  already did when the platform balance could not be read. Asked for a token, they still answer that token only.
+  Detail: PR #463; CRD ch.49 R49.32.
+- **A scan for new addresses of an EVM platform finds token-only addresses.** An address counts as used when its
+  transaction count, its platform balance or the balance of any activated token is not zero, so an address that only
+  received a token is found. The unused addresses between the known range and a newly found address are listed with
+  an empty balance map. The scan made during activation now follows the same rule (next item). Detail: PR #463; CRD
+  ch.49 R49.32.
+- **The address scan at activation of an EVM platform takes the tokens of the same request into account.**
+  `enable_eth_with_tokens` and `task::enable_eth::init` under an HD login now count an address as used when its
+  transaction count, its platform balance or the balance of any token named in the request is not zero, so an address
+  that only holds a token is found and listed. The unused addresses the scan passes over are listed with an empty
+  balance map, and each token's balance is asked once per listed address. If a node query of the scan fails, the
+  activation fails with `Transport` and the scan records no address. A TRON platform keeps its answers.
+  Detail: PR #478; CRD ch.49 R49.36.
+- **An HD account that knows no address is scanned again at the next activation under the default scan policy.** A
+  first activation that fails while it scans leaves the account stored with no known address, and later activations
+  under `scan_if_new_wallet` used to treat it as an existing wallet and never scan it, so used addresses beyond the
+  minimum stayed unlisted until a scan was asked for. Such an account is now scanned as a new one would be, for UTXO
+  coins, QTUM, Sia and EVM coins including TRON. An account that knows an address is not scanned again under the
+  default policy, and `do_not_scan` never scans. The rule does not tell such an account apart from one that knows no
+  address because it was never used, for example one made by `task::create_new_account` and activated with
+  `min_addresses_number` 0: that account is scanned again at every activation under the default policy, up to
+  `gap_limit` addresses per chain, and on an EVM platform every token's balance is asked at each of them. GLEEC KDF
+  does not scan such an account. Detail: PR #478; CRD ch.49 R49.36 item 7, ch.05 R35a.
+- **A quick disable and re-enable no longer leaves the old history loop running, and a failed legacy activation no
+  longer removes another activation's coin.** The history loops (UTXO family, EVM, Sia) now end when the registered coin
+  of their ticker is another instance, not only when the ticker is unregistered, so the loop of the removed coin ends at
+  once when the same ticker is enabled again. The clean-up of a failed `enable` or `electrum` balance read removes only the
+  coin that call registered. Detail: PR #439; CRD ch.55 R55.4.9.
+- **EVM transaction history could fail to start after an activation with `tx_history`.** The history collection
+  started just before the platform was registered, and its first check for the registered coin could run before
+  the registration, which ended the collection. It now starts after the registration, and a failed activation no
+  longer leaves it running. Detail: PR #435; CRD ch.55 D55.8.
+- **`get_new_address` on an EVM coin answers the full address instead of a shortened one.** The address came back
+  abbreviated (the first and last digits with dots between them), which cannot be used. It is now the full
+  checksummed `0x` address, as in every other HD answer. Detail: PR #438; CRD ch.35 R35.1.3, ch.49 R49.33.
+- **An operation that a Lightning coin does not support answers an error instead of stopping the process.** The swap
+  operations, the trade-fee estimates, the waits for a confirmation or a spend and the transaction decoding of a
+  Lightning coin aborted the node when they were reached; each now answers an error. Orders and trade previews with
+  a Lightning coin were already refused. The public key of a Lightning coin, which `get_private_keys` reads, is its
+  node id. Detail: PR #479.
+- **Under an HD login the Sia activation answer now lists the coin's address.** The answer of
+  `task::enable_sia` is the per-account report under an HD login, but it listed account 0 with no
+  address. It now lists account 0 with its single address, the one the coin uses, and that address's
+  balance. Detail: PR #402; CRD ch.46 R46.2.4.
+
+#### WalletConnect
+
+- **The pairing link of `wc_new_connection` is usable by a wallet.** Every `&` after the first was
+  returned as the text `&amp;`, so a wallet found no key in the link and refused it. The link now arrives
+  with plain `&` separators, as every RPC answer does (see "RPC answers are sent as the handler produced them"
+  under Changed). Detail: PR #393; CRD ch.22 §22.2.
+- **The node reconnects to the WalletConnect relay.** The relay closes the connection about every ten
+  minutes; the node did not reopen it, and a new connection request failed until a restart. It now
+  reconnects with a growing wait and subscribes again to its pairings and sessions. Detail: PR #393;
+  CRD ch.22 §22.5.2.
+- **A WalletConnect session keeps working after the relay reconnects or the node restarts.** The node now
+  keeps one relay client identity, stored with its sessions, instead of a new one for every connection.
+  Field-checked with a wallet after a relay reconnect and after a restart. Detail: PR #393; CRD ch.22 §22.5.2.
+- **A wallet lists each node as "KDF Reloaded" with a short identifier.** The wallet used to list every
+  paired node as "Komodo DeFi Framework", so nodes could not be told apart. The name is now
+  `KDF Reloaded <identifier>`, where the identifier is the first eight characters of the node's relay
+  client key, the one the connect log prints; it does not change between restarts. An operator can set a
+  name of their own with `walletconnect.app_name` in `MM2.json`. Detail: PR #393; CRD ch.22 §22.5.2.
+
+#### Tendermint (Cosmos) coins
+
+- **The search for the claim of a Tendermint swap payment takes only a successful claim of that payment.** The search
+  for a claimed payment and the wait for its claim took the first transaction the node listed for the payment's HTLC
+  id, without checking that the transaction succeeded or that it holds the claim. They now page through the node's
+  results and take the oldest transaction that succeeded and has a claim message for this HTLC in any of its
+  messages; failed or unrelated transactions are skipped. Tendermint swaps stay switched off in this version. Detail:
+  PR #493; CRD ch.51 R91, ch.18 R18.11.16 and R18.11.19.
+- **The fee reported for a transaction signed by a WalletConnect wallet is the fee of that transaction.**
+  `fee_details` of `withdraw` and the staking requests is read from the signed transaction; it showed the
+  computed fee even when the wallet signed another one. Detail: PR #393; CRD ch.36 R36.14.15.
+- **Sending a Tendermint transaction the node already holds answers its hash.** A repeated
+  `send_raw_transaction` was answered with an error ("tx already exists in cache") although the transaction
+  was included. Detail: PR #393; CRD ch.36 R36.14.15.
+- **A Tendermint node that accepts a request and never answers no longer holds it forever.** Every request of the
+  native build to a Tendermint node is now bounded at 30 seconds, the node health checks included. A node that does
+  not answer in time counts as failed, so the node choice moves on to the next configured node, and the history
+  stops waiting on it. With no node answering, the request fails after at most about a minute per configured node.
+  Detail: PR #516; CRD ch.36, status note after R36.14.33.
+
+#### ZEC
+
+- **ZEC can be sent again.** With the version-5 coins entry, withdrawals, DEX fees, swap payments, claims and
+  refunds of ZEC are built as version-5 transactions with the version-5 transaction id and signature, as the Zcash
+  network requires since NU7. A Trezor refuses a version-5 ZEC transaction with a clear error. Incoming version-5
+  transactions are read. Detail: PR #404; CRD ch.39 R39.11.15 and §39.11.4V status notes.
+- **Version-6 ZEC transactions are read.** The Zcash network accepts version 6 since NU7. The node now reads an
+  incoming version-6 transaction, with the transaction id of the Zcash library (version 5 stays on the node's own reader,
+  and a test checks that both readers give the same id and bytes). History rows, the input amounts of a transaction that
+  spends a version-6 output, validation of the counterparty's DEX fee and payments, spend detection and secret extraction
+  all work on it, where the transaction was skipped or the step failed before. A transaction that cannot be read by
+  either reader is still reported by the history. Detail: PR #422; CRD ch.39 D39.11.4V.3 status note of 2026-11-18.
+- **A resumed version-2 swap of a Zcash-family coin checks the counterparty's signature against the right data.**
+  The signature digest of a swap step received from the counterparty now commits to the amount, the network's branch id
+  and, for version 5, the script of the output it spends, for KMD, ZEC and the other Zcash-family coins. Version-2
+  swaps run only when a stored version-2 swap is resumed. Detail: PR #404.
+
+#### Browser (WASM) build
+
+- **A cancelled storage request no longer aborts other writes of the same transaction.** In the
+  browser build, if the task waiting for a storage request was cancelled before the request finished,
+  the browser later called a handler that no longer existed, which made the browser abort the whole
+  storage transaction, including other writes in it. The waiting code now withdraws its handlers when it
+  finishes or is cancelled, and a finished transaction withdraws its own. Detail: PR #376; CRD ch.26 R9A.
+
+- **Test code of the coin and node layers is no longer shipped in the browser build.** The browser test
+  modules of `coins` and of the node library (`mm2_main`), and the test helpers only they use, were
+  compiled into the browser build, and the browser test library was a normal dependency of eight crates.
+  They are now built only for tests, and the test library is a test-only dependency of `coins` and
+  `mm2_main` and no longer a dependency of the six crates that do not use it. The release browser bundle
+  (`kdflib_bg.wasm`) shrinks from 23,005,576 to 22,253,053 bytes. The browser tests of `coins` are the
+  same 24 as before, test for test (18 pass, 5 fail, 1 hangs, as before). The browser tests of `mm2_main`
+  and `mm2_gui_storage` did not compile before and do not compile now, with the same errors.
+  Detail: PR #391.
+
+- **Test code of the storage and network layers is no longer shipped in the browser build.** The browser
+  test modules of the storage layer (`mm2_db`) and the network layer (`mm2_net`) were compiled into the
+  browser build and into the test build of every crate that uses them, and the test library they use was
+  a normal dependency of `mm2_net` and `mm2_db`. They are now built only for tests, and the test library
+  is a test-only dependency of these two crates. The release browser bundle (`kdflib_bg.wasm`) shrinks from
+  23,196,199 to 22,963,595 bytes. The browser test run of `coins` now runs only the tests of `coins`. Detail: PR #389.
+
+- **The browser demo page loads the current WASM build again.** The page `wasm_build/index.html`
+  imported a module file name (`mm2.js`) that the build no longer produces, so it could not start;
+  it now imports `kdflib.js`. The build guide and the page's README name the files the build writes,
+  and the build output directory `wasm_build/deps/` is ignored by git. Detail: PR #374; CRD ch.2 directory table (lists `wasm_build/`).
+
+#### UTXO coins and Electrum
+
+- **A swap no longer times out waiting for confirmations on an Electrum server that has fallen behind or keeps
+  answering errors, and a taker whose payment the maker already claimed now finds that claim on any of the coin's
+  servers.** A swap's wait for its payment's confirmations polls one server. It used to stay with that server until
+  the wait's deadline unless a request to it failed outright, so a server that stayed connected but fell behind the
+  chain, or answered every request for the transaction with an error, made the swap step time out even when the
+  payment had long been confirmed. The wait now moves on to an up-to-date server when its server falls behind, and
+  after three error answers in a row; each move is logged at INFO level with both servers. When such a timeout sends
+  a taker into its refund chain, the chain looks for the maker's spend of the taker payment, which reveals the secret
+  needed to claim the maker payment. If that look finds nothing or fails, it now asks every server of the coin before
+  it goes on with the refund, so that the maker payment can still be claimed in time. Both apply to UTXO coins on
+  Electrum; the first only while `electrum_tip_checks` is `true` (the default). Detail: PR #461; CRD ch.38 R38.6.4o
+  item 6 and ch.51 R31a, status notes of 2026-11-21.
+- **An Electrum server is no longer marked as stuck just because the next block was slow.** A
+  server counted as stuck when it had sent no new block for a while (at least 10 minutes) while
+  another server had. After any long gap between blocks, every server except the first one to
+  report the new block was therefore marked stuck for about a second, which also demoted it and
+  started a new measurement of the servers. In a 72-hour run with four nodes, 405 of 411 such marks
+  cleared within one second. A server now counts as stuck only when another server has reported a
+  block this one has not, for longer than two block intervals and at least 180 seconds (10 minutes
+  for a coin without a block time in its coins entry). A server that keeps sending notifications
+  without reaching that block now counts as stuck too. A coin with a single connected server keeps
+  the old rule. Detail: PR #378; CRD ch.38 R38.6.4o item 4.
+- **KRGN swaps can claim and refund over Electrum.** Kerrigan headers are 80, 124, 543 or 1487 bytes long,
+  depending on the mining algorithm, and two of the four layouts carry the block time 32 bytes later than the
+  standard header. The node could not read them, so the median block time a claim or refund needs was almost
+  always unknown, and KRGN claims and refunds failed with an error, including refunds through
+  `recover_funds_of_swap`. With `"chain_variant": "KRGN"` in the coin's entry, each header is now read by its
+  algorithm. A node connected to a Kerrigan daemon instead of Electrum was not affected. Detail: PR #468; CRD ch.37
+  §37.5.11.
+- **A UTXO coin in native mode (QTUM among them) on a node without fee estimation gives a clear error.** When
+  the node has no `estimatefee` method and the coins entry has no `txfee`, enabling the coin fails with a text
+  that says to set `txfee` in the coins entry. Detail: PR #552.
+
+#### Transaction history
+
+- **DASH and Kerrigan history rows of special transactions carry the chain's transaction id.** A DASH coinbase
+  payout, a masternode provider transaction, a Platform withdrawal (asset unlock) or a Kerrigan Sapling transaction
+  carries an extra payload after its lock time. The node ignored that payload, so it computed an identifier the chain
+  does not know and showed it as the history row's `tx_hash` and `internal_id`. The payload is now read and kept,
+  and the identifier is the chain's. A special transaction whose payload is cut short is refused as malformed instead
+  of being read without it. Ordinary transactions are unchanged. Detail: PR #474; CRD ch.38 R38.6.10.5.
+
+- **The history of a UTXO coin says which transactions it skipped.** A transaction the node cannot read is left out of
+  the history, as before, and tried again on the next pass. Until now nothing said so: the history reached `Finished`
+  as if it were complete. `sync_status` now lists each skipped transaction in
+  `additional_info.unreadable_transactions`, with its `tx_hash` and a short `error`. This includes transactions skipped
+  because an input transaction cannot be read. When nothing is skipped, the answer is unchanged. The BCH and SLP
+  history also no longer pauses at a transaction that does not parse; it skips it and stores the rest. Detail: PR #415;
+  CRD ch.39 D39.11.4V.1.
+
+- **`my_tx_history` pages a stored history with the right totals.** For a coin whose history is
+  served from the store (BCH and SLP tokens, and now Tendermint coins), the versioned method
+  reported the page size as `total`, and a request with `from_id` could return an empty page; it now
+  returns the store's total, the right `skipped` count and `total_pages`. Detail: PR #363; CRD ch.53
+  R53.2.4, R53.2.8.
+- **A history store written by this node is now listed by the other implementation for every coin
+  the store serves (as the cleared rule states; checked in the lab for Tendermint stores and for a one-transaction BCH store, not yet for SLP tokens).** The SQLite history store keeps, beside the history rows, a small table of the
+  addresses each row concerns, and the other implementation lists only the rows that have entries
+  there. Until now this node wrote that table for Tendermint coins only, so a BCH or SLP-token
+  history database it had written was listed empty (or incomplete) when the same database was
+  opened by the other implementation. The table is now created and filled for every coin that
+  opens the store, rows already stored are given their entries when the BCH/SLP fetcher starts, and
+  entries whose row is gone are removed. The listing of BCH and SLP tokens, and every stored row,
+  are unchanged. The SLP token rows rest on unit tests; no live SLP row is run, because the coins file
+  the lab uses has no SLP token entry; the live store comparison covers BCH alone. Detail: PR #380;
+  CRD ch.36 R36.14.23 -- R36.14.26.
+- **Stale history rows are removed, and changed heights are taken over.** A stored row whose transaction the servers
+  no longer list was kept forever in the history of UTXO coins, Qtum and QRC20 tokens, and kept once confirmed for BCH
+  and SLP. Now a row is removed when two successful listings in a row, at least one block apart, from servers that are
+  up to date, do not contain it. All rows of one transaction go together. A failed or cut-off listing, a listing from
+  a server that is behind, and any listing while the servers disagree about the chain remove nothing. One log line
+  reports each removal. A transaction listed at another height takes that height and its block's time. Detail: PR #408;
+  CRD ch.38 §38.5C, D38.5C.1 and D38.5C.2.
+- **The transaction history reacts to a reorganization of the chain at once.** Each coin's Electrum client now notices
+  when the chain its servers follow changes: on every new block it compares the recent block headers of an up-to-date
+  server with the ones it already holds. When they differ, the history collectors run at once instead of waiting for a
+  balance change, and one WARN line names the height from which the chain changed. At most one small request is made
+  per new block. Detail: PR #409; CRD ch.38 §38.5C (the amendment after D38.5C.2).
+
+#### Solana coins
+
+- **Solana balances are shown exactly.** `my_balance` and the activation results rounded a SOL balance to
+  nine significant digits, so a balance of 10 SOL or more lost its last decimals (12.345678901 SOL read
+  12.3456789) and a zero balance read `0.00000000`. SOL and token balances are now the exact amount
+  without trailing zeros (`0`, `1.5`, `12.345678901`); token balances are computed from the raw amount
+  the node reports. Withdraw values were never rounded; the text of their sums is in the next item.
+  Detail: PR #456; CRD ch.40 §40.2A (R40.2A.1, R40.2A.5), R40.2.3, R40.3A.2, T40.6B.7.
+- **Sums in Solana withdraw answers carry the coin's full decimals.** Members that add or subtract two
+  amounts (`spent_by_me` and `my_balance_change` of a SOL withdraw, `my_balance_change` of a token
+  withdraw, a token withdraw's `fee_details.total_amount`, and the `required` member of a SOL
+  `NotSufficientBalance` and of `NotSufficientPlatformBalanceForFee`) are written with 9 decimals for SOL
+  and the mint's decimals for a token, for example `1.000000000` or `-1.500000`. The values are unchanged;
+  single figures such as `total_amount` and `fee_amount` stay without trailing zeros. Detail: PR #456;
+  CRD ch.40 R40.2A.4, D40.2A.1.
+#### QTUM and QRC20
+
+- **A QTUM delegation is no longer built at the same time as a withdraw.** Building a delegation
+  (`add_delegation`) asked for the lock that lets only one transaction from the wallet be built at
+  a time but did not wait for it, so the lock was never held, and removing one
+  (`remove_delegation`) did not ask for it at all. A delegation and a withdraw started together
+  could therefore be built at the same time. Both delegation calls now wait for the lock, as a
+  withdraw does, so the builds no longer overlap; as with two withdraws, a transaction that is built
+  but not yet broadcast does not keep a later build from choosing the same coins. Detail: PR #354; CRD ch.38 R38.5B.5.
+- **QTUM and QRC20 unspent lists and sends now go to the same first Electrum server.** With read
+  spreading on (the default), a list of the wallet's unspent QTUM coins could be answered by a server
+  that had not yet seen a transaction this node had just sent from a QRC20 token, and the node keeps
+  no record of what such a transaction spent. The next send could then choose a coin that is already
+  spent and be rejected. QTUM and each token also rank the servers separately. For QTUM and its
+  tokens, the unspent list no longer takes turns, and the list and every send now go to the servers
+  in the order of the coin's server list (servers that are behind come last), whatever
+  `electrum_server_order` says, so they start at the same server. Their other reads still take turns,
+  and other coins are unchanged. This narrows the gap and does not close it: a server can still
+  answer before it has seen the send, and a token that lists other servers than QTUM does not share
+  its first server. QTUM and its tokens now also share one set of connections and one record of
+  spent coins; see the two items below. Detail: PR #368; CRD ch.38 R38.6.4a.
+- **A QRC20 token keeps working when one of its Electrum servers answers a contract request with an
+  error.** Some public QTUM servers answer the token balance, history and receipt requests with an
+  internal error. One such answer used to fail the activation, the balance read or the history
+  request, although another listed server would have answered. The request now moves on to the next
+  server, without dropping the connection, and fails only when every server tried has answered with
+  an error. These three requests now also take turns among the servers, as other reads do. Detail:
+  PR #417; CRD ch.38 D38.6.4Q.2.
+- **QRC20 token history no longer misses a transfer whose details a server failed to deliver.** Such
+  a transfer was left out, and the history was not asked for again until the token balance changed.
+  The history is now asked for again after a short delay, which grows while details keep failing.
+  Detail: PR #417; CRD ch.38 R38.6.4Q.6.
+- **QRC20 token history now stops with a clear status when no listed server serves it.** When three
+  history passes in a row get an error answer from every server tried, the token's history stops,
+  and `my_tx_history` reports it in `sync_status` with code `-2`. Activating the token again starts
+  it again. Passes that fail because a server cannot be reached never count, so a node that is
+  offline keeps its history. Detail: PR #417; CRD ch.38 amendment after R38.6.4Q.6.
+- **A QRC20 token's balance subscription is placed again after a reconnect.** With the balance
+  stream on, the token's subscription was lost when its server connection dropped, and the token
+  fell back to polling. It is now placed again once on the new connection; a server that refuses it
+  changes nothing else. Detail: PR #417; CRD ch.38 D38.6.4Q.3.
+- **Disabling a QRC20 token now ends its history work at once.** The token's history kept running
+  for up to about 40 s after `disable_coin`, and enabling the token again within that time left two
+  of them running. It now ends when the token is disabled, and exactly one runs after the token is
+  enabled again. Detail: PR #417; CRD ch.38 D38.6.4Q.5.
+- **QTUM and its QRC20 tokens now share one set of Electrum connections when their server settings
+  match.** Until now QTUM and each activated token opened their own connection to every server, so a
+  server held one session per instance. Instances that list the same servers in the same order and
+  have the same `min_connected`, `max_connected`, `listed_order_for_spends` and `block_interval` now
+  use one set of connections; any difference keeps a separate set, as before. A token still
+  activates without QTUM and keeps working after QTUM is disabled, and disabling one of them, or a
+  failed activation, closes no connection the others use. A subscription of a disabled instance is
+  no longer placed again after a reconnect unless another instance still uses it. A token that
+  would join a set whose servers disagree about the chain is refused with the same error as a new
+  activation. On a shared set, activation errors, transport error texts, log lines and transport
+  metrics name the platform (for example `QTUM`) also for a token, and `electrum_servers` for a token
+  reports the shared set. Detail: PR #427; CRD ch.38
+  D38.6.4Q.1 and its status note.
+- **QTUM and its QRC20 tokens no longer pick a coin that another of them has just spent.** QTUM and
+  each token kept their own record of the coins they had spent, and a token recorded nothing, so a
+  QTUM send right after a token send (a swap payment, a fee, a token withdraw that was broadcast) from
+  the same address could pick the same coin and be rejected; two token sends could do the same. QTUM
+  and its tokens now keep one record per address: every transaction the node built from that address
+  and the network accepted is entered, and the next one uses other coins or the change. Token
+  withdraws and QTUM delegations are entered when they are broadcast with `send_raw_tx`. A token
+  send, and a withdraw or delegation of QTUM or a token, no longer waits for the builds of other UTXO
+  coins, and theirs no longer wait for it. Under an
+  HD login, QTUM's enabled address and the tokens' address are different addresses with separate
+  records. Detail: PR #436; CRD ch.38 D38.6.4Q.4 and its status note.
+- **A spend right after another spend from the same address no longer fails when a server has not
+  yet seen the first one.** This applies to every UTXO coin that checks the maturity of its coins
+  (QRC20 tokens always, QTUM by default, other coins with `check_utxo_maturity`). The next spend uses the
+  change of the first transaction, and the maturity check fetched that transaction from one of the
+  servers; a server that had not seen it yet could answer with an error, and the spend then failed. The
+  node built that transaction itself, so it cannot be a coinbase output, and the check no longer
+  fetches it. Every other coin is checked as before. Detail: PR #436; CRD ch.38 status note
+  after R38.5B.4.
+- **A disabled QTUM or QRC20 instance no longer comes back into the subscriptions of the shared Electrum connections,
+  and a subscription lost on a reconnect is placed again when it is asked for.** Two cases left the shared set of
+  connections of QTUM and its tokens with a wrong record of its subscriptions. A subscription request that was still
+  waiting for its answer when its instance was disabled, or one sent later by a balance stream of the disabled
+  instance, recorded that instance again, and its subscription was then placed again after every reconnect. And when
+  a subscription could not be placed again over a new connection, it still counted as placed, so a later request for
+  it sent nothing. Now a disabled instance records nothing, and a subscription is skipped only while it is placed
+  over the current connection. One instance sends at most one request per subscription at a time. Detail: PR #473;
+  CRD ch.38 status note of 2026-11-22 after D38.6.4Q.1.
+- **The Electrum client no longer sends a second subscription on the same connection, and no longer forgets a
+  subscription that a reconnect placed while a request for it was failing.** After a connection is opened, the client
+  places its remembered subscriptions on it again. That step also sent a subscription that a coin had just placed
+  on the same connection itself, so the server got it twice; this could happen right after activation. And when a
+  coin's first request for a subscription was still waiting while the connection changed, the client placed the
+  subscription on the new connection; if the waiting request then failed, the client forgot the subscription
+  although the server held it, and it was not placed again after later reconnects. Now a subscription that is
+  already placed on the current connection is not sent again, and a failed first request keeps the subscription
+  when it is placed on the current connection. This applies to the address and token balance subscriptions of
+  UTXO coins, QTUM and QRC20 tokens on Electrum. Detail: PR #520; CRD ch.38 status note of 2026-11-23 after
+  D38.6.4Q.1.
+- **A QRC20 token is no longer held back from swaps by one failed check of a QTUM server.** A QRC20 token can be
+  swapped once two of its Electrum servers have served the contract-event history
+  (`blockchain.contract.event.get_history`). The node checks each server in the background, and one failed request
+  used to mark the server failed until the next check a minute later. A check now makes up to three requests of 5
+  seconds each (the `swap_evidence_probe_attempts` and `swap_evidence_probe_timeout_s` settings) before it marks the
+  server failed. A server that answers every request with an error is asked again after an hour, not every minute.
+  The log line that lists the servers is written when the lists change, not after every check. The rule itself is
+  unchanged: two servers on distinct hosts, or the trusted one. Detail: PR #561; CRD ch.38 (status note of
+  2026-11-28 at the end of 38.6.4).
+
+#### TRON coins
+
+- **TRON swap and approval refusals use plain texts.** A TRON coin that is asked for a swap step, an approval
+  or an allowance answers "TRON swaps are not supported in this version" and the name of the step. Detail: PR #552.
+- **A TRON withdrawal whose `fee` is `{"type":"Tron"}` is now refused with `InvalidFeePolicy`.** Before, such a
+  request failed parsing, for example when the `fee_details` of an earlier TRON result was sent back as `fee`.
+  TRON still works out its own fee and takes no `fee`. Every other coin treats this form as it treats any fee
+  form that is not its own. Detail: PR #455; CRD ch.21 R-WP6.
+
+- **Methods that work only for EVM coins now answer "not supported" for a TRON coin at once.** A TRX or TRC20
+  coin has no EVM node, yet seven methods asked its TRON nodes in the EVM format and failed with an error
+  that looked like a node outage. Each now refuses a TRON coin with a typed error before any request to a
+  node: `get_raw_transaction` and `sign_raw_transaction` with `NotImplemented` (HTTP 501, and
+  `sign_raw_transaction` no longer waits for a nonce first), `get_eth_estimated_fee_per_gas` with
+  `CoinNotSupported` (HTTP 501), `stream::fee_estimator::enable` with `NotSupportedFor` (HTTP 501, no streamer
+  is started), `get_token_info` for an `ERC20` protocol on a TRON platform with `UnsupportedTokenProtocol`
+  (HTTP 400), and, for a TRON coin without a swap contract, which is every TRON coin while TRON swaps are off,
+  the legacy `get_trade_fee` and `trade_preimage` with that coin on the receiving side (`InternalError`), both
+  with the text "the coin has no swap contract: it cannot trade". EVM coins are unchanged. Detail: PRs #469,
+  #506; CRD ch.21 §21.11 (D7).
+- **A TRON platform activates without a swap contract, and the trade-figure methods say that a TRON coin is
+  wallet only.** A TRX entry of the coins file that does not say `"wallet_only": true` was refused by
+  `enable_eth_with_tokens` and `task::enable_eth` unless the request named a `swap_contract_address`, although
+  the legacy `enable` activated the same coin without one. While TRON swaps are off, these two methods no longer
+  require a swap contract for a TRON platform, and one that the request gives is accepted and ignored. For a TRX
+  or TRC20 coin, `trade_preimage`, `max_maker_vol`, `max_taker_vol` and the legacy `get_trade_fee` now answer
+  "Coin TRX is wallet only" instead of an internal error such as "the coin has no swap contract: it cannot
+  trade". EVM coins are unchanged: an EVM coin that can trade still needs `swap_contract_address`. Detail:
+  PR #562; CRD ch.21 R21.B3 and R21.10B.9 (status notes of 2026-11-29).
+
+#### Swap and order records
+
+- **A crash or power loss while a swap or order record is being saved no longer damages it.** The saved record of a
+  legacy swap, its statistics copy and the saved record of an order were rewritten in place, so a crash in the middle
+  of a save could leave an empty or cut-off file, and the swap could not be resumed from it. Each save now writes a
+  new file next to the record, syncs it to disk, replaces the record with it and syncs the folder, so the record
+  holds either its previous or its new complete content. Where a folder cannot be synced (some network mounts), the
+  save still succeeds and logs a warning. On Windows a replace refused because another program, such as a virus
+  scanner, holds the new file is retried briefly. A temporary `*.tmp` file left by a crash is ignored. Browser builds
+  already saved each record in one storage transaction and do not change. Detail: PR #480; CRD ch.51 R3, ch.44
+  R44.8A.6 and §44.9A (status update).
+- **A swap run whose swap lock was taken over now stops.** Each swap is run by one runner, which holds a lock file
+  and refreshes it every 30 seconds. A runner that stalled for more than 40 seconds while another runner took the
+  lock over kept running and refreshing, so two runners could work on one swap, and the first one deleted the
+  other's lock when it ended. A runner now checks before each refresh that the lock file still holds the value it
+  wrote last. When the file is gone or holds another value, or when refreshing has failed for longer than 40
+  seconds, the run is stopped where it stands, like an abrupt stop, and leaves the lock file. The swap is then
+  handed to the ordinary start of a saved swap, which waits 40 seconds and resumes it if no other runner holds the
+  lock. A late refresh that finds its own value goes on with a warning. A new lock file is created in one step and
+  replaced in one step, so a reader does not see it empty (on a file system without hard links a new lock file is
+  empty for a moment), and its content keeps the form GLEEC KDF reads. Detail: PR #480; CRD ch.51 R5 and ch.44
+  §44.9A (status updates).
+- **The swap report shared with the network no longer names the nodes your coins were read from.** At the end of a
+  legacy swap the node shares a report of the swap with the network. An error text in that report could name a node
+  the coin was read from. Each such name is now replaced by `<node>` in the shared report and in the node's
+  statistics copy of it; the coin and the kind of the failure stay in the text. Your own saved swap record, the log
+  and `my_swap_status` are unchanged and still name the node. Detail: PR #560; CRD ch.51 R50A (status note of
+  2026-11-28).
+
+#### Legacy swaps
+
+- **The claim or refund of an SLP swap payment is found again.** When the node looked for the claim or refund of
+  an SLP token's swap payment, before a refund or in `recover_funds_of_swap`, it compared the wrong output of the
+  payment with the swap's script, so every such search stopped with an error (since 0.3.0-beta.1). It now compares
+  the output that holds the swap's script: output 1 for SLP tokens, and output 0 for other UTXO coins, as before.
+  Detail: PR #534; CRD ch.51 R90.
+- **A spend of a UTXO swap payment is read from the input that spends it.** When the node looks for the claim or
+  refund of a swap payment (UTXO coins, BCH, QTUM, SLP tokens), it now reads the input of the spending transaction
+  that spends the payment. The same applies to the search of a version-2 swap's funding transaction. Detail: PR #481;
+  CRD ch.51, status note of 2026-11-22 after R31a.
+- **The secret of a swap is checked against its hash on every coin.** When the taker, or a watcher acting for it
+  (once a watcher receives swap data), reads the secret from the transaction that claimed the taker payment, the
+  value is used only when it matches the swap's secret hash. EVM coins (ETH and ERC20 tokens) also read the secret
+  from the swap contract's claim event; Tendermint coins look at every message of the transaction. Detail: PR #488;
+  CRD ch.51, status note of 2026-11-22 before R31.
+- **A swap's payment step stops with an error when the check for an earlier payment cannot decide.** Before a swap
+  sends its payment, it checks whether it already sent one. For EVM coins and tokens, QRC20 tokens and Sia, an
+  answer that cannot decide is now an error that names the condition, and the payment step stops as it does for any
+  other error; the manual recovery answers the same error. Detail: PR #489; CRD ch.39 §39.11.5A.
+- **A swap resumed at its payment step repeats a check for an earlier payment that cannot decide.** A swap that a
+  restart resumes right before its payment repeats the check within a bound, and then waits without sending until
+  the payment is found or the refund deadline passes. A payment it finds is taken over and the swap continues. A
+  swap that was not resumed at this step checks once, as before, except for an answer marked as undetermined (next
+  item). Detail: PR #489; CRD ch.39 §39.11.5A.
+- **An ETH or ERC20 swap no longer gives up its payment while the payment may be on chain.** When the check for an
+  earlier payment cannot decide, the payment step no longer stops at once, also in a swap that was not resumed at
+  this step: it repeats the check within a bound, and then waits without sending until the payment is found or the
+  refund deadline passes. Under the rule that two nodes must agree, "not sent" needs two agreeing nodes or the
+  trusted node. When sending the payment ends with an error after the transaction was signed, the swap sends nothing
+  again and asks the chain whether the payment exists. A payment it finds is taken over, so the swap continues and
+  can refund it like any other; the step stops only when the chain shows twice in a row that the transaction failed
+  or that another transaction took its place, or at the refund deadline, with a text that names
+  `recover_funds_of_swap`. The check of another coin family whose two servers do not agree is repeated in the same
+  way. Detail: PR #558; CRD ch.51 R17, R29.
+- **The refund of an SLP, QRC20, ETH or ERC20 swap payment waits for the chain's time.** The node asks whether a
+  payment can be refunded from the chain: an SLP token by the median time past of BCH, a QRC20 token by that of
+  QTUM, and an ETH or ERC20 coin by the timestamp of the latest block, once the node's own clock is past the lock
+  time. Detail: PR #490; CRD ch.51, status note of 2026-11-22 after §51.6E R92.
+- **A QRC20 swap's spend or refund is recognized only from its own successful contract call.** The search ties the
+  swap event to the contract call it belongs to, requires that call to the swap contract to have succeeded, and
+  looks for a refund in the history of the payment's sender, so a refund of the other side's payment is found too.
+  Detail: PR #496; CRD ch.51, status note of 2026-11-22 after §51.6E R92.
+- **The taker's refund waits while the chain's answer about its payment is undetermined.** Before it refunds, the
+  taker looks for a claim or a refund of its payment. On every coin, while a look fails or does not finish, and on
+  a coin whose reads need two agreeing nodes also while they do not agree, the refund waits and the look repeats,
+  with one warning. The look also runs each time the refund becomes possible, just before the refund is built. A
+  claim found on one server whose secret matches the swap's hash is used at once; a refund, or another spend, found
+  on one server only is not acted on. A swap still waiting an hour after its refund first became possible in the
+  current run, and at least until its payment's lock time plus 3700 seconds, ends as refund failed, with a text
+  that names the kind of failure and, when the nodes did not agree, the fix; the servers' own answers go to the
+  debug log only. Detail: PR #523; CRD ch.51, status note of 2026-11-23 under R31a.
+- **The maker's refund, the watcher and the payment checks wait on an undetermined answer.** The maker's refund
+  waits while its look at the taker payment, or the check whether the refund is possible, does not give a
+  determined answer, with the same bound and the same kind of text as the taker's. A watcher refunds the taker
+  payment only after a search that answered that the payment is not spent. When the check of the other side's
+  payment cannot be determined, the maker and the taker repeat it until the step's existing deadline instead of
+  giving up at once. The manual recovery names the fix when its read is undetermined. Detail: PR #527; CRD ch.51,
+  status notes of 2026-11-23 after the description of the maker's validation stage, after R28 and at the end of
+  §51.6C; ch.09, status note of 2026-11-23 after §9.6.
+
+#### Shielded coins
+
+- **ARRR can spend the notes on the wallet's change address, and the balance it shows can be
+  spent.** (also in 0.4.2-beta.1)
+  In Light mode, ARRR notes on the wallet's change address (the internal address of the
+  same seed), such as the change that a Pirate wallet on the same seed makes, are now spent like any
+  other note: a withdrawal, a withdrawal to a `pirate1` address and a swap payment can use them. A
+  shielded spend signs each note with the key of the ZIP-32 scope the note belongs to. `my_balance`
+  counts these notes as before, and the amount it shows can now be spent: a withdrawal of the
+  maximum spends exactly that balance. KDF Reloaded's own change goes to the wallet's external `zs1`
+  address and was not affected. Nothing needs to be done: no rescan and no new activation, since the
+  wallet database already holds these notes. Detail: PR #542; CRD ch.39 R39.8.0ag1 (status note of
+  2026-11-25).
+
+#### Peer-to-peer network
+
+- **A failed set-up of the encrypted peer-to-peer transport is reported as an error.** When the node cannot
+  prepare the encryption of its peer connections at start-up, it stops with a start-up error that names the
+  cause. Detail: PR #552.
+- **Fewer warnings for peers that stay unreachable.** A failed outgoing connection to the same address is a
+  warning at its first failure, then 1 hour, 6 hours and 24 hours later, and then once a day while it keeps
+  failing. The failures in between are logged at debug. Before, it was a warning once per address per hour. A
+  later warning ends with the number of failures logged at debug in between. When a connection to the peer is
+  established, the next failure is a warning at once and the times start again. Only the log changes: dialing and
+  retries work as before. Detail: PR #557.
+
+### Tests
+
+- **A Tendermint history test no longer hangs when the whole `coins` test suite runs in parallel.** Once a test
+  stopped a scripted node, its port was free, and another test could be given it; a request to the stopped node
+  then reached a listener that never answered. On Linux a stopped scripted node now keeps its port until the test
+  ends, so connections to it are refused. No production code changes. Detail: PR #513.
+- **The `get_private_keys` warning tests no longer fail when the whole `coins` test suite runs in parallel.** The
+  test log capture is one list for the whole process, and another test writes the same warning line, so the line
+  counts of the per-call warning test were sometimes off. Each captured line now records the thread that wrote it,
+  and the two tests that count lines count only their own. No production code changes. Detail: PR #507.
+- **The Trezor emulator tests now run in CI.** The emulator job passed while every test was skipped: the
+  container starts only the emulator's controller, and each test looked for the emulator before anything had
+  started it. The job now starts and seeds the emulator and checks that it answers before the tests run, and in
+  that job an emulator that does not answer fails the tests instead of skipping them; run without that job's
+  setting, the tests still skip. The emulator image is pinned to a fixed version. Of the eleven tests, ten run and
+  pass; the PIN test stays ignored. The TRON test had never run and failed in its own setup; only its setup
+  changed. Detail: PR #498.
+- **Seven Trezor emulator tests of `task::get_new_address`.** They run in the emulator job, where an emulator that
+  does not answer fails them; six run and pass there. The test of a refusal on the device is ignored: the emulator's
+  screen that shows a new address has no cancel button, so that check stays a manual one on a Trezor.
+  Detail: PR #491.
+- **The legacy taker-swap unit tests now run in CI.** The 74 unit tests of the legacy taker swap (mocked coins, no
+  network) run in the unit-test job with the maker-swap tests; all pass. The tests themselves are unchanged.
+  Detail: PR #479.
+- **The browser tests run again locally.** `wasm-pack test --firefox --headless mm2src/<crate>` finds and
+  runs the tests of the browser build again; before, the test runner found none ("no tests to run!"),
+  because the locked test library was far older than the locked `wasm-bindgen`. The test library is
+  updated to the matching release and the runner name in `.cargo/config.toml` is the standard one. This also
+  updates `wasm-bindgen-futures`, which the browser build uses at run time, to 0.4.67. No CI job runs the
+  browser tests yet. Detail: PR #373.
+- **The browser tests of `mm2_main` now compile.** `wasm-pack test --firefox --headless mm2src/mm2_main`
+  stopped at 52 compile errors, because test code that only works natively (tests written for the `tokio`
+  runtime, tests that create random identifiers with a function the browser build does not have, and
+  tests that use a native-only database helper) was also built for the browser. That test code is now left
+  out of the browser test build, as is the same kind of test code in `mm2_gui_storage`; only test code
+  changed. The run finds 12 tests: one fails without the `BOB_PASSPHRASE` test setup it asks for, one (`test_qrc20_tx_history`, which starts a node on network id 9998) hangs and is skipped, and the other ten, the storage tests of orders and swaps, all pass; the list by name is in `docs/DEV_ENVIRONMENT.md`. No CI job runs the browser tests yet.
+  Detail: PR #403.
+- **The browser tests of `coins` now compile.** `wasm-pack test --firefox --headless mm2src/coins` stopped at
+  compile errors, because some test code that only works natively (tests written for the `tokio` runtime and the BCH
+  tests that use the SQLite history storage) was also built for the browser, and a test helper
+  was built natively only. The native-only tests are now left out of the browser test build and the
+  helper is built there too; only test code changed. The `coins` test build runs 44 browser tests: 24 of `coins` itself (18 pass, 5 fail, 1 hangs) and 20 that it
+  links in from `mm2_db` (16, all pass) and `mm2_net` (4: 3 pass, 1 fails), whose browser test modules are not limited
+  to test builds.
+  Three failures and the hanging test need a public node (an Ethereum node, two Electrum
+  servers, an SLP node). The other three failures are an NFT store test that hits a database
+  constraint error, an NFT store test that reads back nothing, and the linked-in WebSocket test of `mm2_net`
+  that expects an error for an invalid address. The hanging test stops the whole run, so it has to be skipped with
+  `-- --skip`. The failures are listed in `docs/DEV_ENVIRONMENT.md` and are not fixed here.
+  No CI job runs the browser tests yet. Detail: PR #388.
+- **The Tendermint unit tests of `coins` now run in CI.** A new CI job runs the Tendermint swap-flow,
+  priority-fee and WalletConnect signer tests and the postponed-family switch tests; the loopback
+  tests of the native RPC server join the maker-outbox job.
+- **The Electrum connection-pool tests and the offline QRC20 tests now run in CI.** No CI job ran them
+  before. A new job runs 203 tests: those of the Electrum client, pool and measurement modules and
+  the offline QRC20 tests (about 10 s of test time); 32 more need public servers and are skipped. Five QRC20 tests that turned out to need a public
+  testnet server are now marked as such and are skipped without network access, like other tests
+  that need public servers. The QTUM regtest image of the docker tests is now pinned to a fixed
+  version, so a re-published image cannot change what the tests run against. The three docker tests
+  that withdraw on public testnet servers no longer fail when two of those servers briefly disagree
+  about the chain: they turn the server height checks off, which they do not test. Detail: PR #377.
+
+- **Offline tests now pin how a QRC20 token behaves over Electrum.** A local stub Electrum server
+  now answers the QRC20 contract methods. Twelve new tests cover token activation, a balance read
+  that a server answers with an error, the history collector's requests and its failures,
+  including the server's "history too large" answer. The five QRC20 tests that needed the public
+  Qtum testnet server now run against the stub, offline, in CI. Detail: PR #385; CRD ch.38
+  §38.6.4Q.
+
+- **More offline tests pin how QTUM and its tokens share servers and coins.** Fifteen tests cover:
+  - the connections QTUM and two tokens hold;
+  - what disabling a token or QTUM stops;
+  - the token event subscription after a reconnect;
+  - spends of the shared QTUM coins by QTUM and its tokens;
+  - delegation, and the lock that orders withdraws.
+  Some of them wait in real time for the history collector's 30-second cycle. Detail: PR #406; CRD ch.38 §38.6.4Q.
+
+- **The node tests of `mm2_main` that need no public server now run in CI.** These tests start real nodes
+  on loopback addresses and talk to them over RPC; no CI job ran them as a group before. A new job runs 15 of
+  them: start-up, the RPC password, mmrpc 2.0 errors, batch requests, the passphrase forms, the public key,
+  swap status, the order book ticker rule, the bot start and stop, and the start on an old database folder.
+  Six of them needed a public server, a passphrase variable or a network id before and were changed to need
+  none; the nodes of the tests no longer ask a public time server at start. Nine tests were removed: three
+  exact copies, four that need a native ZOMBIE daemon, which no CI runner has, and two whose checks already run
+  offline in CI. The other node tests still need public servers and stay off by default; the two that were ignored
+  without a reason now state it. Only test code changed. Detail: PR #453.
+- **Two tests of the shared QTUM Electrum client no longer depend on the moment their holder count is taken.**
+  They compared the number of holders of the client right after activation with the number at the end. The
+  client's maintenance pass also holds it while it runs, so a count taken during the first pass could be one
+  too high. Both counts are now taken once they have stayed the same for 2 s and are compared for equality, so
+  a handle that a failed token activation keeps still fails the test. Only test code changed. Detail: PR #460.
+- **Tests of a repeated QTUM or QRC20 activation.** A second activation of an active QTUM or QRC20 token, one
+  after the other or started together, answers "already initialized" and starts no second connection,
+  subscription or history collector. Only test code changed. Detail: PR #462.
+- **Tests of a maker restart before the outcome of its claim is saved.** A maker swap restored at the step that
+  claims the taker payment claims again; when that send fails, or when the claim time is over and nothing is sent,
+  the refund step still looks at the taker payment first and does not refund once it finds the maker's own
+  confirmed claim. When nothing spent the taker payment, the refund goes ahead as before. The design chapter
+  also states why a recorded but lost claim is answered differently by the automatic refund and by the manual
+  recovery. Only test code and docs changed. Detail: PR #464; CRD ch.51, status notes of 2026-11-21 after
+  R82 and R83, T35.
+- **The test code of the coin activation compiles for wasm32, and CI checks it.** The task-framework tests of the
+  standalone-coin family are built only for native targets, like the test helpers they use. A new CI job,
+  `wasm32-test-check`, compiles the test code of `coins_activation`, `coins` and `mm2_main` for wasm32 and is part
+  of the required `tests-passed` check. Only test code and CI changed. Detail: PR #511.
+- **The Windows CI jobs install a pinned protoc.** After a package-manager install of protoc, the build script of
+  `coins` at times did not find protoc. The Windows test job and the Windows build now download protoc 27.3, check
+  the archive's SHA-256, set `PROTOC` to its path and check the version before the build. Only CI changed.
+  Detail: PR #517.
+
+### Plans touched
+
+- [`crate-versioning`](docs/plans/crate-versioning.md) — note of 2026-11-28: the `version` RPC and swap records
+  now carry `R<version>-<short commit hash>`, in PR #555.
+- [`swap-v2-chain-read-agreement`](docs/plans/swap-v2-chain-read-agreement.md) — new, planning: swap protocol v2
+  follows the agreement of chain reads (R100) in 0.5.0, with the recovery and the funding-refund rules decided on
+  2026-11-23, PR #528.
+- [`swap-v2-state-and-abort-reason-naming`](docs/plans/swap-v2-state-and-abort-reason-naming.md) — new, planning
+  (after 0.5.0): a decision, with wallet maintainers, on renaming or adding swap protocol v2 states and abort
+  reasons, then compatibility, migration of stored rows and docs; PR #531.
+- [`swap-recovery-retry-switch`](docs/plans/swap-recovery-retry-switch.md) — new, planning (v0.6): a decision,
+  after a discussion with experienced users, on whether an operator or frontend switch retries the recovery of
+  swaps that end needing manual recovery; added with the R100 item 9 note, PR #518.
+- [`tron-swap-support`](docs/plans/tron-swap-support.md) — note of 2026-11-22: the TRON arm of the secret-hash
+  selection is built, in PR #499.
+- [`qtum-qrc20-stabilization`](docs/plans/qtum-qrc20-stabilization.md) — in progress: P9, the lab rows, all passed;
+  the closing note names what no row covers, in PR #497.
+- [`swap-chain-reading-correctness`](docs/plans/swap-chain-reading-correctness.md) — in progress: step 1 in PR #481,
+  step 2 in PR #488, step 3 in PR #490, step 4 in PR #496.
+- [`qtum-qrc20-stabilization`](docs/plans/qtum-qrc20-stabilization.md) — in progress: Phase C item 5, the INFO
+  lines for a shared QTUM Electrum client, in PR #476.
+- [`qtum-qrc20-stabilization`](docs/plans/qtum-qrc20-stabilization.md) — in progress: P8, the subscriptions of the
+  shared QTUM Electrum client after a disable or a failed placement, in PR #473.
+- [`swap-confirmation-wait-failover`](docs/plans/swap-confirmation-wait-failover.md) — new: steps 1 and 2 (the
+  confirmation wait leaves an out-of-date or erroring Electrum server; the refund chain's look asks every server) in
+  PR #461; step 3, the lab row, is listed there.
+- [`qtum-qrc20-stabilization`](docs/plans/qtum-qrc20-stabilization.md) — in progress: P7, one record of spent coins
+  and one lock per address for QTUM and its tokens, in PR #436; Phase E items 1 and 2 are covered.
+- [`qtum-qrc20-stabilization`](docs/plans/qtum-qrc20-stabilization.md) — in progress: P5, one Electrum client for
+  QTUM and its tokens, in PR #427; the Phase C items it leaves open are named under Phase C.
+- [`qtum-qrc20-stabilization`](docs/plans/qtum-qrc20-stabilization.md) — in progress: Phase A (reproduce and measure)
+  done in PRs #385 and #406; its gate is met; the balance stream's in-node subscription test skipped, with the reason in
+  the plan.
+- [`hd-key-unification`](docs/plans/hd-key-unification.md) — the H7 row and the note on the legacy-route decision now
+  say that H7 applies to an absent `priv_key_policy` or `ContextPrivKey` only, and that `IguanaPrivKey` stays on the
+  internal key in every family; shielded coins read `priv_key_policy` as well (H7 row note of 2026-11-18).
+- [`browser-build-gaps`](docs/plans/browser-build-gaps.md) — new, planning: the gaps of the browser (WASM)
+  build outside the shielded coins — versioned history, wallet management, event delivery to the page and
+  smaller items — in order of cost, and the limits a browser has by nature, also listed in
+  `docs/WASM_BUILD.md`. It now also lists the browser tests and lint (a CI job, the failing browser tests,
+  the browser-target lint) and the three probe fixes merged since it was written.
+- [`mmrpc-v2-completion`](docs/plans/mmrpc-v2-completion.md) — in progress (0.5.0): phase 1 (order
+  management) implemented in PR #359, phase 2 (trading) in PR #372, phase 3 (wallet and coins) in PR #379,
+  phases 4 and 5 (swaps; daemon and network) in PR #387; decisions D1–D10 recorded; the extension is complete except
+  `recover_funds_of_swap`.
+- [`qtum-qrc20-stabilization`](docs/plans/qtum-qrc20-stabilization.md) — in progress (was parked):
+  checked against the code on 2026-11-15: phases A–F not started; the state found and the order of the work packages are in its
+  new section "State check (2026-11-15)".
+- [`rpc-error-redesign`](docs/plans/rpc-error-redesign.md) — new, planning, no schedule: one error vocabulary
+  (token spelling, payload kind, HTTP status) for the whole versioned RPC surface, with a compatibility period;
+  ordered 2026-11-15, written in PR #359.
+- [`rxd-signature-version-support`](docs/plans/rxd-signature-version-support.md) — done: it records that the
+  stricter signing of malformed output scripts (step 8) is done and that the plan has no open step left.
+- [`shielded-coins-in-browser`](docs/plans/shielded-coins-in-browser.md) — new, planning: work packages to
+  activate shielded coins (ARRR) in the browser build — the wallet database on the SQLite route, one
+  parameter source for both targets, the gRPC-web transport, Worker hosting of wallet and prover, swaps
+  last — with the decisions of CRD ch.39 D39.6.6.a–i as proposals.
+- [`solana-sdk-upgrade`](docs/plans/solana-sdk-upgrade.md) — done: the Solana crates moved to the 3.x
+  line (package S5 of `solana-support`, PR #465); RUSTSEC-2022-0093 is cleared, and RUSTSEC-2024-0344
+  moves to the libp2p modernization task (it comes in through the peer-to-peer library); PR #470 clears
+  it by vendoring the Noise crate.
+- [`solana-support`](docs/plans/solana-support.md) — in progress: checked against the code, gaps
+  corrected, packages S0 to S11 in a new order, the maintainer decisions of 2026-11-15 recorded;
+  packages S0 and S2 done in PR #361, S1 in PR #371, S4 in PR #392, S3 in PRs #401 and #413,
+  S5 in PR #465, S6 in PR #425, S7 in PR #426, S8 in PR #430; new package S6c (a rent-exempt guard for SOL
+  withdraws); switch-on lab rows for `disable_coin` and the Token-2022 refusal.
+  S9 in PR #475: on 2026-11-22 Solana was switched on as a wallet-only coin family; orders and
+  swaps stay off. S10 in PR #494: the transaction history of SOL and SPL tokens.
+- [`startup-clock-check`](docs/plans/startup-clock-check.md) — new, planning: the clock check against
+  NTP time servers, implemented in PR #348; the open points O9 and O10 stay open.
+- [`tendermint-activation-features`](docs/plans/tendermint-activation-features.md) — item 4, the
+  Tendermint transaction history, is built in PR #363; its address index now covers every
+  store-served coin family (PR #380); item 1a, the WalletConnect form of the activation, is built (PR #393).
+  The beta-availability note now says a saved Tendermint order is kept at startup, not cancelled.
+- [`tron-support`](docs/plans/tron-support.md) — work package 3 (node access) done on 2026-11-17: the TRON node
+  client has a time limit per node, fails over on bad answers, runs requests at the same time and accepts request
+  headers and an API key; decisions about what lands before TRON is switched back on recorded. Work package 1
+  (the activation route) is built, still switched off: the mmrpc 2.0 methods accept TRON and the legacy route stays
+  (PR #405). The TRON HD wallet is built on the same route, still switched off.
+  The accuracy of the withdraw fee estimate and the withdraw amounts are done on 2026-11-19, still switched off.
+  The transaction history (work package 4) is built with a TronGrid API key, still switched off (PR #440).
+  On 2026-11-20 TRON was switched on as a wallet-only coin family; swaps stay off.
+  The plan now also says a saved TRON order is kept at startup, not cancelled, and that the GasFree rail is
+  reachable.
+- [`tron-gasfree`](docs/plans/tron-gasfree.md) — in progress: the bytecode blocker is resolved: the creation bytecode is taken
+  from the public chain, embedded and verified against every published mainnet and Nile vector and the live Shasta
+  controller; the support modules are built; the activation binding and the `gasfree_address` fields in the reports
+  are built and can be used, as TRON is switched on; the gasless withdraw is built as sign-only on 2026-11-20 and
+  can be used too; on 2026-11-22 the task form of the withdraw gained submission to the provider and settlement
+  tracking, while the direct withdraw stays sign-only. A later step may let the broadcast call take the signed
+  authorization.
+- [`zec-v5-transactions`](docs/plans/zec-v5-transactions.md) — in progress (0.5.0): route (A) decided 2026-11-17;
+  the version-5 format and digests in the shared parser (PR #397) and the ZEC wiring (PR #404); the history report of
+  unreadable transactions (PR #415); ZEC fees under ZIP 317 (Z10, PR #431); the coins entry follows. Z1–Z8 done.
+
+### Known limitations (additions since 0.4.0-beta.1)
+
+- **New version-two swaps cannot be started.** The node resumes a version-two swap that an earlier run saved;
+  it does not start a new one. Detail: CRD ch.52; [`swap-v2-chain-read-agreement`](docs/plans/swap-v2-chain-read-agreement.md).
+- **QRC20 transaction history needs Electrum servers that answer the contract-event methods.** As of 2026-11-22, the
+  QTUM servers of the published coins file answer them with an error. With only those servers, a QRC20 token's
+  history stops with error code -2 after three passes in a row in which every listed server answered with an error.
+  List QTUM Electrum servers that answer them, for example `s1.electrum.qtum.site:50001`, in the activation request.
+  Detail: PR #417; CRD ch.38 R38.6.4Q.6, amendment of 2026-11-17.
+- **TRON coins cannot be traded.** TRX and TRC20 tokens are wallet-only: activation, balances, addresses,
+  withdrawals and the transaction history work, and orders and swaps do not. `setprice`, `buy`, `sell` and
+  `start_swap` refuse a TRON coin with the "… is wallet only" answer. This replaces the item of 0.4.0-beta.1 that
+  says TRON cannot be activated. More in [`tron-support`](docs/plans/tron-support.md) and
+  [`tron-swap-support`](docs/plans/tron-swap-support.md). Detail: PR #451; CRD ch.21 R-D1, R21.B3.
+- **Solana coins cannot be traded.** SOL and SPL tokens are wallet-only: activation, balances, withdrawals,
+  message signing, `disable_coin` and the transaction history work, and orders and swaps do not.
+  `setprice`, `buy`, `sell` and `trade_preimage` refuse a pair with a Solana coin with "Trading is not supported for
+  coin …". A Token-2022 token is refused at activation. This
+  replaces the item of 0.4.0-beta.1 that says Solana cannot be activated. More in
+  [`solana-support`](docs/plans/solana-support.md). Detail: PR #475; CRD ch.40 D40.4.
+- **Only the task form of `withdraw` submits a gasless TRC20 transfer through GasFree.** `task::withdraw::init`
+  with `fee_method` `gasless` signs the transfer, hands it to the provider and follows it until it settles. The
+  direct `withdraw` with `fee_method` `gasless` returns a signed authorization instead of a transaction and sends
+  nothing: no RPC takes that authorization afterwards, so to move a token from the GasFree address, or back to your
+  own address, use the task form. KDF keeps no record of a submitted transfer: if the node stops, the task is
+  cancelled or the wait runs out, the transfer may still complete, and the provider's `trace_id` from the status or
+  the error text is the way to look it up. A TRC20 withdrawal without `fee_method` pays its fee in TRX. More in
+  [`tron-gasfree`](docs/plans/tron-gasfree.md).
+- **The TRON transaction history needs a TronGrid API key.** Without a keyed TronGrid node, or without
+  `tx_history: true` in the activation request, `my_tx_history` answers as for a coin without a history. Detail:
+  CRD ch.21 §21.10C.
+- **TRON on public TronGrid without an API key can be refused with HTTP 429.** In a mainnet withdrawal test with
+  the keyless public TronGrid endpoint, some requests were answered with HTTP 429 (too many requests). KDF counts
+  such an answer as a failed node and asks the next node of the list; when every node refuses, the method returns
+  the error (for example a transport error from `withdraw`, or "TRON broadcast failed" from
+  `send_raw_transaction`) and does not wait and try again. In the test, a broadcast refused this way sent nothing,
+  and repeating the request later succeeded. For regular use, set a TronGrid API key (`tron_api_key`) or use your
+  own full node. More in [NETWORK_CONFIG](docs/NETWORK_CONFIG.md#tron-node-list-and-api-key). Detail: PR #467;
+  CRD ch.21 §21.9.
+- **No watcher can refund a Siacoin (SC) payment yet.** The 0.4.0-beta.1 item "Siacoin (SC) swaps: what is not
+  covered" says that a node watching other traders' swaps can refund a Siacoin payment for an offline taker. That
+  overstated it: a taker hands its swap data to watchers only when both coins of the swap offer watching, and
+  Siacoin is the only coin that does, so no swap hands its data to a watcher, as the 0.4.0-beta.1 item "The swap
+  watcher does not work yet" says. Keep your node running until your swaps have finished. Detail: CRD ch.09 R17,
+  ch.20 D7.
+- **KDF Reloaded neither shows nor spends ARRR funds held in the Ironwood pool.** (also in 0.4.2-beta.1)
+  The Ironwood pool
+  is Pirate Chain's newer shielded pool. Funds there, for example funds a Pirate wallet on the same
+  seed keeps in it, stay safe and can be spent from that Pirate wallet; the balance KDF Reloaded
+  shows covers the Sapling part only. A coin in native mode is still refused at activation.
+
 ## [0.4.2-beta.1] — 2026-11-26
 
 ### Changed
@@ -3823,7 +5702,11 @@ Tag `v0.2.0-beta.1` (2026-08-05) was cut on `staging` from the development line 
 2026-11-08; until then its entries were listed under 0.3.0-alpha.1. The correction of its KMD fee
 entry is in the 0.3.0-alpha.1 section (the entry marked "Superseded (issue #11)").
 
-[Unreleased]: https://github.com/kdf-reloaded/kdf/compare/v0.3.0-beta.1...HEAD
+[Unreleased]: https://github.com/kdf-reloaded/kdf/compare/v0.5.0-beta.1...HEAD
+[0.5.0-beta.1]: https://github.com/kdf-reloaded/kdf/compare/v0.4.2-beta.1...v0.5.0-beta.1
+[0.4.2-beta.1]: https://github.com/kdf-reloaded/kdf/compare/v0.4.1-beta.1...v0.4.2-beta.1
+[0.4.1-beta.1]: https://github.com/kdf-reloaded/kdf/compare/v0.4.0-beta.1...v0.4.1-beta.1
+[0.4.0-beta.1]: https://github.com/kdf-reloaded/kdf/compare/v0.3.0-beta.1...v0.4.0-beta.1
 [0.3.0-beta.1]: https://github.com/kdf-reloaded/kdf/compare/ddb87a4849f91400b1b4aa120090f1acb12aa7bf...v0.3.0-beta.1
 [0.3.0-alpha.3]: https://github.com/kdf-reloaded/kdf/compare/49a46bc54fc16761796ed0bad53a472b8183ed9b...ddb87a4849f91400b1b4aa120090f1acb12aa7bf
 [0.3.0-alpha.2]: https://github.com/kdf-reloaded/kdf/compare/7a18f94b2f5de1ff7ba2ae69c4b445132d305a3f...49a46bc54fc16761796ed0bad53a472b8183ed9b

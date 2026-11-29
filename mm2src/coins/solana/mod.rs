@@ -4,6 +4,7 @@
 //! # Sub-modules
 //! - `rpc_client` — KDF-original async JSON-RPC client (P14).
 //! - `rpc_pool` — failover-aware multi-endpoint dispatch layer (P14.11).
+//! - `swap_program`, `swap_decode`, `swap_sol` — the SOL legs of the legacy swap (CRD ch.40 §40.6D).
 //! - `solana_types` — constants, traits, errors, `SolanaCoin` struct.
 //! - `solana_common` — shared transfer/balance helpers.
 //! - `solana_helpers` — inherent methods on `SolanaCoin`.
@@ -11,28 +12,29 @@
 //! - `solana_market_ops` — `MarketCoinOps` impl.
 //! - `solana_mm_coin` — `MmCoin` impl plus the SOL-side `withdraw`.
 //! - `spl` — `SplToken` and its `MmCoin` / `MarketCoinOps` impls.
-//! - `solana_decode_tx_helpers` — Solana JSON tx-history decoders.
+//! - `history` — the transaction history of SOL and SPL tokens (CRD ch.40 §40.6C); `history_decode` — its pure
+//!   transaction decoding and row mapping.
 
 pub mod rpc_client;
 pub mod rpc_pool;
 
 pub(crate) use super::{CoinBalance, HistorySyncState, MarketCoinOps, MmCoin, SwapOps, TradeFee, TransactionEnum,
                        WatcherOps};
-pub(crate) use crate::solana::rpc_client::{RpcError, RpcErrorKind, SolanaRpcClient, TokenAccountsFilter};
+pub(crate) use crate::solana::rpc_client::{RpcError, RpcErrorKind, SolanaRpcClient};
 pub(crate) use crate::solana::rpc_pool::SolanaRpcPool;
-pub(crate) use crate::solana::solana_common::{lamports_to_sol, PrepareTransferData, SufficientBalanceError};
+pub(crate) use crate::solana::solana_common::lamports_to_sol;
 pub(crate) use crate::solana::spl::SplTokenInfo;
 pub(crate) use crate::{BalanceError, BalanceFut, DexFee, FeeApproxStage, FoundSwapTxSpend,
-                       NegotiateSwapContractAddrErr, RawTransactionFut, RawTransactionRequest, SignatureResult,
-                       TradePreimageFut, TradePreimageResult, TradePreimageValue, TransactionDetails, TransactionFut,
-                       TransactionType, UnexpectedDerivationMethod, ValidateAddressResult, ValidateFeeArgs,
-                       ValidatePaymentInput, VerificationResult, WithdrawError, WithdrawFut, WithdrawRequest,
-                       WithdrawResult};
+                       NegotiateSwapContractAddrErr, RawTransactionError, RawTransactionFut, RawTransactionRequest,
+                       SignatureResult, TradePreimageError, TradePreimageFut, TradePreimageResult, TradePreimageValue,
+                       TransactionDetails, TransactionErr, TransactionFut, TransactionType,
+                       UnexpectedDerivationMethod, ValidateAddressResult, ValidateFeeArgs, ValidatePaymentInput,
+                       VerificationResult, WithdrawError, WithdrawFut, WithdrawRequest, WithdrawResult};
 pub(crate) use async_trait::async_trait;
 pub(crate) use base58::ToBase58;
 pub(crate) use bigdecimal::BigDecimal;
 pub(crate) use bincode::{deserialize, serialize};
-pub(crate) use common::{async_blocking, mm_number::MmNumber, now_ms};
+pub(crate) use common::{mm_number::MmNumber, now_ms};
 pub(crate) use derive_more::Display;
 pub(crate) use futures::{FutureExt, TryFutureExt};
 pub(crate) use futures01::Future;
@@ -56,16 +58,38 @@ pub(crate) use std::{convert::TryFrom,
                      sync::Arc};
 
 pub mod solana_common;
-#[cfg(test)] mod solana_common_tests;
-mod solana_decode_tx_helpers;
-#[cfg(test)] mod solana_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod solana_common_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod solana_disable_coin_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod solana_node_pool_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))] mod solana_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod solana_wallet_answers_tests;
+#[cfg(all(test, target_arch = "wasm32"))] mod solana_wasm_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod solana_withdraw_tests;
 pub mod spl;
-#[cfg(test)] mod spl_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod spl_sdk_vectors_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))] mod spl_tests;
 
+mod history;
+mod history_decode;
+pub use history::{solana_history_enabled, spawn_platform_history};
+#[cfg(all(test, not(target_arch = "wasm32")))] mod history_tests;
 mod solana_helpers;
 mod solana_market_ops;
 mod solana_mm_coin;
 mod solana_swap_ops;
 mod solana_types;
+mod swap_decode;
+pub mod swap_program;
+mod swap_sol;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod swap_sol_tests;
+pub use swap_program::WalletOnlyReason;
+pub use swap_sol::{SolanaSwapConfig, SolanaSwapTx, SwapProgramState, SwapSide};
 
 pub use solana_types::*;

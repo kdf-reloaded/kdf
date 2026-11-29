@@ -14,6 +14,7 @@ use crate::hd_wallet_storage::{HDWalletCoinStorage, HDWalletStorageKeyPolicy};
 use crate::is_wallet_only_conf;
 use crate::node_url::{host_only, listed_nodes, scrub_node_url, ListedNode};
 use crate::rpc_command::get_my_address::PathToAddress;
+use crate::swap_evidence::{swap_evidence_policy_from, SwapEvidenceNodeNotInList};
 use alloy::providers::Provider as _;
 use common::log::{info, warn};
 use crypto::{Bip44PathToCoin, ChildNumber, DerivationPath, GlobalHDAccountArc};
@@ -35,9 +36,16 @@ pub enum EthCoinBuildError {
     /// Every supplied node failed the reachability probe (R35.1.6).
     #[display(fmt = "{}", _0)]
     Transport(String),
+    /// A `swap_evidence_node` that matches none of the configured nodes (CRD ch.51 R100 item 2).
+    #[display(fmt = "{}", _0)]
+    SwapEvidenceNodeNotInList(SwapEvidenceNodeNotInList),
     /// Any other failure, including HD wallet storage failures.
     #[display(fmt = "{}", _0)]
     Internal(String),
+}
+
+impl From<SwapEvidenceNodeNotInList> for EthCoinBuildError {
+    fn from(error: SwapEvidenceNodeNotInList) -> Self { EthCoinBuildError::SwapEvidenceNodeNotInList(error) }
 }
 
 /// The failure classes of building an ERC-20 token coin on top of an activated platform.
@@ -53,6 +61,10 @@ pub enum Erc20BuildError {
     /// non-negative integer (CRD R57.5.1, R57.6.1). Names the key.
     #[display(fmt = "{}", _0)]
     InvalidConfig(String),
+    /// The token's activation request holds a member the platform cannot serve: the `gasless` block of a TRC20
+    /// token (CRD ch.63 §63.3.2).
+    #[display(fmt = "{}", _0)]
+    InvalidPayload(String),
     /// The platform coin's context is gone.
     #[display(fmt = "{}", _0)]
     Internal(String),
@@ -91,6 +103,9 @@ pub struct EthCoinActivationParams {
     pub swap_gas_fee_policy: Option<SwapGasFeePolicy>,
     /// Which route set [`Self::swap_gas_fee_policy`]; only used to log it at activation.
     pub swap_gas_fee_policy_source: SwapGasFeePolicySource,
+    /// The node whose answer a swap-evidence read takes alone (CRD ch.51 R100 item 2). It must match one of
+    /// [`Self::urls`].
+    pub swap_evidence_node: Option<String>,
 }
 
 /// The debug form names each node and the gas-station endpoint by its host-only form (CRD ch.35 R35.1.17).
@@ -300,6 +315,7 @@ impl EthCoinActivationParams {
             gas_station_policy,
             swap_gas_fee_policy,
             swap_gas_fee_policy_source,
+            swap_evidence_node: try_s!(json::from_value(req["swap_evidence_node"].clone())),
         })
     }
 
@@ -601,6 +617,18 @@ pub(crate) async fn eth_coin_from_params_with_trezor(
     .await
 }
 
+/// The swap-evidence policy of an EVM coin (CRD ch.51 R100, maintainer decision of 2026-11-22): without a field, over the nodes that
+/// passed the activation probe; with a field, it must match a configured node, which is then trusted whether or not
+/// it passed the probe.
+pub(crate) fn evm_swap_evidence_policy(
+    ticker: &str,
+    field: Option<&str>,
+    configured: &[String],
+    probed: &[String],
+) -> Result<crate::SwapEvidencePolicy, SwapEvidenceNodeNotInList> {
+    swap_evidence_policy_from(ticker, field, if field.is_some() { configured } else { probed })
+}
+
 /// Probes every node with `web3_clientVersion` and returns the providers that answered.
 ///
 /// When none answers the failure is [`EthCoinBuildError::Transport`] (CRD R35.1.6): every node unresponsive is a
@@ -651,6 +679,7 @@ async fn probe_eth_nodes(
             },
         };
         web3_instances.push(Web3Instance {
+            url: url.clone(),
             web3: direct,
             is_parity: version.contains("Parity") || version.contains("parity"),
         })
@@ -783,11 +812,39 @@ pub(crate) async fn build_eth_coin(
     for url in urls.iter() {
         validate_eth_node_url(url)?;
     }
+    // A `swap_evidence_node` outside the configured nodes is refused before any node is contacted (CRD ch.51 R100).
+    if let Some(field) = params.swap_evidence_node.as_deref() {
+        swap_evidence_policy_from(ticker, Some(field), &urls)
+            .map_err(|e| MmError::new(EthCoinBuildError::SwapEvidenceNodeNotInList(e)))?;
+    }
+    let configured_urls = urls.clone();
     let nodes = shuffled_listed_nodes(ticker, urls, &mut small_rng());
 
     let my_address = signer.address();
 
     let web3_instances = probe_eth_nodes(ctx, ticker, &nodes).await?;
+    // The nodes that passed the probe are the nodes of the policy (CRD ch.51 R100, maintainer decision of 2026-11-22); a trusted node
+    // is one of the configured nodes, answering or not.
+    let swap_evidence = {
+        let probed_urls: Vec<String> = web3_instances.iter().map(|instance| instance.url.clone()).collect();
+        evm_swap_evidence_policy(
+            ticker,
+            params.swap_evidence_node.as_deref(),
+            &configured_urls,
+            &probed_urls,
+        )
+        .map_err(|e| MmError::new(EthCoinBuildError::SwapEvidenceNodeNotInList(e)))
+        .map(|policy| {
+            // The relaxation judges the CONFIGURED list, never the probed one.
+            crate::swap_evidence::apply_single_host(
+                ctx,
+                ticker,
+                policy,
+                params.swap_evidence_node.as_deref(),
+                &configured_urls,
+            )
+        })?
+    };
     let event_handlers = rpc_event_handlers_for_eth_transport(ctx, ticker.to_string());
     let web3 = super::alloy_compat::build_provider(nodes, event_handlers).map_to_mm(EthCoinBuildError::Internal)?;
 
@@ -840,6 +897,7 @@ pub(crate) async fn build_eth_coin(
         gas_station_policy: params.gas_station_policy,
         web3,
         web3_instances,
+        swap_evidence,
         history_sync_state: Mutex::new(initial_history_state),
         ctx: ctx.weak(),
         required_confirmations,
@@ -855,6 +913,7 @@ pub(crate) async fn build_eth_coin(
         // ETH/ERC20 coins never use the TRON HTTP API; populated only by the
         // dedicated TRON activation path.
         tron_api: None,
+        tron_gasfree: None,
         nft_swap_v2_contract,
         swap_gas_fee_policy: Mutex::new(params.swap_gas_fee_policy.unwrap_or_default()),
         erc20_tokens_infos: Default::default(),
@@ -889,7 +948,8 @@ pub(crate) async fn build_eth_coin(
 pub async fn find_active_erc20_by_contract(ctx: &MmArc, platform: &str, token_addr: Address) -> Option<String> {
     let coins_ctx = CoinsContext::from_ctx(ctx).ok()?;
     let coins = coins_ctx.coins.lock().await;
-    coins.values().find_map(|coin| match coin {
+    // Any registered ticker counts, a passive platform's token included (CRD ch.43 R43.1F.4 case (d)).
+    let found = coins.registered().values().find_map(|coin| match coin {
         crate::MmCoinEnum::EthCoin(eth) => match &eth.coin_type {
             EthCoinType::Erc20 {
                 platform: token_platform,
@@ -898,7 +958,8 @@ pub async fn find_active_erc20_by_contract(ctx: &MmArc, platform: &str, token_ad
             _ => None,
         },
         _ => None,
-    })
+    });
+    found
 }
 
 #[cfg(test)]
@@ -938,6 +999,75 @@ mod tests {
             taker_swap_v2_contract: Address::default(),
         });
         assert!(invalid_payload(zero_v2.validate_swap_contracts(&conf)));
+    }
+
+    /// CRD ch.51 R100, maintainer decision of 2026-11-22: the policy counts the nodes that passed the probe, not the configured list;
+    /// a field naming a configured node that failed the probe is accepted (a trusted node that does not answer).
+    #[test]
+    fn the_evm_policy_counts_probed_nodes_and_a_field_names_a_configured_one() {
+        use crate::SwapEvidencePolicy;
+        let configured = vec![
+            "https://a.example/v1/KEY".to_owned(),
+            "https://b.example".to_owned(),
+            "https://c.example".to_owned(),
+        ];
+        let probed = vec!["https://a.example/v1/KEY".to_owned()];
+        // three configured, one probed: not enough
+        assert_eq!(
+            evm_swap_evidence_policy("ETH", None, &configured, &probed).unwrap(),
+            SwapEvidencePolicy::Insufficient { hosts: 1 }
+        );
+        let two = vec![configured[0].clone(), configured[1].clone()];
+        assert!(matches!(
+            evm_swap_evidence_policy("ETH", None, &configured, &two).unwrap(),
+            SwapEvidencePolicy::TwoNodes { .. }
+        ));
+        // a configured node that failed the probe is accepted
+        assert_eq!(
+            evm_swap_evidence_policy("ETH", Some("c.example"), &configured, &probed).unwrap(),
+            SwapEvidencePolicy::Trusted {
+                node: "https://c.example".to_owned()
+            }
+        );
+        // the single-host switch judges the CONFIGURED list: one configured host whose probe failed is a trusted node
+        // that does not answer; two configured hosts with one failed stay strict
+        let relax = |configured: &[String], probed: &[String], allow: bool| {
+            let policy = evm_swap_evidence_policy("ETH", None, configured, probed).unwrap();
+            crate::swap_evidence::relax_single_host(policy, None, configured, allow)
+        };
+        let one_host = vec!["https://a.example:8545".to_owned(), "https://a.example:8546".to_owned()];
+        assert_eq!(
+            relax(&one_host, &one_host[1..], true),
+            (
+                SwapEvidencePolicy::Trusted {
+                    node: "https://a.example:8545".to_owned()
+                },
+                true
+            )
+        );
+        assert_eq!(
+            relax(&one_host, &one_host[1..], false),
+            (SwapEvidencePolicy::Insufficient { hosts: 1 }, false)
+        );
+        let two_hosts = vec!["https://a.example".to_owned(), "https://b.example".to_owned()];
+        assert_eq!(
+            relax(&two_hosts, &two_hosts[..1], true),
+            (SwapEvidencePolicy::Insufficient { hosts: 1 }, false)
+        );
+        assert!(matches!(
+            relax(&two_hosts, &two_hosts, true),
+            (SwapEvidencePolicy::TwoNodes { .. }, false)
+        ));
+        // a field outside the configured nodes is refused, with the wire form
+        let err = evm_swap_evidence_policy("ETH", Some("z.example"), &configured, &probed).unwrap_err();
+        assert_eq!(
+            EthCoinBuildError::SwapEvidenceNodeNotInList(err.clone()).to_string(),
+            "swap_evidence_node z.example is not in the node list of ETH"
+        );
+        assert_eq!(
+            serde_json::to_value(&err).unwrap(),
+            json!({"ticker": "ETH", "node": "z.example"})
+        );
     }
 
     #[test]

@@ -217,8 +217,12 @@ macro_rules! ok_or_retry_after_sleep_sync {
 pub mod activation_locks;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) mod answer_stub;
+#[cfg(test)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) mod closed_port;
 pub mod coin_balance;
 pub mod coin_protocol_capability;
+pub mod coin_work;
 #[doc(hidden)]
 #[cfg(test)]
 pub mod coins_tests;
@@ -226,9 +230,12 @@ pub mod eth;
 pub mod hd_pubkey;
 pub mod hd_wallet;
 pub mod hd_wallet_storage;
+pub(crate) mod history_absence;
 #[cfg(not(target_arch = "wasm32"))] pub mod lightning;
 // R39.6.1: z_coin is available on WASM (with IndexedDB storage backend).
+#[cfg(test)] mod coin_work_removal_tests;
 pub(crate) mod endpoint_suspension;
+#[cfg(test)] mod lp_coins_dependents_tests;
 pub mod my_tx_history_v2;
 pub mod nft;
 pub mod node_url;
@@ -248,14 +255,14 @@ pub use test_coin::TestCoin;
 
 #[doc(hidden)]
 #[allow(unused_variables)]
-#[cfg(not(target_arch = "wasm32"))]
 pub mod solana;
-#[cfg(not(target_arch = "wasm32"))]
 pub use solana::spl::SplToken;
-#[cfg(not(target_arch = "wasm32"))]
-pub use solana::{solana_coin_from_conf_and_params, SolanaActivationParams, SolanaCoin, SolanaFeeDetails};
+pub use solana::{solana_coin_from_conf_and_params, solana_coin_with_node_order, SolanaActivationParams, SolanaCoin,
+                 SolanaFeeDetails};
 
 pub mod siacoin;
+pub mod swap_evidence;
+pub use swap_evidence::{SwapEvidenceNodeNotInList, SwapEvidencePolicy};
 pub mod tendermint;
 #[cfg(target_arch = "wasm32")] pub mod tx_history_db;
 pub mod tx_history_streaming;
@@ -269,6 +276,7 @@ pub(crate) use qrc20::{qrc20_coin_from_conf_and_params, Qrc20Coin, Qrc20FeeDetai
 pub(crate) use qtum::{Qrc20AddressError, ScriptHashTypeNotSupported};
 pub(crate) use rpc_command::init_account_balance::{AccountBalanceTaskManager, AccountBalanceTaskManagerShared};
 pub(crate) use rpc_command::init_create_account::{CreateAccountTaskManager, CreateAccountTaskManagerShared};
+pub(crate) use rpc_command::init_get_new_address::{GetNewAddressTaskManager, GetNewAddressTaskManagerShared};
 pub(crate) use rpc_command::init_scan_for_new_addresses::{ScanAddressesTaskManager, ScanAddressesTaskManagerShared};
 pub(crate) use rpc_command::init_withdraw::{WithdrawTaskManager, WithdrawTaskManagerShared};
 pub(crate) use utxo::bch::{bch_coin_from_conf_and_params, BchActivationRequest, BchCoin};
@@ -289,9 +297,11 @@ mod lp_coins_errors;
 mod lp_coins_ops;
 mod lp_coins_traits;
 mod lp_coins_types;
+mod wallet_rpc_errors;
 
 pub use lp_coins_context::*;
 pub use lp_coins_errors::*;
 pub use lp_coins_ops::*;
 pub use lp_coins_traits::*;
 pub use lp_coins_types::*;
+pub use wallet_rpc_errors::*;

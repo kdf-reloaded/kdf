@@ -390,6 +390,60 @@ learns of the taker payment only by observing the chain. This is a
 deliberate difference from the legacy protocol, where the taker payment
 arrives as a message (chapter 51 R42).
 
+> *Status note (2026-11-23, Reloaded-original; maintainer decision of
+> 2026-11-23).* Chapter 51 §51.6G R100 binds the version-two machines in
+> full. For the search for the funding spend: a failure to reach the node,
+> and an answer of the node that cannot be decoded, are transient node
+> errors for every coin family, and the state sleeps thirty seconds and
+> polls again. Only an error that is not the node's (for example an input
+> transaction that is not valid, or a missing contract setting) is a
+> non-transient search error. No sentence of R18 is changed.
+
+> *Status note (2026-11-24, Reloaded-original; maintainer decisions of
+> 2026-11-23).* A search that chapter 51 §51.6G R100 item 3 calls
+> undetermined is neither "nothing found" nor a transient node error.
+> The state takes no transition on it and searches again after thirty
+> seconds, also after the ⅔ deadline. The wait ends at the later of two
+> moments (R100 item 9 with its notes): the maker payment locktime plus
+> 3700 seconds, and 3700 seconds after the first undetermined answer
+> that the state's current run reads at or after that locktime; an
+> undetermined answer before the locktime is waited on and does not
+> start the count. That first moment is not stored, so a resumed
+> swap starts a new wait. A coin read whose answer can be undetermined
+> MUST answer so, and never as timed out, nothing found or not
+> confirmed. The state then ends in `Aborted` with its
+> existing funding-spend-error discriminant. The text names the read,
+> the coin and the fix (a node on a second host or `swap_evidence_node`,
+> then `recover_funds_of_swap`) and carries no error text of a node
+> read; the log has one warning per wait, also without error text. R44
+> applies: the maker payment is on chain. A determined answer keeps the
+> transitions of the table, with one exception: a cooperative spend that
+> is found after an undetermined search and after the ⅔ deadline counts
+> as not found in time, and the state goes to
+> `MakerPaymentRefundRequired` as for a reached deadline, the maker's
+> secret unused. The notes of this date after R19, R21, R30,
+> R31 and R34 use the same wait, text and log rules. No sentence of R18
+> is changed.
+
+> *Status note (2026-11-27, Reloaded-original; maintainer decisions of
+> 2026-11-23).* The version-two coin reads of the UTXO and EVM families
+> now meet the coin-side rule of the note of 2026-11-24 and ask two
+> nodes under the coin's evidence policy of chapter 51 §51.6G R100. This
+> holds for the search for the funding spend, the search for the spend
+> of the taker payment, the refund gate and the confirmation reads of
+> the maker payment, the taker payment and the node's own claim. An
+> agreed answer is the answer; with a trusted node its answer alone is
+> taken; an undetermined read is answered with the marker of the swap
+> evidence text and is never "timed out", "nothing found" or "not
+> confirmed". A call whose limit has not passed asks its nodes at least
+> once, and answers "timed out" only after a determined read that
+> showed no spend or too few confirmations. A coin with no agreed-reads
+> policy keeps its one node, and a failed read is an error that carries
+> the marker. A spend of the taker payment that does not spend it at
+> its first input is answered as undetermined. The family switch that
+> lets a fresh version-two swap start is a later step. No sentence of
+> R18 is changed.
+
 **R19.** *Spend the taker payment.* `TakerPaymentReceived` MUST wait for
 the taker payment to reach the order's configured taker-coin
 confirmation and notarisation settings, with the ⅔ deadline of R11 as
@@ -406,6 +460,66 @@ identically except that it neither awaits, parses nor validates a
 preimage, and instead signs and broadcasts the spend directly. Its two
 failure paths are the confirmation wait and the broadcast, both routing
 to `MakerPaymentRefundRequired`.
+
+> *Status note (2026-11-23, Reloaded-original; maintainer decision of
+> 2026-11-23).* No refund follows the maker's own claim. In
+> `TakerPaymentSpent` the spend of the taker payment is broadcast, and the
+> state has no transition to `MakerPaymentRefundRequired`. When the
+> confirmation of the spend is awaited, a failed or timed-out read is
+> repeated at the ten-second poll interval. The state ends in `Completed`
+> when the confirmation is read. It ends in `Aborted` when the read still
+> fails at the later of two moments (chapter 51 §51.6G R100 item 9 with
+> its notes): the maker payment locktime plus 3700 seconds, and 3700
+> seconds after the state was entered in its current run. That moment of
+> entry is not stored, so a resumed swap starts a new wait of 3700
+> seconds. No discriminant is added to the reason vocabularies of R22
+> and R36. The maker's abort carries the existing `InternalError`
+> discriminant. Its text opens with one fixed phrase that both roles
+> share, "Own claim was broadcast but its confirmation could not be
+> read: " (one line in the text), and then names the coin and the claim
+> transaction by its hash. The text is stored with the swap and shown by
+> the status RPCs, so it carries no error text of a node read. While
+> the read is repeated, the log has one warning per wait, which names
+> the coin and the claim transaction and, as chapter 51 R80 says of its
+> warning, no server address, URL, host or response text; the error
+> text of a failed read is logged at debug level only. R44 applies:
+> this `Aborted` is reached with the claim on the network, and the
+> phrase is what tells it from an abort with nothing committed. No other
+> abort text carries the phrase; in particular the maker's aborts on a
+> confirmation timeout, which commit nothing, do not.
+
+> *Status note (2026-11-24, Reloaded-original; maintainer decisions of
+> 2026-11-23).* In both states of R19 the wait for the taker payment's
+> confirmations follows the note of this date after R18. An undetermined
+> read is repeated at the ten-second poll interval and does not lead to
+> `MakerPaymentRefundRequired`. The bound is counted from the maker
+> payment locktime. At the bound the state ends in `Aborted` with the
+> existing `InternalError` discriminant, never with the
+> confirmation-timeout one; its text says that the maker payment is on
+> chain and that nothing was claimed or refunded. A read that follows an
+> undetermined one is given a time limit that has not passed, also after
+> the ⅔ deadline, so that it asks the nodes before it can end as timed
+> out; the ⅔ deadline itself is judged by the state. A confirmation that
+> is read after an undetermined read and after the ⅔ deadline counts as
+> not read in time. A determined failure, a read that timed out after
+> asking the nodes included, keeps R19's transition.
+
+> *Status note (2026-11-26, Reloaded-original; maintainer decisions of
+> 2026-11-23 and 2026-11-26).* In `TakerPaymentSpent` the wait for the
+> confirmation of the maker's own claim tells a claim that is not
+> confirmed yet from a claim that was mined but failed. A claim that was
+> mined but failed is sent again, a limited number of times: the same
+> spend of the taker payment, built and broadcast anew, before the bound
+> of the note of 2026-11-23 above; the wait then reads the claim sent
+> again, and after the last resend it only reads until the bound. A claim
+> that is not confirmed yet is only read again. Neither leads to a
+> refund. The coin
+> tells a claim that was mined but failed by one fixed marker in the
+> error text of its confirmation read; only a coin whose mined
+> transactions can fail gives it, and a UTXO coin never does. The claim
+> sent again is not stored with the swap; a resumed swap reads the claim
+> its event holds. No state, event field or discriminant is added. No
+> sentence of R19 is changed.
 
 **R20.** *The propagation gate.* Before committing its own payment, the
 maker MUST establish that the taker's funding transaction is actually on
@@ -446,6 +560,68 @@ and which is terminal. On failure of the refund broadcast it MUST
 transition to `Aborted`. Implementations and consumers MUST NOT read the
 maker's terminal `Aborted` event as "no maker funds were committed":
 this path reaches it with the maker payment on chain and unrefunded.
+
+> *Status note (2026-11-24, Reloaded-original; maintainer decisions of
+> 2026-11-23).* The refundability poll follows the note of this date
+> after R18. An undetermined answer is not "refundable": the poll is
+> repeated after thirty seconds. The bound is counted from the maker
+> payment locktime. At the bound the state ends in `Aborted` with the
+> existing `InternalError` discriminant. A transient error that is not
+> undetermined keeps its retry.
+
+> *Status note (2026-11-26, Reloaded-original; maintainer decisions of
+> 2026-11-23 and 2026-11-26).* `MakerPaymentRefundRequired` looks at the
+> taker payment before it builds the refund, as chapter 51 R82 does for
+> the legacy maker. Each attempt of the state reads the refund gate
+> first; when the gate answers that the refund can be sent and the swap
+> reached the claim of the taker payment, it searches the taker coin for
+> the spend of the taker payment, from the taker-coin start block:
+>
+> 1. a spend that reveals the maker's own secret is the maker's claim:
+>    the state goes to `TakerPaymentSpent` with that spend and never
+>    refunds; this transition is added to the maker machine;
+> 2. a spend without that secret (the taker's refund), or a search that
+>    asked the nodes and found no spend, lets the refund go on;
+> 3. a search that fails or is undetermined under chapter 51 §51.6G R100
+>    builds no refund; the state reads again after thirty seconds. A
+>    spend from which no secret can be extracted builds no refund either.
+>
+> The "no spend found" of item 2 rests on coin searches that answer
+> "timed out" only after a read that was determined; a read that failed
+> is an error and is never "timed out".
+>
+> A swap that did not reach the claim makes no search. The taker payment
+> and whether the claim was reached are read from the swap's saved
+> events, since the event of this state does not hold them. When the
+> saved events hold neither the taker payment nor the maker payment's
+> own event, the search cannot run, and the state waits as for an
+> undetermined read. Every such wait follows the note of 2026-11-24
+> above; at the bound the state ends in `Aborted` with the existing
+> `InternalError` discriminant, whose text names the read, the coin and
+> what is not refunded, says when the saved events lack what the read
+> needs, and carries no error text of a node read. No state, event field
+> or discriminant is added. No sentence of R21 is changed.
+
+> *Status note (2026-11-27, Reloaded-original; maintainer decision of
+> 2026-11-23).* The look of `MakerPaymentRefundRequired` tells the kind of
+> a found spend of the taker payment by the structure of the spend, not
+> by a failed extraction of a secret:
+>
+> 1. a spend that is the refund path of the taker payment (the taker's
+>    own refund, which carries no secret) lets the refund go on; for a
+>    UTXO coin the refund path is the input script that holds one
+>    signature, the branch selector `OP_1` and the redeem script, and for
+>    an EVM coin it is a call of one of the contract's taker payment
+>    refund functions;
+> 2. a claim whose secret matches the maker's own is the maker's claim,
+>    as in item 1 of the note of 2026-11-26;
+> 3. a claim whose secret cannot be extracted or does not match, or a
+>    spend whose kind cannot be told, builds no refund; the look has no
+>    determined answer and waits as for an undetermined read.
+>
+> A coin family that cannot tell the kind answers "undetermined" and
+> builds no refund. The manual recovery of the maker's swap makes the same
+> decision, since it runs the same attempt.
 
 **R22.** *Maker event set, resume map, and reason vocabularies.* The
 maker machine MUST use exactly the eleven event types below with exactly
@@ -614,6 +790,20 @@ risks only a delayed refund by proceeding on visibility, whereas the
 taker would be irreversibly converting its funding against a payment
 that may still be replaced.
 
+> *Status note (2026-11-24, Reloaded-original; maintainer decisions of
+> 2026-11-23).* The taker's wait for the maker payment's confirmations
+> follows the note of this date after R18. An undetermined read is
+> repeated at the ten-second poll interval and does not lead to
+> `TakerFundingRefundRequired`. The funding is the output at stake, so
+> the bound is counted from the taker funding locktime. At the bound the
+> state ends in `Aborted` with the existing discriminant of a maker
+> payment not confirmed in time; R44 applies, the funding is on chain.
+> The time limit of a read that follows an undetermined one is set as
+> the note of this date after R19 says, and the ⅓ deadline is judged by
+> the state. A confirmation that is read after an undetermined read and
+> after the ⅓ deadline counts as not read in time. A determined failure
+> keeps R30's transition.
+
 **R31.** *Send the taker payment.* Both `MakerPaymentConfirmed` and the
 direct branch of R29 MUST co-sign and broadcast the funding spend that
 converts the funding output into the taker payment (chapter 15 R23).
@@ -636,6 +826,21 @@ observed before the locktime MUST each transition to
 except that it neither generates nor broadcasts a preimage. On success
 both transition to `TakerPaymentSpent`.
 
+> *Status note (2026-11-24, Reloaded-original; maintainer decisions of
+> 2026-11-23).* In both states the search for the spend of the taker
+> payment follows the note of this date after R18. An undetermined
+> search is not "a spend that is not observed": it is repeated at the
+> ten-second interval, also after the taker payment locktime, and does
+> not lead to `TakerPaymentRefundRequired`. The bound is counted from
+> the taker payment locktime. At the bound the state ends in `Aborted`
+> with the existing discriminant of a maker that did not spend in time;
+> R44 applies, the taker payment is on chain. A search that follows an
+> undetermined one is given a time limit that has not passed, so that it
+> asks the nodes before it can end as timed out. A spend that is found
+> keeps R31's transition at any time. A search that asked the nodes,
+> found no spend and timed out after the locktime keeps R31's transition
+> to `TakerPaymentRefundRequired`.
+
 **R32.** *Claim the maker payment.* `TakerPaymentSpent` MUST extract the
 maker's secret from the observed spend of the taker payment
 (chapter 15 R30) and then broadcast the spend of the maker payment using
@@ -646,12 +851,50 @@ Both of these abort paths are reached with the taker's payment already
 spent by the maker, i.e. with the taker having paid and not yet been
 paid. R44 binds the consequence.
 
+> *Status note (2026-11-23, Reloaded-original; maintainer decision of
+> 2026-11-23).* For every coin family, the value read from the spend of
+> the taker payment is the maker's secret only when its hash equals the
+> maker's secret hash: `sha256` of the value for a 32-byte hash,
+> `ripemd160(sha256)` of it for a 20-byte hash (chapter 51 R71). A value
+> that does not match is refused with a typed error, and the state goes
+> to `Aborted` with the secret-extraction reason as R32 says.
+
 **R33.** *Complete.* `MakerPaymentSpent` MUST, when the post-spend
 confirmation gate is enabled (the default), wait for the maker-payment
 spend to reach the order's configured maker-coin confirmation and
 notarisation settings, with the taker payment locktime as its cut-off
 and a ten-second poll interval. Failure MUST transition to
 `TakerPaymentRefundRequired`; success MUST transition to `Completed`.
+
+> *Status note (2026-11-23, Reloaded-original; maintainer decision of
+> 2026-11-23).* No refund follows the taker's own claim. In
+> `MakerPaymentSpent` the spend of the maker payment is broadcast, and the
+> state has no transition to `TakerPaymentRefundRequired`; of R35's list
+> for that state, `MakerPaymentSpent` no longer applies. A failed or
+> timed-out read of the confirmation is repeated at the ten-second poll
+> interval. The state ends in `Completed` when the confirmation is read.
+> It ends in `Aborted` when the read still fails at the later of two
+> moments (chapter 51 §51.6G R100 item 9 with its notes): the taker
+> payment locktime plus 3700 seconds, and 3700 seconds after the state
+> was entered in its current run. That moment of entry is not stored, so
+> a resumed swap starts a new wait of 3700 seconds. The abort carries
+> the existing discriminant of a maker-payment spend that was not
+> confirmed in time (`MakerPaymentSpendNotConfirmedInTime`), and its
+> text opens with the fixed phrase of the note after R19, followed by
+> the coin and the hash of the claim transaction; it carries no error
+> text of a node read, and the log follows the same rule as that note
+> states. R44 applies: this `Aborted` is reached with the claim on the
+> network.
+
+> *Status note (2026-11-26, Reloaded-original; maintainer decisions of
+> 2026-11-23 and 2026-11-26).* In `MakerPaymentSpent` a claim of the
+> maker payment that was mined but failed is sent again, as the note of
+> this date after R19 states for the maker: the same spend, with the
+> maker's secret read from the spend of the taker payment that the
+> swap's saved events hold and used only when its hash matches (the note
+> after R32). A claim that is not confirmed yet is only read again.
+> Neither leads to a refund, and the bound of the note above is
+> unchanged. No sentence of R33 is changed.
 
 **R34.** *Two independent refund states.*
 `TakerFundingRefundRequired` MUST immediately broadcast the
@@ -669,6 +912,66 @@ refund different outputs by different script branches, one immediately
 and one only after a timelock. The immediate path is what makes the
 taker's exposure bounded when the maker walks away after funding, which
 is the whole purpose of the two-stage taker flow.
+
+> *Status note (2026-11-24, Reloaded-original; maintainer decisions of
+> 2026-11-23).* In `TakerPaymentRefundRequired` the refundability poll
+> follows the notes of this date after R18 and R21, with the bound
+> counted from the taker payment locktime. At the bound the state ends
+> in `Aborted` with the existing discriminant of a taker-payment refund
+> failure.
+
+> *Status note (2026-11-26, Reloaded-original; maintainer decisions of
+> 2026-11-23 and 2026-11-26).* Both refund states read the chain before
+> they broadcast, as chapter 51 R31a and §51.6G R100 bind.
+>
+> 1. *`TakerPaymentRefundRequired`.* Each attempt reads the refund gate
+>    first; when it answers that the refund can be sent, the state
+>    searches the taker coin for the maker's spend of the taker payment,
+>    from the taker-coin start block. A spend whose secret matches the
+>    maker's secret hash (chapter 51 R71) goes to `TakerPaymentSpent`,
+>    the claim of the maker payment, and never refunds; this transition
+>    is added. A search that asked the nodes and found no spend is a
+>    determined "not spent", and the refund is built. A search that
+>    fails or is undetermined, and a spend whose secret does not match,
+>    build no refund; the state reads again after thirty seconds. The
+>    "not spent" rests on coin searches that answer "timed out" only
+>    after a read that was determined; a read that failed is an error
+>    and is never "timed out".
+> 2. *`TakerFundingRefundRequired`.* Each attempt first searches for
+>    the spend of the funding. Only a determined "not spent" lets the
+>    refund be built. Before the taker funding locktime the refund is
+>    the one that reveals the taker's own secret, as R34 states; from
+>    that locktime on it is the timelock refund of the funding, built
+>    after the refund gate answers that it can be sent. A refund of the
+>    funding found on chain ends in `TakerFundingRefunded` with it. A
+>    funding found spent into the taker payment goes to
+>    `TakerPaymentRefundRequired` with that payment, which then follows
+>    item 1; this transition is added, and of R35's list
+>    `TakerFundingRefundRequired` is a further state from which
+>    `TakerPaymentRefundRequired` is reachable. A search or gate that
+>    fails or is undetermined builds no refund; the state reads again
+>    after thirty seconds.
+> 3. *Inputs from the saved events.* The maker payment and both start
+>    blocks that item 1 needs are read from the latest of the swap's
+>    saved events that holds them, since the event of
+>    `TakerPaymentRefundRequired` does not. When no saved event holds
+>    them, the search cannot run, and the state waits as for an
+>    undetermined read.
+> 4. *Bound.* Every wait of items 1 to 3 follows the note of 2026-11-24
+>    after R18. The bound is counted from the taker payment locktime in
+>    item 1 and from the taker funding locktime in item 2. At the bound
+>    the state ends in `Aborted` with the existing discriminant of its
+>    refund failure (`TakerPaymentRefundFailed` or
+>    `TakerFundingRefundFailed`), whose text names the read, the coin
+>    and what is not refunded, says when the saved events lack what the
+>    read needs, and carries no error text of a node read. A refund gate
+>    that fails with a plain error, not an undetermined read, is read
+>    again without a bound, which is safe because nothing is built. The
+>    bound starts at the first unanswered read at or after the locktime,
+>    which is the later, and so the safe, side.
+>
+> No state, event field or discriminant is added. No sentence of R34 or
+> R35 is changed.
 
 **R35.** *No refund state is reachable from a state whose funds are not
 yet committed.* `TakerFundingRefundRequired` MUST be reachable only from
@@ -1759,3 +2062,30 @@ divergence rather than resolving it.
   log or error string, or per-method internal table was copied; every
   rule above is stated as an externally observable behavioural, wire, or
   persisted-contract requirement.
+- *Clean-side addition of 2026-11-23:* the status notes after R18, R19,
+  R32 and R33, the maintainer's decision of 2026-11-23 that chapter 51
+  §51.6G R100 binds the version-two machines: transient node errors of
+  the search for the funding spend, no refund after the node's own
+  claim with the bound of R100 item 9 on the confirmation read, and the
+  secret of a spend checked against its hash for every coin family.
+  Reloaded-original; no forbidden-class input.
+- *Clean-side addition of 2026-11-24:* the status notes of that date
+  after R18, R19, R21, R30, R31 and R34, the maintainer's decisions of
+  2026-11-23 on how the version-two states wait on an undetermined read
+  and on the bound of that wait. Reloaded-original; no forbidden-class
+  input.
+- *Clean-side addition of 2026-11-26:* the status notes of that date
+  after R19, R21, R33 and R34, the maintainer's decisions of 2026-11-23
+  and 2026-11-26: the reads of the counterparty before each refund, the
+  refund inputs read from the saved events, the funding refund with its
+  secret and timelock branches, three added transitions, and a claim
+  that was mined but failed sent again. Reloaded-original; no
+  forbidden-class input.
+- *Clean-side addition of 2026-11-27:* the status note of that date
+  after R21: the maker's look tells the taker's refund of the taker
+  payment by the structure of the spend. Reloaded-original; no
+  forbidden-class input.
+- *Clean-side addition of 2026-11-27, a second one:* the status note of
+  that date after R18: the version-two coin reads of the UTXO and EVM
+  families ask two nodes under the coin's evidence policy.
+  Reloaded-original; no forbidden-class input.

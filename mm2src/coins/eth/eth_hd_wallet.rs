@@ -1,4 +1,4 @@
-use crate::coin_balance::{coin_balance_map_for_ticker, AddressBalanceStatus, HDAddressBalance,
+use crate::coin_balance::{coin_balance_map_for_ticker, AddressBalanceStatus, CoinBalanceMap, HDAddressBalance,
                           HDAddressBalanceScanner, HDWalletBalanceOps};
 use crate::hd_pubkey::{ExtractExtendedPubkey, HDExtractPubkeyError, HDXPubExtractor};
 use crate::hd_wallet::{choose_new_account_id, AccountUpdatingError, AddressDerivingError, AsyncMutexGuard,
@@ -7,8 +7,8 @@ use crate::hd_wallet::{choose_new_account_id, AccountUpdatingError, AddressDeriv
                        InvalidBip44ChainError, NewAccountCreatingError, NewAccountIndex, NewAddressDerivingError};
 use crate::hd_wallet_storage::{HDAccountStorageItem, HDWalletCoinStorage, HDWalletCoinWithStorageOps,
                                HDWalletStorageResult};
-use crate::{coin_balance, hd_wallet, BalanceError, BalanceResult, CoinBalance, CoinWithDerivationMethod,
-            DerivationMethod, MarketCoinOps};
+use crate::{coin_balance, hd_wallet, lp_coinfind_registered, BalanceError, BalanceResult, CoinBalance,
+            CoinWithDerivationMethod, DerivationMethod, MarketCoinOps, MmCoinEnum};
 use async_trait::async_trait;
 use bip32::ChildNumber;
 use crypto::{Bip32DerPathOps, Bip44Chain, Bip44PathToAccount, Bip44PathToCoin, CryptoCtx, DerivationPath,
@@ -23,7 +23,10 @@ use alloy::primitives::Address as AlloyAddress;
 use alloy::providers::Provider;
 use std::future::IntoFuture;
 
-use super::{checksum_address, Erc20TokenInfo, EthCoin};
+use super::tron::balance::coin_balance_units_of;
+use super::tron::hd::TronUsedAddressProbe;
+use super::tron::TronAddress;
+use super::{checksum_address, Erc20TokenInfo, EthCoin, EthCoinType};
 
 // -------------------------------------------------------------------
 // Type aliases mirroring the UTXO pattern
@@ -338,7 +341,98 @@ impl HDWalletRpcOps for EthCoin {
         &self,
         params: GetNewHDAddressParams,
     ) -> MmResult<GetNewHDAddressResponse, HDWalletRpcError> {
-        hd_wallet::common_impl::get_new_address_rpc(self, params).await
+        // A token asks the HD wallet of its platform (CRD ch.21 R21.10B.4, ch.49 R49.32). The address is written
+        // in the coin's own form (R49.33); the common implementation would abbreviate a 20-byte address.
+        let serving = self.hd_serving_coin().await.map_to_mm(HDWalletRpcError::Internal)?;
+        let mut response = hd_get_new_address_rpc(&serving, params).await?;
+        self.complete_new_address_report(&mut response).await?;
+        Ok(response)
+    }
+}
+
+impl EthCoin {
+    /// The last step of the report of `get_new_address` for this coin, after the platform's report was made: the
+    /// tokens of a platform are added, a TRC20 ticker keeps its own, and an ERC-20 ticker answers its token only (CRD
+    /// ch.49 R49.32).
+    async fn complete_new_address_report(
+        &self,
+        response: &mut GetNewHDAddressResponse,
+    ) -> MmResult<(), HDWalletRpcError> {
+        self.add_tokens_to_platform_entries(std::slice::from_mut(&mut response.new_address))
+            .await
+            .mm_err(HDWalletRpcError::from)?;
+        self.keep_own_ticker_if_trc20(&mut response.new_address.balance);
+        self.narrow_to_erc20_ticker(std::slice::from_mut(&mut response.new_address))
+            .await
+            .mm_err(HDWalletRpcError::from)
+    }
+}
+
+/// `task::get_new_address` for an EVM coin or a TRON coin (CRD ch.49 R49.38 item 4). The steps run on the platform's
+/// HD wallet; a TRON coin has no hardware policy, so it completes on the software path.
+#[async_trait]
+impl InitGetNewAddressRpcOps for EthCoin {
+    async fn plan_new_address(
+        &self,
+        account_id: u32,
+        chain: Bip44Chain,
+        gap_limit: Option<u32>,
+    ) -> MmResult<hd_wallet::common_impl::PlannedNewAddress, HDWalletRpcError> {
+        let serving = self.hd_serving_coin().await.map_to_mm(HDWalletRpcError::Internal)?;
+        // An address is used by the rule of the ticker the task was asked for, as the scan of that ticker counts it.
+        let scanner = async {
+            let scanner = match self.erc20_ticker_info() {
+                Some(info) => EthAddressScanner {
+                    provider: serving.alloy_provider(),
+                    tron: None,
+                    token: Some((self.clone(), info)),
+                    platform_tokens: None,
+                    probed_tokens: Default::default(),
+                },
+                None if serving.is_evm_platform_coin() => EthAddressScanner {
+                    provider: serving.alloy_provider(),
+                    tron: None,
+                    token: None,
+                    platform_tokens: Some((serving.clone(), serving.get_erc20_tokens_infos().into_iter().collect())),
+                    probed_tokens: Default::default(),
+                },
+                None => serving.produce_hd_address_scanner().await?,
+            };
+            Ok(scanner)
+        };
+        hd_wallet::common_impl::plan_new_address(&serving, account_id, chain, gap_limit, scanner, |address| {
+            serving.hd_address_string(address)
+        })
+        .await
+    }
+
+    /// An activated hardware-wallet EVM coin has the device coin name its activation required, so the request is
+    /// the Ethereum address request alone.
+    fn device_address_request(&self) -> MmResult<DeviceAddressRequest, HDWalletRpcError> {
+        Ok(DeviceAddressRequest::Eth)
+    }
+
+    async fn record_new_address(
+        &self,
+        planned: &hd_wallet::common_impl::PlannedNewAddress,
+        on_recorded: &(dyn Fn() -> MmResult<(), HDWalletRpcError> + Sync),
+    ) -> MmResult<GetNewHDAddressResponse, HDWalletRpcError> {
+        let serving = self.hd_serving_coin().await.map_to_mm(HDWalletRpcError::Internal)?;
+        let HDAddress {
+            address,
+            derivation_path,
+            ..
+        } = hd_wallet::common_impl::record_next_address(
+            &serving,
+            planned.account_id,
+            planned.chain,
+            Some(planned.address_id),
+        )
+        .await?;
+        on_recorded()?;
+        let mut response = hd_report_new_address(&serving, &address, derivation_path, planned.chain).await?;
+        self.complete_new_address_report(&mut response).await?;
+        Ok(response)
     }
 }
 
@@ -363,6 +457,32 @@ impl CoinWithDerivationMethod for EthCoin {
 /// `latest` block tag are unchanged.
 pub struct EthAddressScanner {
     provider: KdfProvider,
+    /// The used-address rule of a TRON platform (CRD ch.21 R21.10B.4), which asks the TRON node and not the
+    /// placeholder provider.
+    tron: Option<TronUsedAddressProbe>,
+    /// The used-address rule of an ERC-20 ticker (CRD ch.49 R49.32): the token's balance stands in for the
+    /// platform balance.
+    token: Option<(EthCoin, Erc20TokenInfo)>,
+    /// The used-address rule and the reported maps of an EVM platform ticker's scan (CRD ch.49 R49.32 items 2, 3): the
+    /// platform and the tokens activated on it when the scan was created. An address is also used when one of
+    /// these tokens has a balance at it, a used address reports the platform and every one of them, and an unused
+    /// address between the known range and a used one reports an empty map. The scan of an activation (CRD ch.49
+    /// R49.36) is built the same way. `None` for the other scans, which keep the platform's own rule and report.
+    platform_tokens: Option<(EthCoin, Vec<(String, Erc20TokenInfo)>)>,
+    /// The token balances the used-address test of `platform_tokens` read at the addresses it probed, so that the
+    /// activation reports an address it lists without asking each token's `balanceOf` a second time (CRD ch.49
+    /// R49.36 item 4). An address the test settled by its nonce or platform balance has no entry.
+    probed_tokens: std::sync::Mutex<std::collections::HashMap<Address, CoinBalanceMap>>,
+}
+
+impl EthAddressScanner {
+    /// Takes the token balances the used-address test read at `address`, when it read them.
+    fn take_probed_tokens(&self, address: &Address) -> Option<CoinBalanceMap> {
+        self.probed_tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(address)
+    }
 }
 
 #[async_trait]
@@ -370,6 +490,9 @@ impl HDAddressBalanceScanner for EthAddressScanner {
     type Address = Address;
 
     async fn is_address_used(&self, address: &Address) -> BalanceResult<bool> {
+        if let Some(tron) = &self.tron {
+            return tron.is_used(address).await;
+        }
         // An address is considered "used" if its nonce > 0 or balance > 0.
         let alloy_addr = AlloyAddress::from(address.0);
         let nonce = assert_send_future(self.provider.get_transaction_count(alloy_addr).into_future())
@@ -378,10 +501,33 @@ impl HDAddressBalanceScanner for EthAddressScanner {
         if nonce != 0 {
             return Ok(true);
         }
+        if let Some((token, info)) = &self.token {
+            let balance = token.erc20_balance_of(info, *address).await?;
+            let zero = BigDecimal::from(0);
+            return Ok(balance.spendable != zero || balance.unspendable != zero);
+        }
         let balance = assert_send_future(self.provider.get_balance(alloy_addr).into_future())
             .await
             .map_err(|e| BalanceError::Transport(format!("{}", e)))?;
-        Ok(!balance.is_zero())
+        if !balance.is_zero() {
+            return Ok(true);
+        }
+        if let Some((platform, tokens)) = &self.platform_tokens {
+            let zero = BigDecimal::from(0);
+            let mut read = CoinBalanceMap::new();
+            let mut used = false;
+            for (ticker, info) in tokens {
+                let balance = platform.erc20_balance_of(info, *address).await?;
+                used |= balance.spendable != zero || balance.unspendable != zero;
+                read.insert(ticker.clone(), balance);
+            }
+            self.probed_tokens
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(*address, read);
+            return Ok(used);
+        }
+        Ok(false)
     }
 }
 
@@ -396,9 +542,59 @@ impl HDWalletBalanceOps for EthCoin {
     type HDAddressScanner = EthAddressScanner;
 
     async fn produce_hd_address_scanner(&self) -> BalanceResult<Self::HDAddressScanner> {
+        // The tokens enabled at this moment count for the used-address rule of a TRON platform.
+        let tron = match (&self.tron_api, &self.coin_type) {
+            (Some(api), EthCoinType::Tron) => Some(TronUsedAddressProbe::new(
+                api.clone(),
+                self.get_erc20_tokens_infos().into_values().collect(),
+            )),
+            _ => None,
+        };
         Ok(EthAddressScanner {
             provider: self.alloy_provider(),
+            tron,
+            token: None,
+            platform_tokens: None,
+            probed_tokens: Default::default(),
         })
+    }
+
+    /// The scan of an EVM platform's activation counts an address as used by its nonce, its platform balance or the
+    /// balance of a token activated on the platform when the scan starts, which includes the tokens of the same
+    /// request (CRD ch.49 R49.36 items 2, 3). A TRON platform keeps its own rule.
+    async fn produce_hd_activation_scanner(&self) -> BalanceResult<Self::HDAddressScanner> {
+        let mut scanner = self.produce_hd_address_scanner().await?;
+        if self.is_evm_platform_coin() {
+            scanner.platform_tokens = Some((self.clone(), self.get_erc20_tokens_infos().into_iter().collect()));
+        }
+        Ok(scanner)
+    }
+
+    /// An EVM platform's activation report carries the platform and every token registered on it at each address it
+    /// queries (CRD ch.49 R49.32 item 1, R49.36 item 4), each token's balance asked once per address.
+    async fn complete_activation_entries(
+        &self,
+        address_scanner: &Self::HDAddressScanner,
+        entries: &mut [HDAddressBalance],
+    ) -> BalanceResult<()> {
+        if !self.is_evm_platform_coin() {
+            return Ok(());
+        }
+        let mut unread = Vec::new();
+        for entry in entries.iter_mut() {
+            let address = super::addr_from_str(&entry.address).map_to_mm(BalanceError::Internal)?;
+            match address_scanner.take_probed_tokens(&address) {
+                Some(read) => entry.balance.extend(read),
+                None => unread.push(entry),
+            }
+        }
+        let tokens: Vec<_> = self.get_erc20_tokens_infos().into_iter().collect();
+        for entry in unread {
+            let address = super::addr_from_str(&entry.address).map_to_mm(BalanceError::Internal)?;
+            self.add_tokens_to_hd_balance_map(&tokens, &address, &mut entry.balance)
+                .await?;
+        }
+        Ok(())
     }
 
     async fn enable_hd_wallet<XPubExtractor>(
@@ -444,7 +640,8 @@ impl HDWalletBalanceOps for EthCoin {
 
     /// Overrides the trait default only in how an address is rendered: the default uses the
     /// `Display` of the address, which abbreviates a 20-byte EVM address, while the wire form of an
-    /// EVM address is the full EIP-55 checksummed string (CRD R35.1.3).
+    /// EVM address is the full EIP-55 checksummed string (CRD R35.1.3) and that of a TRON address is
+    /// base58check (CRD ch.21 R21.10B.4). A TRON platform also reports the balance of each enabled token.
     async fn known_addresses_balances_with_ids<Ids>(
         &self,
         hd_account: &Self::HDAccount,
@@ -469,16 +666,12 @@ impl HDWalletBalanceOps for EthCoin {
         let addresses = derived.iter().map(|(address, _)| *address).collect();
         let balances = self.known_addresses_balances(addresses).await?;
         // [`HDWalletBalanceOps::known_addresses_balances`] returns pairs in the order they were requested.
-        Ok(balances
-            .into_iter()
-            .zip(derived)
-            .map(|((address, balance), (_, derivation_path))| HDAddressBalance {
-                address: checksum_address(&format!("{:#x}", address)),
-                derivation_path: RpcDerivationPath(derivation_path),
-                chain,
-                balance: coin_balance_map_for_ticker(self.ticker(), balance),
-            })
-            .collect())
+        let mut reported = Vec::with_capacity(derived.len());
+        for ((address, balance), (_, derivation_path)) in balances.into_iter().zip(derived) {
+            let balance = self.hd_balance_map(&address, balance).await?;
+            reported.push(self.hd_address_balance(&address, derivation_path, chain, balance).await);
+        }
+        Ok(reported)
     }
 
     async fn all_known_addresses_balances(&self, hd_account: &Self::HDAccount) -> BalanceResult<Vec<HDAddressBalance>> {
@@ -488,6 +681,16 @@ impl HDWalletBalanceOps for EthCoin {
     }
 
     async fn known_address_balance(&self, address: &Self::Address) -> BalanceResult<CoinBalance> {
+        // A TRON coin reads the TRON node: TRX at 6 decimals, a TRC20 token through `balanceOf` (CRD ch.21 R-WP1,
+        // R-WP3).
+        if self.tron_api.is_some() {
+            let units = coin_balance_units_of(self, *address).await?;
+            let spendable = u256_to_big_decimal(units, self.decimals)?;
+            return Ok(CoinBalance {
+                spendable,
+                unspendable: BigDecimal::from(0),
+            });
+        }
         // The balance of a token coin is the `balanceOf` of its contract, not the native balance.
         if let Some(info) = self.erc20_token_info() {
             return self.erc20_balance_of(&info, *address).await;
@@ -557,19 +760,34 @@ async fn scan_for_new_addresses_impl(
                     let empty_address = coin
                         .derive_address(hd_account, chain, empty_address_id)
                         .mm_err(Into::into)?;
-                    balances.push(HDAddressBalance {
-                        address: super::checksum_address(&format!("{:#x}", empty_address.address)),
-                        derivation_path: RpcDerivationPath(empty_address.derivation_path),
-                        chain,
-                        balance: coin_balance_map_for_ticker(coin.ticker(), CoinBalance::default()),
-                    });
+                    balances.push(
+                        coin.hd_address_balance(
+                            &empty_address.address,
+                            empty_address.derivation_path,
+                            chain,
+                            if address_scanner.platform_tokens.is_some() {
+                                CoinBalanceMap::default()
+                            } else {
+                                coin.hd_empty_balance_map()
+                            },
+                        )
+                        .await,
+                    );
                 }
-                balances.push(HDAddressBalance {
-                    address: super::checksum_address(&format!("{:#x}", checking_address)),
-                    derivation_path: RpcDerivationPath(checking_address_der_path),
-                    chain,
-                    balance: coin_balance_map_for_ticker(coin.ticker(), non_empty_balance),
-                });
+                let mut balance = coin.hd_balance_map(&checking_address, non_empty_balance).await?;
+                if let Some((_, tokens)) = &address_scanner.platform_tokens {
+                    match address_scanner.take_probed_tokens(&checking_address) {
+                        Some(read) => balance.extend(read),
+                        None => {
+                            coin.add_tokens_to_hd_balance_map(tokens, &checking_address, &mut balance)
+                                .await?
+                        },
+                    }
+                }
+                balances.push(
+                    coin.hd_address_balance(&checking_address, checking_address_der_path, chain, balance)
+                        .await,
+                );
                 unused_addresses_counter = 0;
             },
             AddressBalanceStatus::NotUsed => unused_addresses_counter += 1,
@@ -603,7 +821,27 @@ impl AccountBalanceRpcOps for EthCoin {
         &self,
         params: AccountBalanceParams,
     ) -> MmResult<HDAccountBalanceResponse, HDAccountBalanceRpcError> {
-        account_balance::common_impl::account_balance_rpc(self, params).await
+        // A TRC20 token asks the HD wallet of its platform (CRD ch.21 R21.10B.4); the page balance of the answer
+        // is then the token's own, and each balance map holds the token's ticker only.
+        let serving = self
+            .hd_serving_coin()
+            .await
+            .map_to_mm(HDAccountBalanceRpcError::Internal)?;
+        let mut response = account_balance::common_impl::account_balance_rpc(&serving, params).await?;
+        self.add_tokens_to_platform_entries(&mut response.addresses)
+            .await
+            .mm_err(HDAccountBalanceRpcError::from)?;
+        self.narrow_to_erc20_ticker(&mut response.addresses)
+            .await
+            .mm_err(HDAccountBalanceRpcError::from)?;
+        for address in response.addresses.iter_mut() {
+            self.keep_own_ticker_if_trc20(&mut address.balance);
+        }
+        // The page total sums each ticker the entries carry over the returned page (CRD ch.49 R49.35 item 1): the
+        // platform and its tokens for an EVM platform ticker, TRX and its tokens for a TRON platform, and the token
+        // alone for a token ticker. A page without an address holds the requested ticker at zero.
+        response.page_balance = crate::coin_balance::sum_hd_address_balances(self.ticker(), &response.addresses);
+        Ok(response)
     }
 }
 
@@ -622,7 +860,26 @@ impl InitAccountBalanceRpcOps for EthCoin {
         &self,
         params: InitAccountBalanceParams,
     ) -> MmResult<HDAccountBalance, HDAccountBalanceRpcError> {
-        init_account_balance_mod::common_impl::init_account_balance_rpc(self, params).await
+        // A TRC20 token asks the HD wallet of its platform (CRD ch.21 R21.10B.4). For the platform's ticker the
+        // balance maps cover the platform and its enabled tokens; for a token's ticker, that token only.
+        let serving = self
+            .hd_serving_coin()
+            .await
+            .map_to_mm(HDAccountBalanceRpcError::Internal)?;
+        let mut response = init_account_balance_mod::common_impl::init_account_balance_rpc(&serving, params).await?;
+        self.add_tokens_to_platform_entries(&mut response.addresses)
+            .await
+            .mm_err(HDAccountBalanceRpcError::from)?;
+        self.narrow_to_erc20_ticker(&mut response.addresses)
+            .await
+            .mm_err(HDAccountBalanceRpcError::from)?;
+        for address in response.addresses.iter_mut() {
+            self.keep_own_ticker_if_trc20(&mut address.balance);
+        }
+        // The total sums each ticker the entries carry over every address reported (CRD ch.49 R49.35 item 2); an
+        // account without a known address holds the requested ticker at zero (CRD ch.38 R38.8.5).
+        response.total_balance = crate::coin_balance::sum_hd_address_balances(self.ticker(), &response.addresses);
+        Ok(response)
     }
 }
 
@@ -640,6 +897,138 @@ impl InitCreateHDAccountRpcOps for EthCoin {
         init_create_account::common_impl::init_create_new_account_rpc(self, params, xpub_extractor, created_account)
             .await
     }
+}
+
+// -------------------------------------------------------------------
+// get_new_address in the coin's address form, and the scan task (CRD ch.21 R21.10B.4, ch.49 R49.33)
+// -------------------------------------------------------------------
+
+/// `get_new_address` of an HD platform: the common derivation, with the address in the coin's form (base58check for
+/// TRON, the EIP-55 string for an EVM coin) and the balance map of [`EthCoin::hd_balance_map`]. The common
+/// implementation renders an address with its `Display`, which abbreviates a 20-byte address.
+async fn hd_get_new_address_rpc(
+    coin: &EthCoin,
+    params: GetNewHDAddressParams,
+) -> MmResult<GetNewHDAddressResponse, HDWalletRpcError> {
+    let chain = params.chain;
+    let HDAddress {
+        address,
+        derivation_path,
+        ..
+    } = hd_wallet::common_impl::record_next_address(coin, params.account_id, chain, None).await?;
+    hd_report_new_address(coin, &address, derivation_path, chain).await
+}
+
+/// The balance step of `get_new_address` of an HD platform, shared by the direct method and the task form.
+async fn hd_report_new_address(
+    coin: &EthCoin,
+    address: &Address,
+    derivation_path: DerivationPath,
+    chain: Bip44Chain,
+) -> MmResult<GetNewHDAddressResponse, HDWalletRpcError> {
+    let balance = coin.known_address_balance(address).await.mm_err(Into::into)?;
+    let balance = coin.hd_balance_map(address, balance).await.mm_err(Into::into)?;
+    Ok(GetNewHDAddressResponse {
+        new_address: coin.hd_address_balance(address, derivation_path, chain, balance).await,
+    })
+}
+
+use crate::rpc_command::init_get_new_address::{DeviceAddressRequest, InitGetNewAddressRpcOps};
+use crate::rpc_command::init_scan_for_new_addresses::{self, InitScanAddressesRpcOps, ScanAddressesParams,
+                                                      ScanAddressesResponse};
+
+/// `task::scan_for_new_addresses::init` of an HD platform and of a token ticker (CRD ch.21 R21.10B.4, ch.49
+/// R49.32). A token ticker is served from its platform's wallet and counts an address as used by its nonce or that
+/// token's balance.
+#[async_trait]
+impl InitScanAddressesRpcOps for EthCoin {
+    async fn init_scan_for_new_addresses_rpc(
+        &self,
+        params: ScanAddressesParams,
+    ) -> MmResult<ScanAddressesResponse, HDAccountBalanceRpcError> {
+        let serving = self
+            .hd_serving_coin()
+            .await
+            .map_to_mm(HDAccountBalanceRpcError::Internal)?;
+        let mut response = match self.erc20_ticker_info() {
+            Some(info) => scan_for_erc20_ticker(self, info, &serving, params).await?,
+            None if self.is_evm_platform_coin() => scan_for_evm_platform_ticker(&serving, params).await?,
+            None => init_scan_for_new_addresses::common_impl::scan_for_new_addresses_rpc(&serving, params).await?,
+        };
+        for address in response.new_addresses.iter_mut() {
+            self.keep_own_ticker_if_trc20(&mut address.balance);
+        }
+        Ok(response)
+    }
+}
+
+/// The scan of an ERC-20 ticker: the platform's wallet is scanned with an address counted as used by its nonce or the
+/// token's balance, and each entry then reports that token only.
+async fn scan_for_erc20_ticker(
+    token: &EthCoin,
+    info: Erc20TokenInfo,
+    platform: &EthCoin,
+    params: ScanAddressesParams,
+) -> MmResult<ScanAddressesResponse, HDAccountBalanceRpcError> {
+    let address_scanner = EthAddressScanner {
+        provider: platform.alloy_provider(),
+        tron: None,
+        token: Some((token.clone(), info)),
+        platform_tokens: None,
+        probed_tokens: Default::default(),
+    };
+    let mut response = scan_with(platform, &address_scanner, params).await?;
+    token
+        .narrow_to_erc20_ticker(&mut response.new_addresses)
+        .await
+        .mm_err(HDAccountBalanceRpcError::from)?;
+    Ok(response)
+}
+
+/// The scan of an EVM platform ticker (CRD ch.49 R49.32 items 2, 3): an address is used by its nonce, its platform
+/// balance or the balance of a token activated now, and the entries report as the scanner says.
+async fn scan_for_evm_platform_ticker(
+    platform: &EthCoin,
+    params: ScanAddressesParams,
+) -> MmResult<ScanAddressesResponse, HDAccountBalanceRpcError> {
+    let address_scanner = EthAddressScanner {
+        provider: platform.alloy_provider(),
+        tron: None,
+        token: None,
+        platform_tokens: Some((
+            platform.clone(),
+            platform.get_erc20_tokens_infos().into_iter().collect(),
+        )),
+        probed_tokens: Default::default(),
+    };
+    scan_with(platform, &address_scanner, params).await
+}
+
+/// Scans the platform's wallet with `address_scanner`.
+async fn scan_with(
+    platform: &EthCoin,
+    address_scanner: &EthAddressScanner,
+    params: ScanAddressesParams,
+) -> MmResult<ScanAddressesResponse, HDAccountBalanceRpcError> {
+    use std::ops::DerefMut;
+
+    let hd_wallet = platform.derivation_method().hd_wallet_or_err().mm_err(Into::into)?;
+    let account_id = params.account_index;
+    let mut hd_account = hd_wallet
+        .get_account_mut(account_id)
+        .await
+        .or_mm_err(|| HDAccountBalanceRpcError::CoinIsActivatedNotWithHDWallet)?;
+    let account_derivation_path = hd_account.account_derivation_path();
+    let gap_limit = params.gap_limit.unwrap_or_else(|| hd_wallet.gap_limit());
+    let new_addresses = platform
+        .scan_for_new_addresses(hd_wallet, hd_account.deref_mut(), address_scanner, gap_limit)
+        .await
+        .mm_err(Into::into)?;
+    Ok(ScanAddressesResponse {
+        account_index: account_id,
+        derivation_path: RpcDerivationPath(account_derivation_path),
+        new_addresses,
+    })
 }
 
 // -------------------------------------------------------------------
@@ -668,25 +1057,184 @@ fn u256_to_big_decimal(value: ethereum_types::U256, decimals: u8) -> BalanceResu
 // -------------------------------------------------------------------
 
 impl EthCoin {
-    /// Adds the balance of every ERC-20 token registered on this platform coin to each address of an HD wallet
-    /// report, and recomputes the per-account totals (CRD R35.1.3(b): each balance map covers the platform
-    /// ticker and every activated token ticker).
-    pub async fn add_erc20_balances_to_hd_report(&self, report: &mut HDWalletBalance) -> BalanceResult<()> {
-        let tokens = self.get_erc20_tokens_infos();
+    /// How an address of this coin's HD wallet is rendered in a report: base58check for a TRON coin (CRD ch.21
+    /// R21.10B.4), the EIP-55 checksummed string for an EVM coin (CRD R35.1.3).
+    pub(crate) fn hd_address_string(&self, address: &Address) -> String {
+        if self.is_tron_family() {
+            TronAddress::from_evm_address(*address).to_base58()
+        } else {
+            checksum_address(&format!("{:#x}", address))
+        }
+    }
+
+    /// One address entry of an HD wallet report of this coin. Every HD report of the EVM family is built from the
+    /// entries this function makes (`get_new_address`, `account_balance`, the task forms of the account balance
+    /// and of the scan for new addresses, and the HD results of the platform and token activations), so the GasFree
+    /// custody address is attached here and nowhere else (CRD ch.63 §63.3.3, R18, and the finding in §63.10). The
+    /// field is `None` for a coin that is not a TRON coin with a provider binding
+    /// ([`Self::gasfree_report_address`]).
+    pub(crate) async fn hd_address_balance(
+        &self,
+        address: &Address,
+        derivation_path: DerivationPath,
+        chain: Bip44Chain,
+        balance: CoinBalanceMap,
+    ) -> HDAddressBalance {
+        HDAddressBalance {
+            address: self.hd_address_string(address),
+            gasfree_address: self.gasfree_report_address(address).await,
+            derivation_path: RpcDerivationPath(derivation_path),
+            chain,
+            balance,
+        }
+    }
+
+    /// Every address of this coin's wallet that is known now: the enabled address of a single-key coin, and for an
+    /// HD wallet the known (activated) external addresses of every account. No node is asked. The TRON
+    /// transaction history lists each of them (CRD ch.21 §21.10C).
+    ///
+    /// # Errors
+    ///
+    /// The text of why an address of the HD wallet cannot be derived.
+    pub(crate) async fn known_wallet_addresses(&self) -> Result<Vec<Address>, String> {
+        let hd_wallet = match &self.derivation_method {
+            DerivationMethod::HDWallet(hd_wallet) => hd_wallet,
+            DerivationMethod::Iguana(address) => return Ok(vec![*address]),
+        };
+        let accounts = hd_wallet.accounts.lock().await;
+        let mut addresses = Vec::new();
+        for account in accounts.values() {
+            for address_id in 0..account.external_addresses_number {
+                let hd_address = self
+                    .derive_address(account, Bip44Chain::External, address_id)
+                    .map_err(|e| e.into_inner().to_string())?;
+                addresses.push(hd_address.address);
+            }
+        }
+        if !addresses.contains(&self.my_address) {
+            addresses.push(self.my_address);
+        }
+        Ok(addresses)
+    }
+
+    /// The balance map of one address of an HD wallet report: the coin's own ticker, and for a TRON platform also
+    /// every enabled TRC20 token (CRD ch.21 R21.10B.4). An EVM coin reports its own ticker only; its tokens are
+    /// added to the entries an activation queries by [`HDWalletBalanceOps::complete_activation_entries`].
+    pub(crate) async fn hd_balance_map(
+        &self,
+        address: &Address,
+        platform_balance: CoinBalance,
+    ) -> BalanceResult<CoinBalanceMap> {
+        let mut map = coin_balance_map_for_ticker(self.ticker(), platform_balance);
+        if self.is_tron_platform_coin() {
+            for (ticker, info) in self.get_erc20_tokens_infos() {
+                let balance = self.erc20_balance_of(&info, *address).await?;
+                map.insert(ticker, balance);
+            }
+        }
+        Ok(map)
+    }
+
+    /// Adds the balance of each of `tokens` at `address` to `map` (CRD ch.49 R49.32 item 1). A failing query fails
+    /// the whole request, so no partial map is produced.
+    async fn add_tokens_to_hd_balance_map(
+        &self,
+        tokens: &[(String, Erc20TokenInfo)],
+        address: &Address,
+        map: &mut CoinBalanceMap,
+    ) -> BalanceResult<()> {
+        for (ticker, info) in tokens {
+            let balance = self.erc20_balance_of(info, *address).await?;
+            map.insert(ticker.clone(), balance);
+        }
+        Ok(())
+    }
+
+    /// Adds every ERC-20 token activated on this EVM platform now to the balance map of each entry, when the method
+    /// was asked for the platform ticker (CRD ch.49 R49.32 item 1). Any other coin leaves the entries as they are: a
+    /// token ticker answers its own token only, and a TRON platform already holds its tokens.
+    async fn add_tokens_to_platform_entries(&self, entries: &mut [HDAddressBalance]) -> BalanceResult<()> {
+        if !self.is_evm_platform_coin() {
+            return Ok(());
+        }
+        let tokens: Vec<_> = self.get_erc20_tokens_infos().into_iter().collect();
         if tokens.is_empty() {
             return Ok(());
         }
-        for account in report.accounts.iter_mut() {
-            for address in account.addresses.iter_mut() {
-                let owner = super::addr_from_str(&address.address).map_to_mm(BalanceError::Internal)?;
-                for (ticker, info) in tokens.iter() {
-                    let balance = self.erc20_balance_of(info, owner).await?;
-                    address.balance.insert(ticker.clone(), balance);
-                }
-            }
-            account.total_balance = crate::coin_balance::sum_hd_address_balances(self.ticker(), &account.addresses);
+        for entry in entries.iter_mut() {
+            let address = super::addr_from_str(&entry.address).map_to_mm(BalanceError::Internal)?;
+            self.add_tokens_to_hd_balance_map(&tokens, &address, &mut entry.balance)
+                .await?;
         }
         Ok(())
+    }
+
+    /// The balance map of an address known to hold nothing: zero for each ticker [`Self::hd_balance_map`] reports.
+    fn hd_empty_balance_map(&self) -> CoinBalanceMap {
+        let mut map = coin_balance_map_for_ticker(self.ticker(), CoinBalance::default());
+        if self.is_tron_platform_coin() {
+            for ticker in self.get_erc20_tokens_infos().into_keys() {
+                map.insert(ticker, CoinBalance::default());
+            }
+        }
+        map
+    }
+
+    /// Narrows a balance map of an HD method's answer to this coin's own ticker when the method was asked for a
+    /// TRC20 ticker, as for an ERC-20 ticker (CRD ch.21 status note of 2026-11-19, ch.49 R49.32). The platform's
+    /// wallet serves the method ([`Self::hd_serving_coin`]) and reports the platform and every enabled token; a
+    /// TRC20 ticker answers that token only. A map asked for the TRX ticker is left whole.
+    fn keep_own_ticker_if_trc20(&self, map: &mut CoinBalanceMap) {
+        if matches!(self.coin_type, EthCoinType::Trc20 { .. }) {
+            let ticker = self.ticker();
+            map.retain(|reported, _| reported == ticker);
+        }
+    }
+
+    /// The token this coin is when it is an ERC-20 token: the HD methods asked of it answer that token only.
+    fn erc20_ticker_info(&self) -> Option<Erc20TokenInfo> {
+        match self.coin_type {
+            EthCoinType::Erc20 { .. } => self.erc20_token_info(),
+            _ => None,
+        }
+    }
+
+    /// Replaces the balance map of each entry of an HD method's answer with this token's own balance when the method
+    /// was asked for an ERC-20 ticker (CRD ch.49 R49.32, last paragraph). The platform's wallet serves the method
+    /// and reports the platform ticker; an ERC-20 ticker answers its `balanceOf` only, and leaves any other coin's
+    /// answer as it is.
+    async fn narrow_to_erc20_ticker(&self, entries: &mut [HDAddressBalance]) -> BalanceResult<()> {
+        let Some(info) = self.erc20_ticker_info() else {
+            return Ok(());
+        };
+        for entry in entries.iter_mut() {
+            let address = super::addr_from_str(&entry.address).map_to_mm(BalanceError::Internal)?;
+            let balance = self.erc20_balance_of(&info, address).await?;
+            entry.balance = coin_balance_map_for_ticker(self.ticker(), balance);
+        }
+        Ok(())
+    }
+
+    /// The coin whose HD wallet serves the HD RPC methods asked of this coin: the platform for a token (a token
+    /// coin carries the enabled address only, CRD ch.21 R21.10B.4, ch.49 R49.34), this coin otherwise.
+    ///
+    /// The token's own look-up of its platform finds a passive platform (CRD ch.43 D43.1F.3 (b)).
+    ///
+    /// # Errors
+    ///
+    /// The text of why the platform of a token cannot be found.
+    pub(crate) async fn hd_serving_coin(&self) -> Result<EthCoin, String> {
+        let (EthCoinType::Trc20 { platform, .. } | EthCoinType::Erc20 { platform, .. }) = &self.coin_type else {
+            return Ok(self.clone());
+        };
+        let ctx = MmArc::from_weak(&self.ctx).ok_or_else(|| "MM context has been dropped".to_owned())?;
+        match lp_coinfind_registered(&ctx, platform).await? {
+            Some(MmCoinEnum::EthCoin(platform_coin)) => Ok(platform_coin),
+            _ => Err(format!(
+                "The platform coin {platform} of {} is not active",
+                self.ticker()
+            )),
+        }
     }
 
     /// The HD wallet report of one ERC-20 token over the known addresses of this platform coin's HD wallet:
@@ -715,12 +1263,15 @@ impl EthCoin {
                     .derive_address(account, Bip44Chain::External, address_id)
                     .mm_err(Into::into)?;
                 let balance = self.erc20_balance_of(info, hd_address.address).await?;
-                addresses.push(HDAddressBalance {
-                    address: checksum_address(&format!("{:#x}", hd_address.address)),
-                    derivation_path: RpcDerivationPath(hd_address.derivation_path),
-                    chain: Bip44Chain::External,
-                    balance: coin_balance_map_for_ticker(token_ticker, balance),
-                });
+                addresses.push(
+                    self.hd_address_balance(
+                        &hd_address.address,
+                        hd_address.derivation_path,
+                        Bip44Chain::External,
+                        coin_balance_map_for_ticker(token_ticker, balance),
+                    )
+                    .await,
+                );
             }
             report.accounts.push(HDAccountBalance {
                 account_index: account.account_id,

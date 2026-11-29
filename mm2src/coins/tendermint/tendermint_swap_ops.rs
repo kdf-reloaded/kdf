@@ -66,6 +66,9 @@ impl TendermintCoin {
         fee_addr: &[u8],
         uuid: &[u8],
     ) -> TransactionFut {
+        if let Some(refusal) = self.signing_refusal() {
+            return Box::new(futures01::future::err(refusal));
+        }
         let memo = try_tx_fus!(Uuid::from_slice(uuid)).to_string();
         let from_address = self.account_id.clone();
 
@@ -169,6 +172,9 @@ impl TendermintCoin {
         denom: Denom,
         decimals: u8,
     ) -> TransactionFut {
+        if let Some(refusal) = self.signing_refusal() {
+            return Box::new(futures01::future::err(refusal));
+        }
         let pubkey_hash = dhash160(other_pub);
         let to = try_tx_fus!(AccountId::new(
             &self.protocol_info.account_prefix,
@@ -220,6 +226,9 @@ impl TendermintCoin {
 
     /// Claim an HTLC (shared helper for maker-spends-taker and taker-spends-maker).
     pub(super) fn spend_htlc(&self, payment_tx: &[u8], secret: &[u8], secret_hash: &[u8]) -> TransactionFut {
+        if let Some(refusal) = self.signing_refusal() {
+            return Box::new(futures01::future::err(refusal));
+        }
         let tx = try_tx_fus!(cosmrs::Tx::from_bytes(payment_tx));
         let msg = try_tx_fus!(tx.body.messages.first().ok_or("Tx body couldn't be read."));
 
@@ -740,6 +749,12 @@ impl SwapOps for TendermintCoin {
         _htlc_privkey: &[u8],
         _swap_contract_address: &Option<BytesJson>,
     ) -> TransactionFut {
+        // A watch-only coin names the refusal of CRD ch.36 R36.14.17 before the auto-refund answer.
+        if self.activation_policy.watch_only_ledger_flag().is_some() {
+            return Box::new(futures01::future::err(TransactionErr::Plain(
+                crate::PrivKeyNotAllowed::WatchOnlyCoin.to_string(),
+            )));
+        }
         // IRIS/Nucleus HTLCs auto-refund on chain expiry; no broadcast needed.
         Box::new(futures01::future::err(TransactionErr::Plain(
             "Tendermint HTLCs auto-refund on chain; no broadcast required.".into(),
@@ -755,6 +770,12 @@ impl SwapOps for TendermintCoin {
         _htlc_privkey: &[u8],
         _swap_contract_address: &Option<BytesJson>,
     ) -> TransactionFut {
+        // A watch-only coin names the refusal of CRD ch.36 R36.14.17 before the auto-refund answer.
+        if self.activation_policy.watch_only_ledger_flag().is_some() {
+            return Box::new(futures01::future::err(TransactionErr::Plain(
+                crate::PrivKeyNotAllowed::WatchOnlyCoin.to_string(),
+            )));
+        }
         Box::new(futures01::future::err(TransactionErr::Plain(
             "Tendermint HTLCs auto-refund on chain; no broadcast required.".into(),
         )))
@@ -862,24 +883,41 @@ impl SwapOps for TendermintCoin {
             .map_err(|e| e.to_string())
     }
 
-    fn extract_secret(&self, _secret_hash: &[u8], spend_tx: &[u8]) -> Result<Vec<u8>, String> {
+    /// CRD ch.51 §51.6E R91: every message of the transaction is examined; the first claim message whose
+    /// secret passes the secret-hash rule gives the secret.
+    fn extract_secret(&self, secret_hash: &[u8], spend_tx: &[u8]) -> Result<Vec<u8>, String> {
         let tx = try_s!(cosmrs::Tx::from_bytes(spend_tx));
-        let msg = try_s!(tx.body.messages.first().ok_or("Tx body couldn't be read."));
-
         let htlc_type = try_s!(HtlcType::from_str(&self.protocol_info.account_prefix));
-        let htlc_proto = try_s!(ClaimHtlcProto::decode(htlc_type, msg.value.as_slice()));
-        let htlc = try_s!(ClaimHtlcMsg::try_from(htlc_proto));
 
-        // CRD ch.18 R18.11.14: the secret of a claim is exactly 32 bytes.
-        let secret = hex::decode(htlc.secret()).map_err(|e| format!("{}", e))?;
-        if secret.len() != SECRET_LEN {
-            return Err(format!(
-                "Invalid secret length: {} bytes, expected {}",
-                secret.len(),
-                SECRET_LEN
-            ));
+        let mut refusal = String::new();
+        for msg in &tx.body.messages {
+            let Ok(htlc_proto) = ClaimHtlcProto::decode(htlc_type, msg.value.as_slice()) else {
+                continue;
+            };
+            let Ok(htlc) = ClaimHtlcMsg::try_from(htlc_proto) else {
+                continue;
+            };
+            // CRD ch.18 R18.11.14: the secret of a claim is exactly 32 bytes.
+            let Ok(secret) = hex::decode(htlc.secret()) else {
+                continue;
+            };
+            if secret.len() != SECRET_LEN {
+                refusal = format!(
+                    " Invalid secret length: {} bytes, expected {}.",
+                    secret.len(),
+                    SECRET_LEN
+                );
+                continue;
+            }
+            if crypto::secret_hash_algo::secret_matches_hash(&secret, secret_hash)? {
+                return Ok(secret);
+            }
         }
-        Ok(secret)
+        Err(format!(
+            "None of the {} messages of the spend transaction is a claim with the secret of the swap.{}",
+            tx.body.messages.len(),
+            refusal
+        ))
     }
 
     fn negotiate_swap_contract_addr(

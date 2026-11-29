@@ -235,6 +235,60 @@ method still use your computer's resolver, whatever `dns_resolver` says.
 > `"system"` does. No single value reproduces that mix. See
 > [GLEEC compatibility](GLEEC_COMPATIBILITY.md).
 
+### Clock Check
+
+Swaps rely on your computer's clock for their lock times and deadlines. The node therefore asks
+NTP time servers for the time, at start and while it runs, and takes the median of their answers,
+so one wrong server is outvoted.
+
+| `ntp_servers` | The node asks |
+|---|---|
+| absent or `null` (the default) | `0.pool.ntp.org`, `1.pool.ntp.org`, `2.pool.ntp.org` and `3.pool.ntp.org` |
+| `[]` | no server: the clock check is off |
+| an array of up to 8 servers | only those servers, all at once |
+
+A server is a hostname or an IP address, with an optional port (123 by default); an IPv6 address
+with a port goes in brackets:
+
+```json
+{
+  "ntp_servers": ["time.example.com", "192.0.2.123:123", "[2001:db8::123]:123"],
+  "ntp_required": false,
+  ...
+}
+```
+
+Any other value (a single string instead of an array, an empty entry, a port outside 1 to 65535,
+more than 8 entries) stops the node at start with an error naming the key. Hostnames are looked
+up through the resolver `dns_resolver` chooses.
+
+**The limit is 10 seconds.** It is fixed, not a setting.
+- *At start,* a clock more than 10 seconds off stops the node with an error that says by how much
+  the clock is ahead or behind. Swaps that were in progress are not resumed until the node starts
+  with a correct clock, and their deadlines keep running, so this is urgent: set the computer's
+  clock right, for example by turning on its automatic time synchronization, and start the node
+  again.
+- *While the node runs,* it checks again every hour, and at once after the computer slept or its
+  clock was set. A clock more than 10 seconds off logs an error and refuses new orders (`buy`,
+  `sell`, `setprice`, the market-maker bot) and the start of new swaps until the clock is right
+  again; it then checks every 5 minutes. Swaps that are already running, refunds, withdrawals
+  and order cancellation always go on. Maker orders stay on the book, but a match is not started
+  while new swaps are refused.
+
+**When no server answers** (a firewall that blocks UDP port 123, no network at start), the node
+logs a warning and goes on without a checked clock. With `"ntp_required": true` it treats that like
+a clock that is off: it does not start (and swaps in progress wait), and while running it refuses new
+orders and swaps until a server answers again.
+
+**What the check tells the servers.** Each check sends one small UDP packet to each server. With
+the default list, the public NTP pool learns your node's IP address and that it is running: at start,
+about once an hour, after each pause or clock jump, and every 5 minutes while new swaps are refused.
+
+**Browser builds** cannot send these queries, so the check is off there whatever the settings say.
+
+> **Compatibility:** a KDF Reloaded addition. Nothing changes on the wire. `"ntp_servers": []`
+> turns it off. See [GLEEC compatibility](GLEEC_COMPATIBILITY.md).
+
 ### Price Service
 
 On a native build, when a swap of the node ends successfully, the node stores the USD prices of its two coins
@@ -337,6 +391,39 @@ count. The remedy is the same in both cases: remove the servers that follow the 
 the coin's list, or activate the coin with servers that agree. The checks are on by default and the
 top-level `MM2.json` boolean `electrum_tip_checks` set to `false` turns them off.
 
+### Swap evidence from one host
+
+Before a swap refunds, or uses the swap's secret, the chain reads it rests on must agree between two
+hosts of the coin's node list, or come from the one node named in the activation field
+`swap_evidence_node`. A coin whose configured list names exactly one host trusts that host by
+default, as if `swap_evidence_node` named it: its activation answer carries
+`"swap_evidence_single_host": true`, and the node logs one warning naming the coin. The list as
+configured counts, not the hosts that answer, so a coin listed with two or more hosts stays under
+the two-host rule while one of them does not answer. The top-level `MM2.json` boolean
+`swap_evidence_allow_single_host` set to `false` turns this off: such a coin then starts no swap
+until a second host is listed or `swap_evidence_node` is set. The setting covers the bchd servers of
+an SLP token's platform as well: a BCH platform whose `bchd_urls` name exactly one host trusts it
+for the token's reads, its activation answer carries `"swap_evidence_single_bchd_host": true`, and
+one warning names the platform. This is a Reloaded addition; the row in
+[GLEEC_COMPATIBILITY](GLEEC_COMPATIBILITY.md) describes it.
+
+### Swap evidence readiness
+
+Before a swap starts, the node checks that both coins can give the agreed chain reads the swap will need (see
+"Swap evidence from one host" above). A host that has not answered within the last minute is asked again, up to a
+number of attempts in a row, each with a time limit. A maker's orders with a coin are paused only once a host the coin
+needs has failed every attempt, and stay paused until that host answers again; a swap start is declined while further attempts are pending. The node logs one line
+per silent host, naming only `host[:port]` and the platform, with the number of coins affected, and one line when it
+answers again. Three top-level `MM2.json` keys tune this; absent or `null` means the default:
+
+| Key | Value | Default |
+|---|---|---|
+| `swap_evidence_probe_attempts` | whole number, at least 1 | `3` |
+| `swap_evidence_probe_timeout_s` | number of seconds above 0, the limit of one attempt | `5` |
+| `swap_evidence_host_log_interval_s` | whole number of seconds, at least 0: how often a silent host's line repeats while nothing changes | `3600` |
+
+An invalid value stops the start with an error naming the key. This is a Reloaded addition.
+
 ### Electrum Servers over TLS
 
 An Electrum server entry with `"protocol": "SSL"` is reached over TLS. The entry sits in the
@@ -410,6 +497,72 @@ never looks enforced. The coin's other servers are used.
 
 Read more: CRD chapter 38, R38.6.4m (what is checked, with and without the flag) and R38.6.4n (the
 pin).
+
+### TRON node list and API key
+
+The node list of a TRON activation request names the TRON full-node HTTP API endpoints. The mmrpc 2.0
+methods (`enable_eth_with_tokens`, `task::enable_eth::init`) read it from `nodes`, as the EVM
+family does: each entry is an object with `url`, an optional `komodo_proxy` (read, and, as on the
+EVM route, requests are not signed with it) and an optional `headers` object of request headers
+for that node only. The legacy `enable` and `electrum` methods read it from `urls`, where each
+entry takes one of two forms:
+
+- a plain URL string, `"https://api.trongrid.io"`;
+- an object with the URL and request headers for that node only,
+  `{"url": "https://tron.example.org", "headers": {"X-Provider-Key": "value"}}`.
+
+The two forms can be mixed in one `urls` list. On the mmrpc route an empty or absent `nodes` list is
+refused with `AtLeastOneNodeRequired`, and a URL that does not parse or has a scheme other than
+`http` or `https` with `InvalidPayload`, before any node is contacted. `tron_api_key` and the
+`headers` rules below apply to the entries of both lists. A header name must be a valid HTTP header name and a value a
+valid HTTP header value; an invalid entry refuses the activation with an error that does not repeat
+the header. A key in the object other than `url` and `headers` is refused too, so a misspelled
+`headers` is not silently dropped.
+
+The optional top-level `MM2.json` string `tron_api_key` is sent as the `TRON-PRO-API-KEY` header
+to TronGrid only: the hosts `api.trongrid.io`, `nile.trongrid.io` and `api.shasta.trongrid.io`,
+matched exactly (letter case ignored), and only over HTTPS. A TronGrid host given as `http://` gets
+no key; the headers of its own entry are still sent, as configured. The key is never sent to another
+host of the same list, so a list can mix TronGrid with other providers. A header of the same name on a node's own entry wins over
+`tron_api_key` for that node.
+
+The key also decides whether a TRON coin has a transaction history. With `tx_history: true` in the
+activation request, the history runs only when the node list has a TronGrid host over HTTPS that
+carries the `TRON-PRO-API-KEY` header (from its own entry or from `tron_api_key`). The account
+listings the history reads are asked of such nodes only, never of another node of the list. Without
+a key `my_tx_history` answers as before: an empty list from the legacy method and `NotSupportedFor`
+from the versioned one. A pass asks two listings per known address about once a minute, which counts
+against the provider's request quota of the key.
+
+Header values and `tron_api_key` are secrets. No log line, error text, RPC answer or debug output
+shows them, they go to no other host, and no peer sees them. A request is not redirected: a node
+that answers with a redirect counts as failed, so the headers never reach another host. A URL that
+carries a key in its path is shown host-only everywhere. A key in the query string works: the
+endpoint path is appended to the path of the URL and the query stays at the end, so
+`https://h/x?key=1` is asked as `https://h/x/wallet/getaccount?key=1` (a fragment is dropped, and a trailing slash on the URL is ignored). A
+`headers` entry is the other way to send a key.
+
+The node list is put into a random order once, when the coin is activated, and only `http://` and
+`https://` URLs are accepted.
+
+The node that answers a request is tried first by the next one; a node that fails, answers with a
+status outside 2xx, with something that is not the expected JSON, or does not answer within 10
+seconds is skipped for that request. Several requests of one coin can run at the same time.
+
+In a mainnet test with the keyless public TronGrid endpoint, some requests were answered with HTTP
+429 (too many requests). Such an answer counts as a failed node, like any status outside 2xx: the
+next node of the list is asked, and when every node refuses, the method returns the error; KDF
+does not wait and try again. In the test, a broadcast refused this way sent nothing, and repeating
+the request later succeeded. For regular use, set `tron_api_key` (it is sent with the wallet
+requests, such as balance, withdraw and broadcast, as well as with the history requests) or use
+your own full node.
+
+> **Compatibility:** Komodo DeFi Framework and GLEEC KDF ignore the object form, the `headers` member
+> of a `nodes` entry and `tron_api_key`; a client written for them never sends any of them. GLEEC KDF
+> activates TRON only through the mmrpc 2.0 methods, so a client written for it never uses `urls`.
+> See [GLEEC compatibility](GLEEC_COMPATIBILITY.md).
+
+Read more: CRD chapter 21, §21.4 (status note of 2026-11-17) and §21.9 (R-N3 to R-N9), R21.10B.2.
 
 ## Adding a New Network
 

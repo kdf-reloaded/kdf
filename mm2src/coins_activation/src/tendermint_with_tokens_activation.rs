@@ -10,8 +10,10 @@
 //! This module covers the software-key activation paths: the single-address
 //! ("Iguana") path, where the generic activator passes a secp256k1 private
 //! key, and the HD path, where the key is derived from the seed at the coin's
-//! `derivation_path` and `path_to_address` (R36.1.2). Ledger / external signer
-//! policies (R36.1.3) are out of scope here.
+//! `derivation_path` and `path_to_address` (R36.1.2), and the public-key form of `activation_params` (R36.1.3
+//! form 1), which activates a watch-only coin (R36.14.16 -- R36.14.18), and the WalletConnect forms of
+//! `activation_params` (R36.1.3 forms 2 and 3), which activate a coin the paired wallet signs for (R36.14.13 --
+//! R36.14.15).
 
 use crate::platform_coin_with_tokens::*;
 use crate::prelude::*;
@@ -21,9 +23,13 @@ use async_trait::async_trait;
 use coins::hd_pubkey::HDXPubExtractor;
 use coins::my_tx_history_v2::TxHistoryStorage;
 use coins::rpc_command::get_my_address::PathToAddress;
+use coins::swap_evidence::{swap_evidence_policy_from, SwapEvidenceNodeNotInList};
 use coins::tendermint::{tendermint_coin_from_conf_and_request, tendermint_coin_from_conf_and_request_with_global_hd,
-                        RpcNode, TendermintCoin, TendermintInitError, TendermintToken, TendermintTokenInitError};
-use coins::{CoinBalance, MarketCoinOps, MmCoinEnum};
+                        tendermint_coin_from_conf_and_request_with_public_key,
+                        tendermint_coin_from_conf_and_request_with_wallet_connect, RpcNode, TendermintCoin,
+                        TendermintInitError, TendermintInitErrorKind, TendermintPublicKey, TendermintToken,
+                        TendermintTokenInitError};
+use coins::{CoinBalance, MarketCoinOps, MmCoinEnum, PrivKeyActivationPolicy};
 use common::mm_number::BigDecimal;
 use common::Future01CompatExt;
 use crypto::{CryptoCtx, KeyPairPolicy};
@@ -31,6 +37,7 @@ use futures::future::{abortable, AbortHandle};
 use mm2_core::mm_ctx::MmArc;
 use mm2_err_handle::prelude::*;
 use mm2_metrics::MetricsArc;
+use serde::{Deserialize as _, Deserializer};
 use serde_derive::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use std::collections::{HashMap, HashSet};
@@ -41,15 +48,18 @@ impl TokenOf for TendermintToken {
 
 fn default_get_balances() -> bool { true }
 
-/// `enable_tendermint_with_assets` request parameters (R36.1.2). The
-/// software-key subset: `path_to_address` selects the activated address under
-/// an HD login and has no effect under an iguana login. A non-null
-/// `activation_params` (R36.1.3) is rejected, see
-/// [`reject_unsupported_activation_params`].
+/// `enable_tendermint_with_assets` request parameters (R36.1.2). `path_to_address` selects the activated
+/// address under an HD login and has no effect under an iguana login. `activation_params` (R36.1.3) is parsed at
+/// request level, so a malformed one is a request-parse failure; the public-key form activates a watch-only coin
+/// and the WalletConnect forms a coin the paired wallet signs for.
 ///
 /// The public docs list `required_confirmations` (default 3), `requires_notarization` and `priv_key_policy` for
-/// this method. The reference ignores all three for Tendermint, since the docs do not state an observable effect,
-/// Reloaded does the same: they are not declared here and so are ignored (CRD ch.36 R36.1.2).
+/// this method. The reference ignores all three for Tendermint, since the docs do not state an observable effect.
+/// Reloaded does the same for the first two: they are not declared here and so are ignored (CRD ch.36 R36.1.2).
+/// `priv_key_policy` is declared: an absent value or `ContextPrivKey` activates as before, a hardware value is
+/// refused, see [`reject_hardware_policy`] (CRD ch.36 §36.7, status note of 2026-11-15). `IguanaPrivKey` under an
+/// HD login activates with the single internal key of the context and ignores `path_to_address` (Reloaded-original,
+/// CRD ch.36 §36.7, status note of 2026-11-17).
 #[derive(Clone, Deserialize)]
 pub struct TendermintActivationParams {
     nodes: Vec<RpcNode>,
@@ -59,29 +69,125 @@ pub struct TendermintActivationParams {
     tx_history: bool,
     #[serde(default = "default_get_balances")]
     get_balances: bool,
-    // Kept raw: it matters under an HD login only, where a value that does not parse is a platform-coin creation
-    // error (CRD ch.36 R36.1.4 step 3); under an iguana login it is ignored whatever it holds.
+    // Kept raw: it matters under an HD login without `IguanaPrivKey` only, where a value that does not parse is a
+    // platform-coin creation error (CRD ch.36 R36.1.4 step 3); under an iguana login it is ignored whatever it holds.
     #[serde(default)]
     path_to_address: Option<Json>,
+    #[serde(default, deserialize_with = "deserialize_activation_params")]
+    activation_params: Option<ActivationParamsForm>,
     #[serde(default)]
-    activation_params: Option<Json>,
+    priv_key_policy: Option<PrivKeyActivationPolicy>,
+    /// The node whose answer a swap-evidence read takes alone (CRD ch.51 R100 item 2); it must be one of `nodes`.
+    #[serde(default)]
+    swap_evidence_node: Option<String>,
 }
 
-/// Rejects a request that asks for a signing policy this build does not provide (CRD ch.36 §36.7, interim
-/// divergence).
-///
-/// The reference honors the three forms of `activation_params` (R36.1.3). Reloaded implements none of them yet
-/// and refuses the request instead of activating with the local context key, so that a caller who asked for a
-/// device-backed or watch-only activation never gets a hot-key one. The discriminant is the one the reference
-/// uses for an unsupported signing context. Remove when R36.1.3 is implemented.
-fn reject_unsupported_activation_params(
+/// The parsed `activation_params` of a request (CRD ch.36 R36.1.3).
+#[derive(Clone, Debug, PartialEq)]
+enum ActivationParamsForm {
+    /// Form 1: a public key and the Ledger flag; the coin activates watch-only.
+    PublicKey {
+        public_key: TendermintPublicKey,
+        is_ledger_connection: bool,
+    },
+    /// Forms 2 and 3: a WalletConnect session topic. Form 3 is treated exactly as form 2 (CRD ch.36 R36.1.3).
+    WalletConnect { session_topic: String },
+}
+
+/// The `pubkey` object of form 1: `{"type": "secp256k1" | "ed25519", "value": [<integer 0..255>, ...]}`.
+#[derive(Deserialize)]
+#[serde(tag = "type", content = "value")]
+enum PubkeyJson {
+    #[serde(rename = "secp256k1")]
+    Secp256k1(Vec<u8>),
+    #[serde(rename = "ed25519")]
+    Ed25519(Vec<u8>),
+}
+
+#[derive(Deserialize)]
+struct WithPubkeyParams {
+    pubkey: PubkeyJson,
+    is_ledger_connection: bool,
+}
+
+#[derive(Deserialize)]
+struct WalletConnectParams {
+    session_topic: String,
+}
+
+/// Parses `activation_params` (CRD ch.36 R36.1.3). Any shape other than the three forms, a key type other than the
+/// two listed, a `value` that is not an array of byte integers and a key of invalid length are a parse failure.
+fn parse_activation_params(value: &Json) -> Result<ActivationParamsForm, String> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| "`activation_params` must be an object".to_owned())?;
+    // Form 3, the shape of the public docs' example.
+    if let Some(policy) = object.get("priv_key_policy") {
+        return match (policy["type"].as_str(), policy["data"].as_str()) {
+            (Some("WalletConnect"), Some(session_topic)) => Ok(ActivationParamsForm::WalletConnect {
+                session_topic: session_topic.to_owned(),
+            }),
+            _ => Err(
+                "`activation_params.priv_key_policy` must be {\"type\": \"WalletConnect\", \"data\": <topic>}"
+                    .to_owned(),
+            ),
+        };
+    }
+    let params = object
+        .get("params")
+        .ok_or_else(|| "`activation_params.params` is missing".to_owned())?;
+    match object.get("type").and_then(Json::as_str) {
+        Some("WithPubkey") => {
+            let params: WithPubkeyParams =
+                serde_json::from_value(params.clone()).map_err(|e| format!("Invalid `WithPubkey` params: {e}"))?;
+            let public_key = match params.pubkey {
+                PubkeyJson::Secp256k1(bytes) => TendermintPublicKey::from_raw_secp256k1(&bytes),
+                PubkeyJson::Ed25519(bytes) => TendermintPublicKey::from_raw_ed25519(&bytes),
+            }
+            .ok_or_else(|| "The public key is not a valid key of its type".to_owned())?;
+            Ok(ActivationParamsForm::PublicKey {
+                public_key,
+                is_ledger_connection: params.is_ledger_connection,
+            })
+        },
+        Some("WalletConnect") => {
+            let params: WalletConnectParams =
+                serde_json::from_value(params.clone()).map_err(|e| format!("Invalid `WalletConnect` params: {e}"))?;
+            Ok(ActivationParamsForm::WalletConnect {
+                session_topic: params.session_topic,
+            })
+        },
+        _ => Err("`activation_params.type` must be `WithPubkey` or `WalletConnect`".to_owned()),
+    }
+}
+
+/// `null` and an absent member are no `activation_params`; anything else is parsed by [`parse_activation_params`].
+fn deserialize_activation_params<'de, D>(deserializer: D) -> Result<Option<ActivationParamsForm>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match Option::<Json>::deserialize(deserializer)? {
+        None | Some(Json::Null) => Ok(None),
+        Some(value) => parse_activation_params(&value)
+            .map(Some)
+            .map_err(<D::Error as serde::de::Error>::custom),
+    }
+}
+
+/// Refuses a hardware `priv_key_policy` before any network access: no Tendermint signing path serves a hardware
+/// key yet, and activating with the local key instead would hand a caller a hot-key coin they did not ask for.
+/// An absent value, `ContextPrivKey` and `IguanaPrivKey` are not refused (CRD ch.36 §36.7, status note of
+/// 2026-11-15).
+fn reject_hardware_policy(
     ticker: &str,
-    activation_params: &Option<Json>,
-) -> Result<(), MmError<TendermintActivationError>> {
-    match activation_params {
-        Some(params) if !params.is_null() => MmError::err(TendermintActivationError::PlatformCoinCreationError {
+    priv_key_policy: &Option<PrivKeyActivationPolicy>,
+) -> Result<(), MmError<TendermintInitError>> {
+    match priv_key_policy {
+        Some(policy @ PrivKeyActivationPolicy::Trezor) => MmError::err(TendermintInitError {
             ticker: ticker.to_owned(),
-            error: "The `activation_params` signing policies are not supported yet".to_owned(),
+            kind: TendermintInitErrorKind::HardwarePolicyNotSupported {
+                policy: format!("{policy:?}"),
+            },
         }),
         _ => Ok(()),
     }
@@ -206,9 +312,7 @@ impl TokenAsMmCoinInitializer for TendermintTokenInitializer {
             tokens.push(token);
         }
 
-        for token in tokens.iter() {
-            self.platform_coin.register_token_info(token);
-        }
+        // The platform's token record is written at registration, not here (CRD ch.43 D43.1F.2 (b)).
         Ok(tokens.into_iter().map(Into::into).collect())
     }
 }
@@ -244,6 +348,9 @@ pub struct TendermintActivationResult {
     tokens_balances: Option<HashMap<String, CoinBalance>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tokens_tickers: Option<HashSet<String>>,
+    /// Present and `true` only when the swap evidence was relaxed to a single host (`swap_evidence_allow_single_host`).
+    #[serde(skip_serializing_if = "coins::swap_evidence::is_false")]
+    swap_evidence_single_host: bool,
 }
 
 impl GetPlatformBalance for TendermintActivationResult {
@@ -261,7 +368,12 @@ impl CurrentBlock for TendermintActivationResult {
 
 #[derive(Debug)]
 pub enum TendermintActivationError {
-    PlatformCoinCreationError { ticker: String, error: String },
+    PlatformCoinCreationError {
+        ticker: String,
+        error: String,
+    },
+    /// A `swap_evidence_node` outside the request's `nodes` (CRD ch.51 R100 item 2).
+    SwapEvidenceNodeNotInList(SwapEvidenceNodeNotInList),
     UnexpectedDerivationMethod(String),
     Internal(String),
 }
@@ -271,6 +383,9 @@ impl From<TendermintActivationError> for EnablePlatformCoinWithTokensError {
         match err {
             TendermintActivationError::PlatformCoinCreationError { ticker, error } => {
                 EnablePlatformCoinWithTokensError::PlatformCoinCreationError { ticker, error }
+            },
+            TendermintActivationError::SwapEvidenceNodeNotInList(error) => {
+                EnablePlatformCoinWithTokensError::SwapEvidenceNodeNotInList(error)
             },
             TendermintActivationError::UnexpectedDerivationMethod(e) => {
                 EnablePlatformCoinWithTokensError::UnexpectedDerivationMethod(e)
@@ -293,6 +408,104 @@ impl From<TendermintInitError> for TendermintActivationError {
     }
 }
 
+/// Builds the platform coin of a Tendermint activation under the request's signing form.
+async fn build_platform_coin(
+    ctx: MmArc,
+    ticker: String,
+    platform_conf: Json,
+    activation_request: TendermintActivationParams,
+    priv_key: &[u8],
+) -> Result<TendermintCoin, MmError<TendermintActivationError>> {
+    // A public key activates a watch-only coin: nothing is derived from the login, and no node is contacted
+    // here (CRD ch.36 R36.14.16).
+    if let Some(ActivationParamsForm::PublicKey {
+        public_key,
+        is_ledger_connection,
+    }) = &activation_request.activation_params
+    {
+        return tendermint_coin_from_conf_and_request_with_public_key(
+            &ctx,
+            ticker,
+            &platform_conf,
+            activation_request.nodes,
+            *public_key,
+            *is_ledger_connection,
+            activation_request.get_balances,
+        )
+        .await
+        .mm_err(TendermintActivationError::from);
+    }
+
+    // A WalletConnect session: the account, its key and the Ledger flag are read from the session, the node's
+    // own login plays no part (CRD ch.36 R36.1.3 forms 2 and 3, R36.14.13, R36.14.14).
+    if let Some(ActivationParamsForm::WalletConnect { session_topic }) = &activation_request.activation_params {
+        return tendermint_coin_from_conf_and_request_with_wallet_connect(
+            &ctx,
+            ticker,
+            &platform_conf,
+            activation_request.nodes,
+            session_topic,
+            activation_request.get_balances,
+        )
+        .await
+        .mm_err(TendermintActivationError::from);
+    }
+
+    let crypto_ctx = CryptoCtx::from_ctx(&ctx).mm_err(|e| TendermintActivationError::Internal(e.to_string()))?;
+    let coin = match crypto_ctx.key_pair_policy() {
+        // An iguana login signs with the single key the generic activator passes.
+        KeyPairPolicy::Iguana => {
+            tendermint_coin_from_conf_and_request(
+                &ctx,
+                ticker,
+                &platform_conf,
+                activation_request.nodes,
+                priv_key,
+                activation_request.get_balances,
+            )
+            .await
+        },
+        // An HD login whose request asks for `IguanaPrivKey` signs with the single internal key of the context,
+        // the key the UTXO family takes for this case, and `path_to_address` plays no part (Reloaded-original,
+        // CRD ch.36 §36.7, status note of 2026-11-17). The `priv_key` the generic activator passes is the
+        // passphrase key of the legacy context under either login; it is not used for the HD login.
+        KeyPairPolicy::GlobalHDAccount(_)
+            if matches!(
+                activation_request.priv_key_policy,
+                Some(PrivKeyActivationPolicy::IguanaPrivKey)
+            ) =>
+        {
+            let internal_key = crypto_ctx.mm2_internal_privkey_secret();
+            tendermint_coin_from_conf_and_request(
+                &ctx,
+                ticker,
+                &platform_conf,
+                activation_request.nodes,
+                internal_key.as_slice(),
+                activation_request.get_balances,
+            )
+            .await
+        },
+        // An HD login signs with the key of the address at `path_to_address` under the coin's
+        // `derivation_path` (CRD ch.36 R36.1.2, R36.1.4 step 3).
+        KeyPairPolicy::GlobalHDAccount(global_hd) => {
+            let path_to_address = path_to_address_of(&ticker, &activation_request.path_to_address)?;
+            tendermint_coin_from_conf_and_request_with_global_hd(
+                &ctx,
+                ticker,
+                &platform_conf,
+                activation_request.nodes,
+                global_hd,
+                &path_to_address,
+                activation_request.get_balances,
+            )
+            .await
+        },
+    }
+    .mm_err(TendermintActivationError::from)?;
+    Ok(coin)
+}
+
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl PlatformWithTokensActivationOps for TendermintCoin {
@@ -309,41 +522,35 @@ impl PlatformWithTokensActivationOps for TendermintCoin {
         _protocol_conf: Self::PlatformProtocolInfo,
         priv_key: &[u8],
     ) -> Result<Self, MmError<Self::ActivationError>> {
-        reject_unsupported_activation_params(&ticker, &activation_request.activation_params)?;
+        reject_hardware_policy(&ticker, &activation_request.priv_key_policy).mm_err(TendermintActivationError::from)?;
 
-        let crypto_ctx = CryptoCtx::from_ctx(&ctx).mm_err(|e| TendermintActivationError::Internal(e.to_string()))?;
-        let coin = match crypto_ctx.key_pair_policy() {
-            // An iguana login signs with the single key the generic activator passes.
-            KeyPairPolicy::Iguana => {
-                tendermint_coin_from_conf_and_request(
-                    &ctx,
-                    ticker,
-                    &platform_conf,
-                    activation_request.nodes,
-                    priv_key,
-                    activation_request.get_balances,
-                )
-                .await
-            },
-            // An HD login signs with the key of the address at `path_to_address` under the coin's
-            // `derivation_path` (CRD ch.36 R36.1.2, R36.1.4 step 3).
-            KeyPairPolicy::GlobalHDAccount(global_hd) => {
-                let path_to_address = path_to_address_of(&ticker, &activation_request.path_to_address)?;
-                tendermint_coin_from_conf_and_request_with_global_hd(
-                    &ctx,
-                    ticker,
-                    &platform_conf,
-                    activation_request.nodes,
-                    global_hd,
-                    &path_to_address,
-                    activation_request.get_balances,
-                )
-                .await
-            },
-        }
-        .mm_err(TendermintActivationError::from)?;
+        // The policy is validated before any node is contacted and stored on the built coin (CRD ch.51 R100).
+        let urls: Vec<String> = activation_request
+            .nodes
+            .iter()
+            .map(|node| node.url().to_owned())
+            .collect();
+        let swap_evidence = swap_evidence_policy_from(&ticker, activation_request.swap_evidence_node.as_deref(), &urls)
+            .map_err(|e| MmError::new(TendermintActivationError::SwapEvidenceNodeNotInList(e)))?;
+        let swap_evidence = coins::swap_evidence::apply_single_host(
+            &ctx,
+            &ticker,
+            swap_evidence,
+            activation_request.swap_evidence_node.as_deref(),
+            &urls,
+        );
+        let coin = build_platform_coin(ctx, ticker, platform_conf, activation_request, priv_key).await?;
+        coin.set_swap_evidence_policy(swap_evidence);
         Ok(coin)
     }
+
+    fn record_token(&self, token: &MmCoinEnum) {
+        if let MmCoinEnum::TendermintToken(token) = token {
+            self.register_token_info(token);
+        }
+    }
+
+    fn forget_token_record(&self, ticker: &str) { self.remove_activated_token_info(ticker); }
 
     fn requested_token_tickers(activation_request: &Self::ActivationRequest) -> Vec<String> {
         activation_request
@@ -363,8 +570,8 @@ impl PlatformWithTokensActivationOps for TendermintCoin {
 
     async fn get_activation_result<XPubExtractor>(
         &self,
-        _ctx: &MmArc,
-        _activation_request: &Self::ActivationRequest,
+        ctx: &MmArc,
+        activation_request: &Self::ActivationRequest,
         _xpub_extractor: Option<&XPubExtractor>,
     ) -> Result<TendermintActivationResult, MmError<TendermintActivationError>>
     where
@@ -380,7 +587,9 @@ impl PlatformWithTokensActivationOps for TendermintCoin {
         };
         let current_block = self.current_block().compat().await.map_to_mm(creation_error)?;
 
-        let (balance, tokens_balances, tokens_tickers) = if self.activation_get_balances() {
+        // The request's `get_balances` shapes the answer (CRD ch.43 R43.1F.2); at a first activation it equals the
+        // flag the coin was built with.
+        let (balance, tokens_balances, tokens_tickers) = if activation_request.get_balances {
             let balance = self
                 .my_balance()
                 .compat()
@@ -396,6 +605,7 @@ impl PlatformWithTokensActivationOps for TendermintCoin {
         };
 
         Ok(TendermintActivationResult {
+            swap_evidence_single_host: coins::swap_evidence::single_host_relaxed(ctx, &ticker),
             ticker,
             address,
             current_block,
@@ -409,15 +619,30 @@ impl PlatformWithTokensActivationOps for TendermintCoin {
         &self,
         _ctx: mm2_core::mm_ctx::MmArc,
         _metrics: MetricsArc,
-        _storage: impl TxHistoryStorage + 'static,
+        storage: impl TxHistoryStorage + 'static,
         _initial_balance: BigDecimal,
     ) -> AbortHandle {
-        // Tendermint transaction-history background fetching is not yet wired in
-        // reloaded; return a detached no-op abort handle so the platform-with-
-        // tokens framework's `tx_history` path stays consistent with the other
-        // coins without spawning a fetch loop.
-        let (_fut, abort_handle) = abortable(futures::future::ready(()));
-        abort_handle
+        // CRD ch.36 R36.14.3: the platform coin's fetcher is the only writer of the history store. The
+        // browser build has no history store in this tree, so there the call starts nothing.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let ticker = self.ticker().to_owned();
+            let (fut, abort_handle) = abortable(coins::coin_work::carry_current_scope(
+                coins::tendermint::start_tendermint_history(self.clone(), storage),
+            ));
+            common::executor::spawn(async move {
+                if let Ok(Err(e)) = fut.await {
+                    common::log::info!("the Tendermint history fetcher stopped for {}, reason {}", ticker, e);
+                }
+            });
+            abort_handle
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = storage;
+            let (_fut, abort_handle) = abortable(futures::future::ready(()));
+            abort_handle
+        }
     }
 }
 
@@ -560,6 +785,7 @@ mod tests {
             unspendable: BigDecimal::from(0),
         });
         let result = TendermintActivationResult {
+            swap_evidence_single_host: false,
             ticker: "IRIS".to_owned(),
             address: "cosmos1abc".to_owned(),
             current_block: 99,
@@ -587,6 +813,7 @@ mod tests {
         let mut tickers = HashSet::new();
         tickers.insert("IRIS-IBC".to_owned());
         let result = TendermintActivationResult {
+            swap_evidence_single_host: false,
             ticker: "IRIS".to_owned(),
             address: "cosmos1abc".to_owned(),
             current_block: 1,

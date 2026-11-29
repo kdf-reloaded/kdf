@@ -22,11 +22,22 @@ cargo test -p coins --lib -- rpc_response_tests coin_protocol_capability::
 # The withdraw, QTUM, BCH and SLP tests of `coins`, offline (the CI row `withdraw-family`)
 cargo test -p coins --lib -- withdraw qtum bch slp
 
+# The Electrum client, pool and measurement tests and the QRC20 tests of `coins`, offline
+# (the CI row `electrum-qrc20`)
+cargo test -p coins --lib -- utxo::rpc_clients::electrum qrc20::
+
 # Bounds on a value received from a peer (CRD ch.28 R16a, T4a)
 cargo test -p common --lib msgpack_bounds::
 cargo test -p mm2_p2p --features application --lib t4a_
 cargo test -p coins --lib t4a_
 cargo test -p mm2_main --lib t4a_
+
+# The legacy taker-swap unit tests of `mm2_main`, offline with mocked coins (they run in the CI row
+# `maker-outbox`)
+cargo test -p mm2_main --lib -- lp_swap::taker_swap::
+
+# The node tests of `mm2_main` that need no public server (the CI row `node-tests`)
+cargo test -p mm2_main --lib --features regtest-netid -- mm2::mm2_tests::
 ```
 
 ## Tests that need public servers (`live-network-tests`)
@@ -58,7 +69,8 @@ cargo test -p mm2_net --lib --features live-network-tests test_slurp_req
 
 The integration tests in `mm2_tests` need the `regtest-netid` feature (they start nodes on the test netid) and run
 as library tests of `mm2_main`, with no Docker. The `docker_tests` binary is only for the tests that need the
-local Docker chains: it pulls images and starts containers unless `_MM2_TEST_CONF` is set.
+local Docker chains: it pulls images and starts containers unless `_MM2_TEST_CONF` is set. The tests of
+`mm2_tests` that need no public server run in CI; see [Node tests of `mm2_main`](#node-tests-of-mm2_main).
 
 What carries the attribute:
 
@@ -84,13 +96,47 @@ What does not, and why:
 - `polygon_check_if_my_payment_sent`, which skips itself when `POLYGON_RPC_URL` is not set.
 
 No CI job runs a gated test unless it passes the feature on purpose. The jobs that run unit tests select
-their tests by name. Only the filter of the `withdraw-family` row (`withdraw qtum bch slp`, added in batch 4)
-also matches gated tests; that row runs without the feature, so it skips them and runs the offline tests of
-the family. The `docker-tests` job selects three gated tests by name
+their tests by name. Only the filters of the `withdraw-family` row (`withdraw qtum bch slp`, added in batch 4),
+of the `electrum-qrc20` row (`utxo::rpc_clients::electrum qrc20::`) and of the `node-tests` row
+(`mm2::mm2_tests::`) also match gated tests; those rows run without the feature, so they skip them and run the
+offline tests. The `docker-tests` job selects three gated tests by name
 (`test_withdraw_segwit`, `test_withdraw_cashaddresses` and
 `test_withdraw_to_different_cashaddress_network_should_fail`), so it passes the feature. A new test that needs
 a public server should carry the attribute, and it joins a CI job only if someone adds the feature to that
 job on purpose. If a gated test fails, look at the server before you look at the code.
+
+## Node tests of `mm2_main`
+
+Location: `mm2src/mm2_main/src/mm2_tests.rs` and its `mm2_tests/` modules. CI cell: `node-tests`
+(`cargo test -p mm2_main --lib --features regtest-netid -- mm2::mm2_tests::`).
+
+Most of these tests start one or more real nodes: the test binary runs itself again as a child process
+with the node configuration, on its own loopback address (`127.0.0.x`) and a test netid, and the test
+talks to the node over its RPC port. The test netids exist only with the `regtest-netid` feature and have
+no seed nodes. The test helper turns the start-up clock check off (`"ntp_servers": []`) unless the test's
+own configuration sets that key, so a node start asks no time server.
+
+Without `live-network-tests` the cell runs the tests that need no public server, no passphrase variable
+and no Docker. It lists every other test of the module as ignored: those carry the `live-network-tests`
+attribute above or a plain `#[ignore]` with its reason.
+
+| Test | What is tested |
+|------|----------------|
+| `test_rpc` | A started node answers malformed and unknown requests with an error and the configured CORS origin, and answers `version` and `help` |
+| `test_rpc_password_from_json` | An empty or non-string `rpc_password` stops the start; a configured one is required by a protected call |
+| `test_rpc_password_from_json_no_userpass` | A protected call without `userpass` is refused |
+| `test_mmrpc_v2` | The mmrpc 2.0 errors for a missing `userpass`, a wrong `userpass` and an unknown `mmrpc` version |
+| `test_batch_requests` | A batch of a legacy call, an mmrpc 2.0 call and a call with a wrong `userpass` is answered item by item |
+| `test_startup_passphrase` | A seed phrase, a WIF key and a `0x` hex key as the passphrase give the same public key |
+| `test_get_public_key`, `test_get_public_key_hash` | The public key and its hash for a fixed passphrase |
+| `test_swap_status` | `my_swap_status` and `stats_swap_status` answer an unknown swap with an error |
+| `test_get_orderbook_with_same_orderbook_ticker` | An order book of two coins that share an order book ticker is refused for two UTXO entries of the same asset and answered for a UTXO coin and a token |
+| `test_mm2_db_migration` | A node starts on a database folder that holds a swap file of the old layout |
+| `test_start_and_stop_simple_market_maker_bot`, `test_start_and_stop_simple_market_maker_bot_from_ctx` | The bot starts once, refuses a second start, stops once and refuses a second stop; its price source is a closed loopback port |
+| `log_test_status`, `log_test_printed_dashboard` | The log status line and the dashboard |
+
+`test_mm_start` is also listed as passed. It is not a test: it is the entry point of the child processes
+and does nothing unless the node configuration is passed to it.
 
 ## tQTUM tests and their Electrum server
 
@@ -110,6 +156,20 @@ to one server. The tests are in `mm2src/coins/utxo/utxo_tests.rs` (the `test_qtu
   timeout, run it again before suspecting the code.
 - **No broadcast.** The delegation tests (`add_delegation`, `remove_delegation`) only build and
   sign a transaction; none of these tests changes chain state.
+- **Gated.** These tests carry the `live-network-tests` attribute above. The `r72a_qrc20_*` tests
+  in `qrc20_tests.rs` are not among them: `r72a_qrc20_coin()` builds the token against a local
+  stub Electrum server, so all of them run offline.
+- **Offline QRC20 tests over a stub server.** `qrc20/qrc20_electrum_stub_tests.rs` (`t38_6_4q_*`)
+  activates tokens and runs the history collector against `StubServer`
+  (`utxo/rpc_clients/electrum_stub_server.rs`). The stub answers the QRC20 methods with results
+  keyed by parameters (`set_params_result`, `set_params_prefix_result`), full JSON-RPC error
+  objects (`set_error_object`, `set_params_error`) and unknown-method errors, and it records
+  every request (`request_log`). These tests run in the `electrum-qrc20` CI row.
+- **The docker-tests job** passes the feature for its three gated withdraw tests, and those tests
+  set `electrum_tip_checks` to `false` in their node configuration. Public testnet servers can
+  briefly answer different headers at the same height, for example during a reorganization, and
+  an activation that finds such a difference fails by design (CRD ch.38 R38.6.4o item 12). The
+  tests check withdrawals, not server agreement.
 - The list lives in one place per test crate: `tqtum_test_servers()` in `utxo_tests.rs` (used by
   `qrc20_tests.rs` too) and `TQTUM_TEST_SERVERS` in `mm2_tests/electrums.rs`. Add a second testnet
   server there if one appears.
@@ -194,6 +254,15 @@ Location: the module `t16_capability_presentation_tests` of `mm2src/mm2_main/src
 They cover CRD chapter 59 §59.4C, test T16. The order-book tests use a UTXO coin whose configuration entry sets
 a sighash suffix, a second node whose own request handler answers as the relay, and no network.
 
+Every T16 (g) test that expects a refusal checks three surfaces for the same request: the shared path with the
+text error, the typed core of the method (`buy_core`, `sell_core`), which must fail with
+`OrderNotMatchableMissingCapability` naming the coin, the capability and the named orders in ascending order
+(HTTP 400, the refusal text as its `Display`), and the legacy handler, which must answer the refusal text. No
+taker order, active record, request or subscription exists after any of them. Every test that expects the
+request to proceed places it through the shared path and then through the typed core as well. The wire form
+of the typed error is pinned in `mm2src/mm2_main/src/lp_ordermatch/order_rpc_tests.rs` (runs with
+`order_rpc_tests`).
+
 | Test | CRD | What is tested |
 |------|-----|----------------|
 | `t16_a_configuration_entry_of_a_coin_with_a_sighash_suffix`, `t16_a_configuration_entry_of_a_shielded_coin`, `t16_a_a_coin_of_another_family_and_an_unknown_coin_require_nothing` (coins) | T16 (a), R59.4C.1 | The required set read from a configuration entry: `sighash_suffix` for a UTXO, QTUM, BCH or QRC20 entry with a non-zero suffix, nothing with its switch off, with a zero suffix or with keys that do not parse; `tx_v6` for a shielded entry inside the window (built-in time, configured time or height), nothing before it, with its switch off or without an Ironwood upgrade; nothing for a coin of another family, a plain UTXO coin, an entry without a protocol and a coin without an entry |
@@ -215,6 +284,8 @@ a sighash suffix, a second node whose own request handler answers as the relay, 
 | `t16_g_the_pair_and_the_side_are_compared_with_order_book_tickers` | R59.4C.6 | With a coin that trades under an order-book ticker, an order naming either ticker of the coin is judged on the matchable side (refused without the capability, with the coin named by its own ticker; proceeds with it) and is not judged on the other side or on another pair |
 | `t16_g_a_named_order_of_the_nodes_own_proceeds` | T16 (g), R59.4C.6 | A named order of the node's own with empty protocol information proceeds, under a per-order key and under the node's persistent key; the same order of a peer is refused; one own order among the named ones is enough |
 | `t16_g_the_refusal_names_the_coin_and_the_capability_of_the_named_order_with_the_lowest_identifier` | R59.4C.6 | With two held, unpresentable named orders that lack different capabilities of different coins, the refusal names those of the order with the lowest identifier, whichever the request lists first; within an order its base coin is judged before its rel coin, for `buy` and for `sell` |
+| `taker_order_error_wire_forms` (case `OrderNotMatchableMissingCapability`), `order_not_matchable_missing_capability_wire_form` (`order_rpc_tests`) | R59.4C.6 | The typed error of the early refusal serializes with the `error_type` `OrderNotMatchableMissingCapability` and an `error_data` object with exactly the members `coin`, `capability` and `orders` (the identifiers as strings), has the HTTP status 400, and its `Display` text is the refusal text |
+| `buy_and_sell_refuse_named_orders_that_lack_a_required_capability` (`order_rpc_tests`) | T16 (g), R59.4C.6 | For `buy` and `sell`, with two held orders of a peer on the matchable side that declare nothing: the typed core fails with `OrderNotMatchableMissingCapability` (the coin, the capability, the named orders in ascending order although the request lists them in descending order; HTTP 400), the legacy handler answers one location token and the refusal text, and no taker order is placed; once no coin requires anything, the same requests are placed on both surfaces |
 | `t16_h_with_the_switch_off_orderbook_lists_every_order`, `t16_h_with_the_switch_off_orderbook_depth_counts_every_order`, `t16_h_with_the_switch_off_the_event_stream_emits_every_order`, `t16_h_with_the_switch_off_best_orders_lists_the_relay_answer_and_fetches_nothing`, `t16_h_with_the_switch_off_match_by_naming_an_unpresentable_order_proceeds` | T16 (h), R59.4C.7 | With the requirement's switch off, `orderbook`, `orderbook_depth`, the event stream, `best_orders` (no fetch) and `match_by` give the results of a node without the requirement |
 
 ## ARRR requires the version-6 capability word
@@ -721,3 +792,188 @@ its default limit is tested); the swap sends themselves (create-HTLC, claim, DEX
 than `Legacy`, and the receiver trade-fee estimate: covered through the fee computation they share; and the fixed
 50,000 gas units of a coin with no local key (the activated coin always has one). The warning-count assertions run
 only when the test owns the process logger.
+
+## Radiant signature hash: fail early on malformed output scripts (9 tests, one inverted)
+
+Location: eight tests in `mm2src/kdf_script/src/sign.rs` (names start with `rxd_d5_`) and one in
+`mm2src/coins/utxo_signer/src/with_key_pair.rs`. CRD: chapter 58, R58.3.3 (the four fatal cases), R58.3.2, T6 and D5.
+Run with `cargo test -p kdf_script --lib rxd_d5_` and `cargo test -p utxo_signer --lib rxd_d5_`. The truncation clause
+of `t6_reference_extraction` (same module) was removed: a truncated output script is now an error, asserted by the
+first test below; the positive cases of T6 are unchanged.
+
+| Test | CRD | What is tested |
+|---|---|---|
+| `rxd_d5_truncated_output_script_is_undecodable` | R58.3.3 case 1 | An operand that runs past the end, a cut-off push length and a reference opcode with fewer than 36 bytes behind it each give the undecodable error with the output index |
+| `rxd_d5_disallowed_reference_that_is_also_pushed_is_fatal` | R58.3.3 case 2 | A reference named by the disallow opcode and pushed by either push opcode gives the error, in either order |
+| `rxd_d5_more_than_one_state_separator_is_fatal` | R58.3.3 case 3 | Two state separators give the error |
+| `rxd_d5_return_before_state_separator_is_fatal` | R58.3.3 case 4 | A return before a state separator gives the error |
+| `rxd_d5_valid_scripts_near_the_fatal_cases_are_accepted` | R58.3.3 | One separator, a return after the separator, and a disallowed reference with a different pushed reference are not errors |
+| `rxd_d5_first_case_in_byte_order_and_first_output_are_reported` | R58.3.3 | With several faults the lowest output index is reported, and within one script the case met first in byte order |
+| `rxd_d5_outputs_out_of_scope_of_the_base_type_are_never_walked` | R58.3.2 | Base type none, base type single with an out-of-range input index, and the outputs other than the one at the input's index under single are never walked and never fail |
+| `rxd_d5_other_dialects_hash_malformed_output_scripts_as_before` | R58.2.3 | The fork-id, the legacy and the witness version-0 dialects return their ordinary digest for a malformed output script |
+| `rxd_d5_signing_a_malformed_radiant_output_returns_the_plain_error` | R58.3.3 | Signing a transaction with a malformed Radiant output returns the error with its plain text (output index and case, no script bytes); the plain fork-id dialect still signs the same transaction |
+
+Not covered: the raw-transaction signing request end to end (a lab row on the wire covers the text); the four swap
+functions that pass the error on (it cannot occur for the outputs they build).
+
+## EVM HD balance maps of a platform ticker (9 tests, plus one emulator test)
+
+Location: `mm2src/coins_activation/src/evm_hd_p2_tests.rs` (names start with `evm_hd_p2_`) and one emulator test in
+`mm2src/coins/eth/eth_trezor_emulator_tests.rs`. CRD: chapter 49, R49.32 items 1 to 3, R49.33, T49.31; chapter 35,
+R35.1.3(b). Run with `cargo test -p coins_activation --lib evm_hd_p2_`. A platform with two ERC-20 tokens is activated
+through the public routines against a scripted EVM node that answers per address and per token contract and records
+every balance query. The tokens' `balanceOf` queries are recorded by contract.
+
+| Test | CRD | What is tested |
+|---|---|---|
+| `evm_hd_p2_get_new_address_for_the_platform_answers_the_platform_and_every_token` | R49.32 item 1, R49.33 | The map holds exactly the platform and both tokens, zero balances included; the address is the EIP-55 form |
+| `evm_hd_p2_account_balance_and_its_task_form_list_every_ticker_at_every_address` | R49.32 item 1 | `account_balance` and `task::account_balance::init` list the three tickers at every address; the task total sums each ticker |
+| `evm_hd_p2_the_scan_lists_intervening_addresses_with_an_empty_map_and_finds_a_token_only_address` | R49.32 items 2, 3 | From a known count of 1 the scan finds address 2 that holds only a token, lists address 1 with `{}` and address 2 with all tickers |
+| `evm_hd_p2_the_scan_counts_an_address_used_by_its_nonce_or_platform_balance_with_the_full_map` | R49.32 item 3 | A used address found by its nonce carries the full map |
+| `evm_hd_p2_a_token_removed_by_disable_coin_leaves_the_maps` | R49.32 item 1 | After `disable_coin` of one token, each address lists two tickers |
+| `evm_hd_p2_a_token_ticker_answers_that_token_only_and_the_platform_counts_the_new_address` | R49.32 | `get_new_address` for a token answers that token only, asks no other token, and the platform then lists the address |
+| `evm_hd_p2_a_failing_token_balance_fails_the_platform_ticker_request_as_a_whole` | R49.32 item 1 | One failing token query fails the four methods of the platform ticker; no partial map |
+| `evm_hd_p2_a_token_ticker_asks_no_other_tokens_balance` | R49.32 | With another token's `balanceOf` failing, a token ticker's `account_balance`, its task form and its scan still answer, and no other token is asked |
+| `evm_hd_p2_the_activation_report_keeps_the_platform_and_every_token_and_asks_each_token_once_per_address` | R35.1.3(b) | The activation report's maps and total hold the platform and every token, and each token's `balanceOf` is asked once per address |
+
+The Trezor policy: `emulator_trezor_account_balance_of_a_platform_ticker_lists_the_platform_and_its_tokens` checks
+the maps and the total of `task::account_balance::init` of a Trezor HD platform with one token in the emulator job.
+In that job (`TREZOR_EMULATOR_UDP` set) an unreachable emulator fails the test; without the variable the test prints
+a skip line when no emulator is reachable. The scan under the Trezor policy is not covered by an emulator test; for
+`get_new_address` under that policy see "`task::get_new_address` by the coin's key policy" below. The unchanged
+answers of a TRON platform and of a TRC20 ticker are pinned by
+`a_trc20_ticker_answers_its_own_ticker_only_and_its_scan_finds_a_token_only_address` and
+`an_address_is_used_when_the_chain_has_its_account_or_an_enabled_token_balance_is_not_zero` in
+`mm2src/coins/eth/tron/hd_tests.rs`.
+
+## EVM HD per-ticker totals, the scan at activation, and a failing `get_new_address` (14 tests, plus 3 UTXO tests)
+
+Location: `mm2src/coins_activation/src/evm_hd_p3_tests.rs` (names start with `evm_hd_p3_`; the scripted node is the one of
+`evm_hd_p2_tests.rs`) and, for the UTXO family, `mm2src/coins/src/utxo/utxo_tests.rs`. CRD: chapter 49, R49.35 to R49.37,
+T49.33 to T49.35; chapter 38 R38.8.5; chapter 05 R35a. Run with `cargo test -p coins_activation --lib evm_hd_p3_` and
+`cargo test -p coins --lib t14a_`.
+
+| Test | CRD | What is tested |
+|---|---|---|
+| `evm_hd_p3_t4933_the_page_total_sums_each_ticker_over_the_returned_page` | R49.35 item 1, T49.33 | `limit: 2` answers a `page_balance` with exactly the two tickers, each summed over the two listed addresses; the second page sums the third address alone |
+| `evm_hd_p3_t4933_a_page_past_the_known_range_holds_the_requested_ticker_at_zero` | R49.35 item 1, R38.8.5 | A page past the known range answers `addresses: []` and a one-entry `page_balance` of the requested ticker at zero (the recorded divergence from `{}`), for the platform and for a token |
+| `evm_hd_p3_t4933_the_account_total_sums_each_ticker_over_every_address` | R49.35 item 2 | `task::account_balance::init` answers `total_balance` with both tickers summed over all three addresses |
+| `evm_hd_p3_t4933_a_token_ticker_answers_a_total_with_the_token_alone` | R49.35 | Asked for the token ticker, both methods answer a total with the token's key alone |
+| `evm_hd_p3_t4933_an_account_with_no_known_address_totals_the_requested_ticker_at_zero` | R49.35 item 2, R38.8.5 | An account with no known address answers the requested ticker at zero, for the platform and for a token |
+| `evm_hd_p3_t4934_the_activation_scan_finds_a_token_only_address_and_lists_the_passed_over_ones_empty` | R49.36, T49.34 | A token-only address 2 is found at activation; addresses 0 and 1 carry `{}`; the total carries both tickers; `account_balance` then counts three addresses with zero values; the token is asked once at the found address |
+| `evm_hd_p3_t4934_the_task_route_runs_the_same_scan` | R49.36, T49.34 | The same assertions through `task::enable_eth::init` |
+| `evm_hd_p3_t4934_do_not_scan_on_fresh_storage_lists_address_zero_only` | R49.36 item 1 | `do_not_scan` lists address 0 only and probes no other address |
+| `evm_hd_p3_t4934_a_failing_token_query_fails_the_activation_and_records_no_address` | R49.36 item 7 | A failing token query fails the activation with `Transport`; the next activation scans the account from its start and finds all three addresses |
+| `evm_hd_p3_t4934_each_token_is_asked_once_per_listed_queried_address` | R49.36 item 4 | With `min_addresses_number` 4, each token's `balanceOf` is asked once at the address the scan found by its nonce, the one it passed over, and the generated minimum-count addresses |
+| `evm_hd_p3_a_stored_account_with_no_known_address_is_scanned_under_the_default_policy` | R49.36 item 7, ch.05 R35a | A stored account with no known address is scanned under `scan_if_new_wallet` and finds the used address |
+| `evm_hd_p3_an_account_with_known_addresses_is_not_rescanned_under_the_default_policy` | R49.36 item 1 | An account that knows an address is not scanned under the default policy; `do_not_scan` never scans; `scan` does |
+| `evm_hd_p3_t4935_a_failing_token_query_fails_get_new_address_and_the_address_stays_known` | R49.37, T49.35 | HTTP 500 with `Transport`, no `new_address`; `account_balance` then reports `total: 2` and the next `get_new_address` answers index 2 |
+| `evm_hd_p3_t4935_a_failing_platform_query_fails_get_new_address_and_the_address_stays_known` | R49.37, T49.35 | The same when the platform balance query is the one that fails |
+
+The UTXO tests, module `hd_accounts_at_index_tests` of `utxo_tests.rs`:
+
+| Test | CRD | What is tested |
+|---|---|---|
+| `t14a_a_stored_account_with_no_known_address_is_scanned_under_the_default_policy` | R49.36 item 7, ch.05 R35a | The rescan of an account with no known address; the page total of `account_balance` is a one-entry map keyed by the coin's ticker |
+| `t14a_an_account_with_a_known_address_is_not_rescanned_under_the_default_policy` | ch.05 R35a | The default policy leaves an account that knows an address alone; `scan` still scans it |
+| `t14a_do_not_scan_leaves_a_stored_account_with_no_known_address_alone` | ch.05 R35a | `do_not_scan` never scans |
+
+`test_account_balance_rpc` (`utxo_tests.rs`) pins the page total of a UTXO HD coin over several pages as a map keyed by
+the coin's ticker, including the pages that list no address. QTUM and Sia answer `account_balance` through the same
+shared routine and have no test of their own.
+
+## `task::get_new_address` by the coin's key policy (30 tests, plus 7 emulator tests)
+
+Location: `mm2src/coins/rpc_command/init_get_new_address.rs` (module `tests`, 6 tests: the request, the wire forms
+of the states and of the new errors, the mapping of the task framework's errors and of the device's answers),
+`mm2src/coins/utxo/utxo_tests.rs` (module `hd_accounts_at_index_tests`, names start with `leb_`, 14 tests),
+`mm2src/coins_activation/src/evm_hd_p4_tests.rs` (8 tests), one test each in
+`mm2src/coins_activation/src/eth_with_tokens_activation/tron/tests.rs` and
+`mm2src/coins_activation/src/sia_activation.rs`, and seven emulator tests (one `#[ignore]`d) in
+`mm2src/coins/eth/eth_trezor_emulator_tests.rs`. CRD: chapter 49 R49.38 to R49.43 and T49.36 to T49.38 (as the status
+notes of 2026-11-22 in §49.2.3 record), chapter 05 R54 and R58a. Run with
+`cargo test -p coins --lib -- leb_ init_get_new_address` and
+`cargo test -p coins_activation --lib -- evm_hd_p4 get_new_address_task`. The UTXO tests drive the steps of the task
+directly (the node mocks of that module are thread-local, the task runs on the executor); the tests that start the
+task through its entry points need no mock.
+
+| Test | Rule | What it checks |
+|------|------|----------------|
+| `leb_t4936_the_software_steps_complete_for_a_utxo_coin`, `leb_t4936_the_software_steps_complete_for_qtum` | T49.36 (rewritten), R54 | Under the software policy the steps plan, record and query without a device; the answer has the shape of `get_new_address` with no wrapper, the status callback runs once after the recording, and the storage holds one known address |
+| `leb_the_internal_chain_is_accepted_for_a_utxo_coin` | R49.41 item 2, decision 2 | UTXO accepts the `Internal` chain (path `.../1/0`) |
+| `leb_an_unknown_account_is_refused_before_anything_is_recorded` | R49.41 item 1 | `UnknownAccount` with the index; nothing is recorded |
+| `leb_the_gap_check_refuses_a_run_of_unused_addresses` | R49.41 item 1, decision 5 | `EmptyAddressesLimitReached` with the wallet's limit (3) and with the request's (2); only the last `gap_limit` addresses count; nothing is recorded |
+| `leb_fewer_known_addresses_than_the_limit_are_not_checked` | R49.41 item 1 | Fewer known addresses than the limit never ask the node |
+| `leb_a_failure_during_the_gap_check_records_nothing` | R49.37 item 1 | A failing node during the gap check ends the task before an address exists |
+| `leb_a_failing_balance_query_leaves_the_address_known` | R49.40 item 3, decision 6 | The count stays in the storage and in the loaded wallet; the status callback ran |
+| `leb_r4942_the_device_request_of_a_utxo_coin` | R49.42, R49.41 item 3 | The device name and the script type that matches the address format (legacy: pay-to-public-key-hash, SegWit: native SegWit); a coin with no `trezor_coin` answers `Internal` |
+| `leb_a_trezor_policy_coin_with_an_empty_slot_ends_with_hw_context_not_initialized` | R54, T35 | The task of a Trezor-policy coin with an empty hardware slot ends with `HwContextNotInitialized`; the count is unchanged |
+| `leb_a_replaced_device_ends_the_trezor_policy_task_with_found_unexpected_device` | R58a | Another device than the coin's ends the task with `HwError` `FoundUnexpectedDevice` before the device is asked |
+| `leb_an_unsupported_coin_kind_ends_with_coin_is_activated_not_with_hd_wallet` | R49.38 item 4 | Init answers a task id, the task ends with the error |
+| `leb_a_ticker_that_is_not_activated_answers_no_such_coin_from_init` | R49.38 item 3 | `NoSuchCoin` from init, HTTP 400 |
+| `leb_a_software_coin_ignores_the_hardware_context_and_reports_an_unknown_account` | R54 | A software coin on a node with a hardware context ends with `UnknownAccount` and never asks the device |
+| `evm_hd_p4_t4936_the_software_task_completes_for_a_platform_and_a_token` | T49.36 (rewritten), R49.39 item 5 | The task for an EVM platform and an ERC-20 token reaches `Ok`, shows only `Preparing` and `RequestingAccountBalance`, answers the EIP-55 address and the balance map of R49.32 (platform and token; the token alone for a token ticker), and the `total` of `account_balance` rises by one each time |
+| `evm_hd_p4_t4936_a_ticker_that_is_not_activated_answers_no_such_coin_from_init` | T49.36 | `NoSuchCoin` from init |
+| `evm_hd_p4_t4936_a_hardware_context_beside_a_software_login_is_not_touched` | R54 | A hardware context with no transport beside a software login does not stop the task |
+| `evm_hd_p4_the_internal_chain_is_refused_for_an_evm_platform_and_token` | decision 2 | `InvalidBip44Chain` with the chain, for the platform and the token; nothing is recorded |
+| `evm_hd_p4_an_unknown_account_is_an_error_status` | R49.41 | `UnknownAccount` |
+| `evm_hd_p4_the_gap_check_refuses_a_run_of_unused_addresses`, `evm_hd_p4_the_gap_check_of_a_token_counts_its_balance` | decision 5 | The gap check for the platform (nonce) and for a token ticker (the token's balance) |
+| `evm_hd_p4_a_failing_balance_query_leaves_the_address_known` | R49.40 item 3 | `Transport` in the `Error` status, the count raised, the next task derives the following address |
+| `the_get_new_address_task_completes_for_a_tron_coin_on_the_software_path` | R49.38 item 4, decision 2 | TRX and a TRC20 ticker complete with base58check addresses; the internal chain is refused |
+| `the_get_new_address_task_is_served_for_a_siacoin_on_the_software_path` | R49.43 item 5, decision 3 | A Siacoin completes on the software path against a mock walletd; the internal chain is refused |
+| `the_request_has_the_members_of_the_contract`, `the_in_progress_values_have_the_wire_form_of_the_contract` | R49.38 item 1, R49.39 items 1 and 2 | The request defaults and the wire form of `ConfirmAddress` |
+| `a_device_address_mismatch_is_a_typed_request_error_naming_both_addresses`, `the_gap_check_refusal_carries_the_limit` | R49.39 item 3, decision 4 | The wire form and HTTP 400 of `DeviceAddressMismatch` and `EmptyAddressesLimitReached` |
+| `the_awaiting_errors_of_the_task_framework_have_their_own_error_types`, `the_device_answers_map_to_the_hardware_vocabulary` | R49.39 item 4, R49.41 item 4 | `UnexpectedUserAction` with `expected`, `Timeout` with `{secs, nanos}`, and `HwError` `UserCancelled`, `InvalidPin`, `NoTrezorDeviceAvailable` |
+
+The seven emulator tests run in the emulator job (`cargo test -p coins --features trezor-emulator-tests
+eth_trezor_emulator`). In that job (`TREZOR_EMULATOR_UDP` set) an unreachable emulator fails them; without the
+variable they print a skip line. Their node is an in-process JSON-RPC stub on a local port (the task runs on the
+executor, so the thread-local mocks cannot serve it): an EVM node, a Bitcoin-style node that answers an empty
+`listunspent`, and a node that answers every request with an error.
+
+| Emulator test | Run | What it checks |
+|---|---|---|
+| `emulator_trezor_get_new_address_shows_the_address_and_records_it_after_the_button` | T49.37, EVM platform | `ConfirmAddress` carries the EIP-55 address of the later result; the count is unchanged until the press and raised by one after it |
+| `emulator_trezor_get_new_address_utxo_shows_the_address_and_records_it_after_the_button` | T49.37, UTXO (`KMD`) | The same for a Komodo address; the device request (`trezor_coin`, script type) is right because the address the device shows is the one the daemon derived; the balance map is `KMD` with zeros |
+| `emulator_trezor_get_new_address_cancel_while_the_address_is_shown_records_nothing` | T49.37 (cancel), EVM | The cancel answers success, the task is gone, the count is unchanged and the next task offers the same address |
+| `emulator_trezor_get_new_address_refused_on_the_device_is_user_cancelled` (`#[ignore]`) | T49.38 (rejection), EVM | Ignored: the address screen of the pinned T2T1 emulator has no cancel; the controller's "no" opens an "Address mismatch?" screen whose "Quit" ends the emulator; open, to be checked by hand on a Trezor |
+| `emulator_trezor_get_new_address_another_seed_is_found_unexpected_device` | T49.38 (other seed), EVM | The emulator is wiped and loaded with another seed: `HwError` `FoundUnexpectedDevice` (R58a) before the address is shown, count unchanged; needs `TREZOR_EMULATOR_UDP` |
+| `emulator_trezor_get_new_address_another_passphrase_is_a_device_address_mismatch` | T49.38 (mismatch), EVM | Passphrase protection on; the first passphrase request (the identity check) is answered with the activation's passphrase, the second (the address request) with another one: `DeviceAddressMismatch` naming both addresses, count unchanged |
+| `emulator_trezor_get_new_address_a_failing_balance_query_leaves_the_address_known` | T49.38 (failing balance), EVM | The node fails the balance read after the press: `Transport`, count raised by one |
+
+Coverage map of the runs of T49.37 and T49.38 (emulator test, unit test with mocks, or open):
+
+| Run | Emulator test | Unit test with mocks | Open (by hand on a Trezor) |
+|---|---|---|---|
+| T49.37 status and press, EVM platform | `..._shows_the_address_and_records_it_after_the_button` | the wire form of `ConfirmAddress` (`the_in_progress_values_have_the_wire_form_of_the_contract`) | the address in full on the device's screen |
+| T49.37 status and press, UTXO | `..._utxo_shows_the_address_and_records_it_after_the_button` | `leb_r4942_the_device_request_of_a_utxo_coin` (device name, script type) | the same screen check |
+| T49.37 cancel while shown | `..._cancel_while_the_address_is_shown_records_nothing` (EVM) | none | none |
+| T49.38 rejection on the device | none (`..._refused_on_the_device_is_user_cancelled` is `#[ignore]`d, see above) | `the_device_answers_map_to_the_hardware_vocabulary` (the mapping) | open: the refusal on the model's own buttons, to be checked by hand on a Trezor |
+| T49.38 another seed | `..._another_seed_is_found_unexpected_device` (EVM) | `leb_a_replaced_device_ends_the_trezor_policy_task_with_found_unexpected_device` (UTXO) | none |
+| T49.38 another passphrase (mismatch) | `..._another_passphrase_is_a_device_address_mismatch` (EVM) | `a_device_address_mismatch_is_a_typed_request_error_naming_both_addresses` (the wire form) | none |
+| T49.38 failing balance after the confirmation | `..._a_failing_balance_query_leaves_the_address_known` (EVM) | `leb_a_failing_balance_query_leaves_the_address_known`, `evm_hd_p4_a_failing_balance_query_leaves_the_address_known` | none |
+
+The emulator tests share the prefix `emulator_trezor_get_new_address` (shown as `...` above).
+
+## EVM HD address methods and ERC-20 `from` (10 tests)
+
+Location: `mm2src/coins_activation/src/evm_hd_p1_tests.rs` (names start with `evm_hd_p1_`). CRD: chapter 49, R49.32 (last
+paragraph), R49.33, R49.34, T49.31 and T49.32; chapter 05, R54. Run with `cargo test -p coins_activation --lib evm_hd_p1_`.
+The platform and the token are activated through the public routines against a scripted EVM node that answers per
+address and records every balance and nonce query.
+
+| Test | CRD | What is tested |
+|---|---|---|
+| `evm_hd_p1_get_new_address_answers_the_full_checksummed_address` | R49.33, R35.1.3 | `get_new_address` on an EVM HD platform answers the full 42-character EIP-55 address and the platform and its token |
+| `evm_hd_p1_the_scan_task_for_an_evm_hd_platform_reaches_the_evm_scan` | ch.05 R54 | `task::scan_for_new_addresses::init` on an EVM HD platform runs the EVM scan, finds a used address and answers it in the full form |
+| `evm_hd_p1_get_new_address_with_a_token_ticker_answers_the_token_only_and_the_platform_lists_it` | R49.32, T49.31 | A token ticker answers a map with that token only; the platform's `account_balance` then lists the new address |
+| `evm_hd_p1_account_balance_with_a_token_ticker_answers_token_only_maps` | R49.32 | `account_balance` and the account balance of the task route answer token-only maps and token-only totals |
+| `evm_hd_p1_the_scan_with_a_token_ticker_finds_an_address_that_holds_only_that_token` | R49.32 | The token scan finds an address with nonce 0 and only the token, which the platform's wallet then knows |
+| `evm_hd_p1_a_token_on_a_single_key_platform_keeps_its_current_answer` | R49.32 | A token on a single-key platform answers `CoinIsActivatedNotWithHDWallet` on the three methods |
+| `evm_hd_p1_a_token_withdraw_with_from_is_sent_from_the_selected_address_on_both_routes` | R49.34, T49.32 | Both selector forms on `withdraw` and `task::withdraw::init`: the selected address supplies balance and nonce, its key signs, `from` is that address |
+| `evm_hd_p1_a_token_withdraw_without_from_is_sent_from_the_activated_address` | R49.34 item 4 | Without `from` both routes send from the activated address |
+| `evm_hd_p1_a_token_selector_that_does_not_resolve_is_refused_before_any_query` | R49.34 item 3 | Address id at the known count, an unknown account and a path of another coin type are refused (HTTP 400 on the direct route) with no balance or nonce query, and the known count is unchanged |
+| `evm_hd_p1_a_token_on_a_single_key_platform_refuses_from_with_the_existing_text` | R49.3 | A token on a single-key platform refuses `from` with `UnexpectedFromAddress` on both routes |
+
+Not covered: the Trezor routes need a device emulator; `emulator_trezor_withdraw_erc20_with_from_path` (T49.9) now builds
+the token through its platform coin and runs only with the `trezor-emulator-tests` feature and a reachable emulator.

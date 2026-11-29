@@ -12,6 +12,7 @@ use derive_more::Display;
 use futures::lock::Mutex as AsyncMutex;
 use hex::FromHexError;
 use kdf_crypto::sha256;
+use kdf_walletconnect::Topic;
 use keys::Public;
 use mm2_core::mm_ctx::MmWeak;
 use mm2_err_handle::prelude::*;
@@ -54,6 +55,9 @@ pub(super) const STAKING_GAS_LIMIT_DEFAULT: u64 = 187_500;
 /// Default gas limit of an undelegation: twice [`GAS_LIMIT_DEFAULT`] (CRD ch.18 R18.6B.3).
 pub(super) const UNDELEGATE_GAS_LIMIT_DEFAULT: u64 = 250_000;
 pub const GAS_WANTED_BASE_VALUE: f64 = 50_000.;
+/// The margin the fee computations apply to the simulated gas: the local-key path (`calculate_fee`) multiplies the
+/// simulated gas by it for the fee amount, and the WalletConnect path (`wc_request_fee`) also for the gas limit.
+pub(super) const FEE_GAS_MARGIN: f64 = 1.5;
 pub(crate) const TX_DEFAULT_MEMO: &str = "";
 
 // IRIS HTLC time-lock bounds (in blocks)
@@ -130,6 +134,9 @@ impl fmt::Debug for RpcNode {
 }
 
 impl RpcNode {
+    /// The configured URL of the node. It may carry a credential: name it host-only in any text.
+    pub fn url(&self) -> &str { &self.url }
+
     #[cfg(test)]
     pub fn for_test(url: &str) -> Self {
         Self {
@@ -241,11 +248,47 @@ impl TendermintConf {
 
 pub enum TendermintActivationPolicy {
     PrivateKey(PrivKeyPolicy<TendermintKeyPair>),
+    /// A coin activated by a public key (CRD ch.36 R36.14.16 -- R36.14.18): watch-only, it holds no private key.
+    /// `is_ledger_connection` is the Ledger flag of R36.14.18.
+    PublicKey {
+        public_key: cosmrs::tendermint::PublicKey,
+        is_ledger_connection: bool,
+    },
+    /// A coin activated with a WalletConnect session (CRD ch.36 R36.14.13 -- R36.14.15): the node holds no private
+    /// key and the paired wallet signs every transaction. `session_topic` names the session the activation read
+    /// the key from, `public_key` is the wallet's account key and `is_ledger_connection` is the Ledger flag of
+    /// R36.14.18, which selects the wallet method (R36.14.15).
+    WalletConnect {
+        session_topic: Topic,
+        public_key: cosmrs::tendermint::PublicKey,
+        is_ledger_connection: bool,
+    },
 }
 
 impl TendermintActivationPolicy {
     pub fn with_private_key_policy(private_key_policy: PrivKeyPolicy<TendermintKeyPair>) -> Self {
         Self::PrivateKey(private_key_policy)
+    }
+
+    /// The policy of a watch-only coin (CRD ch.36 R36.14.16).
+    pub fn with_public_key(public_key: cosmrs::tendermint::PublicKey, is_ledger_connection: bool) -> Self {
+        Self::PublicKey {
+            public_key,
+            is_ledger_connection,
+        }
+    }
+
+    /// The policy of a coin signed by a WalletConnect wallet (CRD ch.36 R36.14.14, R36.14.15).
+    pub fn with_wallet_connect(
+        session_topic: Topic,
+        public_key: cosmrs::tendermint::PublicKey,
+        is_ledger_connection: bool,
+    ) -> Self {
+        Self::WalletConnect {
+            session_topic,
+            public_key,
+            is_ledger_connection,
+        }
     }
 
     pub(super) fn generate_account_id(&self, account_prefix: &str) -> Result<AccountId, ErrorReport> {
@@ -256,6 +299,9 @@ impl TendermintActivationPolicy {
                 })?;
                 account_id_from_privkey(pk.private_key_secret.as_slice(), account_prefix)
                     .map_err(|e| ErrorReport::new(io::Error::new(io::ErrorKind::InvalidData, e.to_string())))
+            },
+            Self::PublicKey { public_key, .. } | Self::WalletConnect { public_key, .. } => {
+                account_id_from_public_key(public_key, account_prefix)
             },
         }
     }
@@ -274,23 +320,70 @@ impl TendermintActivationPolicy {
                     "Trezor is not supported yet!",
                 )),
             },
+            Self::PublicKey { public_key, .. } | Self::WalletConnect { public_key, .. } => Ok(*public_key),
         }
     }
 
+    /// The key this node signs with. Refused for a hardware policy, with [`PrivKeyNotAllowed::WatchOnlyCoin`] for a
+    /// coin activated by a public key and with [`PrivKeyNotAllowed::WalletConnectCoin`] for a coin signed by a
+    /// WalletConnect wallet: every path that would sign with a node-held key goes through this and so fails for such
+    /// a coin (CRD ch.36 R36.14.17, R36.14.15).
     pub(crate) fn activated_key_or_err(&self) -> Result<&Secp256k1Secret, MmError<PrivKeyNotAllowed>> {
         match self {
             Self::PrivateKey(private_key) => Ok(private_key.key_pair_or_err()?.private_key_secret.as_ref()),
+            Self::PublicKey { .. } => MmError::err(PrivKeyNotAllowed::WatchOnlyCoin),
+            Self::WalletConnect { .. } => MmError::err(PrivKeyNotAllowed::WalletConnectCoin),
         }
     }
 
     pub(crate) fn activated_key(&self) -> Option<Secp256k1Secret> {
         match self {
             Self::PrivateKey(private_key) => Some(*private_key.key_pair()?.private_key_secret.as_ref()),
+            Self::PublicKey { .. } | Self::WalletConnect { .. } => None,
+        }
+    }
+
+    /// `Some(is_ledger_connection)` for a coin activated by a public key, `None` for a coin with a private key
+    /// policy.
+    pub(crate) fn watch_only_ledger_flag(&self) -> Option<bool> {
+        match self {
+            Self::PrivateKey(_) | Self::WalletConnect { .. } => None,
+            Self::PublicKey {
+                is_ledger_connection, ..
+            } => Some(*is_ledger_connection),
+        }
+    }
+
+    /// `Some(is_ledger_connection)` for a coin without a private key that carries the Ledger flag of R36.14.18: a
+    /// coin activated by a public key and a coin signed by a WalletConnect wallet. `None` for a coin with a private
+    /// key policy.
+    pub(crate) fn ledger_flag(&self) -> Option<bool> {
+        match self {
+            Self::PrivateKey(_) => None,
+            Self::PublicKey {
+                is_ledger_connection, ..
+            }
+            | Self::WalletConnect {
+                is_ledger_connection, ..
+            } => Some(*is_ledger_connection),
+        }
+    }
+
+    /// The session topic and the Ledger flag of a coin signed by a WalletConnect wallet (CRD ch.36 R36.14.15),
+    /// `None` for every other policy.
+    pub(crate) fn wallet_connect_session(&self) -> Option<(&Topic, bool)> {
+        match self {
+            Self::WalletConnect {
+                session_topic,
+                is_ledger_connection,
+                ..
+            } => Some((session_topic, *is_ledger_connection)),
+            Self::PrivateKey(_) | Self::PublicKey { .. } => None,
         }
     }
 
     /// Whether the policy holds a private key this node signs with. A policy without one (the hardware-wallet
-    /// policy) cannot sign the HTLC transactions of a swap, so the coin is wallet-only (see
+    /// policy, the public-key policy) cannot sign the HTLC transactions of a swap, so the coin is wallet-only (see
     /// [`tendermint_wallet_only`]).
     pub(crate) fn has_local_key(&self) -> bool { self.activated_key_or_err().is_ok() }
 }
@@ -326,6 +419,9 @@ pub struct TendermintCoinImpl {
     /// The per-coin swap fee policy (CRD ch.35 R35.6.8); `Legacy` until set. It selects the gas price of swap
     /// transactions and trade-fee simulations only (CRD ch.18 R18.6B.4).
     pub(super) swap_gas_fee_policy: Mutex<SwapGasFeePolicy>,
+    /// The swap-evidence policy fixed at activation (CRD ch.51 R100): over the RPC node URLs. Set by the activation
+    /// after the build; `NotAdopted` until then.
+    pub(super) swap_evidence: Mutex<crate::SwapEvidencePolicy>,
 }
 
 #[derive(Clone)]
@@ -359,6 +455,7 @@ impl TendermintCoinImpl {
             protocol_info,
             get_balances,
             swap_gas_fee_policy: Mutex::new(SwapGasFeePolicy::default()),
+            swap_evidence: Mutex::new(crate::SwapEvidencePolicy::NotAdopted),
         }
     }
 }
@@ -423,6 +520,10 @@ pub enum TendermintInitErrorKind {
     #[display(fmt = "Tendermint `avg_blocktime` must be at least 1 second, got 0")]
     AvgBlockTimeZero,
     ErrorDeserializingDerivationPath(String),
+    /// The WalletConnect activation could not read the session, or the key and account it holds, for the coin's chain
+    /// (CRD ch.36 R36.14.14, D36.16 (b)); the text names the failed step.
+    #[display(fmt = "WalletConnect activation failed: {}", _0)]
+    WalletConnect(String),
     /// The activation under an HD login needs the coin's `derivation_path` (CRD ch.36 R36.1.4 step 3).
     #[display(fmt = "The coin configuration has no `derivation_path`, which an HD activation needs")]
     DerivationPathMissing,
@@ -435,6 +536,15 @@ pub enum TendermintInitErrorKind {
         _0
     )]
     PriorityGasPriceNotPositive([f64; 3]),
+    /// The request asks for a hardware key policy, which no Tendermint signing path serves yet (CRD ch.36 §36.7,
+    /// status note of 2026-11-15).
+    #[display(
+        fmt = "the hardware key policy {} is not supported for Tendermint coins in this version; activate with the local key",
+        policy
+    )]
+    HardwarePolicyNotSupported {
+        policy: String,
+    },
 }
 
 impl std::fmt::Display for TendermintInitError {
@@ -537,6 +647,27 @@ pub(super) enum HtlcMsgError {
     InvalidInput(String),
 }
 
+/// The `internal_id` of an unsigned result (CRD ch.36 R36.14.29): constant, because an unsigned transaction has no
+/// hash. For the platform coin it is the SHA-256 digest of the empty byte string, for a token the SHA-256 digest of
+/// the 32 bytes of its token id. It identifies no transaction.
+pub(super) fn unsigned_internal_id(token_id: Option<&[u8]>) -> BytesJson {
+    sha256(token_id.unwrap_or_default()).as_slice().to_vec().into()
+}
+
+/// Why the unsigned document of a watch-only coin could not be built (CRD ch.36 R36.14.17, R36.14.18).
+#[derive(Display, Debug)]
+pub(super) enum UnsignedTxError {
+    #[display(fmt = "The coin holds a signing key; no unsigned document is built")]
+    NotWatchOnly,
+    #[display(fmt = "Account query failed: {}", _0)]
+    Rpc(String),
+    #[display(fmt = "Could not encode the unsigned document: {}", _0)]
+    Encode(String),
+    /// The Amino form (the Ledger flag) exists for the bank send only (R36.14.18 item 3).
+    #[display(fmt = "The Amino form is not available for the message {}", _0)]
+    AminoUnsupported(String),
+}
+
 // ————————————————————————————————————————————————————————————————
 // Free functions
 // ————————————————————————————————————————————————————————————————
@@ -546,9 +677,10 @@ pub(super) enum HtlcMsgError {
 /// It is while swaps are switched off in this build, while the coins-file entry says so, and always when:
 /// - the chain's account prefix selects no HTLC dialect (only `iaa` and `nuc` have one): such a coin is refused at
 ///   order time and not at payment time. A token passes its platform coin's prefix;
-/// - the activation policy holds no local private key (`has_local_key` is `false`). Such a coin cannot sign an
-///   HTLC transaction, and the legacy swap path would otherwise announce this node's own key as the coin's HTLC
-///   public key. A token passes its platform coin's policy;
+/// - the activation policy holds no local private key (`has_local_key` is `false`: a public-key coin, a
+///   WalletConnect coin, a hardware policy). Such a coin cannot sign an HTLC transaction, and the legacy swap path
+///   would otherwise announce this node's own key as the coin's HTLC public key. A token passes its platform
+///   coin's policy;
 /// - the token is a custom one, activated from an inline `protocol` and absent from the coins file, as a custom
 ///   EVM token is (`custom_token`; a platform coin passes `false`).
 pub(super) fn tendermint_wallet_only(
@@ -582,6 +714,17 @@ pub(crate) fn account_id_from_privkey(priv_key: &[u8], prefix: &str) -> MmResult
         .public_key()
         .account_id(prefix)
         .map_to_mm(|e| TendermintInitErrorKind::CouldNotGenerateAccountId(e.to_string()))
+}
+
+/// The bech32 account of a public key under `prefix`, by the public Cosmos SDK address rule of the key's type:
+/// `RIPEMD160(SHA256(key))` for a secp256k1 key and the first 20 bytes of `SHA256(key)` for an ed25519 key
+/// (CRD ch.36 R36.14.16, D36.17 (c)).
+pub(crate) fn account_id_from_public_key(
+    public_key: &cosmrs::tendermint::PublicKey,
+    prefix: &str,
+) -> Result<AccountId, ErrorReport> {
+    let id = cosmrs::tendermint::account::Id::from(*public_key);
+    AccountId::new(prefix, id.as_bytes())
 }
 
 fn account_id_from_raw_pubkey(prefix: &str, pubkey: &[u8]) -> Result<AccountId, ErrorReport> {

@@ -18,7 +18,9 @@
 //
 
 use coins::utxo::rpc_clients::with_call_budget;
-use coins::{disable_coin as disable_coin_impl, lp_coinfind, lp_coininit, CoinBalance, CoinsContext, MmCoinEnum};
+use coins::{disable_coin as disable_coin_impl, disable_coin_of_instance, disable_platform_with_dependents,
+            lp_coinfind, lp_coinfind_registered, lp_coininit, CoinBalance, CoinsContext, DisableCoinError, MmCoinEnum,
+            MyBalanceRpcError};
 use common::custom_futures::FutureTimerExt;
 use common::executor::{spawn, Timer};
 use common::log::{error, warn};
@@ -30,58 +32,305 @@ use mm2_core::mm_ctx::MmArc;
 use mm2_metrics::MetricsOps;
 use serde_json::{self as json, Value as Json};
 #[cfg(feature = "sim-panic-rpc")] use std::borrow::Cow;
+use std::collections::HashMap;
 use std::future::Future;
 
 use crate::mm2::lp_dispatcher::{dispatch_lp_event, StopCtxEvent};
 use crate::mm2::lp_network::{peer_connection_healthcheck as peer_connection_healthcheck_impl, subscribe_to_topic};
 use crate::mm2::lp_ordermatch::{cancel_orders_by, CancelBy};
 use crate::mm2::lp_swap::{active_swaps_using_coin, tx_helper_topic, watcher_topic};
+use crate::mm2::rpc::daemon_rpc_errors::{GetMyPeerIdError, InfallibleRpcError, MetricsError};
+use crate::mm2::rpc::legacy_adapter::{legacy_bare, legacy_error, legacy_result, legacy_result_body};
 use crate::mm2::MmVersionResult;
+use mm2_err_handle::prelude::*;
+use uuid::Uuid;
+
+/// The request of the versioned `disable_coin` (legacy members, unchanged). The versioned form does not read
+/// `force_disable` (the maintainer's decision of 2026-11-18; CRD ch.43 §43.1E, second status note).
+#[derive(Deserialize)]
+pub struct DisableCoinRequest {
+    pub coin: String,
+}
+
+/// The success of the versioned `disable_coin`: the content that the legacy body carries under `result`, without
+/// `passivized`, which only the legacy form answers.
+#[derive(Serialize)]
+pub struct DisableCoinResponse {
+    pub coin: String,
+    pub cancelled_orders: Vec<Uuid>,
+}
+
+/// The success of the legacy `disable_coin`, the three members of CRD ch.43 R43.1E.2.
+#[derive(Serialize)]
+pub struct LegacyDisableCoinResponse {
+    pub coin: String,
+    pub cancelled_orders: Vec<Uuid>,
+    /// True when the coin was made passive instead of being removed (R43.1E.5 item 3).
+    pub passivized: bool,
+}
+
+/// What a `disable_coin` call does to the requested coin once its checks have passed.
+enum DisableCoinPlan {
+    /// Remove the requested coin only: a token, a coin without dependents, or the versioned form.
+    RemoveOne,
+    /// Make the platform passive; nothing is removed (R43.1E.5 item 3).
+    Passivize,
+    /// Remove the platform and every dependent in one step (R43.1E.5 item 4).
+    RemoveWithDependents,
+}
+
+/// The swaps that use any of `tickers`, each once.
+fn active_swaps_using_any_coin(ctx: &MmArc, tickers: &[String]) -> Result<Vec<Uuid>, MmError<DisableCoinError>> {
+    let mut swaps = Vec::new();
+    for ticker in tickers {
+        for swap in active_swaps_using_coin(ctx, ticker).map_to_mm(DisableCoinError::InternalError)? {
+            if !swaps.contains(&swap) {
+                swaps.push(swap);
+            }
+        }
+    }
+    Ok(swaps)
+}
+
+/// The checks and the order cancellation of a `disable_coin` call over `tickers`, in the order of CRD ch.43
+/// R43.1E.3 and R43.1E.4: a running swap of any of them refuses the call before anything changes; then the orders of
+/// all of them are cancelled, and an order that is being matched refuses the call after the cancellation (the
+/// documented cancel-first behavior of D43.1E.1 (c)). `requested` names the ticker in the refusals. Returns the
+/// identifiers of the orders cancelled.
+async fn check_and_cancel_orders(
+    ctx: &MmArc,
+    requested: &str,
+    tickers: &[String],
+) -> Result<Vec<Uuid>, MmError<DisableCoinError>> {
+    let swaps = active_swaps_using_any_coin(ctx, tickers)?;
+    if !swaps.is_empty() {
+        return MmError::err(DisableCoinError::ActiveSwapsBlockDeactivation {
+            coin: requested.to_owned(),
+            swaps: swaps.iter().map(Uuid::to_string).collect(),
+        });
+    }
+    let mut cancelled: Vec<Uuid> = Vec::new();
+    let mut still_matching: Vec<Uuid> = Vec::new();
+    for ticker in tickers {
+        let (cancelled_now, matching_now) = cancel_orders_by(ctx, CancelBy::Coin { ticker: ticker.clone() })
+            .await
+            .map_to_mm(DisableCoinError::InternalError)?;
+        for uuid in cancelled_now {
+            if !cancelled.contains(&uuid) {
+                cancelled.push(uuid);
+            }
+        }
+        for uuid in matching_now {
+            if !still_matching.contains(&uuid) {
+                still_matching.push(uuid);
+            }
+        }
+    }
+    if !still_matching.is_empty() {
+        return MmError::err(DisableCoinError::MatchingOrdersBlockDeactivation {
+            coin: requested.to_owned(),
+            matching: still_matching.iter().map(Uuid::to_string).collect(),
+            cancelled: cancelled.iter().map(Uuid::to_string).collect(),
+        });
+    }
+    Ok(cancelled)
+}
+
+/// The versioned `disable_coin` (CRD ch.43 §43.1R; the maintainer's decision of 2026-11-18): cancels the orders of
+/// the coin and removes the coin, unless a running swap uses the coin or one of its orders is being matched. It
+/// neither passivizes a platform nor reads `force_disable`: a platform with dependents is removed, its dependents
+/// stay registered, and its dependent set is dropped. A passive platform is not an active coin here and answers
+/// `NoSuchCoin`.
+///
+/// The call takes the activation lock of the requested ticker (CRD ch.55 R55.1.12, ch.43 D43.1F.2 (b)). The removal
+/// ends the removed instance's background work and its event streams, through `disable_coin_impl` (CRD ch.43
+/// R43.1E.5 item 4).
+///
+/// # Errors
+///
+/// A [`DisableCoinError`]: `NoSuchCoin`, the two deactivation conflicts (`ActiveSwapsBlockDeactivation`,
+/// `MatchingOrdersBlockDeactivation`) and `InternalError`.
+pub async fn disable_coin_core(
+    ctx: MmArc,
+    req: DisableCoinRequest,
+) -> Result<DisableCoinResponse, MmError<DisableCoinError>> {
+    let ticker = req.coin;
+    let coins_ctx = CoinsContext::from_ctx(&ctx).map_to_mm(DisableCoinError::InternalError)?;
+    let _activation_guard = coins_ctx
+        .lock_activation(&[&ticker])
+        .await
+        .map_to_mm(DisableCoinError::InternalError)?;
+    match lp_coinfind(&ctx, &ticker).await {
+        Ok(Some(_)) => (),
+        Ok(None) => return MmError::err(DisableCoinError::NoSuchCoin { coin: ticker }),
+        // The text is the one of the dev handler, which did not name the ticker.
+        Err(err) => return MmError::err(DisableCoinError::InternalError(format!("!lp_coinfind({}): ", err))),
+    };
+    let cancelled = check_and_cancel_orders(&ctx, &ticker, std::slice::from_ref(&ticker)).await?;
+    disable_coin_impl(&ctx, &ticker)
+        .await
+        .map_to_mm(DisableCoinError::InternalError)?;
+    Ok(DisableCoinResponse {
+        coin: ticker,
+        cancelled_orders: cancelled,
+    })
+}
+
+/// The typed core of the legacy `disable_coin` (CRD ch.43 §43.1E): the versioned form's checks, plus the passive
+/// state and `force_disable`.
+///
+/// The call takes the activation locks of the requested ticker and, when forced, of every dependent of it, in one
+/// `lock_activation` call (R55.1.12, D43.1F.2 (b)); the state is read after the locks are held. Then:
+///
+/// 1. a ticker that is not registered, or a passive platform that is not forced, is `NoSuchCoin`;
+/// 2. an unforced active platform with at least one dependent is made passive after the swap check and the order
+///    cancellation of its own ticker (R43.1E.3, R43.1E.4, R43.1E.5 item 3), and the answer is `passivized: true`;
+/// 3. a forced platform with at least one dependent, active or passive, is removed with all its dependents after
+///    the swap check and the order cancellation have covered the platform and every dependent, and the whole call
+///    is refused if any of them is in use (D43.1E.2 (b), R43.1E.5 item 4);
+/// 4. anything else (a token, a coin without dependents) is removed as before (R43.1E.5 items 2 and 5).
+///
+/// The removal ends the background work of each removed instance and its event streams, through
+/// `disable_platform_with_dependents` and `disable_coin_impl` (CRD ch.43 R43.1E.5 item 4).
+///
+/// # Errors
+///
+/// A [`DisableCoinError`], as [`disable_coin_core`].
+pub async fn legacy_disable_coin_core(
+    ctx: MmArc,
+    ticker: String,
+    force_disable: bool,
+) -> Result<LegacyDisableCoinResponse, MmError<DisableCoinError>> {
+    let coins_ctx = CoinsContext::from_ctx(&ctx).map_to_mm(DisableCoinError::InternalError)?;
+
+    // A forced call locks the dependents too. A dependent can join or leave between the read that names the
+    // locks and the moment the locks are held, so the set is read again, and the locks are taken again when it
+    // changed. A token activation of this platform holds the platform's lock, so once ours is held the set can
+    // only shrink.
+    let (_activation_guard, dependents) = loop {
+        let named = if force_disable {
+            coins_ctx.dependents_of(&ticker).await
+        } else {
+            Default::default()
+        };
+        let mut tickers: Vec<&str> = vec![ticker.as_str()];
+        tickers.extend(named.iter().map(String::as_str));
+        let guard = coins_ctx
+            .lock_activation(&tickers)
+            .await
+            .map_to_mm(DisableCoinError::InternalError)?;
+        let dependents = coins_ctx.dependents_of(&ticker).await;
+        if !force_disable || dependents == named {
+            break (guard, dependents);
+        }
+    };
+
+    match lp_coinfind_registered(&ctx, &ticker).await {
+        Ok(Some(_)) => (),
+        Ok(None) => return MmError::err(DisableCoinError::NoSuchCoin { coin: ticker }),
+        // The text is the one of the dev handler, which did not name the ticker.
+        Err(err) => return MmError::err(DisableCoinError::InternalError(format!("!lp_coinfind({}): ", err))),
+    };
+    let passive = coins_ctx.is_passive(&ticker).await;
+    if passive && !force_disable {
+        return MmError::err(DisableCoinError::NoSuchCoin { coin: ticker });
+    }
+
+    let plan = match (dependents.is_empty(), force_disable) {
+        (false, true) => DisableCoinPlan::RemoveWithDependents,
+        (false, false) => DisableCoinPlan::Passivize,
+        (true, _) => DisableCoinPlan::RemoveOne,
+    };
+    let checked: Vec<String> = match plan {
+        DisableCoinPlan::RemoveWithDependents => std::iter::once(ticker.clone()).chain(dependents).collect(),
+        DisableCoinPlan::RemoveOne | DisableCoinPlan::Passivize => vec![ticker.clone()],
+    };
+    let cancelled = check_and_cancel_orders(&ctx, &ticker, &checked).await?;
+
+    let passivized = match plan {
+        // The set can have emptied since it was read: a dependent token is disabled under its own lock only. The
+        // platform then has no dependent, and is removed like any coin without one.
+        DisableCoinPlan::Passivize => coins_ctx.make_passive(&ticker).await,
+        DisableCoinPlan::RemoveOne | DisableCoinPlan::RemoveWithDependents => false,
+    };
+    if !passivized {
+        match plan {
+            DisableCoinPlan::RemoveWithDependents => {
+                disable_platform_with_dependents(&ctx, &ticker)
+                    .await
+                    .map_to_mm(DisableCoinError::InternalError)?;
+            },
+            DisableCoinPlan::RemoveOne | DisableCoinPlan::Passivize => {
+                disable_coin_impl(&ctx, &ticker)
+                    .await
+                    .map_to_mm(DisableCoinError::InternalError)?;
+            },
+        }
+    }
+    Ok(LegacyDisableCoinResponse {
+        coin: ticker,
+        cancelled_orders: cancelled,
+        passivized,
+    })
+}
+
+/// The orders member of the extended refusal body.
+#[derive(Serialize)]
+struct LegacyDisableCoinOrders<'a> {
+    matching: &'a [String],
+    cancelled: &'a [String],
+}
+
+/// The extended body of a refused `disable_coin` (CRD ch.43 R43.1E.3 with D43.1E.1 option (c)): four members, all always
+/// present, in this order. `active_swaps` and `swaps` hold the same list.
+#[derive(Serialize)]
+struct LegacyDisableCoinRefusalBody<'a> {
+    error: String,
+    orders: LegacyDisableCoinOrders<'a>,
+    active_swaps: &'a [String],
+    swaps: &'a [String],
+}
+
+impl<'a> LegacyDisableCoinRefusalBody<'a> {
+    fn new(error: String, matching: &'a [String], cancelled: &'a [String], swaps: &'a [String]) -> Self {
+        LegacyDisableCoinRefusalBody {
+            error,
+            orders: LegacyDisableCoinOrders { matching, cancelled },
+            active_swaps: swaps,
+            swaps,
+        }
+    }
+}
+
+/// The legacy answer of a refused `disable_coin`: HTTP 500 and the extended body of CRD ch.43 R43.1E.3 with D43.1E.1
+/// option (c), `{"error", "orders": {"matching", "cancelled"}, "active_swaps", "swaps"}`, for the two deactivation
+/// conflicts and for a coin that is not active (empty lists); every other failure is the legacy error text.
+#[track_caller]
+pub(crate) fn legacy_disable_coin_refusal(error: MmError<DisableCoinError>) -> Result<Response<Vec<u8>>, String> {
+    let text = error.get_inner().to_string();
+    let body = match error.get_inner() {
+        DisableCoinError::ActiveSwapsBlockDeactivation { swaps, .. } => {
+            LegacyDisableCoinRefusalBody::new(text, &[], &[], swaps)
+        },
+        DisableCoinError::MatchingOrdersBlockDeactivation {
+            matching, cancelled, ..
+        } => LegacyDisableCoinRefusalBody::new(text, matching, cancelled, &[]),
+        DisableCoinError::NoSuchCoin { .. } => LegacyDisableCoinRefusalBody::new(text, &[], &[], &[]),
+        DisableCoinError::InternalError(_) => return Err(legacy_error(error)),
+    };
+    let body = try_s!(json::to_vec(&body));
+    Response::builder().status(500).body(body).map_err(|e| ERRL!("{}", e))
+}
 
 /// Attempts to disable the coin
 pub async fn disable_coin(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>, String> {
-    let ticker = try_s!(req["coin"].as_str().ok_or("No 'coin' field")).to_owned();
-    let _coin = match lp_coinfind(&ctx, &ticker).await {
-        Ok(Some(t)) => t,
-        Ok(None) => return ERR!("No such coin: {}", ticker),
-        Err(err) => return ERR!("!lp_coinfind({}): ", err),
-    };
-    let swaps = try_s!(active_swaps_using_coin(&ctx, &ticker));
-    if !swaps.is_empty() {
-        let err = json!({
-            "error": fomat! ("There're active swaps using " (ticker)),
-            "swaps": swaps,
-        });
-        return Response::builder()
-            .status(500)
-            .body(json::to_vec(&err).unwrap())
-            .map_err(|e| ERRL!("{}", e));
+    let coin = try_s!(req["coin"].as_str().ok_or("No 'coin' field")).to_owned();
+    // Only the JSON value `true` forces; absent, `false` and any other value do not (CRD ch.43 R43.1E.1).
+    let force_disable = req["force_disable"].as_bool() == Some(true);
+    match legacy_disable_coin_core(ctx, coin, force_disable).await {
+        Ok(response) => legacy_result_body(&response),
+        Err(error) => legacy_disable_coin_refusal(error),
     }
-    let (cancelled, still_matching) = try_s!(cancel_orders_by(&ctx, CancelBy::Coin { ticker: ticker.clone() }).await);
-    if !still_matching.is_empty() {
-        let err = json!({
-            "error": fomat! ("There're currently matching orders using " (ticker)),
-            "orders": {
-                "matching": still_matching,
-                "cancelled": cancelled,
-            }
-        });
-        return Response::builder()
-            .status(500)
-            .body(json::to_vec(&err).unwrap())
-            .map_err(|e| ERRL!("{}", e));
-    }
-
-    try_s!(disable_coin_impl(&ctx, &ticker).await);
-    let res = json!({
-        "result": {
-            "coin": ticker,
-            "cancelled_orders": cancelled,
-        }
-    });
-    Response::builder()
-        .body(json::to_vec(&res).unwrap())
-        .map_err(|e| ERRL!("{}", e))
 }
 
 // Docs vs reference (CRD ch.55 R55.4.5, public-docs erratum): some published examples of the legacy `enable`
@@ -99,6 +348,13 @@ struct CoinInitResponse<'a> {
     requires_notarization: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     mature_confirmations: Option<u32>,
+    /// Present and `true` only when the swap evidence was relaxed to a single host (`swap_evidence_allow_single_host`).
+    #[serde(skip_serializing_if = "coins::swap_evidence::is_false")]
+    swap_evidence_single_host: bool,
+    /// Present and `true` only for a BCH platform whose SLP token reads were relaxed to a single bchd host
+    /// (`swap_evidence_allow_single_host`).
+    #[serde(skip_serializing_if = "coins::swap_evidence::is_false")]
+    swap_evidence_single_bchd_host: bool,
 }
 
 /// How long `electrum` waits for the balance of a freshly registered coin (CRD ch.55 R55.4.6).
@@ -151,8 +407,10 @@ where
     result
 }
 
-async fn deregister_coin_after_failed_balance_read(ctx: &MmArc, ticker: &str) {
-    if let Err(e) = disable_coin_impl(ctx, ticker).await {
+/// Removes the coin whose balance read failed, if the registered instance of its ticker is `instance` (CRD ch.55
+/// R55.4.9). Another instance of the ticker stays registered. `None` removes whatever is registered.
+async fn deregister_coin_after_failed_balance_read(ctx: &MmArc, ticker: &str, instance: Option<u64>) {
+    if let Err(e) = disable_coin_of_instance(ctx, ticker, instance).await {
         warn!("Cannot deregister '{}' after its balance read failed: {}", ticker, e);
     }
 }
@@ -164,6 +422,9 @@ async fn legacy_activation_response(
     keep_coin_on_failure: bool,
 ) -> Result<Response<Vec<u8>>, String> {
     let ticker = coin.ticker().to_owned();
+    // The instance the activation registered: the cleanup of a failed read removes this one only (CRD ch.55 R55.4.9).
+    // The activation lock of the ticker is held, so the registered instance is the one that was just built.
+    let instance = try_s!(CoinsContext::from_ctx(ctx)).instance_id(&ticker).await;
     // The caller's bound is also the budget of the Electrum calls of the read, so that an Electrum client fails over
     // from a server that does not answer inside that bound (CRD ch.38 R38.6.4j item 1). Other clients ignore it.
     let call_budget = bound_secs.map_or(std::time::Duration::MAX, std::time::Duration::from_secs_f64);
@@ -173,7 +434,7 @@ async fn legacy_activation_response(
         }),
         bound_secs,
         keep_coin_on_failure,
-        || deregister_coin_after_failed_balance_read(ctx, &ticker),
+        || deregister_coin_after_failed_balance_read(ctx, &ticker, instance),
     )
     .await?;
     let res = CoinInitResponse {
@@ -185,6 +446,8 @@ async fn legacy_activation_response(
         required_confirmations: coin.required_confirmations(),
         requires_notarization: coin.requires_notarization(),
         mature_confirmations: coin.mature_confirmations(),
+        swap_evidence_single_host: coins::swap_evidence::single_host_relaxed(ctx, &ticker),
+        swap_evidence_single_bchd_host: coins::swap_evidence::single_bchd_host_relaxed(ctx, &ticker),
     };
     let res = try_s!(json::to_vec(&res));
     Ok(try_s!(Response::builder().body(res)))
@@ -256,34 +519,95 @@ pub fn help() -> HyRes {
     )
 }
 
-/// Get MarketMaker session metrics
-pub fn metrics(ctx: MmArc) -> HyRes {
-    match ctx.metrics.collect_json().map(|value| value.to_string()) {
-        Ok(response) => rpc_response(200, response),
-        Err(err) => rpc_err_response(500, &err),
+/// The request of a method that takes no members (`version`, `stop`, `metrics`, `get_my_peer_id` and the peer and
+/// gossip queries). Any object (members are ignored) and, through the versioned dispatcher, an absent or `null`
+/// `params` decode to it.
+#[derive(Deserialize)]
+pub struct NoParamsRequest {}
+
+/// The typed core of `metrics`: the session metrics, as the JSON the legacy body is made of.
+///
+/// # Errors
+///
+/// A [`MetricsError`].
+pub async fn metrics_core(ctx: MmArc, _req: NoParamsRequest) -> Result<Json, MmError<MetricsError>> {
+    ctx.metrics.collect_json().map_to_mm(MetricsError::Internal)
+}
+
+/// The legacy `metrics`: the bare metrics JSON as the whole body (HTTP 200, `application/json`); a failure is
+/// `{"error": <text>}` with HTTP 500, logged, as before.
+pub async fn metrics(ctx: MmArc) -> Result<Response<Vec<u8>>, String> {
+    match metrics_core(ctx, NoParamsRequest {}).await {
+        Ok(metrics) => rpc_response(200, metrics.to_string()).compat().await,
+        Err(error) => rpc_err_response(500, &error.get_inner().to_string()).compat().await,
     }
+}
+
+/// The request of `my_balance` (legacy members, unchanged).
+#[derive(Deserialize)]
+pub struct MyBalanceRequest {
+    pub coin: String,
+}
+
+/// The success of `my_balance`: the whole legacy body, a bare object. The members keep the order of the legacy body.
+#[derive(Serialize)]
+pub struct MyBalanceRpcResponse {
+    pub coin: String,
+    pub balance: BigDecimal,
+    pub unspendable_balance: BigDecimal,
+    pub address: String,
+    /// The TRON GasFree custody address of `address` (CRD ch.63 §63.3.3): present for a TRON coin whose platform has
+    /// a GasFree provider, omitted for every other coin, which leaves the legacy body unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gasfree_address: Option<String>,
+}
+
+/// The typed core of `my_balance`: the spendable and the unspendable balance and the address of a coin.
+///
+/// # Errors
+///
+/// A [`MyBalanceRpcError`].
+pub async fn my_balance_core(
+    ctx: MmArc,
+    req: MyBalanceRequest,
+) -> Result<MyBalanceRpcResponse, MmError<MyBalanceRpcError>> {
+    let ticker = req.coin;
+    let coin = match lp_coinfind(&ctx, &ticker).await {
+        Ok(Some(t)) => t,
+        Ok(None) => return MmError::err(MyBalanceRpcError::NoSuchCoin { coin: ticker }),
+        Err(err) => {
+            return MmError::err(MyBalanceRpcError::InternalError(format!(
+                "!lp_coinfind({}): {}",
+                ticker, err
+            )))
+        },
+    };
+    let balance = coin.my_balance().compat().await.mm_err(MyBalanceRpcError::from)?;
+    let address = coin.my_address().map_to_mm(MyBalanceRpcError::InternalError)?;
+    // The EVM family alone knows the field; its one report rule decides the value (CRD ch.63 §63.3.3, R18).
+    let gasfree_address = match &coin {
+        MmCoinEnum::EthCoin(eth_coin) => eth_coin.enabled_address_gasfree().await,
+        _ => None,
+    };
+    Ok(MyBalanceRpcResponse {
+        coin: ticker,
+        balance: balance.spendable,
+        unspendable_balance: balance.unspendable,
+        address,
+        gasfree_address,
+    })
 }
 
 /// Get my_balance of a coin
 pub async fn my_balance(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>, String> {
-    let ticker = try_s!(req["coin"].as_str().ok_or("No 'coin' field")).to_owned();
-    let coin = match lp_coinfind(&ctx, &ticker).await {
-        Ok(Some(t)) => t,
-        Ok(None) => return ERR!("No such coin: {}", ticker),
-        Err(err) => return ERR!("!lp_coinfind({}): {}", ticker, err),
-    };
-    let my_balance = try_s!(coin.my_balance().compat().await);
-    let res = json!({
-        "coin": ticker,
-        "balance": my_balance.spendable,
-        "unspendable_balance": my_balance.unspendable,
-        "address": try_s!(coin.my_address()),
-    });
-    let res = try_s!(json::to_vec(&res));
-    Ok(try_s!(Response::builder().body(res)))
+    let coin = try_s!(req["coin"].as_str().ok_or("No 'coin' field")).to_owned();
+    legacy_bare(my_balance_core(ctx, MyBalanceRequest { coin }).await)
 }
 
-pub async fn stop(ctx: MmArc) -> Result<Response<Vec<u8>>, String> {
+/// The typed core of `stop`: raises the stop event and schedules the shutdown, which starts shortly after the answer
+/// leaves, so the caller of the versioned form gets its answer as the legacy caller does. The success is the text that
+/// the legacy body carries under `result`.
+pub async fn stop_core(ctx: MmArc, _req: NoParamsRequest) -> Result<&'static str, MmError<InfallibleRpcError>> {
     dispatch_lp_event(ctx.clone(), StopCtxEvent.into()).await;
     // Should delay the shutdown a bit in order not to trip the "stop" RPC call in unit tests.
     // Stopping immediately leads to the "stop" RPC call failing with the "errno 10054" sometimes.
@@ -293,11 +617,12 @@ pub async fn stop(ctx: MmArc) -> Result<Response<Vec<u8>>, String> {
             error!("Error stopping MmCtx: {}", e);
         }
     });
-    let res = json!({
-        "result": "success"
-    });
-    let res = try_s!(json::to_vec(&res));
-    Ok(try_s!(Response::builder().body(res)))
+    Ok("success")
+}
+
+/// The legacy `stop`: calls [`stop_core`] and answers `{"result": "success"}`.
+pub async fn stop(ctx: MmArc) -> Result<Response<Vec<u8>>, String> {
+    legacy_result(stop_core(ctx, NoParamsRequest {}).await)
 }
 
 #[cfg(feature = "sim-panic-rpc")]
@@ -331,80 +656,121 @@ pub async fn sim_panic(req: Json) -> Result<Response<Vec<u8>>, String> {
     Ok(try_s!(Response::builder().body(js)))
 }
 
-pub fn version() -> HyRes { rpc_response(200, MmVersionResult::new().to_json().to_string()) }
+/// The typed core of `version`: the version object, whole, as the legacy body is (`result`, `datetime`).
+pub async fn version_core(_ctx: MmArc, _req: NoParamsRequest) -> Result<MmVersionResult, MmError<InfallibleRpcError>> {
+    Ok(MmVersionResult::new())
+}
 
-pub async fn get_peers_info(ctx: MmArc) -> Result<Response<Vec<u8>>, String> {
+/// The legacy `version`: the version object as the whole body (HTTP 200, `application/json`).
+pub async fn version(ctx: MmArc) -> Result<Response<Vec<u8>>, String> {
+    match version_core(ctx, NoParamsRequest {}).await {
+        Ok(version) => rpc_response(200, version.to_json().to_string()).compat().await,
+        Err(error) => match error.into_inner() {},
+    }
+}
+
+/// The typed core of `get_directly_connected_peers`: the peers this node is connected to, each with its addresses.
+pub async fn get_directly_connected_peers_core(
+    ctx: MmArc,
+    _req: NoParamsRequest,
+) -> Result<HashMap<String, Vec<String>>, MmError<InfallibleRpcError>> {
     use crate::mm2::lp_network::P2PContext;
     use mm2_p2p::atomicdex_behaviour::get_peers_info;
     let ctx = P2PContext::fetch_from_mm_arc(&ctx);
     let cmd_tx = ctx.cmd_tx.lock().clone();
-    let result = get_peers_info(cmd_tx).await;
-    let result = json!({
-        "result": result,
-    });
-    let res = try_s!(json::to_vec(&result));
-    Ok(try_s!(Response::builder().body(res)))
+    Ok(get_peers_info(cmd_tx).await)
 }
 
-pub async fn get_gossip_mesh(ctx: MmArc) -> Result<Response<Vec<u8>>, String> {
+/// The legacy `get_directly_connected_peers`: calls [`get_directly_connected_peers_core`] and answers
+/// `{"result": {<peer>: [<address>]}}`.
+pub async fn get_peers_info(ctx: MmArc) -> Result<Response<Vec<u8>>, String> {
+    legacy_result(get_directly_connected_peers_core(ctx, NoParamsRequest {}).await)
+}
+
+/// The typed core of `get_gossip_mesh`: the current gossipsub mesh state.
+pub async fn get_gossip_mesh_core(
+    ctx: MmArc,
+    _req: NoParamsRequest,
+) -> Result<HashMap<String, Vec<String>>, MmError<InfallibleRpcError>> {
     use crate::mm2::lp_network::P2PContext;
     use mm2_p2p::atomicdex_behaviour::get_gossip_mesh;
     let ctx = P2PContext::fetch_from_mm_arc(&ctx);
     let cmd_tx = ctx.cmd_tx.lock().clone();
-    let result = get_gossip_mesh(cmd_tx).await;
-    let result = json!({
-        "result": result,
-    });
-    let res = try_s!(json::to_vec(&result));
-    Ok(try_s!(Response::builder().body(res)))
+    Ok(get_gossip_mesh(cmd_tx).await)
 }
 
-pub async fn get_gossip_peer_topics(ctx: MmArc) -> Result<Response<Vec<u8>>, String> {
+/// The legacy `get_gossip_mesh`: calls [`get_gossip_mesh_core`] and answers `{"result": {...}}`.
+pub async fn get_gossip_mesh(ctx: MmArc) -> Result<Response<Vec<u8>>, String> {
+    legacy_result(get_gossip_mesh_core(ctx, NoParamsRequest {}).await)
+}
+
+/// The typed core of `get_gossip_peer_topics`: the topics of each gossip peer.
+pub async fn get_gossip_peer_topics_core(
+    ctx: MmArc,
+    _req: NoParamsRequest,
+) -> Result<HashMap<String, Vec<String>>, MmError<InfallibleRpcError>> {
     use crate::mm2::lp_network::P2PContext;
     use mm2_p2p::atomicdex_behaviour::get_gossip_peer_topics;
     let ctx = P2PContext::fetch_from_mm_arc(&ctx);
     let cmd_tx = ctx.cmd_tx.lock().clone();
-    let result = get_gossip_peer_topics(cmd_tx).await;
-    let result = json!({
-        "result": result,
-    });
-    let res = try_s!(json::to_vec(&result));
-    Ok(try_s!(Response::builder().body(res)))
+    Ok(get_gossip_peer_topics(cmd_tx).await)
 }
 
-pub async fn get_gossip_topic_peers(ctx: MmArc) -> Result<Response<Vec<u8>>, String> {
+/// The legacy `get_gossip_peer_topics`: calls [`get_gossip_peer_topics_core`] and answers `{"result": {...}}`.
+pub async fn get_gossip_peer_topics(ctx: MmArc) -> Result<Response<Vec<u8>>, String> {
+    legacy_result(get_gossip_peer_topics_core(ctx, NoParamsRequest {}).await)
+}
+
+/// The typed core of `get_gossip_topic_peers`: the peers of each gossip topic.
+pub async fn get_gossip_topic_peers_core(
+    ctx: MmArc,
+    _req: NoParamsRequest,
+) -> Result<HashMap<String, Vec<String>>, MmError<InfallibleRpcError>> {
     use crate::mm2::lp_network::P2PContext;
     use mm2_p2p::atomicdex_behaviour::get_gossip_topic_peers;
     let ctx = P2PContext::fetch_from_mm_arc(&ctx);
     let cmd_tx = ctx.cmd_tx.lock().clone();
-    let result = get_gossip_topic_peers(cmd_tx).await;
-    let result = json!({
-        "result": result,
-    });
-    let res = try_s!(json::to_vec(&result));
-    Ok(try_s!(Response::builder().body(res)))
+    Ok(get_gossip_topic_peers(cmd_tx).await)
 }
 
-pub async fn get_relay_mesh(ctx: MmArc) -> Result<Response<Vec<u8>>, String> {
+/// The legacy `get_gossip_topic_peers`: calls [`get_gossip_topic_peers_core`] and answers `{"result": {...}}`.
+pub async fn get_gossip_topic_peers(ctx: MmArc) -> Result<Response<Vec<u8>>, String> {
+    legacy_result(get_gossip_topic_peers_core(ctx, NoParamsRequest {}).await)
+}
+
+/// The typed core of `get_relay_mesh`: the relays of the relay mesh.
+pub async fn get_relay_mesh_core(
+    ctx: MmArc,
+    _req: NoParamsRequest,
+) -> Result<Vec<String>, MmError<InfallibleRpcError>> {
     use crate::mm2::lp_network::P2PContext;
     use mm2_p2p::atomicdex_behaviour::get_relay_mesh;
     let ctx = P2PContext::fetch_from_mm_arc(&ctx);
     let cmd_tx = ctx.cmd_tx.lock().clone();
-    let result = get_relay_mesh(cmd_tx).await;
-    let result = json!({
-        "result": result,
-    });
-    let res = try_s!(json::to_vec(&result));
-    Ok(try_s!(Response::builder().body(res)))
+    Ok(get_relay_mesh(cmd_tx).await)
 }
 
+/// The legacy `get_relay_mesh`: calls [`get_relay_mesh_core`] and answers `{"result": [...]}`.
+pub async fn get_relay_mesh(ctx: MmArc) -> Result<Response<Vec<u8>>, String> {
+    legacy_result(get_relay_mesh_core(ctx, NoParamsRequest {}).await)
+}
+
+/// The typed core of `get_my_peer_id`: the peer identifier of this node.
+///
+/// # Errors
+///
+/// A [`GetMyPeerIdError`] when the node has no peer identifier yet.
+pub async fn get_my_peer_id_core(ctx: MmArc, _req: NoParamsRequest) -> Result<String, MmError<GetMyPeerIdError>> {
+    let peer_id = ctx
+        .peer_id
+        .ok_or("Peer ID is not initialized")
+        .map_to_mm(|e| GetMyPeerIdError::Internal(e.to_string()))?;
+    Ok(peer_id.clone())
+}
+
+/// The legacy `get_my_peer_id`: calls [`get_my_peer_id_core`] and answers `{"result": "<peer id>"}`.
 pub async fn get_my_peer_id(ctx: MmArc) -> Result<Response<Vec<u8>>, String> {
-    let peer_id = try_s!(ctx.peer_id.ok_or("Peer ID is not initialized"));
-    let result = json!({
-        "result": peer_id,
-    });
-    let res = try_s!(json::to_vec(&result));
-    Ok(try_s!(Response::builder().body(res)))
+    legacy_result(get_my_peer_id_core(ctx, NoParamsRequest {}).await)
 }
 
 #[derive(Deserialize)]
@@ -574,7 +940,7 @@ mod tests {
             async { failed_balance() },
             None,
             false,
-            || deregister_coin_after_failed_balance_read(&ctx, "AAA"),
+            || deregister_coin_after_failed_balance_read(&ctx, "AAA", None),
         ));
         assert!(result.is_err());
         assert!(block_on(lp_coinfind(&ctx, "AAA")).unwrap().is_none());
@@ -594,10 +960,50 @@ mod tests {
             async { failed_balance() },
             None,
             true,
-            || deregister_coin_after_failed_balance_read(&ctx, "AAA"),
+            || deregister_coin_after_failed_balance_read(&ctx, "AAA", None),
         ));
         assert!(result.is_err());
         assert!(block_on(lp_coinfind(&ctx, "AAA")).unwrap().is_some());
+    }
+
+    /// CRD ch.55 R55.4.9: the cleanup of a failed activation removes the instance that activation registered, and
+    /// leaves a different instance of the same ticker registered.
+    #[test]
+    fn the_cleanup_of_a_failed_read_leaves_another_instance_of_the_ticker_registered() {
+        let ctx = MmCtxBuilder::new().with_conf(json!({})).into_mm_arc();
+        let register = |ctx: &MmArc| {
+            block_on(lp_register_coin(ctx, TestCoin::new("AAA").into(), RegisterCoinParams {
+                ticker: "AAA".to_owned(),
+                tx_history: false,
+            }))
+            .expect("AAA is registered")
+        };
+        let coins_ctx = CoinsContext::from_ctx(&ctx).unwrap();
+
+        register(&ctx);
+        let failed_activation = block_on(coins_ctx.instance_id("AAA")).expect("the first instance is registered");
+        // The first instance is removed by someone else, and a second instance registers under the same ticker.
+        block_on(disable_coin_impl(&ctx, "AAA")).unwrap();
+        register(&ctx);
+        let second = block_on(coins_ctx.instance_id("AAA")).expect("the second instance is registered");
+        assert_ne!(failed_activation, second);
+
+        block_on(deregister_coin_after_failed_balance_read(
+            &ctx,
+            "AAA",
+            Some(failed_activation),
+        ));
+        assert!(
+            block_on(lp_coinfind(&ctx, "AAA")).unwrap().is_some(),
+            "the other instance stays"
+        );
+        assert_eq!(block_on(coins_ctx.instance_id("AAA")), Some(second));
+
+        block_on(deregister_coin_after_failed_balance_read(&ctx, "AAA", Some(second)));
+        assert!(
+            block_on(lp_coinfind(&ctx, "AAA")).unwrap().is_none(),
+            "its own instance is removed"
+        );
     }
 
     /// A Sia-protocol coin goes through the legacy `enable` leg (CRD ch.46 R46.6.3): its Sia members are read
@@ -801,38 +1207,43 @@ mod tests {
         }
     }
 
-    /// TRON and Solana are postponed for this beta: the legacy `enable` and `electrum` refuse every coin of
-    /// those families with the "not available in this build" text and register nothing. The node keeps running.
+    /// The legacy `enable` and `electrum` reject every coin of the Solana family as a coin that needs an mmrpc 2.0
+    /// activation (CRD ch.55 R55.4.7), with the text that names the method to use, not with the "not available in
+    /// this build" refusal of the switched-off beta. They register nothing and the node keeps running.
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn legacy_enable_and_electrum_refuse_tron_and_solana_coins() {
-        use coins::{SOLANA_NOT_AVAILABLE, TRON_NOT_AVAILABLE};
+    fn legacy_enable_and_electrum_reject_solana_coins_as_needing_mmrpc2() {
         use crypto::CryptoCtx;
 
-        let mut coins = vec![
+        const PLATFORM_TEXT: &str =
+            "Solana protocol is not supported by lp_coininit - use enable_solana_with_tokens instead";
+        const TOKEN_TEXT: &str = "SplToken protocol is not supported by lp_coininit - use enable_spl instead";
+        let coins = vec![
+            ("SOL", json!({ "type": "SOLANA" }), PLATFORM_TEXT),
             (
-                "TRX",
-                json!({ "type": "TRX", "protocol_data": { "network": "Mainnet" } }),
-                TRON_NOT_AVAILABLE,
-            ),
-            (
-                "USDT-TRC20",
-                json!({ "type": "TRC20", "protocol_data": {
-                    "platform": "TRX", "contract_address": "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t" } }),
-                TRON_NOT_AVAILABLE,
-            ),
-        ];
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            coins.push(("SOL", json!({ "type": "SOLANA" }), SOLANA_NOT_AVAILABLE));
-            coins.push((
                 "USDC-SOL",
                 json!({ "type": "SPLTOKEN", "protocol_data": {
                     "platform": "SOL",
                     "token_contract_address": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
                     "decimals": 6 } }),
-                SOLANA_NOT_AVAILABLE,
-            ));
-        }
+                TOKEN_TEXT,
+            ),
+            // The reference configuration forms (CRD ch.40 R40.1.2, R40.1.3) are rejected the same way.
+            (
+                "SOL-REF",
+                json!({ "type": "SOLANA", "protocol_data": {} }),
+                PLATFORM_TEXT,
+            ),
+            (
+                "USDC-SOL-REF",
+                json!({ "type": "SOLANATOKEN", "protocol_data": {
+                    "platform": "SOL-REF",
+                    "decimals": 6,
+                    "mint_address": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+                    "program_id": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb" } }),
+                TOKEN_TEXT,
+            ),
+        ];
         let conf_coins: Vec<Json> = coins
             .iter()
             .map(|(ticker, protocol, _)| {
@@ -842,17 +1253,19 @@ mod tests {
         let ctx = MmCtxBuilder::new()
             .with_conf(json!({ "coins": conf_coins }))
             .into_mm_arc();
-        CryptoCtx::init_with_iguana_passphrase(ctx.clone(), "legacy tron solana refusal test passphrase").unwrap();
+        CryptoCtx::init_with_iguana_passphrase(ctx.clone(), "legacy solana rejection test passphrase").unwrap();
 
         for (ticker, _, message) in &coins {
             let request = |method: &str| {
-                json!({ "method": method, "coin": ticker, "urls": ["https://api.trongrid.io"],
+                json!({ "method": method, "coin": ticker, "urls": ["http://127.0.0.1:1"],
                         "servers": [{ "url": "127.0.0.1:1" }], "tx_history": false })
             };
             let err = block_on(enable(ctx.clone(), request("enable"))).unwrap_err();
             assert!(err.ends_with(message), "enable {ticker}: {err}");
+            assert!(!err.contains("not available in this build"), "enable {ticker}: {err}");
             let err = block_on(electrum(ctx.clone(), request("electrum"))).unwrap_err();
             assert!(err.ends_with(message), "electrum {ticker}: {err}");
+            assert!(!err.contains("not available in this build"), "electrum {ticker}: {err}");
             assert!(
                 block_on(lp_coinfind(&ctx, ticker)).unwrap().is_none(),
                 "{ticker} registered"

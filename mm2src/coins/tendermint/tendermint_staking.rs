@@ -5,12 +5,13 @@
 
 use super::rpc::*;
 use super::tendermint_types::*;
+use super::wc_integration::signed_fee_of;
 use crate::rpc_command::tendermint::staking::{ClaimRewardsPayload, Delegation, DelegationPayload,
                                               DelegationsQueryResponse, Undelegation, UndelegationEntry,
                                               UndelegationsQueryResponse, ValidatorStatus};
 use crate::utxo::sat_from_big_decimal;
 use crate::utxo::utxo_common::big_decimal_from_sat_unsigned;
-use crate::{DelegationError, MarketCoinOps, TransactionDetails, TransactionType, TxFeeDetails};
+use crate::{DelegationError, MarketCoinOps, TransactionDetails, TransactionType, TxFeeDetails, UnsignedTransaction};
 use bigdecimal::BigDecimal;
 use common::PagingOptions;
 use cosmrs::distribution::MsgWithdrawDelegatorReward;
@@ -315,6 +316,64 @@ impl TendermintCoin {
 // ————————————————————————————————————————————————————————————————
 
 impl TendermintCoin {
+    /// Signs and broadcasts the message, answering the raw transaction and its hash; a watch-only coin signs and
+    /// broadcasts nothing and answers its unsigned document instead, with an empty transaction and hash
+    /// (CRD ch.36 R36.14.17); a WalletConnect coin has the wallet sign (R36.14.15). With the Ledger flag the build
+    /// fails: the Amino form covers the bank send only (R36.14.18 item 3).
+    async fn send_or_unsigned(
+        &self,
+        msg: cosmrs::Any,
+        fee: cosmrs::tx::Fee,
+        timeout_height: u64,
+        memo: &str,
+    ) -> MmResult<(BytesJson, String, Option<UnsignedTransaction>), DelegationError> {
+        // CRD ch.36 R36.14.15: a WalletConnect coin has the wallet sign and broadcasts the transaction as a coin with
+        // a key does. With the Ledger flag the build fails before any wallet request, as for a watch-only coin.
+        if self.activation_policy.wallet_connect_session().is_some() {
+            let tx_bytes = self
+                .wc_sign_message(msg, fee, timeout_height, memo)
+                .await
+                .map_err(DelegationError::from)?;
+            let tx_id = self
+                .send_raw_tx_bytes(&tx_bytes)
+                .compat()
+                .await
+                .map_err(|e| DelegationError::InternalError(format!("Transaction failed: {e}")))?;
+            return Ok((tx_bytes.into(), tx_id, None));
+        }
+        if self.activation_policy.watch_only_ledger_flag().is_some() {
+            let unsigned = self
+                .build_unsigned_transaction(msg, fee, timeout_height, memo)
+                .await
+                .map_to_mm(|e| DelegationError::InternalError(e.to_string()))?;
+            return Ok((BytesJson::default(), String::new(), Some(unsigned)));
+        }
+        let (tx_id, tx_raw) = self
+            .common_send_raw_tx_bytes(msg, fee, timeout_height, memo, Duration::from_secs(30))
+            .await
+            .map_err(|e| DelegationError::InternalError(format!("{e:?}")))?;
+        let tx_hex: BytesJson = tx_raw
+            .to_bytes()
+            .map_err(|e| DelegationError::InternalError(e.to_string()))?
+            .into();
+        Ok((tx_hex, tx_id, None))
+    }
+
+    /// The fee carried by the transaction a WalletConnect wallet signed (amount in the smallest unit, gas limit), read
+    /// from the answered transaction; `None` for a result that is unsigned or that a key of this node signed.
+    fn wc_signed_fee(
+        &self,
+        tx_hex: &BytesJson,
+        unsigned: &Option<UnsignedTransaction>,
+    ) -> MmResult<Option<(u64, u64)>, DelegationError> {
+        if unsigned.is_some() || self.activation_policy.wallet_connect_session().is_none() {
+            return Ok(None);
+        }
+        signed_fee_of(tx_hex, &self.protocol_info.denom.to_string())
+            .map(Some)
+            .map_to_mm(DelegationError::InternalError)
+    }
+
     /// Send a delegation (stake) transaction.
     pub(crate) async fn delegate(&self, req: DelegationPayload) -> MmResult<TransactionDetails, DelegationError> {
         fn make_msg(
@@ -412,17 +471,25 @@ impl TendermintCoin {
         )
         .map_err(|e| DelegationError::InternalError(e.to_string()))?;
 
-        let (tx_id, tx_raw) = self
-            .common_send_raw_tx_bytes(msg, fee, timeout_height, &req.memo, Duration::from_secs(30))
-            .await
-            .map_err(|e| DelegationError::InternalError(format!("{e:?}")))?;
-
-        let tx_hex: BytesJson = tx_raw
-            .to_bytes()
-            .map_err(|e| DelegationError::InternalError(e.to_string()))?
-            .into();
+        let (tx_hex, tx_id, unsigned) = self.send_or_unsigned(msg, fee, timeout_height, &req.memo).await?;
+        // CRD ch.36 R36.14.15, as-built note of 2026-11-17: the fee of a transaction a wallet signed is the one the signed
+        // transaction carries.
+        let (fee_amount_u64, fee_amount_dec, gas_limit) = match self.wc_signed_fee(&tx_hex, &unsigned)? {
+            Some((signed_amount, signed_gas_limit)) => (
+                signed_amount,
+                big_decimal_from_sat_unsigned(signed_amount, self.decimals()),
+                signed_gas_limit,
+            ),
+            None => (fee_amount_u64, fee_amount_dec, gas_limit),
+        };
+        // An unsigned result carries the constant identifier and the memo of R36.14.29; a signed one its transaction.
+        let (internal_id, result_memo) = match &unsigned {
+            Some(_) => (unsigned_internal_id(None), Some(req.memo.clone())),
+            None => (tx_hex.clone(), None),
+        };
 
         let tx_details = TransactionDetails {
+            unsigned,
             tx_json: None,
             tx_hex: tx_hex.clone(),
             tx_hash: tx_id,
@@ -441,11 +508,14 @@ impl TendermintCoin {
                 gas_limit,
             })),
             coin: self.ticker.to_string(),
-            internal_id: tx_hex.clone(),
+            internal_id,
             kmd_rewards: None,
             transaction_type: TransactionType::StakingDelegation,
+            memo: result_memo,
         };
-        self.publish_tx_history_record(self.ticker(), &tx_details);
+        if !tx_details.is_unsigned() {
+            self.publish_tx_history_record(self.ticker(), &tx_details);
+        }
         Ok(tx_details)
     }
 
@@ -525,17 +595,25 @@ impl TendermintCoin {
             });
         }
 
-        let (tx_id, tx_raw) = self
-            .common_send_raw_tx_bytes(msg, fee, timeout_height, &req.memo, Duration::from_secs(30))
-            .await
-            .map_err(|e| DelegationError::InternalError(format!("{e:?}")))?;
-
-        let tx_hex: BytesJson = tx_raw
-            .to_bytes()
-            .map_err(|e| DelegationError::InternalError(e.to_string()))?
-            .into();
+        let (tx_hex, tx_id, unsigned) = self.send_or_unsigned(msg, fee, timeout_height, &req.memo).await?;
+        // CRD ch.36 R36.14.15, as-built note of 2026-11-17: the fee of a transaction a wallet signed is the one the signed
+        // transaction carries.
+        let (fee_amount_u64, fee_amount_dec, gas_limit) = match self.wc_signed_fee(&tx_hex, &unsigned)? {
+            Some((signed_amount, signed_gas_limit)) => (
+                signed_amount,
+                big_decimal_from_sat_unsigned(signed_amount, self.decimals()),
+                signed_gas_limit,
+            ),
+            None => (fee_amount_u64, fee_amount_dec, gas_limit),
+        };
+        // An unsigned result carries the constant identifier and the memo of R36.14.29; a signed one its transaction.
+        let (internal_id, result_memo) = match &unsigned {
+            Some(_) => (unsigned_internal_id(None), Some(req.memo.clone())),
+            None => (tx_hex.clone(), None),
+        };
 
         let tx_details = TransactionDetails {
+            unsigned,
             tx_json: None,
             tx_hex: tx_hex.clone(),
             tx_hash: tx_id,
@@ -554,11 +632,14 @@ impl TendermintCoin {
                 gas_limit,
             })),
             coin: self.ticker.to_string(),
-            internal_id: tx_hex.clone(),
+            internal_id,
             kmd_rewards: None,
             transaction_type: TransactionType::RemoveDelegation,
+            memo: result_memo,
         };
-        self.publish_tx_history_record(self.ticker(), &tx_details);
+        if !tx_details.is_unsigned() {
+            self.publish_tx_history_record(self.ticker(), &tx_details);
+        }
         Ok(tx_details)
     }
 
@@ -626,17 +707,25 @@ impl TendermintCoin {
             });
         }
 
-        let (tx_id, tx_raw) = self
-            .common_send_raw_tx_bytes(msg, fee, timeout_height, &req.memo, Duration::from_secs(30))
-            .await
-            .map_err(|e| DelegationError::InternalError(format!("{e:?}")))?;
-
-        let tx_hex: BytesJson = tx_raw
-            .to_bytes()
-            .map_err(|e| DelegationError::InternalError(e.to_string()))?
-            .into();
+        let (tx_hex, tx_id, unsigned) = self.send_or_unsigned(msg, fee, timeout_height, &req.memo).await?;
+        // CRD ch.36 R36.14.15, as-built note of 2026-11-17: the fee of a transaction a wallet signed is the one the signed
+        // transaction carries.
+        let (fee_amount_u64, fee_amount_dec, gas_limit) = match self.wc_signed_fee(&tx_hex, &unsigned)? {
+            Some((signed_amount, signed_gas_limit)) => (
+                signed_amount,
+                big_decimal_from_sat_unsigned(signed_amount, self.decimals()),
+                signed_gas_limit,
+            ),
+            None => (fee_amount_u64, fee_amount_dec, gas_limit),
+        };
+        // An unsigned result carries the constant identifier and the memo of R36.14.29; a signed one its transaction.
+        let (internal_id, result_memo) = match &unsigned {
+            Some(_) => (unsigned_internal_id(None), Some(req.memo.clone())),
+            None => (tx_hex.clone(), None),
+        };
 
         let tx_details = TransactionDetails {
+            unsigned,
             tx_json: None,
             tx_hex: tx_hex.clone(),
             tx_hash: tx_id,
@@ -655,11 +744,14 @@ impl TendermintCoin {
                 gas_limit,
             })),
             coin: self.ticker.to_string(),
-            internal_id: tx_hex.clone(),
+            internal_id,
             kmd_rewards: None,
             transaction_type: TransactionType::ClaimDelegationRewards,
+            memo: result_memo,
         };
-        self.publish_tx_history_record(self.ticker(), &tx_details);
+        if !tx_details.is_unsigned() {
+            self.publish_tx_history_record(self.ticker(), &tx_details);
+        }
         Ok(tx_details)
     }
 }

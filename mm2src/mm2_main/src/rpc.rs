@@ -29,28 +29,34 @@ use derive_more::Display;
 use dispatcher_legacy::LegacyOutcome;
 use futures::future::join_all;
 use http::header::{HeaderValue, ACCESS_CONTROL_ALLOW_ORIGIN};
+#[cfg(not(target_arch = "wasm32"))]
+use http::header::{CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS};
 use http::request::Parts;
 use http::{Method, Request, Response, StatusCode};
 #[cfg(not(target_arch = "wasm32"))]
 use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Full};
 #[cfg(not(target_arch = "wasm32"))]
 use hyper::body::{Bytes, Incoming};
-use lazy_static::lazy_static;
 use mm2_core::mm_ctx::MmArc;
 use mm2_err_handle::prelude::*;
 use mm2_rpc::mm_protocol::{MmRpcBuilder, MmRpcResponse, MmRpcVersion};
-use regex::Regex;
+#[cfg(test)] use regex::Regex;
 use serde::Serialize;
 use serde_json::{self as json, Value as Json};
-use std::borrow::Cow;
 use std::net::SocketAddr;
 
 #[cfg(target_arch = "wasm32")]
 #[path = "rpc/lp_commands/connect_metamask.rs"]
 pub mod connect_metamask;
+#[path = "rpc/lp_commands/daemon_rpc_errors.rs"]
+pub mod daemon_rpc_errors;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "rpc/lp_commands/daemon_rpc_tests.rs"]
+mod daemon_rpc_tests;
 #[path = "rpc/dispatcher/dispatcher.rs"] mod dispatcher;
 #[path = "rpc/dispatcher/dispatcher_legacy.rs"]
 mod dispatcher_legacy;
+#[path = "rpc/legacy_adapter.rs"] pub(crate) mod legacy_adapter;
 #[path = "rpc/lp_commands/lp_commands.rs"] pub mod lp_commands;
 #[path = "rpc/lp_commands/lp_commands_legacy.rs"]
 pub mod lp_commands_legacy;
@@ -62,11 +68,20 @@ pub mod send_asked_data;
 #[path = "rpc/sse_handler.rs"] mod sse_handler;
 #[path = "rpc/streaming_activations/mod.rs"]
 pub mod streaming_activations;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "rpc/lp_commands/swap_rpc_tests.rs"]
+mod swap_rpc_tests;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "rpc/lp_commands/trezor.rs"]
 pub mod trezor;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "rpc/lp_commands/tron_activation_tests.rs"]
+mod tron_activation_tests;
 #[path = "rpc/lp_commands/wallet_connect.rs"]
 pub mod wallet_connect;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "rpc/lp_commands/wallet_rpc_tests.rs"]
+mod wallet_rpc_tests;
 
 /// Lists the RPC method not requiring the "userpass" authentication.  
 /// None is also public to skip auth and display proper error in case of method is missing
@@ -109,6 +124,8 @@ const RPC_WIRE_DUMP_SECRET_KEY_MARKERS: &[&str] = &[
     "secret",
     "password",
     "api_key",
+    "api-key",
+    "authorization",
     "token",
 ];
 
@@ -123,9 +140,11 @@ fn rpc_wire_dump_secrets_enabled() -> bool {
 #[cfg(feature = "unsafe-rpc-wire-dump")]
 fn rpc_wire_dump_key_is_sensitive(key: &str) -> bool {
     let lowered = key.to_ascii_lowercase();
-    RPC_WIRE_DUMP_SECRET_KEY_MARKERS
-        .iter()
-        .any(|marker| lowered == *marker || lowered.contains(marker))
+    // A `headers` member (request headers of a node entry) is redacted as a whole, whatever its content.
+    lowered == "headers"
+        || RPC_WIRE_DUMP_SECRET_KEY_MARKERS
+            .iter()
+            .any(|marker| lowered == *marker || lowered.contains(marker))
 }
 
 #[cfg(feature = "unsafe-rpc-wire-dump")]
@@ -345,33 +364,18 @@ fn response_from_dispatcher_error(
     response.serialize_http_response()
 }
 
-pub fn escape_answer<'a, S: Into<Cow<'a, str>>>(input: S) -> Cow<'a, str> {
-    lazy_static! {
-        static ref REGEX: Regex = Regex::new("[<>&]").unwrap();
+/// Builds the HTTP response from the handler's parts and body. The body bytes go out exactly as the handler produced
+/// them (no escaping); a body that is not UTF-8 is refused.
+#[cfg(not(target_arch = "wasm32"))]
+fn response_from_handler_output(parts: http::response::Parts, body: Vec<u8>) -> Response<RpcBody> {
+    if std::str::from_utf8(&body).is_err() {
+        return Response::builder()
+            .status(500)
+            .header("Content-Type", "application/json")
+            .body(full_body(err_to_rpc_json_string("Non UTF-8 output")))
+            .unwrap();
     }
-
-    let input = input.into();
-    let mut last_match = 0;
-
-    if REGEX.is_match(&input) {
-        let matches = REGEX.find_iter(&input);
-        let mut output = String::with_capacity(input.len());
-        for mat in matches {
-            let (begin, end) = (mat.start(), mat.end());
-            output.push_str(&input[last_match..begin]);
-            match &input[begin..end] {
-                "<" => output.push_str("&lt;"),
-                ">" => output.push_str("&gt;"),
-                "&" => output.push_str("&amp;"),
-                _ => unreachable!(),
-            }
-            last_match = end;
-        }
-        output.push_str(&input[last_match..]);
-        Cow::Owned(output)
-    } else {
-        input
-    }
+    Response::from_parts(parts, full_body(body))
 }
 
 async fn process_single_request(ctx: MmArc, req: Json, client: SocketAddr) -> Result<Response<Vec<u8>>, String> {
@@ -445,8 +449,26 @@ type RpcBody = UnsyncBoxBody<Bytes, std::convert::Infallible>;
 #[cfg(not(target_arch = "wasm32"))]
 fn full_body(data: impl Into<Bytes>) -> RpcBody { Full::new(data.into()).boxed_unsync() }
 
+/// Applies the headers every answer of the native HTTP server carries: `X-Content-Type-Options: nosniff`, and
+/// `Content-Type: application/json` when the answer has no content type yet (an answer that set its own keeps it).
+#[cfg(not(target_arch = "wasm32"))]
+fn with_standard_answer_headers<B>(mut response: Response<B>) -> Response<B> {
+    let headers = response.headers_mut();
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    if !headers.contains_key(CONTENT_TYPE) {
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    }
+    response
+}
+
+/// The single exit of the native HTTP server: every answer, including the SSE endpoint's, passes through here.
 #[cfg(not(target_arch = "wasm32"))]
 async fn rpc_service(req: Request<Incoming>, ctx_h: u32, client: SocketAddr) -> Response<RpcBody> {
+    with_standard_answer_headers(rpc_service_answer(req, ctx_h, client).await)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn rpc_service_answer(req: Request<Incoming>, ctx_h: u32, client: SocketAddr) -> Response<RpcBody> {
     /// Unwraps a result or propagates its error 500 response with the specified headers (if they are present).
     macro_rules! try_sf {
         ($value: expr $(, $header_key:expr => $header_val:expr)*) => {
@@ -530,20 +552,7 @@ async fn rpc_service(req: Request<Incoming>, ctx_h: u32, client: SocketAddr) -> 
         trace!("[unsafe-rpc-wire-dump] response to {}: {}", client, response_dump);
     }
 
-    let body_escaped = match std::str::from_utf8(&body) {
-        Ok(body_utf8) => {
-            let escaped = escape_answer(body_utf8);
-            escaped.as_bytes().to_vec()
-        },
-        Err(_) => {
-            return Response::builder()
-                .status(500)
-                .header("Content-Type", "application/json")
-                .body(full_body(err_to_rpc_json_string("Non UTF-8 output")))
-                .unwrap();
-        },
-    };
-    Response::from_parts(parts, full_body(body_escaped))
+    response_from_handler_output(parts, body)
 }
 
 #[cfg(all(test, feature = "unsafe-rpc-wire-dump"))]
@@ -567,6 +576,25 @@ mod wire_dump_tests {
         assert_eq!(payload["params"]["passphrase"], RPC_WIRE_DUMP_REDACTED_VALUE);
         assert_eq!(payload["params"]["nested"]["private_key"], RPC_WIRE_DUMP_REDACTED_VALUE);
         assert_eq!(payload["params"]["safe"], "ok");
+    }
+
+    /// Request headers of a TRON node entry and API-key header names are redacted (CRD ch.35 R35.1.17 scope note).
+    #[test]
+    fn redacted_dump_hides_node_headers_and_api_key_members() {
+        let payload = br#"{"method":"enable","coin":"TRX","x-api-key":"k4","urls":[
+            "https://plain.example",
+            {"url":"https://node.example","headers":{"TRON-PRO-API-KEY":"k1","X-API-Key":"k2","Authorization":"Bearer k3"}},
+            {"url":"https://node2.example","Headers":{"X-Custom":"k5"}}]}"#;
+        let dumped = format_rpc_wire_dump_payload(payload, false);
+        for probe in ["k1", "k2", "k3", "k4", "k5"] {
+            assert!(!dumped.contains(probe), "a redacted value is in the dump");
+        }
+        let parsed: Json = json::from_str(&dumped).expect("expected valid JSON");
+        assert_eq!(parsed["coin"], "TRX");
+        assert_eq!(parsed["x-api-key"], RPC_WIRE_DUMP_REDACTED_VALUE);
+        assert_eq!(parsed["urls"][1]["headers"], RPC_WIRE_DUMP_REDACTED_VALUE);
+        assert_eq!(parsed["urls"][2]["Headers"], RPC_WIRE_DUMP_REDACTED_VALUE);
+        assert_eq!(parsed["urls"][1]["url"], "https://node.example");
     }
 
     #[test]
@@ -816,6 +844,7 @@ mod server_tests {
     use common::wio::CORE;
     use mm2_core::mm_ctx::MmCtxBuilder;
     use mm2_event_stream::{mpsc, oneshot, Broadcaster, Event, EventStreamer, NoDataIn, StreamerId};
+    use regex::Regex;
     use serde_json::json;
     use std::io::{Read, Write};
     use std::net::TcpStream;
@@ -1032,18 +1061,316 @@ mod server_tests {
         }
     }
 
-    /// The order-management methods that only the legacy method table knows (CRD ch.43 R43.1A.4).
-    const LEGACY_ONLY_ORDER_METHODS: [&str; 9] = [
-        "setprice",
-        "buy",
-        "sell",
-        "update_maker_order",
-        "cancel_order",
-        "cancel_all_orders",
-        "my_orders",
-        "order_status",
-        "orderbook_depth",
-    ];
+    /// A server whose node has a real TRX coin, a real TRC20 token and the test coin `TRADE` active. Neither TRON
+    /// entry of the coins configuration says `wallet_only` (the TRX entry says `false`). Building a TRON coin asks
+    /// no node, and nothing listens at the node address the coins are given, so an answer that needed a node would
+    /// be a failure of the node request. `IDLE-TRC20` (a TRC20 token), `IDLE` and `WALLET` (an entry that says
+    /// `wallet_only`) are configured and not active.
+    fn start_server_with_tron_coins() -> (MmArc, SocketAddr) {
+        use coins::eth::tron::tron_coin_from_conf_and_request;
+        use coins::{CoinProtocol, CoinsContext, MmCoinEnum, TestCoin};
+
+        let coins = json!([
+            { "coin": "TRX", "mm2": 1, "wallet_only": false,
+              "protocol": { "type": "TRX", "protocol_data": { "network": "Nile" } } },
+            { "coin": "USDT-TRC20", "mm2": 1, "decimals": 6, "protocol": { "type": "TRC20", "protocol_data": {
+                "platform": "TRX", "contract_address": "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t" } } },
+            { "coin": "TRADE", "mm2": 1 },
+            { "coin": "IDLE-TRC20", "mm2": 1, "decimals": 6, "protocol": { "type": "TRC20", "protocol_data": {
+                "platform": "TRX", "contract_address": "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t" } } },
+            { "coin": "IDLE", "mm2": 1 },
+            { "coin": "WALLET", "mm2": 1, "wallet_only": true },
+        ]);
+        let (ctx, addr) = start_server_with_coins(coins.clone());
+        crypto::CryptoCtx::init_with_iguana_passphrase(ctx.clone(), "tron trade refusal test passphrase")
+            .expect("initialize the crypto context");
+        let priv_key = *ctx.secp256k1_key_pair().private().secret;
+        let coins_ctx = CoinsContext::from_ctx(&ctx).unwrap();
+        for conf in [&coins[0], &coins[1]] {
+            let ticker = conf["coin"].as_str().unwrap();
+            let protocol = CoinProtocol::from_conf_json(conf["protocol"].clone()).unwrap();
+            // Nothing listens on port 1 of the loopback interface; building the coin asks no node.
+            let request = json!({ "urls": ["http://127.0.0.1:1"] });
+            let coin = common::block_on(tron_coin_from_conf_and_request(
+                &ctx, ticker, conf, &request, &priv_key, protocol,
+            ))
+            .unwrap_or_else(|e| panic!("cannot build {ticker}: {e}"));
+            common::block_on(coins_ctx.add_coin(MmCoinEnum::from(coin))).unwrap();
+        }
+        common::block_on(coins_ctx.add_coin(MmCoinEnum::Test(TestCoin::new("TRADE")))).unwrap();
+        (ctx, addr)
+    }
+
+    /// CRD ch.21 R-D1, R21.10B.9, R21.B3, T21.10B.15: Reloaded has no TRON swap (`coins::TRON_SWAPS_AVAILABLE`), so
+    /// over the wire a real TRX coin and a real TRC20 token are refused by the routes that start a new trade
+    /// (`setprice`, `buy`, `sell` and the v2 `start_swap`), on either side of the pair, with the usual wallet-only
+    /// answer: the legacy error body with HTTP 500, naming the ticker. Neither coin's config says `wallet_only`.
+    /// No order is created.
+    #[test]
+    fn tron_coins_are_refused_by_the_new_trade_routes() {
+        let (_ctx, addr) = start_server_with_tron_coins();
+
+        for tron in ["TRX", "USDT-TRC20"] {
+            for (base, rel, side) in [(tron, "TRADE", "Base"), ("TRADE", tron, "Rel")] {
+                let wallet_only_error = format!("{side} coin {tron} is wallet only");
+
+                // The legacy routes answer `{"error": ...}` with HTTP 500.
+                for method in ["setprice", "buy", "sell"] {
+                    let request = json!({
+                        "userpass": "pw", "method": method, "base": base, "rel": rel, "price": 1, "volume": 1
+                    });
+                    let (status, body) = post(addr, &request);
+                    assert!(status.contains("500"), "{method} {base}/{rel}: {status}");
+                    let error = body["error"].as_str().unwrap_or_else(|| panic!("{method}: {body}"));
+                    assert!(error.ends_with(&wallet_only_error), "{method} {base}/{rel}: {body}");
+                }
+
+                // `start_swap` is the v2 front of the same three.
+                for method in ["set_price", "buy", "sell"] {
+                    let request = json!({
+                        "mmrpc": "2.0", "userpass": "pw", "method": "start_swap", "id": 3,
+                        "params": {
+                            "base": base, "rel": rel, "base_coin_amount": "1", "rel_coin_amount": "1",
+                            "method": { method: {} },
+                        },
+                    });
+                    let (status, body) = post(addr, &request);
+                    assert!(
+                        status.contains("500"),
+                        "start_swap {method} {base}/{rel}: {status} {body}"
+                    );
+                    assert_eq!(body["error_type"], "Internal", "{body}");
+                    assert!(
+                        body["error_data"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .ends_with(&wallet_only_error),
+                        "start_swap {method} {base}/{rel}: {body}"
+                    );
+                }
+            }
+        }
+
+        // T21.10B.15: no order was created.
+        let (status, body) = post(addr, &json!({ "userpass": "pw", "method": "my_orders" }));
+        assert!(status.contains("200"), "{status}: {body}");
+        assert_eq!(body["result"]["maker_orders"], json!({}), "{body}");
+        assert_eq!(body["result"]["taker_orders"], json!({}), "{body}");
+    }
+
+    /// CRD ch.21 R21.10B.9, status note of 2026-11-29: while Reloaded has no TRON swap
+    /// (`coins::TRON_SWAPS_AVAILABLE`), the methods that ask a swap fee figure refuse a real TRX coin and a real
+    /// TRC20 token with the wallet-only answer, over the wire, although neither coin's config says `wallet_only`:
+    /// `trade_preimage` (for `setprice`, `buy` and `sell`, the TRON coin as base and as rel), `max_maker_vol` and
+    /// the versioned `max_taker_vol` with the typed `CoinIsWalletOnly`, HTTP 400; the legacy `max_taker_vol` and
+    /// `get_trade_fee` with the legacy error body. No node is asked: nothing listens at the node address of the
+    /// coins, and no answer is a failed node request. A coin that is not active, and a coin that is not a TRON
+    /// coin, get the answer they got before.
+    #[test]
+    fn tron_coins_are_refused_by_the_trade_figure_methods() {
+        fn preimage(base: &str, rel: &str, swap_method: &str) -> Json {
+            json!({ "base": base, "rel": rel, "swap_method": swap_method, "price": 1, "volume": 1 })
+        }
+        const { assert!(!coins::TRON_SWAPS_AVAILABLE) };
+        let (_ctx, addr) = start_server_with_tron_coins();
+        let legacy_error_ends_with = |answer: &(String, Json), text: &str| {
+            assert_legacy_error_body(answer);
+            answer.1["error"].as_str().is_some_and(|error| error.ends_with(text))
+        };
+
+        for tron in ["TRX", "USDT-TRC20"] {
+            let wallet_only = format!("Coin {tron} is wallet only");
+
+            for (base, rel) in [(tron, "TRADE"), ("TRADE", tron)] {
+                for swap_method in ["setprice", "buy", "sell"] {
+                    let answer = post_v2(addr, "trade_preimage", Some(preimage(base, rel, swap_method)), 21);
+                    assert_typed_refusal(&answer, 400, "CoinIsWalletOnly", Some("object"), 21);
+                    assert!(
+                        answer.1["error_data"] == json!({ "coin": tron }),
+                        "trade_preimage must name the TRON coin"
+                    );
+                    assert!(
+                        answer.1["error"] == wallet_only.as_str(),
+                        "trade_preimage must answer the wallet-only text"
+                    );
+                }
+            }
+
+            let answer = post_v2(addr, "max_maker_vol", Some(json!({ "coin": tron })), 22);
+            assert_typed_refusal(&answer, 400, "CoinIsWalletOnly", Some("object"), 22);
+            assert!(
+                answer.1["error_data"] == json!({ "coin": tron }),
+                "max_maker_vol must name the TRON coin"
+            );
+            assert!(
+                answer.1["error"] == wallet_only.as_str(),
+                "max_maker_vol must answer the wallet-only text"
+            );
+
+            // The versioned `max_taker_vol`, alone and with the coin it would trade with.
+            for params in [json!({ "coin": tron }), json!({ "coin": tron, "trade_with": "TRADE" })] {
+                let answer = post_v2(addr, "max_taker_vol", Some(params), 23);
+                assert_typed_refusal(&answer, 400, "CoinIsWalletOnly", Some("object"), 23);
+                assert!(
+                    answer.1["error_data"] == json!({ "coin": tron }),
+                    "the versioned max_taker_vol must name the TRON coin"
+                );
+                assert!(
+                    answer.1["error"] == wallet_only.as_str(),
+                    "the versioned max_taker_vol must answer the wallet-only text"
+                );
+            }
+
+            for params in [json!({ "coin": tron }), json!({ "coin": tron, "trade_with": "TRADE" })] {
+                let answer = post_legacy(addr, "max_taker_vol", params);
+                assert!(
+                    legacy_error_ends_with(&answer, &wallet_only),
+                    "the legacy max_taker_vol must answer the wallet-only text"
+                );
+            }
+            let answer = post_legacy(addr, "get_trade_fee", json!({ "coin": tron }));
+            assert!(
+                legacy_error_ends_with(&answer, &wallet_only),
+                "get_trade_fee must answer the wallet-only text"
+            );
+        }
+
+        // A TRON coin that is not active: `trade_preimage` judges by the coins configuration, before the coins are
+        // looked up; the other methods answer that there is no such coin, as before.
+        let answer = post_v2(
+            addr,
+            "trade_preimage",
+            Some(preimage("IDLE-TRC20", "TRADE", "setprice")),
+            24,
+        );
+        assert_typed_refusal(&answer, 400, "CoinIsWalletOnly", Some("object"), 24);
+        assert!(
+            answer.1["error_data"] == json!({ "coin": "IDLE-TRC20" }),
+            "trade_preimage must name the TRON coin that is not active"
+        );
+        let answer = post_v2(addr, "max_maker_vol", Some(json!({ "coin": "IDLE-TRC20" })), 25);
+        assert_typed_refusal(&answer, 404, "NoSuchCoin", Some("object"), 25);
+        let answer = post_v2(addr, "max_taker_vol", Some(json!({ "coin": "IDLE-TRC20" })), 26);
+        assert_typed_refusal(&answer, 400, "NoSuchCoin", Some("object"), 26);
+        for method in ["max_taker_vol", "get_trade_fee"] {
+            let answer = post_legacy(addr, method, json!({ "coin": "IDLE-TRC20" }));
+            assert!(
+                legacy_error_ends_with(&answer, "No such coin: IDLE-TRC20"),
+                "a coin that is not active must be answered as before"
+            );
+        }
+
+        // A pair without a TRON coin is not caught by the TRON rule: `trade_preimage` goes on to look the coins up,
+        // and an entry that says `wallet_only` is refused as before.
+        let answer = post_v2(addr, "trade_preimage", Some(preimage("TRADE", "IDLE", "setprice")), 27);
+        assert_typed_refusal(&answer, 400, "NoSuchCoin", Some("object"), 27);
+        assert!(
+            answer.1["error_data"] == json!({ "coin": "IDLE" }),
+            "trade_preimage must look up the coins of a pair without a TRON coin"
+        );
+        let answer = post_v2(
+            addr,
+            "trade_preimage",
+            Some(preimage("WALLET", "TRADE", "setprice")),
+            28,
+        );
+        assert_typed_refusal(&answer, 400, "CoinIsWalletOnly", Some("object"), 28);
+        assert!(
+            answer.1["error_data"] == json!({ "coin": "WALLET" }),
+            "trade_preimage must keep refusing an entry that says wallet_only"
+        );
+    }
+
+    /// The other side of [`tron_coins_are_refused_by_the_trade_figure_methods`]: a coin that is not a TRON coin
+    /// still gets its figure from `max_maker_vol`, from both forms of `max_taker_vol` and from the legacy
+    /// `get_trade_fee`, and so does a coin whose coins-config entry says `wallet_only`, which these four methods
+    /// never asked about. The requests run through the whole server path on the test thread, so that the coin
+    /// mocks apply.
+    #[test]
+    fn coins_that_are_not_tron_still_get_their_trade_figures() {
+        use coins::{CoinBalance, CoinsContext, MarketCoinOps, MmCoin, MmCoinEnum, TestCoin, TradeFee};
+        use common::mm_number::{BigDecimal, MmNumber};
+        use mocktopus::mocking::{MockResult, Mockable};
+
+        // A balance of 10 and a fee of 0.1 of the coin itself for every fee figure.
+        let fee_of = |coin: &TestCoin| TradeFee {
+            coin: coin.ticker().to_owned(),
+            amount: MmNumber::from("0.1"),
+            paid_from_trading_vol: false,
+        };
+        TestCoin::my_balance
+            .mock_safe(|_| MockResult::Return(Box::new(futures01::future::ok(CoinBalance::new(BigDecimal::from(10))))));
+        TestCoin::min_tx_amount.mock_safe(|_| MockResult::Return(BigDecimal::from(0)));
+        TestCoin::get_trade_fee
+            .mock_safe(move |coin| MockResult::Return(Box::new(futures01::future::ok(fee_of(coin)))));
+        TestCoin::get_sender_trade_fee.mock_safe(move |coin, _, _| {
+            let fee = fee_of(coin);
+            MockResult::Return(Box::pin(async move { Ok(fee) }))
+        });
+        TestCoin::get_fee_to_send_taker_fee.mock_safe(move |coin, _, _| {
+            let fee = fee_of(coin);
+            MockResult::Return(Box::pin(async move { Ok(fee) }))
+        });
+
+        let ctx = MmCtxBuilder::default()
+            .with_conf(json!({
+                "rpc_password": "pw",
+                "netid": mm2_net_config::SUPPORTED_NETIDS[0],
+                "coins": [{ "coin": "TRADE", "mm2": 1 }, { "coin": "WALLET", "mm2": 1, "wallet_only": true }],
+            }))
+            .into_mm_arc();
+        let coins_ctx = CoinsContext::from_ctx(&ctx).unwrap();
+        for ticker in ["TRADE", "WALLET"] {
+            common::block_on(coins_ctx.add_coin(MmCoinEnum::Test(TestCoin::new(ticker)))).unwrap();
+        }
+
+        for ticker in ["TRADE", "WALLET"] {
+            let (status, body) = call_v2(&ctx, "max_maker_vol", json!({ "coin": ticker }), 31);
+            assert_eq!(status, 200, "max_maker_vol must answer a figure");
+            assert!(body["result"]["coin"] == ticker, "max_maker_vol must name the coin");
+            assert!(
+                body["result"]["volume"]["decimal"] == "9.9",
+                "max_maker_vol must answer the balance less the fee"
+            );
+
+            let (status, body) = call_v2(&ctx, "max_taker_vol", json!({ "coin": ticker }), 32);
+            assert_eq!(status, 200, "the versioned max_taker_vol must answer a figure");
+            assert!(
+                body["result"]["coin"] == ticker,
+                "the versioned max_taker_vol must name the coin"
+            );
+            assert!(
+                body["result"]["amount"].is_string(),
+                "the versioned max_taker_vol must answer an amount"
+            );
+
+            let request = json!({ "userpass": "pw", "method": "max_taker_vol", "coin": ticker });
+            let (status, body) = call(&ctx, request);
+            assert_eq!(status, 200, "the legacy max_taker_vol must answer a figure");
+            assert!(body["coin"] == ticker, "the legacy max_taker_vol must name the coin");
+            assert!(
+                body["result"].is_object(),
+                "the legacy max_taker_vol must answer a fraction"
+            );
+
+            let request = json!({ "userpass": "pw", "method": "get_trade_fee", "coin": ticker });
+            let (status, body) = call(&ctx, request);
+            assert_eq!(status, 200, "get_trade_fee must answer a figure");
+            assert!(body["result"]["coin"] == ticker, "get_trade_fee must name the coin");
+            assert!(body["result"]["amount"] == "0.1", "get_trade_fee must answer the fee");
+        }
+    }
+
+    /// Methods that only the legacy method table knows (CRD ch.43 R43.1A.4): `get_trade_fee`, which stays legacy-only
+    /// by decision (D8 of `docs/plans/mmrpc-v2-completion.md`), and `recover_funds_of_swap`, which waits for the swap
+    /// architecture decisions of that plan. The order methods are not among them: since 0.5.0 `setprice`,
+    /// `update_maker_order`, `cancel_order`, `cancel_all_orders`, `my_orders` and `order_status` (phase 1) and `buy`,
+    /// `sell`, `orderbook_depth` and `orders_history_by_filter` (phase 2) also have a versioned form, a Reloaded
+    /// extension that the reference does not have (tested in `versioned_order_methods_*` and
+    /// `versioned_trading_methods_*` below), and so do the ten wallet and coin methods of phase 3 (tested in
+    /// `wallet_rpc_tests`) and the two swap-list methods `all_swaps_uuids_by_filter` and `import_swaps` of phase 4
+    /// (tested in `swap_rpc_tests`). A method that gets a versioned form leaves this list.
+    const LEGACY_ONLY_METHODS: [&str; 2] = ["get_trade_fee", "recover_funds_of_swap"];
 
     fn assert_http_status(status_line: &str, code: u16) {
         assert!(
@@ -1066,9 +1393,9 @@ mod server_tests {
     /// answered like any unknown versioned method: the mmrpc error envelope, `NoSuchMethod`, no `error_data`,
     /// HTTP 400, `mmrpc` and `id` echoed (`id` is `null` when the request has none). There is no versioned alias.
     #[test]
-    fn versioned_requests_for_legacy_only_order_methods_answer_no_such_method() {
+    fn versioned_requests_for_legacy_only_methods_answer_no_such_method() {
         let (_ctx, addr) = start_server();
-        for method in LEGACY_ONLY_ORDER_METHODS {
+        for method in LEGACY_ONLY_METHODS {
             for id in [Some(7), None] {
                 let mut request = json!({ "mmrpc": "2.0", "userpass": "pw", "method": method, "params": {} });
                 if let Some(id) = id {
@@ -1091,9 +1418,9 @@ mod server_tests {
     /// CRD ch.43 R43.1A.3: the authentication runs before the method lookup, so an unauthenticated versioned call of
     /// a legacy-only (hence unknown) protected method answers 403, not 400.
     #[test]
-    fn versioned_request_for_a_legacy_only_order_method_is_authenticated_before_the_lookup() {
+    fn versioned_request_for_a_legacy_only_method_is_authenticated_before_the_lookup() {
         let (_ctx, addr) = start_server();
-        let request = json!({ "mmrpc": "2.0", "method": "setprice", "params": {}, "id": 5 });
+        let request = json!({ "mmrpc": "2.0", "method": "recover_funds_of_swap", "params": {}, "id": 5 });
         let (status, body) = post(addr, &request);
         assert_http_status(&status, 403);
         assert_eq!(body["mmrpc"], "2.0", "{body}");
@@ -1108,11 +1435,21 @@ mod server_tests {
     #[test]
     fn legacy_shaped_body_with_an_mmrpc_key_answers_invalid_request() {
         let (_ctx, addr) = start_server();
+        let uuid = "2f9afe84-7a89-4194-8947-45fba563118f";
         let cases = [
             (
                 "setprice",
                 json!({ "base": "RIN", "rel": "KMD", "price": 1, "volume": 1 }),
             ),
+            ("update_maker_order", json!({ "uuid": uuid })),
+            ("cancel_order", json!({ "uuid": uuid })),
+            ("cancel_all_orders", json!({ "cancel_by": { "type": "All" } })),
+            ("order_status", json!({ "uuid": uuid })),
+            ("my_orders", json!({ "unknown": 1 })),
+            ("buy", json!({ "base": "RIN", "rel": "KMD", "price": 1, "volume": 1 })),
+            ("sell", json!({ "base": "RIN", "rel": "KMD", "price": 1, "volume": 1 })),
+            ("orderbook_depth", json!({ "pairs": [["RIN", "KMD"]] })),
+            ("orders_history_by_filter", json!({ "include_details": true })),
             ("my_balance", json!({ "coin": "RIN" })),
         ];
         for (method, inline) in cases {
@@ -1133,17 +1470,22 @@ mod server_tests {
     fn assert_mmrpc_error(answer: &(String, Json), code: u16, error_type: &str, id: Json) {
         let (status, body) = answer;
         assert_http_status(status, code);
-        assert_eq!(body["mmrpc"], "2.0", "{body}");
-        assert_eq!(body["error_type"], error_type, "{body}");
-        assert_eq!(body.get("id"), Some(&id), "{body}");
+        // No message below carries the body: it is an error payload.
+        assert_eq!(body["mmrpc"], "2.0", "{error_type}: mmrpc version");
+        assert_eq!(body["error_type"], error_type, "{error_type}: error_type");
+        assert_eq!(body.get("id"), Some(&id), "{error_type}: id");
     }
 
     /// The answer must be the legacy error body: HTTP 500, exactly one member `error`, no mmrpc envelope.
     fn assert_legacy_error_body(answer: &(String, Json)) {
         let (status, body) = answer;
         assert_http_status(status, 500);
-        assert_eq!(body.as_object().map(|object| object.len()), Some(1), "{body}");
-        assert!(body["error"].is_string(), "{body}");
+        assert_eq!(
+            body.as_object().map(|object| object.len()),
+            Some(1),
+            "the legacy error body has one member"
+        );
+        assert!(body["error"].is_string(), "the legacy error member is a string");
     }
 
     /// CRD ch.43 R43.1A.1a-R43.1A.1c: a legacy request (no `mmrpc`) shaped like a versioned one minus the key, for a
@@ -1306,6 +1648,616 @@ mod server_tests {
         assert_legacy_error_body(&failure);
         let error = failure.1["error"].as_str().unwrap();
         assert!(error.contains("No such coin: NO_SUCH_COIN"), "{}", failure.1);
+    }
+
+    /// The error text of a legacy handler answer without the `file:line] ` tokens in front of it. `ERR!` and `try_s!` put
+    /// one there at the handler and at every layer above it (the dispatcher, the server), and the line numbers change
+    /// with every edit of the source; one of the tokens must name the order-matching handler file.
+    fn legacy_error_text_without_location(answer: &(String, Json)) -> String {
+        legacy_error_text_without_location_of(answer, "ordermatch_trading")
+    }
+
+    /// Like [`legacy_error_text_without_location`] for a handler in the file `handler_file` (without its extension).
+    fn legacy_error_text_without_location_of(answer: &(String, Json), handler_file: &str) -> String {
+        assert_legacy_error_body(answer);
+        let error = answer.1["error"].as_str().unwrap();
+        let leading = Regex::new(r"^(?:[A-Za-z0-9_]+:\d+\] )+").unwrap();
+        let prefix = leading.find(error).map(|found| found.as_str()).unwrap_or_default();
+        assert!(
+            prefix.contains(&format!("{handler_file}:")),
+            "the text keeps the prefix of its handler file"
+        );
+        error[prefix.len()..].to_owned()
+    }
+
+    /// The six order-management methods that moved onto typed cores (plan `mmrpc-v2-completion`, phase 1) answer on the
+    /// legacy surface exactly as the handlers of dev did, on a node with no orders: each body is the one the dev
+    /// handler built (`my_orders`: `MyOrdersResponse`; `cancel_all_orders_rpc`: `json!({"result": ..})`;
+    /// `cancel_order_rpc`: HTTP 404 and `json!({"error": ..})`), and each refusal is the text of its `ERR!`/`try_s!`
+    /// site, as the legacy error body (HTTP 500, one member `error`).
+    #[test]
+    fn legacy_order_methods_keep_their_answers_on_a_node_without_orders() {
+        let (_ctx, addr) = start_server();
+        let uuid = "2f9afe84-7a89-4194-8947-45fba563118f";
+
+        let (status, body) = post_legacy(addr, "my_orders", json!({}));
+        assert_http_status(&status, 200);
+        assert_eq!(body.to_string(), r#"{"result":{"maker_orders":{},"taker_orders":{}}}"#);
+
+        let (status, body) = post_legacy(addr, "cancel_all_orders", json!({ "cancel_by": { "type": "All" } }));
+        assert_http_status(&status, 200);
+        assert_eq!(
+            body.to_string(),
+            r#"{"result":{"cancelled":[],"currently_matching":[]}}"#
+        );
+
+        let (status, body) = post_legacy(addr, "cancel_order", json!({ "uuid": uuid }));
+        assert_http_status(&status, 404);
+        assert_eq!(
+            body.to_string(),
+            format!(r#"{{"error":"Order with uuid {uuid} is not found"}}"#)
+        );
+
+        let answer = post_legacy(addr, "order_status", json!({ "uuid": uuid }));
+        assert_eq!(
+            legacy_error_text_without_location(&answer),
+            format!("Order with uuid {uuid} is not found")
+        );
+
+        let answer = post_legacy(addr, "update_maker_order", json!({ "uuid": uuid }));
+        assert_eq!(
+            legacy_error_text_without_location(&answer),
+            format!("There is no order with UUID {uuid}")
+        );
+
+        let answer = post_legacy(
+            addr,
+            "setprice",
+            json!({ "base": "RIN", "rel": "KMD", "price": 1, "volume": 1 }),
+        );
+        assert_eq!(
+            legacy_error_text_without_location(&answer),
+            "Base coin RIN is not found"
+        );
+
+        // A body that does not decode keeps the text of the decoder, one prefix in front.
+        let answer = post_legacy(addr, "setprice", json!({ "base": "RIN" }));
+        assert_eq!(legacy_error_text_without_location(&answer), "missing field `rel`");
+    }
+
+    // ----- The group-A order methods on the versioned surface (plan `mmrpc-v2-completion`, phase 1) -----
+    //
+    // A Reloaded extension since 0.5.0: the reference has no versioned form of these six methods. `params` carries the
+    // legacy members unchanged, unknown members of `params` are ignored (the envelope stays strict), `result` is the
+    // content of the legacy `result` (the bare object for `order_status`) and the errors are the typed enums of the
+    // cores.
+
+    /// POSTs a versioned request over HTTP. `params` is left out when `None`.
+    fn post_v2(addr: SocketAddr, method: &str, params: Option<Json>, id: usize) -> (String, Json) {
+        let mut request = json!({ "mmrpc": "2.0", "userpass": "pw", "method": method, "id": id });
+        if let Some(params) = params {
+            request["params"] = params;
+        }
+        post(addr, &request)
+    }
+
+    /// The status code of an HTTP status line.
+    fn code_of(status_line: &str) -> u16 { status_line.split_whitespace().nth(1).unwrap().parse().unwrap() }
+
+    /// Runs `request` through the whole server path (the legacy table, the fallback, the versioned dispatcher) on the
+    /// test thread, so that the coin mocks of the test apply, and returns the HTTP status and the JSON body.
+    fn call(ctx: &MmArc, request: Json) -> (u16, Json) {
+        let client = SocketAddr::from(([127, 0, 0, 1], 4242));
+        let response = common::block_on(process_single_request(ctx.clone(), request, client)).expect("an answer");
+        let body = json::from_slice(response.body()).unwrap_or_else(|_| panic!("the answer is JSON"));
+        (response.status().as_u16(), body)
+    }
+
+    fn call_v2(ctx: &MmArc, method: &str, params: Json, id: usize) -> (u16, Json) {
+        call(
+            ctx,
+            json!({ "mmrpc": "2.0", "userpass": "pw", "method": method, "params": params, "id": id }),
+        )
+    }
+
+    fn call_legacy(ctx: &MmArc, method: &str, params: Json) -> (u16, Json) {
+        let mut request = json!({ "userpass": "pw", "method": method });
+        for (key, value) in params.as_object().expect("the inline parameters are an object") {
+            request[key.as_str()] = value.clone();
+        }
+        call(ctx, request)
+    }
+
+    /// A versioned success: HTTP 200, the 2.0 envelope with the `id` echoed and no error member. Returns `result`.
+    fn versioned_result(answer: (u16, Json), id: usize) -> Json {
+        let (status, body) = answer;
+        // No message below carries the body: a refused request would put an error payload into it.
+        assert_eq!(status, 200, "versioned success: status");
+        assert_eq!(body["mmrpc"], "2.0", "versioned success: mmrpc version");
+        assert_eq!(body["id"], id, "versioned success: id");
+        assert!(
+            body.get("error").is_none() && body.get("error_type").is_none(),
+            "versioned success: no error member"
+        );
+        body["result"].clone()
+    }
+
+    /// `actual` and `expected` are objects with the same members and the same value for each, member by member.
+    fn assert_same_members(actual: &Json, expected: &Json, what: &str) {
+        let object = |value: &Json| {
+            value
+                .as_object()
+                .unwrap_or_else(|| panic!("{what}: not an object"))
+                .clone()
+        };
+        let (actual, expected) = (object(actual), object(expected));
+        let keys = |object: &serde_json::Map<String, Json>| {
+            let mut keys: Vec<String> = object.keys().cloned().collect();
+            keys.sort();
+            keys
+        };
+        assert_eq!(keys(&actual), keys(&expected), "{what}: the members differ");
+        for (key, value) in &expected {
+            assert_eq!(&actual[key], value, "{what}: member {key}");
+        }
+    }
+
+    /// The typed refusal: HTTP status, `error_type` token, the JSON type of `error_data` (`None`: the key is absent) and
+    /// the echoed `id`, in the mmrpc 2.0 error envelope.
+    fn assert_typed_refusal(answer: &(String, Json), status: u16, token: &str, data: Option<&str>, id: usize) {
+        assert_mmrpc_error(answer, status, token, json!(id));
+        let body = &answer.1;
+        match data {
+            Some("object") => assert!(body["error_data"].is_object(), "{token}: error_data kind"),
+            Some("string") => assert!(body["error_data"].is_string(), "{token}: error_data kind"),
+            Some(other) => panic!("unknown kind of error_data: {other}"),
+            None => assert!(body.get("error_data").is_none(), "{token}: error_data kind"),
+        }
+        assert!(
+            body["error"].is_string() && body.get("result").is_none(),
+            "{token}: error envelope"
+        );
+    }
+
+    /// Each of the six methods answers a versioned success in the 2.0 envelope with `id` echoed, and `result` has the
+    /// members of the content that the legacy body carries under `result` (for `order_status`: of the legacy body).
+    /// Every request carries an unknown member inside `params`, which is ignored. The maker order is compared with the
+    /// object the dev handler rendered, `MakerOrderForRpc` of the order in the container.
+    #[test]
+    fn versioned_order_methods_answer_the_legacy_result_in_the_2_0_envelope() {
+        use crate::mm2::lp_ordermatch::order_rpc_tests::Node;
+        use crate::mm2::lp_ordermatch::MakerOrderForRpc;
+
+        let node = Node::new();
+        let ctx = &node.ctx;
+        let rendered =
+            |order: &crate::mm2::lp_ordermatch::MakerOrder| json::to_value(MakerOrderForRpc::from(order)).unwrap();
+
+        // `setprice`: the maker order object (the dev `set_price` answered `{"result": MakerOrderForRpc}`).
+        let result = versioned_result(
+            call_v2(
+                ctx,
+                "setprice",
+                json!({ "base": "DYN", "rel": "KMD", "price": "1", "volume": "1", "min_volume": "0.1",
+                        "save_in_history": false, "unknown_member": true }),
+                11,
+            ),
+            11,
+        );
+        let uuid: uuid::Uuid = result["uuid"].as_str().unwrap().parse().unwrap();
+        assert_same_members(&result, &rendered(&node.order(uuid)), "setprice");
+        // Out of the way of the `cancel_all_orders` check below.
+        assert_eq!(call_legacy(ctx, "cancel_order", json!({ "uuid": uuid })).0, 200);
+
+        // `update_maker_order`: the updated maker order object.
+        let order = node.add_order(true, true);
+        let result = versioned_result(
+            call_v2(
+                ctx,
+                "update_maker_order",
+                json!({ "uuid": order.uuid, "new_price": "0.6", "unknown_member": 1 }),
+                12,
+            ),
+            12,
+        );
+        assert_same_members(&result, &rendered(&node.order(order.uuid)), "update_maker_order");
+        assert_eq!(result["price"], "0.6");
+
+        // `order_status`: the legacy object unchanged under `result`, for an active order and for a history order.
+        let result = versioned_result(
+            call_v2(
+                ctx,
+                "order_status",
+                json!({ "uuid": order.uuid, "unknown_member": 1 }),
+                13,
+            ),
+            13,
+        );
+        let legacy = call_legacy(ctx, "order_status", json!({ "uuid": order.uuid }));
+        assert_eq!(legacy.0, 200);
+        assert_same_members(&result, &legacy.1, "order_status (active)");
+        assert_eq!(result["type"], "Maker");
+
+        // `cancel_order`: the string "success" (the legacy body is `{"result": "success"}`).
+        let result = versioned_result(
+            call_v2(
+                ctx,
+                "cancel_order",
+                json!({ "uuid": order.uuid, "unknown_member": 1 }),
+                14,
+            ),
+            14,
+        );
+        assert_eq!(result, json!("success"));
+        let other = node.add_order(true, true);
+        let legacy = call_legacy(ctx, "cancel_order", json!({ "uuid": other.uuid }));
+        assert_eq!(legacy.1["result"], result);
+
+        let result = versioned_result(call_v2(ctx, "order_status", json!({ "uuid": order.uuid }), 15), 15);
+        let legacy = call_legacy(ctx, "order_status", json!({ "uuid": order.uuid }));
+        assert_same_members(&result, &legacy.1, "order_status (history)");
+        assert_eq!(result["cancellation_reason"], "Cancelled");
+
+        // `cancel_all_orders`: `{cancelled, currently_matching}`, as the legacy `result` carries it.
+        let first = node.add_order(true, true);
+        let result = versioned_result(
+            call_v2(
+                ctx,
+                "cancel_all_orders",
+                json!({ "cancel_by": { "type": "All" }, "unknown_member": 1 }),
+                16,
+            ),
+            16,
+        );
+        assert_same_members(
+            &result,
+            &json!({ "cancelled": [first.uuid], "currently_matching": [] }),
+            "cancel_all_orders",
+        );
+        let second = node.add_order(true, true);
+        let legacy = call_legacy(ctx, "cancel_all_orders", json!({ "cancel_by": { "type": "All" } }));
+        assert_same_members(
+            &legacy.1["result"],
+            &json!({ "cancelled": [second.uuid], "currently_matching": [] }),
+            "cancel_all_orders (legacy)",
+        );
+
+        // `my_orders`: `{maker_orders, taker_orders}`; `params` absent, `null`, `{}` and an object with members.
+        let order = node.add_order(false, false);
+        let legacy = call_legacy(ctx, "my_orders", json!({}));
+        for (id, params) in [
+            (17, None),
+            (18, Some(Json::Null)),
+            (19, Some(json!({}))),
+            (20, Some(json!({ "unknown_member": 1 }))),
+        ] {
+            let mut request = json!({ "mmrpc": "2.0", "userpass": "pw", "method": "my_orders", "id": id });
+            if let Some(params) = params {
+                request["params"] = params;
+            }
+            let result = versioned_result(call(ctx, request), id);
+            assert_same_members(&result, &legacy.1["result"], "my_orders");
+            assert!(result["maker_orders"][order.uuid.to_string()].is_object(), "{result}");
+        }
+    }
+
+    /// The typed refusals a node without coins and orders reaches through the dispatcher: the token, the `error_data`
+    /// kind, the HTTP status and the `id` of each. An unknown member inside `params` is ignored here too: the request
+    /// is decoded and refused for its content. `my_orders` succeeds on an empty node with every spelling of "no
+    /// members". Variants that need a live coin are covered by the unit tests of the cores.
+    #[test]
+    fn versioned_order_methods_answer_their_typed_refusals_on_a_node_without_coins() {
+        let (_ctx, addr) = start_server();
+        let uuid = "2f9afe84-7a89-4194-8947-45fba563118f";
+
+        for (id, method) in [(21, "cancel_order"), (22, "order_status"), (23, "update_maker_order")] {
+            let answer = post_v2(addr, method, Some(json!({ "uuid": uuid, "unknown_member": 1 })), id);
+            assert_typed_refusal(&answer, 400, "UUIDNotFound", Some("object"), id);
+            assert_eq!(answer.1["error_data"]["uuid"], uuid, "{method}: error_data uuid");
+        }
+
+        let answer = post_v2(
+            addr,
+            "setprice",
+            Some(json!({ "base": "RIN", "rel": "KMD", "price": 1, "volume": 1, "unknown_member": 1 })),
+            24,
+        );
+        assert_typed_refusal(&answer, 400, "NoSuchCoin", Some("object"), 24);
+        assert_eq!(answer.1["error_data"]["coin"], "RIN", "setprice: error_data coin");
+
+        // Params that do not decode answer `InvalidRequest` (string payload, HTTP 400), as for every versioned method.
+        let answer = post_v2(addr, "setprice", Some(json!({ "base": "RIN" })), 25);
+        assert_typed_refusal(&answer, 400, "InvalidRequest", Some("string"), 25);
+        let answer = post_v2(addr, "cancel_all_orders", Some(json!({})), 26);
+        assert_typed_refusal(&answer, 400, "InvalidRequest", Some("string"), 26);
+        let answer = post_v2(addr, "cancel_order", None, 27);
+        assert_typed_refusal(&answer, 400, "InvalidRequest", Some("string"), 27);
+
+        // `my_orders` and `cancel_all_orders` succeed on a node with no orders.
+        for (id, params) in [
+            (28, None),
+            (29, Some(Json::Null)),
+            (30, Some(json!({}))),
+            (31, Some(json!({ "unknown_member": 1 }))),
+        ] {
+            let (status, body) = post_v2(addr, "my_orders", params, id);
+            let result = versioned_result((code_of(&status), body), id);
+            assert_eq!(result, json!({ "maker_orders": {}, "taker_orders": {} }));
+        }
+        let (status, body) = post_v2(
+            addr,
+            "cancel_all_orders",
+            Some(json!({ "cancel_by": { "type": "All" }, "unknown_member": 1 })),
+            32,
+        );
+        let result = versioned_result((code_of(&status), body), 32);
+        assert_eq!(result, json!({ "cancelled": [], "currently_matching": [] }));
+    }
+
+    /// The refusal of the rel coin needs a registered base coin, so it runs on a node with coins.
+    #[test]
+    fn versioned_setprice_refuses_an_unknown_rel_coin() {
+        use crate::mm2::lp_ordermatch::order_rpc_tests::Node;
+
+        let node = Node::new();
+        let (status, body) = call_v2(
+            &node.ctx,
+            "setprice",
+            json!({ "base": "DYN", "rel": "NOPE", "price": 1, "volume": 1 }),
+            33,
+        );
+        assert_typed_refusal(
+            &(format!("HTTP/1.1 {status}"), body.clone()),
+            400,
+            "NoSuchCoin",
+            Some("object"),
+            33,
+        );
+        assert_eq!(body["error_data"]["coin"], "NOPE", "setprice: error_data coin");
+    }
+
+    /// The legacy form of each of the six methods keeps answering its legacy body next to the versioned one (the
+    /// recorded bodies are those of `legacy_order_methods_keep_their_answers_on_a_node_without_orders`).
+    #[test]
+    fn legacy_order_methods_still_answer_their_legacy_bodies_beside_the_versioned_forms() {
+        let (_ctx, addr) = start_server();
+        let (status, body) = post_legacy(addr, "my_orders", json!({}));
+        assert_http_status(&status, 200);
+        assert_eq!(body.to_string(), r#"{"result":{"maker_orders":{},"taker_orders":{}}}"#);
+        let (status, body) = post_legacy(addr, "cancel_all_orders", json!({ "cancel_by": { "type": "All" } }));
+        assert_http_status(&status, 200);
+        assert_eq!(
+            body.to_string(),
+            r#"{"result":{"cancelled":[],"currently_matching":[]}}"#
+        );
+        let uuid = "2f9afe84-7a89-4194-8947-45fba563118f";
+        let (status, body) = post_legacy(addr, "cancel_order", json!({ "uuid": uuid }));
+        assert_http_status(&status, 404);
+        assert_eq!(
+            body.to_string(),
+            format!(r#"{{"error":"Order with uuid {uuid} is not found"}}"#)
+        );
+        for (method, params) in [
+            ("order_status", json!({ "uuid": uuid })),
+            ("update_maker_order", json!({ "uuid": uuid })),
+            (
+                "setprice",
+                json!({ "base": "RIN", "rel": "KMD", "price": 1, "volume": 1 }),
+            ),
+        ] {
+            assert_legacy_error_body(&post_legacy(addr, method, params));
+        }
+    }
+
+    // ----- The group-B trading methods (plan `mmrpc-v2-completion`, phase 2) -----
+    //
+    // `buy`, `sell`, `orderbook_depth` and `orders_history_by_filter` follow the rules of group A: a Reloaded extension
+    // since 0.5.0, `params` carries the legacy members unchanged, unknown members of `params` are ignored (the envelope
+    // stays strict), `result` is the content of the legacy `result`, and the errors are the typed enums of the cores.
+    // The legacy bodies recorded below are those the handlers of dev (`0f309c779`) answered.
+
+    /// The group-B methods answer on the legacy surface as the dev handlers did, on a node without coins: each refusal
+    /// is the text of its `ERR!`/`try_s!` site, as the legacy error body (HTTP 500, one member `error`). The messages
+    /// of the assertions name the method only: the texts are error payloads.
+    #[test]
+    fn legacy_trading_methods_keep_their_answers_on_a_node_without_coins() {
+        let (_ctx, addr) = start_server_with_coins(json!([{ "coin": "WALLET", "wallet_only": true }]));
+        let refusal = |answer: &(String, Json), handler_file: &str, text: &str, method: &str| {
+            assert!(
+                legacy_error_text_without_location_of(answer, handler_file) == text,
+                "{method}: the text of the refusal"
+            );
+        };
+        let pair = json!({ "base": "RIN", "rel": "KMD", "price": 1, "volume": 1 });
+
+        // dev `buy_impl` looks the rel coin up first, `sell_impl` the base coin.
+        let answer = post_legacy(addr, "buy", pair.clone());
+        refusal(
+            &answer,
+            "ordermatch_trading",
+            "Rel coin is not found or inactive",
+            "buy",
+        );
+        let answer = post_legacy(addr, "sell", pair);
+        refusal(
+            &answer,
+            "ordermatch_trading",
+            "Base coin is not found or inactive",
+            "sell",
+        );
+        for method in ["buy", "sell"] {
+            let same = json!({ "base": "RIN", "rel": "RIN", "price": 1, "volume": 1 });
+            let answer = post_legacy(addr, method, same);
+            refusal(
+                &answer,
+                "ordermatch_trading",
+                "Base and rel must be different coins",
+                method,
+            );
+            // A body that does not decode keeps the text of the decoder, one prefix in front.
+            let answer = post_legacy(addr, method, json!({ "base": "RIN" }));
+            refusal(&answer, "ordermatch_trading", "missing field `rel`", method);
+        }
+
+        // dev `orderbook_depth_rpc`: `ERR!("Pairs {:?} have wallet only coins", ..)` and the decoder's text.
+        let answer = post_legacy(
+            addr,
+            "orderbook_depth",
+            json!({ "pairs": [["WALLET", "KMD"], ["KMD", "RIN"]] }),
+        );
+        refusal(
+            &answer,
+            "orderbook_depth",
+            r#"Pairs [("WALLET", "KMD")] have wallet only coins"#,
+            "orderbook_depth",
+        );
+        let answer = post_legacy(addr, "orderbook_depth", json!({}));
+        refusal(&answer, "orderbook_depth", "missing field `pairs`", "orderbook_depth");
+
+        // dev `orders_history_by_filter`: a filter that does not decode keeps the text of the decoder.
+        let answer = post_legacy(
+            addr,
+            "orders_history_by_filter",
+            json!({ "from_timestamp": "yesterday" }),
+        );
+        assert!(
+            legacy_error_text_without_location(&answer).starts_with("invalid type"),
+            "orders_history_by_filter: the text of the decoder"
+        );
+    }
+
+    /// Each of the four methods answers a versioned success in the 2.0 envelope with `id` echoed, and `result` has the
+    /// members of the content that the legacy body carries under `result`. Every request carries an unknown member inside
+    /// `params`, which is ignored. The taker order is compared with the object the dev handler rendered, a
+    /// `LpautobuyResult` of the order the node keeps; the legacy form answers next to it.
+    #[test]
+    fn versioned_trading_methods_answer_the_legacy_result_in_the_2_0_envelope() {
+        use crate::mm2::lp_ordermatch::order_rpc_tests::{dev_taker_order_result, Node};
+
+        let node = Node::with_conf(json!({ "netid": mm2_net_config::SUPPORTED_NETIDS[0] }));
+        let ctx = &node.ctx;
+
+        // `buy` and `sell`: the taker order object (the dev handlers answered `{"result": LpautobuyResult}`).
+        for (id, method) in [(41, "buy"), (42, "sell")] {
+            let result = versioned_result(
+                call_v2(
+                    ctx,
+                    method,
+                    json!({ "base": "DYN", "rel": "KMD", "price": "1", "volume": "1", "min_volume": "0.1",
+                            "save_in_history": false, "unknown_member": true }),
+                    id,
+                ),
+                id,
+            );
+            let uuid: uuid::Uuid = result["uuid"].as_str().unwrap().parse().unwrap();
+            assert_same_members(&result, &dev_taker_order_result(&node.taker_order(uuid)), method);
+
+            let legacy = call_legacy(
+                ctx,
+                method,
+                json!({ "base": "DYN", "rel": "KMD", "price": "1", "volume": "1", "min_volume": "0.1",
+                        "save_in_history": false }),
+            );
+            assert_eq!(legacy.0, 200);
+            let legacy_uuid: uuid::Uuid = legacy.1["result"]["uuid"].as_str().unwrap().parse().unwrap();
+            assert_same_members(
+                &legacy.1["result"],
+                &dev_taker_order_result(&node.taker_order(legacy_uuid)),
+                method,
+            );
+        }
+
+        // `orderbook_depth`: the list of pairs with their depth, as the legacy `result` carries it.
+        node.subscribe_to_orderbook("DYN", "KMD");
+        let result = versioned_result(
+            call_v2(
+                ctx,
+                "orderbook_depth",
+                json!({ "pairs": [["DYN", "KMD"]], "unknown_member": 1 }),
+                43,
+            ),
+            43,
+        );
+        let legacy = call_legacy(ctx, "orderbook_depth", json!({ "pairs": [["DYN", "KMD"]] }));
+        assert_eq!(legacy.0, 200);
+        assert_eq!(result, legacy.1["result"]);
+        assert_eq!(
+            result,
+            json!([{ "pair": ["DYN", "KMD"], "depth": { "asks": 0, "bids": 0 } }])
+        );
+
+        // `orders_history_by_filter`: `{orders, details, found_records, warnings}`, as the legacy `result` carries it.
+        let order = node.add_order(true, true);
+        for (id, params) in [
+            (44, json!({})),
+            (45, json!({ "include_details": true, "unknown_member": 1 })),
+            (46, json!({ "base": "DYN", "unknown_member": 1 })),
+            (47, json!({ "base": "NOPE" })),
+        ] {
+            let result = versioned_result(call_v2(ctx, "orders_history_by_filter", params.clone(), id), id);
+            let legacy = call_legacy(ctx, "orders_history_by_filter", params.clone());
+            assert_eq!(legacy.0, 200);
+            assert_same_members(&result, &legacy.1["result"], "orders_history_by_filter");
+            let found = if params["base"] == "NOPE" { 0 } else { 1 };
+            assert_eq!(result["found_records"], found);
+            if found == 1 {
+                assert_eq!(result["orders"][0]["uuid"], order.uuid.to_string());
+            }
+            let details = if params["include_details"] == true { 1 } else { 0 };
+            assert_eq!(result["details"].as_array().map(|details| details.len()), Some(details));
+        }
+    }
+
+    /// The typed refusals a node without coins and orders reaches through the dispatcher: the token, the `error_data`
+    /// kind, the HTTP status and the `id` of each. An unknown member inside `params` is ignored here too: the request
+    /// is decoded and refused for its content. Variants that need a live coin or a storage are covered by the unit tests
+    /// of the cores.
+    #[test]
+    fn versioned_trading_methods_answer_their_typed_refusals_on_a_node_without_coins() {
+        let (_ctx, addr) = start_server_with_coins(json!([{ "coin": "WALLET", "wallet_only": true }]));
+
+        // `buy` looks the rel coin up first, `sell` the base coin.
+        let params = json!({ "base": "RIN", "rel": "KMD", "price": 1, "volume": 1, "unknown_member": 1 });
+        let answer = post_v2(addr, "buy", Some(params.clone()), 51);
+        assert_typed_refusal(&answer, 400, "NoSuchCoin", Some("object"), 51);
+        assert!(answer.1["error_data"]["coin"] == "KMD", "buy: error_data coin");
+        let answer = post_v2(addr, "sell", Some(params), 52);
+        assert_typed_refusal(&answer, 400, "NoSuchCoin", Some("object"), 52);
+        assert!(answer.1["error_data"]["coin"] == "RIN", "sell: error_data coin");
+
+        for (id, method) in [(53, "buy"), (54, "sell")] {
+            let same = json!({ "base": "RIN", "rel": "RIN", "price": 1, "volume": 1, "unknown_member": 1 });
+            let answer = post_v2(addr, method, Some(same), id);
+            assert_typed_refusal(&answer, 400, "BaseEqualRel", None, id);
+            // Params that do not decode answer `InvalidRequest` (string payload, HTTP 400), as for every versioned method.
+            let answer = post_v2(addr, method, Some(json!({ "base": "RIN" })), id + 10);
+            assert_typed_refusal(&answer, 400, "InvalidRequest", Some("string"), id + 10);
+            let answer = post_v2(addr, method, None, id + 20);
+            assert_typed_refusal(&answer, 400, "InvalidRequest", Some("string"), id + 20);
+        }
+
+        let answer = post_v2(
+            addr,
+            "orderbook_depth",
+            Some(json!({ "pairs": [["WALLET", "KMD"], ["KMD", "RIN"]], "unknown_member": 1 })),
+            55,
+        );
+        assert_typed_refusal(&answer, 400, "CoinIsWalletOnly", Some("string"), 55);
+        assert!(
+            answer.1["error_data"] == r#"Pairs [("WALLET", "KMD")] have wallet only coins"#,
+            "orderbook_depth: error_data text"
+        );
+        let answer = post_v2(addr, "orderbook_depth", Some(json!({})), 56);
+        assert_typed_refusal(&answer, 400, "InvalidRequest", Some("string"), 56);
+
+        // A filter that does not decode answers `InvalidRequest` before the history is read.
+        let answer = post_v2(
+            addr,
+            "orders_history_by_filter",
+            Some(json!({ "from_timestamp": "yesterday" })),
+            57,
+        );
+        assert_typed_refusal(&answer, 400, "InvalidRequest", Some("string"), 57);
     }
 
     /// The SSE answer must stay open and deliver events as they happen, not only once the body ends.
@@ -1632,5 +2584,127 @@ mod server_tests {
         for line in &lines {
             assert!(line.starts_with("ERROR RPC error response: "), "{line}");
         }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod answer_unescaped_tests {
+    use super::*;
+    use http_body_util::BodyExt;
+    use kdf_walletconnect::pairing::build_pairing_uri;
+    use serde_json::json;
+
+    /// Runs the handler's body through the function that builds the HTTP response and returns the bytes on the wire.
+    fn wire_bytes(body: &str) -> Vec<u8> {
+        let (parts, _) = Response::builder()
+            .header("Content-Type", "application/json")
+            .body(Vec::<u8>::new())
+            .unwrap()
+            .into_parts();
+        let response = response_from_handler_output(parts, body.as_bytes().to_vec());
+        assert_eq!(response.headers()["Content-Type"], "application/json");
+        let (_, wire_body) = response.into_parts();
+        let collected = futures::executor::block_on(wire_body.collect()).unwrap();
+        collected.to_bytes().to_vec()
+    }
+
+    /// Splits a `wc:<topic>@2?<query>` URI the way a wallet does: scheme, path, then `&`-separated `key=value` pairs.
+    fn query_pairs(uri: &str) -> Vec<(String, String)> {
+        let (_path, query) = uri.split_once('?').expect("the URI has a query");
+        query
+            .split('&')
+            .map(|pair| {
+                let (key, value) = pair.split_once('=').expect("every pair has a value");
+                (key.to_owned(), value.to_owned())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn json_answer_with_markup_characters_is_written_byte_identical() {
+        let body = json!({
+            "mmrpc": "2.0",
+            "result": { "memo": "a<b>c&d'e", "url": "https://x.example/p?a=1&b=2", "label": "<tag>&amp;" },
+            "id": 0,
+        })
+        .to_string();
+        let wire = wire_bytes(&body);
+        assert_eq!(wire, body.as_bytes());
+        let parsed: Json = json::from_slice(&wire).unwrap();
+        assert_eq!(parsed["result"]["memo"], "a<b>c&d'e");
+        assert_eq!(parsed["result"]["url"], "https://x.example/p?a=1&b=2");
+        assert_eq!(parsed["result"]["label"], "<tag>&amp;");
+    }
+
+    #[test]
+    fn wc_new_connection_answer_carries_the_plain_pairing_uri() {
+        let topic = kdf_walletconnect::Topic::generate();
+        let sym_key = [7u8; 32];
+        let uri = build_pairing_uri(&topic, &sym_key, 1_800_000_000);
+        let topic_str: &str = topic.as_ref();
+        let body = json!({
+            "mmrpc": "2.0",
+            "result": { "url": uri, "pairing_topic": topic_str },
+            "id": 0,
+        })
+        .to_string();
+
+        let wire = wire_bytes(&body);
+        let wire_str = String::from_utf8(wire).unwrap();
+        assert!(!wire_str.contains("&amp;"), "{wire_str}");
+        assert!(wire_str.contains('&'), "{wire_str}");
+
+        let decoded: Json = json::from_str(&wire_str).unwrap();
+        let url = decoded["result"]["url"].as_str().unwrap();
+        assert_eq!(url, uri);
+        let pairs = query_pairs(url);
+        let keys: Vec<&str> = pairs.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, ["relay-protocol", "symKey", "expiryTimestamp"]);
+        assert_eq!(pairs[1].1, hex::encode(sym_key));
+    }
+
+    #[test]
+    fn legacy_error_body_with_markup_characters_is_unchanged() {
+        let body = json!({ "error": "a&b<c>d'e" }).to_string();
+        let wire = wire_bytes(&body);
+        assert_eq!(wire, body.as_bytes());
+        let parsed: Json = json::from_slice(&wire).unwrap();
+        assert_eq!(parsed["error"], "a&b<c>d'e");
+    }
+
+    #[test]
+    fn answer_without_content_type_gets_json_and_nosniff() {
+        let response = with_standard_answer_headers(Response::builder().body(full_body(b"{}".to_vec())).unwrap());
+        assert_eq!(response.headers()[CONTENT_TYPE], "application/json");
+        assert_eq!(response.headers()[X_CONTENT_TYPE_OPTIONS], "nosniff");
+    }
+
+    #[test]
+    fn answer_with_own_content_type_keeps_it_and_gets_nosniff() {
+        for own in ["text/event-stream", "text/plain"] {
+            let response = with_standard_answer_headers(
+                Response::builder()
+                    .header(CONTENT_TYPE, own)
+                    .body(full_body(b"x".to_vec()))
+                    .unwrap(),
+            );
+            assert_eq!(response.headers()[CONTENT_TYPE], own);
+            assert_eq!(response.headers()[X_CONTENT_TYPE_OPTIONS], "nosniff");
+        }
+    }
+
+    #[test]
+    fn error_answer_of_the_500_path_gets_both_headers() {
+        // The shape the `try_sf!` 500 path and the SSE "No context" answer build: status 500, JSON error body, no
+        // headers of their own.
+        let response = with_standard_answer_headers(
+            Response::builder()
+                .status(500)
+                .body(full_body(err_to_rpc_json_string("boom")))
+                .unwrap(),
+        );
+        assert_eq!(response.status(), 500);
+        assert_eq!(response.headers()[CONTENT_TYPE], "application/json");
+        assert_eq!(response.headers()[X_CONTENT_TYPE_OPTIONS], "nosniff");
     }
 }

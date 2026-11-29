@@ -52,6 +52,9 @@ pub fn spl_coin_for_test(
             decimals,
             ticker,
             token_contract_address,
+            program_id: spl_token::ID,
+            settings: SolanaCoinSettings::default(),
+            custom: false,
         }),
         platform_coin: solana_coin,
     };
@@ -82,6 +85,9 @@ pub fn solana_coin_for_test(seed: String, net_type: SolanaNet) -> (MmArc, Solana
         ticker,
         client,
         spl_tokens_infos,
+        settings: SolanaCoinSettings::default(),
+        history: SolanaHistoryStates::default(),
+        swap: SolanaSwapConfig::default(),
     }));
     (ctx, solana_coin)
 }

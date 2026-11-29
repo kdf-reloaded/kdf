@@ -176,22 +176,34 @@ pub(crate) fn listed_in_event_stream(ctx: &MmArc, ordermatch_ctx: &OrdermatchCon
     }
 }
 
-/// The early refusal of `buy` and `sell` (R59.4C.6): `Some(error text)` when the node's own book holds
+/// Why a `buy` or `sell` that names orders in `match_by` is refused at once (R59.4C.6). The typed surface
+/// carries the three members as they are; the error text is built from the coin and the capability.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct NamedOrdersRefusal {
+    /// The coin that requires the capability.
+    pub(crate) coin: String,
+    /// The capability key (R59.4A.4) that the named order with the lowest identifier does not declare.
+    pub(crate) capability: &'static str,
+    /// The identifiers of the named orders, in ascending order.
+    pub(crate) orders: Vec<Uuid>,
+}
+
+/// The early refusal of `buy` and `sell` (R59.4C.6): `Some(refusal)` when the node's own book holds
 /// every order of `named`, each of them is an order the request can match by its coins, none is the node's
 /// own and none is presentable. `None` in every other case, the request then proceeds as before.
 ///
 /// An order the request can match by its coins is on the request's pair and on the side the request takes:
 /// for `buy` the order's base and rel are the request's, for `sell` they are swapped. A named order that the
 /// node holds but that is not such an order is not judged, like a named order the node does not hold. The
-/// text names the coin and the capability of the named order with the lowest identifier (`match_by` carries
-/// the orders as a set), and within that order its base coin is judged before its rel coin.
+/// refusal names the coin and the capability of the named order with the lowest identifier (`match_by`
+/// carries the orders as a set), and within that order its base coin is judged before its rel coin.
 pub(crate) async fn named_orders_refusal(
     ctx: &MmArc,
     action: &TakerAction,
     base_coin: &str,
     rel_coin: &str,
     named: &HashSet<Uuid>,
-) -> Option<String> {
+) -> Option<NamedOrdersRefusal> {
     // The maker orders a request can match sell what the request buys.
     let (order_base, order_rel) = match action {
         TakerAction::Buy => (base_coin, rel_coin),
@@ -204,10 +216,10 @@ pub(crate) async fn named_orders_refusal(
     let ordermatch_ctx = OrdermatchContext::from_ctx(ctx).ok()?;
     let my_pubsecp = mm2_internal_pubkey_hex(ctx).ok()?;
     let orderbook = ordermatch_ctx.orderbook.lock();
-    let mut uuids: Vec<&Uuid> = named.iter().collect();
+    let mut uuids: Vec<Uuid> = named.iter().copied().collect();
     uuids.sort();
     let mut first_missing = None;
-    for uuid in uuids {
+    for uuid in &uuids {
         let order = orderbook.order_set.get(uuid)?;
         if !filter.is_on_the_side(order) || is_my_order(&order.pubkey, &my_pubsecp, &orderbook.my_p2p_pubkeys) {
             return None;
@@ -215,10 +227,9 @@ pub(crate) async fn named_orders_refusal(
         let missing = filter.missing_on_the_side(order)?;
         first_missing.get_or_insert(missing);
     }
-    first_missing.map(|missing| {
-        format!(
-            "None of the orders named in match_by can be matched: {} requires a counterparty that declares {}",
-            missing.coin, missing.capability
-        )
+    first_missing.map(|missing| NamedOrdersRefusal {
+        coin: missing.coin,
+        capability: missing.capability,
+        orders: uuids,
     })
 }

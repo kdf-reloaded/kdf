@@ -20,7 +20,7 @@ use ser_error_derive::SerializeErrorType;
 use serde::{Deserialize, Serialize};
 
 use crate::eth::{addr_from_raw_pubkey, checksum_address};
-use crate::{coin_conf, CoinProtocol};
+use crate::{coin_conf, lp_coinfind, CoinProtocol, DerivationMethod, MmCoinEnum};
 
 // ── Request / Response types ────────────────────────────────────────────
 
@@ -143,7 +143,10 @@ pub async fn get_my_address_rpc(
     })?;
 
     let wallet_address = match protocol {
-        CoinProtocol::ETH { .. } | CoinProtocol::ERC20 { .. } => my_eth_address(&ctx, &req, &conf)?,
+        CoinProtocol::ETH { .. } | CoinProtocol::ERC20 { .. } => match active_single_address(&ctx, &req.coin).await? {
+            Some(address) => address,
+            None => my_eth_address(&ctx, &req, &conf)?,
+        },
         _ => return MmError::err(GetMyAddressError::CoinIsNotSupported(req.coin.clone())),
     };
 
@@ -151,6 +154,20 @@ pub async fn get_my_address_rpc(
         coin: req.coin,
         wallet_address,
     })
+}
+
+/// The own address of an EVM coin that is active with a single address (`IguanaPrivKey`, or any activation under
+/// an iguana login). Such a coin has no HD address at `path_to_address`: the coin's own address is the answer,
+/// including under an HD login (CRD ch.05 R46 item 3, status note of 2026-11-17).
+async fn active_single_address(ctx: &MmArc, ticker: &str) -> Result<Option<String>, MmError<GetMyAddressError>> {
+    let found = lp_coinfind(ctx, ticker).await.map_to_mm(GetMyAddressError::Internal)?;
+    match found {
+        Some(MmCoinEnum::EthCoin(coin)) => match &coin.derivation_method {
+            DerivationMethod::Iguana(address) => Ok(Some(checksum_address(&format!("{:#x}", address)))),
+            DerivationMethod::HDWallet(_) => Ok(None),
+        },
+        _ => Ok(None),
+    }
 }
 
 /// Resolve the EVM address from the running signing identity. An HD wallet
@@ -218,4 +235,49 @@ fn eth_address_from_secret(secret: &Secp256k1Secret) -> Result<String, MmError<G
     let eth_address = addr_from_raw_pubkey(&pubkey_compressed).map_to_mm(GetMyAddressError::GetEthAddressError)?;
 
     Ok(checksum_address(&format!("{:#x}", eth_address)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use common::block_on;
+    use mm2_core::mm_ctx::MmCtxBuilder;
+    use serde_json::json;
+
+    /// CRD ch.21 R21.10B.8 / T21.10B.14: TRX and TRC20 are refused with `CoinIsNotSupported`, HTTP 400.
+    #[test]
+    fn get_my_address_refuses_tron_coins() {
+        let ctx = MmCtxBuilder::new()
+            .with_conf(json!({
+                "coins": [
+                    { "coin": "TRX", "protocol": { "type": "TRX", "protocol_data": { "network": "Nile" } } },
+                    {
+                        "coin": "USDT-TRC20",
+                        "protocol": {
+                            "type": "TRC20",
+                            "protocol_data": {
+                                "platform": "TRX",
+                                "contract_address": "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t"
+                            }
+                        }
+                    }
+                ]
+            }))
+            .into_mm_arc();
+        for coin in ["TRX", "USDT-TRC20"] {
+            let request = GetMyAddressRequest {
+                coin: coin.to_owned(),
+                path_to_address: None,
+            };
+            let err = match block_on(get_my_address_rpc(ctx.clone(), request)) {
+                Ok(_) => panic!("a TRON coin must be refused"),
+                Err(err) => err,
+            };
+            assert!(
+                matches!(err.get_inner(), GetMyAddressError::CoinIsNotSupported(t) if t == coin),
+                "{err}"
+            );
+            assert_eq!(err.status_code(), StatusCode::BAD_REQUEST);
+        }
+    }
 }

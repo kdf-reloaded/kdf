@@ -514,6 +514,16 @@ pub enum SiaCheckIfMyPaymentSentError {
     MyKeypair(#[from] SiaCoinMyKeypairError),
     #[error("[chk-payment] unexpected event variant: {0:?}")]
     EventVariant(EventDataWrapper),
+    /// CRD ch.39 R39.11.5A.8, D39.11.5A.1 (a): a failed request does not show that no payment exists. Carries
+    /// the request failure as [`sia_text`] renders it.
+    #[error(
+        "[chk-payment] Undetermined whether the payment was sent: the request for the events of the HTLC address \
+         failed: {0}"
+    )]
+    EventsRequest(String),
+    /// CRD ch.51 R100: the swap-evidence read of the one node is undetermined; carries the reason text.
+    #[error("[chk-payment] Undetermined whether the payment was sent: {0}")]
+    Undetermined(String),
 }
 
 /// Errors raised while searching for the spend of an HTLC payment (CRD
@@ -532,6 +542,9 @@ pub enum SiaCoinSearchSwapTxSpendError {
     ParseSecretHash(#[from] Hash256Error),
     #[error("[search-swap-spend] walletd event fetch failed: {0}")]
     FetchEvents(#[from] SiaHistoryFetchError),
+    /// CRD ch.51 R100: the swap-evidence read of the one node is undetermined; carries the reason text.
+    #[error("[search-swap-spend] {0}")]
+    Undetermined(String),
 }
 
 /// Errors raised while extracting the HTLC preimage from a spend tx.
@@ -551,6 +564,9 @@ pub enum SiaCoinSiaExtractSecretError {
 pub enum SiaCoinSiaCanRefundHtlcError {
     #[error("[can-refund] median_timestamp fetch failed: {}", sia_text(.0))]
     FetchTimestamp(#[from] GetMedianTimestampError),
+    /// CRD ch.51 R100: the chain-time read of the one node is undetermined; carries the reason text.
+    #[error("[can-refund] {0}")]
+    Undetermined(String),
 }
 
 /// Errors raised while waiting for an HTLC to be spent.
@@ -596,6 +612,9 @@ pub enum SiaCoinNewError {
     DeriveExtendedKey(#[from] PrivKeyError),
     #[error("[new] HD wallet root derivation failed: {0}")]
     HDWalletCreation(#[from] SiaHDWalletCreationError),
+    /// A `swap_evidence_node` other than the coin's `server_url` (CRD ch.51 R100 item 2).
+    #[error("{0}")]
+    SwapEvidenceNodeNotInList(crate::swap_evidence::SwapEvidenceNodeNotInList),
 }
 
 /// Errors raised by the `my_keypair` accessor when the wallet is not

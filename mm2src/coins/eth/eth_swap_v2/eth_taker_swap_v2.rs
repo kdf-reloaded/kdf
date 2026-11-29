@@ -27,6 +27,7 @@
 use super::{check_decoded_length, extract_id_from_tx_data, validate_amount, validate_from_to_addresses,
             EthPaymentType, PaymentMethod, PrepareTxDataError, SpendTxSearchParams, ZERO_VALUE};
 use crate::eth::abi::{Contract, Function, Token};
+use crate::eth::eth_swap_evidence::V2PaymentSpec;
 use crate::eth::legacy_tx::Action;
 use crate::eth::{decode_contract_call, get_function_input_data, u256_from_big_decimal, EthCoin, EthCoinType,
                  ParseCoinAssocTypes, RefundFundingSecretArgs, RefundTakerPaymentArgs, SendTakerFundingArgs,
@@ -34,6 +35,7 @@ use crate::eth::{decode_contract_call, get_function_input_data, u256_from_big_de
                  ValidateSwapV2TxResult, ValidateTakerFundingArgs, TAKER_SWAP_V2};
 use crate::{FindPaymentSpendError, FundingTxSpend, GenTakerFundingSpendArgs, GenTakerPaymentSpendArgs,
             SearchForFundingSpendErr};
+use common::log::debug;
 use derive_more::Display;
 use ethereum_types::{Address, Public, U256};
 use futures::compat::Future01CompatExt;
@@ -189,9 +191,11 @@ impl EthCoin {
                 .await
             },
             // TRON HTLC payments use the dedicated TRON pipeline.
-            // Activation gating prevents this branch. P10.2.5.
+            // TRON coins are wallet-only while
+            // `TRON_SWAPS_AVAILABLE` is `false` (CRD ch.21 R-D1, R21.B3), so a swap never reaches this branch.
             EthCoinType::Tron | EthCoinType::Trc20 { .. } => Err(TransactionErr::Plain(ERRL!(
-                "TRON taker funding v2 not yet wired (pending P10.2.5)"
+                "{}",
+                crate::eth::tron_swaps_unsupported("taker funding")
             ))),
         }
     }
@@ -244,9 +248,10 @@ impl EthCoin {
                 verify_erc20_taker_calldata(&decoded, &inputs, function, token_addr)
             },
             // TRON validation uses the dedicated TRON pipeline.
-            // Activation gating prevents this branch. P10.2.5.
+            // TRON coins are wallet-only while
+            // `TRON_SWAPS_AVAILABLE` is `false` (CRD ch.21 R-D1, R21.B3), so a swap never reaches this branch.
             EthCoinType::Tron | EthCoinType::Trc20 { .. } => MmError::err(ValidateSwapV2TxError::InternalError(
-                "TRON taker funding validation not yet wired (pending P10.2.5)".to_owned(),
+                crate::eth::tron_swaps_unsupported("taker funding validation"),
             )),
         }
     }
@@ -267,7 +272,8 @@ impl EthCoin {
             // TRON approve flow lives in the TRON pipeline. Gated. P10.2.5.
             EthCoinType::Tron | EthCoinType::Trc20 { .. } => {
                 return Err(TransactionErr::Plain(ERRL!(
-                    "TRON taker payment approve not yet wired (pending P10.2.5)"
+                    "{}",
+                    crate::eth::tron_swaps_unsupported("taker payment approve")
                 )))
             },
         };
@@ -294,7 +300,62 @@ impl EthCoin {
 
 // Refund taker payment (timelock + secret) ---------------------------------
 
+/// The positions of the maker's secret hash and of the payment lock time in the decoded funding call, for an ETH
+/// and for an ERC20 funding (the rows of [`verify_eth_taker_calldata`] and [`verify_erc20_taker_calldata`]).
+fn funding_call_positions(coin_type: &EthCoinType) -> (usize, usize) {
+    match coin_type {
+        EthCoinType::Eth => (4, 6),
+        _ => (6, 8),
+    }
+}
+
+/// Reads the maker's secret hash and the payment lock time from the decoded funding call.
+fn maker_secret_hash_and_payment_lock(decoded: &[Token], positions: (usize, usize)) -> Result<(Vec<u8>, u64), String> {
+    let maker_secret_hash = match decoded.get(positions.0) {
+        Some(Token::FixedBytes(hash)) => hash.clone(),
+        _ => return Err("the funding call holds no maker secret hash".to_owned()),
+    };
+    let payment_time_lock = match decoded.get(positions.1) {
+        Some(Token::Uint(lock)) if *lock <= U256::from(u64::MAX) => lock.low_u64(),
+        _ => return Err("the funding call holds no payment lock time".to_owned()),
+    };
+    Ok((maker_secret_hash, payment_time_lock))
+}
+
 impl EthCoin {
+    /// Refunds the taker funding by its timelock. The caller passes the funding, its own lock time and
+    /// `TakerFunding`, as for any coin. The contract keys the funding and the taker payment by the payment lock
+    /// time and the maker's secret hash, so both are read from the funding call and the contract's timelock
+    /// refund is called with them.
+    pub(crate) async fn refund_taker_funding_timelock_impl(
+        &self,
+        args: RefundTakerPaymentArgs<'_>,
+    ) -> Result<SignedEthTx, TransactionErr> {
+        let taker_secret_hash = match args.tx_type_with_secret_hash {
+            SwapTxTypeWithSecretHash::TakerFunding { taker_secret_hash } => taker_secret_hash,
+            _ => {
+                return Err(TransactionErr::Plain(ERRL!(
+                    "Unsupported swap tx type for funding timelock refund"
+                )))
+            },
+        };
+        let funding_tx = try_tx_s!(self.parse_tx(args.payment_tx));
+        let (decoded, _) = try_tx_s!(self.get_funding_decoded_and_swap_contract(&funding_tx).await);
+        let (maker_secret_hash, payment_time_lock) = try_tx_s!(maker_secret_hash_and_payment_lock(
+            &decoded,
+            funding_call_positions(&self.coin_type)
+        ));
+        let payment_args = RefundTakerPaymentArgs {
+            time_lock: payment_time_lock,
+            tx_type_with_secret_hash: SwapTxTypeWithSecretHash::TakerPaymentV2 {
+                maker_secret_hash: &maker_secret_hash,
+                taker_secret_hash,
+            },
+            ..args
+        };
+        self.refund_taker_payment_with_timelock_impl(payment_args).await
+    }
+
     pub(crate) async fn refund_taker_payment_with_timelock_impl(
         &self,
         args: RefundTakerPaymentArgs<'_>,
@@ -399,6 +460,22 @@ impl EthCoin {
             .await
             .map_err(|e| SearchForFundingSpendErr::Internal(ERRL!("{}", e)))?;
 
+        // CRD ch.51 R100: under an adopted policy the state is read from two nodes (or the trusted node), each at its
+        // own latest block; an undetermined read is a transient `Rpc` error with the marker, never "not spent".
+        if let Some(policy) = self.agreed_swap_reads() {
+            let Some(Token::FixedBytes(id)) = decoded.first() else {
+                return Err(SearchForFundingSpendErr::Internal(
+                    "the funding call has no payment id".to_owned(),
+                ));
+            };
+            let spec = self.taker_payment_spec(taker_swap_v2_contract);
+            let approved = self
+                .agreed_v2_payment_is(&policy, &spec, id, TakerPaymentStateV2::TakerApproved as u8)
+                .await
+                .map_err(SearchForFundingSpendErr::Rpc)?;
+            return Ok(approved.then(|| FundingTxSpend::TransferredToTakerPayment(tx.clone())));
+        }
+
         let taker_status = self
             .payment_status_v2(
                 taker_swap_v2_contract,
@@ -408,7 +485,7 @@ impl EthCoin {
                 TAKER_PAYMENT_STATE_INDEX,
             )
             .await
-            .map_err(|e| SearchForFundingSpendErr::Internal(ERRL!("{}", e)))?;
+            .map_err(funding_spend_search_err)?;
 
         if taker_status == U256::from(TakerPaymentStateV2::TakerApproved as u8) {
             Ok(Some(FundingTxSpend::TransferredToTakerPayment(tx.clone())))
@@ -475,35 +552,38 @@ impl EthCoin {
             wait_until,
             check_every,
         };
+        // CRD ch.51 R100: under an adopted policy the spend is shown by two nodes (or the trusted node).
+        if let Some(policy) = self.agreed_swap_reads() {
+            let spec = self.taker_payment_spec(taker_swap_v2_contract);
+            return self
+                .wait_for_agreed_v2_spend(&policy, &spec, &id_array, from_block, wait_until, check_every)
+                .await;
+        }
         let tx_hash = self.find_transaction_hash_by_event(params).await?;
         self.wait_for_transaction(tx_hash, wait_until, check_every).await
     }
 
+    /// Where the payments of the taker swap contract at `contract` are read (see [`V2PaymentSpec`]).
+    fn taker_payment_spec(&self, contract: Address) -> V2PaymentSpec {
+        V2PaymentSpec {
+            contract,
+            abi: &TAKER_SWAP_V2,
+            getter: EthPaymentType::TakerPayments.as_str(),
+            state_index: TAKER_PAYMENT_STATE_INDEX,
+            spent_state: TakerPaymentStateV2::MakerSpent as u8,
+            spent_event: EVT_TAKER_PAYMENT_SPENT,
+        }
+    }
+
     /// Pulls the maker's secret out of the calldata of a
-    /// `spendTakerPayment` tx. Used by the maker-side recovery path.
-    pub(crate) async fn extract_secret_v2_impl(&self, spend_tx: &SignedEthTx) -> Result<[u8; 32], String> {
-        let function = try_s!(TAKER_SWAP_V2.function(FN_SPEND_TAKER_PAYMENT));
-        let expected_signature = function.short_signature();
-        if &spend_tx.data[0..4] != expected_signature {
-            return ERR!(
-                "Expected 'spendTakerPayment' contract call signature: {:?}, found {:?}",
-                expected_signature,
-                &spend_tx.data[0..4]
-            );
-        }
-
-        let decoded = try_s!(decode_contract_call(function, &spend_tx.data));
-        if decoded.len() < 7 {
-            return ERR!("Invalid arguments in 'spendTakerPayment' call: {:?}", decoded);
-        }
-
-        match &decoded[5] {
-            Token::FixedBytes(secret) => Ok(try_s!(secret.as_slice().try_into())),
-            other => ERR!(
-                "Expected secret to be fixed bytes, but decoded function data is {:?}",
-                other
-            ),
-        }
+    /// `spendTakerPayment` tx. The secret is returned only when its hash
+    /// equals `secret_hash`.
+    pub(crate) async fn extract_secret_v2_impl(
+        &self,
+        secret_hash: &[u8],
+        spend_tx: &SignedEthTx,
+    ) -> Result<[u8; 32], ExtractSecretV2Err> {
+        secret_of_taker_payment_spend(&spend_tx.data, secret_hash)
     }
 }
 
@@ -619,7 +699,7 @@ impl EthCoin {
                 ])?)
             },
             EthCoinType::Tron | EthCoinType::Trc20 { .. } => Err(PrepareTxDataError::Internal(
-                "TRON taker payment approve data not yet wired (pending P10.2.5)".to_owned(),
+                crate::eth::tron_swaps_unsupported("taker payment approve data"),
             )),
         }
     }
@@ -661,7 +741,7 @@ impl EthCoin {
                 ])?)
             },
             EthCoinType::Tron | EthCoinType::Trc20 { .. } => Err(PrepareTxDataError::Internal(
-                "TRON spend taker payment data not yet wired (pending P10.2.5)".to_owned(),
+                crate::eth::tron_swaps_unsupported("spend taker payment data"),
             )),
         }
     }
@@ -683,7 +763,8 @@ impl EthCoin {
             EthCoinType::Erc20 { token_addr, .. } => (try_tx_s!(TAKER_SWAP_V2.function(erc20_func_name)), token_addr),
             EthCoinType::Tron | EthCoinType::Trc20 { .. } => {
                 return Err(TransactionErr::Plain(ERRL!(
-                    "TRON swap v2 contract details not yet wired (pending P10.2.5)"
+                    "{}",
+                    crate::eth::tron_swaps_unsupported("swap contract details")
                 )))
             },
         };
@@ -701,9 +782,9 @@ impl EthCoin {
             EthCoinType::Eth => TAKER_SWAP_V2.function(FN_ETH_TAKER_PAYMENT)?,
             EthCoinType::Erc20 { .. } => TAKER_SWAP_V2.function(FN_ERC20_TAKER_PAYMENT)?,
             EthCoinType::Tron | EthCoinType::Trc20 { .. } => {
-                return Err(PrepareTxDataError::Internal(
-                    "TRON funding decoding not yet wired (pending P10.2.5)".to_owned(),
-                ));
+                return Err(PrepareTxDataError::Internal(crate::eth::tron_swaps_unsupported(
+                    "funding decoding",
+                )));
             },
         };
         let decoded = decode_contract_call(func, &tx.data)?;
@@ -733,7 +814,9 @@ impl EthCoin {
             .compat()
             .await
             .map_err(|e| PaymentStatusErr::Transport(e.to_string()))?;
-        let decoded_tokens = function.decode_output(&bytes.0)?;
+        let decoded_tokens = function
+            .decode_output(&bytes.0)
+            .map_err(|e| PaymentStatusErr::NodeAnswer(e.to_string()))?;
 
         let state = decoded_tokens.get(state_index).ok_or_else(|| {
             PaymentStatusErr::Internal(format!(
@@ -758,6 +841,9 @@ enum PaymentStatusErr {
     ABIError(String),
     #[display(fmt = "Transport error: {}", _0)]
     Transport(String),
+    /// The node answered, and its answer does not decode as the payment state.
+    #[display(fmt = "Undecodable answer of the node: {}", _0)]
+    NodeAnswer(String),
     #[display(fmt = "Internal error: {}", _0)]
     Internal(String),
     #[display(fmt = "Invalid data error: {}", _0)]
@@ -766,6 +852,98 @@ enum PaymentStatusErr {
 
 impl From<crate::eth::abi::AbiError> for PaymentStatusErr {
     fn from(err: crate::eth::abi::AbiError) -> Self { PaymentStatusErr::ABIError(err.to_string()) }
+}
+
+/// The fixed reason of a search for the funding spend whose read failed.
+const FUNDING_STATE_READ_FAILED: &str = "the read of the funding payment state failed";
+
+/// How a failed read of the payment state is reported by the search for the funding spend (CRD ch.52 R18).
+/// A failure to reach the node, and an answer of the node that does not decode, are the transient `Rpc`
+/// kind, after which the search is repeated. Every other failure is not a node error.
+fn funding_spend_search_err(err: PaymentStatusErr) -> SearchForFundingSpendErr {
+    match err {
+        PaymentStatusErr::Transport(_) | PaymentStatusErr::NodeAnswer(_) => {
+            // The text of the node goes to the debug log only; the read is undetermined, never "not spent".
+            debug!("the read of the funding payment state failed: {}", err);
+            SearchForFundingSpendErr::Rpc(crate::swap_evidence::undetermined(FUNDING_STATE_READ_FAILED, &[]))
+        },
+        PaymentStatusErr::ABIError(_) | PaymentStatusErr::Internal(_) | PaymentStatusErr::InvalidData(_) => {
+            SearchForFundingSpendErr::Internal(err.to_string())
+        },
+    }
+}
+
+/// Why no secret is taken from a spend of the taker payment.
+#[derive(Debug, Display, PartialEq)]
+pub(crate) enum ExtractSecretV2Err {
+    /// The transaction is not a well-formed `spendTakerPayment` call.
+    #[display(fmt = "Invalid spend tx: {}", _0)]
+    InvalidSpendTx(String),
+    /// The value the call carries is not the secret of the swap's secret hash.
+    #[display(fmt = "The secret of the spend does not match the secret hash {}", _0)]
+    SecretHashMismatch(String),
+    /// The secret hash has an unsupported width.
+    #[display(fmt = "Invalid secret hash: {}", _0)]
+    InvalidSecretHash(String),
+}
+
+/// The secret of `secret_hash` in the call input of a `spendTakerPayment` transaction (CRD ch.52 R32). The
+/// value the call carries is returned only when its hash equals `secret_hash`: `sha256` for a 32-byte hash
+/// and `dhash160` for a 20-byte one, as for every swap secret.
+///
+/// # Errors
+///
+/// The input is not such a call, the value is not the secret of `secret_hash`, or `secret_hash` has an
+/// unsupported width.
+fn secret_of_taker_payment_spend(call_input: &[u8], secret_hash: &[u8]) -> Result<[u8; 32], ExtractSecretV2Err> {
+    let function = TAKER_SWAP_V2
+        .function(FN_SPEND_TAKER_PAYMENT)
+        .map_err(|e| ExtractSecretV2Err::InvalidSpendTx(e.to_string()))?;
+    let expected_signature = function.short_signature();
+    let found_signature = call_input.get(..4);
+    if found_signature != Some(expected_signature.as_slice()) {
+        return Err(ExtractSecretV2Err::InvalidSpendTx(format!(
+            "Expected 'spendTakerPayment' contract call signature: {expected_signature:?}, found {found_signature:?}"
+        )));
+    }
+
+    let decoded =
+        decode_contract_call(function, call_input).map_err(|e| ExtractSecretV2Err::InvalidSpendTx(e.to_string()))?;
+    if decoded.len() < 7 {
+        return Err(ExtractSecretV2Err::InvalidSpendTx(format!(
+            "Invalid arguments in 'spendTakerPayment' call: {decoded:?}"
+        )));
+    }
+
+    let secret = match &decoded[5] {
+        Token::FixedBytes(secret) => secret,
+        other => {
+            return Err(ExtractSecretV2Err::InvalidSpendTx(format!(
+                "Expected secret to be fixed bytes, but decoded function data is {other:?}"
+            )))
+        },
+    };
+    let matches = crypto::secret_hash_algo::secret_matches_hash(secret, secret_hash)
+        .map_err(ExtractSecretV2Err::InvalidSecretHash)?;
+    if !matches {
+        return Err(ExtractSecretV2Err::SecretHashMismatch(hex::encode(secret_hash)));
+    }
+    secret
+        .as_slice()
+        .try_into()
+        .map_err(|_| ExtractSecretV2Err::InvalidSpendTx(format!("The secret is {} bytes long", secret.len())))
+}
+
+/// Whether a call input is a call of one of the contract's taker payment refund functions (by the function
+/// selector), that is, the taker's refund of the taker payment. Any other input, a claim among them, is not.
+pub(crate) fn is_taker_payment_refund_call(call_input: &[u8]) -> bool {
+    let Some(selector) = call_input.get(..4) else {
+        return false;
+    };
+    [FN_REFUND_TAKER_PAYMENT_TIMELOCK, FN_REFUND_TAKER_PAYMENT_SECRET]
+        .iter()
+        .filter_map(|name| TAKER_SWAP_V2.function(name).ok())
+        .any(|function| function.short_signature().as_slice() == selector)
 }
 
 // Calldata verifiers -------------------------------------------------------
@@ -864,4 +1042,173 @@ fn split_eth_payment_value(decoded: &[Token], tx_value: U256) -> Result<(U256, U
         .checked_sub(dex_fee)
         .ok_or_else(|| PrepareTxDataError::Internal("Underflow occurred while calculating amount".into()))?;
     Ok((dex_fee, amount))
+}
+
+#[cfg(test)]
+mod funding_spend_search_and_secret_tests {
+    use super::*;
+    use crypto::secret_hash_algo::SecretHashAlgo;
+
+    const SECRET: [u8; 32] = [0x44; 32];
+
+    /// The call input of a `spendTakerPayment` transaction that carries `secret`.
+    fn spend_call_input(secret: &[u8]) -> Vec<u8> {
+        TAKER_SWAP_V2
+            .function(FN_SPEND_TAKER_PAYMENT)
+            .unwrap()
+            .encode_input(&[
+                Token::FixedBytes(vec![0x11; 32]),
+                Token::Uint(U256::from(1000u64)),
+                Token::Uint(U256::from(10u64)),
+                Token::Address(Address::from([0x22; 20])),
+                Token::FixedBytes(vec![0x33; 32]),
+                Token::FixedBytes(secret.to_vec()),
+                Token::Address(Address::default()),
+            ])
+            .unwrap()
+    }
+
+    /// The taker's refund calls are recognized by their selector; a claim and unreadable input are not refunds.
+    #[test]
+    fn a_refund_call_of_the_taker_payment_is_recognized_by_its_selector() {
+        for name in [FN_REFUND_TAKER_PAYMENT_TIMELOCK, FN_REFUND_TAKER_PAYMENT_SECRET] {
+            let selector = TAKER_SWAP_V2.function(name).unwrap().short_signature();
+            let mut input = selector.to_vec();
+            input.extend_from_slice(&[0u8; 64]);
+            assert!(is_taker_payment_refund_call(&input), "{name}");
+        }
+        assert!(!is_taker_payment_refund_call(&spend_call_input(&SECRET)));
+        assert!(!is_taker_payment_refund_call(&[0x01, 0x02]));
+        assert!(!is_taker_payment_refund_call(&[]));
+    }
+
+    /// CRD ch.52 R18: a failure to reach the node is the transient kind of search error.
+    #[test]
+    fn node_error_of_the_payment_state_read_is_a_transient_search_error() {
+        for err in [
+            PaymentStatusErr::Transport("connection refused".into()),
+            PaymentStatusErr::NodeAnswer("empty answer".into()),
+        ] {
+            let mapped = funding_spend_search_err(err);
+            assert!(matches!(mapped, SearchForFundingSpendErr::Rpc(_)), "{mapped}");
+        }
+    }
+
+    /// CRD ch.51 R100, ch.52 R18: a failed read of the payment state is undetermined and carries no text of the
+    /// node.
+    #[test]
+    fn a_failed_payment_state_read_is_marked_and_carries_no_node_text() {
+        for err in [
+            PaymentStatusErr::Transport("connection to node.example refused".into()),
+            PaymentStatusErr::NodeAnswer("empty answer from node.example".into()),
+        ] {
+            let SearchForFundingSpendErr::Rpc(text) = funding_spend_search_err(err) else {
+                panic!("a transient search error");
+            };
+            assert!(crate::swap_evidence::is_undetermined(&text), "{text}");
+            assert!(!text.contains("node.example"), "{text}");
+        }
+    }
+
+    /// CRD ch.52 R18: a failure that is not the node's is not the transient kind.
+    #[test]
+    fn other_error_of_the_payment_state_read_is_not_a_transient_search_error() {
+        for err in [
+            PaymentStatusErr::ABIError("no such function".into()),
+            PaymentStatusErr::Internal("no state token".into()),
+            PaymentStatusErr::InvalidData("state is not a number".into()),
+        ] {
+            let mapped = funding_spend_search_err(err);
+            assert!(matches!(mapped, SearchForFundingSpendErr::Internal(_)), "{mapped}");
+        }
+    }
+
+    /// CRD ch.52 R32: the secret of the secret hash is returned.
+    #[test]
+    fn secret_of_the_spend_is_returned_when_its_hash_matches() {
+        let secret_hash = SecretHashAlgo::SHA256.hash_secret(&SECRET);
+        assert!(
+            secret_of_taker_payment_spend(&spend_call_input(&SECRET), &secret_hash) == Ok(SECRET),
+            "the secret of a 32-byte hash is returned"
+        );
+        let short_hash = SecretHashAlgo::DHASH160.hash_secret(&SECRET);
+        assert!(
+            secret_of_taker_payment_spend(&spend_call_input(&SECRET), &short_hash) == Ok(SECRET),
+            "the secret of a 20-byte hash is returned"
+        );
+    }
+
+    /// The timelock refund of the funding reads the maker's secret hash and the payment lock time from the
+    /// funding call, for an ETH and for an ERC20 funding, and refuses a call that does not hold them.
+    #[test]
+    fn the_funding_timelock_refund_reads_its_keys_from_the_funding_call() {
+        let hash = vec![0x42u8; 32];
+        let eth_call = vec![
+            Token::FixedBytes(vec![0; 32]),
+            Token::Uint(U256::from(1)),
+            Token::Address(Address::zero()),
+            Token::FixedBytes(vec![0x41; 32]),
+            Token::FixedBytes(hash.clone()),
+            Token::Uint(U256::from(1_000)),
+            Token::Uint(U256::from(2_000)),
+        ];
+        let read = maker_secret_hash_and_payment_lock(&eth_call, funding_call_positions(&EthCoinType::Eth));
+        assert!(read == Ok((hash.clone(), 2_000)), "the ETH funding call gives its keys");
+
+        let erc20_call = vec![
+            Token::FixedBytes(vec![0; 32]),
+            Token::Uint(U256::from(5)),
+            Token::Uint(U256::from(1)),
+            Token::Address(Address::zero()),
+            Token::Address(Address::zero()),
+            Token::FixedBytes(vec![0x41; 32]),
+            Token::FixedBytes(hash.clone()),
+            Token::Uint(U256::from(1_000)),
+            Token::Uint(U256::from(2_000)),
+        ];
+        let erc20 = EthCoinType::Erc20 {
+            platform: "ETH".into(),
+            token_addr: Address::zero(),
+        };
+        let read = maker_secret_hash_and_payment_lock(&erc20_call, funding_call_positions(&erc20));
+        assert!(read == Ok((hash, 2_000)), "the ERC20 funding call gives its keys");
+
+        let mut too_large = eth_call.clone();
+        too_large[6] = Token::Uint(U256::max_value());
+        assert!(
+            maker_secret_hash_and_payment_lock(&too_large, funding_call_positions(&EthCoinType::Eth)).is_err(),
+            "a call without the keys is refused"
+        );
+    }
+
+    /// CRD ch.52 R32: a value whose hash is not the secret hash is refused.
+    #[test]
+    fn secret_of_the_spend_is_refused_when_its_hash_does_not_match() {
+        let secret_hash = SecretHashAlgo::SHA256.hash_secret(&SECRET);
+        let other = [0x55u8; 32];
+        let refused = secret_of_taker_payment_spend(&spend_call_input(&other), &secret_hash);
+        assert!(
+            refused == Err(ExtractSecretV2Err::SecretHashMismatch(hex::encode(&secret_hash))),
+            "a non-matching secret is refused"
+        );
+    }
+
+    /// A secret hash of an unsupported width and an input that is not the spend call are refused.
+    #[test]
+    fn secret_of_the_spend_is_refused_for_a_bad_hash_width_or_a_foreign_call() {
+        let refused = secret_of_taker_payment_spend(&spend_call_input(&SECRET), &[0u8; 21]);
+        assert!(
+            matches!(refused, Err(ExtractSecretV2Err::InvalidSecretHash(_))),
+            "a secret hash of an unsupported width is refused"
+        );
+
+        let secret_hash = SecretHashAlgo::SHA256.hash_secret(&SECRET);
+        for input in [&[][..], &[0x01, 0x02][..], &[0xde, 0xad, 0xbe, 0xef, 0x00][..]] {
+            let refused = secret_of_taker_payment_spend(input, &secret_hash);
+            assert!(
+                matches!(refused, Err(ExtractSecretV2Err::InvalidSpendTx(_))),
+                "an input that is not the spend call is refused"
+            );
+        }
+    }
 }

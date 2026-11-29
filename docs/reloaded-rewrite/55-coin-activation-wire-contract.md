@@ -97,6 +97,13 @@ The chapter is organised in three layers:
 | Lightning | `task::enable_lightning::*` | layer-2 task | [Chapter 41](41-lightning-network.md) |
 | MetaMask connection | `task::connect_metamask::*` | init task | [Chapter 47](47-metamask-integration.md) |
 
+> *Reloaded status (clean side, 2026-11-22):* the Solana row's "switched off
+> in this beta" describes the tree until this date. Solana is switched on
+> (Chapter 40 D40.4 and its status note of this date): the two methods of the
+> row and the two `experimental::` methods of Chapter 40 §40.1 activate a
+> Solana platform and its tokens on native and browser builds, as a
+> wallet-only coin family.
+
 The four task substrates (standalone-coin, platform-with-tokens, token, and
 layer-2) and the hardware-wallet and MetaMask init tasks share one task
 framework; §55.2 binds its observable contract once.
@@ -224,6 +231,16 @@ risk.
 > methods exist are bound in Chapter 43 §43.1A (added 2026-11-08; passed the
 > KDF Dirty Gate on 2026-11-08), which also records that a versioned request for a
 > legacy-only method answers `NoSuchMethod` in the reference as it does here.
+
+> **Status note (2026-11-18, Reloaded-original; informative).** By the
+> maintainer's decision of 2026-11-18, Reloaded no longer HTML-escapes answer
+> bodies: every answer is written as the handler produced it, so `<`, `>` and
+> `&` in answer strings (URLs with query strings, memos, error texts, labels)
+> reach the client unchanged. The cross-cutting difference that the "Reloaded
+> status" note above names is closed. The request-side refusal of a request body
+> that contains `<`, `>` or `&` remains, unchanged and not decided.
+> Every answer now carries `X-Content-Type-Options: nosniff`, and
+> `Content-Type: application/json` where the method set no content type.
 
 ---
 
@@ -468,6 +485,14 @@ gives the status the discriminant would carry if it were mmrpc-level.
 | `task::init_trezor` | no device reachable | `HwError` | string `NoTrezorDeviceAvailable` | 410 | status | §55.11 |
 | `task::init_trezor` | device not connected within the connection timeout | `Timeout` | object `{secs, nanos}` | 408 | status | §55.11 |
 
+> *Reloaded status (clean side, 2026-11-22):* the two Solana rows "in this
+> beta, every request" describe the tree until this date. Solana is switched
+> on (Chapter 40 D40.4 and its status note of this date), the constant
+> `SOLANA_ACTIVATION_AVAILABLE` and its text no longer exist, and a Solana
+> activation request reaches the activation and the failure rows that
+> follow; the `experimental::` methods answer as Chapter 40 R40.2.4 and
+> R40.3.4 bind.
+
 **R55.3.1** Each activation family shall report an unreachable or unresponsive
 backend with exactly the discriminant, `error_data` shape and placement listed
 above; the owning chapter binds the precise failure points.
@@ -505,6 +530,25 @@ other row the public reference is silent and the reference release decides.
 > Solana platform reports `Internal` (Chapter 40, deferred); in this beta
 > Solana is switched off and every Solana request ends at the refusal rows
 > above instead.
+>
+> **Reloaded status (clean side, 2026-11-15).** The remaining Solana
+> deviation is resolved for Reloaded's own methods (`enable_solana_with_tokens`,
+> `enable_spl`): a failed block-height or balance read is
+> `PlatformCoinCreationError` (`{ticker, error}`, HTTP 500) and a node failure in
+> `enable_spl` is `Transport` (HTTP 500), as the Solana rows above state; an
+> invalid token address is `TokenProtocolParseError`. Initialising inline
+> tokens contacts no node on that surface yet, so the `Transport` row with
+> HTTP 502 is not reached there. Chapter 40 §40.3A binds the surface. PR #371.
+>
+> *Reloaded status (clean side, 2026-11-22):* "in this beta Solana is
+> switched off" above describes the tree until this date. Solana is switched
+> on (Chapter 40 D40.4 and its status note of this date), so Solana requests
+> reach the Solana failure rows above instead of the refusal rows. Since the
+> mint-owner check of Chapter 40 R40.2.2 (PR #425), initialising an inline
+> token reads its mint from a node on Reloaded's own platform method too: in
+> this repository's offline route test, `enable_solana_with_tokens` with an
+> inline token and an unreachable node answers `Transport` with HTTP 502, as
+> `experimental::enable_solana_with_assets` does.
 >
 > **Error texts (pointer, 2026-10-28).** The `error` text of these rows stays
 > unbound, but what it may say about a node is bound by the owning chapters:
@@ -634,6 +678,21 @@ constant `TRON_ACTIVATION_AVAILABLE`) or "Solana support is not available in
 this build" (Solana, Solana tokens; `SOLANA_ACTIVATION_AVAILABLE`), and nothing
 is registered.
 
+*Status note (2026-11-20).* TRX and TRC20 are activated on this path again
+(D55.5 and its status note of this date); the TRON rejection text above no
+longer exists.
+
+*Status note (2026-11-22), Solana.* Solana is switched on (Chapter 40 D40.4
+and its status note of this date) and the build constant
+`SOLANA_ACTIVATION_AVAILABLE` no longer exists, so the Solana rejection text
+above no longer exists either. Legacy `enable` and `electrum` now answer this
+item's mmrpc 2.0 rejection for Solana and Solana tokens, in both
+coin-configuration forms of Chapter 40 R40.1.2 and R40.1.3: the legacy error
+body of R55.1.10 (HTTP 500), with a text that names the method to use
+(`enable_solana_with_tokens` for the platform, `enable_spl` for a token), and
+nothing is registered. Reloaded activates Solana only through the mmrpc 2.0
+methods of Chapter 40.
+
 **R55.4.8** *Sia on the legacy path.* A coin whose configured protocol is the
 Sia protocol is activated synchronously by the legacy path, with the request
 members, construction and failure classes bound by
@@ -670,6 +729,18 @@ one-shot activation of the same ticker (R55.5.7).
 > this call's balance read was still pending, that other coin would be removed.
 > Closing it needs an instance identity on every coin type and a
 > compare-and-remove in the registry.
+
+> **Reloaded status (clean side, 2026-11-20).** The registry now has an instance
+> identity: each registered entry carries the id of its background-work record,
+> unique in the process. The clean-up of a failed legacy activation reads the id
+> of the instance the call registered and removes the coin only when the
+> registered instance of the ticker still has that id; another instance of the
+> same ticker stays registered. The history loops of the UTXO family, EVM and Sia
+> compare the same id on every pass instead of only whether the ticker is
+> registered, so a loop of a removed instance ends even when the ticker was
+> registered again at once. The identity is the registry's, not a field of the
+> coin types. The clean-ups of the task activations on cancellation still remove
+> by ticker, and only when the task has registered its coin.
 
 ---
 
@@ -1400,12 +1471,43 @@ that target, this item the current tree.
 > nothing, so in this beta Reloaded activates TRON on no path. The decision
 > above stands for when TRON returns, planned for the next beta.
 
+*Status note (2026-11-17), mmrpc 2.0 TRON route built (PR #405).* The sentence
+above that Reloaded has no mmrpc 2.0 TRON activation is superseded:
+`enable_eth_with_tokens`, `task::enable_eth::*`, `enable_erc20` and
+`task::enable_erc20::init` accept the TRON platform (`TRX`) and its TRC20 tokens,
+and the legacy `enable` / `electrum` route stays as the documented extension
+(chapter 21 §21.4 note and D21.B1, decided 2026-11-17). Both routes stay behind
+`TRON_ACTIVATION_AVAILABLE` (`false`), so the beta-availability suspension above
+still holds on every route until the constant is set.
+
+*Status note (2026-11-20), the suspension ends.* `TRON_ACTIVATION_AVAILABLE` is
+`true` from this date. Legacy `enable` and `electrum` activate TRX and TRC20
+again, as the documented extension this item decides, and the mmrpc 2.0 methods
+of the note above activate them too; no route answers "TRON support is not
+available in this build" any more. A TRON coin is activated as a wallet-only
+coin on every route: Reloaded has no TRON swap, and while the build constant
+`TRON_SWAPS_AVAILABLE` is `false` the coin reports wallet-only whatever its
+coins-config entry says (chapter 21 R-D1, R21.10B.9, R21.B3 and their status
+notes of 2026-11-20). The sentences of R55.4.7 and of the "Reloaded status" box
+after R55.4.9 that say TRX and TRC20 are refused in this beta describe the tree
+until this date; the Solana part of R55.4.7 is unchanged.
+
 **D55.6** *Re-activation of a passive platform coin.* The reference release
 treats a platform coin that was disabled while dependent tokens stayed active
 (a passive coin) as re-activatable by the platform activation methods
 instead of answering `PlatformIsAlreadyActivated`. Whether Reloaded has passive
 coins at all is a [Chapter 43](43-daemon-rpc-dispatcher-and-misc-maintenance.md)
 question (`disable_coin`); the activation side is deferred to it.
+
+*Status note (2026-11-18), decided and pointed.* The maintainer decided that
+Reloaded builds the passive state in 0.5.0. The activation side this item
+defers -- re-activation by the platform-with-tokens methods in both forms,
+requested tokens that are already registered, token and layer-two
+activations while the platform is passive, and what the standalone and
+legacy activations do for a passive ticker -- is stated in chapter 43
+§43.1F (R43.1F.2 -- R43.1F.9, with D43.1F.1, D43.1F.2, D43.1F.4 and
+D43.1F.5 open), which passed the KDF Dirty Gate on 2026-11-18. This note binds
+nothing of its own.
 
 **D55.7** *Inline NFT activation and the activation lock (deferred past the
 beta, 2026-10-29).* An `enable_eth_with_tokens` request with `nft_req`
@@ -1423,6 +1525,23 @@ it stops when none is. If its first check runs before the registration, the
 platform's history collection never starts. This was found by reading this
 repository's code, and has not been reproduced. Starting the loop after the
 registration is deferred.
+
+*Status note (2026-11-18), passive state.* Once the passive state of D55.6 is
+built, a passive platform stays registered, and chapter 43 R43.1F.10 item 2
+(passed the KDF Dirty Gate on 2026-11-18) keeps its history collection running while it
+is passive. The per-pass check this item describes has to count a passive
+platform as registered, or the platform's history stops when it becomes
+passive. Whether a re-activation starts a collector is chapter 43 R43.1F.3
+and D43.1F.5. The note adds no reference content: the consequence it draws
+for this repository's loop follows from R43.1F.10 item 2.
+
+*Reloaded status note (2026-11-20), history start.* The history collector of a
+first activation with `tx_history` now starts after the registry has accepted
+the platform, so the loop's first registration check finds it and a failure
+before the registration leaves no loop behind. A re-activation starts none
+(chapter 43 D43.1F.5 (a)). The per-pass check counts a passive platform as
+registered, as the note above requires. The note states this repository's
+own behavior and adds no reference content.
 
 ## 55.14 Baseline Verifications
 
@@ -1636,3 +1755,25 @@ R55.4.5 and the error body of R55.1.10.
   *Dirty Gate clearance (chapter 01 T1, R40).* PASS on 2026-11-07, measure
   0.00, no findings; the pointer was judged with its target, whose clearance
   is recorded in chapter 21's provenance footer of the same date.
+- *Status notes added 2026-11-18 (Spec Reader round 0.5.0-13) -- after D55.6
+  and after D55.8.* The first records the maintainer's decision to build the
+  passive state in 0.5.0 and points to chapter 43 §43.1F; the second draws
+  the consequence of chapter 43 R43.1F.10 item 2 for this repository's EVM
+  history loop. Neither states reference behavior of its own; both are
+  written by the Spec Reader and travel with chapter 43 §43.1F for the KDF
+  Dirty Gate. **KDF Dirty Gate: PASS on 2026-11-18, measure 0.02, no findings**, as recorded for §43.1F in chapter
+  43's provenance footer.
+- *Clean-context addition (2026-11-20, forbidden corpus not consulted):* the
+  status notes of this date after R55.4.7 and under D55.5 (the TRON suspension
+  ends; TRON activates as a wallet-only coin family) are Reloaded-original.
+  They add no reference content, so chapter 01 R38 is not engaged and no
+  clearance above is widened. No cleared sentence was edited.
+- *Clean-context addition (2026-11-22, forbidden corpus not consulted):* the
+  status notes of this date after the routing table of the subsystem shape,
+  after the failure table of §55.3, in the Reloaded status box after that
+  table, and after R55.4.7 (Solana switched on as a wallet-only coin family;
+  legacy `enable` / `electrum` answer the R55.4.7 rejection for Solana) are
+  Reloaded-original. They record this repository's own code and the
+  maintainer's decision of 2026-11-15 on the switch-on and add no reference
+  content, so chapter 01 R38 is not engaged and no clearance above is
+  widened. No cleared sentence was edited.

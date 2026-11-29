@@ -1,7 +1,11 @@
 use super::*;
 use crate::activation_locks::{ActivationGuard, ActivationLocks};
+use crate::coin_work::{CoinWork, PendingCoinWork};
 use crate::request_fee_scope::{explicit_fee_estimate_cache_secs, FeeEstimateCache};
 use crate::rpc_command::get_my_address::PathToAddress;
+use crate::utxo::rpc_clients::electrum_client_registry::ElectrumClientRegistry;
+use crate::utxo::spent_record_registry::SpentRecordRegistry;
+use std::collections::{BTreeSet, HashSet};
 
 #[derive(Clone, Debug)]
 #[allow(clippy::large_enum_variant)]
@@ -13,9 +17,7 @@ pub enum MmCoinEnum {
     ZCoin(ZCoin),
     Bch(BchCoin),
     SlpToken(SlpToken),
-    #[cfg(not(target_arch = "wasm32"))]
     SolanaCoin(SolanaCoin),
-    #[cfg(not(target_arch = "wasm32"))]
     SplToken(SplToken),
     #[cfg(not(target_arch = "wasm32"))]
     LightningCoin(LightningCoin),
@@ -33,11 +35,9 @@ impl From<EthCoin> for MmCoinEnum {
 impl From<TestCoin> for MmCoinEnum {
     fn from(c: TestCoin) -> MmCoinEnum { MmCoinEnum::Test(c) }
 }
-#[cfg(not(target_arch = "wasm32"))]
 impl From<SolanaCoin> for MmCoinEnum {
     fn from(c: SolanaCoin) -> MmCoinEnum { MmCoinEnum::SolanaCoin(c) }
 }
-#[cfg(not(target_arch = "wasm32"))]
 impl From<SplToken> for MmCoinEnum {
     fn from(c: SplToken) -> MmCoinEnum { MmCoinEnum::SplToken(c) }
 }
@@ -83,9 +83,7 @@ impl Deref for MmCoinEnum {
             MmCoinEnum::LightningCoin(ref c) => c,
             MmCoinEnum::ZCoin(ref c) => c,
             MmCoinEnum::Test(ref c) => c,
-            #[cfg(not(target_arch = "wasm32"))]
             MmCoinEnum::SolanaCoin(ref c) => c,
-            #[cfg(not(target_arch = "wasm32"))]
             MmCoinEnum::SplToken(ref c) => c,
             MmCoinEnum::SiaCoin(ref c) => c,
             MmCoinEnum::TendermintCoin(ref c) => c,
@@ -136,19 +134,160 @@ impl MmCoinEnum {
         }
     }
 }
+/// The registry of the activated coins: the coins by ticker, the passive platform coins, and for each platform coin
+/// the tickers of its dependent tokens and layer-two coins (CRD ch.43 R43.1E.5 and R43.1E.6).
+///
+/// A coin is *registered* when it is in the registry, and *active* when it is registered and not passive. The
+/// registry has no `Deref` to its map: a reader asks for the [`active`](Self::active) view or the
+/// [`registered`](Self::registered) view, so each site states which of the two it means. Every change goes through
+/// the methods below, so the three parts stay consistent.
+#[derive(Default)]
+pub(crate) struct CoinRegistry {
+    entries: HashMap<String, MmCoinEnum>,
+    /// The background work of each registered instance, by ticker; its id is the identity of the instance (CRD ch.43
+    /// R43.1E.5 item 4, ch.55 R55.4.9). A ticker is a key here exactly when it is a key of `entries`.
+    work: HashMap<String, Arc<CoinWork>>,
+    /// The registered platform coins that are passive. A ticker in this set is a key of `entries`.
+    passive: HashSet<String>,
+    dependents: HashMap<String, BTreeSet<String>>,
+}
+/// The coins that are registered and not passive: what every method that needs an active coin sees (CRD ch.43
+/// R43.1E.6 item 1).
+pub(crate) struct ActiveCoins<'a>(&'a CoinRegistry);
+impl<'a> ActiveCoins<'a> {
+    pub(crate) fn get(&self, ticker: &str) -> Option<&'a MmCoinEnum> {
+        if self.0.passive.contains(ticker) {
+            return None;
+        }
+        self.0.entries.get(ticker)
+    }
+}
+/// The coins that are registered, active or passive: what the checks that a passive coin still takes part in see
+/// (CRD ch.43 R43.1E.6 items 2, 3 and 6).
+pub(crate) struct RegisteredCoins<'a>(&'a CoinRegistry);
+impl<'a> RegisteredCoins<'a> {
+    pub(crate) fn get(&self, ticker: &str) -> Option<&'a MmCoinEnum> { self.0.entries.get(ticker) }
+    pub(crate) fn contains(&self, ticker: &str) -> bool { self.0.entries.contains_key(ticker) }
+    /// The background work of the registered instance of `ticker`.
+    pub(crate) fn work(&self, ticker: &str) -> Option<&'a Arc<CoinWork>> { self.0.work.get(ticker) }
+    /// The identity of the registered instance of `ticker` (CRD ch.55 R55.4.9). A passive platform is registered.
+    pub(crate) fn instance_id(&self, ticker: &str) -> Option<u64> { self.0.work.get(ticker).map(|work| work.id()) }
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &'a String> { self.0.entries.keys() }
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&'a String, &'a MmCoinEnum)> { self.0.entries.iter() }
+    pub(crate) fn values(&self) -> impl Iterator<Item = &'a MmCoinEnum> { self.0.entries.values() }
+    /// Whether `ticker` is a registered platform coin that is passive.
+    pub(crate) fn is_passive(&self, ticker: &str) -> bool { self.0.passive.contains(ticker) }
+}
+impl CoinRegistry {
+    /// The coins that are registered and not passive.
+    pub(crate) fn active(&self) -> ActiveCoins<'_> { ActiveCoins(self) }
+    /// The coins that are registered, active or passive.
+    pub(crate) fn registered(&self) -> RegisteredCoins<'_> { RegisteredCoins(self) }
+    /// Registers a coin that joins no platform's dependent set: a platform or standalone coin, or a token of
+    /// the legacy `enable`/`electrum` (R43.1E.5 item 1).
+    ///
+    /// The entry gets a new, empty [`CoinWork`]; an activation that spawned work while it built the instance uses
+    /// [`Self::insert_with_work`].
+    pub(crate) fn insert(&mut self, ticker: String, coin: MmCoinEnum) -> Option<MmCoinEnum> {
+        self.insert_with_work(ticker, coin, CoinWork::new())
+    }
+    /// Like [`Self::insert`], with the work of the activation that built the instance. A replaced entry loses its
+    /// work.
+    pub(crate) fn insert_with_work(
+        &mut self,
+        ticker: String,
+        coin: MmCoinEnum,
+        work: Arc<CoinWork>,
+    ) -> Option<MmCoinEnum> {
+        if let Some(replaced) = self.work.insert(ticker.clone(), work) {
+            replaced.abort_all();
+        }
+        self.entries.insert(ticker, coin)
+    }
+    /// Registers a token or layer-two coin and records it as a dependent of `platform`.
+    pub(crate) fn insert_dependent(&mut self, platform: &str, ticker: String, coin: MmCoinEnum) {
+        self.insert_dependent_with_work(platform, ticker, coin, CoinWork::new());
+    }
+    /// Like [`Self::insert_dependent`], with the work of the activation that built the instance.
+    pub(crate) fn insert_dependent_with_work(
+        &mut self,
+        platform: &str,
+        ticker: String,
+        coin: MmCoinEnum,
+        work: Arc<CoinWork>,
+    ) {
+        self.dependents
+            .entry(platform.to_owned())
+            .or_default()
+            .insert(ticker.clone());
+        self.insert_with_work(ticker, coin, work);
+    }
+    /// Records `ticker` in the dependent set of `platform` without registering a coin. A ticker that is already a
+    /// member stays one.
+    pub(crate) fn add_dependent_ticker(&mut self, platform: &str, ticker: String) {
+        self.dependents.entry(platform.to_owned()).or_default().insert(ticker);
+    }
+    /// Makes the passive platform coin `ticker` active again (CRD ch.43 R43.1F.3 item 5). Returns `false`, and
+    /// changes nothing, when the ticker is not a registered passive coin.
+    pub(crate) fn make_active(&mut self, ticker: &str) -> bool { self.passive.remove(ticker) }
+    /// Removes a coin, passive or not. The coin leaves the dependent set of its platform and loses its passive
+    /// flag, and a platform loses its own set: its tokens stay registered (CRD ch.43 §43.1E compatibility note
+    /// item 2). A platform whose last dependent leaves stays registered, and passive if it was (R43.1E.6 item 5).
+    ///
+    /// Hands the instance's [`CoinWork`] back, not yet aborted, so that the caller ends it (CRD ch.43 R43.1E.5 item
+    /// 4).
+    pub(crate) fn remove(&mut self, ticker: &str) -> Option<(MmCoinEnum, Arc<CoinWork>)> {
+        let removed = self.entries.remove(ticker)?;
+        let work = self.work.remove(ticker).unwrap_or_else(CoinWork::new);
+        self.passive.remove(ticker);
+        self.dependents.remove(ticker);
+        self.dependents.retain(|_, set| {
+            set.remove(ticker);
+            !set.is_empty()
+        });
+        Some((removed, work))
+    }
+    /// Makes a registered platform coin that has at least one dependent passive (R43.1E.5 item 3). Returns
+    /// `false`, and changes nothing, for a ticker that is not registered or has no dependent: only a platform
+    /// can be passive.
+    pub(crate) fn make_passive(&mut self, ticker: &str) -> bool {
+        if !self.entries.contains_key(ticker) || self.dependents_of(ticker).is_empty() {
+            return false;
+        }
+        self.passive.insert(ticker.to_owned());
+        true
+    }
+    /// The tickers of the dependents of `platform`.
+    pub(crate) fn dependents_of(&self, platform: &str) -> BTreeSet<String> {
+        self.dependents.get(platform).cloned().unwrap_or_default()
+    }
+}
 pub struct CoinsContext {
-    /// A map from a currency ticker symbol to the corresponding coin.
-    /// Similar to `LP_coins`.
-    pub(crate) coins: AsyncMutex<HashMap<String, MmCoinEnum>>,
+    /// The activated coins by ticker, with the dependent set of each platform. Similar to `LP_coins`.
+    pub(crate) coins: AsyncMutex<CoinRegistry>,
     /// The per-ticker activation locks that serialize activations of the same ticker (CRD ch.55 R55.1.12).
     activation_locks: ActivationLocks,
+    /// The Electrum clients that QTUM and its QRC20 tokens share, by weak reference (CRD ch.38 D38.6.4Q.1 status note).
+    pub(crate) electrum_clients: ElectrumClientRegistry,
+    /// The recently-spent records that QTUM and its QRC20 tokens share, by weak reference (CRD ch.38 D38.6.4Q.4
+    /// status note).
+    pub(crate) spent_records: SpentRecordRegistry,
     pub(crate) balance_update_handlers: AsyncMutex<Vec<Box<dyn BalanceTradeFeeUpdatedHandler + Send + Sync>>>,
+    /// The swap layer's reader of the saved swaps that are not finished, registered at start; a shielded
+    /// coin's activation checks the key against it (CRD ch.39 R39.8.0bd).
+    unfinished_swaps_view: parking_lot::Mutex<Option<Arc<dyn crate::z_coin::UnfinishedSwapsView>>>,
     pub(crate) withdraw_task_manager: WithdrawTaskManagerShared,
     pub(crate) create_account_manager: CreateAccountTaskManagerShared,
+    pub(crate) get_new_address_manager: GetNewAddressTaskManagerShared,
     pub(crate) scan_addresses_manager: ScanAddressesTaskManagerShared,
     pub(crate) account_balance_task_manager: AccountBalanceTaskManagerShared,
     /// The fee estimates that order-posting requests obtained (CRD ch.38 R38.6.6j item 2).
     pub(crate) fee_estimate_cache: Arc<FeeEstimateCache>,
+    /// The tickers whose last activation relaxed their swap evidence to a single host (`swap_evidence_allow_single_host`).
+    single_host_relaxed: parking_lot::Mutex<BTreeSet<String>>,
+    /// The BCH tickers whose last activation relaxed their SLP token reads to a single bchd host. A set apart from
+    /// `single_host_relaxed`, so that the bchd outcome never overwrites the Electrum-list outcome of the same ticker.
+    single_bchd_host_relaxed: parking_lot::Mutex<BTreeSet<String>>,
     #[cfg(target_arch = "wasm32")]
     pub(crate) tx_history_db: SharedDb<TxHistoryDb>,
     #[cfg(target_arch = "wasm32")]
@@ -164,21 +303,105 @@ pub struct CoinIsAlreadyActivatedErr {
 pub struct PlatformIsAlreadyActivatedErr {
     pub ticker: String,
 }
+/// The registered token that a platform-with-tokens request refused (CRD ch.43 R43.1F.4).
+#[derive(Debug)]
+pub struct RegisteredTokenRefused {
+    pub ticker: String,
+}
+/// The passive platform entry that a re-activation started from is not registered and passive any more.
+#[derive(Debug)]
+pub struct PlatformNotPassiveErr {
+    pub ticker: String,
+}
+/// What a platform-with-tokens request does with a requested token that is already registered (CRD ch.43
+/// R43.1F.4, D43.1F.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegisteredTokenPolicy {
+    /// A registered token that is a dependent of the platform, or whose instance belongs to it, is kept; a registered
+    /// token of another platform is refused.
+    Refuse,
+    /// The registered instance is kept whatever it is (the reference behavior of R43.1F.4).
+    Keep,
+}
+impl RegisteredTokenPolicy {
+    /// The policy a node uses when `reactivation_registered_token` is absent or `null`.
+    pub const DEFAULT: RegisteredTokenPolicy = RegisteredTokenPolicy::Refuse;
+
+    /// Reads the top-level `reactivation_registered_token` member of the startup configuration (CRD ch.43
+    /// D43.1F.1): `"refuse"` or `"keep"`; an absent or `null` member selects [`Self::DEFAULT`]. Any other value is an error
+    /// that names the member and the two values.
+    pub fn from_conf(conf: &Json) -> Result<RegisteredTokenPolicy, String> {
+        match conf.get("reactivation_registered_token") {
+            None | Some(Json::Null) => Ok(Self::DEFAULT),
+            Some(Json::String(value)) if value == "refuse" => Ok(RegisteredTokenPolicy::Refuse),
+            Some(Json::String(value)) if value == "keep" => Ok(RegisteredTokenPolicy::Keep),
+            Some(other) => Err(format!(
+                "Invalid `reactivation_registered_token` in the configuration: {other}; it must be \"refuse\" or \"keep\""
+            )),
+        }
+    }
+}
 impl CoinsContext {
+    /// The registered reader of the unfinished swaps, if the swap layer has registered one.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn unfinished_swaps_view(&self) -> Option<Arc<dyn crate::z_coin::UnfinishedSwapsView>> {
+        self.unfinished_swaps_view.lock().clone()
+    }
+
+    /// Records whether the activation of `ticker` relaxed its swap evidence to a single host.
+    pub(crate) fn set_single_host_relaxed(&self, ticker: &str, relaxed: bool) {
+        let mut set = self.single_host_relaxed.lock();
+        if relaxed {
+            set.insert(ticker.to_owned());
+        } else {
+            set.remove(ticker);
+        }
+    }
+
+    pub(crate) fn is_single_host_relaxed(&self, ticker: &str) -> bool {
+        self.single_host_relaxed.lock().contains(ticker)
+    }
+
+    /// Records whether the activation of the BCH platform `ticker` relaxed its SLP token reads to a single bchd host.
+    pub(crate) fn set_single_bchd_host_relaxed(&self, ticker: &str, relaxed: bool) {
+        let mut set = self.single_bchd_host_relaxed.lock();
+        if relaxed {
+            set.insert(ticker.to_owned());
+        } else {
+            set.remove(ticker);
+        }
+    }
+
+    pub(crate) fn is_single_bchd_host_relaxed(&self, ticker: &str) -> bool {
+        self.single_bchd_host_relaxed.lock().contains(ticker)
+    }
+
+    pub(crate) fn has_unfinished_swaps_view(&self) -> bool { self.unfinished_swaps_view.lock().is_some() }
+
+    pub(crate) fn set_unfinished_swaps_view(&self, view: Arc<dyn crate::z_coin::UnfinishedSwapsView>) {
+        *self.unfinished_swaps_view.lock() = Some(view);
+    }
+
     /// Obtains a reference to this crate context, creating it if necessary.
     pub fn from_ctx(ctx: &MmArc) -> Result<Arc<CoinsContext>, String> {
         Ok(try_s!(from_ctx(&ctx.coins_ctx, move || {
             // A node whose top-level setting is invalid does not start; this only keeps the guard.
             explicit_fee_estimate_cache_secs(&ctx.conf)?;
             Ok(CoinsContext {
-                coins: AsyncMutex::new(HashMap::new()),
+                coins: AsyncMutex::new(CoinRegistry::default()),
                 activation_locks: ActivationLocks::default(),
+                electrum_clients: ElectrumClientRegistry::default(),
+                spent_records: SpentRecordRegistry::default(),
                 balance_update_handlers: AsyncMutex::new(vec![]),
+                unfinished_swaps_view: parking_lot::Mutex::new(None),
                 withdraw_task_manager: WithdrawTaskManager::new_shared(),
                 create_account_manager: CreateAccountTaskManager::new_shared(),
+                get_new_address_manager: GetNewAddressTaskManager::new_shared(),
                 scan_addresses_manager: ScanAddressesTaskManager::new_shared(),
                 account_balance_task_manager: AccountBalanceTaskManager::new_shared(),
                 fee_estimate_cache: Arc::new(FeeEstimateCache::for_node(ctx)),
+                single_host_relaxed: parking_lot::Mutex::new(BTreeSet::new()),
+                single_bchd_host_relaxed: parking_lot::Mutex::new(BTreeSet::new()),
                 #[cfg(target_arch = "wasm32")]
                 tx_history_db: ConstructibleDb::new_shared(ctx),
                 #[cfg(target_arch = "wasm32")]
@@ -200,17 +423,135 @@ impl CoinsContext {
         self.activation_locks.lock(tickers).await
     }
 
+    /// Like [`Self::lock_activation`], for the activation of a token or layer-two coin: the locks of `tickers` are
+    /// taken exclusively and the lock of the `platform` shared, in one call (CRD ch.43 D43.1F.2 (b)). Several
+    /// tokens of one platform activate in parallel, and a `disable_coin` or an activation of the platform, which
+    /// take its lock exclusively, wait for them.
+    pub async fn lock_activation_under(&self, platform: &str, tickers: &[&str]) -> Result<ActivationGuard, String> {
+        self.activation_locks.lock_with_shared(&[platform], tickers).await
+    }
+
     pub async fn add_coin(&self, coin: MmCoinEnum) -> Result<(), MmError<CoinIsAlreadyActivatedErr>> {
+        self.add_coin_with_work(coin, PendingCoinWork::new()).await
+    }
+
+    /// Like [`Self::add_coin`], for an instance whose build spawned background work: the work registered with `work`
+    /// is kept by the registry on success, and ended when the ticker is refused (CRD ch.43 §43.1E not-established
+    /// item (1)).
+    pub async fn add_coin_with_work(
+        &self,
+        coin: MmCoinEnum,
+        work: PendingCoinWork,
+    ) -> Result<(), MmError<CoinIsAlreadyActivatedErr>> {
         let mut coins = self.coins.lock().await;
-        if coins.contains_key(coin.ticker()) {
+        // A passive platform is registered: its ticker counts as already activated until the re-activation of a
+        // passive platform is built (CRD ch.43 R43.1E.6 item 6).
+        if coins.registered().contains(coin.ticker()) {
             return MmError::err(CoinIsAlreadyActivatedErr {
                 ticker: coin.ticker().into(),
             });
         }
 
         self.fee_estimate_cache.forget_coin(coin.ticker());
-        coins.insert(coin.ticker().into(), coin);
+        coins.insert_with_work(coin.ticker().into(), coin, work.into_work());
         Ok(())
+    }
+
+    /// Registers a token or layer-two coin of `platform_ticker` and records it in that platform's dependent set
+    /// (CRD ch.43 R43.1E.5 item 1). Refuses a registered ticker like [`Self::add_coin`].
+    pub async fn add_token(
+        &self,
+        platform_ticker: &str,
+        coin: MmCoinEnum,
+    ) -> Result<(), MmError<CoinIsAlreadyActivatedErr>> {
+        self.add_token_with_work(platform_ticker, coin, PendingCoinWork::new())
+            .await
+    }
+
+    /// Like [`Self::add_token`], with the work of the activation that built the instance (see
+    /// [`Self::add_coin_with_work`]).
+    pub async fn add_token_with_work(
+        &self,
+        platform_ticker: &str,
+        coin: MmCoinEnum,
+        work: PendingCoinWork,
+    ) -> Result<(), MmError<CoinIsAlreadyActivatedErr>> {
+        let mut coins = self.coins.lock().await;
+        if coins.registered().contains(coin.ticker()) {
+            return MmError::err(CoinIsAlreadyActivatedErr {
+                ticker: coin.ticker().into(),
+            });
+        }
+
+        self.fee_estimate_cache.forget_coin(coin.ticker());
+        coins.insert_dependent_with_work(platform_ticker, coin.ticker().into(), coin, work.into_work());
+        Ok(())
+    }
+
+    /// The background work of the registered instance of `ticker`, active or passive (CRD ch.43 R43.1E.5 item 4).
+    pub async fn coin_work(&self, ticker: &str) -> Option<Arc<CoinWork>> {
+        self.coins.lock().await.registered().work(ticker).cloned()
+    }
+
+    /// The identity of the registered instance of `ticker` (CRD ch.55 R55.4.9): the id of its [`CoinWork`].
+    pub async fn instance_id(&self, ticker: &str) -> Option<u64> {
+        self.coins.lock().await.registered().instance_id(ticker)
+    }
+
+    /// The tickers of the dependent tokens and layer-two coins of `platform_ticker`.
+    pub async fn dependents_of(&self, platform_ticker: &str) -> BTreeSet<String> {
+        self.coins.lock().await.dependents_of(platform_ticker)
+    }
+
+    /// Whether `ticker` is a registered platform coin that is passive (CRD ch.43 R43.1E.6).
+    pub async fn is_passive(&self, ticker: &str) -> bool { self.coins.lock().await.registered().is_passive(ticker) }
+
+    /// Makes the registered platform coin `ticker` passive (CRD ch.43 R43.1E.5 item 3). Returns `false`, and
+    /// changes nothing, when the ticker is not registered or has no dependent token.
+    pub async fn make_passive(&self, ticker: &str) -> bool { self.coins.lock().await.make_passive(ticker) }
+
+    /// Refuses the first requested ticker that is registered and that `policy` does not keep, before anything
+    /// is built (CRD ch.43 R43.1F.4). Under [`RegisteredTokenPolicy::Refuse`] a ticker is kept when it is already a
+    /// dependent of `platform_ticker`, or when its registered instance belongs to `platform_ticker` (it joins the
+    /// set again); a registered ticker whose instance belongs to another platform is refused. Nothing is changed.
+    pub async fn check_requested_tokens(
+        &self,
+        platform_ticker: &str,
+        tickers: &[String],
+        policy: RegisteredTokenPolicy,
+    ) -> Result<(), MmError<RegisteredTokenRefused>> {
+        let coins = self.coins.lock().await;
+        let dependents = coins.dependents_of(platform_ticker);
+        for ticker in tickers {
+            let kept = match policy {
+                RegisteredTokenPolicy::Refuse => {
+                    dependents.contains(ticker)
+                        || coins
+                            .registered()
+                            .get(ticker)
+                            .map_or(false, |coin| coin.platform_ticker() == platform_ticker)
+                },
+                RegisteredTokenPolicy::Keep => true,
+            };
+            if coins.registered().contains(ticker) && !kept {
+                return MmError::err(RegisteredTokenRefused { ticker: ticker.clone() });
+            }
+        }
+        Ok(())
+    }
+
+    /// Registers the tokens of a platform-with-tokens request under the registry lock, as dependents of
+    /// `platform_ticker`. A token whose ticker is registered keeps its instance and only joins the set; the same
+    /// ticker twice in `tokens` registers once (CRD ch.43 R43.1F.4).
+    fn add_requested_tokens(&self, coins: &mut CoinRegistry, platform_ticker: &str, tokens: Vec<MmCoinEnum>) {
+        for token in tokens {
+            if coins.registered().contains(token.ticker()) {
+                coins.add_dependent_ticker(platform_ticker, token.ticker().to_owned());
+            } else {
+                self.fee_estimate_cache.forget_coin(token.ticker());
+                coins.insert_dependent(platform_ticker, token.ticker().into(), token);
+            }
+        }
     }
 
     pub async fn add_platform_with_tokens(
@@ -218,22 +559,66 @@ impl CoinsContext {
         platform: MmCoinEnum,
         tokens: Vec<MmCoinEnum>,
     ) -> Result<(), MmError<PlatformIsAlreadyActivatedErr>> {
+        self.add_platform_with_tokens_and_work(platform, PendingCoinWork::new(), tokens)
+            .await
+    }
+
+    /// Like [`Self::add_platform_with_tokens`], with the work of the activation that built the platform (see
+    /// [`Self::add_coin_with_work`]). The tokens get a `CoinWork` of their own each.
+    pub async fn add_platform_with_tokens_and_work(
+        &self,
+        platform: MmCoinEnum,
+        work: PendingCoinWork,
+        tokens: Vec<MmCoinEnum>,
+    ) -> Result<(), MmError<PlatformIsAlreadyActivatedErr>> {
         let mut coins = self.coins.lock().await;
-        if coins.contains_key(platform.ticker()) {
+        // A registered platform, passive or not, is refused: a passive one is re-activated through
+        // [`Self::reactivate_platform_with_tokens`].
+        if coins.registered().contains(platform.ticker()) {
             return MmError::err(PlatformIsAlreadyActivatedErr {
                 ticker: platform.ticker().into(),
             });
         }
 
-        self.fee_estimate_cache.forget_coin(platform.ticker());
-        coins.insert(platform.ticker().into(), platform);
-
-        // Tokens can't be activated without platform coin so we can safely insert them without checking prior existence
-        for token in tokens {
-            self.fee_estimate_cache.forget_coin(token.ticker());
-            coins.insert(token.ticker().into(), token);
-        }
+        let platform_ticker = platform.ticker().to_owned();
+        self.fee_estimate_cache.forget_coin(&platform_ticker);
+        coins.insert_with_work(platform_ticker.clone(), platform, work.into_work());
+        self.add_requested_tokens(&mut coins, &platform_ticker, tokens);
         Ok(())
+    }
+
+    /// The registration step of the re-activation of a passive platform (CRD ch.43 R43.1F.3 item 5), in one hold
+    /// of the registry: the platform becomes active, every requested token that is not registered is registered,
+    /// and every requested ticker joins the platform's dependent set.
+    ///
+    /// The activation locks keep `disable_coin` from removing the entry meanwhile, so a platform that is not
+    /// registered and passive here cannot happen; the call then changes nothing and answers the error, which the
+    /// caller reports as an internal failure.
+    pub async fn reactivate_platform_with_tokens(
+        &self,
+        platform_ticker: &str,
+        tokens: Vec<MmCoinEnum>,
+    ) -> Result<(), MmError<PlatformNotPassiveErr>> {
+        let mut coins = self.coins.lock().await;
+        if !coins.make_active(platform_ticker) {
+            return MmError::err(PlatformNotPassiveErr {
+                ticker: platform_ticker.to_owned(),
+            });
+        }
+        self.add_requested_tokens(&mut coins, platform_ticker, tokens);
+        Ok(())
+    }
+
+    /// Records the NFT chain `nft_ticker` (for example `NFT_ETH`) in the dependent set of the registered
+    /// platform coin `platform_ticker`, with no coin entry of its own (CRD ch.43 R43.1F.8 item 1). Returns `false`,
+    /// and changes nothing, when the platform is not registered.
+    pub async fn add_nft_dependent(&self, platform_ticker: &str, nft_ticker: &str) -> bool {
+        let mut coins = self.coins.lock().await;
+        if !coins.registered().contains(platform_ticker) {
+            return false;
+        }
+        coins.add_dependent_ticker(platform_ticker, nft_ticker.to_owned());
+        true
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -311,7 +696,7 @@ pub enum PrivKeyPolicy<T> {
         /// The key pair derived at the user's chosen address path.
         activated_key: T,
         /// The BIP32 root extended private key for deriving additional coin keys.
-        bip39_secp_priv_key: bip32::ExtendedPrivateKey<secp256k1::SecretKey>,
+        bip39_secp_priv_key: crypto::Secp256k1ExtendedPrivateKey,
         /// The `path_to_address` the key was derived at (CRD ch.05 R36 compares it with the address the coin pays from).
         path_to_address: PathToAddress,
     },
@@ -349,6 +734,30 @@ impl PrivKeyBuildPolicy {
                 crypto_ctx.mm2_internal_privkey_secret(),
             )),
             KeyPairPolicy::GlobalHDAccount(global_hd) => Ok(PrivKeyBuildPolicy::GlobalHDAccount(global_hd.clone())),
+        }
+    }
+
+    /// The build policy of an activation that carries a `priv_key_policy` request member.
+    ///
+    /// `IguanaPrivKey` is single-address on the daemon's internal key, `CryptoCtx::mm2_internal_privkey_secret()`,
+    /// under either login: under a global-HD login that is the node key, not an HD-derived address (CRD ch.05 R46
+    /// item 3, status note of 2026-11-17). `ContextPrivKey` follows the login (`detect_priv_key_policy`).
+    /// `Trezor` is not a software policy: the caller decides what a hardware value means, and this function
+    /// answers it as it answers `ContextPrivKey`.
+    pub fn from_activation_policy(
+        ctx: &MmArc,
+        policy: PrivKeyActivationPolicy,
+    ) -> MmResult<PrivKeyBuildPolicy, CryptoCtxError> {
+        match policy {
+            PrivKeyActivationPolicy::IguanaPrivKey => {
+                let crypto_ctx = CryptoCtx::from_ctx(ctx)?;
+                Ok(PrivKeyBuildPolicy::IguanaPrivKey(
+                    crypto_ctx.mm2_internal_privkey_secret(),
+                ))
+            },
+            PrivKeyActivationPolicy::ContextPrivKey | PrivKeyActivationPolicy::Trezor => {
+                PrivKeyBuildPolicy::detect_priv_key_policy(ctx)
+            },
         }
     }
 }
@@ -391,8 +800,12 @@ impl<Address, HDWallet> DerivationMethod<Address, HDWallet> {
 // Adjacent tagging omits `protocol_data` for a protocol without parameters (`{"type": "UTXO"}`). That is the form the
 // public docs show; the reference emits `"protocol_data": null` instead. Reloaded follows the docs, which are
 // explicit here (CRD ch.36 R36.0.3). This is the form every `error_data.protocol` member takes.
+//
+// `remote = "Self"` turns the derived `serialize` / `deserialize` into inherent functions; the real trait impls
+// below call them. `Serialize` forwards unchanged. `Deserialize` first drops the `protocol_data` of a `SOLANA`
+// descriptor when it is `null` or an object (CRD ch.40 R40.1.2), because a unit variant would reject `{}`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "type", content = "protocol_data")]
+#[serde(remote = "CoinProtocol", tag = "type", content = "protocol_data")]
 pub enum CoinProtocol {
     UTXO,
     QTUM,
@@ -427,13 +840,25 @@ pub enum CoinProtocol {
         network: BlockchainNetwork,
         confirmations: PlatformCoinConfirmations,
     },
-    #[cfg(not(target_arch = "wasm32"))]
     SOLANA,
-    #[cfg(not(target_arch = "wasm32"))]
     SPLTOKEN {
         platform: String,
-        token_contract_address: String,
+        /// A base58 32-byte public key, checked when the protocol is parsed (like `SOLANATOKEN`'s `mint_address`).
+        #[serde(with = "base58_pubkey")]
+        token_contract_address: solana_pubkey::Pubkey,
         decimals: u8,
+    },
+    /// Solana token in the reference configuration form (CRD ch.40 R40.1.3). All four members are required.
+    /// `mint_address` and `program_id` are base58 32-byte public keys, checked when the protocol is parsed, so an
+    /// invalid key makes the protocol unparsable. `program_id` is the token program that owns the mint (SPL Token
+    /// or Token-2022).
+    SOLANATOKEN {
+        platform: String,
+        decimals: u8,
+        #[serde(with = "base58_pubkey")]
+        mint_address: solana_pubkey::Pubkey,
+        #[serde(with = "base58_pubkey")]
+        program_id: solana_pubkey::Pubkey,
     },
     /// ZHTLC (Zcash-HTLC) shielded coin, e.g. ARRR/PIRATE and the ZOMBIE test
     /// coin. The variant carries a **required** `protocol_data` payload
@@ -507,6 +932,43 @@ pub enum CoinProtocol {
         /// The parent EVM platform coin ticker (e.g. `"ETH"`).
         platform: String,
     },
+}
+
+/// A Solana public key as a base58 string in JSON (the crate's own serde form is a byte array).
+mod base58_pubkey {
+    use solana_pubkey::Pubkey;
+
+    pub fn serialize<S: serde::Serializer>(key: &Pubkey, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(key)
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Pubkey, D::Error> {
+        let text = <String as serde::Deserialize>::deserialize(deserializer)?;
+        text.parse::<Pubkey>()
+            .map_err(|e| <D::Error as serde::de::Error>::custom(format!("invalid base58 public key: {e}")))
+    }
+}
+
+impl serde::Serialize for CoinProtocol {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        CoinProtocol::serialize(self, serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for CoinProtocol {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut value = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
+        if value.get("type").and_then(serde_json::Value::as_str) == Some("SOLANA") {
+            let ignorable = matches!(
+                value.get("protocol_data"),
+                Some(serde_json::Value::Null) | Some(serde_json::Value::Object(_))
+            );
+            if let (true, Some(obj)) = (ignorable, value.as_object_mut()) {
+                obj.remove("protocol_data");
+            }
+        }
+        CoinProtocol::deserialize(value).map_err(<D::Error as serde::de::Error>::custom)
+    }
 }
 
 impl CoinProtocol {
@@ -680,7 +1142,10 @@ mod coin_protocol_tests {
                 use zcash_protocol::consensus::NetworkConstants;
                 assert!(info.check_point_block.is_some());
                 assert!(info.z_derivation_path.is_some());
-                assert_eq!(info.consensus_params.hrp_sapling_payment_address(), "zs");
+                // The test is of this crate's own implementation of the (deprecated) trait method.
+                #[allow(deprecated)]
+                let hrp = info.consensus_params.hrp_sapling_payment_address();
+                assert_eq!(hrp, "zs");
                 assert_eq!(info.consensus_params.coin_type(), 133);
             },
             other => panic!("expected ZHTLC, got {:?}", other),
@@ -921,6 +1386,146 @@ mod coin_protocol_tests {
         {
             CoinProtocol::NFT { platform } => assert_eq!(platform, "ETH"),
             other => panic!("expected NFT, got {:?}", other),
+        }
+    }
+
+    const MINT: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+    const SPL_TOKEN_PROGRAM: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+
+    fn solanatoken_json() -> serde_json::Value {
+        json!({
+            "type": "SOLANATOKEN",
+            "protocol_data": {
+                "platform": "SOL",
+                "decimals": 6,
+                "mint_address": MINT,
+                "program_id": SPL_TOKEN_PROGRAM,
+            }
+        })
+    }
+
+    /// T40.2: the platform descriptor in the bare form, with an empty `protocol_data` and with a null one.
+    #[test]
+    fn t40_2_solana_protocol_accepts_three_forms() {
+        for protocol in [
+            json!({"type": "SOLANA"}),
+            json!({"type": "SOLANA", "protocol_data": {}}),
+            json!({"type": "SOLANA", "protocol_data": null}),
+            json!({"type": "SOLANA", "protocol_data": {"ignored": 1}}),
+        ] {
+            assert!(
+                matches!(CoinProtocol::from_conf_json(protocol.clone()), Ok(CoinProtocol::SOLANA)),
+                "{protocol}"
+            );
+            // The plain serde entry point behaves the same as `from_conf_json`.
+            assert!(matches!(
+                serde_json::from_value::<CoinProtocol>(protocol),
+                Ok(CoinProtocol::SOLANA)
+            ));
+        }
+        // A `protocol_data` that is neither null nor an object is still refused.
+        assert!(CoinProtocol::from_conf_json(json!({"type": "SOLANA", "protocol_data": 5})).is_err());
+    }
+
+    #[test]
+    fn solana_protocol_serializes_without_protocol_data() {
+        assert_eq!(
+            serde_json::to_value(CoinProtocol::SOLANA).unwrap(),
+            json!({"type": "SOLANA"})
+        );
+        // Other variants keep their serialized form.
+        assert_eq!(
+            serde_json::to_value(CoinProtocol::UTXO).unwrap(),
+            json!({"type": "UTXO"})
+        );
+        assert_eq!(
+            serde_json::to_value(CoinProtocol::ERC20 {
+                platform: "ETH".to_owned(),
+                contract_address: "0x0".to_owned(),
+            })
+            .unwrap(),
+            json!({"type": "ERC20", "protocol_data": {"platform": "ETH", "contract_address": "0x0"}})
+        );
+    }
+
+    #[test]
+    fn t40_2_solanatoken_protocol_parses_and_round_trips() {
+        let parsed = CoinProtocol::from_conf_json(solanatoken_json()).unwrap();
+        match &parsed {
+            CoinProtocol::SOLANATOKEN {
+                platform,
+                decimals,
+                mint_address,
+                program_id,
+            } => {
+                assert_eq!(platform, "SOL");
+                assert_eq!(*decimals, 6);
+                assert_eq!(mint_address.to_string(), MINT);
+                assert_eq!(program_id.to_string(), SPL_TOKEN_PROGRAM);
+            },
+            other => panic!("expected SOLANATOKEN, got {:?}", other),
+        }
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), solanatoken_json());
+
+        // Unknown extra members are ignored.
+        let mut with_extra = solanatoken_json();
+        with_extra["protocol_data"]["extra"] = json!("x");
+        assert!(matches!(
+            CoinProtocol::from_conf_json(with_extra),
+            Ok(CoinProtocol::SOLANATOKEN { .. })
+        ));
+    }
+
+    #[test]
+    fn t40_2_solanatoken_protocol_requires_every_key() {
+        for key in ["platform", "decimals", "mint_address", "program_id"] {
+            let mut protocol = solanatoken_json();
+            protocol["protocol_data"].as_object_mut().unwrap().remove(key);
+            assert!(CoinProtocol::from_conf_json(protocol).is_err(), "missing {key}");
+        }
+        // No `protocol_data` at all.
+        assert!(CoinProtocol::from_conf_json(json!({"type": "SOLANATOKEN"})).is_err());
+    }
+
+    #[test]
+    fn t40_2_solanatoken_protocol_rejects_invalid_keys() {
+        // Not base58, and base58 of a wrong length (31 and 33 bytes).
+        for bad in [
+            "not base58 0OIl",
+            "",
+            "1111111111111111111111111111111",
+            "111111111111111111111111111111111",
+        ] {
+            for key in ["mint_address", "program_id"] {
+                let mut protocol = solanatoken_json();
+                protocol["protocol_data"][key] = json!(bad);
+                assert!(CoinProtocol::from_conf_json(protocol).is_err(), "{key} = {bad:?}");
+            }
+        }
+        // A number is not a key.
+        let mut protocol = solanatoken_json();
+        protocol["protocol_data"]["mint_address"] = json!(5);
+        assert!(CoinProtocol::from_conf_json(protocol).is_err());
+    }
+
+    #[test]
+    fn spltoken_protocol_still_parses() {
+        match CoinProtocol::from_conf_json(json!({
+            "type": "SPLTOKEN",
+            "protocol_data": {"platform": "SOL", "token_contract_address": MINT, "decimals": 6}
+        }))
+        .unwrap()
+        {
+            CoinProtocol::SPLTOKEN {
+                platform,
+                token_contract_address,
+                decimals,
+            } => {
+                assert_eq!(platform, "SOL");
+                assert_eq!(token_contract_address.to_string(), MINT);
+                assert_eq!(decimals, 6);
+            },
+            other => panic!("expected SPLTOKEN, got {:?}", other),
         }
     }
 }

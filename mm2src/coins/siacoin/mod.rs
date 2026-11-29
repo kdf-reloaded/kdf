@@ -24,10 +24,10 @@ pub(crate) use super::{BalanceError, CoinBalance, CoinsContext, HistorySyncState
                        TransactionEnum, TransactionErr, TransactionFut, TransactionType, UnexpectedDerivationMethod,
                        VerificationError};
 pub(crate) use crate::{BalanceFut, CanRefundHtlc, CoinWithDerivationMethod, DerivationMethod, DexFee, FeeApproxStage,
-                       FoundSwapTxSpend, NegotiateSwapContractAddrErr, PrivKeyBuildPolicy, PrivKeyPolicy,
-                       RawTransactionRes, SignatureResult, TradePreimageFut, TradePreimageResult, TradePreimageValue,
-                       Transaction, TxFeeDetails, ValidateAddressResult, ValidateFeeArgs, ValidatePaymentInput,
-                       VerificationResult, WatcherOps, WithdrawFut, WithdrawRequest};
+                       FoundSwapTxSpend, NegotiateSwapContractAddrErr, PrivKeyActivationPolicy, PrivKeyBuildPolicy,
+                       PrivKeyPolicy, RawTransactionRes, SignatureResult, TradePreimageFut, TradePreimageResult,
+                       TradePreimageValue, Transaction, TxFeeDetails, ValidateAddressResult, ValidateFeeArgs,
+                       ValidatePaymentInput, VerificationResult, WatcherOps, WithdrawFut, WithdrawRequest};
 
 pub(crate) use async_trait::async_trait;
 pub(crate) use bigdecimal::BigDecimal;
@@ -119,6 +119,11 @@ pub struct SiaCoinGeneric<T: SiaApiClient + ApiClientHelpers> {
     /// `history_sync_state`) so `SiaCoinGeneric` can stay cheaply `Clone`: `SiaHDWallet`
     /// holds an internal `HDAccountsMutex` and is not itself `Clone`.
     pub derivation_method: Arc<DerivationMethod<Address, SiaHDWallet>>,
+    /// The swap-evidence policy fixed at activation (CRD ch.51 R100): over the one walletd `server_url`.
+    pub(crate) swap_evidence: crate::SwapEvidencePolicy,
+    /// The `host:port` form of the one walletd `server_url` (never the URL): the label the swap-evidence reads
+    /// ask and name it by (CRD ch.51 R100).
+    pub(crate) swap_evidence_node_name: String,
 }
 
 // ─── Tests ──────────────────────────────────────────────────────────────────

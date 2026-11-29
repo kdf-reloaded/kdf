@@ -1,4 +1,5 @@
 use super::*;
+use crate::coin_work::{CoinWork, PendingCoinWork};
 
 pub fn coin_conf(ctx: &MmArc, ticker: &str) -> Json {
     match ctx.conf["coins"].as_array() {
@@ -15,19 +16,13 @@ pub fn is_wallet_only_ticker(ctx: &MmArc, ticker: &str) -> bool {
     let coin_conf = coin_conf(ctx, ticker);
     coin_conf["wallet_only"].as_bool().unwrap_or(false)
 }
-/// Beta switch: whether TRON (TRX, TRC20) coins can be activated.
+/// Whether TRON (TRX, TRC20) coins can be activated.
 ///
-/// TRON support is postponed for the current beta. While this is `false`, every activation route for the
-/// family answers [`TRON_NOT_AVAILABLE`] and registers nothing; the coin code stays compiled and its unit
-/// tests keep running. Set it to `true` to turn the family back on.
-pub const TRON_ACTIVATION_AVAILABLE: bool = false;
-
-/// Beta switch: whether Solana (SOL, SPL tokens) coins can be activated.
-///
-/// Solana support is postponed for the current beta. While this is `false`, every activation route for the
-/// family answers [`SOLANA_NOT_AVAILABLE`] and registers nothing; the coin code stays compiled and its unit
-/// tests keep running. Set it to `true` to turn the family back on.
-pub const SOLANA_ACTIVATION_AVAILABLE: bool = false;
+/// `true` since 2026-11-20 (CRD ch.21 D6): every activation route of the family (`enable_eth_with_tokens`,
+/// `task::enable_eth::*`, `enable_erc20`, `task::enable_erc20::*`, and the legacy `enable` and `electrum`) builds
+/// and registers the coin. No route reads this constant any more; it records the state of the family next to the
+/// other family switches. Whether a TRON coin can trade is a separate switch, [`TRON_SWAPS_AVAILABLE`].
+pub const TRON_ACTIVATION_AVAILABLE: bool = true;
 
 /// Beta switch: whether Tendermint (Cosmos-family) coins and their tokens can take part in orders and swaps.
 ///
@@ -41,22 +36,32 @@ pub const SOLANA_ACTIVATION_AVAILABLE: bool = false;
 /// back the behavior its coins-config entry asks for.
 pub const TENDERMINT_SWAPS_AVAILABLE: bool = false;
 
-/// The refusal text of every TRON activation route while [`TRON_ACTIVATION_AVAILABLE`] is `false`.
-pub const TRON_NOT_AVAILABLE: &str = "TRON support is not available in this build";
+/// Switch: whether TRON (TRX, TRC20) coins can take part in orders and swaps.
+///
+/// Reloaded has no TRON swap (CRD ch.21 R-D1, R21.B3). While this is `false`, every TRON platform coin and every
+/// TRC20 token reports itself as wallet-only, whatever its coins-config entry says: activation, balances,
+/// addresses, `withdraw` and the transaction history work, while `setprice`, `buy`, `sell` and the other ways to
+/// start a new trade refuse the coin with the usual wallet-only error, and an order or request that already exists
+/// is not matched. An order with a TRON coin that was saved earlier is kept at startup but never announced or
+/// matched (CRD ch.60 R60.6.5), and an unfinished saved swap that names a TRON coin is not resumed at startup (its
+/// record is kept). The order-book views (`orderbook`, `best_orders`) look at the coins-config `wallet_only` flag
+/// alone and are not changed by this switch. The methods that ask a swap fee figure (`trade_preimage`,
+/// `max_taker_vol`, `max_maker_vol` and the legacy `get_trade_fee`) refuse a TRON coin with the wallet-only answer
+/// while it is `false` ([`is_tron_ticker_without_swaps`]), and the mmrpc 2.0 activation of a TRON platform then
+/// requires no swap contract and binds none (CRD ch.21, the status notes of 2026-11-29). Set it to `true` only
+/// together with a TRON swap implementation.
+pub const TRON_SWAPS_AVAILABLE: bool = false;
 
-/// The refusal text of every Solana activation route while [`SOLANA_ACTIVATION_AVAILABLE`] is `false`.
-pub const SOLANA_NOT_AVAILABLE: &str = "Solana support is not available in this build";
-
-/// The refusal text for a coin protocol whose family is switched off in this build, if it is.
-fn unavailable_protocol_message(protocol: &CoinProtocol) -> Option<&'static str> {
-    match protocol {
-        CoinProtocol::TRX { .. } | CoinProtocol::TRC20 { .. } if !TRON_ACTIVATION_AVAILABLE => Some(TRON_NOT_AVAILABLE),
-        #[cfg(not(target_arch = "wasm32"))]
-        CoinProtocol::SOLANA | CoinProtocol::SPLTOKEN { .. } if !SOLANA_ACTIVATION_AVAILABLE => {
-            Some(SOLANA_NOT_AVAILABLE)
-        },
-        _ => None,
-    }
+/// Whether `ticker` is a TRON coin that cannot trade because Reloaded has no TRON swap: its coins-config protocol
+/// is `TRX` or `TRC20` and [`TRON_SWAPS_AVAILABLE`] is `false` (CRD ch.21 R-D1, R21.B3). The coins configuration
+/// decides, so the coin does not have to be active. The methods that ask a swap fee figure refuse such a coin with
+/// the wallet-only answer, before any figure is asked from the coin.
+pub fn is_tron_ticker_without_swaps(ctx: &MmArc, ticker: &str) -> bool {
+    !TRON_SWAPS_AVAILABLE
+        && matches!(
+            coin_conf(ctx, ticker)["protocol"]["type"].as_str(),
+            Some("TRX" | "TRC20")
+        )
 }
 
 /// Adds a new currency into the list of currencies configured.
@@ -67,10 +72,25 @@ fn unavailable_protocol_message(protocol: &CoinProtocol) -> Option<&'static str>
 ///
 /// * `req` - Payload of the corresponding "enable" or "electrum" RPC request.
 pub async fn lp_coininit(ctx: &MmArc, ticker: &str, req: &Json) -> Result<MmCoinEnum, String> {
+    // The work the build spawns belongs to the instance; it ends if the activation does not register the instance
+    // (CRD ch.43 R43.1E.5 item 4, §43.1E not-established item (1)).
+    let work = PendingCoinWork::new();
+    let scope = work.work().clone();
+    scope.scope(lp_coininit_building(ctx, ticker, req, work)).await
+}
+
+async fn lp_coininit_building(
+    ctx: &MmArc,
+    ticker: &str,
+    req: &Json,
+    work: PendingCoinWork,
+) -> Result<MmCoinEnum, String> {
     let cctx = try_s!(CoinsContext::from_ctx(ctx));
     {
         let coins = cctx.coins.lock().await;
-        if coins.get(ticker).is_some() {
+        // A passive platform is registered, so the legacy `enable` and `electrum` refuse its ticker as already
+        // activated (CRD ch.43 R43.1E.6 item 6).
+        if coins.registered().contains(ticker) {
             return ERR!("Coin {} already initialized", ticker);
         }
     }
@@ -100,10 +120,6 @@ pub async fn lp_coininit(ctx: &MmArc, ticker: &str, req: &Json) -> Result<MmCoin
         );
     }
     let protocol: CoinProtocol = try_s!(CoinProtocol::from_conf_json(coins_en["protocol"].clone()));
-
-    if let Some(message) = unavailable_protocol_message(&protocol) {
-        return ERR!("{}", message);
-    }
 
     let coin: MmCoinEnum = match &protocol {
         CoinProtocol::UTXO => {
@@ -157,12 +173,10 @@ pub async fn lp_coininit(ctx: &MmArc, ticker: &str, req: &Json) -> Result<MmCoin
         CoinProtocol::ZHTLC(_) => return ERR!("ZHTLC protocol is not supported by lp_coininit"),
         #[cfg(not(target_arch = "wasm32"))]
         CoinProtocol::LIGHTNING { .. } => return ERR!("Lightning protocol is not supported by lp_coininit"),
-        #[cfg(not(target_arch = "wasm32"))]
         CoinProtocol::SOLANA => {
             return ERR!("Solana protocol is not supported by lp_coininit - use enable_solana_with_tokens instead")
         },
-        #[cfg(not(target_arch = "wasm32"))]
-        CoinProtocol::SPLTOKEN { .. } => {
+        CoinProtocol::SPLTOKEN { .. } | CoinProtocol::SOLANATOKEN { .. } => {
             return ERR!("SplToken protocol is not supported by lp_coininit - use enable_spl instead")
         },
         // The legacy `enable` method activates a Sia-protocol coin synchronously: the Sia members sit at
@@ -171,7 +185,7 @@ pub async fn lp_coininit(ctx: &MmArc, ticker: &str, req: &Json) -> Result<MmCoin
         // Any failure is reported through the legacy error envelope.
         CoinProtocol::SIA => {
             let request = try_s!(siacoin::SiaCoinActivationRequest::from_legacy_req(req));
-            let priv_key_policy = try_s!(PrivKeyBuildPolicy::detect_priv_key_policy(ctx));
+            let priv_key_policy = try_s!(PrivKeyBuildPolicy::from_activation_policy(ctx, request.priv_key_policy));
             try_s!(siacoin::SiaCoin::new(ctx, coins_en.clone(), &request, priv_key_policy).await).into()
         },
         CoinProtocol::TENDERMINT { .. } => {
@@ -190,9 +204,12 @@ pub async fn lp_coininit(ctx: &MmArc, ticker: &str, req: &Json) -> Result<MmCoin
         // TRON activation routes through a dedicated builder that populates
         // `EthCoin.tron_api`. P10.2 wiring.
         // Docs vs reference (CRD ch.55 R55.4.7, D55.5): the reference release rejects TRX and TRC20 on the
-        // legacy path and requires an mmrpc 2.0 activation. Reloaded has no mmrpc 2.0 TRON activation, so
-        // rejecting them here would remove TRON activation entirely; it keeps them as a documented extension
-        // (maintainer decision 2026-10-11). A client written for the reference never sends such a request.
+        // legacy path and requires an mmrpc 2.0 activation. Reloaded has that activation now
+        // (`enable_eth_with_tokens`, `task::enable_eth`), and builds the TRON HD wallet there under a global-HD
+        // login (CRD ch.21 R-A2). This legacy route stays as a documented extension (maintainer decision
+        // 2026-10-11). Under a global-HD login it keeps the node's internal key, as the EVM and UTXO legacy routes
+        // do in Reloaded (decided 2026-11-19), so its address differs from the one the mmrpc 2.0 HD route gives for
+        // the same seed. A client written for the reference never sends such a request.
         CoinProtocol::TRX { .. } | CoinProtocol::TRC20 { .. } => try_s!(
             crate::eth::tron::tron_coin_from_conf_and_request(ctx, ticker, &coins_en, req, &secret, protocol).await
         )
@@ -203,7 +220,7 @@ pub async fn lp_coininit(ctx: &MmArc, ticker: &str, req: &Json) -> Result<MmCoin
         ticker: ticker.to_owned(),
         tx_history: req["tx_history"].as_bool().unwrap_or(false),
     };
-    try_s!(lp_register_coin(ctx, coin.clone(), register_params).await);
+    try_s!(lp_register_coin_with_work(ctx, coin.clone(), register_params, work).await);
     Ok(coin)
 }
 #[derive(Debug, Display)]
@@ -223,6 +240,16 @@ pub async fn lp_register_coin(
     coin: MmCoinEnum,
     params: RegisterCoinParams,
 ) -> Result<(), MmError<RegisterCoinError>> {
+    lp_register_coin_with_work(ctx, coin, params, PendingCoinWork::new()).await
+}
+/// Like [`lp_register_coin`], for an instance whose build spawned background work with `work`: the registry keeps the
+/// work on success, and it ends when the ticker is refused or the registration fails (CRD ch.43 R43.1E.5 item 4).
+pub async fn lp_register_coin_with_work(
+    ctx: &MmArc,
+    coin: MmCoinEnum,
+    params: RegisterCoinParams,
+    work: PendingCoinWork,
+) -> Result<(), MmError<RegisterCoinError>> {
     let RegisterCoinParams { ticker, tx_history } = params;
     let cctx = CoinsContext::from_ctx(ctx).map_to_mm(RegisterCoinError::Internal)?;
 
@@ -231,18 +258,23 @@ pub async fn lp_register_coin(
     // So I'm leaving the possibility of race condition intentionally in favor of faster concurrent activation.
     // Should consider refactoring: maybe extract the RPC client initialization part from coin init functions.
     let mut coins = cctx.coins.lock().await;
-    if coins.contains_key(&ticker) {
+    // A passive platform is registered: its ticker is refused as already initialized.
+    if coins.registered().contains(&ticker) {
         return MmError::err(RegisterCoinError::CoinIsInitializedAlready { coin: ticker.clone() });
     }
     cctx.fee_estimate_cache.forget_coin(&ticker);
-    coins.insert(ticker.clone(), coin.clone());
+    let work = work.into_work();
+    coins.insert_with_work(ticker.clone(), coin.clone(), work.clone());
     if tx_history {
-        lp_spawn_tx_history(ctx.clone(), coin).map_to_mm(RegisterCoinError::Internal)?;
+        lp_spawn_tx_history(ctx.clone(), coin, work).map_to_mm(RegisterCoinError::Internal)?;
     }
     Ok(())
 }
+/// Starts the history loop of a registered instance. The loop is abortable and registered with the instance's
+/// `CoinWork`, so removing the instance ends it; it runs in the instance's scope, where it reads its instance id (CRD
+/// ch.43 R43.1E.5 item 4, ch.55 R55.4.9).
 #[cfg(not(target_arch = "wasm32"))]
-fn lp_spawn_tx_history(ctx: MmArc, coin: MmCoinEnum) -> Result<(), String> {
+fn lp_spawn_tx_history(ctx: MmArc, coin: MmCoinEnum, work: Arc<CoinWork>) -> Result<(), String> {
     // A plain std::thread + futures01 .wait() has no ambient Tokio runtime
     // context. That was never a problem for the coins that have used this
     // path so far (their history fetch doesn't need one), but a coin whose
@@ -263,24 +295,42 @@ fn lp_spawn_tx_history(ctx: MmArc, coin: MmCoinEnum) -> Result<(), String> {
     // that happened to need it worked around first. This mirrors the
     // wasm32 branch below, which already spawns onto its own executor
     // rather than a raw thread.
-    common::executor::spawn(async move {
+    let scope = work.clone();
+    let (fut, handle) = futures::future::abortable(async move {
         let _res = coin.process_history_loop(ctx).compat().await;
+    });
+    work.add(handle);
+    common::executor::spawn(async move {
+        let _ = scope.scope(fut).await;
     });
     Ok(())
 }
 #[cfg(target_arch = "wasm32")]
-fn lp_spawn_tx_history(ctx: MmArc, coin: MmCoinEnum) -> Result<(), String> {
-    let fut = async move {
+fn lp_spawn_tx_history(ctx: MmArc, coin: MmCoinEnum, work: Arc<CoinWork>) -> Result<(), String> {
+    let scope = work.clone();
+    let (fut, handle) = futures::future::abortable(async move {
         let _res = coin.process_history_loop(ctx).compat().await;
-    };
-    common::executor::spawn_local(fut);
+    });
+    work.add(handle);
+    common::executor::spawn_local(async move {
+        let _ = scope.scope(fut).await;
+    });
     Ok(())
 }
-/// NB: Returns only the enabled (aka active) coins.
+/// NB: Returns only the enabled (aka active) coins: a passive platform coin is not found (CRD ch.43 R43.1E.6
+/// item 1). A caller that a rule says must still see a passive coin uses [`lp_coinfind_registered`].
 pub async fn lp_coinfind(ctx: &MmArc, ticker: &str) -> Result<Option<MmCoinEnum>, String> {
     let cctx = try_s!(CoinsContext::from_ctx(ctx));
     let coins = cctx.coins.lock().await;
-    Ok(coins.get(ticker).cloned())
+    Ok(coins.active().get(ticker).cloned())
+}
+/// Returns a registered coin, active or passive (CRD ch.43 R43.1E.6). Use it only where a rule says that a passive
+/// platform coin still counts: `get_enabled_coins`, the already-activated checks, a dependent token's own look-up of
+/// its platform (D43.1F.3), and the background work of a passive platform.
+pub async fn lp_coinfind_registered(ctx: &MmArc, ticker: &str) -> Result<Option<MmCoinEnum>, String> {
+    let cctx = try_s!(CoinsContext::from_ctx(ctx));
+    let coins = cctx.coins.lock().await;
+    Ok(coins.registered().get(ticker).cloned())
 }
 /// Attempts to find a pair of active coins returning None if one is not enabled
 pub async fn find_pair(ctx: &MmArc, base: &str, rel: &str) -> Result<Option<(MmCoinEnum, MmCoinEnum)>, String> {
@@ -305,46 +355,76 @@ pub async fn lp_coinfind_or_err(ctx: &MmArc, ticker: &str) -> CoinFindResult<MmC
         Err(e) => panic!("Unexpected error: {}", e),
     }
 }
+/// The request of `convertaddress` (legacy members, unchanged).
 #[derive(Deserialize)]
-struct ConvertAddressReq {
-    pub(crate) coin: String,
-    pub(crate) from: String,
+pub struct ConvertAddressReq {
+    pub coin: String,
+    pub from: String,
     /// format to that the input address should be converted
-    pub(crate) to_address_format: Json,
+    pub to_address_format: Json,
 }
-pub async fn convert_address(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>, String> {
-    let req: ConvertAddressReq = try_s!(json::from_value(req));
+/// The success of `convertaddress`: the content that the legacy body carries under `result`.
+#[derive(Serialize)]
+pub struct ConvertAddressResponse {
+    pub address: String,
+}
+/// The typed core of `convertaddress`.
+pub async fn convert_address_core(
+    ctx: MmArc,
+    req: ConvertAddressReq,
+) -> Result<ConvertAddressResponse, MmError<ConvertAddressError>> {
     let coin = match lp_coinfind(&ctx, &req.coin).await {
         Ok(Some(t)) => t,
-        Ok(None) => return ERR!("No such coin: {}", req.coin),
-        Err(err) => return ERR!("!lp_coinfind({}): {}", req.coin, err),
-    };
-    let result = json!({
-        "result": {
-            "address": try_s!(coin.convert_to_address(&req.from, req.to_address_format)),
+        Ok(None) => return MmError::err(ConvertAddressError::NoSuchCoin { coin: req.coin.clone() }),
+        Err(err) => {
+            return MmError::err(ConvertAddressError::InternalError(format!(
+                "!lp_coinfind({}): {}",
+                req.coin, err
+            )))
         },
-    });
-    let body = try_s!(json::to_vec(&result));
-    Ok(try_s!(Response::builder().body(body)))
+    };
+    let address = coin
+        .convert_to_address(&req.from, req.to_address_format)
+        .map_to_mm(ConvertAddressError::InvalidParam)?;
+    Ok(ConvertAddressResponse { address })
 }
-pub async fn kmd_rewards_info(ctx: MmArc) -> Result<Response<Vec<u8>>, String> {
+/// The request of `kmd_rewards_info`: it takes no members. Any object (members are ignored) and, through the
+/// versioned dispatcher, an absent or `null` `params` decode to it.
+#[derive(Deserialize)]
+pub struct KmdRewardsInfoRequest {}
+/// The typed core of `kmd_rewards_info`: the rewards info of the unspent outputs of KMD, ordered by output value.
+pub async fn kmd_rewards_info_core(
+    ctx: MmArc,
+    _req: KmdRewardsInfoRequest,
+) -> Result<Vec<utxo::KmdRewardsInfoElement>, MmError<KmdRewardsInfoError>> {
     let coin = match lp_coinfind(&ctx, "KMD").await {
         Ok(Some(MmCoinEnum::UtxoCoin(t))) => t,
-        Ok(Some(_)) => return ERR!("KMD was expected to be UTXO"),
-        Ok(None) => return ERR!("KMD is not activated"),
-        Err(err) => return ERR!("!lp_coinfind({}): KMD", err),
+        Ok(Some(_)) => {
+            return MmError::err(KmdRewardsInfoError::InternalError(
+                "KMD was expected to be UTXO".to_owned(),
+            ))
+        },
+        Ok(None) => return MmError::err(KmdRewardsInfoError::NoSuchCoin { coin: "KMD".to_owned() }),
+        Err(err) => {
+            return MmError::err(KmdRewardsInfoError::InternalError(format!(
+                "!lp_coinfind({}): KMD",
+                err
+            )))
+        },
     };
-
-    let res = json!({
-        "result": try_s!(utxo::kmd_rewards_info(&coin).await),
-    });
-    let res = try_s!(json::to_vec(&res));
-    Ok(try_s!(Response::builder().body(res)))
+    // The one failure of the computation that is not a read of the node: a wallet without an Iguana key.
+    if let Err(error) = coin.as_ref().derivation_method.iguana_or_err() {
+        return MmError::err(KmdRewardsInfoError::InternalError(error.get_inner().to_string()));
+    }
+    utxo::kmd_rewards_info(&coin)
+        .await
+        .map_to_mm(KmdRewardsInfoError::Transport)
 }
+/// The request of `validateaddress` (legacy members, unchanged).
 #[derive(Deserialize)]
-struct ValidateAddressReq {
-    pub(crate) coin: String,
-    pub(crate) address: String,
+pub struct ValidateAddressReq {
+    pub coin: String,
+    pub address: String,
 }
 #[derive(Serialize)]
 pub struct ValidateAddressResult {
@@ -352,20 +432,27 @@ pub struct ValidateAddressResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
-pub async fn validate_address(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>, String> {
-    let req: ValidateAddressReq = try_s!(json::from_value(req));
+/// The typed core of `validateaddress`. An address that is not valid is a success with `is_valid: false`.
+pub async fn validate_address_core(
+    ctx: MmArc,
+    req: ValidateAddressReq,
+) -> Result<ValidateAddressResult, MmError<ValidateAddressError>> {
     let coin = match lp_coinfind(&ctx, &req.coin).await {
         Ok(Some(t)) => t,
-        Ok(None) => return ERR!("No such coin: {}", req.coin),
-        Err(err) => return ERR!("!lp_coinfind({}): {}", req.coin, err),
+        Ok(None) => return MmError::err(ValidateAddressError::NoSuchCoin { coin: req.coin.clone() }),
+        Err(err) => {
+            return MmError::err(ValidateAddressError::InternalError(format!(
+                "!lp_coinfind({}): {}",
+                req.coin, err
+            )))
+        },
     };
-
-    let res = json!({ "result": coin.validate_address(&req.address) });
-    let body = try_s!(json::to_vec(&res));
-    Ok(try_s!(Response::builder().body(body)))
+    Ok(coin.validate_address(&req.address))
 }
 pub async fn withdraw(ctx: MmArc, req: WithdrawRequest) -> WithdrawResult {
     let coin = lp_coinfind_or_err(&ctx, &req.coin).await.mm_err(Into::into)?;
+    // CRD ch.63 R21: the fee-rail check comes before any other processing of the request, for every coin family.
+    check_withdraw_fee_rail(&coin, &req)?;
     // A withdrawal is not built while the coin's Electrum servers disagree about the chain (CRD ch.38 R38.6.4o item 12).
     if let Some(error) = coin.chain_disagreement() {
         return MmError::err(WithdrawError::ChainDisagreement(error));
@@ -528,25 +615,58 @@ pub async fn validators_info(
     )
     .await
 }
-pub async fn send_raw_transaction(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>, String> {
-    let ticker = try_s!(req["coin"].as_str().ok_or("No 'coin' field")).to_owned();
-    let coin = match lp_coinfind(&ctx, &ticker).await {
+/// The request of `send_raw_transaction` (legacy members, unchanged): the coin and one transaction carrier, `tx_hex`
+/// or `tx_json` (CRD ch.20 R-W8). Both carriers are kept as the request spelled them, so that a carrier of the wrong
+/// type is refused by [`select_raw_tx_carrier`] and not by the decoder; `null` counts as absent.
+#[derive(Deserialize)]
+pub struct SendRawTransactionReq {
+    pub coin: String,
+    #[serde(default)]
+    pub tx_hex: Option<Json>,
+    #[serde(default)]
+    pub tx_json: Option<Json>,
+}
+/// The success of `send_raw_transaction`: the whole legacy body, a bare object.
+#[derive(Serialize)]
+pub struct SendRawTransactionResponse {
+    pub tx_hash: String,
+}
+/// The typed core of `send_raw_transaction`.
+pub async fn send_raw_transaction_core(
+    ctx: MmArc,
+    req: SendRawTransactionReq,
+) -> Result<SendRawTransactionResponse, MmError<SendRawTransactionError>> {
+    let coin = match lp_coinfind(&ctx, &req.coin).await {
         Ok(Some(t)) => t,
-        Ok(None) => return ERR!("No such coin: {}", ticker),
-        Err(err) => return ERR!("!lp_coinfind({}): {}", ticker, err),
+        Ok(None) => return MmError::err(SendRawTransactionError::NoSuchCoin { coin: req.coin.clone() }),
+        Err(err) => {
+            return MmError::err(SendRawTransactionError::InternalError(format!(
+                "!lp_coinfind({}): {}",
+                req.coin, err
+            )))
+        },
     };
-    let res = match try_s!(select_raw_tx_carrier(&req)) {
-        RawTxCarrier::Hex(hex) => try_s!(coin.send_raw_tx(hex).compat().await),
+    let carriers = json!({ "tx_hex": req.tx_hex, "tx_json": req.tx_json });
+    let carrier = select_raw_tx_carrier(&carriers)
+        .map_err(|text| MmError::new(SendRawTransactionError::InvalidParam(text.to_owned())))?;
+    let tx_hash = match carrier {
+        RawTxCarrier::Hex(hex) => coin
+            .send_raw_tx(hex)
+            .compat()
+            .await
+            .map_to_mm(SendRawTransactionError::Transport)?,
         // A JSON carrier is already the coin's native serialised form, so its
         // bytes go to the bytes-taking half of the trait rather than through
         // the hex layer `send_raw_tx` exists to strip.
         RawTxCarrier::Json(tx_json) => {
-            let bytes = try_s!(json::to_vec(tx_json));
-            try_s!(coin.send_raw_tx_bytes(&bytes).compat().await)
+            let bytes = json::to_vec(tx_json).map_to_mm(|e| SendRawTransactionError::InternalError(e.to_string()))?;
+            coin.send_raw_tx_bytes(&bytes)
+                .compat()
+                .await
+                .map_to_mm(SendRawTransactionError::Transport)?
         },
     };
-    let body = try_s!(json::to_vec(&json!({ "tx_hash": res })));
-    Ok(try_s!(Response::builder().body(body)))
+    Ok(SendRawTransactionResponse { tx_hash })
 }
 
 /// Which of `send_raw_transaction`'s two accepted transaction carriers a
@@ -569,16 +689,16 @@ enum RawTxCarrier<'a> {
 /// other one: falling through would broadcast a transaction the caller did not
 /// select. A `null` counts as absent, so that echoing an object whose optional
 /// carrier was serialised as `null` behaves like omitting it.
-fn select_raw_tx_carrier(req: &Json) -> Result<RawTxCarrier<'_>, String> {
+fn select_raw_tx_carrier(req: &Json) -> Result<RawTxCarrier<'_>, &'static str> {
     let present = |field| req.get(field).filter(|value| !value.is_null());
     match (present("tx_hex"), present("tx_json")) {
         (Some(tx_hex), _) => match tx_hex.as_str() {
             Some(tx_hex) => Ok(RawTxCarrier::Hex(tx_hex)),
-            None => ERR!("'tx_hex' must be a string"),
+            None => Err("'tx_hex' must be a string"),
         },
         (None, Some(tx_json)) if tx_json.is_object() => Ok(RawTxCarrier::Json(tx_json)),
-        (None, Some(_)) => ERR!("'tx_json' must be an object"),
-        (None, None) => ERR!("Request must carry either a 'tx_hex' or a 'tx_json' field"),
+        (None, Some(_)) => Err("'tx_json' must be an object"),
+        (None, None) => Err("Request must carry either a 'tx_hex' or a 'tx_json' field"),
     }
 }
 #[derive(Deserialize)]
@@ -601,6 +721,13 @@ pub async fn my_tx_history(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>, S
         Ok(None) => return ERR!("No such coin: {}", request.coin),
         Err(err) => return ERR!("!lp_coinfind({}): {}", request.coin, err),
     };
+    // A Solana coin or SPL token without history answers an error naming the coin (CRD ch.40 R40.6C.2); with history
+    // it is served from the list its platform's writer fills (R40.6C.3).
+    if matches!(coin, MmCoinEnum::SolanaCoin(_) | MmCoinEnum::SplToken(_))
+        && !crate::solana::solana_history_enabled(&coin)
+    {
+        return ERR!("my_tx_history is not supported for {}", request.coin);
+    }
 
     let history = try_s!(coin.load_history_from_file(&ctx).compat().await);
     let total_records = history.len();
@@ -660,6 +787,11 @@ pub async fn get_trade_fee(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>, S
         Ok(None) => return ERR!("No such coin: {}", ticker),
         Err(err) => return ERR!("!lp_coinfind({}): {}", ticker, err),
     };
+    // A TRON coin has no swap while `TRON_SWAPS_AVAILABLE` is `false`, so it has no trade fee to report (CRD ch.21
+    // R21.10B.9, status note of 2026-11-29).
+    if is_tron_ticker_without_swaps(&ctx, &ticker) {
+        return ERR!("Coin {} is wallet only", ticker);
+    }
     let fee_info = try_s!(coin.get_trade_fee().compat().await);
     let res = try_s!(json::to_vec(&json!({
         "result": {
@@ -679,7 +811,9 @@ struct EnabledCoin {
 pub async fn get_enabled_coins(ctx: MmArc) -> Result<Response<Vec<u8>>, String> {
     let coins_ctx: Arc<CoinsContext> = try_s!(CoinsContext::from_ctx(&ctx));
     let coins = coins_ctx.coins.lock().await;
+    // A passive platform is listed, with its address as for an active coin (CRD ch.43 R43.1E.6 item 2).
     let enabled_coins: Vec<_> = try_s!(coins
+        .registered()
         .iter()
         .map(|(ticker, coin)| {
             let address = try_s!(coin.my_address());
@@ -693,58 +827,205 @@ pub async fn get_enabled_coins(ctx: MmArc) -> Result<Response<Vec<u8>>, String> 
     let res = try_s!(json::to_vec(&json!({ "result": enabled_coins })));
     Ok(try_s!(Response::builder().body(res)))
 }
+/// The work that ends with a removed instance, at once and wherever the instance is. Every removal path calls it, once
+/// per removed instance: `disable_coin` and each removal of `disable_platform_with_dependents`.
+///
+/// The background work that the instance registered with its `CoinWork` (history collector, block-header loop) is
+/// aborted (CRD ch.43 R43.1E.5 item 4). Work that holds the instance only weakly ends with its last handle. The work
+/// of a Lightning coin is not registered and goes on until the node stops.
+///
+/// A QRC20 token's history collector ends with its instance; the token's Electrum client closes with the last handle of
+/// the instance (CRD ch.38 R38.6.4Q.10 item 1, D38.6.4Q.5).
+///
+/// A removed QTUM or QRC20 instance leaves the subscriptions of its Electrum client; one that no other instance
+/// remembers is no longer placed again after a reconnect (CRD ch.38 D38.6.4Q.1 status note, item 6). This takes no
+/// registry lock and sends nothing.
+fn end_removed_instance_work(removed: &MmCoinEnum, work: &CoinWork) {
+    work.abort_all();
+    match removed {
+        MmCoinEnum::QtumCoin(qtum) => {
+            AsRef::<crate::utxo::UtxoCoinFields>::as_ref(qtum).forget_electrum_subscriptions()
+        },
+        MmCoinEnum::Qrc20Coin(token) => {
+            token.end_history_collector();
+            token.end_capability_probes();
+            token.utxo.forget_electrum_subscriptions();
+        },
+        _ => (),
+    }
+}
+/// Ends the event streamers that are keyed by the ticker of a removed coin, for every client (CRD ch.43 R43.1E.5 item
+/// 4): the balance, fee-estimation and transaction-history streams. The clients' subscriptions end as after a last
+/// unsubscribe. This takes no registry lock.
+fn end_event_streams_of(ctx: &MmArc, ticker: &str) {
+    let manager = &ctx.event_stream_manager;
+    for streamer_id in [
+        mm2_event_stream::StreamerId::Balance(ticker.to_owned()),
+        mm2_event_stream::StreamerId::FeeEstimation(ticker.to_owned()),
+        mm2_event_stream::StreamerId::TxHistory(ticker.to_owned()),
+    ] {
+        manager.end_streamer(&streamer_id);
+    }
+}
+
+/// Removes one registered coin, active or passive, ends its background work, and removes its records on its platform
+/// (CRD ch.43 R43.1E.5 item 4).
 pub async fn disable_coin(ctx: &MmArc, ticker: &str) -> Result<(), String> {
+    disable_coin_of_instance(ctx, ticker, None).await.map(|_| ())
+}
+
+/// Like [`disable_coin`], for the cleanup of an activation that registered an instance and then failed: with
+/// `instance` set, the coin is removed only when the registered instance of `ticker` is that one (CRD ch.55 R55.4.9).
+/// Returns `false`, and changes nothing, when another instance of the ticker is registered.
+pub async fn disable_coin_of_instance(ctx: &MmArc, ticker: &str, instance: Option<u64>) -> Result<bool, String> {
     let coins_ctx = try_s!(CoinsContext::from_ctx(ctx));
     let mut coins = coins_ctx.coins.lock().await;
+    if let Some(instance) = instance {
+        match coins.registered().instance_id(ticker) {
+            Some(registered) if registered != instance => return Ok(false),
+            _ => (),
+        }
+    }
     match coins.remove(ticker) {
-        Some(_) => {
+        Some((removed, work)) => {
             coins_ctx.fee_estimate_cache.forget_coin(ticker);
-            Ok(())
+            end_removed_instance_work(&removed, &work);
+            end_event_streams_of(ctx, ticker);
+            forget_token_records(&coins, &removed, ticker);
+            Ok(true)
         },
         None => ERR!("{} is disabled already", ticker),
     }
 }
+
+/// Removes the registered platform coin `platform` and every one of its dependent tokens and layer-two coins in one
+/// step, under one hold of the registry: the forced removal of CRD ch.43 R43.1E.5 item 4. Each dependent leaves
+/// through the same record clean-up as a single [`disable_coin`], before the platform does. Returns the tickers
+/// removed, the dependents first, and the NFT chain among them when it was a dependent. The background work of every
+/// removed instance ends (CRD ch.43 R43.1E.5 item 4).
+pub async fn disable_platform_with_dependents(ctx: &MmArc, platform: &str) -> Result<Vec<String>, String> {
+    let coins_ctx = try_s!(CoinsContext::from_ctx(ctx));
+    let mut coins = coins_ctx.coins.lock().await;
+    // The platform must be registered before any dependent is removed.
+    if !coins.registered().contains(platform) {
+        return ERR!("{} is disabled already", platform);
+    }
+    let mut tickers: Vec<String> = coins.dependents_of(platform).into_iter().collect();
+    tickers.push(platform.to_owned());
+    let mut removed_tickers = Vec::with_capacity(tickers.len());
+    for ticker in tickers {
+        // A dependent that was removed meanwhile is simply not there; the platform must be.
+        match coins.remove(&ticker) {
+            Some((removed, work)) => {
+                coins_ctx.fee_estimate_cache.forget_coin(&ticker);
+                end_removed_instance_work(&removed, &work);
+                end_event_streams_of(ctx, &ticker);
+                forget_token_records(&coins, &removed, &ticker);
+                removed_tickers.push(ticker);
+            },
+            None if ticker == platform => return ERR!("{} is disabled already", ticker),
+            // The NFT chain of the platform is a dependent with no coin entry: it is deactivated with the others
+            // (CRD ch.43 R43.1F.8 item 3).
+            None => {
+                if let Ok(chain) = <crate::nft::Chain as crate::nft::ChainTicker>::from_nft_ticker(&ticker) {
+                    if let Ok(nft_ctx) = crate::nft::NftCtx::from_mm_ctx(ctx) {
+                        nft_ctx.unmark_activated(chain);
+                    }
+                    removed_tickers.push(ticker);
+                }
+            },
+        }
+    }
+    Ok(removed_tickers)
+}
+
+/// Takes a disabled token out of the record its platform keeps of its tokens, so that the platform no longer
+/// reports it (CRD ch.40 T40.6B.20 for SPL; CRD ch.43 §43.1E for the other families). The platform and its other
+/// tokens are untouched. Calling it again, or when the platform is not registered, changes nothing.
+///
+/// `registry` is the registry after the token was removed. Only the EVM and TRON families look the platform up
+/// there, because their token holds just the platform ticker; the other families hold the platform itself.
+pub(crate) fn forget_token_records(registry: &CoinRegistry, removed: &MmCoinEnum, ticker: &str) {
+    match removed {
+        MmCoinEnum::EthCoin(token) => {
+            use crate::eth::EthCoinType;
+            if let EthCoinType::Erc20 { platform, .. } | EthCoinType::Trc20 { platform, .. } = &token.coin_type {
+                if let Some(MmCoinEnum::EthCoin(platform_coin)) = registry.registered().get(platform) {
+                    platform_coin.remove_erc20_token_info(ticker);
+                }
+            }
+        },
+        MmCoinEnum::SlpToken(token) => token.platform_coin().remove_slp_token_info(ticker),
+        MmCoinEnum::TendermintToken(token) => token.platform_coin.remove_activated_token_info(ticker),
+        MmCoinEnum::SplToken(token) => token.platform_coin.remove_spl_token_info(ticker),
+        _ => (),
+    }
+}
+/// The request of `set_required_confirmations` (legacy members, unchanged).
 #[derive(Deserialize)]
 pub struct ConfirmationsReq {
-    pub(crate) coin: String,
-    pub(crate) confirmations: u64,
+    pub coin: String,
+    pub confirmations: u64,
 }
-pub async fn set_required_confirmations(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>, String> {
-    let req: ConfirmationsReq = try_s!(json::from_value(req));
+/// The success of `set_required_confirmations`: the content that the legacy body carries under `result`.
+#[derive(Serialize)]
+pub struct ConfirmationsResponse {
+    pub coin: String,
+    pub confirmations: u64,
+}
+/// The typed core of `set_required_confirmations`. The answer carries the setting as the coin now reports it.
+pub async fn set_required_confirmations_core(
+    ctx: MmArc,
+    req: ConfirmationsReq,
+) -> Result<ConfirmationsResponse, MmError<CoinSettingError>> {
     let coin = match lp_coinfind(&ctx, &req.coin).await {
         Ok(Some(t)) => t,
-        Ok(None) => return ERR!("No such coin {}", req.coin),
-        Err(err) => return ERR!("!lp_coinfind ({}): {}", req.coin, err),
+        Ok(None) => return MmError::err(CoinSettingError::NoSuchCoin { coin: req.coin.clone() }),
+        Err(err) => {
+            return MmError::err(CoinSettingError::InternalError(format!(
+                "!lp_coinfind ({}): {}",
+                req.coin, err
+            )))
+        },
     };
     coin.set_required_confirmations(req.confirmations);
-    let res = try_s!(json::to_vec(&json!({
-        "result": {
-            "coin": req.coin,
-            "confirmations": coin.required_confirmations(),
-        }
-    })));
-    Ok(try_s!(Response::builder().body(res)))
+    Ok(ConfirmationsResponse {
+        coin: req.coin,
+        confirmations: coin.required_confirmations(),
+    })
 }
+/// The request of `set_requires_notarization` (legacy members, unchanged).
 #[derive(Deserialize)]
 pub struct RequiresNotaReq {
-    pub(crate) coin: String,
-    pub(crate) requires_notarization: bool,
+    pub coin: String,
+    pub requires_notarization: bool,
 }
-pub async fn set_requires_notarization(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>, String> {
-    let req: RequiresNotaReq = try_s!(json::from_value(req));
+/// The success of `set_requires_notarization`: the content that the legacy body carries under `result`.
+#[derive(Serialize)]
+pub struct RequiresNotaResponse {
+    pub coin: String,
+    pub requires_notarization: bool,
+}
+/// The typed core of `set_requires_notarization`. The answer carries the setting as the coin now reports it.
+pub async fn set_requires_notarization_core(
+    ctx: MmArc,
+    req: RequiresNotaReq,
+) -> Result<RequiresNotaResponse, MmError<CoinSettingError>> {
     let coin = match lp_coinfind(&ctx, &req.coin).await {
         Ok(Some(t)) => t,
-        Ok(None) => return ERR!("No such coin {}", req.coin),
-        Err(err) => return ERR!("!lp_coinfind ({}): {}", req.coin, err),
+        Ok(None) => return MmError::err(CoinSettingError::NoSuchCoin { coin: req.coin.clone() }),
+        Err(err) => {
+            return MmError::err(CoinSettingError::InternalError(format!(
+                "!lp_coinfind ({}): {}",
+                req.coin, err
+            )))
+        },
     };
     coin.set_requires_notarization(req.requires_notarization);
-    let res = try_s!(json::to_vec(&json!({
-        "result": {
-            "coin": req.coin,
-            "requires_notarization": coin.requires_notarization(),
-        }
-    })));
-    Ok(try_s!(Response::builder().body(res)))
+    Ok(RequiresNotaResponse {
+        coin: req.coin,
+        requires_notarization: coin.requires_notarization(),
+    })
 }
 pub async fn show_priv_key(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>, String> {
     let ticker = try_s!(req["coin"].as_str().ok_or("No 'coin' field")).to_owned();
@@ -767,6 +1048,28 @@ pub async fn register_balance_update_handler(
 ) {
     let coins_ctx = CoinsContext::from_ctx(&ctx).unwrap();
     coins_ctx.balance_update_handlers.lock().await.push(handler);
+}
+/// Registers the swap layer's reader of the saved swaps that are not finished, which the activation of a
+/// shielded coin checks its key against (CRD ch.39 R39.8.0bd). A second registration replaces the first.
+///
+/// # Errors
+///
+/// Returns the reason when the coins context cannot be created.
+pub fn register_unfinished_swaps_view(
+    ctx: &MmArc,
+    view: Arc<dyn crate::z_coin::UnfinishedSwapsView>,
+) -> Result<(), String> {
+    let coins_ctx = CoinsContext::from_ctx(ctx)?;
+    coins_ctx.set_unfinished_swaps_view(view);
+    Ok(())
+}
+/// Whether a reader of the unfinished swaps is registered in this context.
+///
+/// # Errors
+///
+/// Returns the reason when the coins context cannot be created.
+pub fn unfinished_swaps_view_registered(ctx: &MmArc) -> Result<bool, String> {
+    Ok(CoinsContext::from_ctx(ctx)?.has_unfinished_swaps_view())
 }
 pub fn update_coins_config(mut config: Json) -> Result<Json, String> {
     let coins = match config.as_array_mut() {
@@ -816,30 +1119,43 @@ pub fn update_coins_config(mut config: Json) -> Result<Json, String> {
 
     Ok(config)
 }
+/// The request of `convert_utxo_address` (legacy members, unchanged).
 #[derive(Deserialize)]
-struct ConvertUtxoAddressReq {
-    pub(crate) address: String,
-    pub(crate) to_coin: String,
+pub struct ConvertUtxoAddressReq {
+    pub address: String,
+    pub to_coin: String,
 }
-pub async fn convert_utxo_address(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>, String> {
-    let req: ConvertUtxoAddressReq = try_s!(json::from_value(req));
-    let mut addr: utxo::Address = try_s!(req.address.parse());
+/// The typed core of `convert_utxo_address`: the address in the format of the target coin. The success is the string
+/// that the legacy body carries under `result`.
+pub async fn convert_utxo_address_core(
+    ctx: MmArc,
+    req: ConvertUtxoAddressReq,
+) -> Result<String, MmError<ConvertUtxoAddressError>> {
+    let mut addr = req
+        .address
+        .parse::<utxo::Address>()
+        .map_to_mm(|e| ConvertUtxoAddressError::InvalidAddress(format!("{}", e)))?;
     let coin = match lp_coinfind(&ctx, &req.to_coin).await {
         Ok(Some(c)) => c,
-        _ => return ERR!("Coin {} is not activated", req.to_coin),
+        _ => {
+            return MmError::err(ConvertUtxoAddressError::NoSuchCoin {
+                coin: req.to_coin.clone(),
+            })
+        },
     };
     let coin = match coin {
         MmCoinEnum::UtxoCoin(utxo) => utxo,
-        _ => return ERR!("Coin {} is not utxo", req.to_coin),
+        _ => {
+            return MmError::err(ConvertUtxoAddressError::UnsupportedError(format!(
+                "Coin {} is not utxo",
+                req.to_coin
+            )))
+        },
     };
     addr.prefix = coin.as_ref().conf.pub_addr_prefix;
     addr.t_addr_prefix = coin.as_ref().conf.pub_t_addr_prefix;
     addr.checksum_type = coin.as_ref().conf.checksum_type;
-
-    let response = try_s!(json::to_vec(&json!({
-        "result": addr.to_string(),
-    })));
-    Ok(try_s!(Response::builder().body(response)))
+    Ok(addr.to_string())
 }
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn load_history_from_file_impl<T>(coin: &T, ctx: &MmArc) -> TxHistoryFut<Vec<TransactionDetails>>
@@ -1027,51 +1343,12 @@ mod postponed_family_switch_tests {
     use super::*;
 
     /// Flipping a family switch is a deliberate change: this test fails when someone does, and must be updated in
-    /// the same commit that turns the family back on (and removes the refusal tests that go with it).
+    /// the same commit. TRON can be activated since 2026-11-20 (CRD ch.21 D6) and Solana since its switch-on (CRD
+    /// ch.40 D40.4), which left no activation switch for it; the swaps of both families stay off.
     #[test]
-    fn postponed_families_are_switched_off_for_this_beta() {
-        assert!(!TRON_ACTIVATION_AVAILABLE);
-        assert!(!SOLANA_ACTIVATION_AVAILABLE);
+    fn family_switches_have_their_documented_values() {
+        assert!(TRON_ACTIVATION_AVAILABLE);
+        assert!(!TRON_SWAPS_AVAILABLE);
         assert!(!TENDERMINT_SWAPS_AVAILABLE);
-        assert_eq!(TRON_NOT_AVAILABLE, "TRON support is not available in this build");
-        assert_eq!(SOLANA_NOT_AVAILABLE, "Solana support is not available in this build");
-    }
-
-    #[test]
-    fn tron_protocols_are_refused_while_the_switch_is_off() {
-        let trx = CoinProtocol::TRX {
-            network: crate::eth::tron::Network::Mainnet,
-        };
-        let trc20 = CoinProtocol::TRC20 {
-            platform: "TRX".to_owned(),
-            contract_address: "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t".to_owned(),
-        };
-        assert_eq!(unavailable_protocol_message(&trx), Some(TRON_NOT_AVAILABLE));
-        assert_eq!(unavailable_protocol_message(&trc20), Some(TRON_NOT_AVAILABLE));
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn solana_protocols_are_refused_while_the_switch_is_off() {
-        let spl = CoinProtocol::SPLTOKEN {
-            platform: "SOL".to_owned(),
-            token_contract_address: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v".to_owned(),
-            decimals: 6,
-        };
-        assert_eq!(
-            unavailable_protocol_message(&CoinProtocol::SOLANA),
-            Some(SOLANA_NOT_AVAILABLE)
-        );
-        assert_eq!(unavailable_protocol_message(&spl), Some(SOLANA_NOT_AVAILABLE));
-    }
-
-    #[test]
-    fn other_protocols_are_not_affected() {
-        assert_eq!(unavailable_protocol_message(&CoinProtocol::UTXO), None);
-        assert_eq!(unavailable_protocol_message(&CoinProtocol::QTUM), None);
-        assert_eq!(
-            unavailable_protocol_message(&CoinProtocol::ETH { chain_id: Some(1) }),
-            None
-        );
     }
 }

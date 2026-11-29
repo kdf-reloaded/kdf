@@ -1,12 +1,15 @@
 use crate::hd_wallet::{HDAccountsMap, HDAccountsMutex};
 use crate::hd_wallet_storage::{HDWalletCoinStorage, HDWalletStorageError, HDWalletStorageKeyPolicy};
 use crate::rpc_command::get_my_address::PathToAddress;
+use crate::swap_evidence::{swap_evidence_policy_from, SwapEvidenceNodeNotInList, SwapEvidencePolicy};
 use crate::utxo::header_layout_fallback::HeaderReadPolicy;
-use crate::utxo::rpc_clients::electrum_pool::{electrum_block_interval, electrum_server_order,
-                                              electrum_spread_near_factor, electrum_spread_near_offset_ms,
-                                              electrum_spread_reads, electrum_tip_checks};
-use crate::utxo::rpc_clients::{ElectrumClient, ElectrumClientImpl, ElectrumPoolOptions, ElectrumPoolTimings,
-                               ElectrumRpcRequest, EstimateFeeMethod, UtxoRpcClientEnum};
+use crate::utxo::rpc_clients::electrum_client_registry::ClientKey;
+use crate::utxo::rpc_clients::electrum_pool::{electrum_block_interval, electrum_listed_order_for_spends,
+                                              electrum_server_order, electrum_spread_near_factor,
+                                              electrum_spread_near_offset_ms, electrum_spread_reads,
+                                              electrum_tip_checks};
+use crate::utxo::rpc_clients::{ElectrumClient, ElectrumClientImpl, ElectrumOwner, ElectrumPoolOptions,
+                               ElectrumPoolTimings, ElectrumRpcRequest, EstimateFeeMethod, UtxoRpcClientEnum};
 use crate::utxo::tx_cache::{UtxoVerboseCacheOps, UtxoVerboseCacheShared};
 use crate::utxo::utxo_block_header_storage::{BlockHeaderStorage, InitBlockHeaderStorageOps};
 use crate::utxo::utxo_builder::utxo_conf_builder::{header_layout_fallback_families, unrecognised_enum_policy,
@@ -14,8 +17,8 @@ use crate::utxo::utxo_builder::utxo_conf_builder::{header_layout_fallback_famili
 use crate::utxo::{output_script, utxo_common, ElectrumBuilderArgs, ElectrumProtoVerifier, RecentlySpentOutPoints,
                   SPVConf, TxFee, UtxoCoinConf, UtxoCoinFields, UtxoHDAccount, UtxoHDWallet, UtxoRpcMode,
                   DEFAULT_GAP_LIMIT, UTXO_DUST_AMOUNT};
-use crate::{BlockchainNetwork, CoinTransportMetrics, DerivationMethod, HistorySyncState, PrivKeyBuildPolicy,
-            PrivKeyPolicy, RpcClientType, UtxoActivationParams};
+use crate::{BlockchainNetwork, CoinTransportMetrics, CoinsContext, DerivationMethod, HistorySyncState,
+            PrivKeyBuildPolicy, PrivKeyPolicy, RpcClientType, UtxoActivationParams};
 use async_trait::async_trait;
 use chain::TxHashAlgo;
 use common::executor::{spawn, Timer};
@@ -55,12 +58,33 @@ pub(crate) enum TxFeeConfClass {
     WholeKbFixed(u64),
     /// `txfee: 0`, the rate is estimated per transaction.
     Dynamic,
+    /// An overwintered, version 5 entry with a known NU7-or-later `consensus_branch_id`: the ZIP 317
+    /// conventional fee, whatever `txfee` says (Reloaded's own rule, see `crate::utxo::zip317`). The value is
+    /// the plain per-kilobyte rate the entry's `txfee` names (1,000 when it names none or asks for estimation),
+    /// kept for the size-based version-2 swap spend estimate only.
+    Zip317(u64),
 }
 
-/// Classifies the `txfee` and `dingo_fee` keys of a coins-configuration entry (CRD ch.38 R38.6.6a).
+/// Classifies the `txfee` and `dingo_fee` keys of a coins-configuration entry (CRD ch.38 R38.6.6a), after the
+/// ZIP 317 selection: an entry that selects that rule (`overwintered`, `txversion` 5 and a known
+/// `consensus_branch_id`) is [`TxFeeConfClass::Zip317`] and its `txfee` is not used to build.
 /// An absent `txfee`, or one that is not a non-negative JSON integer, is plain fixed at 1,000;
 /// `dingo_fee` matters only for a positive `txfee` and only as the JSON boolean `true`.
 pub(crate) fn classify_tx_fee_conf(conf: &Json) -> TxFeeConfClass {
+    let size_based = classify_size_fee_conf(conf);
+    if crate::utxo::zip317::conf_selects_zip317(conf) {
+        let legacy_rate_per_kb = match size_based {
+            TxFeeConfClass::Fixed(rate) | TxFeeConfClass::WholeKbFixed(rate) => rate,
+            // `txfee: 0` asks for an estimate, which a ZIP 317 coin never reads: the default of an absent `txfee`.
+            TxFeeConfClass::Dynamic | TxFeeConfClass::Zip317(_) => 1000,
+        };
+        return TxFeeConfClass::Zip317(legacy_rate_per_kb);
+    }
+    size_based
+}
+
+/// The `txfee` and `dingo_fee` part of [`classify_tx_fee_conf`] (CRD ch.38 R38.6.6a).
+fn classify_size_fee_conf(conf: &Json) -> TxFeeConfClass {
     match conf["txfee"].as_u64() {
         None => TxFeeConfClass::Fixed(1000),
         Some(0) => TxFeeConfClass::Dynamic,
@@ -88,6 +112,9 @@ pub enum UtxoCoinBuildError {
     /// R38.6.4o item 12).
     #[display(fmt = "{}", _0)]
     ElectrumServersDisagree(String),
+    /// A `swap_evidence_node` outside the coin's node list (CRD ch.51 R100 item 2).
+    #[display(fmt = "{}", _0)]
+    SwapEvidenceNodeNotInList(SwapEvidenceNodeNotInList),
     #[display(
         fmt = "No usable Electrum servers for {}: none are configured, or every configured server was rejected as \
                unusable by this build (native builds cannot use 'ws'/'wss' servers).",
@@ -110,6 +137,15 @@ pub enum UtxoCoinBuildError {
         ticker
     )]
     NoFixedFeeDeclared {
+        ticker: String,
+    },
+    /// A shielded coin pays one fixed fee per transaction, so an entry that asks for fee estimation or selects
+    /// the ZIP 317 rule is refused at activation (CRD ch.39 R39.6.5f, ch.08).
+    #[display(
+        fmt = "{}: a shielded coin pays one fixed fee per transaction, but this entry asks for fee estimation or the ZIP 317 rule; set a positive `txfee` or leave it out",
+        ticker
+    )]
+    ShieldedCoinNeedsFixedFee {
         ticker: String,
     },
     #[display(fmt = "Can not detect the user home directory")]
@@ -214,6 +250,7 @@ pub trait UtxoFieldsWithIguanaPrivKeyBuilder: UtxoCoinBuilderCommonOps {
         let derivation_method = DerivationMethod::Iguana(my_address);
         let priv_key_policy = PrivKeyPolicy::KeyPair(key_pair);
 
+        let swap_evidence = self.swap_evidence_policy()?;
         let rpc_client = self.rpc_client().await?;
         let tx_fee = self.tx_fee(&rpc_client).await?;
         let decimals = self.decimals(&rpc_client).await?;
@@ -224,22 +261,26 @@ pub trait UtxoFieldsWithIguanaPrivKeyBuilder: UtxoCoinBuilderCommonOps {
         let check_utxo_maturity = self.check_utxo_maturity();
         let tx_cache = self.tx_cache();
         let block_headers_storage = self.block_headers_storage(HeaderReadPolicy::for_conf(&conf))?;
+        let (recently_spent_outpoints, spent_record_is_shared) = self.recently_spent_record(my_script_pubkey)?;
 
         let coin = UtxoCoinFields {
             conf,
             decimals,
             dust_amount,
             rpc_client,
+            electrum_owner: ElectrumOwner::new_unique(),
             priv_key_policy,
             hw_ctx: None,
             derivation_method,
             history_sync_state: Mutex::new(initial_history_state),
             tx_cache,
             block_headers_storage,
-            recently_spent_outpoints: AsyncMutex::new(RecentlySpentOutPoints::new(my_script_pubkey)),
+            recently_spent_outpoints,
+            spent_record_is_shared,
             tx_fee,
             tx_hash_algo,
             check_utxo_maturity,
+            swap_evidence,
         };
         Ok(coin)
     }
@@ -351,6 +392,7 @@ pub trait UtxoFieldsWithGlobalHDBuilder: UtxoCoinBuilderCommonOps + UtxoFieldsWi
 
         let derivation_method = DerivationMethod::HDWallet(hd_wallet);
 
+        let swap_evidence = self.swap_evidence_policy()?;
         let rpc_client = self.rpc_client().await?;
         let tx_fee = self.tx_fee(&rpc_client).await?;
         let decimals = self.decimals(&rpc_client).await?;
@@ -361,22 +403,26 @@ pub trait UtxoFieldsWithGlobalHDBuilder: UtxoCoinBuilderCommonOps + UtxoFieldsWi
         let check_utxo_maturity = self.check_utxo_maturity();
         let tx_cache = self.tx_cache();
         let block_headers_storage = self.block_headers_storage(HeaderReadPolicy::for_conf(&conf))?;
+        let (recently_spent_outpoints, spent_record_is_shared) = self.recently_spent_record(my_script_pubkey)?;
 
         let coin = UtxoCoinFields {
             conf,
             decimals,
             dust_amount,
             rpc_client,
+            electrum_owner: ElectrumOwner::new_unique(),
             priv_key_policy,
             hw_ctx: None,
             derivation_method,
             history_sync_state: Mutex::new(initial_history_state),
             tx_cache,
             block_headers_storage,
-            recently_spent_outpoints: AsyncMutex::new(RecentlySpentOutPoints::new(my_script_pubkey)),
+            recently_spent_outpoints,
+            spent_record_is_shared,
             tx_fee,
             tx_hash_algo,
             check_utxo_maturity,
+            swap_evidence,
         };
         Ok(coin)
     }
@@ -400,7 +446,6 @@ pub trait UtxoFieldsWithHardwareWalletBuilder: UtxoCoinBuilderCommonOps {
         // For now, use a default script pubkey.
         // TODO change the type of `recently_spent_outpoints` to `AsyncMutex<HashMap<Bytes, RecentlySpentOutPoints>>`
         let my_script_pubkey = Bytes::new();
-        let recently_spent_outpoints = AsyncMutex::new(RecentlySpentOutPoints::new(my_script_pubkey));
 
         let address_format = self.address_format()?;
         let derivation_path = self.derivation_path().mm_err(Into::into)?;
@@ -424,6 +469,7 @@ pub trait UtxoFieldsWithHardwareWalletBuilder: UtxoCoinBuilderCommonOps {
             gap_limit,
         };
 
+        let swap_evidence = self.swap_evidence_policy()?;
         let rpc_client = self.rpc_client().await?;
         let tx_fee = self.tx_fee(&rpc_client).await?;
         let decimals = self.decimals(&rpc_client).await?;
@@ -434,12 +480,14 @@ pub trait UtxoFieldsWithHardwareWalletBuilder: UtxoCoinBuilderCommonOps {
         let check_utxo_maturity = self.check_utxo_maturity();
         let tx_cache = self.tx_cache();
         let block_headers_storage = self.block_headers_storage(HeaderReadPolicy::for_conf(&conf))?;
+        let (recently_spent_outpoints, spent_record_is_shared) = self.recently_spent_record(my_script_pubkey)?;
 
         let coin = UtxoCoinFields {
             conf,
             decimals,
             dust_amount,
             rpc_client,
+            electrum_owner: ElectrumOwner::new_unique(),
             priv_key_policy: PrivKeyPolicy::Trezor,
             hw_ctx: Some(hw_ctx),
             derivation_method: DerivationMethod::HDWallet(hd_wallet),
@@ -447,9 +495,11 @@ pub trait UtxoFieldsWithHardwareWalletBuilder: UtxoCoinBuilderCommonOps {
             block_headers_storage,
             tx_cache,
             recently_spent_outpoints,
+            spent_record_is_shared,
             tx_fee,
             tx_hash_algo,
             check_utxo_maturity,
+            swap_evidence,
         };
         Ok(coin)
     }
@@ -458,7 +508,7 @@ pub trait UtxoFieldsWithHardwareWalletBuilder: UtxoCoinBuilderCommonOps {
         &self,
         hd_wallet_storage: &HDWalletCoinStorage,
         derivation_path: &HDPathToCoin,
-        software_master: Option<&bip32::ExtendedPrivateKey<secp256k1::SecretKey>>,
+        software_master: Option<&crypto::Secp256k1ExtendedPrivateKey>,
     ) -> UtxoCoinBuildResult<HDAccountsMap<UtxoHDAccount>> {
         utxo_common::load_hd_accounts_from_storage(hd_wallet_storage, derivation_path, software_master)
             .await
@@ -533,6 +583,7 @@ pub(crate) async fn build_electrum_client(
         timings: ElectrumPoolTimings::default(),
         order: electrum_server_order(ctx),
         spread_reads: electrum_spread_reads(ctx),
+        listed_order_for_spends: electrum_listed_order_for_spends(coin_conf),
         near_factor: electrum_spread_near_factor(ctx),
         near_offset_ms: electrum_spread_near_offset_ms(ctx),
         block_interval: electrum_block_interval(coin_conf),
@@ -564,6 +615,46 @@ pub(crate) async fn build_electrum_client(
     client.start_pool(args.spawn_ping);
 
     Ok(ElectrumClient(client))
+}
+
+/// Builds the Electrum client of an instance of the QTUM family, or reuses the one an instance with exactly the same
+/// client inputs holds (CRD ch.38 D38.6.4Q.1 status note, items 1 to 5). `instance` is the ticker of the instance that
+/// asks; `platform` is the platform's ticker: the shared client goes by it in its log lines, error texts and transport
+/// metrics, whichever instance builds it first.
+///
+/// The callers hold the activation lock of their own ticker (R55.1.12). The build lock of the key follows, then the
+/// registry's maps inside it; the coin registry is not touched here, so the callers take it only after this returns.
+pub(crate) async fn build_or_reuse_electrum_client(
+    ctx: &MmArc,
+    instance: &str,
+    platform: &str,
+    coin_conf: &Json,
+    args: ElectrumBuilderArgs,
+    servers: Vec<ElectrumRpcRequest>,
+    min_connected: Option<usize>,
+    max_connected: Option<usize>,
+    swap_evidence_node: Option<&str>,
+) -> UtxoCoinBuildResult<ElectrumClient> {
+    let coins_ctx = CoinsContext::from_ctx(ctx).map_to_mm(UtxoCoinBuildError::Internal)?;
+    let key = ClientKey::new(
+        platform,
+        &servers,
+        min_connected,
+        max_connected,
+        electrum_listed_order_for_spends(coin_conf),
+        electrum_block_interval(coin_conf),
+        &args,
+    )
+    .with_swap_evidence_node(swap_evidence_node);
+    coins_ctx
+        .electrum_clients
+        .get_or_build(
+            instance,
+            key,
+            |text| MmError::new(UtxoCoinBuildError::ElectrumServersDisagree(text)),
+            || build_electrum_client(ctx, platform, coin_conf, args, servers, min_connected, max_connected),
+        )
+        .await
 }
 
 #[async_trait]
@@ -666,19 +757,43 @@ pub trait UtxoCoinBuilderCommonOps {
         Ok(self.conf()["decimals"].as_u64().unwrap_or(8) as u8)
     }
 
+    /// The fixed rate, in base units per kilobyte, of a coin whose entry sets no `txfee`.
+    /// A family with its own default overrides it; the shared one is 1,000 (CRD ch.38 R38.6.6a).
+    fn default_fixed_tx_fee_per_kb(&self) -> u64 { 1000 }
+
+    /// Whether the coin can only pay a fixed per-kilobyte fee; an entry that resolves to estimation or the
+    /// ZIP 317 rule is then refused. False for every family but the shielded one.
+    fn requires_fixed_tx_fee(&self) -> bool { false }
+
     async fn tx_fee(&self, rpc_client: &UtxoRpcClientEnum) -> UtxoCoinBuildResult<TxFee> {
         // lightwalletd has no fee estimation: an explicit request for it (`txfee: 0`) is refused.
         // An undeclared fee keeps the shared fixed default below, as the published ARRR entry relies
         // on (CRD ch.39 R39.11.1).
         #[cfg(not(target_arch = "wasm32"))]
-        if matches!(rpc_client, UtxoRpcClientEnum::LightWalletD(_)) && self.conf()["txfee"].as_u64() == Some(0) {
+        if matches!(rpc_client, UtxoRpcClientEnum::LightWalletD(_))
+            && self.conf()["txfee"].as_u64() == Some(0)
+            && !matches!(classify_tx_fee_conf(self.conf()), TxFeeConfClass::Zip317(_))
+        {
             return MmError::err(UtxoCoinBuildError::NoFixedFeeDeclared {
                 ticker: self.ticker().to_owned(),
             });
         }
-        let tx_fee = match classify_tx_fee_conf(self.conf()) {
+        let class = match classify_tx_fee_conf(self.conf()) {
+            // An absent `txfee` takes the builder's own default rate (the shared one unless a family overrides it).
+            TxFeeConfClass::Fixed(_) if self.conf()["txfee"].as_u64().is_none() => {
+                TxFeeConfClass::Fixed(self.default_fixed_tx_fee_per_kb())
+            },
+            class => class,
+        };
+        if self.requires_fixed_tx_fee() && matches!(class, TxFeeConfClass::Dynamic | TxFeeConfClass::Zip317(_)) {
+            return MmError::err(UtxoCoinBuildError::ShieldedCoinNeedsFixedFee {
+                ticker: self.ticker().to_owned(),
+            });
+        }
+        let tx_fee = match class {
             TxFeeConfClass::Fixed(fee) => TxFee::FixedPerKb(fee),
             TxFeeConfClass::WholeKbFixed(fee) => TxFee::FixedPerStartedKb(fee),
+            TxFeeConfClass::Zip317(legacy_rate_per_kb) => TxFee::Zip317 { legacy_rate_per_kb },
             TxFeeConfClass::Dynamic => {
                 let fee_method = match &rpc_client {
                     UtxoRpcClientEnum::Electrum(_) => EstimateFeeMethod::Standard,
@@ -731,6 +846,74 @@ pub trait UtxoCoinBuilderCommonOps {
         }
     }
 
+    /// The platform ticker of an instance of the QTUM family (a coin whose `protocol.type` is `QTUM` or `QRC20`):
+    /// QTUM's own ticker, a token's `protocol.protocol_data.platform`. Such an instance takes its Electrum client from
+    /// the registry of shared clients (CRD ch.38 D38.6.4Q.1 status note); every other coin has `None` and builds its
+    /// own.
+    fn shared_electrum_platform(&self) -> Option<&str> { None }
+
+    /// The swap-evidence policy of the coin being built (CRD ch.51 R100): over the Electrum server list, or
+    /// [`SwapEvidencePolicy::OwnDaemon`] for the native mode. A `swap_evidence_node` outside the list is refused;
+    /// in the native mode only the daemon's own address is accepted, and it is redundant.
+    fn swap_evidence_policy(&self) -> UtxoCoinBuildResult<SwapEvidencePolicy> {
+        let params = self.activation_params();
+        let field = params.swap_evidence_node.as_deref();
+        match &params.mode {
+            UtxoRpcMode::Native => {
+                let Some(field) = field else {
+                    return Ok(SwapEvidencePolicy::OwnDaemon);
+                };
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Ok(native) = self.native_client() {
+                    if crate::swap_evidence::node_matches(field, &native.uri) {
+                        common::log::info!(
+                            "{}: swap_evidence_node is the native daemon, which is trusted anyway; the field is redundant",
+                            self.ticker()
+                        );
+                        return Ok(SwapEvidencePolicy::OwnDaemon);
+                    }
+                }
+                MmError::err(UtxoCoinBuildError::SwapEvidenceNodeNotInList(
+                    SwapEvidenceNodeNotInList {
+                        ticker: self.ticker().to_owned(),
+                        node: crate::swap_evidence::node_name(field),
+                    },
+                ))
+            },
+            UtxoRpcMode::Electrum { servers, .. } => {
+                let urls: Vec<String> = servers.iter().map(|server| server.url.clone()).collect();
+                let policy = swap_evidence_policy_from(self.ticker(), field, &urls)
+                    .map_err(|e| MmError::new(UtxoCoinBuildError::SwapEvidenceNodeNotInList(e)))?;
+                Ok(crate::swap_evidence::apply_single_host(
+                    self.ctx(),
+                    self.ticker(),
+                    policy,
+                    field,
+                    &urls,
+                ))
+            },
+        }
+    }
+
+    /// The recently-spent record of the instance being built, and whether it is the shared record of the QTUM family.
+    ///
+    /// An instance of the QTUM family takes the live record of its platform and `my_script_pubkey` from the registry
+    /// of the node's context, or starts it (CRD ch.38 D38.6.4Q.4 status note, items 1 and 2); every other coin gets a
+    /// private record bound to `my_script_pubkey`, as before. This touches the registry's map only, and no lock.
+    fn recently_spent_record(
+        &self,
+        my_script_pubkey: Bytes,
+    ) -> UtxoCoinBuildResult<(Arc<AsyncMutex<RecentlySpentOutPoints>>, bool)> {
+        let Some(platform) = self.shared_electrum_platform() else {
+            return Ok((
+                Arc::new(AsyncMutex::new(RecentlySpentOutPoints::new(my_script_pubkey))),
+                false,
+            ));
+        };
+        let coins_ctx = CoinsContext::from_ctx(self.ctx()).map_to_mm(UtxoCoinBuildError::Internal)?;
+        Ok((coins_ctx.spent_records.get_or_insert(platform, my_script_pubkey), true))
+    }
+
     async fn electrum_client(
         &self,
         args: ElectrumBuilderArgs,
@@ -738,6 +921,20 @@ pub trait UtxoCoinBuilderCommonOps {
         min_connected: Option<usize>,
         max_connected: Option<usize>,
     ) -> UtxoCoinBuildResult<ElectrumClient> {
+        if let Some(platform) = self.shared_electrum_platform() {
+            return build_or_reuse_electrum_client(
+                self.ctx(),
+                self.ticker(),
+                platform,
+                self.conf(),
+                args,
+                servers,
+                min_connected,
+                max_connected,
+                self.activation_params().swap_evidence_node.as_deref(),
+            )
+            .await;
+        }
         build_electrum_client(
             self.ctx(),
             self.ticker(),
@@ -902,9 +1099,208 @@ fn read_native_mode_conf(
     Ok((rpc_port, rpc_user.clone(), rpc_password.clone()))
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod swap_evidence_tests {
+    use super::*;
+    use crate::swap_evidence::SwapEvidencePolicy;
+    use crate::utxo::utxo_builder::UtxoArcBuilder;
+    use crate::UtxoActivationParams;
+    use mm2_core::mm_ctx::MmCtxBuilder;
+    use serde_json::json;
+
+    fn params(mode: Json, field: Option<&str>) -> UtxoActivationParams {
+        let mut params = json!({ "mode": mode });
+        if let Some(field) = field {
+            params["swap_evidence_node"] = json!(field);
+        }
+        serde_json::from_value(params).unwrap()
+    }
+
+    fn electrum(servers: &[&str]) -> Json {
+        let servers: Vec<Json> = servers.iter().map(|url| json!({ "url": url })).collect();
+        json!({ "rpc": "Electrum", "rpc_data": { "servers": servers } })
+    }
+
+    fn policy_of(params: &UtxoActivationParams) -> Result<SwapEvidencePolicy, UtxoCoinBuildError> {
+        policy_in(&MmCtxBuilder::new().into_mm_arc(), params)
+    }
+
+    fn strict_ctx() -> mm2_core::mm_ctx::MmArc {
+        MmCtxBuilder::new()
+            .with_conf(json!({ "swap_evidence_allow_single_host": false }))
+            .into_mm_arc()
+    }
+
+    /// The admission rule of R100 item 4, as `MmCoin::swap_evidence_refusal` applies it to a stored policy.
+    fn refused(policy: &SwapEvidencePolicy) -> bool { matches!(policy, SwapEvidencePolicy::Insufficient { .. }) }
+
+    fn policy_in(
+        ctx: &mm2_core::mm_ctx::MmArc,
+        params: &UtxoActivationParams,
+    ) -> Result<SwapEvidencePolicy, UtxoCoinBuildError> {
+        let conf = json!({ "coin": "TST" });
+        let builder = UtxoArcBuilder::new(
+            &ctx,
+            "TST",
+            &conf,
+            params,
+            crate::PrivKeyBuildPolicy::IguanaPrivKey(keys::Secret::from([1u8; 32].as_slice())),
+            |arc| arc,
+        );
+        builder.swap_evidence_policy().map_err(|e| e.into_inner())
+    }
+
+    /// The single-host switch end to end through the builder: one server (or two ports of one host) is relaxed to
+    /// `Trusted` on the first entry and admitted; two hosts stay strict; the switch off refuses at admission; the
+    /// outcome is recorded for the activation response.
+    #[test]
+    fn one_configured_host_is_relaxed_and_admitted_by_default() {
+        let ctx = MmCtxBuilder::new().into_mm_arc();
+        let one = params(electrum(&["a.example:50002"]), None);
+        let policy = policy_in(&ctx, &one).unwrap();
+        assert_eq!(policy, SwapEvidencePolicy::Trusted {
+            node: "a.example:50002".to_owned()
+        });
+        assert!(!refused(&policy));
+        assert!(crate::swap_evidence::single_host_relaxed(&ctx, "TST"));
+        let ports = params(electrum(&["a.example:50001", "A.example:50002"]), None);
+        assert_eq!(policy_in(&ctx, &ports).unwrap(), SwapEvidencePolicy::Trusted {
+            node: "a.example:50001".to_owned()
+        });
+        let two = params(electrum(&["a.example:50002", "b.example:50002"]), None);
+        let policy = policy_in(&ctx, &two).unwrap();
+        assert!(matches!(policy, SwapEvidencePolicy::TwoNodes { .. }));
+        assert!(!crate::swap_evidence::single_host_relaxed(&ctx, "TST"));
+        let strict = strict_ctx();
+        let one_strict = policy_in(&strict, &one).unwrap();
+        assert!(refused(&one_strict));
+        assert!(!crate::swap_evidence::single_host_relaxed(&strict, "TST"));
+        // a field naming the entry is the same policy and is not counted as relaxed
+        let field = params(electrum(&["a.example:50002"]), Some("a.example:50002"));
+        assert_eq!(policy_in(&ctx, &field).unwrap(), policy_in(&ctx, &one).unwrap());
+    }
+
+    /// CRD ch.51 R100 and the decisions of 2026-11-22: Electrum one host, two hosts, two ports of one host, the
+    /// field set, a field outside the list, and the native mode.
+    #[test]
+    fn the_utxo_policy_per_mode_and_field() {
+        // the switch off: one host stays Insufficient (the behavior before the switch)
+        let strict = strict_ctx();
+        let one = params(electrum(&["a.example:50002"]), None);
+        assert_eq!(policy_in(&strict, &one).unwrap(), SwapEvidencePolicy::Insufficient {
+            hosts: 1
+        });
+        assert!(refused(&policy_in(&strict, &one).unwrap()));
+        let two = params(electrum(&["a.example:50002", "b.example:50002"]), None);
+        assert!(matches!(policy_of(&two).unwrap(), SwapEvidencePolicy::TwoNodes { hosts } if hosts.len() == 2));
+        let ports = params(electrum(&["a.example:50001", "A.example:50002"]), None);
+        assert_eq!(policy_in(&strict, &ports).unwrap(), SwapEvidencePolicy::Insufficient {
+            hosts: 1
+        });
+        let field = params(electrum(&["a.example:50002"]), Some("a.example:50002"));
+        assert_eq!(policy_of(&field).unwrap(), SwapEvidencePolicy::Trusted {
+            node: "a.example:50002".to_owned()
+        });
+        let outside = params(electrum(&["a.example:50002"]), Some("z.example"));
+        match policy_of(&outside).unwrap_err() {
+            UtxoCoinBuildError::SwapEvidenceNodeNotInList(e) => {
+                assert_eq!((e.ticker.as_str(), e.node.as_str()), ("TST", "z.example"))
+            },
+            other => panic!("{other:?}"),
+        }
+        // the native mode is the operator's own daemon; a field naming something else is refused
+        let native = params(json!({ "rpc": "Native" }), None);
+        assert_eq!(policy_of(&native).unwrap(), SwapEvidencePolicy::OwnDaemon);
+        let native_field = params(json!({ "rpc": "Native" }), Some("z.example:1"));
+        assert!(matches!(
+            policy_of(&native_field).unwrap_err(),
+            UtxoCoinBuildError::SwapEvidenceNodeNotInList(_)
+        ));
+        // a field with a credential is named host[:port] only, also in the native mode
+        let credential = params(
+            json!({ "rpc": "Native" }),
+            Some("http://user:secret@evil.example:1/v3/KEY?y=1"),
+        );
+        match policy_of(&credential).unwrap_err() {
+            UtxoCoinBuildError::SwapEvidenceNodeNotInList(e) => {
+                assert_eq!(e.node, "evil.example:1", "the node is not host[:port]");
+                let text = e.to_string();
+                assert!(!text.contains("secret"), "the text carries the userinfo");
+                assert!(!text.contains("KEY"), "the text carries the path");
+                assert!(!text.contains("y=1"), "the text carries the query");
+            },
+            _ => panic!("the error is not SwapEvidenceNodeNotInList"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The ZIP 317 selection reaches the classification: the NU7 version 5 entry is selected whatever its
+    /// `txfee` says, every other entry keeps its `txfee` class.
+    #[test]
+    fn test_classify_tx_fee_conf_zip317_selection() {
+        use serde_json::json;
+        let v5 = |branch: &str, txfee: serde_json::Value| json!({"overwintered": 1, "txversion": 5, "consensus_branch_id": branch, "txfee": txfee});
+        assert_eq!(
+            classify_tx_fee_conf(&v5("0x77190ad9", json!(70000))),
+            TxFeeConfClass::Zip317(70000)
+        );
+        assert_eq!(
+            classify_tx_fee_conf(&v5("77190ad9", json!(70000))),
+            TxFeeConfClass::Zip317(70000)
+        );
+        assert_eq!(
+            classify_tx_fee_conf(&v5("0x77190ad9", json!(0))),
+            TxFeeConfClass::Zip317(1000)
+        );
+        assert_eq!(
+            classify_tx_fee_conf(&json!({"overwintered": 1, "txversion": 5, "consensus_branch_id": "0x77190ad9"})),
+            TxFeeConfClass::Zip317(1000)
+        );
+        // A whole-kilobyte `txfee` keeps its value as the legacy rate.
+        assert_eq!(
+            classify_tx_fee_conf(
+                &json!({"overwintered": 1, "txversion": 5, "consensus_branch_id": "0x77190ad9",
+                                         "txfee": 300, "dingo_fee": true})
+            ),
+            TxFeeConfClass::Zip317(300)
+        );
+        // An unknown version 5 branch id falls back to per kilobyte.
+        assert_eq!(
+            classify_tx_fee_conf(&v5("0x12345678", json!(70000))),
+            TxFeeConfClass::Fixed(70000)
+        );
+        // ZEC version 4, FLUX (Sapling id, version 4), ZER/BTCZ/KMD style entries.
+        let v4 = |branch: &str, txfee: u64| json!({"overwintered": 1, "txversion": 4, "consensus_branch_id": branch, "txfee": txfee});
+        assert_eq!(
+            classify_tx_fee_conf(&v4("0x37a5165b", 70000)),
+            TxFeeConfClass::Fixed(70000)
+        );
+        assert_eq!(
+            classify_tx_fee_conf(&v4("0x76b809bb", 10000)),
+            TxFeeConfClass::Fixed(10000)
+        );
+        assert_eq!(
+            classify_tx_fee_conf(&v4("0x77190ad9", 10000)),
+            TxFeeConfClass::Fixed(10000)
+        );
+        assert_eq!(
+            classify_tx_fee_conf(&json!({"overwintered": 1, "txversion": 4, "txfee": 10000, "dingo_fee": true})),
+            TxFeeConfClass::WholeKbFixed(10000)
+        );
+        assert_eq!(
+            classify_tx_fee_conf(&json!({"txfee": 1000})),
+            TxFeeConfClass::Fixed(1000)
+        );
+        // A non-overwintered entry with version 5 is unchanged.
+        assert_eq!(
+            classify_tx_fee_conf(&json!({"txversion": 5, "consensus_branch_id": "0x77190ad9", "txfee": 1000})),
+            TxFeeConfClass::Fixed(1000)
+        );
+    }
 
     /// CRD ch.38 R38.6.6a: the classification table.
     #[test]

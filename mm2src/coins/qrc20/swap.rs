@@ -1,9 +1,10 @@
 use super::history::TransferHistoryBuilder;
 use super::*;
+use common::log::debug;
 use script_pubkey::{extract_contract_addr_from_script, extract_contract_call_from_script, is_contract_call};
 
 /// `erc20Payment` call details consist of values obtained from [`TransactionOutput::script_pubkey`] and [`TxReceipt::logs`].
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Erc20PaymentDetails {
     pub output_index: u64,
     pub swap_id: Vec<u8>,
@@ -16,6 +17,17 @@ pub struct Erc20PaymentDetails {
     pub timelock: U256,
     /// Contract call bytes extracted from [`TransactionOutput::script_pubkey`] using `extract_contract_call_from_script`.
     pub contract_call_bytes: Vec<u8>,
+}
+
+/// What the read of a payment before its claim rests on (CRD ch.51 §51.6G R100).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClaimCheck {
+    /// The claim reveals a secret nobody has seen yet, so it rests on the counterparty's payment state: two servers
+    /// must agree on it, or the trusted server shows it.
+    AgreedPaymentState,
+    /// The secret is already public and proven by its hash: the claim needs no agreeing read, and an undetermined read
+    /// does not hold it back.
+    SecretAlreadyProven,
 }
 
 /// `receiverSpend` call details consist of values obtained from [`TransactionOutput::script_pubkey`].
@@ -62,17 +74,36 @@ impl Qrc20Coin {
         self.send_contract_calls(outputs).await
     }
 
+    /// Claims the payment `payment_tx` with `secret`. `check` says what the read of the payment before the claim
+    /// rests on (CRD ch.51 §51.6G R100).
     pub async fn spend_hash_time_locked_payment(
         &self,
         payment_tx: UtxoTx,
         swap_contract_address: H160,
         secret: Vec<u8>,
+        check: ClaimCheck,
     ) -> Result<TransactionEnum, TransactionErr> {
+        let agreed = match check {
+            ClaimCheck::AgreedPaymentState => self.agreed_swap_reads(),
+            ClaimCheck::SecretAlreadyProven => None,
+        };
+        let (details, status) = match agreed {
+            Some((policy, client)) => try_tx_s!(
+                self.agreed_payment_of_tx(&policy, &client, &payment_tx, &swap_contract_address)
+                    .await
+            ),
+            None => {
+                let details = try_tx_s!(self.erc20_payment_details_from_tx(&payment_tx).await);
+                let status = try_tx_s!(
+                    self.payment_status(&swap_contract_address, details.swap_id.clone())
+                        .await
+                );
+                (details, status)
+            },
+        };
         let Erc20PaymentDetails {
             swap_id, value, sender, ..
-        } = try_tx_s!(self.erc20_payment_details_from_tx(&payment_tx).await);
-
-        let status = try_tx_s!(self.payment_status(&swap_contract_address, swap_id.clone()).await);
+        } = details;
         if status != eth::PAYMENT_STATE_SENT.into() {
             return TX_PLAIN_ERR!("Payment state is not PAYMENT_STATE_SENT, got {}", status);
         }
@@ -87,15 +118,28 @@ impl Qrc20Coin {
         swap_contract_address: H160,
         payment_tx: UtxoTx,
     ) -> Result<TransactionEnum, TransactionErr> {
+        // CRD ch.51 §51.6G R100: a refund rests on the payment being not spent, which two servers must agree on.
+        let (details, status) = match self.agreed_swap_reads() {
+            Some((policy, client)) => try_tx_s!(
+                self.agreed_payment_of_tx(&policy, &client, &payment_tx, &swap_contract_address)
+                    .await
+            ),
+            None => {
+                let details = try_tx_s!(self.erc20_payment_details_from_tx(&payment_tx).await);
+                let status = try_tx_s!(
+                    self.payment_status(&swap_contract_address, details.swap_id.clone())
+                        .await
+                );
+                (details, status)
+            },
+        };
         let Erc20PaymentDetails {
             swap_id,
             value,
             receiver,
             secret_hash,
             ..
-        } = try_tx_s!(self.erc20_payment_details_from_tx(&payment_tx).await);
-
-        let status = try_tx_s!(self.payment_status(&swap_contract_address, swap_id.clone()).await);
+        } = details;
         if status != eth::PAYMENT_STATE_SENT.into() {
             return TX_PLAIN_ERR!("Payment state is not PAYMENT_STATE_SENT, got {}", status);
         }
@@ -105,6 +149,9 @@ impl Qrc20Coin {
         self.send_contract_calls(vec![refund_output]).await
     }
 
+    /// Validates the counterparty's payment `payment_tx`. `wait_until` (UNIX seconds) bounds the retries of the
+    /// payment read under an adopted swap-evidence policy (CRD ch.51 §51.6G R100); the read is made at least once.
+    #[allow(clippy::too_many_arguments)]
     pub async fn validate_payment(
         &self,
         payment_tx: UtxoTx,
@@ -113,15 +160,40 @@ impl Qrc20Coin {
         secret_hash: Vec<u8>,
         amount: BigDecimal,
         expected_swap_contract_address: H160,
+        wait_until: u64,
     ) -> Result<(), String> {
         let expected_swap_id = qrc20_swap_id(time_lock, &secret_hash);
-        let status = try_s!(
-            self.payment_status(&expected_swap_contract_address, expected_swap_id.clone())
-                .await
-        );
-        if status != eth::PAYMENT_STATE_SENT.into() {
-            return ERR!("Payment state is not PAYMENT_STATE_SENT, got {}", status);
-        }
+        // CRD ch.51 §51.6G R100: the payment's state and its receipt are what two servers agree on, or what the
+        // trusted server shows. An undetermined read is an error, never "valid".
+        let agreed_details = match self.agreed_swap_reads() {
+            Some((policy, client)) => {
+                let read = try_s!(
+                    self.agreed_payment_read(
+                        &policy,
+                        &client,
+                        &payment_tx,
+                        &expected_swap_contract_address,
+                        &expected_swap_id,
+                        wait_until,
+                    )
+                    .await
+                );
+                if read.state != eth::PAYMENT_STATE_SENT.into() {
+                    return ERR!("Payment state is not PAYMENT_STATE_SENT, got {}", read.state);
+                }
+                Some(read.details)
+            },
+            None => {
+                let status = try_s!(
+                    self.payment_status(&expected_swap_contract_address, expected_swap_id.clone())
+                        .await
+                );
+                if status != eth::PAYMENT_STATE_SENT.into() {
+                    return ERR!("Payment state is not PAYMENT_STATE_SENT, got {}", status);
+                }
+                None
+            },
+        };
 
         let expected_call_bytes = {
             let expected_value = try_s!(wei_from_big_decimal(&amount, self.utxo.decimals));
@@ -136,7 +208,10 @@ impl Qrc20Coin {
             ))
         };
 
-        let erc20_payment = try_s!(self.erc20_payment_details_from_tx(&payment_tx).await);
+        let erc20_payment = match agreed_details {
+            Some(details) => try_s!(details),
+            None => try_s!(self.erc20_payment_details_from_tx(&payment_tx).await),
+        };
         // CRD ch.51 R72A: the `secret_hash` slot of the payment is compared with the value derived from the shared one.
         eth::check_payment_secret_hash_arg(&Token::FixedBytes(erc20_payment.secret_hash.clone()), &secret_hash)?;
         if erc20_payment.contract_call_bytes != expected_call_bytes {
@@ -227,13 +302,35 @@ impl Qrc20Coin {
         tx: UtxoTx,
         search_from_block: u64,
     ) -> Result<Option<FoundSwapTxSpend>, String> {
+        // CRD ch.51 §51.6G R100: under an adopted swap-evidence policy the decision is read from single servers, each
+        // at its own tip; "not spent" then needs two agreeing servers, or the trusted one.
+        if let Some((policy, client)) = self.agreed_swap_reads() {
+            let expected_swap_id = qrc20_swap_id(time_lock, &secret_hash);
+            let secret_hash = try_s!(eth::contract_secret_hash(&secret_hash));
+            return self
+                .agreed_swap_tx_spend(
+                    &policy,
+                    &client,
+                    &tx,
+                    Some(&expected_swap_id),
+                    &secret_hash,
+                    search_from_block,
+                )
+                .await;
+        }
         let tx_hash = tx.hash().reversed().into();
         let verbose_tx = try_s!(self.utxo.rpc_client.get_verbose_transaction(&tx_hash).compat().await);
         if verbose_tx.confirmations < 1 {
             return ERR!("'erc20Payment' was not confirmed yet. Please wait for at least one confirmation");
         }
 
-        let Erc20PaymentDetails { swap_id, receiver, .. } = try_s!(self.erc20_payment_details_from_tx(&tx).await);
+        let Erc20PaymentDetails {
+            swap_id,
+            receiver,
+            sender,
+            swap_contract_address,
+            ..
+        } = try_s!(self.erc20_payment_details_from_tx(&tx).await);
         let expected_swap_id = qrc20_swap_id(time_lock, &secret_hash);
         if expected_swap_id != swap_id {
             return ERR!("Unexpected swap_id {}", hex::encode(swap_id));
@@ -243,20 +340,29 @@ impl Qrc20Coin {
 
         // First try to find a 'receiverSpend' contract call.
         let spend_txs = try_s!(self.receiver_spend_transactions(receiver, search_from_block).await);
-        let found = spend_txs
-            .into_iter()
-            .find(|tx| find_receiver_spend_with_swap_id_and_secret_hash(tx, &expected_swap_id, &secret_hash).is_some());
+        let expected_spend = ExpectedSwapEvent::ReceiverSpent {
+            secret_hash: &secret_hash,
+        };
+        let found = try_s!(
+            self.find_bound_swap_event_tx(spend_txs, &expected_spend, &expected_swap_id, &swap_contract_address)
+                .await
+        );
         if let Some(spent_tx) = found {
             return Ok(Some(FoundSwapTxSpend::Spent(TransactionEnum::UtxoTx(spent_tx))));
         }
 
-        // Else try to find a 'senderRefund' contract call.
-        let my_address = try_s!(self.utxo.derivation_method.iguana_or_err()).clone();
-        let sender = try_s!(qtum::contract_addr_from_utxo_addr(my_address));
+        // Else try to find a 'senderRefund' contract call. CRD ch.51 §51.6E R89: the refund returns the tokens to the
+        // payment's sender, so the candidates come from the sender's history, whoever of the two sides the node is.
         let refund_txs = try_s!(self.sender_refund_transactions(sender, search_from_block).await);
-        let found = refund_txs.into_iter().find(|tx| {
-            find_swap_contract_call_with_swap_id(MutContractCallType::SenderRefund, tx, &expected_swap_id).is_some()
-        });
+        let found = try_s!(
+            self.find_bound_swap_event_tx(
+                refund_txs,
+                &ExpectedSwapEvent::SenderRefunded,
+                &expected_swap_id,
+                &swap_contract_address
+            )
+            .await
+        );
         if let Some(refunded_tx) = found {
             return Ok(Some(FoundSwapTxSpend::Refunded(TransactionEnum::UtxoTx(refunded_tx))));
         }
@@ -270,6 +376,12 @@ impl Qrc20Coin {
         swap_id: Vec<u8>,
         search_from_block: u64,
     ) -> Result<Option<TransactionEnum>, String> {
+        // CRD ch.51 §51.6G R100: "not sent" and "sent" are what two servers agree on, or what the trusted one shows.
+        if let Some((policy, client)) = self.agreed_swap_reads() {
+            return self
+                .agreed_payment_sent(&policy, &client, &swap_contract_address, &swap_id, search_from_block)
+                .await;
+        }
         let status = try_s!(self.payment_status(&swap_contract_address, swap_id.clone()).await);
         if status == eth::PAYMENT_STATE_UNINITIALIZED.into() {
             return Ok(None);
@@ -282,7 +394,16 @@ impl Qrc20Coin {
             .into_iter()
             .find(|tx| find_swap_contract_call_with_swap_id(MutContractCallType::Erc20Payment, tx, &swap_id).is_some())
             .map(TransactionEnum::UtxoTx);
-        Ok(found)
+        match found {
+            Some(tx) => Ok(Some(tx)),
+            // CRD ch.39 R39.11.5A.7, D39.11.5A.1 (a): this point is reached only with a contract state other
+            // than `Uninitialized` (checked above), so a history without the payment contradicts the state.
+            None => ERR!(
+                "Undetermined whether the payment was sent: the swap contract reports a payment for this swap, \
+                 but no payment transaction was found in the token history from block {}",
+                search_from_block
+            ),
+        }
     }
 
     pub fn extract_secret_impl(&self, secret_hash: &[u8], spend_tx: &[u8]) -> Result<Vec<u8>, String> {
@@ -324,23 +445,34 @@ impl Qrc20Coin {
         wait_until: u64,
         from_block: u64,
     ) -> Result<TransactionEnum, String> {
+        // CRD ch.51 §51.6G R100: a claim that carries the swap's secret is taken from one server; nothing else ends
+        // the wait.
+        if let Some((policy, client)) = self.agreed_swap_reads() {
+            return self
+                .wait_for_agreed_payment_spend(&policy, &client, &tx, wait_until, from_block)
+                .await;
+        }
         let Erc20PaymentDetails {
             swap_id,
             receiver,
             secret_hash,
+            swap_contract_address,
             ..
         } = try_s!(self.erc20_payment_details_from_tx(&tx).await);
 
         loop {
             // Try to find a 'receiverSpend' contract call.
             let spend_txs = try_s!(self.receiver_spend_transactions(receiver, from_block).await);
-            let found = spend_txs
-                .into_iter()
-                .find(|tx| find_receiver_spend_with_swap_id_and_secret_hash(tx, &swap_id, &secret_hash).is_some())
-                .map(TransactionEnum::UtxoTx);
+            let expected_spend = ExpectedSwapEvent::ReceiverSpent {
+                secret_hash: &secret_hash,
+            };
+            let found = try_s!(
+                self.find_bound_swap_event_tx(spend_txs, &expected_spend, &swap_id, &swap_contract_address)
+                    .await
+            );
 
             if let Some(spent_tx) = found {
-                return Ok(spent_tx);
+                return Ok(TransactionEnum::UtxoTx(spent_tx));
             }
 
             if now_ms() / 1000 > wait_until {
@@ -373,32 +505,23 @@ impl Qrc20Coin {
                 .compat()
                 .await
         );
-        let receipts = try_s!(self.utxo.rpc_client.get_transaction_receipts(&tx_hash).compat().await);
-
-        for receipt in receipts {
-            let output = try_s!(qtum_tx
-                .outputs
-                .get(receipt.output_index as usize)
-                .ok_or(ERRL!("TxReceipt::output_index out of bounds")));
-            let script_pubkey: Script = output.script_pubkey.clone().into();
-            if !is_contract_call(&script_pubkey) {
-                continue;
-            }
-
-            let contract_call_bytes = try_s!(extract_contract_call_from_script(&script_pubkey));
-
-            let call_type = try_s!(MutContractCallType::from_script_pubkey(&contract_call_bytes));
-            match call_type {
-                Some(MutContractCallType::Erc20Payment)
-                | Some(MutContractCallType::ReceiverSpend)
-                | Some(MutContractCallType::SenderRefund) => (),
-                _ => continue, // skip not etomic swap contract calls
-            }
-
-            try_s!(check_if_contract_call_completed(&receipt));
+        // CRD ch.51 §51.6G R100: the one polled server ended the wait; the decision is then what two servers agree
+        // on, or what the trusted server shows.
+        if let Some((policy, client)) = self.agreed_swap_reads() {
+            return self
+                .agreed_confirmation(
+                    &policy,
+                    &client,
+                    &qtum_tx,
+                    confirmations,
+                    requires_nota,
+                    wait_until,
+                    check_every,
+                )
+                .await;
         }
-
-        Ok(())
+        let receipts = try_s!(self.utxo.rpc_client.get_transaction_receipts(&tx_hash).compat().await);
+        swap_calls_completed(&qtum_tx, &receipts)
     }
 
     /// Generate `ContractCallOutput` outputs required to send a swap payment.
@@ -656,6 +779,17 @@ impl Qrc20Coin {
     async fn erc20_payment_details_from_tx(&self, qtum_tx: &UtxoTx) -> Result<Erc20PaymentDetails, String> {
         let tx_hash: H256Json = qtum_tx.hash().reversed().into();
         let receipts = try_s!(self.utxo.rpc_client.get_transaction_receipts(&tx_hash).compat().await);
+        self.erc20_payment_details_from_receipts(qtum_tx, receipts)
+    }
+
+    /// The `erc20Payment` call details of `qtum_tx` with the `receipts` a node returned for it.
+    /// Note returns an error if the contract call was excepted.
+    pub(super) fn erc20_payment_details_from_receipts(
+        &self,
+        qtum_tx: &UtxoTx,
+        receipts: Vec<TxReceipt>,
+    ) -> Result<Erc20PaymentDetails, String> {
+        let tx_hash: H256Json = qtum_tx.hash().reversed().into();
 
         for receipt in receipts {
             let output = try_s!(qtum_tx
@@ -828,6 +962,65 @@ impl Qrc20Coin {
         }
         Ok(txs)
     }
+
+    /// The first candidate transaction that is the spend (refund) of the swap `swap_id`: its matched call is bound to
+    /// its own receipt by [`bound_swap_event_output`] (CRD ch.51 §51.6E R89). A candidate that fails is skipped.
+    async fn find_bound_swap_event_tx(
+        &self,
+        candidates: Vec<UtxoTx>,
+        expected: &ExpectedSwapEvent<'_>,
+        swap_id: &[u8],
+        swap_contract: &H160,
+    ) -> Result<Option<UtxoTx>, String> {
+        for candidate in candidates {
+            let tx_hash: H256Json = candidate.hash().reversed().into();
+            // The node is asked for the receipts only of a transaction that holds the swap's call.
+            if !holds_swap_call(&candidate, expected, swap_id) {
+                debug!(
+                    "Skip the tx {:?} as {}: no '{}' call of the swap in the transaction",
+                    tx_hash,
+                    expected.name(),
+                    expected.name()
+                );
+                continue;
+            }
+            let receipts = try_s!(self.utxo.rpc_client.get_transaction_receipts(&tx_hash).compat().await);
+            match bound_swap_event_output(&candidate, &receipts, expected, swap_id, swap_contract) {
+                Ok(_) => return Ok(Some(candidate)),
+                Err(reason) => debug!("Skip the tx {:?} as {}: {}", tx_hash, expected.name(), reason),
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Whether every swap contract call of `qtum_tx` (`erc20Payment`, `receiverSpend`, `senderRefund`) that `receipts`
+/// cover completed.
+pub(super) fn swap_calls_completed(qtum_tx: &UtxoTx, receipts: &[TxReceipt]) -> Result<(), String> {
+    for receipt in receipts {
+        let output = try_s!(qtum_tx
+            .outputs
+            .get(receipt.output_index as usize)
+            .ok_or(ERRL!("TxReceipt::output_index out of bounds")));
+        let script_pubkey: Script = output.script_pubkey.clone().into();
+        if !is_contract_call(&script_pubkey) {
+            continue;
+        }
+
+        let contract_call_bytes = try_s!(extract_contract_call_from_script(&script_pubkey));
+
+        let call_type = try_s!(MutContractCallType::from_script_pubkey(&contract_call_bytes));
+        match call_type {
+            Some(MutContractCallType::Erc20Payment)
+            | Some(MutContractCallType::ReceiverSpend)
+            | Some(MutContractCallType::SenderRefund) => (),
+            _ => continue, // skip not etomic swap contract calls
+        }
+
+        try_s!(check_if_contract_call_completed(receipt));
+    }
+
+    Ok(())
 }
 
 /// Get `Transfer` events details from [`TxReceipt::logs`].
@@ -941,42 +1134,161 @@ pub fn receiver_spend_call_details_from_script_pubkey(script_pubkey: &Script) ->
     })
 }
 
-fn find_receiver_spend_with_swap_id_and_secret_hash(
-    tx: &UtxoTx,
-    expected_swap_id: &[u8],
-    expected_secret_hash: &[u8],
-) -> Option<usize> {
-    for (output_idx, output) in tx.outputs.iter().enumerate() {
-        let script_pubkey: Script = output.script_pubkey.clone().into();
-        let ReceiverSpendDetails { swap_id, secret, .. } =
-            match receiver_spend_call_details_from_script_pubkey(&script_pubkey) {
-                Ok(details) => details,
-                Err(_) => {
-                    // try to obtain the details from the next output
-                    continue;
-                },
-            };
-
-        if swap_id != expected_swap_id {
-            continue;
-        }
-
-        let secret_hash = &*dhash160(&secret);
-        if secret_hash != expected_secret_hash {
-            warn!(
-                "invalid 'dhash160(secret)' {:?}, expected {:?}",
-                secret_hash, expected_secret_hash
-            );
-            continue;
-        }
-
-        return Some(output_idx);
-    }
-
-    None
+/// The swap event a spend or a refund candidate has to carry, with what the matched call has to carry.
+pub(super) enum ExpectedSwapEvent<'a> {
+    /// A `receiverSpend` call whose secret hashes to `secret_hash`; the event is `ReceiverSpent`.
+    ReceiverSpent { secret_hash: &'a [u8] },
+    /// A `senderRefund` call; the event is `SenderRefunded`.
+    SenderRefunded,
 }
 
-fn find_swap_contract_call_with_swap_id(
+impl ExpectedSwapEvent<'_> {
+    pub(super) fn topic(&self) -> &'static str {
+        match self {
+            ExpectedSwapEvent::ReceiverSpent { .. } => QRC20_RECEIVER_SPENT_TOPIC,
+            ExpectedSwapEvent::SenderRefunded => QRC20_SENDER_REFUNDED_TOPIC,
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        match self {
+            ExpectedSwapEvent::ReceiverSpent { .. } => "receiverSpend",
+            ExpectedSwapEvent::SenderRefunded => "senderRefund",
+        }
+    }
+
+    /// The swap id of the call in `script_pubkey` when it is the expected call with the expected secret hash.
+    fn call_swap_id(&self, script_pubkey: &Script) -> Result<Vec<u8>, String> {
+        match self {
+            ExpectedSwapEvent::ReceiverSpent { secret_hash } => {
+                let ReceiverSpendDetails { swap_id, secret, .. } =
+                    receiver_spend_call_details_from_script_pubkey(script_pubkey)?;
+                let actual_secret_hash = &*dhash160(&secret);
+                if actual_secret_hash != *secret_hash {
+                    return ERR!(
+                        "invalid 'dhash160(secret)' {:?}, expected {:?}",
+                        actual_secret_hash,
+                        secret_hash
+                    );
+                }
+                Ok(swap_id)
+            },
+            ExpectedSwapEvent::SenderRefunded => {
+                if !is_contract_call(script_pubkey) {
+                    return ERR!("Expected 'senderRefund' contract call");
+                }
+                let contract_call_bytes = try_s!(extract_contract_call_from_script(script_pubkey));
+                match try_s!(MutContractCallType::from_script_pubkey(&contract_call_bytes)) {
+                    Some(MutContractCallType::SenderRefund) => (),
+                    _ => return ERR!("Expected 'senderRefund' contract call"),
+                }
+                let function = try_s!(eth::SWAP_CONTRACT.function("senderRefund"));
+                let decoded = try_s!(function.decode_input(&contract_call_bytes[4..]));
+                match decoded.into_iter().next() {
+                    Some(Token::FixedBytes(id)) => Ok(id),
+                    Some(token) => ERR!("'swap_id' arg is invalid, found {:?}", token),
+                    None => ERR!("Couldn't find 'swap_id' in senderRefund call"),
+                }
+            },
+        }
+    }
+}
+
+/// Whether `log` is the swap event of `expected`, emitted by `swap_contract` for the swap `swap_id`. The data of
+/// both events starts with the swap id.
+fn is_bound_swap_event_log(
+    expected: &ExpectedSwapEvent<'_>,
+    swap_id: &[u8],
+    swap_contract: &H160,
+    log: &LogEntry,
+) -> bool {
+    if !is_swap_event_log(expected.topic(), log) {
+        return false;
+    }
+    if !matches!(log.parse_address(), Ok(emitter) if emitter == *swap_contract) {
+        return false;
+    }
+    let data = log.data.strip_prefix("0x").unwrap_or(&log.data);
+    matches!(hex::decode(data), Ok(data) if data.starts_with(swap_id))
+}
+
+/// Whether an output of `tx` is the call of `expected` for the swap `swap_id` (for a spend, with the expected secret
+/// hash). It reads the transaction only; [`bound_swap_event_output`] binds the call to its receipt.
+pub(super) fn holds_swap_call(tx: &UtxoTx, expected: &ExpectedSwapEvent<'_>, swap_id: &[u8]) -> bool {
+    tx.outputs.iter().any(|output| {
+        let script_pubkey: Script = output.script_pubkey.clone().into();
+        matches!(expected.call_swap_id(&script_pubkey), Ok(id) if id == swap_id)
+    })
+}
+
+/// The index of the first output of `tx` that is the call of `expected` for the swap `swap_id` and is bound to its own
+/// receipt (CRD ch.51 §51.6E R89): the call is made to `swap_contract`, the receipt of that very output is not
+/// excepted, and holds the event of `expected` emitted by `swap_contract`. The error lists why each output that holds
+/// the expected call was refused.
+pub(super) fn bound_swap_event_output(
+    tx: &UtxoTx,
+    receipts: &[TxReceipt],
+    expected: &ExpectedSwapEvent<'_>,
+    swap_id: &[u8],
+    swap_contract: &H160,
+) -> Result<usize, String> {
+    let mut reasons = Vec::new();
+    for (output_idx, output) in tx.outputs.iter().enumerate() {
+        let script_pubkey: Script = output.script_pubkey.clone().into();
+        match expected.call_swap_id(&script_pubkey) {
+            Ok(id) if id == swap_id => (),
+            // not the expected call of this swap
+            _ => continue,
+        }
+
+        let called_contract = match extract_contract_addr_from_script(&script_pubkey) {
+            Ok(addr) => addr,
+            Err(e) => {
+                reasons.push(format!("output {}: {}", output_idx, e));
+                continue;
+            },
+        };
+        if called_contract != *swap_contract {
+            reasons.push(format!(
+                "output {}: the call is made to {:#02x}, expected the swap contract {:#02x}",
+                output_idx, called_contract, swap_contract
+            ));
+            continue;
+        }
+
+        let receipt = match receipts.iter().find(|r| r.output_index == output_idx as u64) {
+            Some(receipt) => receipt,
+            None => {
+                reasons.push(format!("output {}: no receipt of the output", output_idx));
+                continue;
+            },
+        };
+        if let Err(e) = check_if_contract_call_completed(receipt) {
+            reasons.push(format!("output {}: {}", output_idx, e));
+            continue;
+        }
+        if !receipt
+            .log
+            .iter()
+            .any(|log| is_bound_swap_event_log(expected, swap_id, swap_contract, log))
+        {
+            reasons.push(format!(
+                "output {}: the receipt holds no event of the swap emitted by the swap contract",
+                output_idx
+            ));
+            continue;
+        }
+
+        return Ok(output_idx);
+    }
+
+    if reasons.is_empty() {
+        return ERR!("no '{}' call of the swap in the transaction", expected.name());
+    }
+    Err(reasons.join("; "))
+}
+
+pub(super) fn find_swap_contract_call_with_swap_id(
     expected_call_type: MutContractCallType,
     tx: &UtxoTx,
     expected_swap_id: &[u8],
@@ -1053,7 +1365,7 @@ fn check_if_contract_call_completed(receipt: &TxReceipt) -> Result<(), String> {
     }
 }
 
-fn is_swap_event_log(event_topic: &str, log: &LogEntry) -> bool {
+pub(super) fn is_swap_event_log(event_topic: &str, log: &LogEntry) -> bool {
     let mut topics = log.topics.iter();
     match topics.next() {
         // every swap event should have only one topic in log

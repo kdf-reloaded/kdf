@@ -186,9 +186,10 @@ jobs:
           # `scripted_node_ports` runs real EVM code against an in-process scripted
           # JSON-RPC node: deterministic, no binary, no network. Previously
           # unreachable from any cell (the `eth-utility` cell names five tests).
-          # See docs/plans/evm-test-infrastructure.md.
+          # See docs/plans/evm-test-infrastructure.md. The second path adds the bounded
+          # `eth_getLogs` window tests (CRD ch.17 T17.8.1 -- T17.8.7), which use the same node.
           - name: eth-scripted-node
-            cmd: "cargo test -p coins --lib eth::eth_tests::scripted_node_ports::"
+            cmd: "cargo test -p coins --lib -- eth::eth_tests::scripted_node_ports:: eth::eth_tests::search_for_swap_tx_spend_scripted::bounded_windows::"
           # The per-connection gossip send queue bound (CRD ch.28 §28.9B RQ1): the
           # vendored gossipsub crate's own tests for it, then the in-process
           # integration test with the production node. The vendored crate is
@@ -208,9 +209,14 @@ jobs:
           # that read 1 and 0.3 messages per second, takes about 15 minutes and is
           # `#[ignore]` (`t_mp8_relay_1_msg_per_s`, `t_mp8_relay_0_3_msg_per_s`).
           # The legacy maker-swap unit tests of `lp_swap::maker_swap` (the CRD ch.51 recovery
-          # rules R82 to R84 among them) also run in this cell.
+          # rules R82 to R84 among them) also run in this cell, and so do the clock-check tests
+          # (CRD ch.45 §45.6C, T45.23 to T45.31): stub time sources and a loopback socket, no
+          # real time server. The clock-check gate tests in `ordermatch_tests` run in the
+          # `ordermatch` cell. The loopback tests of the native RPC server (`rpc::server_tests::`,
+          # no outside network) run here too. The legacy taker-swap unit tests of
+          # `lp_swap::taker_swap` (mocked coins, no network) also run here.
           - name: maker-outbox
-            cmd: "cargo test -p mm2_main --lib -- maker_outbox:: t_mp8_harness lp_swap::maker_swap::"
+            cmd: "cargo test -p mm2_main --lib -- maker_outbox:: t_mp8_harness lp_swap::maker_swap:: lp_clock_check:: rpc::server_tests:: lp_swap::taker_swap::"
           # The bounds on a value received from a peer (CRD ch.28 R16a, T4a): the check itself,
           # its use by the node's decode sites in `mm2_p2p`, `coins` and `mm2_main`, and the
           # deepest message the node sends. The `ordermatch_tests` ones also run in the
@@ -222,13 +228,46 @@ jobs:
           # from the workspace, so it is run by manifest path (its own Cargo.lock).
           - name: bounded-close
             cmd: "cargo test --manifest-path vendor-patches/libp2p-yamux-0.44.0/Cargo.toml"
+          # The Noise crate on x25519-dalek 2 (RUSTSEC-2024-0344): the vendored crate's own
+          # tests, which include the RFC 7748 Diffie-Hellman vectors and the handshake round
+          # trip. The crate is excluded from the workspace, so it is run by manifest path
+          # (its own Cargo.lock).
+          - name: noise-dalek
+            cmd: "cargo test --manifest-path vendor-patches/libp2p-noise-0.43.0/Cargo.toml"
           # The withdraw, Qtum, Bitcoin Cash and SLP tests of `coins`, selected by a substring of
           # the test path. The tests of these paths that need a public server carry
           # `#[cfg_attr(not(feature = "live-network-tests"), ignore = "needs public servers")]`
           # (docs/UNIT_TESTS.md, "Tests that need public servers"), so without that feature this
-          # cell runs only the offline ones.
+          # cell runs only the offline ones. The path `siacoin::` adds the Sia tests of `coins`
+          # (all offline: pure checks and loopback walletd stubs).
           - name: withdraw-family
-            cmd: "cargo test -p coins --lib -- withdraw qtum bch slp"
+            cmd: "cargo test -p coins --lib -- withdraw qtum bch slp siacoin::"
+          # The Tendermint coin tests of `coins` (the swap-flow, priority-fee and WalletConnect signer
+          # tests included), selected by the `tendermint::` module path, and the tests of the
+          # postponed-family switches. They run against in-process loopback nodes: no public server,
+          # no environment variable, none is `#[ignore]`d.
+          - name: tendermint
+            cmd: "cargo test -p coins --lib -- tendermint:: lp_coins_ops::postponed_family_switch_tests"
+          # The Electrum connection-pool tests of `coins` (`utxo::rpc_clients::electrum_pool_tests`: server
+          # order, spread reads, tip checks, reconnects, the activation divergence rule) and the offline QRC20
+          # tests (`qrc20::`), selected by the path prefix `utxo::rpc_clients::electrum` (the modules
+          # `electrum_pool_tests`, `electrum_rpc_client`, `electrum_measure` and `electrum_pool`) and the module path
+          # `qrc20::`. No other cell selected them: the `withdraw-family` filter (`withdraw qtum bch slp`)
+          # matches neither path. They run against in-process loopback servers; the tests of these paths that
+          # need a public server carry the `live-network-tests` `cfg_attr(... ignore)` pattern
+          # (docs/UNIT_TESTS.md) and stay ignored here.
+          - name: electrum-qrc20
+            cmd: "cargo test -p coins --lib -- utxo::rpc_clients::electrum qrc20::"
+          # The node tests of `mm2_main` (`mm2::mm2_tests::`): each starts one or more real nodes as child
+          # processes of the test binary, on loopback addresses and a test netid, which is why the cell builds
+          # with `regtest-netid`. Without `live-network-tests` it runs only the tests that need no public
+          # server, no passphrase variable and no Docker (start-up, RPC password and version checks, batch
+          # requests, swap status, public key, order book ticker rule, the bot start and stop, the database
+          # migration); the others carry the `live-network-tests` `cfg_attr(... ignore)` pattern or a plain
+          # `#[ignore]` with a reason and stay ignored here (docs/UNIT_TESTS.md). `test_mm_start` is the entry
+          # point of those child processes and does nothing when run as a test.
+          - name: node-tests
+            cmd: "cargo test -p mm2_main --lib --features regtest-netid -- mm2::mm2_tests::"
 
     steps:
       - uses: actions/checkout@v7
@@ -296,6 +335,125 @@ jobs:
         shell: bash
         run: cargo check --target wasm32-unknown-unknown -p mm2_main
 
+  # Compiles the test code of the crates below for wasm32 (`cargo check --tests`),
+  # which the library-only checks of `wasm32-check` do not. Runs in parallel with
+  # `wasm32-check`; it has its own cache key so the two do not fight over one entry.
+  wasm32-test-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
+      - name: Add wasm32 target
+        shell: bash
+        run: rustup target add wasm32-unknown-unknown
+
+      - name: Cache cargo registry
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: wasm32-tests-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: cargo check --tests -p coins_activation (wasm32)
+        shell: bash
+        run: cargo check --tests --target wasm32-unknown-unknown -p coins_activation
+
+      - name: cargo check --tests -p coins (wasm32)
+        shell: bash
+        run: cargo check --tests --target wasm32-unknown-unknown -p coins
+
+      - name: cargo check --tests -p mm2_main (wasm32)
+        shell: bash
+        run: cargo check --tests --target wasm32-unknown-unknown -p mm2_main
+
+  # Windows-only code in mm2_io: `write_json` and `write_json_durable` retry the final rename when Windows refuses it
+  # (PermissionDenied, sharing violation, lock violation) because a virus scanner or indexer holds the file. That
+  # `cfg(windows)` code, and its tests, are never compiled on the Linux jobs, so this job builds and runs them.
+  # The second step also runs the two saved-record tests of `mm2_main` (swap and order records are written through
+  # `write_json_durable`); building `mm2_main` tests on Windows is heavy, so it is its own step and the mm2_io
+  # result stays visible when it fails.
+  windows-io:
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v7
+
+      # protoc is a pinned release, checked by its SHA-256 and found through
+      # PROTOC; no package manager is involved.
+      - name: Install protoc
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+          $version = '27.3'
+          $sha256 = 'bdccd341a0c25ff4f65d8530f170c78ce5681e42920aa5d892f27ac06cc3bba0'
+          $url = "https://github.com/protocolbuffers/protobuf/releases/download/v$version/protoc-$version-win64.zip"
+          $zip = Join-Path $env:RUNNER_TEMP "protoc-$version-win64.zip"
+          $dir = Join-Path $env:RUNNER_TEMP 'protoc'
+
+          $downloaded = $false
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            try {
+              Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+              $downloaded = $true
+              break
+            } catch {
+              Write-Host "protoc download attempt $attempt failed: $($_.Exception.Message)"
+              Start-Sleep -Seconds 5
+            }
+          }
+          if (-not $downloaded) { throw "protoc $version download failed after 3 attempts" }
+
+          $actual = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLowerInvariant()
+          if ($actual -ne $sha256) {
+            throw "protoc $version SHA-256 mismatch: expected $sha256, got $actual"
+          }
+
+          if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
+          Expand-Archive -Path $zip -DestinationPath $dir -Force
+          Remove-Item -Force $zip
+
+          $exe = Join-Path $dir 'bin\protoc.exe'
+          "PROTOC=$exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "PROTOC_INCLUDE=$(Join-Path $dir 'include')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          (Join-Path $dir 'bin') | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+          $out = (& $exe --version) | Out-String
+          Write-Host $out
+          if ($out.Trim() -ne "libprotoc $version") {
+            throw "unexpected protoc version output: $out"
+          }
+
+      - name: Check Rust toolchain
+        shell: powershell
+        run: rustc --version; cargo --version
+
+      - name: Cache cargo registry and target
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: windows-io-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            windows-io-
+
+      - name: mm2_io tests
+        shell: powershell
+        run: cargo test -p mm2_io --lib
+
+      - name: Saved swap and order record tests
+        shell: powershell
+        run: cargo test -p mm2_main --lib -- save_twice_keeps_events_in_order_and_leaves_no_tmp save_order_twice_loads_latest_and_leaves_no_tmp
+
   docker-tests:
     # GitHub-hosted Ubuntu runners ship Docker, so the integration suite
     # runs here without any self-hosted infrastructure. The standard runner
@@ -361,7 +519,11 @@ jobs:
       - name: Clean up stale test containers
         run: |
           docker rm -f $(docker ps -aq --filter ancestor=artempikulin/testblockchain:multiarch) 2>/dev/null || true
+          # The QTUM image is pinned by digest (qrc20_tests.rs). `ancestor` resolves its value to a local
+          # image, and a pull by digest creates no `latest` tag, so the bare name alone would match nothing:
+          # match the digest form too (and the bare name, for runners that still hold the tag).
           docker rm -f $(docker ps -aq --filter ancestor=sergeyboyko/qtumregtest) 2>/dev/null || true
+          docker rm -f $(docker ps -aq --filter ancestor=sergeyboyko/qtumregtest@sha256:a8b9489074e388d7b59a3ff904323c9a87d8a228287deea92d7c5f04dd0f2df6) 2>/dev/null || true
 
       - name: Ensure Zcash params are present
         # The artempikulin/testblockchain image bind-mounts ~/.zcash-params
@@ -421,8 +583,11 @@ jobs:
     # trezor-user-env emulator (Docker, host networking) so no physical
     # device is required. The emulator speaks the Trezor v1 wire protocol
     # over UDP :21324 and exposes a controller WebSocket on :9001 (+ a
-    # DebugLink on :21325 used to auto-confirm on-device prompts); the tests
-    # drive it via mm2src/trezor/tests/emulator/emulator_control.py
+    # DebugLink on :21325 used to auto-confirm on-device prompts). The
+    # container starts only the controller; the "Start and seed the emulator"
+    # step below starts the emulator itself through
+    # mm2src/trezor/tests/emulator/emulator_control.py, which the tests also
+    # use to re-seed the device
     # (python3 + websockets). Everything is gated behind the
     # `trezor-emulator-tests` cargo feature and the TREZOR_EMULATOR_UDP env
     # var, so the ordinary unit/docker jobs never build or run it.
@@ -459,18 +624,50 @@ jobs:
       - name: Check Docker availability
         run: docker --version && docker info --format '{{.ServerVersion}}'
 
-      - name: Start Trezor emulator (trezor-user-env)
+      - name: Start Trezor controller (trezor-user-env)
+        # Pinned by digest. To move the pin: pull the image, read its digest
+        # (docker image inspect --format '{{index .RepoDigests 0}}'), replace it here.
         run: |
           docker rm -f tenv 2>/dev/null || true
           docker run -d --name tenv --network host \
-            ghcr.io/trezor/trezor-user-env:latest
-          # Wait for the controller dashboard to answer before starting tests.
-          for i in $(seq 1 90); do
-            if curl -s -o /dev/null http://localhost:9002; then
-              echo "trezor-user-env up after ${i}s"; break
-            fi
-            sleep 1
-          done
+            ghcr.io/trezor/trezor-user-env@sha256:3cb7a725fd5b6a1b2905c511b255d19a20cc8ae8a3401f64d4289cfd43f2efab
+          # Wait for the controller WebSocket on :9001; fail if it never answers.
+          python3 - <<'PY'
+          import socket, sys, time
+          for i in range(1, 91):
+              try:
+                  socket.create_connection(("127.0.0.1", 9001), timeout=1).close()
+                  print(f"controller up after {i}s")
+                  sys.exit(0)
+              except OSError:
+                  time.sleep(1)
+          print("controller WebSocket on :9001 did not answer within 90s", file=sys.stderr)
+          sys.exit(1)
+          PY
+
+      - name: Start and seed the emulator
+        # The container runs only the controller; the emulator starts when a
+        # client sends emulator-start. setup does that and seeds the device.
+        run: |
+          python3 mm2src/trezor/tests/emulator/emulator_control.py setup
+          python3 - <<'PY'
+          import socket, sys, time
+          deadline = time.time() + 30
+          while time.time() < deadline:
+              s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+              s.settimeout(1)
+              try:
+                  s.sendto(b"PINGPING", ("127.0.0.1", 21324))
+                  if s.recv(8) == b"PONGPONG":
+                      print("emulator answers on UDP 21324")
+                      sys.exit(0)
+              except OSError:
+                  time.sleep(1)
+              finally:
+                  s.close()
+          print("emulator did not answer PONGPONG on UDP 21324 within 30s", file=sys.stderr)
+          sys.exit(1)
+          PY
 
       - name: Run Trezor emulator acceptance tests
         # Serialize (single emulated device). The suites seed the device
@@ -683,7 +880,7 @@ jobs:
           geth version
           cargo test -p coins --lib eth::eth_swap_dev_tests:: -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/evm-geth.log"
           # A filter that matches nothing, or tests that skipped, must not pass.
-          grep -q "test result: ok. 3 passed; 0 failed" "$RUNNER_TEMP/evm-geth.log"
+          grep -q "test result: ok. 5 passed; 0 failed" "$RUNNER_TEMP/evm-geth.log"
           if grep -qi "skipping" "$RUNNER_TEMP/evm-geth.log"; then
             echo "::error::a geth test reported skipping"; exit 1
           fi
@@ -736,7 +933,7 @@ jobs:
     # bypass the rule. They are phase-2 candidates once there is reliability
     # data for them.
     if: always()
-    needs: [fmt, clippy, unit-tests, wasm32-check, evm-geth-tests]
+    needs: [fmt, clippy, unit-tests, wasm32-check, wasm32-test-check, evm-geth-tests]
     runs-on: ubuntu-latest
     timeout-minutes: 5
 

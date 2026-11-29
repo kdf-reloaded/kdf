@@ -25,6 +25,9 @@ use mm2_err_handle::prelude::*;
 use rpc::v1::types::Bytes as BytesJson;
 use std::str::FromStr;
 
+/// Whether a node's answer to a broadcast says it already holds the transaction (its cache has it).
+fn broadcast_error_is_already_known(error: &str) -> bool { error.contains("tx already exists in cache") }
+
 impl MarketCoinOps for TendermintCoin {
     fn ticker(&self) -> &str { &self.ticker }
 
@@ -44,6 +47,12 @@ impl MarketCoinOps for TendermintCoin {
     fn sign_message_hash(&self, _message: &str) -> Option<[u8; 32]> { None }
 
     fn sign_message(&self, _message: &str) -> SignatureResult<String> {
+        // A watch-only coin names the refusal of CRD ch.36 R36.14.17 (`PrivKeyNotAllowed::WatchOnlyCoin`).
+        if let Err(e) = self.activation_policy.activated_key_or_err() {
+            if self.activation_policy.watch_only_ledger_flag().is_some() {
+                return MmError::err(SignatureError::InternalError(e.get_inner().to_string()));
+            }
+        }
         MmError::err(SignatureError::InternalError("Not implemented".into()))
     }
 
@@ -88,7 +97,23 @@ impl MarketCoinOps for TendermintCoin {
         let coin = self.clone();
         let tx_bytes = tx.to_owned();
         let fut = async move {
-            let broadcast_res = try_s!(try_s!(coin.rpc_client().await).broadcast_tx_commit(tx_bytes).await);
+            let client = try_s!(coin.rpc_client().await);
+            let outcome = client.broadcast_tx_commit(tx_bytes.clone()).await;
+            // The node already holds this exact transaction (broadcast before, possibly already included): the
+            // broadcast succeeded earlier, so the answer is the transaction's hash, unless the chain shows it failed
+            // (CRD ch.36 R36.14.15, as-built note of 2026-11-17). It serves every broadcast of this coin.
+            if let Err(e) = &outcome {
+                if broadcast_error_is_already_known(&e.to_string()) {
+                    let hash = hex::encode_upper(sha256(&tx_bytes).as_slice());
+                    if let Ok(Some(cosmrs::tendermint::abci::Code::Err(code))) =
+                        coin.get_tx_status_code_or_none(hash.clone()).await
+                    {
+                        return ERR!("Tx deliver failed with code {}", code);
+                    }
+                    return Ok(hash);
+                }
+            }
+            let broadcast_res = try_s!(outcome);
 
             if broadcast_res.check_tx.log.contains(ACCOUNT_SEQUENCE_ERR)
                 || broadcast_res.tx_result.log.contains(ACCOUNT_SEQUENCE_ERR)
@@ -179,25 +204,12 @@ impl MarketCoinOps for TendermintCoin {
 
         let htlc_id = self.calculate_htlc_id(htlc.sender(), htlc.to(), htlc.amount(), &secret_hash);
 
-        let query = format!("claim_htlc.id='{htlc_id}'");
+        // CRD ch.18 R18.11.19 / ch.51 R91: each round takes only a successful claim of this HTLC; a failed or
+        // unrelated result is skipped and the polling goes on until the deadline.
         let coin = self.clone();
         let fut = async move {
             loop {
-                let rpc_client = try_tx_s!(coin.rpc_client().await);
-                let response = try_tx_s!(
-                    rpc_client
-                        .perform(TxSearchRequest {
-                            query: query.clone(),
-                            order_by: TendermintResultOrder::Ascending.into(),
-                            page: 1,
-                            per_page: 1,
-                            prove: false,
-                        })
-                        .await
-                );
-
-                if let Some(raw_tx) = response.txs.first() {
-                    let tx = try_tx_s!(cosmrs::Tx::from_bytes(&raw_tx.tx));
+                if let Some(tx) = try_tx_s!(coin.find_claim_of_htlc(&htlc_id).await) {
                     return Ok(TransactionEnum::CosmosTransaction(CosmosTransaction {
                         data: TxRaw {
                             body_bytes: try_tx_s!(tx.body.into_bytes()),

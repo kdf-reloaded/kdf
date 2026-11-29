@@ -34,7 +34,7 @@ use mm2_err_handle::prelude::*;
 #[cfg(test)] use mocktopus::macros::*;
 use rpc::v1::types::{Bytes as BytesJson, Transaction as RpcTransaction, H256 as H256Json};
 use serde_json::{self as json, Value as Json};
-use serialization::{deserialize, serialize, serialize_with_flags, CoinVariant, CompactInteger, Reader,
+use serialization::{serialize, serialize_with_flags, CoinVariant, CompactInteger, Reader,
                     SERIALIZE_TRANSACTION_WITNESS};
 use sha2::{Digest, Sha256};
 use std::collections::hash_map::Entry;
@@ -83,13 +83,20 @@ pub use electrum_types::*;
 #[path = "rpc_clients/electrum_measure.rs"]
 pub(crate) mod electrum_measure;
 
+#[path = "rpc_clients/electrum_chain_view.rs"]
+pub(crate) mod electrum_chain_view;
+
 #[path = "rpc_clients/electrum_pool.rs"]
 pub(crate) mod electrum_pool;
+pub(crate) use electrum_pool::ServerReadiness;
 pub use electrum_pool::{with_call_budget, ElectrumPoolOptions, ElectrumPoolTimings, ServerOrder};
 
 #[path = "rpc_clients/electrum_rpc_client.rs"]
 pub(crate) mod electrum_rpc_client;
 pub use electrum_rpc_client::*;
+
+#[path = "rpc_clients/electrum_client_registry.rs"]
+pub(crate) mod electrum_client_registry;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "rpc_clients/electrum_stub_server.rs"]
@@ -323,18 +330,23 @@ impl UtxoRpcClientEnum {
         }
         let selfi = self.clone();
         let fut = async move {
+            // Whether the last read of the wait failed to reach the daemon, so that a timeout is not taken for
+            // "not confirmed".
+            let mut last_read_failed = false;
             loop {
                 if now_ms() / 1000 > wait_until {
                     return ERR!(
-                        "Waited too long until {} for transaction {:?} to be confirmed {} times",
+                        "Waited too long until {} for transaction {:?} to be confirmed {} times{}",
                         wait_until,
                         tx_hash,
-                        confirmations
+                        confirmations,
+                        crate::swap_evidence::read_failed_suffix(last_read_failed)
                     );
                 }
 
                 match selfi.get_verbose_transaction(&tx_hash).compat().await {
                     Ok(t) => {
+                        last_read_failed = false;
                         let tx_confirmations = if requires_notarization {
                             t.confirmations
                         } else {
@@ -350,6 +362,7 @@ impl UtxoRpcClientEnum {
                         }
                     },
                     Err(e) => {
+                        last_read_failed = matches!(e.get_inner(), UtxoRpcError::Transport(_));
                         if expiry_height > 0 {
                             let block = match selfi.get_block_count().compat().await {
                                 Ok(b) => b,

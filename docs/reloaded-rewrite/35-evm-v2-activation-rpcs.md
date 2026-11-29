@@ -191,6 +191,26 @@ reference version at all. A malformed value in any of these five fields shall
 > are bound by [Chapter 63](63-tron-gasfree-fee-delegation.md)
 > §63.3.1–§63.3.2 (passed the KDF Dirty Gate on 2026-11-08).
 
+*Status note (2026-11-20), the two GasFree members.* Both are read now, for a
+TRON platform only (behind `TRON_ACTIVATION_AVAILABLE`, `false`):
+`tron_gasless_provider` on this request and on `task::enable_eth::init`, and
+`gasless` on each entry of `erc20_tokens_requests`, in the `activation_params`
+of `enable_erc20` (R35.2.1) and of `task::enable_erc20::init` (R35.3A.2). An EVM
+platform refuses `tron_gasless_provider`, and a token that is not a TRC20 token
+refuses an enabled `gasless` block, with `InvalidPayload` (HTTP 400); on
+`task::enable_erc20` the refusal is the `Transport` of R35.3A.6 in the task
+status. With a provider on the platform, the address entries of the results of
+R35.1.3, R35.2.3 and R35.3A.5 also carry `gasfree_address`. The two credentials
+of the object are credentials under R35.1.17. Chapter 63 §63.3.1 -- §63.3.3 and
+their status notes of 2026-11-20 govern.
+
+*Status note (2026-11-20, Reloaded-original), the two GasFree members with
+TRON switched on.* The note above names `TRON_ACTIVATION_AVAILABLE` as `false`.
+It is `true` in this tree (the status note of this date after the 2026-11-17
+TRON platform note below; chapter 21 D6), so both members are read on a route a
+request reaches, and the results carry `gasfree_address` as the note above
+states. The gasless withdraw of chapter 63 is not built.
+
 ### 35.1.B Activation flow and failure precedence
 
 R35.1.2 Activation shall proceed through the following phases, and when a
@@ -228,6 +248,12 @@ A failure in any phase shall leave neither the platform coin nor any of its
 tokens or NFT pseudo-coin registered (no partial activation). Activation shall
 succeed when, for every request it needs, at least one of the supplied nodes
 answers (multi-node failover); a subset of unresponsive nodes is not an error.
+
+*Pointer (2026-11-18).* A `ticker` that is registered but passive (chapter 43
+R43.1E.6), and a requested token that is already registered, are the
+subject of chapter 43 §43.1F (R43.1F.2 -- R43.1F.5; passed the KDF Dirty
+Gate on 2026-11-18); the token and NFT activations of §35.2 against a passive platform
+are its R43.1F.6 and R43.1F.8. This pointer binds nothing of its own.
 
 ### 35.1.C Success result
 
@@ -274,6 +300,22 @@ In the HD shape `get_balances` has no effect (balances are always reported)
 (G: the reference shows no HD example with `get_balances: false`; the reference
 version ignores the flag in HD mode).
 
+> **Pointer (2026-11-19, Spec Reader round 0.5.0-15; travels with chapter 49
+> §49.2.1 for the KDF Dirty Gate).** After activation, the HD address
+> methods `get_new_address`, `account_balance`, `task::account_balance::init`
+> and `task::scan_for_new_addresses::init` carry the same per-address ticker
+> set as (b) for a platform ticker, and the token's ticker alone for a token
+> ticker. Their address form and the token `from` selector of a withdraw are
+> bound by [Chapter 49](49-withdrawal-task-path.md) R49.32 -- R49.34. This
+> note binds nothing of its own.
+
+> **Pointer (2026-11-22, Spec Reader round 0.5.0-21; passed the KDF Dirty
+> Gate with chapter 49 §49.2.2).** For the HD shape (b), the scan that
+> `scan_policy` selects, the tokens that take part in it, the entries the
+> report lists and their balance members, and what the scan records are
+> bound by [Chapter 49](49-withdrawal-task-path.md) R49.36; the type of
+> `total_balance` by R49.35. This note binds nothing of its own.
+
 The success HTTP status is 200.
 
 ### 35.1.D Signing policy, RPC mode, inline NFT
@@ -292,6 +334,17 @@ a sibling `params` object (G for the payload key; see erratum). A bare string
 
 Reloaded may additionally accept `Iguana` / `IguanaPrivKey` as aliases of
 `ContextPrivKey`.
+
+> *Status note added 2026-11-17 (Reloaded-original, clean side; the cleared text
+> above is unchanged; no forbidden-class input).* `IguanaPrivKey` (and its alias
+> `Iguana`) is no longer an alias of `ContextPrivKey` in Reloaded. Under a
+> global-HD login it activates a single-address coin on the daemon's internal key
+> (the HD context's key at the node-key path), in the single-address result
+> shape; `path_to_address`, `gap_limit`, `scan_policy` and `min_addresses_number`
+> are then ignored. Under an iguana login it equals `ContextPrivKey`. The bare
+> string spelling remains a request-parse failure, as the rule above says. The
+> reference's behavior for this value under HD is not recorded here; no parity is
+> claimed. See chapter 05 R46, status note of 2026-11-17.
 
 R35.1.4a `rpc_mode` selects the JSON-RPC transport. `Default` uses `nodes`.
 `Metamask` (WASM only) routes chain requests through the connected MetaMask
@@ -447,6 +500,21 @@ version for all nodes" (public-docs citation; the message text is not bound).
 > 4. `contract_supports_watchers` is parsed only.
 > 5. Under MetaMask (WASM) chain requests still go to `nodes`, not through the
 >    provider.
+
+*Status note (2026-11-17), TRON platform (PR #405).* The `ticker` row's TRON
+platform protocol is now accepted on this route (`TRX` platform, `TRC20` tokens
+in `erc20_tokens_requests`; behind `TRON_ACTIVATION_AVAILABLE`, `false`, so the
+route answers the "not available" refusal for now). For a TRON platform the
+`nodes` list is HTTP(S) only; `komodo_proxy` is parsed and, as for item 3 above,
+does not sign requests; each entry also reads the optional `headers` object of
+chapter 21 R-N9 (the `tron_api_key` applies to its URL as well); and the
+swap-contract members take the base58check and hex forms of chapter 21 R21.B2
+besides the EVM `0x` form. Chapter 21 §21.4 and R21.10B.2 govern the rest.
+
+*Status note (2026-11-20), TRON switched on.* `TRON_ACTIVATION_AVAILABLE` is
+`true` and the "not available" refusal is gone: this route activates a `TRX`
+platform and its `TRC20` tokens. A TRON coin is wallet-only while
+`TRON_SWAPS_AVAILABLE` is `false` (chapter 21 D6, R21.B3).
 
 ---
 
@@ -886,6 +954,15 @@ not govern the RPC wire dump (`docs/DEV_BUILD.md` §4.1). The dump is a
 debugging build feature, off by default, and keeps its own secrets switch
 (`MM2_RPC_WIRE_DUMP_SECRETS`); what it redacts is that feature's own
 contract (maintainer decision 2026-10-26). No other output is exempt.
+
+*Wire dump, headers and API keys (status note 2026-11-17).* In the dump's
+redacted mode a member named `headers` (letter case ignored) is redacted as a
+whole, whatever it contains, and a member whose name contains `api-key` or
+`authorization` (letter case ignored) is redacted like the members whose names
+already contain `api_key`, `token` or `secret`. This covers the request headers
+and API key of a Tron node entry ([Chapter 21](21-tron-integration.md) R-N9).
+Nothing else of the dump changes, and `MM2_RPC_WIRE_DUMP_SECRETS=1` still shows
+everything. The sentences above are left as written.
 
 *URLs in the redacted wire dump (maintainer decision 2026-10-28, D35.10).* In
 the dump's redacted mode, the default whenever the dump is on, every URL with
@@ -2611,6 +2688,16 @@ parameter as an EVM coin's is (R35.6.7); the draft has neither, and R35.6.8
 binds `Legacy` as the initial value. Chapter 36 D36.4 (field and level names)
 is decided together with this item.
 
+> **Pointer (2026-11-22, KDF Spec Reader, round 0.5.0-23; gate status as
+> chapter 51 §51.6E states).** The legacy swap operations of an EVM coin are
+> not part of this chapter. Their reference behavior is recorded in
+> [chapter 51](51-legacy-v1-swap-state-machine.md) §51.6E: R86 (the secret
+> is read from the claim transaction's call input only and is not compared
+> with the secret hash), R87 (a spend or a refund is found through the swap
+> contract's `ReceiverSpent` and `SenderRefunded` logs, in windows of the
+> coin's `logs_block_range`, without reading the receipt) and R88 (refund
+> eligibility by the local clock).
+
 ## 35.9 Provenance Footer
 
 - *Inputs:* the published Komodo DeFi Framework API reference (the
@@ -2818,3 +2905,36 @@ is decided together with this item.
   decision of 2026-11-09 and this repository's code. They take no
   forbidden-class input, so chapter 01 R38 is not engaged and no gate pass
   is required.
+- *Pointer added 2026-11-18 (Spec Reader round 0.5.0-13) -- the note after
+  R35.1.2.* It names chapter 43 R43.1F.2 -- R43.1F.6 and R43.1F.8 and states
+  no behavior of its own; it travels with chapter 43 §43.1F for the KDF
+  Dirty Gate. **KDF Dirty Gate: PASS on 2026-11-18, measure 0.02, no findings**, as recorded for §43.1F in chapter
+  43's provenance footer.
+- *Pointer added 2026-11-19 (Spec Reader round 0.5.0-15) -- the note after
+  R35.1.3.* It names chapter 49 R49.32 -- R49.34 and restates their ticker
+  set in one sentence; it states no behavior of its own and travels with
+  chapter 49 §49.2.1 for the KDF Dirty Gate. **KDF Dirty Gate: PASS on
+  2026-11-19, measure 0.02, no findings**, as recorded for §49.2.1 in chapter
+  49's provenance footer.
+- *Pointer added 2026-11-22 (Spec Reader round 0.5.0-21) -- the second note
+  after R35.1.3.* It names chapter 49 R49.35 and R49.36 and states no
+  behavior of its own; it travels with chapter 49 §49.2.2 for the KDF
+  Dirty Gate. **KDF Dirty Gate: PASS on 2026-11-22, measure 0.03, no
+  findings**, as recorded for §49.2.2 in chapter 49's provenance footer.
+- *Clean-context addition (2026-11-20, forbidden corpus not consulted):* the
+  status note of this date after the 2026-11-17 TRON platform note records
+  that `TRON_ACTIVATION_AVAILABLE` is `true` and that a TRON coin is
+  wallet-only while `TRON_SWAPS_AVAILABLE` is `false`. It rests on chapter
+  21 D6 and R21.B3 and on this repository's code. No cleared sentence was
+  edited.
+- *Clean-context addition (2026-11-20, forbidden corpus not consulted):* the
+  second status note of this date after the GasFree provider binding pointer
+  (the two GasFree members with TRON switched on) corrects the switch value
+  the note before it names. It rests on chapter 21 D6 and on this
+  repository's code. No cleared sentence was edited.
+- *Pointer added 2026-11-22, KDF Spec Reader, round 0.5.0-23 -- the pointer
+  before §35.9.* It names chapter 51 §51.6E (R86, R87, R88) and summarizes
+  what those rules record; its reference content is that of its target and
+  is judged with it. **KDF Dirty Gate: PASS on 2026-11-22, measure 0.03, no
+  findings**, as recorded in chapter 51 §51.16. No cleared sentence was
+  edited.

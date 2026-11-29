@@ -27,13 +27,11 @@ impl TxHistory for coins::utxo::bch::BchActivationRequest {
 pub enum DerivationMethod {
     /// Legacy iguana's privkey derivation, used by default
     Iguana,
-    /// HD wallet derivation path, String is temporary here
-    #[allow(dead_code)]
+    /// HD wallet derivation path, String is temporary here. Only the Solana result uses it.
     HDWallet(String),
 }
 
-// Only the Solana result uses it, and Solana is native-only.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+// Only the Solana result uses it.
 #[derive(Clone, Debug, Serialize)]
 pub struct CoinAddressInfo<Balance> {
     pub(crate) derivation_method: DerivationMethod,
@@ -80,6 +78,17 @@ pub fn coin_conf_with_protocol<T: TryFromCoinProtocol>(
             err,
         }
     })?;
+
+    // CRD ch.40 R40.6D.2: the `swap_program_id` of a Solana entry, kept in the raw `protocol_data`, must be a base58
+    // public key; an invalid member makes the entry unparsable.
+    if matches!(coin_protocol, CoinProtocol::SOLANA) {
+        if let Err(text) = coins::solana::swap_program_id_from_conf(&conf) {
+            return MmError::err(CoinConfWithProtocolError::CoinProtocolParseError {
+                ticker: coin.into(),
+                err: <json::Error as serde::de::Error>::custom(text),
+            });
+        }
+    }
 
     let coin_protocol =
         T::try_from_coin_protocol(coin_protocol).mm_err(|protocol| CoinConfWithProtocolError::UnexpectedProtocol {

@@ -11,7 +11,7 @@ use coins::coin_balance::{coin_balance_map_for_ticker, HDAccountBalance, HDAddre
 use coins::hd_wallet::NewAccountCreatingError;
 use coins::utxo::bch::BchActivationRequest;
 use coins::utxo::rpc_clients::ElectrumProtocol;
-use coins::utxo::utxo_builder::UtxoCoinBuildError;
+use coins::utxo::utxo_builder::{UtxoCoinBuildError, UtxoConfError};
 use coins::utxo::{UtxoActivationParams, UtxoRpcMode};
 use coins::{BalanceError, CoinBalance, CoinProtocol, PrivKeyActivationPolicy};
 use common::mm_number::BigDecimal;
@@ -62,6 +62,42 @@ fn unreachable_electrum_servers_are_transport_with_a_string() {
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
 }
 
+/// CRD ch.51 R100 item 2: a `swap_evidence_node` outside the node list is the wire error
+/// `SwapEvidenceNodeNotInList` with `{ticker, node}`, as an activation error of the family.
+#[test]
+fn a_swap_evidence_node_outside_the_list_is_its_own_wire_error() {
+    let (wire, status) = wire_of(InitUtxoStandardError::from_build_err(
+        UtxoCoinBuildError::SwapEvidenceNodeNotInList(coins::swap_evidence::SwapEvidenceNodeNotInList {
+            ticker: "RIN".to_owned(),
+            node: "other.example:50002".to_owned(),
+        }),
+        "RIN".to_owned(),
+    ));
+    assert_eq!(
+        wire,
+        json!({ "error_type": "SwapEvidenceNodeNotInList",
+                "error_data": { "ticker": "RIN", "node": "other.example:50002" } })
+    );
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// The field is part of the activation request, in the task form and in the legacy form.
+#[test]
+fn the_swap_evidence_node_is_parsed_in_both_request_forms() {
+    assert_eq!(utxo_params(json!({})).swap_evidence_node, None);
+    assert_eq!(
+        utxo_params(json!({ "swap_evidence_node": "electrum.example.org:50001" })).swap_evidence_node,
+        Some("electrum.example.org:50001".to_owned())
+    );
+    let legacy = UtxoActivationParams::from_legacy_req(&json!({
+        "method": "electrum",
+        "servers": [{ "url": "electrum.example.org:50001" }],
+        "swap_evidence_node": "electrum.example.org",
+    }))
+    .unwrap();
+    assert_eq!(legacy.swap_evidence_node.as_deref(), Some("electrum.example.org"));
+}
+
 #[test]
 fn unusable_electrum_settings_and_internal_build_failures_are_internal() {
     for build_err in [
@@ -90,6 +126,54 @@ fn unreadable_native_configuration_is_a_coin_creation_error_object() {
         assert_eq!(wire["error_type"], json!("CoinCreationError"));
         assert_eq!(wire["error_data"]["ticker"], json!("RIN"));
         assert!(wire["error_data"]["error"].is_string());
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+}
+
+/// CRD ch.37 D37.5.11.2: header verification asked for a coin with `chain_variant` `"KRGN"` is refused at
+/// activation, as a configuration error of the coin: `CoinCreationError`, with the coin's ticker and a text that
+/// names the key and the reason.
+#[test]
+fn kerrigan_with_header_verification_is_a_coin_creation_error_naming_the_key() {
+    let build_err = UtxoCoinBuildError::from(UtxoConfError::KerriganWithSpv {
+        ticker: "KRGN".to_owned(),
+        keys: "'enable_spv_proof'".to_owned(),
+    });
+    let (wire, status) = wire_of(InitUtxoStandardError::from_build_err(build_err, "KRGN".to_owned()));
+    assert_eq!(wire["error_type"], json!("CoinCreationError"));
+    assert_eq!(wire["error_data"]["ticker"], json!("KRGN"));
+    let text = wire["error_data"]["error"].as_str().expect("the error is a string");
+    assert!(text.contains("KRGN") && text.contains("'enable_spv_proof'"), "{text}");
+    assert!(text.contains("block identity hash"), "{text}");
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// CRD ch.39 R39.11.4V.2: an overwintered entry whose transaction version this software cannot build is refused
+/// at activation as a coin creation error, like an invalid branch id, and the error text names the field.
+#[test]
+fn a_refused_overwintered_transaction_version_is_a_coin_creation_error_naming_the_field() {
+    for (conf_error, field) in [
+        (
+            UtxoConfError::UnsupportedOverwinteredTxVersion { found: 3 },
+            "'txversion' 3",
+        ),
+        (
+            UtxoConfError::MissingConsensusBranchId { txversion: 5 },
+            "'consensus_branch_id'",
+        ),
+        (
+            UtxoConfError::InvalidConsensusBranchId("invalid length".to_owned()),
+            "invalid length",
+        ),
+    ] {
+        let (wire, status) = wire_of(InitUtxoStandardError::from_build_err(
+            UtxoCoinBuildError::ConfError(conf_error),
+            "ZEC".to_owned(),
+        ));
+        assert_eq!(wire["error_type"], json!("CoinCreationError"));
+        assert_eq!(wire["error_data"]["ticker"], json!("ZEC"));
+        let text = wire["error_data"]["error"].as_str().expect("an error string");
+        assert!(text.contains(field), "{text}");
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 }
@@ -236,6 +320,8 @@ fn success_object_has_a_ticker_and_a_ticker_keyed_iguana_balance() {
         ticker: "RIN".to_owned(),
         current_block: 123,
         wallet_balance: UtxoWalletBalance::iguana("RIN", "Raddress".to_owned(), balance("1.5", "0")),
+        swap_evidence_single_host: false,
+        swap_evidence_single_bchd_host: false,
     };
     assert_eq!(
         serde_json::to_value(&result).unwrap(),
@@ -251,6 +337,48 @@ fn success_object_has_a_ticker_and_a_ticker_keyed_iguana_balance() {
     );
 }
 
+/// The relaxed swap evidence is reported by `swap_evidence_single_host: true`; every other response keeps its shape.
+#[test]
+fn success_object_reports_a_single_host_relaxation_only_when_relaxed() {
+    let mut result = UtxoStandardActivationResult {
+        ticker: "RIN".to_owned(),
+        current_block: 1,
+        wallet_balance: UtxoWalletBalance::iguana("RIN", "Raddress".to_owned(), balance("1", "0")),
+        swap_evidence_single_host: false,
+        swap_evidence_single_bchd_host: false,
+    };
+    assert!(serde_json::to_value(&result)
+        .unwrap()
+        .get("swap_evidence_single_host")
+        .is_none());
+    result.swap_evidence_single_host = true;
+    assert_eq!(
+        serde_json::to_value(&result).unwrap()["swap_evidence_single_host"],
+        json!(true)
+    );
+}
+
+/// A BCH platform whose bchd list was relaxed to one host at its build reports
+/// `swap_evidence_single_bchd_host: true`, apart from the Electrum-list member; a ticker without the record (every
+/// non-BCH coin) omits it.
+#[test]
+fn success_object_reports_a_single_bchd_host_only_for_the_recorded_ticker() {
+    let ctx = mm2_core::mm_ctx::MmCtxBuilder::new().into_mm_arc();
+    coins::swap_evidence::record_single_bchd_host_outcome(&ctx, "BCH", true);
+    let result_of = |ticker: &str| UtxoStandardActivationResult {
+        ticker: ticker.to_owned(),
+        current_block: 1,
+        wallet_balance: UtxoWalletBalance::iguana(ticker, "address".to_owned(), balance("1", "0")),
+        swap_evidence_single_host: coins::swap_evidence::single_host_relaxed(&ctx, ticker),
+        swap_evidence_single_bchd_host: coins::swap_evidence::single_bchd_host_relaxed(&ctx, ticker),
+    };
+    let bch = serde_json::to_value(result_of("BCH")).unwrap();
+    assert_eq!(bch["swap_evidence_single_bchd_host"], json!(true));
+    assert!(bch.get("swap_evidence_single_host").is_none(), "{bch}");
+    let rin = serde_json::to_value(result_of("RIN")).unwrap();
+    assert!(rin.get("swap_evidence_single_bchd_host").is_none(), "{rin}");
+}
+
 #[test]
 fn success_object_hd_form_keys_every_balance_by_the_ticker() {
     let path = crypto::DerivationPath::from_str("m/44'/0'/0'").unwrap();
@@ -262,6 +390,7 @@ fn success_object_hd_form_keys_every_balance_by_the_ticker() {
             total_balance: coin_balance_map_for_ticker("RIN", balance("2", "1")),
             addresses: vec![HDAddressBalance {
                 address: "Raddress".to_owned(),
+                gasfree_address: None,
                 derivation_path: RpcDerivationPath(address_path),
                 chain: Bip44Chain::External,
                 balance: coin_balance_map_for_ticker("RIN", balance("2", "1")),
@@ -272,6 +401,8 @@ fn success_object_hd_form_keys_every_balance_by_the_ticker() {
         ticker: "RIN".to_owned(),
         current_block: 5,
         wallet_balance: UtxoWalletBalance::HD(hd),
+        swap_evidence_single_host: false,
+        swap_evidence_single_bchd_host: false,
     };
     let wire = serde_json::to_value(&result).unwrap();
     assert_eq!(wire["wallet_balance"]["wallet_type"], json!("HD"));

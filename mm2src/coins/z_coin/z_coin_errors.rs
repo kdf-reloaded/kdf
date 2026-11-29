@@ -8,7 +8,7 @@ use db_common::sqlite::rusqlite::Error as SqliteError;
 use derive_more::Display;
 use rpc::v1::types::Bytes as BytesJson;
 #[cfg(not(target_arch = "wasm32"))]
-type ZTxBuilderError = zcash_primitives::transaction::builder::Error<std::convert::Infallible>;
+type ZTxBuilderError = super::z_tx_assembler::AssemblerError;
 
 #[derive(Debug, Display)]
 pub enum GenTxError {
@@ -263,6 +263,72 @@ pub enum ZCoinBuildError {
     #[display(fmt = "Shielded database schema error at {}: {}", path, reason)]
     ShieldedDbSchema {
         path: String,
+        reason: String,
+    },
+    /// The backup taken before a wallet-database schema upgrade failed one of its checks, so the
+    /// upgrade did not start (CRD ch.39 R39.8.0bc). The backup was deleted; the wallet database's content is unchanged.
+    #[display(
+        fmt = "Backup of the shielded wallet database {} failed verification ({}); the backup was deleted and the wallet database's content is unchanged",
+        path,
+        check
+    )]
+    ShieldedDbBackupVerification {
+        path: String,
+        check: String,
+    },
+    /// The disk holding the shielded wallet database has too little free space for the backup and the
+    /// working copy of a schema upgrade (CRD ch.39 R39.8.0bc). No backup or working copy was written.
+    #[display(
+        fmt = "Not enough free disk space to upgrade the shielded wallet database {}: {} bytes are needed, {} bytes are available; free some space and activate again. No backup was written and the wallet database's content is unchanged",
+        path,
+        needed_bytes,
+        available_bytes
+    )]
+    InsufficientDiskSpace {
+        path: String,
+        needed_bytes: u64,
+        available_bytes: u64,
+    },
+    /// Swaps of this coin that are not finished were started with another key, so with the key being
+    /// activated they could not be completed or refunded (CRD ch.39 R39.8.0bd item 5).
+    #[display(
+        fmt = "{0} cannot be activated with this key while these swaps are unfinished: {1}. They were \
+               started with another key; with this key they could not be completed or refunded. Activate \
+               {0} with the key they were started with, let them finish or refund, then switch",
+        ticker,
+        swaps
+    )]
+    KeyBlockedByUnfinishedSwaps {
+        ticker: String,
+        /// The swap UUIDs, separated by `, `.
+        swaps: String,
+    },
+    /// A wallet database of this coin cannot be read while swaps have not yet sent their payment or fee, so it
+    /// cannot be checked whether it was sent from another account (CRD ch.39 R39.8.0bd item 6).
+    #[display(
+        fmt = "{0} cannot be activated now: the wallet database {1} cannot be read, and these swaps have \
+               not sent their {0} payment or fee yet: {2}. Whether a payment was already sent from \
+               another account cannot be checked. Make the database readable (it may be in use or damaged), or \
+               activate {0} with the key those swaps were started with until they have sent it",
+        ticker,
+        files,
+        swaps
+    )]
+    WalletUnreadableWithUnsentSwaps {
+        ticker: String,
+        /// The unreadable files, separated by `, `.
+        files: String,
+        /// The swap UUIDs, separated by `, `.
+        swaps: String,
+    },
+    /// The saved swaps could not be read, so the activation cannot be checked against them (CRD ch.39 R39.8.0bd).
+    #[display(
+        fmt = "{0} cannot be activated now: the saved swaps could not be read to check them against this key: {1}",
+        ticker,
+        reason
+    )]
+    UnfinishedSwapsUnreadable {
+        ticker: String,
         reason: String,
     },
     #[display(fmt = "Sapling cache DB does not exist at {}. Please download it.", path)]

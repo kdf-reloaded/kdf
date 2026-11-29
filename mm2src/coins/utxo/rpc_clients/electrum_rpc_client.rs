@@ -1,14 +1,20 @@
+use super::electrum_client_registry::ReleaseNote;
 #[cfg(test)] use super::electrum_pool::ServerStateSnapshot;
-use super::electrum_pool::{call_budget_of_caller, ElectrumPoolOptions, ElectrumServersView, PoolShared};
+use super::electrum_pool::{call_budget_of_caller, ContractHistoryLists, ElectrumPoolOptions, ElectrumServersView,
+                           PoolShared, ProbeEnd};
 use super::*;
+use crate::swap_evidence::{evidence_ready, node_name, HostReadiness, ReadinessProbes, ReadyMode, ReadyScope,
+                           SwapEvidencePolicy};
 use crate::utxo::header_layout_fallback::HeaderReadPolicy;
 use crate::utxo::header_time_only::read_window_times;
 #[cfg(not(target_arch = "wasm32"))]
 use common::dns_resolver::connect_tcp;
+use common::jsonrpc_client::process_transport_single_result;
+use common::log::debug;
 use futures::channel::mpsc as futures_mpsc;
 use script::Script;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Mutex as StdMutex;
 
 // Response/request data types and the `electrum_script_hash` helper live in
@@ -238,25 +244,28 @@ pub(crate) fn server_spec(req: &ElectrumRpcRequest) -> Result<ServerSpec, String
 /// Tells the pool that the connection with the given id ended.
 pub(crate) type SessionEnded = Arc<dyn Fn(u64) + Send + Sync>;
 
-/// Tells the pool the height of a header notification that arrived over a connection (CRD ch.38 R38.6.4l item 2).
-pub(crate) type HeaderNotified = Arc<dyn Fn(u64) + Send + Sync>;
+/// Where a height reported over a connection came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeaderSource {
+    /// The answer to a header request (`blockchain.headers.subscribe`).
+    Answer,
+    /// A header notification pushed by the server.
+    Notification,
+}
+
+/// Tells the pool the height that a header answer or notification carried over a connection (CRD ch.38 R38.6.4l
+/// item 2, R38.6.4o item 4).
+pub(crate) type HeaderNotified = Arc<dyn Fn(u64, HeaderSource) + Send + Sync>;
 
 /// No tip is known yet.
 const NO_TIP: u64 = u64::MAX;
-/// No moment is known yet.
-const NO_TIME_MS: u64 = u64::MAX;
 
 /// What a connection has learned about the chain tip: the height of the last header it carried, and whether
 /// a header request was answered over it, which makes the server push a notification for each new tip
-/// (CRD ch.38 R38.6.4l items 2 and 6, D38.6.4l.4), and when the first answer and the last notification came
-/// (R38.6.4o item 4).
+/// (CRD ch.38 R38.6.4l items 2 and 6, D38.6.4l.4).
 pub(crate) struct HeaderTrack {
     notifying: AtomicBool,
     tip: AtomicU64,
-    /// When the first header answer came, in milliseconds since the epoch.
-    answered_at_ms: AtomicU64,
-    /// When the last header notification came, in milliseconds since the epoch.
-    notified_at_ms: AtomicU64,
     /// The height and the header bytes of the last header answer or notification that carried readable bytes (CRD ch.38
     /// R38.6.4o item 7).
     last_header: StdMutex<Option<(u64, Vec<u8>)>>,
@@ -268,23 +277,19 @@ impl HeaderTrack {
         HeaderTrack {
             notifying: AtomicBool::new(false),
             tip: AtomicU64::new(NO_TIP),
-            answered_at_ms: AtomicU64::new(NO_TIME_MS),
-            notified_at_ms: AtomicU64::new(NO_TIME_MS),
             last_header: StdMutex::new(None),
             on_notification,
         }
     }
 
-    /// The answer to a header request: the server now pushes the tips that follow. The first answer starts the
-    /// silence a stuck connection is counted from; a later one (a block-count read over the connection) only moves
-    /// the height.
+    /// The answer to a header request: the server now pushes the tips that follow.
     fn note_answer(&self, height: u64) {
-        let first = self.tip.swap(height, AtomicOrdering::Relaxed) == NO_TIP;
-        if first {
-            self.answered_at_ms.store(now_ms(), AtomicOrdering::Relaxed);
-        }
+        self.tip.store(height, AtomicOrdering::Relaxed);
         self.notifying.store(true, AtomicOrdering::Relaxed);
     }
+
+    /// Tells the pool that a header answer carried `height`; the connection has taken it already.
+    fn report_answer(&self, height: u64) { (self.on_notification)(height, HeaderSource::Answer); }
 
     /// Keeps the header bytes (hex) that came with `height`; bytes that cannot be read leave what was kept.
     fn store_header(&self, height: u64, hex: Option<&str>) {
@@ -304,17 +309,8 @@ impl HeaderTrack {
     /// A header notification: the connection's height moves, and the pool is told.
     fn note_notification(&self, height: u64) {
         self.note_answer(height);
-        self.notified_at_ms.store(now_ms(), AtomicOrdering::Relaxed);
-        (self.on_notification)(height);
+        (self.on_notification)(height, HeaderSource::Notification);
     }
-
-    /// When the first header answer came (seconds since the epoch).
-    pub(crate) fn answered_at(&self) -> Option<f64> { Self::seconds(self.answered_at_ms.load(AtomicOrdering::Relaxed)) }
-
-    /// When the last header notification came (seconds since the epoch).
-    pub(crate) fn notified_at(&self) -> Option<f64> { Self::seconds(self.notified_at_ms.load(AtomicOrdering::Relaxed)) }
-
-    fn seconds(ms: u64) -> Option<f64> { (ms != NO_TIME_MS).then(|| ms as f64 / 1000.) }
 
     /// The height of the last header the connection carried.
     pub(crate) fn tip(&self) -> Option<u64> {
@@ -425,6 +421,7 @@ impl Session {
                 if let Some(height) = response.result["height"].as_u64() {
                     self.headers.note_answer(height);
                     self.headers.store_header(height, response.result["hex"].as_str());
+                    self.headers.report_answer(height);
                 }
             }
         }
@@ -508,13 +505,105 @@ pub struct ElectrumClientImpl {
     /// Concurrent-request map of the R38.6.3a unspent-list batch, keyed by the P2PKH and P2PK script hashes.
     list_unspent_with_p2pk_concurrent_map:
         ConcurrentRequestMap<(String, String), (Vec<ElectrumUnspent>, Vec<ElectrumUnspent>)>,
-    /// Script hashes this client has asked its servers to watch (R38.6.5).
+    /// Script hashes this client has asked its servers to watch (R38.6.5), each with the instances that remember it.
     ///
     /// Held so every subscription can be placed again over another connection
     /// (R38.6.4h): a subscription belongs to one TCP session, so a dropped
     /// connection silently loses it. Nothing may assume a subscription
-    /// survived.
-    watched_script_hashes: AsyncMutex<HashSet<String>>,
+    /// survived. A client shared by several coin instances (CRD ch.38 D38.6.4Q.1 status note) keeps a subscription
+    /// only while an instance remembers it (item 6). Never held across an await.
+    watched_script_hashes: StdMutex<HashMap<String, WatchedSubscription>>,
+    /// Contract events this client has asked its servers to watch, as the three parameters of
+    /// `blockchain.contract.event.subscribe`: the address, the contract and the topic, each with the instances that
+    /// remember it (CRD ch.38 D38.6.4Q.3 status note, D38.6.4Q.1 status note item 6). Held so each can be placed again
+    /// once over a newly maintained connection, as the script hashes are. Never held across an await.
+    watched_contract_events: StdMutex<Vec<([Json; 3], WatchedSubscription)>>,
+    /// The instances that were removed (`forget_owner`). A request of a retired owner sends and remembers nothing.
+    /// An owner is unique to its instance and never given again, so this costs one entry for each removed instance for
+    /// the lifetime of the client. Never held across an await.
+    retired_owners: StdMutex<HashSet<ElectrumOwner>>,
+    /// Set once for a client of the registry of shared clients: logs the client's release when it is dropped.
+    release_note: std::sync::OnceLock<ReleaseNote>,
+    /// The readiness probes of the client's servers (maintainer decision of 2026-11-25/26 under CRD ch.51 R100),
+    /// shared by every coin over the client.
+    readiness_probes: ReadinessProbes,
+}
+
+/// A subscription a client remembers: the instances that remember it, and whether it is placed in the current session.
+#[derive(Debug, Default)]
+struct WatchedSubscription {
+    owners: HashSet<ElectrumOwner>,
+    /// The session epoch (`PoolShared::session_epoch`) of the last successful placement, `None` while the last
+    /// placement failed or none has been answered yet. A subscription belongs to one session: after a reconnect the
+    /// server holds none until it is placed again, so a request is answered "already subscribed" only while this is
+    /// the current epoch.
+    placed_in: Option<u64>,
+    /// The session epochs and owners of the requests of `subscribe_*` for this subscription that are awaiting their
+    /// answer; at most one for each owner and session. A re-placement pass over a session leaves the subscription to
+    /// a request sent in that same session; its answer is checked against the session epoch and asks for a pass if
+    /// the session ended meanwhile. A request that waits on from an older session does not keep the pass from placing
+    /// the subscription over a newer one.
+    in_flight: Vec<(u64, ElectrumOwner)>,
+    /// The session epoch in which a re-placement pass skipped this subscription because a request was in flight. A
+    /// request of that session that then fails asks for a pass once and clears the mark; a failed request without a
+    /// skipped pass asks for none (a refused subscription is asked at most once for each session, D38.6.4Q.3 status
+    /// note, item 2).
+    skipped_in: Option<u64>,
+}
+
+impl WatchedSubscription {
+    /// Whether a re-placement pass over the session `epoch` sends nothing for this subscription (CRD ch.38, status
+    /// note of 2026-11-23 after the D38.6.4Q.1 status notes, item 1). A subscription that is placed over that
+    /// session already is left alone: a pass places again what a change of session lost and never sends a second
+    /// subscription over the same session. One that has a request in flight in that session is left to the request,
+    /// and the skip is marked.
+    fn left_by_pass(&mut self, epoch: u64) -> bool {
+        if self.placed_in == Some(epoch) {
+            return true;
+        }
+        if self.in_flight.iter().any(|(sent, _)| *sent == epoch) {
+            self.skipped_in = Some(epoch);
+            return true;
+        }
+        false
+    }
+
+    /// The first placement of `owner` failed or was dropped, and `current` is the session epoch now. The owner is
+    /// forgotten, unless the subscription is placed over the current session: a pass over a newer session placed it
+    /// while the request was failing, the server holds it, and the owner keeps it (the same status note, item 2).
+    /// Returns whether no owner remains.
+    fn settle_failed_first_placement(&mut self, owner: ElectrumOwner, current: u64) -> bool {
+        if self.placed_in != Some(current) {
+            self.owners.remove(&owner);
+        }
+        self.owners.is_empty()
+    }
+}
+
+/// Settles a subscription request when it ends, whether it was answered or its future was dropped before the answer
+/// (a dropped request counts as a failed one). `ok` is set once an answer has arrived.
+struct SettleOnDrop<F: FnMut(bool)> {
+    settle: F,
+    ok: bool,
+}
+
+impl<F: FnMut(bool)> Drop for SettleOnDrop<F> {
+    fn drop(&mut self) { (self.settle)(self.ok) }
+}
+
+/// The identity of a coin instance towards an Electrum client that several instances share (CRD ch.38 D38.6.4Q.1
+/// status note, item 6). It is allocated once for each built instance from a process-wide counter and never given
+/// again, so a token that is disabled and enabled again is a different owner from the one that left, and the
+/// subscriptions the first one placed are never taken for the second one's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ElectrumOwner(u64);
+
+impl ElectrumOwner {
+    /// A new identity.
+    pub fn new_unique() -> ElectrumOwner {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        ElectrumOwner(NEXT.fetch_add(1, AtomicOrdering::Relaxed))
+    }
 }
 
 impl fmt::Debug for PoolShared {
@@ -548,12 +637,12 @@ async fn electrum_request_to(
 impl ElectrumClientImpl {
     /// Replaces the pool settings. To be called before the first server is added.
     pub fn configure_pool(&mut self, options: ElectrumPoolOptions) {
-        self.pool = Arc::new(PoolShared::new(
+        self.pool = PoolShared::new(
             self.coin_ticker.clone(),
             options,
             self.protocol_version.clone(),
             self.event_handlers.clone(),
-        ));
+        );
     }
 
     /// Adds a server to the pool. The position in the call order is the server's priority; see [`Self::add_servers`]. A server
@@ -578,6 +667,12 @@ impl ElectrumClientImpl {
     /// new swaps and withdrawals of the coin are refused with it.
     pub fn chain_disagreement(&self) -> Option<String> { self.pool.chain_disagreement() }
 
+    /// A channel of chain-changed events: one `()` each time the client sees that the chain it follows has changed
+    /// (CRD ch.38 §38.5C, D38.5C.2 status note, amendment of 2026-11-18). The history collectors of the coin subscribe.
+    pub fn subscribe_chain_changes(&self) -> futures::channel::mpsc::UnboundedReceiver<()> {
+        self.pool.subscribe_chain_changes()
+    }
+
     /// Starts the background maintenance of the pool: the first pass connects the servers in the
     /// background and later passes keep the maintained set (CRD ch.38 R38.6.4c). Nothing waits for it.
     /// With `spawn_ping` the maintained connections are pinged on a regular cadence.
@@ -595,6 +690,40 @@ impl ElectrumClientImpl {
     /// The addresses of the servers in the pool, in priority order (CRD ch.38 R38.6.4b), those removed
     /// from it excluded. These are the names a directed request (R38.6.4g) is addressed to.
     pub fn server_addrs(&self) -> Vec<String> { self.pool.usable_addrs() }
+
+    /// The labels (`host:port`) of the usable servers that have served `blockchain.contract.event.get_history` since
+    /// this client was built, of those whose last probe of it failed, and of those not asked yet.
+    pub(crate) fn contract_history_servers(&self) -> ContractHistoryLists { self.pool.contract_history_servers() }
+
+    /// The servers a probe of `blockchain.contract.event.get_history` may ask now, each marked as being probed until
+    /// [`Self::end_contract_history_probe`]: a server is given at most once per `min_gap_secs` (per `refused_gap_secs`
+    /// when every try of its last failed series was answered with an error) and never while a probe of it runs. With
+    /// `only`, a server label (`host:port`), no other server is given.
+    pub(crate) fn claim_contract_history_probes(
+        &self,
+        min_gap_secs: f64,
+        refused_gap_secs: f64,
+        only: Option<&str>,
+    ) -> Vec<String> {
+        self.pool
+            .claim_contract_history_probes(common::now_float(), min_gap_secs, refused_gap_secs, only)
+    }
+
+    /// Ends the probe of `server`; `end` tells whether its series of requests failed, and how.
+    pub(crate) fn end_contract_history_probe(&self, server: &str, end: ProbeEnd) {
+        self.pool.end_contract_history_probe(server, common::now_float(), end)
+    }
+
+    /// Whether `lists` differ from those the last INFO line of the probes of this client showed (or none was logged
+    /// yet); when they do they are kept as the lists of the line now to be logged. Tokens that share the client share
+    /// this record.
+    pub(crate) fn contract_history_lists_changed(&self, lists: &ContractHistoryLists) -> bool {
+        self.pool.contract_history_lists_changed(lists)
+    }
+
+    /// The coin's tolerance in blocks, the gap within which the pool judges a server up to date (CRD ch.38
+    /// R38.6.4o item 1). A swap read compares two servers' tips within the same gap (CRD ch.51 R100).
+    pub(crate) fn tolerance_blocks(&self) -> u64 { self.pool.tolerance_blocks() }
 
     /// Get available protocol versions.
     pub fn protocol_version(&self) -> &OrdRange<f32> { &self.protocol_version }
@@ -738,6 +867,86 @@ impl ElectrumClient {
     }
 }
 
+/// The readiness check before a swap starts (maintainer decision of 2026-11-25/26 under CRD ch.51 R100) over the
+/// servers of an Electrum client.
+impl ElectrumClient {
+    /// Whether the coin `ticker` may start a swap under `policy` over this client's usable servers. A server counts
+    /// as answering when the pool saw it answer within the window or it keeps a maintained connection that answers
+    /// its pings; otherwise, and only while the answering hosts are not enough, it gets one directed `server.ping`
+    /// bounded by the probe timeout, in a series of attempts, at most once per window per host. With
+    /// `contract_history` only the servers that have served the contract-event history count (a QRC20 token). The
+    /// probe carries that bound itself and the series bounds it again by the same figure; whichever ends it first,
+    /// the connection the probe opened is released. `platform` names the coin whose servers these are, in the host
+    /// lines; `mode` is who asks ([`ReadyMode`]).
+    ///
+    /// # Errors
+    ///
+    /// The text of [`crate::swap_evidence::not_ready_text`], which names the coin and the kind only.
+    pub(crate) async fn swap_evidence_ready(
+        &self,
+        ticker: &str,
+        platform: &str,
+        policy: &SwapEvidencePolicy,
+        contract_history: bool,
+        mode: ReadyMode,
+    ) -> Result<(), String> {
+        let servers: Vec<ServerReadiness> = self
+            .pool
+            .readiness_view(now_float())
+            .into_iter()
+            .filter(|server| !contract_history || server.serves_contract_history)
+            .collect();
+        evidence_ready(
+            ticker,
+            policy,
+            &servers,
+            |server| node_name(&server.addr),
+            |server| match server.answering {
+                true => HostReadiness::Answering,
+                false => HostReadiness::Unknown,
+            },
+            &self.readiness_probes,
+            ReadyScope { key: "", platform },
+            mode,
+            |server| {
+                let pool = self.pool.clone();
+                let addr = server.addr.clone();
+                move |bound| {
+                    let pool = pool.clone();
+                    let addr = addr.clone();
+                    async move { pool.probe_server(&addr, Duration::from_secs_f64(bound)).await }
+                }
+            },
+        )
+        .await
+    }
+
+    /// Forgets every server's last answer (a test of the readiness probes).
+    #[cfg(test)]
+    pub(crate) fn forget_readiness_answers(&self) { self.pool.forget_answers() }
+
+    /// How many usable servers count as answering now.
+    #[cfg(test)]
+    pub(crate) fn answering_servers(&self) -> usize {
+        self.pool
+            .readiness_view(now_float())
+            .iter()
+            .filter(|server| server.answering)
+            .count()
+    }
+}
+
+/// The tip height and the median time past one server reports (CRD ch.51 R100).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DirectedMtp {
+    pub(crate) tip: u64,
+    pub(crate) mtp: u32,
+}
+
+/// The error answers of one server to the transaction request, in a row, that a confirmation wait counts as a failure
+/// of that server (CRD ch.38 R38.6.4o item 6, status note of 2026-11-21).
+const WAIT_ERROR_ANSWERS_LIMIT: u32 = 3;
+
 /// Read-only requests addressed to one named server (CRD ch.38 R38.6.4g): the request opens the server's
 /// connection if it is closed and releases it afterwards when the server is not maintained, and it is
 /// answered by that server or fails naming it. Used where the answer of a particular server is the
@@ -746,6 +955,16 @@ impl ElectrumClient {
     /// `blockchain.block.header` of `server`.
     pub fn blockchain_block_header_from(&self, server: &str, height: u64) -> RpcRes<BytesJson> {
         rpc_func_from!(self, server, "blockchain.block.header", height)
+    }
+
+    /// `blockchain.block.headers` of `server` (CRD ch.51 R100: a directed read of a header window).
+    pub fn blockchain_block_headers_from(
+        &self,
+        server: &str,
+        start_height: u64,
+        count: NonZeroU64,
+    ) -> RpcRes<ElectrumBlockHeadersRes> {
+        rpc_func_from!(self, server, "blockchain.block.headers", start_height, count)
     }
 
     /// `blockchain.headers.subscribe` of `server`: its tip.
@@ -775,13 +994,148 @@ impl ElectrumClient {
         rpc_func_from!(self, server, "blockchain.transaction.get", txid, verbose)
     }
 
+    /// The spend of output `vout` of the transaction `tx_hash`, searched on one named server with directed
+    /// requests (R38.6.4g): the history of the output's script hash, then each transaction of it, as
+    /// [`UtxoRpcOps::find_output_spend`] does through the spread reads.
+    pub(crate) async fn find_output_spend_from(
+        &self,
+        server: &str,
+        tx_hash: H256,
+        script_pubkey: &[u8],
+        vout: usize,
+    ) -> Result<Option<SpentOutputInfo>, String> {
+        let script_hash = hex::encode(electrum_script_hash(script_pubkey));
+        let history = try_s!(self.scripthash_get_history_from(server, &script_hash).compat().await);
+        if history.len() < 2 {
+            return Ok(None);
+        }
+        for item in history.iter() {
+            let transaction = try_s!(self.transaction_get_from(server, &item.tx_hash).compat().await);
+            let maybe_spend_tx: UtxoTx =
+                try_s!(crate::utxo::utxo_common::read_utxo_tx(transaction.as_slice()).map_err(|e| ERRL!("{:?}", e)));
+            for (index, input) in maybe_spend_tx.inputs.iter().enumerate() {
+                if input.previous_output.hash == tx_hash && input.previous_output.index == vout as u32 {
+                    return Ok(Some(SpentOutputInfo {
+                        spending_tx: maybe_spend_tx,
+                        input_index: index,
+                        spent_in_block: BlockHashOrHeight::Height(item.height),
+                    }));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// CRD ch.51 R100: the tip height and the median time past of ONE named server. The tip and the headers both
+    /// come from `server`, and the window ends at that server's own tip (never at a lower common height).
+    pub(crate) async fn median_time_past_from(
+        &self,
+        server: &str,
+        count: NonZeroU64,
+        policy: &HeaderReadPolicy,
+    ) -> Result<DirectedMtp, String> {
+        let tip = try_s!(self.blockchain_headers_subscribe_from(server).compat().await).block_height();
+        let from = if tip <= count.get() { 0 } else { tip - count.get() + 1 };
+        let res = try_s!(self.blockchain_block_headers_from(server, from, count).compat().await);
+        if res.count == 0 {
+            return ERR!("the server returned zero headers");
+        }
+        let header_count = try_s!(usize::try_from(res.count));
+        let mut timestamps = read_window_times(
+            policy,
+            &self.coin_ticker,
+            &res.hex.0,
+            header_count,
+            from,
+            now_ms() / 1000,
+            |height| async move {
+                self.blockchain_block_header_from(server, height)
+                    .compat()
+                    .await
+                    .map(|bytes| bytes.0)
+                    .map_to_mm(UtxoRpcError::from)
+            },
+        )
+        .await
+        .map_err(|e| ERRL!("{:?}", e))?;
+        // The window is not empty, so the median exists.
+        let mtp = median(timestamps.as_mut_slice()).ok_or_else(|| ERRL!("no header times"))?;
+        Ok(DirectedMtp { tip, mtp })
+    }
+
+    /// CRD ch.51 R100: the first transaction of the history of `script_hash` (hex) on ONE named server, with its
+    /// id, or `None` when the history is empty.
+    pub(crate) async fn first_history_tx_from(
+        &self,
+        server: &str,
+        script_hash: &str,
+    ) -> Result<Option<(H256Json, BytesJson)>, String> {
+        let history = try_s!(self.scripthash_get_history_from(server, script_hash).compat().await);
+        match history.first() {
+            Some(item) => {
+                let bytes = try_s!(self.transaction_get_from(server, &item.tx_hash).compat().await);
+                Ok(Some((item.tx_hash, bytes)))
+            },
+            None => Ok(None),
+        }
+    }
+
+    /// CRD ch.51 R31a, status note of 2026-11-21: the search of [`Self::find_output_spend_from`] on every usable
+    /// server of the coin's rank at the same time. `found` turns the spend one server found into the answer, or
+    /// `None` when it does not count. Returns the first answer; a server that fails or finds nothing is left
+    /// out. One INFO line names the server that found it. The caller bounds the time the search takes.
+    pub(crate) async fn find_output_spend_on_every_server<T>(
+        &self,
+        tx_hash: H256,
+        script_pubkey: &[u8],
+        vout: usize,
+        found: impl Fn(SpentOutputInfo) -> Option<T>,
+    ) -> Option<T> {
+        let found = &found;
+        let mut searches: futures::stream::FuturesUnordered<_> = self
+            .pool
+            .usable_addrs()
+            .into_iter()
+            .map(|addr| async move {
+                match self.find_output_spend_from(&addr, tx_hash, script_pubkey, vout).await {
+                    Ok(spend) => spend.and_then(found).map(|answer| (addr, answer)),
+                    Err(e) => {
+                        debug!(
+                            "{}: the search for a spend on Electrum server {} failed: {}",
+                            self.coin_ticker,
+                            self.pool.server_label(&addr),
+                            e
+                        );
+                        None
+                    },
+                }
+            })
+            .collect();
+        while let Some(answer) = searches.next().await {
+            if let Some((addr, answer)) = answer {
+                info!(
+                    "{}: Electrum server {} found the spend of the swap payment {:?}",
+                    self.coin_ticker,
+                    self.pool.server_label(&addr),
+                    tx_hash.reversed()
+                );
+                return Some(answer);
+            }
+        }
+        None
+    }
+
     /// The wait for the confirmations of a transaction (CRD ch.38 R38.6.4o item 6). It chooses one server when it
     /// starts (see [`PoolShared::choose_wait_server`]) and sends every transaction request and block-count request
     /// to it as a directed request (R38.6.4g), so that the answer that ends the wait always comes from the server
     /// being polled and never from whichever server a spread read reached. When a request to the server fails in
     /// transport, the wait chooses again, leaving out the servers that failed during this wait while another choice
     /// exists, and goes on with the new server. An error answer of the server is an answer, not a failure of the
-    /// server. No request is added: the wait asks as often as it did.
+    /// server, except that, with the tip checks on, [`WAIT_ERROR_ANSWERS_LIMIT`] of them in a row count as one (status
+    /// note of 2026-11-21).
+    /// After a poll that does not end the wait the wait also leaves a server that is out of date (item 4) for an
+    /// up-to-date one, without counting it as failed; with the tip checks off no server is out of date. No request is
+    /// added: the wait asks as often as it did. Every change of server logs one INFO line.
     pub(crate) async fn wait_for_confirmations_on_one_server(
         &self,
         tx_hash: H256Json,
@@ -793,24 +1147,38 @@ impl ElectrumClient {
     ) -> Result<(), String> {
         let mut failed: Vec<String> = Vec::new();
         let mut server = self.pool.choose_wait_server(&failed);
+        // The error answers of the polled server to the transaction request, in a row.
+        let mut error_answers = 0u32;
+        let tx_text = format!("{:?}", tx_hash);
+        // Whether the last read of the wait failed to reach a server, so that a timeout is not taken for "not
+        // confirmed".
+        let mut last_read_failed = false;
         loop {
             if now_ms() / 1000 > wait_until {
                 return ERR!(
-                    "Waited too long until {} for transaction {:?} to be confirmed {} times",
+                    "Waited too long until {} for transaction {:?} to be confirmed {} times{}",
                     wait_until,
                     tx_hash,
-                    confirmations
+                    confirmations,
+                    crate::swap_evidence::read_failed_suffix(last_read_failed)
                 );
             }
             let Some(addr) = server.clone() else {
+                last_read_failed = true;
                 error!("No Electrum server to poll for the transaction {:?}, retrying", tx_hash);
                 Timer::sleep(check_every as f64).await;
                 server = self.pool.choose_wait_server(&failed);
+                if let Some(next) = &server {
+                    self.pool
+                        .log_wait_server_change(&tx_text, None, next, "no server before");
+                }
                 continue;
             };
 
             match self.transaction_get_verbose_from(&addr, &tx_hash).compat().await {
                 Ok(t) => {
+                    error_answers = 0;
+                    last_read_failed = false;
                     let tx_confirmations = if requires_notarization {
                         t.confirmations
                     } else {
@@ -826,9 +1194,25 @@ impl ElectrumClient {
                     }
                 },
                 Err(e) => {
-                    if e.error.is_transport() {
-                        failed.push(addr);
+                    last_read_failed = e.error.is_transport();
+                    let failure = if e.error.is_transport() {
+                        Some("request failed")
+                    } else if self.pool.tip_checks_on() {
+                        error_answers += 1;
+                        (error_answers >= WAIT_ERROR_ANSWERS_LIMIT).then_some("three error answers in a row")
+                    } else {
+                        // With the tip checks off an error answer keeps the wait on its server (item 11).
+                        None
+                    };
+                    if let Some(reason) = failure {
+                        error_answers = 0;
+                        if !failed.contains(&addr) {
+                            failed.push(addr.clone());
+                        }
                         server = self.pool.choose_wait_server(&failed);
+                        if let Some(next) = server.as_ref().filter(|next| **next != addr) {
+                            self.pool.log_wait_server_change(&tx_text, Some(&addr), next, reason);
+                        }
                         // Another server is asked at once; with none left to choose, the wait goes on as before.
                         if server.as_ref().map_or(false, |next| !failed.contains(next)) {
                             continue;
@@ -849,8 +1233,13 @@ impl ElectrumClient {
                             Err(e) => {
                                 error!("Error {} getting block number, retrying in 10 seconds", e);
                                 if e.error.is_transport() {
-                                    failed.push(addr);
+                                    failed.push(addr.clone());
                                     server = self.pool.choose_wait_server(&failed);
+                                    error_answers = 0;
+                                    if let Some(next) = server.as_ref().filter(|next| **next != addr) {
+                                        self.pool
+                                            .log_wait_server_change(&tx_text, Some(&addr), next, "request failed");
+                                    }
                                 }
                                 Timer::sleep(check_every as f64).await;
                                 continue;
@@ -862,6 +1251,23 @@ impl ElectrumClient {
                         e, tx_hash
                     )
                 },
+            }
+
+            // The poll did not end the wait: leave the server when it is out of date and another is up to date.
+            let polled = server.clone().unwrap_or(addr);
+            if let Some(next) = self.pool.wait_server_after_out_of_date(&polled, &failed) {
+                self.pool
+                    .log_wait_server_change(&tx_text, Some(&polled), &next, "out of date");
+                // A server that failed earlier and is up to date again is back in the choice.
+                let was_failed = failed.contains(&next);
+                failed.retain(|failed_addr| *failed_addr != next);
+                server = Some(next);
+                error_answers = 0;
+                if was_failed {
+                    // Back on a server that failed: keep the pace of the polls.
+                    Timer::sleep(check_every as f64).await;
+                }
+                continue;
             }
 
             Timer::sleep(check_every as f64).await;
@@ -1019,6 +1425,36 @@ impl ElectrumClient {
         rpc_func!(self, "blockchain.scripthash.get_history", hash)
     }
 
+    /// `blockchain.scripthash.get_history` with the tip a history collector may judge the listing by: `Some(tip)`
+    /// only when the server that answered was up to date at that moment and the coin's servers did not disagree about
+    /// the chain (CRD ch.38 §38.5C, D38.5C.1 status note).
+    pub async fn scripthash_get_history_for_absence(
+        &self,
+        hash: &str,
+    ) -> Result<(Vec<ElectrumTxHistoryItem>, Option<u64>), JsonRpcError> {
+        let request = rpc_req!(self, "blockchain.scripthash.get_history", hash);
+        self.send_request_with_listing_tip(request).await
+    }
+
+    /// Sends `request` over the pool like [`rpc_func!`] does and returns, with the decoded answer, the tip by which
+    /// the answering server's listing may be judged (see [`PoolShared::listing_tip_of`]).
+    pub async fn send_request_with_listing_tip<T: serde::de::DeserializeOwned + Send + 'static>(
+        &self,
+        request: JsonRpcRequest,
+    ) -> Result<(T, Option<u64>), JsonRpcError> {
+        let client_info = JsonRpcClient::client_info(self);
+        let budget = call_budget_of_caller(self.pool.timings.call_budget);
+        let routed = self
+            .pool
+            .route(JsonRpcRequestEnum::Single(request.clone()), budget)
+            .await;
+        let tip = routed
+            .as_ref()
+            .ok()
+            .and_then(|(addr, _)| self.pool.listing_tip_of(&addr.0));
+        process_transport_single_result(routed, client_info, request).map(|answer| (answer, tip))
+    }
+
     /// https://electrumx.readthedocs.io/en/latest/protocol-methods.html#blockchain-scripthash-gethistory
     pub fn scripthash_get_balance(&self, hash: &str) -> RpcRes<ElectrumBalance> {
         let arc = self.clone();
@@ -1051,13 +1487,94 @@ impl ElectrumClient {
     /// A failure here is not fatal. The caller keeps its existing polling, so
     /// the effect of a lost subscription is added latency rather than a stale
     /// balance.
-    pub async fn subscribe_scripthash(&self, script_hash: String) -> Result<(), String> {
+    ///
+    /// The owner is remembered before the request is sent, so that a removal that runs while it is in flight takes
+    /// it out again; an answer that arrives for a forgotten owner adds nothing (CRD ch.38 D38.6.4Q.1 status note,
+    /// item 6). A subscription whose first placement failed is not remembered, unless a pass placed it over the
+    /// current session while the request was failing (status note of 2026-11-23, item 2). One that `owner` placed in
+    /// the current session is not placed twice; one whose placement over a later session failed is sent again by the next
+    /// request of the same owner. At most one request is sent for each owner, key and session: a second request of
+    /// the owner while one is in flight sends nothing. A request that gets no answer blocks its (owner, key) only
+    /// until it is answered, until it fails at the end of its call's time budget (a request over a connection is
+    /// bound by the pool's request timeout, 20 s, and the call by the call budget, 60 s unless the caller gave a
+    /// shorter one; it then settles as a failed placement), or until its future is dropped (a caller that gives up
+    /// drops its request, which settles the same way). A retired owner (`forget_owner`: a stale handle of a removed
+    /// instance) sends and remembers nothing. In these cases the answer is `Ok(())`. A re-placement pass leaves a
+    /// subscription to a request of this kind that is in flight in the current session; a request that fails asks
+    /// for a pass when a pass skipped the subscription for it and the subscription stays remembered and is not placed
+    /// in the current session; a failed request without a skipped pass asks for none.
+    pub async fn subscribe_scripthash(&self, owner: ElectrumOwner, script_hash: String) -> Result<(), String> {
         let epoch = self.pool.session_epoch();
+        // The owner is remembered before the request is sent, so that a removal that runs while the request is in
+        // flight takes it out again (D38.6.4Q.1 status note, item 6). A subscription this instance placed in the
+        // current session is not placed twice.
+        let added = {
+            let mut watched = self.lock_watched_script_hashes();
+            // A retired owner (a stale handle of a removed instance) sends and remembers nothing.
+            if self.is_retired(owner) {
+                return Ok(());
+            }
+            let entry = watched.entry(script_hash.clone()).or_default();
+            // Nothing is sent for a subscription placed in this session, nor while a request of the same owner is in
+            // flight in it (at most one request for each owner, key and session).
+            if (entry.owners.contains(&owner) && entry.placed_in == Some(epoch))
+                || entry.in_flight.contains(&(epoch, owner))
+            {
+                return Ok(());
+            }
+            entry.in_flight.push((epoch, owner));
+            entry.owners.insert(owner)
+        };
+        let mut guard = SettleOnDrop {
+            settle: |ok: bool| {
+                let ask_for_pass = {
+                    let mut watched = self.lock_watched_script_hashes();
+                    if let Some(entry) = watched.get_mut(&script_hash) {
+                        entry.in_flight.retain(|sent| *sent != (epoch, owner));
+                    }
+                    if ok {
+                        // An answer for an owner that was removed meanwhile adds nothing back. A late answer of an
+                        // older session never moves the mark back.
+                        if !self.is_retired(owner) {
+                            let entry = watched.entry(script_hash.clone()).or_default();
+                            entry.owners.insert(owner);
+                            entry.placed_in = Some(entry.placed_in.map_or(epoch, |placed| placed.max(epoch)));
+                        }
+                    } else if added {
+                        // A failed (or abandoned) first placement is not remembered; an owner that was remembered
+                        // before stays, and so does one whose subscription a pass placed over the current session
+                        // meanwhile.
+                        let current = self.pool.session_epoch();
+                        if watched
+                            .get_mut(&script_hash)
+                            .is_some_and(|entry| entry.settle_failed_first_placement(owner, current))
+                        {
+                            watched.remove(&script_hash);
+                        }
+                    }
+                    // A re-placement pass skipped the subscription while this request was in flight and left it to it:
+                    // if it stays remembered and is not placed in this session, ask for a pass, once for that skip.
+                    let current = self.pool.session_epoch();
+                    !ok && watched.get_mut(&script_hash).is_some_and(|entry| {
+                        let skipped = entry.skipped_in == Some(current);
+                        if skipped {
+                            entry.skipped_in = None;
+                        }
+                        skipped && entry.placed_in != Some(current)
+                    })
+                };
+                if ask_for_pass {
+                    self.pool.request_resubscribe();
+                }
+            },
+            ok: false,
+        };
         let res: Result<Json, _> = rpc_func!(self, BLOCKCHAIN_SCRIPTHASH_SUB_ID, &script_hash)
             .compat()
             .await;
+        guard.ok = res.is_ok();
+        drop(guard);
         res.map_err(|e| ERRL!("{}", e))?;
-        self.watched_script_hashes.lock().await.insert(script_hash);
         // The connection that carried the subscription may have ended before the hash was remembered
         // (a call that had to open a connection of its own releases it when it is done).
         if self.pool.session_epoch() != epoch {
@@ -1069,19 +1586,275 @@ impl ElectrumClient {
     /// Place every remembered subscription again over a maintained connection (R38.6.4h). Failures are
     /// logged and skipped so one unusable server cannot stall the rest; `false` tells that some
     /// subscription could not be placed and the attempt is to be repeated.
+    ///
+    /// A subscription that has a request of `subscribe_scripthash` in flight in the current session is left to that
+    /// request and counts as neither placed nor failed here: no repeat is asked for it, because a request that fails
+    /// asks for a pass itself (a skipped key would otherwise make the pool repeat the pass every second for as long
+    /// as the request hangs). A subscription that is placed over the current session already is left alone too: a
+    /// pass never sends a second subscription over the same session (status note of 2026-11-23, item 1).
     pub async fn resubscribe_watched_scripthashes(&self) -> bool {
-        let hashes: Vec<String> = self.watched_script_hashes.lock().await.iter().cloned().collect();
+        let epoch = self.pool.session_epoch();
+        let hashes: Vec<String> = self
+            .lock_watched_script_hashes()
+            .iter_mut()
+            .filter_map(|(hash, watched)| (!watched.left_by_pass(epoch)).then(|| hash.clone()))
+            .collect();
         let mut all_placed = true;
         for script_hash in hashes {
+            let epoch = self.pool.session_epoch();
             let res: Result<Json, _> = rpc_func!(self, BLOCKCHAIN_SCRIPTHASH_SUB_ID, &script_hash)
                 .compat()
                 .await;
+            // A failed placement clears the mark, so that the next request of an owner is sent again.
+            if let Some(entry) = self.lock_watched_script_hashes().get_mut(&script_hash) {
+                entry.placed_in = res.is_ok().then_some(epoch);
+            }
             if let Err(e) = res {
                 common::log::debug!("Could not re-subscribe script hash {}: {}", script_hash, e);
                 all_placed = false;
             }
         }
         all_placed
+    }
+
+    fn lock_watched_script_hashes(&self) -> std::sync::MutexGuard<'_, HashMap<String, WatchedSubscription>> {
+        self.watched_script_hashes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn lock_watched_contract_events(&self) -> std::sync::MutexGuard<'_, Vec<([Json; 3], WatchedSubscription)>> {
+        self.watched_contract_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Removes `owner`, the instance that was disabled, from every subscription this client remembers, script-hash and
+    /// contract-event alike; a subscription that no other instance remembers is forgotten and is not placed again
+    /// after a reconnect (CRD ch.38 D38.6.4Q.1 status note, item 6). No request is sent to any server.
+    ///
+    /// The owner is also retired: a later `subscribe_*` of it, by a stale handle of the removed instance, sends and
+    /// remembers nothing, and an answer that arrives for it adds nothing. An owner is never given again, so the client
+    /// keeps one entry for each removed instance for as long as it lives.
+    pub fn forget_owner(&self, owner: ElectrumOwner) {
+        self.retired_owners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(owner);
+        self.lock_watched_script_hashes().retain(|_, watched| {
+            watched.owners.remove(&owner);
+            !watched.owners.is_empty()
+        });
+        self.lock_watched_contract_events().retain_mut(|(_, watched)| {
+            watched.owners.remove(&owner);
+            !watched.owners.is_empty()
+        });
+    }
+
+    fn is_retired(&self, owner: ElectrumOwner) -> bool {
+        self.retired_owners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&owner)
+    }
+
+    /// The instances that remember the script-hash subscription of `script_hash`.
+    #[cfg(test)]
+    pub(crate) fn script_hash_owners(&self, script_hash: &str) -> Option<HashSet<ElectrumOwner>> {
+        self.lock_watched_script_hashes()
+            .get(script_hash)
+            .map(|watched| watched.owners.clone())
+    }
+
+    /// The number of contract-event subscriptions this client remembers.
+    #[cfg(test)]
+    pub(crate) fn contract_event_subscriptions(&self) -> usize { self.lock_watched_contract_events().len() }
+
+    /// Tests: whether the script-hash subscription of `script_hash` is placed over the current session.
+    #[cfg(test)]
+    pub(crate) fn script_hash_placed_in_this_session(&self, script_hash: &str) -> bool {
+        let epoch = self.pool.session_epoch();
+        self.lock_watched_script_hashes()
+            .get(script_hash)
+            .is_some_and(|watched| watched.placed_in == Some(epoch))
+    }
+
+    /// Tests: leaves the script-hash subscription of `script_hash` remembered and not placed, as after a placement
+    /// that failed. Nothing is sent and no pass is asked for.
+    #[cfg(test)]
+    pub(crate) fn mark_script_hash_unplaced(&self, script_hash: &str) {
+        if let Some(watched) = self.lock_watched_script_hashes().get_mut(script_hash) {
+            watched.placed_in = None;
+        }
+    }
+
+    /// Tests: the number of contract-event subscriptions that are placed over the current session.
+    #[cfg(test)]
+    pub(crate) fn contract_events_placed_in_this_session(&self) -> usize {
+        let epoch = self.pool.session_epoch();
+        self.lock_watched_contract_events()
+            .iter()
+            .filter(|(_, watched)| watched.placed_in == Some(epoch))
+            .count()
+    }
+
+    /// Asks the servers to notify this client when the contract event (`address`, `contract`, `topic`) is logged, and
+    /// remembers the subscription for `owner` so that it is placed again over a newly maintained connection (CRD
+    /// ch.38 D38.6.4Q.3 status note, item 1; R38.6.4h for the script-hash ones).
+    ///
+    /// The owner is remembered before the request is sent, so that a removal that runs while it is in flight takes
+    /// the owner out again, and an answer that arrives for a forgotten owner adds nothing (D38.6.4Q.1 status note,
+    /// item 6). A failure is the caller's to ignore: nothing here retries, and a subscription whose first placement
+    /// failed is not remembered, unless a pass placed it over the current session while the request was failing
+    /// (status note of 2026-11-23, item 2). A subscription that `owner` placed in the current session is not placed twice: no
+    /// request is sent, and the answer is `Json::Null`. One whose placement over a later session failed is sent again
+    /// by the next request of the same owner. At most one request is sent for each owner, key and session, and a
+    /// retired owner (`forget_owner`) sends and remembers nothing; the answer is `Json::Null` in these cases too. A
+    /// request that gets no answer blocks its (owner, key) only until it is answered, until it fails at the end of its
+    /// call's time budget (a request over a connection is bound by the pool's request timeout, 20 s, and the call by
+    /// the call budget, 60 s unless the caller gave a shorter one; it then settles as a failed placement), or until
+    /// its future is dropped (a caller that gives up drops its request, which settles the same way). A
+    /// re-placement pass leaves a subscription to a request of this kind that is in flight in the current session; a
+    /// request that fails asks for a pass when a pass skipped the subscription for it and the subscription stays
+    /// remembered and is not placed in the current session; a failed request without a skipped pass asks for none. The pass does not ask again on failure (D38.6.4Q.3 status note, item 2).
+    pub async fn subscribe_contract_event(
+        &self,
+        owner: ElectrumOwner,
+        address: Json,
+        contract: Json,
+        topic: String,
+    ) -> Result<Json, JsonRpcError> {
+        let entry = [address, contract, Json::String(topic)];
+        let epoch = self.pool.session_epoch();
+        let added = {
+            let mut watched = self.lock_watched_contract_events();
+            // A retired owner (a stale handle of a removed instance) sends and remembers nothing.
+            if self.is_retired(owner) {
+                return Ok(Json::Null);
+            }
+            match watched.iter_mut().find(|(known, _)| known == &entry) {
+                Some((_, subscription)) => {
+                    // Nothing is sent for a subscription placed in this session, nor while a request of the same
+                    // owner is in flight in it (at most one request for each owner, key and session).
+                    if (subscription.owners.contains(&owner) && subscription.placed_in == Some(epoch))
+                        || subscription.in_flight.contains(&(epoch, owner))
+                    {
+                        return Ok(Json::Null);
+                    }
+                    subscription.in_flight.push((epoch, owner));
+                    subscription.owners.insert(owner)
+                },
+                None => {
+                    watched.push((entry.clone(), WatchedSubscription {
+                        owners: HashSet::from([owner]),
+                        placed_in: None,
+                        in_flight: vec![(epoch, owner)],
+                        skipped_in: None,
+                    }));
+                    true
+                },
+            }
+        };
+        let mut guard = SettleOnDrop {
+            settle: |ok: bool| {
+                let ask_for_pass = {
+                    let mut watched = self.lock_watched_contract_events();
+                    let position = watched.iter().position(|(known, _)| known == &entry);
+                    if let Some(i) = position {
+                        watched[i].1.in_flight.retain(|sent| *sent != (epoch, owner));
+                    }
+                    if ok {
+                        // An answer for an owner that was removed meanwhile adds nothing back. A late answer of an
+                        // older session never moves the mark back.
+                        if !self.is_retired(owner) {
+                            let i = position.unwrap_or_else(|| {
+                                watched.push((entry.clone(), WatchedSubscription::default()));
+                                watched.len() - 1
+                            });
+                            watched[i].1.owners.insert(owner);
+                            let placed = watched[i].1.placed_in;
+                            watched[i].1.placed_in = Some(placed.map_or(epoch, |placed| placed.max(epoch)));
+                        }
+                    } else if let (true, Some(i)) = (added, position) {
+                        // A failed (or abandoned) first placement is not remembered; an owner that was remembered
+                        // before stays, and so does one whose subscription a pass placed over the current session
+                        // meanwhile.
+                        let current = self.pool.session_epoch();
+                        if watched[i].1.settle_failed_first_placement(owner, current) {
+                            watched.remove(i);
+                        }
+                    }
+                    // A re-placement pass skipped the subscription while this request was in flight and left it to it:
+                    // if it stays remembered and is not placed in this session, ask for a pass, once for that skip.
+                    let current = self.pool.session_epoch();
+                    !ok && watched
+                        .iter_mut()
+                        .find(|(known, _)| known == &entry)
+                        .is_some_and(|(_, watched)| {
+                            let skipped = watched.skipped_in == Some(current);
+                            if skipped {
+                                watched.skipped_in = None;
+                            }
+                            skipped && watched.placed_in != Some(current)
+                        })
+                };
+                if ask_for_pass {
+                    self.pool.request_contract_resubscribe();
+                }
+            },
+            ok: false,
+        };
+        let res: Result<Json, JsonRpcError> =
+            rpc_func!(self, BLOCKCHAIN_CONTRACT_EVENT_SUB_ID, &entry[0], &entry[1], &entry[2])
+                .compat()
+                .await;
+        guard.ok = res.is_ok();
+        drop(guard);
+        let answer = res?;
+        // The connection that carried the subscription may have ended before it was remembered.
+        if self.pool.session_epoch() != epoch {
+            self.pool.request_contract_resubscribe();
+        }
+        Ok(answer)
+    }
+
+    /// Places every remembered contract-event subscription again, once, over a maintained connection (D38.6.4Q.3
+    /// status note, items 1 and 2). An error answer, a refusal or a failure is logged and not repeated: the pool asks
+    /// for this once for each newly maintained session, and nothing here retries or fails anything else. A failed
+    /// placement clears the entry's mark, so that the next request of an owner for it is sent again. A subscription
+    /// that has a request of `subscribe_contract_event` in flight in the current session is left to that request,
+    /// which asks for one pass when it fails and the subscription stays remembered and unplaced (the skip is marked
+    /// on the entry, and a failed request without a skip asks for none); that pass, like every other, does not ask
+    /// again. A subscription that is placed over the current session already is left alone too: a pass never sends a
+    /// second subscription over the same session (status note of 2026-11-23, item 1).
+    pub async fn resubscribe_watched_contract_events(&self) {
+        let current = self.pool.session_epoch();
+        let events: Vec<[Json; 3]> = self
+            .lock_watched_contract_events()
+            .iter_mut()
+            .filter_map(|(entry, watched)| (!watched.left_by_pass(current)).then(|| entry.clone()))
+            .collect();
+        for entry in events {
+            let epoch = self.pool.session_epoch();
+            let res: Result<Json, _> =
+                rpc_func!(self, BLOCKCHAIN_CONTRACT_EVENT_SUB_ID, &entry[0], &entry[1], &entry[2])
+                    .compat()
+                    .await;
+            if let Some((_, watched)) = self
+                .lock_watched_contract_events()
+                .iter_mut()
+                .find(|(known, _)| known == &entry)
+            {
+                watched.placed_in = res.is_ok().then_some(epoch);
+            }
+            if let Err(e) = res {
+                common::log::debug!(
+                    "Could not place the contract-event subscription {} again: {}",
+                    entry[2],
+                    e
+                );
+            }
+        }
     }
 
     /// https://electrumx.readthedocs.io/en/latest/protocol-methods.html#blockchain-headers-subscribe
@@ -1407,7 +2180,9 @@ impl UtxoRpcClientOps for ElectrumClient {
             for item in history.iter() {
                 let transaction = try_s!(selfi.get_transaction_bytes(&item.tx_hash).compat().await);
 
-                let maybe_spend_tx: UtxoTx = try_s!(deserialize(transaction.as_slice()).map_err(|e| ERRL!("{:?}", e)));
+                let maybe_spend_tx: UtxoTx = try_s!(
+                    crate::utxo::utxo_common::read_utxo_tx(transaction.as_slice()).map_err(|e| ERRL!("{:?}", e))
+                );
 
                 for (index, input) in maybe_spend_tx.inputs.iter().enumerate() {
                     if input.previous_output.hash == tx_hash && input.previous_output.index == vout as u32 {
@@ -1506,12 +2281,12 @@ impl ElectrumClientImpl {
     pub fn new(coin_ticker: String, event_handlers: Vec<RpcTransportEventHandlerShared>) -> ElectrumClientImpl {
         let protocol_version = OrdRange::new(1.2, 1.4).unwrap();
         ElectrumClientImpl {
-            pool: Arc::new(PoolShared::new(
+            pool: PoolShared::new(
                 coin_ticker.clone(),
                 ElectrumPoolOptions::default(),
                 protocol_version.clone(),
                 event_handlers.clone(),
-            )),
+            ),
             coin_ticker,
             event_handlers,
             protocol_version,
@@ -1519,9 +2294,16 @@ impl ElectrumClientImpl {
             list_unspent_concurrent_map: ConcurrentRequestMap::new(),
             get_balance_with_p2pk_concurrent_map: ConcurrentRequestMap::new(),
             list_unspent_with_p2pk_concurrent_map: ConcurrentRequestMap::new(),
-            watched_script_hashes: AsyncMutex::new(HashSet::new()),
+            watched_script_hashes: StdMutex::new(HashMap::new()),
+            watched_contract_events: StdMutex::new(Vec::new()),
+            retired_owners: StdMutex::new(HashSet::new()),
+            release_note: std::sync::OnceLock::new(),
+            readiness_probes: ReadinessProbes::default(),
         }
     }
+
+    /// Marks the client as shared through the registry: `note` logs the release when the client is dropped.
+    pub(super) fn note_release(&self, note: ReleaseNote) { let _ = self.release_note.set(note); }
 
     #[cfg(test)]
     pub fn with_protocol_version(
@@ -2103,6 +2885,92 @@ pub(crate) fn address_balance_from_unspent_map(
 }
 
 #[cfg(test)]
+mod watched_subscription_tests {
+    use super::{ElectrumOwner, WatchedSubscription};
+    use std::collections::HashSet;
+
+    fn remembered_by(owner: ElectrumOwner) -> WatchedSubscription {
+        WatchedSubscription {
+            owners: HashSet::from([owner]),
+            ..WatchedSubscription::default()
+        }
+    }
+
+    /// A pass sends nothing for a subscription that is placed over the session of the pass, and marks no skip for
+    /// it; it places one again that was placed over an older session, or whose last placement failed.
+    #[test]
+    fn a_pass_leaves_a_subscription_placed_over_its_session_and_places_the_others() {
+        let owner = ElectrumOwner::new_unique();
+        let mut placed = WatchedSubscription {
+            placed_in: Some(7),
+            ..remembered_by(owner)
+        };
+        assert!(placed.left_by_pass(7));
+        assert_eq!(placed.skipped_in, None);
+        // The session changed: the server holds nothing over the new one.
+        assert!(!placed.left_by_pass(8));
+
+        let mut unplaced = remembered_by(owner);
+        assert!(!unplaced.left_by_pass(7));
+    }
+
+    /// A pass leaves a subscription to a request in flight in its session and marks the skip; a request that waits
+    /// on from an older session does not keep the pass from placing it.
+    #[test]
+    fn a_pass_leaves_a_subscription_to_a_request_in_flight_in_its_session_only() {
+        let owner = ElectrumOwner::new_unique();
+        let mut watched = WatchedSubscription {
+            in_flight: vec![(7, owner)],
+            ..remembered_by(owner)
+        };
+        assert!(watched.left_by_pass(7));
+        assert_eq!(watched.skipped_in, Some(7));
+
+        let mut older = WatchedSubscription {
+            in_flight: vec![(7, owner)],
+            ..remembered_by(owner)
+        };
+        assert!(!older.left_by_pass(8));
+        assert_eq!(older.skipped_in, None);
+    }
+
+    /// A failed first placement forgets its owner, and the subscription with the last owner.
+    #[test]
+    fn a_failed_first_placement_forgets_the_owner_of_an_unplaced_subscription() {
+        let (owner, other) = (ElectrumOwner::new_unique(), ElectrumOwner::new_unique());
+        let mut watched = remembered_by(owner);
+        assert!(watched.settle_failed_first_placement(owner, 7));
+        assert!(watched.owners.is_empty());
+
+        // Placed over an older session only: the server holds nothing over the current one.
+        let mut older = WatchedSubscription {
+            placed_in: Some(7),
+            ..remembered_by(owner)
+        };
+        assert!(older.settle_failed_first_placement(owner, 8));
+
+        // Another owner stays, and the subscription with it.
+        let mut shared = remembered_by(owner);
+        shared.owners.insert(other);
+        assert!(!shared.settle_failed_first_placement(owner, 7));
+        assert_eq!(shared.owners, HashSet::from([other]));
+    }
+
+    /// A failed first placement keeps its owner when a pass placed the subscription over the current session while
+    /// the request was failing: the server holds it, so the client goes on remembering it.
+    #[test]
+    fn a_failed_first_placement_keeps_the_owner_of_a_subscription_placed_over_the_current_session() {
+        let owner = ElectrumOwner::new_unique();
+        let mut watched = WatchedSubscription {
+            placed_in: Some(8),
+            ..remembered_by(owner)
+        };
+        assert!(!watched.settle_failed_first_placement(owner, 8));
+        assert_eq!(watched.owners, HashSet::from([owner]));
+    }
+}
+
+#[cfg(test)]
 mod connection_error_tests {
     use super::{contract_event_key, futures_mpsc, notify_scripthash_change, unwatch_scripthash, watch_scripthash};
 
@@ -2467,7 +3335,7 @@ mod tls_tests {
         }
     }
 
-    fn no_op_callbacks() -> (SessionEnded, HeaderNotified) { (Arc::new(|_| {}), Arc::new(|_| {})) }
+    fn no_op_callbacks() -> (SessionEnded, HeaderNotified) { (Arc::new(|_| {}), Arc::new(|_, _| {})) }
 
     #[test]
     fn a_tcp_server_name_is_resolved_through_the_installed_resolver() {

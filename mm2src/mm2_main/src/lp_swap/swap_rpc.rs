@@ -4,6 +4,7 @@ use crate::mm2::database::stats_swaps::FiatPriceSnapshot;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::mm2::lp_ordermatch::price_service::{fetch_combined, pair_usd_prices, PriceServiceContext, PriceSource,
                                                PriceTable};
+use crate::mm2::rpc::legacy_adapter::legacy_result;
 
 /// The tickers of the maker coin and the taker coin of `swap`.
 #[cfg(not(target_arch = "wasm32"))]
@@ -255,13 +256,14 @@ pub(crate) struct SwapStatus {
 }
 
 /// Loads the node's own record of the swap and redacts it for the terminal report (CRD ch.51 R50A items 2-3).
-/// The stored record is not changed: only the loaded copy is redacted.
+/// The stored record is not changed: only the loaded copy is redacted (secrets hidden, no node named in an error text).
 async fn load_redacted_my_swap(ctx: &MmArc, uuid: Uuid) -> Result<SavedSwap, String> {
     let mut status = match try_s!(SavedSwap::load_my_swap_from_db(ctx, uuid).await) {
         Some(status) => status,
         None => return ERR!("swap data is not found"),
     };
     status.hide_secrets();
+    status.strip_node_names();
     Ok(status)
 }
 
@@ -299,31 +301,52 @@ pub struct MySwapsFilter {
     pub to_timestamp: Option<u64>,
 }
 
+/// The success of `all_swaps_uuids_by_filter`: the content that the legacy body carries under `result`. The members
+/// keep the order of the legacy body.
+#[derive(Serialize)]
+pub struct AllSwapsUuidsByFilterResponse {
+    pub uuids: Vec<Uuid>,
+    pub my_coin: Option<String>,
+    pub other_coin: Option<String>,
+    pub from_timestamp: Option<u64>,
+    pub to_timestamp: Option<u64>,
+    pub found_records: usize,
+}
+
 // TODO: Should return the result from SQL like in order history. So it can be clear the exact started_at time
 // and the coins if they are not included in the filter request
-/// Returns *all* uuids of swaps, which match the selected filter.
-pub async fn all_swaps_uuids_by_filter(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>, String> {
-    let filter: MySwapsFilter = try_s!(json::from_value(req));
-    let db_result = try_s!(
-        MySwapsStorage::new(ctx)
-            .my_recent_swaps_with_filters(&filter, None)
-            .await
-    );
+/// The typed core of `all_swaps_uuids_by_filter`: returns *all* uuids of swaps, which match the selected filter. The
+/// request is the filter itself: its four members are the members of the legacy request, all optional.
+///
+/// # Errors
+///
+/// An [`AllSwapsUuidsByFilterError`].
+pub async fn all_swaps_uuids_by_filter_core(
+    ctx: MmArc,
+    filter: MySwapsFilter,
+) -> Result<AllSwapsUuidsByFilterResponse, MmError<AllSwapsUuidsByFilterError>> {
+    let db_result = MySwapsStorage::new(ctx)
+        .my_recent_swaps_with_filters(&filter, None)
+        .await
+        .mm_err(AllSwapsUuidsByFilterError::from)?;
 
     let uuids: Vec<Uuid> = db_result.uuids_and_types.iter().map(|(u, _)| *u).collect();
     let found_records = uuids.len();
-    let res_js = json!({
-        "result": {
-            "uuids": uuids,
-            "my_coin": filter.my_coin,
-            "other_coin": filter.other_coin,
-            "from_timestamp": filter.from_timestamp,
-            "to_timestamp": filter.to_timestamp,
-            "found_records": found_records,
-        },
-    });
-    let res = try_s!(json::to_vec(&res_js));
-    Ok(try_s!(Response::builder().body(res)))
+    Ok(AllSwapsUuidsByFilterResponse {
+        uuids,
+        my_coin: filter.my_coin,
+        other_coin: filter.other_coin,
+        from_timestamp: filter.from_timestamp,
+        to_timestamp: filter.to_timestamp,
+        found_records,
+    })
+}
+
+/// The legacy `all_swaps_uuids_by_filter`: decodes the filter from the inline body, calls
+/// [`all_swaps_uuids_by_filter_core`] and answers `{"result": {...}}`.
+pub async fn all_swaps_uuids_by_filter(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>, String> {
+    let filter: MySwapsFilter = try_s!(json::from_value(req));
+    legacy_result(all_swaps_uuids_by_filter_core(ctx, filter).await)
 }
 
 #[derive(Debug, Deserialize)]
@@ -448,8 +471,34 @@ pub async fn my_recent_swaps_rpc(ctx: MmArc, req: Json) -> Result<Response<Vec<u
     Ok(try_s!(Response::builder().body(res)))
 }
 
+/// The log line for an unfinished saved swap that is not resumed at startup because its maker or taker coin is a
+/// TRON coin (TRX or TRC20, by the coins-config protocol) while [`coins::TRON_SWAPS_AVAILABLE`] is `false`; `None`
+/// when the swap is resumed (CRD ch.21 R-D1, R21.B3). The saved record is left as it is, neither deleted nor marked
+/// failed, so the swap can resume in a build that has TRON swaps. The coins configuration decides, so the coins do
+/// not have to be activated.
+pub(crate) fn tron_swap_skip_message(ctx: &MmArc, uuid: &Uuid, maker_coin: &str, taker_coin: &str) -> Option<String> {
+    let is_tron = |ticker: &str| {
+        matches!(
+            coins::coin_conf(ctx, ticker)["protocol"]["type"].as_str(),
+            Some("TRX" | "TRC20")
+        )
+    };
+    if coins::TRON_SWAPS_AVAILABLE || !(is_tron(maker_coin) || is_tron(taker_coin)) {
+        return None;
+    }
+    Some(format!(
+        "Not resuming saved swap {uuid} ({maker_coin}/{taker_coin}): TRON swaps are not available in this build; \
+         the saved swap is kept"
+    ))
+}
+
 /// Find out the swaps that need to be kick-started, continue from the point where swap was interrupted
-/// Return the tickers of coins that must be enabled for swaps to continue
+/// Return the tickers of coins that must be enabled for swaps to continue.
+///
+/// An unfinished swap that names a TRON coin is not resumed and its coins are not returned
+/// ([`tron_swap_skip_message`]). An unfinished swap that names a Tendermint coin is resumed although
+/// `coins::TENDERMINT_SWAPS_AVAILABLE` is `false`: a swap that has already started still completes or is recovered
+/// (CRD ch.18 and ch.36 beta notes).
 pub async fn swap_kick_starts(ctx: MmArc) -> Result<HashSet<String>, String> {
     let mut coins = HashSet::new();
     let swaps = try_s!(SavedSwap::load_all_my_swaps_from_db(&ctx).await);
@@ -458,7 +507,6 @@ pub async fn swap_kick_starts(ctx: MmArc) -> Result<HashSet<String>, String> {
             continue;
         }
 
-        info!("Kick starting the swap {}", swap.uuid());
         let maker_coin_ticker = match swap.maker_coin_ticker() {
             Ok(t) => t,
             Err(e) => {
@@ -473,6 +521,11 @@ pub async fn swap_kick_starts(ctx: MmArc) -> Result<HashSet<String>, String> {
                 continue;
             },
         };
+        if let Some(message) = tron_swap_skip_message(&ctx, swap.uuid(), &maker_coin_ticker, &taker_coin_ticker) {
+            info!("{}", message);
+            continue;
+        }
+        info!("Kick starting the swap {}", swap.uuid());
         coins.insert(maker_coin_ticker.clone());
         coins.insert(taker_coin_ticker.clone());
 
@@ -512,6 +565,10 @@ pub async fn swap_kick_starts(ctx: MmArc) -> Result<HashSet<String>, String> {
                     continue;
                 },
             };
+            if let Some(message) = tron_swap_skip_message(&ctx, &uuid, &repr.maker_coin, &repr.taker_coin) {
+                info!("{}", message);
+                continue;
+            }
             coins.insert(repr.maker_coin.clone());
             coins.insert(repr.taker_coin.clone());
             let ctx2 = ctx.clone();
@@ -544,6 +601,10 @@ pub async fn swap_kick_starts(ctx: MmArc) -> Result<HashSet<String>, String> {
                     continue;
                 },
             };
+            if let Some(message) = tron_swap_skip_message(&ctx, &uuid, &repr.maker_coin, &repr.taker_coin) {
+                info!("{}", message);
+                continue;
+            }
             coins.insert(repr.maker_coin.clone());
             coins.insert(repr.taker_coin.clone());
             let ctx2 = ctx.clone();
@@ -560,6 +621,81 @@ pub async fn swap_kick_starts(ctx: MmArc) -> Result<HashSet<String>, String> {
     }
 
     Ok(coins)
+}
+
+/// Hands a maker swap whose run lost its swap lock to the ordinary kick-start (ch.51 R5, R6, R7; ch.44 R44.9A.13):
+/// a new run of this one swap is spawned the way start-up spawns it. It loads the saved record by uuid, rebuilds the
+/// swap and takes the lock by R5 (wait one limit, retry once, abandon without an event if it is still held), and
+/// otherwise resumes the swap. No lock or registry entry is held across the hand-over.
+pub(crate) fn hand_over_maker_swap_to_kick_start(
+    ctx: MmArc,
+    uuid: Uuid,
+    maker_coin: MmCoinEnum,
+    taker_coin: MmCoinEnum,
+) {
+    info!(
+        "Handing the swap {} to the kick-start after its swap lock was lost",
+        uuid
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    std::thread::spawn(move || {
+        common::block_on(run_maker_swap(
+            RunMakerSwapInput::KickStart {
+                maker_coin,
+                taker_coin,
+                swap_uuid: uuid,
+            },
+            ctx,
+        ))
+    });
+    #[cfg(target_arch = "wasm32")]
+    common::executor::spawn(async move {
+        run_maker_swap(
+            RunMakerSwapInput::KickStart {
+                maker_coin,
+                taker_coin,
+                swap_uuid: uuid,
+            },
+            ctx,
+        )
+        .await
+    });
+}
+
+/// The taker counterpart of [`hand_over_maker_swap_to_kick_start`].
+pub(crate) fn hand_over_taker_swap_to_kick_start(
+    ctx: MmArc,
+    uuid: Uuid,
+    maker_coin: MmCoinEnum,
+    taker_coin: MmCoinEnum,
+) {
+    info!(
+        "Handing the swap {} to the kick-start after its swap lock was lost",
+        uuid
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    std::thread::spawn(move || {
+        common::block_on(run_taker_swap(
+            RunTakerSwapInput::KickStart {
+                maker_coin,
+                taker_coin,
+                swap_uuid: uuid,
+            },
+            ctx,
+        ))
+    });
+    #[cfg(target_arch = "wasm32")]
+    common::executor::spawn(async move {
+        run_taker_swap(
+            RunTakerSwapInput::KickStart {
+                maker_coin,
+                taker_coin,
+                swap_uuid: uuid,
+            },
+            ctx,
+        )
+        .await
+    });
 }
 
 async fn kickstart_thread_handler(ctx: MmArc, swap: SavedSwap, maker_coin_ticker: String, taker_coin_ticker: String) {
@@ -624,15 +760,43 @@ async fn kickstart_thread_handler(ctx: MmArc, swap: SavedSwap, maker_coin_ticker
     }
 }
 
+/// The request of `coins_needed_for_kick_start`: it takes no members. Any object (members are ignored) and, through the
+/// versioned dispatcher, an absent or `null` `params` decode to it.
+#[derive(Deserialize)]
+pub struct CoinsNeededForKickStartRequest {}
+
+/// The typed core of `coins_needed_for_kick_start`: the coins that the interrupted swaps and orders need to be
+/// activated for them to be kicked start. The success is the list that the legacy body carries under `result`.
+pub async fn coins_needed_for_kick_start_core(
+    ctx: MmArc,
+    _req: CoinsNeededForKickStartRequest,
+) -> Result<std::collections::HashSet<String>, MmError<coins::CoinsNeededForKickStartError>> {
+    let coins = ctx
+        .coins_needed_for_kick_start
+        .lock()
+        .map_to_mm(|e| coins::CoinsNeededForKickStartError::InternalError(e.to_string()))?
+        .clone();
+    Ok(coins)
+}
+
+/// The legacy `coins_needed_for_kick_start`: calls [`coins_needed_for_kick_start_core`] and answers
+/// `{"result": [<tickers>]}`.
 pub async fn coins_needed_for_kick_start(ctx: MmArc) -> Result<Response<Vec<u8>>, String> {
-    let res = try_s!(json::to_vec(&json!({
-        "result": *(try_s!(ctx.coins_needed_for_kick_start.lock()))
-    })));
-    Ok(try_s!(Response::builder().body(res)))
+    crate::mm2::rpc::legacy_adapter::legacy_result(
+        coins_needed_for_kick_start_core(ctx, CoinsNeededForKickStartRequest {}).await,
+    )
 }
 
 pub async fn recover_funds_of_swap(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>, String> {
     let uuid: Uuid = try_s!(json::from_value(req["params"]["uuid"].clone()));
+    // A swap of version two is recovered from its own record (CRD ch.51 §51.6D, status note of 2026-11-24).
+    if let Ok(Some(swap_type)) = super::swap_v2_rpcs::get_swap_type(&ctx, &uuid).await {
+        if swap_type == super::MAKER_SWAP_V2_TYPE || swap_type == super::TAKER_SWAP_V2_TYPE {
+            let recover_data = super::swap_v2_common::recover_funds_of_swap_v2(&ctx, uuid, swap_type).await?;
+            let res = try_s!(json::to_vec(&recovered_swap_response(&recover_data)));
+            return Ok(try_s!(Response::builder().body(res)));
+        }
+    }
     let swap = match SavedSwap::load_my_swap_from_db(&ctx, uuid).await {
         Ok(Some(swap)) => swap,
         Ok(None) => return ERR!("swap data is not found"),
@@ -656,11 +820,29 @@ fn recovered_swap_response(recover_data: &RecoveredSwap) -> Json {
     })
 }
 
-pub async fn import_swaps(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>, String> {
-    let swaps: Vec<SavedSwap> = try_s!(json::from_value(req["swaps"].clone()));
+/// The request of `import_swaps`: the swap records to import (the member of the legacy request, unchanged).
+#[derive(Deserialize)]
+pub struct ImportSwapsRequest {
+    pub swaps: Vec<SavedSwap>,
+}
+
+/// The success of `import_swaps`: the content that the legacy body carries under `result`. A record that could not be
+/// stored is not a failure of the call: it is an entry of `skipped`, with the text of its failure.
+#[derive(Serialize)]
+pub struct ImportSwapsResponse {
+    pub imported: Vec<Uuid>,
+    pub skipped: HashMap<Uuid, String>,
+}
+
+/// The typed core of `import_swaps`: stores each record and lists the new swap in the swap index. A record that cannot
+/// be stored is answered in `skipped`, never as a failure of the call.
+pub async fn import_swaps_core(
+    ctx: MmArc,
+    req: ImportSwapsRequest,
+) -> Result<ImportSwapsResponse, MmError<ImportSwapsError>> {
     let mut imported = vec![];
     let mut skipped = HashMap::new();
-    for swap in swaps {
+    for swap in req.swaps {
         match swap.save_to_db(&ctx).await {
             Ok(_) => {
                 if let Some(info) = swap.get_my_info() {
@@ -683,13 +865,14 @@ pub async fn import_swaps(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>, St
             },
         }
     }
-    let res = try_s!(json::to_vec(&json!({
-        "result": {
-            "imported": imported,
-            "skipped": skipped,
-        }
-    })));
-    Ok(try_s!(Response::builder().body(res)))
+    Ok(ImportSwapsResponse { imported, skipped })
+}
+
+/// The legacy `import_swaps`: decodes the `swaps` member of the inline body, calls [`import_swaps_core`] and answers
+/// `{"result": {"imported": [...], "skipped": {...}}}`.
+pub async fn import_swaps(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>, String> {
+    let swaps: Vec<SavedSwap> = try_s!(json::from_value(req["swaps"].clone()));
+    legacy_result(import_swaps_core(ctx, ImportSwapsRequest { swaps }).await)
 }
 
 #[derive(Deserialize)]
@@ -763,6 +946,7 @@ mod lp_swap_tests {
         assert_eq!(result["action"], "RefundedMyPayment");
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn recent_swap_status_json_skips_missing_swap() {
         let uuid = Uuid::new_v4();
@@ -770,6 +954,7 @@ mod lp_swap_tests {
         assert!(recent_swap_status_json(&uuid, Ok(None)).is_none());
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn recent_swap_status_json_skips_unloadable_swap() {
         let uuid = Uuid::new_v4();
@@ -1251,7 +1436,7 @@ mod lp_swap_tests {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "terminal_report_tests.rs"]
-mod terminal_report_tests;
+pub(crate) mod terminal_report_tests;
 
 /// The reference prices recorded at swap completion (CRD ch.62 R62.5.1, R62.7): the saved answers of both default
 /// price services, the combination of the sources and the refusals. The services are loopback servers that answer

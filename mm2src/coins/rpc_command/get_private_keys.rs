@@ -31,9 +31,11 @@ use crate::{coin_conf, lp_coinfind, CoinProtocol, MarketCoinOps};
 #[cfg(not(target_arch = "wasm32"))]
 use sapling::zip32::{ExtendedFullViewingKey, ExtendedSpendingKey};
 #[cfg(not(target_arch = "wasm32"))]
-use zcash_keys::encoding::{encode_extended_full_viewing_key, encode_extended_spending_key, encode_payment_address};
+use zcash_address::constants::mainnet as z_mainnet_address_constants;
 #[cfg(not(target_arch = "wasm32"))]
-use zcash_protocol::constants::mainnet as z_mainnet_constants;
+use zcash_keys::constants::mainnet as z_mainnet_constants;
+#[cfg(not(target_arch = "wasm32"))]
+use zcash_keys::encoding::{encode_extended_full_viewing_key, encode_extended_spending_key, encode_payment_address};
 
 /// Maximum number of HD addresses derivable in a single `get_private_keys`
 /// call (R-K4). A request whose `[start_index, end_index]` range exceeds this
@@ -679,7 +681,11 @@ fn derive_zhtlc(ticker: &str, secret: &Secp256k1Secret) -> Result<DerivedKey, Mm
     })?;
     let pubkey_compressed = secp256k1::PublicKey::from_secret_key(&secp, &secret_key).serialize();
 
-    let z_spending_key = ExtendedSpendingKey::master(secret.as_slice());
+    let z_spending_key =
+        ExtendedSpendingKey::master(secret.as_slice()).or_mm_err(|| GetPrivateKeysError::KeyDerivationFailed {
+            ticker: ticker.to_owned(),
+            reason: "the shielded master spending key is not valid for this secret".to_owned(),
+        })?;
     let priv_key =
         encode_extended_spending_key(z_mainnet_constants::HRP_SAPLING_EXTENDED_SPENDING_KEY, &z_spending_key);
     #[allow(deprecated)]
@@ -687,7 +693,10 @@ fn derive_zhtlc(ticker: &str, secret: &Secp256k1Secret) -> Result<DerivedKey, Mm
     let viewing_key =
         encode_extended_full_viewing_key(z_mainnet_constants::HRP_SAPLING_EXTENDED_FULL_VIEWING_KEY, &efvk);
     let (_, payment_address) = z_spending_key.default_address();
-    let address = encode_payment_address(z_mainnet_constants::HRP_SAPLING_PAYMENT_ADDRESS, &payment_address);
+    let address = encode_payment_address(
+        z_mainnet_address_constants::HRP_SAPLING_PAYMENT_ADDRESS,
+        &payment_address,
+    );
 
     Ok(DerivedKey {
         pubkey: hex::encode(pubkey_compressed),
@@ -870,9 +879,16 @@ mod tests {
         assert!(!startup.contains("opt-in full key export requested"));
     }
 
+    /// The captured lines with `text` that the calling thread wrote itself. The capture is process-wide and other
+    /// tests of this module write the same lines at the same time, so the counting tests below count only their
+    /// own thread's lines. Both lines are written on the caller's thread: the start-up line by a plain call, the
+    /// per-call line before the first await of a future that `block_on` polls on the calling thread.
     fn lines_containing(text: &str) -> Vec<String> {
-        use crate::eth::alloy_compat::transport::test_support::captured_log_lines;
-        captured_log_lines().into_iter().filter(|l| l.contains(text)).collect()
+        use crate::eth::alloy_compat::transport::test_support::captured_log_lines_of_this_thread;
+        captured_log_lines_of_this_thread()
+            .into_iter()
+            .filter(|l| l.contains(text))
+            .collect()
     }
 
     #[test]
@@ -883,7 +899,7 @@ mod tests {
 
         let capturing = install_log_capture();
         let text = insecure_key_export_startup_warning();
-        // The capture is process-wide; only this test writes this line, so the counts below are its own.
+        // `lines_containing` returns this thread's lines only, so the counts below are this test's own.
         let before = lines_containing(text).len();
 
         // Missing, false and a non-boolean value log nothing.
@@ -919,7 +935,8 @@ mod tests {
 
         let capturing = install_log_capture();
         let marker = "get_private_keys: opt-in full key export requested";
-        // One test function runs the three calls in order, so the counts are this test's own.
+        // `lines_containing` returns this thread's lines only, so a test that makes superset calls on another
+        // thread at the same time does not change the counts below.
         let before = lines_containing(marker).len();
         let superset = || GetPrivateKeysRequest {
             offline: true,
@@ -1030,7 +1047,8 @@ mod tests {
             viewing_key
         );
         assert!(
-            z.address.starts_with(z_mainnet_constants::HRP_SAPLING_PAYMENT_ADDRESS),
+            z.address
+                .starts_with(z_mainnet_address_constants::HRP_SAPLING_PAYMENT_ADDRESS),
             "got {}",
             z.address
         );

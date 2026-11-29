@@ -334,6 +334,15 @@ against the expected secret hash.
 **R-S7 (payment lookup).** Answer "has my payment been sent" by
 querying walletd for the relevant address event(s).
 
+> **Pointer (2026-11-22).** [Chapter 39](39-zcash---z_coin-shielded-coin.md)
+> §39.11.5A, R39.11.5A.8, records what the reference answers here at the rows
+> `v2.6.0-beta` and `v3.0.0-beta`: a failed events request is answered as "not
+> sent", an empty list likewise, and otherwise the first event decides.
+> D39.11.5A.1 there asks whether this project classifies the failed request as
+> undetermined instead, as R-S8 already requires for the spend search. The
+> pointer is a Spec Reader addition and passed the KDF Dirty Gate with that
+> subsection on 2026-11-22.
+
 **R-S8 (swap-spend search).** The swap-spend search operations MUST
 distinguish three outcomes, not two: a payment spent via the revealed
 secret, a payment refunded via the timelock, and a payment that is
@@ -584,6 +593,24 @@ own exact-value check of item 3 against the reference's arithmetic.
 > discounted case (GLEEC in the pair) and the netid-8762 base case did not
 > run. The exact-value check of item 3 was reached and passed on both
 > netids.
+
+> **Status (2026-11-23, as built).** The chain reads of a Sia swap follow
+> ch.51 §51.6G R100. A Sia coin reads one walletd node, so it has no second
+> node: the maintainer decided on 2026-11-22 that Sia takes only the route of a
+> trusted node in this version. The coin trusts its node when
+> `swap_evidence_node` names its `server_url`. Without the field it has fewer
+> than two nodes: a new order or swap with SC is refused (R100 item 4), and a
+> running SC swap waits at its next chain read and logs the fix (R100 item 9).
+> The reads that follow R100 are the confirmation count of a payment, whether
+> the node's own payment was already sent, the search for the spend of a
+> payment, the wait for that spend, and the chain time of the refund gate. When
+> the node does not answer, the read is undetermined and the step waits; it
+> never refunds and never takes "not spent" as proven. A claim proves itself
+> and is taken on the node's one answer also without the field: it spends the
+> payment's HTLC output, satisfies the spend policy that the output's address
+> commits to, and reveals a preimage whose SHA-256 equals the hash in that
+> policy. A refund, and a spend without such a preimage, do not prove
+> themselves. The watcher's spend search is not yet covered.
 
 > **Binding scope (R36).** This section binds swap *behaviour*
 > and references the public trait surface only. No per-method
@@ -1092,6 +1119,17 @@ rather than defects. None is a correctness claim.
   `siacoin_helpers.rs`, `mod.rs`,
   `mm2src/coins_activation/src/sia_activation.rs`.
 
+  *Pointer (2026-11-22, Spec Reader round 0.5.0-26; passed the KDF Dirty
+  Gate with chapter 49 §49.2.3).* What the reference releases do for a Sia
+  coin under an HD login is recorded in
+  [Chapter 49](49-withdrawal-task-path.md) R49.43: a single address, the
+  single-address activation result, no account method
+  (`get_new_address` and its task form, `account_balance` and its task
+  form, the address scan, account creation), and no `scan_policy` in the
+  activation request. The HD surface this item describes is therefore a
+  Reloaded extension without a reference shape to match. This note binds
+  nothing of its own and changes no sentence of D1.
+
 - **D2 -- History persistence.** *Closed by*
   [Chapter 53](53-sia-transaction-history.md), which binds Sia
   transaction history as a projection of walletd's per-address
@@ -1434,3 +1472,8 @@ V3. The unit ratio, ed25519 scheme, address encoding, walletd
   the standard that any single item of discretionary expression fails
   regardless of score; none was found. For orientation only, the
   repository tooling's absolute cap of 0.50 was not approached.
+- *Pointer added 2026-11-22 (Spec Reader round 0.5.0-26) -- under D1 of
+  §20.10.* It names chapter 49 R49.43 and states no behavior of its own; it
+  travels with chapter 49 §49.2.3 for the KDF Dirty Gate. **KDF Dirty
+  Gate: PASS on 2026-11-22, measure 0.03, no findings**, as recorded for §49.2.3
+  in chapter 49's provenance footer. No cleared sentence was edited.

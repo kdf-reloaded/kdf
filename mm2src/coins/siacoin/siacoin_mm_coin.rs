@@ -356,6 +356,18 @@ impl WatcherOps for SiaCoin {
 impl MmCoin for SiaCoin {
     fn is_asset_chain(&self) -> bool { false }
 
+    fn swap_evidence_policy(&self) -> crate::SwapEvidencePolicy {
+        crate::swap_evidence::effective_policy(crate::swap_evidence::SwapFamily::Sia, &self.swap_evidence)
+    }
+
+    async fn swap_evidence_ready(&self) -> Result<(), String> {
+        self.evidence_ready(crate::swap_evidence::ReadyMode::Strict).await
+    }
+
+    async fn swap_evidence_ready_for_pause(&self) -> Result<(), String> {
+        self.evidence_ready(crate::swap_evidence::ReadyMode::Pause).await
+    }
+
     fn withdraw(&self, req: WithdrawRequest) -> WithdrawFut {
         let coin = self.clone();
         let fut = async move {

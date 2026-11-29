@@ -2,6 +2,7 @@ use super::*;
 use crate::coin_balance::{self, EnableCoinBalanceError, HDAccountBalance, HDAddressBalance, HDWalletBalance,
                           HDWalletBalanceOps};
 use crate::hd_pubkey::{ExtractExtendedPubkey, HDExtractPubkeyError, HDXPubExtractor};
+use crate::hd_wallet::common_impl::PlannedNewAddress;
 use crate::hd_wallet::{self, AccountUpdatingError, AddressDerivingError, GetNewHDAddressParams,
                        GetNewHDAddressResponse, HDAccountMut, HDAddressId, HDWalletRpcError, HDWalletRpcOps,
                        NewAccountCreatingError, NewAccountIndex};
@@ -10,6 +11,7 @@ use crate::rpc_command::account_balance::{self, AccountBalanceParams, AccountBal
 use crate::rpc_command::hd_account_balance_rpc_error::HDAccountBalanceRpcError;
 use crate::rpc_command::init_account_balance::{self, InitAccountBalanceParams, InitAccountBalanceRpcOps};
 use crate::rpc_command::init_create_account::{self, CreateNewAccountParams, CreatedAccount, InitCreateHDAccountRpcOps};
+use crate::rpc_command::init_get_new_address::{self, DeviceAddressRequest, InitGetNewAddressRpcOps};
 use crate::rpc_command::init_scan_for_new_addresses::{self, InitScanAddressesRpcOps, ScanAddressesParams,
                                                       ScanAddressesResponse};
 use crate::rpc_command::init_withdraw::{InitWithdrawCoin, WithdrawTaskHandle};
@@ -258,7 +260,7 @@ impl UtxoStandardOps for UtxoStandardCoin {
         &self,
         hash: &[u8],
         input_transactions: &mut HistoryUtxoTxMap,
-    ) -> Result<TransactionDetails, String> {
+    ) -> Result<TransactionDetails, utxo_common::TxDetailsByHashError> {
         utxo_common::tx_details_by_hash(self, hash, input_transactions).await
     }
 
@@ -377,11 +379,11 @@ impl SwapOps for UtxoStandardCoin {
     }
 
     fn validate_maker_payment(&self, input: ValidatePaymentInput) -> Box<dyn Future<Item = (), Error = String> + Send> {
-        utxo_common::validate_maker_payment(self, input)
+        utxo_common::validate_maker_payment(self, input, &self.swap_evidence_policy())
     }
 
     fn validate_taker_payment(&self, input: ValidatePaymentInput) -> Box<dyn Future<Item = (), Error = String> + Send> {
-        utxo_common::validate_taker_payment(self, input)
+        utxo_common::validate_taker_payment(self, input, &self.swap_evidence_policy())
     }
 
     fn check_if_my_payment_sent(
@@ -393,7 +395,14 @@ impl SwapOps for UtxoStandardCoin {
         _search_from_block: u64,
         _swap_contract_address: &Option<BytesJson>,
     ) -> Box<dyn Future<Item = Option<TransactionEnum>, Error = String> + Send> {
-        utxo_common::check_if_my_payment_sent(self.clone(), time_lock, my_pub, other_pub, secret_hash)
+        utxo_common::check_if_my_payment_sent(
+            self.clone(),
+            time_lock,
+            my_pub,
+            other_pub,
+            secret_hash,
+            &self.swap_evidence_policy(),
+        )
     }
 
     async fn search_for_swap_tx_spend_my(
@@ -408,6 +417,7 @@ impl SwapOps for UtxoStandardCoin {
     ) -> Result<Option<FoundSwapTxSpend>, String> {
         utxo_common::search_for_swap_tx_spend_my(
             &self.utxo_arc,
+            &self.swap_evidence_policy(),
             time_lock,
             my_pub,
             other_pub,
@@ -415,6 +425,27 @@ impl SwapOps for UtxoStandardCoin {
             tx,
             utxo_common::DEFAULT_SWAP_VOUT,
             search_from_block,
+        )
+        .await
+    }
+
+    async fn search_for_swap_tx_spend_my_on_every_server(
+        &self,
+        time_lock: u32,
+        my_pub: &[u8],
+        other_pub: &[u8],
+        secret_hash: &[u8],
+        tx: &[u8],
+    ) -> Option<FoundSwapTxSpend> {
+        utxo_common::search_for_swap_tx_spend_my_on_every_server(
+            &self.utxo_arc,
+            &self.swap_evidence_policy(),
+            time_lock,
+            my_pub,
+            other_pub,
+            secret_hash,
+            tx,
+            utxo_common::DEFAULT_SWAP_VOUT,
         )
         .await
     }
@@ -431,6 +462,7 @@ impl SwapOps for UtxoStandardCoin {
     ) -> Result<Option<FoundSwapTxSpend>, String> {
         utxo_common::search_for_swap_tx_spend_other(
             &self.utxo_arc,
+            &self.swap_evidence_policy(),
             time_lock,
             my_pub,
             other_pub,
@@ -447,8 +479,9 @@ impl SwapOps for UtxoStandardCoin {
     }
 
     fn can_refund_htlc(&self, locktime: u64) -> Box<dyn Future<Item = CanRefundHtlc, Error = String> + Send + '_> {
+        let policy = self.swap_evidence_policy();
         Box::new(
-            utxo_common::can_refund_htlc(self, locktime)
+            async move { utxo_common::can_refund_htlc(self, locktime, &policy).await }
                 .boxed()
                 .map_err(|e| ERRL!("{}", e))
                 .compat(),
@@ -528,6 +561,7 @@ impl MarketCoinOps for UtxoStandardCoin {
             requires_nota,
             wait_until,
             check_every,
+            &self.swap_evidence_policy(),
         )
     }
 
@@ -544,6 +578,7 @@ impl MarketCoinOps for UtxoStandardCoin {
             utxo_common::DEFAULT_SWAP_VOUT,
             from_block,
             wait_until,
+            &self.swap_evidence_policy(),
         )
     }
 
@@ -571,6 +606,28 @@ impl MmCoin for UtxoStandardCoin {
     fn is_asset_chain(&self) -> bool { utxo_common::is_asset_chain(&self.utxo_arc) }
 
     fn chain_disagreement(&self) -> Option<String> { crate::utxo::electrum_chain_disagreement(&self.utxo_arc) }
+
+    fn swap_evidence_policy(&self) -> crate::SwapEvidencePolicy {
+        crate::swap_evidence::effective_policy(crate::swap_evidence::SwapFamily::Utxo, &self.utxo_arc.swap_evidence)
+    }
+
+    async fn swap_evidence_ready(&self) -> Result<(), String> {
+        utxo_common::swap_evidence_ready(
+            &self.utxo_arc,
+            &self.swap_evidence_policy(),
+            crate::swap_evidence::ReadyMode::Strict,
+        )
+        .await
+    }
+
+    async fn swap_evidence_ready_for_pause(&self) -> Result<(), String> {
+        utxo_common::swap_evidence_ready(
+            &self.utxo_arc,
+            &self.swap_evidence_policy(),
+            crate::swap_evidence::ReadyMode::Pause,
+        )
+        .await
+    }
 
     fn get_raw_transaction(&self, req: RawTransactionRequest) -> RawTransactionFut {
         Box::new(utxo_common::get_raw_transaction(&self.utxo_arc, req).boxed().compat())
@@ -761,6 +818,30 @@ impl HDWalletCoinOps for UtxoStandardCoin {
         new_known_addresses_number: u32,
     ) -> MmResult<(), AccountUpdatingError> {
         utxo_common::set_known_addresses_number(self, hd_wallet, hd_account, chain, new_known_addresses_number).await
+    }
+}
+
+#[async_trait]
+impl InitGetNewAddressRpcOps for UtxoStandardCoin {
+    async fn plan_new_address(
+        &self,
+        account_id: u32,
+        chain: Bip44Chain,
+        gap_limit: Option<u32>,
+    ) -> MmResult<PlannedNewAddress, HDWalletRpcError> {
+        init_get_new_address::common_impl::plan_new_address(self, account_id, chain, gap_limit).await
+    }
+
+    fn device_address_request(&self) -> MmResult<DeviceAddressRequest, HDWalletRpcError> {
+        init_get_new_address::common_impl::utxo_device_address_request(self)
+    }
+
+    async fn record_new_address(
+        &self,
+        planned: &PlannedNewAddress,
+        on_recorded: &(dyn Fn() -> MmResult<(), HDWalletRpcError> + Sync),
+    ) -> MmResult<GetNewHDAddressResponse, HDWalletRpcError> {
+        init_get_new_address::common_impl::record_new_address(self, planned, on_recorded).await
     }
 }
 

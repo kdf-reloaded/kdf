@@ -9,6 +9,25 @@ impl MmCoin for SlpToken {
         crate::utxo::electrum_chain_disagreement(self.platform_coin.as_ref())
     }
 
+    fn swap_evidence_policy(&self) -> crate::SwapEvidencePolicy {
+        crate::swap_evidence::effective_policy(
+            crate::swap_evidence::SwapFamily::Slp,
+            &self.platform_coin.slp_swap_evidence_policy(),
+        )
+    }
+
+    /// The BCH platform's servers under the token's policy, then the platform's bchd nodes (maintainer decision of
+    /// 2026-11-25/26 under CRD ch.51 R100). The text names the token.
+    async fn swap_evidence_ready(&self) -> Result<(), String> {
+        self.swap_evidence_ready_in(crate::swap_evidence::ReadyMode::Strict)
+            .await
+    }
+
+    async fn swap_evidence_ready_for_pause(&self) -> Result<(), String> {
+        self.swap_evidence_ready_in(crate::swap_evidence::ReadyMode::Pause)
+            .await
+    }
+
     fn get_raw_transaction(&self, req: RawTransactionRequest) -> RawTransactionFut {
         Box::new(
             utxo_common::get_raw_transaction(self.platform_coin.as_ref(), req)
@@ -134,6 +153,7 @@ impl MmCoin for SlpToken {
 
             let tx_hash: BytesJson = signed.hash().reversed().take().to_vec().into();
             let details = TransactionDetails {
+                unsigned: None,
                 tx_json: None,
                 tx_hex: serialize(&signed).into(),
                 internal_id: tx_hash.clone(),
@@ -150,6 +170,7 @@ impl MmCoin for SlpToken {
                 coin: coin.ticker().into(),
                 kmd_rewards: None,
                 transaction_type: Default::default(),
+                memo: None,
             };
             Ok(details)
         };

@@ -13,6 +13,13 @@ extensions). Mixed treatment -- see §38.0.
 > event streaming, the fixed-fee policy with its fee-derived minimum trading
 > volume, and FIRO Spark verbose tx).
 
+> **Status note (2026-11-18; Spec Reader round 0.5.0-12; passed the KDF
+> Dirty Gate on 2026-11-18, measure 0.03).** §38.6.10 is new. It records how the reference reads
+> Dash-layout special transactions (a 16-bit type beside a 16-bit version
+> and an extra payload after the lock-time) for every UTXO coin, DASH and
+> Kerrigan included, what that means for history, balances and swaps, and a
+> gap in this repository's reader. No sentence above or below it is changed.
+
 ## 38.0 Treatment & scope split
 
 This chapter is a brand-new chapter spanning a broad UTXO feature surface.
@@ -53,6 +60,11 @@ Reloaded ships some of it and lacks the rest, so the chapter is split:
   connection pool of §38.6.4 is partly built (its as-built note of 2026-10-27
   lists what remains), and P2PK (R38.6.3) and
   the Verus-family script label (R38.6.8) are built on dev (see their notes).
+  *Status note (2026-11-15, clean side):* the label "NOT yet in reloaded"
+  records the state at the audit. By the 0.4.0-beta.1 release the Electrum
+  connection pool of §38.6.4 is built, with the staleness checks of R38.6.4o
+  and the measured order of R38.6.4l; each rule of §38.6 carries its own
+  as-built or status note, and those notes, not this label, give the state.
 - **§38.8 (T-PORT, required, built on dev; status corrected 2026-11-04):**
   software (non-hardware) global-HD UTXO accounts -- storage availability,
   account-`0` bootstrap at activation, `get_new_address` advance, and gap/scan
@@ -522,6 +534,11 @@ transaction is never written to both by one activation.
 > of the two stores is not itself a wire-visible property and is not required
 > for parity.
 
+> *Reloaded status (clean side, 2026-11-22):* a Solana platform coin and its
+> SPL tokens with history enabled are also served by the mmrpc-2.0 method
+> from the per-ticker history list, as TRON coins are (chapter 40 §40.6C,
+> PR #494).
+
 R38.5A.8 **QRC20 token history.** The legacy `my_tx_history` method for a QRC20
 token is served from the token's own history collector and shall follow the
 same persisted order as R38.5A.1 and the same read-time rules as R38.5A.2, with
@@ -672,6 +689,392 @@ T38.5A.8 *BCH and SLP maturation.* A test shall store an unconfirmed BCH row
 and present a listing that reports its hash at a positive height, and assert
 that the stored row takes that height.
 
+## 38.5C Stored history rows the backend no longer lists (T-DOC, reference-bound)
+
+> **Clearance (chapter 01 R40) — passed the KDF Dirty Gate on 2026-11-16,
+> measure 0.04 (attestation in §38.9).**
+> This section was written on 2026-11-16 by the KDF Spec Reader (Spec Reader
+> round 0.5.0-9) under the two-team procedure of chapter 01 §1.4A, from the
+> reference lineage at the rows `v2.6.0-beta` and `v3.0.0-beta` of chapter
+> 02 §2.15A (read read-only; no untabled state was read), from the public
+> Electrum protocol documentation, from this repository's own tree and from
+> this chapter's own text. **The two rows agree on everything in this
+> section**: the legacy history collector, the collector of the versioned
+> method, the history store and both method tables are the same at both. It
+> edits no sentence of §38.5A, §38.5B or §38.6.4Q. Each rule names the rule
+> it completes; where a rule here is more exact than the sentence it
+> completes, the rule here governs. The section is numbered 38.5C because
+> 38.5B was already bound; it stands directly after §38.5A, whose rules it
+> completes. Numbering: R38.5C.1 -- R38.5C.5, D38.5C.1 -- D38.5C.2 and
+> T38.5C.1 -- T38.5C.10.
+
+*Scope.* What becomes of a stored history row when the backend's listing no
+longer contains its transaction hash, or reports it at another height -- the
+state a store is in after the coin's server followed a chain that was later
+abandoned. Three surfaces: the legacy history file of a UTXO coin
+(R38.5C.1 -- R38.5C.2), the SQLite history store of the versioned
+`my_tx_history` for the four families whose collector writes it
+(R38.5C.3 -- R38.5C.4), and the means of clearing or rebuilding one coin's
+stored history (R38.5C.5). The QRC20 token collector is bound by R38.6.4Q.6
+item 2, which already says that a stored transaction its listing no longer
+contains is dropped; nothing is added for it. The Tendermint collector is
+chapter 36's.
+
+R38.5C.1 **Legacy file: every unlisted row is removed (completes R38.5A.3
+item (a)).**
+
+1. *Which rows.* In a pass that received the backend's listing, every stored
+   row whose transaction hash the listing does not contain is removed --
+   confirmed and unconfirmed rows alike. No property of the row is looked at:
+   not its height, not its age, not its amounts.
+2. *When.* The removal is the first thing done with the listing, before any
+   detail request of the pass, and the history is written at once if at
+   least one row was removed (R38.5A.3). A pass that did not get a listing --
+   the request failed and is repeated, or the pass was skipped under the
+   need-to-run test of R38.5A.5 -- removes nothing.
+3. *What else.* Nothing else is removed with the row. The row is all the
+   legacy collector stores for a transaction; the node's cache of verbose
+   transactions is not touched by the removal.
+4. *Afterwards.* A removed hash that a later listing contains again is
+   treated as a transaction never seen: its details are requested and a new
+   row is written, with the height that listing reports.
+5. *What the removal rests on.* One successful listing. With an Electrum
+   backend that is one answer to `blockchain.scripthash.get_history` for the
+   wallet's address, in which an unconfirmed transaction has a height of 0
+   or below; the collector reads every such height as 0. The collector does
+   not ask a second server before it removes, and it cannot tell a
+   transaction that left the chain from one the answering server does not
+   know. The rows hold nothing that the backend does not supply, so a row
+   removed on a server's incomplete answer returns under item 4.
+
+R38.5C.2 **Legacy file: what a listing does not change (completes
+R38.5A.5).** A stored row whose hash is still listed is changed only as
+R38.5A.5 says: a height is filled in when the stored one is 0 or the old
+sentinel, and the row is fetched again when its timestamp is 0. Therefore:
+
+1. a stored row with a positive height keeps that height and its timestamp
+   when the listing reports its hash at a **different** positive height;
+2. a stored row with a positive height keeps it when the listing reports its
+   hash as unconfirmed;
+3. neither case makes a pass necessary under the need-to-run test, so while
+   the balance is unchanged no pass runs at all.
+
+R38.5C.3 **SQLite store: an unlisted unconfirmed row is removed (completes
+R38.5A.7 and R38.5A.10).** One collector serves standard UTXO coins, Qtum,
+BCH and, through the BCH coin, SLP tokens.
+
+1. *A pass and its addresses.* A pass asks the backend for the listing of a
+   set of the wallet's addresses: all of them in the first pass and whenever
+   the store holds an unconfirmed row for one of them (looked at every 30 s),
+   otherwise those whose balance changed; after a pass that was given up,
+   the addresses of that pass as well.
+2. *Which rows are looked at.* After the listing has arrived and before any
+   detail request, the collector takes the stored rows that are unconfirmed
+   (stored `block_height` 0) **and** that the address index ties to one of
+   the pass's addresses. No other stored row is looked at in the pass.
+3. *What happens to each.* Listed at a positive height: the row gets that
+   height and the block's time (R38.5A.10). Listed without a height: the row
+   is left as it is. Not listed, or its stored hash cannot be read as a
+   hash: the row is removed.
+4. *What a removal covers.* The row in the history table and the row's
+   entries in the address index, in one database transaction. The raw
+   transaction kept in the store's transaction cache stays. The tables are
+   the three of the coin's store, whose names end in `_tx_history`,
+   `_tx_address` and `_tx_cache`.
+5. *Afterwards.* As R38.5C.1 item 4: a removed hash that a later listing
+   contains is fetched as new.
+6. *Failures.* When the block time of a row to be matured cannot be read,
+   the pass is given up and repeated after 30 s; rows already handled keep
+   their change. A failure of the store ends the collector for the life of
+   the coin instance.
+
+R38.5C.4 **SQLite store: a confirmed row is never looked at again (completes
+R38.5A.7).**
+
+1. A stored confirmed row whose hash the listing no longer contains
+   **stays**. No pass removes it, and the versioned method goes on serving it
+   at its stored height, with `confirmations` counted from that height
+   (R38.5A.6).
+2. A changed height is **not** taken over. A listed hash that the store
+   already holds -- in any row -- is passed over without a detail request,
+   so a stored confirmed row keeps its height and its time when the listing
+   reports the hash at another height or as unconfirmed.
+3. The two stores therefore differ for the same event: the legacy file drops
+   a confirmed row that is no longer listed (R38.5C.1), the SQLite store
+   keeps it. Neither takes over a changed height (R38.5C.2).
+
+> **Code-quality finding (informative; trigger 1 -- apparent when the row
+> builder and the collector's row selection are read side by side).** An SLP transaction yields two rows: the BCH row, and a token row
+> whose addresses are written in the token address form. The collector
+> selects the rows of R38.5C.3 item 2 by the BCH coin's own address form, so
+> a token row is never among them. A token row stored while unconfirmed is
+> thus neither given its height nor removed, and it stays unconfirmed; and
+> when the BCH row of that transaction is removed as unlisted, the token row
+> that remains makes the store count the hash as held, so the BCH row is not
+> written again if the hash is listed later. R38.5A.10 states what the
+> collector is required to do for both rows; the reference does it for the
+> BCH row. Proposed fix: select the unconfirmed rows of the store by
+> transaction hash or without an address condition, and remove or mature all
+> rows of one hash together. *Reloaded (this repository on dev, 2026-11-16):*
+> its BCH and SLP collector takes every unconfirmed row of the store,
+> without an address condition, so it has no such gap.
+
+R38.5C.5 **Clearing or rebuilding one coin's stored history.**
+
+1. *Requests.* Neither method table routes, at either row, a method that
+   clears, rebuilds or reads again one coin's stored history, for the file or
+   for the SQLite store. Both forms of `my_tx_history` only read.
+2. *Activation.* No activation member of these families asks for the stored
+   history to be cleared or rebuilt. `tx_history` true starts the collector
+   over whatever is stored, and the collector asks for details only of
+   hashes it does not hold and of rows that R38.5A.5 has it fetch again.
+3. *Start of the legacy collector.* The file is read once, when the
+   collector starts; from then on the collector works from memory and every
+   write replaces the file from memory (R38.5A.3). A file that cannot be
+   decoded is deleted and the history is built again from the backend
+   (R38.5A.4). On a native build one conversion of rows written by old
+   versions runs once per coin and address and is recorded in a marker file;
+   it rebuilds nothing. The file is `<ticker>_<address>.json` in the
+   directory `TRANSACTIONS` of the node's database directory, with a `:` in
+   the address written as `_`, and the marker is
+   `<ticker>_<address>_migration` beside it.
+4. *Start of the versioned collector.* The three tables are created when
+   they are absent. They are never emptied and never dropped.
+5. *What a user has.* The reference offers a user nothing to reset the
+   history of one coin. What follows from items 3 and 4 is by hand only: the
+   legacy file can be deleted while the coin is not active, and the next
+   activation with `tx_history` true then builds it again (deleted while the
+   collector runs, it comes back at the collector's next write, unchanged);
+   the SQLite store has no file of its own per coin, so its rows can be
+   removed only with a database tool while the node is stopped. Neither is
+   documented behavior of the reference, and the second was not tried.
+
+> **Compatibility (this repository on dev, 2026-11-16; its own code, not the
+> reference).**
+>
+> 1. *Legacy file.* Reloaded's legacy UTXO collector removes **no** row: a
+>    stored row whose hash the listing no longer contains stays in the file,
+>    confirmed or not, and is served. This does not conform to R38.5A.3
+>    item (a) and R38.5C.1. The baseline did not remove such rows either.
+> 2. *Versioned method, standard UTXO and Qtum.* Reloaded serves it from the
+>    legacy file (the divergence note under R38.5A.7), so item 1 holds for it
+>    as well.
+> 3. *Versioned method, BCH and SLP.* Reloaded's collector removes an
+>    unlisted unconfirmed row and matures a listed one, for the BCH row and
+>    the token row alike (the finding above); a confirmed row is not looked
+>    at again, and a listed hash the store holds is passed over. **Parity**
+>    with R38.5C.4.
+> 4. *Changed height.* Reloaded's legacy collector fills a height in only
+>    when the stored one is 0 or the sentinel. **Parity** with R38.5C.2.
+> 5. *Reset.* Reloaded has no request, activation member or start-up step
+>    that clears one coin's history. **Parity** with R38.5C.5.
+>
+
+D38.5C.1 *(Open, 2026-11-16.)* **A stored row for a transaction that is no
+longer on the chain.** Reproducing the reference, the versioned method keeps
+serving a confirmed row whose transaction the backend no longer lists
+(R38.5C.4 item 1), and Reloaded's legacy file keeps every such row
+(compatibility note, item 1); the row states a payment the chain does not
+hold. Options: (a) the reference as it stands: the legacy file drops every
+unlisted row, the SQLite store drops unconfirmed ones only; (b) one rule for
+both stores: a row is removed, confirmed or not, when a successful listing
+that covers **every** own address the row concerns does not contain its
+hash, and all rows of one hash are removed together; (c) option (b), and in
+addition no row is removed while the coin is in the state of R38.6.4o item
+12, in which its servers disagree about the chain. *Recommendation:* (c).
+Under each option Reloaded's legacy collector first has to meet R38.5A.3
+item (a).
+
+*Status note (2026-11-16, clean side; maintainer decision). D38.5C.1 is
+decided:* option (c), with a Reloaded refinement for how absence is
+established. It applies to the legacy history file, the QRC20 token
+collector (in place of R38.6.4Q.6 item 2) and the SQLite store alike, and
+replaces R38.5C.1 and R38.5C.3 items 2 and 3 for removal. For confirmed rows
+of the SQLite store it is a recorded departure from R38.5C.4 item 1.
+
+1. *When a row is removed.* A stored row, confirmed or not, is removed only
+   when **two successful listings in a row**, at least one block apart, both
+   answered by up-to-date servers (R38.6.4o item 4), do not contain its
+   transaction hash. The two listings must together cover every own address
+   the row concerns. All rows of one transaction hash (the several rows of a
+   QRC20 transaction, the BCH row and the SLP token row) are removed together.
+   A coin with a single connected server needs two listings from that server,
+   at least one block apart.
+   "One block apart" is judged from the chain tips observed with the two
+   listings: for an Electrum server, its last reported tip; for a native
+   daemon, its block count read with the listing.
+2. *What never removes.* A failed listing, a listing cut off by its time
+   budget or by a `history too large` answer, a listing from an out-of-date
+   server, and any listing while the coin is in the disagreement state of
+   R38.6.4o item 12.
+3. *Rows cannot stay forever.* A row found absent once carries a mark: the
+   height at which its absence was first seen. While any row carries such a
+   mark, the collector's need-to-run test (R38.5A.5) is true, so the second
+   listing comes at the next pass after a new block, not only at a balance
+   change. A listing that contains the hash clears the mark. What holds a
+   removal back is named in item 2, plus the absence of a new block. Each ends
+   by itself when its cause ends; none needs a user action.
+   The marks are kept in memory only; after a restart of the node the
+   counting starts again, which can delay a removal but never causes one.
+4. *Write and log.* A pass that removed rows writes the history at once
+   (R38.5A.3) and logs one INFO line naming the coin and the number of rows
+   removed. No line is logged per row.
+5. *Afterwards.* A removed hash that a later listing contains is fetched as
+   new, as in R38.5C.1 item 4.
+
+D38.5C.2 *(Open, 2026-11-16.)* **A stored confirmed row whose transaction is
+now at another height.** Neither store of the reference takes the new height
+over, and no pass runs for it while the balance is unchanged (R38.5C.2,
+R38.5C.4 item 2); the row then reports a height, a time and a count of
+confirmations that are not those of the transaction. Options: (a) the
+reference as it stands; (b) in a pass that runs, a listed positive height
+that differs from the stored one is taken over together with the block's
+time, and a stored confirmed row that the listing reports as unconfirmed
+goes back to height 0; (c) option (b), and a pass is also started when the
+coin's client sees that the chain it follows has changed, since the
+need-to-run test alone does not start one. *Recommendation:* (c); what
+makes the client see the change is this repository's own design.
+
+*Status note (2026-11-16, clean side; maintainer decision). D38.5C.2 is
+decided:* option (c), in two steps. It is a recorded departure from R38.5C.2
+and R38.5C.4 item 2 for both stores.
+
+1. *In a pass that runs.* A listed positive height that differs from a
+   stored row's height is taken over, together with that block's time. A
+   stored confirmed row that the listing reports as unconfirmed goes back to
+   height 0. All rows of the hash change together.
+2. *Starting a pass.* A pass is also started when the coin's client sees
+   that the chain it follows has changed. One WARN line names the coin and
+   the height from which the chain changed, if known. How the client sees
+   the change is this repository's own design, specified when it is built;
+   until then, item 1 applies in the passes that run anyway.
+
+*Amendment (2026-11-18, clean side; Reloaded-original; implements item 2 of
+the status note above). How the client sees that its chain changed.*
+1. *The chain view.* Each Electrum client keeps the base headers (the first
+   80 bytes, as compared by item 12 of R38.6.4o, D38.6.4o.14) of the last
+   2*T* + 2 heights of the chain it follows, *T* being the coin's tolerance
+   (R38.6.4o item 1). The view is fed only by header notifications and
+   header answers of up-to-date maintained connections (R38.6.4o item 4), and
+   not at all while the coin is in the disagreement state (item 12). No block
+   identifier is computed: the identifier function differs between header
+   families, and comparing base headers at the same height works for all of
+   them.
+2. *One check per new tip.* When an up-to-date connection first reports a
+   height above the highest in the view, the client sends that connection one
+   directed `blockchain.block.headers` request (R38.6.4g) for the heights from
+   the highest in the view up to the one below the new tip. It compares each
+   returned base header with the view at the same height.
+   - All equal: the chain only grew; the view takes the new headers, the new
+     tip's included, and drops the oldest.
+   - A difference: the chain changed. One more directed request over the
+     whole view finds the lowest height that differs, the height from which
+     the chain changed; a difference at the bottom of the view is reported as
+     "at or below" its lowest height. The view is then replaced by the new
+     chain's headers.
+   - A request that fails or is not answered within the per-request bound
+     concludes nothing; the next tip is checked as usual.
+3. *What a change starts.* The client sends a chain-changed event to every
+   history collector of the coin instance: the legacy UTXO collector, the
+   QRC20 collector and the BCH/SLP collector. The event makes the collector
+   run a pass at once, whatever its need-to-run test says. That pass applies
+   item 1 of the status note above and counts absences under D38.5C.1.
+4. *The log.* One WARN line per change: `<ticker>: the Electrum servers report
+   a reorganization of the chain from height <H>` (or `at or below height
+   <L>`).
+   Nothing is said about consequences. Every change is reported, a change
+   back to a chain the view held before included, as in a race of two blocks
+   at the tip: each is a reorganization.
+5. *Cost and bounds.* At most one small directed request per new block per
+   coin instance, plus one when a change is found, always to a connection
+   that is already maintained. A chain that only grows always compares equal,
+   so no header family can make every block look like a change. A single
+   server answering a made-up header can cause at most one extra history pass
+   and one WARN line. It cannot remove a row, which needs two listings under
+   D38.5C.1.
+6. *One connected server.* The same applies to that server's headers alone.
+7. *Edges.*
+   - When the view is empty, or a new tip is more than 2*T* + 2 heights above
+     its highest, the view starts again from the new tip, with no request, no
+     event and no WARN: there is nothing to compare with.
+   - A tip at or below the view's highest height is not checked. A
+     replacement at the same height is therefore seen when the next higher
+     tip arrives.
+   - A header list that cannot be split into equal parts of at least 80 bytes
+     matching the requested count concludes nothing. A coin whose servers
+     never return such a list therefore never sees a change, and relies on
+     the passes that run anyway.
+   - With `electrum_tip_checks` `false` (R38.6.4o item 11) the view is not
+     fed and no change is seen; the history then relies on the passes that
+     run anyway.
+
+*Acceptance rows for a mock backend.* Each row names what the mock answers
+and what the node does. *Parity* is the reference behavior bound above;
+where a D-item would change the expected result, the row says so.
+
+T38.5C.1 *Legacy file, unlisted rows.* With a stored history of three rows --
+one confirmed, one unconfirmed, one confirmed -- and a listing that contains
+the hash of the third only, one pass shall leave a file with the third row
+alone, written before the mock receives any detail request of that pass.
+
+T38.5C.2 *Legacy file, failed listing.* With the same stored history and a
+mock that answers the listing request with an error, the file shall be
+unchanged after the pass and the request shall be repeated.
+
+T38.5C.3 *Legacy file, a hash comes back.* After T38.5C.1, a balance change
+and a listing that contains a removed hash again shall produce one detail
+request for it and one row with the height the listing reports.
+
+T38.5C.4 *Legacy file, changed height.* With a stored confirmed row and a
+listing that reports its hash at another positive height, in a pass that
+runs because the balance changed. Parity: the row keeps its height. Under
+D38.5C.2 (b) the row takes the listed height and that block's time and moves
+to its place in the order of R38.5A.1.
+
+T38.5C.5 *SQLite store, unlisted unconfirmed row.* With a store that holds
+one unconfirmed row and a listing without its hash, one pass shall remove
+the row and its address-index entries; the versioned `my_tx_history` then
+reports a `total` lower by one, and the raw transaction is still in the
+transaction cache.
+
+T38.5C.6 *SQLite store, unlisted confirmed row.* With a store that holds one
+confirmed row and a listing without its hash. Parity: the row is served
+unchanged after any number of passes. Under D38.5C.1 (b) it is removed in
+the first pass whose listing covers the row's own addresses.
+
+T38.5C.7 *SQLite store, changed height.* With a stored confirmed row and a
+listing that reports its hash at another positive height. Parity: no detail
+request is made for the hash and the row is unchanged. Under D38.5C.2 (b)
+the row takes the listed height and that block's time.
+
+T38.5C.8 *SLP token row.* With a BCH store that holds the BCH row and the
+token row of one unconfirmed SLP transaction: (a) a listing that reports the
+hash at a positive height shall give **both** rows that height and the
+block's time; (b) a listing without the hash shall remove both rows, and a
+later listing with the hash shall write both again (R38.5A.10; the finding
+under R38.5C.4).
+
+T38.5C.9 *Rebuilding the legacy file.* With the coin not active and its
+history file deleted, an activation with `tx_history` true shall request the
+details of every listed hash and write a file equal, row for row, to the one
+a first activation writes. With the file replaced by bytes that do not
+decode, the same shall hold (R38.5A.4).
+
+T38.5C.10 *Activation does not rebuild.* With a non-empty stored history
+that holds every listed hash complete, an activation with `tx_history` true
+shall make one listing request and no detail request, and shall leave the
+stored history as it was (R38.5C.5 item 2).
+
+*Not established.* (1) Native mode was read only as far as the listing is a
+source; whether a daemon's wallet listing still contains a transaction that
+left the chain was not examined. (2) The browser (WASM) form of either store
+was not examined. (3) What the cache of verbose transactions holds for a
+transaction that left the chain, and what reads it, was not followed beyond
+the fact that the legacy collector's removal does not touch it. (4) The
+finding under R38.5C.4 and the hand procedure of R38.5C.5 item 5 for the
+SQLite store were read, not reproduced in a run. (5) Nothing was measured
+against a running reference binary or a live server.
+
 ## 38.5B Spent-output bookkeeping across user withdrawals and broadcasts (T-DOC, reference-bound)
 
 > **Cleared (chapter 01 R40).** R38.5B.1--R38.5B.8, D38.5B.1--D38.5B.3,
@@ -709,6 +1112,13 @@ the broadcast, never at build or signing time; a broadcast the backend rejects
 enters nothing. The entry records the inputs the transaction consumed and
 those of its outputs that pay to the coin's own address script; outputs to
 any other script are not recorded.
+
+*Clarification (2026-11-15, clean side).* "Only by" stays true, but not every
+send the swap engine orders is entered. A QRC20 token's swap payment, spend,
+refund and fee transfer neither hold the token's record lock through the
+broadcast nor enter anything, in this tree as in the reference (R38.6.4Q.7
+items 3 and 6). For the QTUM family the record therefore shields only a QTUM
+swap send that follows a QTUM swap send. The options are in D38.6.4Q.4.
 
 R38.5B.2 **Withdraw neither writes nor broadcasts.** (Reference-bound at both
 rows; also the baseline's behaviour.) The user withdraw path -- the direct
@@ -793,6 +1203,16 @@ not a coinbase output counts as mature; only coinbase outputs are withheld
 until the configured maturity (R38.2). An unconfirmed change output is thus
 eligible as soon as the backend lists it.
 
+*Status note (2026-11-20, clean side; maintainer decision).* In this tree the
+maturity check of a listing does not fetch the transaction of an output that
+the record knows as an output of a transaction this node built, for every
+UTXO coin, whether step 2 added it or the backend listed it. Such an output
+belongs to a transaction this node built and signed, so it is never a
+coinbase or coinstake output and counts as mature. The fetch was a read
+spread over the servers whose error answer is final (R38.6.4f item 1), so a
+server that had not yet seen the fresh transaction could fail the next spend
+from the same address. Every other listed output keeps the check as before.
+
 R38.5B.5 **Serialization of own-address spends.** (Reference-bound at both
 rows; also the baseline's behaviour.) Two locks order concurrent spends from
 the coin's address. The listing of R38.5B.4 returns the record's lock to its
@@ -804,6 +1224,14 @@ lock from the listing through signing, released when the signed transaction
 is returned. Two withdraws are therefore serialized against each other during
 building, but nothing orders a withdraw's result against a later listing once
 it has returned.
+
+*Status note (2026-11-15, clean side; defect fix).* In this tree the QTUM
+delegation builds, adding and removing a delegation, hold the same
+process-wide build lock from their listing through signing. Before this fix
+the adding build asked for the lock without waiting for it, so the lock was
+never held, and the removing build did not ask for it; either could be built
+at the same time as a withdraw from the same address and, while both were
+building, select the same inputs.
 
 R38.5B.6 **Rejection shape on the legacy broadcast path.** (Reference-bound
 at both rows; also the baseline's behaviour.) When the backend refuses a
@@ -1334,6 +1762,51 @@ every maintained session.
 >   number; using 2` or `electrum_spread_near_offset_ms <value> is not a non-negative
 >   number; using 20`; the figure is the default constant.
 
+*Amendment (2026-11-15, clean side; Reloaded-original; interim until
+D38.6.4Q.1 and D38.6.4Q.4 are implemented). The QTUM family's unspent lists
+are not spread, and they and its broadcasts take the listed order.*
+1. For a coin instance whose coins-file `protocol.type` is `QTUM` or `QRC20`,
+   an unspent-list request (`blockchain.scripthash.listunspent`), and an
+   R38.6.3a batch that carries one, does not take a turn under item 1. It
+   does not advance the turn counter.
+2. For such an instance, an unspent-list request (item 1) and a transaction
+   broadcast (`blockchain.transaction.broadcast`) try the up-to-date
+   maintained sessions first and then the out-of-date ones (R38.6.4o item 5),
+   and within each group in the order of the activation request's server list
+   (R38.6.4b item 1), whatever `electrum_server_order` says. These two request
+   kinds of this one family therefore do not follow the configured order
+   (R38.6.4b-R, R38.6.4l) until the shared client of D38.6.4Q.1 and the shared
+   record of D38.6.4Q.4 land. Every other request of those instances, and
+   every request of every other coin, keeps its routing; every other read of
+   those instances still spreads. `electrum_spread_reads` `false` still turns
+   all spreading off.
+3. *Reason.* Item 4 relies on the recently-spent record. For the QTUM family
+   that record does not cover a QRC20 token's broadcasts, and the listings of
+   QTUM and of its tokens do not consult one shared record (R38.6.4Q.7 item 6;
+   §38.6.4Q, note 2 on existing text). QTUM and each token also have pools of
+   their own (R38.6.4Q.1), and under `random`, `mixed` and `measured` each pool
+   draws its own order. A listing sent in turn, or in a pool's own order, to a
+   session that has not yet seen this node's last broadcast from another
+   instance of the family could therefore offer an input that broadcast
+   already spent. With items 1 and 2, every instance of the family that names
+   the same servers tries the same first session for its listings and its
+   broadcasts, as at the reference, where every pool ranks by list position
+   and reads are not spread.
+4. *Limits.* This narrows the exposure and does not close it:
+   - a session can answer a listing before it has indexed a broadcast it took;
+   - a broadcast that failed over to another session leaves the gap open;
+   - instances whose activation requests name different servers, or list them
+     in a different order, do not share a first session;
+   - a session can be out of date in one instance's pool and up to date in
+     another's;
+   - with `max_connected` below the number of listed servers, two pools can
+     maintain different subsets.
+   The shared client of D38.6.4Q.1 and the shared record of D38.6.4Q.4 close
+   the gap, and this amendment then lapses.
+5. No peer observes it. A user sees no change in amounts or timing, only that
+   the QTUM family's unspent lists and broadcasts go to the servers in list
+   order instead of taking turns or following the measured order.
+
 R38.6.4b **Pool composition and bounds.** (Reference-bound at the rows
 `v2.6.0-beta` and `v3.0.0-beta` of chapter 02 §2.15A, which agree.)
 1. The servers listed in the activation request ([chapter 55](55-coin-activation-wire-contract.md)
@@ -1540,6 +2013,14 @@ request. The Qtum contract-event subscription
 (`blockchain.contract.event.subscribe`) is outside this rule; Reloaded does not
 place it again after a disconnect, as before.
 
+*Clarification (2026-11-15, clean side).* The contract-event subscription of
+the last sentence is this project's own: this tree places it when a client
+enables the balance stream for a QRC20 token (§38.6.5 decision 2). The
+reference places no contract-event subscription at all (R38.6.4Q.5), so "as
+before" refers to this tree, and placing the subscription again after a
+disconnect would restore nothing the reference does. Whether this tree places
+it again is open as D38.6.4Q.3.
+
 R38.6.4i **Failure reporting.** A request that failed on every server it was
 tried on shall report a failure naming the coin and, for each server tried,
 that server's address (`host:port`) together with that server's failure. A
@@ -1714,6 +2195,14 @@ failure, naming each server, from the activation itself.
 >   platform coin's client; QRC20 and Qtum do the same; a ZCoin has no override, since its Electrum client is only a
 >   fallback for swap-path reads. `electrum_servers` has the field `chain_disagreement`. With `electrum_tip_checks` `false` nothing of this
 >   runs.
+>
+>   *Correction (2026-11-15, clean side).* A QRC20 token does not answer from its platform coin's client: it is
+>   built with Electrum client fields of its own (the token builder builds them from the token's entry), and its
+>   `chain_disagreement` reads that client (`qrc20_mm_coin.rs`). Its disagreement state is therefore the state of
+>   its own pool, not of the QTUM pool, and a QTUM coin and its tokens can be in different states. A Qtum coin
+>   answers from its own client, as every platform coin does. The SLP and ZCoin parts of the sentence above are
+>   unchanged. Whether a token should share its platform's pool is open in
+>   the plan `qtum-qrc20-stabilization`.
 > - *Tests.* `t38_6_4o_6_a_far_ahead_server_fails_the_activation`,
 >   `t38_6_4o_8_different_headers_fail_the_activation_only_below_the_tip`, `t38_6_4o_12_two_servers_stale_or_diverged`,
 >   `t38_6_4o_13_the_activation_window_does_not_wait_for_a_silent_server`,
@@ -2233,6 +2722,51 @@ holds under every value of `electrum_server_order` unless it says otherwise.
    moment; a connection is up to date again as soon as neither condition
    holds. Being out of date is not a suspension and not a demotion: the
    connection stays maintained, keeps its rank and keeps answering pings.
+
+   *Amended 2026-11-15 (clean side; Reloaded-original; maintainer decision of
+   2026-11-15; replaces the stuck condition above and amends D38.6.4o.7).*
+   - *stuck:* there are two or more maintained connections with a height, and
+     another maintained connection has reported a height above this
+     connection's height for longer than *P*. The time is counted from the
+     moment the first maintained connection reported the lowest height above
+     this connection's height, not from this connection's own last
+     notification. *P* is the larger of 2 × `avg_blocktime` and 180 s; for a
+     coin without a valid `avg_blocktime` it is 10 minutes.
+   - The pool keeps, per coin instance, the moment each height was first
+     reported by a maintained connection, through a header notification or
+     the answer to a header request. It keeps only the heights within *T* of
+     the running agreed tip, above the agreed tip minus *T* and up to the
+     agreed tip plus *T*, and above the lowest height of its maintained
+     connections. A connection further behind is behind, which wins over
+     stuck; higher heights do not count (below); and a height every
+     connection has reached is no longer awaited.
+   - A connection that keeps sending notifications without reaching the
+     reported height is stuck too. Under the earlier own-silence condition it
+     was not.
+   - When no other connection has reported a higher height, none is stuck,
+     however long the silence: the chain itself may have stopped, or a block
+     may be slow.
+   - Only heights up to the running agreed tip plus *T* count as reported
+     above. A height more than *T* above the agreed tip does not start the
+     stuck period; it is judged by the ahead condition and the disagreement of
+     item 12.
+   - The behind and ahead conditions are unchanged and still win over stuck.
+     The minimum of 180 s is the time *T* covers (item 1): a connection is
+     never called stuck sooner than a lag the behind condition still accepts.
+   - *Reason.* The own-silence condition marked every connection that was not
+     first with a new block whenever the time between two blocks exceeded the
+     period, and the mark cleared about a second later when its own
+     notification came. In a 72-hour field run of this project (2026-11-10 to
+     2026-11-13, four nodes), 405 of 411 such marks cleared within 1 s; one
+     cleared within 30 s, and the other 5 were each followed by a second mark
+     of the same server and cleared with it in the same second. No mark stayed
+     uncleared. The
+     marks also made the connection poor (R38.6.4l items 6 and 7) and made a
+     re-measure round due.
+   - *Known limit.* The lone-connection rule of R38.6.4l item 6 has no other
+     connection to count from. It keeps its limit (the larger of 3 ×
+     `avg_blocktime` and 10 minutes) and still marks a lone connection after
+     a block gap longer than that limit.
 5. *Reads and broadcasts avoid out-of-date connections.*
    - *Reads (amends R38.6.4a item 6).* An out-of-date connection is not near.
      The near sessions, and the floor of two near sessions, are chosen among
@@ -2259,6 +2793,27 @@ holds under every value of `electrum_server_order` unless it says otherwise.
    ends the wait therefore always comes from the server the wait is polling,
    never from whichever server a spread read reached. No request is added
    (D38.6.4o.3).
+
+   *Status note (2026-11-21, clean side; Reloaded-original; maintainer
+   decision of 2026-11-21).* While `electrum_tip_checks` is `true`, the wait
+   also chooses again in two more cases. (i) After every poll that does not
+   end the wait, the state of item 4 of the polled server is looked at; when
+   that server is out of date, the wait continues on the first up-to-date
+   maintained connection in priority order that has not failed during this
+   wait, or, when there is none, on the first up-to-date one that has; a
+   server taken this way no longer counts as failed, and the wait polls it
+   only after its usual pause. The out-of-date server is not counted as failed
+   and a later choice may return to it. (ii) Three error answers in a row of
+   the polled server to the transaction request count as a failure of that
+   server for this wait: it is left out while another choice exists, as after
+   a failed request, and the wait chooses again. An answer that is not an
+   error resets the count. An up-to-date server that answers too few
+   confirmations keeps the wait, as before. Every change of server logs one
+   INFO line naming both servers by host and port (§38.6.9) and the reason.
+   With `electrum_tip_checks` `false` neither case applies. This is prompted
+   by a field report in which a taker payment had its confirmations 88 minutes
+   before the wait's deadline, and the wait still timed out on the server it
+   had chosen.
 7. *Headers at the same height (amends R38.6.4l item 4).* Two servers that
    answer different header bytes for the same height, in a measurement round
    or in their header notifications, are not judged by the majority: the
@@ -2297,6 +2852,24 @@ holds under every value of `electrum_server_order` unless it says otherwise.
    - on entering the disagreement state of item 12, at ERROR, the text of the
      activation error of item 12; on leaving it, at WARN:
      `<ticker>: the Electrum servers agree about the chain again`.
+
+   *Status note (2026-11-28, clean side; Reloaded-original; maintainer
+   decision of 2026-11-28; amends the logging of items 4 and 9, not the
+   states).* The *behind* and *ahead* lines on a change of state are logged
+   only once that state has lasted 5 seconds, with the lag or lead and the tip
+   at that moment; a change between behind and ahead starts the time again.
+   An episode that ends sooner logs nothing, and the *up to date again* line
+   is logged only for an episode whose line was logged. The node judges the
+   connection again when the time has passed, so a lasting state is logged
+   even when no further header arrives; that judgment is a full one, as on a
+   header event, so the stuck state and the disagreement state of item 12 can
+   also be entered at that moment, by the same rules. The state itself is still judged at
+   once as item 4 says, so reads, broadcasts, demotion, replacement and the
+   disagreement state of item 12 are unchanged. The *stuck* line and the lines
+   of a measurement round are unchanged. *Reason.* In a field run of this
+   project on coins with bursty blocks and a tolerance of one block, each node
+   logged about ten behind or ahead lines a day; each state ended within one
+   second, with no demotion and no replacement.
 10. *The `electrum_servers` request (Reloaded-only RPC).* An mmrpc 2.0 method
     `electrum_servers` with the parameter `coin` (a ticker) answers, for an
     active coin served by the Electrum client, a snapshot of its pool:
@@ -2585,6 +3158,10 @@ from turning every node into a periodic prober of the public servers.
 >   too few confirmations, never too many, so the cost is a longer wait or a
 >   timed-out swap step, not a false confirmation. Choosing again when the
 >   chosen server turns out of date is a candidate for a later change.
+>
+>   *Status note (2026-11-21).* Closed by the status note of 2026-11-21 under
+>   item 6: the wait now chooses again when its server turns out of date and
+>   after three error answers in a row.
 > - The per-round WARN of item 9 (a measured server behind or ahead) is logged
 >   in every re-measure round, without the once-per-change state of the WARNs
 >   for maintained connections, and can repeat the text of such a WARN for the
@@ -3080,6 +3657,26 @@ unconfirmed, the coin shall not enter the disagreement state, and no further
 wake shall be scheduled for the period end that has passed; the pair is tried
 again after the comparison limit (item 12, D38.6.4o.15).
 
+T38.6.4o.23 *The wait leaves a server that turns out of date.* With two
+maintained stubs, *A* chosen first and up to date when the wait starts and
+answering 0 confirmations, and *B* answering 3: when *A* turns out of date
+(item 4) during a wait for 1 confirmation, the wait shall continue on *B* and
+end on its answer, with one INFO line naming *A*, *B* and the reason. While
+*A* stays up to date, the wait shall stay on *A* (T38.6.4o.7). When a request
+to *A* fails first, so that the wait moves to *B*, and *B* then turns out of
+date while *A* is up to date again, the wait shall return to *A* and end on its
+answer. With
+`electrum_tip_checks` `false` the wait shall stay on *A* (item 6, status note
+of 2026-11-21).
+
+T38.6.4o.24 *The wait leaves a server that answers errors.* With two
+maintained stubs, *A* chosen first and *B* answering 3 confirmations: when *A*
+answers the transaction request with an error three times in a row, the wait
+shall continue on *B* and end on its answer. When *A* answers two errors and
+then 0 confirmations, the wait shall stay on *A*, and the count shall start
+again. With `electrum_tip_checks` `false`, error answers of *A* shall keep the
+wait on *A* until its deadline (item 6, status note of 2026-11-21).
+
 D38.6.4l.1 *(Resolved 2026-10-28, maintainer decision.)* *When `mixed`
 becomes the default.* The plan intends `mixed` as the default and left the
 moment to the maintainer: with the implementation, or after a field run on a
@@ -3232,6 +3829,12 @@ D38.6.4o.3 *(Decided 2026-11-09, maintainer.)* *Confirmation waits.* Sticky to
 one server only. Corroborating a "confirmed" answer by a second server for
 coins without `spv_conf` was considered and left for a later change.
 
+*Status note (2026-11-21, maintainer decision).* The wait still polls one
+server at a time and still trusts that server's answer alone, but it no
+longer stays with a server that is out of date or that answers errors three
+times in a row (status note of 2026-11-21 under item 6). Corroboration
+remains open.
+
 D38.6.4o.4 *(Decided 2026-11-09, maintainer.)* *Header request on joining under
 every order.* Yes: without heights no connection can be judged under the
 default order. The cost is one small request per joining connection, over a
@@ -3262,6 +3865,12 @@ D38.6.4o.7 *(Decided 2026-11-09, maintainer.)* *The stuck period.* The larger of
 R38.6.4l item 6. Judging staleness by the tip header's timestamp was
 considered and not chosen: it needs per-family header parsing, says little on
 proof-of-stake chains, and trusts the local clock.
+
+*Status note (2026-11-15, clean side; maintainer decision).* For the stuck
+condition of item 4 this decision is replaced by the amendment of 2026-11-15
+under item 4: the larger of 2 × `avg_blocktime` and 180 s, counted from another
+connection's first report of a higher height. The lone-connection rule of
+R38.6.4l item 6 keeps the figure above.
 
 D38.6.4o.8 *(Decided 2026-11-09, maintainer.)* *Header agreement.* Applied in
 measurement rounds only, at the agreed tip height only, and only with two
@@ -3358,6 +3967,1072 @@ evaluated.
 > `CoinIsNotElectrum` and an inactive ticker for `NoSuchCoin`; its routing in the
 > dispatcher has no test of its own.
 
+*Status note (2026-11-23, clean side; Reloaded-original). The swap evidence of
+CRD ch.51 R100 for UTXO coins, BCH and QTUM over Electrum.* It changes no
+sentence above.
+
+1. *Directed reads.* Each read a swap step rests on under R100 goes to one named
+   server and reads that server at its own tip: the counterparty's payment by
+   its txid (compared byte for byte), the first history entry of the payment
+   address (whether the own payment was sent), the spend of the payment's output
+   (the searches and the wait for a spend), the confirmations of a payment, and
+   the median time past of the refund gate, whose tip and headers come from the
+   same server.
+2. *Which servers.* The pool's usable servers, in the pool's own order of
+   preference, one per host. Each is named by host and port only.
+3. *Tip gap.* Two servers whose tips lie further apart than the pool's own
+   tolerance in blocks, the one that judges a server up to date, leave the
+   refund gate's read undetermined when they agree.
+4. *A claim proves itself from the payment.* A spend of the payment's output
+   proves itself when it takes the claim path, its redeem script hashes to the
+   payment output's script hash, and its secret satisfies the hash that redeem
+   script commits to. Where the swap's secret hash is known, the secret is
+   checked against it. Such a claim is taken from one server.
+5. *Confirmations.* The wait for confirmations stays on one server as before;
+   its final decision that a payment has enough confirmations must then be
+   agreed by two servers, or given by the trusted node.
+6. *Native mode.* A coin served by its own daemon reads that daemon as before
+   (ch.51 R100 item 6).
+7. *Every server.* The look on every server that follows a failed spend search
+   is, under R100, the agreed search of a pair, and in addition every other
+   server is asked for a claim that proves itself; such a claim is taken from
+   any server, and every other answer of those servers is ignored. When the
+   pair's search is undetermined and no server shows such a claim, the look
+   finds no spend, and the step stays undetermined and waits: the answer is
+   never "not spent" (ch.51 R100 item 3).
+
+### 38.6.4Q QTUM and QRC20 over Electrum: clients, methods and shared wallet state
+
+> **Clearance (chapter 01 R40) — passed the KDF Dirty Gate on 2026-11-15,
+> measure 0.02 (attestation in §38.9).**
+> This subsection was written on 2026-11-15 by the KDF Spec Reader (Spec
+> Reader round 0.5.0-1) under the two-team procedure of chapter 01 §1.4A,
+> from four inputs: the reference lineage at the rows `v2.6.0-beta` and
+> `v3.0.0-beta` of chapter 02 §2.15A (read read-only; no untabled state was
+> read); the row *baseline anchor (R1)*; this repository's own tree (dev as
+> of 2026-11-15); and the public Qtum ElectrumX document that defines the
+> server's QRC20 methods (named in R38.6.4Q.8).
+
+*Scope.* R38.6.4b–R38.6.4k bind the Electrum client of one coin. This
+subsection states how the reference uses that client for the QTUM family:
+the QTUM coin, its QRC20 tokens and QTUM delegation. It covers how many
+clients and sessions there are, what follows when a server answers a QTUM
+contract method with an error, whether contract events are subscribed, how
+spends of the family's shared QTUM outputs are ordered and remembered, what
+disabling a token stops, and which wire methods a server has to answer. It
+describes the reference. Where the reference behavior is a defect or a waste
+that Reloaded should not copy, a D-item gives options and a recommendation;
+nothing here chooses for Reloaded. Row identity, order and persistence of
+token history stay in R38.5A.8, the spent-output record of a standard UTXO
+coin in §38.5B, and the legacy activation contract in
+[Chapter 55](55-coin-activation-wire-contract.md) §55.4. Native (coin
+daemon) mode is out of scope.
+
+*The two rows.* On every point of this subsection the rows `v2.6.0-beta`
+and `v3.0.0-beta` give the same answer; no difference between them was found
+for any rule below. Where a rule also says *baseline*, the behavior is that
+of the row *baseline anchor (R1)* as well, and of this tree unless a note
+says otherwise.
+
+R38.6.4Q.1 **One Electrum client per activated instance.** (Reference-bound
+at both rows, which agree. That each instance has a client of its own is
+also the baseline's behaviour.)
+1. QTUM and each QRC20 token are separate coin instances. Each builds its
+   own Electrum client from the `servers`, `min_connected` and
+   `max_connected` of its own activation request (chapter 55 R55.4.3). A
+   QRC20 token is activated by the legacy methods of chapter 55 §55.4 only
+   (`electrum` for Electrum servers); neither row has a task activation or a
+   platform-with-tokens activation for it.
+2. A token does not use, look up or require the QTUM instance. It activates
+   while QTUM is not active, keeps working after QTUM is disabled
+   (R38.6.4Q.10 item 2), and may name other servers than QTUM does.
+3. Each client is a complete pool of R38.6.4b–R38.6.4i, with its own
+   maintained set, version negotiation, ping, maintenance passes and
+   suspensions. A request of one instance never travels over a session of
+   another.
+4. *Count.* The node's sessions are the sum of the maintained sets of the
+   active instances. With QTUM and two tokens active and the same single
+   server in each request, the node keeps **three** sessions to that server.
+   With the same *S* servers in each request and the default bounds it keeps
+   up to three sessions to each server, 3 × *S* in all. With the same list
+   and `max_connected` 1 in each request it keeps three, all to the first
+   reachable server of the list.
+
+
+R38.6.4Q.2 **What the instances share.** (Reference-bound at both rows; also
+the baseline's behaviour.)
+1. *Shared.* With one wallet key behind them, QTUM and its tokens have one
+   QTUM address: the QTUM outputs of that address pay the miner fee and the
+   gas of every token transaction and of delegation, as well as QTUM's own
+   sends. One process-wide build lock (R38.5B.5), which is the lock of
+   every UTXO-family coin in the process, not of the QTUM family alone. On
+   a native build, the on-disk cache of verbose transactions: a token keys
+   it by its platform coin's ticker, so QTUM and its tokens read and write
+   one cache.
+2. *Not shared.* The Electrum client and its sessions (R38.6.4Q.1). The
+   recently-spent record of §38.5B: one per instance, empty at activation.
+   The history collector, the stored history and the history state. The
+   background work of an instance, which ends with that instance
+   (R38.6.4Q.10).
+
+
+R38.6.4Q.3 **An error answer ends the request.** (Reference-bound at both
+rows; the general rule is R38.6.4f item 1.) The QTUM-specific requests
+(R38.6.4Q.8) are ordinary requests of R38.6.4f: they are tried over the
+instance's maintained sessions one at a time in priority order, and the
+first session that returns an answer ends the request.
+1. A JSON-RPC error answer is an answer. So is a result that cannot be read
+   as the expected shape. No other server is asked for that request, the
+   session stays open and maintained, and the caller gets the failure.
+2. Only a transport failure or the per-request bound of R38.6.4e item 2
+   moves a request on to the next session and then to the retry over all
+   servers (R38.6.4f item 2). In that retry, too, the first answer to arrive
+   ends the request, an error answer included.
+3. Because routing follows priority, the next request starts at the same
+   server. A server that answers a contract method with an error therefore
+   fails that method for as long as it is the highest-ranked maintained
+   session, however many servers of the list would answer it correctly.
+4. While the instance has no maintained session yet -- usual for the first
+   requests of an activation, which does not wait for the pool (R38.6.4k) --
+   a request goes straight to the retry of item 2. There the server whose
+   answer arrives first decides, whatever its rank.
+
+
+R38.6.4Q.4 **What a failed contract request does to activation and
+balance.** (Reference-bound at both rows.)
+1. *Activation, decimals.* When the token's coins-file entry has no
+   `decimals`, building the token reads the value from the contract with one
+   `blockchain.contract.call`. If that request fails, the build fails and
+   nothing is registered. Nothing is repeated.
+2. *Activation, balance.* The balance read that the `electrum` response
+   needs (chapter 55 R55.4.6) is, for a token, one `blockchain.contract.call`.
+   If it fails or exceeds the 20 s bound, the token is deregistered again
+   and the request fails with the legacy error body (chapter 55 R55.1.10).
+   Nothing is repeated inside the activation. An activation therefore
+   fails whenever the answer that ends one of these two requests is an
+   error answer (R38.6.4Q.3 items 1 and 4), although other listed servers
+   would answer correctly.
+3. *Balance.* Every balance read of a token sends one fresh
+   `blockchain.contract.call`; the token balance is not kept between reads.
+   A failed read is returned to its caller as a failure (`my_balance`
+   answers an error), and neither an earlier balance nor a zero is put in
+   its place. The token stays active, and the next read asks again.
+4. *History.* R38.6.4Q.6 item 4.
+
+
+R38.6.4Q.5 **No contract-event subscription.** (Reference-bound at both
+rows. Item 1 is also the baseline's behaviour.)
+1. The reference never sends `blockchain.contract.event.subscribe`: not at
+   activation, not when a stream is enabled, and not after a session is
+   re-established. After a reconnect there is no contract-event subscription
+   to place again.
+2. A token's balance and history are refreshed by polling alone: on request,
+   and by the collector of R38.6.4Q.6 when it runs. The balance stream is
+   not available for a token: `stream::balance::enable` refuses a QRC20
+   token as an unsupported coin (`CoinNotSupported`, HTTP 501).
+3. The one subscription the reference places again when a session ends is
+   the script-hash subscription of R38.6.4h. It serves QTUM itself, as it
+   serves any Electrum-backed UTXO coin.
+
+
+R38.6.4Q.6 **The token history collector's requests.** (Reference-bound at
+both rows; also the baseline's behaviour.) The collector runs only for a
+token activated with `tx_history` `true`. What a row is, the order and the
+persistence are R38.5A.8; this rule binds what the collector asks the
+servers, and when.
+1. *Start of a pass.* One balance read (`blockchain.contract.call`). If the
+   balance equals the one the last completed pass saw, and no stored row
+   lacks its timestamp or its block height, the pass ends there and the next
+   begins 30 s later. The first pass after activation always continues.
+2. *History request.* One `blockchain.contract.event.get_history` for the
+   wallet's address, the token contract and the ERC-20 `Transfer` topic.
+   From the answer the collector takes the distinct pairs of `tx_hash` and
+   `height`. A stored transaction that the answer no longer lists is
+   dropped.
+3. *Details.* For a listed transaction that is not stored: one
+   `blochchain.transaction.get_receipt`, then the verbose
+   `blockchain.transaction.get` of the transaction and of every distinct
+   transaction whose outputs it spends (the miner fee needs them). For a
+   stored transaction nothing is asked, except one verbose
+   `blockchain.transaction.get` when a row lacks its timestamp; a missing
+   block height is filled from the answer of item 2.
+4. *Failures.* A failed balance read is repeated after 10 s, without limit.
+   A failed history request is repeated after 10 s, without limit, with one
+   exception: an error answer whose error object is exactly
+   `{"code": 1, "message": "history too large"}` ends the collector for the
+   rest of the instance's life and sets the token's history state to an
+   error with code `-1`, which `my_tx_history` reports as `sync_status`. A
+   failure while reading the details of one transaction leaves that
+   transaction out, and the pass goes on.
+5. *After a pass that asked for the history* the next pass begins at once,
+   and item 1 decides whether it continues.
+
+
+> **Code-quality finding (informative; trigger 1 -- apparent when items 1
+> and 4 are read together; it holds for the reference at both rows and for
+> this repository's own collector).** A transaction left out under item 4 is
+> not stored, and item 1 looks only at the balance and at the stored rows.
+> The collector therefore does not ask for the history again until the
+> balance changes or the token is activated anew, and a transfer whose
+> details one server failed to deliver stays out of `my_tx_history` for that
+> long. Proposed fix: a pass that left a listed transaction out counts as
+> incomplete, and the next pass asks for the history again after the retry
+> delay, whatever the balance.
+
+*Status note (2026-11-17, clean side; decision within the lane). The
+code-quality finding above is fixed as proposed:* a pass that left a listed
+transaction out, because a detail request failed, counts as incomplete. The
+next pass asks for the history again after the retry delay, whatever the
+balance. The delay doubles while passes stay incomplete, up to the cap of the
+failed-request delay, and is reset by a complete pass.
+
+*Amendment (2026-11-17, clean side; Reloaded-original; maintainer decision).
+The history collector's end state when no server serves the history.* When
+three passes in a row end because every server tried answered the history
+request of R38.6.4Q.6 item 2 with an error, the collector stops:
+
+- the token's history state becomes an error with code `-2` that names the
+  cause: no listed server answers the contract-event history; `my_tx_history`
+  reports it as `sync_status`;
+- the collector starts again when the token is activated again;
+- `history too large` keeps its own end state, code `-1` (R38.6.4Q.6 item 4).
+
+*Counting (2026-11-18, clean side; decision within the lane).* A pass counts
+only when every server tried answered with an error answer. A pass that gets a
+history answer, an unreadable answer or `history too large` resets the count.
+A pass in which a server failed by transport neither counts nor resets it, so
+a node that is offline never reaches this end state.
+
+This is a recorded divergence from R38.6.4Q.6 item 4, under which a failed
+history request is repeated without limit.
+
+Basis: on 2026-11-17 the four `cipig.net` QTUM servers answered every
+contract-event history request with an internal error, so a token listing only
+them never got a history.
+
+R38.6.4Q.7 **Ordering and remembering spends of the shared QTUM outputs.**
+(Reference-bound at both rows; also the baseline's behaviour. §38.5B binds
+the standard UTXO path; this rule states how the QTUM family differs from
+it.) Each of the following spends QTUM outputs of the one shared address.
+1. *A QTUM send that the swap engine orders* follows R38.5B.1 and R38.5B.5.
+   It holds the lock of QTUM's own record from its listing through the
+   broadcast and the entry, enters QTUM's record, and does not take the
+   process-wide build lock.
+2. *A QTUM withdraw* follows R38.5B.2 and R38.5B.5: the process-wide build
+   lock from the listing through signing, no broadcast, no entry.
+3. *A token's own broadcast* -- a swap payment, spend or refund, or a fee
+   transfer -- holds the process-wide build lock from before its listing
+   until its broadcast has been answered. Its listing passes through the
+   token's own record, whose lock is released as soon as the listing
+   returns. After the broadcast nothing is entered in any record: not in the
+   token's, and not in QTUM's.
+4. *A token withdraw* holds the process-wide build lock from before its
+   token balance read through signing. It does not broadcast and enters
+   nothing.
+5. *Delegation.* Adding a delegation asks for the process-wide build lock
+   but does not wait for it, so the lock is never held. Removing a
+   delegation does not ask for it. Both build from a listing filtered by
+   QTUM's record, return the signed transaction without broadcasting it, and
+   enter nothing.
+6. *Consequences.*
+   - A token's record never receives an entry; it stays empty for the
+     instance's life.
+   - No record knows what a token's broadcast spent, and a token's listing
+     does not know what QTUM's sends spent. Whether a second spend avoids
+     the inputs of a first one therefore rests on the backend's own listing
+     alone in every pairing except a QTUM swap send after a QTUM swap send:
+     QTUM after a token, a token after QTUM, a token after a token (the same
+     one or another), and anything after the broadcast of a withdraw or a
+     delegation.
+   - The process-wide lock puts token broadcasts, token withdraws and
+     withdraw builds one after another. It does not supply the missing
+     record.
+   - A token's broadcast and a QTUM swap send hold different locks and can
+     list at the same time.
+   - While a token waits for the answer to its broadcast, no UTXO-family
+     coin in the process can build a withdraw.
+
+
+> **Code-quality finding (informative; trigger 2 -- a comment states the
+> problem; the comment is in this repository's own source, carried from the
+> baseline, and the reference keeps the behaviour at both rows).** At the
+> token's broadcast the source says that this path ought to be reworked to
+> use the recently-spent record, and that the tokens and their platform
+> coin ought to work from one such record. Item 6 is the effect, and the
+> options are in D38.6.4Q.4.
+
+> **Code-quality finding (informative; trigger 1 -- apparent; it holds for
+> the reference at both rows, for the baseline and for this repository on
+> dev).** Item 5: the request for the lock when a delegation is added has no
+> effect, because the build does not wait until the lock is granted. A
+> delegation can thus be built while a withdraw or a token broadcast is
+> building from the same address, and can select the same inputs. Proposed
+> fix: wait for the lock and hold it from the listing through signing, when
+> a delegation is added and when one is removed. No peer observes the
+> difference.
+
+*Status note (2026-11-15, clean side; this repository).* The finding above
+describes dev before PR #354. Since that PR both delegation builds, adding and
+removing, wait for the process-wide build lock and hold it from the listing
+through signing (the status note after R38.5B.5). Item 5 still describes the
+reference.
+
+R38.6.4Q.8 **Wire methods of the QTUM family.** (The method names, the
+parameter order and the answer members are the server's dictated interface:
+for the event, receipt and token-information methods, the Qtum ElectrumX
+server's public document `docs/qrc20-integration.md` of
+`qtumproject/qtum-electrumx-server`, fetched 2026-11-15; for
+`blockchain.contract.call`, the baseline's client. Which of them the
+reference sends, and when, is reference-bound at both rows and is also the
+baseline's behaviour.) Addresses, call data, topics and transaction hashes
+travel as hex strings without a `0x` prefix.
+1. `blockchain.contract.call`. Parameters in order: contract address, call
+   data, sender. The reference always sends an empty string as the sender.
+   Of the answer it reads `executionResult.output` only, and decodes it as
+   the return value of the called function. It is sent for `decimals()`
+   (R38.6.4Q.4 item 1), for `balanceOf(address)` (every token balance read),
+   and in swaps for `allowance(address,address)` on the token and for the
+   payment-state query of the swap contract.
+2. `blockchain.contract.event.get_history`. Parameters in order: the 20-byte
+   hash of an address, a contract address, a topic. The answer is a list of
+   objects with `tx_hash`, `height` and `log_index`. It is sent by the token
+   history collector (R38.6.4Q.6 item 2), by a token's swap searches with
+   the `Transfer` topic, and by the QTUM delegation status check, which
+   sends it twice for the wallet's address and the delegation contract: once
+   with the topic of an added delegation and once with that of a removed
+   one.
+3. `blochchain.transaction.get_receipt`. The first segment is spelled
+   `blochchain`; that is the server's own spelling and the only name the
+   reference sends. One parameter, the transaction hash. The answer is a
+   list of receipts in the form of Qtum Core's `gettransactionreceipt`. In
+   every receipt the reference needs `blockHash`, `blockNumber`,
+   `transactionHash`, `transactionIndex`, `outputIndex`, `from`,
+   `cumulativeGasUsed`, `gasUsed` and `log` (each entry with `address`,
+   `topics` and `data`); `to`, `contractAddress`, `excepted` and
+   `exceptedMessage` may be absent. A receipt without a needed member makes
+   the whole answer unreadable (R38.6.4Q.3 item 1). It is sent by the
+   collector (R38.6.4Q.6 item 3), by a token's swap validation and swap
+   searches, and by the delegation status check when more delegations were
+   added than removed.
+4. *Never sent, at either row:* `blockchain.contract.event.subscribe`
+   (R38.6.4Q.5) and `blockchain.token.get_info`.
+5. *Standard methods over a token's own client.* `server.version` and
+   `server.ping` (R38.6.4e); the verbose `blockchain.transaction.get`
+   (R38.6.4Q.6 item 3, and for the maturity of the outputs a spend lists);
+   `blockchain.scripthash.get_balance` and
+   `blockchain.scripthash.listunspent` for the QTUM of the shared address;
+   `blockchain.transaction.broadcast` for the token's own broadcasts; and
+   the block-count query of R38.6.4 (`blockchain.headers.subscribe`), which
+   `my_tx_history`, confirmation waits and the maturity check use. A
+   token's servers therefore have to answer the standard methods as well as
+   the three QTUM ones.
+
+
+R38.6.4Q.9 **Request order at a token's activation.** (Reference-bound at
+both rows.) For a token activated through `electrum`:
+1. the client is created, and its sessions are established in the
+   background as R38.6.4c and R38.6.4k bind, each with its own
+   `server.version`; steps 2 and 4 do not wait for them (R38.6.4Q.3
+   item 4);
+2. if the coins-file entry has no `decimals`, one `blockchain.contract.call`
+   for `decimals()`;
+3. the token is registered; with `tx_history` `true` the collector starts
+   and runs beside step 4, and its first request is a balance read of its
+   own;
+4. one `blockchain.contract.call` for `balanceOf(address)`, bounded to 20 s,
+   for the response.
+
+The activation asks for nothing else: no block height, no history, no token
+information, no subscription.
+
+R38.6.4Q.10 **Disabling and re-enabling a token.** (Reference-bound at both
+rows. The baseline and this tree differ in item 1; see the note.)
+1. Disabling a token removes it from the registry and ends its background
+   work at once. The history collector stops wherever it is -- in a wait, in
+   a request or in the middle of a pass -- and the token's Electrum client
+   stops with it, so its sessions close. Nothing waits for the pass to
+   finish, and what the pass had not yet saved is dropped. The collector
+   also checks at the start of each pass whether its ticker is still
+   registered and ends if it is not; at the two rows that check is a second
+   line only.
+2. Disabling QTUM does not disable its QRC20 tokens and is not held back by
+   them. A token activated through the legacy methods is not registered as
+   depending on QTUM, and it has its own client (R38.6.4Q.1).
+3. Enabling the token again builds a new instance: a new Electrum client
+   with new sessions, an empty record, and, with `tx_history` `true`, a new
+   collector. That collector loads the stored history and makes a first
+   pass that continues (R38.6.4Q.6 item 1): one history request, and detail
+   requests only for transactions that are not stored or lack a timestamp.
+   However short the time between the two requests, exactly one collector
+   and one client serve the token afterwards.
+4. The `disable_coin` request itself -- when it is refused, its response
+   members, and its rule for a platform coin with dependent tokens -- is not
+   bound here.
+
+
+> **Note (this repository on dev, 2026-11-15; its own code, not the
+> reference).** In this tree, as at the baseline, disabling a token removes
+> its ticker from the registry and stops nothing. The collector is not tied
+> to the token instance's lifetime, so it runs on until its next registry
+> check, which comes after its current wait: 30 s when idle, longer while it
+> backs off (§38.6.5 item 8). Until then it keeps its Electrum client and
+> that client's sessions. When the token is enabled again before that
+> check, the check finds the ticker registered and the old collector goes on
+> beside the new one: two collectors and two clients for one token, both
+> writing the same stored history. The options are in D38.6.4Q.5.
+
+> **Notes on existing text of this chapter (informative).**
+> 1. *R38.6.4h, last sentence, and §38.6.5 decision 2.* The contract-event
+>    subscription they speak of is this project's own. The reference has
+>    none (R38.6.4Q.5), so "as before" in R38.6.4h refers to this tree and
+>    not to a reference behavior, and placing the subscription again after a
+>    disconnect would restore nothing the reference has.
+> 2. *R38.6.4a item 4.* The item relies on the recently-spent record to
+>    shield a read that follows this node's own broadcast when another
+>    session answers it. For a token's broadcast nothing is recorded, and a
+>    token's listing does not consult QTUM's record (R38.6.4Q.7 item 6). The
+>    shield therefore does not exist for the QTUM family except between two
+>    QTUM swap sends. In the reference the listing normally goes to the
+>    session that took the broadcast; with `electrum_spread_reads` it may go
+>    to another one, which makes the gap wider in this tree than in the
+>    reference.
+> 3. *§38.5B scope, R38.5B.1 and R38.5B.5.* They describe the standard path.
+>    A QRC20 token has a record like every instance, but its swap-ordered
+>    sends neither hold that record's lock through the broadcast nor enter
+>    anything (R38.6.4Q.7 item 3). R38.5B.1's "only by" stays true; a reader
+>    should not infer that every swap-ordered send is recorded.
+> 4. *As-built note of 2026-11-09 (items 12 and 13 of R38.6.4o).* Its
+>    sentence that QRC20 and Qtum "do the same" as an SLP token can be read
+>    as saying that a token answers from QTUM's client. In this tree, as in
+>    the reference, a QRC20 token has a client of its own and answers from
+>    that one.
+> 5. *R38.1.1.* The process-wide build lock couples the QTUM family to
+>    every other UTXO-family coin (R38.6.4Q.7 item 6, last point), which is
+>    the kind of interference R38.1.1 means to exclude.
+> 6. *§38.6.5 item 8.* The backoff of the QRC20 history loop it mentions is
+>    this project's own. The reference repeats after a fixed 10 s
+>    (R38.6.4Q.6 item 4).
+> 7. *Chapter 10 R25 (another chapter, noted here because it bears on
+>    R38.6.4Q.5).* This project's balance stream accepts every activated
+>    coin, a QRC20 token included. The reference refuses a token
+>    (R38.6.4Q.5 item 2). Chapter 10 does not record that difference.
+>
+
+D38.6.4Q.1 *(Open, 2026-11-15.)* **Sessions of the QTUM family.** The
+reference keeps one client per instance (R38.6.4Q.1), so each server holds one
+session per active instance, each with its own negotiation, ping and
+maintenance. That is a waste on the node and on public servers. This tree does
+the same; under R38.6.4b-R each of its instances also orders the server list
+on its own. Options: (a) parity, one client per instance; (b) instances of one
+platform whose activation requests name the same servers use one client, which
+lives as long as any of them is active; (c) a token uses the QTUM instance's
+client while QTUM is active and builds its own otherwise. Whatever is chosen,
+what R38.6.4Q.1 and R38.6.4Q.10 make observable has to hold: a token activates
+without QTUM; a token keeps working after QTUM is disabled; disabling one
+instance or failing one activation closes no session another instance uses;
+and the servers a token's request names are either honored or the difference
+is documented. R38.6.4b-R item 2 already binds the server order of a reused
+client. *Recommendation:* (b). No peer and no server contract observes the
+number of sessions, so this falls under the second arm of the default-side
+rule of `docs/COMPAT_SWITCHES.md`.
+
+*Status note (2026-11-15 and 2026-11-18, clean side; maintainer decisions).
+D38.6.4Q.1 is decided:* option (b), on 2026-11-15. Its details were decided
+on 2026-11-18.
+
+1. *When instances share.* Instances of the QTUM family (`protocol.type`
+   `QTUM` or `QRC20`) use one Electrum client when every input that shapes
+   the client is exactly equal: the platform (a token's
+   `protocol.protocol_data.platform`, QTUM's own ticker), the server list as
+   the activation request gives it (in order, and per entry), `min_connected`
+   and `max_connected`, the coin entry's `listed_order_for_spends` and
+   `block_interval`, and the builder arguments (ping, version negotiation
+   and its client name, metrics). An instance whose inputs differ in any of
+   them builds its own client, so the servers a token's request names are
+   always honored. Every other coin builds its own client as before.
+2. *Lifetime.* The node keeps the shared clients in a registry of its context,
+   by weak reference, so the registry owns none of them. A client lives as
+   long as any instance holds it, and the last holder's release closes it. A
+   token activates without QTUM and keeps working after QTUM is disabled.
+   Disabling one instance, or failing one activation, closes no session that
+   another instance uses. R38.6.4b-R item 2 binds the server order of a
+   reused client.
+3. *Reuse.* A reused client is not probed again. While its servers disagree,
+   an instance that would reuse it is refused as a fresh build would be
+   (R38.6.4o item 12), and holds no part of it. A build that failed is not
+   remembered: an instance that waited for it builds from the start.
+4. *Lock order.* The activation locks of R55.1.12 (chapter 55), then one
+   build lock per set of inputs, then the registry itself, and the coin
+   registry only after both registry locks are released. `disable_coin`
+   never takes a registry lock, and never waits for an activation lock while
+   it holds the coin registry. A build sends no transaction.
+5. *Naming.* A shared client goes by the platform ticker in its log lines,
+   its error texts and its transport metrics, so each connection is counted
+   once, and a token's transport errors name the platform. The
+   `electrum_servers` request for a token reports the shared client.
+6. *Subscriptions of a disabled instance.* On disable, an instance's
+   remembered subscriptions, script-hash and contract-event alike, are
+   removed from the shared client, unless another live instance remembers
+   the same one. They are then no longer placed again after a reconnect.
+
+*Status note (2026-11-22, clean side; maintainer decision of 2026-11-21).*
+A client of the QTUM family's registry (item 2), shared or built for one
+instance whose inputs differ, writes one INFO line when it is created,
+naming the platform ticker and the instance that built it; one each time an
+instance reuses it, naming that instance; and one when the last holder lets
+go of it and it closes. Each line lists the servers in the configured order
+as `host:port` only, as the server names of R38.6.9a; an entry without a
+usable host and port is shown as a placeholder. A failed build and a refused
+reuse (item 3) write nothing, and an instance that lets go while others still
+hold the client writes nothing. No line is written per request or on a
+timer. Every other coin writes none of these lines.
+
+*Status note (2026-11-22, clean side; defect fix).* In this tree a shared
+client keeps the subscriptions of item 6 and of the D38.6.4Q.3 status note
+per instance as follows.
+
+1. *Removal.* An instance is remembered for a subscription before its
+   request is sent, so a disable while the request waits for its answer
+   removes it, and the answer adds nothing back. A removed instance stays
+   retired on the client: a later request of it, from a handle that outlived
+   the removal, sends nothing and is remembered nowhere. This costs one entry
+   per removed instance for the life of the client.
+2. *Placed over the current session.* A request of an instance that
+   remembers the subscription sends nothing only while the subscription is
+   placed over the current session. When placing it again over a newer
+   session failed, the next request of that instance sends it. The placing
+   again itself is not retried (D38.6.4Q.3 status note, item 2). It leaves
+   a subscription that has a request in flight over the current session to
+   that request; when that request fails and the subscription is still
+   remembered, the placing again is asked for once more.
+3. *One request at a time.* An instance has at most one request in flight
+   per subscription and session; another request of the same instance
+   meanwhile sends nothing and is answered as placed, even when the request
+   in flight then fails. A request without an answer holds this only until
+   it is answered, its call ends at the request time limits of the client,
+   or its caller drops it; it then counts as failed.
+4. *First placement.* A subscription whose first placement for an instance
+   failed or was dropped is not remembered for that instance.
+
+*Status note (2026-11-23, Reloaded-original).* Two rules of the note above
+are refined; both are defect fixes of this tree.
+
+1. *Placing again.* The placing again after a change of session leaves
+   alone a subscription that is already placed over the current session. It
+   places again only what the change of session lost, and it never sends a
+   second subscription over the same session. For a contract-event
+   subscription this keeps the bound of the D38.6.4Q.3 status note, item 2:
+   at most once per session. Before, a placing again that came after an
+   instance's own request over the same session sent the subscription a
+   second time.
+2. *First placement that failed.* Item 4 above holds unless the subscription
+   is placed over the current session when the request fails or is dropped.
+   That happens when the session changes while the request waits and the
+   placing again places the subscription over the new session. The server
+   then holds the subscription, so the instance stays remembered for it: a
+   later request of that instance sends nothing, and the subscription is
+   placed again after later changes of session. Before, the instance was
+   forgotten, and the server held a subscription that the client no longer
+   remembered. The rule of item 2 above, that the placing again is asked for
+   once more after a request it left alone has failed, is unchanged.
+
+D38.6.4Q.2 *(Open, 2026-11-15.)* **An error answer to a QTUM contract read.**
+In the reference it is final (R38.6.4Q.3), and one server's error fails an
+activation, deregisters the token or fails a balance read although other
+listed servers answer correctly (R38.6.4Q.4). That is a defect for every list
+with more than one server. Options: (a) parity; (b) for the three read methods
+of R38.6.4Q.8 items 1–3 only, an error answer or an unreadable answer sends
+the request on to the next server, and the failure is reported as R38.6.4i
+binds only when every server tried has failed, within the budget of R38.6.4j;
+(c) as (b), but only for an error answer that says the server does not know
+the method. Under (b) and (c) the `history too large` answer of R38.6.4Q.6
+item 4 stays final, and a refused broadcast stays as bound in R38.5B.6. The
+observable requirement: a token activates, reads its balance and collects its
+history as long as one listed server answers the contract methods correctly.
+*Recommendation:* (b). It departs, for three methods, from item 1 of R38.6.4f,
+and no peer observes it; because that item is reference-bound text, the
+departure needs a maintainer decision.
+
+*Status note (2026-11-17, clean side; maintainer decision). D38.6.4Q.2 is
+decided:* option (b), with one narrowing, together with the spreading of
+R38.6.4a. It is a recorded departure from R38.6.4f item 1 for three methods.
+
+1. *Failover.* A JSON-RPC error answer to `blockchain.contract.call`,
+   `blockchain.contract.event.get_history` or
+   `blochchain.transaction.get_receipt` moves the request to the next session,
+   then to the retry of R38.6.4f item 2, exactly as a transport failure does.
+   Unlike a transport failure, it does not close the session, and a server
+   that answered the request with an error is not asked again within the same
+   request. A connection the retry opened is released as after any answer. If
+   every server tried answers with an error, the request fails with the
+   failures of R38.6.4i, within the budget of R38.6.4j.
+2. *What stays final.* The exact answer
+   `{"code": 1, "message": "history too large"}` (R38.6.4Q.6 item 4), and an
+   answer that cannot be read as the expected shape. The second is the
+   narrowing of option (b): it can only be judged by the caller, after the
+   pool has returned.
+3. *Spreading.* The three methods join the read-only queries of R38.6.4a
+   item 1. They take turns among the near sessions and try up-to-date sessions
+   first (R38.6.4o item 5). This amends R38.6.4a item 1 for Reloaded.
+4. *Later.* A per-server mark "does not serve the contract methods" is decided
+   only after measurements show that its repeated cost matters.
+
+D38.6.4Q.3 *(Open, 2026-11-15.)* **The contract-event subscription after a
+reconnect.** Parity asks for nothing here, because the reference has no such
+subscription (R38.6.4Q.5). This tree places it when a client enables the
+balance stream for a token (§38.6.5 decision 2; chapter 10 R25, amendment) and
+does not place it again after a disconnect (R38.6.4h). Options: (a) keep that,
+the token then falls back to polling (§38.6.5 decision 4); (b) place it again
+on a maintained session after a disconnect, with the outcome R38.6.4h binds
+for a script-hash subscription; (c) remove the subscription and poll, as the
+reference does. Under every option an error answer, or no answer, to the
+subscription leaves the token active and polling, and a server that does not
+know the method fails neither activation nor balance nor history.
+*Recommendation:* (b).
+
+*Status note (2026-11-17, clean side; maintainer decision). D38.6.4Q.3 is
+decided:* option (b). The contract-event subscription that the balance stream
+places for a token (§38.6.5 decision 2) is kept, and polling stays.
+
+1. *Placed again.* After a disconnect, the subscription is placed again on a
+   maintained session, as R38.6.4h binds for a script-hash subscription, with
+   one difference: a placement that fails is not retried (item 2). This amends
+   the last sentence of R38.6.4h for Reloaded.
+2. *Answers.* A server that refuses the subscription or answers it with an
+   error breaks neither activation, nor balance, nor history, and the
+   subscription is not asked again in a loop: at most once per newly
+   maintained session.
+3. *Measured basis (2026-11-17, this project's own probes).* The public Qtum
+   servers `s1`, `s3`, `s4` and `s8.electrum.qtum.site` accept the
+   subscription. Servers without the contract-event index answer it with an
+   internal error.
+
+D38.6.4Q.4 *(Open, 2026-11-15.)* **One record and one ordering for the shared
+QTUM outputs.** The reference keeps a record per instance, records nothing for
+a token's broadcast, and does not hold the lock for a delegation (R38.6.4Q.7);
+the source itself names the missing shared record. This tree does the same,
+and read spreading widens the gap (note 2 above). Options: (a) parity; (b) one
+recently-spent record per platform address, used by QTUM and all its tokens,
+into which every broadcast that this node made and the backend accepted is
+entered when it spends QTUM outputs of that address -- QTUM sends, token
+broadcasts, and the withdraws and delegations promoted as in R38.5B.9 --
+together with one lock per platform address held from the listing through the
+broadcast and the entry, in place of the process-wide lock for this family;
+(c) the smallest step: a token's broadcast enters the token's own record,
+which covers two sends of the same token and nothing else. The observable
+requirement: once the backend has accepted a transaction this node built, no
+later transaction this node builds from the same QTUM address selects one of
+its inputs, and its change is offered, whichever of QTUM, a token or
+delegation built either one and whichever session answers the listing.
+*Recommendation:* (b). No peer observes it.
+
+*Status note (2026-11-15 and 2026-11-19, clean side; maintainer decisions).
+D38.6.4Q.4 is decided:* option (b), on 2026-11-15. Its key was decided on
+2026-11-19.
+
+1. *Key.* One recently-spent record per platform and address script: the
+   platform (a token's `protocol.protocol_data.platform`, QTUM's own ticker)
+   and the script of the address whose outputs are spent. QTUM and its
+   tokens use one record wherever they spend from the same address. Under an
+   HD login, QTUM's enabled address and the tokens' address are different
+   scripts, so each has its own record. Every other coin keeps its record
+   per instance, as before.
+2. *Lifetime.* The node keeps the shared records in a registry of its
+   context, by weak reference. An instance takes the record of its activated
+   address when it is built. A record lives as long as any instance holds
+   it; when the last one is disabled, the record ends, as an instance's own
+   record does today. A spend from another address of an HD wallet keeps the
+   behavior of an instance's own record: it is entered into the record of
+   the instance's activated address, and no lasting record is kept for that
+   other address.
+3. *What is entered.* Every transaction of the QTUM family that this node
+   built and the backend accepted, when it spends outputs of the address:
+   QTUM's swap sends and merges, every token broadcast (payments, fees,
+   spends and refunds, which pay their gas from the address), and the
+   withdraws and delegations promoted as in R38.5B.9. A refused broadcast
+   enters nothing.
+4. *Ordering.* The record's own lock is the lock of the address. Every build
+   of the QTUM family that spends outputs of the address takes it when the
+   unspent listing has been answered, filters the listing through the record
+   under it, and holds it through the broadcast and the entry, or, for a
+   build that is not broadcast at once (a withdraw or a delegation), through
+   signing and the pending entry of R38.5B.9. The listing request itself is
+   sent before the lock is taken, so two builds can ask at the same time;
+   their selections are made one after the other. It replaces the
+   process-wide lock for this family; the other UTXO coins keep the
+   process-wide lock. A withdraw holds the lock through signing; with a
+   hardware wallet that includes the wait for the device, during which the
+   listings of that address wait too. A pending entry
+   does not hide inputs: two builds made before either is broadcast can
+   select the same input, and the backend refuses the second broadcast.
+5. *Lock order.* The record's lock is a lock of the send path. It is never
+   taken while the activation locks of R55.1.12 (chapter 55), the client
+   build lock or a registry of the status note after D38.6.4Q.1 are held,
+   and `disable_coin` does not take it.
+
+D38.6.4Q.5 *(Open, 2026-11-15.)* **Ending a token's background work when it
+is disabled.** The reference ends it at once (R38.6.4Q.10 item 1); this tree
+does not, and a quick disable and enable leaves two collectors (the note
+under R38.6.4Q.10). Options: (a) the reference behavior: disabling ends the
+token's collector and client at once; (b) keep the registry check, but let it
+tell the instance apart and not only the ticker (the Reloaded status note
+after chapter 55 R55.4.9 records that the registry has no instance identity
+today); (c) both. The observable requirement: once `disable_coin` has
+answered, the token sends no further request to any server, and after a
+disable and an enable exactly one collector and one client serve it.
+*Recommendation:* (a), with (b) wherever work cannot be ended at once.
+
+*Status note (2026-11-16, clean side; decision within the maintainer's lane
+plan). D38.6.4Q.5 is decided:* option (c), that is (a) and (b).
+
+1. Disabling a token ends its history collector and its client at once.
+2. A collector's registry check also compares the coin instance, not only the
+   ticker, so the collector of a disabled instance ends even if the token was
+   enabled again.
+3. After a disable and an enable, exactly one collector and one client serve
+   the token.
+
+*Acceptance rows for a mock Electrum server.* Each row names what the mock
+has to answer and what the node does. *Parity* is the reference behavior
+bound above; where a D-item would change the expected result, the row says
+so. For this tree the mock also answers the requests that three rules add
+to a client: R38.6.4k-R, R38.6.4l and R38.6.4o.
+
+T38.6.4Q.1 *Sessions per family.* With one mock server, a test shall activate
+QTUM and two tokens, each naming that server. Parity: the mock holds three
+sessions, each with its own `server.version` and its own `server.ping` every
+30 s, and disabling one token closes exactly one of them. Under D38.6.4Q.1 (b)
+or (c) the mock holds one session, and disabling a token closes none while
+another instance is active (R38.6.4Q.1).
+
+T38.6.4Q.2 *Methods at activation.* A mock that answers `server.version`,
+`server.ping` and `blockchain.contract.call` shall be enough to activate a
+token whose coins-file entry has `decimals`, with `tx_history` `false`. The
+test shall assert that exactly one `blockchain.contract.call` arrives, with
+the token contract, the `balanceOf` call for the wallet's address and an empty
+sender, and that the response carries the balance decoded from
+`executionResult.output`. With `decimals` removed from the entry, a
+`decimals()` call shall arrive before it. In both runs the mock shall receive
+neither `blockchain.token.get_info` nor `blockchain.contract.event.subscribe`
+(R38.6.4Q.8, R38.6.4Q.9).
+
+T38.6.4Q.3 *An error answer at activation.* (a) With one mock server that
+answers `blockchain.contract.call` with a JSON-RPC error, a test shall call
+`electrum` for a token. The request fails with HTTP 500 and the legacy error
+body; the mock's session is still open; the token is not active; and a
+second `electrum` call is accepted and fails the same way, not as already
+active. Without `decimals` in the entry the request fails at the build and
+nothing is registered. (b) With two mock servers, the first answering the
+call with an error at once and the second answering correctly after a delay,
+parity is the same failure, because the first answer to arrive ends the
+request. Under D38.6.4Q.2 (b) the activation of (b) succeeds from the second
+mock (see R38.6.4Q.3 and its companion R38.6.4Q.4).
+
+T38.6.4Q.4 *An error answer to a balance read.* With a token active on two
+mock servers and both sessions maintained, the higher-ranked mock shall start
+answering `blockchain.contract.call` with an error. The test shall assert that
+`my_balance` fails, that the other mock received no `blockchain.contract.call`
+for it, that the erring mock's session stays open, that the token is still
+listed as enabled, and, once the mock answers correctly again, that the next
+`my_balance` sends a new request and returns the balance. No earlier value
+shall be served in between. Under D38.6.4Q.2 (b) the other mock is asked and
+`my_balance` succeeds throughout (R38.6.4Q.3 item 3 and R38.6.4Q.4 item 3).
+
+T38.6.4Q.5 *A collector pass.* With `tx_history` `true`, the mock shall
+answer the balance read, a history list of two transactions of which one
+carries two transfers, the receipts, and the verbose transactions of both and
+of the transactions they spend from. The test shall assert that the receipt
+request is spelled `blochchain.transaction.get_receipt`; that for each
+transaction the receipt is asked before the verbose transaction; that each
+spent-from transaction is asked once per transaction; that the stored rows
+are those of R38.5A.8; and that the next pass, with the balance unchanged,
+sends one `blockchain.contract.call` and nothing else, about 30 s later
+(R38.6.4Q.6 items 1–3).
+
+T38.6.4Q.6 *History failures.* (a) The mock answers
+`blockchain.contract.event.get_history` with an error other than the one of
+(b): the collector asks again after about 10 s (in this tree, after its own
+backoff), the history state is not an error, and the history is stored once
+the mock answers. (b) The mock answers with the error object
+`{"code": 1, "message": "history too large"}`: no further history request
+arrives for that instance, `my_tx_history` reports `sync_status` as an error
+with code `-1`, and `my_balance` still answers. (c) The mock answers the
+receipt request of one of two listed transactions with an error: the rows of
+the other are stored and the failed one is absent. At parity it stays absent
+while the balance is unchanged; with the fix proposed in the finding that
+follows R38.6.4Q.6 it appears after a later pass (item 4 of that rule).
+
+T38.6.4Q.7 *No subscription to restore.* The mock records every method name.
+Parity: activating QTUM and a token, dropping every session and letting the
+clients reconnect produces no `blockchain.contract.event.subscribe` at any
+time. In this tree the method arrives only after a client has enabled the
+balance stream for the token; a mock that answers it with an error, or not at
+all, shall leave activation, balance and history working; and what arrives
+after a reconnect follows the decision of D38.6.4Q.3 (R38.6.4Q.5).
+
+T38.6.4Q.8 *Spends of the shared outputs.* The mock accepts every broadcast
+and keeps listing the spent output in `blockchain.scripthash.listunspent`, as
+a server that has not indexed the transaction does. The test shall run these
+pairs from one address: a token broadcast then a QTUM swap send; a QTUM swap
+send then a token broadcast; a broadcast of token A then one of token B; two
+broadcasts of the same token. Parity: in each pair the second transaction
+selects the input the first one spent; only two QTUM swap sends in a row avoid
+it (T38.5B.1). Under option (b) of D38.6.4Q.4 the second transaction of every
+pair avoids the input and may spend the change (R38.6.4Q.7).
+
+T38.6.4Q.9 *Delegation.* (a) The delegation status check shall succeed against
+a mock that answers `blockchain.contract.event.get_history` twice and, when
+more delegations were added than removed,
+`blochchain.transaction.get_receipt`; an error answer to any of the three
+fails the request. (b) With a mock that delays its answer to
+`blockchain.scripthash.listunspent`, a test shall start adding a delegation
+and a withdraw from the same address together. Parity: both list at the same
+time and can select the same input. With the fix proposed in the second
+finding under R38.6.4Q.7 the second build lists only after the first has
+signed (item 5 of that rule; R38.6.4Q.8).
+
+T38.6.4Q.10 *Disable stops the token's requests.* With a token active,
+`tx_history` `true` and its collector in the 30 s wait, a test shall call
+`disable_coin`. Reference behavior: the token's sessions close and the mock
+receives no further request from them. The test shall then call `electrum` for
+the token inside what would have been that wait and assert that afterwards the
+mock holds the sessions of one client for the token and receives one balance
+read per idle interval, not two. A second test shall disable QTUM while a
+token is active and assert that the token's `my_balance` still answers
+(R38.6.4Q.10).
+
+T38.6.4Q.11 *The process-wide lock.* With a mock that delays its answer to a
+token's `blockchain.transaction.broadcast`, a test shall request a withdraw of
+another UTXO coin, served by a second mock, while the token's broadcast is
+pending. Parity: the withdraw does not return before the token's broadcast has
+been answered. Under D38.6.4Q.4 (b) it returns without waiting (R38.6.4Q.7
+item 6).
+
+> **Measured (2026-11-16, clean side; this repository on dev; plan
+> `qtum-qrc20-stabilization`).**
+> Offline tests against the stub Electrum server
+> (`qrc20/qrc20_electrum_stub_tests.rs`, `t38_6_4q_*`) pin this tree's
+> behavior for rows T38.6.4Q.2 to T38.6.4Q.6. They run with
+> `electrum_server_order` `listed` and `electrum_spread_reads` `false`, so that
+> "the highest-ranked session" is deterministic. The activation is driven
+> through the legacy coin initialization plus the balance read and
+> deregistration of the `electrum` handler, not through the RPC itself.
+>
+> 1. *T38.6.4Q.2.* The activation sends `blockchain.headers.subscribe` and
+>    then exactly one `blockchain.contract.call`, with the token contract,
+>    the `balanceOf` call data and an empty sender. The balance is decoded
+>    from `executionResult.output`. Without `decimals`, a `decimals()` call
+>    comes first. Neither `blockchain.token.get_info` nor
+>    `blockchain.contract.event.subscribe` is sent. *Difference from
+>    R38.6.4Q.9:* this tree asks for the tip (`blockchain.headers.subscribe`)
+>    before the balance call, and with two servers it also asks
+>    `blockchain.block.header` of both (by R38.6.4o; not asserted here).
+> 2. *T38.6.4Q.3.* As the reference.
+>    - An error answer to the balance read fails the activation, without a
+>      repeat. The token is deregistered and the session stays open. A second
+>      attempt fails the same way, not as already active.
+>    - Without `decimals`, the build fails on the `decimals()` call and
+>      nothing is registered.
+>    - With two servers, the first server's error answer ends the request,
+>      although the second would answer correctly.
+> 3. *T38.6.4Q.4.* As the reference. An error answer of the highest-ranked
+>    session fails `my_balance`. The other server is not asked, the session
+>    stays open and the token stays active. Each read asks again, no earlier
+>    value is served, and after recovery the next read succeeds.
+> 4. *T38.6.4Q.5.* The request order is: the balance read, then
+>    `blockchain.contract.event.get_history`, then per transaction the
+>    receipt (`blochchain.transaction.get_receipt`) and the verbose
+>    transaction, and each spent-from transaction once. The next pass with
+>    an unchanged balance sends one `blockchain.contract.call` and nothing
+>    else.
+> 5. *T38.6.4Q.6.*
+>    - (a) A failed history request is asked again after this tree's
+>      backoff: 10, 20, 40, 80, 160 and then 300 s (§38.6.5 item 8), and the
+>      history state is not an error.
+>    - (b) Only the exact error object `{"code": 1, "message": "history too
+>      large"}` ends the collector, with the state's code −1; the balance
+>      still answers.
+>    - (c) A failed receipt leaves that transaction out. The other is stored.
+>      While the balance is unchanged, no pass asks again, as the finding
+>      after R38.6.4Q.6 says.
+>
+> Not measured here: rows T38.6.4Q.1 and T38.6.4Q.7 to T38.6.4Q.11 (next
+> package); the dropping of an unlisted transaction (R38.6.4Q.6 item 2),
+> which this tree does not do (§38.5C, decided 2026-11-16); and the default
+> server order and read spreading.
+
+> **Measured, second part (2026-11-17, clean side; this repository on dev;
+> plan `qtum-qrc20-stabilization`).** Offline tests against the stub
+> Electrum server (`qrc20/qrc20_electrum_stub_tests.rs`, `t38_6_4q_*`), with
+> the same settings as the first part, pin rows T38.6.4Q.1 and T38.6.4Q.7 to
+> T38.6.4Q.11.
+>
+> 1. *T38.6.4Q.1, as the reference.* QTUM and two tokens naming one server
+>    hold three sessions there, each with its own `server.version` and header
+>    subscription. Disabling a token without history collection closes
+>    exactly one session. Disabling QTUM closes only QTUM's session; a token
+>    keeps its session and its balance.
+> 2. *T38.6.4Q.7, as the reference for activation and reconnects.* No
+>    `blockchain.contract.event.subscribe` is sent at activation or after the
+>    sessions are dropped and placed again. The header subscription is placed
+>    again once per client. The subscription that the balance stream places
+>    (§38.6.5 decision 2) was exercised on the token's client only:
+>    - an error answer, or no answer, leaves the balance and the history
+>      working;
+>    - after a reconnect it is not placed again.
+>    Enabling the stream itself is not covered here.
+> 3. *T38.6.4Q.8, as the reference.* From one address, with a server that
+>    keeps listing a spent output:
+>    - a token broadcast and a QTUM swap send, in either order, select the
+>      same input;
+>    - so do two tokens, and the same token twice;
+>    - only two QTUM swap sends in a row avoid it.
+>    A token broadcast and a QTUM swap send started together list at the same
+>    time, and both spend the one output.
+> 4. *T38.6.4Q.9.*
+>    - (a) As the reference: the status check asks the added and the removed
+>      delegations' history, and then the receipt; an error answer to any of
+>      them fails it.
+>    - (b) *Differs from the reference:* a delegation and a withdraw from one
+>      address list one after the other, because both builds wait for the
+>      process-wide lock (PR #354).
+> 5. *T38.6.4Q.10, differs from the reference.*
+>    - Disabling a token whose collector waits stops nothing at once. Its
+>      session stays open without requests until the collector's next
+>      registry check, up to 30 s later, which ends it and closes the session.
+>    - Enabling the token again within that wait leaves two collectors and two
+>      clients, each reading the balance once per interval.
+>    This is the case of the note after R38.6.4Q.10, decided as D38.6.4Q.5.
+> 6. *T38.6.4Q.11, as the reference.* A withdraw of another UTXO coin waits
+>    until a token's pending broadcast is answered.
+
+*Not established.* (1) The session count of R38.6.4Q.1 item 4 follows from
+how the reference builds its clients; it was not measured against a running
+reference binary and a live server in this pass. (2) Which error answers
+real Qtum servers give to the three QTUM methods, under which conditions
+and with which codes, is a property of those servers and was not examined;
+the reference treats every error answer alike except the one of R38.6.4Q.6
+item 4. (3) Whether real servers accept the empty sender of R38.6.4Q.8
+item 1 in every version was not checked; the reference sends nothing else.
+(4) The finding under R38.6.4Q.6 was read, not reproduced in a run. (5) A
+token's swap paths were read only for the set of methods they send
+(R38.6.4Q.8), not request by request. (6) The `disable_coin` contract
+(R38.6.4Q.10 item 4) and native mode were not examined.
+
+> **Pointer (2026-11-22, KDF Spec Reader, round 0.5.0-23; gate status as
+> chapter 51 §51.6E states).** Point (5) above is taken further, for the
+> legacy swap's spend search and secret extraction, in
+> [chapter 51](51-legacy-v1-swap-state-machine.md) §51.6E.
+> R89 records how a QRC20 spend or refund is found (candidates from the
+> token's `Transfer` history and the presence of the swap event, the match
+> by the call data), that the `excepted` value is read for the payment only,
+> and that the event is not tied to the matched call's output. R90 records
+> the UTXO and SLP search (classification by the input that spends the swap
+> output) and the secret extraction. R88 records refund eligibility: the
+> wall clock alone for QRC20 and SLP, the median time past for a standard
+> UTXO coin, BCH and the QTUM base coin. The rules of this chapter are
+> unchanged.
+
+> **Pointer (2026-11-22).** [Chapter 39](39-zcash---z_coin-shielded-coin.md)
+> §39.11.5A, R39.11.5A.7, records the reference's QRC20 already-sent query:
+> the state call, the transfer-history and receipt reads, and its "not sent"
+> answer when the contract state says the payment exists but no matching
+> transaction is found. The pointer is a Spec Reader addition and passed the
+> KDF Dirty Gate with that subsection on 2026-11-22.
+
+> **Clean-side addition of 2026-11-23 (Reloaded-original; as built; no claim
+> about the reference).** The swap reads of a QRC20 token over Electrum
+> follow [chapter 51](51-legacy-v1-swap-state-machine.md) §51.6G R100. A
+> token read through the operator's own daemon reads as before.
+>
+> 1. *Directed reads.* `blockchain.contract.call`,
+>    `blochchain.transaction.get_receipt` and
+>    `blockchain.contract.event.get_history` each have a form addressed to
+>    one named server (R38.6.4g). It is answered by that server or fails
+>    naming it, and it does not move on to another server. Every swap read
+>    first reads the server's own tip (`blockchain.headers.subscribe`), then
+>    the read itself on the same server. Two answers whose tips are further
+>    apart than the tolerance of R38.6.4o item 1 do not decide.
+> 2. *Decisions.* Two answers are compared on a decision, never on a height,
+>    a confirmation count or a time:
+>    - payment: the state of `payments(id)` and the payment call details
+>      read from the server's receipt of the payment transaction. The
+>      validation repeats the read until its deadline while it is
+>      undetermined or the servers agree that the contract does not know the
+>      payment yet;
+>    - confirmation wait: the wait polls one server as before (R38.6.4o item
+>      6); its end is then confirmed by a pair: "has the required
+>      confirmations" and "the swap contract calls completed";
+>    - already sent: "not sent" (the contract does not know the payment), or
+>      the payment transaction;
+>    - spend: the state of `payments(id)` decides. "Not spent" is the state
+>      `sent` on both servers. Only a server whose state is `spent` or
+>      `refunded` is asked for the event history, to name the transaction,
+>      which is bound to its call and receipt as chapter 51 §51.6E R89
+>      binds it. A claim so found carries a secret whose hash is the
+>      payment's secret hash and is taken from one server;
+>    - refund gate: each server's median time past at its own tip is past
+>      the lock time or is not.
+> 3. *Claims and refunds.* The claim of the side that reveals its own secret,
+>    and a refund, check the payment (state and call details) on a pair
+>    first. The claim made with a secret that a claim on the other chain
+>    already revealed is read from one routed server and is not held back by
+>    an undetermined read.
+> 4. *Undetermined.* An undetermined read is an error whose text starts with
+>    `swap evidence undetermined: ` and names servers by host and port only.
+>    It is never answered as valid, not sent, not spent or an open gate.
+> 5. *Capability.* A token whose server list has two or more hosts and no
+>    `swap_evidence_node` is admitted for swaps only once two distinct hosts
+>    of its client have answered `blockchain.contract.event.get_history`
+>    with a result since the client was built. A token with
+>    `swap_evidence_node` is admitted only once its trusted server has
+>    answered that request with a result: under a trusted server the spend
+>    read of a claimed payment still needs that server's event history to
+>    name the claim and read the secret. An error answer does not count.
+>    The client records it per server for every such request, routed or
+>    directed, so the instances that share a client (D38.6.4Q.1) share the
+>    record. Until then the token answers as a coin with too few nodes:
+>    orders and swap starts are refused, and the reads of a running swap
+>    wait. The refusal text lists the hosts that have and have not served
+>    the request, or names the trusted server that has not. Only a token in
+>    native mode needs no such proof.
+> 6. *Probe.* After the activation of such a token, each server concerned
+>    that has not served the request is asked once, in the background, for
+>    the token's own transfer history: every server of a token over two or
+>    more hosts, and the trusted server alone of a token with
+>    `swap_evidence_node`. The activation does not wait for it and does not
+>    fail on it. While the proof is missing, a refusal and an undetermined
+>    read start the probe again for the servers still missing. One server
+>    is probed at most once a minute and never while a probe of it runs. A
+>    probe ends when the token that started it is disabled or dropped, and
+>    none starts for a disabled token. One log line names the hosts that
+>    have and have not served the request.
+> 7. *Refund gate.* The refund gate of a token is the gate of the UTXO
+>    Electrum client (chapter 51 §51.6G R100), given the token's policy of
+>    item 5: the median time past is read through that client's directed
+>    header reads, and the tips are compared within its tolerance.
+>
+> **Status note (2026-11-28, clean side; Reloaded-original; maintainer
+> decision of 2026-11-28; amends the probe of item 6, not the capability rule
+> of item 5).** (a) *Tries.* The probe of one server is a series of up to
+> `swap_evidence_probe_attempts` requests (3 by default), each limited to
+> `swap_evidence_probe_timeout_s` (5 seconds by default) and about 2 seconds
+> apart, the settings of the readiness check (chapter 51 §51.6G, status note
+> of 2026-11-27). The series ends at the first answer with a result. A server
+> is recorded as failed only when the whole series ended without one; while
+> the series runs, the record of the server stays as it was. An answer with a
+> result, to the probe or to any other request of the method, clears the
+> failed record at once, as before. (b) *A server that answers with an
+> error.* When every request of a series was answered with a JSON-RPC error,
+> the server is probed again after one hour at the earliest, not after one
+> minute. A series in which a request got no answer (a timeout, a transport
+> failure or an answer that could not be read) keeps the gap of one minute.
+> (c) *Log line.* The line that names the hosts is logged when its lists
+> (served, failed, not yet asked) differ from those of the last line of the
+> same client, and at the first result; its text is unchanged. Item 5 is
+> unchanged: two distinct hosts that have answered with a result, or the
+> trusted server.
+
 ### 38.6.5 UTXO balance event streaming
 R38.6.5 For Electrum-backed UTXO coins the project shall emit balance-change
 events over the streaming infrastructure, registering the addresses to be watched
@@ -3375,6 +5050,8 @@ watched address produces a streamed balance event.
 >    is contract storage and need not change the holder's UTXOs, so each token wakes on
 >    its per-token `blockchain.contract.event.subscribe` notification, not on the QTUM
 >    script-hash notification. After a disconnect it is not placed again (R38.6.4h).
+>    *Clarification (2026-11-15, clean side):* this subscription is Reloaded's own;
+>    the reference places none (R38.6.4Q.5; see the clarification after R38.6.4h).
 > 3. **The history loop wakes on the same signal.** The UTXO transaction-history loop
 >    waits for its interval or for a script-hash notification, whichever comes first,
 >    and still re-reads balance and history itself.
@@ -3408,6 +5085,10 @@ watched address produces a streamed balance event.
 >      The BCH and SLP history state machine keeps its own retry lines and cooldown.
 >    - **Tests:** the throttle and the delays are unit-tested; the loop's use of them
 >      is covered by construction.
+>    - *Clarification (2026-11-15, clean side):* this backoff, and the QRC20 loop's
+>      history backoff, are Reloaded's. The reference repeats a failed QRC20 history
+>      request after a fixed 10 s (R38.6.4Q.6 item 4); a failed QRC20 balance read is
+>      repeated after 10 s in both. No peer observes the difference.
 
 ### 38.6.6 Fee policy, the whole-kilobyte fixed-fee option, and the UTXO trading floors
 
@@ -3521,6 +5202,18 @@ fixed for the life of an order and a swap. It first appears in this form
 at `v2.6.0-beta`. In the `v2.5.0-beta`, `v2.5.1-beta` and `v2.5.2-beta`
 releases the rule was `10 × D` for every UTXO coin; before `v2.5.0-beta`
 it was `10 × D` for every UTXO coin except the ticker `BTC` (R38.6.6f).
+
+> *Reloaded status (clean side, 2026-11-18):* by the maintainer's decisions of
+> 2026-11-18 a ZEC entry that is `overwintered`, has `txversion` 5 and names a
+> Zcash branch id from NU7 on pays ZIP 317's conventional fee instead of the
+> policies of R38.6.6a -- R38.6.6b ([Chapter 39](39-zcash---z_coin-shielded-coin.md)
+> R39.11.4V.10 status note of 2026-11-18). For such an entry `F` in R38.6.6e is
+> the conventional fee of a version-1 HTLC claim, 10000 base units (two logical
+> actions), not an estimate over 496 bytes. With the default dust of 1,000 base
+> units ZEC's minimum trading volume is therefore 0.001 ZEC, which is also the
+> default minimum volume of a new ZEC order (chapter 60 R60.4.2); the value
+> stays independent of any fee estimate or network state. The ZEC row of
+> R38.6.6h keeps the per-kilobyte figures of a version-4 entry.
 
 R38.6.6f *No ticker exception.* Every ticker follows R38.6.6e, Bitcoin
 included. `BTC` and `BTC-segwit` are dynamic-fee coins without a `dust`
@@ -3785,6 +5478,15 @@ minimum relay fee follows the same lifetimes.
 > own entry is neither validated nor consulted. An invalid value found when a
 > lifetime is asked for after activation (it cannot normally happen) is logged and
 > the coin reads afresh.
+>
+> *Correction (2026-11-15, clean side).* The sentence above holds for SLP, not for
+> QRC20. A QRC20 token is built by the UTXO configuration builder from its own
+> entry, so its own `fee_estimate_cache_secs` is validated at activation, and it
+> reads its fee through its own Electrum client under its own ticker
+> (`utxo_common::get_tx_fee` on the token's fields), not through the platform
+> coin's client. The lifetime of that reading follows the token's own
+> `fee_estimate_cache_secs`, else the QTUM entry's, else the node's setting or
+> the adaptive default (R38.6.6k items 1 to 3; `request_fee_scope::fee_estimate_lifetime`).
 
 R38.6.6l *Explicit withdraw fee descriptors: the reference's arithmetic
 (reference-bound; authored by the KDF Spec Reader 2026-11-03 from the rows
@@ -4077,6 +5779,159 @@ decided that such an error carries the daemon's error code and message and
 the body's size only, as R38.6.9b item 4 now states. Chapter 20 R-N3 states
 the same for the Sia wallet daemon.
 
+### 38.6.10 Dash-layout special transactions
+
+> **Clearance (chapter 01 R40) — passed the KDF Dirty Gate on 2026-11-18,
+> measure 0.03 (attestation in §38.9).**
+> This section was written on 2026-11-18 by the KDF Spec Reader (Spec Reader
+> round 0.5.0-12)
+> under the two-team procedure of chapter 01 §1.4A, from the reference lineage
+> at the rows `v2.6.0-beta`, `v3.0.0-beta`, `main (as of 2026-10-07)` and
+> `add-krgn-chain-variant (as of 2026-04-18)` of chapter 02 §2.15A (read
+> read-only), the published Dash special-transaction format (R3: DIP-2) and
+> the Kerrigan source (R3, MIT, main branch as of 2026-10-19), the public coins
+> file, and this repository's own tree. It edits no sentence of this chapter.
+> Numbering: R38.6.10.1 -- R38.6.10.6 and T38.6.10.1 -- T38.6.10.4.
+
+*Public format (R3).* A Dash-layout transaction starts with a 32-bit word whose
+low 16 bits are the version and whose high 16 bits are the type. Inputs,
+outputs and the lock-time follow as in Bitcoin. When the version is 3 or higher
+and the type is not 0, a compact-size-prefixed extra payload follows the
+lock-time. The transaction identifier is the double-SHA256 of the whole
+serialization, payload included. Dash's types are 1 to 4 (masternode provider
+transactions), 5 (the coinbase special transaction carried by every block),
+6 (quorum commitment, no inputs and no outputs), 7 (hard-fork signal),
+8 (asset lock) and 9 (asset unlock, no inputs). Kerrigan uses the same layout
+and the same types and adds type 10, a Sapling transaction whose shielded part
+travels in the payload, and type 11; its ordinary transactions are version 2.
+Dash has no witness serialization.
+
+**R38.6.10.1** *Reference states.* The rows `v2.6.0-beta`, `v3.0.0-beta`,
+`main (as of 2026-10-07)` and `add-krgn-chain-variant (as of 2026-04-18)` agree
+on every point of R38.6.10.2 -- R38.6.10.4.
+
+**R38.6.10.2** *How the reference reads such a transaction.* No coin-entry key
+is involved (chapter 45 §45.3A): the same reading applies to every UTXO coin,
+and DASH, whose entry carries no format key at all, is read by it like any
+other. When the low 16 bits of the leading word are 3, whatever the high 16
+bits hold, the reference reads a compact-size-prefixed payload after the
+lock-time (after the Zcash-family body, for an overwintered transaction)
+whenever bytes remain. It keeps the payload as opaque bytes and keeps the whole
+32-bit word as the version. It does not look at the type, and it reads no
+payload for any other version. When it writes the transaction again, as it
+does to compute the identifier, it writes the word unchanged and then the
+payload with its length prefix, so the identifier of a special transaction with
+inputs is the chain's transaction id. A payload of length zero, which the Dash
+rules do not produce for a special type, is read but not written back.
+
+**R38.6.10.3** *Special transactions with no inputs.* The reference takes an
+empty input list at the start of a non-overwintered transaction as the marker
+of a witness serialization. A quorum commitment or an asset unlock is read
+correctly by its Zcash-family reading, which does not do that. Whether one of
+its other readings accepts such a transaction first, in a wrong shape, depends
+on the bytes: the case at risk is an asset unlock with exactly one output,
+because the output count then equals the witness flag. This pass did not
+establish the outcome on real transactions. A Kerrigan Sapling transaction
+with no transparent inputs falls under the same case.
+
+**R38.6.10.4** *History, balances and swaps under the reference.*
+
+- *History.* A special transaction that is read correctly gives an ordinary row
+  with the chain's identifier. Its amounts and fee come from the transparent
+  inputs and outputs only, because the payload is never interpreted, so value
+  that a Kerrigan Sapling payload moves into or out of the shielded pool is
+  not shown as such. A transaction that cannot be read is skipped with a log
+  line by the legacy history loop and tried again on a later pass. The
+  version-two history instead enters its error cooldown and tries the same
+  transaction again, so it does not advance past that transaction.
+- *Balances and spendable outputs.* These come from the backend's balance and
+  unspent-output answers. No transaction is read to form them, and an output of
+  a special transaction (a coinbase payout, for instance) is spent through the
+  identifier the backend reports. Special transactions do not affect them.
+- *Swaps.* Every transaction the reference builds, payments included, uses the
+  entry's `txversion` (1 when absent, as for DASH and the proposed Kerrigan
+  entry) with type 0, so it is never a special transaction. Validating a
+  counterparty's payment reads it with the same reader and checks its outputs;
+  nothing in validation looks at the type or a payload. In a swap between two
+  reference nodes, no swap transaction is special.
+
+**R38.6.10.5** *Requirement.* The project shall read and write a transaction
+whose leading word has its top bit clear, a version (low 16 bits) of 3 or
+higher and a type (high 16 bits) other than 0 by the public format: it reads the
+compact-size-prefixed payload after the lock-time, keeps it, and writes it back
+with its length prefix, so the identifier it computes is the chain's
+transaction id. For such a transaction, an empty input list is not a witness
+marker. A type-0 transaction and every transaction with the top bit set keep
+their present reading. On every transaction the Dash and Kerrigan chains carry,
+this matches R38.6.10.2. It differs only where the reference's outcome is not
+established (R38.6.10.3) and for a zero-length payload, which the chains do not
+produce. The payload is not interpreted.
+
+> **Code-quality finding (informative; this repository's own code).** This
+> repository's transaction reader has no payload step, and it accepts a reading
+> that stops before the end of the bytes. A special transaction with inputs is
+> therefore read as if it had no payload: the trailing bytes are ignored, and
+> the identifier computed from the re-written bytes is not the chain's
+> transaction id. The UTXO history uses that computed identifier as the row's
+> transaction hash and internal id. A DASH wallet that receives a coinbase
+> payout or takes part in a masternode provider transaction, or a Kerrigan
+> wallet that shields or unshields, would get a history row whose identifier
+> the chain does not know. R38.6.10.5 is the fix. Whether the reader should
+> also refuse bytes left over after a complete reading is a wider question,
+> left to the orchestrator.
+
+> **Status note (2026-11-22, Reloaded-original, clean side; maintainer decision
+> of 2026-11-21).** R38.6.10.5 is built. The shared transaction reader treats a
+> transaction as special when its leading word has the top bit clear, a version
+> of 3 or higher in the low 16 bits and a type other than 0 in the high 16 bits.
+> For such a transaction, in every reading path, it reads no time field, takes
+> an empty input list as an empty input list rather than as a witness marker,
+> and, when bytes follow the lock time, reads the compact-size-prefixed payload
+> into a field of its own. The writer puts the payload back after the lock time
+> with its prefix, so the computed identifier, and with it the identifier of a
+> history row, is the chain's transaction id. A payload whose prefix claims more
+> bytes than remain is refused in every path. A special-shaped transaction with
+> nothing after its lock time is read without a payload, as R38.6.10.2 describes
+> for the reference, so a transaction of another standard-layout chain whose
+> version word only happens to have this shape keeps its reading. Such a
+> transaction with a witness would not have its witness marker recognized, and
+> on a chain read with the time-field layout such a word would be read without
+> its time field and trailing string; no listed chain is known to produce
+> either. The whole leading word is kept as the version, so the type is the high
+> 16 bits of it; nothing interprets the payload, and no special transaction is
+> built. Leftover bytes after a complete reading are still not refused in
+> general (the finding above stays open on that point). PIVX special
+> transactions are not covered by this rule; their reading is not established.
+> Tests: T38.6.10.1 with a DASH coinbase (type 5), provider registration (type
+> 1), asset unlock (type 9, no inputs, one output), a version-3 type-0
+> transaction and a Kerrigan Sapling transaction (type 10, no transparent
+> inputs, one output), all from the public chains; T38.6.10.2 to T38.6.10.4 as
+> stated; and a special-shaped transaction without a payload. A DASH quorum
+> commitment (type 6, no inputs and no outputs) is also read with its payload
+> and the chain's identifier by the shared reader.
+
+**R38.6.10.6** *Kerrigan headers are not this section's subject.* How the
+reference reads Kerrigan's headers, the median-time-past and the HTLC
+lock-times is recorded in chapter 37 §37.5.11.
+
+**T38.6.10.1** *Real-chain vectors.* Pinned from the public chains: a DASH
+coinbase special transaction (type 5), a DASH provider registration (type 1), a
+DASH asset unlock (type 9, no inputs, one output), a DASH version-3 type-0
+transaction, and a Kerrigan Sapling transaction (type 10). Each one is read,
+written back byte-exact, and its computed identifier equals the chain's
+transaction id.
+
+**T38.6.10.2** *Unchanged readings.* An overwintered version-3 transaction (the
+low 16 bits of its leading word are also 3) and a segwit transaction keep their
+present results.
+
+**T38.6.10.3** *History identifier.* A history row built from a special
+transaction carries the chain's transaction id as its hash and internal id.
+
+**T38.6.10.4** *Truncated payload.* A special transaction whose payload length
+prefix is longer than the remaining bytes is refused as malformed; it is not
+read as a transaction without a payload.
+
 ## 38.8 Software global-HD UTXO accounts & address derivation (T-PORT)
 
 > **Status of §38.8:** required port, built on dev *(corrected 2026-11-04)*.
@@ -4184,6 +6039,19 @@ value is a zero `CoinBalance`, not an untyped empty object. This preserves the
 wire shape consumed by wallet SDKs and keeps an intentionally empty HD wallet
 distinguishable from a malformed balance response.
 
+*Status note (2026-11-22), the page total is a map (as built; clean side, not
+corpus-sourced).* `account_balance` of every HD family now answers
+`page_balance` as a ticker-keyed map of the same type as an address's
+`balance`, where it answered one `{spendable, unspendable}` balance
+([Chapter 49](49-withdrawal-task-path.md) R49.35). Where the reference answers
+`{}` -- a page that lists no address, and the `total_balance` of an account with
+no known address -- this repository keeps the form of this rule: a one-entry map
+holding the requested coin's ticker and a zero balance. That is a recorded
+divergence, decided by the maintainer on 2026-11-22. A UTXO or QTUM coin's page
+total therefore holds its own ticker, summed over the addresses of the returned
+page; `total_balance` of the task form and of the activation report is formed as
+before.
+
 > **Cross-reference (informative).** The full wire contract of the UTXO-family
 > task activations (`task::enable_utxo`, `task::enable_qtum`,
 > `task::enable_bch`) -- request fields, success object including the Iguana
@@ -4248,6 +6116,14 @@ R38.8.6 **Tests (two-direction, observable).**
   transaction with `16: bad-txns-in-belowout`, and electrum's `interest`
   field reported a much lower allowance (permitted-input class R6),
   <https://github.com/kdf-reloaded/kdf/issues/11>.
+- Qtum ElectrumX server, *QRC20 integration* (`docs/qrc20-integration.md`):
+  the server's definition of the QRC20 methods, their parameters and their
+  answer members named in R38.6.4Q.8 (permitted-input class R3/R4), fetched
+  2026-11-15,
+  <https://github.com/qtumproject/qtum-electrumx-server/blob/master/docs/qrc20-integration.md>.
+- Qtum Core public source: the `gettransactionreceipt` RPC, whose receipt form
+  R38.6.4Q.8 item 3 refers to, defined in `src/rpc/blockchain.cpp`,
+  <https://github.com/qtumproject/qtum> (permitted-input class R3/R4).
 
 ## 38.9 Provenance Footer
 
@@ -4754,3 +6630,280 @@ R38.8.6 **Tests (two-direction, observable).**
   forbidden corpus. The input is the maintainer's decision of 2026-11-14. It
   takes no forbidden-class input, so chapter 01 R38 is not engaged and no gate
   pass is required.
+- *Reloaded-original corrections (2026-11-15), clean side -- dated notes after the
+  §38.6 bullet of §38.0, after the R38.6.4o as-built note's sentence on which
+  client a token answers from, and after the per-coin fee-lifetime passage of
+  R38.6.6k: QRC20 tokens use Electrum client fields of their own.* Written by a
+  session that never read the forbidden corpus. The input is this repository's
+  code. It takes no forbidden-class input, so chapter 01 R38 is not engaged and
+  no gate pass is required.
+- *QTUM and QRC20 over Electrum (§38.6.4Q, 2026-11-15) -- KDF Dirty Gate:
+  PASS on 2026-11-15, measure 0.02, no findings.* R38.6.4Q.1–R38.6.4Q.10, the findings and notes under them,
+  D38.6.4Q.1–D38.6.4Q.5, T38.6.4Q.1–T38.6.4Q.11 and the closing *Not
+  established* paragraph were written by the Spec Reader under the two-team
+  workflow (chapter 01 §1.4A) in Spec Reader round 0.5.0-1. They passed
+  the gate under chapter 01 R40; the attestation below closes this item.
+  *Inputs:* (1) The forbidden
+  corpus at the rows `v2.6.0-beta` and `v3.0.0-beta` of chapter 02 §2.15A,
+  consulted **only** to establish, at each row: that every activated
+  instance builds its own Electrum client, and that a QRC20 token has no
+  activation path besides the legacy one; that an error answer ends a
+  request; which QTUM-specific wire methods are sent, by which flows and in
+  which order, and which are never sent; the request order, the waits and
+  the failure handling of the token history collector; which spends take
+  the process-wide build lock or a record's lock, and which enter a record;
+  that disabling an instance ends its background work at once, and that a
+  token is not registered as depending on QTUM; that the balance stream
+  refuses a token; and that the two rows agree on all of it. Between the
+  rows, the token history collector, the QTUM-specific request surface, the
+  delegation path, the withdraw path, the connection pool, the shared
+  JSON-RPC layer, the background-task mechanism, the legacy activation and
+  deactivation requests and the balance-stream activation are identical;
+  the token and QTUM coin types, the shared UTXO helpers, the coin registry
+  and the activation builder differ only in areas this subsection does not
+  touch. What crosses is behavior and dictated interface; no private
+  identifier, function body, helper decomposition, error, log or comment
+  text was reproduced. The one literal, the `history too large` error
+  object, is the server's own wire answer and is in the baseline. (2) The
+  row *baseline anchor (R1)* and this repository's dev branch as of
+  2026-11-15, for every fact marked *baseline*, the findings and notes that
+  name this repository or this tree, the notes on existing text, and the
+  method and member names of the QTUM client surface. (3) The public
+  document `docs/qrc20-integration.md` of
+  `qtumproject/qtum-electrumx-server`, fetched 2026-11-15, for the names,
+  the parameter order and the answer members of the server's QRC20 methods
+  (chapter 01 R3 and R15). No row was added to chapter 02 §2.15A: every
+  state read already had one, and both rows' identifiers were confirmed by
+  read-only inspection of the historical record's reference metadata before
+  they were named. The same pass edited no other chapter and no existing
+  sentence of this one.
+  *Dirty Gate clearance (chapter 01 T1, R40):* PASS, 2026-11-15, measure
+  0.02 on the discretionary-expression basis of chapter 01 R35 as R39
+  borrows it, no findings. Reference states (chapter 02 R13): no finding;
+  the names used are `v2.6.0-beta`, `v3.0.0-beta` and the baseline anchor
+  (R1), each a row of §2.15A and each the state actually compared. Extent:
+  compared against the rows `v2.6.0-beta` and `v3.0.0-beta`, and against the
+  baseline anchor row for the facts marked as baseline; subject areas: the
+  QTUM-family Electrum request surface; the QRC20 token history collector;
+  the QRC20 token and QTUM coin types, including token broadcast, token
+  withdraw and delegation; the Electrum client's request routing, timing
+  values and connection pool; the legacy activation and deactivation
+  requests; the coin registry; the balance-stream activation; the shared
+  UTXO listing, build-lock and spent-output record paths; the
+  background-task mechanism. Quantities: mechanical comparison of 51 files
+  at each release row and 24 files at the baseline anchor row; reading per
+  release row of 10 files in full or in the parts that bear on the subject,
+  2 further files through the difference between the two rows only, 4
+  further files by targeted search; 5 files by targeted reading at the
+  baseline anchor row. Method: reading; per-token forced-versus-free
+  classification of every backticked token plus a scan for identifier-shaped
+  tokens outside backticks; a mechanical three- and four-word sequence
+  overlap; the additions embed no code blocks, so the repository's
+  clean-room gate tool was not applicable. Limit: the verdict covers the two
+  added ranges only and clears expression and reference states, not factual
+  accuracy.
+- *Reloaded-original clarifications (2026-11-15), clean side -- after R38.6.4h,
+  after §38.6.5 decision 2 and item 8, after R38.5B.1, a status note after the
+  delegation finding under R38.6.4Q.7, and two §38.10 references.* Written by a
+  session that never read the forbidden corpus. The inputs are this repository's
+  code, the cleared §38.6.4Q (its notes 1, 3 and 6 on existing text), PR #354,
+  and the two public sources now listed in §38.10. It takes no forbidden-class
+  input, so chapter 01 R38 is not engaged and no gate pass is required.
+- *Reloaded-original amendment (2026-11-15), clean side -- after the as-built notes
+  of R38.6.4a: the QTUM family's unspent lists are not spread, and they and its
+  broadcasts take the listed order (interim until D38.6.4Q.1 and D38.6.4Q.4).* Written by a session that never read the forbidden corpus. The
+  inputs are this repository's code and the cleared §38.6.4Q (R38.6.4Q.1,
+  R38.6.4Q.7 and its note 2 on existing text). It takes no forbidden-class input, so chapter 01 R38
+  is not engaged and no gate pass is required.
+- *Reloaded-original amendment (2026-11-15), clean side -- under R38.6.4o item 4
+  and a status note after D38.6.4o.7: a stuck connection is judged from another
+  connection's first report of a higher height, with the period of the larger of
+  2 × `avg_blocktime` and 180 s.* Written by a session that never read the
+  forbidden corpus, on a maintainer decision. The inputs are this repository's
+  code and this project's own field-run counts. It takes no forbidden-class
+  input, so chapter 01 R38 is not engaged and no gate pass is required.
+- *Scoped addition (2026-11-16, Spec Reader round 0.5.0-9) -- §38.5C
+  (R38.5C.1 -- R38.5C.5, the code-quality finding, the compatibility note,
+  D38.5C.1 -- D38.5C.2, T38.5C.1 -- T38.5C.10 and the not-established
+  paragraph); no other text of this chapter was changed.* **KDF Dirty Gate:
+  PASS on 2026-11-16, measure 0.04, no findings** (chapter 01 R40; the
+  attestation closes this item). *Inputs:* the forbidden
+  corpus at the rows `v2.6.0-beta` and `v3.0.0-beta` of chapter 02 §2.15A,
+  read read-only and consulted **only** to establish: for the legacy UTXO
+  history collector, which stored rows a pass removes when the backend's
+  listing no longer contains their hashes, at which point of the pass,
+  whether anything else stored is removed with a row, what a failed listing
+  changes, and which stored values a listing does not change; for the
+  collector of the versioned method that standard UTXO coins, Qtum, BCH and
+  SLP tokens share, which addresses a pass covers, which stored rows a pass
+  looks at, what becomes of an unconfirmed row that is listed, listed without
+  a height or not listed, which tables a removal covers, what becomes of a
+  confirmed row that is no longer listed or is listed at another height, and
+  in which address form a token row is indexed and stored rows are selected;
+  for both stores, whether any routed method, activation member or start-up
+  step clears or rebuilds one coin's stored history, where the legacy
+  history file and its marker file are kept and how they are named, and the
+  name endings of the store's three tables; and the two rows' agreement (the
+  legacy collector, the versioned collector, the history store and both
+  method tables are the same at both rows). Behavior, public wire names and
+  persisted names only; no private identifier, function body, helper
+  decomposition, query text, error, log, comment or test text was
+  reproduced. File, directory and table names are those of the persisted
+  store; the method name `blockchain.scripthash.get_history` and the meaning
+  of its heights are those of the public Electrum protocol documentation.
+  The compatibility note and the last sentence of the finding rest on this
+  repository's tree at the base of this round (the dev branch as of
+  2026-11-16) and on the baseline; D38.5C.1 -- D38.5C.2 are
+  Reloaded-original. No row was added to chapter 02 §2.15A: both states read
+  already had one, and each row's identifier was confirmed, by read-only
+  inspection of the historical record's reference metadata, to be the commit
+  its release tag names.
+  *Dirty Gate clearance (chapter 01 T1, R40):* PASS, 2026-11-16, measure
+  0.04, no findings. Reference states (chapter 02 R13): PASS; the rows
+  `v2.6.0-beta` and `v3.0.0-beta`, and "the baseline" refers to the row
+  baseline anchor (R1). Extent: the legacy UTXO history collector, the
+  collector of the versioned history method shared by standard UTXO coins,
+  Qtum, BCH and SLP, the SQLite history store with its schema, the history
+  file and marker naming, both method tables, the reference's history-store
+  tests, and one statement checked at the row baseline anchor (R1); 8 source
+  files read in the relevant parts at `v3.0.0-beta`, with row agreement
+  confirmed by mechanical difference; mechanical comparison over 29 files at
+  `v3.0.0-beta` and 28 at `v2.6.0-beta`. Method: reading, plus mechanical
+  comparison (5-word overlap of the gated lines against comment and literal
+  wording; identifier-shaped tokens and identifier-derived phrases against
+  the identifier set); the additions embed no code blocks.
+- *Measured note (2026-11-16), clean side -- before "Not established" in
+  §38.6.4Q: this repository's behavior for rows T38.6.4Q.2 to T38.6.4Q.6, from
+  offline tests against the stub Electrum server.* Written by a session that
+  never read the forbidden corpus. The input is this repository's code and its
+  tests. It takes no forbidden-class input, so chapter 01 R38 is not engaged
+  and no gate pass is required.
+- *Measured note, second part (2026-11-17), clean side -- before "Not
+  established" in §38.6.4Q: this repository's behavior for rows T38.6.4Q.1
+  and T38.6.4Q.7 to T38.6.4Q.11, from offline tests against the stub Electrum
+  server.* Written by a session that never read the forbidden corpus. The input
+  is this repository's code and its tests. It takes no forbidden-class input,
+  so chapter 01 R38 is not engaged and no gate pass is required.
+- *Maintainer decisions (2026-11-16), clean side -- status notes after D38.5C.1
+  and D38.5C.2: removal of unlisted rows after two listings, and changed
+  heights taken over.* Written by a session that never read the forbidden
+  corpus, from the maintainer's decisions and this repository's code. It takes
+  no forbidden-class input, so chapter 01 R38 is not engaged and no gate pass
+  is required.
+- *Reloaded-original amendment (2026-11-18), clean side -- after the status
+  note on D38.5C.2: how the client sees that its chain changed (a view of base
+  headers, one directed header request per new tip, a chain-changed event to
+  the history collectors, one WARN line).* Written by a session that never
+  read the forbidden corpus, from the maintainer's decision of 2026-11-16 and
+  this repository's code. It takes no forbidden-class input, so chapter 01 R38
+  is not engaged and no gate pass is required.
+- *Scoped addition (2026-11-18, Spec Reader round 0.5.0-12) -- §38.6.10 (R38.6.10.1 -- R38.6.10.6, the code-quality finding and
+  T38.6.10.1 -- T38.6.10.4) and the status note at the head of this
+  chapter; cleared together with chapter 37 §37.5.11. No other text of this
+  chapter was changed.*
+  **KDF Dirty Gate: PASS on 2026-11-18, measure 0.03, no findings** (chapter
+  01 R40; the attestation closes this item). *Inputs:* as the clearance
+  block of the section states them.
+  *Dirty Gate clearance (chapter 01 T1, R40):* PASS, 2026-11-18, measure
+  0.03, no leak findings. *Extent:* the UTXO header reads for every family,
+  the transaction reader and writer including the special-transaction
+  payload, the choice of lock-time and sequence for claims and refunds, the
+  median-time query, refund readiness and the errors of the version-two
+  history, at the rows `v2.6.0-beta`, `v3.0.0-beta`, `main (as of
+  2026-10-07)` and `add-krgn-chain-variant (as of 2026-04-18)`.
+- *Maintainer decisions (2026-11-16 to 2026-11-18), clean side -- status notes
+  after D38.6.4Q.2, D38.6.4Q.3 and D38.6.4Q.5 and after the code-quality
+  finding of R38.6.4Q.6, and the Reloaded-original amendment after it (the
+  history collector's end state, with its counting).* Written by a session
+  that never read the forbidden corpus, from the maintainer's decisions, this
+  project's own probes of public servers and this repository's code. It takes
+  no forbidden-class input, so chapter 01 R38 is not engaged and no gate pass
+  is required.
+- *Maintainer decisions (2026-11-15 and 2026-11-18), clean side -- status
+  note after D38.6.4Q.1 (one Electrum client for the QTUM family: when
+  instances share, lifetime, reuse, lock order, naming, and the
+  subscriptions of a disabled instance).* Written by a session that never
+  read the forbidden corpus, from the maintainer's decisions and this
+  repository's code. It takes no forbidden-class input, so chapter 01 R38 is
+  not engaged and no gate pass is required.
+- *Status note added 2026-11-18 -- after R38.6.6e.* Reloaded-original, clean
+  side: it records the maintainer's decisions of 2026-11-18 on the ZIP 317 fee
+  for ZEC and its minimum trading volume, written from this repository's code
+  and the public ZIP 317; no forbidden-class input, chapter 01 R38 not engaged.
+- *Maintainer decision (2026-11-20), clean side -- status note after
+  R38.5B.4 (no maturity fetch for an output the record supplied, for every
+  UTXO coin).* Written by a session that never read the forbidden corpus,
+  from the maintainer's decision and this repository's code. It takes no
+  forbidden-class input, so chapter 01 R38 is not engaged and no gate pass is
+  required.
+- *Maintainer decisions (2026-11-15 and 2026-11-19), clean side -- status
+  note after D38.6.4Q.4 (one recently-spent record per platform and address
+  for the QTUM family: key, lifetime, what is entered, ordering, and lock
+  order).* Written by a session that never read the forbidden corpus, from
+  the maintainer's decisions and this repository's code. It takes no
+  forbidden-class input, so chapter 01 R38 is not engaged and no gate pass is
+  required.
+- *Maintainer decision (2026-11-21), clean side -- status notes after
+  R38.6.4o item 6, after the first known limitation of the R38.6.4o as-built
+  note and after D38.6.4o.3, and T38.6.4o.23 and T38.6.4o.24 (a swap's
+  confirmation wait chooses again when its server turns out of date or
+  answers errors three times in a row).* Written by a session that never read
+  the forbidden corpus, from the maintainer's decision, a field report, this
+  project's own reads of public LCC Electrum servers and this repository's
+  code. It takes no forbidden-class input, so chapter 01 R38 is not engaged
+  and no gate pass is required.
+- *Maintainer decision (2026-11-21), clean side -- status note after the
+  code-quality finding under R38.6.10.5 (the Dash-layout special-transaction
+  reader as built).* Written by a session that never read the forbidden
+  corpus, from the maintainer's decision, the cleared section, the published
+  Dash special-transaction format, public DASH and Kerrigan chain data and
+  this repository's code. It takes no forbidden-class input, so chapter 01
+  R38 is not engaged and no gate pass is required.
+- *Maintainer decision (2026-11-21), clean side -- status note of
+  2026-11-22 after the D38.6.4Q.1 status note (INFO lines for the creation,
+  reuse and release of a QTUM-family Electrum client).* Written by a session
+  that never read the forbidden corpus, from the maintainer's decision and
+  this repository's code. It takes no forbidden-class input, so chapter 01
+  R38 is not engaged and no gate pass is required.
+- *Defect fix (2026-11-22), clean side -- status note after the D38.6.4Q.1
+  status note (subscriptions of a shared client: a removal while a request
+  waits, a removed instance's later request, placement over the current
+  session, one request at a time).* Written by a session that never read the
+  forbidden corpus, from this repository's code and its tests. It takes no
+  forbidden-class input, so chapter 01 R38 is not engaged and no gate pass is
+  required.
+- *Pointer added 2026-11-22, KDF Spec Reader, round 0.5.0-23 -- the pointer
+  at the end of §38.6.4Q.* It names chapter 51 §51.6E (R88, R89, R90) and
+  summarizes what those rules record; its reference content is that of its
+  target and is judged with it. **KDF Dirty Gate: PASS on 2026-11-22, measure
+  0.03, no findings**, as recorded in chapter 51 §51.16.
+- *Maintainer decision (2026-11-22), clean side -- status note after R38.8.5
+  (the page total of `account_balance` is a ticker-keyed map; the empty forms
+  keep this rule's ticker entry).* Written by a session that never read the
+  forbidden corpus, from the maintainer's decision, the cleared text of
+  chapter 49 §49.2.2 and this repository's code. It takes no forbidden-class
+  input, so chapter 01 R38 is not engaged and no gate pass is required.
+- *Defect fix (2026-11-23), Reloaded-original, clean side -- status note
+  after the status note of 2026-11-22 on the subscriptions of a shared client
+  (the placing again leaves a subscription placed over the current session
+  alone; a failed first placement keeps an instance whose subscription was
+  placed over the current session meanwhile).* Written by a session that
+  never read the forbidden corpus, from this repository's code and its tests.
+  It takes no forbidden-class input, so chapter 01 R38 is not engaged and no
+  gate pass is required.
+- *Clean-side addition of 2026-11-23 (PR #522):* the status note before
+  §38.6.4Q on the swap evidence of ch.51 R100 for UTXO coins, BCH and QTUM over
+  Electrum. Reloaded-original; written from this repository's code and tests;
+  no reference input and no forbidden-class input; no sentence of the chapter
+  is changed.
+- *Clean-side addition of 2026-11-28 (PR #553):* the status note after R38.6.4o item 9
+  on logging the behind and ahead lines only once the state has lasted 5
+  seconds. Reloaded-original; it records the maintainer's decision of
+  2026-11-28; no reference input and no forbidden-class input; no sentence of
+  the chapter is changed.
+- *Clean-side addition of 2026-11-28 (PR #561):* the status note at the end of
+  38.6.4 on the tries of the contract-event history probe of a QRC20 token, the
+  longer gap for a server that answers with an error, and the log line.
+  Reloaded-original; it records the maintainer's decision of 2026-11-28; no
+  reference input and no forbidden-class input; no sentence of the chapter is
+  changed.

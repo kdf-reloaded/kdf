@@ -225,6 +225,17 @@ brought in only so downstream crates need not
 carry their own conditional-compilation-guarded
 import.
 
+**R9A.** *Event handlers are withdrawn when a request or a transaction ends.* (Added 2026-11-15, status note;
+the observation behind it is chapter 39 F39.6.6.1.) A future of the `mm2_db` IndexedDB driver that waits for
+an IndexedDB request (an object-store request, a cursor request or the database-open request) installs its
+`onsuccess` and `onerror` handlers (and, for the open request, `onupgradeneeded`) as closures that the future
+owns. The driver MUST clear exactly the handlers it installed when the future completes and when it is dropped
+before the request completes, and MUST do so before the closures are freed, so that a late event never calls a
+freed closure. The IndexedDB specification aborts a transaction when an event handler throws, so a freed
+closure that is called would abort the transaction and every other write of it. A transaction handle MUST
+withdraw its `oncomplete` and `onabort` handlers once it has delivered its outcome. The rule changes no
+signature of the driver or of the layers above it.
+
 ## 26.7 Bound Dual Asynchronous-Runtime Substrate
 
 **R10.** The asynchronous-runtime substrate
@@ -300,6 +311,31 @@ expose a dual transport substrate organised as:
 > the table above; the row is to be extended when that rail is
 > scheduled. The requirement passed the KDF Dirty Gate with chapter 63
 > on 2026-11-08.
+>
+> *Status note (2026-11-17).* A bounded POST-JSON accessor that carries
+> caller-supplied request headers now exists:
+> `mm2_net::transport::slurp_post_json_with_headers_bounded(url, body,
+> headers, timeout_s)`, with the same signature on both targets. The whole
+> exchange is bounded by `timeout_s` (native: the exchange's own bound ends
+> the spawned request; browser: the executor's timer ends the wait, the
+> browser's request is not aborted). A redirect is not followed, so the
+> headers never go to another host. `Content-Type: application/json` is
+> always set. Header values are never logged and never put into an error
+> text. The browser build returns an empty header map (the existing browser
+> accessors do the same) and has no browser test. The first user is the Tron
+> node client ([Chapter 21](21-tron-integration.md) R-N3, R-N9). The
+> table above is not changed.
+>
+> *Status note (2026-11-19).* A bounded GET accessor that carries
+> caller-supplied request headers now exists beside it:
+> `mm2_net::transport::slurp_url_with_headers_bounded(url, headers,
+> timeout_s)`, with the same signature on both targets and the same
+> properties: the whole exchange is bounded by `timeout_s`, a redirect is not
+> followed, header values are never logged and never put into an error text,
+> and the browser build returns an empty header map and has no browser test.
+> Its user is the GasFree provider client
+> ([Chapter 63](63-tron-gasfree-fee-delegation.md) §63.4). The table above is
+> not changed.
 
 Consumers above the transport layer write one
 code path. The native WebSocket
@@ -612,6 +648,13 @@ every merge against the default
 branch and that either failing fails the
 build.
 
+**T5.** *Dropped request future.* (Added 2026-11-15, status note.) Test id
+`mm2_db::indexed_db::db_driver::object_store::tests::test_dropped_request_future_does_not_abort_transaction`
+(`wasm_bindgen_test`, in a browser). In a read-write transaction, an `add_item` future is polled once and dropped
+before its request completes; a second `add_item` of the same transaction MUST then succeed, the transaction MUST
+commit, and both items MUST be readable afterwards. Without the handler withdrawal of R9A the second write fails
+because the transaction is aborted.
+
 ## 26.14 Deferred Work
 
 **D1.** Chapter-bound automated cross-target test execution: the
@@ -772,3 +815,7 @@ not under chapter 02 R5.
   browser-future-adaptor crate; the abort-handle
   crate.
 - *Forbidden corpus:* not consulted.
+- *Scoped addition (2026-11-15) -- R9A and T5.* *Inputs:* this repository's `mm2_db` IndexedDB driver as read;
+  chapter 39 F39.6.6.1 (a finding already cleared); the World-Wide-Web-Consortium Indexed-Database-API
+  specification (a handler that throws aborts the transaction). *Forbidden corpus:* not consulted for this
+  addition. *Code:* the PR that adds the handler-withdrawal guard to `mm2_db`.

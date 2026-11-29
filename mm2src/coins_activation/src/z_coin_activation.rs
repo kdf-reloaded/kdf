@@ -6,7 +6,9 @@ use crate::standalone_coin::{InitStandaloneCoinActivationOps, InitStandaloneCoin
 use async_trait::async_trait;
 use coins::coin_balance::{EnableCoinBalance, IguanaWalletBalance};
 use coins::node_url::lightwalletd_endpoint_label;
+use coins::swap_evidence::SwapEvidenceNodeNotInList;
 use coins::utxo::rpc_clients::ElectrumRpcRequest;
+use coins::utxo::utxo_builder::UtxoCoinBuildError;
 use coins::utxo::{UtxoActivationParams, UtxoRpcMode};
 use coins::z_coin::{z_coin_from_conf_and_params, ZCoin, ZCoinBuildError, ZcoinBackend, ZcoinProtocolInfo};
 #[cfg(not(target_arch = "wasm32"))]
@@ -95,6 +97,9 @@ pub struct ZcoinActivationResult {
     /// supplied a `sync_params` it reflects that request, otherwise it reflects
     /// the height the shielded scan was actually anchored at.
     pub first_sync_block: FirstSyncBlock,
+    /// Present and `true` only when the swap evidence was relaxed to a single host (`swap_evidence_allow_single_host`).
+    #[serde(skip_serializing_if = "coins::swap_evidence::is_false")]
+    pub swap_evidence_single_host: bool,
 }
 
 /// Details of the block from which the initial shielded sync was anchored,
@@ -281,11 +286,23 @@ pub struct ZcoinActivationParams {
     /// Iguana policy. Defaults to `0`.
     #[serde(default)]
     pub account: Option<u32>,
+    /// The key policy of the activation, in the shape the other coin families use (a bare name or
+    /// `{"type": name}`). Under a global-HD login `IguanaPrivKey` selects the node's internal key, the same
+    /// one a single-key login uses, for both the shielded key (the ZIP32 master of that secret) and the
+    /// transparent key; the wallet of that key is kept apart from the HD one (CRD ch.39 R39.8.0bd). Absent or
+    /// `ContextPrivKey`: the key the login selects, as before. `Trezor` is refused; an unknown value fails
+    /// the request. Under a single-key login every value selects the same key.
+    #[serde(default)]
+    pub priv_key_policy: Option<PrivKeyActivationPolicy>,
     /// Optional Sapling parameter directory (R39.6.2 `zcash_params_path`). When
     /// present it overrides the platform-default parameter location. Native
     /// only; ignored where shielded proving is unavailable.
     #[serde(default)]
     pub zcash_params_path: Option<String>,
+    /// The lightwalletd server whose answer a swap-evidence read takes alone (CRD ch.51 R100 item 2). It must be
+    /// one of `light_wallet_d_servers`.
+    #[serde(default)]
+    pub swap_evidence_node: Option<String>,
 }
 
 impl ZcoinActivationParams {
@@ -470,6 +487,9 @@ pub enum ZcoinInitError {
         ticker: String,
         error: String,
     },
+    /// A `swap_evidence_node` outside `light_wallet_d_servers` (CRD ch.51 R100 item 2).
+    #[display(fmt = "{}", _0)]
+    SwapEvidenceNodeNotInList(SwapEvidenceNodeNotInList),
     Internal(String),
 }
 
@@ -503,6 +523,9 @@ impl ZcoinInitError {
     /// `CoinCreationError`) and the docs for the content, so clients that match on the token keep
     /// working. The descriptive text with the path goes to the log.
     pub fn from_build_err(build_err: ZCoinBuildError, ticker: String) -> Self {
+        if let ZCoinBuildError::UtxoBuilderError(UtxoCoinBuildError::SwapEvidenceNodeNotInList(error)) = build_err {
+            return ZcoinInitError::SwapEvidenceNodeNotInList(error);
+        }
         let error = match build_err {
             ZCoinBuildError::ZCashParamsNotFound | ZCoinBuildError::ZCashParamsDirNotFound { .. } => {
                 log::warn!("Cannot activate {}: {}", ticker, build_err);
@@ -562,6 +585,9 @@ impl From<ZcoinInitError> for InitStandaloneCoinError {
                 }
             },
             ZcoinInitError::TaskTimedOut { duration } => InitStandaloneCoinError::TaskTimedOut { duration },
+            ZcoinInitError::SwapEvidenceNodeNotInList(error) => {
+                InitStandaloneCoinError::SwapEvidenceNodeNotInList(error)
+            },
             ZcoinInitError::LightwalletdUnreachable { .. } => InitStandaloneCoinError::Transport(err.to_string()),
             ZcoinInitError::LightwalletdExcluded { ticker, error } => InitStandaloneCoinError::CoinCreationError {
                 ticker,
@@ -707,6 +733,12 @@ impl InitStandaloneCoinActivationOps for ZCoin {
         if SHIELDED_WALLET_UNAVAILABLE {
             return MmError::err(shielded_unavailable_error(&ticker));
         }
+        let priv_key_policy = activation_request
+            .priv_key_policy
+            .unwrap_or(PrivKeyActivationPolicy::ContextPrivKey);
+        if matches!(priv_key_policy, PrivKeyActivationPolicy::Trezor) {
+            return MmError::err(ZcoinInitError::HardwareWalletsAreNotSupportedYet { ticker });
+        }
         let backend = zcoin_backend(&ticker, &activation_request.mode)?;
         let utxo_params = UtxoActivationParams {
             // Not consulted: the RPC client of a shielded coin is chosen by `backend`, so no Electrum
@@ -723,6 +755,7 @@ impl InitStandaloneCoinActivationOps for ZCoin {
             priv_key_policy: PrivKeyActivationPolicy::IguanaPrivKey,
             check_utxo_maturity: None,
             path_to_address: None,
+            swap_evidence_node: activation_request.swap_evidence_node.clone(),
         };
 
         // Wire sync parameters from RPC request into protocol_info (R39.6.2)
@@ -743,6 +776,7 @@ impl InitStandaloneCoinActivationOps for ZCoin {
             &utxo_params,
             priv_key.as_slice(),
             activation_request.account.unwrap_or(0),
+            priv_key_policy,
             // The Sapling parameter directory is a native-build setting; it is ignored on WASM
             // (CRD ch.39 R39.10.4).
             #[cfg(not(target_arch = "wasm32"))]
@@ -867,7 +901,7 @@ impl InitStandaloneCoinActivationOps for ZCoin {
 
     async fn get_activation_result(
         &self,
-        _ctx: MmArc,
+        ctx: MmArc,
         task_handle: &ZcoinRpcTaskHandle,
         activation_request: &Self::ActivationRequest,
     ) -> MmResult<Self::ActivationResult, ZcoinInitError> {
@@ -903,6 +937,7 @@ impl InitStandaloneCoinActivationOps for ZCoin {
         // single-address form with `"wallet_type": "Iguana"`, also when the shielded key is HD-derived.
         // Reloaded does the same: there is no per-account HD report and no ticker-keyed balance map.
         Ok(ZcoinActivationResult {
+            swap_evidence_single_host: coins::swap_evidence::single_host_relaxed(&ctx, self.ticker()),
             ticker: self.ticker().to_owned(),
             current_block,
             wallet_balance: EnableCoinBalance::Iguana(IguanaWalletBalance {
@@ -1089,6 +1124,36 @@ mod tests {
                 "light_wallet_d_servers": ["https://lightd1.example:443"]
             }
         })
+    }
+
+    #[test]
+    fn the_key_policy_member_takes_the_shape_of_the_other_families() {
+        // CRD ch.39 R39.6.4 (status note of 2026-11-17), R39.8.0bd.
+        let policy = |value: Json| {
+            serde_json::from_value::<ZcoinActivationParams>(json!({ "priv_key_policy": value }))
+                .map(|p| p.priv_key_policy)
+        };
+        assert!(matches!(
+            policy(json!("IguanaPrivKey")).unwrap(),
+            Some(PrivKeyActivationPolicy::IguanaPrivKey)
+        ));
+        assert!(matches!(
+            policy(json!({ "type": "IguanaPrivKey" })).unwrap(),
+            Some(PrivKeyActivationPolicy::IguanaPrivKey)
+        ));
+        assert!(matches!(
+            policy(json!("ContextPrivKey")).unwrap(),
+            Some(PrivKeyActivationPolicy::ContextPrivKey)
+        ));
+        assert!(matches!(
+            policy(json!("Trezor")).unwrap(),
+            Some(PrivKeyActivationPolicy::Trezor)
+        ));
+        // An unknown value fails the request.
+        assert!(policy(json!("SomethingElse")).is_err());
+        // Absent: the key the login selects.
+        let absent: ZcoinActivationParams = serde_json::from_value(json!({})).unwrap();
+        assert!(absent.priv_key_policy.is_none());
     }
 
     #[test]
@@ -1369,6 +1434,27 @@ mod tests {
         }
     }
 
+    /// CRD ch.51 R100 item 2: a `swap_evidence_node` outside `light_wallet_d_servers` is the wire error
+    /// `SwapEvidenceNodeNotInList` with `{ticker, node}`.
+    #[test]
+    fn a_swap_evidence_node_outside_the_lightwalletd_servers_is_its_own_wire_error() {
+        let build_err = ZCoinBuildError::UtxoBuilderError(UtxoCoinBuildError::SwapEvidenceNodeNotInList(
+            SwapEvidenceNodeNotInList {
+                ticker: "ARRR".to_owned(),
+                node: "other.example".to_owned(),
+            },
+        ));
+        let (wire, status) = task_error(ZcoinInitError::from_build_err(build_err, "ARRR".to_owned()));
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "error_type": "SwapEvidenceNodeNotInList",
+                "error_data": { "ticker": "ARRR", "node": "other.example" }
+            })
+        );
+        assert_eq!(status, common::StatusCode::BAD_REQUEST);
+    }
+
     #[test]
     fn unresolvable_sync_date_is_a_coin_creation_error_with_the_requested_ticker() {
         // T39.10.4 (b).
@@ -1404,6 +1490,33 @@ mod tests {
             "ARRR".to_owned(),
         ));
         assert_ne!(wire["error_data"]["error"], "ZCashParamsNotFound");
+    }
+
+    #[test]
+    fn upgrade_backup_refusals_are_coin_creation_errors_with_the_figures() {
+        // R39.8.0bc: a refused wallet-database upgrade is an ordinary activation failure.
+        let build_err = ZCoinBuildError::InsufficientDiskSpace {
+            path: "/data/ARRR_RELOADED_WALLET.db".to_owned(),
+            needed_bytes: 300,
+            available_bytes: 100,
+        };
+        let text = build_err.to_string();
+        assert!(text.contains("300 bytes are needed, 100 bytes are available"), "{text}");
+        let (wire, status) = task_error(ZcoinInitError::from_build_err(build_err, "ARRR".to_owned()));
+        assert_eq!(wire["error_type"], "CoinCreationError");
+        assert_eq!(wire["error_data"]["ticker"], "ARRR");
+        assert_eq!(wire["error_data"]["error"], text);
+        assert_eq!(status, common::StatusCode::BAD_REQUEST);
+
+        let build_err = ZCoinBuildError::ShieldedDbBackupVerification {
+            path: "/data/ARRR_RELOADED_WALLET.db.pre-upgrade.1.bak".to_owned(),
+            check: "integrity_check: bad page".to_owned(),
+        };
+        let text = build_err.to_string();
+        assert!(text.contains("integrity_check: bad page"), "{text}");
+        let (wire, _) = task_error(ZcoinInitError::from_build_err(build_err, "ARRR".to_owned()));
+        assert_eq!(wire["error_type"], "CoinCreationError");
+        assert_eq!(wire["error_data"]["error"], text);
     }
 
     #[test]
@@ -1586,6 +1699,7 @@ mod tests {
     #[test]
     fn zcoin_activation_result_wire_shape_is_stable() {
         let result = ZcoinActivationResult {
+            swap_evidence_single_host: false,
             ticker: "ARRR".to_owned(),
             current_block: 5_678,
             wallet_balance: EnableCoinBalance::Iguana(IguanaWalletBalance {

@@ -4,7 +4,8 @@ use crate::prelude::*;
 use async_trait::async_trait;
 use coins::hd_pubkey::HDXPubExtractor;
 use coins::my_tx_history_v2::TxHistoryStorage;
-use coins::utxo::bch::{bch_coin_from_conf_and_params, BchActivationRequest, BchCoin, CashAddrPrefix};
+use coins::swap_evidence::SwapEvidenceNodeNotInList;
+use coins::utxo::bch::{bch_coin_from_conf_and_params_typed, BchActivationRequest, BchCoin, CashAddrPrefix};
 use coins::utxo::bch_and_slp_tx_history::bch_and_slp_history_loop;
 use coins::utxo::rpc_clients::UtxoRpcError;
 use coins::utxo::slp::{SlpProtocolConf, SlpToken};
@@ -15,6 +16,7 @@ use common::executor::spawn;
 use common::log::info;
 use common::mm_number::BigDecimal;
 use common::Future01CompatExt;
+use crypto::CryptoCtx;
 use futures::future::{abortable, AbortHandle};
 use mm2_core::mm_ctx::MmArc;
 use mm2_err_handle::prelude::*;
@@ -130,9 +132,7 @@ impl TokenAsMmCoinInitializer for SlpTokenInitializer {
             })
             .collect();
 
-        for token in tokens.iter() {
-            self.platform_coin.register_token_info(token);
-        }
+        // The platform's token record is written at registration, not here (CRD ch.43 D43.1F.2 (b)).
         Ok(tokens.into_iter().map(Into::into).collect())
     }
 }
@@ -158,6 +158,9 @@ impl From<BchWithTokensActivationError> for EnablePlatformCoinWithTokensError {
             },
             BchWithTokensActivationError::UnexpectedDerivationMethod(e) => {
                 EnablePlatformCoinWithTokensError::UnexpectedDerivationMethod(e)
+            },
+            BchWithTokensActivationError::SwapEvidenceNodeNotInList(error) => {
+                EnablePlatformCoinWithTokensError::SwapEvidenceNodeNotInList(error)
             },
             BchWithTokensActivationError::UnexpectedDeviceActivationPolicy => {
                 EnablePlatformCoinWithTokensError::UnexpectedDeviceActivationPolicy
@@ -230,6 +233,13 @@ pub struct BchWithTokensActivationResult {
     current_block: u64,
     bch_addresses_infos: HashMap<String, BchAddressInfo<CoinBalance>>,
     slp_addresses_infos: HashMap<String, BchAddressInfo<TokenBalances>>,
+    /// Present and `true` only when the swap evidence was relaxed to a single host (`swap_evidence_allow_single_host`).
+    #[serde(skip_serializing_if = "coins::swap_evidence::is_false")]
+    swap_evidence_single_host: bool,
+    /// Present and `true` only when the SLP token reads were relaxed to a single bchd host
+    /// (`swap_evidence_allow_single_host`).
+    #[serde(skip_serializing_if = "coins::swap_evidence::is_false")]
+    swap_evidence_single_bchd_host: bool,
 }
 
 impl GetPlatformBalance for BchWithTokensActivationResult {
@@ -249,6 +259,81 @@ impl CurrentBlock for BchWithTokensActivationResult {
     fn current_block(&self) -> u64 { self.current_block }
 }
 
+/// The empty-`bchd_urls` refusal of the platform build (the text of the legacy builder).
+fn unsafe_slp_error(ticker: String) -> BchWithTokensActivationError {
+    BchWithTokensActivationError::PlatformCoinCreationError {
+        ticker,
+        error: "Using empty bchd_urls is unsafe for SLP users!".to_owned(),
+    }
+}
+
+/// The activation error of a failed platform build. The text is the build error's own: it no longer carries the
+/// `file:line]` prefix and the error trace the string form of the legacy builder added.
+fn platform_build_error(
+    ticker: String,
+    build_err: coins::utxo::utxo_builder::UtxoCoinBuildError,
+) -> BchWithTokensActivationError {
+    match build_err {
+        coins::utxo::utxo_builder::UtxoCoinBuildError::SwapEvidenceNodeNotInList(error) => {
+            BchWithTokensActivationError::SwapEvidenceNodeNotInList(error)
+        },
+        other => BchWithTokensActivationError::PlatformCoinCreationError {
+            ticker,
+            error: other.to_string(),
+        },
+    }
+}
+
+#[cfg(test)]
+mod platform_error_tests {
+    use super::*;
+    use coins::utxo::utxo_builder::UtxoCoinBuildError;
+
+    fn text(err: BchWithTokensActivationError) -> String {
+        match err {
+            BchWithTokensActivationError::PlatformCoinCreationError { error, .. } => error,
+            _ => panic!("the error is not PlatformCoinCreationError"),
+        }
+    }
+
+    /// The texts of the platform build failures of `enable_bch_with_tokens`: the empty-`bchd_urls` text is as it was;
+    /// a build failure now reads as the build error itself, without the `file:line]` prefix and the trace.
+    #[test]
+    fn the_platform_build_failure_texts_are_pinned() {
+        assert_eq!(
+            text(unsafe_slp_error("BCH".to_owned())),
+            "Using empty bchd_urls is unsafe for SLP users!"
+        );
+        assert_eq!(
+            text(platform_build_error(
+                "BCH".to_owned(),
+                UtxoCoinBuildError::NoUsableElectrumServers {
+                    ticker: "BCH".to_owned()
+                }
+            )),
+            "No usable Electrum servers for BCH: none are configured, or every configured server was rejected as \
+             unusable by this build (native builds cannot use 'ws'/'wss' servers)."
+        );
+        assert_eq!(
+            text(platform_build_error(
+                "BCH".to_owned(),
+                UtxoCoinBuildError::FailedToConnectToElectrums("BCH: no server answered".to_owned())
+            )),
+            "BCH: no server answered"
+        );
+        assert!(matches!(
+            platform_build_error(
+                "BCH".to_owned(),
+                UtxoCoinBuildError::SwapEvidenceNodeNotInList(coins::swap_evidence::SwapEvidenceNodeNotInList {
+                    ticker: "BCH".to_owned(),
+                    node: "x.example".to_owned()
+                })
+            ),
+            BchWithTokensActivationError::SwapEvidenceNodeNotInList(_)
+        ));
+    }
+}
+
 #[derive(Debug)]
 pub enum BchWithTokensActivationError {
     PlatformCoinCreationError {
@@ -262,6 +347,8 @@ pub enum BchWithTokensActivationError {
     },
     PrivKeyNotAllowed(String),
     UnexpectedDerivationMethod(String),
+    /// A `swap_evidence_node` outside the platform's Electrum server list (CRD ch.51 R100 item 2).
+    SwapEvidenceNodeNotInList(SwapEvidenceNodeNotInList),
     /// The request selects a hardware wallet, which only the task methods accept.
     UnexpectedDeviceActivationPolicy,
     Transport(String),
@@ -282,6 +369,27 @@ impl From<PrivKeyNotAllowed> for BchWithTokensActivationError {
     fn from(e: PrivKeyNotAllowed) -> Self { BchWithTokensActivationError::PrivKeyNotAllowed(e.to_string()) }
 }
 
+/// The single key the BCH platform runs on, and with it its SLP tokens.
+///
+/// `IguanaPrivKey` selects the daemon's internal key, `CryptoCtx::mm2_internal_privkey_secret()`: under a global-HD
+/// login that is the node key, as the UTXO task route takes it. Every other value keeps the key the framework
+/// passes, the passphrase-hash key, which equals the internal key under an iguana login (CRD ch.05 R46 item 3,
+/// status note of 2026-11-17).
+fn platform_priv_key(
+    ctx: &MmArc,
+    policy: PrivKeyActivationPolicy,
+    passed: &[u8],
+) -> Result<Vec<u8>, MmError<BchWithTokensActivationError>> {
+    match policy {
+        PrivKeyActivationPolicy::IguanaPrivKey => {
+            let crypto_ctx =
+                CryptoCtx::from_ctx(ctx).mm_err(|e| BchWithTokensActivationError::Internal(e.to_string()))?;
+            Ok(crypto_ctx.mm2_internal_privkey_slice().to_vec())
+        },
+        PrivKeyActivationPolicy::ContextPrivKey | PrivKeyActivationPolicy::Trezor => Ok(passed.to_vec()),
+    }
+}
+
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl PlatformWithTokensActivationOps for BchCoin {
@@ -290,8 +398,9 @@ impl PlatformWithTokensActivationOps for BchCoin {
     type ActivationResult = BchWithTokensActivationResult;
     type ActivationError = BchWithTokensActivationError;
 
-    /// `priv_key_policy` is read only to reject a hardware wallet: the platform is always built with the
-    /// wallet context's key policy, and only the task methods accept a device (CRD ch.55 R55.9.2, R55.9.4).
+    /// `priv_key_policy` rejects a hardware wallet here (only the task methods accept a device, CRD ch.55 R55.9.2,
+    /// R55.9.4) and, as `IguanaPrivKey`, selects the daemon's internal key for the platform (see
+    /// `platform_priv_key`).
     fn check_one_shot_request(request: &Self::ActivationRequest) -> Result<(), MmError<Self::ActivationError>> {
         if matches!(
             request.platform_request.utxo_params.priv_key_policy,
@@ -323,18 +432,32 @@ impl PlatformWithTokensActivationOps for BchCoin {
             }
         })?;
 
-        let platform_coin = bch_coin_from_conf_and_params(
+        let policy = activation_request.platform_request.utxo_params.priv_key_policy;
+        let key = platform_priv_key(&ctx, policy, priv_key)?;
+        // The SLP-safety rule of the legacy builder (empty `bchd_urls` is unsafe), as the same text.
+        if activation_request.platform_request.has_unsafe_slp_configuration() {
+            return MmError::err(unsafe_slp_error(ticker));
+        }
+        let platform_coin = bch_coin_from_conf_and_params_typed(
             &ctx,
             &ticker,
             &platform_conf,
             activation_request.platform_request,
             slp_prefix,
-            priv_key,
+            &key,
         )
         .await
-        .map_to_mm(|error| BchWithTokensActivationError::PlatformCoinCreationError { ticker, error })?;
+        .mm_err(|build_err| platform_build_error(ticker, build_err))?;
         Ok(platform_coin)
     }
+
+    fn record_token(&self, token: &MmCoinEnum) {
+        if let MmCoinEnum::SlpToken(token) = token {
+            self.register_token_info(token);
+        }
+    }
+
+    fn forget_token_record(&self, ticker: &str) { self.remove_slp_token_info(ticker); }
 
     fn requested_token_tickers(activation_request: &Self::ActivationRequest) -> Vec<String> {
         activation_request
@@ -354,7 +477,7 @@ impl PlatformWithTokensActivationOps for BchCoin {
 
     async fn get_activation_result<XPubExtractor>(
         &self,
-        _ctx: &MmArc,
+        ctx: &MmArc,
         activation_request: &Self::ActivationRequest,
         _xpub_extractor: Option<&XPubExtractor>,
     ) -> Result<BchWithTokensActivationResult, MmError<BchWithTokensActivationError>>
@@ -398,6 +521,8 @@ impl PlatformWithTokensActivationOps for BchCoin {
             current_block,
             bch_addresses_infos: HashMap::new(),
             slp_addresses_infos: HashMap::new(),
+            swap_evidence_single_host: coins::swap_evidence::single_host_relaxed(ctx, self.ticker()),
+            swap_evidence_single_bchd_host: coins::swap_evidence::single_bchd_host_relaxed(ctx, self.ticker()),
         };
 
         result
@@ -426,13 +551,13 @@ impl PlatformWithTokensActivationOps for BchCoin {
         initial_balance: BigDecimal,
     ) -> AbortHandle {
         let ticker = self.ticker().to_owned();
-        let (fut, abort_handle) = abortable(bch_and_slp_history_loop(
+        let (fut, abort_handle) = abortable(coins::coin_work::carry_current_scope(bch_and_slp_history_loop(
             self.clone(),
             ctx,
             storage,
             metrics,
             initial_balance,
-        ));
+        )));
         spawn(async move {
             if let Err(e) = fut.await {
                 info!("bch_and_slp_history_loop stopped for {}, reason {}", ticker, e);
@@ -504,6 +629,38 @@ mod tests {
         );
     }
 
+    const MNEMONIC: &str =
+        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+
+    /// CRD ch.05 R46 item 3, status note of 2026-11-17: under an HD login `IguanaPrivKey` runs the platform (and with
+    /// it its SLP tokens) on the internal key; an absent value or `ContextPrivKey` keeps the passed
+    /// passphrase-hash key; under an iguana login nothing changes.
+    #[test]
+    fn the_platform_key_follows_the_policy_under_an_hd_login() {
+        let hd = MmCtxBuilder::new()
+            .with_conf(json!({ "enable_hd": true }))
+            .into_mm_arc();
+        CryptoCtx::init_with_global_hd_account(hd.clone(), MNEMONIC).unwrap();
+        let internal = CryptoCtx::from_ctx(&hd).unwrap().mm2_internal_privkey_secret();
+        let passed = hd.legacy_passphrase_key_pair().private().secret;
+        assert_ne!(internal, passed);
+
+        let key = |policy| platform_priv_key(&hd, policy, &*passed).unwrap_or_else(|_| panic!("no key"));
+        assert_eq!(key(PrivKeyActivationPolicy::IguanaPrivKey), internal.as_slice());
+        assert_eq!(key(PrivKeyActivationPolicy::ContextPrivKey), passed.as_slice());
+
+        let iguana = MmCtxBuilder::new().into_mm_arc();
+        CryptoCtx::init_with_iguana_passphrase(iguana.clone(), MNEMONIC).unwrap();
+        let same = iguana.legacy_passphrase_key_pair().private().secret;
+        for policy in [
+            PrivKeyActivationPolicy::IguanaPrivKey,
+            PrivKeyActivationPolicy::ContextPrivKey,
+        ] {
+            let key = platform_priv_key(&iguana, policy, &*same).unwrap_or_else(|_| panic!("no key"));
+            assert_eq!(key, same.as_slice());
+        }
+    }
+
     #[test]
     fn get_balances_defaults_to_true() {
         // R55.9.2
@@ -559,6 +716,8 @@ mod tests {
             current_block: 7,
             bch_addresses_infos: bch,
             slp_addresses_infos: slp,
+            swap_evidence_single_host: false,
+            swap_evidence_single_bchd_host: false,
         };
         assert_eq!(
             serde_json::to_value(&result).unwrap(),
@@ -593,6 +752,8 @@ mod tests {
             current_block: 7,
             bch_addresses_infos: bch,
             slp_addresses_infos: slp,
+            swap_evidence_single_host: false,
+            swap_evidence_single_bchd_host: false,
         };
         assert_eq!(
             serde_json::to_value(&result).unwrap(),
@@ -610,6 +771,32 @@ mod tests {
             })
         );
         assert_eq!(result.get_platform_balance(), BigDecimal::from(0));
+    }
+
+    /// The bchd outcome recorded at the platform build is answered as `swap_evidence_single_bchd_host: true`, apart
+    /// from the Electrum-list member; without the record the member is absent.
+    #[test]
+    fn a_single_bchd_host_is_reported_apart_from_the_electrum_list() {
+        let ctx = ctx();
+        let result_of = |ctx: &MmArc| BchWithTokensActivationResult {
+            current_block: 7,
+            bch_addresses_infos: HashMap::new(),
+            slp_addresses_infos: HashMap::new(),
+            swap_evidence_single_host: coins::swap_evidence::single_host_relaxed(ctx, "BCH"),
+            swap_evidence_single_bchd_host: coins::swap_evidence::single_bchd_host_relaxed(ctx, "BCH"),
+        };
+        let strict = serde_json::to_value(result_of(&ctx)).unwrap();
+        assert!(strict.get("swap_evidence_single_bchd_host").is_none(), "{strict}");
+        assert!(strict.get("swap_evidence_single_host").is_none(), "{strict}");
+
+        coins::swap_evidence::record_single_bchd_host_outcome(&ctx, "BCH", true);
+        let relaxed = serde_json::to_value(result_of(&ctx)).unwrap();
+        assert_eq!(relaxed["swap_evidence_single_bchd_host"], json!(true));
+        assert!(relaxed.get("swap_evidence_single_host").is_none(), "{relaxed}");
+
+        coins::swap_evidence::record_single_bchd_host_outcome(&ctx, "BCH", false);
+        let cleared = serde_json::to_value(result_of(&ctx)).unwrap();
+        assert!(cleared.get("swap_evidence_single_bchd_host").is_none(), "{cleared}");
     }
 
     #[test]

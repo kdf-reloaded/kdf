@@ -625,6 +625,33 @@ address `0`) as follows:
 > `eth_with_tokens_activation` tests (module `hd_accounts_at_index`),
 > `t14a_the_path_raises_its_own_chain`, and `new_account_index_tests`.
 
+*Status note (2026-11-22), a stored account that has no known address (as built;
+clean side, not corpus-sourced; recorded divergence).* Item 1 above scans an
+existing account only under `scan`. Under the default `scan_if_new_wallet` this
+repository now also scans a stored account that has no known address on any of
+its chains, as it would a new one; an account that knows an address is left
+alone, and `do_not_scan` never scans. Such an account is what a first activation
+that failed while scanning leaves behind ([Chapter
+49](49-withdrawal-task-path.md) R49.36 item 7), and the reference does not scan
+it, so its used addresses stay unlisted there until `scan` or
+`task::scan_for_new_addresses::init` is asked for. The maintainer decided on
+2026-11-22 to scan it. The rule does not tell such an account apart from one
+that knows no address because it was never used, for example one made by
+`task::create_new_account` and activated with `min_addresses_number` 0: that
+account is scanned again at every activation under the default policy, up to
+`gap_limit` addresses per chain, and on an EVM platform every token's balance is
+asked at each of them. The decision is made in the shared `enable_hd_wallet`
+(`coins/coin_balance.rs`), so it holds for every family that activates through
+it: UTXO coins, QTUM, Sia and the EVM coins including TRON. Tests:
+`t14a_a_stored_account_with_no_known_address_is_scanned_under_the_default_policy`,
+`t14a_an_account_with_a_known_address_is_not_rescanned_under_the_default_policy`
+and `t14a_do_not_scan_leaves_a_stored_account_with_no_known_address_alone`
+(`coins/src/utxo/utxo_tests.rs`), and
+`evm_hd_p3_a_stored_account_with_no_known_address_is_scanned_under_the_default_policy`
+and
+`evm_hd_p3_an_account_with_known_addresses_is_not_rescanned_under_the_default_policy`
+(`coins_activation/src/evm_hd_p3_tests.rs`).
+
 **R35b.** *UTXO maintenance commands under a global-HD login.* *(Same
 provenance and gate status as R35a.)* At both rows the two commands below
 serve a UTXO coin of the standard family only; for every other coin type
@@ -715,6 +742,14 @@ coin not activated in HD mode, answers `CoinIsActivatedNotWithHDWallet`.
    `AccountLimitReached` 400, `RpcInvalidResponse` 500, `WalletStorageError`
    500, `HwError` 410, `Transport` 500, `Internal` 500.
 
+> *Reloaded status (clean side, 2026-11-16):* the HD account methods now answer
+> the hardware-wallet conditions as `HwError` (string: a word of chapter 55
+> R55.2.17's vocabulary, 410) and a connection timeout as `Timeout` (408), as
+> item 5 binds; before, four names of their own answered them and the timeout
+> answered 500. Conditions without a vocabulary word answer `Internal` (500).
+> The other statuses of the set are unchanged; `UnexpectedUserAction` is still
+> not a variant of this set (its case answers `Internal`), which stays open.
+
 > **Code-quality finding (informative; trigger: apparent with little extra
 > effort while reading item 1).** A caller that asks for an `account_id`
 > already in use receives the `Internal` arm at the reference, although the
@@ -771,6 +806,18 @@ coin not activated in HD mode, answers `CoinIsActivatedNotWithHDWallet`.
 > offered in `coins/src/utxo/utxo_tests.rs` (module
 > `hd_accounts_at_index_tests`), and `r35a_*` in `coins_activation`'s
 > `utxo_activation/tests.rs`.
+
+> **Pointer (2026-11-22, Spec Reader round 0.5.0-26; passed the KDF Dirty
+> Gate with chapter 49 §49.2.3).** The vocabulary of the sibling task family
+> `task::get_new_address` at the reference releases -- request members,
+> in-progress and awaiting values, the device-confirmation state with its
+> expected address, cancel, and the error set -- is recorded in
+> [Chapter 49](49-withdrawal-task-path.md) R49.38 -- R49.42. Its
+> in-progress and awaiting value names are those of item 3 above plus one
+> confirmation state. The reference runs that task on the device path
+> whatever the coin's key policy (R49.38 item 5), which R54 below does not
+> adopt for this repository. This note binds nothing of its own and changes
+> nothing in R35c or R54.
 
 ## 5.10 Bound Hardware-Wallet Path
 
@@ -1000,6 +1047,28 @@ contact no device under either policy. *Rationale:* the account set a coin
 exposes is the set its key source produced; mixing sources inside one
 coin's account set would store extended public keys that the coin's signer
 cannot spend from.
+
+> *Status note (2026-11-20), EVM address form and scan (as built).* An EVM
+> coin's `get_new_address` answers the full EIP-55 checksummed address (chapter
+> 35 R35.1.3); it used to write an abbreviated form. `task::scan_for_new_addresses::init`
+> serves EVM coins under an HD wallet, for the platform ticker and for an ERC-20
+> token ticker (chapter 49 R49.32, last paragraph).
+
+> **Pointer (2026-11-22, Spec Reader round 0.5.0-21; passed the KDF Dirty
+> Gate with chapter 49 §49.2.2).** What the reference releases do when the
+> balance query of a newly generated EVM address fails, and the
+> hardware-context precondition of their `task::get_new_address::init`,
+> are recorded in [Chapter 49](49-withdrawal-task-path.md) R49.37. This
+> note binds nothing of its own and changes nothing in R54.
+
+> **Pointer (2026-11-22), the task form of `get_new_address` follows R54.**
+> This repository serves `task::get_new_address::init` and its sibling
+> methods by the coin's key policy: the software path completes without any
+> device state, the `Trezor` path asks the device to show the address and
+> records it after the confirmation. What is built, and where it differs from
+> the reference, is recorded in [Chapter 49](49-withdrawal-task-path.md)
+> §49.2.3 (the status note "the task form of `get_new_address` (as built)").
+> This note binds nothing of its own and changes nothing in R54.
 
 **R55.** *Storage identity of a hardware-policy coin.* The per-coin HD
 account storage (the HD-account table of the wallet database) MUST namespace a `Trezor`-policy coin by the
@@ -1755,6 +1824,16 @@ an explicitly named **legacy key** (Decision CR). It MUST be used only:
 
 No other part of the node may use it.
 
+> **Reloaded status (clean side, 2026-11-16).** Solana no longer takes the
+> legacy key: under a global-HD login it takes the coin key derived at its
+> path (chapter 40 §40.1A), as Tendermint does since PR #319, unless the
+> activation asks for `IguanaPrivKey`. By the maintainer decision of
+> 2026-11-17 every coin family is to honour that request with the wallet's
+> single internal key, the key R45 names the node key (Solana: PR #392; the
+> other families follow in their own changes). The legacy key of R46 is not
+> used. Item 3's
+> mention of Solana no longer describes the code. PR #392.
+
 **R47.** *Swaps that recorded the legacy key.* A swap whose Started event
 recorded the legacy key as its own persistent key was started by an earlier
 build. When resumed, it MUST use as its node key the key pair, out of the
@@ -2411,3 +2490,92 @@ surface.
   mechanical identity comparison between the rows and a corpus-wide text
   search for the quoted WARN text; the gate script was not run because there
   are no code blocks. *Measure:* 0.00 on the discretionary-expression basis.
+- *Pointer added 2026-11-22 (Spec Reader round 0.5.0-21) -- the note after
+  the 2026-11-20 status note under R54.* It names chapter 49 R49.37 and
+  states no behavior of its own; it travels with chapter 49 §49.2.2 for the
+  KDF Dirty Gate. **KDF Dirty Gate: PASS on 2026-11-22, measure 0.03, no
+  findings**, as recorded for §49.2.2 in chapter 49's provenance footer.
+- *Pointer added 2026-11-22 (Spec Reader round 0.5.0-26) -- the note after
+  the as-built record of R35c, before §5.10.* It names chapter 49 R49.38 --
+  R49.42 and states no behavior of its own; it travels with chapter 49
+  §49.2.3 for the KDF Dirty Gate. **KDF Dirty Gate: PASS on 2026-11-22,
+  measure 0.03, no findings**, as recorded for §49.2.3 in chapter 49's
+  provenance footer.
+- *Status note added 2026-11-16 (under §5.9B R35c item 5).* Reloaded-original,
+  clean side: it records this repository's alignment of the HD account methods'
+  hardware and timeout errors with the cleared item 5; no forbidden-class
+  input, chapter 01 R38 not engaged.
+- *Status note added 2026-11-17 (under R41 item 2, R46 items 2 and 3, T21, T29 and
+  the §5.9B R35 table).* Reloaded-original, clean side: it records this
+  repository's behavior of the activation request `priv_key_policy:
+  IguanaPrivKey` under a global-HD login; no forbidden-class input, chapter 01
+  R38 not engaged. The reference's behavior for this value under HD is not
+  recorded in this chapter, so the note claims no parity. Cleared sentences above
+  are unchanged. (1) *R41 item 2:* the policy pins the internal key regardless
+  of item H7: a coin activated with `IguanaPrivKey` signs, funds and announces
+  its HTLC key from the internal key, and H7 applies only to an absent policy
+  or `ContextPrivKey`. (2) *R46 item 3:* the shared platform-with-tokens
+  activation still passes the passphrase-hash key, but BCH with its tokens
+  now uses the internal key when the request names `IguanaPrivKey` (SLP tokens
+  follow the platform); an absent value and `ContextPrivKey` keep the
+  passphrase-hash key. EVM, Tendermint and Solana never read the passed key.
+  (3) *R46 item 2:* a Lightning activation that requests `IguanaPrivKey` under
+  a global-HD login seeds the node from the internal key; an absent value and
+  `ContextPrivKey` keep the passphrase-hash seed, and an iguana login is
+  unchanged. The internal-key node is a separate identity: it has its own data
+  directory (`LIGHTNING/<ticker>/internal-key/` below the node's database
+  directory, and the same sub-directory below the ticker in the backup
+  directory) and its own history tables, so it never shares a channel manager,
+  channel monitors or backups with the passphrase-seed node, whose paths are
+  unchanged. A data directory records the node id it was opened with, and an
+  activation whose key gives another node id is refused. The channels of the identity that is not in use are not shown and are not
+  watched: a counterparty could close one with an old state, and if nobody
+  watches within the channel's dispute delay (`to_self_delay`) the penalty cannot
+  be claimed and funds can be lost. They must be closed or settled first, or the
+  other identity must not stay in use longer than that delay.
+  A Lightning activation is therefore refused, with a request error that tells
+  the user to close those channels first under the previous `priv_key_policy`,
+  while the other identity's channel history still holds a channel that is not
+  settled. "Not settled" is decided from that identity's persisted channel
+  history alone, so it needs none of its keys: any channel not recorded as
+  closed (pending open, open, or closing but not yet recorded), and any channel
+  recorded as closed that was funded and has no closing transaction recorded
+  yet. A missing or empty history, and a history of channels closed before
+  funding or closed with their closing transaction recorded, allow the
+  activation; a history that cannot be read refuses it. The check runs after the
+  data directory's node-id check and before the node starts. An HD platform is
+  still refused, and a hardware value is refused. (4) *T21:* "the swap saves the
+  key pair" is stale; a single-key coin announces the key it signs with, which
+  under a global-HD login with `IguanaPrivKey` is the internal key, and the
+  swap saves no pair (R43). (5) *T29:* the Lightning seed and the BCH platform
+  key are the passphrase-hash key only for an absent value or `ContextPrivKey`.
+  (6) *§5.9B R35 table:* Sia takes `priv_key_policy` (default
+  `ContextPrivKey`, the same spellings as the UTXO request) in the task and the
+  legacy request; `IguanaPrivKey` builds the single ed25519 key from the
+  internal secret bytes, as under an iguana login, and the row "not reachable
+  from the request" for Sia no longer holds for this member. A hardware value
+  is refused for Sia (last sentence of this note). The `my_tx_history` row's "the `Iguana` target is refused under HD"
+  must key on the coin's derivation, not on the login, when it is built (plan
+  item H6): such a coin is a single address. EVM coins: `IguanaPrivKey` is its
+  own policy (ch.35 R35.1.4), `get_my_address` answers the address of an EVM
+  coin that is active as a single address, and a token request with
+  `path_to_address` on such a platform is not compared with an HD address.
+  A Sia activation that requests a hardware `priv_key_policy` is refused before
+  any network access, with the task-level coin-creation error of the
+  unsupported key policy, on the task and the legacy routes; it never activates
+  a software-key coin.
+- *Status note added 2026-11-18 (under the key-policy rows of the activation request).* Reloaded-original,
+  clean side: it records this repository's behavior of the shielded (ZHTLC) activation request
+  `priv_key_policy`; no forbidden-class input, chapter 01 R38 not engaged. The reference's behavior for this
+  member is not recorded in this chapter, so the note claims no parity. Cleared sentences above are
+  unchanged. A shielded coin now reads `priv_key_policy` (the same spellings as the UTXO request). Under a
+  global-HD login `IguanaPrivKey` selects the node's internal key for both the shielded key (the ZIP32 master
+  of that secret) and the transparent key; an absent value and `ContextPrivKey` keep the HD derivation;
+  under a single-key login every value selects the single key. A hardware value is refused, an unknown
+  value fails the request. The wallet database of each key is kept apart (chapter 39 R39.8.0bd).
+- *Status note added 2026-11-22 (after R35a).* Reloaded-original, clean side:
+  it records the scan at activation of a stored account that has no known
+  address under the default scan policy, a divergence the maintainer decided
+  on 2026-11-22, written from the cleared text of chapter 49 §49.2.2 and this
+  repository's code; no forbidden-class input, chapter 01 R38 not engaged. No
+  cleared sentence was edited.

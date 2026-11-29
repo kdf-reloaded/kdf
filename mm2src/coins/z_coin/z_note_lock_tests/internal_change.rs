@@ -36,6 +36,8 @@ fn ironwood_params() -> ZcoinConsensusParams {
     params
 }
 
+fn test_spending_key() -> ExtendedSpendingKey { ExtendedSpendingKey::master(&[15; 32]).expect("a valid master key") }
+
 /// The address of `scope`: the wallet's own address, or the change address the chain's wallets pay
 /// their change to.
 fn address_of(extsk: &ExtendedSpendingKey, scope: Scope) -> PaymentAddress {
@@ -51,7 +53,7 @@ fn address_of(extsk: &ExtendedSpendingKey, scope: Scope) -> PaymentAddress {
 fn wallet_paid(notes: &[(Scope, u8, u8)]) -> Option<LightCoinFixture> {
     let params_dir = sapling_params_dir()?;
     let params = ironwood_params();
-    let extsk = ExtendedSpendingKey::master(&[15; 32]);
+    let extsk = test_spending_key();
     #[allow(deprecated)]
     let extfvk = extsk.to_extended_full_viewing_key();
     let db_dir = test_db_dir("internal-change");
@@ -66,7 +68,7 @@ fn wallet_paid(notes: &[(Scope, u8, u8)]) -> Option<LightCoinFixture> {
             u64::from(NOTES_HEIGHT),
             NOTES_HEIGHT as u8,
             9,
-            extfvk.fvk.ovk,
+            extfvk.fvk().ovk,
             &paid,
         )])
         .unwrap();
@@ -107,7 +109,7 @@ fn sapling_verifies_over(fixture: &LightCoinFixture, tx: &ZTransaction, sighash:
     let bundle = tx.sapling_bundle().expect("a Sapling bundle");
     let (spend_vk, output_vk) = fixture.coin.z_fields.z_tx_prover.verifying_keys();
     let mut batch = sapling::BatchValidator::new();
-    batch.check_bundle(bundle.clone(), sighash) && batch.validate(&spend_vk, &output_vk, rand::rngs::OsRng)
+    batch.check_bundle(bundle.clone(), sighash) && batch.validate(&spend_vk, &output_vk, crate::z_coin::os_rng())
 }
 
 /// [`sapling_verifies_over`] the transaction's own shielded signature hash: a version-6 transaction
@@ -147,11 +149,9 @@ fn sapling_to(fixture: &LightCoinFixture) -> String {
 /// wallet's own address.
 #[test]
 fn the_change_address_is_the_default_address_of_the_internal_key() {
-    let extsk = ExtendedSpendingKey::master(&[15; 32]);
-    assert_eq!(
-        address_of(&extsk, Scope::Internal),
-        extsk.derive_internal().default_address().1
-    );
+    let extsk = test_spending_key();
+    let internal = extsk.derive_internal().expect("an internal key");
+    assert_eq!(address_of(&extsk, Scope::Internal), internal.default_address().1);
     assert_ne!(address_of(&extsk, Scope::Internal), extsk.default_address().1);
     assert_eq!(address_of(&extsk, Scope::External), extsk.default_address().1);
 }

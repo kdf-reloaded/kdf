@@ -63,6 +63,9 @@ pub struct BchCoin {
     utxo_arc: UtxoArc,
     slp_addr_prefix: CashAddrPrefix,
     bchd_urls: Vec<String>,
+    /// The node's `swap_evidence_allow_single_host` switch at activation: it lets a single `bchd_urls` host serve the
+    /// SLP tokens' platform policy.
+    allow_single_host: bool,
     slp_tokens_infos: Arc<Mutex<HashMap<String, SlpTokenInfo>>>,
 }
 
@@ -149,6 +152,9 @@ pub enum GetTxDetailsError<E: TxHistoryStorageError> {
     AddressesFromScriptError(String),
     SlpTokenIdIsNotGenesisTx(H256),
     TxDeserializationError(serialization::Error),
+    /// The transaction of an input (or the genesis transaction of an SLP token) does not parse. The history collector
+    /// skips the transaction that needs it and reports it (CRD ch.39 D39.11.4V.1).
+    InputTxDeserializationError(serialization::Error),
     RpcError(UtxoRpcError),
     ParseSlpScriptError(ParseSlpScriptError),
     ToSlpAddressError(String),
@@ -160,8 +166,32 @@ pub enum GetTxDetailsError<E: TxHistoryStorageError> {
 }
 
 impl<E: TxHistoryStorageError> GetTxDetailsError<E> {
-    /// Whether the error is about the transaction itself, so that retrying at once cannot help.
-    pub(crate) fn is_malformed_transaction(&self) -> bool { matches!(self, GetTxDetailsError::MalformedTransaction(_)) }
+    /// The reason text when the transaction cannot be read (it cannot be interpreted, or it or an input transaction does
+    /// not parse), so that retrying at once cannot help; `None` for every other error (a backend, storage or
+    /// derivation error). The history collector skips such a transaction and reports it (CRD ch.38 R38.5A.9, ch.39
+    /// D39.11.4V.1). The text names a transaction hash, a ticker, counts and the parser's error kind, never a body.
+    pub(crate) fn unreadable_reason(&self) -> Option<String> {
+        match self {
+            GetTxDetailsError::MalformedTransaction(reason) => {
+                Some(format!("the transaction cannot be interpreted: {}", reason))
+            },
+            GetTxDetailsError::TxDeserializationError(e) => {
+                Some(utxo_common::parse_failure_reason("the transaction", e))
+            },
+            GetTxDetailsError::InputTxDeserializationError(e) => {
+                Some(utxo_common::parse_failure_reason("an input transaction", e))
+            },
+            _ => None,
+        }
+    }
+
+    /// The error of a transaction looked up as an input: a parse failure is then the input's.
+    pub(crate) fn into_input_error(self) -> Self {
+        match self {
+            GetTxDetailsError::TxDeserializationError(e) => GetTxDetailsError::InputTxDeserializationError(e),
+            other => other,
+        }
+    }
 }
 
 impl<E: TxHistoryStorageError> From<UtxoRpcError> for GetTxDetailsError<E> {
@@ -200,24 +230,38 @@ pub async fn bch_coin_from_conf_and_params(
         return Err("Using empty bchd_urls is unsafe for SLP users!".into());
     }
 
+    let coin = try_s!(bch_coin_from_conf_and_params_typed(ctx, ticker, conf, params, slp_addr_prefix, priv_key).await);
+    Ok(coin)
+}
+
+/// [`bch_coin_from_conf_and_params`] without the SLP-safety rule and with the build error typed, so that the
+/// `enable_bch_with_tokens` activation can tell a `swap_evidence_node` outside the node list (CRD ch.51 R100).
+pub async fn bch_coin_from_conf_and_params_typed(
+    ctx: &MmArc,
+    ticker: &str,
+    conf: &Json,
+    params: BchActivationRequest,
+    slp_addr_prefix: CashAddrPrefix,
+    priv_key: &[u8],
+) -> Result<BchCoin, MmError<crate::utxo::utxo_builder::UtxoCoinBuildError>> {
     let bchd_urls = params.bchd_urls;
+    let allow_single_host = crate::swap_evidence::allow_single_host(ctx);
+    record_single_bchd_host(ctx, ticker, &bchd_urls, allow_single_host);
     let slp_tokens_infos = Arc::new(Mutex::new(HashMap::new()));
     let constructor = {
         move |utxo_arc| BchCoin {
             utxo_arc,
             slp_addr_prefix: slp_addr_prefix.clone(),
             bchd_urls: bchd_urls.clone(),
+            allow_single_host,
             slp_tokens_infos: slp_tokens_infos.clone(),
         }
     };
 
     let priv_key_policy = PrivKeyBuildPolicy::IguanaPrivKey(keys::Secret::from(priv_key));
-    let coin = try_s!(
-        UtxoArcBuilder::new(ctx, ticker, conf, &params.utxo_params, priv_key_policy, constructor)
-            .build()
-            .await
-    );
-    Ok(coin)
+    UtxoArcBuilder::new(ctx, ticker, conf, &params.utxo_params, priv_key_policy, constructor)
+        .build()
+        .await
 }
 
 /// Builds the BCH coin for `task::enable_bch` (CRD ch. 55 §55.8) with the requested key policy.
@@ -233,16 +277,157 @@ pub async fn bch_coin_from_conf_params_and_policy(
     priv_key_policy: PrivKeyBuildPolicy,
 ) -> Result<BchCoin, MmError<crate::utxo::utxo_builder::UtxoCoinBuildError>> {
     let bchd_urls = params.bchd_urls.clone();
+    let allow_single_host = crate::swap_evidence::allow_single_host(ctx);
+    record_single_bchd_host(ctx, ticker, &bchd_urls, allow_single_host);
     let slp_tokens_infos = Arc::new(Mutex::new(HashMap::new()));
     let constructor = move |utxo_arc| BchCoin {
         utxo_arc,
         slp_addr_prefix: slp_addr_prefix.clone(),
         bchd_urls: bchd_urls.clone(),
+        allow_single_host,
         slp_tokens_infos: slp_tokens_infos.clone(),
     };
     UtxoArcBuilder::new(ctx, ticker, conf, &params.utxo_params, priv_key_policy, constructor)
         .build()
         .await
+}
+
+impl BchCoin {
+    /// The stored swap-evidence policy of an SLP token on this platform (CRD ch.51 R100): the platform's, but
+    /// `Insufficient` when the validation servers (`bchd_urls`) have fewer than two distinct hosts, unless the
+    /// single-host switch lets exactly one configured host serve.
+    pub(crate) fn slp_swap_evidence_policy(&self) -> crate::SwapEvidencePolicy {
+        slp_policy_over(&self.utxo_arc.swap_evidence, &self.bchd_urls, self.allow_single_host)
+    }
+}
+
+/// Decides once, at the activation of the BCH platform `ticker`, whether its SLP token reads are relaxed to a single
+/// bchd host (the switch on and exactly one distinct configured `bchd_urls` host, [`single_bchd_host_policy`]), and
+/// records the outcome apart from the Electrum-list outcome of the ticker, with one warning when relaxed. Returns it.
+///
+/// [`single_bchd_host_policy`]: crate::utxo::bchd_grpc::single_bchd_host_policy
+fn record_single_bchd_host(ctx: &MmArc, ticker: &str, bchd_urls: &[String], allow_single_host: bool) -> bool {
+    let relaxed = crate::utxo::bchd_grpc::single_bchd_host_policy(bchd_urls, allow_single_host).is_some();
+    crate::swap_evidence::record_single_bchd_host_outcome(ctx, ticker, relaxed);
+    relaxed
+}
+
+/// The policy of an SLP token whose platform holds `platform` and validates over `bchd_urls`.
+///
+/// With `allow_single_host` and exactly one distinct configured `bchd_urls` host, the token takes the platform's policy.
+pub(crate) fn slp_policy_over(
+    platform: &crate::SwapEvidencePolicy,
+    bchd_urls: &[String],
+    allow_single_host: bool,
+) -> crate::SwapEvidencePolicy {
+    if crate::utxo::bchd_grpc::single_bchd_host_policy(bchd_urls, allow_single_host).is_some() {
+        return platform.clone();
+    }
+    let hosts = crate::swap_evidence::distinct_hosts(bchd_urls).len();
+    if hosts < 2 {
+        return crate::SwapEvidencePolicy::Insufficient { hosts };
+    }
+    platform.clone()
+}
+
+#[cfg(test)]
+mod swap_evidence_tests {
+    use super::*;
+    use crate::SwapEvidencePolicy;
+
+    fn urls(entries: &[&str]) -> Vec<String> { entries.iter().map(|e| (*e).to_owned()).collect() }
+
+    /// CRD ch.51 R100: an SLP token takes the platform's policy, but is `Insufficient` when `bchd_urls` has fewer
+    /// than two distinct hosts.
+    #[test]
+    fn an_slp_token_needs_two_bchd_hosts() {
+        let platform = SwapEvidencePolicy::TwoNodes {
+            hosts: urls(&["a.example", "b.example"]),
+        };
+        let one = slp_policy_over(
+            &platform,
+            &urls(&["https://bchd.example:8335", "https://bchd.example:8336"]),
+            false,
+        );
+        assert_eq!(one, SwapEvidencePolicy::Insufficient { hosts: 1 });
+        assert_eq!(
+            slp_policy_over(&platform, &[], true),
+            SwapEvidencePolicy::Insufficient { hosts: 0 }
+        );
+        let two = slp_policy_over(&platform, &urls(&["https://x.example", "https://y.example"]), false);
+        assert_eq!(two, platform);
+        // A trusted platform node does not rescue a single validation host.
+        let trusted = SwapEvidencePolicy::Trusted {
+            node: "a.example:50002".to_owned(),
+        };
+        assert_eq!(
+            slp_policy_over(&trusted, &urls(&["https://bchd.example"]), false),
+            SwapEvidencePolicy::Insufficient { hosts: 1 }
+        );
+    }
+
+    /// The single-host switch: one distinct configured bchd host (two ports are one host) takes the platform's
+    /// policy; off, it stays `Insufficient`; no host stays `Insufficient` either way.
+    #[test]
+    fn one_bchd_host_takes_the_platform_policy_when_the_switch_is_on() {
+        let trusted = SwapEvidencePolicy::Trusted {
+            node: "a.example:50002".to_owned(),
+        };
+        let one = urls(&["https://bchd.example:8335", "https://bchd.example:8336"]);
+        assert_eq!(slp_policy_over(&trusted, &one, true), trusted);
+        assert_eq!(
+            slp_policy_over(&trusted, &one, false),
+            SwapEvidencePolicy::Insufficient { hosts: 1 }
+        );
+        assert_eq!(slp_policy_over(&trusted, &[], true), SwapEvidencePolicy::Insufficient {
+            hosts: 0
+        });
+    }
+
+    /// The activation outcome of the bchd list: one distinct configured host with the switch on is recorded (and
+    /// warned with the ticker only); two hosts, no host or the switch off record nothing and clear an earlier record.
+    /// The record is kept apart from the Electrum-list record of the same ticker.
+    #[test]
+    fn one_bchd_host_is_recorded_apart_from_the_electrum_list() {
+        use crate::swap_evidence::{record_single_host_outcome, single_bchd_host_relaxed, single_bchd_host_warning,
+                                   single_host_relaxed};
+
+        let ctx = mm2_core::mm_ctx::MmCtxBuilder::new().into_mm_arc();
+        let one = urls(&["https://bchd.example:8335", "https://BCHD.example:8336"]);
+        let two = urls(&["https://bchd.example:8335", "https://other.example:8335"]);
+        assert!(!single_bchd_host_relaxed(&ctx, "BCH"));
+
+        assert!(record_single_bchd_host(&ctx, "BCH", &one, true));
+        assert!(single_bchd_host_relaxed(&ctx, "BCH"));
+        assert!(!single_bchd_host_relaxed(&ctx, "OTHER"));
+        // the bchd record does not touch the Electrum-list record of the ticker
+        assert!(!single_host_relaxed(&ctx, "BCH"));
+
+        let text = single_bchd_host_warning("BCH");
+        assert_eq!(
+            text,
+            "BCH: SLP token reads relaxed to a single bchd host (swap_evidence_allow_single_host)"
+        );
+        assert!(!text.contains("example") && !text.contains("://"), "{text}");
+
+        // two hosts, no host or the switch off: no record, and an earlier one is cleared
+        assert!(!record_single_bchd_host(&ctx, "BCH", &two, true));
+        assert!(!single_bchd_host_relaxed(&ctx, "BCH"));
+        assert!(record_single_bchd_host(&ctx, "BCH", &one, true));
+        assert!(!record_single_bchd_host(&ctx, "BCH", &one, false));
+        assert!(!single_bchd_host_relaxed(&ctx, "BCH"));
+        assert!(!record_single_bchd_host(&ctx, "BCH", &[], true));
+        assert!(!single_bchd_host_relaxed(&ctx, "BCH"));
+
+        // the Electrum-list record of the same ticker is unaffected by the bchd outcome either way
+        record_single_host_outcome(&ctx, "BCH", true);
+        assert!(!record_single_bchd_host(&ctx, "BCH", &two, true));
+        assert!(single_host_relaxed(&ctx, "BCH"));
+        assert!(record_single_bchd_host(&ctx, "BCH", &one, true));
+        assert!(single_host_relaxed(&ctx, "BCH"));
+        record_single_host_outcome(&ctx, "BCH", false);
+        assert!(single_bchd_host_relaxed(&ctx, "BCH"));
+    }
 }
 
 impl BchActivationRequest {
@@ -549,11 +734,11 @@ impl SwapOps for BchCoin {
     }
 
     fn validate_maker_payment(&self, input: ValidatePaymentInput) -> Box<dyn Future<Item = (), Error = String> + Send> {
-        utxo_common::validate_maker_payment(self, input)
+        utxo_common::validate_maker_payment(self, input, &self.swap_evidence_policy())
     }
 
     fn validate_taker_payment(&self, input: ValidatePaymentInput) -> Box<dyn Future<Item = (), Error = String> + Send> {
-        utxo_common::validate_taker_payment(self, input)
+        utxo_common::validate_taker_payment(self, input, &self.swap_evidence_policy())
     }
 
     fn check_if_my_payment_sent(
@@ -565,7 +750,14 @@ impl SwapOps for BchCoin {
         _search_from_block: u64,
         _swap_contract_address: &Option<BytesJson>,
     ) -> Box<dyn Future<Item = Option<TransactionEnum>, Error = String> + Send> {
-        utxo_common::check_if_my_payment_sent(self.clone(), time_lock, my_pub, other_pub, secret_hash)
+        utxo_common::check_if_my_payment_sent(
+            self.clone(),
+            time_lock,
+            my_pub,
+            other_pub,
+            secret_hash,
+            &self.swap_evidence_policy(),
+        )
     }
 
     async fn search_for_swap_tx_spend_my(
@@ -580,6 +772,7 @@ impl SwapOps for BchCoin {
     ) -> Result<Option<FoundSwapTxSpend>, String> {
         utxo_common::search_for_swap_tx_spend_my(
             &self.utxo_arc,
+            &self.swap_evidence_policy(),
             time_lock,
             my_pub,
             other_pub,
@@ -587,6 +780,27 @@ impl SwapOps for BchCoin {
             tx,
             utxo_common::DEFAULT_SWAP_VOUT,
             search_from_block,
+        )
+        .await
+    }
+
+    async fn search_for_swap_tx_spend_my_on_every_server(
+        &self,
+        time_lock: u32,
+        my_pub: &[u8],
+        other_pub: &[u8],
+        secret_hash: &[u8],
+        tx: &[u8],
+    ) -> Option<FoundSwapTxSpend> {
+        utxo_common::search_for_swap_tx_spend_my_on_every_server(
+            &self.utxo_arc,
+            &self.swap_evidence_policy(),
+            time_lock,
+            my_pub,
+            other_pub,
+            secret_hash,
+            tx,
+            utxo_common::DEFAULT_SWAP_VOUT,
         )
         .await
     }
@@ -603,6 +817,7 @@ impl SwapOps for BchCoin {
     ) -> Result<Option<FoundSwapTxSpend>, String> {
         utxo_common::search_for_swap_tx_spend_other(
             &self.utxo_arc,
+            &self.swap_evidence_policy(),
             time_lock,
             my_pub,
             other_pub,
@@ -619,8 +834,9 @@ impl SwapOps for BchCoin {
     }
 
     fn can_refund_htlc(&self, locktime: u64) -> Box<dyn Future<Item = CanRefundHtlc, Error = String> + Send + '_> {
+        let policy = self.swap_evidence_policy();
         Box::new(
-            utxo_common::can_refund_htlc(self, locktime)
+            async move { utxo_common::can_refund_htlc(self, locktime, &policy).await }
                 .boxed()
                 .map_err(|e| ERRL!("{}", e))
                 .compat(),
@@ -712,6 +928,7 @@ impl MarketCoinOps for BchCoin {
             requires_nota,
             wait_until,
             check_every,
+            &self.swap_evidence_policy(),
         )
     }
 
@@ -728,6 +945,7 @@ impl MarketCoinOps for BchCoin {
             utxo_common::DEFAULT_SWAP_VOUT,
             from_block,
             wait_until,
+            &self.swap_evidence_policy(),
         )
     }
 
@@ -756,7 +974,7 @@ impl UtxoStandardOps for BchCoin {
         &self,
         hash: &[u8],
         input_transactions: &mut HistoryUtxoTxMap,
-    ) -> Result<TransactionDetails, String> {
+    ) -> Result<TransactionDetails, utxo_common::TxDetailsByHashError> {
         utxo_common::tx_details_by_hash(self, hash, input_transactions).await
     }
 
@@ -778,6 +996,28 @@ impl MmCoin for BchCoin {
     fn is_asset_chain(&self) -> bool { utxo_common::is_asset_chain(&self.utxo_arc) }
 
     fn chain_disagreement(&self) -> Option<String> { crate::utxo::electrum_chain_disagreement(&self.utxo_arc) }
+
+    fn swap_evidence_policy(&self) -> crate::SwapEvidencePolicy {
+        crate::swap_evidence::effective_policy(crate::swap_evidence::SwapFamily::Bch, &self.utxo_arc.swap_evidence)
+    }
+
+    async fn swap_evidence_ready(&self) -> Result<(), String> {
+        utxo_common::swap_evidence_ready(
+            &self.utxo_arc,
+            &self.swap_evidence_policy(),
+            crate::swap_evidence::ReadyMode::Strict,
+        )
+        .await
+    }
+
+    async fn swap_evidence_ready_for_pause(&self) -> Result<(), String> {
+        utxo_common::swap_evidence_ready(
+            &self.utxo_arc,
+            &self.swap_evidence_policy(),
+            crate::swap_evidence::ReadyMode::Pause,
+        )
+        .await
+    }
 
     fn get_raw_transaction(&self, req: RawTransactionRequest) -> RawTransactionFut {
         Box::new(utxo_common::get_raw_transaction(&self.utxo_arc, req).boxed().compat())
@@ -939,11 +1179,33 @@ pub(crate) fn bch_coin_without_network_for_test() -> BchCoin {
         utxo_arc: UtxoArc::new(fields),
         slp_addr_prefix: CashAddrPrefix::SlpTest,
         bchd_urls: vec![],
+        allow_single_host: false,
         slp_tokens_infos: Arc::new(Mutex::new(HashMap::new())),
     }
 }
 
-#[cfg(test)]
+/// A BCH coin over `fields`, for tests of the swap reads of the BCH family.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn bch_coin_over_fields_for_test(fields: UtxoCoinFields) -> BchCoin {
+    BchCoin {
+        utxo_arc: UtxoArc::new(fields),
+        slp_addr_prefix: CashAddrPrefix::SlpTest,
+        bchd_urls: vec![],
+        allow_single_host: false,
+        slp_tokens_infos: Arc::new(Mutex::new(HashMap::new())),
+    }
+}
+
+/// A BCH coin over `fields` that validates SLP tokens over `bchd_urls`, for tests of the SLP swap reads.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn bch_coin_over_fields_and_bchd_for_test(fields: UtxoCoinFields, bchd_urls: &[&str]) -> BchCoin {
+    BchCoin {
+        bchd_urls: bchd_urls.iter().map(|url| (*url).to_owned()).collect(),
+        ..bch_coin_over_fields_for_test(fields)
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod bch_tests {
     use super::*;
     use crate::sql_tx_history_storage::SqliteTxHistoryStorage;

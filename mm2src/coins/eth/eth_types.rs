@@ -446,6 +446,8 @@ pub struct EthCoinImpl {
     pub(crate) web3: super::alloy_compat::KdfProvider,
     /// The separate provider instances kept to get nonce, will replace the web3 completely soon
     pub(crate) web3_instances: Vec<Web3Instance>,
+    /// The swap-evidence policy fixed at activation (CRD ch.51 R100). A token of the platform shares the platform's.
+    pub(crate) swap_evidence: crate::SwapEvidencePolicy,
     pub(crate) decimals: u8,
     pub(crate) gas_station_url: Option<String>,
     pub(crate) gas_station_decimals: u8,
@@ -483,6 +485,10 @@ pub struct EthCoinImpl {
     /// `coin_type` is [`EthCoinType::Tron`] or [`EthCoinType::Trc20`].
     /// `None` for ETH/ERC20 coins.
     pub(crate) tron_api: Option<crate::eth::tron::api::TronApiClient>,
+    /// What the coin holds of TRON GasFree (CRD ch.63 §63.3.1, §63.3.2): the provider binding of a TRX platform
+    /// coin activated with a `tron_gasless_provider`, or the enabled `gasless` block of a TRC20 token coin. `None`
+    /// for every other coin.
+    pub(crate) tron_gasfree: Option<crate::eth::tron::gasfree::binding::CoinGasFree>,
     /// Optional address of the maker-side NFT swap V2 contract
     /// (`EtomicSwapMakerV2-NFT`). Populated from coin activation when
     /// the chain has an NFT HTLC contract deployed; `None` disables
@@ -662,9 +668,7 @@ impl EthGasLimitV2 {
             },
             // P10.2.5: TRON gas estimates not modelled here. Activation rejects
             // TRON coins until swap V2 wiring lands, so this branch is unreachable.
-            (EthCoinType::Tron, _, _) | (EthCoinType::Trc20 { .. }, _, _) => {
-                Err("TRON swap V2 gas limits not yet defined (P10.2.5)".to_string())
-            },
+            (EthCoinType::Tron, _, _) | (EthCoinType::Trc20 { .. }, _, _) => Err(tron_swaps_unsupported("gas limits")),
         }
     }
 
@@ -757,6 +761,9 @@ impl fmt::Display for EthCoinType {
 
 #[derive(Clone, Debug)]
 pub struct Web3Instance {
+    /// The configured URL of the node, as the activation request gave it. It may carry a credential: name it
+    /// host-only in any text.
+    pub(crate) url: String,
     pub(crate) web3: super::alloy_compat::KdfProvider,
     pub(crate) is_parity: bool,
 }
@@ -771,4 +778,9 @@ pub enum EthAddressFormat {
     /// https://eips.ethereum.org/EIPS/eip-55
     #[serde(rename = "mixedcase")]
     MixedCase,
+}
+
+/// Error text for an EVM swap or contract operation that is refused for TRON coins.
+pub(crate) fn tron_swaps_unsupported(operation: &str) -> String {
+    format!("TRON swaps are not supported in this version ({operation})")
 }

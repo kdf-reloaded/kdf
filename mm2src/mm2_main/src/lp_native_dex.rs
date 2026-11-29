@@ -41,13 +41,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(not(target_arch = "wasm32"))]
-use crate::mm2::database::init_and_migrate_db;
+use crate::mm2::database::{init_and_migrate_db, DbInitError};
 use crate::mm2::lp_message_service::{init_message_service, InitMessageServiceError};
 use crate::mm2::lp_network::{lp_network_ports, p2p_event_process_loop, subscribe_to_own_peer_healthcheck_topic,
                              NetIdError, P2PContext, RelayQueueSignal};
 use crate::mm2::lp_ordermatch::{broadcast_maker_orders_keep_alive_loop, clean_memory_loop, init_ordermatch_context,
                                 lp_ordermatch_loop, maker_outbox_loop, orders_kick_start,
                                 BalanceUpdateOrdermatchHandler, OrdermatchInitError};
+use crate::mm2::lp_swap::unfinished_swaps_view::register_for_node as register_unfinished_swaps_view_for_node;
 use crate::mm2::lp_swap::{clear_running_swaps, swap_kick_starts};
 use crate::mm2::rpc::spawn_rpc;
 use crate::mm2::version_text;
@@ -91,6 +92,8 @@ pub enum P2PInitError {
     ErrorListeningOnAddress { address: String, error: String },
     #[display(fmt = "Invalid WSS key/cert configuration: {}", _0)]
     InvalidWssConfig(String),
+    #[display(fmt = "Failed to set up the encrypted P2P transport: {}", _0)]
+    NoiseConfig(String),
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     #[display(fmt = "WASM node can be a seed if only 'p2p_in_memory' is true")]
     WasmNodeCannotBeSeed,
@@ -108,6 +111,7 @@ impl From<AdexBehaviourError> for P2PInitError {
             AdexBehaviourError::ParsingRelayAddress(e) => P2PInitError::InvalidRelayAddress(e),
             AdexBehaviourError::ListenOn { address, error } => P2PInitError::ErrorListeningOnAddress { address, error },
             AdexBehaviourError::WssConfig(error) => P2PInitError::InvalidWssConfig(error),
+            AdexBehaviourError::NoiseConfig(error) => P2PInitError::NoiseConfig(error),
         }
     }
 }
@@ -146,6 +150,17 @@ pub enum MmInitError {
     ErrorSqliteInitializing(String),
     #[display(fmt = "DB migrating error: {}", _0)]
     ErrorDbMigrating(String),
+    /// The swap database ledger is above the highest state this build knows (CRD ch.44 R44.9A.5).
+    #[display(
+        fmt = "The swap database (MM2.db) was written by a newer version: its migration state is {}, this build \
+               knows up to state {}. Use that newer version, or move MM2.db aside (keep it) to start with a new one.",
+        found,
+        known
+    )]
+    SwapDbNewerThanBuild {
+        found: i64,
+        known: i64,
+    },
     #[display(fmt = "Swap kick start error: {}", _0)]
     SwapsKickStartError(String),
     #[display(fmt = "Order kick start error: {}", _0)]
@@ -170,6 +185,9 @@ pub enum MmInitError {
     },
     #[display(fmt = "Wallet error: {}", _0)]
     WalletError(String),
+    /// The clock check at start failed (CRD ch.45 R45.6C.6 item 2): the launch is refused.
+    #[display(fmt = "Clock check failed: {}", _0)]
+    ClockCheckFailed(String),
 }
 
 impl From<P2PInitError> for MmInitError {
@@ -188,6 +206,16 @@ impl From<P2PInitError> for MmInitError {
 #[cfg(not(target_arch = "wasm32"))]
 impl From<SqlError> for MmInitError {
     fn from(e: SqlError) -> Self { MmInitError::ErrorSqliteInitializing(e.to_string()) }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl From<DbInitError> for MmInitError {
+    fn from(e: DbInitError) -> Self {
+        match e {
+            DbInitError::Sql(e) => MmInitError::from(e),
+            DbInitError::NewerThanBuild { found, known } => MmInitError::SwapDbNewerThanBuild { found, known },
+        }
+    }
 }
 
 impl From<OrdermatchInitError> for MmInitError {
@@ -466,7 +494,7 @@ pub async fn lp_init_continue(ctx: MmArc) -> MmInitResult<()> {
         fix_directories(&ctx)?;
         ctx.init_sqlite_connection()
             .map_to_mm(MmInitError::ErrorSqliteInitializing)?;
-        init_and_migrate_db(&ctx).await?;
+        init_and_migrate_db(&ctx).await.map_to_mm(MmInitError::from)?;
         migrate_db(&ctx)?;
     }
 
@@ -476,6 +504,9 @@ pub async fn lp_init_continue(ctx: MmArc) -> MmInitResult<()> {
 
     let balance_update_ordermatch_handler = BalanceUpdateOrdermatchHandler::new(ctx.clone());
     register_balance_update_handler(ctx.clone(), Box::new(balance_update_ordermatch_handler)).await;
+    // The shielded coins' activation checks its key against the swaps that are not finished (CRD ch.39
+    // R39.8.0bd); registered before the RPC is available and before the swaps are kick-started.
+    register_unfinished_swaps_view_for_node(&ctx).map_to_mm(MmInitError::Internal)?;
 
     ctx.initialized.pin(true).map_to_mm(MmInitError::Internal)?;
 
@@ -489,6 +520,12 @@ pub async fn lp_init_continue(ctx: MmArc) -> MmInitResult<()> {
     spawn(maker_outbox_loop(ctx.clone()));
 
     spawn(clean_memory_loop(ctx.weak()));
+    // The run-time clock check ends with the node (CRD ch.45 R45.6C.7, R45.6C.11). A browser build has no check.
+    #[cfg(not(target_arch = "wasm32"))]
+    spawn(crate::mm2::lp_clock_check::clock_check_loop(
+        ctx.weak(),
+        Arc::new(crate::mm2::lp_clock_check::UdpTimeSource),
+    ));
     Ok(())
 }
 
@@ -512,6 +549,8 @@ pub async fn lp_init(ctx: MmArc) -> MmInitResult<()> {
             error: e.to_string(),
         }
     })?;
+    // The clock check keys (CRD ch.45 R45.6C.2, R45.6C.3): an invalid value refuses the launch.
+    let clock_conf = crate::mm2::lp_clock_check::read_clock_conf(&ctx.conf)?;
 
     // Validate netid against compiled network configurations ("deny except config exists").
     let netid = ctx.netid();
@@ -538,6 +577,10 @@ pub async fn lp_init(ctx: MmArc) -> MmInitResult<()> {
         },
     };
     info!("Network: {} (netid {})", net_cfg.network_name(), netid);
+
+    // The clock check runs after the resolver is installed and before the wallet is opened, so before the peer-to-peer
+    // layer and the resumption of running swaps (CRD ch.45 R45.6C.6 item 1).
+    crate::mm2::lp_clock_check::startup_clock_check(&ctx, &clock_conf).await?;
 
     // Recognise the three forms of the configured `passphrase` field (R26):
     // absent/null, an encrypted envelope object, or a plaintext mnemonic string.
@@ -1024,6 +1067,15 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))] use mm2_p2p::NetworkInfo;
     use mm2_p2p::RelayAddress;
     use serde_json::json;
+
+    /// A failed set-up of the encrypted P2P transport reaches the launch as a start-up error that names the cause.
+    #[test]
+    fn noise_set_up_failure_is_a_p2p_start_up_error() {
+        let err = P2PInitError::from(mm2_p2p::AdexBehaviourError::NoiseConfig("key failure".to_owned()));
+        assert!(matches!(&err, P2PInitError::NoiseConfig(text) if text == "key failure"));
+        let init: MmInitError = err.into();
+        assert!(matches!(init, MmInitError::P2PError(P2PInitError::NoiseConfig(_))));
+    }
 
     /// CRD ch.45 T45.16 at the node's start-up: every invalid `dns_resolver` value refuses the launch with a clean
     /// configuration error that names the key, and installs nothing.

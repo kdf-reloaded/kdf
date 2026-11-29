@@ -50,7 +50,7 @@ pub struct GlobalHDAccountCtx {
     /// The root BIP39 seed (64 bytes), derived from the mnemonic.
     bip39_seed: Bip39Seed,
     /// BIP32 secp256k1 master extended private key, derived from `bip39_seed`.
-    bip39_secp_priv_key: ExtendedPrivateKey<secp256k1::SecretKey>,
+    bip39_secp_priv_key: ExtendedPrivateKey<secp256k1_33::SecretKey>,
     /// SLIP-0010 ed25519 master extended signing key, derived from `bip39_seed`.
     ed25519_master_priv_key: ExtendedSigningKey,
 }
@@ -66,8 +66,8 @@ impl GlobalHDAccountCtx {
     /// max account index) and is used for P2P identity and internal signing.
     pub fn new(mnemonic_str: &str) -> Result<(Mm2InternalKeyPair, GlobalHDAccountCtx), MmError<PrivKeyError>> {
         let bip39_seed = bip39_seed_from_mnemonic(mnemonic_str)?;
-        let bip39_secp_priv_key: ExtendedPrivateKey<secp256k1::SecretKey> =
-            ExtendedPrivateKey::new(bip39_seed.0).map_to_mm(PrivKeyError::Secp256k1MasterKey)?;
+        let bip39_secp_priv_key: ExtendedPrivateKey<secp256k1_33::SecretKey> =
+            ExtendedPrivateKey::new(&bip39_seed.0).map_to_mm(PrivKeyError::Secp256k1MasterKey)?;
 
         let ed25519_master_priv_key =
             ExtendedSigningKey::from_seed(&bip39_seed.0).map_to_mm(PrivKeyError::Ed25519MasterKey)?;
@@ -83,7 +83,7 @@ impl GlobalHDAccountCtx {
         }
         drop_mutability!(internal_priv_key);
 
-        let mm2_internal_key_pair = key_pair_from_secret(internal_priv_key.private_key().as_ref())?;
+        let mm2_internal_key_pair = key_pair_from_secret(&internal_priv_key.private_key().to_secret_bytes())?;
 
         let global_hd_ctx = GlobalHDAccountCtx {
             bip39_seed,
@@ -104,7 +104,7 @@ impl GlobalHDAccountCtx {
     pub fn root_seed_bytes(&self) -> &[u8] { &self.bip39_seed.0 }
 
     /// Returns the root BIP32 secp256k1 extended private key.
-    pub fn root_priv_key(&self) -> &ExtendedPrivateKey<secp256k1::SecretKey> { &self.bip39_secp_priv_key }
+    pub fn root_priv_key(&self) -> &ExtendedPrivateKey<secp256k1_33::SecretKey> { &self.bip39_secp_priv_key }
 
     /// Derives a secp256k1 secret key at the given BIP32 derivation path.
     ///
@@ -145,7 +145,7 @@ impl GlobalHDAccountCtx {
 
 /// Derives a secp256k1 secret key by walking a BIP32 derivation path from a given extended private key.
 pub fn derive_secp256k1_secret(
-    bip39_secp_priv_key: ExtendedPrivateKey<secp256k1::SecretKey>,
+    bip39_secp_priv_key: ExtendedPrivateKey<secp256k1_33::SecretKey>,
     derivation_path: &DerivationPath,
 ) -> MmResult<Secp256k1Secret, hw_common::primitives::Bip32Error> {
     let mut priv_key = bip39_secp_priv_key;
@@ -154,7 +154,7 @@ pub fn derive_secp256k1_secret(
     }
     drop_mutability!(priv_key);
 
-    let secret = *priv_key.private_key().as_ref();
+    let secret: [u8; 32] = priv_key.private_key().to_secret_bytes();
     Ok(Secp256k1Secret::from(secret))
 }
 
@@ -166,7 +166,7 @@ pub fn derive_secp256k1_secret(
 /// path (`purpose'/coin_type'/account'`), then serialise the result to the canonical `xpub`
 /// form via `.to_string(bip32::Prefix::XPUB)`.
 pub fn derive_secp256k1_extended_pubkey(
-    bip39_secp_priv_key: ExtendedPrivateKey<secp256k1::SecretKey>,
+    bip39_secp_priv_key: ExtendedPrivateKey<secp256k1_33::SecretKey>,
     derivation_path: &DerivationPath,
 ) -> MmResult<Secp256k1ExtendedPublicKey, Bip32Error> {
     let mut priv_key = bip39_secp_priv_key;
@@ -259,6 +259,40 @@ mod tests {
             .unwrap()
             .to_string(bip32::Prefix::XPUB);
         assert_eq!(segwit_xpub, helper);
+    }
+
+    /// The published SLIP-0010 ed25519 test vector 1, through the derivation the context uses
+    /// (`ExtendedSigningKey::from_seed` for the master, `derive` over an `Ed25519DerivationPath`).
+    #[test]
+    fn slip10_ed25519_test_vector_1() {
+        let seed = hex::decode("000102030405060708090a0b0c0d0e0f").expect("a hex seed");
+        let master = ExtendedSigningKey::from_seed(&seed).expect("the master key");
+        let derive = |path: &str| {
+            let path: Ed25519DerivationPath = path.parse().expect("a derivation path");
+            master.derive(&path).expect("a derived key")
+        };
+        assert!(
+            hex::encode(master.signing_key.to_bytes())
+                == "2b4be7f19ee27bbf30c667b642d5f4aa69fd169872f8fc3059c08ebae2eb19e7",
+            "the master key differs from the vector"
+        );
+        let first = derive("m/0'");
+        assert!(
+            hex::encode(first.signing_key.to_bytes())
+                == "68e0fe46dfb67e368c75379acec591dad19df3cde26e63b93a8e704f1dade7a3",
+            "the key at m/0H differs from the vector"
+        );
+        assert!(
+            hex::encode(first.signing_key.verifying_key().to_bytes())
+                == "8c8a13df77a28f3445213a0f432fde644acaa215fc72dcdf300d5efaa85d350c",
+            "the public key at m/0H differs from the vector"
+        );
+        let last = derive("m/0'/1'/2'/2'/1000000000'");
+        assert!(
+            hex::encode(last.signing_key.to_bytes())
+                == "8f94d394a8e8fd6b1bc2f3f49f5c47e385281d5c17e65324b0f62483e37e8793",
+            "the key at m/0H/1H/2H/2H/1000000000H differs from the vector"
+        );
     }
 
     use std::str::FromStr;

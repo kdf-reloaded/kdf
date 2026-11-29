@@ -1,6 +1,31 @@
 use super::*;
 
 impl SlpToken {
+    /// The readiness check of [`MmCoin::swap_evidence_ready`] for `mode`: the BCH platform's servers under the
+    /// token's policy, then the platform's bchd nodes (maintainer decision of 2026-11-25/26 under CRD ch.51 R100).
+    /// The text names the token.
+    pub(super) async fn swap_evidence_ready_in(&self, mode: crate::swap_evidence::ReadyMode) -> Result<(), String> {
+        let policy = self.swap_evidence_policy();
+        let ticker = self.ticker();
+        utxo_common::swap_evidence_ready_as(
+            ticker,
+            self.platform_coin.ticker(),
+            self.platform_coin.as_ref(),
+            &policy,
+            mode,
+        )
+        .await?;
+        crate::utxo::bchd_grpc::bchd_ready(
+            ticker,
+            self.platform_coin.ticker(),
+            &policy,
+            self.platform_coin.bchd_urls(),
+            self.platform_coin.allow_single_host(),
+            mode,
+        )
+        .await
+    }
+
     pub fn new(
         decimals: u8,
         ticker: String,
@@ -21,6 +46,9 @@ impl SlpToken {
     pub(crate) fn send_op_return_output(&self, amounts: &[u64]) -> TransactionOutput {
         slp_send_output(&self.conf.token_id, amounts)
     }
+
+    /// The BCH coin the token rides on.
+    pub(crate) fn platform_coin(&self) -> &BchCoin { &self.platform_coin }
 
     pub(crate) fn rpc(&self) -> &UtxoRpcClientEnum { &self.platform_coin.as_ref().rpc_client }
 
@@ -158,9 +186,16 @@ impl SlpToken {
             },
             slp_amount: slp_satoshis,
         };
-        validate_slp_utxos(self.platform_coin.bchd_urls(), &[slp_unspent], self.token_id())
-            .await
-            .mm_err(Into::into)?;
+        validate_slp_utxos_under(
+            self.platform_coin.ticker(),
+            &self.swap_evidence_policy(),
+            self.platform_coin.bchd_urls(),
+            self.platform_coin.allow_single_host(),
+            &[slp_unspent],
+            self.token_id(),
+        )
+        .await
+        .mm_err(Into::into)?;
 
         let slp_tx: SlpTxDetails = parse_slp_script(tx.outputs[0].script_pubkey.as_slice()).mm_err(Into::into)?;
 
@@ -192,6 +227,7 @@ impl SlpToken {
             input.time_lock,
             now_ms() / 1000 + 60,
             input.confirmations,
+            self.swap_evidence_policy(),
         );
 
         validate_fut
@@ -384,6 +420,7 @@ impl SlpToken {
 
         signed_inputs.insert(0, signed_p2sh_input);
 
+        let consensus_branch_id = unsigned.transaction_branch_id();
         let signed = UtxoTx {
             version: unsigned.version,
             n_time: unsigned.n_time,
@@ -403,6 +440,11 @@ impl SlpToken {
             zcash: unsigned.zcash,
             str_d_zeel: unsigned.str_d_zeel,
             tx_hash_algo: self.platform_coin.as_ref().tx_hash_algo,
+            consensus_branch_id,
+            sapling_v5: unsigned.sapling_v5,
+            orchard: unsigned.orchard,
+            opaque: None,
+            extra_payload: None,
         };
 
         let _broadcast = self

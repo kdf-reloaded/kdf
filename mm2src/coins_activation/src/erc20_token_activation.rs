@@ -5,7 +5,7 @@
 //! a custom token), builds the token on top of an activated platform, and serves the single-token RPC and its
 //! task variant.
 
-use crate::context::{lock_activation, CoinsActivationContext};
+use crate::context::{lock_activation_under, CoinsActivationContext};
 use crate::init_token::{InitTokenActivationOps, InitTokenError, InitTokenInProgressStatus, InitTokenTaskHandle,
                         InitTokenTaskManagerShared};
 use crate::platform_coin_with_tokens::{CustomTokenError, InitTokensAsMmCoinsError, RegisterTokenInfo};
@@ -13,6 +13,7 @@ use crate::prelude::*;
 use crate::token::{EnableTokenError, TokenDerivationError, TokenProtocolParams};
 use async_trait::async_trait;
 use coins::coin_balance::{coin_balance_map_for_ticker, CoinBalanceMap, HDWalletBalance};
+use coins::eth::tron::{parse_trc20_contract, TronAddress, TronTokenGaslessRequest};
 use coins::eth::{addr_from_str, checksum_address, derive_eth_hd_activation_key, find_active_erc20_by_contract,
                  valid_addr_from_str, Erc20BuildError, EthCoin};
 use coins::nft::{fetch_and_store_owned_nfts, Chain, ChainTicker, EnableNftError, EnableNftResponse, NftCtx,
@@ -35,8 +36,9 @@ impl TryPlatformCoinFromMmCoinEnum for EthCoin {
         Self: Sized,
     {
         match coin {
-            // A token is an `EthCoin` too, but only the native gas coin of an EVM chain is a platform coin.
-            MmCoinEnum::EthCoin(coin) if coin.is_evm_platform_coin() => Some(coin),
+            // A token is an `EthCoin` too, but only the native coin of an EVM chain or of a TRON chain is a
+            // platform coin. Whether the platform is of the token's family is checked by the token route.
+            MmCoinEnum::EthCoin(coin) if coin.is_evm_platform_coin() || coin.is_tron_platform_coin() => Some(coin),
             _ => None,
         }
     }
@@ -52,6 +54,10 @@ pub struct Erc20ActivationRequest {
     /// The protocol of a custom token that is not in the coins configuration (CRD R35.2.7).
     #[serde(default)]
     pub protocol: Option<CoinProtocol>,
+    /// The GasFree block of a TRC20 token (CRD ch.63 §63.3.2). A token that is not a TRC20 token refuses an
+    /// enabled block.
+    #[serde(default)]
+    pub gasless: Option<TronTokenGaslessRequest>,
 }
 
 /// The protocol of an ERC-20 token resolved from the coins configuration or from an inline `protocol`
@@ -62,10 +68,13 @@ pub struct Erc20Protocol {
     pub contract_address: String,
     /// The token comes from an inline `protocol` rather than from the coins configuration.
     pub custom: bool,
+    /// The token is a TRC20 token of a TRON platform (CRD ch.21 R21.10B.2), not an ERC-20 token.
+    pub tron: bool,
 }
 
 impl TryFromCoinProtocol for Erc20Protocol {
-    /// A configured contract address is accepted only in the exact EIP-55 checksummed form (CRD R35.5.1).
+    /// A configured contract address is accepted only in the exact EIP-55 checksummed form (CRD R35.5.1). A TRC20
+    /// contract is accepted in either form of CRD ch.21 R-AD1.
     fn try_from_coin_protocol(proto: CoinProtocol) -> Result<Self, MmError<CoinProtocol>>
     where
         Self: Sized,
@@ -78,6 +87,16 @@ impl TryFromCoinProtocol for Erc20Protocol {
                 platform_coin_ticker: platform,
                 contract_address,
                 custom: false,
+                tron: false,
+            }),
+            CoinProtocol::TRC20 {
+                platform,
+                contract_address,
+            } if parse_trc20_contract(&contract_address).is_ok() => Ok(Erc20Protocol {
+                platform_coin_ticker: platform,
+                contract_address,
+                custom: false,
+                tron: true,
             }),
             proto => MmError::err(proto),
         }
@@ -193,7 +212,29 @@ fn custom_erc20_protocol(
         platform_coin_ticker: platform,
         contract_address,
         custom: true,
+        tron: false,
     })
+}
+
+/// The protocol of a configured TRC20 token: its contract address must be one of the two forms of CRD ch.21 R-AD1
+/// and not zero, else the configuration is a protocol parse failure (R21.10B.2).
+fn trc20_protocol(
+    ticker: &str,
+    platform: String,
+    contract_address: String,
+) -> Result<Erc20Protocol, ProtocolResolveError> {
+    match parse_trc20_contract(&contract_address) {
+        Ok(_) => Ok(Erc20Protocol {
+            platform_coin_ticker: platform,
+            contract_address,
+            custom: false,
+            tron: true,
+        }),
+        Err(error) => Err(ProtocolResolveError::ProtocolParseError {
+            ticker: ticker.to_owned(),
+            error,
+        }),
+    }
 }
 
 /// Resolves the protocol of an ERC-20 token for the platform activation and the token task: the inline
@@ -220,7 +261,12 @@ pub(crate) fn resolve_erc20_protocol(
                 platform_coin_ticker: platform,
                 contract_address,
                 custom: false,
+                tron: false,
             }),
+            CoinProtocol::TRC20 {
+                platform,
+                contract_address,
+            } => trc20_protocol(ticker, platform, contract_address),
             protocol => Err(ProtocolResolveError::UnexpectedProtocol {
                 ticker: ticker.to_owned(),
                 protocol,
@@ -253,7 +299,12 @@ fn resolve_evm_token_protocol(
             platform_coin_ticker: platform,
             contract_address,
             custom: false,
+            tron: false,
         })),
+        CoinProtocol::TRC20 {
+            platform,
+            contract_address,
+        } => trc20_protocol(ticker, platform, contract_address).map(EvmTokenProtocol::Erc20),
         protocol => Err(ProtocolResolveError::UnexpectedProtocol {
             ticker: ticker.to_owned(),
             protocol,
@@ -269,6 +320,8 @@ pub(crate) enum Erc20TokenError {
     UnsupportedDecimals(String),
     /// The token's coin-configuration entry holds an unusable `gas_limit` / `gas_limit_v2` member (CRD R57.5.1).
     InvalidConfig(String),
+    /// The `gasless` block of the request is refused (CRD ch.63 §63.3.2, R1).
+    InvalidPayload(String),
     Internal(String),
 }
 
@@ -278,6 +331,7 @@ impl From<Erc20TokenError> for EnableTokenError {
             Erc20TokenError::Custom(e) => EnableTokenError::CustomTokenError(e),
             Erc20TokenError::Transport(e) => EnableTokenError::Transport(e),
             Erc20TokenError::InvalidConfig(e) => EnableTokenError::InvalidConfig(e),
+            Erc20TokenError::InvalidPayload(e) => EnableTokenError::InvalidPayload(e),
             Erc20TokenError::UnsupportedDecimals(e) | Erc20TokenError::Internal(e) => EnableTokenError::Internal(e),
         }
     }
@@ -288,6 +342,7 @@ impl From<Erc20TokenError> for InitTokensAsMmCoinsError {
         match err {
             Erc20TokenError::Custom(e) => InitTokensAsMmCoinsError::CustomTokenError(e),
             Erc20TokenError::Transport(e) => InitTokensAsMmCoinsError::Transport(e),
+            Erc20TokenError::InvalidPayload(e) => InitTokensAsMmCoinsError::InvalidPayload(e),
             Erc20TokenError::UnsupportedDecimals(e)
             | Erc20TokenError::InvalidConfig(e)
             | Erc20TokenError::Internal(e) => InitTokensAsMmCoinsError::InvalidPubkey(e),
@@ -300,27 +355,62 @@ impl From<Erc20TokenError> for InitTokenError {
         match err {
             Erc20TokenError::Custom(e) => InitTokenError::CustomTokenError(e),
             // An unusable configuration is an invalid-payload class failure of the construction, which the
-            // token task reports as `Transport` (CRD R35.3A.6).
-            Erc20TokenError::Transport(e) | Erc20TokenError::UnsupportedDecimals(e) => InitTokenError::Transport(e),
+            // token task reports as `Transport` (CRD R35.3A.6). A refused `gasless` block (CRD ch.63 §63.3.2) is of
+            // that class.
+            Erc20TokenError::Transport(e)
+            | Erc20TokenError::UnsupportedDecimals(e)
+            | Erc20TokenError::InvalidPayload(e) => InitTokenError::Transport(e),
             Erc20TokenError::InvalidConfig(e) | Erc20TokenError::Internal(e) => InitTokenError::Internal(e),
         }
     }
 }
 
-/// Builds an ERC-20 token on top of an activated platform coin (CRD R35.2.2).
+/// The 20-byte contract address of a token: the EVM form of an ERC-20 token, either TRON form of a TRC20 token.
+fn token_address(protocol: &Erc20Protocol) -> Result<ethereum_types::Address, String> {
+    if protocol.tron {
+        parse_trc20_contract(&protocol.contract_address)
+    } else {
+        addr_from_str(&protocol.contract_address).map_err(|e| format!("Invalid ERC20 contract address: {}", e))
+    }
+}
+
+/// The contract address as the result of a token activation reports it: lower-case hex for an ERC-20 token (CRD
+/// R35.2.3), base58check for a TRC20 token (CRD ch.21 R21.10B.5).
+fn reported_contract_address(protocol: &Erc20Protocol, token_addr: ethereum_types::Address) -> String {
+    if protocol.tron {
+        TronAddress::from_evm_address(token_addr).to_base58()
+    } else {
+        format!("{:#x}", token_addr)
+    }
+}
+
+/// Builds an ERC-20 token on top of an activated platform coin (CRD R35.2.2). A TRC20 token (`protocol.tron`) is
+/// built on a TRX platform by the same steps, its decimals read through the TRON node API when its configuration
+/// has none (CRD ch.21 R21.10B.2).
 ///
 /// The decimals come from the token configuration and are read from the contract when the configuration lacks
 /// them. The swap confirmations are the requested ones, else the token configuration's, else the platform's.
 /// A custom token is rejected while another token with the same contract is active (CRD R35.2.7).
+///
+/// `gasless` is the GasFree block of the token's request (CRD ch.63 §63.3.2, R1). A block with `enabled: false`
+/// behaves as an absent one. An enabled block is an invalid payload for a token that is not a TRC20 token, for a
+/// TRON platform without a `tron_gasless_provider`, and for a `transfer_max_fee` that is negative or finer than
+/// the token's decimals.
 pub(crate) async fn build_erc20_token(
     ctx: &MmArc,
     platform_coin: &EthCoin,
     ticker: &str,
     protocol: &Erc20Protocol,
     requested_confirmations: Option<u64>,
+    gasless: Option<&TronTokenGaslessRequest>,
 ) -> Result<EthCoin, MmError<Erc20TokenError>> {
-    let token_addr = addr_from_str(&protocol.contract_address)
-        .map_to_mm(|e| Erc20TokenError::Internal(format!("Invalid ERC20 contract address: {}", e)))?;
+    let gasless = gasless.filter(|gasless| gasless.is_enabled());
+    if gasless.is_some() && !protocol.tron {
+        return MmError::err(Erc20TokenError::InvalidPayload(
+            "gasless is valid for a TRC20 token of a TRON platform only".to_owned(),
+        ));
+    }
+    let token_addr = token_address(protocol).map_to_mm(Erc20TokenError::Internal)?;
 
     if protocol.custom {
         if let Some(active_ticker) =
@@ -339,15 +429,22 @@ pub(crate) async fn build_erc20_token(
         .or_else(|| coin_conf(ctx, ticker)["required_confirmations"].as_u64())
         .unwrap_or_else(|| platform_coin.required_confirmations());
 
-    platform_coin
-        .erc20_token_from_conf_or_contract(ticker.to_owned(), token_addr, required_confirmations, protocol.custom)
-        .await
-        .mm_err(|e| match e {
-            Erc20BuildError::Transport(e) => Erc20TokenError::Transport(e),
-            Erc20BuildError::UnsupportedDecimals(e) => Erc20TokenError::UnsupportedDecimals(e),
-            Erc20BuildError::InvalidConfig(e) => Erc20TokenError::InvalidConfig(e),
-            Erc20BuildError::Internal(e) => Erc20TokenError::Internal(e),
-        })
+    let built = if protocol.tron {
+        platform_coin
+            .trc20_token_from_conf_or_contract(ticker.to_owned(), token_addr, required_confirmations, gasless)
+            .await
+    } else {
+        platform_coin
+            .erc20_token_from_conf_or_contract(ticker.to_owned(), token_addr, required_confirmations, protocol.custom)
+            .await
+    };
+    built.mm_err(|e| match e {
+        Erc20BuildError::Transport(e) => Erc20TokenError::Transport(e),
+        Erc20BuildError::UnsupportedDecimals(e) => Erc20TokenError::UnsupportedDecimals(e),
+        Erc20BuildError::InvalidConfig(e) => Erc20TokenError::InvalidConfig(e),
+        Erc20BuildError::InvalidPayload(e) => Erc20TokenError::InvalidPayload(e),
+        Erc20BuildError::Internal(e) => Erc20TokenError::Internal(e),
+    })
 }
 
 impl RegisterTokenInfo<EthCoin> for EthCoin {
@@ -382,6 +479,10 @@ pub struct EvmTokenActivationParams {
     #[serde(default)]
     #[allow(dead_code)]
     min_addresses_number: Option<u32>,
+    /// The GasFree block of a TRC20 token (CRD ch.63 §63.3.2). A token that is not a TRC20 token refuses an
+    /// enabled block.
+    #[serde(default)]
+    pub gasless: Option<TronTokenGaslessRequest>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -392,10 +493,21 @@ pub struct EnableEvmTokenRequest {
     activation_params: EvmTokenActivationParams,
 }
 
+/// The entry of one address in the `balances` map of `enable_erc20` (CRD R35.2.3): the BalanceInfo members, and
+/// for a TRC20 token whose platform has a GasFree provider the custody address of that address (CRD ch.63 §63.3.3).
+/// The member is omitted otherwise, which leaves the entry as it always was.
+#[derive(Debug, Serialize)]
+pub struct Erc20AddressBalance {
+    #[serde(flatten)]
+    balance: CoinBalance,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gasfree_address: Option<String>,
+}
+
 /// The success result of `enable_erc20` (CRD R35.2.3).
 #[derive(Debug, Serialize)]
 pub struct Erc20InitResult {
-    balances: HashMap<String, CoinBalance>,
+    balances: HashMap<String, Erc20AddressBalance>,
     platform_coin: String,
     token_contract_address: String,
     required_confirmations: u64,
@@ -425,21 +537,48 @@ impl From<EnableNftError> for EnableTokenError {
     }
 }
 
-/// The platform coin of a single-token request, active and EVM (CRD R35.2.6).
+/// The platform coin of a single-token request, active and of the token's family (CRD R35.2.6): an EVM platform for
+/// an ERC-20 token, a TRON platform for a TRC20 token (`tron`). An active EVM-family platform of the other family is
+/// `PlatformCoinMismatch` (CRD ch.21 R21.10B.2), except for an NFT (`nft`), which a TRON platform does not support.
 async fn evm_platform_coin(
     ctx: &MmArc,
     platform_ticker: &str,
     token_ticker: &str,
+    tron: bool,
+    nft: bool,
 ) -> MmResult<EthCoin, EnableTokenError> {
     let platform_coin = lp_coinfind_or_err(ctx, platform_ticker)
         .await
         .mm_err(|_| EnableTokenError::PlatformCoinIsNotActivated(platform_ticker.to_owned()))?;
-    <EthCoin as TryPlatformCoinFromMmCoinEnum>::try_from_mm_coin(platform_coin).or_mm_err(|| {
-        EnableTokenError::UnsupportedPlatformCoin {
-            platform_coin_ticker: platform_ticker.to_owned(),
-            token_ticker: token_ticker.to_owned(),
+    let unsupported = || EnableTokenError::UnsupportedPlatformCoin {
+        platform_coin_ticker: platform_ticker.to_owned(),
+        token_ticker: token_ticker.to_owned(),
+    };
+    let platform_coin =
+        <EthCoin as TryPlatformCoinFromMmCoinEnum>::try_from_mm_coin(platform_coin).or_mm_err(&unsupported)?;
+    if platform_coin.is_tron_platform_coin() != tron {
+        return if nft {
+            MmError::err(unsupported())
+        } else {
+            MmError::err(EnableTokenError::PlatformCoinMismatch)
+        };
+    }
+    Ok(platform_coin)
+}
+
+/// Refuses a token ticker that is registered, or an NFT pseudo-ticker whose chain is active. An NFT pseudo-coin is not
+/// in the coin registry; it is active once its chain is.
+async fn ensure_evm_token_not_active(ctx: &MmArc, ticker: &str) -> MmResult<(), EnableTokenError> {
+    if let Ok(Some(_)) = lp_coinfind(ctx, ticker).await {
+        return MmError::err(EnableTokenError::TokenIsAlreadyActivated(ticker.to_owned()));
+    }
+    if let Ok(chain) = Chain::from_nft_ticker(ticker) {
+        let nft_ctx = NftCtx::from_mm_ctx(ctx).map_to_mm(EnableTokenError::Internal)?;
+        if nft_ctx.is_activated(chain) {
+            return MmError::err(EnableTokenError::TokenIsAlreadyActivated(ticker.to_owned()));
         }
-    })
+    }
+    Ok(())
 }
 
 /// `enable_erc20` and its alias `enable_nft` (CRD R35.2.4): one handler that selects the token kind from the
@@ -448,27 +587,39 @@ pub async fn enable_evm_token(
     ctx: MmArc,
     req: EnableEvmTokenRequest,
 ) -> MmResult<EvmTokenActivationResult, EnableTokenError> {
-    // R55.1.12: the lock is held through registration; the checks below are the ones that follow the wait.
-    let _activation_guard = lock_activation(&ctx, &[&req.ticker])
-        .await
-        .map_to_mm(EnableTokenError::Internal)?;
-    if let Ok(Some(_)) = lp_coinfind(&ctx, &req.ticker).await {
-        return MmError::err(EnableTokenError::TokenIsAlreadyActivated(req.ticker));
-    }
-    // An NFT pseudo-coin is not in the coin registry; it is active once its chain is.
-    if let Ok(chain) = Chain::from_nft_ticker(&req.ticker) {
-        let nft_ctx = NftCtx::from_mm_ctx(&ctx).map_to_mm(EnableTokenError::Internal)?;
-        if nft_ctx.is_activated(chain) {
-            return MmError::err(EnableTokenError::TokenIsAlreadyActivated(req.ticker));
-        }
-    }
-
+    // The lock needs the platform ticker, which the token's protocol names, so the protocol is resolved first. A
+    // registered ticker keeps the refusal it has always had, before any other check.
+    ensure_evm_token_not_active(&ctx, &req.ticker).await?;
     let protocol =
         resolve_evm_token_protocol(&ctx, &req.ticker, req.protocol.as_ref()).map_to_mm(EnableTokenError::from)?;
+    let platform_ticker = match &protocol {
+        EvmTokenProtocol::Erc20(protocol) => protocol.platform_coin_ticker.clone(),
+        EvmTokenProtocol::Nft { platform } => platform.clone(),
+    };
+
+    // R55.1.12 with D43.1F.2 (b): the lock of the token (exclusive) and the lock of its platform (shared) are held
+    // together through registration, so a `disable_coin` of the platform cannot run in between. The checks below
+    // follow the wait.
+    let _activation_guard = lock_activation_under(&ctx, &platform_ticker, &[&req.ticker])
+        .await
+        .map_to_mm(EnableTokenError::Internal)?;
+    ensure_evm_token_not_active(&ctx, &req.ticker).await?;
     match protocol {
         EvmTokenProtocol::Erc20(protocol) => enable_erc20_token(&ctx, req, protocol)
             .await
             .map(EvmTokenActivationResult::Erc20),
+        // An NFT pseudo-coin lives on an EVM chain: no GasFree block applies to it (CRD ch.63 §63.3.2, R1).
+        EvmTokenProtocol::Nft { .. }
+            if req
+                .activation_params
+                .gasless
+                .as_ref()
+                .is_some_and(TronTokenGaslessRequest::is_enabled) =>
+        {
+            MmError::err(EnableTokenError::InvalidPayload(
+                "gasless is valid for a TRC20 token of a TRON platform only".to_owned(),
+            ))
+        },
         EvmTokenProtocol::Nft { platform } => enable_nft_token(&ctx, req, &platform)
             .await
             .map(EvmTokenActivationResult::Nft),
@@ -489,23 +640,33 @@ async fn enable_erc20_token(
         }
     }
 
-    let platform_coin = evm_platform_coin(ctx, &protocol.platform_coin_ticker, &req.ticker).await?;
-    let token = build_erc20_token(
-        ctx,
-        &platform_coin,
-        &req.ticker,
-        &protocol,
-        req.activation_params.required_confirmations,
-    )
-    .await
-    .mm_err(EnableTokenError::from)?;
+    let platform_coin =
+        evm_platform_coin(ctx, &protocol.platform_coin_ticker, &req.ticker, protocol.tron, false).await?;
+    // The work the build spawns belongs to the instance, and ends if the instance is not registered (CRD ch.43
+    // R43.1E.5 item 4, §43.1E not-established item (1)).
+    let work = coins::coin_work::PendingCoinWork::new();
+    let token = work
+        .scope(build_erc20_token(
+            ctx,
+            &platform_coin,
+            &req.ticker,
+            &protocol,
+            req.activation_params.required_confirmations,
+            req.activation_params.gasless.as_ref(),
+        ))
+        .await
+        .mm_err(EnableTokenError::from)?;
 
     let balances = match &platform_coin.derivation_method {
         DerivationMethod::Iguana(_) => {
             let balance = token.my_balance().compat().await.mm_err(EnableTokenError::from)?;
             let my_address = token.my_address().map_to_mm(EnableTokenError::Internal)?;
             let mut balances = HashMap::new();
-            balances.insert(my_address, balance);
+            balances.insert(my_address, Erc20AddressBalance {
+                balance,
+                // The token is not registered yet; its platform holds the provider binding.
+                gasfree_address: platform_coin.enabled_address_gasfree().await,
+            });
             balances
         },
         DerivationMethod::HDWallet(_) => {
@@ -540,12 +701,11 @@ async fn enable_erc20_token(
             flatten_hd_report(&req.ticker, report)?
         },
     };
-    let token_addr = addr_from_str(&protocol.contract_address)
-        .map_to_mm(|e| EnableTokenError::Internal(format!("Invalid ERC20 contract address: {}", e)))?;
+    let token_addr = token_address(&protocol).map_to_mm(EnableTokenError::Internal)?;
 
     let coins_ctx = CoinsContext::from_ctx(ctx).map_to_mm(EnableTokenError::Internal)?;
     coins_ctx
-        .add_coin(token.clone().into())
+        .add_token_with_work(platform_coin.ticker(), token.clone().into(), work)
         .await
         .mm_err(|e| EnableTokenError::TokenIsAlreadyActivated(e.ticker))?;
     // The token is recorded on its platform only once it is registered (CRD R35.2.6).
@@ -555,8 +715,9 @@ async fn enable_erc20_token(
         balances,
         platform_coin: platform_coin.ticker().to_owned(),
         // Lower-case hex, as in the public docs example and `v2.6.0-beta`. `v3.0.0-beta` renders the EIP-55
-        // checksummed form; the uncontradicted docs example governs (CRD ch.35 R35.2.3).
-        token_contract_address: format!("{:#x}", token_addr),
+        // checksummed form; the uncontradicted docs example governs (CRD ch.35 R35.2.3). A TRC20 token reports
+        // base58check (CRD ch.21 R21.10B.5).
+        token_contract_address: reported_contract_address(&protocol, token_addr),
         required_confirmations: token.required_confirmations(),
     })
 }
@@ -577,14 +738,17 @@ fn enable_error_from_init(err: InitTokenError) -> EnableTokenError {
 fn flatten_hd_report(
     ticker: &str,
     report: HDWalletBalance,
-) -> MmResult<HashMap<String, CoinBalance>, EnableTokenError> {
+) -> MmResult<HashMap<String, Erc20AddressBalance>, EnableTokenError> {
     let mut balances = HashMap::new();
     for account in report.accounts {
         for address in account.addresses {
             let balance = address.balance.get(ticker).cloned().or_mm_err(|| {
                 EnableTokenError::Internal(format!("The report of {} has no {} balance", address.address, ticker))
             })?;
-            balances.insert(address.address, balance);
+            balances.insert(address.address, Erc20AddressBalance {
+                balance,
+                gasfree_address: address.gasfree_address,
+            });
         }
     }
     Ok(balances)
@@ -603,7 +767,7 @@ async fn enable_nft_token(
         }
     }
 
-    let platform_coin = evm_platform_coin(ctx, platform, &req.ticker).await?;
+    let platform_coin = evm_platform_coin(ctx, platform, &req.ticker, false, true).await?;
     if !matches!(platform_coin.derivation_method, DerivationMethod::Iguana(_)) {
         return MmError::err(EnableTokenError::UnexpectedDerivationMethod(
             TokenDerivationError::ExpectedSingleAddress,
@@ -623,6 +787,11 @@ async fn enable_nft_token(
         .await
         .mm_err(EnableTokenError::from)?;
     nft_ctx.mark_activated(chain);
+    // The NFT chain is a dependent of its platform, with no coin entry of its own (CRD ch.43 R43.1F.8 item 1).
+    let coins_ctx = CoinsContext::from_ctx(ctx).map_to_mm(EnableTokenError::Internal)?;
+    coins_ctx
+        .add_nft_dependent(platform_coin.ticker(), chain.nft_ticker())
+        .await;
 
     let mut nfts = HashMap::with_capacity(owned.len());
     for nft in owned {
@@ -642,7 +811,14 @@ async fn enable_nft_token(
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "wallet_type")]
 pub enum Erc20WalletBalance {
-    Iguana { address: String, balance: CoinBalanceMap },
+    Iguana {
+        address: String,
+        /// The TRON GasFree custody address of `address` (CRD ch.63 §63.3.3): present for a TRC20 token whose
+        /// platform has a GasFree provider, omitted otherwise.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        gasfree_address: Option<String>,
+        balance: CoinBalanceMap,
+    },
     HD(HDWalletBalance),
 }
 
@@ -678,6 +854,11 @@ async fn path_selects_enabled_address(
         let path = coins::eth::eth_full_derivation_path(&conf, path_to_address)
             .map_err(|e| InitTokenError::Internal(e.to_string()))?;
         return Ok(path == enabled_path);
+    }
+    // A single-address platform (`IguanaPrivKey` under an HD login, or any coin under an iguana login) has no
+    // HD-derived address to compare with: the token runs on the platform's own address.
+    if matches!(platform_coin.derivation_method, DerivationMethod::Iguana(_)) {
+        return Ok(true);
     }
     let crypto_ctx = CryptoCtx::from_ctx(ctx).map_err(|e| InitTokenError::Internal(e.to_string()))?;
     match crypto_ctx.key_pair_policy() {
@@ -719,6 +900,11 @@ impl InitTokenActivationOps for EthCoin {
         protocol_info: &Erc20Protocol,
         task_handle: &InitTokenTaskHandle<Self>,
     ) -> Result<(Self, Erc20TaskResult), MmError<InitTokenError>> {
+        // A token of the other family than its active platform names another platform than the activated one
+        // (CRD ch.21 R21.10B.2).
+        if protocol_info.tron != platform_coin.is_tron_platform_coin() {
+            return MmError::err(InitTokenError::PlatformCoinMismatch);
+        }
         // A hardware-wallet platform needs the device context it was activated with.
         if platform_coin.uses_hardware_signer()
             && CryptoCtx::from_ctx(ctx)
@@ -742,6 +928,7 @@ impl InitTokenActivationOps for EthCoin {
             ticker,
             protocol_info,
             activation_request.required_confirmations,
+            activation_request.gasless.as_ref(),
         )
         .await
         .mm_err(InitTokenError::from)?;
@@ -766,7 +953,13 @@ impl InitTokenActivationOps for EthCoin {
                     .await
                     .mm_err(InitTokenError::from_balance_error)?;
                 Erc20WalletBalance::Iguana {
-                    address: checksum_address(&format!("{:#x}", address)),
+                    address: if protocol_info.tron {
+                        TronAddress::from_evm_address(*address).to_base58()
+                    } else {
+                        checksum_address(&format!("{:#x}", address))
+                    },
+                    // The token is not registered yet; its platform holds the provider binding.
+                    gasfree_address: platform_coin.gasfree_report_address(address).await,
                     balance: coin_balance_map_for_ticker(ticker, balance),
                 }
             },
@@ -782,7 +975,11 @@ impl InitTokenActivationOps for EthCoin {
         let result = Erc20TaskResult {
             ticker: ticker.to_owned(),
             platform_coin: platform_coin.ticker().to_owned(),
-            token_contract_address: checksum_address(&format!("{:#x}", token_info.token_addr)),
+            token_contract_address: if protocol_info.tron {
+                reported_contract_address(protocol_info, token_info.token_addr)
+            } else {
+                checksum_address(&format!("{:#x}", token_info.token_addr))
+            },
             current_block,
             required_confirmations: token.required_confirmations(),
             wallet_balance,

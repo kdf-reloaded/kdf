@@ -25,7 +25,7 @@ pub struct CoinsActivationContext {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) init_lightning_task_manager: L2TaskManagerShared<LightningCoin>,
     /// The registry of the task-framework tests, which drive a scripted coin through the standalone-coin family.
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) init_test_coin_task_manager:
         crate::standalone_coin::InitStandaloneCoinTaskManagerShared<coins::TestCoin>,
     /// The registries of the serialized-activation tests, which drive a scripted coin through the other families.
@@ -53,7 +53,7 @@ impl CoinsActivationContext {
                 init_z_coin_task_manager: RpcTaskManager::new_shared(),
                 #[cfg(not(target_arch = "wasm32"))]
                 init_lightning_task_manager: RpcTaskManager::new_shared(),
-                #[cfg(test)]
+                #[cfg(all(test, not(target_arch = "wasm32")))]
                 init_test_coin_task_manager: RpcTaskManager::new_shared(),
                 #[cfg(all(test, not(target_arch = "wasm32")))]
                 init_test_platform_task_manager: RpcTaskManager::new_shared(),
@@ -73,4 +73,16 @@ impl CoinsActivationContext {
 /// ticker is registered.
 pub(crate) async fn lock_activation(ctx: &MmArc, tickers: &[&str]) -> Result<ActivationGuard, String> {
     CoinsContext::from_ctx(ctx)?.lock_activation(tickers).await
+}
+
+/// Like [`lock_activation`], for a token or layer-two activation: `tickers` are locked exclusively and the lock of
+/// its `platform` shared (CRD ch.43 D43.1F.2 (b)).
+pub(crate) async fn lock_activation_under(
+    ctx: &MmArc,
+    platform: &str,
+    tickers: &[&str],
+) -> Result<ActivationGuard, String> {
+    CoinsContext::from_ctx(ctx)?
+        .lock_activation_under(platform, tickers)
+        .await
 }

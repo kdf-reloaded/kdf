@@ -36,7 +36,7 @@ For the relationship to other downstream projects (notably the GLEEC fork), see 
 
 ## Beta disclaimer
 
-KDF Reloaded is currently in **public beta** (the early roadmap is in [`ROADMAP.md`](ROADMAP.md); current work is in [`docs/plans/`](docs/plans/)). APIs, on-disk formats, and the network protocol may still change between pre-1.0 releases. Use only with funds you can afford to lose.
+KDF Reloaded is currently in **public beta** (the direction is in [`ROADMAP.md`](ROADMAP.md); current work is in [`docs/plans/`](docs/plans/)). APIs, on-disk formats, and the network protocol may still change between pre-1.0 releases. Use only with funds you can afford to lose.
 
 > **Release note:** This repository is published with a documented GPLv2 continuation posture and an explicit pre-release checklist; see [`SECURITY.md`](SECURITY.md) and [`RELEASE_CHECKLIST.md`](RELEASE_CHECKLIST.md) for release controls and operator guidance.
 
@@ -50,7 +50,7 @@ KDF Reloaded is currently in **public beta** (the early roadmap is in [`ROADMAP.
 ## What it does
 
 - **Atomic swaps** between supported chains via Hash Time Locked Contracts (HTLCs) — no custodian, no proxy tokens, you keep your keys.
-- **Multi-protocol coin support**: UTXO chains (Bitcoin family), EVM chains, Tendermint/Cosmos (wallet-only in this beta), TRON and Solana (cannot be activated in this beta), Zcash (sapling), Lightning Network (no orders or swaps yet), and others — see [`mm2src/coins/`](mm2src/coins/).
+- **Multi-protocol coin support**: UTXO chains (Bitcoin family), EVM chains, Tendermint/Cosmos (wallet-only in this beta), TRON (TRX and TRC20 tokens; wallet-only: activation, HD wallet, withdrawals, and a transaction history with a TronGrid API key, no orders or swaps), Solana (SOL and SPL tokens; wallet-only: activation, HD wallet, withdrawals, message signing and a transaction history, no orders or swaps), Zcash (sapling), Lightning Network (no orders or swaps yet), and others — see [`mm2src/coins/`](mm2src/coins/).
 - **Distributed orderbook** propagated over [libp2p](https://libp2p.io/) gossipsub.
 - **JSON-RPC API** consumable from CLI, scripts, or third-party GUIs.
 
@@ -84,7 +84,7 @@ For WebAssembly builds, see [`docs/WASM_BUILD.md`](docs/WASM_BUILD.md). In this 
 Two files drive runtime configuration:
 
 - `MM2.json` — RPC credentials, mnemonic, `netid`, optional toggles. This project targets RPC/config compatibility with the Komodo DeFi Framework API; see the [Komodo DeFi Framework documentation](https://komodoplatform.com/en/docs/komodo-defi-framework/) for the full schema.
-- `coins` — list of activatable coin definitions. A community-maintained registry lives at [github.com/KomodoPlatform/coins](https://github.com/KomodoPlatform/coins). Keep your copy current: swaps of Monad tokens, for example, need a coins file from October 28, 2026 or later, which carries their gas limits.
+- `coins` — list of activatable coin definitions. A community-maintained registry lives at [github.com/netid8762/coins](https://github.com/netid8762/coins); its `seed-nodes.json` lists the seed nodes of netid 8762. Keep your copy current: swaps of Monad tokens, for example, need a coins file from October 28, 2026 or later, which carries their gas limits.
 
 Minimal example:
 
@@ -97,6 +97,12 @@ Minimal example:
 }
 ```
 
+> **Before you upgrade.** If coins or Lightning channels are no longer visible after an
+> upgrade, a changed key or address rule for some coin families may be the reason. The safe way
+> is to note the address the new version shows, start the previous version again with the same
+> passphrase, `MM2.json` and activation requests, move the coins to the noted address, and
+> upgrade again. Read the upgrade notes in the [`CHANGELOG`](CHANGELOG.md) before you upgrade.
+
 > **Name lookups.** From 0.4.0 the node looks up every name through Google Public
 > DNS unless `dns_resolver` says otherwise. On a network that blocks Google Public
 > DNS, set `"dns_resolver": "system"` or your own DNS servers before you upgrade;
@@ -107,6 +113,16 @@ Minimal example:
 > It defaults to `open` (GLEEC-compatible plaintext, byte-interchangeable with
 > GLEEC KDF); set it to `none` to disable session persistence. See
 > [`docs/GLEEC_COMPATIBILITY.md`](docs/GLEEC_COMPATIBILITY.md) for details.
+
+> **WalletConnect app name.** A wallet lists this node as `KDF Reloaded <identifier>`,
+> where the identifier is the first eight characters of the node's relay client key (the
+> one the connect log prints), so several nodes can be told apart. Set the optional
+> `walletconnect.app_name` in `MM2.json` to a non-empty text to use a name of your own.
+>
+> The relay client identity is persistent: the WalletConnect relay operator can link all
+> connections and sessions of a node across restarts and reconnects, whereas before each
+> connect had a fresh identity. This is the price of sessions that survive reconnects and
+> restarts.
 
 > **Memory allocator arenas (Linux).** On Linux with glibc the daemon limits the
 > memory allocator to two arenas at start-up, which removed the memory growth
@@ -119,6 +135,8 @@ Minimal example:
 Each signed release ships `kdf` binaries for Linux (x86_64, aarch64 and armv7; glibc 2.31 or newer), macOS and Windows, and static libraries `libkdf.a` for Android (aarch64, armv7, x86_64) and iOS (device and simulator) apps, with a matching C header `kdf-<tag>.h`. The file names, target triples and minimum system versions are listed in [`docs/RELEASE_ARTIFACTS.md`](docs/RELEASE_ARTIFACTS.md).
 
 ## Usage
+
+New to running a node? [`docs/OPERATOR_QUICKSTART.md`](docs/OPERATOR_QUICKSTART.md) goes from the release download to a first order, step by step.
 
 Launch the daemon:
 
@@ -150,6 +168,7 @@ auditing, or redistributing the project:
 - [`docs/reloaded-rewrite/01-clean-room-rules.md`](docs/reloaded-rewrite/01-clean-room-rules.md) — the clean-room / provenance methodology and its explicit limits.
 - [`docs/reloaded-rewrite/30-provenance-attribution.md`](docs/reloaded-rewrite/30-provenance-attribution.md) — the index into the chapter set, cited inputs, and subsystem coverage map.
 - [`docs/reloaded-rewrite/34-provenance-ledger.md`](docs/reloaded-rewrite/34-provenance-ledger.md) — file-level provenance classifications, inherited exceptions, and open license items.
+- [`docs/OPERATOR_QUICKSTART.md`](docs/OPERATOR_QUICKSTART.md) — from the release download to a running node and a first order.
 - [`RELOADED_VS_GLEEC.md`](RELOADED_VS_GLEEC.md) — operator-facing differences and compatibility posture relative to the GLEEC fork.
 - [`LEGAL/LICENSING-POLICY.md`](LEGAL/LICENSING-POLICY.md) — the repository-wide licensing posture: old combined work GPL-2.0-only, original post-anchor contributions GPL-2.0-or-later, plus disclosed inherited tensions.
 - [`RELEASE_CHECKLIST.md`](RELEASE_CHECKLIST.md) — the gate used before any tagged release or public binary distribution.
@@ -160,7 +179,7 @@ auditing, or redistributing the project:
 
 See [`CONTRIBUTING.md`](CONTRIBUTING.md) and the [PR review checklist](docs/PR_REVIEW_CHECKLIST.md). All contributors must agree to the [Developer Agreement](LEGAL/DEVELOPER-AGREEMENT) and abide by the [Code of Conduct](CODE_OF_CONDUCT.md).
 
-For the early roadmap, see [`ROADMAP.md`](ROADMAP.md); for current and planned work, see [`docs/plans/`](docs/plans/) and the tests run before a release in [`docs/release-tests/`](docs/release-tests/). For the change log, see [`CHANGELOG.md`](CHANGELOG.md).
+For the direction of the project, see [`ROADMAP.md`](ROADMAP.md); for current and planned work, see [`docs/plans/`](docs/plans/) and the tests run before a release in [`docs/release-tests/`](docs/release-tests/). For the change log, see [`CHANGELOG.md`](CHANGELOG.md).
 
 ## License
 

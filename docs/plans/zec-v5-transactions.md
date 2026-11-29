@@ -1,6 +1,6 @@
 # Plan: ZEC transactions in the version-5 format (Zcash NU7)
 
-**Status:** planning (post-beta; nothing is implemented) — **Last reviewed:** 2026-11-12
+**Status:** in progress (0.5.0; route (A) decided 2026-11-17; P1 format and digests PR #397 and P2 ZEC wiring PR #404 merged; P2b history report PR #415 merged; Z10 ZIP 317 fee PR #431; P3 coins file open) — **Last reviewed:** 2026-11-19
 
 > **Context.** The Zcash network upgrade NU7 activated on mainnet at height 3,543,405 (ZIP 259,
 > consensus branch id `0x77190AD9`). From NU7 on, a transaction's version must be 5 or 6, also for a
@@ -55,22 +55,53 @@ swap path of the shielded coins; (B) follows the same route for ZEC.
 
 **Recommendation:** (B); (A) only where (B) cannot serve the swap scripts.
 
+*Amended 2026-11-17 — decided: route (A).* Two facts checked after this plan was written changed the recommendation:
+the pinned `zcash_protocol` 0.10.6 has no NU7 branch id (`Nu7` exists only behind its unstable build option, with the
+placeholder `0xFFFFFFFF`), so the pinned `zcash_primitives` can neither build nor read an NU7 transaction; and ZEC is a
+transparent UTXO coin, so every ZEC build, signature and parse goes through the shared UTXO code, where (B) would need an
+adapter at each site. `zcash_protocol` 0.11 and `zcash_primitives` 0.31 have NU7, but moving the Zcash family is a migration
+of the ARRR path and of the three vendored Zcash crates. Route (A) extends the shared transaction type and signature hash
+with the ZIP-225 layout and the ZIP-244 digests, pinned by the public ZIP-244 test vectors; the branch id stays a configured
+value. A later upgrade of the Zcash library family is a separate item; once it is in, the library can serve as an independent
+cross-check of the v5 serializer in tests.
+
 ## Work packages
 
 | Id | What | State |
 |---|---|---|
-| Z1 | **Configuration.** Accept `txversion` 5, with the version group id `0x26A7270A` and the NU7 branch id as defaults; refuse an unsupported `txversion` at activation with a clear error. | Not started |
-| Z2 | **Withdrawal:** build and sign a version-5 transaction. | Not started |
-| Z3 | **Swap path:** the HTLC payment, the spend and the refund, with P2SH inputs under the ZIP-244 digest. | Not started |
-| Z4 | **Reading version-5 transactions** through the Zcash reader: history, verification of unspent outputs, validation of swap payments. | Not started |
-| Z5 | **The ZIP-244 transaction id** for the node's own transactions. | Not started |
-| Z6 | **Tests:** the public ZIP-244 test vectors (the zcash-test-vectors repository, MIT) and round trips. | Not started |
-| Z7 | **Reference position:** a Spec Reader pass that records in the CRD how the reference implementation handles ZEC after NU7, before the implementation starts. | Not started |
-| Z8 | **Lab:** a small mainnet withdrawal, then a ZEC/RIN swap between two KDF Reloaded nodes. | Not started |
+| Z1 | **Configuration.** Accept `txversion` 5 with the keys of the shared coins file (`version_group_id` and `consensus_branch_id`, each with or without a `0x` prefix); default the version group id to `0x26A7270A` for version 5 when it is absent; refuse `txversion` 6 or higher, and 5 without `overwintered`, at activation with a clear error. *(Amended 2026-11-17.)* | Done (P2, PR #404) |
+| Z2 | **Withdrawal:** build and sign a version-5 transaction. | Done (P2, PR #404) |
+| Z3 | **Swap path:** the HTLC payment, the spend and the refund, with P2SH inputs under the ZIP-244 digest. | Done (P2, PR #404) |
+| Z4 | **Reading version-5 transactions** in the shared UTXO parser (route A; all three bundles of ZIP 225): history, verification of unspent outputs, validation of swap payments. | Done (P1 parser, P2 wiring); the history reports a transaction it cannot read (P2b, PR #415). *2026-11-18:* version 6 and later are read through the Zcash library reader, version 5 stays on the shared parser (P4, PR #422) |
+| Z5 | **The ZIP-244 transaction id**, for the node's own transactions and for incoming ones with Sapling or Orchard parts. | Done (P1, PR #397) |
+| Z6 | **Tests:** the public ZIP-244 test vectors (the zcash-test-vectors repository, MIT) and round trips. | Done (P1, PR #397) |
+| Z7 | **Reference position:** a Spec Reader pass that records in the CRD how the reference implementation handles ZEC after NU7, before the implementation starts. | Done (CRD ch.39 §39.11.4V) |
+| Z8 | **Lab:** a small mainnet withdrawal, then a ZEC/RIN swap between two KDF Reloaded nodes. | Done (lab rows of PR #404: withdrawal, swap, refund, all version 5 on mainnet) |
 | Z9 | **Coins file:** `txversion` 5, the version group id and the branch id for ZEC in komodo-coins-rin, once the code ships. | Not started |
+| Z10 | **Fees under ZIP 317:** an entry that is `overwintered`, has `txversion` 5 and names a Zcash branch id from NU7 on pays ZIP 317's conventional fee for withdrawals, the DEX fee and the payment, claim and refund of a version-1 swap; previews report 0.0001 ZEC; a `fee` given in a withdraw request is used as given; ZEC's minimum trading volume is 0.001 ZEC; a resumed version-2 swap keeps the size-based spend fee (CRD ch.39 §39.11.4W). | In progress (PR #431) |
+
+## Decisions (2026-11-17)
+
+- Route (A); version 5 only (not 6); the parser reads all three ZIP-225 bundles and computes the full ZIP-244 transaction id.
+- Expiry height stays 0 unless the reference answer differs; the fee rule is unchanged (the fee is computed per
+  transaction).
+- `required_confirmations` for ZEC stays 3; the 25-second spacing gets test cases only.
+- No guard against a coins file that switches to version 5 before or after the release: a build without version-5 support
+  activates ZEC and shows balances, and every send is refused by the network, no funds move (lab row of 2026-11-16 and
+  2026-11-17 on the 0.4.0-beta.1 release and on dev).
+- Pull requests: P1 format and digests (Z4 parser, Z5, Z6); P2 ZEC wiring (Z1–Z3, Z4 wiring) with a mainnet withdrawal and a
+  ZEC/RIN swap between two KDF Reloaded nodes as READY conditions; P2b the history report of unreadable transactions
+  (decision D39.11.4V.1 (b) of 2026-11-18); P3 the coins file (Z9).
+  P4 the version-6 reader (Z-3b): version 6 and later through the Zcash library reader, version 5 on the shared parser
+  (maintainer's decision of 2026-11-18 on D39.11.4V.3).
+
+## Decisions (2026-11-18)
+
+- ZIP 317: the conventional fee applies to an entry that is `overwintered`, has `txversion` 5 and names a Zcash branch id
+  from NU7 on; any other entry, an unknown branch id included, keeps the per-kilobyte fee; no new coins key, `txfee` stays
+  in the entry. `get_trade_fee` reports 0.0001 ZEC. An explicit withdraw fee is used as given. The minimum trading
+  volume follows the claim fee (0.001 ZEC) and is also the default minimum volume of a new ZEC order (Z10).
 
 ## Open points
 
-- Whether ZEC is marked `wallet_only` in the coins file until the fix (the maintainer's decision).
-- Fees under ZIP 317.
-- What the 25-second block spacing means for ZEC's confirmation settings and swap lock times.
+- None. *(Fees under ZIP 317: resolved 2026-11-18 by Z10.)*

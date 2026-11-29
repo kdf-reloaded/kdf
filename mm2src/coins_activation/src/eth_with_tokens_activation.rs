@@ -10,6 +10,7 @@ use crate::platform_coin_with_tokens::*;
 use crate::prelude::*;
 use async_trait::async_trait;
 use coins::coin_balance::{EnableCoinBalance, EnableCoinBalanceError, EnableCoinScanPolicy, HDWalletBalanceOps};
+use coins::eth::tron::{Network as TronNetwork, TronAddress, TronGaslessProviderRequest};
 use coins::eth::{eth_coin_from_params_with_global_hd, eth_coin_from_params_with_priv_key, EthCoin,
                  EthCoinActivationParams, EthCoinBuildError, GasStationPricePolicy, SwapGasFeePolicy, SwapV2Contracts,
                  ETH_DEFAULT_GAP_LIMIT};
@@ -41,6 +42,8 @@ use std::fmt;
 #[cfg(all(not(target_arch = "wasm32"), not(target_os = "ios")))]
 use std::time::Duration;
 
+pub(crate) mod tron;
+
 use crate::init_platform_coin_with_tokens::{InitPlatformCoinWithTokensActivationOps, InitPlatformCoinWithTokensTask};
 
 type ActivationErr = EnablePlatformCoinWithTokensError;
@@ -63,14 +66,22 @@ pub struct EthNode {
     #[serde(default)]
     #[allow(dead_code)]
     pub komodo_proxy: bool,
+    /// The request headers of this node, for a TRON platform only (CRD ch.21 R-N9): an object of header names and
+    /// values, kept raw so that an EVM request that carries one is unchanged. A secret: never rendered.
+    #[serde(default)]
+    headers: Json,
 }
 
-/// The debug form names the node by its host-only form (CRD ch.35 R35.1.17).
+/// The debug form names the node by its host-only form and never renders a header (CRD ch.35 R35.1.17).
 impl fmt::Debug for EthNode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EthNode")
             .field("url", &host_only(&self.url))
             .field("komodo_proxy", &self.komodo_proxy)
+            .field(
+                "headers",
+                &format_args!("{}", if self.headers.is_null() { "<none>" } else { "<set>" }),
+            )
             .finish()
     }
 }
@@ -93,16 +104,20 @@ pub enum EthRpcMode {
 /// `{"type": "WalletConnect", "params": {"session_topic": <topic>}}`, which is what is parsed here. The docs form
 /// is to be accepted alongside it when EVM WalletConnect signing is implemented (CRD ch.35 R35.1.4, erratum (e)).
 ///
-/// `ContextPrivKey` (the default, also accepted as `Iguana` and `IguanaPrivKey`) is the daemon's own key:
-/// single-address in Iguana mode, HD derivation in HD mode. `Metamask` is defined **only on the WASM target**
+/// `ContextPrivKey` (the default) is the daemon's own key: single-address in Iguana mode, HD derivation in HD
+/// mode. `IguanaPrivKey` (also accepted as `Iguana`) is always single-address on the daemon's internal key
+/// (`CryptoCtx::mm2_internal_privkey_secret()`): under an HD login that is the node key, not an HD-derived
+/// address; under an iguana login it is the same as `ContextPrivKey` (CRD ch.05 R46 item 3, status note of
+/// 2026-11-17). `Metamask` is defined **only on the WASM target**
 /// (CRD R47.7.1); on native builds the variant does not exist, so a `{"type":"Metamask"}` request fails to
 /// deserialize and is rejected (CRD R47.7.2 / R47.6.7).
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(tag = "type", content = "params")]
 pub enum EthPrivKeyPolicy {
-    #[serde(alias = "IguanaPrivKey", alias = "Iguana")]
     #[default]
     ContextPrivKey,
+    #[serde(alias = "Iguana")]
+    IguanaPrivKey,
     /// The hardware wallet policy. Native, non-iOS only; usable through the task variant only because the
     /// connect / PIN / passphrase exchange needs a task to surface its states.
     #[cfg(all(not(target_arch = "wasm32"), not(target_os = "ios")))]
@@ -134,13 +149,101 @@ impl NftReq {
     }
 }
 
+/// A swap contract address of the request (CRD R35.1.1; CRD ch.21 R21.10B.2, R21.B2, D21.B7). The EVM `0x`
+/// 20-byte hex form is read exactly as before. A TRON platform also takes the base58check `T...` form and the hex
+/// wire form `41...`, a documented extension of the reference's hex-only decoding, and normalizes them to the 20
+/// bytes; an EVM platform refuses such a value at activation ([`Self::evm`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SwapContractAddr {
+    address: Address,
+    tron_form: bool,
+}
+
+impl SwapContractAddr {
+    /// The 20-byte address for a TRON platform: any accepted form.
+    fn tron(self) -> Address { self.address }
+
+    /// The 20-byte address for an EVM platform: only the `0x` 20-byte form.
+    fn evm(self, member: &str) -> Result<Address, MmError<ActivationErr>> {
+        if self.tron_form {
+            return MmError::err(ActivationErr::InvalidPayload(format!(
+                "{member} must be a 0x-prefixed 20-byte hex address for an EVM platform"
+            )));
+        }
+        Ok(self.address)
+    }
+}
+
+impl<'de> Deserialize<'de> for SwapContractAddr {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        use serde::de::value::StrDeserializer;
+        use serde::de::{Error, IntoDeserializer};
+        let text = String::deserialize(deserializer)?;
+        // The EVM form goes through the decoder it always went through.
+        let evm: StrDeserializer<'_, D::Error> = text.as_str().into_deserializer();
+        if let Ok(address) = Address::deserialize(evm) {
+            return Ok(SwapContractAddr {
+                address,
+                tron_form: false,
+            });
+        }
+        match TronAddress::parse(&text) {
+            Ok(parsed) => Ok(SwapContractAddr {
+                address: parsed.to_evm_address(),
+                tron_form: true,
+            }),
+            Err(_) => Err(D::Error::custom("not a valid swap contract address")),
+        }
+    }
+}
+
+/// The swap-contract members of an EVM-family activation request, read exactly as an EVM platform reads them: the
+/// `0x` 20-byte form only. A TRON platform (by the `protocol` of `params["ticker"]`) takes the wider forms of
+/// [`SwapContractAddr`] and passes unchecked. The dispatcher calls this before decoding the request, so an EVM
+/// platform given a `T...` or `41...` value fails request decoding (`InvalidRequest`, HTTP 400) as it always did,
+/// whatever the widened decoder accepts.
+///
+/// # Errors
+///
+/// The `serde_json` error of the first member that is not an EVM address, for a platform that is not a TRON one.
+pub fn evm_swap_contract_members_strict(ctx: &MmArc, params: &Json) -> Result<(), serde_json::Error> {
+    let is_tron = params["ticker"]
+        .as_str()
+        .map(|ticker| coins::coin_conf(ctx, ticker))
+        .and_then(|conf| CoinProtocol::from_conf_json(conf["protocol"].clone()).ok())
+        .is_some_and(|protocol| matches!(protocol, CoinProtocol::TRX { .. }));
+    if is_tron {
+        return Ok(());
+    }
+    for key in ["swap_contract_address", "fallback_swap_contract"] {
+        if let Some(value) = params.get(key) {
+            serde_json::from_value::<Option<Address>>(value.clone())?;
+        }
+    }
+    if let Some(contracts) = params.get("swap_v2_contracts").and_then(Json::as_object) {
+        for key in [
+            "maker_swap_v2_contract",
+            "taker_swap_v2_contract",
+            "nft_maker_swap_v2_contract",
+        ] {
+            if let Some(value) = contracts.get(key) {
+                serde_json::from_value::<Address>(value.clone())?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The v2 swap contracts of the request (CRD R35.1.1 `swap_v2_contracts`). The docs link the member table to one
 /// copied from TokensRequest; the members here are those of the docs example and the reference (erratum (c)).
 #[derive(Clone, Debug, Deserialize)]
 pub struct SwapV2ContractsRequest {
-    maker_swap_v2_contract: Address,
-    taker_swap_v2_contract: Address,
-    nft_maker_swap_v2_contract: Address,
+    maker_swap_v2_contract: SwapContractAddr,
+    taker_swap_v2_contract: SwapContractAddr,
+    nft_maker_swap_v2_contract: SwapContractAddr,
 }
 
 /// Deserializes an optional field, treating a malformed value as absent (CRD R35.1.1a).
@@ -166,9 +269,9 @@ pub struct EthWithTokensActivationRequest {
     // absence, so Reloaded does too, a superset of the documented requests. A trading-capable coin without a swap
     // contract is still `InvalidPayload` (CRD ch.35 R35.1.1, erratum (h)).
     #[serde(default)]
-    swap_contract_address: Option<Address>,
+    swap_contract_address: Option<SwapContractAddr>,
     #[serde(default)]
-    fallback_swap_contract: Option<Address>,
+    fallback_swap_contract: Option<SwapContractAddr>,
     #[serde(default)]
     swap_v2_contracts: Option<SwapV2ContractsRequest>,
     /// Whether the v1 swap contract supports the watcher protocol. The EVM coin has no watcher gate that reads it.
@@ -218,6 +321,13 @@ pub struct EthWithTokensActivationRequest {
     scan_policy: Option<EnableCoinScanPolicy>,
     #[serde(default)]
     min_addresses_number: Option<u32>,
+    /// The GasFree provider binding of a TRON platform (CRD ch.63 §63.3.1); an EVM platform refuses it. Its two
+    /// credentials are secrets: the type's debug form shows neither (CRD ch.63 R9, ch.35 R35.1.17).
+    #[serde(default)]
+    tron_gasless_provider: Option<TronGaslessProviderRequest>,
+    /// The node whose answer a swap-evidence read takes alone (CRD ch.51 R100 item 2); it must be one of `nodes`.
+    #[serde(default)]
+    swap_evidence_node: Option<String>,
 }
 
 impl TxHistory for EthWithTokensActivationRequest {
@@ -246,22 +356,29 @@ impl EthWithTokensActivationRequest {
     }
 }
 
-/// EVM platform protocol info resolved from coin configuration.
-pub struct EthProtocolInfo {
-    chain_id: Option<u64>,
+/// EVM-family platform protocol info resolved from coin configuration: an EVM chain, or a TRON network (CRD ch.21
+/// §21.4).
+pub enum EthProtocolInfo {
+    Evm { chain_id: Option<u64> },
+    Tron { network: TronNetwork },
 }
 
 impl EthProtocolInfo {
-    /// The coin protocol handed to the EVM coin builder. An EVM platform protocol without an integer
+    /// The coin protocol handed to the coin builder. An EVM platform protocol without an integer
     /// `chain_id` is a protocol parse failure (CRD R35.1.2 phase 3).
     fn coin_protocol(&self, ticker: &str) -> Result<CoinProtocol, MmError<ActivationErr>> {
-        match self.chain_id {
-            Some(chain_id) => Ok(CoinProtocol::ETH {
+        match self {
+            EthProtocolInfo::Evm {
                 chain_id: Some(chain_id),
+            } => Ok(CoinProtocol::ETH {
+                chain_id: Some(*chain_id),
             }),
-            None => MmError::err(ActivationErr::CoinProtocolParseError {
+            EthProtocolInfo::Evm { chain_id: None } => MmError::err(ActivationErr::CoinProtocolParseError {
                 ticker: ticker.to_owned(),
                 error: "the EVM platform protocol needs an integer chain_id".to_owned(),
+            }),
+            EthProtocolInfo::Tron { network } => Ok(CoinProtocol::TRX {
+                network: network.clone(),
             }),
         }
     }
@@ -273,7 +390,8 @@ impl TryFromCoinProtocol for EthProtocolInfo {
         Self: Sized,
     {
         match proto {
-            CoinProtocol::ETH { chain_id } => Ok(EthProtocolInfo { chain_id }),
+            CoinProtocol::ETH { chain_id } => Ok(EthProtocolInfo::Evm { chain_id }),
+            CoinProtocol::TRX { network } => Ok(EthProtocolInfo::Tron { network }),
             proto => MmError::err(proto),
         }
     }
@@ -288,6 +406,7 @@ impl From<EthCoinBuildError> for ActivationErr {
             // ch.35 as an invalid payload; the message names the key.
             EthCoinBuildError::InvalidConfig(e) => ActivationErr::InvalidPayload(e),
             EthCoinBuildError::Transport(e) => ActivationErr::Transport(e),
+            EthCoinBuildError::SwapEvidenceNodeNotInList(e) => ActivationErr::SwapEvidenceNodeNotInList(e),
             EthCoinBuildError::Internal(e) => ActivationErr::Internal(e),
         }
     }
@@ -344,10 +463,12 @@ impl TokenAsMmCoinInitializer for Erc20TokenInitializer {
             protocols.push(protocol);
         }
 
-        if protocols
-            .iter()
-            .any(|protocol| protocol.platform_coin_ticker != self.platform_coin.ticker())
-        {
+        // A token of the other family (an ERC-20 on a TRON platform, a TRC20 on an EVM one) names another platform
+        // than the activated one, whatever its `platform` string says (CRD ch.21 R21.10B.2).
+        let platform_is_tron = self.platform_coin.is_tron_platform_coin();
+        if protocols.iter().any(|protocol| {
+            protocol.platform_coin_ticker != self.platform_coin.ticker() || protocol.tron != platform_is_tron
+        }) {
             return MmError::err(InitTokensAsMmCoinsError::PlatformCoinMismatch);
         }
 
@@ -359,15 +480,14 @@ impl TokenAsMmCoinInitializer for Erc20TokenInitializer {
                 &token_request.ticker,
                 protocol,
                 token_request.request.required_confirmations,
+                token_request.request.gasless.as_ref(),
             )
             .await
             .mm_err(InitTokensAsMmCoinsError::from)?;
             tokens.push(token);
         }
 
-        for token in tokens.iter() {
-            self.platform_coin.register_token_info(token);
-        }
+        // The platform's token record is written at registration, not here (CRD ch.43 D43.1F.2 (b)).
         Ok(tokens.into_iter().map(Into::into).collect())
     }
 }
@@ -377,6 +497,10 @@ impl TokenAsMmCoinInitializer for Erc20TokenInitializer {
 pub struct EvmAddressInfo<Balance> {
     derivation_method: DerivationMethod,
     pubkey: String,
+    /// The TRON GasFree custody address of the entry's address (CRD ch.63 §63.3.3): present for a TRON platform
+    /// with a GasFree provider, omitted otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gasfree_address: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     balances: Option<Balance>,
     /// The activated token tickers, reported instead of the balances when `get_balances` is `false`.
@@ -393,6 +517,9 @@ pub struct IguanaEthWithTokensActivationResult {
     // The docs call `nfts_infos` a list; every docs example and the reference return an object map keyed
     // `<token_address>,<token_id>`, which is what Reloaded returns (CRD ch.35 R35.1.3, erratum (d)).
     nfts_infos: HashMap<String, NftInfo>,
+    /// Present and `true` only when the swap evidence was relaxed to a single host (`swap_evidence_allow_single_host`).
+    #[serde(skip_serializing_if = "coins::swap_evidence::is_false")]
+    swap_evidence_single_host: bool,
 }
 
 /// The HD result of `enable_eth_with_tokens` (CRD R35.1.3(b)).
@@ -402,6 +529,9 @@ pub struct HDEthWithTokensActivationResult {
     ticker: String,
     wallet_balance: EnableCoinBalance,
     nfts_infos: HashMap<String, NftInfo>,
+    /// Present and `true` only when the swap evidence was relaxed to a single host (`swap_evidence_allow_single_host`).
+    #[serde(skip_serializing_if = "coins::swap_evidence::is_false")]
+    swap_evidence_single_host: bool,
 }
 
 /// The result of `enable_eth_with_tokens`: one of two shapes, distinguished structurally (CRD R35.1.3).
@@ -458,14 +588,64 @@ fn nfts_infos_from_inventory(owned: Vec<NftInfo>) -> HashMap<String, NftInfo> {
         .collect()
 }
 
+/// The family of the platform an activation request names, as [`activation_params`] reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlatformFamily {
+    /// An EVM platform: a swap contract address in the `0x` form, and the swap-contract rule of the coin config.
+    Evm,
+    /// A TRON platform: a swap contract address in the TRON forms (see [`SwapContractAddr`]). `swaps_available` is
+    /// the TRON swap switch, `coins::TRON_SWAPS_AVAILABLE` on the activation routes. While it is `false` the
+    /// platform is a wallet-only coin whatever its coin config says.
+    Tron { swaps_available: bool },
+}
+
 /// The request fields of an EVM coin activation that reach the coin builder, validated (CRD R35.1.2 phase 4:
 /// the swap-contract validation).
+///
+/// `family` is the family of the platform. An EVM platform, and a TRON platform whose swap switch is on, follow
+/// the swap-contract rule of the coin config: a wallet-only coin accepts and ignores the swap-contract members, a
+/// coin that can trade needs them (CRD ch.21 R21.10B.2, F21.B3, R21.B2). A TRON platform whose swap switch is off
+/// is a wallet-only coin whatever its coin config says: the members are accepted and ignored, none is required,
+/// `swap_v2_contracts` included (CRD ch.21 R21.B3, status note of 2026-11-29).
 fn activation_params(
     ctx: &MmArc,
     platform_conf: &Json,
     request: &EthWithTokensActivationRequest,
+    family: PlatformFamily,
 ) -> Result<EthCoinActivationParams, MmError<ActivationErr>> {
-    let wallet_only = is_wallet_only_conf(platform_conf);
+    let tron = matches!(family, PlatformFamily::Tron { .. });
+    let address_of = |member: &str, addr: SwapContractAddr| -> Result<Address, MmError<ActivationErr>> {
+        if tron {
+            Ok(addr.tron())
+        } else {
+            addr.evm(member)
+        }
+    };
+    let swap_contract_address = request
+        .swap_contract_address
+        .map(|addr| address_of("swap_contract_address", addr))
+        .transpose()?;
+    let fallback_swap_contract = request
+        .fallback_swap_contract
+        .map(|addr| address_of("fallback_swap_contract", addr))
+        .transpose()?;
+    let swap_v2_contracts = request
+        .swap_v2_contracts
+        .as_ref()
+        .map(
+            |contracts| -> Result<(SwapV2Contracts, Address), MmError<ActivationErr>> {
+                Ok((
+                    SwapV2Contracts {
+                        maker_swap_v2_contract: address_of("maker_swap_v2_contract", contracts.maker_swap_v2_contract)?,
+                        taker_swap_v2_contract: address_of("taker_swap_v2_contract", contracts.taker_swap_v2_contract)?,
+                    },
+                    address_of("nft_maker_swap_v2_contract", contracts.nft_maker_swap_v2_contract)?,
+                ))
+            },
+        )
+        .transpose()?;
+    let tron_without_swaps = matches!(family, PlatformFamily::Tron { swaps_available: false });
+    let wallet_only = tron_without_swaps || is_wallet_only_conf(platform_conf);
     if !wallet_only && request.swap_v2_contracts.is_none() && ctx.conf["use_trading_proto_v2"].as_bool() == Some(true) {
         return MmError::err(ActivationErr::InvalidPayload(
             "swap_v2_contracts is required while trading protocol v2 is enabled".to_owned(),
@@ -476,16 +656,10 @@ fn activation_params(
         coins::eth::resolve_swap_gas_fee_policy(request.swap_gas_fee_policy, platform_conf);
     let params = EthCoinActivationParams {
         urls: request.nodes.iter().flatten().map(|node| node.url.clone()).collect(),
-        swap_contract_address: request.swap_contract_address,
-        fallback_swap_contract: request.fallback_swap_contract,
-        swap_v2_contracts: request.swap_v2_contracts.as_ref().map(|contracts| SwapV2Contracts {
-            maker_swap_v2_contract: contracts.maker_swap_v2_contract,
-            taker_swap_v2_contract: contracts.taker_swap_v2_contract,
-        }),
-        nft_swap_v2_contract: request
-            .swap_v2_contracts
-            .as_ref()
-            .map(|contracts| contracts.nft_maker_swap_v2_contract),
+        swap_contract_address,
+        fallback_swap_contract,
+        swap_v2_contracts: swap_v2_contracts.as_ref().map(|(contracts, _)| *contracts),
+        nft_swap_v2_contract: swap_v2_contracts.as_ref().map(|(_, nft_contract)| *nft_contract),
         required_confirmations: request.required_confirmations,
         default_required_confirmations: coins::eth::V2_EVM_REQUIRED_CONFIRMATIONS,
         tx_history: request.tx_history(),
@@ -494,11 +668,27 @@ fn activation_params(
         gas_station_policy: request.gas_station_policy.unwrap_or_default(),
         swap_gas_fee_policy,
         swap_gas_fee_policy_source,
+        swap_evidence_node: request.swap_evidence_node.clone(),
     };
-    params
-        .validate_swap_contracts(platform_conf)
-        .mm_err(ActivationErr::from)?;
+    // The rule of the coin config, which a TRON platform without swaps does not follow: it has no use for a swap
+    // contract, so none is required and a given one is not checked. It is not bound either (`tron_swap_contracts`).
+    if !tron_without_swaps {
+        params
+            .validate_swap_contracts(platform_conf)
+            .mm_err(ActivationErr::from)?;
+    }
     Ok(params)
+}
+
+/// The GasFree provider binding is valid for a TRON platform only: an EVM platform refuses a request that carries
+/// `tron_gasless_provider` (CRD ch.63 §63.3.1, R1), before any key is read and any node is contacted.
+fn refuse_tron_gasless_provider(request: &EthWithTokensActivationRequest) -> Result<(), MmError<ActivationErr>> {
+    if request.tron_gasless_provider.is_some() {
+        return MmError::err(ActivationErr::InvalidPayload(
+            "tron_gasless_provider is valid for a TRON platform only".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// The unusable-on-this-build policies: the request names a signing policy this build cannot serve.
@@ -535,6 +725,11 @@ impl PlatformWithTokensActivationOps for EthCoin {
         protocol_conf: Self::PlatformProtocolInfo,
         _priv_key: &[u8],
     ) -> Result<Self, MmError<Self::ActivationError>> {
+        // A TRON platform has its own builder and its own key-policy rules (CRD ch.21 R21.10B.4).
+        if let EthProtocolInfo::Tron { network } = &protocol_conf {
+            return tron::enable_tron_platform_coin(&ctx, &ticker, &platform_conf, &activation_request, network).await;
+        }
+        refuse_tron_gasless_provider(&activation_request)?;
         let protocol = protocol_conf.coin_protocol(&ticker)?;
         let policy = activation_request.priv_key_policy();
         if let Some(error) = unsupported_policy_error(&policy) {
@@ -554,7 +749,7 @@ impl PlatformWithTokensActivationOps for EthCoin {
             None
         };
 
-        let params = activation_params(&ctx, &platform_conf, &activation_request)?;
+        let params = activation_params(&ctx, &platform_conf, &activation_request, PlatformFamily::Evm)?;
 
         // On WASM the rpc mode and the signing policy are both MetaMask or neither (CRD R35.1.4a).
         #[cfg(target_arch = "wasm32")]
@@ -583,6 +778,20 @@ impl PlatformWithTokensActivationOps for EthCoin {
         }
 
         let crypto_ctx = CryptoCtx::from_ctx(&ctx).mm_err(|e| ActivationErr::Internal(e.to_string()))?;
+        // `IguanaPrivKey` pins the single-address coin to the internal key under either login. The `_priv_key`
+        // argument is the passphrase-hash key, which is not the internal key under an HD login.
+        if matches!(policy, EthPrivKeyPolicy::IguanaPrivKey) {
+            return eth_coin_from_params_with_priv_key(
+                &ctx,
+                &ticker,
+                &platform_conf,
+                &params,
+                crypto_ctx.mm2_internal_privkey_slice(),
+                protocol,
+            )
+            .await
+            .mm_err(ActivationErr::from);
+        }
         match crypto_ctx.key_pair_policy() {
             KeyPairPolicy::Iguana => eth_coin_from_params_with_priv_key(
                 &ctx,
@@ -607,6 +816,22 @@ impl PlatformWithTokensActivationOps for EthCoin {
             .await
             .mm_err(ActivationErr::from),
         }
+    }
+
+    fn record_token(&self, token: &coins::MmCoinEnum) {
+        if let coins::MmCoinEnum::EthCoin(token) = token {
+            self.register_token_info(token);
+        }
+    }
+
+    fn forget_token_record(&self, ticker: &str) { self.remove_erc20_token_info(ticker); }
+
+    /// An inline `nft_req` activates the NFT chain of this platform (CRD ch.43 R43.1F.8).
+    fn requested_nft_ticker(&self, activation_request: &Self::ActivationRequest) -> Option<String> {
+        activation_request.nft_req.as_ref()?;
+        Chain::from_coin_ticker(self.ticker())
+            .ok()
+            .map(|chain| chain.nft_ticker().to_owned())
     }
 
     fn requested_token_tickers(activation_request: &Self::ActivationRequest) -> Vec<String> {
@@ -634,6 +859,7 @@ impl PlatformWithTokensActivationOps for EthCoin {
     where
         XPubExtractor: HDXPubExtractor + Sync,
     {
+        let single_host = coins::swap_evidence::single_host_relaxed(ctx, self.ticker());
         // The inline NFT activation comes before the chain reads (CRD R35.1.2 phases 6 and 7).
         let nfts_infos = match &activation_request.nft_req {
             Some(nft_req) => activate_inline_nft(self, ctx, nft_req).await?,
@@ -642,18 +868,26 @@ impl PlatformWithTokensActivationOps for EthCoin {
 
         // The docs document `Transport` for a chain-height read that gets no usable answer, which is explicit.
         // The reference release answers `Internal` there. Reloaded follows the docs (CRD ch.35 R35.1.6).
-        let current_block = self
-            .current_block()
-            .compat()
-            .await
-            .map_to_mm(ActivationErr::Transport)?;
+        //
+        // A TRON platform follows the reference: no node yielding the head block is `Internal` (CRD ch.21
+        // R21.10B.2).
+        let is_tron = self.is_tron_platform_coin();
+        let current_block = self.current_block().compat().await.map_to_mm(|e| {
+            if is_tron {
+                ActivationErr::Internal(e)
+            } else {
+                ActivationErr::Transport(e)
+            }
+        })?;
 
         match &self.derivation_method {
             coins::DerivationMethod::Iguana(_) => {
-                iguana_activation_result(self, activation_request, current_block, nfts_infos).await
+                iguana_activation_result(self, activation_request, current_block, nfts_infos, single_host).await
             },
             coins::DerivationMethod::HDWallet(hd_wallet) => {
-                let mut wallet_balance = self
+                // The platform's tokens of this request are on its record already, so the scan and the report take
+                // them into account (CRD ch.49 R49.36).
+                let wallet_balance = self
                     .enable_hd_wallet(
                         hd_wallet,
                         xpub_extractor,
@@ -665,20 +899,34 @@ impl PlatformWithTokensActivationOps for EthCoin {
                     )
                     .await
                     .mm_err(enable_balance_error)?;
-                self.add_erc20_balances_to_hd_report(&mut wallet_balance)
-                    .await
-                    .mm_err(balance_error)?;
                 Ok(EthWithTokensActivationResult::HD(HDEthWithTokensActivationResult {
                     current_block,
                     ticker: self.ticker().to_owned(),
                     wallet_balance: EnableCoinBalance::HD(wallet_balance),
                     nfts_infos,
+                    swap_evidence_single_host: single_host,
                 }))
             },
         }
     }
 
-    fn on_platform_registered(ctx: &MmArc, ticker: &str, activation_request: &Self::ActivationRequest) {
+    /// A TRON platform does not use this hook: its history needs no SQL store and also runs on the browser build,
+    /// so it is started in [`Self::on_platform_registered`] (CRD ch.21 §21.10C).
+    fn history_supported(&self) -> bool { !self.is_tron_platform_coin() }
+
+    fn on_platform_registered(
+        ctx: &MmArc,
+        ticker: &str,
+        activation_request: &Self::ActivationRequest,
+        reactivation: bool,
+    ) {
+        // The TRON history starts here, once the platform and its tokens are registered. It runs only for a TRX
+        // platform whose history is enabled: `tx_history` asked and a keyed TronGrid node configured. A
+        // re-activation of a passive platform starts none: the platform keeps the one it had (CRD ch.43
+        // D43.1F.5 (a)).
+        if starts_tron_history(activation_request.tx_history(), reactivation) {
+            coins::eth::tron::spawn_platform_history(ctx, ticker);
+        }
         if activation_request.nft_req.is_none() {
             return;
         }
@@ -696,7 +944,9 @@ impl PlatformWithTokensActivationOps for EthCoin {
     ) -> AbortHandle {
         let ticker = self.ticker().to_owned();
         let coin = self.clone();
-        let (fut, abort_handle) = abortable(async move { coin.process_eth_history_loop().await });
+        let (fut, abort_handle) = abortable(coins::coin_work::carry_current_scope(async move {
+            coin.process_eth_history_loop().await
+        }));
         spawn(async move {
             if fut.await.is_err() {
                 info!("eth history loop stopped for {}", ticker);
@@ -705,6 +955,11 @@ impl PlatformWithTokensActivationOps for EthCoin {
         abort_handle
     }
 }
+
+/// Whether the activation starts the TRON history process: when `tx_history` is asked and the platform is newly
+/// activated. The re-activation of a passive platform starts none; the platform keeps the one it had (CRD ch.43
+/// D43.1F.5 (a)).
+fn starts_tron_history(tx_history: bool, reactivation: bool) -> bool { tx_history && !reactivation }
 
 /// The inline NFT activation of the platform (CRD R35.1.4b): the same initial owned-inventory fetch as
 /// `enable_nft`, for the single address of the platform. The NFT pseudo-coin is marked active once the
@@ -738,9 +993,12 @@ async fn iguana_activation_result(
     activation_request: &EthWithTokensActivationRequest,
     current_block: u64,
     nfts_infos: HashMap<String, NftInfo>,
+    swap_evidence_single_host: bool,
 ) -> Result<EthWithTokensActivationResult, MmError<ActivationErr>> {
     let my_address = coin.my_address().map_to_mm(ActivationErr::Internal)?;
     let pubkey = coin.activation_public_key();
+    // The platform's and the tokens' block describe the same address (CRD ch.63 §63.3.3).
+    let gasfree_address = coin.enabled_address_gasfree().await;
 
     let (eth_balances, erc20_balances, tickers) = if activation_request.get_balances() {
         let eth_balance = coin.my_balance().compat().await.mm_err(balance_error)?;
@@ -756,6 +1014,7 @@ async fn iguana_activation_result(
     eth_addresses_infos.insert(my_address.clone(), EvmAddressInfo {
         derivation_method: DerivationMethod::Iguana,
         pubkey: pubkey.clone(),
+        gasfree_address: gasfree_address.clone(),
         balances: eth_balances,
         tickers: None,
     });
@@ -763,6 +1022,7 @@ async fn iguana_activation_result(
     erc20_addresses_infos.insert(my_address, EvmAddressInfo {
         derivation_method: DerivationMethod::Iguana,
         pubkey,
+        gasfree_address,
         balances: erc20_balances,
         tickers,
     });
@@ -772,6 +1032,7 @@ async fn iguana_activation_result(
             eth_addresses_infos,
             erc20_addresses_infos,
             nfts_infos,
+            swap_evidence_single_host,
         },
     ))
 }
@@ -834,6 +1095,20 @@ impl InitPlatformCoinWithTokensActivationOps for EthCoin {
         priv_key: &[u8],
         task_handle: &RpcTaskHandle<InitPlatformCoinWithTokensTask<Self>>,
     ) -> Result<Self, MmError<ActivationErr>> {
+        // A TRON platform never drives a device: its own key-policy checks (the Trezor policy among them) run
+        // before any device exchange, and every other policy builds as in the one-shot activator.
+        if matches!(protocol_conf, EthProtocolInfo::Tron { .. }) {
+            let _ = task_handle;
+            return <Self as PlatformWithTokensActivationOps>::enable_platform_coin(
+                ctx,
+                ticker,
+                coin_conf,
+                activation_request,
+                protocol_conf,
+                priv_key,
+            )
+            .await;
+        }
         // The Trezor policy sources the coin's address / account public key from the connected device,
         // driving the interaction through `task_handle` (R50.1 / R50.4). Every other policy is
         // non-interactive and builds the coin exactly as the one-shot activator (R48.6.1).
@@ -877,6 +1152,7 @@ async fn enable_eth_platform_coin_trezor(
     protocol_conf: EthProtocolInfo,
     task_handle: &RpcTaskHandle<InitPlatformCoinWithTokensTask<EthCoin>>,
 ) -> Result<EthCoin, MmError<ActivationErr>> {
+    refuse_tron_gasless_provider(&activation_request)?;
     let protocol = protocol_conf.coin_protocol(&ticker)?;
 
     // Signing-policy preparation: a device context and hardware support of the coin. Neither needs the device.
@@ -893,7 +1169,7 @@ async fn enable_eth_platform_coin_trezor(
         )));
     }
 
-    let params = activation_params(&ctx, &platform_conf, &activation_request)?;
+    let params = activation_params(&ctx, &platform_conf, &activation_request, PlatformFamily::Evm)?;
 
     let processor = eth_activation_trezor_connect_processor(task_handle);
     coins::eth::eth_coin_activate_with_trezor_hd(

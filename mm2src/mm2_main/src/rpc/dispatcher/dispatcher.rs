@@ -1,7 +1,10 @@
 use super::{DispatcherError, DispatcherResult, PUBLIC_METHODS};
 use crate::mm2::lp_native_dex::init_hw::{init_trezor, init_trezor_cancel, init_trezor_status, init_trezor_user_action};
-use crate::mm2::lp_ordermatch::{best_orders_rpc_v2, orderbook_rpc_v2, start_simple_market_maker_bot, start_swap_rpc,
-                                stop_simple_market_maker_bot};
+use crate::mm2::lp_ordermatch::{best_orders_rpc_v2, buy_core, cancel_all_orders_core, cancel_order_core,
+                                my_orders_core, order_status_core, orderbook_depth_core, orderbook_rpc_v2,
+                                orders_history_by_filter_core, sell_core, set_price_core,
+                                start_simple_market_maker_bot, start_swap_rpc, stop_simple_market_maker_bot,
+                                update_maker_order_core};
 #[cfg(target_arch = "wasm32")]
 use crate::mm2::rpc::connect_metamask::{connect_metamask_cancel, connect_metamask_init, connect_metamask_status};
 use crate::mm2::rpc::one_inch::{classic_swap_contract, classic_swap_create, classic_swap_liquidity_sources,
@@ -16,9 +19,15 @@ use crate::{mm2::lp_stats::{add_node_to_version_stat, remove_node_from_version_s
                             stop_version_stat_collection, update_version_stat_collection},
             mm2::lp_swap::swap_v2_rpcs::{active_swaps_rpc as active_swaps_rpc_v2,
                                          my_recent_swaps_rpc as my_recent_swaps_rpc_v2, my_swap_status_rpc},
-            mm2::lp_swap::{get_locked_amount_rpc, max_maker_vol, max_taker_vol_v2, min_trading_vol_v2,
-                           recreate_swap_data, trade_preimage_rpc},
-            mm2::rpc::lp_commands::{get_public_key, get_public_key_hash, peer_connection_healthcheck}};
+            mm2::lp_swap::{all_swaps_uuids_by_filter_core, ban_pubkey_core, coins_needed_for_kick_start_core,
+                           get_locked_amount_rpc, import_swaps_core, list_banned_pubkeys_core, max_maker_vol,
+                           max_taker_vol_v2, min_trading_vol_v2, recreate_swap_data, trade_preimage_rpc,
+                           unban_pubkeys_core},
+            mm2::rpc::lp_commands::{get_public_key, get_public_key_hash, peer_connection_healthcheck},
+            mm2::rpc::lp_commands_legacy::{disable_coin_core, get_directly_connected_peers_core,
+                                           get_gossip_mesh_core, get_gossip_peer_topics_core,
+                                           get_gossip_topic_peers_core, get_my_peer_id_core, get_relay_mesh_core,
+                                           metrics_core, my_balance_core, stop_core, version_core}};
 use coins::eth::fee_estimation::rpc::get_eth_estimated_fee_per_gas;
 use coins::eth::EthCoin;
 use coins::hd_wallet::get_new_address;
@@ -44,6 +53,8 @@ use coins::rpc_command::get_token_info::get_token_info;
 use coins::rpc_command::init_account_balance::{init_account_balance, init_account_balance_status};
 use coins::rpc_command::init_create_account::{init_create_new_account, init_create_new_account_cancel,
                                               init_create_new_account_status, init_create_new_account_user_action};
+use coins::rpc_command::init_get_new_address::{init_get_new_address, init_get_new_address_cancel,
+                                               init_get_new_address_status, init_get_new_address_user_action};
 use coins::rpc_command::init_scan_for_new_addresses::{init_scan_for_new_addresses, init_scan_for_new_addresses_status};
 use coins::rpc_command::init_withdraw::{init_withdraw, withdraw_cancel, withdraw_status, withdraw_user_action};
 use coins::rpc_command::swap_gas_fee_policy::{get_swap_gas_fee_policy, set_swap_gas_fee_policy};
@@ -55,14 +66,17 @@ use coins::utxo::qtum::QtumCoin;
 use coins::utxo::slp::SlpToken;
 use coins::utxo::utxo_standard::UtxoStandardCoin;
 use coins::z_coin::ZCoin;
-use coins::{add_delegation, claim_staking_rewards, delegations_info, get_raw_transaction, get_staking_infos,
-            ongoing_undelegations_info, remove_delegation, sign_message, sign_raw_transaction, validators_info,
-            verify_message, withdraw};
+use coins::{add_delegation, claim_staking_rewards, convert_address_core, convert_utxo_address_core, delegations_info,
+            get_raw_transaction, get_staking_infos, kmd_rewards_info_core, ongoing_undelegations_info,
+            remove_delegation, send_raw_transaction_core, set_required_confirmations_core,
+            set_requires_notarization_core, sign_message, sign_raw_transaction, validate_address_core,
+            validators_info, verify_message, withdraw};
 use coins_activation::{cancel_init_platform_coin_with_tokens, cancel_init_token, enable_evm_token,
-                       init_platform_coin_with_tokens, init_platform_coin_with_tokens_status,
-                       init_platform_coin_with_tokens_user_action, init_token, init_token_status,
-                       init_token_user_action};
+                       evm_swap_contract_members_strict, init_platform_coin_with_tokens,
+                       init_platform_coin_with_tokens_status, init_platform_coin_with_tokens_user_action, init_token,
+                       init_token_status, init_token_user_action};
 use coins_activation::{cancel_init_standalone_coin, cancel_l2_activation, enable_l2, enable_platform_coin_with_tokens,
+                       enable_solana_token, enable_solana_with_assets, enable_solana_with_tokens, enable_spl,
                        enable_tendermint_token, enable_token, init_l2, init_l2_status, init_l2_user_action,
                        init_standalone_coin, init_standalone_coin_status, init_standalone_coin_user_action};
 use common::log::{debug, warn};
@@ -83,7 +97,6 @@ cfg_native! {
     use coins::lightning::{add_trusted_node, close_channel, connect_to_lightning_node, generate_invoice, get_channel_details,
         get_claimable_balances, get_payment_details, list_closed_channels_by_filter, list_open_channels_by_filter, list_payments_by_filter, list_trusted_nodes, open_channel,
         remove_trusted_node, send_payment, update_channel, LightningCoin};
-    use coins_activation::{enable_solana_with_tokens, enable_spl};
     use coins::my_tx_history_v2::z_coin_tx_history_rpc;
     use crate::mm2::lp_wallet::{change_mnemonic_password_rpc, create_wallet_rpc, delete_wallet_rpc, get_mnemonic_rpc, get_wallet_names_rpc};
     use crate::mm2::rpc::trezor::trezor_connection_status_rpc;
@@ -231,17 +244,34 @@ async fn dispatcher_v2(request: MmRpcRequest, ctx: MmArc) -> DispatcherResult<Re
         "active_swaps" => handle_mmrpc(ctx, request, active_swaps_rpc_v2).await,
         "add_delegation" => handle_mmrpc(ctx, request, add_delegation).await,
         "add_node_to_version_stat" => handle_mmrpc(ctx, request, add_node_to_version_stat).await,
+        "all_swaps_uuids_by_filter" => handle_mmrpc(ctx, request, all_swaps_uuids_by_filter_core).await,
         "approve_token" => handle_mmrpc(ctx, request, approve_token).await,
+        "ban_pubkey" => handle_mmrpc(ctx, request, ban_pubkey_core).await,
         "best_orders" => handle_mmrpc(ctx, request, best_orders_rpc_v2).await,
+        "buy" => handle_mmrpc(ctx, request, buy_core).await,
+        "cancel_all_orders" => handle_mmrpc(ctx, request, cancel_all_orders_core).await,
+        "cancel_order" => handle_mmrpc(ctx, request, cancel_order_core).await,
+        "coins_needed_for_kick_start" => handle_mmrpc(ctx, request, coins_needed_for_kick_start_core).await,
         "consolidate_utxos" => handle_mmrpc(ctx, request, consolidate_utxos_rpc).await,
+        "convert_utxo_address" => handle_mmrpc(ctx, request, convert_utxo_address_core).await,
+        "convertaddress" => handle_mmrpc(ctx, request, convert_address_core).await,
+        "disable_coin" => handle_mmrpc(ctx, request, disable_coin_core).await,
         "electrum_servers" => handle_mmrpc(ctx, request, electrum_servers_rpc).await,
         "enable_bch_with_tokens" => handle_mmrpc(ctx, request, enable_platform_coin_with_tokens::<BchCoin>).await,
         // `enable_erc20` and its alias `enable_nft` share one single-token handler (CRD ch. 35 R35.2.4).
         "enable_erc20" => handle_mmrpc(ctx, request, enable_evm_token).await,
-        "enable_eth_with_tokens" => handle_mmrpc(ctx, request, enable_platform_coin_with_tokens::<EthCoin>).await,
+        "enable_eth_with_tokens" => {
+            evm_swap_contract_members_strict(&ctx, &request.params)?;
+            handle_mmrpc(ctx, request, enable_platform_coin_with_tokens::<EthCoin>).await
+        },
         "enable_nft" => handle_mmrpc(ctx, request, enable_evm_token).await,
         "enable_sia" => handle_mmrpc(ctx, request, init_standalone_coin::<SiaCoin>).await,
         "enable_slp" => handle_mmrpc(ctx, request, enable_token::<SlpToken>).await,
+        // Solana (CRD ch.40 R40.1.1): the primary pair and the compatibility pair, on every target.
+        "enable_solana_with_tokens" => handle_mmrpc(ctx, request, enable_solana_with_tokens).await,
+        "experimental::enable_solana_with_assets" => handle_mmrpc(ctx, request, enable_solana_with_assets).await,
+        "experimental::enable_solana_token" => handle_mmrpc(ctx, request, enable_solana_token).await,
+        "enable_spl" => handle_mmrpc(ctx, request, enable_spl).await,
         "enable_tendermint_token" => handle_mmrpc(ctx, request, enable_tendermint_token).await,
         "enable_tendermint_with_assets" => {
             handle_mmrpc(ctx, request, enable_platform_coin_with_tokens::<TendermintCoin>).await
@@ -250,11 +280,17 @@ async fn dispatcher_v2(request: MmRpcRequest, ctx: MmArc) -> DispatcherResult<Re
         "get_current_mtp" => handle_mmrpc(ctx, request, get_current_mtp_rpc).await,
         "get_enabled_coins" => handle_mmrpc(ctx, request, get_enabled_coins_rpc).await,
         "get_eth_estimated_fee_per_gas" => handle_mmrpc(ctx, request, get_eth_estimated_fee_per_gas).await,
+        "get_gossip_mesh" => handle_mmrpc(ctx, request, get_gossip_mesh_core).await,
+        "get_gossip_peer_topics" => handle_mmrpc(ctx, request, get_gossip_peer_topics_core).await,
+        "get_gossip_topic_peers" => handle_mmrpc(ctx, request, get_gossip_topic_peers_core).await,
+        "get_directly_connected_peers" => handle_mmrpc(ctx, request, get_directly_connected_peers_core).await,
         "get_my_address" => handle_mmrpc(ctx, request, get_my_address_rpc).await,
+        "get_my_peer_id" => handle_mmrpc(ctx, request, get_my_peer_id_core).await,
         "get_new_address" => handle_mmrpc(ctx, request, get_new_address).await,
         "get_private_keys" => handle_mmrpc(ctx, request, get_private_keys).await,
         "get_public_key" => handle_mmrpc(ctx, request, get_public_key).await,
         "get_public_key_hash" => handle_mmrpc(ctx, request, get_public_key_hash).await,
+        "get_relay_mesh" => handle_mmrpc(ctx, request, get_relay_mesh_core).await,
         "get_raw_transaction" => handle_mmrpc(ctx, request, get_raw_transaction).await,
         "get_shared_db_id" => handle_mmrpc(ctx, request, get_shared_db_id).await,
         "get_staking_infos" => handle_mmrpc(ctx, request, get_staking_infos).await,
@@ -263,6 +299,7 @@ async fn dispatcher_v2(request: MmRpcRequest, ctx: MmArc) -> DispatcherResult<Re
         "get_token_info" => handle_mmrpc(ctx, request, get_token_info).await,
         "sign_raw_transaction" => handle_mmrpc(ctx, request, sign_raw_transaction).await,
         "get_locked_amount" => handle_mmrpc(ctx, request, get_locked_amount_rpc).await,
+        "import_swaps" => handle_mmrpc(ctx, request, import_swaps_core).await,
         "init_account_balance" => handle_mmrpc(ctx, request, init_account_balance).await,
         "init_account_balance_status" => handle_mmrpc(ctx, request, init_account_balance_status).await,
         "init_create_new_account" => handle_mmrpc(ctx, request, init_create_new_account).await,
@@ -285,28 +322,46 @@ async fn dispatcher_v2(request: MmRpcRequest, ctx: MmArc) -> DispatcherResult<Re
             handle_mmrpc(ctx, request, init_standalone_coin_user_action::<UtxoStandardCoin>).await
         },
         "init_withdraw" => handle_mmrpc(ctx, request, init_withdraw).await,
+        "list_banned_pubkeys" => handle_mmrpc(ctx, request, list_banned_pubkeys_core).await,
+        "kmd_rewards_info" => handle_mmrpc(ctx, request, kmd_rewards_info_core).await,
         "max_taker_vol" => handle_mmrpc(ctx, request, max_taker_vol_v2).await,
         "max_maker_vol" => handle_mmrpc(ctx, request, max_maker_vol).await,
+        "my_balance" => handle_mmrpc(ctx, request, my_balance_core).await,
+        "my_orders" => handle_mmrpc(ctx, request, my_orders_core).await,
         "my_recent_swaps" => handle_mmrpc(ctx, request, my_recent_swaps_rpc_v2).await,
         "my_swap_status" => handle_mmrpc(ctx, request, my_swap_status_rpc).await,
+        "metrics" => handle_mmrpc(ctx, request, metrics_core).await,
         "min_trading_vol" => handle_mmrpc(ctx, request, min_trading_vol_v2).await,
         "my_tx_history" => handle_mmrpc(ctx, request, my_tx_history_v2_rpc).await,
+        "order_status" => handle_mmrpc(ctx, request, order_status_core).await,
         "orderbook" => handle_mmrpc(ctx, request, orderbook_rpc_v2).await,
+        "orderbook_depth" => handle_mmrpc(ctx, request, orderbook_depth_core).await,
+        "orders_history_by_filter" => handle_mmrpc(ctx, request, orders_history_by_filter_core).await,
         "peer_connection_healthcheck" => handle_mmrpc(ctx, request, peer_connection_healthcheck).await,
         "recreate_swap_data" => handle_mmrpc(ctx, request, recreate_swap_data).await,
         "remove_delegation" => handle_mmrpc(ctx, request, remove_delegation).await,
         "remove_node_from_version_stat" => handle_mmrpc(ctx, request, remove_node_from_version_stat).await,
+        "sell" => handle_mmrpc(ctx, request, sell_core).await,
         "send_asked_data" => handle_mmrpc(ctx, request, send_asked_data).await,
+        "send_raw_transaction" => handle_mmrpc(ctx, request, send_raw_transaction_core).await,
+        "set_required_confirmations" => handle_mmrpc(ctx, request, set_required_confirmations_core).await,
+        "set_requires_notarization" => handle_mmrpc(ctx, request, set_requires_notarization_core).await,
         "set_swap_gas_fee_policy" => handle_mmrpc(ctx, request, set_swap_gas_fee_policy).await,
+        "setprice" => handle_mmrpc(ctx, request, set_price_core).await,
         "sign_message" => handle_mmrpc(ctx, request, sign_message).await,
+        "stop" => handle_mmrpc(ctx, request, stop_core).await,
         "start_simple_market_maker_bot" => handle_mmrpc(ctx, request, start_simple_market_maker_bot).await,
         "start_version_stat_collection" => handle_mmrpc(ctx, request, start_version_stat_collection).await,
         "stop_simple_market_maker_bot" => handle_mmrpc(ctx, request, stop_simple_market_maker_bot).await,
         "stop_version_stat_collection" => handle_mmrpc(ctx, request, stop_version_stat_collection).await,
         "start_swap" => handle_mmrpc(ctx, request, start_swap_rpc).await,
         "trade_preimage" => handle_mmrpc(ctx, request, trade_preimage_rpc).await,
+        "unban_pubkeys" => handle_mmrpc(ctx, request, unban_pubkeys_core).await,
+        "update_maker_order" => handle_mmrpc(ctx, request, update_maker_order_core).await,
         "update_version_stat_collection" => handle_mmrpc(ctx, request, update_version_stat_collection).await,
+        "validateaddress" => handle_mmrpc(ctx, request, validate_address_core).await,
         "verify_message" => handle_mmrpc(ctx, request, verify_message).await,
+        "version" => handle_mmrpc(ctx, request, version_core).await,
         "wc_delete_session" => handle_mmrpc(ctx, request, wc_delete_session).await,
         "wc_get_session" => handle_mmrpc(ctx, request, wc_get_session).await,
         "wc_get_sessions" => handle_mmrpc(ctx, request, wc_get_sessions).await,
@@ -346,8 +401,6 @@ async fn dispatcher_v2(request: MmRpcRequest, ctx: MmArc) -> DispatcherResult<Re
             "list_payments_by_filter" => handle_mmrpc(ctx, request, list_payments_by_filter).await,
             "open_channel" => handle_mmrpc(ctx, request, open_channel).await,
             "send_payment" => handle_mmrpc(ctx, request, send_payment).await,
-            "enable_solana_with_tokens" => handle_mmrpc(ctx, request, enable_solana_with_tokens).await,
-            "enable_spl" => handle_mmrpc(ctx, request, enable_spl).await,
             "trezor_connection_status" => handle_mmrpc(ctx, request, trezor_connection_status_rpc).await,
             _ => {
                 warn!("No such v2 RPC method: '{}'", native_only_methods);
@@ -482,7 +535,10 @@ async fn task_dispatcher(request: MmRpcRequest, ctx: MmArc, task_method: &str) -
         // Mirrors `enable_eth_with_tokens`' params and result; cross-platform
         // (the platform-coin task framework wraps the one-shot activation, which
         // the `rpc_task` `?Send`-on-wasm relaxation makes spawnable on wasm too).
-        "enable_eth::init" => handle_mmrpc(ctx, request, init_platform_coin_with_tokens::<EthCoin>).await,
+        "enable_eth::init" => {
+            evm_swap_contract_members_strict(&ctx, &request.params)?;
+            handle_mmrpc(ctx, request, init_platform_coin_with_tokens::<EthCoin>).await
+        },
         "enable_eth::status" => handle_mmrpc(ctx, request, init_platform_coin_with_tokens_status::<EthCoin>).await,
         "enable_eth::user_action" => {
             handle_mmrpc(ctx, request, init_platform_coin_with_tokens_user_action::<EthCoin>).await
@@ -521,6 +577,10 @@ async fn task_dispatcher(request: MmRpcRequest, ctx: MmArc, task_method: &str) -
         "create_new_account::status" => handle_mmrpc(ctx, request, init_create_new_account_status).await,
         "create_new_account::user_action" => handle_mmrpc(ctx, request, init_create_new_account_user_action).await,
         "create_new_account::cancel" => handle_mmrpc(ctx, request, init_create_new_account_cancel).await,
+        "get_new_address::init" => handle_mmrpc(ctx, request, init_get_new_address).await,
+        "get_new_address::status" => handle_mmrpc(ctx, request, init_get_new_address_status).await,
+        "get_new_address::user_action" => handle_mmrpc(ctx, request, init_get_new_address_user_action).await,
+        "get_new_address::cancel" => handle_mmrpc(ctx, request, init_get_new_address_cancel).await,
         "scan_for_new_addresses::init" => handle_mmrpc(ctx, request, init_scan_for_new_addresses).await,
         "scan_for_new_addresses::status" => handle_mmrpc(ctx, request, init_scan_for_new_addresses_status).await,
         "withdraw::init" => handle_mmrpc(ctx, request, init_withdraw).await,
@@ -747,6 +807,26 @@ mod tests {
             ));
             // A string-form policy.
             assert_invalid_request(evm_request_failure(method, with("priv_key_policy", json!("Trezor"))));
+            // A TRON form of a swap contract on a platform that is not a TRON one fails request decoding, as it
+            // always did (the request decoder itself also accepts the TRON forms, for a TRON platform).
+            for form in [
+                "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t",
+                "41a614f803b6fd780986a42c78ec9c7f77e6ded13c",
+            ] {
+                assert_invalid_request(evm_request_failure(method, with("swap_contract_address", json!(form))));
+                assert_invalid_request(evm_request_failure(method, with("fallback_swap_contract", json!(form))));
+                assert_invalid_request(evm_request_failure(
+                    method,
+                    with(
+                        "swap_v2_contracts",
+                        json!({
+                            "maker_swap_v2_contract": form,
+                            "taker_swap_v2_contract": form,
+                            "nft_maker_swap_v2_contract": form,
+                        }),
+                    ),
+                ));
+            }
             // Absent token requests.
             let mut absent = valid.clone();
             absent.as_object_mut().unwrap().remove("erc20_tokens_requests");
@@ -755,6 +835,26 @@ mod tests {
         for method in ["enable_erc20", "enable_nft", "task::enable_erc20::init"] {
             // `activation_params` is required.
             assert_invalid_request(evm_request_failure(method, json!({ "ticker": "USDT-ERC20" })));
+        }
+    }
+
+    /// CRD ch. 36 §36.7, status note of 2026-11-15: a `priv_key_policy` other than the three known values, such as
+    /// the WalletConnect form or an unknown name, fails request parsing (`InvalidRequest`, string, 400) before the
+    /// activation starts, so nothing is registered and no node is contacted.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn tendermint_activation_unknown_priv_key_policy_is_invalid_request() {
+        let valid = json!({
+            "ticker": "ATOM",
+            "nodes": [{ "url": "http://127.0.0.1:1" }],
+            "tokens_params": [],
+        });
+        for method in ["enable_tendermint_with_assets", "task::enable_tendermint::init"] {
+            for policy in [json!({ "type": "WalletConnect", "data": "x" }), json!("Metamask")] {
+                let mut params = valid.clone();
+                params["priv_key_policy"] = policy;
+                assert_invalid_request(evm_request_failure(method, params));
+            }
         }
     }
 
@@ -794,13 +894,13 @@ mod tests {
         }
     }
 
-    /// Solana is postponed for this beta: `enable_solana_with_tokens` and `enable_spl` refuse a well-formed
-    /// request with the "not available in this build" text and register nothing (the switch is
-    /// `coins::SOLANA_ACTIVATION_AVAILABLE`).
+    /// The four Solana activation methods reach the real activation (CRD ch.40 D40.4): none of them answers the
+    /// "not available in this build" refusal of the switched-off beta. Offline, with a node that refuses
+    /// connections, each fails with its own typed error and registers nothing.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn solana_activation_routes_refuse_while_solana_is_switched_off() {
-        use coins::{lp_coinfind, SOLANA_NOT_AVAILABLE};
+    fn solana_activation_routes_reach_the_activation() {
+        use coins::lp_coinfind;
 
         let ctx = MmCtxBuilder::default()
             .with_conf(json!({ "coins": [
@@ -809,43 +909,190 @@ mod tests {
                     "platform": "SOL",
                     "token_contract_address": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
                     "decimals": 6 } } },
+                { "coin": "SOL-REF", "mm2": 1, "protocol": { "type": "SOLANA", "protocol_data": {} } },
+                { "coin": "USDC-SOL-REF", "mm2": 1, "protocol": { "type": "SOLANATOKEN", "protocol_data": {
+                    "platform": "SOL-REF",
+                    "decimals": 6,
+                    "mint_address": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+                    "program_id": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA" } } },
             ] }))
             .into_mm_arc();
+        crypto::CryptoCtx::init_with_iguana_passphrase(ctx.clone(), "solana activation route test passphrase").unwrap();
 
-        let (status, body) = answer_of(
-            &ctx,
-            "enable_solana_with_tokens",
-            json!({
-                "ticker": "SOL",
-                "confirmation_commitment": "finalized",
-                "client_url": "http://127.0.0.1:1",
-                "tx_history": false,
-                "spl_tokens_requests": [{ "ticker": "USDC-SOL" }],
-            }),
-        );
-        assert_eq!(status, http::StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(body["mmrpc"], "2.0");
-        assert_eq!(body["id"], 7);
-        assert_eq!(body["error_type"], "PlatformCoinCreationError", "{body}");
-        assert_eq!(body["error_data"]["ticker"], "SOL");
-        assert_eq!(body["error_data"]["error"], SOLANA_NOT_AVAILABLE);
-        assert!(body["error"].as_str().unwrap().contains(SOLANA_NOT_AVAILABLE), "{body}");
+        let answers = [
+            answer_of(
+                &ctx,
+                "enable_solana_with_tokens",
+                json!({
+                    "ticker": "SOL",
+                    "confirmation_commitment": "finalized",
+                    "client_url": "http://127.0.0.1:1",
+                    "tx_history": false,
+                    "spl_tokens_requests": [{ "ticker": "USDC-SOL" }],
+                }),
+            ),
+            answer_of(
+                &ctx,
+                "enable_spl",
+                json!({ "ticker": "USDC-SOL", "activation_params": {} }),
+            ),
+            answer_of(
+                &ctx,
+                "experimental::enable_solana_with_assets",
+                json!({
+                    "ticker": "SOL-REF",
+                    "nodes": [{ "url": "http://127.0.0.1:1" }],
+                    "tokens_params": [{ "ticker": "USDC-SOL-REF" }],
+                    "tx_history": true,
+                }),
+            ),
+            answer_of(
+                &ctx,
+                "experimental::enable_solana_token",
+                json!({ "ticker": "USDC-SOL-REF", "activation_params": {} }),
+            ),
+        ];
+        // The platform methods read the mint account first and meet the refused connection (`Transport`, HTTP 502);
+        // the token methods find no active platform (`PlatformCoinIsNotActivated`, HTTP 400).
+        let expected = [
+            (http::StatusCode::BAD_GATEWAY, "Transport"),
+            (http::StatusCode::BAD_REQUEST, "PlatformCoinIsNotActivated"),
+            (http::StatusCode::BAD_GATEWAY, "Transport"),
+            (http::StatusCode::BAD_REQUEST, "PlatformCoinIsNotActivated"),
+        ];
+        for ((status, body), (expected_status, expected_type)) in answers.iter().zip(expected) {
+            assert_eq!(*status, expected_status, "{body}");
+            assert_eq!(body["error_type"], expected_type, "{body}");
+            assert!(
+                !body.to_string().contains("not available in this build"),
+                "a Solana method answers the switched-off refusal: {body}"
+            );
+        }
 
-        let (status, body) = answer_of(
-            &ctx,
-            "enable_spl",
-            json!({ "ticker": "USDC-SOL", "activation_params": {} }),
-        );
-        assert_eq!(status, http::StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(body["error_type"], "Internal", "{body}");
-        assert_eq!(body["error_data"], SOLANA_NOT_AVAILABLE);
-        assert!(body["error"].as_str().unwrap().contains(SOLANA_NOT_AVAILABLE), "{body}");
-
-        for ticker in ["SOL", "USDC-SOL"] {
+        for ticker in ["SOL", "USDC-SOL", "SOL-REF", "USDC-SOL-REF"] {
             assert!(
                 block_on(lp_coinfind(&ctx, ticker)).unwrap().is_none(),
                 "{ticker} registered"
             );
+        }
+    }
+
+    /// T40.1 and D40.4 on WASM (browser tests, `wasm-pack test --firefox --headless mm2src/mm2_main`): the four
+    /// Solana activation methods are routed on the WASM target as on native, and none answers the "not available
+    /// in this build" refusal of the switched-off beta or `NoSuchMethod`; each fails with a typed error of its own
+    /// and registers nothing.
+    #[cfg(target_arch = "wasm32")]
+    mod solana_wasm_tests {
+        use super::*;
+        use coins::lp_coinfind;
+        use wasm_bindgen_test::*;
+
+        wasm_bindgen_test_configure!(run_in_browser);
+
+        const MINT: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+
+        async fn answer_of(
+            ctx: &MmArc,
+            method: &str,
+            params: serde_json::Value,
+        ) -> (http::StatusCode, serde_json::Value) {
+            let request = MmRpcRequest {
+                mmrpc: MmRpcVersion::V2,
+                userpass: None,
+                method: method.to_owned(),
+                params,
+                id: Some(7),
+            };
+            match dispatcher_v2(request, ctx.clone()).await {
+                Ok(response) => match serde_json::from_slice(response.body()) {
+                    Ok(body) => (response.status(), body),
+                    Err(_) => panic!("`{}` answered a body that is not JSON", method),
+                },
+                Err(_) => panic!("`{}` must reach its handler", method),
+            }
+        }
+
+        fn solana_ctx() -> MmArc {
+            let ctx = MmCtxBuilder::default()
+                .with_conf(json!({ "coins": [
+                    { "coin": "SOL", "mm2": 1, "protocol": { "type": "SOLANA" } },
+                    { "coin": "USDC-SOL", "mm2": 1, "protocol": { "type": "SPLTOKEN", "protocol_data": {
+                        "platform": "SOL", "token_contract_address": MINT, "decimals": 6 } } },
+                    { "coin": "SOL-REF", "mm2": 1, "protocol": { "type": "SOLANA", "protocol_data": {} } },
+                    { "coin": "USDC-SOL-REF", "mm2": 1, "protocol": { "type": "SOLANATOKEN", "protocol_data": {
+                        "platform": "SOL-REF",
+                        "decimals": 6,
+                        "mint_address": MINT,
+                        "program_id": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA" } } },
+                ] }))
+                .into_mm_arc();
+            crypto::CryptoCtx::init_with_iguana_passphrase(ctx.clone(), "solana activation route test passphrase")
+                .unwrap();
+            ctx
+        }
+
+        fn assert_reaches_activation(status: http::StatusCode, body: &serde_json::Value, expected_type: &str) {
+            assert!(status.is_client_error() || status.is_server_error(), "{body}");
+            assert_eq!(body["error_type"], expected_type, "{body}");
+            assert!(
+                !body.to_string().contains("not available in this build"),
+                "a Solana method answers the switched-off refusal: {body}"
+            );
+        }
+
+        #[wasm_bindgen_test]
+        async fn solana_activation_routes_reach_the_activation_on_wasm() {
+            let ctx = solana_ctx();
+
+            let (status, body) = answer_of(
+                &ctx,
+                "enable_solana_with_tokens",
+                json!({
+                    "ticker": "SOL",
+                    "confirmation_commitment": "finalized",
+                    "client_url": "http://127.0.0.1:1",
+                    "tx_history": false,
+                    "spl_tokens_requests": [{ "ticker": "USDC-SOL" }],
+                }),
+            )
+            .await;
+            assert_reaches_activation(status, &body, "Transport");
+
+            let (status, body) = answer_of(
+                &ctx,
+                "enable_spl",
+                json!({ "ticker": "USDC-SOL", "activation_params": {} }),
+            )
+            .await;
+            assert_reaches_activation(status, &body, "PlatformCoinIsNotActivated");
+
+            let (status, body) = answer_of(
+                &ctx,
+                "experimental::enable_solana_with_assets",
+                json!({
+                    "ticker": "SOL-REF",
+                    "nodes": [{ "url": "http://127.0.0.1:1" }],
+                    "tokens_params": [{ "ticker": "USDC-SOL-REF" }],
+                    "tx_history": true,
+                }),
+            )
+            .await;
+            assert_reaches_activation(status, &body, "Transport");
+
+            let (status, body) = answer_of(
+                &ctx,
+                "experimental::enable_solana_token",
+                json!({ "ticker": "USDC-SOL-REF", "activation_params": {} }),
+            )
+            .await;
+            assert_reaches_activation(status, &body, "PlatformCoinIsNotActivated");
+
+            for ticker in ["SOL", "USDC-SOL", "SOL-REF", "USDC-SOL-REF"] {
+                assert!(
+                    matches!(lp_coinfind(&ctx, ticker).await, Ok(None)),
+                    "an unactivated coin is registered"
+                );
+            }
         }
     }
 

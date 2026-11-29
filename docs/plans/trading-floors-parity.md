@@ -82,6 +82,17 @@
 > 2026-11-10, and the TRON work stops at the wallet path (PR #333) with TRON
 > activation still off; all three constants stay `false` in 0.4.0-beta.1.
 
+> **Status (2026-11-20).** TRON can be activated again, as a wallet-only coin
+> family (`TRON_ACTIVATION_AVAILABLE` is `true`; `TRON_SWAPS_AVAILABLE` is
+> `false`), so it still takes part in no trade (CRD ch.21 D6 and its status
+> note).
+
+> **Status (2026-11-22).** Solana can be activated again, as a wallet-only
+> coin family (`SOLANA_ACTIVATION_AVAILABLE` is removed, PR #475), so it
+> still takes part in no trade: every order and swap entry point refuses a
+> Solana coin or SPL token with the untradable-pair refusal (CRD ch.60
+> R60.6.5; ch.40 D40.4 and its status note). Item 6 and row P1 are unchanged.
+
 ## Work packages and merge order
 
 | # | Branch / PR | Content | Depends on |

@@ -1,8 +1,13 @@
 use super::check_balance::{check_base_coin_balance_for_swap, check_my_coin_balance_for_swap, CheckBalanceError,
                            CheckBalanceResult};
+use super::evidence_wait::{clock_secs, maker_refund_cap_text, maker_refund_gate_cap_text, non_final_retry_text,
+                           retry_while_undetermined, undetermined_refund_deadline, with_fix_hint, Read, WaitLog};
 use super::pubkey_banning::ban_pubkey_on_failed_swap;
+use super::resumed_payment::{ask_already_sent_resumed, failed_send_undetermined_at_cap_text,
+                             not_sent_after_bound_text, undetermined_at_cap_text, PaymentQuestion,
+                             ResumedPaymentAnswer, ResumedPaymentPacing, RESUMED_PAYMENT_PACING};
 use super::stale_tip_watch::{sleep_observing_tip, StaleTipWatch};
-use super::swap_lock::{SwapLock, SwapLockOps};
+use super::swap_lock::{hand_over_if_lost, run_while_lock_held, LockOutcome, SwapLock, SwapLockOps};
 use super::trade_preimage::{TradePreimageRequest, TradePreimageRpcError, TradePreimageRpcResult};
 use super::{already_sent_check_pubkey, check_held_htlc_key, derive_htlc_pubkeys, recover_within, recovery_key_pairs,
             resolve_recovery_htlc_key, restored_htlc_key_pair, select_secret_hash_algo, start_htlc_key_pair,
@@ -20,8 +25,9 @@ use crate::mm2::lp_ordermatch::{check_pre_trade_spend_safety, raised_default_for
                                 MakerOrderBuilder, OrderConfirmationsSettings};
 use crate::mm2::lp_swap::{broadcast_p2p_tx_msg, retried_refund_rejection, tx_helper_topic, NON_FINAL_REFUND_RETRY_SECS};
 use crate::mm2::MM_VERSION;
+use coins::swap_evidence::is_undetermined;
 use coins::{CanRefundHtlc, DexFee, FeeApproxStage, FoundSwapTxSpend, MmCoinEnum, PaymentInstructions, TradeFee,
-            TradePreimageValue, TransactionEnum, ValidateFeeArgs, ValidatePaymentInput};
+            TradePreimageValue, TransactionEnum, TransactionErr, ValidateFeeArgs, ValidatePaymentInput};
 use common::log::{debug, error, info, warn};
 use common::mm_number::{BigDecimal, MmNumber};
 use common::{bits256, executor::Timer, now_ms};
@@ -131,7 +137,7 @@ impl TakerNegotiationData {
 
 /// The swap-unique input of the maker's derived HTLC key (CRD ch.39 R39.5.7): the secret-hash bytes as saved,
 /// or for a swap that predates that member the hash of the saved secret under the default algorithm.
-fn maker_htlc_key_input(data: &MakerSwapData) -> Vec<u8> {
+pub(crate) fn maker_htlc_key_input(data: &MakerSwapData) -> Vec<u8> {
     data.secret_hash
         .clone()
         .map(|h| h.0)
@@ -147,8 +153,8 @@ pub struct MakerSwapData {
     // Variable-length, not H160Json: CRD ch.51 R71/R72 selects a 32-byte
     // secret_hash algorithm whenever the maker or taker coin's own payment
     // construction commits to a native 32-byte hash (Sia, Lightning, a
-    // Tendermint-family coin) -- a fixed-20-byte field here would silently
-    // truncate that value, corrupting the swap.
+    // Tendermint-family coin, TRX or TRC20) -- a fixed-20-byte field here
+    // would silently truncate that value, corrupting the swap.
     pub secret_hash: Option<BytesJson>,
     pub my_persistent_pub: H264Json,
     pub lock_duration: u64,
@@ -276,6 +282,10 @@ pub struct MakerSwap {
     /// its saved log. Set only by `run_maker_swap`; a swap restored by any other path stays `false` and
     /// asks every question (CRD ch.39 R39.11.27).
     started_in_this_process: AtomicBool,
+    /// Whether this run restored the swap from its saved log with the payment step as its next step. Set only
+    /// by the kick-start in `run_maker_swap`; such a swap may have sent its payment before the stop (CRD ch.39
+    /// §39.11.5A).
+    resumed_at_payment_step: AtomicBool,
 }
 
 impl MakerSwap {
@@ -444,6 +454,7 @@ impl MakerSwap {
             payment_locktime,
             p2p_privkey,
             started_in_this_process: AtomicBool::new(false),
+            resumed_at_payment_step: AtomicBool::new(false),
             mutable: RwLock::new(MakerSwapMut {
                 data: MakerSwapData::default(),
                 other_maker_coin_htlc_pub: H264::default(),
@@ -584,8 +595,9 @@ impl MakerSwap {
 
         // ch.51 R71/R72: 32-byte SHA-256 instead of the 20-byte default
         // whenever either coin's own payment construction commits to a
-        // native 32-byte hash (Sia, Lightning, a Tendermint-family coin) --
-        // computed once here and persisted in `secret_hash` below, rather
+        // native 32-byte hash (Sia, Lightning, a Tendermint-family coin,
+        // TRX or TRC20) -- computed once here and persisted in
+        // `secret_hash` below, rather
         // than re-derived from `secret` at each later use, so every
         // reference to this swap's secret hash agrees for its whole life.
         let secret_hash_algo = select_secret_hash_algo(&self.maker_coin, &self.taker_coin);
@@ -897,6 +909,89 @@ impl MakerSwap {
     }
 
     async fn maker_payment(&self) -> Result<(Option<MakerSwapCommand>, Vec<MakerSwapEvent>), String> {
+        self.maker_payment_paced(RESUMED_PAYMENT_PACING).await
+    }
+
+    /// One run of the already-sent question for the maker payment (CRD ch.39 R39.11.18).
+    async fn ask_maker_payment_sent(&self, secret_hash: &[u8]) -> Result<Option<TransactionEnum>, String> {
+        let transaction_f = self
+            .maker_coin
+            .check_if_my_payment_sent_for_amount(
+                self.r().data.maker_payment_lock as u32,
+                &*self.r().my_maker_coin_htlc_pub,
+                &*self.r().other_maker_coin_htlc_pub,
+                secret_hash,
+                self.r().data.maker_coin_start_block,
+                &self.r().data.maker_coin_swap_contract_address,
+                &self.maker_amount,
+            )
+            .compat();
+        transaction_f.await
+    }
+
+    /// What follows a maker payment send that ended with the error `err` (CRD ch.51, status note of 2026-11-28
+    /// after R29). Returns the payment the chain holds, which the swap adopts, or the text of the payment-failed
+    /// event.
+    ///
+    /// An error that kept no signed transaction, and a coin without a read for such a send, end the step with the
+    /// send's error at once. Otherwise the payment is possibly sent: nothing is sent again, and the coin's read is
+    /// asked until it finds the payment, answers "not sent" twice in a row, or the refund deadline passes.
+    async fn maker_payment_after_failed_send(
+        &self,
+        err: &TransactionErr,
+        secret_hash: &[u8],
+        pacing: ResumedPaymentPacing,
+    ) -> Result<TransactionEnum, String> {
+        let send_error = err.get_plain_text_format();
+        let Some(failed_tx) = err.get_tx() else {
+            return Err(send_error);
+        };
+        let lock = self.r().data.maker_payment_lock as u32;
+        let start_block = self.r().data.maker_coin_start_block;
+        let swap_contract = self.r().data.maker_coin_swap_contract_address.clone();
+        let read = || {
+            self.maker_coin.check_if_my_payment_sent_after_failed_send(
+                &failed_tx,
+                lock,
+                secret_hash,
+                start_block,
+                &swap_contract,
+            )
+        };
+        let Some(first_read) = read() else {
+            return Err(send_error);
+        };
+        let mut first_read = Some(first_read);
+        let ticker = self.maker_coin.ticker();
+        let cap_until = self.wait_refund_until();
+        let question = PaymentQuestion::FailedSend;
+        let answer = ask_already_sent_resumed(&self.uuid, "maker", ticker, question, pacing, cap_until, || {
+            let asked = first_read.take().or_else(&read);
+            async move {
+                match asked {
+                    Some(asked) => asked.compat().await,
+                    None => ERR!("the coin has no read for a payment whose send ended with an error"),
+                }
+            }
+        })
+        .await;
+        match answer {
+            ResumedPaymentAnswer::Found(tx) => Ok(*tx),
+            ResumedPaymentAnswer::NotSent | ResumedPaymentAnswer::NotSentAfterBound => Err(send_error),
+            // `Failed` is not an answer to this question; were it given, the payment would not be known to be
+            // absent, so it reads as undetermined.
+            ResumedPaymentAnswer::UndeterminedAtCap(e) | ResumedPaymentAnswer::Failed(e) => {
+                Err(failed_send_undetermined_at_cap_text("maker", ticker, &e))
+            },
+        }
+    }
+
+    /// [`MakerSwap::maker_payment`] with the waits of a swap resumed at this step given, so a test can shorten
+    /// them (CRD ch.39 §39.11.5A).
+    async fn maker_payment_paced(
+        &self,
+        pacing: ResumedPaymentPacing,
+    ) -> Result<(Option<MakerSwapCommand>, Vec<MakerSwapEvent>), String> {
         // ch.51 R71/R72: read the algorithm already selected for this swap
         // rather than recomputing with the 20-byte default -- this is the
         // hash the maker's own on-chain payment must actually commit to.
@@ -919,19 +1014,39 @@ impl MakerSwap {
         let already_sent = if skip_already_sent {
             Ok(None)
         } else {
-            let transaction_f = self
-                .maker_coin
-                .check_if_my_payment_sent_for_amount(
-                    self.r().data.maker_payment_lock as u32,
-                    &*self.r().my_maker_coin_htlc_pub,
-                    &*self.r().other_maker_coin_htlc_pub,
-                    &secret_hash,
-                    self.r().data.maker_coin_start_block,
-                    &self.r().data.maker_coin_swap_contract_address,
-                    &self.maker_amount,
-                )
-                .compat();
-            transaction_f.await
+            // CRD ch.39 §39.11.5A: a swap resumed at this step may have sent its payment before the stop, so an
+            // undetermined answer is asked again and never read as "not sent". CRD ch.51, status note of
+            // 2026-11-28 after R29: any other swap does the same for an answer the coin marks as undetermined.
+            let question = if self.resumed_at_payment_step.load(Ordering::Relaxed) {
+                PaymentQuestion::Resumed
+            } else {
+                PaymentQuestion::NotResumed
+            };
+            let ticker = self.maker_coin.ticker();
+            let cap_until = self.wait_refund_until();
+            let answer = ask_already_sent_resumed(&self.uuid, "maker", ticker, question, pacing, cap_until, || {
+                self.ask_maker_payment_sent(&secret_hash)
+            })
+            .await;
+            match answer {
+                ResumedPaymentAnswer::Found(tx) => Ok(Some(*tx)),
+                ResumedPaymentAnswer::NotSent => Ok(None),
+                ResumedPaymentAnswer::NotSentAfterBound => {
+                    return Ok((Some(MakerSwapCommand::Finish), vec![
+                        MakerSwapEvent::MakerPaymentTransactionFailed(
+                            ERRL!("{}", not_sent_after_bound_text("maker", ticker)).into(),
+                        ),
+                    ]))
+                },
+                ResumedPaymentAnswer::UndeterminedAtCap(e) => {
+                    return Ok((Some(MakerSwapCommand::Finish), vec![
+                        MakerSwapEvent::MakerPaymentTransactionFailed(
+                            ERRL!("{}", undetermined_at_cap_text("maker", ticker, question, &e)).into(),
+                        ),
+                    ]))
+                },
+                ResumedPaymentAnswer::Failed(e) => Err(e),
+            }
         };
 
         let transaction = match already_sent {
@@ -960,12 +1075,13 @@ impl MakerSwap {
 
                     match payment_fut.compat().await {
                         Ok(t) => t,
-                        Err(err) => {
-                            return Ok((Some(MakerSwapCommand::Finish), vec![
-                                MakerSwapEvent::MakerPaymentTransactionFailed(
-                                    ERRL!("{}", err.get_plain_text_format()).into(),
-                                ),
-                            ]));
+                        Err(err) => match self.maker_payment_after_failed_send(&err, &secret_hash, pacing).await {
+                            Ok(found) => found,
+                            Err(text) => {
+                                return Ok((Some(MakerSwapCommand::Finish), vec![
+                                    MakerSwapEvent::MakerPaymentTransactionFailed(ERRL!("{}", text).into()),
+                                ]));
+                            },
                         },
                     }
                 },
@@ -1068,6 +1184,15 @@ impl MakerSwap {
     }
 
     async fn validate_taker_payment(&self) -> Result<(Option<MakerSwapCommand>, Vec<MakerSwapEvent>), String> {
+        self.validate_taker_payment_paced(WAIT_CONFIRM_INTERVAL as f64).await
+    }
+
+    /// [`MakerSwap::validate_taker_payment`] with the wait between two repeated payment checks given, so a test
+    /// can shorten it (CRD ch.51 §51.6G R100 item 3).
+    async fn validate_taker_payment_paced(
+        &self,
+        recheck_secs: f64,
+    ) -> Result<(Option<MakerSwapCommand>, Vec<MakerSwapEvent>), String> {
         let wait_duration = (self.r().data.lock_duration * 4) / 5;
         let wait_taker_payment = self.r().data.started_at + wait_duration;
         let confirmations = self.r().data.taker_payment_confirmations;
@@ -1112,9 +1237,19 @@ impl MakerSwap {
             try_spv_proof_until: wait_taker_payment,
             confirmations,
         };
-        let validated_f = self.taker_coin.validate_taker_payment(validate_input).compat();
+        // CRD ch.51 §51.6G R100 item 3: a payment check that rests on an undetermined read is repeated until the
+        // step's own deadline.
+        let validated = retry_while_undetermined(
+            &self.uuid,
+            self.taker_coin.ticker(),
+            Read::TakerPaymentCheck,
+            recheck_secs,
+            wait_taker_payment,
+            || self.taker_coin.validate_taker_payment(validate_input.clone()).compat(),
+        )
+        .await;
 
-        if let Err(e) = validated_f.await {
+        if let Err(e) = validated {
             return Ok((Some(MakerSwapCommand::RefundMakerPayment), vec![
                 MakerSwapEvent::TakerPaymentValidateFailed(ERRL!("!taker_coin.validate_taker_payment: {}", e).into()),
                 MakerSwapEvent::MakerPaymentWaitRefundStarted {
@@ -1377,24 +1512,64 @@ impl MakerSwap {
         &self,
         non_final_retry_secs: f64,
     ) -> Result<(Option<MakerSwapCommand>, Vec<MakerSwapEvent>), String> {
+        self.refund_maker_payment_paced(non_final_retry_secs, clock_secs).await
+    }
+
+    /// [`MakerSwap::refund_maker_payment_retrying`] with the clock of the undetermined-read cap given
+    /// (seconds since the epoch), so a test can control it (CRD ch.51 §51.6G R100 item 3).
+    async fn refund_maker_payment_paced(
+        &self,
+        non_final_retry_secs: f64,
+        now_secs: fn() -> u64,
+    ) -> Result<(Option<MakerSwapCommand>, Vec<MakerSwapEvent>), String> {
         let locktime = self.r().data.maker_payment_lock;
+        // The first moment the refund could act, for the cap of an undetermined read: the first `CanRefundNow`,
+        // or the first undetermined gate answer or look at or after the lock time. In memory for this run of the
+        // step, so a restart counts a fresh hour.
+        let mut first_could_act: Option<u64> = None;
         // CRD ch.51 R79-R81: the refund wait reads the tip height of the paying coin between its sleeps.
         let mut stale_tip_watch = StaleTipWatch::new();
         // CRD ch.51 R82: a swap that reached the claim step looks at the taker payment before it refunds.
         let claim_step_reached =
             self.taker_payment_spend_attempted.load(Ordering::Relaxed) && self.r().taker_payment.is_some();
         // The warning is written once per distinct situation; its repeats are logged at debug.
-        let (mut warned_undetermined, mut warned_unconfirmed) = (false, false);
+        let mut warned_unconfirmed = false;
+        // CRD ch.51 §51.6G R100 item 9: one WARN per refund step for each read that could not be determined.
+        let mut evidence_log = WaitLog::new();
+        let mut gate_log = WaitLog::new();
         let transaction = loop {
             loop {
                 match self.maker_coin.can_refund_htlc(locktime).compat().await {
-                    Ok(CanRefundHtlc::CanRefundNow) => break,
+                    Ok(CanRefundHtlc::CanRefundNow) => {
+                        first_could_act.get_or_insert(now_secs());
+                        break;
+                    },
                     Ok(CanRefundHtlc::HaveToWait(to_sleep)) => {
                         sleep_observing_tip(&self.maker_coin, &self.uuid, to_sleep as f64, &mut stale_tip_watch).await
                     },
                     Err(e) => {
-                        error!("Error {} on can_refund_htlc, retrying in 30 seconds", e);
-                        Timer::sleep(30.).await;
+                        // CRD ch.51 §51.6G R100 items 3 and 9: an undetermined chain time is read again.
+                        if is_undetermined(&e) {
+                            // The cap of every read a refund step rests on, counted from the first moment the
+                            // refund could act.
+                            let now = now_secs();
+                            if now >= locktime {
+                                first_could_act.get_or_insert(now);
+                            }
+                            if undetermined_refund_deadline(self.wait_refund_until(), first_could_act)
+                                .is_some_and(|deadline| now >= deadline)
+                            {
+                                return Ok((Some(MakerSwapCommand::Finish), vec![
+                                    MakerSwapEvent::MakerPaymentRefundFailed(
+                                        ERRL!("{}", maker_refund_gate_cap_text(self.maker_coin.ticker(), &e)).into(),
+                                    ),
+                                ]));
+                            }
+                            gate_log.note(&self.uuid, self.maker_coin.ticker(), Read::Gate, &e);
+                        } else {
+                            error!("Error {} on can_refund_htlc, retrying in 30 seconds", e);
+                        }
+                        Timer::sleep(non_final_retry_secs).await;
                     },
                 }
             }
@@ -1421,26 +1596,24 @@ impl MakerSwap {
                     TakerPaymentOutcome::Undetermined(reason) => {
                         let ticker = self.taker_coin.ticker();
                         debug!("Swap {}: the taker payment search failed: {}", self.uuid, reason);
-                        if now_ms() / 1000 >= self.wait_refund_until() {
+                        // CRD ch.51 §51.6G R100 item 3: a look that gave no determined answer, undetermined by
+                        // the two-node rule or failed for any other reason, is held. The cap counts from the
+                        // first moment the refund could act and ends the step with `MakerPaymentRefundFailed`
+                        // naming the kind of failure; the reason goes to the debug log only (CRD ch.51 R80).
+                        let now = now_secs();
+                        if now >= locktime {
+                            first_could_act.get_or_insert(now);
+                        }
+                        if undetermined_refund_deadline(self.wait_refund_until(), first_could_act)
+                            .is_some_and(|deadline| now >= deadline)
+                        {
                             return Ok((Some(MakerSwapCommand::Finish), vec![
                                 MakerSwapEvent::MakerPaymentRefundFailed(
-                                    ERRL!(
-                                        "the state of the taker payment could not be determined on {}, the maker payment is not refunded; manual recovery applies",
-                                        ticker
-                                    )
-                                    .into(),
+                                    ERRL!("{}", maker_refund_cap_text(ticker, &reason)).into(),
                                 ),
                             ]));
                         }
-                        let text = format!(
-                            "Swap {}: the state of the taker payment could not be determined on {}, the maker payment is not refunded, retrying in {} s",
-                            self.uuid, ticker, non_final_retry_secs
-                        );
-                        if std::mem::replace(&mut warned_undetermined, true) {
-                            debug!("{}", text);
-                        } else {
-                            warn!("{}", text);
-                        }
+                        evidence_log.note(&self.uuid, ticker, Read::Look, &reason);
                         Timer::sleep(non_final_retry_secs).await;
                         continue;
                     },
@@ -1508,11 +1681,12 @@ impl MakerSwap {
                         self.wait_refund_until(),
                     ) {
                         warn!(
-                            "Swap {}: the {} refund of the maker payment was rejected as non-final, retrying in {} s: {}",
-                            self.uuid,
-                            self.maker_coin.ticker(),
-                            non_final_retry_secs,
-                            node_text
+                            "{}",
+                            non_final_retry_text(&self.uuid, self.maker_coin.ticker(), "maker", non_final_retry_secs)
+                        );
+                        debug!(
+                            "Swap {}: the node's text of the non-final rejection: {}",
+                            self.uuid, node_text
                         );
                         Timer::sleep(non_final_retry_secs).await;
                         continue;
@@ -1633,6 +1807,14 @@ impl MakerSwap {
         Ok((swap, command))
     }
 
+    /// Records, for a swap the kick-start is about to resume at `command`, whether that is the payment step
+    /// (CRD ch.39 §39.11.5A).
+    fn note_kick_start_command(&self, command: &MakerSwapCommand) {
+        if matches!(command, MakerSwapCommand::SendPayment) {
+            self.resumed_at_payment_step.store(true, Ordering::Relaxed);
+        }
+    }
+
     /// The pre-check of CRD ch.39 R39.5.11 for a swap about to be resumed: the HTLC key held for each leg of a
     /// coin that derives it is the key whose public half the swap saved.
     fn check_rederived_htlc_keys(&self) -> Result<(), String> {
@@ -1656,7 +1838,10 @@ impl MakerSwap {
 
     /// [`MakerSwap::recover_funds`] with the total bound given, so a test can shorten it.
     pub(crate) async fn recover_funds_within(&self, bound: std::time::Duration) -> Result<RecoveredSwap, String> {
-        recover_within(bound, |stages| async move { self.recover_funds_tracked(&stages).await }).await
+        // CRD ch.51 §51.6G R100 item 9: a recovery that ends on an undetermined read says how to fix it.
+        recover_within(bound, |stages| async move { self.recover_funds_tracked(&stages).await })
+            .await
+            .map_err(with_fix_hint)
     }
 
     async fn recover_funds_tracked(&self, stages: &RecoveryStages) -> Result<RecoveredSwap, String> {
@@ -2160,6 +2345,42 @@ pub enum MakerSwapEvent {
     MakerPaymentRefundFailed(SwapError),
     MakerPaymentRefundFinished,
     Finished,
+}
+
+impl MakerSwapEvent {
+    /// The error text of a failure event, or `None` for an event that carries none. The match lists every variant
+    /// with no wildcard arm, so a variant added later does not compile until it is handled here.
+    pub(crate) fn error_text_mut(&mut self) -> Option<&mut String> {
+        match self {
+            MakerSwapEvent::StartFailed(SwapError { error })
+            | MakerSwapEvent::NegotiateFailed(SwapError { error })
+            | MakerSwapEvent::TakerFeeValidateFailed(SwapError { error })
+            | MakerSwapEvent::MakerPaymentTransactionFailed(SwapError { error })
+            | MakerSwapEvent::MakerPaymentDataSendFailed(SwapError { error })
+            | MakerSwapEvent::MakerPaymentWaitConfirmFailed(SwapError { error })
+            | MakerSwapEvent::TakerPaymentValidateFailed(SwapError { error })
+            | MakerSwapEvent::TakerPaymentWaitConfirmFailed(SwapError { error })
+            | MakerSwapEvent::TakerPaymentSpendFailed(SwapError { error })
+            | MakerSwapEvent::TakerPaymentSpendConfirmFailed(SwapError { error })
+            | MakerSwapEvent::MakerPaymentRefundFailed(SwapError { error }) => Some(error),
+            MakerSwapEvent::Started(_)
+            | MakerSwapEvent::Negotiated(_)
+            | MakerSwapEvent::MakerPaymentInstructionsReceived(_)
+            | MakerSwapEvent::TakerFeeValidated(_)
+            | MakerSwapEvent::MakerPaymentSent(_)
+            | MakerSwapEvent::TakerPaymentReceived(_)
+            | MakerSwapEvent::TakerPaymentWaitConfirmStarted
+            | MakerSwapEvent::TakerPaymentValidatedAndConfirmed
+            | MakerSwapEvent::TakerPaymentSpent(_)
+            | MakerSwapEvent::TakerPaymentSpendConfirmStarted
+            | MakerSwapEvent::TakerPaymentSpendConfirmed
+            | MakerSwapEvent::MakerPaymentWaitRefundStarted { .. }
+            | MakerSwapEvent::MakerPaymentRefundStarted
+            | MakerSwapEvent::MakerPaymentRefunded(_)
+            | MakerSwapEvent::MakerPaymentRefundFinished
+            | MakerSwapEvent::Finished => None,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -2680,6 +2901,7 @@ pub async fn run_maker_swap(swap: RunMakerSwapInput, ctx: MmArc) {
                         return;
                     }
                     log!("Swap " (uuid) " kick started.");
+                    swap.note_kick_start_command(&c);
                     (swap, c)
                 },
                 None => {
@@ -2694,18 +2916,7 @@ pub async fn run_maker_swap(swap: RunMakerSwapInput, ctx: MmArc) {
         },
     };
 
-    let mut touch_loop = Box::pin(
-        async move {
-            loop {
-                match swap_lock.touch().await {
-                    Ok(_) => (),
-                    Err(e) => warn!("Swap {} file lock error: {}", uuid, e),
-                };
-                Timer::sleep(30.).await;
-            }
-        }
-        .fuse(),
-    );
+    let lock_uuid = uuid;
 
     let ctx = swap.ctx.clone();
     subscribe_to_topic(&ctx, swap_topic(&swap.uuid));
@@ -2723,7 +2934,7 @@ pub async fn run_maker_swap(swap: RunMakerSwapInput, ctx: MmArc) {
     let _registry_guard = swap_ctx.register_running_swap(running_swap.clone());
     let shutdown_rx = swap_ctx.shutdown_rx.clone();
     let swap_for_log = running_swap.clone();
-    let mut swap_fut = Box::pin(
+    let swap_fut = Box::pin(
         async move {
             let mut events;
             loop {
@@ -2783,12 +2994,24 @@ pub async fn run_maker_swap(swap: RunMakerSwapInput, ctx: MmArc) {
         .fuse(),
     );
     let mut shutdown_fut = Box::pin(shutdown_rx.recv().fuse());
-    let do_nothing = (); // to fix https://rust-lang.github.io/rust-clippy/master/index.html#unused_unit
-    select! {
-        _swap = swap_fut => do_nothing, // swap finished normally
-        _shutdown = shutdown_fut => log!("on_stop] swap " (swap_for_log.uuid) " stopped!"),
-        _touch = touch_loop => unreachable!("Touch loop can not stop!"),
+    // Ends when the swap finishes, or, if the swap lock is lost, the run is stopped where it stands and starts no
+    // further step (ch.44 R44.9A.13).
+    let mut held_swap_fut = Box::pin(run_while_lock_held(swap_fut, swap_lock, lock_uuid, 30.).fuse());
+    let outcome = select! {
+        outcome = held_swap_fut => outcome, // swap finished normally, or its lock was lost
+        _shutdown = shutdown_fut => {
+            log!("on_stop] swap " (swap_for_log.uuid) " stopped!");
+            LockOutcome::Finished
+        },
     };
+    // The registry entry and message store are released first; nothing is held across the hand-over. After a lost
+    // lock the swap goes to the ordinary kick-start, which takes the lock by ch.51 R5 and resumes it from its saved
+    // record if the lock is free (R6, R7).
+    drop(_registry_guard);
+    let (maker_coin, taker_coin) = (swap_for_log.maker_coin.clone(), swap_for_log.taker_coin.clone());
+    hand_over_if_lost(outcome, lock_uuid, |uuid| {
+        super::swap_rpc::hand_over_maker_swap_to_kick_start(swap_for_log.ctx.clone(), uuid, maker_coin, taker_coin)
+    });
 }
 
 pub struct MakerSwapPreparedParams {
@@ -3281,6 +3504,449 @@ mod maker_swap_tests {
         });
         let result = block_on(maker_swap.maker_payment()).unwrap();
         (SEARCHES.with(|c| c.get()), SENDS.with(|c| c.get()), result)
+    }
+
+    thread_local! {
+        static ERRORS_FIRST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static THEN_FOUND: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+        /// How many of the first errors of the scripted search carry the coin's undetermined mark.
+        static MARKED_SEARCH_ERRORS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The fast phase of the tests below: three attempts, a few milliseconds apart.
+    const TEST_RESUMED_PACING: ResumedPaymentPacing = ResumedPaymentPacing {
+        fast_interval_secs: 0.01,
+        fast_attempts: 3,
+        fast_window_secs: 600.,
+        slow_interval_secs: 0.01,
+    };
+
+    /// The label of a node in the marked error of the scripted search; no stored text may carry it.
+    const MARKED_ERROR_NODE: &str = "node-a.example:8545";
+
+    /// The error of the scripted already-sent search at its `asked`-th run (from 0): the coin's undetermined mark
+    /// with a node label for the first `MARKED_SEARCH_ERRORS` runs, a plain failure afterwards.
+    fn search_error(asked: usize) -> String {
+        if asked < MARKED_SEARCH_ERRORS.with(|c| c.get()) {
+            coins::swap_evidence::undetermined("the nodes disagree", &[MARKED_ERROR_NODE])
+        } else {
+            "search backend down".to_string()
+        }
+    }
+
+    /// Runs the maker payment step of a swap inside its send deadline whose already-sent search answers an error
+    /// `errors_first` times and then `then`: `Some(true)` a payment, `Some(false)` "not sent", `None` an error for
+    /// ever. `resumed` is whether the kick-start resumed the swap at this step; `cap_in_secs` is how far ahead the
+    /// refund deadline lies. Returns how many times the search ran, how many payments were sent, and the result.
+    fn run_resumed_maker_payment_step(
+        resumed: bool,
+        errors_first: usize,
+        then: Option<bool>,
+        cap_in_secs: u64,
+    ) -> (usize, usize, (Option<MakerSwapCommand>, Vec<MakerSwapEvent>)) {
+        run_asking_maker_payment_step(resumed, 0, errors_first, then, cap_in_secs)
+    }
+
+    /// [`run_resumed_maker_payment_step`] with `marked_errors`: how many of the search's first errors carry the
+    /// coin's undetermined mark.
+    fn run_asking_maker_payment_step(
+        resumed: bool,
+        marked_errors: usize,
+        errors_first: usize,
+        then: Option<bool>,
+        cap_in_secs: u64,
+    ) -> (usize, usize, (Option<MakerSwapCommand>, Vec<MakerSwapEvent>)) {
+        SEARCHES.with(|c| c.set(0));
+        SENDS.with(|c| c.set(0));
+        ERRORS_FIRST.with(|c| c.set(errors_first));
+        THEN_FOUND.with(|c| c.set(then));
+        MARKED_SEARCH_ERRORS.with(|c| c.set(marked_errors));
+        let swap = maker_swap_for_payment_stage();
+        let now = now_ms() / 1000;
+        swap.w().data.started_at = now;
+        swap.w().data.maker_payment_lock = now + cap_in_secs - 3700;
+        if resumed {
+            swap.note_kick_start_command(&MakerSwapCommand::SendPayment);
+        }
+        TestCoin::htlc_key_is_random_per_swap.mock_safe(|_| MockResult::Return(false));
+        TestCoin::check_if_my_payment_sent.mock_safe(|_, _, _, _, _, _, _| {
+            let asked = SEARCHES.with(|c| c.replace(c.get() + 1));
+            let answer = if asked < ERRORS_FIRST.with(|c| c.get()) {
+                Err(search_error(asked))
+            } else {
+                match THEN_FOUND.with(|c| c.get()) {
+                    Some(true) => Ok(Some(eth_tx_for_test().into())),
+                    Some(false) => Ok(None),
+                    None => Err(search_error(asked)),
+                }
+            };
+            MockResult::Return(Box::new(futures01::future::result(answer)))
+        });
+        TestCoin::send_maker_payment.mock_safe(|_, _, _, _, _, _, _| {
+            SENDS.with(|c| c.set(c.get() + 1));
+            MockResult::Return(Box::new(futures01::future::ok(eth_tx_for_test().into())))
+        });
+        let result = block_on(swap.maker_payment_paced(TEST_RESUMED_PACING)).unwrap();
+        (SEARCHES.with(|c| c.get()), SENDS.with(|c| c.get()), result)
+    }
+
+    /// The text of the single payment-failed event of a step that finished the swap.
+    fn maker_payment_failed_text(result: &(Option<MakerSwapCommand>, Vec<MakerSwapEvent>)) -> String {
+        assert!(matches!(result.0, Some(MakerSwapCommand::Finish)));
+        assert_eq!(result.1.len(), 1);
+        match &result.1[0] {
+            MakerSwapEvent::MakerPaymentTransactionFailed(err) => err.error.clone(),
+            other => panic!("expected MakerPaymentTransactionFailed, got {other:?}"),
+        }
+    }
+
+    /// CRD ch.39 §39.11.5A, maker: a swap resumed at the payment step adopts a payment the first query finds.
+    #[test]
+    fn resumed_maker_payment_found_at_once_is_adopted() {
+        let (searches, sends, result) = run_resumed_maker_payment_step(true, 0, Some(true), 100_000);
+        assert_eq!((searches, sends), (1, 0));
+        assert!(matches!(result.0, Some(MakerSwapCommand::WaitForTakerPayment)));
+        assert!(matches!(&result.1[..], [MakerSwapEvent::MakerPaymentSent(_)]));
+    }
+
+    /// CRD ch.39 §39.11.5A, maker: an undetermined answer is asked again; "not sent" inside the send deadline then
+    /// sends the payment once.
+    #[test]
+    fn resumed_maker_payment_undetermined_then_not_sent_sends_once() {
+        let (searches, sends, result) = run_resumed_maker_payment_step(true, 1, Some(false), 100_000);
+        assert_eq!((searches, sends), (2, 1));
+        assert!(matches!(result.0, Some(MakerSwapCommand::WaitForTakerPayment)));
+        assert!(matches!(&result.1[..], [MakerSwapEvent::MakerPaymentSent(_)]));
+    }
+
+    /// CRD ch.39 §39.11.5A, maker: undetermined through the bound, then found: the payment is adopted and nothing
+    /// is sent.
+    #[test]
+    fn resumed_maker_payment_found_after_the_bound_is_adopted() {
+        let (searches, sends, result) = run_resumed_maker_payment_step(true, 3, Some(true), 100_000);
+        assert_eq!((searches, sends), (4, 0));
+        assert!(matches!(result.0, Some(MakerSwapCommand::WaitForTakerPayment)));
+        assert!(matches!(&result.1[..], [MakerSwapEvent::MakerPaymentSent(_)]));
+    }
+
+    /// CRD ch.39 §39.11.5A, maker: undetermined through the bound, then "not sent": the step fails and nothing is
+    /// sent, although the send deadline has not passed.
+    #[test]
+    fn resumed_maker_payment_not_sent_after_the_bound_fails_without_sending() {
+        let (searches, sends, result) = run_resumed_maker_payment_step(true, 3, Some(false), 100_000);
+        assert_eq!((searches, sends), (4, 0));
+        let text = maker_payment_failed_text(&result);
+        assert!(text.contains("now reports no payment; nothing was sent"), "{text}");
+    }
+
+    /// CRD ch.39 §39.11.5A, maker: undetermined until the refund deadline: the step fails, names the manual
+    /// recovery and the coin's last error, and nothing is sent.
+    #[test]
+    fn resumed_maker_payment_undetermined_to_the_cap_names_manual_recovery() {
+        let (searches, sends, result) = run_resumed_maker_payment_step(true, 0, None, 2);
+        assert!(searches > 3, "the slow phase must have asked: {searches}");
+        assert_eq!(sends, 0);
+        let text = maker_payment_failed_text(&result);
+        assert!(text.contains("stayed undetermined until the refund deadline"), "{text}");
+        assert!(text.contains("recover_funds_of_swap"), "{text}");
+        assert!(text.contains("search backend down"), "{text}");
+    }
+
+    /// CRD ch.39 R39.11.19, maker: a swap that was not resumed at the payment step asks once and fails on an
+    /// undetermined answer.
+    #[test]
+    fn not_resumed_maker_payment_undetermined_asks_once() {
+        let (searches, sends, result) = run_resumed_maker_payment_step(false, 0, None, 100_000);
+        assert_eq!((searches, sends), (1, 0));
+        let text = maker_payment_failed_text(&result);
+        assert!(text.contains("search backend down"), "{text}");
+        assert!(!text.contains("recover_funds_of_swap"), "{text}");
+    }
+
+    /// CRD ch.51, status note of 2026-11-28 after R29, maker: a swap that was not resumed at the payment step asks
+    /// again after an answer the coin marks as undetermined; "not sent" inside the send deadline then sends once.
+    #[test]
+    fn not_resumed_maker_payment_marked_error_then_not_sent_sends_once() {
+        let (searches, sends, result) = run_asking_maker_payment_step(false, usize::MAX, 1, Some(false), 100_000);
+        assert_eq!((searches, sends), (2, 1));
+        assert!(matches!(result.0, Some(MakerSwapCommand::WaitForTakerPayment)));
+        assert!(matches!(&result.1[..], [MakerSwapEvent::MakerPaymentSent(_)]));
+    }
+
+    /// The same, maker: marked answers through the fast phase, then found: the payment is adopted, nothing is sent.
+    #[test]
+    fn not_resumed_maker_payment_marked_errors_then_found_is_adopted() {
+        let (searches, sends, result) = run_asking_maker_payment_step(false, usize::MAX, 3, Some(true), 100_000);
+        assert_eq!((searches, sends), (4, 0));
+        assert!(matches!(result.0, Some(MakerSwapCommand::WaitForTakerPayment)));
+        assert!(matches!(&result.1[..], [MakerSwapEvent::MakerPaymentSent(_)]));
+    }
+
+    /// The same, maker: marked answers through the fast phase, then "not sent": the step fails, nothing is sent.
+    #[test]
+    fn not_resumed_maker_payment_marked_errors_then_not_sent_fails_without_sending() {
+        let (searches, sends, result) = run_asking_maker_payment_step(false, usize::MAX, 3, Some(false), 100_000);
+        assert_eq!((searches, sends), (4, 0));
+        let text = maker_payment_failed_text(&result);
+        assert!(
+            text.contains("now reports no payment; nothing was sent"),
+            "the payment-failed text does not say that the check reports no payment"
+        );
+    }
+
+    /// The same, maker: marked answers until the refund deadline: the step fails, names the manual recovery and
+    /// the kind of the last error only, and nothing is sent.
+    #[test]
+    fn not_resumed_maker_payment_marked_errors_to_the_cap_name_the_kind_only() {
+        let (searches, sends, result) = run_asking_maker_payment_step(false, usize::MAX, 0, None, 2);
+        assert!(searches > 3, "the slow phase did not ask");
+        assert_eq!(sends, 0);
+        let text = maker_payment_failed_text(&result);
+        assert!(
+            text.contains("stayed undetermined until the refund deadline"),
+            "the payment-failed text does not name the refund deadline"
+        );
+        assert!(
+            text.contains("recover_funds_of_swap"),
+            "the payment-failed text does not name the manual recovery"
+        );
+        assert!(
+            text.contains("last error: the nodes disagree"),
+            "the payment-failed text does not name the kind of the last error"
+        );
+        assert!(
+            !text.contains(MARKED_ERROR_NODE),
+            "the payment-failed text carries a node of the coin's error"
+        );
+    }
+
+    /// CRD ch.39 R39.11.19, maker: an error without the mark ends the step at once at any attempt, also after
+    /// marked ones, in the fast phase and after it.
+    #[test]
+    fn not_resumed_maker_payment_unmarked_error_ends_the_step_at_any_attempt() {
+        for marked_first in [2, 4] {
+            let (searches, sends, result) = run_asking_maker_payment_step(false, marked_first, 0, None, 100_000);
+            assert_eq!((searches, sends), (marked_first + 1, 0));
+            let text = maker_payment_failed_text(&result);
+            assert!(
+                text.contains("search backend down"),
+                "the payment-failed text does not carry the coin's error"
+            );
+            assert!(
+                !text.contains("recover_funds_of_swap"),
+                "the payment-failed text of a plain error names the manual recovery"
+            );
+        }
+    }
+
+    thread_local! {
+        /// The answers of the scripted read for a failed send, in order: `Some(true)` the payment, `Some(false)`
+        /// "not sent", `None` an error. After the last one the read answers an error for ever.
+        static READ_SCRIPT: std::cell::RefCell<Vec<Option<bool>>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// How many times the coin was asked for the read, and how many times the read ran.
+        static READ_REQUESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static SEND_KEEPS_TX: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static COIN_HAS_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// The error of the scripted send.
+    const SEND_ERROR: &str = "the broadcast was answered by no node";
+    /// The error of the scripted read for a failed send; no stored text may carry it.
+    const READ_ERROR: &str = "read refused by node-b.example:8545";
+
+    /// Runs the maker payment step of a swap inside its send deadline whose already-sent search answers "not sent"
+    /// and whose send ends with an error. `keeps_tx` is whether the error keeps the signed transaction,
+    /// `coin_has_read` whether the coin has a read for such a send, `read_script` what that read answers (see
+    /// `READ_SCRIPT`); `cap_in_secs` is how far ahead the refund deadline lies. Returns how many payments were sent,
+    /// how many times the read ran, and the result.
+    fn run_maker_payment_step_with_failed_send(
+        keeps_tx: bool,
+        coin_has_read: bool,
+        read_script: &[Option<bool>],
+        cap_in_secs: u64,
+    ) -> (usize, usize, (Option<MakerSwapCommand>, Vec<MakerSwapEvent>)) {
+        SENDS.with(|c| c.set(0));
+        READ_REQUESTS.with(|c| c.set(0));
+        READS.with(|c| c.set(0));
+        READ_SCRIPT.with(|script| *script.borrow_mut() = read_script.to_vec());
+        SEND_KEEPS_TX.with(|c| c.set(keeps_tx));
+        COIN_HAS_READ.with(|c| c.set(coin_has_read));
+        let swap = maker_swap_for_payment_stage();
+        let now = now_ms() / 1000;
+        swap.w().data.started_at = now;
+        swap.w().data.maker_payment_lock = now + cap_in_secs - 3700;
+        TestCoin::htlc_key_is_random_per_swap.mock_safe(|_| MockResult::Return(false));
+        TestCoin::check_if_my_payment_sent
+            .mock_safe(|_, _, _, _, _, _, _| MockResult::Return(Box::new(futures01::future::ok(None))));
+        TestCoin::send_maker_payment.mock_safe(|_, _, _, _, _, _, _| {
+            SENDS.with(|c| c.set(c.get() + 1));
+            let err = if SEND_KEEPS_TX.with(|c| c.get()) {
+                TransactionErr::TxRecoverable(eth_tx_for_test().into(), SEND_ERROR.to_string())
+            } else {
+                TransactionErr::Plain(SEND_ERROR.to_string())
+            };
+            MockResult::Return(Box::new(futures01::future::err(err)))
+        });
+        TestCoin::check_if_my_payment_sent_after_failed_send.mock_safe(|_, _, _, _, _, _| {
+            READ_REQUESTS.with(|c| c.set(c.get() + 1));
+            if !COIN_HAS_READ.with(|c| c.get()) {
+                return MockResult::Return(None);
+            }
+            let asked = READS.with(|c| c.replace(c.get() + 1));
+            let answer = match READ_SCRIPT.with(|script| script.borrow().get(asked).copied()) {
+                Some(Some(true)) => Ok(Some(eth_tx_for_test().into())),
+                Some(Some(false)) => Ok(None),
+                Some(None) | None => Err(READ_ERROR.to_string()),
+            };
+            MockResult::Return(Some(Box::new(futures01::future::result(answer))))
+        });
+        let result = block_on(swap.maker_payment_paced(TEST_RESUMED_PACING)).unwrap();
+        (SENDS.with(|c| c.get()), READS.with(|c| c.get()), result)
+    }
+
+    /// Asserts that the step adopted a payment and goes on as after a successful send.
+    fn assert_maker_payment_adopted(result: &(Option<MakerSwapCommand>, Vec<MakerSwapEvent>)) {
+        assert!(matches!(result.0, Some(MakerSwapCommand::WaitForTakerPayment)));
+        assert!(matches!(&result.1[..], [MakerSwapEvent::MakerPaymentSent(_)]));
+    }
+
+    /// Asserts that the step ended with the payment-failed event that carries the send's error.
+    fn assert_maker_payment_failed_with_the_send_error(result: &(Option<MakerSwapCommand>, Vec<MakerSwapEvent>)) {
+        let text = maker_payment_failed_text(result);
+        assert!(
+            text.contains(SEND_ERROR),
+            "the payment-failed text does not carry the send's error"
+        );
+        assert!(
+            !text.contains("recover_funds_of_swap"),
+            "the payment-failed text of a payment that was not sent names the manual recovery"
+        );
+    }
+
+    /// CRD ch.51, status note of 2026-11-28 after R29, maker: a send that ended with an error which kept the
+    /// signed transaction, and the coin's read finds the payment: it is adopted, and the swap goes on as after a
+    /// successful send.
+    #[test]
+    fn maker_payment_failed_send_found_by_the_read_is_adopted() {
+        let (sends, reads, result) = run_maker_payment_step_with_failed_send(true, true, &[Some(true)], 100_000);
+        assert_eq!((sends, reads), (1, 1));
+        assert_maker_payment_adopted(&result);
+    }
+
+    /// The same, maker: the read answers an error, in the fast phase and after it, and is asked again; the payment
+    /// it then finds is adopted, and nothing is sent again.
+    #[test]
+    fn maker_payment_failed_send_read_error_then_found_is_adopted() {
+        let (sends, reads, result) = run_maker_payment_step_with_failed_send(true, true, &[None, Some(true)], 100_000);
+        assert_eq!((sends, reads), (1, 2));
+        assert_maker_payment_adopted(&result);
+
+        let script = [None, None, None, None, Some(true)];
+        let (sends, reads, result) = run_maker_payment_step_with_failed_send(true, true, &script, 100_000);
+        assert_eq!((sends, reads), (1, 5));
+        assert_maker_payment_adopted(&result);
+    }
+
+    /// The same, maker: "not sent" twice in a row ends the step with the send's error, in the fast phase and after
+    /// it.
+    #[test]
+    fn maker_payment_failed_send_not_sent_twice_fails_with_the_send_error() {
+        let script = [Some(false), Some(false)];
+        let (sends, reads, result) = run_maker_payment_step_with_failed_send(true, true, &script, 100_000);
+        assert_eq!((sends, reads), (1, 2));
+        assert_maker_payment_failed_with_the_send_error(&result);
+
+        let script = [None, None, None, Some(false), Some(false)];
+        let (sends, reads, result) = run_maker_payment_step_with_failed_send(true, true, &script, 100_000);
+        assert_eq!((sends, reads), (1, 5));
+        assert_maker_payment_failed_with_the_send_error(&result);
+    }
+
+    /// The same, maker: "not sent" once and then the payment: it is adopted. A "not sent" followed by an error
+    /// starts the count again.
+    #[test]
+    fn maker_payment_failed_send_not_sent_once_then_found_is_adopted() {
+        let script = [Some(false), Some(true)];
+        let (sends, reads, result) = run_maker_payment_step_with_failed_send(true, true, &script, 100_000);
+        assert_eq!((sends, reads), (1, 2));
+        assert_maker_payment_adopted(&result);
+
+        let script = [Some(false), None, Some(false), Some(false)];
+        let (sends, reads, result) = run_maker_payment_step_with_failed_send(true, true, &script, 100_000);
+        assert_eq!((sends, reads), (1, 4));
+        assert_maker_payment_failed_with_the_send_error(&result);
+    }
+
+    /// The same, maker: a coin without the read ends the step with the send's error at once.
+    #[test]
+    fn maker_payment_failed_send_of_a_coin_without_the_read_fails_at_once() {
+        let (sends, reads, result) = run_maker_payment_step_with_failed_send(true, false, &[Some(true)], 100_000);
+        assert_eq!((sends, reads), (1, 0));
+        assert_eq!(READ_REQUESTS.with(|c| c.get()), 1);
+        assert_maker_payment_failed_with_the_send_error(&result);
+    }
+
+    /// The same, maker: a send error that kept no transaction ends the step at once, and the coin is not asked for
+    /// the read.
+    #[test]
+    fn maker_payment_failed_send_without_a_transaction_fails_at_once() {
+        let (sends, reads, result) = run_maker_payment_step_with_failed_send(false, true, &[Some(true)], 100_000);
+        assert_eq!((sends, reads), (1, 0));
+        assert_eq!(READ_REQUESTS.with(|c| c.get()), 0);
+        assert_maker_payment_failed_with_the_send_error(&result);
+    }
+
+    /// The same, maker: the read stays undetermined until the refund deadline: the step fails, the text names the
+    /// manual recovery and the kind of the last error only, and nothing is sent again.
+    #[test]
+    fn maker_payment_failed_send_undetermined_to_the_cap_names_manual_recovery() {
+        let (sends, reads, result) = run_maker_payment_step_with_failed_send(true, true, &[], 2);
+        assert_eq!(sends, 1);
+        assert!(reads > 3, "the slow phase did not ask");
+        let text = maker_payment_failed_text(&result);
+        assert!(
+            text.contains("whether the payment reached the chain stayed undetermined until the refund deadline"),
+            "the payment-failed text does not say that the payment stayed undetermined"
+        );
+        assert!(
+            text.contains("nothing more was sent"),
+            "the payment-failed text does not say that nothing more was sent"
+        );
+        assert!(
+            text.contains("recover_funds_of_swap"),
+            "the payment-failed text does not name the manual recovery"
+        );
+        assert!(
+            text.contains("kind of the last error: the read failed"),
+            "the payment-failed text does not name the kind of the last error"
+        );
+        assert!(
+            !text.contains(READ_ERROR) && !text.contains("node-b.example"),
+            "the payment-failed text carries the text of the coin's error"
+        );
+    }
+
+    /// CRD ch.39 §39.11.5A, maker: only a kick-start whose next step is the payment step marks the swap; a
+    /// kick-start at an earlier step and a swap merely loaded from its saved log do not.
+    #[test]
+    fn only_a_kick_start_at_the_maker_payment_step_marks_the_swap_resumed_there() {
+        let event = MakerSavedEvent {
+            timestamp: 0,
+            event: MakerSwapEvent::TakerFeeValidated(TransactionIdentifier {
+                tx_hex: Vec::new().into(),
+                tx_hash: Vec::new().into(),
+            }),
+        };
+        let command = event.get_command().unwrap();
+        assert!(matches!(command, MakerSwapCommand::SendPayment));
+
+        let swap = maker_swap_for_payment_stage();
+        assert!(!swap.resumed_at_payment_step.load(Ordering::Relaxed));
+        swap.note_kick_start_command(&MakerSwapCommand::Negotiate);
+        assert!(!swap.resumed_at_payment_step.load(Ordering::Relaxed));
+        swap.note_kick_start_command(&command);
+        assert!(swap.resumed_at_payment_step.load(Ordering::Relaxed));
     }
 
     /// T39.11.r (CRD ch.39 R39.11.27), maker: a swap started in this process with no payment event sends a
@@ -5298,51 +5964,390 @@ mod maker_swap_tests {
         assert_eq!(SENDS.load(Ordering::SeqCst), 1);
     }
 
+    /// A look that fails for a plain reason is held; at the cap the step ends naming the kind of failure, not the
+    /// error text, and with no claim about the cause.
     #[test]
-    fn an_unreadable_taker_chain_holds_the_refund_until_the_deadline_and_reports_it() {
+    fn an_unreadable_taker_chain_holds_the_refund_until_the_cap_and_names_the_kind_of_failure() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static SENDS: AtomicUsize = AtomicUsize::new(0);
         static SEARCHES: AtomicUsize = AtomicUsize::new(0);
-        // The lock time passed 3699 s ago: the deadline (lock time + 3700 s) is about a second away.
-        let (maker_swap, mut published) = maker_swap_after_the_claim_step(3_699, vec![spend_confirm_failed_event()]);
+        let (maker_swap, mut published) = maker_swap_after_the_claim_step(100, vec![spend_confirm_failed_event()]);
+        let start = start_test_clock();
         mock_gate_open_counting(Box::leak(Box::new(AtomicUsize::new(0))));
-        mock_taker_payment_search(|| Err("server unreachable".to_owned()), &SEARCHES);
+        mock_failing_taker_payment_search("error sending request for url (http://node.example:443/)", &SEARCHES);
         mock_refund_counting(&SENDS);
 
-        let (next, events) = block_on(maker_swap.refund_maker_payment_retrying(0.2)).unwrap();
+        let (next, events) = block_on(maker_swap.refund_maker_payment_paced(0.01, test_clock)).unwrap();
 
         assert!(matches!(next, Some(MakerSwapCommand::Finish)));
-        match events.as_slice() {
-            [MakerSwapEvent::MakerPaymentRefundFailed(err)] => {
-                let text = err.error.clone();
-                assert!(text.contains("could not be determined"), "{text}");
-                assert!(text.contains("ticker"), "{text}");
-                assert!(text.contains("manual recovery applies"), "{text}");
-                assert!(
-                    !text.contains("unreachable"),
-                    "the search error text is not recorded: {text}"
-                );
-            },
-            other => panic!("expected a refund failure, got {other:?}"),
-        }
-        assert!(SEARCHES.load(Ordering::SeqCst) >= 2, "the search is retried");
+        let text = refund_failed_text(&events);
+        assert!(
+            text.contains("the look for a spend or refund of the taker payment on ticker"),
+            "{text}"
+        );
+        assert!(text.contains("(the search failed or did not finish)"), "{text}");
+        assert!(!text.contains("node.example") && !text.contains("http"), "{text}");
+        assert!(!text.contains("swap_evidence_node"), "{text}");
+        assert!(
+            text.ends_with("; run `recover_funds_of_swap` once the coin answers again"),
+            "{text}"
+        );
+        assert_eq!(SEARCHES.load(Ordering::SeqCst), 4, "the search is retried for an hour");
+        assert_eq!(test_clock(), start + 4 * UNDETERMINED_ANSWER_SECS);
         assert_eq!(SENDS.load(Ordering::SeqCst), 0, "no refund is built");
         assert_eq!(published_count(&mut published), 0);
     }
 
+    // ---------------------------------------------------------------------------------------------
+    // CRD ch.51 §51.6G R100 items 3 and 9, T42: the maker's steps wait on an undetermined read.
+    // ---------------------------------------------------------------------------------------------
+
+    fn undetermined_read() -> String {
+        coins::swap_evidence::undetermined("the nodes differ", &["node-a.test", "node-b.test"])
+    }
+
+    /// T42 "differ -> wait", "agree -> go on": an undetermined look sends no refund; the first determined "not
+    /// spent" before the cap lets the refund go.
     #[test]
-    fn an_unreadable_taker_chain_after_the_deadline_reports_at_once() {
+    fn r100_an_undetermined_look_waits_and_a_determined_not_spent_lets_the_maker_refund() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static SENDS: AtomicUsize = AtomicUsize::new(0);
         static SEARCHES: AtomicUsize = AtomicUsize::new(0);
-        let (maker_swap, _published) = maker_swap_after_the_claim_step(3_701, vec![spend_failed_event()]);
+        let (maker_swap, mut published) = maker_swap_after_the_claim_step(100, vec![spend_failed_event()]);
         mock_gate_open_counting(Box::leak(Box::new(AtomicUsize::new(0))));
-        mock_taker_payment_search(|| Err("server unreachable".to_owned()), &SEARCHES);
+        TestCoin::search_for_swap_tx_spend_other.mock_safe(|_, _, _, _, _, _, _, _| {
+            let call = SEARCHES.fetch_add(1, Ordering::SeqCst);
+            let answer = if call < 3 {
+                assert_eq!(
+                    SENDS.load(Ordering::SeqCst),
+                    0,
+                    "no refund while the look is undetermined"
+                );
+                Err(undetermined_read())
+            } else {
+                Ok(None)
+            };
+            MockResult::Return(Box::pin(futures::future::ready(answer)))
+        });
         mock_refund_counting(&SENDS);
 
         let (_, events) = block_on(maker_swap.refund_maker_payment_retrying(0.01)).unwrap();
 
-        assert!(is_refund_failed(&events), "{events:?}");
+        assert!(
+            matches!(events.as_slice(), [MakerSwapEvent::MakerPaymentRefunded(_)]),
+            "{events:?}"
+        );
+        assert_eq!(SEARCHES.load(Ordering::SeqCst), 4);
+        assert_eq!(SENDS.load(Ordering::SeqCst), 1);
+        assert_eq!(published_count(&mut published), 1);
+    }
+
+    thread_local! {
+        /// The clock of the tests that count the cap of an undetermined look or gate (seconds since the epoch).
+        static TEST_NOW: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    fn test_clock() -> u64 { TEST_NOW.with(std::cell::Cell::get) }
+
+    /// Starts the test clock at the real time and returns that time.
+    fn start_test_clock() -> u64 {
+        let now = now_ms() / 1000;
+        TEST_NOW.with(|c| c.set(now));
+        now
+    }
+
+    /// Every undetermined answer of a mocked read takes this long on the test clock.
+    const UNDETERMINED_ANSWER_SECS: u64 = 1_000;
+
+    fn advance_test_clock() { TEST_NOW.with(|c| c.set(c.get() + UNDETERMINED_ANSWER_SECS)); }
+
+    /// Every search for the spend of the taker payment is undetermined and takes [`UNDETERMINED_ANSWER_SECS`].
+    fn mock_undetermined_taker_payment_search(searches: &'static std::sync::atomic::AtomicUsize) {
+        TestCoin::search_for_swap_tx_spend_other.mock_safe(move |_, _, _, _, _, _, _, _| {
+            searches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            advance_test_clock();
+            MockResult::Return(Box::pin(futures::future::ready(Err(undetermined_read()))))
+        });
+    }
+
+    /// Every search for the spend of the taker payment fails with `text` and takes [`UNDETERMINED_ANSWER_SECS`].
+    fn mock_failing_taker_payment_search(text: &'static str, searches: &'static std::sync::atomic::AtomicUsize) {
+        TestCoin::search_for_swap_tx_spend_other.mock_safe(move |_, _, _, _, _, _, _, _| {
+            searches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            advance_test_clock();
+            MockResult::Return(Box::pin(futures::future::ready(Err(text.to_owned()))))
+        });
+    }
+
+    /// The refund gate is undetermined at every answer and each answer takes [`UNDETERMINED_ANSWER_SECS`].
+    fn mock_undetermined_gate(gates: &'static std::sync::atomic::AtomicUsize) {
+        TestCoin::can_refund_htlc.mock_safe(move |_, _| {
+            gates.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            advance_test_clock();
+            MockResult::Return(Box::new(futures01::future::err(undetermined_read())))
+        });
+    }
+
+    fn refund_failed_text(events: &[MakerSwapEvent]) -> String {
+        match events {
+            [MakerSwapEvent::MakerPaymentRefundFailed(err)] => err.error.clone(),
+            other => panic!("expected the refund failure, got {other:?}"),
+        }
+    }
+
+    /// A gate that opens (`CanRefundNow`) before `wait_refund_until()` with a look that stays undetermined ends
+    /// the step one hour after it opened, with the text that names the cause and the fix.
+    #[test]
+    fn r100_an_undetermined_look_ends_an_hour_after_the_gate_opened_with_the_fix_text() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SENDS: AtomicUsize = AtomicUsize::new(0);
+        static SEARCHES: AtomicUsize = AtomicUsize::new(0);
+        let (maker_swap, mut published) = maker_swap_after_the_claim_step(100, vec![spend_failed_event()]);
+        let start = start_test_clock();
+        mock_gate_open_counting(Box::leak(Box::new(AtomicUsize::new(0))));
+        mock_undetermined_taker_payment_search(&SEARCHES);
+        mock_refund_counting(&SENDS);
+
+        let (next, events) = block_on(maker_swap.refund_maker_payment_paced(0.01, test_clock)).unwrap();
+
+        assert!(matches!(next, Some(MakerSwapCommand::Finish)));
+        let text = refund_failed_text(&events);
+        assert!(
+            text.contains("the look for a spend or refund of the taker payment on ticker"),
+            "{text}"
+        );
+        assert!(text.contains("the maker payment is not refunded"), "{text}");
+        assert!(text.contains("no two nodes agreed"), "{text}");
+        assert!(text.contains("`swap_evidence_node`"), "{text}");
+        assert!(text.ends_with("then run `recover_funds_of_swap`"), "{text}");
+        assert_eq!(
+            SEARCHES.load(Ordering::SeqCst),
+            4,
+            "the first answer past the hour ends the step"
+        );
+        assert_eq!(test_clock(), start + 4 * UNDETERMINED_ANSWER_SECS);
+        assert_eq!(SENDS.load(Ordering::SeqCst), 0, "no refund is built");
+        assert_eq!(published_count(&mut published), 0);
+    }
+
+    /// A gate that opens after `wait_refund_until()` with an undetermined look does not end the step at once: it
+    /// ends one hour after the gate opened.
+    #[test]
+    fn r100_a_gate_that_opens_after_the_refund_deadline_keeps_waiting_for_an_hour() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SENDS: AtomicUsize = AtomicUsize::new(0);
+        static SEARCHES: AtomicUsize = AtomicUsize::new(0);
+        // The lock time passed 3701 s ago: `wait_refund_until()` has passed.
+        let (maker_swap, _published) = maker_swap_after_the_claim_step(3_701, vec![spend_failed_event()]);
+        let start = start_test_clock();
+        mock_gate_open_counting(Box::leak(Box::new(AtomicUsize::new(0))));
+        mock_undetermined_taker_payment_search(&SEARCHES);
+        mock_refund_counting(&SENDS);
+
+        let (_, events) = block_on(maker_swap.refund_maker_payment_paced(0.01, test_clock)).unwrap();
+
+        assert!(refund_failed_text(&events).contains("swap_evidence_node"));
+        assert_eq!(SEARCHES.load(Ordering::SeqCst), 4);
+        assert_eq!(test_clock(), start + 4 * UNDETERMINED_ANSWER_SECS);
+        assert_eq!(SENDS.load(Ordering::SeqCst), 0);
+    }
+
+    /// A refund step that starts long after `wait_refund_until()`, with the gate open and the look at the taker
+    /// payment undetermined, does not end at once: the hour counts from the gate opening, which came before the
+    /// first undetermined look, and no refund is sent.
+    #[test]
+    fn r100_an_undetermined_look_long_after_the_refund_deadline_ends_an_hour_after_the_gate_opened() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SENDS: AtomicUsize = AtomicUsize::new(0);
+        static SEARCHES: AtomicUsize = AtomicUsize::new(0);
+        // The lock time passed 5000 s ago: `wait_refund_until()` passed 1300 s ago.
+        let (maker_swap, mut published) = maker_swap_after_the_claim_step(5_000, vec![spend_failed_event()]);
+        let start = start_test_clock();
+        mock_gate_open_counting(Box::leak(Box::new(AtomicUsize::new(0))));
+        mock_undetermined_taker_payment_search(&SEARCHES);
+        mock_refund_counting(&SENDS);
+
+        let (next, events) = block_on(maker_swap.refund_maker_payment_paced(0.01, test_clock)).unwrap();
+
+        assert!(matches!(next, Some(MakerSwapCommand::Finish)));
+        assert!(refund_failed_text(&events).contains("swap_evidence_node"));
+        assert!(
+            SEARCHES.load(Ordering::SeqCst) > 1,
+            "the first undetermined look does not end the step"
+        );
+        assert_eq!(SEARCHES.load(Ordering::SeqCst), 4);
+        assert_eq!(test_clock(), start + 4 * UNDETERMINED_ANSWER_SECS);
+        assert_eq!(SENDS.load(Ordering::SeqCst), 0, "no refund is built");
+        assert_eq!(published_count(&mut published), 0);
+    }
+
+    /// An undetermined gate at or after the lock time starts the hour; the step ends one hour after the first
+    /// such answer with the refundability text, and no refund is sent.
+    #[test]
+    fn r100_an_undetermined_gate_after_the_lock_starts_the_hour_and_ends_at_its_cap() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static GATES: AtomicUsize = AtomicUsize::new(0);
+        static SENDS: AtomicUsize = AtomicUsize::new(0);
+        // Past `wait_refund_until()`, so only the hour from the first undetermined answer counts.
+        let (maker_swap, _published) = maker_swap_ready_to_refund(3_701);
+        let start = start_test_clock();
+        mock_undetermined_gate(&GATES);
+        mock_refund_counting(&SENDS);
+
+        let (next, events) = block_on(maker_swap.refund_maker_payment_paced(0.01, test_clock)).unwrap();
+
+        assert!(matches!(next, Some(MakerSwapCommand::Finish)));
+        let text = refund_failed_text(&events);
+        assert!(text.contains("the refundability check on ticker"), "{text}");
+        assert!(text.contains("swap_evidence_node"), "{text}");
+        assert!(text.contains("recover_funds_of_swap"), "{text}");
+        // The first answer (at 1000 s) starts the hour; the fifth is the first at or past 1000 + 3700 s.
+        assert_eq!(GATES.load(Ordering::SeqCst), 5);
+        assert_eq!(test_clock(), start + 5 * UNDETERMINED_ANSWER_SECS);
+        assert_eq!(SENDS.load(Ordering::SeqCst), 0);
+    }
+
+    /// The refund gate answering an undetermined chain time is read again; no refund is sent meanwhile.
+    #[test]
+    fn r100_an_undetermined_gate_is_retried_without_a_refund() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static GATES: AtomicUsize = AtomicUsize::new(0);
+        static SENDS: AtomicUsize = AtomicUsize::new(0);
+        let (maker_swap, _published) = maker_swap_ready_to_refund(100);
+        TestCoin::can_refund_htlc.mock_safe(|_, _| {
+            let call = GATES.fetch_add(1, Ordering::SeqCst);
+            let answer: Box<dyn futures01::Future<Item = CanRefundHtlc, Error = String> + Send> = if call < 2 {
+                assert_eq!(SENDS.load(Ordering::SeqCst), 0);
+                Box::new(futures01::future::err(undetermined_read()))
+            } else {
+                Box::new(futures01::future::ok(CanRefundHtlc::CanRefundNow))
+            };
+            MockResult::Return(answer)
+        });
+        mock_refund_counting(&SENDS);
+
+        let (_, events) = block_on(maker_swap.refund_maker_payment_retrying(0.01)).unwrap();
+
+        assert!(
+            matches!(events.as_slice(), [MakerSwapEvent::MakerPaymentRefunded(_)]),
+            "{events:?}"
+        );
+        assert_eq!(GATES.load(Ordering::SeqCst), 3);
+        assert_eq!(SENDS.load(Ordering::SeqCst), 1);
+    }
+
+    /// A maker swap at the step that validates the taker payment, whose deadline is `deadline_in_secs` from now.
+    fn maker_swap_validating_taker_payment(deadline_in_secs: i64) -> MakerSwap {
+        let (maker_swap, _, _) = maker_swap_with_saved_htlc_key();
+        {
+            let mut w = maker_swap.w();
+            w.taker_payment = Some(TransactionIdentifier {
+                tx_hex: vec![3u8].into(),
+                tx_hash: vec![4u8].into(),
+            });
+            w.data.lock_duration = 0;
+            w.data.started_at = (now_ms() / 1000).saturating_add_signed(deadline_in_secs);
+        }
+        TestCoin::wait_for_confirmations
+            .mock_safe(|_, _, _, _, _, _| MockResult::Return(Box::new(futures01::future::ok(()))));
+        maker_swap
+    }
+
+    /// The taker payment's check is repeated while it is undetermined, then the swap goes on.
+    #[test]
+    fn r100_an_undetermined_taker_payment_check_is_repeated_and_the_swap_goes_on() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CHECKS: AtomicUsize = AtomicUsize::new(0);
+        let maker_swap = maker_swap_validating_taker_payment(100);
+        TestCoin::validate_taker_payment.mock_safe(|_, _| {
+            let answer: Box<dyn futures01::Future<Item = (), Error = String> + Send> =
+                if CHECKS.fetch_add(1, Ordering::SeqCst) < 2 {
+                    Box::new(futures01::future::err(undetermined_read()))
+                } else {
+                    Box::new(futures01::future::ok(()))
+                };
+            MockResult::Return(answer)
+        });
+
+        let (next, events) = block_on(maker_swap.validate_taker_payment_paced(0.01)).unwrap();
+
+        assert!(matches!(next, Some(MakerSwapCommand::SpendTakerPayment)), "{next:?}");
+        assert!(
+            matches!(events.as_slice(), [MakerSwapEvent::TakerPaymentValidatedAndConfirmed]),
+            "{events:?}"
+        );
+        assert_eq!(CHECKS.load(Ordering::SeqCst), 3);
+    }
+
+    /// A check that stays undetermined until the step's deadline fails as any failed check does.
+    #[test]
+    fn r100_an_undetermined_taker_payment_check_fails_at_the_deadline() {
+        let maker_swap = maker_swap_validating_taker_payment(0);
+        TestCoin::validate_taker_payment
+            .mock_safe(|_, _| MockResult::Return(Box::new(futures01::future::err(undetermined_read()))));
+
+        let (next, events) = block_on(maker_swap.validate_taker_payment_paced(0.01)).unwrap();
+
+        assert!(matches!(next, Some(MakerSwapCommand::RefundMakerPayment)), "{next:?}");
+        assert!(
+            matches!(events.as_slice(), [
+                MakerSwapEvent::TakerPaymentValidateFailed(_),
+                MakerSwapEvent::MakerPaymentWaitRefundStarted { .. }
+            ]),
+            "{events:?}"
+        );
+    }
+
+    /// A gate that opens after `wait_refund_until()` with a look that fails for a plain reason does not end the
+    /// step at once: it ends one hour after the gate opened, naming the kind of failure.
+    #[test]
+    fn an_unreadable_taker_chain_after_the_deadline_ends_an_hour_after_the_gate_opened() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SENDS: AtomicUsize = AtomicUsize::new(0);
+        static SEARCHES: AtomicUsize = AtomicUsize::new(0);
+        let (maker_swap, _published) = maker_swap_after_the_claim_step(3_701, vec![spend_failed_event()]);
+        let start = start_test_clock();
+        mock_gate_open_counting(Box::leak(Box::new(AtomicUsize::new(0))));
+        mock_failing_taker_payment_search("error sending request for url (http://node.example:443/)", &SEARCHES);
+        mock_refund_counting(&SENDS);
+
+        let (_, events) = block_on(maker_swap.refund_maker_payment_paced(0.01, test_clock)).unwrap();
+
+        let text = refund_failed_text(&events);
+        assert!(text.contains("(the search failed or did not finish)"), "{text}");
+        assert!(!text.contains("node.example") && !text.contains("http"), "{text}");
+        assert!(!text.contains("swap_evidence_node"), "{text}");
+        assert!(
+            SEARCHES.load(Ordering::SeqCst) > 1,
+            "the first failed look does not end the step"
+        );
+        assert_eq!(SEARCHES.load(Ordering::SeqCst), 4);
+        assert_eq!(test_clock(), start + 4 * UNDETERMINED_ANSWER_SECS);
+        assert_eq!(SENDS.load(Ordering::SeqCst), 0);
+    }
+
+    /// A claim that is found but not confirmed keeps its own text and the plain `wait_refund_until()` cap.
+    #[test]
+    fn a_found_but_unconfirmed_claim_ends_at_the_refund_deadline_with_its_own_text() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SENDS: AtomicUsize = AtomicUsize::new(0);
+        static SEARCHES: AtomicUsize = AtomicUsize::new(0);
+        static CHECKS: AtomicUsize = AtomicUsize::new(0);
+        // `wait_refund_until()` has passed, so the first unconfirmed look ends the step.
+        let (maker_swap, _published) = maker_swap_after_the_claim_step(3_701, vec![spend_failed_event()]);
+        mock_gate_open_counting(Box::leak(Box::new(AtomicUsize::new(0))));
+        mock_taker_payment_search(
+            || Ok(Some(FoundSwapTxSpend::Spent(eth_tx_for_test().into()))),
+            &SEARCHES,
+        );
+        mock_spend_confirmation(|| Err("not confirmed".to_owned()), &CHECKS);
+        mock_refund_counting(&SENDS);
+
+        let (_, events) = block_on(maker_swap.refund_maker_payment_retrying(0.01)).unwrap();
+
+        let text = refund_failed_text(&events);
+        assert!(text.contains("is found but not confirmed"), "{text}");
+        assert!(text.contains("manual recovery applies"), "{text}");
         assert_eq!(SEARCHES.load(Ordering::SeqCst), 1);
         assert_eq!(SENDS.load(Ordering::SeqCst), 0);
     }
@@ -5490,6 +6495,182 @@ mod maker_swap_tests {
             saved_taker_pub.as_slice().to_vec(),
             "the search uses the saved taker coin key"
         );
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // CRD ch.51 T35: a restart before the outcome of the claim is saved.
+    // ---------------------------------------------------------------------------------------------
+
+    /// A swap restored from a saved log that ends at `TakerPaymentValidatedAndConfirmed` (no claim event),
+    /// with the maker payment's lock in the past and the refund gate open.
+    fn restored_swap_before_the_claim(started_at_age_secs: u64) -> (MakerSwap, Option<MakerSwapCommand>) {
+        use std::sync::atomic::AtomicUsize;
+        let mut saved: MakerSavedSwap = json::from_str(SAVED_WITH_MAKER_COIN_HTLC_PUB).unwrap();
+        saved.events.truncate(2);
+        match &mut saved.events[0].event {
+            MakerSwapEvent::Started(data) => data.taker_coin_htlc_pubkey = data.maker_coin_htlc_pubkey,
+            other => panic!("unexpected first event {other:?}"),
+        }
+        let at = saved.events[0].timestamp;
+        let tx = |b: u8| TransactionIdentifier {
+            tx_hex: vec![b].into(),
+            tx_hash: vec![b + 1].into(),
+        };
+        for event in [
+            MakerSwapEvent::TakerFeeValidated(tx(1)),
+            MakerSwapEvent::MakerPaymentSent(tx(3)),
+            MakerSwapEvent::TakerPaymentReceived(tx(5)),
+            MakerSwapEvent::TakerPaymentValidatedAndConfirmed,
+        ] {
+            saved.events.push(MakerSavedEvent { timestamp: at, event });
+        }
+        let key_pair =
+            key_pair_from_seed("spice describe gravity federal blast come thank unfair canal monkey style afraid")
+                .unwrap();
+        let ctx = test_ctx_with_netid(key_pair);
+        TestCoin::ticker.mock_safe(|_| MockResult::Return("ticker"));
+        TestCoin::swap_contract_address.mock_safe(|_| MockResult::Return(None));
+        let (maker_swap, command) = MakerSwap::load_from_saved(
+            ctx.clone(),
+            MmCoinEnum::Test(TestCoin::default()),
+            MmCoinEnum::Test(TestCoin::default()),
+            crate::mm2::lp_swap::recorded_by_maker(saved, &ctx),
+        )
+        .unwrap();
+        // The fixture dates from 2019: move the start to `age` seconds ago, so the claim window is judged as in a
+        // swap that is running now.
+        maker_swap.w().data.started_at = now_ms() / 1000 - started_at_age_secs;
+        maker_swap.w().data.maker_payment_lock = now_ms() / 1000 - 100;
+        let (tx, rx) = futures::channel::mpsc::channel(10);
+        crate::mm2::lp_network::P2PContext::new(tx).store_to_mm_arc(&maker_swap.ctx);
+        // Keep the receiver alive for the whole test so publishing does not fail.
+        Box::leak(Box::new(rx));
+        mock_gate_open_counting(Box::leak(Box::new(AtomicUsize::new(0))));
+        (maker_swap, command)
+    }
+
+    /// Mocks the claim send to fail, counting the calls.
+    fn mock_claim_send_failing(sends: &'static std::sync::atomic::AtomicUsize) {
+        TestCoin::send_maker_spends_taker_payment.mock_safe(move |_, _, _, _, _, _, _| {
+            sends.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let failed: coins::TransactionFut = Box::new(futures01::future::err(coins::TransactionErr::Plain(
+                "the claim is already on the chain".to_owned(),
+            )));
+            MockResult::Return(failed)
+        });
+    }
+
+    /// Runs the claim step on a restored swap, checks it ends in the refund stage with `TakerPaymentSpendFailed`,
+    /// and applies the events as the swap loop would.
+    fn run_failed_claim_step(maker_swap: &MakerSwap) -> String {
+        use std::sync::atomic::Ordering;
+        assert!(!maker_swap.taker_payment_spend_attempted.load(Ordering::Relaxed));
+        let (next, events) = block_on(maker_swap.spend_taker_payment()).unwrap();
+        assert!(matches!(next, Some(MakerSwapCommand::RefundMakerPayment)));
+        let text = match events.first() {
+            Some(MakerSwapEvent::TakerPaymentSpendFailed(err)) => err.error.clone(),
+            other => panic!("unexpected first event {other:?}"),
+        };
+        for event in events {
+            maker_swap.apply_event(event);
+        }
+        assert!(maker_swap.taker_payment_spend_attempted.load(Ordering::Relaxed));
+        text
+    }
+
+    fn assert_refund_stage_finds_the_claim(
+        maker_swap: &MakerSwap,
+        searches: &'static std::sync::atomic::AtomicUsize,
+        refund_sends: &'static std::sync::atomic::AtomicUsize,
+    ) {
+        use std::sync::atomic::Ordering;
+        let (next, events) = block_on(maker_swap.refund_maker_payment_retrying(0.01)).unwrap();
+        assert!(matches!(next, Some(MakerSwapCommand::Finish)));
+        assert!(
+            matches!(events.as_slice(), [
+                MakerSwapEvent::TakerPaymentSpent(_),
+                MakerSwapEvent::TakerPaymentSpendConfirmed
+            ]),
+            "{events:?}"
+        );
+        assert!(searches.load(Ordering::SeqCst) >= 1, "the taker payment is searched");
+        assert_eq!(refund_sends.load(Ordering::SeqCst), 0, "no refund is built");
+    }
+
+    /// T35 items 1 and 2: the claim sent before the restart is on the chain, so the second send fails and the
+    /// refund stage finds the claim instead of refunding.
+    #[test]
+    fn a_restart_before_the_claim_outcome_resumes_at_the_claim_and_a_failed_resend_finds_the_claim() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CLAIM_SENDS: AtomicUsize = AtomicUsize::new(0);
+        static REFUND_SENDS: AtomicUsize = AtomicUsize::new(0);
+        static SEARCHES: AtomicUsize = AtomicUsize::new(0);
+        static CHECKS: AtomicUsize = AtomicUsize::new(0);
+        let (maker_swap, command) = restored_swap_before_the_claim(100);
+        assert!(matches!(command, Some(MakerSwapCommand::SpendTakerPayment)));
+        mock_claim_send_failing(&CLAIM_SENDS);
+        mock_taker_payment_search(
+            || Ok(Some(FoundSwapTxSpend::Spent(eth_tx_for_test().into()))),
+            &SEARCHES,
+        );
+        mock_spend_confirmation(|| Ok(()), &CHECKS);
+        mock_refund_counting(&REFUND_SENDS);
+
+        let text = run_failed_claim_step(&maker_swap);
+
+        assert!(text.contains("send_maker_spends_taker_payment"), "{text}");
+        assert_eq!(CLAIM_SENDS.load(Ordering::SeqCst), 1, "the claim is sent again");
+        assert_refund_stage_finds_the_claim(&maker_swap, &SEARCHES, &REFUND_SENDS);
+    }
+
+    /// T35 item 3: past four fifths of the lock duration the claim is not sent; the outcome is the same.
+    #[test]
+    fn a_restart_before_the_claim_outcome_after_the_claim_window_records_the_failure_without_a_send() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CLAIM_SENDS: AtomicUsize = AtomicUsize::new(0);
+        static REFUND_SENDS: AtomicUsize = AtomicUsize::new(0);
+        static SEARCHES: AtomicUsize = AtomicUsize::new(0);
+        static CHECKS: AtomicUsize = AtomicUsize::new(0);
+        // The fixture's lock duration is 7800 s, so four fifths is 6240 s.
+        let (maker_swap, command) = restored_swap_before_the_claim(7_000);
+        assert!(matches!(command, Some(MakerSwapCommand::SpendTakerPayment)));
+        mock_claim_send_failing(&CLAIM_SENDS);
+        mock_taker_payment_search(
+            || Ok(Some(FoundSwapTxSpend::Spent(eth_tx_for_test().into()))),
+            &SEARCHES,
+        );
+        mock_spend_confirmation(|| Ok(()), &CHECKS);
+        mock_refund_counting(&REFUND_SENDS);
+
+        let text = run_failed_claim_step(&maker_swap);
+
+        assert!(text.contains("Timeout"), "{text}");
+        assert_eq!(CLAIM_SENDS.load(Ordering::SeqCst), 0, "no claim is sent");
+        assert_refund_stage_finds_the_claim(&maker_swap, &SEARCHES, &REFUND_SENDS);
+    }
+
+    /// T35 item 4 (control): the same log, nothing found by the search, so the refund is built.
+    #[test]
+    fn a_restart_before_the_claim_outcome_with_nothing_found_refunds_the_maker_payment() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CLAIM_SENDS: AtomicUsize = AtomicUsize::new(0);
+        static REFUND_SENDS: AtomicUsize = AtomicUsize::new(0);
+        static SEARCHES: AtomicUsize = AtomicUsize::new(0);
+        let (maker_swap, command) = restored_swap_before_the_claim(100);
+        assert!(matches!(command, Some(MakerSwapCommand::SpendTakerPayment)));
+        mock_claim_send_failing(&CLAIM_SENDS);
+        mock_taker_payment_search(|| Ok(None), &SEARCHES);
+        mock_refund_counting(&REFUND_SENDS);
+
+        run_failed_claim_step(&maker_swap);
+        let (_, events) = block_on(maker_swap.refund_maker_payment_retrying(0.01)).unwrap();
+
+        assert!(
+            matches!(events.as_slice(), [MakerSwapEvent::MakerPaymentRefunded(_)]),
+            "{events:?}"
+        );
+        assert_eq!(SEARCHES.load(Ordering::SeqCst), 1);
+        assert_eq!(REFUND_SENDS.load(Ordering::SeqCst), 1, "the refund is built once");
     }
 
     #[test]

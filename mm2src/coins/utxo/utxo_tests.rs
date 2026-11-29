@@ -7,7 +7,7 @@ use crate::rpc_command::init_scan_for_new_addresses::{InitScanAddressesRpcOps, S
                                                       ScanAddressesResponse};
 use crate::utxo::header_layout_fallback::HeaderReadPolicy;
 use crate::utxo::qtum::{qtum_coin_with_priv_key, QtumCoin, QtumDelegationOps, QtumDelegationRequest};
-use crate::utxo::rpc_clients::{BlockHashOrHeight, ElectrumBalance, ElectrumClient, ElectrumClientImpl,
+use crate::utxo::rpc_clients::{BlockHashOrHeight, ElectrumBalance, ElectrumClient, ElectrumClientImpl, ElectrumOwner,
                                GetAddressInfoRes, ListSinceBlockRes, ListTransactionsItem, NativeClient,
                                NativeClientImpl, NativeUnspent, NetworkInfo, UtxoRpcClientOps, ValidateAddressRes,
                                VerboseBlock};
@@ -109,8 +109,7 @@ pub fn electrum_client_for_test(servers: &[&str]) -> ElectrumClient {
 }
 
 /// Returned client won't work by default, requires some mocks to be usable
-#[cfg(not(target_arch = "wasm32"))]
-fn native_client_for_test() -> NativeClient { NativeClient(Arc::new(NativeClientImpl::default())) }
+pub(crate) fn native_client_for_test() -> NativeClient { NativeClient(Arc::new(NativeClientImpl::default())) }
 
 #[test]
 fn test_utxo_activation_params_min_addresses_number() {
@@ -220,15 +219,18 @@ pub(crate) fn utxo_coin_fields_for_test(
         dust_amount: UTXO_DUST_AMOUNT,
         tx_fee: TxFee::FixedPerKb(1000),
         rpc_client,
+        electrum_owner: ElectrumOwner::new_unique(),
         priv_key_policy,
         hw_ctx: None,
         derivation_method,
         history_sync_state: Mutex::new(HistorySyncState::NotEnabled),
         tx_cache: DummyVerboseCache::default().into_shared(),
         block_headers_storage: None,
-        recently_spent_outpoints: AsyncMutex::new(RecentlySpentOutPoints::new(my_script_pubkey)),
+        recently_spent_outpoints: Arc::new(AsyncMutex::new(RecentlySpentOutPoints::new(my_script_pubkey))),
+        spent_record_is_shared: false,
         tx_hash_algo: TxHashAlgo::DSHA256,
         check_utxo_maturity: false,
+        swap_evidence: crate::SwapEvidencePolicy::NotAdopted,
     }
 }
 
@@ -298,6 +300,23 @@ fn test_utxo_min_trading_vol_values() {
         ("RVN", TxFee::FixedPerKb(1_000_000), 1000, "0.0496"),
         ("ZEC", TxFee::FixedPerKb(100_000), 1000, "0.00496"),
         ("ZEC", TxFee::FixedPerKb(70_000), 1000, "0.003472"),
+        // The ZIP 317 rule: F is the conventional fee of the standard claim, 10,000 (2 actions); `txfee` is not read.
+        (
+            "ZEC",
+            TxFee::Zip317 {
+                legacy_rate_per_kb: 70_000,
+            },
+            1000,
+            "0.001",
+        ),
+        (
+            "ZEC",
+            TxFee::Zip317 {
+                legacy_rate_per_kb: 1_000_000,
+            },
+            1000,
+            "0.001",
+        ),
         ("QTUM", TxFee::FixedPerKb(400_000), 72_800, "0.01984"),
         ("BTC", dynamic(), 1000, "0.0001"),
         ("BTC-segwit", dynamic(), 1000, "0.0001"),
@@ -1123,6 +1142,10 @@ fn test_withdraw_impl_set_fixed_fee() {
     let coin = utxo_coin_for_test(UtxoRpcClientEnum::Native(client), None, false);
 
     let withdraw_req = WithdrawRequest {
+        memo: None,
+        expiration_seconds: None,
+        fee_method: None,
+        gasless: None,
         amount: 1u64.into(),
         from: None,
         to: "RQq6fWoy8aGGMLjvRfMY5mBNVm2RQxJyLa".to_string(),
@@ -1169,6 +1192,10 @@ fn test_withdraw_impl_sat_per_kb_fee() {
     let coin = utxo_coin_for_test(UtxoRpcClientEnum::Native(client), None, false);
 
     let withdraw_req = WithdrawRequest {
+        memo: None,
+        expiration_seconds: None,
+        fee_method: None,
+        gasless: None,
         amount: 1u64.into(),
         from: None,
         to: "RQq6fWoy8aGGMLjvRfMY5mBNVm2RQxJyLa".to_string(),
@@ -1214,6 +1241,24 @@ fn explicit_fee_withdraw(
     input_count: u8,
     input_value: u64,
 ) -> ExplicitFeeWithdraw {
+    // The coin's own rate differs from every tested descriptor rate: the descriptor replaces the policy.
+    let tx_fee = if whole_kilobyte_coin {
+        TxFee::FixedPerStartedKb(50_000)
+    } else {
+        TxFee::FixedPerKb(50_000)
+    };
+    explicit_fee_withdraw_on_coin_with_fee(tx_fee, fixed, rate, input_count, input_value)
+}
+
+/// [`explicit_fee_withdraw`] on a coin whose own fee rule is `tx_fee`.
+#[cfg(not(target_arch = "wasm32"))]
+fn explicit_fee_withdraw_on_coin_with_fee(
+    tx_fee: TxFee,
+    fixed: bool,
+    rate: &str,
+    input_count: u8,
+    input_value: u64,
+) -> ExplicitFeeWithdraw {
     UtxoStandardCoin::get_unspent_ordered_list.mock_safe(move |coin, _| {
         let cache = block_on(coin.as_ref().recently_spent_outpoints.lock());
         let unspents: Vec<UnspentInfo> = (0..input_count)
@@ -1229,16 +1274,14 @@ fn explicit_fee_withdraw(
         MockResult::Return(Box::pin(futures::future::ok((unspents, cache))))
     });
 
-    // The coin's own rate differs from every tested descriptor rate: the descriptor replaces the policy.
-    let tx_fee = if whole_kilobyte_coin {
-        TxFee::FixedPerStartedKb(50_000)
-    } else {
-        TxFee::FixedPerKb(50_000)
-    };
     let coin = floor_test_coin(TEST_COIN_NAME, tx_fee, UTXO_DUST_AMOUNT, TEST_COIN_DECIMALS);
 
     let amount: BigDecimal = rate.parse().unwrap();
     let withdraw_req = WithdrawRequest {
+        memo: None,
+        expiration_seconds: None,
+        fee_method: None,
+        gasless: None,
         amount: 1u64.into(),
         from: None,
         to: "RQq6fWoy8aGGMLjvRfMY5mBNVm2RQxJyLa".to_string(),
@@ -1343,8 +1386,10 @@ fn test_withdraw_explicit_fee_change_output_is_rounded_once() {
         let without_change = worst_case - 34;
         let expected = rate_sat * worst_case / 1000;
         let separately_rounded = rate_sat * without_change / 1000 + rate_sat * 34 / 1000;
-        let plain_fixed_mapping = ActualTxFee::FixedPerKb(rate_sat).fee_for_size(without_change)
-            + ActualTxFee::FixedPerKb(rate_sat).change_output_increase(without_change);
+        let plain_fixed_mapping = ActualTxFee::FixedPerKb(rate_sat).fee_for_size(without_change).unwrap()
+            + ActualTxFee::FixedPerKb(rate_sat)
+                .change_output_increase(without_change)
+                .unwrap();
         assert_eq!(expected, expected_fee);
         assert_eq!(expected - separately_rounded, 1);
         assert_eq!(plain_fixed_mapping, expected);
@@ -1380,6 +1425,10 @@ fn test_withdraw_impl_sat_per_kb_fee_amount_equal_to_max() {
     let coin = utxo_coin_for_test(UtxoRpcClientEnum::Native(client), None, false);
 
     let withdraw_req = WithdrawRequest {
+        memo: None,
+        expiration_seconds: None,
+        fee_method: None,
+        gasless: None,
         amount: "9.9789".parse().unwrap(),
         from: None,
         to: "RQq6fWoy8aGGMLjvRfMY5mBNVm2RQxJyLa".to_string(),
@@ -1426,6 +1475,10 @@ fn test_withdraw_impl_sat_per_kb_fee_amount_equal_to_max_dust_included_to_fee() 
     let coin = utxo_coin_for_test(UtxoRpcClientEnum::Native(client), None, false);
 
     let withdraw_req = WithdrawRequest {
+        memo: None,
+        expiration_seconds: None,
+        fee_method: None,
+        gasless: None,
         amount: "9.9789".parse().unwrap(),
         from: None,
         to: "RQq6fWoy8aGGMLjvRfMY5mBNVm2RQxJyLa".to_string(),
@@ -1472,6 +1525,10 @@ fn test_withdraw_impl_sat_per_kb_fee_amount_over_max() {
     let coin = utxo_coin_for_test(UtxoRpcClientEnum::Native(client), None, false);
 
     let withdraw_req = WithdrawRequest {
+        memo: None,
+        expiration_seconds: None,
+        fee_method: None,
+        gasless: None,
         amount: "9.97939455".parse().unwrap(),
         from: None,
         to: "RQq6fWoy8aGGMLjvRfMY5mBNVm2RQxJyLa".to_string(),
@@ -1505,6 +1562,10 @@ fn test_withdraw_impl_sat_per_kb_fee_max() {
     let coin = utxo_coin_for_test(UtxoRpcClientEnum::Native(client), None, false);
 
     let withdraw_req = WithdrawRequest {
+        memo: None,
+        expiration_seconds: None,
+        fee_method: None,
+        gasless: None,
         amount: 0u64.into(),
         from: None,
         to: "RQq6fWoy8aGGMLjvRfMY5mBNVm2RQxJyLa".to_string(),
@@ -1566,6 +1627,10 @@ fn test_withdraw_kmd_rewards_impl(
     let coin = utxo_coin_from_fields(fields);
 
     let withdraw_req = WithdrawRequest {
+        memo: None,
+        expiration_seconds: None,
+        fee_method: None,
+        gasless: None,
         amount: BigDecimal::from_str("0.00001").unwrap(),
         from: None,
         to: "RQq6fWoy8aGGMLjvRfMY5mBNVm2RQxJyLa".to_string(),
@@ -1676,6 +1741,10 @@ fn test_withdraw_kmd_rewards_post_fork_reduction() {
     let coin = utxo_coin_from_fields(fields);
 
     let withdraw_req = WithdrawRequest {
+        memo: None,
+        expiration_seconds: None,
+        fee_method: None,
+        gasless: None,
         amount: BigDecimal::from_str("0.00001").unwrap(),
         from: None,
         to: "RQq6fWoy8aGGMLjvRfMY5mBNVm2RQxJyLa".to_string(),
@@ -1802,12 +1871,68 @@ fn tx_details_prev_output_index_out_of_range_is_an_error() {
     ));
 
     let hash = spending_tx.hash().reversed().to_vec();
-    let err = block_on(coin.tx_details_by_hash(&hash, &mut input_transactions)).unwrap_err();
+    let err = block_on(coin.tx_details_by_hash(&hash, &mut input_transactions))
+        .unwrap_err()
+        .to_string();
     assert!(
         err.contains("output 5 of transaction") && err.contains("it has 1 outputs"),
         "unexpected error: {}",
         err
     );
+}
+
+/// CRD ch.38 T38.6.10.3: the history row of a Dash-layout special transaction carries the chain's txid as its
+/// hash and internal id (the payload is part of the hashed bytes). The row is built by `tx_details_by_hash` from
+/// the bytes the backend serves.
+#[test]
+fn special_transaction_history_row_carries_the_chain_txid() {
+    let fixtures = [
+        (
+            include_str!("../../kdf_chain/src/test_data/dash_2576221_type5_cbtx.hex"),
+            "82efdfbb4adb79d9c590cd83c316acb8c40d51c975a519733ff2d420d469e7ed",
+        ),
+        (
+            include_str!("../../kdf_chain/src/test_data/dash_2576170_type9_assetunlock.hex"),
+            "0bfefcc1c944d1a0c885a1de834d7587c4069d944b6b28e9c2e16b80a07a3cc4",
+        ),
+    ];
+    for (hex_text, txid) in fixtures {
+        let raw = BytesJson::from(hex::decode(hex_text.trim()).unwrap());
+        NativeClient::get_verbose_transaction.mock_safe(move |_coin, _txid| {
+            let verbose = RpcTransaction {
+                hex: raw.clone(),
+                txid: "0000000000000000000000000000000000000000000000000000000000000000".into(),
+                hash: None,
+                size: Default::default(),
+                vsize: Default::default(),
+                version: 3,
+                locktime: 0,
+                vin: vec![],
+                vout: vec![],
+                blockhash: "0000000000000000000000000000000000000000000000000000000000000000".into(),
+                confirmations: 1,
+                rawconfirmations: None,
+                time: 1,
+                blocktime: 1,
+                height: Some(101),
+            };
+            MockResult::Return(Box::new(futures01::future::ok(verbose)))
+        });
+        let client = NativeClient(Arc::new(NativeClientImpl::default()));
+        let coin = utxo_coin_from_fields(utxo_coin_fields_for_test(
+            UtxoRpcClientEnum::Native(client),
+            None,
+            false,
+        ));
+        let mut input_transactions = HistoryUtxoTxMap::default();
+        let details = block_on(coin.tx_details_by_hash(&[0u8; 32], &mut input_transactions)).unwrap();
+        assert_eq!(
+            details.internal_id,
+            BytesJson::from(hex::decode(txid).unwrap()),
+            "{txid}"
+        );
+        assert_eq!(details.tx_hash, txid);
+    }
 }
 
 #[test]
@@ -1920,6 +2045,10 @@ fn test_withdraw_doc_rewards_none() {
     let coin = utxo_coin_for_test(UtxoRpcClientEnum::Native(client), None, false);
 
     let withdraw_req = WithdrawRequest {
+        memo: None,
+        expiration_seconds: None,
+        fee_method: None,
+        gasless: None,
         amount: BigDecimal::from_str("0.00001").unwrap(),
         from: None,
         to: "RQq6fWoy8aGGMLjvRfMY5mBNVm2RQxJyLa".to_string(),
@@ -3647,6 +3776,7 @@ fn fixed_policy_preview_fee_sat(policy: ActualTxFee, count: u64, unspent_value: 
         ActualTxFee::Dynamic(_) => TxFee::Dynamic(EstimateFeeMethod::Standard),
         ActualTxFee::FixedPerKb(rate) => TxFee::FixedPerKb(rate),
         ActualTxFee::FixedPerStartedKb(rate) => TxFee::FixedPerStartedKb(rate),
+        ActualTxFee::Zip317 { legacy_rate_per_kb } => TxFee::Zip317 { legacy_rate_per_kb },
     };
     let coin = utxo_coin_from_fields(coin_fields);
     let fee = futures::executor::block_on(coin.get_sender_trade_fee(
@@ -3661,23 +3791,56 @@ fn fixed_policy_preview_fee_sat(policy: ActualTxFee, count: u64, unspent_value: 
 #[test]
 fn test_actual_tx_fee_arithmetic_r38_6_6b() {
     let plain = ActualTxFee::FixedPerKb(1000);
-    assert_eq!([226, 1000, 1001].map(|s| plain.fee_for_size(s)), [226, 1000, 1001]);
+    assert_eq!([226, 1000, 1001].map(|s| plain.fee_for_size(s)), [
+        Some(226),
+        Some(1000),
+        Some(1001)
+    ]);
     let whole_kb = ActualTxFee::FixedPerStartedKb(1000);
-    assert_eq!([226, 1000, 1001].map(|s| whole_kb.fee_for_size(s)), [1000, 1000, 2000]);
+    assert_eq!([226, 1000, 1001].map(|s| whole_kb.fee_for_size(s)), [
+        Some(1000),
+        Some(1000),
+        Some(2000)
+    ]);
     // Plain fixed truncates and the dynamic rate keeps its proportional rule.
-    assert_eq!(ActualTxFee::FixedPerKb(1001).fee_for_size(999), 999);
-    assert_eq!(ActualTxFee::Dynamic(20_000).fee_for_size(496), 9_920);
+    assert_eq!(ActualTxFee::FixedPerKb(1001).fee_for_size(999), Some(999));
+    assert_eq!(ActualTxFee::Dynamic(20_000).fee_for_size(496), Some(9_920));
     // A zero-size transaction costs nothing under either rule; large products saturate.
-    assert_eq!(whole_kb.fee_for_size(0), 0);
-    assert_eq!(ActualTxFee::FixedPerKb(u64::MAX).fee_for_size(u64::MAX), u64::MAX);
-    assert_eq!(ActualTxFee::FixedPerStartedKb(u64::MAX).fee_for_size(2000), u64::MAX);
+    assert_eq!(whole_kb.fee_for_size(0), Some(0));
+    assert_eq!(ActualTxFee::FixedPerKb(u64::MAX).fee_for_size(u64::MAX), Some(u64::MAX));
+    assert_eq!(
+        ActualTxFee::FixedPerStartedKb(u64::MAX).fee_for_size(2000),
+        Some(u64::MAX)
+    );
     // The 34-byte change output increase.
-    assert_eq!(plain.change_output_increase(226), 34);
-    assert_eq!(whole_kb.change_output_increase(226), 0);
-    assert_eq!(whole_kb.change_output_increase(966), 0);
-    assert_eq!(whole_kb.change_output_increase(967), 1000);
-    assert_eq!(whole_kb.change_output_increase(1000), 1000);
-    assert_eq!(whole_kb.change_output_increase(1001), 0);
+    assert_eq!(plain.change_output_increase(226), Some(34));
+    assert_eq!(whole_kb.change_output_increase(226), Some(0));
+    assert_eq!(whole_kb.change_output_increase(966), Some(0));
+    assert_eq!(whole_kb.change_output_increase(967), Some(1000));
+    assert_eq!(whole_kb.change_output_increase(1000), Some(1000));
+    assert_eq!(whole_kb.change_output_increase(1001), Some(0));
+    // The ZIP 317 rule has no rate and no fee for a size alone.
+    let zip317 = ActualTxFee::Zip317 {
+        legacy_rate_per_kb: 70_000,
+    };
+    assert_eq!(zip317.rate_per_kb(), None);
+    assert_eq!(zip317.fee_for_size(226), None);
+    assert_eq!(zip317.change_output_increase(226), None);
+    // The legacy size rule reads the entry's rate for a ZIP 317 coin and is the size rule for the others.
+    assert_eq!(zip317.legacy_fee_for_size(496), 34_720);
+    assert_eq!(plain.legacy_fee_for_size(1001), 1001);
+    assert_eq!(whole_kb.legacy_fee_for_size(1001), 2000);
+    assert_eq!(plain.rate_per_kb(), Some(1000));
+    assert_eq!(whole_kb.rate_per_kb(), Some(1000));
+    assert_eq!(ActualTxFee::Dynamic(20_000).rate_per_kb(), Some(20_000));
+    // The shape-based fee is the size rule for the per-kilobyte policies and ignores the bytes.
+    let bytes = zip317::Zip317Bytes { input: 148, output: 68 };
+    assert_eq!(plain.fee_for_shape(226, bytes), 226);
+    assert_eq!(whole_kb.fee_for_shape(226, bytes), 1000);
+    assert_eq!(plain.change_output_increase_for_shape(226, bytes), 34);
+    assert_eq!(whole_kb.change_output_increase_for_shape(967, bytes), 1000);
+    assert_eq!(zip317.fee_for_shape(226, bytes), 10_000);
+    assert_eq!(zip317.fee_for_shape(1_000_000, bytes), 10_000);
 }
 
 /// CRD ch.38 R38.6.6b: the builder charges the fee of the final transaction (change output included) under
@@ -4161,7 +4324,8 @@ fn test_generate_tx_doge_fee() {
         let size = utxo_common::tx_size_in_v_bytes(&UtxoAddressFormat::Standard, &UtxoTx::from(tx)) as u64;
         let expected_fee = ActualTxFee::FixedPerKb(1000000)
             .fee_for_size(size)
-            .max(ActualTxFee::Dynamic(relay_rate_sat).fee_for_size(size));
+            .unwrap()
+            .max(ActualTxFee::Dynamic(relay_rate_sat).fee_for_size(size).unwrap());
         assert_eq!(expected_fee, data.fee_amount, "{outputs_count} outputs, {size} bytes");
     }
 }
@@ -4487,6 +4651,10 @@ fn test_withdraw_to_p2pkh() {
     };
 
     let withdraw_req = WithdrawRequest {
+        memo: None,
+        expiration_seconds: None,
+        fee_method: None,
+        gasless: None,
         amount: 1.into(),
         from: None,
         to: p2pkh_address.to_string(),
@@ -4534,6 +4702,10 @@ fn test_withdraw_to_p2sh() {
     };
 
     let withdraw_req = WithdrawRequest {
+        memo: None,
+        expiration_seconds: None,
+        fee_method: None,
+        gasless: None,
         amount: 1.into(),
         from: None,
         to: p2sh_address.to_string(),
@@ -4581,6 +4753,10 @@ fn test_withdraw_to_p2wpkh() {
     };
 
     let withdraw_req = WithdrawRequest {
+        memo: None,
+        expiration_seconds: None,
+        fee_method: None,
+        gasless: None,
         amount: 1.into(),
         from: None,
         to: p2wpkh_address.to_string(),
@@ -4862,6 +5038,7 @@ fn test_account_balance_rpc() {
             addresses_map.insert($address.to_string(), $balance);
             balances_by_der_path.insert($der_path.to_string(), HDAddressBalance {
                 address: $address.to_string(),
+                gasfree_address: None,
                 derivation_path: RpcDerivationPath(DerivationPath::from_str($der_path).unwrap()),
                 chain: $chain,
                 balance: crate::coin_balance::coin_balance_map_for_ticker(
@@ -4993,6 +5170,12 @@ fn test_account_balance_rpc() {
     });
     let coin = utxo_coin_from_fields(fields);
 
+    // The page total is a map keyed by the coin's ticker (CRD ch.49 R49.35 items 1 and 4); a page that lists no
+    // address holds the ticker at zero (CRD ch.38 R38.8.5).
+    let page_total = |sum: u64| {
+        crate::coin_balance::coin_balance_map_for_ticker(TEST_COIN_NAME, CoinBalance::new(BigDecimal::from(sum)))
+    };
+
     // Request a balance of Account#0, external addresses, 1st page
 
     let params = AccountBalanceParams {
@@ -5006,7 +5189,7 @@ fn test_account_balance_rpc() {
         account_index: 0,
         derivation_path: DerivationPath::from_str("m/44'/141'/0'").unwrap().into(),
         addresses: get_balances!("m/44'/141'/0'/0/0", "m/44'/141'/0'/0/1", "m/44'/141'/0'/0/2"),
-        page_balance: CoinBalance::new(BigDecimal::from(0)),
+        page_balance: page_total(0),
         limit: 3,
         skipped: 0,
         total: 7,
@@ -5028,7 +5211,7 @@ fn test_account_balance_rpc() {
         account_index: 0,
         derivation_path: DerivationPath::from_str("m/44'/141'/0'").unwrap().into(),
         addresses: get_balances!("m/44'/141'/0'/0/3", "m/44'/141'/0'/0/4", "m/44'/141'/0'/0/5"),
-        page_balance: CoinBalance::new(BigDecimal::from(99)),
+        page_balance: page_total(99),
         limit: 3,
         skipped: 3,
         total: 7,
@@ -5050,7 +5233,7 @@ fn test_account_balance_rpc() {
         account_index: 0,
         derivation_path: DerivationPath::from_str("m/44'/141'/0'").unwrap().into(),
         addresses: get_balances!("m/44'/141'/0'/0/6"),
-        page_balance: CoinBalance::new(BigDecimal::from(32)),
+        page_balance: page_total(32),
         limit: 3,
         skipped: 6,
         total: 7,
@@ -5072,7 +5255,7 @@ fn test_account_balance_rpc() {
         account_index: 0,
         derivation_path: DerivationPath::from_str("m/44'/141'/0'").unwrap().into(),
         addresses: Vec::new(),
-        page_balance: CoinBalance::default(),
+        page_balance: page_total(0),
         limit: 3,
         skipped: 7,
         total: 7,
@@ -5094,7 +5277,7 @@ fn test_account_balance_rpc() {
         account_index: 0,
         derivation_path: DerivationPath::from_str("m/44'/141'/0'").unwrap().into(),
         addresses: get_balances!("m/44'/141'/0'/1/1", "m/44'/141'/0'/1/2"),
-        page_balance: CoinBalance::new(BigDecimal::from(54)),
+        page_balance: page_total(54),
         limit: 3,
         skipped: 1,
         total: 3,
@@ -5116,7 +5299,7 @@ fn test_account_balance_rpc() {
         account_index: 1,
         derivation_path: DerivationPath::from_str("m/44'/141'/1'").unwrap().into(),
         addresses: Vec::new(),
-        page_balance: CoinBalance::default(),
+        page_balance: page_total(0),
         limit: 3,
         skipped: 0,
         total: 0,
@@ -5138,7 +5321,7 @@ fn test_account_balance_rpc() {
         account_index: 1,
         derivation_path: DerivationPath::from_str("m/44'/141'/1'").unwrap().into(),
         addresses: get_balances!("m/44'/141'/1'/1/0"),
-        page_balance: CoinBalance::new(BigDecimal::from(0)),
+        page_balance: page_total(0),
         limit: 3,
         skipped: 0,
         total: 1,
@@ -5160,7 +5343,7 @@ fn test_account_balance_rpc() {
         account_index: 1,
         derivation_path: DerivationPath::from_str("m/44'/141'/1'").unwrap().into(),
         addresses: Vec::new(),
-        page_balance: CoinBalance::default(),
+        page_balance: page_total(0),
         limit: 3,
         skipped: 1,
         total: 1,
@@ -5202,6 +5385,7 @@ fn test_scan_for_new_addresses() {
             checking_addresses.insert($address.to_string(), balance);
             balances_by_der_path.insert($der_path.to_string(), HDAddressBalance {
                 address: $address.to_string(),
+                gasfree_address: None,
                 derivation_path: RpcDerivationPath(DerivationPath::from_str($der_path).unwrap()),
                 chain: $chain,
                 balance: crate::coin_balance::coin_balance_map_for_ticker(
@@ -5999,13 +6183,15 @@ mod swap_v2_funding_spend_tests {
 
         // Recompute the cooperative-branch sighash and verify the supplied sig.
         let sighash_type = 1u32 | fields.conf.fork_id;
-        let digest = signer.signature_hash(
-            0,
-            signer.inputs[0].amount,
-            &funding_redeem,
-            fields.conf.signature_version,
-            sighash_type,
-        );
+        let digest = signer
+            .signature_hash(
+                0,
+                signer.inputs[0].amount,
+                &funding_redeem,
+                fields.conf.signature_version,
+                sighash_type,
+            )
+            .expect("signature hash");
         assert!(
             kp.public().verify(&digest, &sig).expect("verify"),
             "partial sig must verify against signer's pub"
@@ -6168,13 +6354,15 @@ mod swap_v2_taker_payment_spend_tests {
         // SIGHASH_SINGLE (3) for the DexFee::Standard path.
         let sighash_type = 3u32 | fields.conf.fork_id;
         let sig = sign_taker_payment_spend_input(&signer, &redeem, &taker, &fields, sighash_type).expect("sign");
-        let digest = signer.signature_hash(
-            0,
-            signer.inputs[0].amount,
-            &redeem,
-            fields.conf.signature_version,
-            sighash_type,
-        );
+        let digest = signer
+            .signature_hash(
+                0,
+                signer.inputs[0].amount,
+                &redeem,
+                fields.conf.signature_version,
+                sighash_type,
+            )
+            .expect("signature hash");
         assert!(
             taker.public().verify(&digest, &sig).expect("verify"),
             "taker partial sig must verify against the cooperative-branch sighash"
@@ -6743,13 +6931,15 @@ mod swap_v2_pre_burn_tests {
         let redeem = taker_payment_script(TAKER_PAYMENT_TIME_LOCK, &MAKER_SECRET_HASH, &taker_pub, &maker_pub);
         // SIGHASH_ALL_BASE = 1, fork_id from fixture is 0.
         let sighash = 1u32 | coin.as_ref().conf.fork_id;
-        let digest = signer.signature_hash(
-            0,
-            signer.inputs[0].amount,
-            &redeem,
-            coin.as_ref().conf.signature_version,
-            sighash,
-        );
+        let digest = signer
+            .signature_hash(
+                0,
+                signer.inputs[0].amount,
+                &redeem,
+                coin.as_ref().conf.signature_version,
+                sighash,
+            )
+            .expect("signature hash");
         assert!(
             taker_pub.verify(&digest, &preimage.signature).expect("verify"),
             "WithBurn partial sig must verify under SIGHASH_ALL"
@@ -7213,6 +7403,7 @@ mod header_layout_fallback_tests {
             (json!([]), vec![]),
             (json!(["BTC"]), vec!["BTC"]),
             (json!(["BTC", "PPC"]), vec!["BTC", "PPC"]),
+            (json!(["KRGN"]), vec!["KRGN"]),
         ] {
             let got = header_layout_fallback_families(&ctx_with(json!({ "header_layout_fallback_families": value })))
                 .unwrap();
@@ -7631,6 +7822,18 @@ pub(crate) mod header_read_path_tests {
     const MEWC_LONE_NATIVE: &str = include_str!("../../kdf_chain/src/test_data/mewc_2124580_lone_native.hex");
     const MEWC_ALL_AUXPOW: &str = include_str!("../../kdf_chain/src/test_data/mewc_2124789_x6_all_auxpow.hex");
     const MEWC_ALL_NATIVE: &str = include_str!("../../kdf_chain/src/test_data/mewc_2124580_x11_all_native.hex");
+    /// Real Kerrigan chain data (see `kdf_chain/src/test_data/README.md`): heights 188818 to 188828.
+    const KRGN_WINDOW: &str = include_str!("../../kdf_chain/src/test_data/krgn_188818_mixed_sizes.hex");
+    /// Real Kerrigan chain data: heights 191181 to 191191, all four header sizes in one window.
+    const KRGN_WINDOW_ALL_SIZES: &str = include_str!("../../kdf_chain/src/test_data/krgn_191181_window11.hex");
+    const KRGN_LONE_X11: &str = include_str!("../../kdf_chain/src/test_data/krgn_188629_lone_x11.hex");
+    const KRGN_LONE_KAWPOW: &str = include_str!("../../kdf_chain/src/test_data/krgn_188823_lone_kawpow.hex");
+    const KRGN_LONE_EQUIHASH_200_9: &str =
+        include_str!("../../kdf_chain/src/test_data/krgn_188818_lone_equihash_200_9.hex");
+    const KRGN_LONE_EQUIHASH_192_7: &str =
+        include_str!("../../kdf_chain/src/test_data/krgn_188820_lone_equihash_192_7.hex");
+    /// The median of the eleven times of `KRGN_WINDOW`, read from the chain bytes.
+    pub(crate) const KRGN_WINDOW_MEDIAN: u64 = 1_794_970_885;
 
     const TICKER: &str = "PLUMB";
 
@@ -7833,6 +8036,19 @@ pub(crate) mod header_read_path_tests {
                 lone: list[..112].to_vec(),
                 count: 11,
                 list,
+                time_offset: 100,
+            }
+        }
+
+        /// The real Kerrigan window of heights 188818 to 188828 (eleven headers of three sizes, 8492 bytes);
+        /// the lone header is the Equihash(200,9) header of height 188818, the first of the window, whose time
+        /// sits at byte 100.
+        pub(crate) fn kerrigan() -> Self {
+            Fixture {
+                layout: CoinVariant::Kerrigan,
+                lone: served(KRGN_LONE_EQUIHASH_200_9),
+                list: served(KRGN_WINDOW),
+                count: 11,
                 time_offset: 100,
             }
         }
@@ -8399,6 +8615,11 @@ pub(crate) mod header_read_path_tests {
             assert!(text.contains(TICKER), "{text}");
             assert!(text.contains("chain_variant"), "{text}");
             assert!(text.contains(&bad.to_string()), "{text}");
+            // The error lists the nine spellings, the Kerrigan one included.
+            assert!(
+                text.contains("BTC, QTUM, LBC, PPC, RICK, MORTY, RVN, PIVX, KRGN"),
+                "{text}"
+            );
         }
         // Read and validated even when header_layout pins the layout (R37.5.9a).
         let err = conf_from_protocol(
@@ -8407,8 +8628,8 @@ pub(crate) mod header_read_path_tests {
         )
         .expect_err("the key does not excuse an invalid chain_variant");
         assert!(err.to_string().contains("chain_variant"));
-        // The eight spellings are accepted verbatim.
-        for ok in ["BTC", "QTUM", "LBC", "PPC", "RICK", "MORTY", "RVN", "PIVX"] {
+        // The nine spellings are accepted verbatim.
+        for ok in ["BTC", "QTUM", "LBC", "PPC", "RICK", "MORTY", "RVN", "PIVX", "KRGN"] {
             conf_from_protocol(utxo(json!(ok)), None).unwrap();
         }
     }
@@ -8483,6 +8704,140 @@ pub(crate) mod header_read_path_tests {
                 assert!(!logged(&coin), "{name}/{window}: an LBC coin never falls back");
             }
         }
+    }
+
+    /// CRD ch.37 T37.5.11.1: a `"KRGN"` coin reads the real mixed window (three sizes, 8492 bytes) to the
+    /// chain's median, through the median-time-past path of the coin.
+    #[test]
+    fn krgn_chain_variant_reads_the_mixed_window_to_the_chains_median() {
+        let fx = Fixture::kerrigan();
+        let coin = coin_from_protocol(utxo(json!("KRGN")), None);
+        assert_eq!(policy_of(&coin).layout(), CoinVariant::Kerrigan);
+        assert_eq!(fx.median(), KRGN_WINDOW_MEDIAN);
+        assert_eq!(path_median(&coin, &fx), Ok(KRGN_WINDOW_MEDIAN));
+        // The layout of step 1 read it: neither the structural fallback nor the time-only steps ran.
+        assert!(!logged(&coin));
+        assert!(!coin.as_ref().conf.header_time_only_logged.load(Ordering::Relaxed));
+    }
+
+    /// CRD ch.37 T37.5.11.1: a `"KRGN"` coin reads the real window of all four sizes (80, 124, 543 and 1487
+    /// bytes, 7085 bytes in all) to the median of its eleven times, read from the chain bytes (the times of
+    /// the window rise from header to header, so the median is the sixth).
+    #[test]
+    fn krgn_chain_variant_reads_the_window_of_all_four_sizes_to_the_chains_median() {
+        let mut fx = Fixture::kerrigan();
+        fx.list = served(KRGN_WINDOW_ALL_SIZES);
+        assert_eq!(fx.list.len(), 7085);
+        let coin = coin_from_protocol(utxo(json!("KRGN")), None);
+        assert_eq!(fx.median(), 1_795_296_411);
+        assert_eq!(path_median(&coin, &fx), Ok(1_795_296_411));
+        assert!(!logged(&coin));
+        assert!(!coin.as_ref().conf.header_time_only_logged.load(Ordering::Relaxed));
+    }
+
+    /// CRD ch.37 T37.5.11.1 and T37.5.11.5: without `"KRGN"` the list read of the window yields no value, and
+    /// the median query gives an error, never another value.
+    #[test]
+    fn the_kerrigan_window_without_krgn_gives_an_error_and_never_another_median() {
+        let fx = Fixture::kerrigan();
+        for protocol in [json!({ "type": "UTXO" }), utxo(json!("BTC"))] {
+            for families in [None, Some(&[][..])] {
+                let conf = conf_from_protocol(protocol.clone(), families).unwrap();
+                assert!(
+                    HeaderReadPolicy::for_conf(&conf).read_list(&fx.list, fx.count).is_err(),
+                    "{protocol} {families:?}: the list read must yield no value"
+                );
+                let coin = coin_from_protocol(protocol.clone(), families);
+                let read = path_median(&coin, &fx);
+                assert!(read.is_err(), "{protocol} {families:?}: {read:?}");
+            }
+        }
+    }
+
+    /// CRD ch.37 T37.5.11.2: a block-timestamp read of a `"KRGN"` coin returns the true time of the header of
+    /// each algorithm (the Equihash time at byte 100, never the zero reserved field), under the coin's policy.
+    #[test]
+    fn krgn_block_timestamp_returns_the_true_time_of_each_algorithms_header() {
+        let coin = coin_from_protocol(utxo(json!("KRGN")), None);
+        let policy = policy_of(&coin);
+        for (name, hex, time) in [
+            ("X11", KRGN_LONE_X11, 1_794_947_320u64),
+            ("KawPoW", KRGN_LONE_KAWPOW, 1_794_970_885),
+            ("Equihash(200,9)", KRGN_LONE_EQUIHASH_200_9, 1_794_969_614),
+            ("Equihash(192,7)", KRGN_LONE_EQUIHASH_192_7, 1_794_970_194),
+        ] {
+            serve(&served(hex), &[], 0);
+            let read = block_on(coin.as_ref().rpc_client.get_block_timestamp_with_policy(77, &policy));
+            assert_eq!(read.map_err(describe), Ok(time), "{name}");
+        }
+        // The read without a policy keeps the standard layout, which does not read an Equihash header.
+        serve(&served(KRGN_LONE_EQUIHASH_192_7), &[], 0);
+        assert!(block_on(coin.as_ref().rpc_client.get_block_timestamp(77)).is_err());
+    }
+
+    /// A `"KRGN"` coin that is listed in the node switch still reads its own layout, and the cascade of
+    /// CRD ch.37 R37.5.9e does not know the Kerrigan layout.
+    #[test]
+    fn a_krgn_coin_in_the_fallback_switch_reads_its_own_layout_and_the_cascade_is_unchanged() {
+        use crate::utxo::header_layout_fallback::FALLBACK_CASCADE;
+
+        assert_eq!(FALLBACK_CASCADE, [CoinVariant::Riecoin, CoinVariant::KawpowAuxpowMixed]);
+        let fx = Fixture::kerrigan();
+        let coin = coin_from_protocol(utxo(json!("KRGN")), Some(&["KRGN"]));
+        assert_eq!(path_median(&coin, &fx), Ok(KRGN_WINDOW_MEDIAN));
+        assert!(
+            !logged(&coin),
+            "the Kerrigan read succeeded, so no cascade layout was tried"
+        );
+        // A window the Kerrigan layout refuses is refused by the list read: no layout of the cascade reads it.
+        let policy = policy_of(&coin);
+        assert!(policy.read_list(&fx.list[..fx.list.len() - 1], fx.count).is_err());
+        assert!(!logged(&coin));
+    }
+
+    /// CRD ch.37 D37.5.11.2: header verification for a `"KRGN"` coin is refused at activation, naming the
+    /// ticker, the key and the reason; `"KRGN"` alone is accepted, and so is header verification for another
+    /// family.
+    #[test]
+    fn krgn_with_header_verification_is_refused_and_krgn_alone_is_accepted() {
+        use crate::utxo::utxo_builder::UnrecognisedEnumPolicy;
+
+        let params = UtxoActivationParams::from_legacy_req(&json!({ "method": "enable" })).unwrap();
+        let build = |extra: Json, family: &str| -> UtxoConfResult<UtxoCoinConf> {
+            let mut coin_conf = json!({ "coin": TICKER, "protocol": utxo(json!(family)) });
+            for (key, value) in extra.as_object().expect("an object") {
+                coin_conf[key] = value.clone();
+            }
+            UtxoConfBuilder::new(&coin_conf, &params, TICKER).build()
+        };
+        let spv_conf =
+            json!({ "starting_block_header": { "height": 1, "hash": "00".repeat(32), "time": 1, "bits": 1 } });
+
+        build(json!({}), "KRGN").unwrap();
+        build(json!({ "enable_spv_proof": false, "spv_conf": null }), "KRGN").unwrap();
+        for (extra, keys) in [
+            (json!({ "enable_spv_proof": true }), "'enable_spv_proof'"),
+            (json!({ "spv_conf": spv_conf.clone() }), "'spv_conf'"),
+            (
+                json!({ "enable_spv_proof": true, "spv_conf": spv_conf.clone() }),
+                "'enable_spv_proof' and 'spv_conf'",
+            ),
+        ] {
+            let err = build(extra, "KRGN").expect_err("header verification is refused for KRGN");
+            let text = err.to_string();
+            for wanted in [TICKER, "KRGN", keys, "block identity hash"] {
+                assert!(text.contains(wanted), "{wanted}: {text}");
+            }
+            assert!(matches!(err.into_inner(), UtxoConfError::KerriganWithSpv { .. }));
+        }
+        // Another family may enable header verification as before.
+        build(json!({ "enable_spv_proof": true, "spv_conf": spv_conf }), "BTC").unwrap();
+        // A caller that reads only the address fields never verifies headers and is not refused.
+        let coin_conf = json!({ "coin": TICKER, "protocol": utxo(json!("KRGN")), "enable_spv_proof": true });
+        UtxoConfBuilder::new(&coin_conf, &params, TICKER)
+            .with_unrecognised_enum_policy(UnrecognisedEnumPolicy::NotUsed)
+            .build()
+            .unwrap();
     }
 
     /// The swap-critical case: the median time past of the latest eleven headers is the true
@@ -8777,6 +9132,143 @@ pub(crate) mod header_read_path_tests {
         let ric = chain::BlockHeader::from_served_bytes(&Fixture::riecoin().lone, CoinVariant::Riecoin).unwrap();
         block_on(storage.add_block_headers_to_storage(TICKER, [(1u64, ric)].into_iter().collect())).unwrap();
         assert!(block_on(storage.get_block_header(TICKER, 1)).is_err());
+    }
+}
+
+/// CRD ch.37 T37.5.11.4 for a `"KRGN"` coin: the claims and refunds of a legacy swap form their lock-time from the
+/// median that the Kerrigan layout reads from the served window, and carry the sequence of their path. With a failing
+/// median query nothing is signed or broadcast. The Electrum fetches are mocked, so nothing touches the network.
+#[cfg(not(target_arch = "wasm32"))]
+mod kerrigan_htlc_locktime_tests {
+    use super::header_read_path_tests::{coin_from_protocol, serve, Fixture, KRGN_WINDOW_MEDIAN};
+    use super::*;
+    use crate::utxo::utxo_common::{send_maker_refunds_payment, send_maker_spends_taker_payment,
+                                   send_taker_refunds_payment, send_taker_spends_maker_payment};
+    use crate::TransactionFut;
+    use futures::compat::Future01CompatExt;
+    use serialization::serialize;
+    use std::sync::Mutex;
+
+    const HTLC_VALUE: u64 = 1_000_000;
+    /// The sequence of a claim (final) and of a refund (non-final).
+    const SEQUENCE_CLAIM: u32 = 0xffff_ffff;
+    const SEQUENCE_REFUND: u32 = 0xffff_fffe;
+
+    type Spend = fn(UtxoStandardCoin, &[u8], u32, &[u8], &[u8], &[u8]) -> TransactionFut;
+
+    /// Runs `spend` on a `"KRGN"` coin whose Electrum client serves `list` as the median window, and returns
+    /// the transaction that reached the broadcast, if any. The broadcast is mocked to record it and to fail.
+    fn run_spend(list: &[u8], spend: Spend, time_lock: u32, secret_or_hash: &[u8]) -> Option<UtxoTx> {
+        let coin = coin_from_protocol(json!({ "type": "UTXO", "chain_variant": "KRGN" }), None);
+        serve(&Fixture::kerrigan().lone, list, 11);
+        ElectrumClient::get_block_count.mock_safe(|_| MockResult::Return(Box::new(futures01::future::ok(5000u64))));
+        let broadcast: Arc<Mutex<Option<UtxoTx>>> = Arc::new(Mutex::new(None));
+        let recorded = broadcast.clone();
+        ElectrumClient::send_transaction.mock_safe(move |_, tx| {
+            *recorded.lock().unwrap() = Some(tx.clone());
+            MockResult::Return(Box::new(futures01::future::err(
+                UtxoRpcError::Internal("recorded".to_owned()).into(),
+            )))
+        });
+
+        let mine = key_pair_from_seed("krgn htlc spender").unwrap();
+        let other_pub = key_pair_from_seed("krgn htlc counterparty").unwrap().public().to_vec();
+        let mut payment = UtxoTx::default();
+        payment.version = 2;
+        payment.inputs.push(TransactionInput {
+            previous_output: OutPoint {
+                hash: H256::from([7; 32]),
+                index: 0,
+            },
+            script_sig: Default::default(),
+            sequence: 0xffff_ffff,
+            script_witness: vec![],
+        });
+        payment.outputs.push(TransactionOutput {
+            value: HTLC_VALUE,
+            script_pubkey: vec![0xa9; 23].into(),
+        });
+        let payment_bytes = serialize(&payment).take();
+
+        let _ = block_on(
+            spend(
+                coin,
+                &payment_bytes,
+                time_lock,
+                &other_pub,
+                secret_or_hash,
+                &mine.private().secret.to_vec(),
+            )
+            .compat(),
+        );
+        let recorded = broadcast.lock().unwrap().clone();
+        recorded
+    }
+
+    #[test]
+    fn a_krgn_claim_and_refund_carry_the_median_lock_time_and_the_sequence_of_their_path() {
+        let window = Fixture::kerrigan().list;
+        let secret = [0x22u8; 32];
+        let secret_hash = [0x44u8; 20];
+        let median = KRGN_WINDOW_MEDIAN as u32;
+        let cases: [(&str, Spend, &[u8], u32); 4] = [
+            (
+                "legacy claim, maker spends the taker payment",
+                send_maker_spends_taker_payment::<UtxoStandardCoin>,
+                &secret[..],
+                SEQUENCE_CLAIM,
+            ),
+            (
+                "legacy claim, taker spends the maker payment",
+                send_taker_spends_maker_payment::<UtxoStandardCoin>,
+                &secret[..],
+                SEQUENCE_CLAIM,
+            ),
+            (
+                "legacy refund, taker",
+                send_taker_refunds_payment::<UtxoStandardCoin>,
+                &secret_hash[..],
+                SEQUENCE_REFUND,
+            ),
+            (
+                "legacy refund, maker",
+                send_maker_refunds_payment::<UtxoStandardCoin>,
+                &secret_hash[..],
+                SEQUENCE_REFUND,
+            ),
+        ];
+        for (name, spend, secret_or_hash, sequence) in cases {
+            // An HTLC lock-time far below the median, exactly at median - 1, and above it.
+            for time_lock in [median - 1_000_000, median - 1, median + 1_000] {
+                let tx = run_spend(&window, spend, time_lock, secret_or_hash)
+                    .unwrap_or_else(|| panic!("{name} at {time_lock}: no transaction reached the broadcast"));
+                assert_eq!(tx.lock_time, (median - 1).max(time_lock), "{name} at {time_lock}");
+                assert_eq!(tx.inputs[0].sequence, sequence, "{name} at {time_lock}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_krgn_spend_is_not_signed_or_broadcast_when_the_median_query_fails() {
+        // Eleven 100-byte records of zeros: the Kerrigan layout does not read them, the even split reads a zero
+        // time, and the range check refuses it, so the median query fails.
+        let unreadable = vec![0u8; 11 * 100];
+        let secret = [0x22u8; 32];
+        let secret_hash = [0x44u8; 20];
+        assert!(run_spend(
+            &unreadable,
+            send_maker_spends_taker_payment::<UtxoStandardCoin>,
+            1_700_000_000,
+            &secret
+        )
+        .is_none());
+        assert!(run_spend(
+            &unreadable,
+            send_maker_refunds_payment::<UtxoStandardCoin>,
+            1_700_000_000,
+            &secret_hash
+        )
+        .is_none());
     }
 }
 
@@ -9482,6 +9974,10 @@ mod withdraw_recent_spent {
 
     fn withdraw_request() -> WithdrawRequest {
         WithdrawRequest {
+            memo: None,
+            expiration_seconds: None,
+            fee_method: None,
+            gasless: None,
             amount: "0.001".parse().unwrap(),
             from: None,
             to: "RQq6fWoy8aGGMLjvRfMY5mBNVm2RQxJyLa".to_string(),
@@ -9606,6 +10102,75 @@ mod withdraw_recent_spent {
         assert_eq!(inputs_of(&second), vec![listed_outpoint()]);
         assert!(record_is_empty(&coin));
         assert_eq!(listing(&coin), before);
+    }
+
+    const GET_TX: &str = "blockchain.transaction.get";
+
+    /// [`coin_on_backend`] with the maturity check on. The server answers the verbose transaction of the one listed
+    /// output (and no other: a transaction it has not seen is answered with a result that is not a transaction, as a
+    /// spread read of a server that has not indexed it fails), and the tip.
+    fn coin_with_maturity_on_backend() -> (UtxoStandardCoin, StubServer) {
+        let (p2pkh_hash, p2pk_hash) = script_hashes_of_test_coin(false);
+        let (client, server) = electrum_client_over_stub(|server| {
+            server.set_scripthash_result(
+                "blockchain.scripthash.listunspent",
+                &p2pkh_hash,
+                json!([{"tx_hash": "01".repeat(32), "tx_pos": 0, "height": 10, "value": LISTED_VALUE}]),
+            );
+            server.set_scripthash_result("blockchain.scripthash.listunspent", &p2pk_hash, json!([]));
+            server.set_result(BROADCAST, json!("ab".repeat(32)));
+            server.set_result("blockchain.headers.subscribe", json!({"height": 777, "hex": "00"}));
+            server.set_params_result(
+                GET_TX,
+                json!(["01".repeat(32), true]),
+                json!({
+                    "hex": hex::encode(serialize(&UtxoTx::default())),
+                    "txid": "01".repeat(32),
+                    "version": 1,
+                    "locktime": 0,
+                    "vin": [],
+                    "vout": [],
+                    "height": 10,
+                    "time": 1_600_000_000u32,
+                    "blocktime": 1_600_000_000u32,
+                    "confirmations": 100,
+                }),
+            );
+        });
+        let mut fields = utxo_coin_fields_for_test(UtxoRpcClientEnum::Electrum(client), None, false);
+        fields.check_utxo_maturity = true;
+        (utxo_coin_from_fields(fields), server)
+    }
+
+    /// The transaction ids the server was asked for with `blockchain.transaction.get`.
+    fn fetched_parents(server: &StubServer) -> Vec<String> {
+        server
+            .request_params(GET_TX)
+            .iter()
+            .map(|params| params[0].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// A output the server listed keeps the parent fetch of the maturity check; an output the record supplied (the
+    /// change of a transaction this node built, whose broadcast the backend accepted) is not fetched: it is never a
+    /// coinbase, and a server that has not seen it yet would fail the spend (CRD ch.38 D38.6.4Q.4 follow-up).
+    #[test]
+    fn maturity_check_fetches_the_parent_of_a_listed_output_and_not_of_a_record_supplied_one() {
+        let (coin, server) = coin_with_maturity_on_backend();
+        let first_details = legacy_withdraw(&coin);
+        let first = tx_of(&first_details);
+        assert_eq!(inputs_of(&first), vec![listed_outpoint()]);
+        // The listed output was fetched.
+        assert!(fetched_parents(&server).contains(&"01".repeat(32)));
+
+        broadcast_hex(&coin, &first_details).unwrap();
+        let fetches_before = fetched_parents(&server).len();
+        let second = tx_of(&legacy_withdraw(&coin));
+        // The second withdraw spent the first one's change, and no parent was fetched for it.
+        assert!(inputs_of(&second).iter().all(|input| input.hash == first.hash()));
+        let fetched = fetched_parents(&server);
+        assert_eq!(fetched.len(), fetches_before, "{fetched:?}");
+        assert!(fetched.iter().all(|txid| *txid == "01".repeat(32)));
     }
 
     /// T38.5B.3 (R38.5B.9 items 2 and 6): an accepted broadcast of a withdraw's bytes records the spend.
@@ -10954,6 +11519,10 @@ mod hd_coin_swap_key_tests {
 
         fn request(from: Option<WithdrawFrom>) -> WithdrawRequest {
             WithdrawRequest {
+                memo: None,
+                expiration_seconds: None,
+                fee_method: None,
+                gasless: None,
                 amount: 1u64.into(),
                 from,
                 to: RECEIVER.to_string(),
@@ -11417,13 +11986,9 @@ mod sighash_suffix_sites {
         suffix: u32,
     ) {
         let digest = |suffix: u32| {
-            TransactionInputSigner::from_transaction(tx.clone(), suffix).signature_hash(
-                index,
-                amount,
-                script_code,
-                SignatureVersion::Base,
-                1,
-            )
+            TransactionInputSigner::from_transaction(tx.clone(), suffix)
+                .signature_hash(index, amount, script_code, SignatureVersion::Base, 1)
+                .expect("signature hash")
         };
         let suffixed = digest(suffix);
         let ordinary = digest(0);
@@ -11485,6 +12050,10 @@ mod sighash_suffix_sites {
 
     fn withdraw_request() -> WithdrawRequest {
         WithdrawRequest {
+            memo: None,
+            expiration_seconds: None,
+            fee_method: None,
+            gasless: None,
             amount: "0.001".parse().unwrap(),
             from: None,
             to: "RQq6fWoy8aGGMLjvRfMY5mBNVm2RQxJyLa".to_string(),
@@ -11650,13 +12219,15 @@ mod sighash_suffix_sites {
         let mut ordinary_signer = signer.clone();
         ordinary_signer.sighash_suffix = 0;
         let digest = |signer: &TransactionInputSigner| {
-            signer.signature_hash(
-                0,
-                signer.inputs[0].amount,
-                &redeem,
-                SignatureVersion::Base,
-                sighash_type,
-            )
+            signer
+                .signature_hash(
+                    0,
+                    signer.inputs[0].amount,
+                    &redeem,
+                    SignatureVersion::Base,
+                    sighash_type,
+                )
+                .expect("signature hash")
         };
         assert_ne!(digest(&signer), digest(&ordinary_signer));
         assert!(taker.public().verify(&digest(&signer), &signature).unwrap());
@@ -11726,6 +12297,875 @@ mod sighash_suffix_sites {
         let (plain_coin, _plain_server) = coin_on_backend(0);
         let preimage = plain_coin.parse_preimage(&serialize(&tx)).unwrap();
         assert_eq!(preimage.0.sighash_suffix, 0);
+    }
+}
+
+// ---- ZEC transactions of version 5: builders, signing and the swap path (CRD ch.39 §39.11.4V) ----
+
+#[cfg(not(target_arch = "wasm32"))]
+mod zec_v5_wiring {
+    use super::order_posting_latency::{my_address, script_hashes_of_test_coin};
+    use super::*;
+    use crate::utxo::rpc_clients::electrum_rpc_client::electrum_client_over_stub;
+    use crate::utxo::rpc_clients::electrum_stub_server::StubServer;
+    use crate::utxo::utxo_common::{build_funding_spend_preimage_tx, build_taker_payment_spend_preimage_tx,
+                                   extract_secret, payment_script, send_maker_payment, send_taker_fee,
+                                   sign_taker_payment_spend_input};
+    use crate::ValidatePaymentInput;
+    use futures::compat::Future01CompatExt;
+    use keys::{Public, Signature};
+    use serialization::serialize;
+
+    /// The version group id of the ZIP 225 transaction format.
+    const GROUP_ID: u32 = 0x26a7_270a;
+    /// The consensus branch id of the Zcash network upgrade 7 (ZIP 259).
+    const BRANCH_ID: u32 = 0x7719_0ad9;
+    const LISTED_VALUE: u64 = 900_000;
+    const TIME_LOCK: u32 = 1_700_000_000;
+    const SECRET: [u8; 32] = [0x22; 32];
+
+    /// The test coin configured like the expected shared entry of a Zcash coin: overwintered, `txversion` 5, the
+    /// version group id of ZIP 225 and the branch id of the upgrade.
+    fn v5_fields(rpc_client: UtxoRpcClientEnum) -> UtxoCoinFields {
+        let mut fields = utxo_coin_fields_for_test(rpc_client, None, false);
+        fields.conf.tx_version = 5;
+        fields.conf.version_group_id = GROUP_ID;
+        fields.conf.consensus_branch_id = BRANCH_ID;
+        fields
+    }
+
+    /// A version 5 coin on a scripted Electrum server that lists the given unspent outputs of the coin's
+    /// pay-to-public-key-hash and pay-to-public-key scripts and accepts every broadcast.
+    fn coin_with_unspents(p2pkh: serde_json::Value, p2pk: serde_json::Value) -> (UtxoStandardCoin, StubServer) {
+        let (p2pkh_hash, p2pk_hash) = script_hashes_of_test_coin(false);
+        let (client, server) = electrum_client_over_stub(|server| {
+            server.set_scripthash_result("blockchain.scripthash.listunspent", &p2pkh_hash, p2pkh);
+            server.set_scripthash_result("blockchain.scripthash.listunspent", &p2pk_hash, p2pk);
+            server.set_result("blockchain.transaction.broadcast", json!("ab".repeat(32)));
+        });
+        (
+            utxo_coin_from_fields(v5_fields(UtxoRpcClientEnum::Electrum(client))),
+            server,
+        )
+    }
+
+    /// A version 5 coin whose address has one unspent output of [`LISTED_VALUE`].
+    fn coin_on_backend() -> (UtxoStandardCoin, StubServer) {
+        coin_with_unspents(
+            json!([{"tx_hash": "01".repeat(32), "tx_pos": 0, "height": 10, "value": LISTED_VALUE}]),
+            json!([]),
+        )
+    }
+
+    fn withdraw_request(amount: &str) -> WithdrawRequest {
+        WithdrawRequest {
+            memo: None,
+            expiration_seconds: None,
+            fee_method: None,
+            gasless: None,
+            amount: amount.parse().unwrap(),
+            from: None,
+            to: "RQq6fWoy8aGGMLjvRfMY5mBNVm2RQxJyLa".to_string(),
+            coin: TEST_COIN_NAME.into(),
+            max: false,
+            fee: None,
+        }
+    }
+
+    fn utxo_tx_of(sent: TransactionEnum) -> UtxoTx {
+        match sent {
+            TransactionEnum::UtxoTx(tx) => tx,
+            _ => panic!("expected a UTXO transaction"),
+        }
+    }
+
+    fn p2pkh_script_of(coin: &UtxoStandardCoin) -> Script { Builder::build_p2pkh(&my_address(coin).hash) }
+
+    fn own_public(coin: &UtxoStandardCoin) -> Public { *coin.as_ref().priv_key_policy.key_pair().unwrap().public() }
+
+    /// The `index`-th data push of a scriptSig.
+    fn push_of(script_sig: &Bytes, index: usize) -> Vec<u8> {
+        let script = Script::from(script_sig.to_vec());
+        let instruction = script
+            .get_instruction(index)
+            .expect("the scriptSig has the instruction")
+            .expect("the instruction decodes");
+        instruction.data.expect("the instruction is a push").to_vec()
+    }
+
+    /// The signature, without its sighash-type byte, that a scriptSig pushes first; the type byte is `SIGHASH_ALL`.
+    fn signature_of(script_sig: &Bytes) -> Signature {
+        let with_type = push_of(script_sig, 0);
+        assert_eq!(with_type.last().copied(), Some(0x01), "SIGHASH_ALL, fork id 0");
+        Signature::from(with_type[..with_type.len() - 1].to_vec())
+    }
+
+    /// The ZIP 244 digest of input `index` of `tx` as the verifier computes it from the spent outputs, `(amount,
+    /// scriptPubKey)` for every input in order.
+    fn zip244_digest(tx: &UtxoTx, spent: &[(u64, Script)], index: usize) -> H256 {
+        let mut signer = TransactionInputSigner::from_transaction(tx.clone(), 0);
+        assert_eq!(signer.inputs.len(), spent.len());
+        for (input, (amount, script)) in signer.inputs.iter_mut().zip(spent) {
+            input.amount = *amount;
+            input.script_pubkey = Some(script.clone());
+        }
+        signer
+            .signature_hash(
+                index,
+                spent[index].0,
+                &Script::from(Vec::<u8>::new()),
+                SignatureVersion::Base,
+                1,
+            )
+            .expect("the ZIP 244 digest")
+    }
+
+    /// Input `index` of `tx` carries a signature that verifies under the ZIP 244 digest of the given spent outputs
+    /// and under no digest that commits to another amount or another spent scriptPubKey.
+    fn assert_signed_under_zip244(tx: &UtxoTx, spent: &[(u64, Script)], index: usize, public: &Public) {
+        let signature = signature_of(&tx.inputs[index].script_sig);
+        let digest = zip244_digest(tx, spent, index);
+        assert!(
+            public.verify(&digest, &signature).unwrap(),
+            "input {index}: the ZIP 244 digest"
+        );
+
+        let mut other_amount = spent.to_vec();
+        other_amount[index].0 += 1;
+        assert!(
+            !public
+                .verify(&zip244_digest(tx, &other_amount, index), &signature)
+                .unwrap(),
+            "input {index}: the digest commits to the amount"
+        );
+        let mut other_script = spent.to_vec();
+        other_script[index].1 = Script::from(vec![0x51u8]);
+        assert!(
+            !public
+                .verify(&zip244_digest(tx, &other_script, index), &signature)
+                .unwrap(),
+            "input {index}: the digest commits to the scriptPubKey"
+        );
+    }
+
+    /// The bytes of a transparent-only version 5 transaction: the header word with version 5 and the overwintered
+    /// flag, the version group id, the branch id, the lock time and an expiry height of 0, and at the end three
+    /// zero counts (Sapling spends, Sapling outputs, Orchard actions). The transaction is the one the bytes parse to.
+    fn assert_zip225_bytes(bytes: &[u8], tx: &UtxoTx) {
+        assert_eq!(&bytes[..4], &[0x05, 0x00, 0x00, 0x80][..], "header word");
+        assert_eq!(&bytes[4..8], &[0x0a, 0x27, 0xa7, 0x26][..], "version group id");
+        assert_eq!(&bytes[8..12], &[0xd9, 0x0a, 0x19, 0x77][..], "consensus branch id");
+        assert_eq!(&bytes[12..16], &tx.lock_time.to_le_bytes()[..], "lock time");
+        assert_eq!(&bytes[16..20], &[0u8; 4][..], "expiry height");
+        assert_eq!(
+            &bytes[bytes.len() - 3..],
+            &[0u8; 3][..],
+            "empty Sapling and Orchard parts"
+        );
+        assert_eq!(tx.version, 5);
+        assert!(tx.overwintered);
+        assert_eq!(tx.version_group_id, GROUP_ID);
+        assert_eq!(tx.consensus_branch_id, BRANCH_ID);
+        assert_eq!(tx.expiry_height, 0);
+        assert_eq!(tx.sapling_v5, Default::default());
+        assert_eq!(tx.orchard, Default::default());
+    }
+
+    /// The identifier of `tx` is the ZIP 244 one: not the double SHA-256 of its bytes, and the same after the
+    /// transaction went through the shared parser.
+    fn assert_zip244_identifier(tx: &UtxoTx, bytes: &[u8]) {
+        assert_ne!(tx.hash(), kdf_crypto::dhash256(bytes));
+        let parsed: UtxoTx = deserialize(bytes).unwrap();
+        assert_eq!(parsed.hash(), tx.hash());
+    }
+
+    /// T39.11.4V.5 (this repository's result) and the end-to-end withdraw: on a coin configured like the expected
+    /// shared entry the answered bytes are the ZIP 225 layout with the version group id and the branch id, the
+    /// input's signature verifies under the ZIP 244 digest, and `tx_hash` is the reversed ZIP 244 identifier.
+    #[test]
+    fn t39_11_4v_5_a_withdraw_builds_a_zip225_transaction_signed_under_the_zip244_digest() {
+        let (coin, _server) = coin_on_backend();
+        let details = block_on(coin.withdraw(withdraw_request("0.001")).compat()).unwrap();
+        let bytes = details.tx_hex.as_slice().to_vec();
+        let tx: UtxoTx = deserialize(bytes.as_slice()).unwrap();
+
+        assert_zip225_bytes(&bytes, &tx);
+        assert_eq!(bytes[20], 1, "one input");
+        assert_eq!(tx.inputs.len(), 1);
+        // The withdrawn output and the change.
+        assert_eq!(tx.outputs.len(), 2);
+        assert_signed_under_zip244(&tx, &[(LISTED_VALUE, p2pkh_script_of(&coin))], 0, &own_public(&coin));
+
+        assert_zip244_identifier(&tx, &bytes);
+        assert_eq!(details.tx_hash, hex::encode(tx.hash().reversed().to_vec()));
+    }
+
+    /// The builder records the scriptPubKey of every input, and the signer corrects it for a pay-to-public-key
+    /// input: a withdraw that spends one pay-to-public-key-hash and one pay-to-public-key output signs both under
+    /// the ZIP 244 digest, which commits to both spent scripts.
+    #[test]
+    fn t39_11_4v_5_every_input_is_signed_over_the_script_it_spends() {
+        let (coin, _server) = coin_with_unspents(
+            json!([{"tx_hash": "01".repeat(32), "tx_pos": 0, "height": 10, "value": 400_000}]),
+            json!([{"tx_hash": "02".repeat(32), "tx_pos": 0, "height": 10, "value": 500_000}]),
+        );
+        let public = own_public(&coin);
+        let p2pkh_script = p2pkh_script_of(&coin);
+        let p2pk_script = Builder::build_p2pk(&public);
+
+        let details = block_on(coin.withdraw(withdraw_request("0.006")).compat()).unwrap();
+        let bytes = details.tx_hex.as_slice().to_vec();
+        let tx: UtxoTx = deserialize(bytes.as_slice()).unwrap();
+        assert_zip225_bytes(&bytes, &tx);
+        assert_eq!(tx.inputs.len(), 2, "both outputs are needed for the amount");
+
+        let spent: Vec<(u64, Script)> = tx
+            .inputs
+            .iter()
+            .map(|input| {
+                if input.previous_output.hash == H256::from([1u8; 32]) {
+                    (400_000, p2pkh_script.clone())
+                } else {
+                    assert_eq!(input.previous_output.hash, H256::from([2u8; 32]));
+                    (500_000, p2pk_script.clone())
+                }
+            })
+            .collect();
+        for index in 0..tx.inputs.len() {
+            assert_signed_under_zip244(&tx, &spent, index, &public);
+        }
+    }
+
+    /// T39.11.4V.7 and T39.11.4V.9: a version 5 DEX-fee transaction carries an expiry height of 0, is signed under
+    /// the ZIP 244 digest, and validates on the receiving side through the shared parser.
+    #[test]
+    fn t39_11_4v_9_a_version_5_dex_fee_is_signed_and_validates() {
+        let (coin, server) = coin_on_backend();
+        let dex_fee = DexFee::Standard(MmNumber::from((10_000u64, 100_000_000u64)));
+        let sent = block_on(send_taker_fee(coin.clone(), &dex_fee, test_dex_fee_addr_raw_pubkey()).compat()).unwrap();
+        let fee_tx = utxo_tx_of(sent);
+        let bytes = serialize(&fee_tx).take();
+        assert_zip225_bytes(&bytes, &fee_tx);
+        assert_signed_under_zip244(
+            &fee_tx,
+            &[(LISTED_VALUE, p2pkh_script_of(&coin))],
+            0,
+            &own_public(&coin),
+        );
+        assert_zip244_identifier(&fee_tx, &bytes);
+
+        // The counterparty's backend answers with the transaction under its identifier.
+        server.set_result(
+            "blockchain.transaction.get",
+            json!({
+                "hex": hex::encode(&bytes),
+                "txid": hex::encode(fee_tx.hash().reversed().to_vec()),
+                "version": 5,
+                "locktime": fee_tx.lock_time,
+                "vin": [],
+                "vout": [],
+                "height": 5_000,
+                "confirmations": 3,
+            }),
+        );
+        let my_pub = coin.my_public_key().unwrap().to_vec();
+        let fee_tx = TransactionEnum::UtxoTx(fee_tx);
+        block_on(
+            coin.validate_fee(ValidateFeeArgs {
+                fee_tx: &fee_tx,
+                expected_sender: &my_pub,
+                fee_addr: test_dex_fee_addr_raw_pubkey(),
+                dex_fee: &dex_fee,
+                min_block_number: 0,
+                uuid: &[],
+            })
+            .compat(),
+        )
+        .unwrap();
+    }
+
+    /// T39.11.4V.6 and T39.11.4V.9 for version 5: the payment is a version 5 transaction whose HTLC output the
+    /// receiving side validates through the shared parser; the spend and the refund are version 5 transactions
+    /// with one input each, signed under the ZIP 244 digest, which commits to the payment's P2SH scriptPubKey and
+    /// not to the redeem script; the spend reveals the secret, which the extraction reads back; and the search for
+    /// the spend of the payment finds the version 5 transaction under the payment's ZIP 244 identifier.
+    #[test]
+    fn t39_11_4v_6_payment_spend_and_refund_of_version_5() {
+        UtxoStandardCoin::get_current_mtp
+            .mock_safe(|_fields| MockResult::Return(Box::pin(futures::future::ok(TIME_LOCK - 1_000))));
+        let (coin, server) = coin_on_backend();
+        let my_key = coin.as_ref().priv_key_policy.key_pair().unwrap();
+        let other = key_pair_from_seed("zec v5 counterparty").unwrap();
+        let (my_pub, other_pub) = (my_key.public().to_vec(), other.public().to_vec());
+        let secret_hash = dhash160(&SECRET).to_vec();
+        let amount: BigDecimal = "0.001".parse().unwrap();
+
+        // The payment.
+        let sent = block_on(
+            send_maker_payment(
+                coin.clone(),
+                TIME_LOCK,
+                &my_pub,
+                &other_pub,
+                &secret_hash,
+                amount.clone(),
+            )
+            .compat(),
+        )
+        .unwrap();
+        let payment = utxo_tx_of(sent);
+        let payment_bytes = serialize(&payment).take();
+        assert_zip225_bytes(&payment_bytes, &payment);
+        assert_signed_under_zip244(
+            &payment,
+            &[(LISTED_VALUE, p2pkh_script_of(&coin))],
+            0,
+            &own_public(&coin),
+        );
+        assert_zip244_identifier(&payment, &payment_bytes);
+
+        let redeem = payment_script(TIME_LOCK, &secret_hash, my_key.public(), other.public());
+        let p2sh_script = Builder::build_p2sh(&dhash160(&redeem).into());
+        assert_eq!(payment.outputs[0].script_pubkey, p2sh_script.to_bytes());
+        assert_eq!(payment.outputs[0].value, 100_000);
+
+        // The receiving side validates it: its backend answers with the bytes under the payment's identifier.
+        server.set_result("blockchain.transaction.get", json!(hex::encode(&payment_bytes)));
+        block_on(
+            coin.validate_maker_payment(ValidatePaymentInput {
+                payment_tx: payment_bytes.clone(),
+                time_lock: TIME_LOCK,
+                taker_pub: other_pub.clone(),
+                maker_pub: my_pub.clone(),
+                secret_hash: secret_hash.clone(),
+                amount,
+                swap_contract_address: None,
+                try_spv_proof_until: 0,
+                confirmations: 1,
+            })
+            .compat(),
+        )
+        .unwrap();
+
+        let outputs = vec![TransactionOutput {
+            value: 90_000,
+            script_pubkey: p2pkh_script_of(&coin).to_bytes(),
+        }];
+
+        // The spend by the counterparty, which reveals the secret.
+        let spend_data = Builder::default()
+            .push_data(&SECRET)
+            .push_opcode(Opcode::OP_0)
+            .into_script();
+        let spend = block_on(coin.p2sh_spending_tx(
+            payment.clone(),
+            redeem.to_bytes(),
+            outputs.clone(),
+            spend_data,
+            0xffff_ffff,
+            TIME_LOCK,
+            &other,
+        ))
+        .unwrap();
+        let spend_bytes = serialize(&spend).take();
+        assert_zip225_bytes(&spend_bytes, &spend);
+        assert_eq!(spend.inputs.len(), 1);
+        assert_eq!(spend.inputs[0].previous_output.hash, payment.hash());
+        assert_eq!(spend.inputs[0].previous_output.index, 0);
+        let spent = [(100_000, p2sh_script.clone())];
+        assert_signed_under_zip244(&spend, &spent, 0, other.public());
+        // The redeem script is not what the digest commits to.
+        let signature = signature_of(&spend.inputs[0].script_sig);
+        let with_redeem = zip244_digest(&spend, &[(100_000, redeem.clone())], 0);
+        assert!(!other.public().verify(&with_redeem, &signature).unwrap());
+        assert_zip244_identifier(&spend, &spend_bytes);
+        // The secret comes out of the spend that went through the shared parser.
+        assert_eq!(extract_secret(&secret_hash, &spend_bytes).unwrap(), SECRET.to_vec());
+
+        // The search for the spend of the payment reads the version 5 spend from the history of the HTLC address.
+        server.set_scripthash_result(
+            "blockchain.scripthash.get_history",
+            &hex::encode(electrum_script_hash(&p2sh_script)),
+            json!([{"tx_hash": "aa".repeat(32), "height": 5}, {"tx_hash": "bb".repeat(32), "height": 6}]),
+        );
+        server.set_result("blockchain.transaction.get", json!(hex::encode(&spend_bytes)));
+        let client = match &coin.as_ref().rpc_client {
+            UtxoRpcClientEnum::Electrum(client) => client.clone(),
+            _ => unreachable!("the test coin is on an Electrum server"),
+        };
+        let found = block_on(
+            client
+                .find_output_spend(payment.hash(), &p2sh_script.to_bytes(), 0, BlockHashOrHeight::Height(0))
+                .compat(),
+        )
+        .unwrap()
+        .expect("the spend is found");
+        assert_eq!(found.spending_tx.hash(), spend.hash());
+
+        // The refund by the payer, after the lock time.
+        let refund_data = Builder::default().push_opcode(Opcode::OP_1).into_script();
+        let refund = block_on(coin.p2sh_spending_tx(
+            payment.clone(),
+            redeem.to_bytes(),
+            outputs,
+            refund_data,
+            0xffff_fffe,
+            TIME_LOCK,
+            my_key,
+        ))
+        .unwrap();
+        let refund_bytes = serialize(&refund).take();
+        assert_zip225_bytes(&refund_bytes, &refund);
+        assert_eq!(refund.inputs.len(), 1);
+        assert_eq!(refund.inputs[0].previous_output.hash, payment.hash());
+        assert_signed_under_zip244(&refund, &spent, 0, my_key.public());
+        assert_zip244_identifier(&refund, &refund_bytes);
+    }
+
+    /// The version-two preimage builders record the scriptPubKey and the amount of the output the input spends,
+    /// which the ZIP 244 digest commits to, and the taker's single-output pre-signature (`SIGHASH_SINGLE`) is
+    /// computed under it.
+    #[test]
+    fn t39_11_4v_6_the_version_two_preimages_record_the_spent_output() {
+        let fields = v5_fields(UtxoRpcClientEnum::Native(native_client_for_test()));
+        let spent_script = vec![0xaa; 23];
+        let mut payment = UtxoTx::default();
+        payment.version = 5;
+        payment.overwintered = true;
+        payment.outputs.push(TransactionOutput {
+            value: 1_000_000,
+            script_pubkey: spent_script.clone().into(),
+        });
+
+        let taker = key_pair_from_seed("zec v5 taker").unwrap();
+        let maker = key_pair_from_seed("zec v5 maker").unwrap();
+        let redeem = crate::utxo::swap_proto_v2_scripts::taker_payment_script(
+            TIME_LOCK,
+            &[0xbb; 32],
+            taker.public(),
+            maker.public(),
+        );
+        let outputs = vec![TransactionOutput {
+            value: 10_000,
+            script_pubkey: Builder::build_p2pkh(&maker.public().address_hash().into()).to_bytes(),
+        }];
+        let signer = build_taker_payment_spend_preimage_tx(&fields, &payment, outputs).unwrap();
+        assert_eq!(signer.inputs[0].amount, 1_000_000);
+        assert_eq!(signer.inputs[0].script_pubkey, Some(Script::from(spent_script.clone())));
+        assert_eq!(signer.transaction_branch_id(), BRANCH_ID);
+        sign_taker_payment_spend_input(&signer, &redeem, &taker, &fields, 3).unwrap();
+
+        let fee = 1_000;
+        let signer = build_funding_spend_preimage_tx(&fields, &payment, &redeem, fee).unwrap();
+        assert_eq!(signer.inputs[0].amount, 1_000_000);
+        assert_eq!(signer.inputs[0].script_pubkey, Some(Script::from(spent_script)));
+    }
+
+    /// A preimage that comes over the wire is parsed from transaction bytes, without the amount and the scriptPubKey
+    /// of the spent output. The receiving side records them from the output it knows the input spends, and the
+    /// counterparty's signature then verifies under the ZIP 244 digest, for the funding spend (`SIGHASH_ALL`) and the
+    /// taker-payment spend (`SIGHASH_SINGLE`); the receiver's own signature over the recorded signer verifies too.
+    /// Without the record the digest is refused, never computed over a wrong amount.
+    #[test]
+    fn t39_11_4v_6_a_received_version_5_preimage_verifies_under_the_recorded_spent_output() {
+        use crate::utxo::utxo_common::{sign_funding_spend_input, with_spent_output_recorded};
+
+        let (coin, _server) = coin_on_backend();
+        let fields = v5_fields(UtxoRpcClientEnum::Native(native_client_for_test()));
+        let taker = key_pair_from_seed("zec v5 taker").unwrap();
+        let maker = key_pair_from_seed("zec v5 maker").unwrap();
+        let redeem = crate::utxo::swap_proto_v2_scripts::taker_payment_script(
+            TIME_LOCK,
+            &[0xbb; 32],
+            taker.public(),
+            maker.public(),
+        );
+        let mut spent_tx = UtxoTx::default();
+        spent_tx.version = 5;
+        spent_tx.overwintered = true;
+        spent_tx.outputs.push(TransactionOutput {
+            value: 1_000_000,
+            script_pubkey: Builder::build_p2sh(&dhash160(&redeem).into()).to_bytes(),
+        });
+        let spent_output = spent_tx.outputs[0].clone();
+        let to_maker = || {
+            vec![TransactionOutput {
+                value: 10_000,
+                script_pubkey: Builder::build_p2pkh(&maker.public().address_hash().into()).to_bytes(),
+            }]
+        };
+        let over_the_wire = |signer: &TransactionInputSigner| {
+            let bytes = serialize(&UtxoTx::from(signer.clone())).take();
+            coin.parse_preimage(&bytes).unwrap().0
+        };
+
+        // The taker-payment spend: the taker signs `SIGHASH_SINGLE`, the maker verifies and signs `SIGHASH_ALL`.
+        let signer = build_taker_payment_spend_preimage_tx(&fields, &spent_tx, to_maker()).unwrap();
+        let taker_sig = sign_taker_payment_spend_input(&signer, &redeem, &taker, &fields, 3).unwrap();
+        let received = over_the_wire(&signer);
+        assert_eq!(received.inputs[0].amount, 0);
+        assert!(received.inputs[0].script_pubkey.is_none());
+        let unrecorded = received.signature_hash(0, 0, &redeem, SignatureVersion::Base, 3);
+        assert!(
+            matches!(&unrecorded, Err(e) if e.to_string().contains("scriptPubKey")),
+            "{unrecorded:?}"
+        );
+        let recorded = with_spent_output_recorded(&received, &spent_output, BRANCH_ID);
+        assert_eq!(recorded.inputs[0].amount, 1_000_000);
+        let digest = recorded
+            .signature_hash(0, 1_000_000, &redeem, SignatureVersion::Base, 3)
+            .unwrap();
+        assert_eq!(
+            digest,
+            signer
+                .signature_hash(0, 1_000_000, &redeem, SignatureVersion::Base, 3)
+                .unwrap()
+        );
+        assert!(taker.public().verify(&digest, &taker_sig).unwrap());
+        let maker_sig = sign_taker_payment_spend_input(&recorded, &redeem, &maker, &fields, 1).unwrap();
+        let maker_digest = recorded
+            .signature_hash(0, 1_000_000, &redeem, SignatureVersion::Base, 1)
+            .unwrap();
+        assert!(maker.public().verify(&maker_digest, &maker_sig).unwrap());
+
+        // The funding spend: the first signer signs `SIGHASH_ALL`, the receiver verifies and signs the same digest.
+        let signer = build_funding_spend_preimage_tx(&fields, &spent_tx, &redeem, 1_000).unwrap();
+        let taker_sig = sign_funding_spend_input(&signer, &redeem, &taker, &fields).unwrap();
+        let recorded = with_spent_output_recorded(&over_the_wire(&signer), &spent_output, BRANCH_ID);
+        let digest = recorded
+            .signature_hash(0, 1_000_000, &redeem, SignatureVersion::Base, 1)
+            .unwrap();
+        assert!(taker.public().verify(&digest, &taker_sig).unwrap());
+        let maker_sig = sign_funding_spend_input(&recorded, &redeem, &maker, &fields).unwrap();
+        assert!(maker.public().verify(&digest, &maker_sig).unwrap());
+    }
+}
+
+// ---- Version-two swaps: the received preimage of an overwintered coin ----
+
+/// The signature digest of an overwintered transaction commits to the amount of the output an input spends, to the
+/// consensus branch id and, from version 5 on, to the scriptPubKey of that output. A preimage a node receives is
+/// parsed from transaction bytes, which carry none of the three for the digest's purposes, so the receiving side
+/// takes the amount and the script from the funding or taker-payment output the swap knows, and the branch id from
+/// its own configuration. These tests run the preimage through its wire form (serialize, then `parse_preimage`) for
+/// an overwintered version 4 coin and for a version 5 coin, for the funding spend and the taker-payment spend.
+#[cfg(not(target_arch = "wasm32"))]
+mod received_preimage_spent_output {
+    use super::order_posting_latency::my_address;
+    use super::*;
+    use crate::utxo::swap_proto_v2_scripts::{taker_funding_script, taker_payment_script};
+    use crate::utxo::utxo_common::{build_taker_payment_spend_preimage_tx, gen_taker_funding_spend_preimage,
+                                   gen_taker_payment_spend_preimage, sign_and_broadcast_taker_payment_spend,
+                                   sign_and_send_taker_funding_spend, sign_funding_spend_input,
+                                   sign_taker_payment_spend_input, validate_taker_funding_spend_preimage,
+                                   validate_taker_payment_spend_preimage, with_spent_output_recorded};
+    use crate::utxo::utxo_standard_swap_v2::UtxoTxPreimage;
+    use crate::{GenTakerFundingSpendArgs, GenTakerPaymentSpendArgs, TxPreimageWithSig};
+    use keys::{KeyPair, Public, Signature};
+    use serialization::serialize;
+
+    const SPENT_VALUE: u64 = 1_000_000;
+    const FUNDING_TIME_LOCK: u64 = 1_700_000_000;
+    const PAYMENT_TIME_LOCK: u64 = 1_700_001_000;
+    const TAKER_SECRET_HASH: [u8; 32] = [0xcc; 32];
+    const MAKER_SECRET_HASH: [u8; 32] = [0xbb; 32];
+    const MAKER_SECRET: [u8; 32] = [0x42; 32];
+    const UNIQUE_DATA: &[u8] = b"received preimage";
+
+    /// The coin shapes under test.
+    #[derive(Clone, Copy, Debug)]
+    enum Shape {
+        /// Overwintered, `txversion` 4, the version group id `0x892f2085` and the branch id `0x76b809bb`, ticker KMD.
+        Version4,
+        /// Overwintered, `txversion` 5, the version group id `0x26a7270a` and the branch id `0x77190ad9`.
+        Version5,
+    }
+
+    fn coin_of(shape: Shape, seed: &str) -> UtxoStandardCoin {
+        let mut fields =
+            utxo_coin_fields_for_test(UtxoRpcClientEnum::Native(native_client_for_test()), Some(seed), false);
+        match shape {
+            Shape::Version4 => {
+                fields.conf.ticker = "KMD".to_owned();
+                assert_eq!(
+                    (
+                        fields.conf.tx_version,
+                        fields.conf.version_group_id,
+                        fields.conf.consensus_branch_id
+                    ),
+                    (4, 0x892f_2085, 0x76b8_09bb)
+                );
+            },
+            Shape::Version5 => {
+                fields.conf.tx_version = 5;
+                fields.conf.version_group_id = 0x26a7_270a;
+                fields.conf.consensus_branch_id = 0x7719_0ad9;
+            },
+        }
+        assert!(fields.conf.overwintered);
+        utxo_coin_from_fields(fields)
+    }
+
+    fn key_pair_of(coin: &UtxoStandardCoin) -> &KeyPair { coin.as_ref().priv_key_policy.key_pair().unwrap() }
+
+    /// A transaction of the coin's version whose output 0 pays `script`.
+    fn paying_tx(coin: &UtxoStandardCoin, script: &Script) -> UtxoTx {
+        let conf = &coin.as_ref().conf;
+        let mut tx = UtxoTx::default();
+        tx.version = conf.tx_version;
+        tx.overwintered = true;
+        tx.version_group_id = conf.version_group_id;
+        tx.consensus_branch_id = if conf.tx_version == 5 {
+            conf.consensus_branch_id
+        } else {
+            0
+        };
+        tx.outputs.push(TransactionOutput {
+            value: SPENT_VALUE,
+            script_pubkey: script.to_bytes(),
+        });
+        tx
+    }
+
+    /// The preimage as the receiving node gets it: through its wire form.
+    fn parsed(receiver: &UtxoStandardCoin, in_memory: &TransactionInputSigner) -> TransactionInputSigner {
+        let bytes = serialize(&UtxoTx::from(in_memory.clone())).take();
+        receiver.parse_preimage(&bytes).unwrap().0
+    }
+
+    fn with_sig(preimage: TransactionInputSigner, signature: &Signature) -> TxPreimageWithSig<UtxoStandardCoin> {
+        TxPreimageWithSig {
+            preimage: UtxoTxPreimage(preimage),
+            signature: signature.clone(),
+        }
+    }
+
+    /// The `index`-th data push of a scriptSig, without the sighash-type byte that ends it.
+    fn signature_push(script_sig: &Bytes, index: usize) -> Signature {
+        let script = Script::from(script_sig.to_vec());
+        let instruction = script
+            .get_instruction(index)
+            .expect("the scriptSig has the instruction")
+            .expect("the instruction decodes");
+        let push = instruction.data.expect("the instruction is a push");
+        Signature::from(push[..push.len() - 1].to_vec())
+    }
+
+    fn mock_broadcast() {
+        NativeClient::send_transaction
+            .mock_safe(|_, _| MockResult::Return(Box::new(futures01::future::ok(H256Json::default()))));
+    }
+
+    /// The signature of `public` over the digest of the received signer, taken with the amount and the script of
+    /// `spent` verifies; taken with another amount it does not.
+    fn assert_digest_commits_to_the_spent_output(
+        received: &TransactionInputSigner,
+        spent: &TransactionOutput,
+        branch_id: u32,
+        script_code: &Script,
+        hash_type: u32,
+        public: &Public,
+        signature: &Signature,
+    ) {
+        let digest = |output: &TransactionOutput| {
+            with_spent_output_recorded(received, output, branch_id)
+                .signature_hash(0, output.value, script_code, SignatureVersion::Base, hash_type)
+                .unwrap()
+        };
+        assert!(public.verify(&digest(spent), signature).unwrap());
+        let mut other_amount = spent.clone();
+        other_amount.value += 1;
+        assert!(!public.verify(&digest(&other_amount), signature).unwrap());
+        // A received version 4 signer has no branch id; the record gives it the receiving coin's.
+        assert_eq!(
+            with_spent_output_recorded(received, spent, branch_id).consensus_branch_id,
+            branch_id
+        );
+    }
+
+    fn funding_spend_case(shape: Shape) {
+        // The maker authors the preimage, the taker receives it.
+        let author = coin_of(shape, "received preimage maker");
+        let receiver = coin_of(shape, "received preimage taker");
+        let (maker_pub, taker_pub) = (*key_pair_of(&author).public(), *key_pair_of(&receiver).public());
+        let funding_redeem = taker_funding_script(FUNDING_TIME_LOCK as u32, &TAKER_SECRET_HASH, &taker_pub, &maker_pub);
+        let funding_tx = paying_tx(&receiver, &Builder::build_p2sh(&dhash160(&funding_redeem).into()));
+        let args = GenTakerFundingSpendArgs {
+            funding_tx: &funding_tx,
+            maker_pub: &maker_pub,
+            taker_pub: &taker_pub,
+            funding_time_lock: FUNDING_TIME_LOCK,
+            taker_secret_hash: &TAKER_SECRET_HASH,
+            taker_payment_time_lock: PAYMENT_TIME_LOCK,
+            maker_secret_hash: &MAKER_SECRET_HASH,
+        };
+        let authored = block_on(gen_taker_funding_spend_preimage(&author, &args, UNIQUE_DATA)).unwrap();
+        let in_memory = authored.preimage.0;
+        let author_signature = authored.signature;
+        let received = parsed(&receiver, &in_memory);
+
+        // An honest peer's signature verifies.
+        block_on(validate_taker_funding_spend_preimage(
+            &receiver,
+            &args,
+            &with_sig(received.clone(), &author_signature),
+        ))
+        .unwrap();
+        assert_digest_commits_to_the_spent_output(
+            &received,
+            &funding_tx.outputs[0],
+            receiver.as_ref().conf.consensus_branch_id,
+            &funding_redeem,
+            1,
+            &maker_pub,
+            &author_signature,
+        );
+
+        // A signature of another key does not.
+        let stranger = key_pair_from_seed("received preimage stranger").unwrap();
+        let wrong = sign_funding_spend_input(&in_memory, &funding_redeem, &stranger, author.as_ref()).unwrap();
+        let rejected = block_on(validate_taker_funding_spend_preimage(
+            &receiver,
+            &args,
+            &with_sig(received.clone(), &wrong),
+        ));
+        assert!(rejected.is_err());
+
+        // Signing from the stored, parsed preimage, as a restarted swap does, gives the signature of a fresh run.
+        mock_broadcast();
+        let sent = block_on(sign_and_send_taker_funding_spend(
+            &receiver,
+            &with_sig(received, &author_signature),
+            &args,
+            UNIQUE_DATA,
+        ))
+        .unwrap();
+        let fresh =
+            sign_funding_spend_input(&in_memory, &funding_redeem, key_pair_of(&receiver), receiver.as_ref()).unwrap();
+        // The cooperative script pushes the maker's signature, then the taker's.
+        assert!(signature_push(&sent.inputs[0].script_sig, 0) == author_signature);
+        assert!(signature_push(&sent.inputs[0].script_sig, 1) == fresh, "{shape:?}");
+    }
+
+    fn taker_payment_spend_case(shape: Shape) {
+        // The taker authors the preimage, the maker receives it.
+        let author = coin_of(shape, "received preimage taker");
+        let receiver = coin_of(shape, "received preimage maker");
+        let (taker_pub, maker_pub) = (*key_pair_of(&author).public(), *key_pair_of(&receiver).public());
+        let taker_redeem = taker_payment_script(PAYMENT_TIME_LOCK as u32, &MAKER_SECRET_HASH, &taker_pub, &maker_pub);
+        let taker_tx = paying_tx(&receiver, &Builder::build_p2sh(&dhash160(&taker_redeem).into()));
+        let maker_address = my_address(&receiver);
+        let dex_fee = DexFee::Standard(MmNumber::from((10_000u64, 100_000_000u64)));
+        let args = GenTakerPaymentSpendArgs {
+            taker_tx: &taker_tx,
+            time_lock: PAYMENT_TIME_LOCK,
+            maker_secret_hash: &MAKER_SECRET_HASH,
+            maker_pub: &maker_pub,
+            maker_address: &maker_address,
+            taker_pub: &taker_pub,
+            dex_fee: &dex_fee,
+            premium_amount: 0u64.into(),
+            trading_amount: 1u64.into(),
+            dex_fee_addr_raw_pubkey: test_dex_fee_addr_raw_pubkey(),
+        };
+        let authored = block_on(gen_taker_payment_spend_preimage(&author, &args, UNIQUE_DATA)).unwrap();
+        let in_memory = authored.preimage.0;
+        let author_signature = authored.signature;
+        let received = parsed(&receiver, &in_memory);
+
+        // An honest peer's signature (`SIGHASH_SINGLE`) verifies.
+        block_on(validate_taker_payment_spend_preimage(
+            &receiver,
+            &args,
+            &with_sig(received.clone(), &author_signature),
+        ))
+        .unwrap();
+        assert_digest_commits_to_the_spent_output(
+            &received,
+            &taker_tx.outputs[0],
+            receiver.as_ref().conf.consensus_branch_id,
+            &taker_redeem,
+            3,
+            &taker_pub,
+            &author_signature,
+        );
+
+        // A signature of another key does not.
+        let stranger = key_pair_from_seed("received preimage stranger").unwrap();
+        let wrong = sign_taker_payment_spend_input(&in_memory, &taker_redeem, &stranger, author.as_ref(), 3).unwrap();
+        let rejected = block_on(validate_taker_payment_spend_preimage(
+            &receiver,
+            &args,
+            &with_sig(received.clone(), &wrong),
+        ));
+        assert!(rejected.is_err());
+
+        // Signing from the stored, parsed preimage, as a restarted swap does, gives the signature of a fresh run
+        // over the same final outputs (`SIGHASH_ALL`).
+        mock_broadcast();
+        let sent = block_on(sign_and_broadcast_taker_payment_spend(
+            &receiver,
+            Some(&with_sig(received, &author_signature)),
+            &args,
+            &MAKER_SECRET,
+            UNIQUE_DATA,
+        ))
+        .unwrap();
+        assert_eq!(sent.outputs.len(), 2, "the fee output, then the maker's");
+        let final_signer = TransactionInputSigner {
+            outputs: sent.outputs.clone(),
+            ..in_memory
+        };
+        let fresh = sign_taker_payment_spend_input(
+            &final_signer,
+            &taker_redeem,
+            key_pair_of(&receiver),
+            receiver.as_ref(),
+            1,
+        )
+        .unwrap();
+        // The cooperative script pushes the maker's signature, then the taker's.
+        assert!(signature_push(&sent.inputs[0].script_sig, 0) == fresh, "{shape:?}");
+        assert!(signature_push(&sent.inputs[0].script_sig, 1) == author_signature);
+    }
+
+    #[test]
+    fn received_funding_spend_preimage_of_an_overwintered_version_4_coin() { funding_spend_case(Shape::Version4); }
+
+    #[test]
+    fn received_funding_spend_preimage_of_a_version_5_coin() { funding_spend_case(Shape::Version5); }
+
+    #[test]
+    fn received_taker_payment_spend_preimage_of_an_overwintered_version_4_coin() {
+        taker_payment_spend_case(Shape::Version4);
+    }
+
+    #[test]
+    fn received_taker_payment_spend_preimage_of_a_version_5_coin() { taker_payment_spend_case(Shape::Version5); }
+
+    /// A signer that is not overwintered is returned unchanged by the record.
+    #[test]
+    fn recording_the_spent_output_leaves_a_coin_that_is_not_overwintered_unchanged() {
+        let mut fields = utxo_coin_fields_for_test(UtxoRpcClientEnum::Native(native_client_for_test()), None, false);
+        fields.conf.overwintered = false;
+        fields.conf.zcash = false;
+        fields.conf.tx_version = 2;
+        let mut spent = UtxoTx::default();
+        spent.version = 2;
+        spent.outputs.push(TransactionOutput {
+            value: SPENT_VALUE,
+            script_pubkey: vec![0xaa; 23].into(),
+        });
+        let outputs = vec![TransactionOutput {
+            value: 10_000,
+            script_pubkey: vec![0x51].into(),
+        }];
+        let signer = build_taker_payment_spend_preimage_tx(&fields, &spent, outputs).unwrap();
+        let received = TransactionInputSigner::from_transaction(UtxoTx::from(signer), 0);
+        let recorded = with_spent_output_recorded(&received, &spent.outputs[0], 0x76b8_09bb);
+        assert_eq!(recorded.inputs[0].amount, received.inputs[0].amount);
+        assert_eq!(recorded.inputs[0].script_pubkey, received.inputs[0].script_pubkey);
+        assert_eq!(recorded.consensus_branch_id, received.consensus_branch_id);
     }
 }
 
@@ -12723,6 +14163,137 @@ pub(crate) mod hd_accounts_at_index_tests {
         assert_eq!(stored(&items, 1).external_addresses_number, 2);
     }
 
+    /// Mocks a node on which `used` alone has a history and a balance of 5.
+    fn mock_chain_with_a_used_address(used: String) {
+        let history_of = used.clone();
+        NativeClient::list_all_transactions.mock_safe(move |_, _| {
+            let history = vec![ListTransactionsItem {
+                address: history_of.clone(),
+                ..ListTransactionsItem::default()
+            }];
+            MockResult::Return(Box::new(futures01::future::ok(history)))
+        });
+        let balance_of =
+            |used: &str, address: &Address| BigDecimal::from(if address.to_string() == used { 5 } else { 0 });
+        let single = used.clone();
+        NativeClient::display_balance.mock_safe(move |_, address: Address, _| {
+            MockResult::Return(Box::new(futures01::future::ok(balance_of(&single, &address))))
+        });
+        NativeClient::display_balances.mock_safe(move |_, addresses: Vec<Address>, _| {
+            let balances = addresses
+                .into_iter()
+                .map(|address| {
+                    let balance = balance_of(&used, &address);
+                    (address, balance)
+                })
+                .collect();
+            MockResult::Return(Box::new(futures01::future::ok(balances)))
+        });
+    }
+
+    /// The external address `address_id` of account `0` as a string.
+    fn external_address_of_account_zero(coin: &UtxoStandardCoin, address_id: u32) -> String {
+        use crate::hd_wallet::HDWalletCoinOps;
+        coin.derive_address(&account_zero(), Bip44Chain::External, address_id)
+            .unwrap_or_else(|e| panic!("derive: {}", e))
+            .address
+            .to_string()
+    }
+
+    /// CRD ch.49 R49.36 item 7, ch.05 R35a: under the default `scan_policy` a stored account that has no known address
+    /// is scanned as a new one would be, which is what a first activation that failed during its scan leaves behind.
+    /// The scan finds the used address `1`, lists address `0` that it passed over, and records two addresses. The page
+    /// total of `account_balance` is then a map keyed by the coin's ticker (CRD ch.49 R49.35).
+    #[test]
+    fn t14a_a_stored_account_with_no_known_address_is_scanned_under_the_default_policy() {
+        let items = mock_storage();
+        items.lock().unwrap().insert(0, HDAccountStorageItem {
+            account_id: 0,
+            account_xpub: account_zero().extended_pubkey.to_string(bip32::Prefix::XPUB),
+            external_addresses_number: 0,
+            internal_addresses_number: 0,
+        });
+        let coin = hd_coin_with_account_zero();
+        mock_chain_with_a_used_address(external_address_of_account_zero(&coin, 1));
+
+        let balance = enable(
+            &coin,
+            EnableCoinScanPolicy::ScanIfNewWallet,
+            0,
+            Some(path_of(0, Bip44Chain::External, 0)),
+        )
+        .unwrap_or_else(|e| panic!("the activation failed: {}", e));
+
+        assert_eq!(paths(&balance.accounts[0]), ["m/44'/141'/0'/0/0", "m/44'/141'/0'/0/1"]);
+        assert_eq!(stored(&items, 0).external_addresses_number, 2);
+
+        let page = external_balance_page(&coin, 0);
+        assert_eq!(page.total, 2);
+        assert_eq!(page.page_balance.len(), 1);
+        assert_eq!(page.page_balance[TEST_COIN_NAME].spendable, BigDecimal::from(5));
+    }
+
+    /// The same chain and an account that knows an address: the default policy leaves it alone, `scan` still scans
+    /// it, and `do_not_scan` never scans a stored account that has no address.
+    #[test]
+    fn t14a_an_account_with_a_known_address_is_not_rescanned_under_the_default_policy() {
+        let items = mock_storage();
+        let mut account = account_zero();
+        account.external_addresses_number = 1;
+        items.lock().unwrap().insert(0, HDAccountStorageItem {
+            account_id: 0,
+            account_xpub: account.extended_pubkey.to_string(bip32::Prefix::XPUB),
+            external_addresses_number: 1,
+            internal_addresses_number: 0,
+        });
+        let coin = hd_coin(HDAccountsMap::from([(0, account)]));
+        mock_chain_with_a_used_address(external_address_of_account_zero(&coin, 1));
+
+        let balance = enable(
+            &coin,
+            EnableCoinScanPolicy::ScanIfNewWallet,
+            0,
+            Some(path_of(0, Bip44Chain::External, 0)),
+        )
+        .unwrap_or_else(|e| panic!("the activation failed: {}", e));
+        assert_eq!(paths(&balance.accounts[0]), ["m/44'/141'/0'/0/0"]);
+        assert_eq!(stored(&items, 0).external_addresses_number, 1);
+
+        let balance = enable(
+            &coin,
+            EnableCoinScanPolicy::Scan,
+            0,
+            Some(path_of(0, Bip44Chain::External, 0)),
+        )
+        .unwrap_or_else(|e| panic!("the activation failed: {}", e));
+        assert_eq!(paths(&balance.accounts[0]), ["m/44'/141'/0'/0/0", "m/44'/141'/0'/0/1"]);
+        assert_eq!(stored(&items, 0).external_addresses_number, 2);
+    }
+
+    /// `do_not_scan` never scans, also a stored account that has no known address.
+    #[test]
+    fn t14a_do_not_scan_leaves_a_stored_account_with_no_known_address_alone() {
+        let items = mock_storage();
+        items.lock().unwrap().insert(0, HDAccountStorageItem {
+            account_id: 0,
+            account_xpub: account_zero().extended_pubkey.to_string(bip32::Prefix::XPUB),
+            external_addresses_number: 0,
+            internal_addresses_number: 0,
+        });
+        let coin = hd_coin_with_account_zero();
+        mock_chain_with_a_used_address(external_address_of_account_zero(&coin, 1));
+
+        let balance = enable(
+            &coin,
+            EnableCoinScanPolicy::DoNotScan,
+            0,
+            Some(path_of(0, Bip44Chain::External, 0)),
+        )
+        .unwrap_or_else(|e| panic!("the activation failed: {}", e));
+        assert_eq!(paths(&balance.accounts[0]), ["m/44'/141'/0'/0/0"]);
+        assert_eq!(stored(&items, 0).external_addresses_number, 1);
+    }
+
     /// T14a: an iguana login is unchanged -- a single address, and no account or address is made known.
     #[test]
     fn t14a_an_iguana_login_is_unchanged() {
@@ -13218,11 +14789,10 @@ pub(crate) mod hd_accounts_at_index_tests {
         .expect("the replaced device must be refused")
         .into_inner();
         assert!(
-            matches!(error, HDWalletRpcError::FoundUnexpectedDevice(_)),
-            "{:?}",
-            error
+            matches!(&error, HDWalletRpcError::HwError(word) if word == "FoundUnexpectedDevice"),
+            "the replaced device answers HwError FoundUnexpectedDevice"
         );
-        assert_eq!(error.status_code(), common::StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(error.status_code(), common::StatusCode::GONE);
         assert_eq!(*items.lock().unwrap(), stored_with_device_a, "the storage is unchanged");
 
         block_on(crate::hd_wallet::get_new_address(ctx, new_address_request("DOC")))
@@ -13247,10 +14817,10 @@ pub(crate) mod hd_accounts_at_index_tests {
                 .unwrap_err()
                 .into_inner();
         assert!(
-            matches!(error, HDWalletRpcError::FoundUnexpectedDevice(_)),
-            "{:?}",
-            error
+            matches!(&error, HDWalletRpcError::HwError(word) if word == "FoundUnexpectedDevice"),
+            "the replaced device answers HwError FoundUnexpectedDevice"
         );
+        assert_eq!(error.status_code(), common::StatusCode::GONE);
         assert_eq!(device_b.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert!(items.lock().unwrap().is_empty(), "nothing is stored");
 
@@ -13386,10 +14956,10 @@ pub(crate) mod hd_accounts_at_index_tests {
         .unwrap_err()
         .into_inner();
         assert!(
-            matches!(error, HDWalletRpcError::HardwareWalletInternal(_)),
-            "{:?}",
-            error
+            matches!(error, HDWalletRpcError::Internal(_)),
+            "a coin without a device record answers Internal"
         );
+        assert_eq!(error.status_code(), common::StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(device_a.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 
         let ctx = node_with_hd_coins(true, vec![("TRZ", trezor_policy_hd_coin_activated_with(None))], &items);
@@ -13398,15 +14968,15 @@ pub(crate) mod hd_accounts_at_index_tests {
             .expect("a coin without a record of its device is refused")
             .into_inner();
         assert!(
-            matches!(error, HDWalletRpcError::HardwareWalletInternal(_)),
-            "{:?}",
-            error
+            matches!(error, HDWalletRpcError::Internal(_)),
+            "a coin without a device record answers Internal"
         );
+        assert_eq!(error.status_code(), common::StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     /// R58a, T36: signing takes its hardware context through one check. The device of the activation passes, an
-    /// empty slot answers `NoTrezorDeviceAvailable` as before, and another device answers `FoundUnexpectedDevice`
-    /// (HTTP 410 of the withdraw error class), all before any device is contacted. Both withdraw routes, the UTXO
+    /// empty slot answers `HwError` `NoTrezorDeviceAvailable`, and another device answers `HwError`
+    /// `FoundUnexpectedDevice` (both HTTP 410 of the withdraw error class), all before any device is contacted. Both withdraw routes, the UTXO
     /// one (`InitUtxoWithdraw::trezor_client`) and the EVM one (`eth_trezor_withdraw::trezor_client`), call this
     /// check; they need a task handle to run, so only the check itself is run here.
     #[test]
@@ -13425,20 +14995,1205 @@ pub(crate) mod hd_accounts_at_index_tests {
             .err()
             .expect("the replaced device must be refused")
             .into_inner();
-        assert!(matches!(error, WithdrawError::FoundUnexpectedDevice(_)), "{:?}", error);
+        assert!(
+            matches!(&error, WithdrawError::HwError(word) if word == "FoundUnexpectedDevice"),
+            "the replaced device answers HwError FoundUnexpectedDevice"
+        );
         assert_eq!(error.status_code(), common::StatusCode::GONE);
 
         let error = hardware_context_for_signing(&ctx, None)
             .err()
             .expect("a coin without a record of its device is refused")
             .into_inner();
-        assert!(matches!(error, WithdrawError::HardwareWalletInternal(_)), "{:?}", error);
+        assert!(
+            matches!(error, WithdrawError::InternalError(_)),
+            "a coin without a device record answers InternalError"
+        );
+        assert_eq!(error.status_code(), common::StatusCode::INTERNAL_SERVER_ERROR);
 
         CryptoCtx::from_ctx(&ctx).unwrap().reset_hw_ctx();
         let error = hardware_context_for_signing(&ctx, Some(&activated_with))
             .err()
             .expect("an empty slot has no device")
             .into_inner();
-        assert!(matches!(error, WithdrawError::NoTrezorDeviceAvailable), "{:?}", error);
+        assert!(
+            matches!(&error, WithdrawError::HwError(word) if word == "NoTrezorDeviceAvailable"),
+            "an empty slot answers HwError NoTrezorDeviceAvailable"
+        );
+        assert_eq!(error.status_code(), common::StatusCode::GONE);
+    }
+
+    // -----------------------------------------------------------------------
+    // task::get_new_address (CRD ch.49 §49.2.3, R49.38 -- R49.42; the software case of ch.05 R54)
+    // -----------------------------------------------------------------------
+
+    use crate::rpc_command::init_get_new_address::{init_get_new_address, init_get_new_address_status,
+                                                   DeviceAddressRequest, InitGetNewAddressRpcOps};
+    use crate::MarketCoinOps;
+    use rpc_task::rpc_common::RpcTaskStatusRequest;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Stores account `0` with `external` known external addresses, as the wallet storage of a running node holds it.
+    fn store_account_zero(items: &StoredAccounts, external: u32) {
+        items.lock().unwrap().insert(0, HDAccountStorageItem {
+            account_id: 0,
+            account_xpub: account_zero().extended_pubkey.to_string(bip32::Prefix::XPUB),
+            external_addresses_number: external,
+            internal_addresses_number: 0,
+        });
+    }
+
+    /// A coin whose account `0` already knows `external` external addresses.
+    fn hd_coin_knowing(external: u32) -> UtxoStandardCoin {
+        let mut account = account_zero();
+        account.external_addresses_number = external;
+        hd_coin(HDAccountsMap::from([(0, account)]))
+    }
+
+    /// Runs the steps of the task of `coin` the way `InitGetNewAddressTask` runs them under the software policy:
+    /// plan, record, and balance. `recorded` counts how often the status callback after the recording ran.
+    fn software_steps<Coin>(
+        coin: &Coin,
+        account_id: u32,
+        chain: Bip44Chain,
+        gap_limit: Option<u32>,
+        recorded: &AtomicUsize,
+    ) -> MmResult<json::Value, HDWalletRpcError>
+    where
+        Coin: InitGetNewAddressRpcOps + Sync,
+    {
+        block_on(async {
+            let planned = coin.plan_new_address(account_id, chain, gap_limit).await?;
+            let on_recorded = || -> MmResult<(), HDWalletRpcError> {
+                recorded.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            };
+            let response = coin.record_new_address(&planned, &on_recorded).await?;
+            Ok(json::to_value(&response).unwrap())
+        })
+    }
+
+    /// The error a node that cannot be reached gives to the RPC client.
+    fn node_error(text: &str) -> common::jsonrpc_client::JsonRpcError {
+        common::jsonrpc_client::JsonRpcError {
+            client_info: "test".to_owned(),
+            request: common::jsonrpc_client::JsonRpcRequestEnum::Single(common::jsonrpc_client::JsonRpcRequest {
+                jsonrpc: "2.0".to_owned(),
+                id: "0".to_owned(),
+                method: "getbalance".to_owned(),
+                params: Vec::new(),
+            }),
+            error: common::jsonrpc_client::JsonRpcErrorType::Transport(text.to_owned()),
+        }
+    }
+
+    fn error_type(error: &HDWalletRpcError) -> json::Value { json::to_value(error).unwrap()["error_type"].clone() }
+
+    /// T49.36 (the divergence, R54): under the software policy the steps of the task derive, record and query without
+    /// any device state, for a UTXO coin and for QTUM, in the shape of the direct method's answer.
+    fn software_task_steps_complete<Coin>(coin: &Coin, items: &StoredAccounts)
+    where
+        Coin: InitGetNewAddressRpcOps + MarketCoinOps + Sync,
+    {
+        let recorded = AtomicUsize::new(0);
+        let answer = software_steps(coin, 0, Bip44Chain::External, None, &recorded)
+            .unwrap_or_else(|e| panic!("the steps failed: {:?}", e));
+        let new_address = &answer["new_address"];
+        assert_eq!(new_address["derivation_path"], "m/44'/141'/0'/0/0");
+        assert_eq!(new_address["chain"], "External");
+        assert!(new_address["address"]
+            .as_str()
+            .is_some_and(|address| !address.is_empty()));
+        assert_eq!(
+            new_address["balance"],
+            json!({ coin.ticker(): { "spendable": "0", "unspendable": "0" } })
+        );
+        assert_eq!(answer.as_object().unwrap().len(), 1, "no wrapper");
+        assert_eq!(recorded.load(Ordering::SeqCst), 1);
+        assert_eq!(stored(items, 0).external_addresses_number, 1);
+    }
+
+    #[test]
+    fn leb_t4936_the_software_steps_complete_for_a_utxo_coin() {
+        let items = mock_storage();
+        mock_chain();
+        mock_address_balance();
+        store_account_zero(&items, 0);
+        let coin = hd_coin_with_account_zero();
+        software_task_steps_complete(&coin, &items);
+        // The answer's address is the one the coin derives at index 0.
+        let recorded = AtomicUsize::new(0);
+        let second = software_steps(&coin, 0, Bip44Chain::External, None, &recorded).unwrap();
+        assert_eq!(
+            second["new_address"]["address"],
+            external_address_of_account_zero(&coin, 1).as_str()
+        );
+    }
+
+    #[test]
+    fn leb_t4936_the_software_steps_complete_for_qtum() {
+        let items = mock_storage();
+        mock_chain();
+        mock_address_balance();
+        store_account_zero(&items, 0);
+        let arc: UtxoArc = hd_fields(HDAccountsMap::from([(0, account_zero())])).into();
+        software_task_steps_complete(&QtumCoin::from(arc), &items);
+    }
+
+    /// The internal chain stays accepted for UTXO and QTUM (decision 2 refuses it for EVM and TRON only).
+    #[test]
+    fn leb_the_internal_chain_is_accepted_for_a_utxo_coin() {
+        let items = mock_storage();
+        mock_chain();
+        mock_address_balance();
+        store_account_zero(&items, 0);
+        let coin = hd_coin_with_account_zero();
+        let answer = software_steps(&coin, 0, Bip44Chain::Internal, None, &AtomicUsize::new(0))
+            .unwrap_or_else(|e| panic!("the steps failed: {:?}", e));
+        assert_eq!(answer["new_address"]["derivation_path"], "m/44'/141'/0'/1/0");
+        assert_eq!(answer["new_address"]["chain"], "Internal");
+        assert_eq!(stored(&items, 0).internal_addresses_number, 1);
+    }
+
+    /// R49.41: an account the wallet does not hold is `UnknownAccount`; nothing is recorded.
+    #[test]
+    fn leb_an_unknown_account_is_refused_before_anything_is_recorded() {
+        let items = mock_storage();
+        mock_chain();
+        store_account_zero(&items, 0);
+        let recorded = AtomicUsize::new(0);
+        let error = software_steps(&hd_coin_with_account_zero(), 7, Bip44Chain::External, None, &recorded)
+            .err()
+            .expect("account 7 does not exist")
+            .into_inner();
+        assert!(
+            matches!(error, HDWalletRpcError::UnknownAccount { account_id: 7 }),
+            "{:?}",
+            error
+        );
+        assert_eq!(recorded.load(Ordering::SeqCst), 0);
+        assert_eq!(stored(&items, 0).external_addresses_number, 0);
+    }
+
+    /// Decision 5, R49.41 item 1: the gap check runs with the request's `gap_limit` (the wallet's, 3, by default).
+    #[test]
+    fn leb_the_gap_check_refuses_a_run_of_unused_addresses() {
+        let items = mock_storage();
+        mock_chain();
+        mock_address_balance();
+        store_account_zero(&items, 3);
+        let coin = hd_coin_knowing(3);
+        let recorded = AtomicUsize::new(0);
+
+        // Default gap limit 3: addresses 0, 1, 2 are all unused.
+        let error = software_steps(&coin, 0, Bip44Chain::External, None, &recorded)
+            .err()
+            .expect("the gap check must refuse")
+            .into_inner();
+        assert!(
+            matches!(error, HDWalletRpcError::EmptyAddressesLimitReached { gap_limit: 3 }),
+            "{:?}",
+            error
+        );
+        assert_eq!(error.status_code(), common::StatusCode::BAD_REQUEST);
+        // The request's own limit applies.
+        let error = software_steps(&coin, 0, Bip44Chain::External, Some(2), &recorded)
+            .err()
+            .expect("the gap check must refuse")
+            .into_inner();
+        assert!(
+            matches!(error, HDWalletRpcError::EmptyAddressesLimitReached { gap_limit: 2 }),
+            "{:?}",
+            error
+        );
+        assert_eq!(recorded.load(Ordering::SeqCst), 0);
+        assert_eq!(stored(&items, 0).external_addresses_number, 3, "nothing is recorded");
+
+        // Address 0 is outside the last two addresses: its use does not help a limit of 2.
+        mock_chain_with_a_used_address(external_address_of_account_zero(&coin, 0));
+        assert!(software_steps(&coin, 0, Bip44Chain::External, Some(2), &recorded).is_err());
+        // It is inside the last three.
+        let answer = software_steps(&coin, 0, Bip44Chain::External, None, &recorded)
+            .unwrap_or_else(|e| panic!("a used address lets the task through: {:?}", e));
+        assert_eq!(answer["new_address"]["derivation_path"], "m/44'/141'/0'/0/3");
+        assert_eq!(stored(&items, 0).external_addresses_number, 4);
+    }
+
+    /// R49.41 item 1: fewer known addresses than the limit never hit the gap check, and a node that cannot be asked
+    /// is not asked.
+    #[test]
+    fn leb_fewer_known_addresses_than_the_limit_are_not_checked() {
+        let items = mock_storage();
+        mock_chain();
+        mock_address_balance();
+        // The scan would fail the request if it ran.
+        NativeClient::list_all_transactions.mock_safe(|_, _| {
+            MockResult::Return(Box::new(futures01::future::err(node_error(
+                "the node must not be asked",
+            ))))
+        });
+        store_account_zero(&items, 2);
+        let coin = hd_coin_knowing(2);
+        let answer = software_steps(&coin, 0, Bip44Chain::External, None, &AtomicUsize::new(0))
+            .unwrap_or_else(|e| panic!("{:?}", e));
+        assert_eq!(answer["new_address"]["derivation_path"], "m/44'/141'/0'/0/2");
+    }
+
+    /// R49.37 item 1, R49.41: a node that fails during the gap check ends the task before any address is recorded.
+    #[test]
+    fn leb_a_failure_during_the_gap_check_records_nothing() {
+        let items = mock_storage();
+        mock_chain();
+        NativeClient::list_all_transactions
+            .mock_safe(|_, _| MockResult::Return(Box::new(futures01::future::err(node_error("the node is down")))));
+        store_account_zero(&items, 3);
+        let recorded = AtomicUsize::new(0);
+        assert!(software_steps(&hd_coin_knowing(3), 0, Bip44Chain::External, None, &recorded).is_err());
+        assert_eq!(recorded.load(Ordering::SeqCst), 0);
+        assert_eq!(stored(&items, 0).external_addresses_number, 3);
+    }
+
+    /// R49.40 item 3, decision 6: a balance query that fails after the recording leaves the address known, and the
+    /// status callback of the recording ran before the query.
+    #[test]
+    fn leb_a_failing_balance_query_leaves_the_address_known() {
+        let items = mock_storage();
+        mock_chain();
+        NativeClient::display_balance
+            .mock_safe(|_, _, _| MockResult::Return(Box::new(futures01::future::err(node_error("the node is down")))));
+        store_account_zero(&items, 0);
+        let coin = hd_coin_with_account_zero();
+        let recorded = AtomicUsize::new(0);
+        let error = software_steps(&coin, 0, Bip44Chain::External, None, &recorded)
+            .err()
+            .expect("the balance query fails")
+            .into_inner();
+        assert!(
+            matches!(error_type(&error).as_str(), Some("Transport") | Some("Internal")),
+            "{:?}",
+            error
+        );
+        assert_eq!(recorded.load(Ordering::SeqCst), 1);
+        assert_eq!(stored(&items, 0).external_addresses_number, 1, "the raised count stays");
+        assert_eq!(
+            block_on(
+                coin.as_ref()
+                    .derivation_method
+                    .hd_wallet_or_err()
+                    .unwrap()
+                    .get_account(0)
+            )
+            .unwrap()
+            .external_addresses_number,
+            1,
+            "and so does the loaded wallet's"
+        );
+    }
+
+    /// R49.42: the device is asked with the coin's `trezor_coin` and the script type of its address format; a coin
+    /// without `trezor_coin` answers `Internal` (R49.41 item 3).
+    #[test]
+    fn leb_r4942_the_device_request_of_a_utxo_coin() {
+        use crypto::trezor::utxo::TrezorInputScriptType;
+
+        let mut fields = hd_fields(HDAccountsMap::from([(0, account_zero())]));
+        fields.conf.trezor_coin = Some(TrezorUtxoCoin::Komodo);
+        match utxo_coin_from_fields(fields).device_address_request() {
+            Ok(DeviceAddressRequest::Utxo {
+                trezor_coin,
+                script_type,
+            }) => {
+                assert!(matches!(trezor_coin, TrezorUtxoCoin::Komodo));
+                assert!(matches!(script_type, TrezorInputScriptType::SpendAddress));
+            },
+            _ => panic!("the Bitcoin-family request is expected"),
+        }
+
+        let mut fields = hd_fields(HDAccountsMap::from([(0, account_zero())]));
+        fields.conf.trezor_coin = Some(TrezorUtxoCoin::Komodo);
+        if let DerivationMethod::HDWallet(wallet) = &mut fields.derivation_method {
+            wallet.address_format = UtxoAddressFormat::Segwit;
+        }
+        match utxo_coin_from_fields(fields).device_address_request() {
+            Ok(DeviceAddressRequest::Utxo { script_type, .. }) => {
+                assert!(matches!(script_type, TrezorInputScriptType::SpendWitness));
+            },
+            _ => panic!("the Bitcoin-family request is expected"),
+        }
+
+        let mut fields = hd_fields(HDAccountsMap::from([(0, account_zero())]));
+        fields.conf.trezor_coin = None;
+        let error = match utxo_coin_from_fields(fields).device_address_request() {
+            Err(error) => error.into_inner(),
+            Ok(_) => panic!("a coin without a device name must be refused"),
+        };
+        assert!(matches!(error, HDWalletRpcError::Internal(_)), "{:?}", error);
+    }
+
+    // The tests below start the task through the dispatcher's entry points. Their failures all come before any node
+    // is asked, so they need no mock (the mocks are thread-local and the task runs on the executor).
+
+    fn register(ctx: &mm2_core::mm_ctx::MmArc, ticker: &str, coin: crate::MmCoinEnum) {
+        let coins_ctx = crate::CoinsContext::from_ctx(ctx).unwrap();
+        block_on(async { coins_ctx.coins.lock().await.insert(ticker.to_owned(), coin) });
+    }
+
+    /// Starts the task and polls it to its end; returns the final status.
+    fn run_new_address_task(ctx: &mm2_core::mm_ctx::MmArc, request: json::Value) -> json::Value {
+        let request = json::from_value(request).expect("a task request");
+        let response = block_on(init_get_new_address(ctx.clone(), request))
+            .unwrap_or_else(|e| panic!("the task must start: {}", e.get_inner()));
+        for _ in 0..4000 {
+            let status = block_on(init_get_new_address_status(
+                ctx.clone(),
+                json::from_value::<RpcTaskStatusRequest>(
+                    json!({ "task_id": response.task_id, "forget_if_finished": false }),
+                )
+                .unwrap(),
+            ))
+            .unwrap_or_else(|e| panic!("status failed: {e}"));
+            let status = json::to_value(&status).unwrap();
+            if matches!(status["status"].as_str(), Some("Ok") | Some("Error")) {
+                return status;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        panic!("the task did not finish");
+    }
+
+    /// R54, T35 for the task: a Trezor-policy coin whose hardware slot is empty ends in an `Error` status
+    /// `HwContextNotInitialized` before any address is derived; the known count is unchanged.
+    #[test]
+    fn leb_a_trezor_policy_coin_with_an_empty_slot_ends_with_hw_context_not_initialized() {
+        let items = mock_storage();
+        let coin = trezor_policy_hd_coin();
+        let ctx = node_with_hd_coins(false, vec![("TRZ", coin.clone())], &items);
+        let status = run_new_address_task(&ctx, json!({ "coin": "TRZ", "account_id": 0 }));
+        assert_eq!(status["status"], "Error", "{status}");
+        assert_eq!(status["details"]["error_type"], "HwContextNotInitialized", "{status}");
+        assert_eq!(stored(&items, 0).external_addresses_number, 0);
+        assert_eq!(
+            block_on(
+                coin.as_ref()
+                    .derivation_method
+                    .hd_wallet_or_err()
+                    .unwrap()
+                    .get_account(0)
+            )
+            .unwrap()
+            .external_addresses_number,
+            0
+        );
+    }
+
+    /// R49.41 item 1: with a device of another seed than the coin's, the Trezor-policy task ends with
+    /// `FoundUnexpectedDevice` (ch.05 R58a) before the device is asked.
+    #[test]
+    fn leb_a_replaced_device_ends_the_trezor_policy_task_with_found_unexpected_device() {
+        let items = mock_storage();
+        let ctx = node_with_hd_coins(true, vec![("TRZ", trezor_policy_hd_coin())], &items);
+        replace_the_device_with_b(&ctx);
+        let status = run_new_address_task(&ctx, json!({ "coin": "TRZ", "account_id": 0 }));
+        assert_eq!(status["status"], "Error", "{status}");
+        assert_eq!(status["details"]["error_type"], "HwError", "{status}");
+        assert_eq!(status["details"]["error_data"], "FoundUnexpectedDevice", "{status}");
+        assert_eq!(stored(&items, 0).external_addresses_number, 0);
+    }
+
+    /// R49.38 item 4: a coin kind the task does not serve gets a task id from init, and the task ends at once with
+    /// `CoinIsActivatedNotWithHDWallet`.
+    #[test]
+    fn leb_an_unsupported_coin_kind_ends_with_coin_is_activated_not_with_hd_wallet() {
+        let items = mock_storage();
+        let ctx = node_with_hd_coins(true, vec![], &items);
+        register(&ctx, "TESTCOIN", crate::MmCoinEnum::Test(crate::TestCoin::default()));
+        let status = run_new_address_task(&ctx, json!({ "coin": "TESTCOIN", "account_id": 0 }));
+        assert_eq!(status["status"], "Error", "{status}");
+        assert_eq!(
+            status["details"]["error_type"], "CoinIsActivatedNotWithHDWallet",
+            "{status}"
+        );
+    }
+
+    /// R49.38 item 3: a ticker that is not activated answers `NoSuchCoin` from init itself (HTTP 400).
+    #[test]
+    fn leb_a_ticker_that_is_not_activated_answers_no_such_coin_from_init() {
+        let items = mock_storage();
+        let ctx = node_with_hd_coins(false, vec![], &items);
+        let request = json::from_value(json!({ "coin": "NOPE", "account_id": 0 })).unwrap();
+        let error = match block_on(init_get_new_address(ctx, request)) {
+            Err(error) => error.into_inner(),
+            Ok(_) => panic!("init must refuse an unknown ticker"),
+        };
+        assert!(
+            matches!(&error, HDWalletRpcError::NoSuchCoin { coin } if coin == "NOPE"),
+            "{:?}",
+            error
+        );
+        assert_eq!(error.status_code(), common::StatusCode::BAD_REQUEST);
+    }
+
+    /// R49.41 item 1: a software-policy coin that has no account at the index ends the task with `UnknownAccount`,
+    /// also when a hardware context exists beside the software login, which the coin never consults.
+    #[test]
+    fn leb_a_software_coin_ignores_the_hardware_context_and_reports_an_unknown_account() {
+        let items = mock_storage();
+        let ctx = node_with_hd_coins(true, vec![("DOC", hd_coin_with_account_zero())], &items);
+        let status = run_new_address_task(&ctx, json!({ "coin": "DOC", "account_id": 4 }));
+        assert_eq!(status["status"], "Error", "{status}");
+        assert_eq!(status["details"]["error_type"], "UnknownAccount", "{status}");
+        assert_eq!(status["details"]["error_data"]["account_id"], 4, "{status}");
+    }
+}
+
+/// A Qtum coin over a scripted Electrum server that lists one large unspent output of the coin's address. The coin
+/// holds a shared recently-spent record, as an activated QTUM does (CRD ch.38 D38.6.4Q.4 status note).
+#[cfg(not(target_arch = "wasm32"))]
+fn qtum_coin_on_scripted_electrum_for_test() -> (QtumCoin, crate::utxo::rpc_clients::electrum_stub_server::StubServer) {
+    use crate::utxo::rpc_clients::electrum_rpc_client::electrum_client_over_stub;
+
+    let (p2pkh_hash, p2pk_hash) = order_posting_latency::script_hashes_of_test_coin(false);
+    let (client, server) = electrum_client_over_stub(|server| {
+        server.set_scripthash_result(
+            "blockchain.scripthash.listunspent",
+            &p2pkh_hash,
+            json!([{"tx_hash": "01".repeat(32), "tx_pos": 0, "height": 10, "value": 100_000_000_000u64}]),
+        );
+        server.set_scripthash_result("blockchain.scripthash.listunspent", &p2pk_hash, json!([]));
+    });
+    let mut fields = utxo_coin_fields_for_test(UtxoRpcClientEnum::Electrum(client), None, false);
+    fields.spent_record_is_shared = true;
+    (QtumCoin::from(UtxoArc::new(fields)), server)
+}
+
+/// Runs `build` (a delegation build) twice against a QTUM coin that holds a shared recently-spent record:
+/// - while this test holds the process-wide build lock, the build does not wait for it (CRD ch.38 D38.6.4Q.4 status
+///   note, item 4: the record's lock replaces it for the QTUM family);
+/// - while this test holds the guard of the coin's record, the build does not finish, and it does once the guard is
+///   released: the record's lock is the lock of the address, held through signing and the pending entry.
+#[cfg(not(target_arch = "wasm32"))]
+fn assert_delegation_build_waits_for_the_record_guard<F>(build: impl Fn(&QtumCoin) -> F)
+where
+    F: futures::Future<
+        Output = Result<crate::TransactionDetails, mm2_err_handle::prelude::MmError<crate::DelegationError>>,
+    >,
+{
+    use futures::future::{select, Either};
+
+    // `am_i_currently_staking` (the add path) asks the Electrum server for the add and the remove history.
+    crate::qrc20::rpc_clients::Qrc20ElectrumOps::blockchain_contract_event_get_history
+        .mock_safe(|_: &ElectrumClient, _, _, _| MockResult::Return(Box::new(futures01::future::ok(Vec::new()))));
+
+    let (coin, server) = qtum_coin_on_scripted_electrum_for_test();
+    let listings = || server.requests("blockchain.scripthash.listunspent");
+
+    // The process-wide lock is held, as a concurrent withdraw of another coin would: the build does not wait for it.
+    let held = block_on(UTXO_LOCK.lock());
+    let first = block_on(build(&coin));
+    assert!(
+        listings() >= 1,
+        "the build listed the unspents while the process-wide lock was held"
+    );
+    drop(held);
+    let after_first = listings();
+
+    // The record's guard is held: the build lists, and then waits for the guard.
+    let guard = block_on(coin.as_ref().recently_spent_outpoints.lock());
+    let mut waiting = Box::pin(build(&coin));
+    let outcome = block_on(select(waiting.as_mut(), Box::pin(common::executor::Timer::sleep(1.5))));
+    assert!(
+        matches!(outcome, Either::Right(_)),
+        "the build must wait for the guard of the record"
+    );
+    assert!(listings() > after_first, "the build listed before it waited");
+    let first_noted = first.is_ok() as usize;
+    assert_eq!(
+        guard.pending_withdraws.len(),
+        first_noted,
+        "the first build noted its pending entry, nothing was noted while the guard was held"
+    );
+    drop(guard);
+    let second = block_on(waiting);
+    // A build that succeeds notes a pending entry in the shared record, so that its broadcast can be promoted.
+    let noted = block_on(coin.as_ref().recently_spent_outpoints.lock())
+        .pending_withdraws
+        .len();
+    assert_eq!(noted, first_noted + second.is_ok() as usize);
+    assert!(
+        first.is_ok() && second.is_ok(),
+        "{:?} {:?}",
+        first.map(|_| ()),
+        second.map(|_| ())
+    );
+}
+
+/// The add-delegation build waits for the guard of the shared record, not for the process-wide build lock.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn qtum_delegation_build_waits_for_the_record_guard() {
+    use futures::compat::Future01CompatExt;
+
+    assert_delegation_build_waits_for_the_record_guard(|coin| {
+        let request = QtumDelegationRequest {
+            address: "qcyBHeSct7Wr4mAw18iuQ1zW5mMFYmtmBE".to_owned(),
+            fee: Some(10),
+        };
+        coin.add_delegation(request).compat()
+    });
+}
+
+/// The remove-delegation build waits for the guard of the shared record, not for the process-wide build lock.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn qtum_remove_delegation_build_waits_for_the_record_guard() {
+    use futures::compat::Future01CompatExt;
+
+    assert_delegation_build_waits_for_the_record_guard(|coin| coin.remove_delegation().compat());
+}
+
+/// ZIP 317 conventional fee (Reloaded's own rule, `crate::utxo::zip317`): the builder, the previews, the
+/// version-one HTLC spends and the explicit withdraw fee. The version-two spends have their own module below.
+#[cfg(not(target_arch = "wasm32"))]
+mod zip317_fee_tests {
+    use super::*;
+
+    const ZIP317: TxFee = TxFee::Zip317 {
+        legacy_rate_per_kb: 70_000,
+    };
+    const ZIP317_ACTUAL: ActualTxFee = ActualTxFee::Zip317 {
+        legacy_rate_per_kb: 70_000,
+    };
+
+    fn zip317_coin() -> UtxoStandardCoin { floor_test_coin("ZEC", ZIP317, 1000, 8) }
+
+    fn unspents(values: &[u64]) -> Vec<UnspentInfo> {
+        values
+            .iter()
+            .enumerate()
+            .map(|(i, value)| UnspentInfo {
+                value: *value,
+                outpoint: OutPoint {
+                    hash: H256::from([i as u8 + 1; 32]),
+                    index: 0,
+                },
+                height: None,
+            })
+            .collect()
+    }
+
+    fn p2pkh_out(value: u64) -> TransactionOutput {
+        TransactionOutput {
+            value,
+            script_pubkey: vec![0x51; 25].into(),
+        }
+    }
+
+    fn p2sh_out(value: u64) -> TransactionOutput {
+        TransactionOutput {
+            value,
+            script_pubkey: vec![0xa9; 23].into(),
+        }
+    }
+
+    /// The swap OP_RETURN with a 20-byte secret hash: 22 bytes of script, 31 of output.
+    fn op_return_out() -> TransactionOutput {
+        TransactionOutput {
+            value: 0,
+            script_pubkey: Builder::default()
+                .push_opcode(Opcode::OP_RETURN)
+                .push_bytes(&[0u8; 20])
+                .into_bytes(),
+        }
+    }
+
+    fn build(
+        values: &[u64],
+        outputs: Vec<TransactionOutput>,
+        policy: FeePolicy,
+    ) -> (TransactionInputSigner, AdditionalTxData) {
+        block_on(
+            UtxoTxBuilder::new(&zip317_coin())
+                .add_available_inputs(unspents(values))
+                .add_outputs(outputs)
+                .with_fee_policy(policy)
+                .with_fee(ZIP317_ACTUAL)
+                .build(),
+        )
+        .unwrap()
+    }
+
+    /// The builder shapes of the analysis: the fee of the final transaction, inputs and outputs counted.
+    #[test]
+    fn test_builder_shapes() {
+        // withdraw 1 in -> 1 out (max, no change)
+        let (tx, data) = build(&[1_000_000], vec![p2pkh_out(1_000_000)], FeePolicy::DeductFromOutput(0));
+        assert_eq!((tx.inputs.len(), tx.outputs.len()), (1, 1));
+        assert_eq!(data.fee_amount, 10_000);
+        assert_eq!(tx.outputs[0].value, 990_000);
+
+        // withdraw 1 in -> 2 out
+        let (tx, data) = build(&[10_000_000], vec![p2pkh_out(1_000_000)], FeePolicy::SendExact);
+        assert_eq!((tx.inputs.len(), tx.outputs.len()), (1, 2));
+        assert_eq!(data.fee_amount, 10_000);
+        assert_eq!(tx.outputs[1].value, 10_000_000 - 1_000_000 - 10_000);
+
+        // withdraw 2 in -> 2 out
+        let (tx, data) = build(&[600_000, 600_000], vec![p2pkh_out(1_000_000)], FeePolicy::SendExact);
+        assert_eq!((tx.inputs.len(), tx.outputs.len()), (2, 2));
+        assert_eq!(data.fee_amount, 10_000);
+
+        // withdraw 3 in -> 2 out: 444 input bytes are 3 actions
+        let (tx, data) = build(&[400_000; 3], vec![p2pkh_out(1_100_000)], FeePolicy::SendExact);
+        assert_eq!((tx.inputs.len(), tx.outputs.len()), (3, 2));
+        assert_eq!(data.fee_amount, 15_000);
+        assert_eq!(tx.outputs[1].value, 1_200_000 - 1_100_000 - 15_000);
+
+        // DEX fee with a burn address: 1 in -> fee + burn + change = 3 out
+        let (tx, data) = build(
+            &[10_000_000],
+            vec![p2pkh_out(750_000), p2pkh_out(250_000)],
+            FeePolicy::SendExact,
+        );
+        assert_eq!((tx.inputs.len(), tx.outputs.len()), (1, 3));
+        assert_eq!(data.fee_amount, 15_000);
+
+        // HTLC payment with change: P2SH (32) + OP_RETURN (31) + change (34) = 97 bytes, 3 actions
+        let (tx, data) = build(
+            &[10_000_000],
+            vec![p2sh_out(1_000_000), op_return_out()],
+            FeePolicy::SendExact,
+        );
+        assert_eq!((tx.inputs.len(), tx.outputs.len()), (1, 3));
+        assert_eq!(data.fee_amount, 15_000);
+
+        // HTLC payment without change: 63 output bytes, 2 actions
+        let (tx, data) = build(
+            &[1_010_000],
+            vec![p2sh_out(1_000_000), op_return_out()],
+            FeePolicy::SendExact,
+        );
+        assert_eq!((tx.inputs.len(), tx.outputs.len()), (1, 2));
+        assert_eq!(data.fee_amount, 10_000);
+        assert_eq!(data.unused_change, None);
+
+        // 1 in -> 5 out: four payments and the change, 170 output bytes, 5 actions
+        let (tx, data) = build(&[10_000_000], vec![p2pkh_out(100_000); 4], FeePolicy::SendExact);
+        assert_eq!((tx.inputs.len(), tx.outputs.len()), (1, 5));
+        assert_eq!(data.fee_amount, 25_000);
+    }
+
+    /// The change output pushes the outputs from 2 to 3 actions (SendExact), and a change below dust is not
+    /// created, so it does not add the action.
+    #[test]
+    fn test_change_output_can_add_an_action() {
+        let payments = || vec![p2pkh_out(750_000), p2pkh_out(250_000)];
+        let (tx, data) = build(&[10_000_000], payments(), FeePolicy::SendExact);
+        assert_eq!(tx.outputs.len(), 3);
+        assert_eq!(data.fee_amount, 10_000 + 5_000);
+        assert_eq!(tx.outputs[2].value, 10_000_000 - 1_000_000 - 15_000);
+
+        // A change of 500 is below the dust of 1,000: no change output, no further action.
+        let (tx, data) = build(&[1_000_000 + 10_000 + 500], payments(), FeePolicy::SendExact);
+        assert_eq!(tx.outputs.len(), 2);
+        assert_eq!(data.fee_amount, 10_000);
+        assert_eq!(data.unused_change, Some(500));
+    }
+
+    /// `DeductFromOutput`: the fee, the change output's action included, comes off the chosen output.
+    #[test]
+    fn test_deduct_from_output() {
+        let (tx, data) = build(
+            &[10_000_000],
+            vec![p2pkh_out(500_000), p2pkh_out(500_000)],
+            FeePolicy::DeductFromOutput(1),
+        );
+        assert_eq!(tx.outputs.len(), 3);
+        assert_eq!(data.fee_amount, 15_000);
+        assert_eq!(tx.outputs[0].value, 500_000);
+        assert_eq!(tx.outputs[1].value, 500_000 - 15_000);
+        assert_eq!(tx.outputs[2].value, 10_000_000 - 1_000_000);
+    }
+
+    /// The forced minimum relay fee stays a floor over the size: it wins when it is higher and is ignored
+    /// when it is lower than the conventional fee.
+    #[test]
+    fn test_min_relay_fee_floor() {
+        let build_with_relay = |relay: &'static str, policy: FeePolicy, output_value: u64| {
+            NativeClient::get_relay_fee
+                .mock_safe(move |_| MockResult::Return(Box::new(futures01::future::ok(relay.parse().unwrap()))));
+            let mut fields =
+                utxo_coin_fields_for_test(UtxoRpcClientEnum::Native(native_client_for_test()), None, false);
+            fields.tx_fee = ZIP317;
+            fields.conf.force_min_relay_fee = true;
+            let coin = utxo_coin_from_fields(fields);
+            let (tx, data) = block_on(
+                UtxoTxBuilder::new(&coin)
+                    .add_available_inputs(unspents(&[1_000_000_000]))
+                    .add_outputs(vec![TransactionOutput {
+                        value: output_value,
+                        script_pubkey: vec![0x51; 25].into(),
+                    }])
+                    .with_fee_policy(policy)
+                    .with_fee(ZIP317_ACTUAL)
+                    .build(),
+            )
+            .unwrap();
+            let size = utxo_common::tx_size_in_v_bytes(&UtxoAddressFormat::Standard, &UtxoTx::from(tx)) as u64;
+            (data.fee_amount, size)
+        };
+
+        // A relay rate of 1.0 coin per kB (100,000 base units per byte) is far above 10,000.
+        let (fee, size) = build_with_relay("1.0", FeePolicy::SendExact, 900_000_000);
+        assert_eq!(fee, 100_000 * size);
+        let (fee, size) = build_with_relay("1.0", FeePolicy::DeductFromOutput(0), 1_000_000_000);
+        assert_eq!(fee, 100_000 * size);
+        // A relay rate of 1 base unit per kB gives 0: the conventional fee stays.
+        let (fee, _) = build_with_relay("0.00000001", FeePolicy::SendExact, 900_000_000);
+        assert_eq!(fee, 10_000);
+        let (fee, _) = build_with_relay("0.00000001", FeePolicy::DeductFromOutput(0), 1_000_000_000);
+        assert_eq!(fee, 10_000);
+    }
+
+    /// Entries that do not follow the rule pay what they paid before: the per-kilobyte fee of the same transaction.
+    #[test]
+    fn test_per_kilobyte_coins_are_unchanged() {
+        // KMD (1,000), FLUX, ZER, BTCZ style rates, and the ZEC rate of 70,000 on a version 4 entry.
+        for rate in [1000u64, 10_000, 70_000] {
+            let coin = floor_test_coin("ZEC", TxFee::FixedPerKb(rate), 1000, 8);
+            let (tx, data) = block_on(
+                UtxoTxBuilder::new(&coin)
+                    .add_available_inputs(unspents(&[10_000_000]))
+                    .add_outputs(vec![p2pkh_out(1_000_000)])
+                    .with_fee(ActualTxFee::FixedPerKb(rate))
+                    .build(),
+            )
+            .unwrap();
+            let size = utxo_common::tx_size_in_v_bytes(&UtxoAddressFormat::Standard, &UtxoTx::from(tx)) as u64;
+            assert_eq!(data.fee_amount, rate * size / 1000, "rate {rate}");
+        }
+    }
+
+    /// An explicit withdraw fee is used as given on a ZIP 317 coin: a rate per 1,000 bytes over the worst-case size
+    /// (245 bytes for 1 input and 2 outputs): floor(1234 * 245 / 1000) = 302, for `UtxoFixed` and `UtxoPerKbyte`.
+    #[test]
+    fn test_explicit_withdraw_fee_is_used_as_given() {
+        for fixed in [true, false] {
+            let withdraw = explicit_fee_withdraw_on_coin_with_fee(ZIP317, fixed, "0.00001234", 1, 1_000_000_000);
+            assert_eq!(withdraw.fee, 302, "fixed: {fixed}");
+            assert_ne!(withdraw.fee, 10_000);
+        }
+    }
+
+    fn mock_one_unspent() {
+        UtxoStandardCoin::get_unspent_ordered_list.mock_safe(|coin, _| {
+            let cache = block_on(coin.as_ref().recently_spent_outpoints.lock());
+            MockResult::Return(Box::pin(futures::future::ok((unspents(&[10_000_000]), cache))))
+        });
+    }
+
+    fn sat(fee: &TradeFee) -> u64 { sat_from_big_decimal(&fee.amount.to_decimal(), 8).unwrap() }
+
+    /// `trade_preimage`'s sender and receiver fees, the DEX fee estimate and `get_trade_fee` (the figures
+    /// `max_taker_vol` deducts) of a ZIP 317 coin.
+    #[test]
+    fn test_previews() {
+        mock_one_unspent();
+        let coin = zip317_coin();
+        let stage = FeeApproxStage::WithoutApprox;
+
+        // The sender: P2SH + OP_RETURN + one change output, 97 output bytes: 3 actions, for both value kinds.
+        let exact = futures::executor::block_on(utxo_common::get_sender_trade_fee(
+            &coin,
+            TradePreimageValue::Exact(BigDecimal::from_str("0.099").unwrap()),
+            stage.clone(),
+        ))
+        .unwrap();
+        assert_eq!(sat(&exact), 15_000);
+        assert!(!exact.paid_from_trading_vol);
+        let upper = futures::executor::block_on(utxo_common::get_sender_trade_fee(
+            &coin,
+            TradePreimageValue::UpperBound(BigDecimal::from_str("0.1").unwrap()),
+            stage.clone(),
+        ))
+        .unwrap();
+        assert_eq!(sat(&upper), 15_000);
+
+        // The receiver: the version-one claim, 2 actions, paid from the trading volume.
+        let receiver = utxo_common::get_receiver_trade_fee(coin.clone()).wait().unwrap();
+        assert_eq!(sat(&receiver), 10_000);
+        assert!(receiver.paid_from_trading_vol);
+
+        // The DEX fee estimate counts the fee output, a P2PKH burn output and the change output (the real DEX fee
+        // transaction with a burn is 1 in -> 3 out): 102 output bytes, 3 actions.
+        let dex = futures::executor::block_on(utxo_common::get_fee_to_send_taker_fee(
+            &coin,
+            BigDecimal::from_str("0.001").unwrap(),
+            stage,
+        ))
+        .unwrap();
+        assert_eq!(sat(&dex), 15_000);
+
+        // The trade fee is the conventional fee of a standard transaction, not a per-kilobyte rate.
+        let trade_fee = utxo_common::get_trade_fee(coin.clone()).wait().unwrap();
+        assert_eq!(sat(&trade_fee), 10_000);
+        let per_kb = floor_test_coin("ZEC", TxFee::FixedPerKb(70_000), 1000, 8);
+        assert_eq!(sat(&utxo_common::get_trade_fee(per_kb).wait().unwrap()), 70_000);
+    }
+
+    /// The DEX fee estimate of a per-kilobyte coin is unchanged: one payment output and one change output, 245
+    /// bytes (29 of overhead, 148 for the input and 68 for the two outputs), so 245 at 1,000 per kilobyte.
+    #[test]
+    fn test_dex_fee_estimate_of_a_per_kilobyte_coin_is_unchanged() {
+        mock_one_unspent();
+        for (rate, expected) in [(1000u64, 245u64), (70_000, 17_150)] {
+            let coin = floor_test_coin("ZEC", TxFee::FixedPerKb(rate), 1000, 8);
+            let dex = futures::executor::block_on(utxo_common::get_fee_to_send_taker_fee(
+                &coin,
+                BigDecimal::from_str("0.001").unwrap(),
+                FeeApproxStage::WithoutApprox,
+            ))
+            .unwrap();
+            assert_eq!(sat(&dex), expected, "rate {rate}");
+        }
+    }
+
+    /// The sender preview of a per-kilobyte coin is the same as before.
+    #[test]
+    fn test_sender_preview_of_a_per_kilobyte_coin_is_unchanged() {
+        assert_eq!(
+            fixed_policy_preview_fee_sat(ActualTxFee::FixedPerKb(1000), 1, 10_000_000, "0.099"),
+            274
+        );
+        assert_eq!(
+            fixed_policy_preview_fee_sat(ZIP317_ACTUAL, 1, 10_000_000, "0.099"),
+            15_000
+        );
+    }
+
+    /// The version-one claim and refund of a ZIP 317 coin pay the conventional fee of their shape, one P2SH
+    /// input with its scriptSig and one P2PKH output. A per-kilobyte coin still pays `fee_for_size(496)`.
+    #[test]
+    fn test_v1_claim_and_refund_fee() {
+        let pub_0 = Public::from_slice(&[0u8; 33]).unwrap();
+        let pub_1 = Public::from_slice(&[0u8; 33]).unwrap();
+        let redeem = utxo_common::payment_script(1_700_000_000, &[0u8; 20], &pub_0, &pub_1);
+        assert_eq!(redeem.len(), 107);
+        let claim_data = Builder::default()
+            .push_data(&[7u8; 32])
+            .push_opcode(Opcode::OP_0)
+            .into_script();
+        let refund_data = Builder::default().push_opcode(Opcode::OP_1).into_script();
+
+        // claim: scriptSig 73 + 33 + 1 + 109 = 216, input 257; refund: 73 + 1 + 109 = 183, input 224
+        let claim = utxo_common::p2sh_spend_to_p2pkh_bytes(claim_data.len(), &redeem);
+        assert_eq!((claim.input, claim.output), (257, 34));
+        let refund = utxo_common::p2sh_spend_to_p2pkh_bytes(refund_data.len(), &redeem);
+        assert_eq!((refund.input, refund.output), (224, 34));
+        assert_eq!(utxo_common::v1_claim_spend_bytes(), claim);
+
+        let size = utxo_common::DEFAULT_SWAP_TX_SPEND_SIZE;
+        let coin = zip317_coin();
+        for shape in [claim, refund] {
+            assert_eq!(
+                block_on(utxo_common::get_htlc_spend_fee_for_shape(&coin, size, shape)).unwrap(),
+                10_000
+            );
+        }
+        assert_eq!(
+            block_on(utxo_common::get_v1_htlc_spend_fee_estimate(&coin)).unwrap(),
+            10_000
+        );
+        // A per-kilobyte coin: fee_for_size(496), whatever the shape is.
+        let kmd = floor_test_coin("ZEC", TxFee::FixedPerKb(70_000), 1000, 8);
+        for shape in [claim, refund] {
+            assert_eq!(
+                block_on(utxo_common::get_htlc_spend_fee_for_shape(&kmd, size, shape)).unwrap(),
+                34_720
+            );
+        }
+        assert_eq!(block_on(utxo_common::get_htlc_spend_fee(&kmd, size)).unwrap(), 34_720);
+        assert_eq!(
+            block_on(utxo_common::get_v1_htlc_spend_fee_estimate(&kmd)).unwrap(),
+            34_720
+        );
+        // A ZIP 317 coin has no fee for a size alone.
+        assert!(block_on(utxo_common::get_htlc_spend_fee(&coin, size)).is_err());
+    }
+
+    /// The version-two swap spend estimate is size-based even on a ZIP 317 coin: the plain proportional fee at
+    /// the rate of the entry's `txfee` over 496 bytes.
+    #[test]
+    fn test_v2_swap_spend_estimate_stays_size_based() {
+        let size = utxo_common::V2_SWAP_SPEND_TX_SIZE;
+        assert_eq!(
+            block_on(utxo_common::get_v2_swap_spend_fee(&zip317_coin(), size)).unwrap(),
+            34_720
+        );
+        let kmd = floor_test_coin("ZEC", TxFee::FixedPerKb(70_000), 1000, 8);
+        assert_eq!(
+            block_on(utxo_common::get_v2_swap_spend_fee(&kmd, size)).unwrap(),
+            34_720
+        );
+    }
+
+    /// The safe amount of a ZIP 317 coin is the conventional claim fee plus dust.
+    #[test]
+    fn test_spend_safe_amount() {
+        let safe = block_on(utxo_common::spend_safe_amount(&zip317_coin()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(safe, MmNumber::from("0.00011"));
+    }
+}
+
+/// A found spend of a swap payment output is classified by the input that spends that output, never by the
+/// transaction's first input (swap-chain-reading plan, step 1).
+mod swap_spend_by_consumed_input_tests {
+    use super::*;
+    use crate::utxo::rpc_clients::SpentOutputInfo;
+    use crate::utxo::utxo_common::{found_swap_spend, payment_script, PaymentOutputs};
+    use crate::FoundSwapTxSpend;
+    use chain::TransactionOutput;
+    use rpc::v1::types::Bytes as BytesJson;
+    use script::{Builder, Opcode, Script};
+    use serialization::serialize;
+
+    const TIME_LOCK: u32 = 1_700_000_000;
+    const SECRET_HASH: [u8; 20] = [0x33; 20];
+
+    fn first_pub() -> keys::Public { *key_pair_from_seed("swap spend first").unwrap().public() }
+    fn second_pub() -> keys::Public { *key_pair_from_seed("swap spend second").unwrap().public() }
+
+    fn redeem_script() -> Script { payment_script(TIME_LOCK, &SECRET_HASH, &first_pub(), &second_pub()) }
+
+    fn payment_script_pubkey() -> Vec<u8> {
+        Builder::build_p2sh(&dhash160(&redeem_script()).into())
+            .to_bytes()
+            .take()
+    }
+
+    fn payment_tx() -> UtxoTx {
+        let mut tx = UtxoTx::default();
+        tx.outputs.push(TransactionOutput {
+            value: 100_000,
+            script_pubkey: payment_script_pubkey().into(),
+        });
+        tx
+    }
+
+    fn dummy_sig() -> Vec<u8> { vec![0x30; 71] }
+
+    /// The script_sig of the secret path: signature, secret, OP_0, redeem script.
+    fn claim_script_sig() -> Script {
+        Builder::default()
+            .push_data(&dummy_sig())
+            .push_data(&[0x44; 32])
+            .push_opcode(Opcode::OP_0)
+            .push_data(&redeem_script())
+            .into_script()
+    }
+
+    /// The script_sig of the timelock path: signature, OP_1, redeem script.
+    fn refund_script_sig() -> Script {
+        Builder::default()
+            .push_data(&dummy_sig())
+            .push_opcode(Opcode::OP_1)
+            .push_data(&redeem_script())
+            .into_script()
+    }
+
+    /// An input that has nothing to do with the swap: signature and public key.
+    fn unrelated_script_sig() -> Script {
+        Builder::default()
+            .push_data(&dummy_sig())
+            .push_data(&first_pub())
+            .into_script()
+    }
+
+    fn input(prev_hash: H256, prev_index: u32, script_sig: Script) -> TransactionInput {
+        TransactionInput {
+            previous_output: OutPoint {
+                hash: prev_hash,
+                index: prev_index,
+            },
+            script_sig: script_sig.to_bytes(),
+            sequence: 0xffff_fffe,
+            script_witness: vec![],
+        }
+    }
+
+    /// A spend with two inputs; the one at `swap_at` (0 or 1) spends the payment output 0 and carries
+    /// `swap_sig`, the other is unrelated and carries `other_sig`.
+    fn spend_tx(payment: &UtxoTx, swap_at: usize, swap_sig: Script, other_sig: Script) -> UtxoTx {
+        let swap_input = input(payment.hash(), 0, swap_sig);
+        let other_input = input(H256::from([0x77; 32]), 3, other_sig);
+        let mut tx = UtxoTx::default();
+        tx.inputs = if swap_at == 0 {
+            vec![swap_input, other_input]
+        } else {
+            vec![other_input, swap_input]
+        };
+        tx.outputs.push(TransactionOutput {
+            value: 90_000,
+            script_pubkey: vec![0x51].into(),
+        });
+        tx
+    }
+
+    fn info(tx: UtxoTx, input_index: usize) -> SpentOutputInfo {
+        SpentOutputInfo {
+            spending_tx: tx,
+            input_index,
+            spent_in_block: BlockHashOrHeight::Height(10),
+        }
+    }
+
+    fn kind_of(found: &FoundSwapTxSpend) -> &'static str {
+        match found {
+            FoundSwapTxSpend::Spent(_) => "spent",
+            FoundSwapTxSpend::Refunded(_) => "refunded",
+        }
+    }
+
+    #[test]
+    fn claim_in_second_input_is_spent() {
+        let payment = payment_tx();
+        let tx = spend_tx(&payment, 1, claim_script_sig(), unrelated_script_sig());
+        let found = found_swap_spend(info(tx, 1), TxHashAlgo::DSHA256).unwrap();
+        assert_eq!(kind_of(&found), "spent");
+    }
+
+    #[test]
+    fn refund_in_second_input_is_refunded() {
+        let payment = payment_tx();
+        let tx = spend_tx(&payment, 1, refund_script_sig(), unrelated_script_sig());
+        let found = found_swap_spend(info(tx, 1), TxHashAlgo::DSHA256).unwrap();
+        assert_eq!(kind_of(&found), "refunded");
+    }
+
+    /// Input 0 is shaped like the refund path while the swap input, the second one, is a claim: the input
+    /// that spends the payment output decides, so the result is "spent".
+    #[test]
+    fn first_input_shaped_like_the_other_branch_does_not_decide() {
+        let payment = payment_tx();
+        let tx = spend_tx(&payment, 1, claim_script_sig(), refund_script_sig());
+        let found = found_swap_spend(info(tx, 1), TxHashAlgo::DSHA256).unwrap();
+        assert_eq!(kind_of(&found), "spent");
+
+        let tx = spend_tx(&payment, 1, refund_script_sig(), claim_script_sig());
+        let found = found_swap_spend(info(tx, 1), TxHashAlgo::DSHA256).unwrap();
+        assert_eq!(kind_of(&found), "refunded");
+    }
+
+    /// Input 0 has no swap instruction at all; the result comes from the input that spends the payment output.
+    #[test]
+    fn first_input_without_swap_instruction_is_not_an_error() {
+        let payment = payment_tx();
+        let tx = spend_tx(&payment, 1, claim_script_sig(), unrelated_script_sig());
+        assert!(found_swap_spend(info(tx.clone(), 0), TxHashAlgo::DSHA256).is_err());
+        assert_eq!(
+            kind_of(&found_swap_spend(info(tx, 1), TxHashAlgo::DSHA256).unwrap()),
+            "spent"
+        );
+    }
+
+    #[test]
+    fn swap_input_without_swap_instruction_is_an_error_naming_the_input() {
+        let payment = payment_tx();
+        let tx = spend_tx(&payment, 1, unrelated_script_sig(), claim_script_sig());
+        let err = found_swap_spend(info(tx, 1), TxHashAlgo::DSHA256).unwrap_err();
+        assert!(err.contains("input 1"), "{}", err);
+    }
+
+    #[test]
+    fn input_index_out_of_range_is_an_error() {
+        let payment = payment_tx();
+        let tx = spend_tx(&payment, 1, claim_script_sig(), unrelated_script_sig());
+        let err = found_swap_spend(info(tx, 2), TxHashAlgo::DSHA256).unwrap_err();
+        assert!(err.contains("no input 2"), "{}", err);
+    }
+
+    /// The search of `search_for_swap_output_spend_of` through the native client, whose spend producer reports
+    /// the index of the input that consumes the requested output.
+    fn search_through_native_client(spend: &UtxoTx, payment: &UtxoTx) -> Result<Option<FoundSwapTxSpend>, String> {
+        const LIST_SINCE_BLOCK_JSON: &str = r#"{"transactions":[{"account":"","address":"RT9MpMyucqXiX8bZLimXBnrrn2ofmdGNKd","category":"receive","amount":0.5,"vout":2,"rawconfirmations":1617,"confirmations":1617,"blockhash":"000000000c33a387d73180220a5a8f2fe6081bad9bdfc0dba5a9985abcee8294","blockindex":7,"blocktime":1607957613,"expiryheight":0,"txid":"45e4900a2b330800a356a74ce2a97370596ad3a25e689e3ed5c36e421d12bbf7","walletconflicts":[],"time":1607957175,"timereceived":1607957175,"vjoinsplit":[],"size":567}],"lastblock":"06082d363f78174fd13b126994210d3c3ad9d073ee3983ad59fe8b76e6e3e071"}"#;
+        NativeClientImpl::get_block_hash.mock_safe(|_, _| {
+            let blockhash: H256Json = hex::decode("000000000c33a387d73180220a5a8f2fe6081bad9bdfc0dba5a9985abcee8294")
+                .unwrap()
+                .as_slice()
+                .into();
+            MockResult::Return(Box::new(futures01::future::ok(blockhash)))
+        });
+        NativeClientImpl::list_since_block.mock_safe(|_, _| {
+            let res: ListSinceBlockRes = json::from_str(LIST_SINCE_BLOCK_JSON).unwrap();
+            MockResult::Return(Box::new(futures01::future::ok(res)))
+        });
+        let spend_bytes: BytesJson = serialize(spend).take().into();
+        NativeClientImpl::get_raw_transaction_bytes
+            .mock_safe(move |_, _| MockResult::Return(Box::new(futures01::future::ok(spend_bytes.clone()))));
+
+        let coin = utxo_coin_fields_for_test(UtxoRpcClientEnum::Native(native_client_for_test()), None, false);
+        block_on(utxo_common::search_for_swap_output_spend_of(
+            &coin,
+            &crate::swap_evidence::SwapEvidencePolicy::NotAdopted,
+            TIME_LOCK,
+            &first_pub(),
+            &second_pub(),
+            &SECRET_HASH,
+            PaymentOutputs {
+                tx_hash: payment.hash(),
+                spent_script_pubkey: payment.outputs[0].script_pubkey.clone(),
+            },
+            0,
+            0,
+        ))
+    }
+
+    #[test]
+    fn search_finds_claim_in_second_input() {
+        let payment = payment_tx();
+        let spend = spend_tx(&payment, 1, claim_script_sig(), unrelated_script_sig());
+        let found = search_through_native_client(&spend, &payment).unwrap().unwrap();
+        assert_eq!(kind_of(&found), "spent");
+    }
+
+    #[test]
+    fn search_finds_refund_in_second_input() {
+        let payment = payment_tx();
+        let spend = spend_tx(&payment, 1, refund_script_sig(), unrelated_script_sig());
+        let found = search_through_native_client(&spend, &payment).unwrap().unwrap();
+        assert_eq!(kind_of(&found), "refunded");
+    }
+
+    #[test]
+    fn search_is_not_misled_by_a_first_input_of_the_other_branch() {
+        let payment = payment_tx();
+        let spend = spend_tx(&payment, 1, claim_script_sig(), refund_script_sig());
+        let found = search_through_native_client(&spend, &payment).unwrap().unwrap();
+        assert_eq!(kind_of(&found), "spent");
+    }
+
+    /// The native producer reports the index of the input that consumes the requested outpoint.
+    #[test]
+    fn native_find_output_spend_reports_the_consuming_input_index() {
+        let payment = payment_tx();
+        let spend = spend_tx(&payment, 1, claim_script_sig(), unrelated_script_sig());
+        let found = search_through_native_client(&spend, &payment).unwrap();
+        assert!(found.is_some());
+        let client = native_client_for_test();
+        let info = block_on(
+            client
+                .find_output_spend(
+                    payment.hash(),
+                    &payment.outputs[0].script_pubkey,
+                    0,
+                    BlockHashOrHeight::Height(0),
+                )
+                .compat(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(info.input_index, 1);
+        assert_eq!(info.spending_tx.inputs[1].previous_output.hash, payment.hash());
     }
 }

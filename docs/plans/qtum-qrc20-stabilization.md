@@ -1,6 +1,6 @@
 # Plan: QTUM/QRC20 activation, transport, history, and swap stabilization
 
-**Status:** parked (analysis and plan only; untouched since 2026-08-05) — **Last reviewed:** 2026-10-18
+**Status:** in progress (P1 #354, P0 #356, P2 #377, P3 #385 and #406, P6 #417 merged; P4 recorded in CRD ch.38 after D38.6.4Q.1; P5 #427 and P7 #436 merged; Phase C item 3 #462 and item 5 #476 merged; P8 #473 merged; P9 lab rows passed 2026-11-22) — **Last reviewed:** 2026-11-22
 
 > **Context:** this plan was created after the 2026-08-05 wallet-log maintenance pass.
 > That run showed long-lived QRC20 history failures and separate QTUM and QRC20
@@ -67,6 +67,55 @@ public API, obtain operator approval for the Spec Reader and Dirty Gate
 workflow. Internal resource sharing that leaves all observable behavior
 unchanged does not by itself require forbidden-corpus research.
 
+## State check (2026-11-15)
+
+A check of this plan against the code at the 0.4.0-beta.1 release found phases A–F not started. Two pieces came from
+other work: the QRC20 history retry backs off and resets after a success, and activations of one ticker are serialized
+(CRD ch.55 R55.1.12). The five gaps of the checkpoint above are still gaps. What the code does today:
+
+- **One Electrum pool per ticker.** A QRC20 token builds Electrum client fields of its own. QTUM with *n* tokens is
+  *n* + 1 pools against the same servers, each with its own probe, version negotiation, maintenance, ping and
+  measure loops, ranking and disagreement state.
+- **No failover after an error answer.** A server that answers a QRC20 contract method with an error is not replaced
+  for that request (CRD ch.38 R38.6.4f item 1). The contract methods are not on the read-only list (R38.6.4a).
+- **Spent inputs.** QRC20 sends record no spent QTUM inputs, and QTUM's record is per instance.
+- **Delegation and the build lock.** The delegation builds did not hold the build lock; fixed in PR #354.
+- **Disable lifetime.** A history loop checks only that its ticker exists, and the balance streamer outlives a
+  disable (the streamer for every coin).
+- **Tests.** The offline QRC20 unit tests run in no CI cell; the QTUM docker image is not pinned.
+- **CRD.** Two ch.38 passages said that a QRC20 token answers its disagreement state and reads its fee through the
+  platform coin's client; it uses its own. They carry dated corrections since 2026-11-15.
+
+Work packages, in order, each one PR with its docs:
+1. P1, the delegation build lock (PR #354);
+2. P0, these CRD corrections;
+3. P2, CI coverage and a pinned docker image;
+4. P3, the Phase A harness and its measurements (the gate of Phase A);
+5. P4, the sharing design (Phase B);
+6. P5, the shared pool (Phase C);
+7. P6, history reliability (Phase D);
+8. P7, spent inputs across QTUM and its tokens;
+9. P8, the balance streamer after a disable;
+10. P9, the lab rows and rollout (Phase F).
+
+Decided 2026-11-15: the ch.38 passages are corrected now, by dated notes; P7 corrects a transaction path and does not
+change what a swap pays; P8 stays in this plan. Waiting for the measurements of P3: whether tokens share their
+platform's pool, how a server's error answer to a contract method is handled, and whether the contract-event
+subscription is placed again after a reconnect. P3 to P6 use regtest; funds for P9 are decided when P9 is near.
+
+*P8 (2026-11-21).* PR #439 ends the background work and the event streams of a removed coin, the balance streamer
+included, for every coin. P8 keeps what it does not cover for QTUM and its tokens: a removed instance's streamer must
+not add its owner to the shared client's subscriptions again, and a contract-event subscription of the same owner
+must not be skipped after a failed placement. Tests come first, on dev with PR #439; code changes only if a test
+fails. P8 starts after PR #439 is merged.
+
+*P8 (2026-11-22).* On dev with PR #439, the tests found two defects in the subscriptions of the shared client, and
+PR #473 fixes them: a subscription request that waited for its answer while its instance was disabled, or one sent
+later by a handle of the disabled instance, remembered that instance again; and a subscription whose placement over
+a new session failed still counted as placed, so the next request of the same instance sent nothing. The rules are
+in the status note of 2026-11-22 after D38.6.4Q.1 in CRD ch.38. A disabled instance's balance streamer and a
+notification after the removal add nothing back (tests). Phase C item 5 is done (PR #476).
+
 ## Non-goals and compatibility guardrails
 
 - Do not add a new activation RPC or change request/result/error JSON.
@@ -105,6 +154,20 @@ unchanged does not by itself require forbidden-corpus research.
 **Gate:** no ownership refactor starts until tests capture current connection
 counts, task lifetimes, and failure behavior.
 
+*Progress (2026-11-17).* The harness and the measurements are in PRs #385 and
+#406: a stub Electrum server with the QRC20 methods, and offline tests for
+every acceptance row of CRD ch.38 §38.6.4Q. Their results are in that
+section's two "Measured" notes. The gate is met. Not covered:
+- *Repeated and concurrent activation* (item 2, last bullet). Activations of
+  one ticker are serialized since PR #156 (R55.1.12); a test for it is still
+  owed.
+- *The balance stream's own subscription inside the node.* It was skipped on
+  purpose. The tests already pin what the token's client does with the
+  subscription: it is never placed again after a reconnect, and an error or no
+  answer breaks nothing. What remains for D38.6.4Q.3 is whether real QTUM
+  servers answer the subscription at all, which a mock server cannot show. A
+  read-only probe of the public servers decides that instead.
+
 ## Phase B -- platform-resource ownership design
 
 Define the smallest platform-scoped resource boundary that can safely be
@@ -130,6 +193,11 @@ cross-wallet or incompatible-client reuse.
 the design cannot cross wallet identities and cannot deadlock coin disable,
 history, or transaction construction.
 
+*Gate met (2026-11-18):* the status note after D38.6.4Q.1 in CRD ch.38 records
+when instances share a client, its lifetime, reuse, lock order, naming and the
+subscriptions of a disabled instance. The registry lives in the node's context,
+which serves one wallet, so no client crosses wallet identities.
+
 ## Phase C -- Electrum and activation stabilization
 
 1. Reuse only the resources approved in Phase B; retain separate logical QTUM
@@ -145,6 +213,28 @@ history, or transaction construction.
    activation must not leave an undiscoverable resource owner behind.
 5. Add bounded INFO diagnostics for ownership creation/reuse/release and TRACE
    attribution for individual calls. Avoid periodic success logs.
+
+*P5 (2026-11-19).* PR #427 implements the shared client of D38.6.4Q.1, all six
+items of its status note in CRD ch.38. Of the Phase C items above, it covers
+items 1 and 4, and item 3 for QTUM and a token activating at the same time.
+Item 2 holds for the shared client as for any other, because it is built by the
+same code under §38.6.4. Still open in Phase C: a test of a repeated activation
+of one instance (item 3), and the INFO lines for creating, reusing and releasing
+a shared client (item 5).
+
+*Item 3 (2026-11-21).* PR #462 adds offline tests of a repeated activation of
+one instance. A second legacy activation of QTUM or of a token, one after the
+other or started together, answers "already initialized" (CRD ch.55 R55.1.12)
+and starts no session, tip subscription, client holder, contract-event
+subscription or history collector. No code changed. Still open in Phase C: item
+5.
+
+*Item 5 (2026-11-22).* PR #476 adds the INFO lines decided on 2026-11-21:
+one when a QTUM-family client is created, one per reuse, and one when it is
+released, with the platform, the instance and the servers as `host:port` (CRD
+ch.38, status note of 2026-11-22 after D38.6.4Q.1). The TRACE attribution of
+individual calls named in item 5 was not part of that decision and is not
+added.
 
 ## Phase D -- QRC20 history reliability
 
@@ -177,6 +267,18 @@ history, or transaction construction.
    serialization, and swap terminal state. Balance-only assertions are not
    sufficient.
 
+*P7 (2026-11-20).* PR #436 implements D38.6.4Q.4 (b), as its status note in CRD
+ch.38 records it: one recently-spent record per platform and address script for
+QTUM and its tokens, whose lock orders the builds of that address. Items 1 and
+2 are covered by offline tests with the stub server. Items 3 and 4 stay open;
+the swap rows of this package run on a QTUM regtest in the lab.
+
+*P7 (2026-11-21).* PR #436 is merged. Its lab rows passed: both swap directions
+and back-to-back sends from one address on a QTUM regtest, and back-to-back
+withdraws on RIN mainnet with the maturity check off and on. On the regtest the
+build before P7 gave the same results, so the offline tests with the stub
+Electrum server are the evidence of the fix.
+
 ## Phase F -- verification and rollout
 
 - Focused unit tests for ownership keys, reference counts, server capability
@@ -191,6 +293,48 @@ history, or transaction construction.
 - Update Chapter 38 in the implementation commit, plus `CHANGELOG.md`,
   `docs/DISABLED_TESTS.md`, and operator documentation affected by activation or
   configuration behavior.
+
+*P9 (2026-11-22).* The lab rows ran on dev with PRs #473 and #476. Every row
+passed:
+
+- **Mainnet, read-only, with the four `qtum.site` servers.** QTUM and two tokens
+  with the same server list shared one connection set, and a token with another
+  list got a set of its own. Each set logged one INFO line when it was created,
+  one per reuse and one when it was released, with the servers as `host:port`.
+  No session stayed open after the last disable. A repeated or concurrent
+  activation of one ticker answered "already initialized" and opened nothing.
+  After a token was disabled and the session was closed, only QTUM's
+  subscriptions were placed again; the token, enabled again, placed its own once
+  per reconnect. With only the servers of the published coins file, which answer
+  the contract-event methods with an error, the history ended with code -2 after
+  three passes and sent no further requests; with the `qtum.site` servers added,
+  it finished.
+- **QTUM regtest over a native node.** A QRC20 maker with a UTXO taker, and the
+  reverse, finished on both sides with no refused broadcast. A maker refund
+  finished after a restart, once the coins were enabled again. Spends back to
+  back from one address (token then QTUM, QTUM then token, one token then
+  another, QTUM then QTUM) each used the previous spend's change, and every
+  broadcast was accepted. A first regtest stalled on node RPC calls with this
+  build and with the build before P7 alike; the rows ran on a fresh regtest.
+- **Mainnet swaps over the shared client.** A QRC20 token against RIN, in both
+  directions between two lab wallets, finished on both sides with no refused
+  broadcast. A token send followed at once by a QTUM send from the same address
+  both went through, the second on the first's change. The token was bought for
+  these rows in a mainnet swap against LTC on the same build, which also
+  finished.
+
+Not covered by a lab row:
+
+- A delegation started while a withdraw is built. Delegation is not supported
+  over a native node, so the tests of PR #354 stay its evidence.
+- The QRC20 docker swap tests (docs/DISABLED_TESTS.md, Group 4) stay ignored
+  until a CI run shows them green; enabling them is a separate PR. The exact
+  transaction checks of Phase E item 4 belong to those tests.
+- The TRACE attribution of Phase C item 5 (see there).
+
+Noted for after the beta: on the regtest node, `estimatefee` answered "Method
+not found", and activation over the native node failed unless the coins entry
+set a fixed `txfee`.
 
 ## Definition of done
 

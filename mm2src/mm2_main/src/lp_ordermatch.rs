@@ -76,7 +76,7 @@ use my_orders_storage::{delete_my_maker_order, delete_my_taker_order, maker_rest
                         removal_recorded_in_history, save_my_new_maker_order, save_my_new_taker_order, MyActiveOrders,
                         MyOrdersFilteringHistory, MyOrdersHistory, MyOrdersStorage};
 use order_write_gate::{OrderWriteGate, PublishedState, RemovedMakerOrder};
-pub use orderbook_depth::orderbook_depth_rpc;
+pub use orderbook_depth::{orderbook_depth_core, orderbook_depth_rpc};
 pub use orderbook_rpc::{orderbook_rpc, orderbook_rpc_v2};
 
 cfg_wasm32! {
@@ -103,6 +103,12 @@ mod my_orders_storage;
 pub(crate) mod order_events;
 #[path = "lp_ordermatch/order_requests_tracker.rs"]
 mod order_requests_tracker;
+#[path = "lp_ordermatch/order_rpc_errors.rs"]
+mod order_rpc_errors;
+pub use order_rpc_errors::*;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "lp_ordermatch/order_rpc_tests.rs"]
+pub(crate) mod order_rpc_tests;
 #[path = "lp_ordermatch/order_write_gate.rs"]
 mod order_write_gate;
 #[path = "lp_ordermatch/orderbook_depth.rs"] mod orderbook_depth;
@@ -148,6 +154,10 @@ pub(crate) use sync_log::{classify_sync_request, debug_enabled, pairs_label, Alt
 mod ordermatch_trading;
 pub use ordermatch_trading::*;
 
+#[path = "lp_ordermatch/evidence_pause.rs"] mod evidence_pause;
+pub(crate) use evidence_pause::{converted_maker_order_starts_paused, new_maker_order_starts_paused, pair_not_ready,
+                                refresh_maker_evidence_pause, taker_refusal_text, EvidencePause};
+
 pub const ORDERBOOK_PREFIX: TopicPrefix = "orbk";
 #[cfg(not(test))]
 pub const MIN_ORDER_KEEP_ALIVE_INTERVAL: u64 = 30;
@@ -189,10 +199,28 @@ pub struct CancelAllOrdersResponse {
     currently_matching: Vec<Uuid>,
 }
 
+/// The request of `cancel_all_orders`: the members the legacy form takes inline, `{"cancel_by": ...}`.
+#[derive(Deserialize)]
+pub struct CancelAllOrdersReq {
+    pub cancel_by: CancelBy,
+}
+
+/// The failures of `cancel_all_orders`. The cancellation of any `cancel_by` (all orders, one pair, one coin) cannot
+/// fail once the node's order-matching context is had, and an unknown pair or coin cancels nothing and is no failure.
 #[derive(Debug, Deserialize, Display, Serialize, SerializeErrorType)]
 #[serde(tag = "error_type", content = "error_data")]
 pub enum CancelAllOrdersError {
-    LegacyError(String),
+    /// The order-matching context of the node could not be obtained. The payload is the whole text.
+    #[display(fmt = "{}", _0)]
+    InternalError(String),
+}
+
+impl HttpStatusCode for CancelAllOrdersError {
+    fn status_code(&self) -> StatusCode {
+        match self {
+            CancelAllOrdersError::InternalError(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
 }
 
 /// Wrapper around `TimedMap` that enriches the flat maker-order store with:
@@ -428,11 +456,19 @@ pub(crate) struct OrdermatchContext {
     pending_maker_reserved: AsyncMutex<HashMap<Uuid, Vec<MakerReserved>>>,
     /// The outbox of the maker-order messages of this node (CRD ch.32 §32.9B R-MP1).
     pub maker_outbox: MakerOutbox,
+    /// The own orders of coins this build cannot trade: kept, never announced or matched (CRD ch.60 R60.6.5).
+    pub(crate) untradable_orders: PaMutex<UntradableOrders>,
+    /// The saved maker orders restored at startup whose coins' minimum trading volume has not been applied to them
+    /// yet; the check waits until both coins of the order are active (the coins are not active at the restore).
+    pub(crate) saved_floor_pending: PaMutex<HashSet<Uuid>>,
+    /// The coins whose swap evidence is not available now and the pairs of the own maker orders that are paused for
+    /// them (maintainer decision of 2026-11-25/26 under CRD ch.51 R100).
+    pub(crate) evidence_pause: PaMutex<EvidencePause>,
     #[cfg(target_arch = "wasm32")]
     ordermatch_db: ConstructibleDb<OrdermatchDb>,
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 impl Default for OrdermatchContext {
     /// Creates a test `OrdermatchContext` with a live trie-ops channel+worker.
     /// The receiver side is spawned as a local future (requires an active async
@@ -463,6 +499,9 @@ impl Default for OrdermatchContext {
             sync_log: Default::default(),
             pending_maker_reserved: Default::default(),
             maker_outbox: Default::default(),
+            untradable_orders: Default::default(),
+            saved_floor_pending: Default::default(),
+            evidence_pause: Default::default(),
             orderbook_tickers: Default::default(),
             original_tickers: Default::default(),
         }
@@ -513,6 +552,9 @@ pub fn init_ordermatch_context(ctx: &MmArc) -> OrdermatchInitResult<()> {
         sync_log: Default::default(),
         pending_maker_reserved: Default::default(),
         maker_outbox: Default::default(),
+        untradable_orders: Default::default(),
+        saved_floor_pending: Default::default(),
+        evidence_pause: Default::default(),
         orderbook_tickers,
         original_tickers,
         #[cfg(target_arch = "wasm32")]
@@ -549,6 +591,9 @@ impl OrdermatchContext {
                 sync_log: Default::default(),
                 pending_maker_reserved: Default::default(),
                 maker_outbox: Default::default(),
+                untradable_orders: Default::default(),
+                saved_floor_pending: Default::default(),
+                evidence_pause: Default::default(),
                 orderbook_tickers: Default::default(),
                 original_tickers: Default::default(),
             })
@@ -578,6 +623,9 @@ impl OrdermatchContext {
                 sync_log: Default::default(),
                 pending_maker_reserved: Default::default(),
                 maker_outbox: Default::default(),
+                untradable_orders: Default::default(),
+                saved_floor_pending: Default::default(),
+                evidence_pause: Default::default(),
                 orderbook_tickers: Default::default(),
                 original_tickers: Default::default(),
                 ordermatch_db: ConstructibleDb::new(&ctx2),

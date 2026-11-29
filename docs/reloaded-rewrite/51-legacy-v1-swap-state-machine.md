@@ -168,6 +168,26 @@ proceeds, the lock MUST be refreshed on a thirty-second interval, i.e.
 strictly more often than its time-to-live, so that a live runner never
 appears expired.
 
+> **Pointer (2026-11-22; passed the KDF Dirty Gate with its target).**
+> The on-disk form of the persistence that R2 through R5 rely on, where a
+> data directory is shared with a reference build, is bound by
+> [Chapter 44](44-database-persistence-and-migrations.md) §44.9A: the lock
+> file of R5 (its name, place, content form, and what the reference does with
+> content it does not recognize) in R44.9A.6 through R44.9A.9, the saved-swap
+> files behind the event log of R2 and R3 in R44.9A.10 through R44.9A.12, and
+> the rules for RELOADED in R44.9A.13. This pointer changes no rule of this
+> chapter.
+
+> **Reloaded status note (2026-11-22, Reloaded-original; informative).** R5 is
+> silent on a runner whose lock is no longer its own while the run proceeds.
+> With PR #480 a RELOADED runner checks before each refresh that the lock
+> still holds the value it wrote last (chapter 44 §44.9A, Reloaded status
+> update). When it does not, the run is stopped where it stands, like an
+> abrupt stop, with no event, and the swap is handed to the kick-start of a
+> saved swap: that start takes the lock by this rule (wait one time-to-live,
+> retry once, abandon without an event if still held) and, when it gets the
+> lock, resumes the swap from its event log by R6 and R7. Detail: PR #480.
+
 **R6.** *Two entry modes.* The runner MUST support starting a fresh swap
 at `STAGE-START` and resuming a persisted swap from its event log. On
 resume, if the log's last event yields no next stage, the swap is
@@ -375,6 +395,14 @@ and emits `TakerPaymentSpent` plus `TakerPaymentSpendConfirmStarted`.
 `STAGE-CONFIRM-SPEND` waits for the spend's confirmations with the
 refund deadline as its cut-off and emits `TakerPaymentSpendConfirmed`.
 
+> **Status note (2026-11-23, Reloaded-original, clean side; maintainer decisions
+> of 2026-11-22 and 2026-11-23).** Under §51.6G R100, when the validation of the
+> taker payment in `STAGE-VALIDATE-TAKER-PAYMENT` answers that its read is
+> undetermined, the maker repeats the validation every 15 seconds until the
+> deadline of that stage (the swap start time plus four fifths of the lock
+> duration). At the deadline, or on any other error, it emits
+> `TakerPaymentValidateFailed` and goes into the refund chain as stated above.
+
 ## 51.5 Bound Taker Stage Graph
 
 **R20.** *Stage set.* The taker machine MUST have exactly thirteen
@@ -419,6 +447,12 @@ lock duration; and per-coin acceptance of both declared swap-contract
 addresses. Any failure MUST emit `NegotiateFailed` and transition to
 `STAGE-FINISH`. The taker MUST NOT transmit a refusal signal — the
 refusal signal is maker-directional only (R33).
+
+> **Status note (2026-11-22, KDF Spec Reader, round 0.5.0-27; passed the KDF
+> Dirty Gate with §51.6F).** How an EVM coin judges a declared swap-contract
+> address, and the case in which the taker selects its own fallback contract
+> instead of ending the swap, are recorded in §51.6F R98–R99. R24 is not
+> edited.
 
 **R25.** *Taker locktime expectation asymmetry.* The taker's expectation
 in R24 is start time plus twice the lock duration, whereas the maker's
@@ -470,6 +504,13 @@ payment, emitting `MakerPaymentValidateFailed` on rejection. Both
 transition to `STAGE-FINISH`: up to and including this point the taker
 has committed only the dex fee, and there is nothing to refund.
 
+> **Status note (2026-11-23, Reloaded-original, clean side; maintainer decisions
+> of 2026-11-22 and 2026-11-23).** Under §51.6G R100, when the validation of the
+> maker payment answers that its read is undetermined, the taker repeats the
+> validation every 15 seconds until the maker-payment wait deadline of R22. At
+> the deadline, or on any other error, it emits `MakerPaymentValidateFailed` as
+> this rule states.
+
 **R29.** *Send taker payment.* `STAGE-SEND-TAKER-PAYMENT` MUST first
 search the chain for a taker payment it may already have broadcast. Only
 if none is found MUST it check that the maker-payment wait deadline has
@@ -481,6 +522,80 @@ success it MUST emit `TakerPaymentSent`. This search-before-deadline
 ordering is required by R7: a replayed stage must not refuse to continue
 a swap whose payment is already on chain merely because the send window
 has since closed.
+
+> **Reloaded status note (2026-11-22, Reloaded-original; informative).** R17
+> and R29 let a failed search end the swap. For a swap that the kick-start
+> resumes with the payment stage as its next stage, this project asks the
+> search again within a bound and then waits without sending, as the status
+> note of 2026-11-22 after T39.11.5A.1 in
+> [chapter 39](39-zcash---z_coin-shielded-coin.md) records. Every other swap
+> keeps R17 and R29 as written. The event sets and resume maps of R19 and R32
+> are unchanged. Detail: PR #489.
+
+> **Status note (2026-11-28, Reloaded-original, clean side; maintainer
+> decision of 2026-11-28).** For an EVM coin, R17 and R29 no longer end the
+> swap when the search for the own payment cannot decide, or when the send
+> ends with an error that kept the signed transaction. No existing sentence
+> is changed.
+>
+> 1. *A search that cannot decide.* An EVM coin answers every search that
+>    cannot decide with an error that carries the mark of an undetermined
+>    read (§51.6G): a failed read of the contract's state, of the block
+>    number, of the payment events or of the payment transaction; an event
+>    without a transaction hash; an event whose transaction the node does
+>    not return; a state that reports a payment while no event is found. A
+>    failed read is named by its kind, without the node's error text. Where
+>    R100 applies to the coin, the state read is agreed by two nodes, each
+>    at its own tip, or taken from the trusted node. "Not sent" is answered
+>    only for an agreed state `Uninitialized`; a disagreement, too few
+>    answers and a silent trusted node are undetermined.
+> 2. *What the stage does with it.* A swap that the kick-start did not
+>    resume at the payment stage treats an answer with the mark as the
+>    status note of 2026-11-22 after T39.11.5A.1 in
+>    [chapter 39](39-zcash---z_coin-shielded-coin.md) describes for a
+>    resumed swap. It asks again every 30 s, at most 10 times counting the
+>    first and not later than 10 min after the stage began; "sent" adopts
+>    the payment, and "not sent" goes on to the deadline check and the
+>    send. After that nothing is sent any more, and it asks every 120 s
+>    until the refund deadline of R18: "sent" adopts the payment, "not
+>    sent" ends the stage with the payment-failed event, and so does an
+>    answer that is still undetermined at the refund deadline, with a text
+>    that names `recover_funds_of_swap`. An error without the mark ends the
+>    stage with the payment-failed event at once, as R17 and R29 state, at
+>    any attempt. A resumed swap asks again after every error, as before.
+> 3. *A send that ended with an error.* When the error kept no signed
+>    transaction, or the coin has no read for such a send, the stage ends
+>    with the payment-failed event at once, as before. An EVM coin has the
+>    read when the kept transaction is the swap's payment call; the
+>    approval of a token is not. The payment is then treated as possibly
+>    sent: nothing is sent again, and the read is asked at the pace of
+>    item 2 until the refund deadline. A payment the contract holds is
+>    adopted, and the swap goes on as after a successful send
+>    (`MakerPaymentSent`, `TakerPaymentSent`), so its refund chain covers
+>    the payment. "Not sent" is answered only while the contract's state
+>    is `Uninitialized` (agreed where R100 applies) and either the kept
+>    transaction is mined and failed, or no node of the coin returns it
+>    and another transaction has used its nonce. Two such answers in a
+>    row, 30 s apart, end the stage with the payment-failed event and the
+>    send's error. A transaction that no node returns while its nonce is
+>    unused, one that a node returns and that is not mined, one that is
+>    mined while the state is still `Uninitialized`, a failed read and a
+>    disagreement are undetermined and asked again. A send that no node
+>    took and whose nonce stays unused is therefore asked until the
+>    refund deadline. An answer still undetermined at the refund deadline
+>    ends the stage with the payment-failed event; its text says that
+>    nothing more was sent and names `recover_funds_of_swap`.
+> 4. *Kept as it was.* No event is written while the stage waits, so a
+>    restart resumes at the payment stage. A definite "not sent", a passed
+>    send deadline, an error without the mark and a send error without a
+>    kept transaction end with the payment-failed event as before. For an
+>    answer with the mark, and for the read after a failed send, the stored
+>    text and the warnings name the kind of the last error only. The reads
+>    and the sends of the other coin families, the event sets and the
+>    resume maps of R19 and R32 are unchanged. The stage acts on the mark
+>    whichever coin gives it: a coin of another family whose search, agreed
+>    under R100, is undetermined is asked again as item 2 says. No other
+>    family has a read for a failed send. Detail: PR #558.
 
 **R30.** *Await spend.* `STAGE-AWAIT-TAKER-PAYMENT-SPEND` MUST
 repeatedly broadcast the taker payment message on a fifteen-second
@@ -498,6 +613,28 @@ extract the secret from the spending transaction — emitting
 extraction fails, which is the one post-payment taker failure that does
 *not* enter the refund chain — and otherwise emit `TakerPaymentSpent`
 carrying both the spending transaction and the recovered secret.
+
+> **Status note (2026-11-22, KDF Spec Reader, round 0.5.0-23).** How each coin
+> family waits for and searches a spend, where it reads the secret and
+> whether it compares it with the secret hash, and on which clock a payment
+> counts as refundable, is recorded for the reference rows in §51.6E
+> (R85–R92, T36–T38). R30, R31 and R18 are unchanged. Gate status as §51.6E
+> states.
+
+> **Status note (2026-11-22, Reloaded-original, clean side; maintainer decision
+> of 2026-11-22).** The taker, and a watcher acting for it, uses a value as
+> the swap's secret only when it hashes to the swap's secret hash, for every
+> coin family: RIPEMD-160 of SHA-256 for a 20-byte hash, SHA-256 for a 32-byte
+> hash (R71). A value that does not match is an extraction error; R30's exit
+> applies in the wait for the spend, and the manual recovery, the refund
+> chain's look and the watcher keep the handling they already give an
+> extraction error. An ETH or ERC20 coin reads
+> the secret from the call input when that is a direct call of the swap
+> contract's claim method, and otherwise from the `secret` word of a
+> `ReceiverSpent` log in the transaction's receipt. A Tendermint coin examines
+> every message of the transaction for a claim. This is stricter than the
+> reference record of §51.6E (R85, R86, R91), which §51.6E permits; no message
+> and no transaction a peer validates changes.
 
 **R31.** *Spend maker payment and refund chain.*
 `STAGE-SPEND-MAKER-PAYMENT` MUST broadcast the spend of the maker
@@ -567,6 +704,62 @@ shape of chapter 44 is unchanged. This rule records no claim about the
 reference implementation; it closes a path on which a taker otherwise
 depends on a manual `recover_funds_of_swap` within the maker payment's
 locktime.
+
+> **Status note (2026-11-21, Reloaded-original, clean side; maintainer
+> decision of 2026-11-21).** For a taker coin that reads its chain through
+> Electrum servers (a UTXO coin with an Electrum client), a look that ends
+> without a spend or a refund (the search failed, did not finish within its
+> bound, or found nothing) MUST repeat the search once on every usable
+> server of the coin's rank, with directed requests (ch.38 R38.6.4g), before
+> the chain continues. The servers are asked at the same time and share one
+> bound of 120 seconds, which begins when the first search has ended, so a
+> look can take up to two such bounds. The first spend or refund a server
+> finds is handled as this rule states for a found spend or refund; when
+> none is found, the chain continues exactly as R31 states. This applies at
+> all three points above. Other coins keep their single search. The reason
+> is a field report: a maker spent the taker payment a few seconds after its
+> fourth confirmation, and the taker's looks did not find that spend until
+> hours after the maker payment's locktime.
+
+> **Status note (2026-11-22, Reloaded-original, clean side; maintainer decision
+> of 2026-11-22).** For a coin whose swap payment is a script output (the UTXO
+> family: standard UTXO coins, BCH, Qtum, SLP tokens and the transparent side of
+> the shielded coins), a found spend of the payment is classified as a spend or
+> a refund by the script of the input that spends the payment's output. This
+> holds for every search this chapter names (R31a with the search on every
+> server, R82, R83 and R84) and for the swap's other searches of the same
+> payment. A spend whose spending input carries neither form is an error that
+> names the input.
+
+> **Pointer (2026-11-22, clean side).** The reference record of the same
+> classification, and its difference from the baseline anchor, is §51.6E R90
+> items 2 and 5.
+
+> **Status note (2026-11-23, Reloaded-original, clean side; maintainer decisions
+> of 2026-11-22 and 2026-11-23).** Under §51.6G R100 a look lets the chain
+> continue only when it is a determined "not spent". A search that fails, or
+> does not finish within its bound, leaves the look undetermined. A spend that
+> the search on every server (status note of 2026-11-21) finds on one server is
+> handled on that one answer when its secret matches the swap's secret hash
+> (R100 item 3); a refund, or a spend whose secret does not match, found there
+> on one server is not acted on, and the look is undetermined. A spend found by
+> the coin's own search whose secret cannot be extracted continues as R31
+> states, unless the read behind it was undetermined. While the look is
+> undetermined the chain waits: it builds no refund, it does not emit
+> `TakerPaymentRefundFailed` after a rejection, and it looks again after the
+> chain's retry wait (30 seconds in the node), writing one warning, which names
+> the fix when the read is undetermined under R100. The look also runs at a
+> fourth point: each time the refundability check answers that the refund can be
+> sent, before the refund is built, which happens only after a determined "not
+> spent". An undetermined answer of the refundability check is retried the same
+> way. A look or a refundability check that is still undetermined at the
+> deadline of R100 item 9 ends the chain as chapter 51 R100 item 9 and its
+> status notes of 2026-11-23 state: the later of the taker payment's lock time
+> plus 3700 seconds and 3700 seconds after the refund step, in its current run,
+> first could act (the refundability check first answered that the refund can be
+> sent, or the check or a look first gave an undetermined answer at or after the
+> lock time). The event set, the resume map of R32 and the persisted log shape
+> are unchanged.
 
 **R32.** *Taker event set and resume map.* The taker machine MUST use
 exactly the thirty-one event types below with exactly these resume
@@ -973,6 +1166,37 @@ dropped and the taker refunded) is not part of this rule.
 > Run on 2026-11-12: `cargo test -p mm2_main --lib lp_swap::maker_swap` passed, 81 tests of which these twelve
 > are new, and the formatting check passed.
 
+> **Status note (2026-11-21, Reloaded-original, clean side).** A restart
+> before the outcome of the claim is saved is covered by this rule as it
+> stands: the saved log then ends at `TakerPaymentValidatedAndConfirmed`, which
+> resumes at `STAGE-SPEND-TAKER-PAYMENT` (R19). That stage runs again, and every
+> way out of it records `TakerPaymentSpent` or `TakerPaymentSpendFailed` before
+> the refund stage is reached, including the exit taken when four fifths of the
+> lock duration have passed, which sends nothing. The swap has therefore
+> reached the claim step as this rule defines it, and its refund stage makes
+> the look of this rule, whether or not the claim sent before the restart
+> reached the chain. A second send that is accepted records the claim, and the
+> wait for its confirmation decides as before. T35 pins this path. No code is
+> changed.
+
+> **Status note (2026-11-23, Reloaded-original, clean side; maintainer decisions
+> of 2026-11-22 and 2026-11-23).** Under §51.6G R100, a look of item 3 that
+> fails or cannot decide, and an undetermined answer of the refundability check,
+> are held as item 3 states, with one warning that names the fix when the read
+> is undetermined under R100. Its bound is the one of R100 item 9 and its status
+> notes of 2026-11-23: the later of the maker payment's lock time plus 3700
+> seconds and 3700 seconds after the refund step, in its current run, first
+> could act (the refundability check first answered that the refund can be sent,
+> or the check or a look first gave an undetermined answer at or after the lock
+> time). At that bound `MakerPaymentRefundFailed` names the kind of failure and,
+> for a read undetermined under R100, the cause and the fix, and asks for
+> `recover_funds_of_swap`; as R80 requires, neither the warning nor this text
+> carries a server address, URL, host or response text, and the full reason goes
+> to the debug log. A look held for another reason (a spend found but not
+> confirmed) keeps the text and the deadline of item 3. The manual recovery of
+> R83 and R84, and the taker's, answer as before; an error whose read is
+> undetermined under R100 also names the fix.
+
 ## 51.6D Bound Manual Refund After a Lost Claim
 
 > **Status (Reloaded-original; 2026-11-12).** This rule records no claim about
@@ -1045,6 +1269,21 @@ changed by this rule.
 > Run on 2026-11-12: `cargo test -p mm2_main --lib lp_swap::maker_swap` passed, 89 tests of which these eight
 > are new, and the formatting check passed.
 
+> **Status note (2026-11-21, Reloaded-original, clean side; maintainer
+> decision of 2026-11-21).** The run loop and the manual recovery answer
+> differently in one case, and the difference is deliberate: the record holds
+> the sent claim of the taker payment, no spend of the taker payment is found
+> and the taker payment is unspent. The run loop refunds the maker payment
+> (R82 item 2: at the maker payment's refund time the taker has had a full lock
+> duration to claim it, and the two refund times race as the protocol intends).
+> The manual recovery refuses (item 4 above), because a claim that is still
+> waiting in a pool may not be visible to every coin's search, and refusing is
+> the cautious answer until the taker's refund is shown. The manual recovery
+> reaches this case only after the run loop ended without a refund: the look
+> could not decide by the refund deadline (R82 item 3), or the look answered
+> that nothing spent the taker payment and the refund that followed was
+> rejected. In every other case the two answer alike.
+
 > **Status note (2026-11-13, Reloaded-original).** R84 narrows R83: it covers the
 > record without a sent spend, after a failed claim call.
 
@@ -1105,6 +1344,872 @@ rule.
 > the failed claim call.
 > Run on 2026-11-13: `cargo test -p mm2_main --lib lp_swap::maker_swap` passed, 96 tests of which these
 > seven are new.
+
+> **Status note (2026-11-26, Reloaded-original, clean side; maintainer
+> decisions of 2026-11-23, 2026-11-24 and 2026-11-26).** `recover_funds_of_swap`
+> also accepts a swap of version two (chapter 52). It recovers a version-two
+> swap only when the swap ended at the bound of a refund step, judged by the
+> structure of its saved events: the last event is `Aborted`, the event before
+> it is the refund-required event of that step, and the abort carries the
+> discriminant that step ends with at its bound. The recoverable endings are:
+>
+> 1. the maker: `MakerPaymentRefundRequired`, then `Aborted` with
+>    `InternalError`;
+> 2. the taker's refund of its payment: `TakerPaymentRefundRequired`, then
+>    `Aborted` with `TakerPaymentRefundFailed`;
+> 3. the taker's refund of its funding: `TakerFundingRefundRequired`, then
+>    `Aborted` with `TakerFundingRefundFailed`.
+>
+> No text marker is read. An abort of the same step with the same
+> discriminant for another reason (a refund broadcast that failed) is
+> recovered as well; that is safe because the recovery repeats every read
+> and refunds only on determined answers. The recovery makes one attempt of
+> that refund step, with fresh reads under §51.6G R100 (two agreeing nodes,
+> or the node the operator trusts) and without any wait: the refund gate, the
+> look at the taker payment (the maker after the claim step, the taker always)
+> or the search for the spend of the funding, and then the refund. A read
+> that is undetermined under R100, or that fails, builds no refund. Inputs
+> the refund-required event does not hold are read from the swap's saved
+> events, as chapter 52 states. It answers in the existing shapes:
+>
+> 1. the refund was broadcast: `RefundedMyPayment` with the refund;
+> 2. the taker's look found the maker's spend of the taker payment, whose
+>    secret matches the hash: the maker payment is claimed, and the answer
+>    is `SpentOtherPayment` with the claim;
+> 3. the taker's funding was spent into the taker payment: the attempt goes
+>    on as the refund of that payment (items 1 and 2);
+> 4. an error, building no transaction, when the maker's own claim of the
+>    taker payment is found, when the funding is already refunded, when the
+>    refund gate asks to wait (with the seconds), when a read gives no answer
+>    the refund may rest on (naming the read, the coin and, for a read
+>    undetermined under R100, the fix), when the saved events lack what a
+>    read needs, or when the look finds the taker payment already spent
+>    and no maker secret in the spend (the answer says so);
+> 5. for every other ending of a version-two swap, the error that the swap is
+>    not recoverable.
+>
+> The recovery of one version-two swap runs once at a time: a second call
+> for the same swap while one is running gets an error answer at once. The
+> maker's recovery does not look for its own earlier refund; a repeated call
+> after a refund is refused by the chain. A recovery records no event with
+> the swap. The answers for a legacy swap are
+> unchanged.
+
+## 51.6E Reference Behavior of the Coin Families: Spend Search, Secret Extraction, Refund Eligibility
+
+> **Status (2026-11-22; KDF Spec Reader, round 0.5.0-23).** Reference record,
+> read at the rows `v2.6.0-beta` and `v3.0.0-beta` of chapter 02 §2.15A. The
+> two rows behave alike except where a rule names a difference. **Gate status:
+> passed the KDF Dirty Gate on 2026-11-22, measure 0.03 (chapter 01 R40;
+> attestation in §51.16).** R85–R92 state what the reference does. They do not
+> require Reloaded to copy a missing check: none of the behavior below is
+> carried on the wire, so a stricter check on Reloaded's side changes no
+> message and no transaction a peer validates. The findings are informative
+> (chapter 01). The reading was of source only; nothing here was observed on a
+> running reference node.
+
+The legacy machines of this chapter rely on four operations that every coin
+family supplies in its own way:
+
+- the *wait for a spend* of a payment, which the taker uses in R30;
+- the *search for a spend or a refund* of a payment, which the manual
+  recovery `recover_funds_of_swap` uses on both sides (in Reloaded also
+  R31a and R82–R84);
+- the *extraction of the secret* from the transaction that spent the taker
+  payment (R30 and the taker's manual recovery);
+- the answer to *"can this payment be refunded now"*, which the refund
+  stages (R18, R31) and the manual recovery ask before they build a refund.
+
+**R85.** *The machine does not check the secret itself.* The swap machine
+hands the swap's secret hash and the spending transaction to the taker
+coin's extraction and uses the 32 bytes that come back as the secret: it
+records them in `TakerPaymentSpent` and spends the maker payment with them.
+The machine compares nothing. Whether the value was compared with the secret
+hash therefore depends on the taker coin's family alone: it is compared for
+the UTXO families (R90) and for QRC20 (R89), and it is not compared for
+ETH/ERC20 (R86) and for Tendermint (R91). When the extraction answers an
+error, the run loop takes the exit R30 states (`TakerPaymentWaitForSpendFailed`,
+then `STAGE-FINISH`) and the manual recovery fails with that error. When the
+extraction answers a value that is not the secret, the spend of the maker
+payment is built with it; when that spend fails, the run loop records
+`MakerPaymentSpendFailed`.
+
+> **Observation (informative, 2026-11-22).** At both rows the run that
+> records `MakerPaymentSpendFailed` ends at `STAGE-FINISH`. The refund chain
+> that R31 names for this event is reached through the resume map (R32) when
+> the swap is started again, not within the same run.
+
+**R86.** *ETH and ERC20: the secret comes from the call input only.* The
+extraction decodes the call input of the spending transaction as a call of
+the swap contract's claim method and returns its third argument, the
+`secret` of `receiverSpend(bytes32 id, uint256 amount, bytes32 secret,
+address tokenAddress, address sender)`. Further:
+
+1. The receipt and the logs of the transaction are not read. The
+   `ReceiverSpent(bytes32 id, bytes32 secret)` event carries the secret too,
+   and the reference found the transaction through that event (R87), but the
+   secret in the event is never used.
+2. The value is not compared with the swap's secret hash. The hash is handed
+   to the extraction and is not used by it.
+3. The recipient of the transaction is not compared with the swap contract,
+   and the `id` argument is not compared with the swap's id.
+4. A call input that is not a call of the claim method is an error. Only
+   the transaction's own call input is read; a claim that reaches the swap
+   contract through a call of another contract is not seen there, and R85's
+   error exit applies although the event with the secret is on the chain.
+5. *Row difference.* At `v2.6.0-beta` the expected method is chosen by the
+   swap: `receiverSpendReward` when the swap uses the watcher reward,
+   otherwise `receiverSpend`, and only that one is accepted. At `v3.0.0-beta`
+   either method is accepted, recognized by its selector, whatever the swap
+   uses; the secret is the third argument in both. At `v3.0.0-beta` a call
+   input shorter than a selector is an error.
+
+**R87.** *ETH and ERC20: a spend or a refund is found through the swap
+contract's event logs.* Neither the wait nor the search scans transactions
+or their call input. Both ask the node for logs (`eth_getLogs`) that the
+swap contract's address emitted with the event's signature as the first
+topic, over a block range, and accept a log whose data begins with the
+32-byte swap id. The id is the first argument of the payment transaction's
+own call input. The contract address is the one the swap negotiated; in the
+wait, when none is given, it is the recipient of the payment transaction.
+
+1. *Wait for a spend.* Only `ReceiverSpent` is asked for. The range runs
+   from the swap's start block of that coin to the node's tip, in windows of
+   the coin's `logs_block_range`, and the whole pass is repeated at the
+   caller's interval until the deadline, which is measured on the local
+   clock. A refund is not looked for. When a log matches, the transaction it
+   names is fetched by its hash, repeatedly until the node returns it or the
+   deadline passes, and that transaction is the result.
+2. *Search.* The same range is walked in ascending windows. In each window
+   `ReceiverSpent` is asked for first and `SenderRefunded` second; the first
+   matching log decides between *spent* and *refunded*, and the transaction
+   it names is the result. A matching log whose transaction the node does not
+   return is an error. No match up to the tip is the answer *nothing found*.
+3. *Not checked, in either.* The receipt of the transaction is not read, so
+   its execution status is not checked. No number of confirmations is
+   required. A marker that the node sets on a log of a block that left the
+   chain is not read.
+4. *Row difference.* At `v2.6.0-beta` the payment's call input is decoded as
+   the method the swap's watcher-reward setting selects (`ethPayment` or
+   `erc20Payment`, or their `...Reward` forms). At `v3.0.0-beta` the method is
+   recognized by its selector.
+
+> **Note (informative).** A log is produced only by a call that completed, so
+> a transaction found through the event did execute the claim or the refund.
+> That is a property of the chain, not a check the reference makes; item 3
+> stands for everything the log does not prove, for example how deep the
+> block is.
+
+**R88.** *Refund eligibility: the local clock, except for the UTXO coins
+that read the chain's median time past.* The answer to "can this payment be
+refunded now" has one general rule and a few family rules.
+
+1. *General rule.* The payment is refundable when the local wall clock is
+   strictly later than the lock time. Otherwise the answer is to wait for
+   the difference plus one second. No chain time is read (no tip timestamp,
+   no median time past, no height) and there is no margin beyond that one
+   second.
+2. *Families under the general rule:* ETH and ERC20, QRC20, SLP and
+   Tendermint. None of them has a rule of its own, at either row.
+3. *Families with their own rule:* a standard UTXO coin, BCH and the QTUM
+   base coin. While the local clock is before the lock time the answer is to
+   wait, as in item 1 but at most 3600 seconds at a time. After it, the
+   chain's median time past is read, and the payment is refundable when the
+   lock time is strictly less than the median time past; otherwise the
+   answer is to wait for the difference plus one second, at most 3600
+   seconds. KMD has a further condition that this section does not restate.
+   Sia has its own rule (chapters 20 and 54); the shielded coin follows the
+   general rule (chapter 39 R39.5.12 item (a)).
+4. *What the general rule means per family.* For ETH, ERC20 and QRC20 the
+   swap contract applies its own lock-time condition when the refund call
+   executes; the reference does not read the chain's time before it sends
+   the call. For QRC20 the rule is the general one although the QTUM base
+   coin reads the median time past. For SLP the rule is the general one
+   although the refund is a transaction of the platform coin, whose own rule
+   reads the median time past. For Tendermint the general rule is all the
+   reference has, and the refund call it then makes answers an error
+   (chapter 18 R18.11.15); the chain refunds by height on its own.
+5. *Where the answer is used.* The refund stages of R18 and R31 sleep for
+   the time the answer names and ask again; the manual recovery refuses with
+   an error that names the time.
+
+> **Code-quality finding (informative).** An SLP refund is asked for by the
+> wall clock alone, while the platform chain's lock-time rule (BIP 113)
+> counts a time-locked transaction as final only once the median time past
+> has passed its lock time, and the median time past trails the wall clock.
+> A refund sent in between is not final under that rule, which is the case
+> the platform coin's own answer waits out. *Proposed fix:* answer an SLP token's refund
+> eligibility with the platform coin's rule (item 3). The same reasoning
+> suggests reading the chain's time for a contract-based family before the
+> refund call is sent, for example the tip block's timestamp against the lock
+> time, instead of relying on the local clock.
+
+**R89.** *QRC20: candidates by token history and event presence, the match
+by call data.* The search and the wait work on the token's `Transfer`
+history (chapter 38 R38.6.4Q.8 for the Electrum methods).
+
+1. *Search, the payment first.* The payment transaction must have at least
+   one confirmation; without it the search answers an error. Its receipts
+   are read, the `erc20Payment` call among its outputs is located, and the
+   receipt of *that* output is checked: an `excepted` value other than none
+   is an error. The swap id in the call must equal the id derived from the
+   swap's lock time and secret hash, otherwise the search answers an error.
+2. *Search, the spend.* The candidates are the receipts in the token's
+   `Transfer` history of the payment's receiver address, from the swap's
+   start block. A receipt qualifies when it holds a `Transfer` log and a log
+   whose only topic is the `ReceiverSpent` signature. The transaction of a
+   qualifying receipt is fetched, and all of its outputs are examined for a
+   `receiverSpend` call whose `id` is the swap id and whose `secret` hashes
+   to the swap's secret hash (item 6). The first such transaction is the
+   answer *spent*.
+3. *Search, the refund.* Only when no spend is found: the same procedure
+   with the `SenderRefunded` signature, over the `Transfer` history of the
+   node's own address, and a `senderRefund` call with the swap id in any
+   output. The first such transaction is the answer *refunded*.
+4. *Not checked for the spend and the refund.* The `excepted` value of the
+   receipt is not read; the presence of the event log stands in for the
+   outcome. The address that emitted the event log is not compared with the
+   swap contract, and the log's data (the id) is not read. The event is not
+   tied to the call that was matched: the event is looked for in a receipt,
+   the call in the whole transaction, and the receipt's output index is not
+   compared with the index of the output that holds the matched call. The
+   contract address of the matched call's output is not compared with the
+   swap contract. No confirmation is required of the spend or the refund.
+5. *Wait for a spend.* Item 2 is repeated at the caller's interval until the
+   deadline, with the id and the secret hash taken from the payment's own
+   call; the payment's details are read first as in item 1, retried until
+   they can be read. A refund is not looked for.
+6. *Extraction.* Every output of the spending transaction is examined for a
+   `receiverSpend` call. Its `secret` is accepted when
+   RIPEMD-160(SHA-256(secret)) equals the swap's 20-byte secret hash; a
+   32-byte secret hash is first reduced with RIPEMD-160. An output that does
+   not match is skipped, and a transaction without a matching output is an
+   error. The `id` is not compared here.
+7. The two rows are identical for QRC20.
+
+> **Code-quality finding (informative).** The search has one form for both
+> directions (a payment of the node and a payment of the counterparty), and
+> its refund step always reads the `Transfer` history of the node's own
+> address. A refund of the counterparty's payment moves the tokens to the
+> counterparty and does not appear there, so for a counterparty's payment the
+> search can answer *spent* or *nothing found*, never *refunded*. *Proposed
+> fix:* read the refund candidates from the history of the payment's sender.
+> A second point follows from item 4: tie the event to the matched call by
+> the receipt's output index, compare the emitting address with the swap
+> contract, and read the receipt's `excepted` value.
+
+**R90.** *UTXO families, including SLP: the input that spends the swap
+output decides.* The search rebuilds the swap script from the lock time, the
+secret hash and the two keys, and requires the payment transaction's swap
+output to pay to that script's hash; otherwise it answers an error. The swap
+output is output 0 for a standard UTXO coin and output 1 for an SLP token
+(output 0 of an SLP transaction is its metadata output).
+
+1. *Finding the spending transaction.* Over Electrum the history of the
+   output's script is read (a history with fewer than two entries means
+   *nothing found*), and each transaction in it is examined for an input
+   that refers to the swap output. With a native node the wallet's
+   transactions since the swap's start block are examined in the same way,
+   leaving out conflicting ones. No confirmation is required. For an SLP
+   token the lookup is the platform coin's; nothing token-specific is
+   checked on the spending transaction.
+2. *Classification.* The spending transaction is classified by the signature
+   script of the input that refers to the swap output, wherever that input
+   stands in the transaction; the first input has no special role. When the
+   third element of that script is the empty push, the answer is *spent*;
+   otherwise, when its second element is the push of the number one, the
+   answer is *refunded*; otherwise the search answers an error. These are
+   the two forms a spend of the swap script takes: signature, secret, empty
+   push, script for a claim; signature, one, script for a refund. The secret
+   is not examined at this step.
+3. *Wait for a spend.* The lookup of item 1 is repeated at the caller's
+   interval until the deadline, and the spending transaction is returned
+   without classification. A refund found this way fails at the extraction.
+4. *Extraction.* Every input of the spending transaction is examined, and in
+   each signature script every 32-byte data push. The first push whose
+   RIPEMD-160(SHA-256(push)) equals the swap's 20-byte secret hash is the
+   secret; a 32-byte secret hash is first reduced with RIPEMD-160. The
+   extraction is not limited to the input that spends the swap output or to
+   a position in the script. Witness data is not examined. A transaction
+   without such a push is an error.
+5. The two rows are identical in all of this. The baseline anchor differs
+   in two points: it classifies by the first input of the spending
+   transaction, and it reads the secret from the second element of each
+   input's signature script (with the same hash comparison).
+
+**R91.** *Tendermint: the first message only, no comparison.* The extraction
+decodes the first message of the spending transaction as the dialect's
+claim message and returns its `secret` field, hex-decoded to exactly 32
+bytes (chapter 18 R18.11.14). Other messages are not examined, so a
+transaction that carries the claim in a later message is an error. The value
+is not compared with the swap's secret hash. The search (chapter 18
+R18.11.16) and the wait (chapter 18 R18.11.19) take the first result of the
+transaction search `claim_htlc.id='<id>'`; neither examines the result code
+of the transaction found, and neither establishes which of its messages is
+the claim. The payment's own HTLC is read from the first message of the
+payment transaction. The two rows are identical.
+
+> **Code-quality finding (informative).** For ETH/ERC20 and Tendermint the
+> value that becomes the swap's secret is taken from one fixed place of the
+> spending transaction and is not compared with the secret hash (R86, R91),
+> while the UTXO families and QRC20 compare it. *Proposed fix:* compare the
+> extracted value with the swap's secret hash in the machine, for every
+> family, using the hash algorithm the swap selected (R71), and treat a
+> mismatch as "not found here" rather than as the secret. For ETH/ERC20 the
+> `secret` word of the matching `ReceiverSpent` log is a second source when
+> the call input does not decode; for Tendermint every message of the
+> transaction can be examined for a claim with the swap's HTLC id.
+
+**R92.** *Not established by this reading.*
+
+1. Nothing was run. How a node answers the log request across a
+   reorganization, and how real QTUM and Tendermint servers index failed
+   calls, was not examined.
+2. The KMD condition named in R88 item 3 and the Sia and shielded rules are
+   not restated here.
+3. The watcher's own search and extraction, the swaps of the second protocol
+   version, and the Tron-VM form of the EVM family (chapter 21) are outside
+   this section.
+4. The QRC20 history of R89 was read for both clients; with a native node
+   the candidates come from the node's log search over the token contract
+   in steps of 100 blocks, filtered to receipts with a `Transfer` log. The
+   server-side behavior of either source was not examined.
+5. Whether this repository's code already differs from R85–R91 was not
+   surveyed in this reading, apart from the baseline comparison in R90
+   item 5.
+
+> **Status note (2026-11-22, Reloaded-original, clean side; maintainer decision
+> of 2026-11-22).** Reloaded answers "can this payment be refunded now" from the
+> chain's time for three families that R88 item 2 records under the general
+> rule. An SLP token answers with its platform coin's rule (R88 item 3). A QRC20
+> token answers with the QTUM base coin's rule: the payment is refundable once
+> the QTUM chain's median time past is past the lock time. An ETH or ERC20 coin
+> waits on the local clock until the lock time, at most 3600 seconds at a time,
+> then reads the latest block's timestamp: the payment is refundable when that
+> timestamp is past the lock time; otherwise the answer is to wait for the
+> difference plus one second, at most 60 seconds, so that a node that lags
+> behind is asked again soon. A failed read is an error, which the refund stages
+> of R18 and R31 retry. The Tron-VM form of the EVM family, which R92 item 3
+> leaves outside §51.6E, keeps its current rule; Tendermint, Sia and the
+> shielded coin keep the rules R88 records. Reloaded's manual recovery does not
+> ask this answer: it has its own gate (the local clock past the lock time plus
+> 3700 seconds, and for the shielded coin the chain's median time past), which
+> is unchanged, as is the clock check before a refund. No message and no
+> transaction a peer validates changes, which §51.6E permits.
+
+> **Status note (2026-11-22, Reloaded-original, clean side; maintainer decision
+> of 2026-11-22).** Reloaded's QRC20 search and wait take a candidate
+> transaction as the spend (the refund) of the payment only when one of its
+> outputs is the `receiverSpend` (`senderRefund`) call of the swap to the swap
+> contract the payment used, and the receipt of that same output reports no
+> exception and holds the `ReceiverSpent` (`SenderRefunded`) event, with the
+> event signature as its only topic, emitted by that swap contract, its data
+> beginning with the swap id. A candidate that fails is skipped and the search
+> goes on. The refund candidates come from the history of the payment's
+> sender, whichever side the node is. The payment checks of R89 item 1, the
+> secret-hash check of the spend and the extraction of R89 item 6 are
+> unchanged. This is stricter than the reference record of R89, which §51.6E
+> permits; no message and no transaction a peer validates changes.
+
+## 51.6F Reference Behavior of an EVM Token Leg: Fee Descriptors, Volume Limits, Swap-Contract Negotiation
+
+> **Status (2026-11-22; KDF Spec Reader, round 0.5.0-27).** Reference record,
+> read at the rows `v2.6.0-beta` and `v3.0.0-beta` of chapter 02 §2.15A. The
+> two rows behave alike in every rule below. **Gate status: passed the KDF
+> Dirty Gate on 2026-11-22, measure 0.03, no findings (chapter 01 R40;
+> attestation in §51.16).** R93–R99 state what the reference does in a legacy
+> swap when one coin is an ERC20 token of the EVM family. They complete R24 and
+> R53–R55 and edit no sentence of this chapter. The reading was of source only;
+> nothing here was observed on a running reference node. The gas figures
+> themselves are bound in [chapter 57](57-evm-fee-inputs.md) and are not
+> restated.
+
+In this section the *token* is an ERC20 token and the *platform coin* is the
+coin that pays its gas. "Available" means a coin's spendable balance minus
+the amount running swaps reserve in that coin (R53).
+
+**R93.** *Fee descriptor of a token.* Every fee figure of a swap is a
+descriptor with the members `coin`, `amount` and `paid_from_trading_vol`.
+For a token:
+
+| Figure | `coin` | `paid_from_trading_vol` |
+|---|---|---|
+| fee to send the swap payment | platform coin's ticker | `false` |
+| fee to spend the counterparty's payment | platform coin's ticker | `false` |
+| fee to send the taker fee (DEX fee) | platform coin's ticker | `false` |
+| the legacy `get_trade_fee` figure | platform coin's ticker | `false` |
+| the taker fee (DEX fee) itself | the token's ticker | `false` |
+
+`amount` of the first four is a quantity of the platform coin. The EVM
+family never sets `paid_from_trading_vol` to `true`, for a token or for a
+platform coin: no gas is taken out of the traded volume.
+
+**R94.** *`trade_preimage` with a token.* The answer keeps its ordinary
+members: `base_coin_fee`, `rel_coin_fee` and `total_fees`, for `buy` and
+`sell` also `taker_fee` and `fee_to_send_taker_fee`, and for `setprice` with
+`max` the volume members.
+
+- The fee member of the side that pays (`base` of `setprice` and `sell`,
+  `rel` of `buy`) is the fee to send the payment. The fee member of the
+  other side is the fee to spend the counterparty's payment. When that side
+  is a token, the member names the platform coin (R93).
+- `taker_fee` names the paying coin, so a paying token is named there, and
+  `fee_to_send_taker_fee` names its platform coin.
+- `total_fees` has one entry per ticker named by the members above. An
+  entry's `amount` is the sum of the figures naming that ticker, and its
+  `required_balance` is the sum of those not paid from the trading volume,
+  which for the EVM family is the same sum. An entry whose amount is zero is
+  left out. A taker paying with a token therefore gets one entry for the
+  token (the taker fee) and one for the platform coin (all gas figures in
+  that coin, from both sides when both coins share the platform).
+
+**R95.** *`trade_preimage` when the platform coin is short.* The answer is an
+error and carries no fee figure.
+
+1. *The typed refusal.* `NotSufficientBaseCoinBalance`, HTTP 400. Its data
+   are `coin` (the platform coin's ticker), `available` (the platform coin's
+   available balance), `required` and `locked_by_swaps` (the amount reserved
+   in the platform coin). `required` is the platform-coin gas of one side
+   only:
+   - a maker paying with the token: the fee to send the payment;
+   - a taker paying with the token: the fee to send the payment plus the fee
+     to send the taker fee;
+   - a token on the receiving side: the fee to spend the counterparty's
+     payment.
+2. *Order.* The paying side is checked first, and within it the platform
+   coin before the token. The token's own check follows and compares the
+   token's available balance with the volume, plus the taker fee for a
+   taker; it answers `NotSufficientBalance` naming the token. No gas enters
+   the token's `required`. The receiving side is checked last.
+3. *No sum across sides.* Each side's figure is compared with the available
+   balance on its own. Two sides that both need the platform coin are not
+   added together.
+4. *Token against its own platform coin.* When the other coin of the pair is
+   the platform coin itself, that side's shortage is reported as
+   `NotSufficientBalance` naming the platform coin, because the fee coin and
+   the checked coin are the same.
+5. *Earlier failure at an estimate.* Two figures ask the node for a gas
+   estimate before any balance is compared: the fee to send the taker fee
+   (chapter 57 §57.4), and the approve part of the payment fee when the
+   token allowance is below the volume (chapter 57 R57.5.3b). A node that
+   refuses the estimate makes the method answer `Transport`, HTTP 500,
+   instead of item 1.
+6. *`setprice` with `max`.* The volume is that of R97 item 1, with its
+   platform-coin check, before the figures above are computed.
+
+**R96.** *Swap start and the fee members of the swap status.* At
+`STAGE-START` each side computes its descriptors anew and runs the checks of
+R95 items 1–4, leaving out its own reservation (R53).
+
+- *Failure.* A shortage of the platform coin, or a refused estimate, ends
+  the swap with `StartFailed`. Nothing is sent to the peer. The event's
+  error text is not bound.
+- *Success.* The data of the `Started` event carry the descriptors, each
+  with `coin`, `amount` (a decimal) and `paid_from_trading_vol`:
+  - maker: `maker_payment_trade_fee`, `taker_payment_spend_trade_fee`;
+  - taker: `fee_to_send_taker_fee`, `taker_payment_trade_fee`,
+    `maker_payment_spend_trade_fee`.
+
+  `my_swap_status` and `my_recent_swaps` show them as part of the event. For
+  a token leg they name the platform coin with `false`, as in R93.
+- *Quotes, not receipts.* The figures are the estimates made at the start.
+  They are not replaced by the gas the transactions paid, and the payment
+  events carry a transaction and its hash, no fee.
+- *Reservation.* A descriptor naming the platform coin counts toward the
+  platform coin's reserved total (R53–R55), not toward the token's.
+- *Fee-exempt taker.* When the trade carries no DEX fee (chapter 08), the
+  fee to send the taker fee is a zero descriptor that names the taker coin
+  itself, for a token as well.
+
+*Code-quality finding (informative; apparent from the reading, no audit was
+made).* The taker's check requires the fee to send the taker fee and the fee
+to send the payment to name the same coin. For a fee-exempt taker paying
+with a token they do not: the first names the token (R96), the second the
+platform coin (R93). As read, such a swap ends with `StartFailed` on an
+internal error. *Possible remedy:* let the zero descriptor name the fee coin
+of the payment, or skip the comparison when its amount is zero.
+
+**R97.** *`max_maker_vol` and `max_taker_vol` for a token.*
+
+1. *`max_maker_vol`.* The volume is the token's whole available balance.
+   Nothing is taken off it for gas. The fee to send the payment is computed
+   at the maker's upper-bound stage (chapter 57 R57.3.4) and compared with
+   the platform coin's available balance. When that is short the method
+   answers `NotSufficientBaseCoinBalance`, HTTP 400, with the four data
+   members of R95 item 1; it does not answer a zero volume. The fee to
+   spend the counterparty's payment is not reserved; no counterparty coin
+   is known to the method.
+2. *`max_taker_vol`.* The result is the largest volume that, with its DEX
+   fee, fits into the token's whole available balance. **No platform-coin
+   reserve is applied, the platform coin's balance is not read, and there is
+   no error for a short platform coin**: the answer is the same with an
+   empty platform-coin balance. The fee to send the taker fee is not
+   computed for a token. The fee to send the payment is still computed, only
+   to learn its coin, so the allowance read and a possible approve estimate
+   happen and their failure fails the method with the legacy error body,
+   HTTP 500.
+3. *Token balance too small.* The floor is the coin's minimum transaction
+   amount, which is zero for the EVM family (chapter 57 R57.7A.3). Below it,
+   `max_maker_vol` answers `NotSufficientBalance` naming the token. The
+   legacy `max_taker_vol` answers success with a zero `result` when the
+   volume is not above the floor; it turns every insufficient-balance
+   outcome into zero.
+4. *Contrast.* For a platform coin both methods take the gas figures off
+   the volume, because the fee coin is the coin itself.
+
+*Code-quality finding (informative; apparent from the reading).* The two
+methods disagree for a token. `max_maker_vol` refuses when the platform coin
+cannot pay the gas; `max_taker_vol` returns a volume that `buy`, `sell` and
+`trade_preimage` then refuse with `NotSufficientBaseCoinBalance`. *Possible
+remedy:* run the platform-coin check of item 1 in `max_taker_vol` too, with
+the payment fee plus the fee to send the taker fee as the required amount.
+
+**R98.** *Which swap-contract addresses travel.* (Completes R26, R59.)
+
+- *Maker's `Negotiation`.* `maker_coin_swap_contract` and
+  `taker_coin_swap_contract` are, for each coin, the primary swap contract
+  the maker's own coin holds from its activation: 20 bytes for an EVM coin
+  or token, an empty byte string for a coin that has none. The maker never
+  declares its fallback contract.
+- *Taker's `NegotiationReply`.* The two members are the addresses the taker
+  selected by R99. They are not always the taker's own primary contract.
+- *Nowhere else.* No other legacy swap message carries a contract address;
+  the payment messages carry transactions. The order-match messages carry
+  none for an EVM coin ([chapter 59](59-legacy-ordermatch-negotiation.md)
+  R59.4.7), and the watcher message carries none.
+- *Status.* The `Started` data show the node's own primary addresses as
+  `maker_coin_swap_contract_address` and `taker_coin_swap_contract_address`.
+  The `Negotiated` data show the selected ones as
+  `maker_coin_swap_contract_addr` and `taker_coin_swap_contract_addr`. From
+  `Negotiated` on, the selected address is the one every payment, validation,
+  spend and refund of that coin uses.
+
+**R99.** *What an EVM coin does with the peer's address.* (Completes R11
+check 4, R24 and R34 conditions 4 and 5.) The coin holds one primary swap
+contract and optionally one fallback contract (chapter 35). For the value
+the peer declared for that coin:
+
+| Declared value | Outcome |
+|---|---|
+| 20 bytes equal to the primary contract | accepted; the primary is selected |
+| 20 bytes equal to the fallback contract | accepted; the fallback is selected |
+| any other 20 bytes | not accepted |
+| a length other than 20 bytes, the empty string included | not accepted |
+| no member at all (shape 1 of R59) | the fallback is selected when one is configured; otherwise not accepted |
+
+- *Maker.* "Not accepted" is the refusal of R34 condition 4 or 5: one
+  negative acknowledgement, `NegotiateFailed`, end. The maker never
+  substitutes an address.
+- *Taker with a fallback configured.* "Not accepted" does not end the swap.
+  The taker selects its own fallback contract, whatever the maker declared,
+  and sends it in its reply. The maker then applies the table: it goes on
+  only when the taker's fallback equals the maker's primary or fallback
+  contract. Otherwise the maker refuses and the taker ends with
+  `NegotiateFailed` at R26 check 7.
+- *Taker without a fallback.* "Not accepted" ends the swap at once with
+  `NegotiateFailed`. The taker sends no reply and no refusal, and the maker
+  ends by R34 condition 1 when its wait runs out.
+- *When.* A difference is settled inside `STAGE-NEGOTIATE` on both sides,
+  before the taker fee. Nothing compares contract addresses at order match,
+  and no later stage refuses for this reason.
+- *Other families.* A UTXO coin accepts every declared value and selects no
+  address.
+
+*Not established (R93–R99).*
+
+1. No outcome was run against a reference binary.
+2. Whether a given node refuses a gas estimate for an account that cannot
+   pay the gas (R95 item 5, R97 item 2).
+3. The error texts of `StartFailed` and `NegotiateFailed`, which are
+   deliberately not recorded.
+4. The contract-address rules of the QRC20, Tendermint, Sia and shielded
+   families were not read for this section.
+5. The second protocol version and the watcher's own checks are outside
+   this section.
+6. Whether this repository's code already differs from R93–R99 was not
+   surveyed.
+
+**T39.** *Reference characterization: fee descriptors (R93, R94, R96).* With
+a token and its platform coin active and funded, `trade_preimage` for `sell`
+with the token as `base`: `base_coin_fee.coin` and
+`fee_to_send_taker_fee.coin` are the platform ticker, `taker_fee.coin` is
+the token ticker, every `paid_from_trading_vol` is `false`, and `total_fees`
+has one entry for each of the two tickers. A swap started from the same pair
+shows the platform ticker and `false` in `taker_payment_trade_fee` and
+`fee_to_send_taker_fee` of its `Started` event.
+
+**T40.** *Reference characterization: short platform coin (R95, R97).* With
+the token funded and the platform coin's balance below the gas figure, and a
+node that answers the gas estimates: `trade_preimage` for `setprice` with the
+token as `base` answers `NotSufficientBaseCoinBalance`, HTTP 400, whose
+`coin` is the platform ticker and which carries `available`, `required` and
+`locked_by_swaps`; `max_maker_vol` for the token answers the same type;
+`max_taker_vol` for the token answers a non-zero `result`.
+
+**T41.** *Reference characterization: contract addresses (R98, R99).* A
+maker and a taker whose EVM coin has different primary contracts and no
+fallback: the taker ends with `NegotiateFailed` without sending a reply, and
+the maker ends with `NegotiateFailed` after its wait. With the taker's
+fallback equal to the maker's primary contract the swap passes negotiation,
+and both `Negotiated` events show the maker's primary address for that coin.
+With a taker fallback the maker does not know, the taker ends with
+`NegotiateFailed` after the maker's negative acknowledgement.
+
+## 51.6G Bound Agreement of the Chain Reads a Swap Step Rests On
+
+> **Status (Reloaded-original; maintainer decisions of 2026-11-22).** This
+> section records no claim about the reference implementation. It is an
+> operator's choice of trust: it governs only which chain answers a node acts
+> on, and it has no compatibility effect, since no message and no transaction a
+> peer validates changes. It edits no sentence of this chapter.
+
+**R100.** *The chain reads behind a refund or a claim must agree.* Before a
+swap takes a refund step, or a step that uses the swap's secret, the chain
+reads that step rests on and that the node cannot prove for itself MUST agree
+between two nodes of the coin's node pool. These are the counterparty's payment
+state, whether a payment is claimed, refunded or not spent before a refund, and
+the chain time of the refund gate. A secret read from a claim proves itself
+when its hash equals the swap's secret hash (R71); it is used on one node's
+answer.
+
+1. *Agreement.* Two answers agree when each of them on its own satisfies the
+   step's condition: both show the counterparty's payment in the same state;
+   both show the payment as claimed, both as refunded, or both as not spent;
+   both chain times are at or past the lock of the refund gate.
+2. *A node the operator trusts.* An operator MAY instead name one node to trust
+   through the optional activation field `swap_evidence_node`. The field holds
+   one node address, which MUST also be in the coin's node list. With the field
+   set, that node's answer alone is taken.
+3. *Undetermined.* When the nodes disagree, or fewer than two answer (with the
+   field set: when the named node does not answer; no other node and no single
+   other answer is taken in its place), the read is undetermined. The step
+   waits, and it MUST NOT refund or claim on an undetermined read. A claim that
+   rests only on a secret proven by its hash (the last sentence of R100's head)
+   needs no agreeing read, and an undetermined read does not hold it back.
+4. *Admission.* A coin whose node list has fewer than two nodes and which has
+   no `swap_evidence_node` does not start a swap: an order with it is refused
+   at placement and at the swap start, with a reason that names
+   `swap_evidence_node`.
+5. *Scope.* R100 applies to every coin family.
+6. *The operator's own daemon.* A coin activated in native mode reads its chain
+   through the operator's own full-node daemon (native RPC); that daemon counts
+   as the node the operator trusts (item 2), no `swap_evidence_node` is needed,
+   and item 4 does not refuse the coin.
+7. *Two nodes are two hosts.* The two nodes of R100 are two distinct hosts.
+   Entries of the coin's node list that name the same host (for example its TCP
+   and its SSL port) are one node. Whether two entries name the same host is
+   judged by the host part of each address as written, compared without regard
+   to letter case and without name resolution, so two names of one machine
+   count as two nodes. Hosts run by the same operator count as two nodes, and
+   no warning is given for them.
+8. *No outvoting.* Each attempt of a read takes its own pair of answers. When
+   the two disagree, the attempt is undetermined (item 3), and a later attempt
+   needs a new pair that agrees; answers of different attempts are not
+   combined, and a disagreement is not outvoted by further answers.
+9. *Swaps already running.* A swap that is running when its coin stops meeting
+   item 4 follows R100 as well: its reads are undetermined and wait (item 3),
+   and the node logs how to fix it, by adding a second node to the coin's node
+   list or by setting `swap_evidence_node`.
+
+> *Status note (2026-11-23, Reloaded-original; maintainer decision of
+> 2026-11-23).* Item 9 has a bound. A running swap whose refund reads stay
+> undetermined waits at most until its refund deadline, the lock time of its
+> own payment plus 3700 seconds, for the maker (R18) and for the taker (the
+> deadline table of §51.5). Then it ends with its refund-failed event
+> (`MakerPaymentRefundFailed` or `TakerPaymentRefundFailed`), whose text names
+> the fix: add a node on a second host to the coin's node list, or set
+> `swap_evidence_node`, and then run `recover_funds_of_swap`. No sentence of
+> R100 is changed.
+
+> *Status note (2026-11-23, a second one, Reloaded-original; maintainer
+> decision of 2026-11-23).* The bound of the note above is refined; that note
+> stays as written. A refund step of the maker or the taker whose reads stay
+> undetermined waits until the later of two moments: the lock time of its own
+> payment plus 3700 seconds, and 3700 seconds after the moment at which the
+> refund step, in its current run, first could act. The refund step first could
+> act when its refundability check first answered that the refund can be sent,
+> or when a look or a refundability check of the step first gave an
+> undetermined answer at or after the lock time; while that moment has not
+> come, the step does not end. That moment is not stored, so a restart starts a
+> new wait of 3700 seconds. A chain whose refundability check follows the
+> median time past can open the refund up to about an hour after the lock time,
+> and the later of the two moments keeps a full wait for it. Then the step ends
+> with its refund-failed event, whose text names the kind of failure; only when
+> the read is undetermined under R100 does it name the fix of the note above (a
+> node on a second host, or `swap_evidence_node`, then
+> `recover_funds_of_swap`). No sentence of R100 is changed.
+
+**T42.** *Agreement of the reads (R100).* Over two scripted nodes: answers that
+agree by item 1 let the refund step and the step that uses the secret go on
+(including two chain times that differ but are both past the lock); answers
+that differ, and a single answering node, leave the step waiting with no refund
+and no claim; a secret whose hash matches is used on one node's answer, and one
+whose hash does not is not used; with `swap_evidence_node` naming one of the
+nodes, that node's answer alone is taken, and when it does not answer the step
+waits; a `swap_evidence_node` outside the coin's node list is not accepted; a
+coin with one node and no `swap_evidence_node` is refused at order placement
+and at the swap start.
+
+**T43.** *Refinements of R100 (items 6 to 9).* A coin read through the
+operator's own daemon starts swaps and takes that daemon's answer alone; a node
+list whose two entries name one host (TCP and SSL) counts as one node and is
+refused by item 4; two hosts of one operator count as two nodes, with no
+warning; after a disagreement, one further agreeing answer does not decide, and
+a new agreeing pair does; a running swap whose coin loses its second node waits
+and logs the two ways to fix it.
+
+*Status note (2026-11-23, clean side; the maintainer's decisions of 2026-11-22
+and 2026-11-23 and decisions within the lane). How the code applies R100.* It
+changes no sentence above.
+
+1. *Nodes.* Nodes are counted as item 7 defines them; two schemes of one host
+   (for example `https` and `wss`) also name one node.
+2. *The field.* `swap_evidence_node` matches a list entry with the same host;
+   ports are compared only when both have one, and the default port of a scheme
+   counts as written. The activation error `SwapEvidenceNodeNotInList` names the
+   ticker and the node as host and port only, never a scheme, path, query or
+   credential.
+3. *Per family.* UTXO, BCH and QTUM over Electrum count the configured servers.
+   In native mode the daemon is trusted as item 6 says; a field equal to the
+   daemon's address is accepted, any other value refused. A QRC20 token takes
+   its platform's policy, and the field is part of the shared QTUM client's key.
+   An SLP token takes its platform's policy, but has too few nodes while its
+   `bchd_urls` hold fewer than two hosts. EVM counts the nodes that passed the
+   activation probe; the field may name a configured node that failed it, which
+   is then a trusted node that does not answer. ZHTLC counts
+   `light_wallet_d_servers`, and the field must be one of them. Sia has one node
+   and starts swaps only with the field naming it. Tendermint counts its RPC
+   nodes. A token of a platform takes the platform's policy.
+4. *Adoption.* Each family switches to R100 through one table in the code once
+   its reads ask two nodes; until then its coins keep today's reads and are not
+   refused at admission. The table marks a family whose swaps are switched off
+   in a release; R100 binds the families that swap. A release-gate test fails
+   while a family that swaps has not switched, and a test in every build fails
+   when a family's swaps are switched on while the table still marks them off. A
+   release is not tagged before the gate passes.
+5. *Asking two nodes.* Reads are asked as item 8 says: an attempt asks nodes of
+   distinct hosts, in the order of preference the family's node list gives,
+   until two have answered. Each node is read at its own tip, never at a height
+   both share. Two different answers are a disagreement, also when the tips lie
+   far apart. Two equal answers whose tips lie further apart than the read
+   allows (a height or a time) leave the read undetermined. An answer that
+   proves itself, as R100's head says of a secret, is taken alone from any node,
+   also when too few nodes answered or the tips lie too far apart.
+6. *Reporting.* An undetermined read is reported with its reason and what each
+   node answered, each node named by host and port only. The swap step
+   recognizes it by one marker in that text, wherever the text is wrapped.
+
+*Status note (2026-11-24, clean side; Reloaded-original; maintainer decision of
+2026-11-24). A coin listed with one host.* It changes no sentence above.
+
+1. *The switch.* The top-level setting `swap_evidence_allow_single_host`, a
+   boolean that is `true` when absent, relaxes item 4 for a coin with no
+   `swap_evidence_node` whose node list, as configured, names exactly one host
+   by item 7. That host is the node the operator trusts, exactly as if
+   `swap_evidence_node` named it (item 2), and item 4 does not refuse the coin.
+2. *The list as configured.* Whether a list names one host is judged by the list
+   the coin was activated with, never by the hosts that answer: a coin listed
+   with two or more hosts stays under items 1 to 4 while one of them does not
+   answer, and a coin whose one host does not answer has a trusted node that
+   does not answer (item 3).
+3. *Unchanged.* A coin with `swap_evidence_node`, a coin read through the
+   operator's own daemon (item 6) and a coin with an empty list are unchanged.
+   With the setting `false`, item 4 applies as written.
+4. *Visibility.* The activation answer of a relaxed coin carries
+   `swap_evidence_single_host` with the value `true`, and the node logs one
+   warning that names the coin and no node. Reads log nothing more for it.
+5. *SLP tokens.* The setting covers the bchd servers of an SLP token's platform
+   too: with it `true`, a platform whose `bchd_urls` name exactly one host
+   trusts that host for the token's reads, and the token takes its platform's
+   policy instead of having too few nodes; two or more bchd hosts stay under
+   items 1 to 4. The platform's activation answer carries
+   `swap_evidence_single_bchd_host` with the value `true`, and the node logs one
+   warning that names the platform and no host.
+
+*Status note (2026-11-26, clean side; Reloaded-original; maintainer decision of
+2026-11-25). A readiness check before a swap starts.* It changes no sentence
+above and adds no condition to R100: what R100 requires of a step is unchanged.
+The check only keeps a swap from starting whose reads could not be agreed at
+that moment.
+
+1. *Ready.* A coin is ready when its reads can be agreed now: under items 1 and
+   7, at least two distinct hosts of its list have answered a request within the
+   last 60 seconds; with a trusted node (item 2, or a coin listed with one host
+   by the status note of 2026-11-24), that node has; a coin read through the
+   operator's own daemon (item 6) is ready while the daemon answers. A host not
+   heard from within that time is asked once, with a 3-second limit and at most
+   once a minute, and only when the hosts heard from are not enough. A family
+   that has not adopted R100 is always ready.
+2. *Maker.* A maker answers a taker's request only when both coins of the pair
+   are ready; otherwise it sends nothing, so no message changes. While a coin is
+   not ready, the maker's orders with it stay saved but are not announced, and
+   they are announced again when it is ready. A new order on such a coin is
+   accepted and starts paused. One log line names each change of a coin, with
+   the ticker and the kind, and no host.
+3. *Taker.* A taker refuses `buy` and `sell` when a coin of the pair is not
+   ready, and a taker swap checks both coins again before it pays the taker fee;
+   when either is not ready, the swap ends before the fee is sent.
+4. *After the start.* A host that stops answering after the start is handled by
+   items 3 and 9 as before.
+
+*Status note (2026-11-27, clean side; Reloaded-original; maintainer decision of
+2026-11-27). Retries of the readiness check.* It changes no sentence above and
+adds no condition to R100. It replaces only the single question of item 1 of the
+status note of 2026-11-26 with the following.
+
+1. *Attempts.* A host not heard from is asked up to three times in a row, each
+   attempt with a 5-second limit and about 2 seconds apart; an answer ends the
+   series. A host counts as not answering only after the last attempt has
+   failed, and from then on until it answers again: it is asked again a minute
+   after the end of each series, and a new series does not count it as
+   answering while its attempts are pending.
+2. *A question still open.* A check that finds a question to a host still open
+   waits for its answer, up to its limit, and does not count the host as not
+   answering meanwhile.
+3. *Swap start.* For a swap start (a maker answering a taker's request, a
+   taker's `buy` or `sell`, the check before the taker fee) a host whose last
+   attempt failed does not count as answering while further attempts are
+   pending, so such a start is still declined at once.
+4. *Maker's orders.* A maker's orders with a coin are paused only once a host
+   the coin needs has failed every attempt; one failed attempt followed by an
+   answer pauses nothing.
+5. *Host lines.* The node logs one line per host that does not answer, naming
+   the host as `host[:port]` only (no scheme, path or query) and the platform,
+   with the number of coins affected, for example one line for an EVM node that
+   serves several tokens. It logs the line when the host first fails, again when
+   the set of silent hosts of the platform changes, and otherwise at most once
+   an hour per host; one line marks a host that answers again. The operator's
+   own daemon is named as such. The lines of each coin's pause and resume are
+   unchanged.
+6. *Settings.* The number of attempts, the limit of one attempt and the
+   interval of the host lines are top-level settings of the node, with the
+   defaults 3, 5 seconds and one hour.
+
+*Status note (2026-11-28, clean side; Reloaded-original; maintainer decision of
+2026-11-28). The answer tells when a new order starts paused.* It changes no
+sentence above and adds no condition to R100. A new maker order that starts
+paused under item 2 of the status note of 2026-11-26 is still accepted and
+saved. The answer to `setprice`, in the legacy and the versioned form, then
+carries two more members next to the order's own: `paused` with the value
+`true`, and `paused_reason`, the text of each coin that is not ready
+("<ticker>: swap evidence not available (<kind>)"), base first, joined by
+"; ". The answers to `my_orders` and `order_status` carry `paused` with the
+value `true` for an own maker order whose pair is paused at that moment, read
+from the node's record without asking any host. When an order is not paused,
+none of these members is present, so the answer is the same as before. The
+answer to `update_maker_order` is unchanged. No member names a host. The node
+also logs one warning per new order that starts paused:
+"<base>/<rel>: new maker order <uuid> is saved but paused, not announced until
+its coins are ready (<reason>)", with the same reason text.
+
+> **Status note (2026-11-27, Reloaded-original, clean side; maintainer
+> decision of 2026-11-27).** The confirmation wait of an EVM coin under
+> the agreed-reads policy is agreed by two nodes for every caller. The
+> confirmation waits of the legacy swap path (the maker and taker payment
+> confirmations and the confirmation of a found spend) are therefore
+> agreed as well, as the confirmation wait of a UTXO coin already is. The
+> confirmation read is shared by the legacy and the v2 swap path. No
+> sentence of R100 is changed.
 
 ## 51.7 Bound Message Contract
 
@@ -1357,6 +2462,25 @@ else. Its complete contract:
 > negotiation event as well; because the record is unsigned and consumed
 > only by statistics stores, the extension breaks no peer, but it should
 > be adopted as a documented Reloaded-original divergence, not silently.
+
+*Status note (2026-11-28, clean side; Reloaded-original; maintainer decision of
+2026-11-28). The published report names no node in an error text.* It changes
+no sentence above. It is a documented Reloaded-original divergence from item 2
+("nothing else is removed") and from item 3 ("no other event and no other field
+is touched") of R50A. Besides the redaction of item 3, the copy of the record
+that a Reloaded node makes for the report is changed in one more way: in the
+error text of every event that carries one, each name of a node is replaced by
+the word `<node>`. A name of a node is a URL, an IPv4 address, an IPv6 address
+in brackets, a dotted host name, or a name followed by a port. The text of an
+undetermined swap read (R100) keeps its marker and the kind of the reason, and
+the part that lists the nodes is dropped. The coin tickers, the source
+positions that an error text carries and the rest of the text are kept. A
+dotted word that is not a host name, such as the name of a method, is replaced
+as well. The event types, their names, their order and every other member are
+unchanged, so a receiver decodes and stores the report as before (R49). The
+same copy is the one stored in the node's own statistics store (item 2). The
+node's own saved swap record, its log and the answers about its own swaps
+(`my_swap_status`, `my_recent_swaps`) are not changed and still name the node.
 
 **R50B.** *The transaction-helper topic (2026-10-30, Decision BB; the
 publisher side is parity, the receiver side a Reloaded correction of a
@@ -1637,6 +2761,15 @@ on Cosmos-family software configured for secp256k1) uses the field
 directly with no padding, and its validator MUST reject any input that
 is not a well-formed secp256k1 point.
 
+> *Status note added 2026-11-17 (Reloaded-original, clean side; the cleared text
+> above is unchanged; no forbidden-class input).* The Sia key this rule pads is
+> the ed25519 key of the single Sia address. Under a global-HD login that key is
+> derived at the fixed single-address path by default; when the Sia activation
+> request carries `priv_key_policy: IguanaPrivKey`, it is built from the
+> internal key's secret bytes instead, as under an iguana login, and the HTLC
+> key follows it (padded as above). See chapter 05 R46, status note of
+> 2026-11-17.
+
 **R65.** *Secret-hash field width is shape-dependent.* The `secret_hash`
 field MUST be a fixed-width 20-byte value in shape 1 and a
 variable-length byte sequence in shapes 2 and 3. This asymmetry is
@@ -1691,6 +2824,26 @@ requires the 32-byte alternate: the legacy V1 path selects the wider
 algorithm per R71/R72 and proceeds like any other pairing, including
 pairings where the *other* side is a coin family that has no native
 32-byte hash-lock of its own.
+
+> **Status note (2026-11-22, Reloaded-original, clean side; maintainer
+> decision of 2026-11-08).** TRON (a TRX coin and a TRC20 token) joins
+> the forcing families of this rule, as
+> [Chapter 21](21-tron-integration.md) R21.B6 requires: the Tron-VM V1
+> swap contract chosen there (chapter 21 D21.B2) locks with SHA-256 over
+> 32 bytes. `select_secret_hash_algo` has the arm: a TRX or TRC20 coin on
+> either side of the pair selects the 32-byte alternate. An ETH or ERC20
+> coin is not in the family and keeps the 20-byte default, unless the
+> other side of its pair forces the alternate. No TRON swap runs until
+> the TRON swap switch is on (chapter 21, the status note at R21.B3), so
+> the arm changes no swap that can run today. A saved swap keeps the
+> secret hash it was started with: the selection is evaluated once, by
+> the maker at the start of a new swap, and the result is saved with the
+> swap. The TRON payment path that carries the 32-byte value unnarrowed
+> (R72A) is not built yet; it comes with the TRON swap operations. The
+> remark that "the TRON V1 path has no secret hash", at the end of the
+> note of 2026-11-08 on the EVM leg further below, describes the tree
+> before this note; the TRON payment path will carry the 32-byte value
+> as R72A requires. The cleared text above is unchanged.
 
 **R72A.** *Every leg consumes the one shared value; each coin family's
 own construction decides how.* R71's `secret_hash` is computed once per
@@ -2295,6 +3448,99 @@ that the test controls:
    shorter step), the total sleep and the refund decision are those of the
    unchanged wait, and the warning is written once the stall reaches 60 minutes.
 
+**T34.** *The refund chain's look asks every Electrum server (R31a, status
+note of 2026-11-21).* With a taker swap in its refund chain and an
+Electrum-backed taker coin whose spread search fails, or finds nothing,
+while another server of the coin's rank holds the maker's spend of the taker
+payment:
+
+1. the look on entry emits `TakerPaymentSpent` with the extracted secret
+   and continues at `STAGE-SPEND-MAKER-PAYMENT`; no refund is built;
+2. the same outcome follows from the look after a refund rejected for a
+   terminal reason, and the rejected refund is not published;
+3. a refund of the taker payment found on another server emits
+   `TakerPaymentRefunded` with that transaction and ends the chain;
+4. when every server fails, does not answer within the shared bound, or
+   finds nothing, the chain continues as R31 states;
+5. a taker coin that is not Electrum-backed makes its single search only.
+
+*(Added 2026-11-21 with the status note under R31a.)*
+
+**T35.** *A restart before the outcome of the claim is saved (R82, status
+note of 2026-11-21).* With a maker swap restored from a saved log that ends at
+`TakerPaymentValidatedAndConfirmed`, the taker payment known:
+
+1. the restored swap resumes at `STAGE-SPEND-TAKER-PAYMENT`;
+2. the claim is sent again and the send fails (the claim sent before the
+   restart is already on the chain): `TakerPaymentSpendFailed` is recorded, the
+   refund stage searches the taker payment, finds the maker's confirmed claim,
+   records `TakerPaymentSpent` and `TakerPaymentSpendConfirmed` and finishes
+   without building a refund;
+3. the same log after four fifths of the lock duration have passed:
+   `TakerPaymentSpendFailed` is recorded without a send, and the outcome is as
+   in item 2;
+4. the same log with nothing found by the search: the refund is built once the
+   maker payment's refund time has passed.
+
+A second send that is accepted records `TakerPaymentSpent`, and the wait for
+the claim's confirmation decides as before; T35 has no item for it.
+
+*(Added 2026-11-21 with the status note under R82.)*
+
+**T36.** *Reference characterization: where the secret is read and whether
+it is compared (R85, R86, R89 item 6, R90 item 4, R91).* These items
+describe the reference; they are not acceptance tests for a Reloaded check
+that is stricter. Given a spending transaction and the swap's secret hash:
+
+1. ETH/ERC20: a transaction whose call input is a `receiverSpend` call
+   yields the third argument, whether or not it hashes to the secret hash; a
+   transaction with any other call input yields an error, whatever its logs
+   hold;
+2. QRC20: a transaction with two `receiverSpend` outputs, of which only the
+   second hashes to the secret hash, yields the second secret; with none
+   that hashes, an error;
+3. UTXO and SLP: a transaction whose matching 32-byte push stands in an
+   input other than the first, or at a position other than the second
+   element, yields that push; a transaction whose 32-byte pushes do not hash
+   to the secret hash yields an error;
+4. Tendermint: a transaction whose first message is a claim yields its
+   secret, whether or not it hashes to the secret hash; a transaction whose
+   claim is the second message yields an error.
+
+**T37.** *Reference characterization: how a spend or a refund is found and
+classified (R87, R89 items 1–5, R90 items 1–3).*
+
+1. ETH/ERC20: a `ReceiverSpent` log of the swap contract whose data begins
+   with the swap id gives *spent* with the transaction the log names; a
+   `SenderRefunded` log likewise gives *refunded*; with both in one window,
+   *spent*; the receipt of the named transaction is not requested;
+2. ETH/ERC20: the wait returns for a `ReceiverSpent` log only and keeps
+   waiting through a `SenderRefunded` log until its deadline;
+3. QRC20: a payment transaction without a confirmation, or whose
+   `erc20Payment` receipt has an `excepted` value other than none, gives an
+   error; a spend candidate is taken from a receipt that holds the event log
+   and is matched by a `receiverSpend` call in any output of the same
+   transaction; the candidate's `excepted` value is not read;
+4. UTXO and SLP: a spending transaction whose second input spends the swap
+   output is classified by that input's signature script (empty push as
+   third element: *spent*; the number one as second element: *refunded*;
+   neither: an error), whatever the first input holds; the swap output is
+   output 0, and output 1 for an SLP token.
+
+**T38.** *Reference characterization: refund eligibility (R88).* With a lock
+time `L`:
+
+1. ETH/ERC20, QRC20, SLP and Tendermint: at local time `L` the answer is to
+   wait one second; at `L + 1` the answer is *refundable*; no request to the
+   chain is made for the answer;
+2. a standard UTXO coin, BCH and the QTUM base coin (not KMD): at local time
+   `L − 5000` the answer is to wait 3600 seconds without a request to the
+   chain; at local time `L + 10` with a median time past of `L` the answer is
+   to wait one second; with a median time past of `L + 1` the answer is
+   *refundable*.
+
+*(T36–T38 added 2026-11-22 with §51.6E; gate status as §51.6E states.)*
+
 ## 51.13 Deferred Work
 
 **D1.** *Migration of the legacy machines onto the chapter-14 runtime.*
@@ -2546,6 +3792,51 @@ reference rows alike.
   taker refund chain and recovery code and from R30, R31 and R32 of this
   chapter; no reference input was consulted, the rule makes no parity
   claim, and no Dirty Gate pass is needed.)
+  (Addition of 2026-11-21: the status note under R31a and T34 are a
+  Reloaded addition written in a clean session from the maintainer's
+  decision of 2026-11-21, a field report, this project's own reads of public
+  LCC and RVN Electrum servers and this workspace's own refund chain and
+  Electrum client code; no reference input was consulted, the note makes no
+  parity claim, and no Dirty Gate pass is needed.)
+  (Addition of 2026-11-22: the status note after the 2026-11-21 note under
+  R31a is a Reloaded addition written in a clean session from the
+  maintainer's decision of 2026-11-22 and this workspace's own UTXO spend
+  search; no reference input was consulted, the note makes no parity claim,
+  and no Dirty Gate pass is needed.)
+  (Addition of 2026-11-22, a second one: the status note before R31 that
+  follows the round-0.5.0-23 note, and the pointer after the 2026-11-22 note
+  under R31a, are a Reloaded addition written in a clean session from the
+  maintainer's decision of 2026-11-22, the cleared §51.6E and this
+  workspace's own secret extraction code; no other reference input was
+  consulted, the note makes no parity claim, and no Dirty Gate pass is
+  needed.)
+  (Addition of 2026-11-22, a third one: the status note after §51.6E R92 is
+  a Reloaded addition written in a clean session from the maintainer's
+  decision of 2026-11-22, the cleared §51.6E and this workspace's own refund
+  gate code; no other reference input was consulted, the note makes no
+  parity claim, and no Dirty Gate pass is needed.)
+  (Addition of 2026-11-22, a fourth one: the status note after §51.6E R92
+  on the QRC20 search is a Reloaded addition written in a clean session from
+  the maintainer's decision of 2026-11-22, the cleared §51.6E and this
+  workspace's own QRC20 search code; no other reference input was consulted,
+  the note makes no parity claim, and no Dirty Gate pass is needed.)
+  (Addition of 2026-11-23: the status note after the 2026-11-22 pointer
+  under R31a is a Reloaded addition written in a clean session from the
+  maintainer's decisions of 2026-11-22 and 2026-11-23, §51.6G and this
+  workspace's own refund chain code; no reference input was consulted, the
+  note makes no parity claim, and no Dirty Gate pass is needed.)
+  (Addition of 2026-11-23, a second one: the status notes after the
+  description of `STAGE-VALIDATE-TAKER-PAYMENT`, after R28 and at the end
+  of §51.6C are a Reloaded addition written in a clean session from the
+  maintainer's decisions of 2026-11-22 and 2026-11-23, §51.6G and this
+  workspace's own swap engine code; no reference input was consulted, the
+  notes make no parity claim, and no Dirty Gate pass is needed.)
+  (Addition of 2026-11-21, a second one: the status notes under R82 and
+  R83 and T35 are a Reloaded addition written in a clean session from the
+  maintainer's decision of 2026-11-21, an issue report, and this workspace's
+  own maker run loop, resume map and recovery code; no reference input was
+  consulted, the notes make no parity claim, and no Dirty Gate pass is
+  needed.)
   (Addition of 2026-10-30: R50B, T30 and D6 are a Reloaded addition
   written in a clean session from this workspace's own transaction-helper
   sender and receiver and from R43 of this chapter, prompted by a Reloaded
@@ -2651,3 +3942,154 @@ reference rows alike.
   *Dirty Gate clearance (chapter 01 T1, R40).* PASS on 2026-11-07, measure
   0.00, no findings; the pointer was judged with its target, whose clearance
   is recorded in chapter 09's provenance footer of the same date.
+- *Pointer added 2026-11-22 -- the note under R5 naming chapter 44 §44.9A.*
+  Written by the KDF Spec Reader in round 0.5.0-24. It carries no reference
+  content of its own beyond naming what its target binds; the reference
+  facts are in chapter 44 §44.9A, whose provenance footer records the rows
+  read. **KDF Dirty Gate: PASS on 2026-11-22, measure 0.00, no findings**, as
+  recorded for §44.9A in chapter 44's provenance footer.
+- *Scoped addition (2026-11-22), KDF Spec Reader, round 0.5.0-23 -- §51.6E
+  (R85–R92, the observation under R85, the note under R87, the three
+  code-quality findings) and T36–T38.* Forbidden-class input was taken
+  through the two-team procedure of chapter 01 §1.4A, from the rows
+  `v2.6.0-beta` and `v3.0.0-beta` of chapter 02 §2.15A; the comparison in R90
+  item 5 rests on the row *baseline anchor (R1)*. The facts taken are, for
+  the ETH/ERC20, QRC20, UTXO, SLP and Tendermint families of the legacy
+  swap: where the secret is read in a spending transaction and whether it is
+  compared with the secret hash; by which chain data a spend or a refund of
+  a payment is found and classified, and what is not checked while doing so;
+  and on which clock, with which margin, a payment counts as refundable. The
+  method and event names used are those of the public swap contract's ABI,
+  the public JSON-RPC and Electrum method names, and the public transaction
+  search key of the HTLC module. No private identifier, function body,
+  helper decomposition, log or error literal was reproduced. The proposed
+  fixes in the findings are the author's own. **KDF Dirty Gate: PASS on
+  2026-11-22, measure 0.03, no findings** (chapter 01 R40; the attestation
+  closes this item).
+  *Dirty Gate clearance (chapter 01 T1, R40):* PASS, 2026-11-22, measure 0.03,
+  no findings, in a single pass; the chapter 02 §2.15A rows were verified
+  (`v2.6.0-beta`, `v3.0.0-beta` and the baseline anchor (R1)). *Extent:* the
+  legacy-swap operations of the coin families -- the spend wait, the spend and
+  refund search, the secret extraction and the refund-eligibility answer --
+  for ETH/ERC20, QRC20, the standard UTXO family, BCH, the QTUM base coin, SLP
+  and Tendermint, and the taker's use of the extraction; the row `v3.0.0-beta`
+  read in full (nine source files), the row `v2.6.0-beta` in part (the
+  differences of the EVM family) and the baseline anchor in part (the UTXO
+  extraction and classification), with a mechanical pass over 275, 263 and 105
+  files of these three rows respectively; not read: KMD, Sia, the shielded
+  coins, the watcher, the version-two swap and the TRON virtual machine; on
+  the candidate side, the 413 added lines. *Method:* reading plus a per-token
+  forced-versus-free test and a five-word sequence comparison; the
+  repository's clean-room gate tool was not applicable because the additions
+  embed no code blocks. *Measure:* 0.03, on the discretionary-expression
+  basis.
+- *Clean-side addition of 2026-11-22 (PR #480):* the Reloaded status note
+  under R5 on a runner that lost its lock. It is Reloaded-original, rests only
+  on this repository's own lock and kick-start code and the cleared text of
+  R5 to R7 and chapter 44 §44.9A, and changes no sentence of the chapter.
+- *Clean-side addition of 2026-11-22 (PR #489):* the Reloaded status note
+  after R29 on a swap resumed at its payment stage. It is Reloaded-original,
+  rests only on this repository's own swap code and the cleared text of R7,
+  R17 and R29, and changes no sentence of the chapter.
+- *Scoped addition (2026-11-22), KDF Spec Reader, round 0.5.0-27 -- §51.6F
+  (R93–R99, the two code-quality findings, T39–T41) and the status note
+  after R24.* Forbidden-class input was taken through the two-team procedure
+  of chapter 01 §1.4A, from the rows `v2.6.0-beta` and `v3.0.0-beta` of
+  chapter 02 §2.15A; no untabled state was read. The facts taken are, for a
+  legacy swap with an ERC20 token of the EVM family: which coin each fee
+  figure names and the value of its trading-volume flag; the answer of
+  `trade_preimage`, of the swap start and of the two maximum-volume methods
+  when the platform coin cannot pay the gas; which swap-contract addresses
+  the negotiation messages and the swap status carry; and how a declared
+  address is accepted, replaced by the fallback contract or refused. The
+  names used are those of the public RPC methods, their answer and error
+  members, the swap status members and the negotiation message members. No
+  private identifier, function body, helper decomposition, log or error
+  literal was reproduced. The proposed remedies in the findings are the
+  author's own. No cleared sentence was edited. **KDF Dirty Gate: PASS on
+  2026-11-22, measure 0.03, no findings** (chapter 01 R40; the attestation
+  closes this item).
+  *Dirty Gate clearance (chapter 01 T1, R40):* PASS, 2026-11-22, measure 0.03,
+  no findings; the chapter 02 §2.15A rows `v2.6.0-beta` and `v3.0.0-beta` are
+  tabled. *Extent:* the legacy swap subsystem as §51.6F scopes it for an ERC20
+  token leg of the EVM family: the `trade_preimage` and swap-start fee
+  descriptors, the swap balance checks including the platform coin, both
+  maximum-volume calculations, the EVM swap-contract address acceptance rule,
+  and the maker and taker start and negotiation stages with their event data,
+  compared at both release rows; four source files read, the address rule and
+  the taker side at one row each and the rest at `v3.0.0-beta`, with the
+  differences between the rows checked by their size only; QRC20, Tendermint,
+  Sia, the shielded coins, the watcher and the second protocol version are out
+  of scope. *Method:* reading all 304 added lines and the reference material,
+  a forced-versus-free test of every backticked token (53, all public or
+  serialized surface), and a check of the shape of the difference against the
+  base; the repository's clean-room gate tool was not applicable because the
+  additions embed no code blocks. *Measure:* 0.03, on the
+  discretionary-expression basis.
+- *Clean-side addition of 2026-11-22:* §51.6G (R100, T42), the agreement of
+  the chain reads a refund or a claim rests on, with the optional activation
+  field `swap_evidence_node`. It is Reloaded-original, records only the
+  maintainer's decisions of 2026-11-22, takes no reference input and no
+  forbidden-class input, and changes no sentence of the chapter.
+- *Clean-side addition of 2026-11-22:* the status note after R72 on TRON
+  as a forcing family. It is Reloaded-original, rests only on the cleared
+  text of R71, R72 and R72A, of chapter 21 §21.11B.2, R21.B3 and R21.B6, the
+  maintainer's decision of 2026-11-08 on chapter 21 D21.B2 and D21.B4, and
+  this repository's own swap code, and changes no sentence of the chapter.
+- *Clean-side addition of 2026-11-22, a third one:* R100 items 6 to 9 and
+  T43, the maintainer's refinements of 2026-11-22 (the operator's own daemon,
+  two hosts, no outvoting, swaps already running). Reloaded-original; no
+  reference input and no forbidden-class input; no sentence of the chapter is
+  changed.
+- *Clean-side addition of 2026-11-23:* the status note after R100 item 9 on
+  the bound of a waiting running swap (its refund deadline, then the
+  refund-failed event naming the fix). Reloaded-original; it records the
+  maintainer's decision of 2026-11-23, takes no reference input and no
+  forbidden-class input, and changes no sentence of the chapter.
+- *Clean-side addition of 2026-11-23 (PR #521):* the status note after T43,
+  how the code of PRs #508 and #519 applies R100: nodes, the field, the policy
+  per family, adoption and the release gate, asking two nodes, and reporting.
+  It records the maintainer's decisions of 2026-11-22 and 2026-11-23 and
+  decisions within the lane, takes no reference input, and changes no sentence
+  of the chapter.
+- *Clean-side addition of 2026-11-23, a second one:* the second status note
+  after R100 item 9, which refines the bound of the first (the later of the
+  payment's lock time plus 3700 seconds and 3700 seconds after the refund step
+  first could act in its current run). Reloaded-original; it records the
+  maintainer's decision of 2026-11-23, takes no reference input and no
+  forbidden-class input, and changes no sentence of the chapter.
+- *Clean-side addition of 2026-11-24 (PR #536):* the status note before §51.7
+  on a coin listed with one host (`swap_evidence_allow_single_host`).
+  Reloaded-original; it records the maintainer's decision of 2026-11-24,
+  takes no reference input and no forbidden-class input, and changes no
+  sentence of the chapter.
+- *Clean-side addition of 2026-11-26 (PR #547):* the status note before §51.7
+  on a readiness check before a swap starts. Reloaded-original; it records the
+  maintainer's decision of 2026-11-25, takes no reference input and no
+  forbidden-class input, and changes no sentence of the chapter.
+- *Clean-side addition of 2026-11-27 (PR #549):* the status note before §51.7
+  on the confirmation wait of an EVM coin under the agreed-reads policy, which
+  is agreed by two nodes for the legacy swap path as well. Reloaded-original;
+  it records the maintainer's decision of 2026-11-27, takes no reference input
+  and no forbidden-class input, and changes no sentence of the chapter.
+- *Clean-side addition of 2026-11-27 (readiness retries):* the status note
+  before §51.7 on the retries of the readiness check and the host lines.
+  Reloaded-original; it records the maintainer's decision of 2026-11-27, takes
+  no reference input and no forbidden-class input, and changes no sentence of
+  the chapter.
+- *Clean-side addition of 2026-11-28:* the status note before §51.7 on the
+  `paused` and `paused_reason` members of the `setprice` answer and the
+  `paused` member of `my_orders` and `order_status`. Reloaded-original; it
+  records the maintainer's decision of 2026-11-28, takes no reference input
+  and no forbidden-class input, and changes no sentence of the chapter.
+- *Clean-side addition of 2026-11-28, a second one:* the status note after R50A
+  on the error texts of the published swap report, which name no node.
+  Reloaded-original; it records the maintainer's decision of 2026-11-28, takes
+  no reference input and no forbidden-class input, and changes no sentence of
+  the chapter.
+- *Clean-side addition of 2026-11-28 (PR #558):* the status note after R29 on
+  the payment stage of an EVM coin when the search for the own payment
+  cannot decide or the send ends with an error that kept the signed
+  transaction. Reloaded-original; it records the maintainer's decision of
+  2026-11-28, takes no reference input and no forbidden-class input, and
+  changes no sentence of the chapter.

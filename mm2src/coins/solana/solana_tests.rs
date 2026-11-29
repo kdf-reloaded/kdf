@@ -1,4 +1,5 @@
 use super::*;
+use crate::solana::rpc_client::TokenAccountsFilter;
 use crate::solana::solana_common_tests::{generate_key_pair_from_iguana_seed, generate_key_pair_from_seed,
                                          solana_coin_for_test, SolanaNet};
 use crate::MarketCoinOps;
@@ -61,7 +62,7 @@ fn solana_prerequisites() {
         println!("{:?}", token_accounts);
         let actual_token_pubkey = Pubkey::from_str(token_accounts[0].pubkey.as_str()).unwrap();
         let amount = block_on(client.get_token_account_balance(&actual_token_pubkey)).unwrap();
-        assert_ne!(amount.ui_amount_string.as_str(), "0");
+        assert_ne!(amount.ui_amount_string.as_deref(), Some("0"));
     }
 }
 
@@ -110,12 +111,13 @@ fn solana_validate_address() {
     let res = sol_coin.validate_address("GMtMFbuVgjDnzsBd3LLBfM4X8RyYcDGCM92tPq2PG6B2");
     assert_eq!(res.is_valid, true);
 
-    // Typo
-    let res = sol_coin.validate_address("Fr8fraJXAe1cFU81mF7NhHTrUzXjZAJkQE1gUQ11riH");
+    // Typo: a character outside the base58 alphabet
+    let res = sol_coin.validate_address("Fr8fraJXAe1cFU81mF7NhHTrUzXjZAJkQE1gUQ11ri0");
     assert_eq!(res.is_valid, false);
 
-    // invalid len
-    let res = sol_coin.validate_address("r8fraJXAe1cFU81mF7NhHTrUzXjZAJkQE1gUQ11riHn");
+    // Not 32 bytes once decoded (CRD ch.40 T40.6B.17: a 32-byte address of 43 characters is valid, so the
+    // length of the text alone no longer decides)
+    let res = sol_coin.validate_address("GMtMFbuVgjDnzsBd3LLBfM4X8RyYcDG");
     assert_eq!(res.is_valid, false);
 }
 
@@ -156,6 +158,10 @@ fn solana_transaction_simulations() {
     let valid_tx_details = block_on(
         sol_coin
             .withdraw(WithdrawRequest {
+                memo: None,
+                expiration_seconds: None,
+                fee_method: None,
+                gasless: None,
                 coin: "SOL".to_string(),
                 from: None,
                 to: sol_coin.my_address.clone(),
@@ -171,7 +177,7 @@ fn solana_transaction_simulations() {
     let expected_spent_by_me = &request_amount + &sol_required;
     assert_eq!(valid_tx_details.spent_by_me, expected_spent_by_me);
     assert_eq!(valid_tx_details.received_by_me, request_amount);
-    assert_eq!(valid_tx_details.total_amount, expected_spent_by_me);
+    assert_eq!(valid_tx_details.total_amount, request_amount);
     assert_eq!(valid_tx_details.my_balance_change, sol_required.neg());
 }
 
@@ -184,6 +190,10 @@ fn solana_transaction_zero_balance() {
     let invalid_tx_details = block_on(
         sol_coin
             .withdraw(WithdrawRequest {
+                memo: None,
+                expiration_seconds: None,
+                fee_method: None,
+                gasless: None,
                 coin: "SOL".to_string(),
                 from: None,
                 to: sol_coin.my_address.clone(),
@@ -198,7 +208,7 @@ fn solana_transaction_zero_balance() {
     let sol_required = lamports_to_sol(fees);
     match error.into_inner() {
         WithdrawError::NotSufficientBalance { required, .. } => {
-            assert_eq!(required, sol_required);
+            assert_eq!(required, BigDecimal::from_str("0.000001").unwrap() + sol_required);
         },
         e @ _ => panic!("Unexpected err {:?}", e),
     };
@@ -213,6 +223,10 @@ fn solana_transaction_simulations_not_enough_for_fees() {
     let invalid_tx_details = block_on(
         sol_coin
             .withdraw(WithdrawRequest {
+                memo: None,
+                expiration_seconds: None,
+                fee_method: None,
+                gasless: None,
                 coin: "SOL".to_string(),
                 from: None,
                 to: sol_coin.my_address.clone(),
@@ -232,7 +246,7 @@ fn solana_transaction_simulations_not_enough_for_fees() {
             required,
         } => {
             assert_eq!(available, 0.into());
-            assert_eq!(required, sol_required);
+            assert_eq!(required, BigDecimal::from(1) + sol_required);
         },
         e @ _ => panic!("Unexpected err {:?}", e),
     };
@@ -247,6 +261,10 @@ fn solana_transaction_simulations_max() {
     let valid_tx_details = block_on(
         sol_coin
             .withdraw(WithdrawRequest {
+                memo: None,
+                expiration_seconds: None,
+                fee_method: None,
+                gasless: None,
                 coin: "SOL".to_string(),
                 from: None,
                 to: sol_coin.my_address.clone(),
@@ -261,7 +279,7 @@ fn solana_transaction_simulations_max() {
     let (_, fees) = block_on(sol_coin.estimate_withdraw_fees()).unwrap();
     let sol_required = lamports_to_sol(fees);
     assert_eq!(valid_tx_details.my_balance_change, sol_required.clone().neg());
-    assert_eq!(valid_tx_details.total_amount, balance);
+    assert_eq!(valid_tx_details.total_amount, &balance - &sol_required);
     assert_eq!(valid_tx_details.spent_by_me, balance);
     assert_eq!(valid_tx_details.received_by_me, &balance - &sol_required);
     println!("{:?}", valid_tx_details);
@@ -276,6 +294,10 @@ fn solana_test_transactions() {
     let valid_tx_details = block_on(
         sol_coin
             .withdraw(WithdrawRequest {
+                memo: None,
+                expiration_seconds: None,
+                fee_method: None,
+                gasless: None,
                 coin: "SOL".to_string(),
                 from: None,
                 to: sol_coin.my_address.clone(),
@@ -296,9 +318,3 @@ fn solana_test_transactions() {
 
     //println!("{:?}", res);
 }
-
-// This test is just a unit test for brainstorming around tx_history for base_coin.
-// Disabled in P14: requires `getSignaturesForAddress` / `getTransaction` JSON-RPC
-// endpoints that are out of scope for the minimal in-tree `SolanaRpcClient`.
-#[allow(dead_code)]
-fn solana_test_tx_history() {}

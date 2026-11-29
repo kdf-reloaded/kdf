@@ -47,26 +47,24 @@ impl InitWithdrawCoin for EthCoin {
         task_handle
             .update_in_progress_status(WithdrawInProgressStatus::GeneratingTransaction)
             .mm_err(WithdrawError::from)?;
-        withdraw_impl(ctx, self.clone(), req).await
+        withdraw_impl_with_progress(ctx, self.clone(), req, Some(task_handle)).await
     }
 }
 
-#[async_trait]
-impl MmCoin for EthCoin {
-    fn is_asset_chain(&self) -> bool { false }
+impl EthCoin {
+    /// Whether the coin is kept out of orders and swaps by the TRON swap switch: a TRX or TRC20 coin while
+    /// `tron_swaps_available` is `false` (CRD ch.21 R-D1, R21.B3). Never an EVM coin.
+    fn tron_swaps_switched_off(&self, tron_swaps_available: bool) -> bool {
+        self.is_tron_family() && !tron_swaps_available
+    }
 
-    /// CRD R47.5.12 / R47.5.13a -- an EVM coin activated under the MetaMask
-    /// signing policy is a non-swap (balance / address / `withdraw`) account: it
-    /// holds no local secret, so it cannot derive a per-swap HTLC key-pair or
-    /// produce the detached, framework-scheduled signatures atomic swaps require.
-    /// Reporting it as `wallet_only` rejects it from a swap at the earliest
-    /// practical lifecycle point -- order placement (`buy` / `sell` / `setprice`
-    /// all gate on `wallet_only`) -- with a clean structured error, instead of
-    /// letting it reach and abort inside a later HTLC key-derivation / signing
-    /// path. WASM-only: the MetaMask policy exists only on the browser target.
-    fn wallet_only(&self, ctx: &MmArc) -> bool {
+    /// [`MmCoin::wallet_only`] with the TRON swap switch given, so a test can evaluate the answer with swaps on.
+    pub(crate) fn wallet_only_with_switch(&self, ctx: &MmArc, tron_swaps_available: bool) -> bool {
         #[cfg(target_arch = "wasm32")]
         if matches!(self.signer, EthSigner::Metamask(_)) {
+            return true;
+        }
+        if self.tron_swaps_switched_off(tron_swaps_available) {
             return true;
         }
         // CRD ch.35 R35.2.7 -- a custom token (inline `protocol`, no coins-config entry) is always
@@ -78,6 +76,48 @@ impl MmCoin for EthCoin {
         coin_conf["wallet_only"].as_bool().unwrap_or(false)
     }
 
+    /// [`MmCoin::is_coin_protocol_supported`] with the TRON swap switch given.
+    pub(crate) fn protocol_supported_with_switch(&self, tron_swaps_available: bool) -> bool {
+        !self.tron_swaps_switched_off(tron_swaps_available)
+    }
+}
+
+#[async_trait]
+impl MmCoin for EthCoin {
+    fn is_asset_chain(&self) -> bool { false }
+
+    fn swap_evidence_policy(&self) -> crate::SwapEvidencePolicy {
+        use crate::swap_evidence::{effective_policy, SwapFamily};
+        match self.coin_type {
+            // TRON keeps the trait default until its own lane adopts R100.
+            EthCoinType::Tron | EthCoinType::Trc20 { .. } => effective_policy(SwapFamily::Tron, &self.swap_evidence),
+            _ => effective_policy(SwapFamily::Evm, &self.swap_evidence),
+        }
+    }
+
+    async fn swap_evidence_ready(&self) -> Result<(), String> {
+        self.evidence_ready(crate::swap_evidence::ReadyMode::Strict).await
+    }
+
+    async fn swap_evidence_ready_for_pause(&self) -> Result<(), String> {
+        self.evidence_ready(crate::swap_evidence::ReadyMode::Pause).await
+    }
+
+    /// CRD R47.5.12 / R47.5.13a -- an EVM coin activated under the MetaMask
+    /// signing policy is a non-swap (balance / address / `withdraw`) account: it
+    /// holds no local secret, so it cannot derive a per-swap HTLC key-pair or
+    /// produce the detached, framework-scheduled signatures atomic swaps require.
+    /// Reporting it as `wallet_only` rejects it from a swap at the earliest
+    /// practical lifecycle point -- order placement (`buy` / `sell` / `setprice`
+    /// all gate on `wallet_only`) -- with a clean structured error, instead of
+    /// letting it reach and abort inside a later HTLC key-derivation / signing
+    /// path. WASM-only: the MetaMask policy exists only on the browser target.
+    ///
+    /// A TRX or TRC20 coin is wallet-only while [`crate::TRON_SWAPS_AVAILABLE`] is `false`, whatever its
+    /// coins-config entry says (CRD ch.21 R-D1, R21.10B.9, R21.B3): Reloaded has no TRON swap. Only order
+    /// placement asks this.
+    fn wallet_only(&self, ctx: &MmArc) -> bool { self.wallet_only_with_switch(ctx, crate::TRON_SWAPS_AVAILABLE) }
+
     fn get_raw_transaction(&self, req: RawTransactionRequest) -> RawTransactionFut {
         Box::new(get_raw_transaction_impl(self.clone(), req).boxed().compat())
     }
@@ -87,7 +127,15 @@ impl MmCoin for EthCoin {
         // CRD R50.24 / R49.6: the direct legacy `withdraw` method does not support
         // Trezor user-action signing; clients must use the `task::withdraw` API.
         #[cfg(all(not(target_arch = "wasm32"), not(target_os = "ios")))]
-        if matches!(self.signer, EthSigner::Trezor(_)) {
+        if let EthSigner::Trezor(signer) = &self.signer {
+            if req.from.is_some() && matches!(self.coin_type, EthCoinType::Erc20 { .. }) {
+                let refusal = crate::eth::eth_trezor_withdraw::refuse_direct_trezor_token_withdraw(
+                    self.clone(),
+                    signer.clone(),
+                    req,
+                );
+                return Box::new(Box::pin(refusal).compat());
+            }
             return Box::new(futures01::future::err(MmError::new(WithdrawError::UnsupportedError(
                 "Unsupported under the Trezor signing policy: Trezor EVM withdrawals require the \
                      'task::withdraw' API for device user-action signing"
@@ -100,6 +148,17 @@ impl MmCoin for EthCoin {
     fn decimals(&self) -> u8 { self.decimals }
 
     fn convert_to_address(&self, from: &str, to_address_format: Json) -> Result<String, String> {
+        // CRD ch.21 D21.10B.2 (c): a TRON coin converts between the base58check and the `41...` hex form under
+        // its own format values; the EVM `0x` form and the EVM format values are refused.
+        if matches!(self.coin_type, EthCoinType::Tron | EthCoinType::Trc20 { .. }) {
+            let format: crate::eth::tron::TronAddressFormat = json::from_value(to_address_format).map_err(|e| {
+                ERRL!(
+                    "Error on parse TRON address format, expected {{\"format\":\"base58\"}} or {{\"format\":\"hex\"}}: {:?}",
+                    e
+                )
+            })?;
+            return crate::eth::tron::TronAddress::convert(from, format).map_err(|e| ERRL!("{}", e));
+        }
         let to_address_format: EthAddressFormat =
             json::from_value(to_address_format).map_err(|e| ERRL!("Error on parse ETH address format {:?}", e))?;
         match to_address_format {
@@ -126,6 +185,16 @@ impl MmCoin for EthCoin {
     }
 
     fn process_history_loop(&self, ctx: MmArc) -> Box<dyn Future<Item = (), Error = ()> + Send> {
+        // The TRON history reads a provider's account listings over HTTP and runs on every target (CRD ch.21
+        // §21.10C). It does nothing for a coin whose history is not enabled.
+        if self.is_tron_family() {
+            let coin = self.clone();
+            let fut = async move {
+                crate::eth::tron::history::tron_history_loop(coin, ctx).await;
+                Ok(())
+            };
+            return Box::new(fut.boxed().compat());
+        }
         cfg_wasm32! {
             ctx.log.log(
                 "🤔",
@@ -140,11 +209,8 @@ impl MmCoin for EthCoin {
                 match coin.coin_type {
                     EthCoinType::Eth => coin.process_eth_history(&ctx).await,
                     EthCoinType::Erc20 { ref token_addr, .. } => coin.process_erc20_history(*token_addr, &ctx).await,
-                    // TRON tx history is fetched from a different API entirely
-                    // (TronGrid /v1/accounts/{address}/transactions). Wired in P10.2.5.
-                    EthCoinType::Tron | EthCoinType::Trc20 { .. } => {
-                        log!("TRON tx history not yet wired (pending P10.2.5)");
-                    },
+                    // A TRON coin is served above.
+                    EthCoinType::Tron | EthCoinType::Trc20 { .. } => {},
                 }
                 Ok(())
             };
@@ -155,6 +221,16 @@ impl MmCoin for EthCoin {
     fn history_sync_status(&self) -> HistorySyncState { self.history_sync_state.lock().unwrap().clone() }
 
     fn get_trade_fee(&self) -> Box<dyn Future<Item = TradeFee, Error = String> + Send> {
+        // A TRX or TRC20 coin has no EVM gas price: its figure is the fee of a payment in TRX (CRD ch.21 §21.11C).
+        if self.is_tron_family() {
+            let coin = self.clone();
+            let fut = async move {
+                crate::eth::tron::swap::send::flat_trade_fee(&coin)
+                    .await
+                    .map_err(|e| e.to_string())
+            };
+            return Box::new(fut.boxed().compat());
+        }
         let coin = self.clone();
         Box::new(
             self.get_gas_price()
@@ -182,10 +258,10 @@ impl MmCoin for EthCoin {
         value: TradePreimageValue,
         stage: FeeApproxStage,
     ) -> TradePreimageResult<TradeFee> {
-        if matches!(self.coin_type, EthCoinType::Tron | EthCoinType::Trc20 { .. }) {
-            return MmError::err(TradePreimageError::InternalError(
-                "TRON V1 sender trade fee is not supported".to_string(),
-            ));
+        // A TRX or TRC20 coin prices its payment in TRX from the payment's dry run (CRD ch.21 §21.11C).
+        if self.is_tron_family() {
+            let (TradePreimageValue::Exact(amount) | TradePreimageValue::UpperBound(amount)) = value;
+            return crate::eth::tron::swap::send::sender_trade_fee(self, &amount).await;
         }
 
         let gas_price = self.get_gas_price().compat().await.mm_err(Into::into)?;
@@ -230,7 +306,7 @@ impl MmCoin for EthCoin {
                     self.gas_limit.sender_preimage_gas(true)
                 }
             },
-            EthCoinType::Tron | EthCoinType::Trc20 { .. } => unreachable!("TRON rejected before gas-price request"),
+            EthCoinType::Tron | EthCoinType::Trc20 { .. } => unreachable!("a TRON coin is served above"),
         };
 
         let total_fee = gas_limit * gas_price;
@@ -251,6 +327,11 @@ impl MmCoin for EthCoin {
     fn get_receiver_trade_fee(&self, stage: FeeApproxStage) -> TradePreimageFut<TradeFee> {
         let coin = self.clone();
         let fut = async move {
+            // As `get_sender_trade_fee`: a TRX or TRC20 coin prices the spend in TRX (CRD ch.21 §21.11C).
+            if coin.is_tron_family() {
+                return crate::eth::tron::swap::send::receiver_trade_fee(&coin).await;
+            }
+
             let gas_price = coin.get_gas_price().compat().await.mm_err(Into::into)?;
             let gas_price = increase_gas_price_by_stage(gas_price, &stage);
             let total_fee = gas_price
@@ -303,12 +384,10 @@ impl MmCoin for EthCoin {
                 let data = function.encode_input(&[Token::Address(to_addr), Token::Uint(dex_fee_amount)])?;
                 (0.into(), data, token_addr, platform, self.gas_limit.eth_send_erc20)
             },
-            // ETH-style fee preimage; TRON dex-fee preimage flows through the
-            // dedicated TRON estimator. Activation gating prevents this branch. P10.2.5.
+            // A TRX or TRC20 coin prices the DEX-fee transfer in TRX (CRD ch.21 D21.B9, §21.11C).
             EthCoinType::Tron | EthCoinType::Trc20 { .. } => {
-                return MmError::err(TradePreimageError::InternalError(
-                    "TRON dex-fee preimage not yet wired (pending P10.2.5)".to_owned(),
-                ));
+                let fee_address = crate::eth::tron::TronAddress::from_evm_address(to_addr);
+                return crate::eth::tron::swap::send::dex_fee_send_fee(self, &fee_address, dex_fee_amount).await;
             },
         };
 
@@ -431,7 +510,12 @@ impl MmCoin for EthCoin {
 
     fn coin_protocol_info(&self) -> Vec<u8> { Vec::new() }
 
-    fn is_coin_protocol_supported(&self, _info: &Option<Vec<u8>>) -> bool { true }
+    /// Declines every new match for a TRX or TRC20 coin while [`crate::TRON_SWAPS_AVAILABLE`] is `false`, so an
+    /// order saved earlier, or a peer's request against one, cannot start a swap (CRD ch.21 R-D1, R21.B3). An EVM
+    /// coin accepts every counterparty, as before. This is asked only when an order is matched.
+    fn is_coin_protocol_supported(&self, _info: &Option<Vec<u8>>) -> bool {
+        self.protocol_supported_with_switch(crate::TRON_SWAPS_AVAILABLE)
+    }
 }
 
 #[async_trait]
@@ -535,7 +619,7 @@ impl TakerCoinSwapOpsV2 for EthCoin {
         &self,
         args: RefundTakerPaymentArgs<'_>,
     ) -> Result<SignedEthTx, TransactionErr> {
-        self.refund_taker_payment_with_timelock_impl(args).await
+        self.refund_taker_funding_timelock_impl(args).await
     }
 
     async fn refund_taker_funding_secret(
@@ -638,7 +722,13 @@ impl TakerCoinSwapOpsV2 for EthCoin {
             .await
     }
 
-    async fn extract_secret_v2(&self, _secret_hash: &[u8], spend_tx: &SignedEthTx) -> Result<[u8; 32], String> {
-        self.extract_secret_v2_impl(spend_tx).await
+    async fn extract_secret_v2(&self, secret_hash: &[u8], spend_tx: &SignedEthTx) -> Result<[u8; 32], String> {
+        self.extract_secret_v2_impl(secret_hash, spend_tx)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    fn is_taker_payment_refund_v2(&self, spend_tx: &SignedEthTx) -> bool {
+        crate::eth::eth_swap_v2::eth_taker_swap_v2::is_taker_payment_refund_call(&spend_tx.data)
     }
 }

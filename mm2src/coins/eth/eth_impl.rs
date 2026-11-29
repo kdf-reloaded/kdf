@@ -85,6 +85,9 @@ impl EthCoinImpl {
     /// Whether this coin is the native gas coin of an EVM chain (not a token, not TRON).
     pub fn is_evm_platform_coin(&self) -> bool { matches!(self.coin_type, EthCoinType::Eth) }
 
+    /// Whether this coin is TRX or a TRC20 token.
+    pub fn is_tron_family(&self) -> bool { matches!(self.coin_type, EthCoinType::Tron | EthCoinType::Trc20 { .. }) }
+
     /// Whether this coin signs with a hardware wallet.
     pub fn uses_hardware_signer(&self) -> bool {
         #[cfg(all(not(target_arch = "wasm32"), not(target_os = "ios")))]
@@ -123,10 +126,10 @@ impl EthCoinImpl {
     }
 
     /// Returns this coin's own ERC-20 token info (contract address + decimals)
-    /// when it is an ERC-20 token coin; `None` for the native gas coin.
+    /// when it is an ERC-20 or TRC20 token coin; `None` for a native platform coin.
     pub fn erc20_token_info(&self) -> Option<Erc20TokenInfo> {
         match &self.coin_type {
-            EthCoinType::Erc20 { token_addr, .. } => Some(Erc20TokenInfo {
+            EthCoinType::Erc20 { token_addr, .. } | EthCoinType::Trc20 { token_addr, .. } => Some(Erc20TokenInfo {
                 token_addr: *token_addr,
                 decimals: self.decimals,
             }),
@@ -468,7 +471,22 @@ impl EthCoinImpl {
     }
 
     /// Try to parse address from string.
+    ///
+    /// A TRON coin takes both forms of CRD ch.21 R-AD1 (Base58Check and the 21-byte hex wire form); every other
+    /// coin takes the EVM form only.
     pub fn address_from_str(&self, address: &str) -> Result<Address, String> {
+        if matches!(self.coin_type, EthCoinType::Tron | EthCoinType::Trc20 { .. }) {
+            return crate::eth::tron::TronAddress::parse(address)
+                .map(|parsed| parsed.to_evm_address())
+                .map_err(|e| e.to_string());
+        }
+        self.evm_address_from_str(address)
+    }
+
+    /// Parses an address in the EVM `0x` form only, whatever the coin type. Message verification uses it, so that
+    /// `verify_message` of a TRX or TRC20 coin behaves as it always did and never reads a TRON address with the EVM
+    /// message scheme.
+    pub(crate) fn evm_address_from_str(&self, address: &str) -> Result<Address, String> {
         Ok(try_s!(valid_addr_from_str(address)))
     }
 
@@ -514,6 +532,14 @@ pub async fn get_raw_transaction_impl(coin: EthCoin, req: RawTransactionRequest)
     use crate::eth::alloy_compat::assert_send_future;
     use alloy::providers::Provider;
 
+    // A TRX or TRC20 coin is refused before any node request (CRD ch.21 D7): its alloy provider is a placeholder
+    // over TRON nodes, which do not serve EVM JSON-RPC.
+    if coin.is_tron_family() {
+        return MmError::err(RawTransactionError::NotImplemented {
+            coin: coin.ticker.clone(),
+        });
+    }
+
     let tx = match req.tx_hash.strip_prefix("0x") {
         Some(tx) => tx,
         None => &req.tx_hash,
@@ -532,14 +558,15 @@ pub async fn get_raw_transaction_impl(coin: EthCoin, req: RawTransactionRequest)
     })
 }
 
+/// The request-independent check of an EVM-family withdraw: every coin type of the family takes `withdraw`.
+///
+/// TRX and TRC20 are in the family for `task::withdraw` (CRD ch.21 R21.10B.7 "Routes"): `withdraw_impl` routes
+/// them to the TRON pipeline. The hardware refusal of CRD ch.49 R49.9 stays in front of this check on the Trezor
+/// path (`ensure_trezor_withdraw_supported`), and the MetaMask refusal in `withdraw_impl`.
 pub(crate) fn validate_evm_withdraw_request(coin: &EthCoin, _req: &WithdrawRequest) -> MmResult<(), WithdrawError> {
-    if !matches!(coin.coin_type, EthCoinType::Eth | EthCoinType::Erc20 { .. }) {
-        return MmError::err(WithdrawError::CoinDoesntSupportInitWithdraw {
-            coin: coin.ticker.clone(),
-        });
+    match coin.coin_type {
+        EthCoinType::Eth | EthCoinType::Erc20 { .. } | EthCoinType::Tron | EthCoinType::Trc20 { .. } => Ok(()),
     }
-
-    Ok(())
 }
 
 pub(crate) struct EvmWithdrawSender {
@@ -549,6 +576,22 @@ pub(crate) struct EvmWithdrawSender {
 
 impl EvmWithdrawSender {
     pub(crate) fn address(&self) -> Address { self.address }
+
+    /// The activated address of `coin`, signed with the coin's own key: the sender of a withdraw without `from`.
+    pub(crate) fn activated(coin: &EthCoin) -> Self {
+        EvmWithdrawSender {
+            address: coin.my_address,
+            key_pair: None,
+        }
+    }
+
+    /// The secret that signs for this sender: the derived key of an HD `from`, else the coin's own local key.
+    pub(crate) fn local_secret<'a>(&'a self, coin: &'a EthCoin) -> Option<&'a mm2_eth::keys::Secret> {
+        match &self.key_pair {
+            Some(key_pair) => Some(key_pair.secret()),
+            None => coin.signer.local_secret(),
+        }
+    }
 
     fn checksum_address(&self) -> String { checksum_address(&format!("{:#02x}", self.address)) }
 
@@ -616,7 +659,13 @@ pub(crate) async fn resolve_evm_withdraw_sender(
         .derive_address(&hd_account, chain, address_id)
         .mm_err(|e| WithdrawError::UnexpectedFromAddress(e.to_string()))?;
     if !is_address_activated {
-        let error = format!("'{}' address is not activated", hd_address.address);
+        // A TRON address is shown in base58check (CRD ch.21 §21.5); the EVM text keeps its form.
+        let shown = if coin.is_tron_family() {
+            coin.hd_address_string(&hd_address.address)
+        } else {
+            hd_address.address.to_string()
+        };
+        let error = format!("'{}' address is not activated", shown);
         return MmError::err(WithdrawError::UnexpectedFromAddress(error));
     }
 
@@ -646,6 +695,23 @@ pub(crate) async fn resolve_evm_withdraw_sender(
         address: hd_address.address,
         key_pair: Some(key_pair),
     })
+}
+
+/// Resolves the sender of a withdraw whose `from` selects an address of the platform's HD wallet. `coin` may be a
+/// token or its platform: a token is resolved through its platform coin. `req.from` selects the address in the
+/// platform's HD wallet, and the key is derived from the software HD wallet.
+///
+/// # Errors
+///
+/// [`WithdrawError::InternalError`] when the platform of a token cannot be found; otherwise the errors of
+/// [`resolve_evm_withdraw_sender`].
+pub(crate) async fn resolve_withdraw_sender_in_platform_wallet(
+    ctx: &MmArc,
+    coin: &EthCoin,
+    req: &WithdrawRequest,
+) -> MmResult<EvmWithdrawSender, WithdrawError> {
+    let wallet_coin = coin.hd_serving_coin().await.map_to_mm(WithdrawError::InternalError)?;
+    resolve_evm_withdraw_sender(ctx, &wallet_coin, req).await
 }
 
 #[cfg_attr(test, mockable)]
@@ -882,6 +948,7 @@ pub(crate) fn build_evm_withdraw_details(
         spent_by_me += &fee_details.total_fee;
     }
     Ok(TransactionDetails {
+        unsigned: None,
         tx_json: None,
         to: vec![checksum_address(&format!("{:#02x}", plan.to_addr))],
         from: vec![from_checksum],
@@ -898,10 +965,22 @@ pub(crate) fn build_evm_withdraw_details(
         timestamp: now_ms() / 1000,
         kmd_rewards: None,
         transaction_type: Default::default(),
+        memo: None,
     })
 }
 
 pub async fn withdraw_impl(ctx: MmArc, coin: EthCoin, req: WithdrawRequest) -> WithdrawResult {
+    withdraw_impl_with_progress(ctx, coin, req, None).await
+}
+
+/// [`withdraw_impl`] for the task that `progress` is the handle of. Only the TRON gasless rail reports phases of
+/// its own to it (CRD ch.63 §63.3.6).
+pub(crate) async fn withdraw_impl_with_progress(
+    ctx: MmArc,
+    coin: EthCoin,
+    req: WithdrawRequest,
+    progress: Option<&crate::rpc_command::init_withdraw::WithdrawTaskHandle>,
+) -> WithdrawResult {
     // TRON uses a dedicated pipeline: its transaction format, address
     // encoding, signing digest and fee model all differ from the EVM flow.
     if matches!(coin.coin_type, EthCoinType::Tron | EthCoinType::Trc20 { .. }) {
@@ -920,12 +999,24 @@ pub async fn withdraw_impl(ctx: MmArc, coin: EthCoin, req: WithdrawRequest) -> W
                     .to_owned(),
             ));
         }
-        let _ = ctx;
-        return crate::eth::tron::withdraw::withdraw_tron(coin, req).await;
+        // The sender is the activated address, or the HD address a `from` selects (CRD ch.47 `from`, ch.21
+        // R21.10B.4); both resolve before any node request.
+        let sender = if req.from.is_some() {
+            resolve_withdraw_sender_in_platform_wallet(&ctx, &coin, &req).await?
+        } else {
+            EvmWithdrawSender::activated(&coin)
+        };
+        return crate::eth::tron::withdraw::withdraw_tron_with_progress(coin, req, sender, progress).await;
     }
 
     validate_evm_withdraw_request(&coin, &req)?;
-    let sender = resolve_evm_withdraw_sender(&ctx, &coin, &req).await?;
+    // A token's `from` selects an address of its platform's HD wallet (CRD ch.49 R49.34); the token carries the
+    // enabled address only.
+    let sender = if req.from.is_some() && matches!(coin.coin_type, EthCoinType::Erc20 { .. }) {
+        resolve_withdraw_sender_in_platform_wallet(&ctx, &coin, &req).await?
+    } else {
+        resolve_evm_withdraw_sender(&ctx, &coin, &req).await?
+    };
     let (plan, _nonce_lock) = build_evm_withdraw_plan(&ctx, &coin, &req, sender.address).await?;
 
     // CRD R47.5.6/R47.5.7 -- delegated sign-and-broadcast under the MetaMask
@@ -1047,6 +1138,14 @@ pub async fn withdraw_impl(ctx: MmArc, coin: EthCoin, req: WithdrawRequest) -> W
 }
 
 pub async fn sign_raw_eth_tx_impl(coin: EthCoin, args: SignRawTransactionRequest) -> RawTransactionResult {
+    // A TRX or TRC20 coin is refused before the nonce is asked for (CRD ch.21 D7): the request describes an EVM
+    // transaction, and the coin has no EVM node to read a nonce from.
+    if coin.is_tron_family() {
+        return MmError::err(RawTransactionError::NotImplemented {
+            coin: coin.ticker.clone(),
+        });
+    }
+
     let eth_args = match &args.tx {
         SignRawTransactionEnum::ETH(params) => params,
         _ => return MmError::err(RawTransactionError::InvalidParam("ETH type expected".to_string())),
@@ -1530,6 +1629,24 @@ impl EthCoin {
         info: &Erc20TokenInfo,
         address: Address,
     ) -> Result<CoinBalance, MmError<BalanceError>> {
+        // A TRON platform reads its TRC20 balances through the TRON node API (CRD ch.21 R-WP3).
+        if let (Some(api), EthCoinType::Tron) = (&self.tron_api, &self.coin_type) {
+            use crate::eth::tron::balance::trc20_balance_units;
+            use crate::eth::tron::TronAddress;
+            let units = trc20_balance_units(
+                api,
+                &TronAddress::from_evm_address(info.token_addr),
+                &TronAddress::from_evm_address(address),
+            )
+            .await
+            .map_to_mm(BalanceError::from)?;
+            let spendable =
+                u256_to_big_decimal(units, info.decimals).mm_err(|e| BalanceError::Internal(e.to_string()))?;
+            return Ok(CoinBalance {
+                spendable,
+                unspendable: BigDecimal::from(0),
+            });
+        }
         let function = ERC20_CONTRACT
             .function("balanceOf")
             .map_to_mm(|e| BalanceError::Internal(e.to_string()))?;
@@ -1676,6 +1793,7 @@ impl EthCoin {
             gas_station_policy: self.gas_station_policy.clone(),
             web3: token_node_provider(&self.web3),
             web3_instances: self.web3_instances.clone(),
+            swap_evidence: self.swap_evidence.clone(),
             history_sync_state: Mutex::new(HistorySyncState::NotEnabled),
             ctx: self.ctx.clone(),
             required_confirmations: required_confirmations.into(),
@@ -1689,6 +1807,7 @@ impl EthCoin {
             estimate_gas_mult,
             taker_fee_quote_at_limit: self.taker_fee_quote_at_limit,
             tron_api: None,
+            tron_gasfree: None,
             nft_swap_v2_contract: self.nft_swap_v2_contract,
             swap_gas_fee_policy: Mutex::new(self.swap_gas_fee_policy()),
             erc20_tokens_infos: Default::default(),
@@ -1709,6 +1828,8 @@ impl EthCoin {
         let delta = U256::from(1000);
 
         let mut success_iteration = 0i32;
+        // The instance this loop serves (CRD ch.55 R55.4.9).
+        let own_instance = crate::coin_work::CoinWork::current_id();
         loop {
             if ctx.is_stopping() {
                 break;
@@ -1716,7 +1837,8 @@ impl EthCoin {
             {
                 let coins_ctx = CoinsContext::from_ctx(ctx).unwrap();
                 let coins = coins_ctx.coins.lock().await;
-                if !coins.contains_key(&self.ticker) {
+                // A passive platform is still registered, and its background work goes on (CRD ch.43 R43.1E.6 item 3).
+                if !crate::coin_work::is_same_instance(coins.registered().instance_id(&self.ticker), own_instance) {
                     ctx.log.log("", &[&"tx_history", &self.ticker], "Loop stopped");
                     break;
                 };
@@ -2044,6 +2166,7 @@ impl EthCoin {
                 };
 
                 let details = TransactionDetails {
+                    unsigned: None,
                     tx_json: None,
                     my_balance_change: &received_by_me - &spent_by_me,
                     spent_by_me,
@@ -2060,6 +2183,7 @@ impl EthCoin {
                     timestamp: block_ts,
                     kmd_rewards: None,
                     transaction_type: Default::default(),
+                    memo: None,
                 };
 
                 existing_history.push(details);
@@ -2107,6 +2231,8 @@ impl EthCoin {
         let delta = U256::from(10000);
 
         let mut success_iteration = 0i32;
+        // The instance this loop serves (CRD ch.55 R55.4.9).
+        let own_instance = crate::coin_work::CoinWork::current_id();
         loop {
             if ctx.is_stopping() {
                 break;
@@ -2114,7 +2240,8 @@ impl EthCoin {
             {
                 let coins_ctx = CoinsContext::from_ctx(ctx).unwrap();
                 let coins = coins_ctx.coins.lock().await;
-                if !coins.contains_key(&self.ticker) {
+                // A passive platform is still registered, and its background work goes on (CRD ch.43 R43.1E.6 item 3).
+                if !crate::coin_work::is_same_instance(coins.registered().instance_id(&self.ticker), own_instance) {
                     ctx.log.log("", &[&"tx_history", &self.ticker], "Loop stopped");
                     break;
                 };
@@ -2439,6 +2566,7 @@ impl EthCoin {
                 };
 
                 let details = TransactionDetails {
+                    unsigned: None,
                     tx_json: None,
                     my_balance_change: &received_by_me - &spent_by_me,
                     spent_by_me,
@@ -2455,6 +2583,7 @@ impl EthCoin {
                     timestamp: block_ts,
                     kmd_rewards: None,
                     transaction_type: Default::default(),
+                    memo: None,
                 };
 
                 existing_history.push(details);
@@ -2555,11 +2684,10 @@ impl EthCoin {
                     U256::from(self.gas_limit.eth_send_erc20),
                 )
             },
-            // TRON has its own transfer pipeline (build TransactionRaw,
-            // sign with SHA-256+secp256k1, broadcast via TronApiClient).
-            // Activation gating prevents this from being reached. P10.2.5.
+            // A TRON transfer is a signed protobuf transaction, which this function's EVM transaction type cannot
+            // carry. The swap's DEX fee of a TRON coin is sent by `tron::swap::send` (CRD ch.21 §21.11C).
             EthCoinType::Tron | EthCoinType::Trc20 { .. } => Box::new(futures01::future::err(TransactionErr::Plain(
-                ERRL!("TRON send_to_address not yet wired (pending P10.2.5)"),
+                ERRL!("A TRON coin does not send through the EVM transfer path"),
             ))),
         }
     }
@@ -2640,10 +2768,10 @@ impl EthCoin {
                     }
                 }))
             },
-            // V1 Ethereum HTLC swaps; TRON uses a separate atomic-swap flow.
-            // Activation gating prevents this code path. P10.2.5.
+            // A TRON payment is a signed protobuf transaction, which this function's EVM transaction type cannot
+            // carry. The swap's payment of a TRON coin is sent by `tron::swap::send` (CRD ch.21 §21.11C).
             EthCoinType::Tron | EthCoinType::Trc20 { .. } => Box::new(futures01::future::err(TransactionErr::Plain(
-                ERRL!("TRON HTLC payment not yet wired (pending P10.2.5)"),
+                ERRL!("A TRON coin does not send its payment through the EVM payment path"),
             ))),
         }
     }
@@ -2732,7 +2860,7 @@ impl EthCoin {
             },
             // V1 Ethereum HTLC swaps; TRON path is gated. P10.2.5.
             EthCoinType::Tron | EthCoinType::Trc20 { .. } => Box::new(futures01::future::err(TransactionErr::Plain(
-                ERRL!("TRON HTLC spend not yet wired (pending P10.2.5)"),
+                ERRL!("a TRON spend is sent by tron::swap::watch before this point"),
             ))),
         }
     }
@@ -2817,10 +2945,10 @@ impl EthCoin {
                         }),
                 )
             },
-            // V1 Ethereum HTLC refund; TRON refund is a separate flow,
-            // and activation gating prevents reaching this branch. P10.2.5.
+            // V1 Ethereum HTLC refund; TRON refund is a separate flow. TRON coins are wallet-only while
+            // `TRON_SWAPS_AVAILABLE` is `false` (CRD ch.21 R-D1, R21.B3), so a swap never reaches this branch.
             EthCoinType::Tron | EthCoinType::Trc20 { .. } => Box::new(futures01::future::err(TransactionErr::Plain(
-                ERRL!("TRON HTLC refund not yet wired (pending P10.2.5)"),
+                ERRL!("a TRON refund is sent by tron::swap::watch before this point"),
             ))),
         }
     }
@@ -2988,9 +3116,9 @@ impl EthCoin {
                 },
                 // TRC20 allowance would use the dedicated TRON read-only call;
                 // ETH allowance() pipeline is not used. Gated until P10.2.5.
-                EthCoinType::Tron | EthCoinType::Trc20 { .. } => MmError::err(Web3RpcError::Internal(
-                    "TRON allowance not yet wired (pending P10.2.5)".to_owned(),
-                )),
+                EthCoinType::Tron | EthCoinType::Trc20 { .. } => {
+                    MmError::err(Web3RpcError::Internal(tron_swaps_unsupported("allowance")))
+                },
             }
         };
         Box::new(fut.boxed().compat())
@@ -3019,7 +3147,7 @@ impl EthCoin {
                 // ERC20 approve() is not used for TRON/TRC20 (the TRON contract
                 // surface is invoked via the TRON HTTP API). Gated until P10.2.5.
                 EthCoinType::Tron | EthCoinType::Trc20 { .. } => {
-                    return TX_PLAIN_ERR!("TRON approve not yet wired (pending P10.2.5)")
+                    return TX_PLAIN_ERR!("{}", tron_swaps_unsupported("approve"))
                 },
             };
             let function = try_tx_s!(ERC20_CONTRACT.function("approve"));
@@ -3125,6 +3253,10 @@ impl EthCoin {
         Box::new(fut.boxed().compat())
     }
 
+    /// Validates the counterparty's legacy payment `payment_tx`. `wait_until` (UNIX seconds) bounds the retries of
+    /// the payment read under an adopted swap-evidence policy (CRD ch.51 §51.6G R100); the read is made at least
+    /// once.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn validate_payment(
         &self,
         payment_tx: &[u8],
@@ -3133,6 +3265,7 @@ impl EthCoin {
         secret_hash: &[u8],
         amount: BigDecimal,
         expected_swap_contract_address: Address,
+        wait_until: u64,
     ) -> Box<dyn Future<Item = (), Error = String> + Send> {
         let unsigned: UnverifiedTransaction = try_fus!(rlp::decode(payment_tx));
         let tx = try_fus!(SignedEthTx::new(unsigned));
@@ -3143,16 +3276,6 @@ impl EthCoin {
         let fut = async move {
             // The swap id is computed over the shared value, as the sender computed it (ch.51 R72A).
             let swap_id = selfi.etomic_swap_id(time_lock, &secret_hash);
-            let status = try_s!(
-                selfi
-                    .payment_status(expected_swap_contract_address, Token::FixedBytes(swap_id.clone()))
-                    .compat()
-                    .await
-            );
-            if status != PAYMENT_STATE_SENT.into() {
-                return ERR!("Payment state is not PAYMENT_STATE_SENT, got {}", status);
-            }
-
             // LP-17: alloy `Provider::get_transaction_by_hash` replaces
             // `web3.eth().transaction(...)`. The fetched alloy
             // `Transaction` carries the typed-envelope inner; field
@@ -3164,9 +3287,37 @@ impl EthCoin {
             use alloy::consensus::Transaction as _;
             use alloy::providers::Provider;
 
-            let provider = selfi.alloy_provider();
-            let alloy_hash = alloy::primitives::B256::from_slice(&tx.hash.0);
-            let tx_from_rpc = try_s!(assert_send_future(provider.get_transaction_by_hash(alloy_hash)).await);
+            let tx_from_rpc = match selfi.agreed_swap_reads() {
+                // CRD ch.51 §51.6G R100: each node answers the payment's state and its transaction at its own
+                // latest block, and the pair must agree within the 60 s tip gap, or the trusted node answers. An
+                // undetermined read is an error, never "valid".
+                Some(policy) => {
+                    let read = try_s!(
+                        selfi
+                            .agreed_payment_read(&policy, expected_swap_contract_address, &swap_id, tx.hash, wait_until)
+                            .await
+                    );
+                    if read.state != PAYMENT_STATE_SENT.into() {
+                        return ERR!("Payment state is not PAYMENT_STATE_SENT, got {}", read.state);
+                    }
+                    read.tx
+                },
+                None => {
+                    let status = try_s!(
+                        selfi
+                            .payment_status(expected_swap_contract_address, Token::FixedBytes(swap_id.clone()))
+                            .compat()
+                            .await
+                    );
+                    if status != PAYMENT_STATE_SENT.into() {
+                        return ERR!("Payment state is not PAYMENT_STATE_SENT, got {}", status);
+                    }
+
+                    let provider = selfi.alloy_provider();
+                    let alloy_hash = alloy::primitives::B256::from_slice(&tx.hash.0);
+                    try_s!(assert_send_future(provider.get_transaction_by_hash(alloy_hash)).await)
+                },
+            };
             let tx_from_rpc = match tx_from_rpc {
                 Some(t) => t,
                 None => return ERR!("Didn't find provided tx {:?} on ETH node", tx),
@@ -3286,9 +3437,10 @@ impl EthCoin {
                     }
                 },
                 // V1 ETH/ERC20 payment validation; TRON HTLC payments use a
-                // separate validator. Activation gating prevents this branch. P10.2.5.
+                // separate validator. TRON coins are wallet-only while
+                // `TRON_SWAPS_AVAILABLE` is `false` (CRD ch.21 R-D1, R21.B3), so a swap never reaches this branch.
                 EthCoinType::Tron | EthCoinType::Trc20 { .. } => {
-                    return ERR!("TRON HTLC payment validation not yet wired (pending P10.2.5)");
+                    return ERR!("a TRON payment is validated by tron::swap::watch before this point");
                 },
             }
 
@@ -3332,9 +3484,10 @@ impl EthCoin {
             EthCoinType::Eth => "ethPayment",
             EthCoinType::Erc20 { .. } => "erc20Payment",
             // V1 ETH/ERC20 search; TRON spend search uses TRON HTTP API.
-            // Activation gating prevents this branch. P10.2.5.
+            // TRON coins are wallet-only while
+            // `TRON_SWAPS_AVAILABLE` is `false` (CRD ch.21 R-D1, R21.B3), so a swap never reaches this branch.
             EthCoinType::Tron | EthCoinType::Trc20 { .. } => {
-                return ERR!("TRON spend search not yet wired (pending P10.2.5)");
+                return ERR!("a TRON spend is searched by tron::swap::watch before this point");
             },
         };
 
@@ -3358,6 +3511,14 @@ impl EthCoin {
         // the unscanned blocks from the tip downwards, so a late spend or refund near the tip is found within the
         // first few windows and a call cut short by its caller's budget loses no progress.
         let key: PaymentKey = (swap_contract_address, id);
+        // CRD ch.51 §51.6G R100: under an adopted swap-evidence policy each node answers at its own latest block,
+        // and the pair must agree within the 60 s tip gap, or the trusted node answers; "not spent" is never
+        // taken from an undetermined read.
+        if let Some(policy) = self.agreed_swap_reads() {
+            return self
+                .agreed_swap_tx_spend(&policy, &tx, &key.1, swap_contract_address, search_from_block)
+                .await;
+        }
         let mut current_block = try_s!(assert_send_future(self.current_block().compat()).await);
         let payment_block = match self.logs_window.receipt_block(&key) {
             Some(block) => Some(block),

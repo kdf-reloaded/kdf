@@ -1,6 +1,8 @@
 use super::*;
+use crate::utxo::rpc_clients::electrum_stub_server::{StubBehavior, StubServer};
 use crate::utxo::rpc_clients::UnspentInfo;
 use crate::utxo::utxo_tests::tqtum_test_servers;
+use crate::CanRefundHtlc;
 use crate::TxFeeDetails;
 use bigdecimal::Zero;
 use chain::OutPoint;
@@ -31,6 +33,29 @@ pub fn qrc20_coin_for_test(priv_key: &[u8], fallback_swap: Option<&str>) -> (MmA
 }
 
 fn qrc20_coin_for_test_with_decimals(priv_key: &[u8], fallback_swap: Option<&str>, decimals: u8) -> (MmArc, Qrc20Coin) {
+    qrc20_coin_for_test_on_servers(priv_key, fallback_swap, decimals, tqtum_test_servers())
+}
+
+/// Waits until the token is admitted for swaps: its trusted server must have served the contract-event history, which
+/// the probe after the activation asks for (CRD ch.51 R100 item 4).
+fn wait_for_swap_admission(coin: &Qrc20Coin) {
+    let started = std::time::Instant::now();
+    while coin.swap_evidence_refusal().is_some() {
+        assert!(
+            started.elapsed().as_secs() < 30,
+            "the token was not admitted for swaps within 30 seconds"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// The token of the tests over the given Electrum `servers` (an entry list of an activation request).
+fn qrc20_coin_for_test_on_servers(
+    priv_key: &[u8],
+    fallback_swap: Option<&str>,
+    decimals: u8,
+    servers: serde_json::Value,
+) -> (MmArc, Qrc20Coin) {
     let conf = json!({
         "coin":"QRC20",
         "decimals": decimals,
@@ -43,11 +68,18 @@ fn qrc20_coin_for_test_with_decimals(priv_key: &[u8], fallback_swap: Option<&str
         "mature_confirmations":2000,
         "dust":72800,
     });
+    // A token over a single server trusts that server for its swap reads (CRD ch.51 R100 item 2); without the
+    // field its reads would be undetermined.
+    let swap_evidence_node = match servers.as_array().map(Vec::as_slice) {
+        Some([server]) => server["url"].clone(),
+        _ => Json::Null,
+    };
     let req = json!({
         "method": "electrum",
-        "servers": tqtum_test_servers(),
+        "servers": servers,
         "swap_contract_address": "0xba8b71f3544b93e2f681f996da519a98ace0107a",
         "fallback_swap_contract": fallback_swap,
+        "swap_evidence_node": swap_evidence_node,
     });
     let contract_address = H160::from_slice(&hex::decode("d362e096e873eb7907e205fadc6175c6fec7bc44").unwrap());
     let ctx = MmCtxBuilder::new().into_mm_arc();
@@ -95,6 +127,10 @@ fn test_withdraw_impl_fee_details() {
     let (_ctx, coin) = qrc20_coin_for_test(&priv_key, None);
 
     let withdraw_req = WithdrawRequest {
+        memo: None,
+        expiration_seconds: None,
+        fee_method: None,
+        gasless: None,
         amount: 10.into(),
         from: None,
         to: "qHmJ3KA6ZAjR9wGjpFASn4gtUSeFAqdZgs".into(),
@@ -131,6 +167,7 @@ fn test_validate_maker_payment() {
         17, 11, 29, 113, 235, 48, 70,
     ];
     let (_ctx, coin) = qrc20_coin_for_test(&priv_key, None);
+    wait_for_swap_admission(&coin);
 
     assert_eq!(
         *coin.utxo.derivation_method.unwrap_iguana(),
@@ -193,6 +230,7 @@ fn test_wait_for_confirmations_excepted() {
         17, 11, 29, 113, 235, 48, 70,
     ];
     let (_ctx, coin) = qrc20_coin_for_test(&priv_key, None);
+    wait_for_swap_admission(&coin);
 
     assert_eq!(
         *coin.utxo.derivation_method.unwrap_iguana(),
@@ -390,6 +428,7 @@ fn test_wait_for_tx_spend_malicious() {
         172, 110, 180, 13, 123, 179, 10, 49,
     ];
     let (_ctx, coin) = qrc20_coin_for_test(&priv_key, None);
+    wait_for_swap_admission(&coin);
 
     // f94d79f89e9ec785db40bb8bb8dca9bc01b7761429618d4c843bbebbc31836b7
     // the transaction has two outputs:
@@ -535,6 +574,7 @@ fn test_transfer_details_by_hash() {
     // qKVvtDqpnFGDxsDzck5jmLwdnD2jRH6aM8 is UTXO representation of 1549128bbfb33b997949b4105b6a6371c998e212 contract address
     let (_id, actual) = it.next().unwrap();
     let expected = TransactionDetails {
+        unsigned: None,
         tx_json: None,
         tx_hex: tx_hex.clone(),
         tx_hash: tx_hash_bytes.to_tx_hash(),
@@ -555,11 +595,13 @@ fn test_transfer_details_by_hash() {
         .into(),
         kmd_rewards: None,
         transaction_type: Default::default(),
+        memo: None,
     };
     assert_eq!(actual, expected);
 
     let (_id, actual) = it.next().unwrap();
     let expected = TransactionDetails {
+        unsigned: None,
         tx_json: None,
         tx_hex: tx_hex.clone(),
         tx_hash: tx_hash_bytes.to_tx_hash(),
@@ -580,11 +622,13 @@ fn test_transfer_details_by_hash() {
         .into(),
         kmd_rewards: None,
         transaction_type: Default::default(),
+        memo: None,
     };
     assert_eq!(actual, expected);
 
     let (_id, actual) = it.next().unwrap();
     let expected = TransactionDetails {
+        unsigned: None,
         tx_json: None,
         tx_hex: tx_hex.clone(),
         tx_hash: tx_hash_bytes.to_tx_hash(),
@@ -605,11 +649,13 @@ fn test_transfer_details_by_hash() {
         .into(),
         kmd_rewards: None,
         transaction_type: Default::default(),
+        memo: None,
     };
     assert_eq!(actual, expected);
 
     let (_id, actual) = it.next().unwrap();
     let expected = TransactionDetails {
+        unsigned: None,
         tx_json: None,
         tx_hex: tx_hex.clone(),
         tx_hash: tx_hash_bytes.to_tx_hash(),
@@ -630,11 +676,13 @@ fn test_transfer_details_by_hash() {
         .into(),
         kmd_rewards: None,
         transaction_type: Default::default(),
+        memo: None,
     };
     assert_eq!(actual, expected);
 
     let (_id, actual) = it.next().unwrap();
     let expected = TransactionDetails {
+        unsigned: None,
         tx_json: None,
         tx_hex: tx_hex.clone(),
         tx_hash: tx_hash_bytes.to_tx_hash(),
@@ -655,6 +703,7 @@ fn test_transfer_details_by_hash() {
         .into(),
         kmd_rewards: None,
         transaction_type: Default::default(),
+        memo: None,
     };
     assert_eq!(actual, expected);
     assert!(it.next().is_none());
@@ -949,6 +998,7 @@ fn test_validate_maker_payment_malicious() {
         17, 11, 29, 113, 235, 48, 70,
     ];
     let (_ctx, coin) = qrc20_coin_for_test(&priv_key, None);
+    wait_for_swap_admission(&coin);
 
     // Malicious tx 81540dc6abe59cf1e301a97a7e1c9b66d5f475da916faa3f0ef7ea896c0b3e5a
     let payment_tx = hex::decode("01000000010144e2b8b5e6da0666faf1db95075653ef49e2acaa8924e1ec595f6b89a6f715050000006a4730440220415adec5e24148db8e9654a6beda4b1af8aded596ab1cd8667af32187853e8f5022007a91d44ee13046194aafc07ca46ec44f770e75b41187acaa4e38e17d4eccb5d012103693bff1b39e8b5a306810023c29b95397eb395530b106b1820ea235fd81d9ce9ffffffff030000000000000000625403a08601012844095ea7b300000000000000000000000085a4df739bbb2d247746bea611d5d365204725830000000000000000000000000000000000000000000000000000000005f5e10014d362e096e873eb7907e205fadc6175c6fec7bc44c20000000000000000e35403a0860101284cc49b415b2a0a1a8b4af2762154115ced87e2424b3cb940c0181cc3c850523702f1ec298fef0000000000000000000000000000000000000000000000000000000005f5e100000000000000000000000000d362e096e873eb7907e205fadc6175c6fec7bc44000000000000000000000000783cf0be521101942da509846ea476e683aad8324b6b2e5444c2639cc0fb7bcea5afba3f3cdce239000000000000000000000000000000000000000000000000000000000000000000000000000000005fa0fffb1485a4df739bbb2d247746bea611d5d36520472583c208535c01000000001976a9149e032d4b0090a11dc40fe6c47601499a35d55fbb88acc700a15f").unwrap();
@@ -1112,13 +1162,19 @@ const R72A_SWAP_ID_32: &str = "7ab1069172a6ee74f38e0a0e76274430d5b34fa692a12db07
 const R72A_EXTRACT_HASH_32: &str = "72cd6e8422c407fb6d098690f1130b7ded7ec2f7f5e1d30bd9d521f015363793";
 const R72A_TIME_LOCK: u32 = 1_800_000_000;
 
-fn r72a_qrc20_coin() -> Qrc20Coin {
+/// The token these tests use, built over a scripted loopback Electrum server instead of a public one: none of them
+/// asks a server for anything after the build (the conf has `decimals`), so the stub only has to accept the
+/// connection and answer the tip. The stub is returned to keep the server alive for the length of the test.
+fn r72a_qrc20_coin() -> (Qrc20Coin, StubServer) {
     // priv_key of qXxsj5RtciAby9T7m98AgAATL4zTi4UwDG
     let priv_key = [
         3, 98, 177, 3, 108, 39, 234, 144, 131, 178, 103, 103, 127, 80, 230, 166, 53, 68, 147, 215, 42, 216, 144, 72,
         172, 110, 180, 13, 123, 179, 10, 49,
     ];
-    qrc20_coin_for_test(&priv_key, None).1
+    let server = block_on(StubServer::start(StubBehavior::Answer));
+    server.set_result("blockchain.headers.subscribe", json!({"height": 777, "hex": "00"}));
+    let servers = json!([{ "url": server.addr() }]);
+    (qrc20_coin_for_test_on_servers(&priv_key, None, 8, servers).1, server)
 }
 
 /// The `erc20Payment` call bytes for `secret_hash`, and the arguments decoded from them.
@@ -1138,7 +1194,7 @@ fn r72a_payment_call(coin: &Qrc20Coin, secret_hash: &[u8]) -> Qrc20AbiResult<(Ve
 
 #[test]
 fn r72a_qrc20_payment_embeds_the_derived_value_for_a_32_byte_secret_hash() {
-    let coin = r72a_qrc20_coin();
+    let (coin, _server) = r72a_qrc20_coin();
     let shared = hex::decode(R72A_SHARED_HASH_32).unwrap();
     let (_bytes, args) = r72a_payment_call(&coin, &shared).unwrap();
     assert_eq!(args[4], Token::FixedBytes(hex::decode(R72A_DERIVED_20).unwrap()));
@@ -1146,7 +1202,7 @@ fn r72a_qrc20_payment_embeds_the_derived_value_for_a_32_byte_secret_hash() {
 
 #[test]
 fn r72a_qrc20_payment_keeps_a_20_byte_secret_hash_unchanged() {
-    let coin = r72a_qrc20_coin();
+    let (coin, _server) = r72a_qrc20_coin();
     let narrow = vec![0x5au8; 20];
     let (bytes, args) = r72a_payment_call(&coin, &narrow).unwrap();
     assert_eq!(args[4], Token::FixedBytes(narrow.clone()));
@@ -1169,7 +1225,7 @@ fn r72a_qrc20_payment_keeps_a_20_byte_secret_hash_unchanged() {
 
 #[test]
 fn r72a_qrc20_payment_with_a_wrongly_sized_secret_hash_is_not_built() {
-    let coin = r72a_qrc20_coin();
+    let (coin, _server) = r72a_qrc20_coin();
     for len in [0usize, 19, 21, 33] {
         let err = r72a_payment_call(&coin, &vec![0u8; len]).unwrap_err();
         match err.get_inner() {
@@ -1222,7 +1278,7 @@ fn r72a_qrc20_validation_of_a_20_byte_secret_hash_is_unchanged() {
 
 #[test]
 fn r72a_qrc20_extract_secret_accepts_a_32_byte_secret_hash() {
-    let coin = r72a_qrc20_coin();
+    let (coin, _server) = r72a_qrc20_coin();
     // The spend of `test_extract_secret`: its secret is 32 bytes of 0x01, whose SHA-256 is the 32-byte shared value.
     let shared = hex::decode(R72A_EXTRACT_HASH_32).unwrap();
     let tx_hex = hex::decode("01000000033f56ecafafc8602fde083ba868d1192d6649b8433e42e1a2d79ba007ea4f7abb010000006b48304502210093404e90e40d22730013035d31c404c875646dcf2fad9aa298348558b6d65ba60220297d045eac5617c1a3eddb71d4bca9772841afa3c4c9d6c68d8d2d42ee6de3950121022b00078841f37b5d30a6a1defb82b3af4d4e2d24dd4204d41f0c9ce1e875de1affffffff9cac7fe90d597922a1d92e05306c2215628e7ea6d5b855bfb4289c2944f4c73a030000006b483045022100b987da58c2c0c40ce5b6ef2a59e8124ed4ef7a8b3e60c7fb631139280019bc93022069649bcde6fe4dd5df9462a1fcae40598488d6af8c324cd083f5c08afd9568be0121022b00078841f37b5d30a6a1defb82b3af4d4e2d24dd4204d41f0c9ce1e875de1affffffff70b9870f2b0c65d220a839acecebf80f5b44c3ca4c982fa2fdc5552c037f5610010000006a473044022071b34dd3ebb72d29ca24f3fa0fc96571c815668d3b185dd45cc46a7222b6843f02206c39c030e618d411d4124f7b3e7ca1dd5436775bd8083a85712d123d933a51300121022b00078841f37b5d30a6a1defb82b3af4d4e2d24dd4204d41f0c9ce1e875de1affffffff020000000000000000c35403a0860101284ca402ed292b806a1835a1b514ad643f2acdb5c8db6b6a9714accff3275ea0d79a3f23be8fd00000000000000000000000000000000000000000000000000000000001312d000101010101010101010101010101010101010101010101010101010101010101000000000000000000000000d362e096e873eb7907e205fadc6175c6fec7bc440000000000000000000000009e032d4b0090a11dc40fe6c47601499a35d55fbb14ba8b71f3544b93e2f681f996da519a98ace0107ac2c02288d4010000001976a914783cf0be521101942da509846ea476e683aad83288ac0f047f5f").unwrap();
@@ -1231,8 +1287,422 @@ fn r72a_qrc20_extract_secret_accepts_a_32_byte_secret_hash() {
 
 #[test]
 fn r72a_qrc20_extract_secret_refuses_a_wrongly_sized_secret_hash() {
-    let coin = r72a_qrc20_coin();
+    let (coin, _server) = r72a_qrc20_coin();
     let tx_hex = hex::decode("01000000033f56ecafafc8602fde083ba868d1192d6649b8433e42e1a2d79ba007ea4f7abb010000006b48304502210093404e90e40d22730013035d31c404c875646dcf2fad9aa298348558b6d65ba60220297d045eac5617c1a3eddb71d4bca9772841afa3c4c9d6c68d8d2d42ee6de3950121022b00078841f37b5d30a6a1defb82b3af4d4e2d24dd4204d41f0c9ce1e875de1affffffff9cac7fe90d597922a1d92e05306c2215628e7ea6d5b855bfb4289c2944f4c73a030000006b483045022100b987da58c2c0c40ce5b6ef2a59e8124ed4ef7a8b3e60c7fb631139280019bc93022069649bcde6fe4dd5df9462a1fcae40598488d6af8c324cd083f5c08afd9568be0121022b00078841f37b5d30a6a1defb82b3af4d4e2d24dd4204d41f0c9ce1e875de1affffffff70b9870f2b0c65d220a839acecebf80f5b44c3ca4c982fa2fdc5552c037f5610010000006a473044022071b34dd3ebb72d29ca24f3fa0fc96571c815668d3b185dd45cc46a7222b6843f02206c39c030e618d411d4124f7b3e7ca1dd5436775bd8083a85712d123d933a51300121022b00078841f37b5d30a6a1defb82b3af4d4e2d24dd4204d41f0c9ce1e875de1affffffff020000000000000000c35403a0860101284ca402ed292b806a1835a1b514ad643f2acdb5c8db6b6a9714accff3275ea0d79a3f23be8fd00000000000000000000000000000000000000000000000000000000001312d000101010101010101010101010101010101010101010101010101010101010101000000000000000000000000d362e096e873eb7907e205fadc6175c6fec7bc440000000000000000000000009e032d4b0090a11dc40fe6c47601499a35d55fbb14ba8b71f3544b93e2f681f996da519a98ace0107ac2c02288d4010000001976a914783cf0be521101942da509846ea476e683aad83288ac0f047f5f").unwrap();
     let err = coin.extract_secret(&[0u8; 33], &tx_hex).unwrap_err();
     assert!(err.contains("got 33"), "unexpected error text: {}", err);
+}
+
+// ---- CRD ch.51 §51.6E R89: a found spend or refund is bound to its contract call ----
+
+use super::swap::{bound_swap_event_output, holds_swap_call, ExpectedSwapEvent};
+
+const R89_SWAP_ID: [u8; 32] = [7; 32];
+const R89_SECRET: [u8; 32] = [1; 32];
+
+fn r89_swap_contract() -> H160 { H160::from([0xba; 20]) }
+
+fn r89_other_contract() -> H160 { H160::from([0xcc; 20]) }
+
+fn r89_secret_hash() -> Vec<u8> { dhash160(&R89_SECRET).to_vec() }
+
+/// A transaction with one output per call.
+fn r89_tx(calls: Vec<ContractCallOutput>) -> UtxoTx {
+    let mut tx = UtxoTx::default();
+    tx.outputs = calls.into_iter().map(TransactionOutput::from).collect();
+    tx
+}
+
+fn r89_spend_call(coin: &Qrc20Coin, contract: &H160, swap_id: &[u8], secret: &[u8]) -> ContractCallOutput {
+    coin.receiver_spend_output(
+        contract,
+        swap_id.to_vec(),
+        U256::from(1000u64),
+        secret.to_vec(),
+        H160::from([0x11; 20]),
+    )
+    .unwrap()
+}
+
+fn r89_refund_call(coin: &Qrc20Coin, contract: &H160, swap_id: &[u8]) -> ContractCallOutput {
+    coin.sender_refund_output(
+        contract,
+        swap_id.to_vec(),
+        U256::from(1000u64),
+        r89_secret_hash(),
+        H160::from([0x22; 20]),
+    )
+    .unwrap()
+}
+
+fn r89_log(topic: &str, emitter: &H160, data: &[u8]) -> LogEntry {
+    LogEntry {
+        address: format!("{:x}", emitter),
+        topics: vec![topic.to_owned()],
+        data: hex::encode(data),
+    }
+}
+
+/// The data of a `ReceiverSpent` event: the swap id and the secret.
+fn r89_spent_data(swap_id: &[u8]) -> Vec<u8> { [swap_id, &R89_SECRET[..]].concat() }
+
+fn r89_receipt(output_index: u64, excepted: &str, log: Vec<LogEntry>) -> TxReceipt {
+    TxReceipt {
+        block_hash: H256Json::default(),
+        block_number: 1,
+        transaction_hash: H256Json::default(),
+        transaction_index: 1,
+        output_index,
+        from: "22".repeat(20),
+        to: None,
+        cumulative_gas_used: 0,
+        gas_used: 0,
+        contract_address: None,
+        log,
+        excepted: Some(excepted.to_owned()),
+        excepted_message: None,
+    }
+}
+
+fn r89_spent_log(emitter: &H160, swap_id: &[u8]) -> LogEntry {
+    r89_log(QRC20_RECEIVER_SPENT_TOPIC, emitter, &r89_spent_data(swap_id))
+}
+
+fn r89_expected_spend(secret_hash: &[u8]) -> ExpectedSwapEvent<'_> { ExpectedSwapEvent::ReceiverSpent { secret_hash } }
+
+#[test]
+fn r89_spend_with_a_completed_call_and_its_own_event_is_found() {
+    let (coin, _server) = r72a_qrc20_coin();
+    let hash = r89_secret_hash();
+    let tx = r89_tx(vec![r89_spend_call(
+        &coin,
+        &r89_swap_contract(),
+        &R89_SWAP_ID,
+        &R89_SECRET,
+    )]);
+    let receipts = [r89_receipt(0, "None", vec![r89_spent_log(
+        &r89_swap_contract(),
+        &R89_SWAP_ID,
+    )])];
+    let found = bound_swap_event_output(
+        &tx,
+        &receipts,
+        &r89_expected_spend(&hash),
+        &R89_SWAP_ID,
+        &r89_swap_contract(),
+    );
+    assert_eq!(found, Ok(0));
+}
+
+#[test]
+fn r89_spend_whose_matched_output_is_excepted_is_skipped() {
+    let (coin, _server) = r72a_qrc20_coin();
+    let hash = r89_secret_hash();
+    let tx = r89_tx(vec![r89_spend_call(
+        &coin,
+        &r89_swap_contract(),
+        &R89_SWAP_ID,
+        &R89_SECRET,
+    )]);
+    let receipts = [r89_receipt(0, "Revert", vec![r89_spent_log(
+        &r89_swap_contract(),
+        &R89_SWAP_ID,
+    )])];
+    let err = bound_swap_event_output(
+        &tx,
+        &receipts,
+        &r89_expected_spend(&hash),
+        &R89_SWAP_ID,
+        &r89_swap_contract(),
+    )
+    .unwrap_err();
+    assert!(err.contains("Revert"), "unexpected error text: {}", err);
+}
+
+#[test]
+fn r89_spend_whose_event_is_in_the_receipt_of_another_output_is_skipped() {
+    let (coin, _server) = r72a_qrc20_coin();
+    let hash = r89_secret_hash();
+    // output 0 holds the matched call, output 1 holds another call; the event is in the receipt of output 1.
+    let tx = r89_tx(vec![
+        r89_spend_call(&coin, &r89_swap_contract(), &R89_SWAP_ID, &R89_SECRET),
+        r89_refund_call(&coin, &r89_swap_contract(), &[9; 32]),
+    ]);
+    let receipts = [
+        r89_receipt(0, "None", vec![]),
+        r89_receipt(1, "None", vec![r89_spent_log(&r89_swap_contract(), &R89_SWAP_ID)]),
+    ];
+    let err = bound_swap_event_output(
+        &tx,
+        &receipts,
+        &r89_expected_spend(&hash),
+        &R89_SWAP_ID,
+        &r89_swap_contract(),
+    )
+    .unwrap_err();
+    assert!(err.contains("holds no event"), "unexpected error text: {}", err);
+}
+
+#[test]
+fn r89_spend_whose_event_is_emitted_by_another_address_is_skipped() {
+    let (coin, _server) = r72a_qrc20_coin();
+    let hash = r89_secret_hash();
+    let tx = r89_tx(vec![r89_spend_call(
+        &coin,
+        &r89_swap_contract(),
+        &R89_SWAP_ID,
+        &R89_SECRET,
+    )]);
+    let receipts = [r89_receipt(0, "None", vec![r89_spent_log(
+        &r89_other_contract(),
+        &R89_SWAP_ID,
+    )])];
+    let err = bound_swap_event_output(
+        &tx,
+        &receipts,
+        &r89_expected_spend(&hash),
+        &R89_SWAP_ID,
+        &r89_swap_contract(),
+    )
+    .unwrap_err();
+    assert!(err.contains("holds no event"), "unexpected error text: {}", err);
+}
+
+#[test]
+fn r89_spend_call_to_another_contract_is_skipped() {
+    let (coin, _server) = r72a_qrc20_coin();
+    let hash = r89_secret_hash();
+    let tx = r89_tx(vec![r89_spend_call(
+        &coin,
+        &r89_other_contract(),
+        &R89_SWAP_ID,
+        &R89_SECRET,
+    )]);
+    let receipts = [r89_receipt(0, "None", vec![r89_spent_log(
+        &r89_swap_contract(),
+        &R89_SWAP_ID,
+    )])];
+    let err = bound_swap_event_output(
+        &tx,
+        &receipts,
+        &r89_expected_spend(&hash),
+        &R89_SWAP_ID,
+        &r89_swap_contract(),
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("expected the swap contract"),
+        "unexpected error text: {}",
+        err
+    );
+}
+
+#[test]
+fn r89_spend_whose_event_data_carries_another_swap_id_is_skipped() {
+    let (coin, _server) = r72a_qrc20_coin();
+    let hash = r89_secret_hash();
+    let tx = r89_tx(vec![r89_spend_call(
+        &coin,
+        &r89_swap_contract(),
+        &R89_SWAP_ID,
+        &R89_SECRET,
+    )]);
+    let receipts = [r89_receipt(0, "None", vec![r89_spent_log(
+        &r89_swap_contract(),
+        &[8; 32],
+    )])];
+    let err = bound_swap_event_output(
+        &tx,
+        &receipts,
+        &r89_expected_spend(&hash),
+        &R89_SWAP_ID,
+        &r89_swap_contract(),
+    )
+    .unwrap_err();
+    assert!(err.contains("holds no event"), "unexpected error text: {}", err);
+}
+
+#[test]
+fn r89_spend_event_with_more_than_one_topic_is_skipped() {
+    let (coin, _server) = r72a_qrc20_coin();
+    let hash = r89_secret_hash();
+    let tx = r89_tx(vec![r89_spend_call(
+        &coin,
+        &r89_swap_contract(),
+        &R89_SWAP_ID,
+        &R89_SECRET,
+    )]);
+    let mut log = r89_spent_log(&r89_swap_contract(), &R89_SWAP_ID);
+    log.topics.push("00".repeat(32));
+    let receipts = [r89_receipt(0, "None", vec![log])];
+    assert!(bound_swap_event_output(
+        &tx,
+        &receipts,
+        &r89_expected_spend(&hash),
+        &R89_SWAP_ID,
+        &r89_swap_contract()
+    )
+    .is_err());
+}
+
+#[test]
+fn r89_with_two_matching_outputs_the_first_that_passes_is_taken() {
+    let (coin, _server) = r72a_qrc20_coin();
+    let hash = r89_secret_hash();
+    // output 0 calls another contract, output 1 is good.
+    let tx = r89_tx(vec![
+        r89_spend_call(&coin, &r89_other_contract(), &R89_SWAP_ID, &R89_SECRET),
+        r89_spend_call(&coin, &r89_swap_contract(), &R89_SWAP_ID, &R89_SECRET),
+    ]);
+    let receipts = [
+        r89_receipt(0, "None", vec![r89_spent_log(&r89_swap_contract(), &R89_SWAP_ID)]),
+        r89_receipt(1, "None", vec![r89_spent_log(&r89_swap_contract(), &R89_SWAP_ID)]),
+    ];
+    let found = bound_swap_event_output(
+        &tx,
+        &receipts,
+        &r89_expected_spend(&hash),
+        &R89_SWAP_ID,
+        &r89_swap_contract(),
+    );
+    assert_eq!(found, Ok(1));
+}
+
+#[test]
+fn r89_spend_with_a_secret_of_another_hash_is_not_the_swap_call() {
+    let (coin, _server) = r72a_qrc20_coin();
+    let hash = r89_secret_hash();
+    let tx = r89_tx(vec![r89_spend_call(
+        &coin,
+        &r89_swap_contract(),
+        &R89_SWAP_ID,
+        &[2; 32],
+    )]);
+    let receipts = [r89_receipt(0, "None", vec![r89_spent_log(
+        &r89_swap_contract(),
+        &R89_SWAP_ID,
+    )])];
+    assert!(bound_swap_event_output(
+        &tx,
+        &receipts,
+        &r89_expected_spend(&hash),
+        &R89_SWAP_ID,
+        &r89_swap_contract()
+    )
+    .is_err());
+}
+
+#[test]
+fn r89_refund_with_a_completed_call_and_its_own_event_is_found() {
+    let (coin, _server) = r72a_qrc20_coin();
+    let tx = r89_tx(vec![r89_refund_call(&coin, &r89_swap_contract(), &R89_SWAP_ID)]);
+    let log = r89_log(QRC20_SENDER_REFUNDED_TOPIC, &r89_swap_contract(), &R89_SWAP_ID);
+    let receipts = [r89_receipt(0, "None", vec![log])];
+    let found = bound_swap_event_output(
+        &tx,
+        &receipts,
+        &ExpectedSwapEvent::SenderRefunded,
+        &R89_SWAP_ID,
+        &r89_swap_contract(),
+    );
+    assert_eq!(found, Ok(0));
+}
+
+#[test]
+fn r89_refund_whose_event_is_emitted_by_another_address_or_is_excepted_is_skipped() {
+    let (coin, _server) = r72a_qrc20_coin();
+    let tx = r89_tx(vec![r89_refund_call(&coin, &r89_swap_contract(), &R89_SWAP_ID)]);
+    let foreign = r89_log(QRC20_SENDER_REFUNDED_TOPIC, &r89_other_contract(), &R89_SWAP_ID);
+    let own = r89_log(QRC20_SENDER_REFUNDED_TOPIC, &r89_swap_contract(), &R89_SWAP_ID);
+    for receipt in [
+        r89_receipt(0, "None", vec![foreign]),
+        r89_receipt(0, "OutOfGas", vec![own]),
+    ] {
+        assert!(bound_swap_event_output(
+            &tx,
+            &[receipt],
+            &ExpectedSwapEvent::SenderRefunded,
+            &R89_SWAP_ID,
+            &r89_swap_contract()
+        )
+        .is_err());
+    }
+}
+
+#[test]
+fn r89_refund_whose_event_data_carries_another_swap_id_is_skipped() {
+    let (coin, _server) = r72a_qrc20_coin();
+    let tx = r89_tx(vec![r89_refund_call(&coin, &r89_swap_contract(), &R89_SWAP_ID)]);
+    let log = r89_log(QRC20_SENDER_REFUNDED_TOPIC, &r89_swap_contract(), &[8; 32]);
+    let receipts = [r89_receipt(0, "None", vec![log])];
+    let err = bound_swap_event_output(
+        &tx,
+        &receipts,
+        &ExpectedSwapEvent::SenderRefunded,
+        &R89_SWAP_ID,
+        &r89_swap_contract(),
+    )
+    .unwrap_err();
+    assert!(err.contains("holds no event"), "unexpected error text: {}", err);
+}
+
+#[test]
+fn r89_precheck_finds_the_swap_call_without_receipts() {
+    let (coin, _server) = r72a_qrc20_coin();
+    let hash = r89_secret_hash();
+    let spend = r89_tx(vec![r89_spend_call(
+        &coin,
+        &r89_swap_contract(),
+        &R89_SWAP_ID,
+        &R89_SECRET,
+    )]);
+    assert!(holds_swap_call(&spend, &r89_expected_spend(&hash), &R89_SWAP_ID));
+    // another swap id, a secret of another hash, a refund where a spend is expected, no outputs: no call of the swap
+    assert!(!holds_swap_call(&spend, &r89_expected_spend(&hash), &[9; 32]));
+    let wrong_secret = r89_tx(vec![r89_spend_call(
+        &coin,
+        &r89_swap_contract(),
+        &R89_SWAP_ID,
+        &[2; 32],
+    )]);
+    assert!(!holds_swap_call(
+        &wrong_secret,
+        &r89_expected_spend(&hash),
+        &R89_SWAP_ID
+    ));
+    let refund = r89_tx(vec![r89_refund_call(&coin, &r89_swap_contract(), &R89_SWAP_ID)]);
+    assert!(!holds_swap_call(&refund, &r89_expected_spend(&hash), &R89_SWAP_ID));
+    assert!(holds_swap_call(
+        &refund,
+        &ExpectedSwapEvent::SenderRefunded,
+        &R89_SWAP_ID
+    ));
+    assert!(!holds_swap_call(
+        &UtxoTx::default(),
+        &ExpectedSwapEvent::SenderRefunded,
+        &R89_SWAP_ID
+    ));
+}
+
+fn qrc20_refund_gate_answer(mtp: u32, locktime: u64) -> CanRefundHtlc {
+    Qrc20Coin::get_current_mtp.mock_safe(move |_| MockResult::Return(Box::pin(futures::future::ok(mtp))));
+    let (_ctx, mut coin) = qrc20_coin_for_test(&[1; 32], None);
+    // The gate of a coin read through the operator's own daemon: one read, not agreed (CRD ch.51 R100 item 6). The
+    // gate agreed between servers is covered in `qrc20_swap_evidence_tests`.
+    Arc::get_mut(&mut coin.0).unwrap().utxo.swap_evidence = crate::SwapEvidencePolicy::OwnDaemon;
+    block_on(coin.can_refund_htlc(locktime).compat()).unwrap()
+}
+
+#[test]
+fn qrc20_refund_gate_waits_while_the_qtum_mtp_is_below_the_lock_time() {
+    let locktime = now_ms() / 1000 - 7200;
+    let answer = qrc20_refund_gate_answer((locktime - 10) as u32, locktime);
+    assert!(matches!(answer, CanRefundHtlc::HaveToWait(11)));
+}
+
+#[test]
+fn qrc20_refund_gate_opens_when_the_qtum_mtp_is_past_the_lock_time() {
+    let locktime = now_ms() / 1000 - 7200;
+    let answer = qrc20_refund_gate_answer((locktime + 10) as u32, locktime);
+    assert!(matches!(answer, CanRefundHtlc::CanRefundNow));
 }

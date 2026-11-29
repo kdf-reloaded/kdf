@@ -74,6 +74,7 @@ fn eth_coin_for_test_with_netid_and_decimals(
 ) -> (MmArc, EthCoin) {
     let web3 = crate::eth::alloy_compat::build_provider(crate::node_url::listed_nodes("TEST", urls), vec![]).unwrap();
     let web3_instances = vec![Web3Instance {
+        url: String::new(),
         web3: web3.clone(),
         is_parity: true,
     }];
@@ -110,6 +111,7 @@ pub(super) fn eth_coin_for_test_with_providers(
 
     let my_addr = key_pair.address();
     let eth_coin = EthCoin(Arc::new(EthCoinImpl {
+        swap_evidence: crate::SwapEvidencePolicy::NotAdopted,
         coin_type,
         decimals,
         gas_station_url: None,
@@ -127,6 +129,7 @@ pub(super) fn eth_coin_for_test_with_providers(
         ctx: ctx.weak(),
         required_confirmations: 1.into(),
         tron_api: None,
+        tron_gasfree: None,
         nft_swap_v2_contract: None,
         swap_gas_fee_policy: Mutex::new(SwapGasFeePolicy::default()),
         erc20_tokens_infos: Default::default(),
@@ -204,6 +207,7 @@ fn eth_hd_coin_for_test(coin_type: EthCoinType) -> (MmArc, EthCoin, Address) {
         EthCoinType::Tron | EthCoinType::Trc20 { .. } => panic!("TRON not used in this test helper"),
     };
     let eth_coin = EthCoin(Arc::new(EthCoinImpl {
+        swap_evidence: crate::SwapEvidencePolicy::NotAdopted,
         coin_type,
         decimals: 18,
         gas_station_url: None,
@@ -217,6 +221,7 @@ fn eth_hd_coin_for_test(coin_type: EthCoinType) -> (MmArc, EthCoin, Address) {
         fallback_swap_contract: None,
         ticker,
         web3_instances: vec![Web3Instance {
+            url: String::new(),
             web3: web3.clone(),
             is_parity: true,
         }],
@@ -224,6 +229,7 @@ fn eth_hd_coin_for_test(coin_type: EthCoinType) -> (MmArc, EthCoin, Address) {
         ctx: ctx.weak(),
         required_confirmations: 1.into(),
         tron_api: None,
+        tron_gasfree: None,
         nft_swap_v2_contract: None,
         swap_gas_fee_policy: Mutex::new(SwapGasFeePolicy::default()),
         erc20_tokens_infos: Default::default(),
@@ -391,6 +397,7 @@ fn test_wait_for_payment_spend_timeout() {
 
     let my_addr = key_pair.address();
     let coin = EthCoinImpl {
+        swap_evidence: crate::SwapEvidencePolicy::NotAdopted,
         coin_type: EthCoinType::Eth,
         decimals: 18,
         gas_station_url: None,
@@ -404,6 +411,7 @@ fn test_wait_for_payment_spend_timeout() {
         fallback_swap_contract: None,
         ticker: "ETH".into(),
         web3_instances: vec![Web3Instance {
+            url: String::new(),
             web3: web3.clone(),
             is_parity: true,
         }],
@@ -411,6 +419,7 @@ fn test_wait_for_payment_spend_timeout() {
         ctx: ctx.weak(),
         required_confirmations: 1.into(),
         tron_api: None,
+        tron_gasfree: None,
         nft_swap_v2_contract: None,
         swap_gas_fee_policy: Mutex::new(SwapGasFeePolicy::default()),
         erc20_tokens_infos: Default::default(),
@@ -498,6 +507,7 @@ fn test_gas_station() {
 mod search_for_swap_tx_spend_scripted {
     use super::scripted_evm_node::spawn;
     use super::*;
+    use crate::CanRefundHtlc;
     use serde_json::{json, Value as Json};
 
     const SWAP_CONTRACT_ADDR: &str = "7Bc1bBDD6A0a722fC9bffC49c921B685ECB84b94";
@@ -573,6 +583,7 @@ mod search_for_swap_tx_spend_scripted {
         let swap_contract_address = Address::from_str(SWAP_CONTRACT_ADDR).unwrap();
         let my_addr = key_pair.address();
         let coin = EthCoin(Arc::new(EthCoinImpl {
+            swap_evidence: crate::SwapEvidencePolicy::NotAdopted,
             coin_type,
             decimals: 18,
             gas_station_url: None,
@@ -586,6 +597,7 @@ mod search_for_swap_tx_spend_scripted {
             fallback_swap_contract: None,
             ticker: ticker.into(),
             web3_instances: vec![Web3Instance {
+                url: String::new(),
                 web3: web3.clone(),
                 is_parity: true,
             }],
@@ -593,6 +605,7 @@ mod search_for_swap_tx_spend_scripted {
             ctx: ctx.weak(),
             required_confirmations: 1.into(),
             tron_api: None,
+            tron_gasfree: None,
             nft_swap_v2_contract: None,
             swap_gas_fee_policy: Mutex::new(SwapGasFeePolicy::default()),
             erc20_tokens_infos: Default::default(),
@@ -700,6 +713,101 @@ mod search_for_swap_tx_spend_scripted {
         ))
     }
 
+    /// The `eth_getBlockByNumber` result of an empty block with the given timestamp.
+    fn rpc_block(timestamp: u64) -> Json {
+        json!({
+            "hash": format!("0x{}", "11".repeat(32)),
+            "parentHash": format!("0x{}", "22".repeat(32)),
+            "sha3Uncles": format!("0x{}", "33".repeat(32)),
+            "miner": format!("0x{}", "00".repeat(20)),
+            "stateRoot": format!("0x{}", "44".repeat(32)),
+            "transactionsRoot": format!("0x{}", "55".repeat(32)),
+            "receiptsRoot": format!("0x{}", "66".repeat(32)),
+            "logsBloom": format!("0x{}", "00".repeat(256)),
+            "difficulty": "0x0",
+            "number": "0x5b8d80",
+            "gasLimit": "0x1c9c380",
+            "gasUsed": "0x0",
+            "timestamp": format!("{:#x}", timestamp),
+            "extraData": "0x",
+            "mixHash": format!("0x{}", "77".repeat(32)),
+            "nonce": "0x0000000000000000",
+            "transactions": [],
+            "uncles": [],
+        })
+    }
+
+    /// What `can_refund_htlc` asks the scripted node, and what it answers. `tip` is the latest block's
+    /// timestamp, or `None` for a node error.
+    fn refund_gate(
+        coin_type: EthCoinType,
+        locktime: u64,
+        tip: Option<u64>,
+    ) -> (Result<CanRefundHtlc, String>, Vec<String>) {
+        use futures::compat::Future01CompatExt;
+        use std::sync::Mutex as StdMutex;
+
+        let asked = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let asked_in_node = asked.clone();
+        let node = spawn(move |method, params| {
+            asked_in_node.lock().unwrap().push(format!("{method} {params}"));
+            match (method, tip) {
+                ("eth_getBlockByNumber", Some(ts)) => rpc_block(ts),
+                ("eth_getBlockByNumber", None) => json!({"__rpc_error": {"code": -32000, "message": "node down"}}),
+                (other, _) => panic!("unscripted method {other}"),
+            }
+        });
+        let (_ctx, coin) = coin(&node.url, coin_type);
+        let answer = block_on(coin.can_refund_htlc(locktime).compat());
+        let asked = asked.lock().unwrap().clone();
+        (answer, asked)
+    }
+
+    #[test]
+    fn refund_gate_before_the_lock_time_asks_no_node_and_waits() {
+        let locktime = now_ms() / 1000 + 1000;
+        let (answer, asked) = refund_gate(EthCoinType::Eth, locktime, Some(locktime + 10));
+        assert!(asked.is_empty(), "{asked:?}");
+        assert!(matches!(answer, Ok(CanRefundHtlc::HaveToWait(w)) if (1000..=1002).contains(&w)));
+    }
+
+    #[test]
+    fn refund_gate_after_the_lock_time_reads_the_latest_block() {
+        let locktime = now_ms() / 1000 - 7200;
+
+        let (answer, asked) = refund_gate(EthCoinType::Eth, locktime, Some(locktime + 1));
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert!(
+            asked[0].starts_with("eth_getBlockByNumber") && asked[0].contains("latest"),
+            "{asked:?}"
+        );
+        assert!(matches!(answer, Ok(CanRefundHtlc::CanRefundNow)));
+
+        let (answer, _) = refund_gate(EthCoinType::Eth, locktime, Some(locktime));
+        assert!(matches!(answer, Ok(CanRefundHtlc::HaveToWait(1))));
+
+        let (answer, _) = refund_gate(EthCoinType::Eth, locktime, Some(locktime - 5000));
+        assert!(matches!(answer, Ok(CanRefundHtlc::HaveToWait(60))));
+    }
+
+    #[test]
+    fn refund_gate_answers_a_node_error_with_an_error() {
+        let locktime = now_ms() / 1000 - 7200;
+        let (answer, asked) = refund_gate(EthCoinType::Eth, locktime, None);
+        assert!(!asked.is_empty());
+        assert!(answer.is_err());
+    }
+
+    /// A Tron-family coin is answered by the TRON watch side (`tron::swap::watch_tests` pins its answers); a coin
+    /// without a node client has no answer, and the EVM node is not asked.
+    #[test]
+    fn refund_gate_of_the_tron_family_is_an_error_without_a_tron_node() {
+        let locktime = now_ms() / 1000 - 7200;
+        let (answer, asked) = refund_gate(EthCoinType::Tron, locktime, Some(locktime - 5000));
+        assert!(asked.is_empty(), "{asked:?}");
+        assert!(answer.is_err());
+    }
+
     #[test]
     fn search_finds_the_spend_of_an_eth_payment() {
         let expected = FoundSwapTxSpend::Spent(signed_eth_tx_from_bytes(SPEND_TX).unwrap().into());
@@ -793,6 +901,7 @@ mod search_for_swap_tx_spend_scripted {
                     &secret_hash,
                     amount.parse::<BigDecimal>().unwrap(),
                     swap_contract,
+                    0,
                 )
                 .compat(),
             )
@@ -1193,13 +1302,16 @@ mod search_for_swap_tx_spend_scripted {
 
             let time_lock = 1_000;
             let secret_hash = [7u8; 20];
-            let found = block_on(
+            // CRD ch.39 R39.11.5A.4, D39.11.5A.1 (a): the contract reports the payment and the whole range holds
+            // no event for it, so the answer is undetermined; the windows searched are the same.
+            let err = block_on(
                 fx.coin
                     .check_if_my_payment_sent(time_lock, &[], &[], &secret_hash, 0, &fx.coin.swap_contract_address())
                     .compat(),
             )
-            .unwrap();
-            assert!(found.is_none());
+            .unwrap_err();
+            assert!(err.contains("Undetermined whether the payment was sent"), "{err}");
+            assert!(err.contains("no payment event was found in blocks 0 to 2499"), "{err}");
             assert_eq!(fx.windows("PaymentSent"), expected);
 
             // V2 search: a poll covers the same windows (the search then polls until its deadline).
@@ -1332,6 +1444,48 @@ mod search_for_swap_tx_spend_scripted {
             // short of the tip), not at `tip + 1`.
             let windows = spend_windows.lock().unwrap().clone();
             assert_eq!(windows, vec![(from, tip), (tip - 11, tip + 1)]);
+        }
+
+        /// A payment event that the node reports without a transaction hash is an error, not a panic.
+        #[test]
+        fn payment_sent_event_without_tx_hash_is_an_error() {
+            let sent_topic = topic_of("PaymentSent");
+            // The payment id depends on the coin, which is built after the node it talks to.
+            let id_cell: Arc<Mutex<Vec<u8>>> = Arc::default();
+            let id_h = id_cell.clone();
+            let node = spawn(move |method, _params| match method {
+                "eth_blockNumber" => json!(format!("{:#x}", CURRENT_BLOCK)),
+                "eth_getLogs" => json!([{
+                    "address": format!("0x{}", SWAP_CONTRACT_ADDR.to_lowercase()),
+                    "topics": [sent_topic],
+                    "data": format!("0x{}", hex::encode(&*id_h.lock().unwrap())),
+                    "blockHash": format!("0x{}", "22".repeat(32)),
+                    "blockNumber": format!("{:#x}", CURRENT_BLOCK),
+                    "transactionHash": Json::Null,
+                    "transactionIndex": "0x0",
+                    "logIndex": "0x0",
+                    "removed": false,
+                }]),
+                // `payments(id)`: payment hash, lock time, state.
+                "eth_call" => json!(format!("0x{}{}{:064x}", "00".repeat(32), "00".repeat(32), 1)),
+                other => panic!("the scripted node does not serve `{}`", other),
+            });
+            let (_ctx, coin) = coin_with(&node.url, EthCoinType::Eth, "GLW9", 1000);
+            let (time_lock, secret_hash) = (1_000, [7u8; 20]);
+            *id_cell.lock().unwrap() = coin.etomic_swap_id(time_lock, &secret_hash);
+            let err = block_on(
+                coin.check_if_my_payment_sent(
+                    time_lock,
+                    &[],
+                    &[],
+                    &secret_hash,
+                    CURRENT_BLOCK - 10,
+                    &coin.swap_contract_address(),
+                )
+                .compat(),
+            )
+            .unwrap_err();
+            assert!(err.contains("payment event without a transaction hash"), "{err}");
         }
 
         /// R17.8.3: a window that failed is searched again by the next poll.
@@ -1970,6 +2124,42 @@ mod search_for_swap_tx_spend_scripted {
                 (200, 250)
             ]);
         }
+
+        /// A V2 search whose every read fails answers an undetermined transport error with a fixed text, at once,
+        /// and never "timed out".
+        #[test]
+        fn the_v2_search_with_every_read_failing_is_an_error_and_not_a_timeout() {
+            let fx = fixture("GLW14", 100, 250, None, None, 1, |_, _| {
+                Some((-32000, "node host.example refused"))
+            });
+            let swap_id = [9u8; 32];
+            let err = block_on(fx.coin.find_transaction_hash_by_event(SpendTxSearchParams {
+                swap_contract_address: swap_addr(),
+                event_name: "ReceiverSpent",
+                abi_contract: &SWAP_CONTRACT,
+                swap_id: &swap_id,
+                from_block: 0,
+                wait_until: now_ms() / 1000 + 30,
+                check_every: 0.05,
+            }))
+            .unwrap_err();
+            match err.get_inner() {
+                FindPaymentSpendError::Transport(text) => {
+                    assert!(coins_is_undetermined(text), "{text}");
+                    assert!(!text.contains("host.example"), "{text}");
+                },
+                other => panic!("a failed read is expected to be a transport error, got {other:?}"),
+            }
+            let asked: Vec<Req> = fx
+                .requests()
+                .into_iter()
+                .filter(|r| r.event == "ReceiverSpent")
+                .collect();
+            assert_eq!(asked.len(), 1, "a failed read ends the call");
+            assert!(asked[0].refused);
+        }
+
+        fn coins_is_undetermined(text: &str) -> bool { crate::swap_evidence::is_undetermined(text) }
     }
 }
 
@@ -1984,6 +2174,10 @@ fn test_withdraw_impl_manual_fee() {
     get_addr_nonce.mock_safe(|_, _| MockResult::Return(Box::new(futures01::future::ok(0.into()))));
 
     let withdraw_req = WithdrawRequest {
+        memo: None,
+        expiration_seconds: None,
+        fee_method: None,
+        gasless: None,
         amount: 1.into(),
         from: None,
         to: "0x7Bc1bBDD6A0a722fC9bffC49c921B685ECB84b94".to_string(),
@@ -2025,6 +2219,10 @@ fn test_withdraw_impl_fee_details() {
     get_addr_nonce.mock_safe(|_, _| MockResult::Return(Box::new(futures01::future::ok(0.into()))));
 
     let withdraw_req = WithdrawRequest {
+        memo: None,
+        expiration_seconds: None,
+        fee_method: None,
+        gasless: None,
         amount: 1.into(),
         from: None,
         to: "0x7Bc1bBDD6A0a722fC9bffC49c921B685ECB84b94".to_string(),
@@ -2071,6 +2269,10 @@ fn test_withdraw_impl_refuses_the_cosmos_fee_forms() {
         },
     ] {
         let withdraw_req = WithdrawRequest {
+            memo: None,
+            expiration_seconds: None,
+            fee_method: None,
+            gasless: None,
             amount: 1.into(),
             from: None,
             to: "0x7Bc1bBDD6A0a722fC9bffC49c921B685ECB84b94".to_string(),
@@ -2084,9 +2286,41 @@ fn test_withdraw_impl_refuses_the_cosmos_fee_forms() {
 }
 
 #[test]
+fn test_withdraw_impl_refuses_the_tron_fee_form() {
+    // CRD ch.21 R-WP6, ch.49 R49.27a: the `Tron` fee form is a fee type an EVM coin does not take, so it is the
+    // invalid-fee-policy error, not ignored and not read as an `EthGas` descriptor.
+    let (ctx, coin) = eth_coin_for_test(EthCoinType::Eth, vec!["http://dummy.dummy".into()], None);
+
+    evm_withdraw_balance.mock_safe(|_, _| {
+        let balance = wei_from_big_decimal(&1000000000.into(), 18).unwrap();
+        MockResult::Return(Box::new(futures01::future::ok(balance)))
+    });
+    get_addr_nonce.mock_safe(|_, _| MockResult::Return(Box::new(futures01::future::ok(0.into()))));
+
+    let withdraw_req = WithdrawRequest {
+        memo: None,
+        expiration_seconds: None,
+        fee_method: None,
+        gasless: None,
+        amount: 1.into(),
+        from: None,
+        to: "0x7Bc1bBDD6A0a722fC9bffC49c921B685ECB84b94".to_string(),
+        coin: "ETH".to_string(),
+        max: false,
+        fee: Some(WithdrawFee::Tron),
+    };
+    let err = block_on(withdraw_impl(ctx, coin, withdraw_req)).unwrap_err();
+    assert!(matches!(err.into_inner(), WithdrawError::InvalidFeePolicy(_)));
+}
+
+#[test]
 fn task_withdraw_evm_native_accepts_omitted_from_sender() {
     let (_ctx, coin) = eth_coin_for_test(EthCoinType::Eth, vec!["http://dummy.dummy".into()], None);
     let withdraw_req = WithdrawRequest {
+        memo: None,
+        expiration_seconds: None,
+        fee_method: None,
+        gasless: None,
         amount: 1.into(),
         from: None,
         to: "0x7Bc1bBDD6A0a722fC9bffC49c921B685ECB84b94".to_string(),
@@ -2112,6 +2346,10 @@ fn task_withdraw_evm_token_accepts_omitted_from_sender() {
         None,
     );
     let withdraw_req = WithdrawRequest {
+        memo: None,
+        expiration_seconds: None,
+        fee_method: None,
+        gasless: None,
         amount: 1.into(),
         from: None,
         to: "0x7Bc1bBDD6A0a722fC9bffC49c921B685ECB84b94".to_string(),
@@ -2133,6 +2371,10 @@ fn task_withdraw_evm_token_explicit_hd_from_resolves_selected_sender() {
         token_addr: Address::from_slice(&hex::decode("2b294F029Fde858b2c62184e8390591755521d8E").unwrap()),
     });
     let withdraw_req = WithdrawRequest {
+        memo: None,
+        expiration_seconds: None,
+        fee_method: None,
+        gasless: None,
         amount: 1.into(),
         from: Some(crate::WithdrawFrom::AddressId(crate::HDAddressId {
             account_id: 0,
@@ -2158,6 +2400,10 @@ fn task_withdraw_evm_token_explicit_hd_from_resolves_selected_sender() {
 fn direct_withdraw_evm_explicit_hd_from_signs_with_selected_sender() {
     let (ctx, coin, selected_addr) = eth_hd_coin_for_test(EthCoinType::Eth);
     let withdraw_req = WithdrawRequest {
+        memo: None,
+        expiration_seconds: None,
+        fee_method: None,
+        gasless: None,
         amount: 1.into(),
         from: Some(crate::WithdrawFrom::AddressId(crate::HDAddressId {
             account_id: 0,
@@ -2197,6 +2443,10 @@ fn direct_withdraw_evm_explicit_hd_from_signs_with_selected_sender() {
 fn direct_withdraw_evm_single_key_explicit_from_is_structured_sender_error() {
     let (ctx, coin) = eth_coin_for_test(EthCoinType::Eth, vec!["http://dummy.dummy".into()], None);
     let withdraw_req = WithdrawRequest {
+        memo: None,
+        expiration_seconds: None,
+        fee_method: None,
+        gasless: None,
         amount: 1.into(),
         from: Some(crate::WithdrawFrom::AddressId(crate::HDAddressId {
             account_id: 0,
@@ -2666,16 +2916,21 @@ fn polygon_check_if_my_payment_sent() {
         "swap_contract_address": "0x9130b257d37a52e52f21054c4da3450c72f595ce",
     });
 
+    // The node URL can carry an API key, and an error from a call to the node can
+    // carry that URL. So no assert or panic message in this test prints an error
+    // text: every `Result` of a network call is matched and fails with a fixed
+    // message instead of `unwrap()`.
     let priv_key = [1; 32];
-    let coin = block_on(eth_coin_from_conf_and_request(
+    let Ok(coin) = block_on(eth_coin_from_conf_and_request(
         &ctx,
         "MATIC",
         &conf,
         &request,
         &priv_key,
         CoinProtocol::ETH { chain_id: None },
-    ))
-    .unwrap();
+    )) else {
+        panic!("eth_coin_from_conf_and_request failed");
+    };
 
     // A known, immutable historical maker payment on Polygon mainnet (Dec 2021),
     // emitted in block 22_185_152. We start the scan two blocks before it with a
@@ -2694,7 +2949,7 @@ fn polygon_check_if_my_payment_sent() {
 
     let secret_hash = hex::decode("fc33114b389f0ee1212abf2867e99e89126f4860").unwrap();
     let swap_contract_address: BytesJson = "9130b257d37a52e52f21054c4da3450c72f595ce".into();
-    let my_payment = coin
+    let found = coin
         .check_if_my_payment_sent(
             1638764369,
             &[],
@@ -2703,40 +2958,77 @@ fn polygon_check_if_my_payment_sent() {
             from_block,
             &Some(swap_contract_address.clone()),
         )
-        .wait()
-        .unwrap()
-        .unwrap();
+        .wait();
+    let my_payment = match found {
+        Ok(Some(payment)) => payment,
+        Ok(None) => panic!("the known payment was not found"),
+        Err(_) => panic!("check_if_my_payment_sent failed"),
+    };
     let expected_hash = BytesJson::from("69a20008cea0c15ee483b5bbdff942752634aa072dfd2ff715fe87eec302de11");
     assert_eq!(expected_hash, my_payment.tx_hash());
 
-    // Negative case: crawl only the last several blocks for the same payment id.
-    // Its PaymentSent event is in 2021, so scanning a recent window must NOT find
-    // it — this exercises the "scanned the whole window, nothing found -> None"
-    // branch. The head is read via the alloy provider directly, NOT the coin's
-    // `current_block()` (the method the tested code uses), so the fixture stays
-    // independent of the code under test. The window is small (a handful of
-    // `logs_block_range` chunks), so it stays within free-tier getLogs limits.
+    // Undetermined case: scan only the last several blocks for the same payment id.
+    // The swap contract knows this payment (its state is not `Uninitialized`), but
+    // its PaymentSent event is in 2021, so the recent window holds no event for it.
+    // A contract state without the event is a contradiction, so the answer is
+    // undetermined (an error), never "not sent" (CRD ch.39 R39.11.5A.4). The head
+    // is read via the alloy provider directly, NOT the coin's `current_block()`
+    // (the method the tested code uses), so the fixture stays independent of the
+    // code under test. The window is small (a handful of `logs_block_range`
+    // chunks), so it stays within free-tier getLogs limits.
     let recent_head = {
         use alloy::providers::Provider as _;
-        block_on(coin.alloy_provider().get_block_number()).unwrap()
+        let Ok(head) = block_on(coin.alloy_provider().get_block_number()) else {
+            panic!("get_block_number failed");
+        };
+        head
     };
     let recent_from_block = recent_head.saturating_sub(20);
-    let not_found = coin
+    let undetermined = coin
         .check_if_my_payment_sent(
             1638764369,
             &[],
             &[],
             &secret_hash,
             recent_from_block,
-            &Some(swap_contract_address),
+            &Some(swap_contract_address.clone()),
         )
-        .wait()
-        .unwrap();
+        .wait();
+    let Err(undetermined) = undetermined else {
+        panic!("a payment the contract knows must not get an Ok answer in the recent window");
+    };
+    // The error text carries a source-location prefix, so the fixed leading phrase
+    // of the message is matched rather than the whole text. The text itself is not
+    // printed (see the note on error texts above).
     assert!(
-        not_found.is_none(),
-        "payment must not be found in the recent {}..{} window",
+        undetermined.contains("Undetermined whether the payment was sent"),
+        "a payment the contract knows must be undetermined in the recent {}..{} window",
         recent_from_block,
         recent_head
+    );
+
+    // Not-sent case: the same lock time with a secret hash whose last byte is
+    // flipped. The payment id is derived from the lock time and the secret hash,
+    // so this id differs from the known payment's and no payment was ever sent
+    // under it: the contract reports `Uninitialized`, and the answer is `None`.
+    let mut unknown_secret_hash = secret_hash.clone();
+    *unknown_secret_hash.last_mut().unwrap() ^= 0xff;
+    let not_sent = coin
+        .check_if_my_payment_sent(
+            1638764369,
+            &[],
+            &[],
+            &unknown_secret_hash,
+            recent_from_block,
+            &Some(swap_contract_address),
+        )
+        .wait();
+    let Ok(not_sent) = not_sent else {
+        panic!("check_if_my_payment_sent failed");
+    };
+    assert!(
+        not_sent.is_none(),
+        "a payment id unknown to the contract must be reported as not sent"
     );
 }
 
@@ -2754,6 +3046,7 @@ fn test_message_hash() {
     let ctx = MmCtxBuilder::new().into_mm_arc();
     let my_addr = key_pair.address();
     let coin = EthCoin(Arc::new(EthCoinImpl {
+        swap_evidence: crate::SwapEvidencePolicy::NotAdopted,
         ticker: "ETH".into(),
         coin_type: EthCoinType::Eth,
         my_address: my_addr,
@@ -2762,6 +3055,7 @@ fn test_message_hash() {
         swap_contract_address: Address::from_slice(&hex::decode("7Bc1bBDD6A0a722fC9bffC49c921B685ECB84b94").unwrap()),
         fallback_swap_contract: None,
         web3_instances: vec![Web3Instance {
+            url: String::new(),
             web3: web3.clone(),
             is_parity: true,
         }],
@@ -2774,6 +3068,7 @@ fn test_message_hash() {
         ctx: ctx.weak(),
         required_confirmations: 1.into(),
         tron_api: None,
+        tron_gasfree: None,
         nft_swap_v2_contract: None,
         swap_gas_fee_policy: Mutex::new(SwapGasFeePolicy::default()),
         erc20_tokens_infos: Default::default(),
@@ -2810,6 +3105,7 @@ fn test_sign_verify_message() {
     let ctx = MmCtxBuilder::new().into_mm_arc();
     let my_addr = key_pair.address();
     let coin = EthCoin(Arc::new(EthCoinImpl {
+        swap_evidence: crate::SwapEvidencePolicy::NotAdopted,
         ticker: "ETH".into(),
         coin_type: EthCoinType::Eth,
         my_address: my_addr,
@@ -2818,6 +3114,7 @@ fn test_sign_verify_message() {
         swap_contract_address: Address::from_slice(&hex::decode("7Bc1bBDD6A0a722fC9bffC49c921B685ECB84b94").unwrap()),
         fallback_swap_contract: None,
         web3_instances: vec![Web3Instance {
+            url: String::new(),
             web3: web3.clone(),
             is_parity: true,
         }],
@@ -2830,6 +3127,7 @@ fn test_sign_verify_message() {
         ctx: ctx.weak(),
         required_confirmations: 1.into(),
         tron_api: None,
+        tron_gasfree: None,
         nft_swap_v2_contract: None,
         swap_gas_fee_policy: Mutex::new(SwapGasFeePolicy::default()),
         erc20_tokens_infos: Default::default(),
@@ -2979,7 +3277,7 @@ fn test_wei_to_gwei_roundtrip() {
 // ---------------------------------------------------------------------------
 
 #[cfg(all(not(target_arch = "wasm32"), not(target_os = "ios")))]
-fn trezor_eth_coin_for_test(coin_type: EthCoinType) -> (MmArc, EthCoin) {
+pub(super) fn trezor_eth_coin_for_test(coin_type: EthCoinType) -> (MmArc, EthCoin) {
     // Fixed key material only to source a stable address + public key for the
     // Trezor signer fixture; no secret is stored on the coin (CRD R50.1).
     let key_pair = KeyPair::from_secret_slice(
@@ -3006,6 +3304,7 @@ fn trezor_eth_coin_for_test(coin_type: EthCoinType) -> (MmArc, EthCoin) {
     .to_string();
 
     let eth_coin = EthCoin(Arc::new(EthCoinImpl {
+        swap_evidence: crate::SwapEvidencePolicy::NotAdopted,
         coin_type,
         decimals: 18,
         gas_station_url: None,
@@ -3026,6 +3325,7 @@ fn trezor_eth_coin_for_test(coin_type: EthCoinType) -> (MmArc, EthCoin) {
         fallback_swap_contract: None,
         ticker,
         web3_instances: vec![Web3Instance {
+            url: String::new(),
             web3: web3.clone(),
             is_parity: true,
         }],
@@ -3033,6 +3333,7 @@ fn trezor_eth_coin_for_test(coin_type: EthCoinType) -> (MmArc, EthCoin) {
         ctx: ctx.weak(),
         required_confirmations: 1.into(),
         tron_api: None,
+        tron_gasfree: None,
         nft_swap_v2_contract: None,
         swap_gas_fee_policy: Mutex::new(SwapGasFeePolicy::default()),
         erc20_tokens_infos: Default::default(),
@@ -3123,6 +3424,10 @@ fn direct_withdraw_rejected_for_trezor_signer() {
     use futures::compat::Future01CompatExt;
     let (_ctx, coin) = trezor_eth_coin_for_test(EthCoinType::Eth);
     let req = WithdrawRequest {
+        memo: None,
+        expiration_seconds: None,
+        fee_method: None,
+        gasless: None,
         amount: 1.into(),
         from: None,
         to: "0x7Bc1bBDD6A0a722fC9bffC49c921B685ECB84b94".to_string(),
@@ -3150,9 +3455,10 @@ fn tron_v1_sender_trade_fee_returns_error_without_network() {
     let (_ctx, coin) = trezor_eth_coin_for_test(EthCoinType::Tron);
     let err = block_on(coin.get_sender_trade_fee(TradePreimageValue::Exact(1.into()), FeeApproxStage::WithoutApprox))
         .unwrap_err();
-    assert!(
-        matches!(err.into_inner(), TradePreimageError::InternalError(msg) if msg.contains("TRON V1 sender trade fee"))
-    );
+    assert!(matches!(
+        err.into_inner(),
+        TradePreimageError::InternalError(msg) if msg.contains("not a TRON coin with a node client")
+    ));
 }
 
 #[cfg(all(not(target_arch = "wasm32"), not(target_os = "ios")))]
@@ -3163,7 +3469,8 @@ fn tron_v1_wait_for_tx_spend_returns_error_without_decoding() {
         .wait_for_tx_spend(&[], 0, 0, &coin.swap_contract_address())
         .wait()
         .unwrap_err();
-    assert!(matches!(err, TransactionErr::Plain(msg) if msg.contains("TRON V1 swap spend watchers")));
+    // The TRON spend watch is `tron::swap::watch`'s: a coin without a node client answers a plain error.
+    assert!(matches!(err, TransactionErr::Plain(msg) if msg.contains("not a TRON coin")));
 }
 
 fn legacy_eip155_vector_bytes() -> Vec<u8> {
@@ -3645,6 +3952,7 @@ mod swap_send_path_wire_form {
         let ctx = MmCtxBuilder::new().with_conf(conf).into_mm_arc();
         let my_address = public_to_address(&key_pair.public());
         let coin = EthCoin(Arc::new(EthCoinImpl {
+            swap_evidence: crate::SwapEvidencePolicy::NotAdopted,
             coin_type: EthCoinType::Erc20 {
                 platform: "MATIC".to_owned(),
                 token_addr,
@@ -3661,6 +3969,7 @@ mod swap_send_path_wire_form {
             fallback_swap_contract: None,
             ticker: "USDC-PLG20".to_owned(),
             web3_instances: vec![Web3Instance {
+                url: String::new(),
                 web3: web3.clone(),
                 is_parity: true,
             }],
@@ -3668,6 +3977,7 @@ mod swap_send_path_wire_form {
             ctx: ctx.weak(),
             required_confirmations: 1.into(),
             tron_api: None,
+            tron_gasfree: None,
             nft_swap_v2_contract: None,
             swap_gas_fee_policy: Mutex::new(policy),
             erc20_tokens_infos: Default::default(),
@@ -4081,6 +4391,26 @@ mod scripted_node_ports {
         validate(true, false, FEE_BLOCK - 1).unwrap();
     }
 
+    /// A fee transaction of another coin family is refused with an error before any node request:
+    /// the coin's only node address is unreachable and the call still answers at once.
+    #[test]
+    fn validate_dex_fee_non_evm_tx_is_an_error() {
+        let (_ctx, coin) = eth_coin_for_test(EthCoinType::Eth, vec!["http://dummy.dummy".into()], None);
+        let fee_tx = TransactionEnum::UtxoTx(crate::UtxoTx::default());
+        let err = coin
+            .validate_fee(ValidateFeeArgs {
+                fee_tx: &fee_tx,
+                expected_sender: test_dex_fee_addr_raw_pubkey(),
+                fee_addr: test_dex_fee_addr_raw_pubkey(),
+                dex_fee: &DexFee::Standard("0.001".into()),
+                min_block_number: 0,
+                uuid: &[],
+            })
+            .wait()
+            .unwrap_err();
+        assert!(err.contains("is not an EVM transaction"), "{err}");
+    }
+
     /// Several transactions sent at once must each get a distinct, consecutive nonce.
     ///
     /// The original sent five transactions at once to a public dev node and only checked that every
@@ -4156,13 +4486,11 @@ mod scripted_node_ports {
             other => panic!("the scripted node does not serve `{}`", other),
         });
         // A closed loopback port stands in for the node that never answers.
-        let dead_url = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            format!("http://127.0.0.1:{}", l.local_addr().unwrap().port())
-        };
+        let dead_url = crate::closed_port::closed_url();
         let instances: Vec<Web3Instance> = [behind.url.clone(), ahead.url.clone(), dead_url]
             .into_iter()
             .map(|url| Web3Instance {
+                url: String::new(),
                 web3: crate::eth::alloy_compat::build_provider(
                     crate::node_url::listed_nodes("TEST", vec![url]),
                     vec![],
@@ -4801,6 +5129,292 @@ mod scripted_node_ports {
             assert!(err.contains("below the block base fee"), "{err}");
         }
     }
+
+    /// CRD ch.39 §39.11.5A (T39.11.5A.2 -- T39.11.5A.5): what the already-sent query of an EVM coin answers for
+    /// each read of R39.11.5A.2. A contradictory read is an undetermined answer that names the condition
+    /// (D39.11.5A.1 (a)), never "not sent".
+    mod already_sent_query {
+        use super::*;
+
+        const TIP: u64 = 150;
+        const FROM_BLOCK: u64 = 100;
+        const TIME_LOCK: u32 = 1_000;
+        const SECRET_HASH: [u8; 20] = [7u8; 20];
+        const UNDETERMINED: &str = "Undetermined whether the payment was sent";
+
+        /// What the scripted node answers.
+        #[derive(Clone)]
+        struct Script {
+            /// The state `payments(id)` reports (0 is `Uninitialized`).
+            state: u8,
+            tip: u64,
+            /// Whether `eth_getLogs` reports the `PaymentSent` event of the payment.
+            event: bool,
+            /// Whether the reported event lacks its transaction hash.
+            event_without_hash: bool,
+            /// Whether `eth_getTransactionByHash` knows the transaction the event names (otherwise it answers null).
+            transaction: bool,
+            /// A method that answers with an error response.
+            failing: Option<&'static str>,
+        }
+
+        impl Script {
+            fn state(state: u8) -> Script {
+                Script {
+                    state,
+                    tip: TIP,
+                    event: false,
+                    event_without_hash: false,
+                    transaction: false,
+                    failing: None,
+                }
+            }
+        }
+
+        struct Outcome {
+            answer: Result<Option<TransactionEnum>, String>,
+            /// The methods the node was asked, in order.
+            methods: Vec<String>,
+            /// The inclusive block ranges of the `eth_getLogs` requests, in order.
+            windows: Vec<(u64, u64)>,
+            payment: SignedEthTx,
+        }
+
+        fn hex_u64(v: &Json) -> u64 { u64::from_str_radix(v.as_str().unwrap().trim_start_matches("0x"), 16).unwrap() }
+
+        /// Asserts that `err` is the error of an answer that cannot decide: it carries the undetermined mark the
+        /// swap machine recognizes and `reason`, and not the node's answer ("boom").
+        fn assert_cannot_decide(err: &str, reason: &str) {
+            assert!(
+                crate::swap_evidence::is_undetermined(err),
+                "the error does not carry the undetermined mark"
+            );
+            assert!(err.contains(UNDETERMINED), "the error does not name the question");
+            assert!(err.contains(reason), "the error does not name its reason");
+            assert!(!err.contains("boom"), "the error carries the node's answer");
+        }
+
+        /// Runs the query from `FROM_BLOCK` against a node that follows `script`.
+        fn query(script: Script) -> Outcome {
+            // Any legacy transaction serves as the one the event names: the query returns it as it is.
+            let payment = fee_tx(false);
+            let payment_json = rpc_tx(&payment, FROM_BLOCK + 1);
+            let payment_hash = format!("{:#x}", payment.tx_hash());
+            let sent_topic = format!("{:#x}", SWAP_CONTRACT.event("PaymentSent").unwrap().signature());
+            // The payment id depends on the coin, which is built after the node it talks to.
+            let id_cell: Arc<Mutex<Vec<u8>>> = Arc::default();
+            let methods: Arc<Mutex<Vec<String>>> = Arc::default();
+            let windows: Arc<Mutex<Vec<(u64, u64)>>> = Arc::default();
+            let (id_h, methods_h, windows_h, script_h) = (id_cell.clone(), methods.clone(), windows.clone(), script);
+            let node = spawn(move |method, params| {
+                methods_h.lock().unwrap().push(method.to_owned());
+                if script_h.failing == Some(method) {
+                    return json!({"__rpc_error": {"code": -32000, "message": "boom"}});
+                }
+                match method {
+                    // `payments(id)`: payment hash, lock time, state.
+                    "eth_call" => json!(format!(
+                        "0x{}{}{:064x}",
+                        "00".repeat(32),
+                        "00".repeat(32),
+                        script_h.state
+                    )),
+                    "eth_blockNumber" => json!(format!("{:#x}", script_h.tip)),
+                    "eth_getLogs" => {
+                        let (from, to) = (hex_u64(&params[0]["fromBlock"]), hex_u64(&params[0]["toBlock"]));
+                        windows_h.lock().unwrap().push((from, to));
+                        if !script_h.event {
+                            return json!([]);
+                        }
+                        let event_hash = if script_h.event_without_hash {
+                            Json::Null
+                        } else {
+                            json!(payment_hash)
+                        };
+                        json!([{
+                            "address": params[0]["address"],
+                            "topics": [sent_topic],
+                            "data": format!("0x{}", hex::encode(&*id_h.lock().unwrap())),
+                            "blockHash": format!("0x{}", "22".repeat(32)),
+                            "blockNumber": format!("{:#x}", from),
+                            "transactionHash": event_hash,
+                            "transactionIndex": "0x0",
+                            "logIndex": "0x0",
+                            "removed": false,
+                        }])
+                    },
+                    "eth_getTransactionByHash" if script_h.transaction => payment_json.clone(),
+                    "eth_getTransactionByHash" => Json::Null,
+                    other => panic!("the scripted node does not serve `{}`", other),
+                }
+            });
+            let (_ctx, coin) = eth_coin_for_test(EthCoinType::Eth, vec![node.url.clone()], None);
+            *id_cell.lock().unwrap() = coin.etomic_swap_id(TIME_LOCK, &SECRET_HASH);
+            let answer = block_on(
+                coin.check_if_my_payment_sent(
+                    TIME_LOCK,
+                    &[],
+                    &[],
+                    &SECRET_HASH,
+                    FROM_BLOCK,
+                    &coin.swap_contract_address(),
+                )
+                .compat(),
+            );
+            let (methods, windows) = (methods.lock().unwrap().clone(), windows.lock().unwrap().clone());
+            Outcome {
+                answer,
+                methods,
+                windows,
+                payment,
+            }
+        }
+
+        /// The harness itself: with the state, the event and the transaction all served, the answer is "sent".
+        #[test]
+        fn r39_11_5a_2_evm_state_event_and_transaction_answer_sent() {
+            let outcome = query(Script {
+                event: true,
+                transaction: true,
+                ..Script::state(1)
+            });
+            assert_eq!(outcome.answer.unwrap(), Some(outcome.payment.into()));
+            assert_eq!(outcome.methods, [
+                "eth_call",
+                "eth_blockNumber",
+                "eth_getLogs",
+                "eth_getTransactionByHash"
+            ]);
+        }
+
+        /// T39.11.5A.2: an `Uninitialized` state answers "not sent" at once; a failing state read is an error. The
+        /// error carries the undetermined mark and not the node's answer (CRD ch.51, status note of 2026-11-28 after
+        /// R29).
+        #[test]
+        fn t39_11_5a_2_evm_uninitialized_state_is_not_sent_without_a_block_number_or_log_request() {
+            let outcome = query(Script::state(0));
+            assert_eq!(outcome.answer.unwrap(), None);
+            assert_eq!(outcome.methods, ["eth_call"]);
+
+            let outcome = query(Script {
+                failing: Some("eth_call"),
+                ..Script::state(0)
+            });
+            let err = outcome.answer.unwrap_err();
+            assert_cannot_decide(&err, "the read of the payment state failed");
+            assert!(outcome.windows.is_empty());
+        }
+
+        /// T39.11.5A.3: with the state present, a failing block-number read, a failing log request and a failing
+        /// transaction read each give an error. The error carries the undetermined mark and the kind of the read,
+        /// and not the node's answer (CRD ch.51, status note of 2026-11-28 after R29).
+        #[test]
+        fn t39_11_5a_3_evm_failed_reads_are_errors() {
+            let reads = [
+                ("eth_blockNumber", "the read of the block number failed"),
+                ("eth_getLogs", "a payment-events request failed (blocks 100 to 150)"),
+                ("eth_getTransactionByHash", "the read of the payment transaction failed"),
+            ];
+            for (failing, reason) in reads {
+                let outcome = query(Script {
+                    event: true,
+                    transaction: true,
+                    failing: Some(failing),
+                    ..Script::state(1)
+                });
+                let err = outcome.answer.expect_err(failing);
+                assert_cannot_decide(&err, reason);
+            }
+        }
+
+        /// CRD ch.51, status note of 2026-11-28 after R29: a payment event without a transaction hash is an answer
+        /// that cannot decide, never "not sent".
+        #[test]
+        fn evm_payment_event_without_a_transaction_hash_cannot_decide() {
+            let outcome = query(Script {
+                event: true,
+                event_without_hash: true,
+                transaction: true,
+                ..Script::state(1)
+            });
+            let err = outcome.answer.unwrap_err();
+            assert_cannot_decide(
+                &err,
+                "the node returned a payment event without a transaction hash (blocks 100 to 150)",
+            );
+            assert!(
+                !outcome.methods.iter().any(|m| m == "eth_getTransactionByHash"),
+                "a transaction was read although the event names none"
+            );
+        }
+
+        /// T39.11.5A.4: with the node's block number below the start block, the search asks for the start block
+        /// alone. The state is present and that block holds no event, so the answer is undetermined.
+        #[test]
+        fn t39_11_5a_4_evm_tip_below_the_start_block_asks_for_the_start_block_only() {
+            let outcome = query(Script {
+                tip: FROM_BLOCK - 50,
+                ..Script::state(1)
+            });
+            assert_eq!(outcome.windows, [(FROM_BLOCK, FROM_BLOCK)]);
+            let err = outcome.answer.unwrap_err();
+            assert!(err.contains(UNDETERMINED), "{err}");
+            assert!(err.contains("in blocks 100 to 100"), "{err}");
+            assert!(
+                crate::swap_evidence::is_undetermined(&err),
+                "the error does not carry the undetermined mark"
+            );
+        }
+
+        /// T39.11.5A.5 (R39.11.5A.4): every state but `Uninitialized` without an event in the searched range is
+        /// undetermined, and the error names the condition and the range.
+        #[test]
+        fn t39_11_5a_5_evm_state_without_event_is_undetermined() {
+            // Sent, spent by the receiver, refunded to the sender.
+            for state in [1, 2, 3] {
+                let outcome = query(Script::state(state));
+                let err = outcome.answer.unwrap_err();
+                assert!(err.contains(UNDETERMINED), "{err}");
+                assert!(
+                    err.contains(
+                        "the swap contract reports a payment for this swap, but no payment event was found in blocks \
+                         100 to 150"
+                    ),
+                    "{err}"
+                );
+                assert!(
+                    crate::swap_evidence::is_undetermined(&err),
+                    "the error does not carry the undetermined mark"
+                );
+                assert_eq!(outcome.windows, [(FROM_BLOCK, TIP)]);
+                assert!(!outcome.methods.iter().any(|m| m == "eth_getTransactionByHash"));
+            }
+        }
+
+        /// T39.11.5A.5 (R39.11.5A.6): an event whose transaction the node does not return is undetermined, and the
+        /// error names the condition and the transaction.
+        #[test]
+        fn t39_11_5a_5_evm_event_without_transaction_is_undetermined() {
+            let outcome = query(Script {
+                event: true,
+                ..Script::state(1)
+            });
+            let err = outcome.answer.unwrap_err();
+            assert!(err.contains(UNDETERMINED), "{err}");
+            assert!(
+                err.contains(&format!(
+                    "a payment event was found, but the node does not return its transaction {:#x} (block range 100 \
+                     to 150)",
+                    outcome.payment.tx_hash()
+                )),
+                "{err}"
+            );
+            assert!(
+                crate::swap_evidence::is_undetermined(&err),
+                "the error does not carry the undetermined mark"
+            );
+        }
+    }
 }
 
 /// ch.57 T10 (R57.7A.1, R57.7A.3): an EVM coin's minimum trading volume is exactly one smallest unit,
@@ -5124,4 +5738,12 @@ mod swap_key_agreement_tests {
         assert_eq!(coin.swap_key_disagreement(&node_pubkey), None);
         assert!(coin.own_signing_key_pair().is_none());
     }
+}
+
+#[test]
+fn tron_refusal_text_is_plain() {
+    let text = tron_swaps_unsupported("approve");
+    assert_eq!(text, "TRON swaps are not supported in this version (approve)");
+    assert!(!text.contains("P10"));
+    assert!(!text.contains("pending"));
 }

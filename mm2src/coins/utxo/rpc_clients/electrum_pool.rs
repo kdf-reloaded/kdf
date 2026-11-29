@@ -15,16 +15,19 @@
 //! Every duration is held in [`ElectrumPoolTimings`]; production uses [`ElectrumPoolTimings::default`],
 //! tests build the pool with millisecond values.
 
+use super::electrum_chain_view::{base_of, split_header_list, ChainView, TipPlan};
 use super::electrum_measure::{agreed_tip, block_interval_from_conf, common_height, eligible_servers,
-                              header_differences, is_beyond_tolerance, is_far_ahead, is_slow, lag, lead,
-                              near_sessions, next_round_at, out_of_date_states, pick_replacement, rank_after_round,
-                              rank_with_replacement, remeasure_gap, round_agreed_tip, same_block, shuffle, signed_lag,
-                              stale_limit, tolerance_blocks, Draw, Measurement, Measuring, OutOfDate, PoorReason,
-                              RoundServer, ServerQuality, TipFigure, NEAR_FACTOR_DEFAULT, NEAR_OFFSET_DEFAULT_MS};
-use super::electrum_rpc_client::{open_session, server_spec, HeaderNotified, ServerSpec, Session, SessionEnded,
-                                 TlsNotice};
+                              first_reports_above, header_differences, is_beyond_tolerance, is_far_ahead, is_slow,
+                              lag, lead, near_sessions, next_round_at, note_first_reports, out_of_date_states,
+                              pick_replacement, rank_after_round, rank_with_replacement, remeasure_gap,
+                              round_agreed_tip, same_block, shuffle, signed_lag, stale_limit, stuck_period,
+                              tolerance_blocks, Draw, Measurement, Measuring, OutOfDate, PoorReason, RoundServer,
+                              ServerQuality, BASE_HEADER_LEN, NEAR_FACTOR_DEFAULT, NEAR_OFFSET_DEFAULT_MS};
+use super::electrum_rpc_client::{open_session, server_spec, HeaderNotified, HeaderSource, ServerSpec, Session,
+                                 SessionEnded, TlsNotice};
 use super::*;
 use crate::endpoint_suspension::{Suspension, SUSPENSION_BASE, SUSPENSION_CAP};
+use crate::swap_evidence::READY_WINDOW_SECS;
 use common::log::{debug, warn};
 use futures::channel::mpsc as futures_mpsc;
 use futures::future::{join_all, select as select_future, BoxFuture, Either as EitherFuture};
@@ -33,6 +36,7 @@ use mm2_core::mm_ctx::MmArc;
 use rand::seq::SliceRandom;
 use rand::Rng;
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{Mutex as StdMutex, RwLock, Weak};
@@ -81,11 +85,20 @@ pub struct ElectrumPoolTimings {
     pub poor_demotion: Duration,
     /// The least time without a header notification that makes a lone connection stale (R38.6.4l item 6).
     pub stale_floor: Duration,
+    /// The least time another connection's higher height may stand unreached before a connection among several is
+    /// stuck (R38.6.4o item 4).
+    pub stuck_floor: Duration,
     /// The floor of the latency limit of an eligible server (R38.6.4l item 4).
     pub latency_floor: Duration,
     /// The latency below which a smoothed latency is never slow (R38.6.4l item 6, P2).
     pub slow_floor: Duration,
+    /// How long a behind or ahead state must last before its WARN line is logged (R38.6.4o item 9). The state
+    /// itself is instant; only the line waits.
+    pub out_of_date_warn_delay: Duration,
 }
+
+/// The default of [`ElectrumPoolTimings::out_of_date_warn_delay`], in seconds.
+const OUT_OF_DATE_WARN_DELAY_SECS: f64 = 5.0;
 
 impl Default for ElectrumPoolTimings {
     fn default() -> Self {
@@ -108,8 +121,10 @@ impl Default for ElectrumPoolTimings {
             confirm_floor: Duration::from_secs(60),
             poor_demotion: Duration::from_secs(15 * 60),
             stale_floor: Duration::from_secs(10 * 60),
+            stuck_floor: Duration::from_secs(180),
             latency_floor: Duration::from_millis(300),
             slow_floor: Duration::from_secs(1),
+            out_of_date_warn_delay: Duration::from_secs_f64(OUT_OF_DATE_WARN_DELAY_SECS),
         }
     }
 }
@@ -334,6 +349,14 @@ pub(crate) fn electrum_spread_near_offset_ms(ctx: &MmArc) -> f64 {
 /// (CRD ch.38 R38.6.4l item 6). `None` when the coin has none or it is not a positive number.
 pub(crate) fn electrum_block_interval(coin_conf: &Json) -> Option<Duration> { block_interval_from_conf(coin_conf) }
 
+/// Whether the unspent lists and the transaction broadcasts of the coin instance described by `coin_conf` take the
+/// listed order of the servers: `true` for a coin whose coins-file `protocol.type` is `QTUM` or `QRC20`, `false` for
+/// every other coin (CRD ch.38 R38.6.4a, amendment of 2026-11-15, items 1 and 2). The coins-file protocol type is
+/// the binding criterion; a QRC20 token's instance and its platform coin are told apart by nothing else here.
+pub(crate) fn electrum_listed_order_for_spends(coin_conf: &Json) -> bool {
+    matches!(coin_conf["protocol"]["type"].as_str(), Some("QTUM") | Some("QRC20"))
+}
+
 thread_local! {
     /// The budget a caller has given the calls it makes on this thread, while it polls them (see [`with_call_budget`]).
     static CALL_BUDGET: Cell<Option<Duration>> = const { Cell::new(None) };
@@ -377,7 +400,8 @@ pub(super) fn call_budget_of_caller(default: Duration) -> Duration {
 }
 
 /// The Electrum methods whose request is a read-only query in the sense of CRD ch.38 R38.6.4a item 1: balance,
-/// unspent-list, history, header, block-count, transaction-get, fee-estimate and relay-fee requests. The list
+/// unspent-list, history, header, block-count, transaction-get, fee-estimate and relay-fee requests, and, for
+/// Reloaded, the three Qtum contract reads of [`ERROR_FAILOVER_METHODS`] (D38.6.4Q.2 status note, item 3). The list
 /// is closed: a method that is not on it keeps the priority routing.
 ///
 /// The block-count read of this client is the one-shot `blockchain.headers.subscribe` request (its answer is
@@ -385,6 +409,9 @@ pub(super) fn call_budget_of_caller(default: Duration) -> Duration {
 /// The other subscriptions (`blockchain.scripthash.subscribe`, `blockchain.contract.event.subscribe`) are not
 /// on the list.
 const READ_ONLY_METHODS: &[&str] = &[
+    "blockchain.contract.call",
+    "blockchain.contract.event.get_history",
+    "blochchain.transaction.get_receipt",
     "blockchain.scripthash.get_balance",
     "blockchain.scripthash.listunspent",
     "blockchain.scripthash.get_history",
@@ -396,6 +423,20 @@ const READ_ONLY_METHODS: &[&str] = &[
     "blockchain.relayfee",
 ];
 
+/// The decision of [`PoolShared::listing_tip_of`] over its inputs: whether the coin is in the disagreement state,
+/// whether the answering server is a maintained connection that is up to date (`None`: it is not a maintained
+/// connection, so it was not judged), and its tip. Only an up-to-date maintained server on a coin whose servers agree
+/// gives a tip.
+pub(super) fn qualifying_listing_tip(disagreement: bool, up_to_date: Option<bool>, tip: Option<u64>) -> Option<u64> {
+    if disagreement {
+        return None;
+    }
+    match up_to_date {
+        Some(true) => tip,
+        _ => None,
+    }
+}
+
 /// Whether `request` is a read-only query: a single request whose method is on [`READ_ONLY_METHODS`], or a
 /// non-empty batch of which every element is (R38.6.4a item 1, R38.6.3a batches).
 pub(super) fn is_read_only(request: &JsonRpcRequestEnum) -> bool {
@@ -404,6 +445,89 @@ pub(super) fn is_read_only(request: &JsonRpcRequestEnum) -> bool {
         JsonRpcRequestEnum::Batch(batch) => {
             !batch.is_empty() && batch.methods().all(|method| READ_ONLY_METHODS.contains(&method))
         },
+    }
+}
+
+/// The three Qtum contract reads whose JSON-RPC error answer moves the request on to the next server instead of ending
+/// it (CRD ch.38 D38.6.4Q.2 status note, item 1). The third method is spelled as the server spells it.
+const ERROR_FAILOVER_METHODS: &[&str] = &[
+    "blockchain.contract.call",
+    CONTRACT_EVENT_HISTORY_METHOD,
+    "blochchain.transaction.get_receipt",
+];
+
+/// The Qtum contract-event history read. A QRC20 token admits swaps over two hosts only when two hosts have served
+/// it in this session (CRD ch.51 R100 item 4, CRD ch.38 clean-side addition of 2026-11-23).
+const CONTRACT_EVENT_HISTORY_METHOD: &str = "blockchain.contract.event.get_history";
+
+/// Whether `response` is a result answer to a single [`CONTRACT_EVENT_HISTORY_METHOD`] request: a list, which may be
+/// empty. An error answer, `history too large` among them, is not.
+fn served_contract_event_history(request: &JsonRpcRequestEnum, response: &JsonRpcResponseEnum) -> bool {
+    let (JsonRpcRequestEnum::Single(request), JsonRpcResponseEnum::Single(response)) = (request, response) else {
+        return false;
+    };
+    request.method == CONTRACT_EVENT_HISTORY_METHOD && response.error.is_null() && response.result.is_array()
+}
+
+/// What the pool knows about one server and the contract-event history read.
+#[derive(Default)]
+struct ContractHistoryState {
+    /// The server answered the read with a result at least once since the client was built.
+    served: bool,
+    /// A probe of the server is running.
+    probing: bool,
+    /// When the last probe of the server ended (seconds since the epoch).
+    probed_at: Option<f64>,
+    /// The last probe of the server that was not cancelled ended without serving the read: an error answer, an answer
+    /// that could not be read, a timeout or a transport failure. Cleared when the server serves the read.
+    last_probe_failed: bool,
+    /// The last failed series of probes ended with an error answer to every try: the server answered, and does not
+    /// have the method. Such a server is probed again only after the long gap. Cleared when the server serves the
+    /// read and when a later series fails otherwise.
+    last_probe_refused: bool,
+}
+
+/// How the probe of one server ended, as [`ElectrumPool::end_contract_history_probe`] records it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProbeEnd {
+    /// The probe got the history (recorded where every answer of the read is) or was cancelled: the record of the
+    /// last probe stays as it is.
+    Unmarked,
+    /// The series ended without serving the read, and not every try was answered with an error.
+    Failed,
+    /// The series ended without serving the read, and every try was answered with a JSON-RPC error.
+    Refused,
+}
+
+/// The lists of [`ElectrumPool::contract_history_servers`] as one INFO line last showed them.
+pub(crate) type ContractHistoryLists = (Vec<String>, Vec<String>, Vec<String>);
+
+/// The failure of a server that answered `request` with a JSON-RPC error, when that answer moves the request on
+/// (D38.6.4Q.2 status note): `request` is a single request of [`ERROR_FAILOVER_METHODS`], `response` is an error
+/// answer, and the error is not exactly `{"code": 1, "message": "history too large"}`, which is final (item 2).
+/// `None` for everything else: a result, an answer that cannot be read (the pool does not judge shapes), and every
+/// other method, whose error answer ends the request as before (R38.6.4f item 1).
+fn error_answer_failure(request: &JsonRpcRequestEnum, response: &JsonRpcResponseEnum) -> Option<String> {
+    let (JsonRpcRequestEnum::Single(request), JsonRpcResponseEnum::Single(response)) = (request, response) else {
+        return None;
+    };
+    if !ERROR_FAILOVER_METHODS.contains(&request.method.as_str())
+        || response.error.is_null()
+        || crate::utxo::utxo_common::HISTORY_TOO_LARGE_ERROR.eq(&response.error)
+    {
+        return None;
+    }
+    Some(format!("the server answered with an error: {}", response.error))
+}
+
+/// The Electrum method of an unspent-list request (R38.6.4a item 1 and its amendment of 2026-11-15).
+const LIST_UNSPENT_METHOD: &str = "blockchain.scripthash.listunspent";
+
+/// Whether `request` is an unspent-list request or an R38.6.3a batch that carries one.
+fn carries_unspent_list(request: &JsonRpcRequestEnum) -> bool {
+    match request {
+        JsonRpcRequestEnum::Single(single) => single.method == LIST_UNSPENT_METHOD,
+        JsonRpcRequestEnum::Batch(batch) => batch.methods().any(|method| method == LIST_UNSPENT_METHOD),
     }
 }
 
@@ -430,6 +554,14 @@ pub struct ElectrumPoolOptions {
     /// Whether read-only queries start on the maintained connections in turn (R38.6.4a); `false` keeps the
     /// priority order for every query.
     pub spread_reads: bool,
+    /// Whether an unspent-list request (`blockchain.scripthash.listunspent`, alone or in a batch) and a transaction
+    /// broadcast (`blockchain.transaction.broadcast`) take the listed order of the servers. `true` for the QTUM
+    /// family (a coin whose coins-file `protocol.type` is `QTUM` or `QRC20`), `false` by default: such a request
+    /// then tries the up-to-date maintained sessions first and the out-of-date ones after them (R38.6.4o item 5),
+    /// each group in the order of the activation request's server list (R38.6.4b item 1), whatever `order` says,
+    /// and does not advance the turn counter of the spreading (CRD ch.38 R38.6.4a, amendment of 2026-11-15, items 1
+    /// and 2). Every other request keeps its routing. The unspent list stays a read for R38.6.4o item 5.
+    pub listed_order_for_spends: bool,
     /// The near factor of R38.6.4a item 8; `0` makes every maintained session near.
     pub near_factor: f64,
     /// The near offset *A* of R38.6.4a item 6, in milliseconds.
@@ -451,6 +583,7 @@ impl Default for ElectrumPoolOptions {
             timings: ElectrumPoolTimings::default(),
             order: ServerOrder::default(),
             spread_reads: true,
+            listed_order_for_spends: false,
             near_factor: NEAR_FACTOR_DEFAULT,
             near_offset_ms: NEAR_OFFSET_DEFAULT_MS,
             block_interval: None,
@@ -520,6 +653,10 @@ struct SlotState {
     /// The header request over the server's connection has ended, answered or not (the activation waits for it, R38.6.4o
     /// item 12).
     header_resolved: bool,
+    contract_history: ContractHistoryState,
+    /// When the server last answered a request over any of its connections (seconds since the epoch); the readiness
+    /// check before a swap starts reads it (maintainer decision of 2026-11-25/26 under CRD ch.51 R100).
+    last_answer: Option<f64>,
 }
 
 /// One server of the pool. `id` is its place in the list of the pool and never changes. `rank` is its place
@@ -527,6 +664,8 @@ struct SlotState {
 /// under the measured orders, changes only by [`PoolShared::apply_rank`].
 pub(super) struct ServerSlot {
     id: usize,
+    /// The server's place in the activation request's list (R38.6.4b item 1); never changes.
+    listed_position: usize,
     rank: AtomicUsize,
     addr: String,
     /// The only form in which texts name the server: `host:port`, or a placeholder with the server's position
@@ -548,6 +687,7 @@ impl ServerSlot {
             electrum_server_name(&req.url).unwrap_or_else(|| format!("{UNNAMED_SERVER} #{}", listed_position + 1));
         ServerSlot {
             id,
+            listed_position,
             rank: AtomicUsize::new(id),
             addr: req.url.clone(),
             label,
@@ -562,6 +702,8 @@ impl ServerSlot {
                 quality: ServerQuality::default(),
                 probing: false,
                 header_resolved: false,
+                contract_history: ContractHistoryState::default(),
+                last_answer: None,
             }),
         }
     }
@@ -590,6 +732,18 @@ impl ServerSlot {
     }
 }
 
+/// One usable server as the readiness check before a swap starts sees it (maintainer decision of 2026-11-25/26 under
+/// CRD ch.51 R100; see [`PoolShared::readiness_view`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ServerReadiness {
+    /// The server's address as listed; name it by [`crate::swap_evidence::node_name`] only.
+    pub(crate) addr: String,
+    /// It answered within the readiness window, or holds a maintained connection that keeps answering its pings.
+    pub(crate) answering: bool,
+    /// It has served the contract-event history read since the client was built.
+    pub(crate) serves_contract_history: bool,
+}
+
 /// The connections a call opened, to be released when the call ends if their servers are not maintained then.
 #[derive(Default)]
 pub(super) struct OpenedConnections {
@@ -600,12 +754,58 @@ pub(super) struct OpenedConnections {
 
 pub(super) type OpenedByCall = Arc<StdMutex<OpenedConnections>>;
 
-/// The failures of a call, one per server tried (CRD ch.38 R38.6.4i).
+/// The connections a call opened, released when the guard is dropped ([`PoolShared::release_opened`]): the release
+/// runs however the call ends, also when a bound that wraps the call drops it before it returns, and a connection
+/// that is established after that is released at once.
+struct ReleaseOpenedOnDrop {
+    pool: Arc<PoolShared>,
+    opened: OpenedByCall,
+}
+
+impl ReleaseOpenedOnDrop {
+    fn new(pool: &Arc<PoolShared>) -> ReleaseOpenedOnDrop {
+        ReleaseOpenedOnDrop {
+            pool: pool.clone(),
+            opened: OpenedByCall::default(),
+        }
+    }
+}
+
+impl Drop for ReleaseOpenedOnDrop {
+    fn drop(&mut self) { self.pool.release_opened(&self.opened); }
+}
+
+/// The failures of a call, one per server tried (CRD ch.38 R38.6.4i), and which of those servers answered with a
+/// JSON-RPC error answer instead of failing by transport (D38.6.4Q.2 status note).
 #[derive(Default)]
-struct Failures(Vec<(String, String)>);
+struct Failures(Vec<(String, String)>, HashSet<String>);
+
+/// The headline of the failure of a call whose every server tried answered with an error answer. The history collector
+/// of a QRC20 token counts only such failures towards the end of its collector (CRD ch.38, amendment after R38.6.4Q.6,
+/// "Counting"); a failure with any transport failure among the servers carries the ordinary headline.
+pub(super) const EVERY_SERVER_ANSWERED_AN_ERROR: &str =
+    "every Electrum server tried answered the request with an error";
+
+/// Whether `failure`, the text of a failed call of the coin `ticker`, says that every server tried answered with an
+/// error answer (see [`EVERY_SERVER_ANSWERED_AN_ERROR`]). The text starts with the ticker, which no server controls.
+pub(crate) fn every_server_answered_an_error(ticker: &str, failure: &str) -> bool {
+    failure.starts_with(&format!("{ticker}: {EVERY_SERVER_ANSWERED_AN_ERROR} ("))
+}
 
 impl Failures {
+    /// A server that failed by transport (or timed out).
     fn record(&mut self, addr: &str, error: String) {
+        self.1.remove(addr);
+        self.store(addr, error);
+    }
+
+    /// A server that answered with an error answer.
+    fn record_error_answer(&mut self, addr: &str, error: String) {
+        self.1.insert(addr.to_owned());
+        self.store(addr, error);
+    }
+
+    fn store(&mut self, addr: &str, error: String) {
         match self.0.iter_mut().find(|(known, _)| known == addr) {
             Some(entry) => entry.1 = error,
             None => self.0.push((addr.to_owned(), error)),
@@ -613,7 +813,13 @@ impl Failures {
     }
 
     fn describe(&self, ticker: &str, note: &str) -> String {
-        self.describe_as(ticker, "the request failed on every Electrum server tried", note)
+        let every_answered = !self.0.is_empty() && self.0.iter().all(|(addr, _)| self.1.contains(addr));
+        let headline = if every_answered {
+            EVERY_SERVER_ANSWERED_AN_ERROR
+        } else {
+            "the request failed on every Electrum server tried"
+        };
+        self.describe_as(ticker, headline, note)
     }
 
     fn describe_as(&self, ticker: &str, headline: &str, note: &str) -> String {
@@ -719,6 +925,25 @@ struct Comparison {
     diverged_since: Option<f64>,
 }
 
+/// The tip report that the per-tip check of the chain view takes next (CRD ch.38 §38.5C amendment, item 2): a height
+/// above the highest of the view, reported by an up-to-date maintained connection, with its base header.
+struct TipReport {
+    session_id: u64,
+    server: usize,
+    addr: String,
+    height: u64,
+    base: Vec<u8>,
+}
+
+/// The newest tip report waiting for the per-tip check, and whether the task that checks runs. At most one check is
+/// in flight per pool; a report that arrives meanwhile replaces the waiting one, since the check of the newer tip
+/// covers the heights in between.
+#[derive(Default)]
+struct ChainFeed {
+    pending: Option<TipReport>,
+    running: bool,
+}
+
 /// What the pool knows about the servers' agreement about the chain (R38.6.4o item 12).
 #[derive(Default)]
 struct DisagreementState {
@@ -782,6 +1007,8 @@ fn random_draw() -> DrawSource {
 }
 
 pub(super) struct PoolShared {
+    /// The pool itself, for the delayed re-check of a behind or ahead state (R38.6.4o item 9).
+    me: Weak<PoolShared>,
     ticker: String,
     servers: RwLock<Vec<Arc<ServerSlot>>>,
     min_connected: usize,
@@ -791,6 +1018,8 @@ pub(super) struct PoolShared {
     order: ServerOrder,
     /// R38.6.4a item 5.
     spread_reads: bool,
+    /// R38.6.4a, amendment of 2026-11-15: `false` keeps the unspent lists out of the spreading.
+    listed_order_for_spends: bool,
     /// R38.6.4a item 8.
     near_factor: f64,
     near_offset_ms: f64,
@@ -803,6 +1032,16 @@ pub(super) struct PoolShared {
     tolerance: u64,
     /// R38.6.4o item 11.
     tip_checks: bool,
+    /// The moment each height within the tolerance of the running agreed tip (and above the lowest height) of the
+    /// maintained connections was first reported by one of them (R38.6.4o item 4, amendment of 2026-11-15); at most
+    /// `2 * tolerance + 1` heights, see [`note_first_reports`].
+    first_reports: StdMutex<BTreeMap<u64, f64>>,
+    /// The chain view of the client (CRD ch.38 §38.5C, D38.5C.2 status note, amendment of 2026-11-18).
+    chain_view: StdMutex<ChainView>,
+    /// The tip report waiting for the per-tip check, and whether the check task runs.
+    chain_feed: StdMutex<ChainFeed>,
+    /// The history collectors that want to know when the chain changed.
+    chain_subscribers: StdMutex<Vec<futures_mpsc::UnboundedSender<()>>>,
     /// The activation probe has ended, its measured rank applied.
     probe_ended: AtomicBool,
     disagreement: StdMutex<DisagreementState>,
@@ -822,9 +1061,15 @@ pub(super) struct PoolShared {
     event_handlers: Vec<RpcTransportEventHandlerShared>,
     next_session_id: AtomicU64,
     next_request_id: AtomicU64,
+    /// The lists of the contract-event history servers the last INFO line of the probes showed, `None` before the first.
+    contract_history_logged: StdMutex<Option<ContractHistoryLists>>,
     /// Counts the connections that ended; a change tells a subscriber its subscription may be lost.
     session_epoch: AtomicU64,
     resubscribe_pending: AtomicBool,
+    /// The contract-event subscriptions are to be placed again, once (D38.6.4Q.3 status note). Set when a maintained
+    /// connection ends and when a connection joins an empty maintained set, taken separately from
+    /// `resubscribe_pending`, and never set again by a failed attempt, so a refusal is not repeated.
+    contract_resubscribe_pending: AtomicBool,
     trigger_tx: futures_mpsc::UnboundedSender<Wake>,
     trigger_rx: StdMutex<Option<futures_mpsc::UnboundedReceiver<Wake>>>,
 }
@@ -835,10 +1080,11 @@ impl PoolShared {
         options: ElectrumPoolOptions,
         protocol_version: OrdRange<f32>,
         event_handlers: Vec<RpcTransportEventHandlerShared>,
-    ) -> PoolShared {
+    ) -> Arc<PoolShared> {
         let (trigger_tx, trigger_rx) = futures_mpsc::unbounded();
         let (measure_tx, measure_rx) = futures_mpsc::unbounded();
-        PoolShared {
+        Arc::new_cyclic(|me| PoolShared {
+            me: me.clone(),
             ticker,
             servers: RwLock::new(Vec::new()),
             min_connected: options.min_connected.max(1),
@@ -847,12 +1093,17 @@ impl PoolShared {
             client_name: options.client_name,
             order: options.order,
             spread_reads: options.spread_reads,
+            listed_order_for_spends: options.listed_order_for_spends,
             near_factor: options.near_factor,
             near_offset_ms: options.near_offset_ms,
             read_cursor: AtomicUsize::new(0),
             block_interval: options.block_interval,
             tolerance: tolerance_blocks(options.block_interval),
             tip_checks: options.tip_checks,
+            first_reports: StdMutex::new(BTreeMap::new()),
+            chain_view: StdMutex::new(ChainView::new(tolerance_blocks(options.block_interval))),
+            chain_feed: StdMutex::new(ChainFeed::default()),
+            chain_subscribers: StdMutex::new(Vec::new()),
             probe_ended: AtomicBool::new(false),
             disagreement: StdMutex::new(DisagreementState::default()),
             comparing: AtomicUsize::new(0),
@@ -867,11 +1118,13 @@ impl PoolShared {
             event_handlers,
             next_session_id: AtomicU64::new(1),
             next_request_id: AtomicU64::new(0),
+            contract_history_logged: StdMutex::new(None),
             session_epoch: AtomicU64::new(0),
             resubscribe_pending: AtomicBool::new(false),
+            contract_resubscribe_pending: AtomicBool::new(false),
             trigger_tx,
             trigger_rx: StdMutex::new(Some(trigger_rx)),
-        }
+        })
     }
 
     // ---- composition -------------------------------------------------------------------------
@@ -966,6 +1219,93 @@ impl PoolShared {
         self.usable_slots().into_iter().map(|slot| slot.addr.clone()).collect()
     }
 
+    /// The labels of the usable servers by what they have shown of the contract-event history read, each list in
+    /// priority order: those that have served it since the client was built, those whose last probe failed (its
+    /// request ended without serving the read: an error answer, an answer that could not be read, a timeout or a
+    /// transport failure), also while a new probe of them runs, and those not asked yet (no probe of them has ended,
+    /// or their first one is running).
+    pub(super) fn contract_history_servers(&self) -> ContractHistoryLists {
+        let (mut served, mut failed, mut not_asked) = (Vec::new(), Vec::new(), Vec::new());
+        for slot in self.usable_slots() {
+            let state = slot.state();
+            let history = &state.contract_history;
+            let list = if history.served {
+                &mut served
+            } else if history.last_probe_failed {
+                &mut failed
+            } else {
+                &mut not_asked
+            };
+            list.push(slot.label.clone());
+        }
+        (served, failed, not_asked)
+    }
+
+    /// Takes the usable servers a probe of the contract-event history read may ask now: those that have not served
+    /// it, have no probe running and whose last probe ended at least `min_gap_secs` before `now`, or
+    /// `refused_gap_secs` when every try of its last failed series was answered with an error. With `only`, a
+    /// server name (`host:port`, lowercased), no other server is taken. Each is marked as being probed until
+    /// [`Self::end_contract_history_probe`].
+    pub(super) fn claim_contract_history_probes(
+        &self,
+        now: f64,
+        min_gap_secs: f64,
+        refused_gap_secs: f64,
+        only: Option<&str>,
+    ) -> Vec<String> {
+        let mut claimed = Vec::new();
+        for slot in self.usable_slots() {
+            if only.map_or(false, |label| crate::swap_evidence::node_name(&slot.label) != label) {
+                continue;
+            }
+            let mut state = slot.state();
+            let history = &mut state.contract_history;
+            let gap = if history.last_probe_refused {
+                refused_gap_secs
+            } else {
+                min_gap_secs
+            };
+            let due = history.probed_at.map_or(true, |at| now - at >= gap);
+            if !history.served && !history.probing && due {
+                history.probing = true;
+                claimed.push(slot.addr.clone());
+            }
+        }
+        claimed
+    }
+
+    /// Ends the probe of `addr` that [`Self::claim_contract_history_probes`] started. `end` records how the series
+    /// of requests ended; with [`ProbeEnd::Unmarked`] the record of the last probe stays as it is (a probe that got
+    /// the history is recorded where every answer of the read is, and one cancelled got no answer).
+    pub(super) fn end_contract_history_probe(&self, addr: &str, now: f64, end: ProbeEnd) {
+        if let Some(slot) = self.slot_by_addr(addr) {
+            let mut state = slot.state();
+            state.contract_history.probing = false;
+            state.contract_history.probed_at = Some(now);
+            match end {
+                ProbeEnd::Unmarked => {},
+                ProbeEnd::Failed | ProbeEnd::Refused => {
+                    state.contract_history.last_probe_failed = true;
+                    state.contract_history.last_probe_refused = end == ProbeEnd::Refused;
+                },
+            }
+        }
+    }
+
+    /// Whether `lists` differ from the lists the last INFO line of the probes showed (or none was logged yet); when
+    /// they do they are kept as the lists of the line now to be logged.
+    pub(super) fn contract_history_lists_changed(&self, lists: &ContractHistoryLists) -> bool {
+        let mut logged = self
+            .contract_history_logged
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if logged.as_ref() == Some(lists) {
+            return false;
+        }
+        *logged = Some(lists.clone());
+        true
+    }
+
     /// The ceiling of the maintained set; a ceiling above the list length behaves as the list length.
     pub(super) fn ceiling(&self) -> usize {
         let listed = self.slots().len().max(1);
@@ -1005,7 +1345,19 @@ impl PoolShared {
         let _ = self.trigger_tx.unbounded_send(Wake::Resubscribe);
     }
 
+    /// Asks for the contract-event subscriptions to be placed again, once, over a maintained connection (CRD ch.38
+    /// D38.6.4Q.3 status note). It is asked for when a maintained connection ends and when the maintained set was empty
+    /// and a connection joined it, so at most once for each newly maintained connection, whatever the outcome.
+    pub(super) fn request_contract_resubscribe(&self) {
+        self.contract_resubscribe_pending.store(true, AtomicOrdering::Relaxed);
+        let _ = self.trigger_tx.unbounded_send(Wake::Resubscribe);
+    }
+
     fn take_resubscribe_pending(&self) -> bool { self.resubscribe_pending.swap(false, AtomicOrdering::Relaxed) }
+
+    fn take_contract_resubscribe_pending(&self) -> bool {
+        self.contract_resubscribe_pending.swap(false, AtomicOrdering::Relaxed)
+    }
 
     #[cfg(test)]
     pub(super) fn snapshot(&self) -> Vec<ServerStateSnapshot> {
@@ -1056,9 +1408,9 @@ impl PoolShared {
                 }
             }
         });
-        let on_header: HeaderNotified = Arc::new(move |height| {
+        let on_header: HeaderNotified = Arc::new(move |height, source| {
             if let Some(pool) = weak.upgrade() {
-                pool.header_notified(id, session_id, height)
+                pool.header_notified(id, session_id, height, source)
             }
         });
         let attempt = async {
@@ -1258,19 +1610,24 @@ impl PoolShared {
     /// maintained set fell below the floor (R38.6.4c item 1). Ending the same connection twice is harmless.
     fn session_ended(&self, id: usize, session_id: u64) {
         let Some(slot) = self.slot_by_id(id) else { return };
-        {
+        let was_maintained = {
             let mut state = slot.state();
             if state.session.as_ref().map(|session| session.id()) != Some(session_id) {
                 return;
             }
+            let was_maintained = state.maintained;
             state.session = None;
             state.maintained = false;
             state
                 .suspension
                 .on_failure(now_float(), self.timings.suspension_base, self.timings.suspension_cap);
-        }
+            was_maintained
+        };
         self.session_epoch.fetch_add(1, AtomicOrdering::Relaxed);
         self.request_resubscribe();
+        if was_maintained {
+            self.request_contract_resubscribe();
+        }
         if self.maintained_count() < self.floor() {
             self.trigger();
         }
@@ -1337,9 +1694,14 @@ impl PoolShared {
             }
             state.maintained = true;
         }
+        if joined {
+            // The height it carries already is a report of a maintained connection from now on.
+            self.record_first_reports(now_float());
+        }
         self.signal_measure();
         if was_empty {
             self.resubscribe_pending.store(true, AtomicOrdering::Relaxed);
+            self.contract_resubscribe_pending.store(true, AtomicOrdering::Relaxed);
         }
         let maintained = self.maintained_slots();
         if maintained.len() > self.ceiling() {
@@ -1851,6 +2213,21 @@ impl PoolShared {
             .clone()
     }
 
+    /// The tip of the server that answered a listing from `addr`, when that answer may serve the absence rule of the
+    /// history collectors (CRD ch.38 §38.5C, D38.5C.1 status note): the server is a maintained connection, is up to
+    /// date at this moment (R38.6.4o item 4), reports a tip, and the coin is not in the disagreement state (item 12).
+    /// `None` otherwise. The state is judged anew, as a routed request judges it.
+    pub(super) fn listing_tip_of(&self, addr: &str) -> Option<u64> {
+        let states = self.refresh_out_of_date();
+        let disagreement = self.chain_disagreement().is_some();
+        let slot = self.slot_by_addr(addr)?;
+        let up_to_date = states
+            .iter()
+            .find(|(other, _)| other.id == slot.id)
+            .map(|(_, state)| state.is_none());
+        qualifying_listing_tip(disagreement, up_to_date, Self::tip_height(&slot))
+    }
+
     /// Notes the pairs of a measurement round that answered different base headers at one height (item 7).
     fn note_header_differences(&self, round: &[RoundServer]) { self.add_pending(header_differences(round)); }
 
@@ -2247,8 +2624,19 @@ impl PoolShared {
     /// A header notification of the height `height` arrived over the connection `session_id` of server `id`
     /// (R38.6.4l items 2 and 6, R38.6.4o item 4): under a measured order the count of P1 with several maintained
     /// connections moves, and the maintained connections are judged again for being out of date.
-    fn header_notified(&self, id: usize, session_id: u64, height: u64) {
+    fn header_notified(self: &Arc<Self>, id: usize, session_id: u64, height: u64, source: HeaderSource) {
         let Some(slot) = self.slot_by_id(id) else { return };
+        self.record_first_reports(now_float());
+        if source == HeaderSource::Answer {
+            // A header answer moves the connection's height and nothing else (R38.6.4o item 4): the connections are
+            // judged again.
+            let states = self.refresh_out_of_date();
+            self.offer_chain_tip(&slot, session_id, height, &states);
+            if self.tip_checks {
+                self.signal_measure();
+            }
+            return;
+        }
         self.note_same_height_differences();
         let mut wake = false;
         if self.measuring().is_some() {
@@ -2273,30 +2661,258 @@ impl PoolShared {
             // A notification can end the silence of a connection or make another one stuck (R38.6.4o item 4).
             wake = stale || self.tip_checks;
         }
-        self.refresh_out_of_date();
+        let states = self.refresh_out_of_date();
+        self.offer_chain_tip(&slot, session_id, height, &states);
         if wake {
             self.signal_measure();
         }
     }
 
-    /// The time without a header notification that makes a lone connection stale (R38.6.4l item 6), and the stuck
-    /// period of a connection among several (R38.6.4o item 4, D38.6.4o.7): the larger of 3 block intervals and 10
-    /// minutes.
+    // ---- the chain view: how the client sees that its chain changed (CRD ch.38 §38.5C amendment) ----------------
+
+    /// Tests: the base headers of the chain view, by height.
+    #[cfg(test)]
+    pub(super) fn chain_view_for_test(&self) -> BTreeMap<u64, Vec<u8>> {
+        self.chain_view.lock().unwrap_or_else(|p| p.into_inner()).snapshot()
+    }
+
+    /// Tests: no per-tip check runs or waits.
+    #[cfg(test)]
+    pub(super) fn chain_check_idle_for_test(&self) -> bool {
+        let feed = self.chain_feed.lock().unwrap_or_else(|p| p.into_inner());
+        feed.pending.is_none() && !feed.running
+    }
+
+    /// A history collector's channel of chain-changed events: one `()` for each change the client sees (item 3).
+    pub(super) fn subscribe_chain_changes(&self) -> futures_mpsc::UnboundedReceiver<()> {
+        let (tx, rx) = futures_mpsc::unbounded();
+        self.chain_subscribers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(tx);
+        rx
+    }
+
+    /// Whether the connection `session_id` of server `id` may feed the chain view now: it is a maintained connection
+    /// that is up to date in `states`, and the coin is not in the disagreement state (item 1).
+    fn may_feed_chain_view(&self, id: usize, session_id: u64, states: &[(Arc<ServerSlot>, Option<OutOfDate>)]) -> bool {
+        let up_to_date = states
+            .iter()
+            .any(|(slot, state)| slot.id == id && state.is_none() && Self::session_id_of(slot) == Some(session_id));
+        up_to_date
+            && self
+                .disagreement
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .current
+                .is_none()
+    }
+
+    fn session_id_of(slot: &ServerSlot) -> Option<u64> { slot.state().session.as_ref().map(|session| session.id()) }
+
+    /// A connection reported the height `height` (a header notification or a header answer). When the connection may
+    /// feed the view and the height is above the highest of the view, the per-tip check is started, or queued when one
+    /// is running (item 2).
+    fn offer_chain_tip(
+        self: &Arc<Self>,
+        slot: &Arc<ServerSlot>,
+        session_id: u64,
+        height: u64,
+        states: &[(Arc<ServerSlot>, Option<OutOfDate>)],
+    ) {
+        if !self.tip_checks || !self.may_feed_chain_view(slot.id, session_id, states) {
+            return;
+        }
+        // The header bytes that came with this height; a header shorter than a base header is no UTXO header.
+        let Some(base) = slot
+            .state()
+            .session
+            .as_ref()
+            .filter(|session| session.id() == session_id)
+            .and_then(|session| session.headers().last_header())
+            .filter(|(held, bytes)| *held == height && bytes.len() >= BASE_HEADER_LEN)
+            .map(|(_, bytes)| base_of(&bytes))
+        else {
+            return;
+        };
+        if self.chain_view.lock().unwrap_or_else(|p| p.into_inner()).plan(height) == TipPlan::Nothing {
+            return;
+        }
+        {
+            let mut feed = self.chain_feed.lock().unwrap_or_else(|p| p.into_inner());
+            feed.pending = Some(TipReport {
+                session_id,
+                server: slot.id,
+                addr: slot.addr.clone(),
+                height,
+                base,
+            });
+            if feed.running {
+                return;
+            }
+            feed.running = true;
+        }
+        let pool = self.clone();
+        spawn(async move { pool.run_chain_checks().await });
+    }
+
+    /// Runs the per-tip checks one after the other until no report waits.
+    async fn run_chain_checks(self: Arc<Self>) {
+        loop {
+            let next = {
+                let mut feed = self.chain_feed.lock().unwrap_or_else(|p| p.into_inner());
+                match feed.pending.take() {
+                    Some(report) => report,
+                    None => {
+                        feed.running = false;
+                        return;
+                    },
+                }
+            };
+            self.check_chain(next).await;
+        }
+    }
+
+    /// Whether the connection of `report` may still feed the view, judged anew (the state can change while a request
+    /// is out).
+    fn chain_report_still_feeds(&self, report: &TipReport) -> bool {
+        let states = self.refresh_out_of_date();
+        self.may_feed_chain_view(report.server, report.session_id, &states)
+    }
+
+    /// `count` consecutive base headers from `from`, asked of the server at `addr` with one directed
+    /// `blockchain.block.headers` request (R38.6.4g). `None` when the request failed or was not answered within the
+    /// request bound, or the answer is not a list of `count` headers that splits at an even stride: nothing is
+    /// concluded from it.
+    async fn directed_base_headers(self: &Arc<Self>, addr: &str, from: u64, count: u64) -> Option<Vec<Vec<u8>>> {
+        let request = JsonRpcRequestEnum::Single(JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: self.fresh_request_id(),
+            method: "blockchain.block.headers".into(),
+            params: vec![json::json!(from), json::json!(count)],
+        });
+        let Ok((_, JsonRpcResponseEnum::Single(single))) = self.route_directed(request, addr).await else {
+            return None;
+        };
+        if !single.error.is_null() || single.result["count"].as_u64() != Some(count) {
+            return None;
+        }
+        let bytes = hex::decode(single.result["hex"].as_str()?).ok()?;
+        split_header_list(&bytes, count)
+    }
+
+    /// The per-tip check of the chain view (item 2) for the tip of `report`.
+    async fn check_chain(self: &Arc<Self>, report: TipReport) {
+        let plan = self
+            .chain_view
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .plan(report.height);
+        let (from, count) = match plan {
+            TipPlan::Nothing => return,
+            TipPlan::Restart => {
+                if self.chain_report_still_feeds(&report) {
+                    self.chain_view
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .restart(report.height, report.base);
+                }
+                return;
+            },
+            TipPlan::Request { from, count } => (from, count),
+        };
+        let Some(mut headers) = self.directed_base_headers(&report.addr, from, count).await else {
+            return;
+        };
+        if !self.chain_report_still_feeds(&report) {
+            return;
+        }
+        let (differs, lowest) = {
+            let view = self.chain_view.lock().unwrap_or_else(|p| p.into_inner());
+            (view.lowest_difference(from, &headers).is_some(), view.lowest())
+        };
+        headers.push(report.base.clone());
+        if !differs {
+            self.chain_view
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .extend(from, headers);
+            return;
+        }
+        // The chain changed: one more request over the whole view finds the lowest height that differs.
+        let Some(low) = lowest else { return };
+        let Some(mut whole) = self.directed_base_headers(&report.addr, low, report.height - low).await else {
+            return;
+        };
+        if !self.chain_report_still_feeds(&report) {
+            return;
+        }
+        whole.push(report.base);
+        let first = {
+            let mut view = self.chain_view.lock().unwrap_or_else(|p| p.into_inner());
+            // The server may have changed its answer meanwhile: then nothing is concluded.
+            let Some(first) = view.lowest_difference(low, &whole) else {
+                return;
+            };
+            view.replace(low, whole);
+            first
+        };
+        if first == low {
+            warn!(
+                "{}: the Electrum servers report a reorganization of the chain at or below height {}",
+                self.ticker, first
+            );
+        } else {
+            warn!(
+                "{}: the Electrum servers report a reorganization of the chain from height {}",
+                self.ticker, first
+            );
+        }
+        self.chain_subscribers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|subscriber| subscriber.unbounded_send(()).is_ok());
+    }
+
+    /// The time without a header notification that makes a lone connection stale (R38.6.4l item 6): the larger of 3
+    /// block intervals and 10 minutes.
     fn stale_limit(&self) -> Duration { stale_limit(self.block_interval, self.timings.stale_floor) }
 
-    /// What the out-of-date judgment needs to know of the connection of `slot`: its height and the times of its
-    /// header answer and last notification. `None` for a connection without a height.
-    fn tip_figure(slot: &ServerSlot) -> Option<TipFigure> {
-        let state = slot.state();
-        let headers = state.session.as_ref()?.headers();
-        let height = headers.tip()?;
-        let answered_at = headers.answered_at()?;
-        let notified_at = headers.notified_at();
-        Some(TipFigure {
-            height,
-            since: notified_at.map_or(answered_at, |at| at.max(answered_at)),
-            notified_at,
-        })
+    /// The time another connection's higher height may stand unreached before a connection among several is stuck
+    /// (R38.6.4o item 4, amendment of 2026-11-15): the larger of 2 block intervals and 180 s, 10 minutes without a
+    /// block interval.
+    fn stuck_period(&self) -> Duration {
+        stuck_period(self.block_interval, self.timings.stuck_floor, self.timings.stale_floor)
+    }
+
+    /// The height the connection of `slot` reports, if it has one.
+    fn tip_height(slot: &ServerSlot) -> Option<u64> { slot.state().session.as_ref()?.headers().tip() }
+
+    /// Takes the heights the maintained connections report at `now` into the record of first reports (R38.6.4o item
+    /// 4, amendment of 2026-11-15). Called whenever a header answer or notification arrives and a connection joins.
+    fn record_first_reports(&self, now: f64) {
+        if !self.tip_checks {
+            return;
+        }
+        let heights: Vec<u64> = self
+            .maintained_slots()
+            .iter()
+            .filter_map(|slot| Self::tip_height(slot))
+            .collect();
+        let mut reports = self.first_reports.lock().unwrap_or_else(|p| p.into_inner());
+        note_first_reports(&mut reports, &heights, self.tolerance, now);
+    }
+
+    /// Tests: the record of first reports.
+    #[cfg(test)]
+    pub(super) fn first_reports_for_test(&self) -> BTreeMap<u64, f64> {
+        self.first_reports.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// Tests: the out-of-date state of each maintained connection, in priority order, at `now`.
+    #[cfg(test)]
+    pub(super) fn out_of_date_at_for_test(&self, now: f64) -> Vec<Option<OutOfDate>> {
+        self.judge_out_of_date(&self.maintained_slots(), now)
     }
 
     /// The out-of-date state of each of `maintained` at `now` (R38.6.4o item 4), from the figures at that moment.
@@ -2305,25 +2921,51 @@ impl PoolShared {
         if !self.tip_checks {
             return vec![None; maintained.len()];
         }
-        let figures: Vec<Option<TipFigure>> = maintained.iter().map(|slot| Self::tip_figure(slot)).collect();
-        out_of_date_states(&figures, self.tolerance, self.stale_limit(), now)
+        let heights: Vec<Option<u64>> = maintained.iter().map(|slot| Self::tip_height(slot)).collect();
+        let reports = self.first_reports.lock().unwrap_or_else(|p| p.into_inner());
+        out_of_date_states(&heights, &reports, self.tolerance, self.stuck_period(), now)
     }
 
-    /// Judges the maintained connections anew and logs each change of state once (R38.6.4o items 4 and 9): on
-    /// becoming out of date as behind or as stuck, and on becoming up to date again. Returns the maintained
-    /// connections in priority order with their states.
+    /// Judges the maintained connections anew and logs the states (R38.6.4o items 4 and 9): a stuck state at once,
+    /// a behind or ahead state once it has lasted `out_of_date_warn_delay` (a delayed re-check logs it when no
+    /// further event arrives), and "up to date again" only when a line for the episode was logged. Returns the
+    /// maintained connections in priority order with their states.
     fn refresh_out_of_date(&self) -> Vec<(Arc<ServerSlot>, Option<OutOfDate>)> {
         let maintained = self.maintained_slots();
-        let states = self.judge_out_of_date(&maintained, now_float());
+        let now = now_float();
+        let states = self.judge_out_of_date(&maintained, now);
+        let delay = self.timings.out_of_date_warn_delay.as_secs_f64();
+        let mut recheck = false;
         for (slot, state) in maintained.iter().zip(&states) {
             let kind = state.as_ref().map(OutOfDate::kind);
-            let changed = {
+            let emit = {
                 let mut slot_state = slot.state();
-                let changed = slot_state.quality.reported_state != kind;
-                slot_state.quality.reported_state = kind;
-                changed
+                let quality = &mut slot_state.quality;
+                let changed = quality.reported_state != kind;
+                if changed {
+                    quality.reported_state = kind;
+                    quality.state_since = now;
+                }
+                match kind {
+                    None => changed && quality.warned.take().is_some(),
+                    Some(super::electrum_measure::OutOfDateKind::Stuck) => {
+                        if changed {
+                            quality.warned = kind;
+                        }
+                        changed
+                    },
+                    Some(_) => {
+                        let due = quality.warned != kind && now - quality.state_since >= delay;
+                        if due {
+                            quality.warned = kind;
+                        } else if changed && quality.warned != kind {
+                            recheck = true;
+                        }
+                        due
+                    },
+                }
             };
-            if !changed {
+            if !emit {
                 continue;
             }
             match state {
@@ -2335,14 +2977,26 @@ impl PoolShared {
                     "{}: Electrum server {} is {} blocks ahead of the other servers (tip {})",
                     self.ticker, slot.label, lead, tip
                 ),
-                Some(OutOfDate::Stuck { silent_secs }) => warn!(
-                    "{}: Electrum server {} has sent no new block for {} s while another server did",
+                Some(OutOfDate::Stuck { height, reported_secs }) => warn!(
+                    "{}: Electrum server {} has not reported block {}, which another server reported {} s ago",
                     self.ticker,
                     slot.label,
-                    silent_secs.round() as u64
+                    height,
+                    reported_secs.round() as u64
                 ),
                 None => warn!("{}: Electrum server {} is up to date again", self.ticker, slot.label),
             }
+        }
+        if recheck {
+            // No event may follow a lasting state: one bounded timer judges again after the delay. It holds the
+            // pool weakly, so a dropped pool ends it.
+            let me = self.me.clone();
+            spawn(async move {
+                Timer::sleep(delay + 0.05).await;
+                if let Some(pool) = me.upgrade() {
+                    pool.refresh_out_of_date();
+                }
+            });
         }
         self.update_disagreement();
         maintained.into_iter().zip(states).collect()
@@ -2403,9 +3057,9 @@ impl PoolShared {
     }
 
     /// When the next connection may turn stale, if one will (R38.6.4l item 6, R38.6.4o item 4): the moment to look
-    /// again. That is when a lone connection's silence passes the limit, and when the silence of a connection passes
-    /// the stuck period.
-    fn next_stale_check(&self, now: f64) -> Option<f64> {
+    /// again. That is when a lone connection's silence passes the limit, and when the oldest height above its own that
+    /// another connection reported passes the stuck period, for the connection that waits for it the longest.
+    pub(super) fn next_stale_check(&self, now: f64) -> Option<f64> {
         let limit = self.stale_limit().as_secs_f64();
         let maintained = self.maintained_slots();
         let notifying: Vec<_> = maintained
@@ -2422,10 +3076,13 @@ impl PoolShared {
             _ => None,
         };
         let stuck = if self.tip_checks {
-            maintained
-                .iter()
-                .filter_map(|slot| Self::tip_figure(slot))
-                .map(|figure| figure.since + limit)
+            let heights: Vec<Option<u64>> = maintained.iter().map(|slot| Self::tip_height(slot)).collect();
+            let reports = self.first_reports.lock().unwrap_or_else(|p| p.into_inner());
+            let period = self.stuck_period().as_secs_f64();
+            first_reports_above(&heights, &reports, self.tolerance)
+                .into_iter()
+                .flatten()
+                .map(|(_, at)| at + period)
                 .filter(|at| *at > now)
                 .reduce(f64::min)
         } else {
@@ -2733,6 +3390,56 @@ impl PoolShared {
         self.wait_choice(failed).or_else(|| self.wait_choice(&[]))
     }
 
+    /// Whether the tip checks are on for this coin (R38.6.4o item 11).
+    pub(super) fn tip_checks_on(&self) -> bool { self.tip_checks }
+
+    /// The coin's tolerance in blocks (R38.6.4o item 1): the gap within which a server counts as up to date.
+    pub(super) fn tolerance_blocks(&self) -> u64 { self.tolerance }
+
+    /// R38.6.4o item 6, status note of 2026-11-21: the server a wait that polls `addr` continues on when `addr` is
+    /// now out of date (item 4). The polled server is left out; the choice is the first up-to-date maintained
+    /// connection in priority order that is not in `failed` (the servers that failed during this wait), else the
+    /// first up-to-date one in `failed`. `None` when `addr` is up to date or not maintained, or when no other
+    /// up-to-date server exists. `addr` is not marked as failed and a later choice may return to it; the caller
+    /// takes the chosen server off `failed`.
+    pub(super) fn wait_server_after_out_of_date(&self, addr: &str, failed: &[String]) -> Option<String> {
+        let maintained = self.refresh_out_of_date();
+        let polled_is_out_of_date = maintained
+            .iter()
+            .any(|(slot, state)| slot.addr == addr && state.is_some());
+        if !polled_is_out_of_date {
+            return None;
+        }
+        // An up-to-date server that has not failed first; when there is none, the first up-to-date one among
+        // those that failed during the wait (the caller then takes it off `failed`).
+        let up_to_date = |(slot, state): &&(Arc<ServerSlot>, Option<OutOfDate>)| state.is_none() && slot.addr != addr;
+        maintained
+            .iter()
+            .filter(up_to_date)
+            .find(|(slot, _)| !failed.contains(&slot.addr))
+            .or_else(|| maintained.iter().find(up_to_date))
+            .map(|(slot, _)| slot.addr.clone())
+    }
+
+    /// Logs one change of server of a confirmation wait (R38.6.4o item 6, status note of 2026-11-21): both servers
+    /// named `host:port` (R38.6.9a) and the reason.
+    pub(super) fn log_wait_server_change(&self, tx_hash: &str, from: Option<&str>, to: &str, reason: &str) {
+        info!(
+            "{}: the wait for the confirmations of {} moves from Electrum server {} to {}: {}",
+            self.ticker,
+            tx_hash,
+            from.map_or_else(|| "(none)".to_owned(), |from| self.server_label(from)),
+            self.server_label(to),
+            reason
+        );
+    }
+
+    /// The only form in which texts name the server configured as `addr` (R38.6.9a): `host:port`, or a placeholder.
+    pub(super) fn server_label(&self, addr: &str) -> String {
+        self.slot_by_addr(addr)
+            .map_or_else(|| UNNAMED_SERVER.to_owned(), |slot| slot.label.clone())
+    }
+
     fn wait_choice(&self, excluded: &[String]) -> Option<String> {
         let allowed = |slot: &Arc<ServerSlot>| !excluded.contains(&slot.addr);
         let maintained: Vec<(Arc<ServerSlot>, Option<OutOfDate>)> = self
@@ -2757,10 +3464,7 @@ impl PoolShared {
         let now = now_float();
         let maintained = self.maintained_slots();
         let states = self.judge_out_of_date(&maintained, now);
-        let heights: Vec<u64> = maintained
-            .iter()
-            .filter_map(|slot| Self::tip_figure(slot).map(|figure| figure.height))
-            .collect();
+        let heights: Vec<u64> = maintained.iter().filter_map(|slot| Self::tip_height(slot)).collect();
         let agreed = agreed_tip(&heights);
         // The near decision runs over the up-to-date connections; when none is up to date, over all of them
         // (R38.6.4o item 5).
@@ -2833,6 +3537,13 @@ impl PoolShared {
         match session.request(request, timeout).await {
             Ok(response) => {
                 self.record_sample(slot, session.id(), (now_float() - started) * 1000.);
+                slot.state().last_answer = Some(now_float());
+                if served_contract_event_history(request, &response) {
+                    let mut state = slot.state();
+                    state.contract_history.served = true;
+                    state.contract_history.last_probe_failed = false;
+                    state.contract_history.last_probe_refused = false;
+                }
                 Ok(response)
             },
             Err(e) => {
@@ -2901,13 +3612,24 @@ impl PoolShared {
     /// themselves (R38.6.4o item 5; when none is up to date, all count as up to date). Among the up-to-date
     /// connections, a read-only query with `electrum_spread_reads` on tries the near ones first (R38.6.4a item 6),
     /// starting at the one whose turn it is and going round them, and then the others in priority order (items 1,
-    /// 3 and 5). Everything else, and a set of one, keeps the priority order.
+    /// 3 and 5). Everything else, and a set of one, keeps the priority order. With `listed_order_for_spends` on, an
+    /// unspent list (alone or in a batch) and a transaction broadcast keep the two groups but take the listed order
+    /// within each, whatever the pool's priority order is, and leave the turn counter alone.
     fn in_turn_for(&self, request: &JsonRpcRequestEnum, maintained: Vec<Arc<ServerSlot>>) -> Vec<Arc<ServerSlot>> {
         let read = is_read_only(request);
-        if !(read || is_broadcast(request)) {
+        let broadcast = is_broadcast(request);
+        if !(read || broadcast) {
             return maintained;
         }
-        let (up_to_date, out_of_date) = self.split_by_state(maintained);
+        let (mut up_to_date, mut out_of_date) = self.split_by_state(maintained);
+        // CRD ch.38 R38.6.4a, amendment of 2026-11-15: with `listed_order_for_spends` on (the QTUM family), an
+        // unspent list, alone or in a batch, and a broadcast try each group in the listed order and leave the turn
+        // counter alone.
+        if self.listed_order_for_spends && (broadcast || carries_unspent_list(request)) {
+            up_to_date.sort_by_key(|slot| slot.listed_position);
+            out_of_date.sort_by_key(|slot| slot.listed_position);
+            return up_to_date.into_iter().chain(out_of_date).collect();
+        }
         if !(self.spread_reads && read) {
             return up_to_date.into_iter().chain(out_of_date).collect();
         }
@@ -2973,6 +3695,9 @@ impl PoolShared {
         // the connections still to try are counted as before.
         let maintained = self.in_turn_for(request, maintained);
         let mut tried: Vec<usize> = Vec::new();
+        // The servers that answered this request with an error answer: not asked again within the request, the retry
+        // included (D38.6.4Q.2 status note, item 1).
+        let mut error_answered: HashSet<usize> = HashSet::new();
         for (i, slot) in maintained.iter().enumerate() {
             let remaining = secs_left(deadline);
             if remaining.is_zero() {
@@ -2989,7 +3714,15 @@ impl PoolShared {
             tried.push(slot.id);
             let attempt_timeout = round.min(timings.request).min(remaining);
             match self.request_on(slot, &session, request, attempt_timeout).await {
-                Ok(response) => return Some((JsonRpcRemoteAddr(slot.label.clone()), response)),
+                // An error answer to one of the three contract reads moves the request on and closes nothing
+                // (D38.6.4Q.2 status note).
+                Ok(response) => match error_answer_failure(request, &response) {
+                    Some(failure) => {
+                        failures.record_error_answer(&slot.label, failure);
+                        error_answered.insert(slot.id);
+                    },
+                    None => return Some((JsonRpcRemoteAddr(slot.label.clone()), response)),
+                },
                 Err(e) => failures.record(&slot.label, e),
             }
         }
@@ -2998,7 +3731,11 @@ impl PoolShared {
         // tried come first. As soon as an attempt ends without an answer, the next server starts (D38.6.4j.1), so one
         // attempt that is slow to fail never holds back a server that could answer. The budget of an attempt is
         // derived from the servers not yet started, this one included (R38.6.4j item 2).
-        let usable = self.usable_slots();
+        let usable: Vec<Arc<ServerSlot>> = self
+            .usable_slots()
+            .into_iter()
+            .filter(|slot| !error_answered.contains(&slot.id))
+            .collect();
         let (untried, retried): (Vec<_>, Vec<_>) = usable.into_iter().partition(|slot| !tried.contains(&slot.id));
         let order: Vec<Arc<ServerSlot>> = untried.into_iter().chain(retried).collect();
         let mut next = 0;
@@ -3029,7 +3766,10 @@ impl PoolShared {
                 return None;
             };
             match result {
-                Ok(response) => return Some((JsonRpcRemoteAddr(slot.label.clone()), response)),
+                Ok(response) => match error_answer_failure(request, &response) {
+                    Some(failure) => failures.record_error_answer(&slot.label, failure),
+                    None => return Some((JsonRpcRemoteAddr(slot.label.clone()), response)),
+                },
                 Err(e) => failures.record(&slot.label, e),
             }
         }
@@ -3076,6 +3816,62 @@ impl PoolShared {
         if let Err(e) = self.route_ping(&request).await {
             debug!("{}", e);
         }
+    }
+
+    /// What the readiness check before a swap starts needs of each usable server, in priority order (maintainer
+    /// decision of 2026-11-25/26 under CRD ch.51 R100): its address, whether it is answering at `now`, and whether it
+    /// has served the contract-event history. A server is answering when it answered a request within
+    /// [`READY_WINDOW_SECS`], or when it holds a maintained connection that has answered before: the ping goes over
+    /// every maintained connection every 30 s and a connection whose ping fails is closed.
+    pub(super) fn readiness_view(&self, now: f64) -> Vec<ServerReadiness> {
+        self.usable_slots()
+            .into_iter()
+            .map(|slot| {
+                let maintained_answering = slot.is_maintained() && slot.live_session().is_some();
+                let state = slot.state();
+                let answering = match state.last_answer {
+                    Some(at) => now - at < READY_WINDOW_SECS || maintained_answering,
+                    None => false,
+                };
+                ServerReadiness {
+                    addr: slot.addr.clone(),
+                    answering,
+                    serves_contract_history: state.contract_history.served,
+                }
+            })
+            .collect()
+    }
+
+    /// Forgets every server's last answer, as if none had answered within the readiness window.
+    #[cfg(test)]
+    pub(super) fn forget_answers(&self) {
+        for slot in self.slots() {
+            slot.state().last_answer = None;
+        }
+    }
+
+    /// One readiness probe of the server `addr`: a `server.ping` addressed to it (R38.6.4g), which opens its
+    /// connection if it is closed and releases it afterwards when the server is not maintained, all within `bound`.
+    /// `true` when the server answered; an answer is recorded as the server's last answer. The release runs also when
+    /// the probe is dropped before it returns (a shorter bound around it), and then covers a connection established
+    /// later.
+    pub(super) async fn probe_server(self: &Arc<Self>, addr: &str, bound: Duration) -> bool {
+        let Some(slot) = self.slot_by_addr(addr) else {
+            return false;
+        };
+        if slot.is_removed() {
+            return false;
+        }
+        let request = JsonRpcRequestEnum::Single(JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: self.fresh_request_id(),
+            method: "server.ping".into(),
+            params: vec![],
+        });
+        let opened = ReleaseOpenedOnDrop::new(self);
+        let result = self.attempt_with_connect(&slot, &request, bound, &opened.opened).await;
+        drop(opened);
+        result.is_ok()
     }
 
     /// Routes a request addressed to one named server (R38.6.4g). The version negotiation request never
@@ -3164,12 +3960,17 @@ async fn maintenance_loop(client: Weak<ElectrumClientImpl>, mut trigger_rx: futu
         }
         // The subscriptions are placed over a maintained connection (R38.6.4h); while there is none,
         // the request stays pending until a pass has made one.
+        let client = ElectrumClient(client);
         if pool.maintained_count() > 0 && pool.take_resubscribe_pending() {
-            let client = ElectrumClient(client);
             if !client.resubscribe_watched_scripthashes().await {
                 pool.resubscribe_pending.store(true, AtomicOrdering::Relaxed);
                 next_pass_at = next_pass_at.min(now_float() + pool.timings.short_repass.as_secs_f64());
             }
+        }
+        // The contract-event subscriptions get one attempt each per newly maintained session, whatever the outcome
+        // (D38.6.4Q.3 status note, item 2): a failed attempt neither sets the flag again nor shortens the pass delay.
+        if pool.maintained_count() > 0 && pool.take_contract_resubscribe_pending() {
+            client.resubscribe_watched_contract_events().await;
         }
     }
 }
@@ -3322,6 +4123,7 @@ mod budget_tests {
         assert_eq!(t.confirm_floor, secs(60));
         assert_eq!(t.poor_demotion, secs(900));
         assert_eq!(t.stale_floor, secs(600));
+        assert_eq!(t.stuck_floor, secs(180));
         assert_eq!(t.latency_floor, Duration::from_millis(300));
         assert_eq!(t.slow_floor, secs(1));
         let options = ElectrumPoolOptions::default();

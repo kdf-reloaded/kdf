@@ -239,7 +239,7 @@ impl ParseCoinAssocTypes for UtxoStandardCoin {
 
     fn parse_pubkey(&self, pubkey: &[u8]) -> Result<Self::Pubkey, Self::PubkeyParseError> { Public::from_slice(pubkey) }
 
-    fn parse_tx(&self, tx: &[u8]) -> Result<Self::Tx, Self::TxParseError> { deserialize(tx) }
+    fn parse_tx(&self, tx: &[u8]) -> Result<Self::Tx, Self::TxParseError> { crate::utxo::utxo_common::read_utxo_tx(tx) }
 
     fn parse_preimage(&self, preimage: &[u8]) -> Result<Self::Preimage, Self::PreimageParseError> {
         let tx: UtxoTx = deserialize(preimage)?;
@@ -347,7 +347,8 @@ impl TakerCoinSwapOpsV2 for UtxoStandardCoin {
         from_block: u64,
         secret_hash: &[u8],
     ) -> Result<Option<FundingTxSpend<Self>>, SearchForFundingSpendErr> {
-        utxo_common::search_for_taker_funding_spend(self, tx, from_block, secret_hash).await
+        let policy = crate::MmCoin::swap_evidence_policy(self);
+        utxo_common::search_for_taker_funding_spend(self, tx, from_block, secret_hash, &policy).await
     }
 
     async fn gen_taker_funding_spend_preimage(
@@ -411,11 +412,16 @@ impl TakerCoinSwapOpsV2 for UtxoStandardCoin {
         from_block: u64,
         wait_until: u64,
     ) -> MmResult<UtxoTx, FindPaymentSpendError> {
-        utxo_common::find_taker_payment_spend_tx(self, taker_payment, from_block, wait_until).await
+        let policy = crate::MmCoin::swap_evidence_policy(self);
+        utxo_common::find_taker_payment_spend_tx(self, taker_payment, from_block, wait_until, &policy).await
     }
 
     async fn extract_secret_v2(&self, secret_hash: &[u8], spend_tx: &UtxoTx) -> Result<[u8; 32], String> {
         utxo_common::extract_secret_v2(secret_hash, spend_tx)
+    }
+
+    fn is_taker_payment_refund_v2(&self, spend_tx: &UtxoTx) -> bool {
+        utxo_common::is_taker_payment_refund_v2(spend_tx)
     }
 }
 

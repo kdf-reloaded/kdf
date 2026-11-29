@@ -8,6 +8,9 @@
 //     fork-id flag for replay protection).
 //   * "overwintered" — ZIP-243 Zcash Sapling (BLAKE2b personalised
 //     digest tree).
+//   * "ZIP-244" — Zcash version 5 transactions (ZIP-225 layout): a
+//     different BLAKE2b digest tree that also commits to the amounts and
+//     scriptPubKeys of all inputs.
 //
 // The "legacy" and "witness v0" digests (and the fork-id form of the latter) can carry a
 // per-coin sighash suffix (CRD ch.61): four little-endian bytes appended after the 4-byte
@@ -22,13 +25,15 @@ use crate::bytes::Bytes;
 use crate::hash::{H256, H512};
 use crate::{Builder, Script};
 use blake2b_simd::Params as Blake2b;
-use chain::{JoinSplit, OutPoint, ShieldedOutput, ShieldedSpend, Transaction, TransactionInput, TransactionOutput,
-            TxHashAlgo};
+use chain::zip244;
+use chain::{JoinSplit, OrchardBundle, OutPoint, SaplingBundleV5, ShieldedOutput, ShieldedSpend, Transaction,
+            TransactionInput, TransactionOutput, TxHashAlgo};
 use crypto::{dhash256, sha256};
 use keys::KeyPair;
 use serde::Deserialize;
 use serialization::Stream;
 use std::collections::BTreeSet;
+use std::fmt;
 
 // --- ZIP-243 personalisation tags (16 bytes each, last 4 bytes
 // optionally carry the consensus branch id at runtime) -------------
@@ -40,6 +45,13 @@ const PERS_JOINSPLITS: &[u8] = b"ZcashJSplitsHash";
 const PERS_SAPLING_SPENDS: &[u8] = b"ZcashSSpendsHash";
 const PERS_SAPLING_OUTPUTS: &[u8] = b"ZcashSOutputHash";
 const PERS_SIGHASH: &[u8] = b"ZcashSigHash";
+
+// --- ZIP-244 personalisation tags of the transparent signature digest ---
+
+const PERS_ZIP244_TRANSPARENT: &[u8] = b"ZTxIdTranspaHash";
+const PERS_ZIP244_AMOUNTS: &[u8] = b"ZTxTrAmountsHash";
+const PERS_ZIP244_SCRIPTS: &[u8] = b"ZTxTrScriptsHash";
+const PERS_ZIP244_TXIN: &[u8] = b"Zcash___TxInHash";
 
 // --- Sighash flag bits (Bitcoin script reference) -----------------
 
@@ -126,6 +138,96 @@ impl Sighash {
     }
 }
 
+/// Why a signature hash could not be computed. Two cases can fail. The Radiant dialect (CRD ch.58
+/// R58.3.3): an output script in scope of the sighash base type that its reference walk cannot
+/// accept leaves no digest, so no signature over such a transaction could verify. Each of those
+/// variants names the index of the offending output in the transaction. And a Zcash transaction of
+/// an overwintered version above 5: its layout is not built, so no digest is computed.
+/// The version 5 digest (ZIP 244) can also fail, for a hash type it does not define, an input
+/// without a spent scriptPubKey, an input index out of range or a `SIGHASH_SINGLE` input without
+/// an output at its index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignatureHashError {
+    /// The script cannot be decoded: an operand runs past its end, a push length is cut off or a
+    /// reference opcode has fewer than 36 bytes behind it.
+    UndecodableOutputScript { output_index: usize },
+    /// A reference named by `OP_DISALLOWPUSHINPUTREF` is also pushed by `OP_PUSHINPUTREF` or
+    /// `OP_PUSHINPUTREFSINGLETON` in the same script.
+    DisallowedReferenceAlsoPushed { output_index: usize },
+    /// The script contains more than one `OP_STATESEPARATOR`.
+    MultipleStateSeparators { output_index: usize },
+    /// An `OP_RETURN` comes before an `OP_STATESEPARATOR` in the script.
+    ReturnBeforeStateSeparator { output_index: usize },
+    /// An overwintered transaction of a version above 5. Only versions 3, 4 and 5 have a layout and a
+    /// digest here.
+    UnsupportedTransactionVersion { version: i32 },
+    /// ZIP 244 commits to the scriptPubKey of every spent output; this input carries none.
+    MissingSpentScriptPubkey { input_index: usize },
+    /// ZIP 244 defines only `SIGHASH_ALL`, `SIGHASH_NONE` and `SIGHASH_SINGLE`, each with or without
+    /// `SIGHASH_ANYONECANPAY`.
+    UndefinedHashType { hash_type: u32 },
+    /// The input index is not an input of the transaction.
+    InputIndexOutOfRange { input_index: usize },
+    /// `SIGHASH_SINGLE` needs an output with the same index as the input; ZIP 244 makes it invalid
+    /// when there is none.
+    SingleWithoutOutput { input_index: usize },
+    /// The signer comes from a transaction an external reader read (a version 6 transaction); its layout is not
+    /// built here, so there is no digest.
+    ReadByLibrary,
+}
+
+impl fmt::Display for SignatureHashError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SignatureHashError::UndecodableOutputScript { output_index } => {
+                write!(f, "output {output_index}: the script cannot be decoded")
+            },
+            SignatureHashError::DisallowedReferenceAlsoPushed { output_index } => write!(
+                f,
+                "output {output_index}: a reference that the script disallows is also pushed by it"
+            ),
+            SignatureHashError::MultipleStateSeparators { output_index } => {
+                write!(f, "output {output_index}: the script has more than one state separator")
+            },
+            SignatureHashError::ReturnBeforeStateSeparator { output_index } => {
+                write!(
+                    f,
+                    "output {output_index}: the script has OP_RETURN before a state separator"
+                )
+            },
+            SignatureHashError::UnsupportedTransactionVersion { version } => {
+                write!(f, "overwintered transaction version {version} has no signature digest")
+            },
+            SignatureHashError::MissingSpentScriptPubkey { input_index } => {
+                write!(f, "input {input_index}: the spent output's scriptPubKey is not known")
+            },
+            SignatureHashError::UndefinedHashType { hash_type } => {
+                write!(
+                    f,
+                    "hash type 0x{hash_type:x} is not defined for a version 5 transaction"
+                )
+            },
+            SignatureHashError::InputIndexOutOfRange { input_index } => {
+                write!(f, "input {input_index} is not an input of the transaction")
+            },
+            SignatureHashError::ReadByLibrary => {
+                write!(
+                    f,
+                    "the transaction was read by the Zcash library and cannot be signed here"
+                )
+            },
+            SignatureHashError::SingleWithoutOutput { input_index } => {
+                write!(
+                    f,
+                    "input {input_index}: SIGHASH_SINGLE has no output at the input's index"
+                )
+            },
+        }
+    }
+}
+
+impl std::error::Error for SignatureHashError {}
+
 // --- Signer-side input + transaction shape ------------------------
 
 #[derive(Debug, Clone)]
@@ -134,6 +236,10 @@ pub struct UnsignedTransactionInput {
     pub sequence: u32,
     pub amount: u64,
     pub witness: Vec<Vec<u8>>,
+    /// The scriptPubKey of the output this input spends. Only the ZIP 244 digest of a Zcash version 5
+    /// transaction reads it (it commits to the scriptPubKey of every input); every other version
+    /// leaves it `None`. For a P2SH output this is the P2SH script itself, not the redeem script.
+    pub script_pubkey: Option<Script>,
 }
 
 impl From<TransactionInput> for UnsignedTransactionInput {
@@ -143,6 +249,7 @@ impl From<TransactionInput> for UnsignedTransactionInput {
             sequence: i.sequence,
             amount: 0,
             witness: i.script_witness.into_iter().map(Vec::from).collect(),
+            script_pubkey: None,
         }
     }
 }
@@ -186,6 +293,11 @@ pub struct TransactionInputSigner {
     pub join_splits: Vec<JoinSplit>,
     pub shielded_spends: Vec<ShieldedSpend>,
     pub shielded_outputs: Vec<ShieldedOutput>,
+    /// The Sapling part of a version 5 transaction (ZIP 244 hashes it into the signature digest).
+    /// Empty for every other version.
+    pub sapling_v5: SaplingBundleV5,
+    /// The Orchard part of a version 5 transaction. Empty for every other version.
+    pub orchard: OrchardBundle,
     pub zcash: bool,
     pub str_d_zeel: Option<String>,
     pub hash_algo: SignerHashAlgo,
@@ -194,6 +306,9 @@ pub struct TransactionInputSigner {
     /// deliberately no `Default` and no `From<Transaction>`: every constructor of a signer has to
     /// state the suffix (R61.4.2), so that a signing site cannot silently omit it.
     pub sighash_suffix: u32,
+    /// The transaction this signer was made from was read by an external reader (`Transaction::opaque` was set):
+    /// its fields are a view of bytes this crate does not build, so every digest entry refuses it.
+    pub read_by_library: bool,
 }
 
 impl TransactionInputSigner {
@@ -206,7 +321,7 @@ impl TransactionInputSigner {
             n_time: t.n_time,
             overwintered: t.overwintered,
             version_group_id: t.version_group_id,
-            consensus_branch_id: 0,
+            consensus_branch_id: t.consensus_branch_id,
             expiry_height: t.expiry_height,
             value_balance: t.value_balance,
             inputs: t.inputs.into_iter().map(Into::into).collect(),
@@ -215,16 +330,30 @@ impl TransactionInputSigner {
             join_splits: t.join_splits,
             shielded_spends: t.shielded_spends,
             shielded_outputs: t.shielded_outputs,
+            sapling_v5: t.sapling_v5,
+            orchard: t.orchard,
             zcash: t.zcash,
             str_d_zeel: t.str_d_zeel,
             hash_algo: t.tx_hash_algo.into(),
             sighash_suffix,
+            read_by_library: t.opaque.is_some(),
+        }
+    }
+
+    /// The consensus branch id the built transaction carries: only the version 5 layout has the
+    /// field (ZIP 225), every other version leaves it zero, like a parsed transaction does.
+    pub fn transaction_branch_id(&self) -> u32 {
+        if self.overwintered && self.version == 5 {
+            self.consensus_branch_id
+        } else {
+            0
         }
     }
 }
 
 impl From<TransactionInputSigner> for Transaction {
     fn from(s: TransactionInputSigner) -> Self {
+        let consensus_branch_id = s.transaction_branch_id();
         let inputs = s
             .inputs
             .iter()
@@ -254,6 +383,11 @@ impl From<TransactionInputSigner> for Transaction {
             join_split_sig: H512::default(),
             str_d_zeel: s.str_d_zeel,
             tx_hash_algo: s.hash_algo.into(),
+            consensus_branch_id,
+            sapling_v5: s.sapling_v5,
+            orchard: s.orchard,
+            opaque: None,
+            extra_payload: None,
         }
     }
 }
@@ -262,6 +396,20 @@ impl TransactionInputSigner {
     /// Compute the digest that ECDSA will sign for one input. This is the one routine every
     /// signing and verifying site goes through (CRD ch.61 R61.4.2); the signer's
     /// `sighash_suffix` enters here.
+    ///
+    /// A Zcash version 5 transaction (overwintered, version 5) gets the ZIP 244 digest whatever the
+    /// signature version: it commits to the amounts and the spent scriptPubKeys recorded in
+    /// `inputs`, so `input_amount` and `script_pubkey` are not read for it (for a P2SH input the
+    /// redeem script is not hashed at all). `sighashtype` must then be one of the six values ZIP 244
+    /// defines.
+    ///
+    /// # Errors
+    ///
+    /// The Radiant dialect with the fork-id bit set can fail, for an output script in scope of
+    /// the sighash base type that its reference walk rejects (CRD ch.58 R58.3.3). An overwintered
+    /// transaction of a version above 5 always fails: its layout is not built. A version 5
+    /// transaction fails for the reasons of [`SignatureHashError`] that name ZIP 244. Every other
+    /// version and flag combination returns `Ok`.
     pub fn signature_hash(
         &self,
         input_index: usize,
@@ -269,7 +417,16 @@ impl TransactionInputSigner {
         script_pubkey: &Script,
         sigversion: SignatureVersion,
         sighashtype: u32,
-    ) -> H256 {
+    ) -> Result<H256, SignatureHashError> {
+        if self.read_by_library {
+            return Err(SignatureHashError::ReadByLibrary);
+        }
+        if self.overwintered && self.version >= 5 {
+            if self.version != 5 {
+                return Err(SignatureHashError::UnsupportedTransactionVersion { version: self.version });
+            }
+            return self.sighash_zip244(Some(input_index), sighashtype);
+        }
         let sighash = Sighash::from_u32(sigversion, sighashtype);
         // The Radiant dialect has its own digest and takes no suffix; configuration refuses the
         // combination (R61.3.3), so this zero is unreachable from a resolved coin configuration.
@@ -279,22 +436,26 @@ impl TransactionInputSigner {
         };
         match sigversion {
             SignatureVersion::ForkId if sighash.fork_id => {
-                self.sighash_fork_id(input_index, input_amount, script_pubkey, sighashtype, sighash, suffix)
+                Ok(self.sighash_fork_id(input_index, input_amount, script_pubkey, sighashtype, sighash, suffix))
             },
             SignatureVersion::ForkIdRxd if sighash.fork_id => {
                 self.sighash_fork_id_rxd(input_index, input_amount, script_pubkey, sighashtype, sighash)
             },
             SignatureVersion::Base | SignatureVersion::ForkId | SignatureVersion::ForkIdRxd => {
-                self.sighash_legacy(input_index, script_pubkey, sighashtype, sighash, suffix)
+                Ok(self.sighash_legacy(input_index, script_pubkey, sighashtype, sighash, suffix))
             },
             SignatureVersion::WitnessV0 => {
-                self.sighash_witness_v0(input_index, input_amount, script_pubkey, sighashtype, sighash, suffix)
+                Ok(self.sighash_witness_v0(input_index, input_amount, script_pubkey, sighashtype, sighash, suffix))
             },
         }
     }
 
     /// Sign one input; returns the signed `TransactionInput` ready to
     /// drop into the corresponding slot of the final transaction.
+    ///
+    /// # Errors
+    ///
+    /// The error of [`TransactionInputSigner::signature_hash`].
     pub fn signed_input(
         &self,
         keypair: &KeyPair,
@@ -303,18 +464,18 @@ impl TransactionInputSigner {
         script_pubkey: &Script,
         sigversion: SignatureVersion,
         sighash: u32,
-    ) -> TransactionInput {
-        let digest = self.signature_hash(input_index, input_amount, script_pubkey, sigversion, sighash);
+    ) -> Result<TransactionInput, SignatureHashError> {
+        let digest = self.signature_hash(input_index, input_amount, script_pubkey, sigversion, sighash)?;
         let mut sig: Vec<u8> = keypair.private().sign(&digest).expect("ECDSA signing").into();
         sig.push(sighash as u8);
         let script_sig = Builder::default().push_data(&sig).into_script();
         let unsigned = &self.inputs[input_index];
-        TransactionInput {
+        Ok(TransactionInput {
             previous_output: unsigned.previous_output,
             sequence: unsigned.sequence,
             script_sig: script_sig.to_bytes(),
             script_witness: vec![],
-        }
+        })
     }
 
     // --- Legacy (pre-segwit) sighash -----------------------------
@@ -421,6 +582,11 @@ impl TransactionInputSigner {
             binding_sig: H512::default(),
             join_split_pubkey: H256::default(),
             join_split_sig: H512::default(),
+            consensus_branch_id: 0,
+            sapling_v5: SaplingBundleV5::default(),
+            orchard: OrchardBundle::default(),
+            opaque: None,
+            extra_payload: None,
         };
 
         let mut s = Stream::default();
@@ -498,17 +664,17 @@ impl TransactionInputSigner {
         script_pubkey: &Script,
         sighashtype: u32,
         sighash: Sighash,
-    ) -> H256 {
+    ) -> Result<H256, SignatureHashError> {
         // Degenerate indices agree with the other fork-id dialect (R58.3.4).
         if input_index >= self.inputs.len() {
-            return 1u8.into();
+            return Ok(1u8.into());
         }
         if sighash.base == SighashBase::Single && input_index >= self.outputs.len() {
-            return 1u8.into();
+            return Ok(1u8.into());
         }
         let prev = hash_prevouts(sighash, &self.inputs);
         let seq = hash_sequence(sighash, &self.inputs);
-        let summaries = hash_output_summaries(sighash, input_index, &self.outputs);
+        let summaries = hash_output_summaries(sighash, input_index, &self.outputs)?;
         let outs = hash_outputs(sighash, input_index, &self.outputs);
         let i = &self.inputs[input_index];
 
@@ -524,7 +690,7 @@ impl TransactionInputSigner {
             .append(&outs)
             .append(&self.lock_time)
             .append(&sighashtype);
-        dhash256(&s.out())
+        Ok(dhash256(&s.out()))
     }
 
     // --- ZIP-243 Zcash Sapling sighash ----------------------------
@@ -538,6 +704,15 @@ impl TransactionInputSigner {
         sighashtype: u32,
         sighash: Sighash,
     ) -> Result<H256, String> {
+        if self.read_by_library {
+            return Err(SignatureHashError::ReadByLibrary.to_string());
+        }
+        if self.version >= 5 {
+            return Err(format!(
+                "the ZIP-243 digest does not apply to version {}; use `signature_hash`",
+                self.version
+            ));
+        }
         self.sighash_overwintered(input_index, script_pubkey, sighashtype, sighash)
     }
 
@@ -633,6 +808,127 @@ impl TransactionInputSigner {
 
         Ok(blake2b_personal(&s.out(), &personal))
     }
+
+    // --- ZIP-244 Zcash version 5 digest ---------------------------
+
+    /// The ZIP 244 signature digest (S) of a version 5 transaction: for the transparent input
+    /// `input_index` with `hash_type`, or, for `None`, the digest a Sapling spend or an Orchard
+    /// action signs (`SIGHASH_ALL`, no transparent input). A coinbase transaction, or one without
+    /// transparent inputs, has the transparent part of its transaction id instead (S.2).
+    fn sighash_zip244(&self, input_index: Option<usize>, hash_type: u32) -> Result<H256, SignatureHashError> {
+        if let Some(index) = input_index {
+            if index >= self.inputs.len() {
+                return Err(SignatureHashError::InputIndexOutOfRange { input_index: index });
+            }
+        }
+        let prevouts: Vec<OutPoint> = self.inputs.iter().map(|i| i.previous_output).collect();
+        let sequences: Vec<u32> = self.inputs.iter().map(|i| i.sequence).collect();
+
+        let header = zip244::header_digest(
+            zip244::header_word(self.version),
+            self.version_group_id,
+            self.consensus_branch_id,
+            self.lock_time,
+            self.expiry_height,
+        );
+
+        let is_coinbase = self.inputs.len() == 1 && self.inputs[0].previous_output.is_null();
+        let transparent = if self.inputs.is_empty() || is_coinbase {
+            zip244::transparent_digest(&prevouts, &sequences, &self.outputs)
+        } else {
+            self.zip244_transparent_sig_digest(&prevouts, &sequences, input_index, hash_type)?
+        };
+
+        Ok(zip244::root_digest(
+            self.consensus_branch_id,
+            &header,
+            &transparent,
+            &zip244::sapling_digest(&self.sapling_v5),
+            &zip244::orchard_digest(&self.orchard),
+        ))
+    }
+
+    /// ZIP 244 S.2: the transparent signature digest of a transaction that has transparent inputs.
+    fn zip244_transparent_sig_digest(
+        &self,
+        prevouts: &[OutPoint],
+        sequences: &[u32],
+        input_index: Option<usize>,
+        hash_type: u32,
+    ) -> Result<H256, SignatureHashError> {
+        // S.2a: a transparent input signs one of six hash types; a shielded signature is SIGHASH_ALL.
+        let hash_type = match input_index {
+            Some(_) => hash_type,
+            None => 0x01,
+        };
+        if !matches!(hash_type, 0x01 | 0x02 | 0x03 | 0x81 | 0x82 | 0x83) {
+            return Err(SignatureHashError::UndefinedHashType { hash_type });
+        }
+        let anyone_can_pay = hash_type & 0x80 != 0;
+        let base = hash_type & 0x1f;
+        if let Some(index) = input_index {
+            if base == 0x03 && index >= self.outputs.len() {
+                return Err(SignatureHashError::SingleWithoutOutput { input_index: index });
+            }
+        }
+
+        // The scriptPubKey of every spent output must be known, also under ANYONECANPAY.
+        let mut spent_scripts = Vec::with_capacity(self.inputs.len());
+        for (n, input) in self.inputs.iter().enumerate() {
+            match &input.script_pubkey {
+                Some(script) => spent_scripts.push(script.to_bytes()),
+                None => return Err(SignatureHashError::MissingSpentScriptPubkey { input_index: n }),
+            }
+        }
+
+        // S.2b, S.2e: outpoints and sequences, or nothing under ANYONECANPAY.
+        let (prevouts_sig, sequence_sig) = if anyone_can_pay {
+            (zip244::prevouts_digest(&[]), zip244::sequence_digest(&[]))
+        } else {
+            (zip244::prevouts_digest(prevouts), zip244::sequence_digest(sequences))
+        };
+
+        // S.2c, S.2d: the amounts and the scriptPubKeys (with their length prefixes) of all inputs.
+        let mut amounts = Stream::default();
+        let mut scripts = Stream::default();
+        if !anyone_can_pay {
+            for (input, script) in self.inputs.iter().zip(&spent_scripts) {
+                amounts.append(&input.amount);
+                scripts.append(script);
+            }
+        }
+        let amounts_sig = blake2b_personal(&amounts.out(), PERS_ZIP244_AMOUNTS);
+        let scripts_sig = blake2b_personal(&scripts.out(), PERS_ZIP244_SCRIPTS);
+
+        // S.2f: all outputs, only the one at the input's index, or none.
+        let outputs_sig = match (base, input_index) {
+            (0x01, _) => zip244::outputs_digest(&self.outputs),
+            (0x03, Some(index)) => zip244::outputs_digest(&self.outputs[index..=index]),
+            _ => zip244::outputs_digest(&[]),
+        };
+
+        // S.2g: the input being signed (outpoint, amount, scriptPubKey, sequence); nothing for a
+        // shielded signature.
+        let mut txin = Stream::default();
+        if let Some(index) = input_index {
+            let input = &self.inputs[index];
+            txin.append(&input.previous_output)
+                .append(&input.amount)
+                .append(&spent_scripts[index])
+                .append(&input.sequence);
+        }
+        let txin_sig = blake2b_personal(&txin.out(), PERS_ZIP244_TXIN);
+
+        let mut s = Stream::default();
+        s.append(&(hash_type as u8))
+            .append(&prevouts_sig)
+            .append(&amounts_sig)
+            .append(&scripts_sig)
+            .append(&sequence_sig)
+            .append(&outputs_sig)
+            .append(&txin_sig);
+        Ok(blake2b_personal(&s.out(), PERS_ZIP244_TRANSPARENT))
+    }
 }
 
 /// Digest of a `SIGHASH_SINGLE` input whose index has no output. Ordinarily the bare constant 1;
@@ -692,23 +988,34 @@ fn hash_outputs(sh: Sighash, input_index: usize, outputs: &[TransactionOutput]) 
 }
 
 /// Radiant output-summaries digest (R58.3.2): double-SHA256 over a 76-byte summary per output in
-/// scope, or 32 zero bytes when the base type selects none.
-fn hash_output_summaries(sh: Sighash, input_index: usize, outputs: &[TransactionOutput]) -> H256 {
+/// scope, or 32 zero bytes when the base type selects none. Only outputs in scope are walked, so
+/// only they can fail; the error names the lowest-indexed output that does (R58.3.3).
+fn hash_output_summaries(
+    sh: Sighash,
+    input_index: usize,
+    outputs: &[TransactionOutput],
+) -> Result<H256, SignatureHashError> {
     let mut s = Stream::default();
     match sh.base {
         SighashBase::All => {
-            for o in outputs {
-                append_output_summary(&mut s, o);
+            for (index, o) in outputs.iter().enumerate() {
+                append_output_summary(&mut s, o, index)?;
             }
         },
-        SighashBase::Single if input_index < outputs.len() => append_output_summary(&mut s, &outputs[input_index]),
-        _ => return 0u8.into(),
+        SighashBase::Single if input_index < outputs.len() => {
+            append_output_summary(&mut s, &outputs[input_index], input_index)?
+        },
+        _ => return Ok(0u8.into()),
     }
-    dhash256(&s.out())
+    Ok(dhash256(&s.out()))
 }
 
-fn append_output_summary(s: &mut Stream, output: &TransactionOutput) {
-    let refs = extract_push_refs(&output.script_pubkey);
+fn append_output_summary(
+    s: &mut Stream,
+    output: &TransactionOutput,
+    output_index: usize,
+) -> Result<(), SignatureHashError> {
+    let refs = extract_push_refs(&output.script_pubkey, output_index)?;
     s.append(&output.value).append(&dhash256(&output.script_pubkey));
     // The count is the number of distinct references; a script cannot hold 2^32 of them, and the
     // width is the 4-byte field of the summary layout.
@@ -723,6 +1030,7 @@ fn append_output_summary(s: &mut Stream, output: &TransactionOutput) {
         }
         s.append(&dhash256(&concatenated));
     }
+    Ok(())
 }
 
 const REF_LEN: usize = 36;
@@ -734,12 +1042,20 @@ const OP_REQUIREINPUTREF: u8 = 0xd1;
 const OP_DISALLOWPUSHINPUTREF: u8 = 0xd2;
 const OP_DISALLOWPUSHINPUTREFSIBLING: u8 = 0xd3;
 const OP_PUSHINPUTREFSINGLETON: u8 = 0xd8;
+const OP_STATESEPARATOR: u8 = 0xbd;
+const OP_RETURN: u8 = 0x6a;
 
 /// Distinct references pushed by a script, ascending by their 36 bytes (R58.3.3). Only
-/// `OP_PUSHINPUTREF` and `OP_PUSHINPUTREFSINGLETON` contribute. The walk is tolerant: an operand that
-/// runs past the end of the script (or whose length does not fit) stops it, keeping what was found.
-fn extract_push_refs(script: &[u8]) -> BTreeSet<[u8; REF_LEN]> {
+/// `OP_PUSHINPUTREF` and `OP_PUSHINPUTREFSINGLETON` contribute. The walk is fatal, not tolerant:
+/// it returns the error of the first of the four cases of R58.3.3 that it meets in byte order,
+/// naming `output_index`. A conflict between a disallowed and a pushed reference is met at the
+/// second of the two operations.
+fn extract_push_refs(script: &[u8], output_index: usize) -> Result<BTreeSet<[u8; REF_LEN]>, SignatureHashError> {
+    let undecodable = || SignatureHashError::UndecodableOutputScript { output_index };
     let mut refs = BTreeSet::new();
+    let mut disallowed = BTreeSet::new();
+    let mut seen_return = false;
+    let mut seen_separator = false;
     let mut pc = 0usize;
     while let Some(&op) = script.get(pc) {
         pc += 1;
@@ -758,15 +1074,39 @@ fn extract_push_refs(script: &[u8]) -> BTreeSet<[u8; REF_LEN]> {
         let operand = data_len
             .and_then(|len| pc.checked_add(header)?.checked_add(len).map(|end| (pc + header, end)))
             .and_then(|(start, end)| script.get(start..end).map(|bytes| (end, bytes)));
-        let Some((end, bytes)) = operand else { break };
-        if matches!(op, OP_PUSHINPUTREF | OP_PUSHINPUTREFSINGLETON) {
-            if let Ok(r) = <[u8; REF_LEN]>::try_from(bytes) {
+        let Some((end, bytes)) = operand else {
+            return Err(undecodable());
+        };
+        match op {
+            OP_PUSHINPUTREF | OP_PUSHINPUTREFSINGLETON => {
+                let r = <[u8; REF_LEN]>::try_from(bytes).map_err(|_| undecodable())?;
+                if disallowed.contains(&r) {
+                    return Err(SignatureHashError::DisallowedReferenceAlsoPushed { output_index });
+                }
                 refs.insert(r);
-            }
+            },
+            OP_DISALLOWPUSHINPUTREF => {
+                let r = <[u8; REF_LEN]>::try_from(bytes).map_err(|_| undecodable())?;
+                if refs.contains(&r) {
+                    return Err(SignatureHashError::DisallowedReferenceAlsoPushed { output_index });
+                }
+                disallowed.insert(r);
+            },
+            OP_STATESEPARATOR => {
+                if seen_separator {
+                    return Err(SignatureHashError::MultipleStateSeparators { output_index });
+                }
+                if seen_return {
+                    return Err(SignatureHashError::ReturnBeforeStateSeparator { output_index });
+                }
+                seen_separator = true;
+            },
+            OP_RETURN => seen_return = true,
+            _ => (),
         }
         pc = end;
     }
-    refs
+    Ok(refs)
 }
 
 /// Little-endian length of `width` bytes at `pos`; `None` when it is cut off or does not fit `usize`.
@@ -836,6 +1176,7 @@ mod tests {
                 },
                 amount: 0,
                 witness: vec![Vec::new()],
+                script_pubkey: None,
             }],
             outputs: vec![TransactionOutput {
                 value,
@@ -844,18 +1185,23 @@ mod tests {
             join_splits: vec![],
             shielded_spends: vec![],
             shielded_outputs: vec![],
+            sapling_v5: Default::default(),
+            orchard: Default::default(),
             zcash: false,
             str_d_zeel: None,
             hash_algo: SignerHashAlgo::DSHA256,
             sighash_suffix: 0,
+            read_by_library: false,
         };
-        let got = signer.signature_hash(
-            0,
-            0,
-            &prev_script_pubkey,
-            SignatureVersion::Base,
-            SighashBase::All.into(),
-        );
+        let got = signer
+            .signature_hash(
+                0,
+                0,
+                &prev_script_pubkey,
+                SignatureVersion::Base,
+                SighashBase::All.into(),
+            )
+            .expect("signature hash");
         assert_eq!(got, want);
     }
 
@@ -915,13 +1261,15 @@ mod tests {
         let mut signer = TransactionInputSigner::from_transaction(tx, 0);
         signer.inputs[0].amount = 9_924_260;
         signer.consensus_branch_id = 0x76b8_09bb;
-        let got = signer.signature_hash(
-            0,
-            0,
-            &Script::from("76a91405aab5342166f8594baf17a7d9bef5d56744332788ac"),
-            SignatureVersion::Base,
-            1,
-        );
+        let got = signer
+            .signature_hash(
+                0,
+                0,
+                &Script::from("76a91405aab5342166f8594baf17a7d9bef5d56744332788ac"),
+                SignatureVersion::Base,
+                1,
+            )
+            .expect("signature hash");
         assert_eq!(
             H256::from("047da0d9932545770fc570122c4451b53fadad219650008e5026162e957a46f9"),
             got
@@ -932,7 +1280,7 @@ mod tests {
 #[cfg(test)]
 mod rxd_tests {
     use super::{append_output_summary, extract_push_refs, hash_output_summaries, hash_outputs, hash_prevouts,
-                hash_sequence, Sighash, SignatureVersion, TransactionInputSigner};
+                hash_sequence, Sighash, SignatureHashError, SignatureVersion, TransactionInputSigner};
     use crate::bytes::Bytes;
     use crate::hash::H256;
     use crate::script::Script;
@@ -1008,13 +1356,15 @@ mod rxd_tests {
     fn check_vectors(tx_hex: &'static str, inputs: &[RxdInput]) {
         let (tx, signer) = signer_of(tx_hex);
         for i in inputs {
-            let digest = signer.signature_hash(
-                i.index,
-                i.value,
-                &Script::from(i.prev_script),
-                SignatureVersion::ForkIdRxd,
-                0x41,
-            );
+            let digest = signer
+                .signature_hash(
+                    i.index,
+                    i.value,
+                    &Script::from(i.prev_script),
+                    SignatureVersion::ForkIdRxd,
+                    0x41,
+                )
+                .expect("signature hash");
             assert_eq!(&digest[..], &bytes_of(i.digest)[..], "input {}", i.index);
             assert!(verifies(&tx, i.index, &digest), "input {} signature", i.index);
         }
@@ -1031,7 +1381,13 @@ mod rxd_tests {
     fn preimage_digest(signer: &TransactionInputSigner, i: &RxdInput, place: Option<bool>) -> H256 {
         let sh = Sighash::from_u32(SignatureVersion::ForkIdRxd, 0x41);
         let inp = &signer.inputs[i.index];
-        let summaries = hash_output_summaries(sh, i.index, &signer.outputs);
+        // Only appended when the field is placed, so a transaction a Radiant walk would refuse can
+        // still be hashed in the plain form.
+        let summaries = if place.is_some() {
+            hash_output_summaries(sh, i.index, &signer.outputs).expect("output summaries")
+        } else {
+            H256::default()
+        };
         let mut s = Stream::default();
         s.append(&signer.version)
             .append(&hash_prevouts(sh, &signer.inputs))
@@ -1071,13 +1427,15 @@ mod rxd_tests {
                 assert_ne!(omitted, right);
                 assert!(!verifies(&tx, i.index, &omitted), "no field 8 must not verify");
                 // ... and the omitted form is exactly the existing fork-id result.
-                let fork_id = signer.signature_hash(
-                    i.index,
-                    i.value,
-                    &Script::from(i.prev_script),
-                    SignatureVersion::ForkId,
-                    0x41,
-                );
+                let fork_id = signer
+                    .signature_hash(
+                        i.index,
+                        i.value,
+                        &Script::from(i.prev_script),
+                        SignatureVersion::ForkId,
+                        0x41,
+                    )
+                    .expect("signature hash");
                 assert_eq!(fork_id, omitted);
             }
         }
@@ -1088,7 +1446,11 @@ mod rxd_tests {
         let (_, signer) = signer_of(TX1);
         let i = &TX1_INPUTS[0];
         let script = Script::from(i.prev_script);
-        let digest = |v, raw| signer.signature_hash(i.index, i.value, &script, v, raw);
+        let digest = |v, raw| {
+            signer
+                .signature_hash(i.index, i.value, &script, v, raw)
+                .expect("signature hash")
+        };
         // Bit 0x40 set: the Radiant dialect, which differs from the plain fork-id digest.
         assert_eq!(&digest(SignatureVersion::ForkIdRxd, 0x41)[..], &bytes_of(i.digest)[..]);
         assert_ne!(
@@ -1134,7 +1496,7 @@ mod rxd_tests {
             script_pubkey: Bytes::from(script.clone()),
         };
         let mut s = Stream::default();
-        append_output_summary(&mut s, &output);
+        append_output_summary(&mut s, &output, 0).expect("output summary");
         let got = s.out().to_vec();
         assert_eq!(got.len(), 76);
         let mut want = 0x0102_0304_0506_0708u64.to_le_bytes().to_vec();
@@ -1171,22 +1533,265 @@ mod rxd_tests {
         script.extend(push36(0xd8, 0x06));
         script.extend([0x76, 0xa9, 0x88, 0xac]);
 
-        let refs: Vec<_> = extract_push_refs(&script).into_iter().collect();
+        let refs: Vec<_> = extract_push_refs(&script, 0)
+            .expect("valid script")
+            .into_iter()
+            .collect();
         assert_eq!(refs, vec![[0x10u8; 36], [0x20u8; 36], [0x30u8; 36]]);
 
-        // Truncated tail: references collected before the truncation survive, nothing fails.
-        let mut cut = script.clone();
-        cut.extend(push36(0xd0, 0x40)[..20].to_vec());
-        assert_eq!(extract_push_refs(&cut).len(), 3);
-        // A PUSHDATA4 whose length cannot fit, a cut-off length field, and an empty script.
-        let mut big = push36(0xd0, 0x50);
-        big.extend([0x4e, 0xff, 0xff, 0xff, 0xff, 0xaa]);
-        big.extend(push36(0xd0, 0x60));
-        assert_eq!(extract_push_refs(&big).into_iter().collect::<Vec<_>>(), vec![
-            [0x50u8; 36]
-        ]);
-        assert_eq!(extract_push_refs(&[0x4d, 0x01]).len(), 0);
-        assert_eq!(extract_push_refs(&[]).len(), 0);
+        // The truncation clause is inverted by D5: see `rxd_d5_truncated_output_script_is_undecodable`.
+        assert!(extract_push_refs(&[], 0).expect("empty script").is_empty());
+    }
+
+    // D5 (CRD ch.58 R58.3.3): the four fatal cases. All scripts are synthetic.
+    fn with_output_script(signer: &TransactionInputSigner, index: usize, script: Vec<u8>) -> TransactionInputSigner {
+        let mut signer = signer.clone();
+        signer.outputs[index].script_pubkey = Bytes::from(script);
+        signer
+    }
+
+    fn rxd_hash(signer: &TransactionInputSigner, input: &RxdInput, raw: u32) -> Result<H256, SignatureHashError> {
+        signer.signature_hash(
+            input.index,
+            input.value,
+            &Script::from(input.prev_script),
+            SignatureVersion::ForkIdRxd,
+            raw,
+        )
+    }
+
+    #[test]
+    fn rxd_d5_truncated_output_script_is_undecodable() {
+        let (_, signer) = signer_of(TX1);
+        let mut cut_after_reference = push36(0xd0, 0x10);
+        cut_after_reference.extend(push36(0xd0, 0x40)[..20].to_vec());
+        let truncated: Vec<Vec<u8>> = vec![
+            vec![0x05, 0x01],                         // direct push runs past the end
+            vec![0x4c],                               // PUSHDATA1 without its length byte
+            vec![0x4c, 0x02, 0xaa],                   // PUSHDATA1 payload cut short
+            vec![0x4d, 0x01],                         // PUSHDATA2 length cut off
+            vec![0x4e, 0xff, 0xff, 0xff, 0xff, 0xaa], // PUSHDATA4 length that cannot fit
+            push36(0xd0, 0x50)[..36].to_vec(),        // reference opcode with 35 bytes behind it
+            push36(0xd1, 0x50)[..1].to_vec(),         // a skipped reference opcode needs 36 bytes too
+            cut_after_reference,                      // references seen before the cut do not help
+        ];
+        for script in truncated {
+            let bad = with_output_script(&signer, 1, script.clone());
+            let err = rxd_hash(&bad, &TX1_INPUTS[0], 0x41).expect_err("truncated script");
+            assert_eq!(err, SignatureHashError::UndecodableOutputScript { output_index: 1 });
+            assert_eq!(err.to_string(), "output 1: the script cannot be decoded");
+            assert_eq!(
+                extract_push_refs(&script, 5),
+                Err(SignatureHashError::UndecodableOutputScript { output_index: 5 })
+            );
+        }
+    }
+
+    #[test]
+    fn rxd_d5_disallowed_reference_that_is_also_pushed_is_fatal() {
+        for (first, second) in [(0xd2u8, 0xd0u8), (0xd0, 0xd2), (0xd2, 0xd8), (0xd8, 0xd2)] {
+            let mut script = push36(first, 0x11);
+            script.extend([0x76, 0xa9]);
+            script.extend(push36(second, 0x11));
+            let err = extract_push_refs(&script, 3).expect_err("conflict");
+            assert_eq!(err, SignatureHashError::DisallowedReferenceAlsoPushed {
+                output_index: 3
+            });
+            assert_eq!(
+                err.to_string(),
+                "output 3: a reference that the script disallows is also pushed by it"
+            );
+        }
+        let (_, signer) = signer_of(TX1);
+        let mut script = push36(0xd2, 0x11);
+        script.extend(push36(0xd0, 0x11));
+        let bad = with_output_script(&signer, 0, script);
+        assert_eq!(
+            rxd_hash(&bad, &TX1_INPUTS[0], 0x41),
+            Err(SignatureHashError::DisallowedReferenceAlsoPushed { output_index: 0 })
+        );
+    }
+
+    #[test]
+    fn rxd_d5_more_than_one_state_separator_is_fatal() {
+        for script in [vec![0xbd, 0xbd], vec![0xbd, 0x76, 0xa9, 0xbd], vec![
+            0xbd, 0x02, 0xbd, 0xbd, 0xbd,
+        ]] {
+            assert_eq!(
+                extract_push_refs(&script, 2),
+                Err(SignatureHashError::MultipleStateSeparators { output_index: 2 })
+            );
+        }
+        assert_eq!(
+            SignatureHashError::MultipleStateSeparators { output_index: 2 }.to_string(),
+            "output 2: the script has more than one state separator"
+        );
+        let (_, signer) = signer_of(TX1);
+        let bad = with_output_script(&signer, 1, vec![0xbd, 0xbd]);
+        assert_eq!(
+            rxd_hash(&bad, &TX1_INPUTS[0], 0x41),
+            Err(SignatureHashError::MultipleStateSeparators { output_index: 1 })
+        );
+    }
+
+    #[test]
+    fn rxd_d5_return_before_state_separator_is_fatal() {
+        // The script `OP_RETURN ... OP_STATESEPARATOR`; the last has a second separator after the first.
+        for script in [vec![0x6a, 0xbd], vec![0x6a, 0x01, 0xff, 0xbd], vec![0x6a, 0xbd, 0xbd]] {
+            assert_eq!(
+                extract_push_refs(&script, 4),
+                Err(SignatureHashError::ReturnBeforeStateSeparator { output_index: 4 })
+            );
+        }
+        assert_eq!(
+            SignatureHashError::ReturnBeforeStateSeparator { output_index: 4 }.to_string(),
+            "output 4: the script has OP_RETURN before a state separator"
+        );
+        let (_, signer) = signer_of(TX1);
+        let bad = with_output_script(&signer, 0, vec![0x6a, 0xbd]);
+        assert_eq!(
+            rxd_hash(&bad, &TX1_INPUTS[0], 0x41),
+            Err(SignatureHashError::ReturnBeforeStateSeparator { output_index: 0 })
+        );
+    }
+
+    #[test]
+    fn rxd_d5_valid_scripts_near_the_fatal_cases_are_accepted() {
+        let a = [0x11u8; 36];
+        let b = [0x22u8; 36];
+        let mut disallow_a_push_b = push36(0xd2, 0x11);
+        disallow_a_push_b.extend(push36(0xd0, 0x22));
+        let mut push_b_disallow_a = push36(0xd8, 0x22);
+        push_b_disallow_a.extend(push36(0xd2, 0x11));
+        // The other reference opcodes that name a reference do not conflict with a push of it.
+        let mut skipped_kinds = push36(0xd1, 0x11);
+        skipped_kinds.extend(push36(0xd3, 0x11));
+        skipped_kinds.extend(push36(0xd0, 0x11));
+        let cases: Vec<(Vec<u8>, Vec<[u8; 36]>)> = vec![
+            (vec![0xbd], vec![]),       // one separator
+            (vec![0xbd, 0x6a], vec![]), // OP_RETURN after the separator
+            (vec![0xbd, 0x6a, 0x02, 0xaa, 0xbb], vec![]),
+            (vec![0x6a], vec![]),                   // OP_RETURN alone
+            (vec![0x6a, 0x6a, 0x01, 0xff], vec![]), // two OP_RETURN, no separator
+            (vec![0x02, 0x6a, 0xbd], vec![]),       // the bytes are push data, not opcodes
+            (vec![0x4c, 0x02, 0xbd, 0xbd, 0x6a], vec![]),
+            (disallow_a_push_b, vec![b]), // a different reference than the disallowed one
+            (push_b_disallow_a, vec![b]),
+            (skipped_kinds, vec![a]),
+        ];
+        for (script, want) in cases {
+            let refs: Vec<_> = extract_push_refs(&script, 0)
+                .expect("valid script")
+                .into_iter()
+                .collect();
+            assert_eq!(refs, want, "script {:02x?}", script);
+        }
+        // ... and a transaction carrying such an output still has a digest.
+        let (_, signer) = signer_of(TX1);
+        let ok = with_output_script(&signer, 1, vec![0xbd, 0x6a]);
+        assert!(rxd_hash(&ok, &TX1_INPUTS[0], 0x41).is_ok());
+    }
+
+    #[test]
+    fn rxd_d5_first_case_in_byte_order_and_first_output_are_reported() {
+        let mut conflict_then_truncation = push36(0xd0, 0x11);
+        conflict_then_truncation.extend(push36(0xd2, 0x11));
+        conflict_then_truncation.push(0x4c);
+        for (script, want) in [
+            (vec![0xbd, 0xbd, 0x4c], SignatureHashError::MultipleStateSeparators {
+                output_index: 0,
+            }),
+            (vec![0x6a, 0xbd, 0xbd], SignatureHashError::ReturnBeforeStateSeparator {
+                output_index: 0,
+            }),
+            (
+                vec![0x4c, 0xff, 0xbd, 0xbd],
+                SignatureHashError::UndecodableOutputScript { output_index: 0 },
+            ),
+            (
+                conflict_then_truncation,
+                SignatureHashError::DisallowedReferenceAlsoPushed { output_index: 0 },
+            ),
+        ] {
+            assert_eq!(extract_push_refs(&script, 0), Err(want));
+        }
+        // Base all: the lowest-indexed offending output is named, whatever its case.
+        let (_, signer) = signer_of(TX1);
+        let both = with_output_script(&with_output_script(&signer, 1, vec![0xbd, 0xbd]), 0, vec![0x4c]);
+        assert_eq!(
+            rxd_hash(&both, &TX1_INPUTS[0], 0x41),
+            Err(SignatureHashError::UndecodableOutputScript { output_index: 0 })
+        );
+        let second = with_output_script(&signer, 1, vec![0xbd, 0xbd]);
+        assert_eq!(
+            rxd_hash(&second, &TX1_INPUTS[0], 0x41),
+            Err(SignatureHashError::MultipleStateSeparators { output_index: 1 })
+        );
+    }
+
+    #[test]
+    fn rxd_d5_outputs_out_of_scope_of_the_base_type_are_never_walked() {
+        let (_, signer) = signer_of(TX1);
+        assert_eq!(signer.outputs.len(), 2);
+        let bad_both = with_output_script(&with_output_script(&signer, 0, vec![0x4c]), 1, vec![0x6a, 0xbd]);
+        let bad_second = with_output_script(&signer, 1, vec![0x6a, 0xbd]);
+
+        // Base none walks no output: no error, and the digest does not depend on the outputs at all.
+        for raw in [0x42u32, 0xc2] {
+            for input in TX1_INPUTS {
+                let got = rxd_hash(&bad_both, input, raw).expect("base none");
+                assert_eq!(got, rxd_hash(&signer, input, raw).expect("base none"));
+            }
+        }
+        // Base single walks only the output at the input's index.
+        let ok = rxd_hash(&bad_second, &TX1_INPUTS[0], 0x43).expect("output 0 is the only one in scope");
+        assert_eq!(ok, rxd_hash(&signer, &TX1_INPUTS[0], 0x43).expect("single"));
+        assert_eq!(
+            rxd_hash(&bad_second, &TX1_INPUTS[1], 0x43),
+            Err(SignatureHashError::ReturnBeforeStateSeparator { output_index: 1 })
+        );
+        assert_eq!(
+            rxd_hash(&bad_both, &TX1_INPUTS[0], 0x43),
+            Err(SignatureHashError::UndecodableOutputScript { output_index: 0 })
+        );
+        // Base single with no output at the input's index is the sentinel, with no walk and no error.
+        let mut one_output = bad_both.clone();
+        one_output.outputs.truncate(1);
+        let sentinel: H256 = 1u8.into();
+        assert_eq!(rxd_hash(&one_output, &TX1_INPUTS[1], 0x43), Ok(sentinel));
+        // Base all walks every output.
+        assert!(rxd_hash(&bad_second, &TX1_INPUTS[0], 0x41).is_err());
+    }
+
+    #[test]
+    fn rxd_d5_other_dialects_hash_malformed_output_scripts_as_before() {
+        let (_, signer) = signer_of(TX1);
+        let i = &TX1_INPUTS[0];
+        let script = Script::from(i.prev_script);
+        for bad_script in [vec![0x4c], vec![0xbd, 0xbd], vec![0x6a, 0xbd]] {
+            let bad = with_output_script(&with_output_script(&signer, 0, bad_script.clone()), 1, bad_script);
+            let digest = |v, raw| {
+                bad.signature_hash(i.index, i.value, &script, v, raw)
+                    .expect("not Radiant")
+            };
+            // The fork-id form is the plain BIP-143 preimage, built here without field 8.
+            let plain = preimage_digest(&bad, i, None);
+            assert_eq!(digest(SignatureVersion::ForkId, 0x41), plain);
+            assert_eq!(digest(SignatureVersion::WitnessV0, 0x41), plain);
+            // The Radiant value without the fork-id bit is the base algorithm.
+            assert_eq!(
+                digest(SignatureVersion::ForkIdRxd, 0x01),
+                digest(SignatureVersion::Base, 0x01)
+            );
+            assert_ne!(digest(SignatureVersion::Base, 0x01), plain);
+            // The same digest as the transaction with well-formed outputs only where the outputs do not enter.
+            assert_eq!(
+                digest(SignatureVersion::ForkId, 0x42),
+                signer
+                    .signature_hash(i.index, i.value, &script, SignatureVersion::ForkId, 0x42)
+                    .expect("not Radiant")
+            );
+        }
     }
 
     #[test]
@@ -1196,23 +1801,38 @@ mod rxd_tests {
         let script = Script::from(i.prev_script);
         let sentinel: H256 = 1u8.into();
         for v in [SignatureVersion::ForkId, SignatureVersion::ForkIdRxd] {
-            assert_eq!(signer.signature_hash(7, i.value, &script, v, 0x41), sentinel);
+            assert_eq!(
+                signer
+                    .signature_hash(7, i.value, &script, v, 0x41)
+                    .expect("signature hash"),
+                sentinel
+            );
             let mut s = signer.clone();
             s.outputs.truncate(1);
-            assert_eq!(s.signature_hash(i.index, i.value, &script, v, 0x43), sentinel);
+            assert_eq!(
+                s.signature_hash(i.index, i.value, &script, v, 0x43)
+                    .expect("signature hash"),
+                sentinel
+            );
         }
         // Single with an in-range output index is not degenerate.
         assert_ne!(
-            signer.signature_hash(0, i.value, &script, SignatureVersion::ForkIdRxd, 0x43),
+            signer
+                .signature_hash(0, i.value, &script, SignatureVersion::ForkIdRxd, 0x43)
+                .expect("signature hash"),
             sentinel
         );
         signer.outputs.clear();
         assert_eq!(
-            signer.signature_hash(0, i.value, &script, SignatureVersion::ForkIdRxd, 0x43),
+            signer
+                .signature_hash(0, i.value, &script, SignatureVersion::ForkIdRxd, 0x43)
+                .expect("signature hash"),
             sentinel
         );
         assert_ne!(
-            signer.signature_hash(0, i.value, &script, SignatureVersion::ForkIdRxd, 0x41),
+            signer
+                .signature_hash(0, i.value, &script, SignatureVersion::ForkIdRxd, 0x41)
+                .expect("signature hash"),
             sentinel
         );
     }
@@ -1265,7 +1885,9 @@ mod suffix_tests {
     }
 
     fn t1_digest(suffix: u32, version: SignatureVersion, sighashtype: u32) -> H256 {
-        t1_signer(suffix).signature_hash(0, T1_AMOUNT, &Script::from(T1_SCRIPT_CODE), version, sighashtype)
+        t1_signer(suffix)
+            .signature_hash(0, T1_AMOUNT, &Script::from(T1_SCRIPT_CODE), version, sighashtype)
+            .expect("signature hash")
     }
 
     /// The signature and public key of T1's witness `[signature || type][pubkey]`; the signed
@@ -1349,7 +1971,9 @@ mod suffix_tests {
         let digest = |suffix: u32| {
             let mut signer = TransactionInputSigner::from_transaction(tx.clone(), suffix);
             signer.inputs[0].amount = T3_AMOUNT;
-            signer.signature_hash(0, T3_AMOUNT, &Script::from(T3_SCRIPT_CODE), SignatureVersion::Base, 1)
+            signer
+                .signature_hash(0, T3_AMOUNT, &Script::from(T3_SCRIPT_CODE), SignatureVersion::Base, 1)
+                .expect("signature hash")
         };
         let ordinary = digest(0);
         let suffixed = digest(BC2_SUFFIX);
@@ -1379,11 +2003,15 @@ mod suffix_tests {
             without_suffix.outputs.clear();
             let script = Script::from(T1_SCRIPT_CODE);
 
-            let got = with_suffix.signature_hash(0, T1_AMOUNT, &script, version, sighashtype);
+            let got = with_suffix
+                .signature_hash(0, T1_AMOUNT, &script, version, sighashtype)
+                .expect("signature hash");
             assert_eq!(got, expected_with_suffix(sighashtype), "{version:?}");
             assert_ne!(got, one, "{version:?}: the bare constant must not be returned");
 
-            let got = without_suffix.signature_hash(0, T1_AMOUNT, &script, version, sighashtype);
+            let got = without_suffix
+                .signature_hash(0, T1_AMOUNT, &script, version, sighashtype)
+                .expect("signature hash");
             assert_eq!(got, one, "{version:?}");
         }
     }
@@ -1402,7 +2030,9 @@ mod suffix_tests {
         signer.outputs.clear();
         let script = Script::from(T1_SCRIPT_CODE);
         assert_eq!(
-            signer.signature_hash(0, T1_AMOUNT, &script, SignatureVersion::Base, 3),
+            signer
+                .signature_hash(0, T1_AMOUNT, &script, SignatureVersion::Base, 3)
+                .expect("signature hash"),
             expected
         );
         // With a zero suffix the digest is the bare constant, again from literal bytes.
@@ -1410,8 +2040,270 @@ mod suffix_tests {
         constant[0] = 0x01;
         signer.sighash_suffix = 0;
         assert_eq!(
-            &signer.signature_hash(0, T1_AMOUNT, &script, SignatureVersion::Base, 3)[..],
+            &signer
+                .signature_hash(0, T1_AMOUNT, &script, SignatureVersion::Base, 3)
+                .expect("signature hash")[..],
             &constant[..]
         );
+    }
+}
+
+/// ZIP 244 signature digests of version 5 Zcash transactions (ZIP 225 layout).
+#[cfg(test)]
+mod zip244_tests {
+    use super::{SignatureHashError, SignatureVersion, TransactionInputSigner};
+    use crate::bytes::Bytes;
+    use crate::hash::H256;
+    use crate::script::Script;
+    use chain::Transaction;
+    use serialization::deserialize;
+
+    /// The ZIP 244 hash types, each paired with the vector field that carries its digest.
+    const HASH_TYPES: [u32; 6] = [0x01, 0x02, 0x03, 0x81, 0x82, 0x83];
+
+    /// One line of the ZIP 244 test vectors (see the file header for the source and license).
+    struct Vector {
+        tx: Bytes,
+        amounts: Vec<u64>,
+        script_pubkeys: Vec<Vec<u8>>,
+        transparent_input: Option<usize>,
+        sighash_shielded: H256,
+        /// The digests for `HASH_TYPES`, in that order; `None` where the vector has none.
+        sighashes: Vec<Option<H256>>,
+    }
+
+    fn vectors() -> Vec<Vector> {
+        let optional_digest = |field: &str| match field {
+            "-" => None,
+            hex => Some(hex.parse::<H256>().expect("a digest is 64 hex digits")),
+        };
+        include_str!("../../kdf_chain/src/test_data/zip_0244_vectors.txt")
+            .lines()
+            .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
+            .map(|line| {
+                let fields: Vec<&str> = line.split(' ').collect();
+                assert_eq!(fields.len(), 12, "a vector line has twelve fields");
+                Vector {
+                    tx: fields[0].parse().expect("the transaction is hex"),
+                    amounts: match fields[2] {
+                        "-" => vec![],
+                        list => list.split(',').map(|a| a.parse().expect("an amount")).collect(),
+                    },
+                    script_pubkeys: match fields[3] {
+                        "-" => vec![],
+                        list => list
+                            .split(',')
+                            .map(|s| match s {
+                                "." => vec![],
+                                hex => Vec::from(hex.parse::<Bytes>().expect("a script is hex")),
+                            })
+                            .collect(),
+                    },
+                    transparent_input: match fields[4] {
+                        "-" => None,
+                        index => Some(index.parse().expect("an input index")),
+                    },
+                    sighash_shielded: fields[5].parse().expect("a digest is 64 hex digits"),
+                    sighashes: fields[6..12].iter().map(|field| optional_digest(field)).collect(),
+                }
+            })
+            .collect()
+    }
+
+    /// A signer for the vector's transaction with the spent amounts and scriptPubKeys of its
+    /// transparent inputs filled in (a coinbase vector has none to fill).
+    fn signer_for(vector: &Vector) -> TransactionInputSigner {
+        let tx: Transaction = deserialize(&vector.tx[..]).expect("a vector transaction parses");
+        let mut signer = TransactionInputSigner::from_transaction(tx, 0);
+        if !vector.amounts.is_empty() {
+            assert_eq!(vector.amounts.len(), signer.inputs.len());
+            for (n, input) in signer.inputs.iter_mut().enumerate() {
+                input.amount = vector.amounts[n];
+                input.script_pubkey = Some(Script::from(vector.script_pubkeys[n].clone()));
+            }
+        }
+        signer
+    }
+
+    fn digest(signer: &TransactionInputSigner, input: usize, hash_type: u32) -> Result<H256, SignatureHashError> {
+        // The scriptCode and amount arguments are not read for a version 5 transaction; pass values
+        // that would change any digest that read them.
+        signer.signature_hash(
+            input,
+            u64::MAX,
+            &Script::from(vec![0x51]),
+            SignatureVersion::Base,
+            hash_type,
+        )
+    }
+
+    #[test]
+    fn vectors_are_all_there() {
+        assert_eq!(vectors().len(), 10);
+    }
+
+    #[test]
+    fn shielded_signature_digest_matches_every_vector() {
+        for (n, vector) in vectors().iter().enumerate() {
+            let signer = signer_for(vector);
+            let got = signer.sighash_zip244(None, 0x01).expect("a shielded digest");
+            assert_eq!(
+                got, vector.sighash_shielded,
+                "vector {n}: the shielded signature digest"
+            );
+        }
+    }
+
+    #[test]
+    fn transparent_signature_digests_match_every_vector() {
+        for (n, vector) in vectors().iter().enumerate() {
+            let signer = signer_for(vector);
+            let Some(input) = vector.transparent_input else {
+                assert!(
+                    vector.sighashes.iter().all(Option::is_none),
+                    "vector {n}: without a transparent input there are no transparent digests"
+                );
+                continue;
+            };
+            for (hash_type, want) in HASH_TYPES.iter().zip(&vector.sighashes) {
+                match want {
+                    Some(want) => assert_eq!(
+                        digest(&signer, input, *hash_type).expect("a transparent digest"),
+                        *want,
+                        "vector {n}: hash type 0x{hash_type:02x} of input {input}"
+                    ),
+                    None => assert_eq!(
+                        digest(&signer, input, *hash_type),
+                        Err(SignatureHashError::SingleWithoutOutput { input_index: input }),
+                        "vector {n}: SIGHASH_SINGLE of input {input} has no output at its index"
+                    ),
+                }
+            }
+        }
+    }
+
+    /// The first vector with at least two transparent inputs and an output for each of them.
+    fn two_input_signer() -> TransactionInputSigner {
+        let vector = vectors()
+            .into_iter()
+            .find(|v| v.amounts.len() >= 2 && v.transparent_input == Some(0))
+            .expect("a vector with two transparent inputs");
+        signer_for(&vector)
+    }
+
+    #[test]
+    fn spent_script_of_the_signed_input_is_hashed_not_the_script_code() {
+        // ZIP 244 S.2g commits to the spent output's scriptPubKey. For a P2SH input that is the P2SH
+        // script, so the redeem script a caller passes as the script code changes nothing.
+        let signer = two_input_signer();
+        let sign = |script_code: &[u8]| {
+            signer
+                .signature_hash(0, 0, &Script::from(script_code.to_vec()), SignatureVersion::Base, 0x01)
+                .expect("a digest")
+        };
+        assert_eq!(
+            sign(&[0x51]),
+            sign(&[0x6a, 0x6a]),
+            "the script code is not an input of the digest"
+        );
+
+        let mut changed = signer.clone();
+        changed.inputs[0].script_pubkey = Some(Script::from(vec![0xa9, 0x14]));
+        assert_ne!(
+            digest(&signer, 0, 0x01),
+            digest(&changed, 0, 0x01),
+            "the spent scriptPubKey of the signed input is an input of the digest"
+        );
+    }
+
+    #[test]
+    fn other_inputs_amounts_and_scripts_matter_unless_anyone_can_pay() {
+        let signer = two_input_signer();
+        let mut changed = signer.clone();
+        changed.inputs[1].amount += 1;
+        assert_ne!(digest(&signer, 0, 0x01), digest(&changed, 0, 0x01));
+        assert_eq!(digest(&signer, 0, 0x81), digest(&changed, 0, 0x81));
+
+        let mut changed = signer.clone();
+        changed.inputs[1].script_pubkey = Some(Script::from(vec![0x00, 0x14]));
+        assert_ne!(digest(&signer, 0, 0x01), digest(&changed, 0, 0x01));
+        assert_eq!(digest(&signer, 0, 0x81), digest(&changed, 0, 0x81));
+    }
+
+    #[test]
+    fn digest_takes_the_branch_id_from_the_signer() {
+        let signer = two_input_signer();
+        assert_eq!(
+            signer.consensus_branch_id, 0xc2d6_d0b4,
+            "the vectors carry their own branch id"
+        );
+        let mut other = signer.clone();
+        other.consensus_branch_id = 0x77190ad9;
+        assert_ne!(digest(&signer, 0, 0x01), digest(&other, 0, 0x01));
+    }
+
+    #[test]
+    fn every_input_needs_its_spent_script() {
+        let mut signer = two_input_signer();
+        signer.inputs[1].script_pubkey = None;
+        assert_eq!(
+            digest(&signer, 0, 0x01),
+            Err(SignatureHashError::MissingSpentScriptPubkey { input_index: 1 })
+        );
+        // Also under ANYONECANPAY, which hashes only the signed input's script.
+        assert_eq!(
+            digest(&signer, 0, 0x81),
+            Err(SignatureHashError::MissingSpentScriptPubkey { input_index: 1 })
+        );
+    }
+
+    #[test]
+    fn undefined_hash_types_and_indices_are_refused() {
+        let signer = two_input_signer();
+        for hash_type in [0x00, 0x04, 0x41, 0x84, 0xc1, 0x101] {
+            assert_eq!(
+                digest(&signer, 0, hash_type),
+                Err(SignatureHashError::UndefinedHashType { hash_type }),
+                "hash type 0x{hash_type:x}"
+            );
+        }
+        let past_the_end = signer.inputs.len();
+        assert_eq!(
+            digest(&signer, past_the_end, 0x01),
+            Err(SignatureHashError::InputIndexOutOfRange {
+                input_index: past_the_end
+            })
+        );
+    }
+
+    #[test]
+    fn versions_above_five_have_no_digest() {
+        let mut signer = two_input_signer();
+        signer.version = 6;
+        assert_eq!(
+            digest(&signer, 0, 0x01),
+            Err(SignatureHashError::UnsupportedTransactionVersion { version: 6 })
+        );
+        assert!(signer
+            .signature_hash_overwintered(
+                0,
+                &Script::from(vec![0x51]),
+                0x01,
+                super::Sighash::from_u32(SignatureVersion::Base, 1)
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn built_transaction_carries_the_branch_id_only_for_version_five() {
+        let signer = two_input_signer();
+        let tx = Transaction::from(signer.clone());
+        assert_eq!(tx.consensus_branch_id, 0xc2d6_d0b4);
+        assert_eq!(tx.sapling_v5, signer.sapling_v5);
+        assert_eq!(tx.orchard, signer.orchard);
+
+        let mut v4 = signer;
+        v4.version = 4;
+        assert_eq!(Transaction::from(v4).consensus_branch_id, 0);
     }
 }

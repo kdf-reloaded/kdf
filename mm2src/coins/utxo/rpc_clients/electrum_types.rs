@@ -79,6 +79,7 @@ impl ElectrumBlockHeaderV12 {
             wide_time: false,
             claim_trie_root: None,
             pivx_trailer: None,
+            kerrigan_kawpow: None,
         }
     }
 
@@ -197,7 +198,7 @@ pub fn electrum_script_hash(script: &[u8]) -> Vec<u8> {
 }
 
 #[allow(clippy::upper_case_acronyms)]
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 /// Deserializable Electrum protocol representation for RPC
 pub enum ElectrumProtocol {
     /// TCP

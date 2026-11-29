@@ -262,6 +262,8 @@ where
     Box::new(fut.boxed().compat())
 }
 
+use crate::swap_evidence::SwapEvidencePolicy;
+
 pub fn wait_for_confirmations(
     coin: &UtxoCoinFields,
     tx: &[u8],
@@ -269,17 +271,59 @@ pub fn wait_for_confirmations(
     requires_nota: bool,
     wait_until: u64,
     check_every: u64,
+    policy: &SwapEvidencePolicy,
 ) -> Box<dyn Future<Item = (), Error = String> + Send> {
-    let mut tx: UtxoTx = try_fus!(deserialize(tx).map_err(|e| ERRL!("{:?}", e)));
+    let mut tx: UtxoTx = try_fus!(read_utxo_tx(tx).map_err(|e| ERRL!("{:?}", e)));
     tx.tx_hash_algo = coin.tx_hash_algo;
-    coin.rpc_client.wait_for_confirmations(
-        tx.hash().reversed().into(),
+    let txid: H256Json = tx.hash().reversed().into();
+    let single_server_wait = coin.rpc_client.wait_for_confirmations(
+        txid,
         tx.expiry_height,
         confirmations as u32,
         requires_nota,
         wait_until,
         check_every,
-    )
+    );
+    // CRD ch.51 R100: the wait polls one server; its final decision "confirmations at least required" is taken
+    // from two servers that agree. A decision that is not confirmed or not determined is asked again every
+    // `check_every` seconds until `wait_until`.
+    let Some(servers) = evidence_nodes(coin, policy) else {
+        return single_server_wait;
+    };
+    let policy = policy.clone();
+    let fut = async move {
+        if let Err(single) = single_server_wait.compat().await {
+            // The polled server did not show the confirmations by the end of its wait, or failed: the servers are
+            // asked once, and the call ends as they say. "Not confirmed" is said only on their agreement, and a read
+            // that is not determined is answered with its marker, never as the polled server's timeout.
+            return match agreed_confirmed(&policy, &servers, &txid, confirmations as u32, requires_nota).await {
+                Ok(true) => Ok(()),
+                Ok(false) if crate::swap_evidence::is_undetermined(&single) => Err(ERRL!(
+                    "the servers agree that {:?} is not confirmed {} times",
+                    txid,
+                    confirmations
+                )),
+                Ok(false) => Err(single),
+                Err(e) => Err(e),
+            };
+        }
+        loop {
+            let last = match agreed_confirmed(&policy, &servers, &txid, confirmations as u32, requires_nota).await {
+                Ok(true) => return Ok(()),
+                Ok(false) => ERRL!(
+                    "the servers agree that {:?} is not confirmed {} times",
+                    txid,
+                    confirmations
+                ),
+                Err(e) => e,
+            };
+            if now_ms() / 1000 > wait_until {
+                return Err(last);
+            }
+            Timer::sleep(check_every as f64).await;
+        }
+    };
+    Box::new(fut.boxed().compat())
 }
 
 pub fn wait_for_output_spend(
@@ -288,8 +332,9 @@ pub fn wait_for_output_spend(
     output_index: usize,
     from_block: u64,
     wait_until: u64,
+    policy: &SwapEvidencePolicy,
 ) -> TransactionFut {
-    let mut tx: UtxoTx = try_tx_fus!(deserialize(tx_bytes).map_err(|e| ERRL!("{:?}", e)));
+    let mut tx: UtxoTx = try_tx_fus!(read_utxo_tx(tx_bytes).map_err(|e| ERRL!("{:?}", e)));
     tx.tx_hash_algo = coin.tx_hash_algo;
     let tx_hash = tx.hash();
     let script_pubkey = tx.outputs[output_index].script_pubkey.clone();
@@ -302,12 +347,14 @@ pub fn wait_for_output_spend(
         output_index,
         from_block,
         wait_until,
+        policy,
     )
 }
 
 /// The wait loop of [`wait_for_output_spend`] over the facts about the watched output alone, so a coin
 /// that reads its transactions with a different parser (ZHTLC, CRD ch.39 R39.11.16a) shares the loop.
 /// `tx_debug` is only the transaction's rendering for the timeout message.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn wait_for_output_spend_of(
     coin: &UtxoCoinFields,
     tx_hash: H256,
@@ -316,21 +363,35 @@ pub(crate) fn wait_for_output_spend_of(
     output_index: usize,
     from_block: u64,
     wait_until: u64,
+    policy: &SwapEvidencePolicy,
 ) -> TransactionFut {
     let client = coin.rpc_client.clone();
     let tx_hash_algo = coin.tx_hash_algo;
+    // CRD ch.51 R100: the spend that ends the wait is agreed on two servers. No secret hash is known here, so a claim
+    // proves itself from the payment alone (its redeem script is the payment's and its secret satisfies the hash in
+    // that script); a read that is undetermined waits for the next round.
+    let servers = evidence_nodes(coin, policy);
+    let policy = policy.clone();
+    let payment = PaymentOutputs {
+        tx_hash,
+        spent_script_pubkey: script_pubkey.clone(),
+    };
     let fut = async move {
         loop {
-            match client
-                .find_output_spend(
-                    tx_hash,
-                    &script_pubkey,
-                    output_index,
-                    BlockHashOrHeight::Height(from_block as i64),
-                )
-                .compat()
-                .await
-            {
+            let found = match &servers {
+                Some(servers) => agreed_spend(tx_hash_algo, &policy, servers, &payment, output_index, None).await,
+                None => client
+                    .find_output_spend(
+                        tx_hash,
+                        &script_pubkey,
+                        output_index,
+                        BlockHashOrHeight::Height(from_block as i64),
+                    )
+                    .compat()
+                    .await
+                    .map_err(|e| format!("{:?}", e)),
+            };
+            match found {
                 Ok(Some(spent_output_info)) => {
                     let mut tx = spent_output_info.spending_tx;
                     tx.tx_hash_algo = tx_hash_algo;
@@ -378,9 +439,10 @@ pub fn min_trading_vol(coin: &UtxoCoinFields) -> MmNumber {
 }
 
 /// The minimum trading volume in base units: `max(10 * dust, 10 * F)`, where `F` is zero for a
-/// dynamic-fee coin and `floor(fee_per_kb * 496 / 1000)` for a fixed-fee coin. The only rounding is the
+/// dynamic-fee coin, `floor(fee_per_kb * 496 / 1000)` for a fixed-fee coin and the ZIP 317 fee of the standard
+/// HTLC claim for a ZIP 317 coin. The only rounding is the
 /// truncation inside `F`.
-fn utxo_min_trading_vol_sat(dust_amount: u64, tx_fee: &TxFee) -> u64 {
+pub(crate) fn utxo_min_trading_vol_sat(dust_amount: u64, tx_fee: &TxFee) -> u64 {
     let dust_based = dust_amount.saturating_mul(10);
 
     let fee_based = match tx_fee {
@@ -393,6 +455,9 @@ fn utxo_min_trading_vol_sat(dust_amount: u64, tx_fee: &TxFee) -> u64 {
         },
         // CRD ch.38 R38.6.6e: `F = r` for the whole-kilobyte policy (the representative size is under 1 kB).
         TxFee::FixedPerStartedKb(fee_per_kb) => fee_per_kb.saturating_mul(10),
+        // The ZIP 317 rule: `F` is the conventional fee of the standard version-one HTLC claim (one P2SH input,
+        // one P2PKH output), which is the transaction this figure stands for.
+        TxFee::Zip317 { .. } => super::utxo_common_swap::v1_claim_spend_bytes().fee().saturating_mul(10),
     };
 
     std::cmp::max(dust_based, fee_based)

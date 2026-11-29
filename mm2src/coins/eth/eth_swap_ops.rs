@@ -1,11 +1,73 @@
 //! SwapOps and WatcherOps trait implementations for EthCoin.
 
+use super::eth_swap_evidence::{KeptSend, OwnPaymentState};
 use super::*;
+use crate::eth::tron::swap::send as tron_send;
+use crate::eth::tron::TronAddress;
+use crate::utxo::utxo_common::capped_refund_wait;
+use crate::{wall_clock_refund_eligibility, CanRefundHtlc};
+
+/// The V1 payment of a TRX or TRC20 coin to the swap contract selected for the swap (CRD ch.21 §21.11C, ch.51
+/// R98). The swap id and the contract's hash argument are made from the 32-byte secret hash as it is: this path
+/// never reaches the derivation of the EVM contract's 20-byte value (ch.51 R72A).
+fn tron_payment(
+    coin: &EthCoin,
+    time_lock: u32,
+    secret_hash: &[u8],
+    amount: BigDecimal,
+    receiver: Address,
+    swap_contract: Address,
+) -> TransactionFut {
+    let (coin, secret_hash) = (coin.clone(), secret_hash.to_vec());
+    let receiver = TronAddress::from_evm_address(receiver);
+    let contract = TronAddress::from_evm_address(swap_contract);
+    let fut = async move {
+        tron_send::send_payment(&coin, &contract, &receiver, &secret_hash, time_lock, &amount)
+            .await
+            .map(TransactionEnum::from)
+            .map_err(TransactionErr::from)
+    };
+    Box::new(fut.boxed().compat())
+}
+
+/// Whether the V1 payment of a TRX or TRC20 coin was sent (CRD ch.21 §21.11C R21.11C.13). `terms` are the
+/// receiver and the amount of the payment, when the caller knows them: the stored payment hash is then compared
+/// with the one of these terms.
+fn tron_payment_sent(
+    coin: &EthCoin,
+    time_lock: u32,
+    secret_hash: &[u8],
+    swap_contract_address: &Option<BytesJson>,
+    terms: Option<(Address, BigDecimal)>,
+) -> Box<dyn Future<Item = Option<TransactionEnum>, Error = String> + Send> {
+    let contract = TronAddress::from_evm_address(try_fus!(swap_contract_address.try_to_address()));
+    let (coin, secret_hash) = (coin.clone(), secret_hash.to_vec());
+    let terms = terms.map(|(receiver, amount)| (TronAddress::from_evm_address(receiver), amount));
+    let fut = async move {
+        let terms = terms.as_ref().map(|(receiver, amount)| (receiver, amount));
+        let sent = try_s!(tron_send::my_payment_sent(&coin, &contract, time_lock, &secret_hash, terms).await);
+        Ok(sent.map(TransactionEnum::from))
+    };
+    Box::new(fut.boxed().compat())
+}
 
 #[async_trait]
 impl SwapOps for EthCoin {
     fn send_taker_fee(&self, dex_fee: &DexFee, fee_addr: &[u8], _uuid: &[u8]) -> TransactionFut {
         let address = try_tx_fus!(addr_from_raw_pubkey(fee_addr));
+        // A TRON coin sends a TRX `TransferContract` or a TRC20 `transfer` of the fee, and nothing for a burn
+        // share (CRD ch.21 D21.B9, §21.11C).
+        if self.is_tron_family() {
+            let (coin, dex_fee) = (self.clone(), dex_fee.clone());
+            let fee_address = TronAddress::from_evm_address(address);
+            let fut = async move {
+                tron_send::send_dex_fee(&coin, &fee_address, &dex_fee)
+                    .await
+                    .map(TransactionEnum::from)
+                    .map_err(TransactionErr::from)
+            };
+            return Box::new(fut.boxed().compat());
+        }
         // For EVM coins, only the fee portion is sent on-chain; the burn
         // portion (if any) is implicit — not sent as a separate transfer.
         let amount = dex_fee.fee_amount();
@@ -30,6 +92,9 @@ impl SwapOps for EthCoin {
     ) -> TransactionFut {
         let taker_addr = try_tx_fus!(addr_from_raw_pubkey(taker_pub));
         let swap_contract_address = try_tx_fus!(swap_contract_address.try_to_address());
+        if self.is_tron_family() {
+            return tron_payment(self, time_lock, secret_hash, amount, taker_addr, swap_contract_address);
+        }
 
         Box::new(
             self.send_hash_time_locked_payment(
@@ -55,6 +120,9 @@ impl SwapOps for EthCoin {
     ) -> TransactionFut {
         let maker_addr = try_tx_fus!(addr_from_raw_pubkey(maker_pub));
         let swap_contract_address = try_tx_fus!(swap_contract_address.try_to_address());
+        if self.is_tron_family() {
+            return tron_payment(self, time_lock, secret_hash, amount, maker_addr, swap_contract_address);
+        }
 
         Box::new(
             self.send_hash_time_locked_payment(
@@ -78,6 +146,15 @@ impl SwapOps for EthCoin {
         _htlc_privkey: &[u8],
         swap_contract_address: &Option<BytesJson>,
     ) -> TransactionFut {
+        if self.is_tron_family() {
+            return tron_spend(
+                self,
+                taker_payment_tx,
+                secret,
+                swap_contract_address,
+                tron_watch::ClaimKind::RevealsSecret,
+            );
+        }
         let tx: UnverifiedTransaction = try_tx_fus!(rlp::decode(taker_payment_tx));
         let signed = try_tx_fus!(SignedEthTx::new(tx));
         let swap_contract_address = try_tx_fus!(swap_contract_address.try_to_address(), signed);
@@ -97,6 +174,15 @@ impl SwapOps for EthCoin {
         _htlc_privkey: &[u8],
         swap_contract_address: &Option<BytesJson>,
     ) -> TransactionFut {
+        if self.is_tron_family() {
+            return tron_spend(
+                self,
+                maker_payment_tx,
+                secret,
+                swap_contract_address,
+                tron_watch::ClaimKind::SecretPublic,
+            );
+        }
         let tx: UnverifiedTransaction = try_tx_fus!(rlp::decode(maker_payment_tx));
         let signed = try_tx_fus!(SignedEthTx::new(tx));
         let swap_contract_address = try_tx_fus!(swap_contract_address.try_to_address());
@@ -111,10 +197,13 @@ impl SwapOps for EthCoin {
         taker_payment_tx: &[u8],
         _time_lock: u32,
         _maker_pub: &[u8],
-        _secret_hash: &[u8],
+        secret_hash: &[u8],
         _htlc_privkey: &[u8],
         swap_contract_address: &Option<BytesJson>,
     ) -> TransactionFut {
+        if self.is_tron_family() {
+            return tron_refund(self, taker_payment_tx, secret_hash, swap_contract_address);
+        }
         let tx: UnverifiedTransaction = try_tx_fus!(rlp::decode(taker_payment_tx));
         let signed = try_tx_fus!(SignedEthTx::new(tx));
         let swap_contract_address = try_tx_fus!(swap_contract_address.try_to_address());
@@ -130,10 +219,13 @@ impl SwapOps for EthCoin {
         maker_payment_tx: &[u8],
         _time_lock: u32,
         _taker_pub: &[u8],
-        _secret_hash: &[u8],
+        secret_hash: &[u8],
         _htlc_privkey: &[u8],
         swap_contract_address: &Option<BytesJson>,
     ) -> TransactionFut {
+        if self.is_tron_family() {
+            return tron_refund(self, maker_payment_tx, secret_hash, swap_contract_address);
+        }
         let tx: UnverifiedTransaction = try_tx_fus!(rlp::decode(maker_payment_tx));
         let signed = try_tx_fus!(SignedEthTx::new(tx));
         let swap_contract_address = try_tx_fus!(swap_contract_address.try_to_address());
@@ -145,6 +237,9 @@ impl SwapOps for EthCoin {
     }
 
     fn validate_fee(&self, args: ValidateFeeArgs<'_>) -> Box<dyn Future<Item = (), Error = String> + Send> {
+        if self.is_tron_family() {
+            return tron_validate_fee(self, args);
+        }
         // LP-17: replaces `selfi.web3.eth().transaction(TransactionId::Hash(tx.hash))` with
         // alloy's native `Provider::get_transaction_by_hash`. Wire-level
         // RPC method (`eth_getTransactionByHash`) is unchanged. The
@@ -159,7 +254,11 @@ impl SwapOps for EthCoin {
         let selfi = self.clone();
         let tx = match args.fee_tx {
             TransactionEnum::SignedEthTx(t) => t.clone(),
-            _ => panic!(),
+            _ => {
+                return Box::new(futures01::future::err(ERRL!(
+                    "The fee transaction is not an EVM transaction"
+                )))
+            },
         };
         let sender_addr = try_fus!(addr_from_raw_pubkey(args.expected_sender));
         let fee_addr = try_fus!(addr_from_raw_pubkey(args.fee_addr));
@@ -258,9 +357,10 @@ impl SwapOps for EthCoin {
                     }
                 },
                 // V1 ETH/ERC20 fee validation; TRON uses a separate fee validator.
-                // Activation gating prevents this branch. P10.2.5.
+                // TRON coins are wallet-only while
+                // `TRON_SWAPS_AVAILABLE` is `false` (CRD ch.21 R-D1, R21.B3), so a swap never reaches this branch.
                 EthCoinType::Tron | EthCoinType::Trc20 { .. } => {
-                    return ERR!("TRON dex-fee validation not yet wired (pending P10.2.5)");
+                    return ERR!("a TRON dex fee is validated by tron::swap::watch before this point");
                 },
             }
 
@@ -270,6 +370,10 @@ impl SwapOps for EthCoin {
     }
 
     fn validate_maker_payment(&self, input: ValidatePaymentInput) -> Box<dyn Future<Item = (), Error = String> + Send> {
+        if self.is_tron_family() {
+            let sender_pub = input.maker_pub.clone();
+            return tron_validate_payment(self, input, sender_pub);
+        }
         let swap_contract_address = try_fus!(input.swap_contract_address.try_to_address());
         self.validate_payment(
             &input.payment_tx,
@@ -278,10 +382,15 @@ impl SwapOps for EthCoin {
             &input.secret_hash,
             input.amount,
             swap_contract_address,
+            input.try_spv_proof_until,
         )
     }
 
     fn validate_taker_payment(&self, input: ValidatePaymentInput) -> Box<dyn Future<Item = (), Error = String> + Send> {
+        if self.is_tron_family() {
+            let sender_pub = input.taker_pub.clone();
+            return tron_validate_payment(self, input, sender_pub);
+        }
         let swap_contract_address = try_fus!(input.swap_contract_address.try_to_address());
         self.validate_payment(
             &input.payment_tx,
@@ -290,6 +399,7 @@ impl SwapOps for EthCoin {
             &input.secret_hash,
             input.amount,
             swap_contract_address,
+            input.try_spv_proof_until,
         )
     }
 
@@ -302,69 +412,100 @@ impl SwapOps for EthCoin {
         from_block: u64,
         swap_contract_address: &Option<BytesJson>,
     ) -> Box<dyn Future<Item = Option<TransactionEnum>, Error = String> + Send> {
+        use crate::eth::alloy_compat::assert_send_future;
+
+        // A TRON coin reads `payments(id)` of the selected contract under the 32-byte secret hash (CRD ch.21
+        // §21.11C); a failed read is an error and never "not sent".
+        if self.is_tron_family() {
+            return tron_payment_sent(self, time_lock, secret_hash, swap_contract_address, None);
+        }
         let id = self.etomic_swap_id(time_lock, secret_hash);
         let swap_contract_address = try_fus!(swap_contract_address.try_to_address());
         let selfi = self.clone();
+        // CRD ch.51, status note of 2026-11-28 after R29: the state decides "not sent", agreed between two nodes
+        // under an agreed policy; every answer that cannot decide is an error with the undetermined marker.
         let fut = async move {
-            let status = try_s!(
-                selfi
-                    .payment_status(swap_contract_address, Token::FixedBytes(id.clone()))
-                    .compat()
-                    .await
-            );
-
-            if status == PAYMENT_STATE_UNINITIALIZED.into() {
+            let state = assert_send_future(selfi.own_payment_state(swap_contract_address, &id)).await?;
+            if state == OwnPaymentState::Absent {
                 return Ok(None);
-            };
-
-            let mut current_block = try_s!(selfi.current_block().compat().await);
-            if current_block < from_block {
-                current_block = from_block;
             }
-
-            let mut from_block = from_block;
-
-            loop {
-                let to_block = selfi.log_window_end(from_block, current_block);
-
-                let events = try_s!(
-                    selfi
-                        .payment_sent_events(swap_contract_address, from_block, to_block)
-                        .compat()
-                        .await
-                );
-
-                let found = events.iter().find(|event| &event.data.0[..32] == id.as_slice());
-
-                match found {
-                    Some(event) => {
-                        // LP-17: alloy `Provider::get_transaction_by_hash` replaces
-                        // `web3.eth().transaction(...)`. The fetched alloy
-                        // `Transaction` is round-tripped through
-                        // `signed_tx_from_alloy_tx` which reconstructs the
-                        // legacy `UnverifiedTransaction` (artemii235 fork).
-                        use crate::eth::alloy_compat::assert_send_future;
-                        use alloy::providers::Provider;
-
-                        let provider = selfi.alloy_provider();
-                        let event_hash = alloy::primitives::B256::from_slice(&event.transaction_hash.unwrap().0);
-                        let transaction =
-                            try_s!(assert_send_future(provider.get_transaction_by_hash(event_hash)).await);
-                        match transaction {
-                            Some(t) => break Ok(Some(try_s!(signed_tx_from_alloy_tx(t)).into())),
-                            None => break Ok(None),
-                        }
-                    },
-                    None => {
-                        if to_block >= current_block {
-                            break Ok(None);
-                        }
-                        from_block = to_block + 1;
-                    },
-                }
-            }
+            let payment = assert_send_future(selfi.find_own_sent_payment(swap_contract_address, &id, from_block));
+            Ok(Some(payment.await?.into()))
         };
         Box::new(fut.boxed().compat())
+    }
+
+    /// An EVM coin has this read for a kept transaction that is the payment call of the swap (CRD ch.51, status
+    /// note of 2026-11-28 after R29). A TRON coin, a transaction of another family, and a kept transaction that is
+    /// not that call (the approval of a token, after which no payment was signed) have none.
+    ///
+    /// The contract's state of the swap id decides first, as in [`SwapOps::check_if_my_payment_sent`]: with a
+    /// payment in the contract the answer is the transaction the event search finds. With none, "not sent" is
+    /// answered only when the kept transaction can never be mined: it is mined with a failed status, or no node of
+    /// the coin returns it and another transaction has used its nonce. A kept transaction that no node returns
+    /// while its nonce is unused can still be mined, so that answer is undetermined.
+    fn check_if_my_payment_sent_after_failed_send(
+        &self,
+        failed_tx: &TransactionEnum,
+        time_lock: u32,
+        secret_hash: &[u8],
+        search_from_block: u64,
+        swap_contract_address: &Option<BytesJson>,
+    ) -> Option<Box<dyn Future<Item = Option<TransactionEnum>, Error = String> + Send>> {
+        use crate::eth::alloy_compat::assert_send_future;
+
+        if self.is_tron_family() {
+            return None;
+        }
+        let TransactionEnum::SignedEthTx(failed_tx) = failed_tx else {
+            return None;
+        };
+        let swap_contract_address = swap_contract_address.try_to_address().ok()?;
+        let id = self.etomic_swap_id(time_lock, secret_hash);
+        if !self.is_own_payment_call(failed_tx, swap_contract_address, &id) {
+            return None;
+        }
+        let (selfi, kept) = (self.clone(), KeptSend::of(failed_tx));
+        let fut = async move {
+            let state = assert_send_future(selfi.own_payment_state(swap_contract_address, &id)).await?;
+            if state == OwnPaymentState::Present {
+                let payment =
+                    assert_send_future(selfi.find_own_sent_payment(swap_contract_address, &id, search_from_block));
+                return Ok(Some(payment.await?.into()));
+            }
+            assert_send_future(selfi.failed_send_left_no_payment(kept)).await?;
+            Ok(None)
+        };
+        Some(Box::new(fut.boxed().compat()))
+    }
+
+    /// A TRON coin also compares the stored payment hash with the one of the payment this swap would send;
+    /// another hash is a typed error (CRD ch.21 R21.11C.13). An EVM coin
+    /// answers as [`SwapOps::check_if_my_payment_sent`] does.
+    #[allow(clippy::too_many_arguments)]
+    fn check_if_my_payment_sent_for_amount(
+        &self,
+        time_lock: u32,
+        my_pub: &[u8],
+        other_pub: &[u8],
+        secret_hash: &[u8],
+        search_from_block: u64,
+        swap_contract_address: &Option<BytesJson>,
+        amount: &BigDecimal,
+    ) -> Box<dyn Future<Item = Option<TransactionEnum>, Error = String> + Send> {
+        if self.is_tron_family() {
+            let receiver = try_fus!(addr_from_raw_pubkey(other_pub));
+            let terms = Some((receiver, amount.clone()));
+            return tron_payment_sent(self, time_lock, secret_hash, swap_contract_address, terms);
+        }
+        self.check_if_my_payment_sent(
+            time_lock,
+            my_pub,
+            other_pub,
+            secret_hash,
+            search_from_block,
+            swap_contract_address,
+        )
     }
 
     async fn search_for_swap_tx_spend_my(
@@ -377,6 +518,11 @@ impl SwapOps for EthCoin {
         search_from_block: u64,
         swap_contract_address: &Option<BytesJson>,
     ) -> Result<Option<FoundSwapTxSpend>, String> {
+        if self.is_tron_family() {
+            return tron_watch::search_for_spend(self, tx, swap_contract_address)
+                .await
+                .map_err(|e| e.to_string());
+        }
         let swap_contract_address = try_s!(swap_contract_address.try_to_address());
         self.search_for_swap_tx_spend(tx, swap_contract_address, search_from_block)
             .await
@@ -392,25 +538,108 @@ impl SwapOps for EthCoin {
         search_from_block: u64,
         swap_contract_address: &Option<BytesJson>,
     ) -> Result<Option<FoundSwapTxSpend>, String> {
+        if self.is_tron_family() {
+            return tron_watch::search_for_spend(self, tx, swap_contract_address)
+                .await
+                .map_err(|e| e.to_string());
+        }
         let swap_contract_address = try_s!(swap_contract_address.try_to_address());
         self.search_for_swap_tx_spend(tx, swap_contract_address, search_from_block)
             .await
     }
 
-    fn extract_secret(&self, _secret_hash: &[u8], spend_tx: &[u8]) -> Result<Vec<u8>, String> {
-        let unverified: UnverifiedTransaction = try_s!(rlp::decode(spend_tx));
-        let function = try_s!(SWAP_CONTRACT.function("receiverSpend"));
-        let tokens = try_s!(function.decode_input(&unverified.data[4..]));
-        if tokens.len() < 3 {
-            return ERR!("Invalid arguments in 'receiverSpend' call: {:?}", tokens);
+    fn extract_secret(&self, secret_hash: &[u8], spend_tx: &[u8]) -> Result<Vec<u8>, String> {
+        if self.is_tron_family() {
+            return tron_watch::extract_secret(secret_hash, spend_tx).map_err(|e| e.to_string());
         }
-        match &tokens[2] {
-            Token::FixedBytes(secret) => Ok(secret.to_vec()),
-            _ => ERR!(
-                "Expected secret to be fixed bytes, decoded function data is {:?}",
-                tokens
+        let unverified: UnverifiedTransaction = try_s!(rlp::decode(spend_tx));
+        match secret_of_claim_call(&unverified.data, secret_hash)? {
+            Some(secret) => Ok(secret),
+            None => ERR!("The call input of the spend is not a 'receiverSpend' call with the secret of the swap"),
+        }
+    }
+
+    /// CRD ch.51 §51.6E R86: the call input first, then the `secret` word of the `ReceiverSpent` logs of the
+    /// transaction's receipt. A value is the secret only when it passes the secret-hash rule.
+    async fn extract_secret_from_spend(&self, secret_hash: &[u8], spend_tx: &[u8]) -> Result<Vec<u8>, String> {
+        if self.is_tron_family() {
+            return tron_watch::extract_secret_from_spend(self, secret_hash, spend_tx)
+                .await
+                .map_err(|e| e.to_string());
+        }
+        use crate::eth::alloy_compat::assert_send_future;
+        use alloy::providers::Provider;
+
+        let unverified: UnverifiedTransaction = try_s!(rlp::decode(spend_tx));
+        if let Some(secret) = secret_of_claim_call(&unverified.data, secret_hash)? {
+            return Ok(secret);
+        }
+
+        let spend_hash = unverified.hash();
+        let provider = self.alloy_provider();
+        let alloy_hash = alloy::primitives::B256::from_slice(&spend_hash.0);
+        let receipt = match assert_send_future(provider.get_transaction_receipt(alloy_hash)).await {
+            Ok(Some(receipt)) => receipt,
+            Ok(None) => {
+                return ERR!(
+                    "The node returned no receipt for the spend transaction {:02x}",
+                    spend_hash
+                )
+            },
+            Err(e) => {
+                return ERR!(
+                    "Error {} on getting the receipt of the spend transaction {:02x}",
+                    e,
+                    spend_hash
+                )
+            },
+        };
+        let logs: Vec<(Option<Vec<u8>>, Vec<u8>)> = receipt
+            .logs()
+            .iter()
+            .map(|log| {
+                (
+                    log.topics().first().map(|topic| topic.as_slice().to_vec()),
+                    log.data().data.to_vec(),
+                )
+            })
+            .collect();
+        match secret_of_spent_logs(&logs, secret_hash)? {
+            Some(secret) => Ok(secret),
+            None => ERR!(
+                "Neither the call input nor the logs of the spend transaction {:02x} carry the secret of the swap",
+                spend_hash
             ),
         }
+    }
+
+    /// The Tron family answers with the agreed solidified chain time of `tron::swap::watch` (CRD ch.51 R88, R100).
+    /// Every other EVM coin reads the latest block's timestamp once the local clock is past the lock time
+    /// (CRD ch.51 §51.6E R88). A failed read, or a block without a timestamp, is an error.
+    ///
+    /// Under an adopted swap-evidence policy the timestamp is read from single nodes and the gate opens only when
+    /// two of them (or the trusted node) show a time past the lock; an undetermined read is an error the swap
+    /// engine recognizes and reads again, never an open gate (CRD ch.51 §51.6G R100).
+    fn can_refund_htlc(&self, locktime: u64) -> Box<dyn Future<Item = CanRefundHtlc, Error = String> + Send + '_> {
+        let fut = async move {
+            if self.is_tron_family() {
+                // The agreed solidified chain time against the lock time; undetermined evidence or any failure is
+                // an error, never a refund.
+                return crate::eth::tron::swap::watch::tron_can_refund_htlc(self, locktime)
+                    .await
+                    .map_err(|e| e.to_string());
+            }
+            let now = now_ms() / 1000;
+            if now < locktime {
+                return Ok(evm_refund_eligibility(now, locktime, None));
+            }
+            if let Some(policy) = self.agreed_swap_reads() {
+                return self.agreed_refund_gate(&policy, now, locktime).await;
+            }
+            let tip_ts = self.latest_block_timestamp().await?;
+            Ok(evm_refund_eligibility(now, locktime, Some(tip_ts)))
+        };
+        Box::new(fut.boxed().compat())
     }
 
     fn negotiate_swap_contract_addr(
@@ -477,3 +706,379 @@ impl SwapOps for EthCoin {
 
 #[async_trait]
 impl WatcherOps for EthCoin {}
+
+impl EthCoin {
+    /// The timestamp of the latest block, read through the coin's node failover.
+    async fn latest_block_timestamp(&self) -> Result<u64, String> {
+        use crate::eth::alloy_compat::assert_send_future;
+        use alloy::eips::BlockNumberOrTag;
+        use alloy::providers::Provider;
+        use std::future::IntoFuture;
+
+        let provider = self.alloy_provider();
+        match assert_send_future(provider.get_block_by_number(BlockNumberOrTag::Latest).into_future()).await {
+            Ok(Some(block)) => Ok(block.header.timestamp),
+            Ok(None) => ERR!("The node returned no latest block"),
+            Err(e) => ERR!("Error {} on getting the latest block", e),
+        }
+    }
+}
+
+/// The longest wait, in seconds, after the latest block's timestamp has not passed the lock time while the
+/// local clock has: the node is behind, so the stage asks again soon.
+pub(crate) const EVM_TIP_RECHECK_MAX_SECS: u64 = 60;
+
+/// The refund gate of an EVM coin (CRD ch.51 §51.6E R88): while the local clock `now` has not passed the
+/// lock time the answer is a wait of at most one hour and no chain read is needed. Afterwards the latest
+/// block's timestamp `tip_ts` must be past the lock time; otherwise (no timestamp read, or the tip at or
+/// before the lock time) the answer is a wait of at most [`EVM_TIP_RECHECK_MAX_SECS`].
+pub(crate) fn evm_refund_eligibility(now: u64, locktime: u64, tip_ts: Option<u64>) -> CanRefundHtlc {
+    if now < locktime {
+        return capped_refund_wait(locktime - now + 1);
+    }
+    match tip_ts {
+        Some(tip_ts) if tip_ts > locktime => CanRefundHtlc::CanRefundNow,
+        Some(tip_ts) => CanRefundHtlc::HaveToWait((locktime - tip_ts + 1).min(EVM_TIP_RECHECK_MAX_SECS)),
+        None => CanRefundHtlc::HaveToWait(EVM_TIP_RECHECK_MAX_SECS),
+    }
+}
+
+use crate::eth::tron::swap::watch as tron_watch;
+
+/// A TRON coin's spend of the counterparty's payment (CRD ch.21 §21.11B.2): the call and its confirmation are
+/// `tron::swap::watch`'s.
+fn tron_spend(
+    coin: &EthCoin,
+    payment_tx: &[u8],
+    secret: &[u8],
+    swap_contract: &Option<BytesJson>,
+    kind: tron_watch::ClaimKind,
+) -> TransactionFut {
+    let (coin, payment_tx, secret, swap_contract) = (
+        coin.clone(),
+        payment_tx.to_vec(),
+        secret.to_vec(),
+        swap_contract.clone(),
+    );
+    Box::new(
+        async move {
+            tron_watch::spend_payment(&coin, &payment_tx, &secret, &swap_contract, kind)
+                .await
+                .map(TransactionEnum::from)
+                .map_err(TransactionErr::from)
+        }
+        .boxed()
+        .compat(),
+    )
+}
+
+/// A TRON coin's refund of its own payment.
+fn tron_refund(
+    coin: &EthCoin,
+    payment_tx: &[u8],
+    secret_hash: &[u8],
+    swap_contract: &Option<BytesJson>,
+) -> TransactionFut {
+    let (coin, payment_tx, secret_hash, swap_contract) = (
+        coin.clone(),
+        payment_tx.to_vec(),
+        secret_hash.to_vec(),
+        swap_contract.clone(),
+    );
+    Box::new(
+        async move {
+            tron_watch::refund_payment(&coin, &payment_tx, &secret_hash, &swap_contract)
+                .await
+                .map(TransactionEnum::from)
+                .map_err(TransactionErr::from)
+        }
+        .boxed()
+        .compat(),
+    )
+}
+
+/// A TRON coin's validation of the counterparty's payment, whose sender is `sender_pub`.
+fn tron_validate_payment(
+    coin: &EthCoin,
+    input: ValidatePaymentInput,
+    sender_pub: Vec<u8>,
+) -> Box<dyn Future<Item = (), Error = String> + Send> {
+    let coin = coin.clone();
+    Box::new(
+        async move {
+            let check = tron_watch::PaymentCheck {
+                payment_tx: &input.payment_tx,
+                time_lock: input.time_lock,
+                sender_pub: &sender_pub,
+                secret_hash: &input.secret_hash,
+                amount: &input.amount,
+                swap_contract: &input.swap_contract_address,
+                confirmations: input.confirmations,
+            };
+            tron_watch::validate_payment(&coin, &check)
+                .await
+                .map_err(|e| e.to_string())
+        }
+        .boxed()
+        .compat(),
+    )
+}
+
+/// A TRON coin's validation of the taker's DEX fee.
+fn tron_validate_fee(coin: &EthCoin, args: ValidateFeeArgs<'_>) -> Box<dyn Future<Item = (), Error = String> + Send> {
+    let tx = match args.fee_tx {
+        TransactionEnum::TronTransaction(tx) => tx.clone(),
+        _ => {
+            return Box::new(futures01::future::err(ERRL!(
+                "The fee transaction is not a TRON transaction"
+            )))
+        },
+    };
+    let coin = coin.clone();
+    let (sender_pub, fee_addr_pub) = (args.expected_sender.to_vec(), args.fee_addr.to_vec());
+    let amount = args.dex_fee.fee_amount().to_decimal();
+    let min_block_number = args.min_block_number;
+    Box::new(
+        async move {
+            let check = tron_watch::FeeCheck {
+                fee_tx: &tx,
+                sender_pub: &sender_pub,
+                fee_addr_pub: &fee_addr_pub,
+                amount: &amount,
+                min_block_number,
+            };
+            tron_watch::validate_fee(&coin, &check).await.map_err(|e| e.to_string())
+        }
+        .boxed()
+        .compat(),
+    )
+}
+
+#[cfg(test)]
+mod refund_gate_tests {
+    use super::*;
+
+    #[test]
+    fn the_trait_default_is_the_wall_clock_rule_around_the_lock_time() {
+        // The trait default of `can_refund_htlc` is `wall_clock_refund_eligibility`.
+        let lock = 5000;
+        assert!(matches!(
+            wall_clock_refund_eligibility(lock - 1, lock),
+            CanRefundHtlc::HaveToWait(2)
+        ));
+        assert!(matches!(
+            wall_clock_refund_eligibility(lock, lock),
+            CanRefundHtlc::HaveToWait(1)
+        ));
+        assert!(matches!(
+            wall_clock_refund_eligibility(lock + 1, lock),
+            CanRefundHtlc::CanRefundNow
+        ));
+    }
+
+    #[test]
+    fn evm_refund_gate_waits_before_the_lock_time_on_the_local_clock() {
+        assert!(matches!(
+            evm_refund_eligibility(1000, 1100, None),
+            CanRefundHtlc::HaveToWait(101)
+        ));
+        assert!(matches!(
+            evm_refund_eligibility(1000, 100_000, None),
+            CanRefundHtlc::HaveToWait(3600)
+        ));
+    }
+
+    #[test]
+    fn evm_refund_gate_waits_while_the_tip_is_not_past_the_lock_time() {
+        assert!(matches!(
+            evm_refund_eligibility(2000, 1000, Some(1000)),
+            CanRefundHtlc::HaveToWait(1)
+        ));
+        assert!(matches!(
+            evm_refund_eligibility(2000, 1000, Some(990)),
+            CanRefundHtlc::HaveToWait(11)
+        ));
+    }
+
+    #[test]
+    fn evm_refund_gate_opens_when_the_tip_is_past_the_lock_time() {
+        assert!(matches!(
+            evm_refund_eligibility(2000, 1000, Some(1001)),
+            CanRefundHtlc::CanRefundNow
+        ));
+    }
+
+    #[test]
+    fn evm_refund_gate_caps_the_wait_when_the_tip_is_far_behind() {
+        assert!(matches!(
+            evm_refund_eligibility(1_000_000, 100_000, Some(1000)),
+            CanRefundHtlc::HaveToWait(60)
+        ));
+    }
+
+    #[test]
+    fn evm_refund_gate_waits_the_gap_when_the_tip_is_10_s_behind() {
+        assert!(matches!(
+            evm_refund_eligibility(2000, 1000, Some(990)),
+            CanRefundHtlc::HaveToWait(11)
+        ));
+    }
+
+    #[test]
+    fn evm_refund_gate_waits_without_a_tip_timestamp() {
+        assert!(matches!(
+            evm_refund_eligibility(2000, 1000, None),
+            CanRefundHtlc::HaveToWait(60)
+        ));
+    }
+}
+
+/// The secret of `secret_hash` in the call input of a spend: the third argument of a `receiverSpend` call, when
+/// it passes the secret-hash rule (CRD ch.51 §51.6E R86). `Ok(None)` when the input is not such a call.
+///
+/// # Errors
+///
+/// `secret_hash` has an unsupported width.
+pub(crate) fn secret_of_claim_call(input: &[u8], secret_hash: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    let function = try_s!(SWAP_CONTRACT.function("receiverSpend"));
+    let Some((selector, args)) = input.split_at_checked(4) else {
+        return Ok(None);
+    };
+    if selector != function.short_signature() {
+        return Ok(None);
+    }
+    let Ok(tokens) = function.decode_input(args) else {
+        return Ok(None);
+    };
+    match tokens.get(2) {
+        Some(Token::FixedBytes(secret)) => {
+            crypto::secret_hash_algo::secret_matches_hash(secret, secret_hash).map(|ok| ok.then(|| secret.clone()))
+        },
+        _ => Ok(None),
+    }
+}
+
+/// The first `secret` word of a `ReceiverSpent(bytes32 id, bytes32 secret)` log that passes the secret-hash rule
+/// (CRD ch.51 §51.6E R86). Each log is its first topic and its data; only a log whose first topic is the
+/// event's signature and whose data is the two words id and secret counts.
+///
+/// # Errors
+///
+/// `secret_hash` has an unsupported width.
+pub(crate) fn secret_of_spent_logs(
+    logs: &[(Option<Vec<u8>>, Vec<u8>)],
+    secret_hash: &[u8],
+) -> Result<Option<Vec<u8>>, String> {
+    let event_topic = try_s!(SWAP_CONTRACT.event("ReceiverSpent")).signature();
+    for (topic, data) in logs {
+        if topic.as_deref() != Some(event_topic.as_bytes()) || data.len() != 64 {
+            continue;
+        }
+        let secret = &data[32..];
+        if crypto::secret_hash_algo::secret_matches_hash(secret, secret_hash)? {
+            return Ok(Some(secret.to_vec()));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod extract_secret_tests {
+    use super::*;
+    use crypto::secret_hash_algo::SecretHashAlgo;
+
+    const SECRET: [u8; 32] = [0x44; 32];
+
+    fn claim_input(function: &str, secret: &[u8]) -> Vec<u8> {
+        SWAP_CONTRACT
+            .function(function)
+            .unwrap()
+            .encode_input(&[
+                Token::FixedBytes(vec![0x11; 32]),
+                Token::Uint(1000.into()),
+                Token::FixedBytes(secret.to_vec()),
+                Token::Address(Address::from_low_u64_be(1)),
+                Token::Address(Address::from_low_u64_be(2)),
+            ])
+            .unwrap()
+    }
+
+    fn secret_hash() -> Vec<u8> { SecretHashAlgo::DHASH160.hash_secret(&SECRET) }
+
+    fn spent_topic() -> Vec<u8> {
+        SWAP_CONTRACT
+            .event("ReceiverSpent")
+            .unwrap()
+            .signature()
+            .as_bytes()
+            .to_vec()
+    }
+
+    fn spent_data(secret: &[u8]) -> Vec<u8> { [&[0x11u8; 32][..], secret].concat() }
+
+    #[test]
+    fn claim_call_with_the_matching_secret_gives_the_secret() {
+        let input = claim_input("receiverSpend", &SECRET);
+        assert_eq!(secret_of_claim_call(&input, &secret_hash()), Ok(Some(SECRET.to_vec())));
+    }
+
+    #[test]
+    fn claim_call_with_another_secret_is_no_candidate() {
+        let input = claim_input("receiverSpend", &[0x45; 32]);
+        assert_eq!(secret_of_claim_call(&input, &secret_hash()), Ok(None));
+    }
+
+    #[test]
+    fn call_of_another_selector_with_the_same_layout_is_no_candidate() {
+        // Only the `receiverSpend` selector marks a claim, whatever the argument words hold.
+        let mut input = claim_input("receiverSpend", &SECRET);
+        input[..4].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        assert_eq!(secret_of_claim_call(&input, &secret_hash()), Ok(None));
+    }
+
+    #[test]
+    fn call_input_shorter_than_a_selector_is_no_candidate() {
+        for len in 0..4 {
+            assert_eq!(secret_of_claim_call(&vec![0xed; len], &secret_hash()), Ok(None));
+        }
+    }
+
+    #[test]
+    fn claim_call_with_a_wrong_hash_width_is_an_error() {
+        let input = claim_input("receiverSpend", &SECRET);
+        assert!(secret_of_claim_call(&input, &[0u8; 19]).is_err());
+    }
+
+    #[test]
+    fn spent_log_with_the_matching_secret_gives_the_secret() {
+        let logs = vec![(Some(spent_topic()), spent_data(&SECRET))];
+        assert_eq!(secret_of_spent_logs(&logs, &secret_hash()), Ok(Some(SECRET.to_vec())));
+    }
+
+    #[test]
+    fn spent_log_with_another_secret_is_no_candidate() {
+        let logs = vec![(Some(spent_topic()), spent_data(&[0x45; 32]))];
+        assert_eq!(secret_of_spent_logs(&logs, &secret_hash()), Ok(None));
+    }
+
+    #[test]
+    fn log_of_another_topic_is_ignored() {
+        let logs = vec![(Some(vec![0x99; 32]), spent_data(&SECRET)), (None, spent_data(&SECRET))];
+        assert_eq!(secret_of_spent_logs(&logs, &secret_hash()), Ok(None));
+    }
+
+    #[test]
+    fn spent_log_with_data_of_another_size_is_ignored() {
+        let logs = vec![(Some(spent_topic()), SECRET.to_vec())];
+        assert_eq!(secret_of_spent_logs(&logs, &secret_hash()), Ok(None));
+    }
+
+    #[test]
+    fn the_first_matching_log_wins() {
+        let logs = vec![
+            (Some(spent_topic()), spent_data(&[0x45; 32])),
+            (Some(spent_topic()), spent_data(&SECRET)),
+        ];
+        assert_eq!(secret_of_spent_logs(&logs, &secret_hash()), Ok(Some(SECRET.to_vec())));
+    }
+}

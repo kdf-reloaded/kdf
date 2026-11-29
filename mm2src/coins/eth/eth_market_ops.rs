@@ -1,8 +1,9 @@
 //! MarketCoinOps trait implementation for EthCoin.
 
 use super::*;
+use crate::eth::tron::balance::trx_balance_sun;
 use crate::eth::tron::broadcast::broadcast_raw_tx;
-use crate::eth::tron::TronAddress;
+use crate::eth::tron::{TronAddress, TRX_DECIMALS};
 use crate::one_smallest_unit;
 
 #[cfg_attr(test, mockable)]
@@ -50,7 +51,7 @@ impl MarketCoinOps for EthCoin {
             .sign_message_hash(message)
             .ok_or(VerificationError::PrefixNotFound)?;
         let address = self
-            .address_from_str(address)
+            .evm_address_from_str(address)
             .map_err(VerificationError::AddressDecodingError)?;
         let signature = Signature::from_str(signature.strip_prefix("0x").unwrap_or(signature))?;
         let is_verified = verify_address(&address, &signature, &H256::from(message_hash))?;
@@ -70,6 +71,17 @@ impl MarketCoinOps for EthCoin {
     }
 
     fn base_coin_balance(&self) -> BalanceFut<BigDecimal> {
+        // A TRON coin (TRX, or the platform of a TRC20) reads its TRX balance from the TRON node API, at 6
+        // decimals (CRD ch.21 R-WP1).
+        if let Some(api) = self.tron_api.clone() {
+            let owner = TronAddress::from_evm_address(self.my_address);
+            let fut = async move {
+                let sun = trx_balance_sun(&api, &owner).await.map_to_mm(BalanceError::from)?;
+                let balance = u256_to_big_decimal(sun, TRX_DECIMALS).mm_err(BalanceError::from)?;
+                Ok::<_, MmError<BalanceError>>(balance)
+            };
+            return Box::new(fut.boxed().compat());
+        }
         Box::new(
             self.eth_balance()
                 .and_then(move |result| Ok(u256_to_big_decimal(result, 18).mm_err(Into::into)?)),
@@ -145,6 +157,24 @@ impl MarketCoinOps for EthCoin {
         wait_until: u64,
         check_every: u64,
     ) -> Box<dyn Future<Item = (), Error = String> + Send> {
+        if self.is_tron_family() {
+            let (coin, tx) = (self.clone(), tx.to_vec());
+            return Box::new(
+                async move {
+                    crate::eth::tron::swap::watch::wait_for_confirmations(
+                        &coin,
+                        &tx,
+                        confirmations,
+                        wait_until,
+                        check_every,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())
+                }
+                .boxed()
+                .compat(),
+            );
+        }
         let ctx = try_fus!(MmArc::from_weak(&self.ctx).ok_or("No context"));
         let mut status = ctx.log.status_handle();
         status.status(&[&self.ticker], "Waiting for confirmations…");
@@ -155,6 +185,22 @@ impl MarketCoinOps for EthCoin {
 
         let required_confirms = U256::from(confirmations);
         let selfi = self.clone();
+        // CRD ch.51 R100: under an adopted policy the confirmations are shown by two nodes (or the trusted node), each
+        // read at its own latest block.
+        if let Some(policy) = self.agreed_swap_reads() {
+            let fut = async move {
+                let result = selfi
+                    .wait_for_agreed_confirmations(&policy, &tx, confirmations, wait_until, check_every as f64)
+                    .await;
+                match &result {
+                    Ok(()) => status.append(" Confirmed."),
+                    Err(e) if crate::swap_evidence::is_mined_and_failed(e) => status.append(" Failed."),
+                    Err(e) => status.append(agreed_wait_end_status(e)),
+                }
+                result
+            };
+            return Box::new(fut.boxed().compat());
+        }
         let fut = async move {
             // LP-17: alloy `Provider::get_transaction_receipt` /
             // `get_block_number` replace `web3.eth().transaction_receipt`
@@ -167,13 +213,16 @@ impl MarketCoinOps for EthCoin {
             use alloy::providers::Provider;
 
             let provider = selfi.alloy_provider();
+            // Whether the last read of the wait failed, so that a timeout is not taken for "not confirmed".
+            let mut last_read_failed = false;
             loop {
                 if status.ms2deadline().unwrap() < 0 {
                     status.append(" Timed out.");
                     return ERR!(
-                        "Waited too long until {} for transaction {:?} confirmation ",
+                        "Waited too long until {} for transaction {:?} confirmation {}",
                         wait_until,
-                        tx
+                        tx,
+                        crate::swap_evidence::read_failed_suffix(last_read_failed)
                     );
                 }
 
@@ -184,19 +233,22 @@ impl MarketCoinOps for EthCoin {
                 {
                     Ok(r) => r,
                     Err(e) => {
+                        last_read_failed = true;
                         log!("Error " [e] " getting the " (selfi.ticker()) " transaction " [tx.tx_hash()] ", retrying in 15 seconds");
                         Timer::sleep(check_every as f64).await;
                         continue;
                     },
                 };
+                last_read_failed = false;
                 if let Some(receipt) = web3_receipt {
                     if !receipt.inner.status() {
                         status.append(" Failed.");
+                        // The marker tells a swap step that the transaction is mined and failed, apart from one
+                        // that is not confirmed yet.
                         return ERR!(
-                            "Tx receipt {:?} status of {} tx {:?} is failed",
-                            receipt,
-                            selfi.ticker(),
-                            tx.tx_hash()
+                            "{} ({} receipt status failed)",
+                            crate::swap_evidence::mined_and_failed(&format!("{:02x}", tx.tx_hash())),
+                            selfi.ticker()
                         );
                     }
 
@@ -205,6 +257,7 @@ impl MarketCoinOps for EthCoin {
                         let current_block = match assert_send_future(provider.get_block_number()).await {
                             Ok(b) => U256::from(b),
                             Err(e) => {
+                                last_read_failed = true;
                                 log!("Error " [e] " getting the " (selfi.ticker()) " block number retrying in 15 seconds");
                                 Timer::sleep(check_every as f64).await;
                                 continue;
@@ -230,12 +283,23 @@ impl MarketCoinOps for EthCoin {
         from_block: u64,
         swap_contract_address: &Option<BytesJson>,
     ) -> TransactionFut {
+        if self.is_tron_family() {
+            let (coin, payment_tx, swap_contract) = (self.clone(), tx_bytes.to_vec(), swap_contract_address.clone());
+            return Box::new(
+                async move {
+                    crate::eth::tron::swap::watch::wait_for_spend(&coin, &payment_tx, wait_until, &swap_contract)
+                        .await
+                        .map(TransactionEnum::from)
+                        .map_err(|e| TransactionErr::Plain(e.to_string()))
+                }
+                .boxed()
+                .compat(),
+            );
+        }
         let func_name = match self.coin_type {
             EthCoinType::Eth => "ethPayment",
             EthCoinType::Erc20 { .. } => "erc20Payment",
-            // V1 ETH-style HTLC swaps don't apply to TRON; activation gating
-            // prevents this code path from being reached. Real TRON swap
-            // wiring lands in P10.2.5.
+            // A TRON coin's spend watch is `tron::swap::watch::wait_for_spend`, taken above.
             EthCoinType::Tron | EthCoinType::Trc20 { .. } => {
                 return Box::new(futures01::future::err(TransactionErr::Plain(
                     "TRON V1 swap spend watchers are not supported".to_string(),
@@ -273,10 +337,25 @@ impl MarketCoinOps for EthCoin {
     }
 
     fn tx_enum_from_bytes(&self, bytes: &[u8]) -> Result<TransactionEnum, String> {
+        // A TRON coin's transaction is the signed protobuf transaction, not RLP (CRD ch.21 §21.6, §21.11C).
+        if self.is_tron_family() {
+            return Ok(try_s!(crate::eth::tron::swap::TronSwapTx::from_bytes(bytes)).into());
+        }
         Ok(try_s!(signed_eth_tx_from_bytes(bytes)).into())
     }
 
     fn current_block(&self) -> Box<dyn Future<Item = u64, Error = String> + Send> {
+        // A TRON coin asks the head block of the TRON node API (`getnowblock`), not an EVM node (CRD ch.21
+        // R21.10B.5).
+        if let Some(api) = self.tron_api.clone() {
+            let fut = async move {
+                api.get_now_block()
+                    .await
+                    .map(|block| block.block_header.raw_data.number)
+                    .map_err(|e| e.to_string())
+            };
+            return Box::new(fut.boxed().compat());
+        }
         // LP-17: alloy `Provider::get_block_number` returns `u64`
         // directly (no `U256 -> u64` conversion needed). Underlying
         // wire RPC method `eth_blockNumber` is unchanged.
@@ -308,5 +387,36 @@ impl MarketCoinOps for EthCoin {
         let coin = self.clone();
         let args = args.clone();
         Box::new(sign_raw_eth_tx_impl(coin, args).boxed().compat())
+    }
+}
+
+/// The status text that ends a confirmation wait under the agreed-reads policy with an error that is neither a
+/// confirmation nor a mined-and-failed transaction: an undetermined read is not a timeout.
+fn agreed_wait_end_status(err: &str) -> &'static str {
+    if crate::swap_evidence::is_undetermined(err) {
+        " Undetermined."
+    } else {
+        " Timed out."
+    }
+}
+
+#[cfg(test)]
+mod agreed_wait_status_tests {
+    use super::agreed_wait_end_status;
+
+    #[test]
+    fn undetermined_read_is_not_reported_as_timed_out() {
+        let undetermined = crate::swap_evidence::undetermined("the nodes do not agree", &[]);
+        assert_eq!(agreed_wait_end_status(&undetermined), " Undetermined.");
+        // The marker is found behind the position prefix that `ERR!` adds.
+        assert_eq!(
+            agreed_wait_end_status(&format!("file.rs:1] {undetermined}")),
+            " Undetermined."
+        );
+    }
+
+    #[test]
+    fn determined_timeout_is_reported_as_timed_out() {
+        assert_eq!(agreed_wait_end_status("Waited too long"), " Timed out.");
     }
 }

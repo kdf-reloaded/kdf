@@ -118,6 +118,30 @@ pub trait SwapOps {
         )
     }
 
+    /// Whether a payment of this swap is on chain after a payment send that ended with an error which kept the
+    /// signed transaction `failed_tx` ([`TransactionErr::get_tx`]): a broadcast no node confirmed, which a node may
+    /// still have taken (CRD ch.51, status note of 2026-11-28 after R29). The swap machine asks it instead of
+    /// ending the payment step at once.
+    ///
+    /// `None` says that this coin has no such read for `failed_tx`, which is the default: the payment step then
+    /// ends as it always did. A coin that has the read returns it, and the read answers in the shape of
+    /// [`SwapOps::check_if_my_payment_sent`]:
+    ///
+    /// - `Ok(Some(tx))`: a payment of this swap is on chain; `tx` is that payment, which may be `failed_tx` or an
+    ///   earlier payment of the same swap;
+    /// - `Ok(None)`: `failed_tx` did not pay and can pay no more;
+    /// - `Err`: the read cannot decide. The text carries the marker of [`crate::swap_evidence::undetermined`].
+    fn check_if_my_payment_sent_after_failed_send(
+        &self,
+        _failed_tx: &TransactionEnum,
+        _time_lock: u32,
+        _secret_hash: &[u8],
+        _search_from_block: u64,
+        _swap_contract_address: &Option<BytesJson>,
+    ) -> Option<Box<dyn Future<Item = Option<TransactionEnum>, Error = String> + Send>> {
+        None
+    }
+
     async fn search_for_swap_tx_spend_my(
         &self,
         time_lock: u32,
@@ -128,6 +152,24 @@ pub trait SwapOps {
         search_from_block: u64,
         swap_contract_address: &Option<BytesJson>,
     ) -> Result<Option<FoundSwapTxSpend>, String>;
+
+    /// CRD ch.51 R31a, status note of 2026-11-21: the spend or refund of the taker's own payment `tx`, looked
+    /// for once on every usable server of the coin's rank at the same time, for a coin that reads its chain
+    /// through Electrum servers. The first spend or refund a server finds is returned; `None` when none finds
+    /// one. The caller bounds the time the search takes.
+    ///
+    /// The default is `None`: a coin that is not an Electrum-backed UTXO coin has no other source than the
+    /// single search of [`SwapOps::search_for_swap_tx_spend_my`].
+    async fn search_for_swap_tx_spend_my_on_every_server(
+        &self,
+        _time_lock: u32,
+        _my_pub: &[u8],
+        _other_pub: &[u8],
+        _secret_hash: &[u8],
+        _tx: &[u8],
+    ) -> Option<FoundSwapTxSpend> {
+        None
+    }
 
     async fn search_for_swap_tx_spend_other(
         &self,
@@ -193,17 +235,24 @@ pub trait SwapOps {
 
     fn extract_secret(&self, secret_hash: &[u8], spend_tx: &[u8]) -> Result<Vec<u8>, String>;
 
+    /// The secret of `secret_hash` read from the transaction that spent the payment (CRD ch.51 §51.6E). The
+    /// answer is a value that passes the secret-hash rule, or an error.
+    ///
+    /// The default is [`SwapOps::extract_secret`] followed by that rule. A coin that needs its node to read
+    /// the secret overrides it.
+    async fn extract_secret_from_spend(&self, secret_hash: &[u8], spend_tx: &[u8]) -> Result<Vec<u8>, String> {
+        let secret = self.extract_secret(secret_hash, spend_tx)?;
+        crypto::secret_hash_algo::ensure_secret_matches_hash(secret, secret_hash)
+    }
+
     /// Whether the refund transaction can be sent now
     /// For example: there are no additional conditions for ETH, but for some UTXO coins we should wait for
     /// locktime < MTP
     fn can_refund_htlc(&self, locktime: u64) -> Box<dyn Future<Item = CanRefundHtlc, Error = String> + Send + '_> {
-        let now = now_ms() / 1000;
-        let result = if now > locktime {
-            CanRefundHtlc::CanRefundNow
-        } else {
-            CanRefundHtlc::HaveToWait(locktime - now + 1)
-        };
-        Box::new(futures01::future::ok(result))
+        Box::new(futures01::future::ok(wall_clock_refund_eligibility(
+            now_ms() / 1000,
+            locktime,
+        )))
     }
 
     /// CRD ch.39 R39.5.13. When the refund broadcast of this coin was rejected with `rejection` (the plain
@@ -228,6 +277,11 @@ pub trait SwapOps {
         &self,
         other_side_address: Option<&[u8]>,
     ) -> Result<Option<BytesJson>, MmError<NegotiateSwapContractAddrErr>>;
+
+    /// Whether `volume` can be a swap volume of this coin: a coin whose payment address derives from the amount in
+    /// its smallest units refuses a volume that is not a whole number of them (CRD ch.40 R40.6D.6). The default
+    /// accepts every volume. The order placement and the swap start of both sides ask it (CRD ch.40 §40.6D, S11d).
+    fn check_swap_volume_units(&self, _volume: &BigDecimal) -> Result<(), String> { Ok(()) }
 
     fn get_htlc_key_pair(&self) -> Option<KeyPair>;
 
@@ -653,6 +707,11 @@ pub trait TakerCoinSwapOpsV2: ParseCoinAssocTypes + CommonSwapOpsV2 + Send + Syn
 
     /// Extract the maker secret from the taker payment spend transaction.
     async fn extract_secret_v2(&self, secret_hash: &[u8], spend_tx: &Self::Tx) -> Result<[u8; 32], String>;
+
+    /// Whether `spend_tx`, a found spend of the taker payment, is by its structure the taker's own refund of that
+    /// payment (the refund path, which carries no secret). `true` only when the structure shows it; a family that
+    /// cannot tell the kind keeps the default `false`, which the maker's look treats as "undetermined".
+    fn is_taker_payment_refund_v2(&self, _spend_tx: &Self::Tx) -> bool { false }
 }
 /// NB: Implementations are expected to follow the pImpl idiom, providing cheap reference-counted cloning and garbage collection.
 #[async_trait]
@@ -677,6 +736,34 @@ pub trait MmCoin: SwapOps + WatcherOps + MarketCoinOps + fmt::Debug + Send + Syn
     /// without an Electrum client (CRD ch.38 R38.6.4o item 12). While it is `Some`, a new order with the coin, the start
     /// of a new swap with it and a withdrawal of it are refused with this text.
     fn chain_disagreement(&self) -> Option<String> { None }
+
+    /// How this coin's swap-evidence reads are judged (CRD ch.51 R100). The default is
+    /// [`SwapEvidencePolicy::NotAdopted`]: today's reads and no admission refusal. A family answers its policy
+    /// stored at activation once its entry in [`crate::swap_evidence::R100_ADOPTED`] is `Adopted`.
+    fn swap_evidence_policy(&self) -> SwapEvidencePolicy { SwapEvidencePolicy::NotAdopted }
+
+    /// The refusal text of an order or a swap start with this coin, `None` when the coin may trade (R100 item 4).
+    fn swap_evidence_refusal(&self) -> Option<String> {
+        match self.swap_evidence_policy() {
+            SwapEvidencePolicy::Insufficient { .. } => Some(crate::swap_evidence::insufficient_refusal(self.ticker())),
+            _ => None,
+        }
+    }
+
+    /// Whether this coin's swap-evidence reads can be agreed right now, so that a swap with it may start
+    /// (maintainer decision of 2026-11-25/26 under CRD ch.51 R100; see [`crate::swap_evidence::evidence_ready`]).
+    /// The default, for a family that has not adopted R100 or whose swaps are off, is ready.
+    ///
+    /// # Errors
+    ///
+    /// The text `"{ticker}: swap evidence not available ({kind})"`, which names the coin and the kind only.
+    async fn swap_evidence_ready(&self) -> Result<(), String> { Ok(()) }
+
+    /// [`MmCoin::swap_evidence_ready`] for the maker's keep-alive pause: a host whose probe series has failed
+    /// attempts but still has retries pending counts as answering, so the orders of the coin pause only after the
+    /// last failed attempt. The swap-start refusals keep [`MmCoin::swap_evidence_ready`]. The default is the strict
+    /// check, for a family without such retries.
+    async fn swap_evidence_ready_for_pause(&self) -> Result<(), String> { self.swap_evidence_ready().await }
 
     fn get_raw_transaction(&self, req: RawTransactionRequest) -> RawTransactionFut;
 
@@ -842,5 +929,15 @@ impl<T: RpcTransportEventHandler> RpcTransportEventHandler for Vec<T> {
             try_s!(handler.on_connected(address.clone()))
         }
         Ok(())
+    }
+}
+
+/// The wall-clock refund rule (CRD ch.51 §51.6E R88 item 1): refundable once `now` is strictly past the lock
+/// time, otherwise a wait of the difference plus one second, uncapped.
+pub(crate) fn wall_clock_refund_eligibility(now: u64, locktime: u64) -> CanRefundHtlc {
+    if now > locktime {
+        CanRefundHtlc::CanRefundNow
+    } else {
+        CanRefundHtlc::HaveToWait(locktime - now + 1)
     }
 }

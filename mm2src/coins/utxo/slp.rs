@@ -4,7 +4,7 @@
 //! More info about the protocol and implementation guides can be found at https://slp.dev/
 
 use crate::utxo::bch::BchCoin;
-use crate::utxo::bchd_grpc::{check_slp_transaction, validate_slp_utxos, ValidateSlpUtxosErr};
+use crate::utxo::bchd_grpc::{check_slp_transaction, validate_slp_utxos, validate_slp_utxos_under, ValidateSlpUtxosErr};
 use crate::utxo::rpc_clients::{UnspentInfo, UtxoRpcClientEnum, UtxoRpcError, UtxoRpcResult};
 use crate::utxo::utxo_common::{self, big_decimal_from_sat_unsigned, payment_script, UtxoTxBuilder};
 use crate::utxo::{generate_and_send_tx, sat_from_big_decimal, ActualTxFee, AdditionalTxData, BroadcastTxErr,
@@ -61,6 +61,9 @@ const SLP_GENESIS: &str = "GENESIS";
 #[path = "slp/slp_swap_ops.rs"] mod slp_swap_ops;
 
 #[path = "slp/slp_coin_ops.rs"] mod slp_coin_ops;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "slp/slp_swap_evidence_tests.rs"]
+mod slp_swap_evidence_tests;
 
 #[derive(Debug)]
 pub struct SlpTokenConf {
@@ -688,6 +691,7 @@ impl MarketCoinOps for SlpToken {
             SLP_SWAP_VOUT,
             from_block,
             wait_until,
+            &self.swap_evidence_policy(),
         )
     }
 
@@ -762,7 +766,7 @@ pub fn slp_addr_from_pubkey_str(pubkey: &str, prefix: &str) -> Result<String, Mm
 mod slp_tests {
     use super::*;
     use crate::utxo::GetUtxoListOps;
-    use crate::{utxo::bch::tbch_coin_for_test, TransactionErr};
+    use crate::{utxo::bch::tbch_coin_for_test, CanRefundHtlc, TransactionErr};
     use common::{block_on, HttpStatusCode};
     use std::mem::discriminant;
 
@@ -1075,6 +1079,7 @@ mod slp_tests {
             lock_time,
             now_ms() / 1000 + 60,
             1,
+            crate::swap_evidence::SwapEvidencePolicy::NotAdopted,
         )
         .wait()
         .unwrap();
@@ -1224,6 +1229,10 @@ mod slp_tests {
         });
 
         let req = WithdrawRequest {
+            memo: None,
+            expiration_seconds: None,
+            fee_method: None,
+            gasless: None,
             amount: big_decimal_from_sat_unsigned(slp_total, fusd.decimals()),
             from,
             to: FEE_TEST_RECIPIENT.to_string(),

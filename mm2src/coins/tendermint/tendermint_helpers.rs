@@ -8,7 +8,7 @@ use crate::node_url::{host_only, scrub_urls_in_text};
 use crate::utxo::sat_from_big_decimal;
 use crate::utxo::utxo_common::{big_decimal_from_sat, big_decimal_from_sat_unsigned};
 use crate::{CoinBalance, CosmosGasPriceOption, HistorySyncState, MarketCoinOps, TransactionDetails, TransactionEnum,
-            TransactionErr, WithdrawFee};
+            TransactionErr, UnsignedSignDoc, UnsignedTransaction, WithdrawFee};
 use async_trait::async_trait;
 use bigdecimal::BigDecimal;
 use common::executor::Timer;
@@ -16,7 +16,7 @@ use common::log::{debug, warn};
 use common::now_ms;
 use cosmrs::crypto::secp256k1::SigningKey;
 use cosmrs::proto::cosmos::auth::v1beta1::{BaseAccount, QueryAccountRequest, QueryAccountResponse};
-use cosmrs::proto::cosmos::bank::v1beta1::{QueryBalanceRequest, QueryBalanceResponse};
+use cosmrs::proto::cosmos::bank::v1beta1::{MsgSend as MsgSendProto, QueryBalanceRequest, QueryBalanceResponse};
 use cosmrs::proto::cosmos::base::tendermint::v1beta1::{GetLatestBlockRequest, GetLatestBlockResponse};
 use cosmrs::proto::cosmos::tx::v1beta1::{GetTxRequest, GetTxResponse, SimulateRequest, SimulateResponse, Tx, TxRaw};
 use cosmrs::proto::prost::Message;
@@ -28,10 +28,15 @@ use futures::FutureExt;
 use kdf_crypto::sha256;
 use mm2_core::mm_ctx::MmArc;
 use mm2_err_handle::prelude::*;
+use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::str::FromStr;
 use std::time::Duration;
+
+/// Results per page and the page cap of the claim search (CRD ch.18 R18.11.16).
+const CLAIM_SEARCH_PER_PAGE: u8 = 100;
+const CLAIM_SEARCH_MAX_PAGES: u32 = 10;
 
 // ————————————————————————————————————————————————————————————————
 // TendermintCommons trait
@@ -154,6 +159,16 @@ impl TendermintCoin {
             SwapGasFeePolicy::Medium => CosmosGasPriceOption::Average,
             SwapGasFeePolicy::High => CosmosGasPriceOption::High,
         }
+    }
+
+    /// The swap-evidence policy fixed at activation (CRD ch.51 R100).
+    pub fn stored_swap_evidence_policy(&self) -> crate::SwapEvidencePolicy {
+        self.swap_evidence.lock().unwrap().clone()
+    }
+
+    /// Stores the swap-evidence policy computed at activation (CRD ch.51 R100).
+    pub fn set_swap_evidence_policy(&self, policy: crate::SwapEvidencePolicy) {
+        *self.swap_evidence.lock().unwrap() = policy;
     }
 
     /// Reads the per-coin swap fee policy (CRD ch.35 R35.6.8); `Legacy` until set.
@@ -282,6 +297,9 @@ impl TendermintCoin {
             denom,
         });
     }
+
+    /// Forgets the token recorded by [`Self::add_activated_token_info`]; a ticker that is not recorded is ignored.
+    pub fn remove_activated_token_info(&self, ticker: &str) { self.tokens_info.lock().remove(ticker); }
 
     /// Whether activation should report balances in its result (the
     /// `get_balances` activation flag captured at coin creation).
@@ -418,6 +436,84 @@ impl TendermintCoin {
         sign_doc.sign(&signkey)
     }
 
+    /// The refusal of a coin that holds no signing key (a watch-only coin, a hardware policy), for the swap paths
+    /// that sign and broadcast with the node's key: they ask it first, before any node is contacted (CRD ch.36
+    /// R36.14.17).
+    pub(super) fn signing_refusal(&self) -> Option<TransactionErr> {
+        self.activation_policy
+            .activated_key_or_err()
+            .err()
+            .map(|e| TransactionErr::Plain(e.get_inner().to_string()))
+    }
+
+    /// The unsigned document of a watch-only coin for one message (CRD ch.36 R36.14.17, R36.14.30, R36.14.31): the
+    /// direct sign document (body with `timeout_height`, auth info, chain id, account number) without the Ledger flag,
+    /// the Amino sign document of a bank send (an object, without a timeout height) and the type URL of its message
+    /// with it. Nothing is signed or broadcast. With the Ledger flag every message
+    /// other than the bank send fails (R36.14.18 item 3).
+    ///
+    /// # Errors
+    ///
+    /// [`UnsignedTxError::NotWatchOnly`] for a coin with a private key policy.
+    pub(super) async fn build_unsigned_transaction(
+        &self,
+        msg: Any,
+        fee: Fee,
+        timeout_height: u64,
+        memo: &str,
+    ) -> Result<UnsignedTransaction, UnsignedTxError> {
+        let is_ledger = self
+            .activation_policy
+            .watch_only_ledger_flag()
+            .ok_or(UnsignedTxError::NotWatchOnly)?;
+        let public_key = cosmrs::crypto::PublicKey::from(
+            self.activation_policy
+                .public_key()
+                .map_err(|e| UnsignedTxError::Encode(e.to_string()))?,
+        );
+        let chain_id = self.protocol_info.chain_id.as_ref().to_string();
+
+        // The Amino form is checked before the account is queried, so a message without one fails at once.
+        let amino_msg = if is_ledger {
+            Some(amino_bank_send_json(&msg)?)
+        } else {
+            None
+        };
+
+        let account_info = self
+            .account_info(&self.account_id)
+            .await
+            .map_err(|e| UnsignedTxError::Rpc(e.to_string()))?;
+
+        if let Some(amino_msg) = amino_msg {
+            let doc = amino_sign_doc(
+                &chain_id,
+                account_info.account_number,
+                account_info.sequence,
+                &fee,
+                memo,
+                vec![amino_msg],
+            );
+            return Ok(UnsignedTransaction::Amino {
+                legacy_amino_json: doc,
+                original_tx_type_url: msg.type_url,
+            });
+        }
+
+        let body = tx::Body::new(vec![msg], memo, timeout_height as u32);
+        let auth_info = SignerInfo::single_direct(Some(public_key), account_info.sequence).auth_info(fee);
+        Ok(UnsignedTransaction::SignDoc {
+            sign_doc: UnsignedSignDoc {
+                body_bytes: body.into_bytes().map_err(|e| UnsignedTxError::Encode(e.to_string()))?,
+                auth_info_bytes: auth_info
+                    .into_bytes()
+                    .map_err(|e| UnsignedTxError::Encode(e.to_string()))?,
+                chain_id,
+                account_number: account_info.account_number,
+            },
+        })
+    }
+
     // ————————————————————————————————————————————————————————————
     // Fee calculation
     // ————————————————————————————————————————————————————————————
@@ -432,6 +528,13 @@ impl TendermintCoin {
         let activated_priv_key = if let Ok(key) = self.activation_policy.activated_key_or_err() {
             key
         } else {
+            // A request signed by a WalletConnect wallet is priced from the node's gas simulation (CRD ch.36
+            // R36.14.15, as-built note of 2026-11-17). Swap and trade-fee pricing, and the unsigned results of a
+            // watch-only coin (R36.14.8), keep the fixed figures below.
+            if matches!(intent, FeeIntent::Request { .. }) && self.activation_policy.wallet_connect_session().is_some()
+            {
+                return self.wc_request_fee(&msg, timeout_height, memo, intent).await;
+            }
             let (gas_price, gas_limit) = self.selected_gas_price_and_limit(intent);
             let amount = ((GAS_WANTED_BASE_VALUE * 1.5) * gas_price).ceil();
             let fee_amount = Coin {
@@ -588,6 +691,11 @@ impl TendermintCoin {
         timeout_height: u64,
         memo: &str,
     ) -> Result<(String, Raw), TransactionErr> {
+        // A coin without a signing key (a watch-only coin, a hardware policy) refuses before any node is asked
+        // (CRD ch.36 R36.14.17).
+        if let Err(e) = self.activation_policy.activated_key_or_err() {
+            return Err(TransactionErr::Plain(e.get_inner().to_string()));
+        }
         let mut account_info = try_tx_s!(self.account_info(&self.account_id).await);
 
         loop {
@@ -717,6 +825,76 @@ impl TendermintCoin {
         Ok(QueryHtlcResponse::decode(htlc_type, response.value.as_slice())?)
     }
 
+    /// Finds the oldest successful claim of the HTLC `htlc_id` (CRD ch.18 R18.11.16 and R18.11.19, ch.51 R91).
+    ///
+    /// The transactions are searched by the event `claim_htlc.id='<id>'`, oldest first, `CLAIM_SEARCH_PER_PAGE` results
+    /// asked per page. The results are read until they are exhausted (an empty page, or as many received as
+    /// `total_count`, whatever page size the node serves) or `CLAIM_SEARCH_MAX_PAGES` pages are read (a `warn!` naming
+    /// the HTLC id is logged when the cap is hit with results left). A result is the claim only when its result code is
+    /// 0 and one of its messages (every message is examined, not only the first) has the claim type URL of this coin's
+    /// dialect, decodes as a claim message and carries the id of this HTLC. The type URL is checked before the value is
+    /// decoded, because the protobuf decoding of another message's value can succeed loosely. The id is the upper-case
+    /// hex of the HTLC id; it is compared without regard to the letter case. A result that does not pass is skipped,
+    /// never taken as the claim. The secret is not read here.
+    pub(super) async fn find_claim_of_htlc(
+        &self,
+        htlc_id: &str,
+    ) -> MmResult<Option<cosmrs::Tx>, TendermintCoinRpcError> {
+        use super::htlc::ClaimHtlcProto;
+
+        let htlc_type = HtlcType::from_str(&self.protocol_info.account_prefix).map_err(|_| {
+            TendermintCoinRpcError::UnexpectedAccountType {
+                prefix: self.protocol_info.account_prefix.clone(),
+            }
+        })?;
+        let claim_type_url = htlc_type.claim_msg_type_url();
+        let query = format!("claim_htlc.id='{htlc_id}'");
+        let rpc_client = self.rpc_client().await?;
+
+        let mut received: u64 = 0;
+        for page in 1..=CLAIM_SEARCH_MAX_PAGES {
+            let response = rpc_client
+                .perform(TxSearchRequest {
+                    query: query.clone(),
+                    order_by: TendermintResultOrder::Ascending.into(),
+                    page,
+                    per_page: CLAIM_SEARCH_PER_PAGE,
+                    prove: false,
+                })
+                .await
+                .map_to_mm(TendermintCoinRpcError::from)?;
+
+            for raw_tx in &response.txs {
+                if raw_tx.tx_result.code != cosmrs::tendermint::abci::Code::Ok {
+                    continue;
+                }
+                let tx = match cosmrs::Tx::from_bytes(&raw_tx.tx) {
+                    Ok(tx) => tx,
+                    Err(_) => continue,
+                };
+                let is_claim = tx.body.messages.iter().any(|message| {
+                    message.type_url == claim_type_url
+                        && ClaimHtlcProto::decode(htlc_type, message.value.as_slice())
+                            .ok()
+                            .and_then(|proto| ClaimHtlcMsg::try_from(proto).ok())
+                            .map_or(false, |claim| claim.id().eq_ignore_ascii_case(htlc_id))
+                });
+                if is_claim {
+                    return Ok(Some(tx));
+                }
+            }
+
+            // Count what was received, not what was asked: a node may serve fewer results per page.
+            received += response.txs.len() as u64;
+            if response.txs.is_empty() || received >= u64::from(response.total_count) {
+                return Ok(None);
+            }
+        }
+
+        warn!("Claim search of the HTLC {htlc_id} stopped after {CLAIM_SEARCH_MAX_PAGES} pages with results left");
+        Ok(None)
+    }
+
     // ————————————————————————————————————————————————————————————
     // Search for swap tx spend (used by SwapOps)
     // ————————————————————————————————————————————————————————————
@@ -755,27 +933,10 @@ impl TendermintCoin {
         match htlc_state {
             HTLC_STATE_OPEN => Ok(None),
             HTLC_STATE_COMPLETED => {
-                let query = format!("claim_htlc.id='{htlc_id}'");
-                let request = TxSearchRequest {
-                    query,
-                    order_by: TendermintResultOrder::Ascending.into(),
-                    page: 1,
-                    per_page: 1,
-                    prove: false,
-                };
-
-                let response = self
-                    .rpc_client()
-                    .await
-                    .map_mm_err()?
-                    .perform(request)
-                    .await
-                    .map_to_mm(TendermintCoinRpcError::from)
-                    .map_mm_err()?;
-
-                match response.txs.first() {
-                    Some(raw_tx) => {
-                        let tx = cosmrs::Tx::from_bytes(&raw_tx.tx)?;
+                // CRD ch.18 R18.11.16 / ch.51 R91: the spend is the successful claim of this HTLC, not any
+                // transaction the search returns.
+                match self.find_claim_of_htlc(&htlc_id).await.map_mm_err()? {
+                    Some(tx) => {
                         let tx = TransactionEnum::CosmosTransaction(CosmosTransaction {
                             data: TxRaw {
                                 body_bytes: tx.body.into_bytes()?,
@@ -794,4 +955,51 @@ impl TendermintCoin {
             unexpected_state => MmError::err(SearchForSwapTxSpendErr::UnexpectedHtlcState(unexpected_state)),
         }
     }
+}
+
+/// The Amino sign document (`StdSignDoc`) of CRD ch.36 R36.14.31 items 1 and 3, the one document both Amino
+/// producers use: the unsigned result of a watch-only coin and the `cosmos_signAmino` request of a WalletConnect
+/// coin. A JSON object with the members `account_number`, `chain_id`, `fee` (`amount`: one coin object, also when
+/// the amount is zero, and `gas`), `memo` (also when empty), `msgs` and `sequence`; every number is a decimal string
+/// and there is no `timeout_height` (item 4: the transaction built from the document has none).
+pub(super) fn amino_sign_doc(
+    chain_id: &str,
+    account_number: u64,
+    sequence: u64,
+    fee: &Fee,
+    memo: &str,
+    msgs: Vec<serde_json::Value>,
+) -> serde_json::Value {
+    let fee_amount: Vec<_> = fee
+        .amount
+        .iter()
+        .map(|c| json!({ "amount": c.amount.to_string(), "denom": c.denom.to_string() }))
+        .collect();
+    json!({
+        "account_number": account_number.to_string(),
+        "chain_id": chain_id,
+        "fee": { "amount": fee_amount, "gas": fee.gas_limit.to_string() },
+        "memo": memo,
+        "msgs": msgs,
+        "sequence": sequence.to_string(),
+    })
+}
+
+/// The Amino JSON of a bank send message (`cosmos-sdk/MsgSend`); any other message has no Amino form here
+/// (CRD ch.36 R36.14.18 item 3).
+pub(super) fn amino_bank_send_json(msg: &Any) -> Result<serde_json::Value, UnsignedTxError> {
+    const MSG_SEND_TYPE_URL: &str = "/cosmos.bank.v1beta1.MsgSend";
+    if msg.type_url != MSG_SEND_TYPE_URL {
+        return Err(UnsignedTxError::AminoUnsupported(msg.type_url.clone()));
+    }
+    let send = MsgSendProto::decode(msg.value.as_slice()).map_err(|e| UnsignedTxError::Encode(e.to_string()))?;
+    let amount: Vec<_> = send
+        .amount
+        .iter()
+        .map(|c| json!({ "amount": c.amount, "denom": c.denom }))
+        .collect();
+    Ok(json!({
+        "type": "cosmos-sdk/MsgSend",
+        "value": { "amount": amount, "from_address": send.from_address, "to_address": send.to_address },
+    }))
 }
