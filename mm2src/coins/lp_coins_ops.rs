@@ -44,11 +44,25 @@ pub const TENDERMINT_SWAPS_AVAILABLE: bool = false;
 /// start a new trade refuse the coin with the usual wallet-only error, and an order or request that already exists
 /// is not matched. An order with a TRON coin that was saved earlier is kept at startup but never announced or
 /// matched (CRD ch.60 R60.6.5), and an unfinished saved swap that names a TRON coin is not resumed at startup (its
-/// record is kept). The read-only views
-/// (`orderbook`, `best_orders`, `trade_preimage`) look at the coins-config `wallet_only` flag alone and are not
-/// changed by this switch, and neither are `max_taker_vol`, `max_maker_vol` and the legacy `get_trade_fee`, which
-/// do not ask whether a coin is wallet-only. Set it to `true` only together with a TRON swap implementation.
+/// record is kept). The order-book views (`orderbook`, `best_orders`) look at the coins-config `wallet_only` flag
+/// alone and are not changed by this switch. The methods that ask a swap fee figure (`trade_preimage`,
+/// `max_taker_vol`, `max_maker_vol` and the legacy `get_trade_fee`) refuse a TRON coin with the wallet-only answer
+/// while it is `false` ([`is_tron_ticker_without_swaps`]), and the mmrpc 2.0 activation of a TRON platform then
+/// requires no swap contract and binds none (CRD ch.21, the status notes of 2026-11-29). Set it to `true` only
+/// together with a TRON swap implementation.
 pub const TRON_SWAPS_AVAILABLE: bool = false;
+
+/// Whether `ticker` is a TRON coin that cannot trade because Reloaded has no TRON swap: its coins-config protocol
+/// is `TRX` or `TRC20` and [`TRON_SWAPS_AVAILABLE`] is `false` (CRD ch.21 R-D1, R21.B3). The coins configuration
+/// decides, so the coin does not have to be active. The methods that ask a swap fee figure refuse such a coin with
+/// the wallet-only answer, before any figure is asked from the coin.
+pub fn is_tron_ticker_without_swaps(ctx: &MmArc, ticker: &str) -> bool {
+    !TRON_SWAPS_AVAILABLE
+        && matches!(
+            coin_conf(ctx, ticker)["protocol"]["type"].as_str(),
+            Some("TRX" | "TRC20")
+        )
+}
 
 /// Adds a new currency into the list of currencies configured.
 ///
@@ -773,6 +787,11 @@ pub async fn get_trade_fee(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>, S
         Ok(None) => return ERR!("No such coin: {}", ticker),
         Err(err) => return ERR!("!lp_coinfind({}): {}", ticker, err),
     };
+    // A TRON coin has no swap while `TRON_SWAPS_AVAILABLE` is `false`, so it has no trade fee to report (CRD ch.21
+    // R21.10B.9, status note of 2026-11-29).
+    if is_tron_ticker_without_swaps(&ctx, &ticker) {
+        return ERR!("Coin {} is wallet only", ticker);
+    }
     let fee_info = try_s!(coin.get_trade_fee().compat().await);
     let res = try_s!(json::to_vec(&json!({
         "result": {

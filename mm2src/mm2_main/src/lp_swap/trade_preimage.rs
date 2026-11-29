@@ -3,8 +3,8 @@ use super::{maker_swap_trade_preimage, taker_swap_trade_preimage, MakerTradePrei
 use crate::mm2::lp_ordermatch::{MakerOrderBuildError, SpendSafetyError, SwapKeyMismatch, TakerAction,
                                 TakerOrderBuildError};
 use coins::request_fee_scope::with_request_fee_scope;
-use coins::{is_wallet_only_ticker, lp_coinfind_or_err, BalanceError, CoinFindError, FeeCapBelowBaseFee, TradeFee,
-            TradePreimageError};
+use coins::{is_tron_ticker_without_swaps, is_wallet_only_ticker, lp_coinfind_or_err, BalanceError, CoinFindError,
+            FeeCapBelowBaseFee, TradeFee, TradePreimageError};
 use common::mm_number::{BigDecimal, MmNumber};
 use common::HttpStatusCode;
 use derive_more::Display;
@@ -31,10 +31,12 @@ async fn trade_preimage_rpc_impl(
     ctx: MmArc,
     req: TradePreimageRequest,
 ) -> TradePreimageRpcResult<TradePreimageResponse> {
-    if is_wallet_only_ticker(&ctx, &req.base) {
+    // A coin whose coins-config entry says `wallet_only`, and a TRON coin while TRON swaps are off, whatever its
+    // entry says (CRD ch.21 R21.10B.9, status note of 2026-11-29): refused before the coins are looked up.
+    if is_wallet_only_ticker(&ctx, &req.base) || is_tron_ticker_without_swaps(&ctx, &req.base) {
         return MmError::err(TradePreimageRpcError::CoinIsWalletOnly { coin: req.base });
     }
-    if is_wallet_only_ticker(&ctx, &req.rel) {
+    if is_wallet_only_ticker(&ctx, &req.rel) || is_tron_ticker_without_swaps(&ctx, &req.rel) {
         return MmError::err(TradePreimageRpcError::CoinIsWalletOnly { coin: req.rel });
     }
 

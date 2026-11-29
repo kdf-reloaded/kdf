@@ -1,5 +1,5 @@
 use coins::request_fee_scope::with_request_fee_scope;
-use coins::{lp_coinfind_or_err, CoinFindError, FeeCapBelowBaseFee};
+use coins::{is_tron_ticker_without_swaps, lp_coinfind_or_err, CoinFindError, FeeCapBelowBaseFee};
 use common::mm_number::MmNumberMultiRepr;
 use common::HttpStatusCode;
 use derive_more::Display;
@@ -67,6 +67,10 @@ pub enum MaxMakerVolRpcError {
     },
     #[display(fmt = "No such coin: {}", coin)]
     NoSuchCoin { coin: String },
+    /// The coin cannot trade, so it has no maker volume: a TRON coin while `coins::TRON_SWAPS_AVAILABLE` is `false`
+    /// (CRD ch.21 R21.10B.9, status note of 2026-11-29).
+    #[display(fmt = "Coin {} is wallet only", coin)]
+    CoinIsWalletOnly { coin: String },
     #[display(fmt = "Transport error: {}", _0)]
     Transport(String),
     /// An EVM node rejected an estimation or a transaction for a fee cap below the block base fee (CRD ch.56 R5).
@@ -82,7 +86,8 @@ impl HttpStatusCode for MaxMakerVolRpcError {
             MaxMakerVolRpcError::NoSuchCoin { .. } => StatusCode::NOT_FOUND,
             MaxMakerVolRpcError::NotSufficientBalance { .. }
             | MaxMakerVolRpcError::NotSufficientBaseCoinBalance { .. }
-            | MaxMakerVolRpcError::VolumeTooLow { .. } => StatusCode::BAD_REQUEST,
+            | MaxMakerVolRpcError::VolumeTooLow { .. }
+            | MaxMakerVolRpcError::CoinIsWalletOnly { .. } => StatusCode::BAD_REQUEST,
             // Like `Transport`: a node's verdict on a fee the daemon chose, not a fault of the request.
             MaxMakerVolRpcError::Transport(_)
             | MaxMakerVolRpcError::FeeCapBelowBaseFee(_)
@@ -153,6 +158,10 @@ async fn max_maker_vol_impl(
     req: MaxMakerVolRequest,
 ) -> Result<MaxMakerVolResponse, MmError<MaxMakerVolRpcError>> {
     let coin = lp_coinfind_or_err(&ctx, &req.coin).await.mm_err(Into::into)?;
+    // Refused before the balance and the fee figure are asked from the coin.
+    if is_tron_ticker_without_swaps(&ctx, &req.coin) {
+        return MmError::err(MaxMakerVolRpcError::CoinIsWalletOnly { coin: req.coin });
+    }
     let CoinVolumeInfo {
         volume,
         balance,
