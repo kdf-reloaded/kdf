@@ -492,6 +492,8 @@ struct ContractHistoryState {
 pub(crate) enum ProbeFailure {
     /// The server answered with a JSON-RPC error.
     ErrorAnswer,
+    /// Every try of the series was answered with a JSON-RPC error.
+    EveryErrorAnswer,
     /// The bound of the try ran out.
     NoAnswerInTime,
     /// The connection failed (a transport error).
@@ -505,6 +507,7 @@ impl ProbeFailure {
     pub(crate) const fn phrase(self) -> &'static str {
         match self {
             ProbeFailure::ErrorAnswer => "answered with an error",
+            ProbeFailure::EveryErrorAnswer => "answered every request with an error",
             ProbeFailure::NoAnswerInTime => "no answer in time",
             ProbeFailure::ConnectionFailed => "connection failed",
             ProbeFailure::Unreadable => "answer could not be read",
@@ -1315,7 +1318,7 @@ impl PoolShared {
                     state.contract_history.last_probe_refused = false;
                 },
                 ProbeEnd::Refused => {
-                    state.contract_history.last_probe_failure = Some(ProbeFailure::ErrorAnswer);
+                    state.contract_history.last_probe_failure = Some(ProbeFailure::EveryErrorAnswer);
                     state.contract_history.last_probe_refused = true;
                 },
             }

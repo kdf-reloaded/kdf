@@ -5045,11 +5045,13 @@ token's swap paths were read only for the set of methods they send
 > start the probe as before. (b) *Kind of a failure.* The record of a failed
 > server keeps the kind of the last request of its series: answered with an
 > error, no answer in time, connection failed, or an answer that could not be
-> read. The refusal text and the log line show that kind after each failed
-> host, and the log line is logged again when a kind changes. No text of a
-> server's answer is shown. (c) *Refusal text.* The refusal of a token over
-> two or more hosts no longer says that the check repeats within a minute; it
-> says when a failed host is asked again. Item 5 is unchanged.
+> read. A series in which every request was answered with an error has a kind
+> of its own, since only such a server waits one hour. The refusal text and
+> the log line show the kind after each failed host, and the log line is
+> logged again when a kind changes. No text of a server's answer is shown.
+> (c) *Refusal text.* The refusal of a token over two or more hosts no longer
+> says that the check repeats within a minute; it says when a failed host is
+> asked again. Item 5 is unchanged.
 
 ### 38.6.5 UTXO balance event streaming
 R38.6.5 For Electrum-backed UTXO coins the project shall emit balance-change
