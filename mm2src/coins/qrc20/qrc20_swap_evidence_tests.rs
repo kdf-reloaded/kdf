@@ -969,9 +969,9 @@ fn one_capable_host_refuses_with_the_text_naming_the_hosts() {
             refusal,
             format!(
                 "QRC20: fewer than two Electrum hosts of QTUM have served blockchain.contract.event.get_history in \
-                 this session (served: {}; failed: {} (answered with an error); not yet asked: none); a failed host \
-                 is asked again in about a minute, one that answered with an error in about an hour; QRC20 swaps \
-                 need two such hosts: add one to the server list or set swap_evidence_node",
+                 this session (served: {}; failed: {} (answered every request with an error); not yet asked: none); a failed host \
+                 is asked again in about a minute, one that answered every request with an error in about an hour; QRC20 \
+                 swaps need two such hosts: add one to the server list or set swap_evidence_node",
                 hosts.name(0),
                 hosts.name(1)
             )
@@ -1033,9 +1033,9 @@ fn the_refusal_names_served_failed_and_not_yet_asked_hosts() {
             refusal,
             format!(
                 "QRC20: fewer than two Electrum hosts of QTUM have served blockchain.contract.event.get_history in \
-                 this session (served: {}; failed: {} (answered with an error); not yet asked: {}); a failed host \
-                 is asked again in about a minute, one that answered with an error in about an hour; QRC20 swaps \
-                 need two such hosts: add one to the server list or set swap_evidence_node",
+                 this session (served: {}; failed: {} (answered every request with an error); not yet asked: {}); a failed host \
+                 is asked again in about a minute, one that answered every request with an error in about an hour; QRC20 \
+                 swaps need two such hosts: add one to the server list or set swap_evidence_node",
                 hosts.name(0),
                 hosts.name(1),
                 hosts.name(2)
@@ -1316,7 +1316,7 @@ fn a_trusted_host_that_answers_the_event_history_with_an_error_is_refused() {
             refusal,
             format!(
                 "QRC20: the trusted Electrum server {} of QTUM did not serve blockchain.contract.event.get_history at \
-                 the last check (answered with an error); QRC20 swaps need the server named by swap_evidence_node to serve \
+                 the last check (answered every request with an error); QRC20 swaps need the server named by swap_evidence_node to serve \
                  blockchain.contract.event.get_history: add a server that serves it to the server list, or name one \
                  of the list that does",
                 hosts.name(0)
@@ -1734,8 +1734,8 @@ fn a_failed_series_shows_the_kind_of_its_last_try() {
         failed_second_host(
             "QRCK1",
             |hosts| hosts.b().set_error(GET_HISTORY, "unknown method"),
-            ProbeFailure::ErrorAnswer,
-            "answered with an error",
+            ProbeFailure::EveryErrorAnswer,
+            "answered every request with an error",
         )
         .await;
         failed_second_host(
@@ -1775,7 +1775,7 @@ fn a_host_that_is_down_shows_connection_failed() {
 }
 
 /// A series of error answers and then a timeout shows "no answer in time" and keeps the short gap; three error
-/// answers keep the long gap and show "answered with an error".
+/// answers keep the long gap and show "answered every request with an error".
 #[test]
 fn the_kind_comes_from_the_last_try_and_the_gap_from_all_of_them() {
     block_on(async {
@@ -1797,6 +1797,30 @@ fn the_kind_comes_from_the_last_try_and_the_gap_from_all_of_them() {
     });
 }
 
+/// A timeout and then an error answer on the last try shows "answered with an error" and keeps the short gap.
+#[test]
+fn a_timeout_and_then_an_error_answer_shows_the_error_kind_and_keeps_the_short_gap() {
+    block_on(async {
+        let (hosts, _ctx, coin, _series) = probed_second_host(2, 0.2, 0.3, NO_ANSWER).await;
+        let client = client_of(&coin);
+        wait_for("the first try", || hosts.b().requests(GET_HISTORY) >= 1).await;
+        // The first try ends without an answer at 0.2 s; the second starts at 0.5 s and gets an error answer.
+        Timer::sleep(0.3).await;
+        hosts.b().set_reply_delay(GET_HISTORY, std::time::Duration::ZERO);
+        hosts.b().set_error(GET_HISTORY, "unknown method");
+        wait_for("the failed list", || client.contract_history_servers().1.len() == 1).await;
+        assert_eq!(client.contract_history_servers().1, vec![(
+            hosts.name(1),
+            ProbeFailure::ErrorAnswer
+        )]);
+        assert_eq!(
+            client.claim_contract_history_probes(0., 3600., Some(&hosts.name(1))),
+            vec![hosts.name(1)]
+        );
+        client.end_contract_history_probe(&hosts.name(1), ProbeEnd::Unmarked);
+    });
+}
+
 #[test]
 fn three_error_answers_show_the_error_kind_and_keep_the_long_gap() {
     block_on(async {
@@ -1806,7 +1830,7 @@ fn three_error_answers_show_the_error_kind_and_keep_the_long_gap() {
         wait_for("the failed list", || client.contract_history_servers().1.len() == 1).await;
         assert_eq!(client.contract_history_servers().1, vec![(
             hosts.name(1),
-            ProbeFailure::ErrorAnswer
+            ProbeFailure::EveryErrorAnswer
         )]);
         assert!(client
             .claim_contract_history_probes(0., 3600., Some(&hosts.name(1)))

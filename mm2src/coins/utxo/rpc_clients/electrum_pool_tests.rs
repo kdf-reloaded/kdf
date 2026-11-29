@@ -1946,7 +1946,7 @@ fn the_kind_of_a_failed_probe_is_recorded_replaced_and_cleared() {
         pool.end_contract_history_probe(&addr, now_float(), ProbeEnd::Refused);
         assert_eq!(pool.contract_history_servers().1, vec![(
             addr.clone(),
-            ProbeFailure::ErrorAnswer
+            ProbeFailure::EveryErrorAnswer
         )]);
         pool.route_directed(rpc(CONTRACT_HISTORY, vec![]), &addr).await.unwrap();
         assert_eq!(

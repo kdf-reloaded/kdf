@@ -440,8 +440,8 @@ impl Qrc20Coin {
         Some(format!(
             "{}: fewer than two Electrum hosts of {} have served blockchain.contract.event.get_history in this \
              session (served: {}; failed: {}; not yet asked: {}); a failed host is asked again in about a minute, one \
-             that answered with an error in about an hour; QRC20 swaps need two such hosts: add one to the server \
-             list or set swap_evidence_node",
+             that answered every request with an error in about an hour; QRC20 swaps need two such hosts: add one to \
+             the server list or set swap_evidence_node",
             self.utxo.conf.ticker,
             self.platform,
             list(named(served)),
