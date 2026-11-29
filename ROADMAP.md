@@ -40,7 +40,7 @@ netids 8762 and 6133.
   and two price sources that check each other.
 - Builds for more platforms, among them Linux ARM and the mobile libraries.
 
-### 0.5.0-beta.1
+### 0.5.0-beta.1 (2026-11-29)
 
 - Safer swaps: the chain reads that a refund or the use of a swap's secret rests on must agree between two
   nodes, or come from a node you trust; a swap starts only when that is possible; a step waits instead of
