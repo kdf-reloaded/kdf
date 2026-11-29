@@ -42,6 +42,20 @@ are produced separately by [`dev-build.yml`](../.github/workflows/dev-build.yml)
 [`build-linux.yml`](../.github/workflows/build-linux.yml), so every artifact
 carries the same glibc 2.31 floor.
 
+## Version numbers
+
+A release that carries a fix is numbered by whether the last tagged version was
+published:
+
+- **A problem found after tagging, before the release is published:** raise the
+  number after `beta` (`0.5.0-beta.1` → `0.5.0-beta.2`). The earlier tag stays
+  and its release is not published.
+- **A problem found after publishing:** raise the patch number
+  (`X.Y.Z-beta.N` → `X.Y.Z+1-beta.1`). The minor number is raised only for really
+  big changes.
+
+The reason: a published release can be named by its three numbers alone.
+
 ## Steps for the maintainer
 
 ### Pre-release (beta / rc) from `staging`
