@@ -40,7 +40,7 @@ use super::*;
 use crate::swap_evidence::NotReadyKind;
 use crate::swap_evidence::{agree_with_tips, distinct_hosts, effective_policy, insufficient_refusal, node_name,
                            Agreement, SwapFamily, Undetermined, UndeterminedReason};
-use crate::utxo::rpc_clients::electrum_pool::ProbeEnd;
+use crate::utxo::rpc_clients::electrum_pool::{ProbeEnd, ProbeFailure};
 use crate::SwapEvidencePolicy;
 use common::custom_futures::FutureTimerExt;
 use common::executor::Timer;
@@ -58,6 +58,43 @@ const CAPABILITY_PROBE_GAP_SECS: f64 = 60.;
 /// The least seconds between two probes of a server whose last failed series was answered with a JSON-RPC error to
 /// every try: it answered, so it does not have the method, and asking it every minute gains nothing.
 const CAPABILITY_REFUSED_PROBE_GAP_SECS: f64 = 3600.;
+
+/// Seconds between two looks of the repeat of the capability probe at the rule. A failed host is asked again about
+/// [`CAPABILITY_PROBE_GAP_SECS`] after its series ended, plus at most this tick.
+const CAPABILITY_REPEAT_TICK_SECS: f64 = 15.;
+
+/// The tick of the repeat and the two gaps of the claim, as the node has them; a test sets them (see
+/// [`REPEAT_SETTINGS_FOR_TESTS`]) so that nothing waits real time.
+#[derive(Clone, Copy)]
+pub(super) struct RepeatSettings {
+    pub(super) tick_secs: f64,
+    pub(super) gap_secs: f64,
+    pub(super) refused_gap_secs: f64,
+}
+
+fn repeat_settings(ticker: &str) -> RepeatSettings {
+    #[cfg(test)]
+    if let Some((_, settings)) = REPEAT_SETTINGS_FOR_TESTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .find(|(test_ticker, _)| test_ticker == ticker)
+    {
+        return *settings;
+    }
+    #[cfg(not(test))]
+    let _ = ticker;
+    RepeatSettings {
+        tick_secs: CAPABILITY_REPEAT_TICK_SECS,
+        gap_secs: CAPABILITY_PROBE_GAP_SECS,
+        refused_gap_secs: CAPABILITY_REFUSED_PROBE_GAP_SECS,
+    }
+}
+
+/// The tick and the gaps a test gives the repeat and the claim of the token with the ticker instead of the node's.
+#[cfg(test)]
+pub(super) static REPEAT_SETTINGS_FOR_TESTS: std::sync::Mutex<Vec<(String, RepeatSettings)>> =
+    std::sync::Mutex::new(Vec::new());
 
 /// How many undetermined reads are remembered as already reported at WARN.
 const REPORTED_CAP: usize = 256;
@@ -274,7 +311,8 @@ pub(super) static SERIES_SETTINGS_FOR_TESTS: std::sync::Mutex<Option<crate::swap
 /// The series of tries one probe of `server` is: up to `settings.attempts` requests of the contract-event history,
 /// each bounded by `settings.probe_timeout_s`, `settings.retry_gap_s` apart, ending at the first served answer. How it
 /// ended is marked on `guard`: unmarked when a try was served, `Refused` when every try was answered with a JSON-RPC
-/// error, `Failed` otherwise (a timeout, a transport failure or an answer that could not be read among the tries).
+/// error, `Failed` with the kind of the last try otherwise (a timeout, a transport failure or an answer that could
+/// not be read among the tries).
 async fn probe_series(
     mut guard: ProbeGuard,
     settings: crate::swap_evidence::ReadinessSettings,
@@ -282,6 +320,7 @@ async fn probe_series(
     token: H160Json,
 ) {
     let mut answered_with_error = 0;
+    let mut last = None;
     for attempt in 1..=settings.attempts {
         if attempt > 1 {
             Timer::sleep(settings.retry_gap_s).await;
@@ -290,17 +329,31 @@ async fn probe_series(
             .client
             .blockchain_contract_event_get_history_from(&guard.server, &address, &token, QRC20_TRANSFER_TOPIC)
             .compat();
-        match request.timeout_secs(settings.probe_timeout_s).await {
+        last = Some(match request.timeout_secs(settings.probe_timeout_s).await {
             Ok(Ok(_)) => return,
-            Ok(Err(error)) if matches!(error.error, JsonRpcErrorType::Response(..)) => answered_with_error += 1,
-            _ => {},
-        }
+            Ok(Err(error)) => match error.error {
+                JsonRpcErrorType::Response(..) => {
+                    answered_with_error += 1;
+                    ProbeFailure::ErrorAnswer
+                },
+                JsonRpcErrorType::Transport(_) => ProbeFailure::ConnectionFailed,
+                _ => ProbeFailure::Unreadable,
+            },
+            Err(_) => ProbeFailure::NoAnswerInTime,
+        });
     }
-    guard.mark(if answered_with_error == settings.attempts {
-        ProbeEnd::Refused
-    } else {
-        ProbeEnd::Failed
+    guard.mark(match last {
+        Some(kind) if answered_with_error != settings.attempts => ProbeEnd::Failed(kind),
+        _ => ProbeEnd::Refused,
     });
+}
+
+/// The failed servers named by `host:port`, each followed by the kind of its failure in parentheses.
+fn failed_names(failed: &[(String, ProbeFailure)]) -> Vec<String> {
+    failed
+        .iter()
+        .map(|(label, kind)| format!("{} ({})", node_name(label), kind.phrase()))
+        .collect()
 }
 
 impl Qrc20Coin {
@@ -361,12 +414,15 @@ impl Qrc20Coin {
         let (served, failed, not_asked) = client.contract_history_servers();
         if let CapabilityScope::Trusted(trusted) = scope {
             let holds = |labels: &[String]| labels.iter().any(|label| node_name(label) == trusted);
-            let state = if holds(&failed) {
-                "did not serve blockchain.contract.event.get_history at the last check"
+            let state = if let Some((_, kind)) = failed.iter().find(|(label, _)| node_name(label) == trusted) {
+                format!(
+                    "did not serve blockchain.contract.event.get_history at the last check ({})",
+                    kind.phrase()
+                )
             } else if holds(&not_asked) {
-                "has not been asked yet; the check repeats within a minute"
+                "has not been asked yet; the check repeats within a minute".to_owned()
             } else {
-                "has not served blockchain.contract.event.get_history in this session"
+                "has not served blockchain.contract.event.get_history in this session".to_owned()
             };
             return Some(format!(
                 "{}: the trusted Electrum server {} of {} {}; QRC20 swaps need the server named by \
@@ -375,23 +431,22 @@ impl Qrc20Coin {
                 self.utxo.conf.ticker, trusted, self.platform, state
             ));
         }
-        let list = |labels: Vec<String>| match labels.is_empty() {
+        let named = |labels: Vec<String>| labels.iter().map(|label| node_name(label)).collect::<Vec<_>>();
+        let list = |names: Vec<String>| match names.is_empty() {
             true => "none".to_owned(),
-            false => labels
-                .iter()
-                .map(|label| node_name(label))
-                .collect::<Vec<_>>()
-                .join(", "),
+            false => names.join(", "),
         };
+        let failed = list(failed_names(&failed));
         Some(format!(
             "{}: fewer than two Electrum hosts of {} have served blockchain.contract.event.get_history in this \
-             session (served: {}; failed: {}; not yet asked: {}); the check repeats within a minute; QRC20 swaps \
-             need two such hosts: add one to the server list or set swap_evidence_node",
+             session (served: {}; failed: {}; not yet asked: {}); a failed host is asked again in about a minute, one \
+             that answered every request with an error in about an hour; QRC20 swaps need two such hosts: add one to \
+             the server list or set swap_evidence_node",
             self.utxo.conf.ticker,
             self.platform,
-            list(served),
-            list(failed),
-            list(not_asked)
+            list(named(served)),
+            failed,
+            list(named(not_asked))
         ))
     }
 
@@ -421,8 +476,9 @@ impl Qrc20Coin {
         let Ok(my_address) = qtum::contract_addr_from_utxo_addr(my_address.clone()) else {
             return;
         };
+        let gaps = repeat_settings(&self.utxo.conf.ticker);
         let guards: Vec<ProbeGuard> = client
-            .claim_contract_history_probes(CAPABILITY_PROBE_GAP_SECS, CAPABILITY_REFUSED_PROBE_GAP_SECS, only)
+            .claim_contract_history_probes(gaps.gap_secs, gaps.refused_gap_secs, only)
             .into_iter()
             .map(|server| ProbeGuard {
                 client: client.clone(),
@@ -457,7 +513,7 @@ impl Qrc20Coin {
                  yet asked: {:?}",
                 platform,
                 names(&served),
-                names(&failed),
+                failed_names(&failed),
                 names(&not_asked)
             );
         };
@@ -465,6 +521,38 @@ impl Qrc20Coin {
         // A token disabled meanwhile starts nothing; the guards then release the servers.
         if self.capability_probes.add(handle) {
             common::executor::spawn(probe.map(|_| ()));
+        }
+    }
+
+    /// Starts the repeat of the capability probe, once per token instance, at activation: every
+    /// [`CAPABILITY_REPEAT_TICK_SECS`] it looks at the capability rule and, while the rule is not met, asks
+    /// [`Self::evidence_policy`], which starts the probe of the servers that are due (a failed server about
+    /// [`CAPABILITY_PROBE_GAP_SECS`] after its series ended, one that answered every try with an error after
+    /// [`CAPABILITY_REFUSED_PROBE_GAP_SECS`]). While the rule is met a look costs no request and no log line. The task
+    /// holds the token weakly and ends when the instance is dropped; the disable of the token aborts it
+    /// ([`CapabilityProbes::end`]). Its handle is kept apart from the handles of the probe rounds.
+    pub(crate) fn start_capability_repeat(&self) {
+        if self.capability_scope().is_none() {
+            return;
+        }
+        let weak = Arc::downgrade(&self.0);
+        let tick = repeat_settings(&self.utxo.conf.ticker).tick_secs;
+        let repeat = async move {
+            loop {
+                Timer::sleep(tick).await;
+                let Some(fields) = weak.upgrade() else {
+                    break;
+                };
+                let coin = Qrc20Coin(fields);
+                if coin.capability_probes.ended() {
+                    break;
+                }
+                coin.evidence_policy();
+            }
+        };
+        let (repeat, handle) = futures::future::abortable(repeat);
+        if self.capability_probes.set_repeat(handle) {
+            common::executor::spawn(repeat.map(|_| ()));
         }
     }
 

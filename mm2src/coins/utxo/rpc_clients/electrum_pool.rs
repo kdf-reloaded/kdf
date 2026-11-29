@@ -478,13 +478,41 @@ struct ContractHistoryState {
     probing: bool,
     /// When the last probe of the server ended (seconds since the epoch).
     probed_at: Option<f64>,
-    /// The last probe of the server that was not cancelled ended without serving the read: an error answer, an answer
-    /// that could not be read, a timeout or a transport failure. Cleared when the server serves the read.
-    last_probe_failed: bool,
+    /// The last probe of the server that was not cancelled ended without serving the read, and how its last try
+    /// failed. Cleared when the server serves the read.
+    last_probe_failure: Option<ProbeFailure>,
     /// The last failed series of probes ended with an error answer to every try: the server answered, and does not
     /// have the method. Such a server is probed again only after the long gap. Cleared when the server serves the
     /// read and when a later series fails otherwise.
     last_probe_refused: bool,
+}
+
+/// How the last try of a failed series of probes failed, told by the typed outcome of the try.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProbeFailure {
+    /// The server answered with a JSON-RPC error.
+    ErrorAnswer,
+    /// Every try of the series was answered with a JSON-RPC error.
+    EveryErrorAnswer,
+    /// The bound of the try ran out.
+    NoAnswerInTime,
+    /// The connection failed (a transport error).
+    ConnectionFailed,
+    /// The answer could not be read, or the request could not be made.
+    Unreadable,
+}
+
+impl ProbeFailure {
+    /// The words that name the kind in the refusal texts and in the INFO line of the probes.
+    pub(crate) const fn phrase(self) -> &'static str {
+        match self {
+            ProbeFailure::ErrorAnswer => "answered with an error",
+            ProbeFailure::EveryErrorAnswer => "answered every request with an error",
+            ProbeFailure::NoAnswerInTime => "no answer in time",
+            ProbeFailure::ConnectionFailed => "connection failed",
+            ProbeFailure::Unreadable => "answer could not be read",
+        }
+    }
 }
 
 /// How the probe of one server ended, as [`ElectrumPool::end_contract_history_probe`] records it.
@@ -493,14 +521,16 @@ pub(crate) enum ProbeEnd {
     /// The probe got the history (recorded where every answer of the read is) or was cancelled: the record of the
     /// last probe stays as it is.
     Unmarked,
-    /// The series ended without serving the read, and not every try was answered with an error.
-    Failed,
+    /// The series ended without serving the read, and not every try was answered with an error; the kind is that of
+    /// its last try.
+    Failed(ProbeFailure),
     /// The series ended without serving the read, and every try was answered with a JSON-RPC error.
     Refused,
 }
 
 /// The lists of [`ElectrumPool::contract_history_servers`] as one INFO line last showed them.
-pub(crate) type ContractHistoryLists = (Vec<String>, Vec<String>, Vec<String>);
+/// The failed servers come with the kind of the failure of their last try.
+pub(crate) type ContractHistoryLists = (Vec<String>, Vec<(String, ProbeFailure)>, Vec<String>);
 
 /// The failure of a server that answered `request` with a JSON-RPC error, when that answer moves the request on
 /// (D38.6.4Q.2 status note): `request` is a single request of [`ERROR_FAILOVER_METHODS`], `response` is an error
@@ -1222,21 +1252,20 @@ impl PoolShared {
     /// The labels of the usable servers by what they have shown of the contract-event history read, each list in
     /// priority order: those that have served it since the client was built, those whose last probe failed (its
     /// request ended without serving the read: an error answer, an answer that could not be read, a timeout or a
-    /// transport failure), also while a new probe of them runs, and those not asked yet (no probe of them has ended,
-    /// or their first one is running).
+    /// transport failure; each comes with that kind), also while a new probe of them runs, and those not asked yet
+    /// (no probe of them has ended, or their first one is running).
     pub(super) fn contract_history_servers(&self) -> ContractHistoryLists {
         let (mut served, mut failed, mut not_asked) = (Vec::new(), Vec::new(), Vec::new());
         for slot in self.usable_slots() {
             let state = slot.state();
             let history = &state.contract_history;
-            let list = if history.served {
-                &mut served
-            } else if history.last_probe_failed {
-                &mut failed
+            if history.served {
+                served.push(slot.label.clone());
+            } else if let Some(kind) = history.last_probe_failure {
+                failed.push((slot.label.clone(), kind));
             } else {
-                &mut not_asked
-            };
-            list.push(slot.label.clone());
+                not_asked.push(slot.label.clone());
+            }
         }
         (served, failed, not_asked)
     }
@@ -1284,9 +1313,13 @@ impl PoolShared {
             state.contract_history.probed_at = Some(now);
             match end {
                 ProbeEnd::Unmarked => {},
-                ProbeEnd::Failed | ProbeEnd::Refused => {
-                    state.contract_history.last_probe_failed = true;
-                    state.contract_history.last_probe_refused = end == ProbeEnd::Refused;
+                ProbeEnd::Failed(kind) => {
+                    state.contract_history.last_probe_failure = Some(kind);
+                    state.contract_history.last_probe_refused = false;
+                },
+                ProbeEnd::Refused => {
+                    state.contract_history.last_probe_failure = Some(ProbeFailure::EveryErrorAnswer);
+                    state.contract_history.last_probe_refused = true;
                 },
             }
         }
@@ -3541,7 +3574,7 @@ impl PoolShared {
                 if served_contract_event_history(request, &response) {
                     let mut state = slot.state();
                     state.contract_history.served = true;
-                    state.contract_history.last_probe_failed = false;
+                    state.contract_history.last_probe_failure = None;
                     state.contract_history.last_probe_refused = false;
                 }
                 Ok(response)
