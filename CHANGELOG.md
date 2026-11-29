@@ -1511,7 +1511,7 @@ the previous version used. The safe way:
   or TRC20 coin, `trade_preimage`, `max_maker_vol`, `max_taker_vol` and the legacy `get_trade_fee` now answer
   "Coin TRX is wallet only" instead of an internal error such as "the coin has no swap contract: it cannot
   trade". EVM coins are unchanged: an EVM coin that can trade still needs `swap_contract_address`. Detail:
-  PR #N; CRD ch.21 R21.B3 and R21.10B.9 (status notes of 2026-11-29).
+  PR #562; CRD ch.21 R21.B3 and R21.10B.9 (status notes of 2026-11-29).
 
 #### Swap and order records
 
