@@ -6925,7 +6925,7 @@ R38.8.6 **Tests (two-direction, observable).**
   Reloaded-original; it records the maintainer's decision of 2026-11-28; no
   reference input and no forbidden-class input; no sentence of the chapter is
   changed.
-- *Clean-side addition of 2026-11-29 (PR #563):* the status note at the end of
+- *Clean-side addition of 2026-11-29 (PR #564):* the status note at the end of
   38.6.4 on the repeat of the contract-event history probe of a QRC20 token
   and the kind of a failure shown for each failed host. Reloaded-original; it
   records the maintainer's decision of 2026-11-29; no reference input and no

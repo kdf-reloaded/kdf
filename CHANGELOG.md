@@ -22,7 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   server, and about an hour after one in which the server answered every request with an error. The refusal text
   and the log line now show, after each failed server, how its last check failed: answered with an error, no
   answer in time, connection failed, or an answer that could not be read. The rule itself is unchanged: two
-  servers on distinct hosts, or the trusted one. Detail: PR #563; CRD ch.38 (status note of 2026-11-29 at the end
+  servers on distinct hosts, or the trusted one. Detail: PR #564; CRD ch.38 (status note of 2026-11-29 at the end
   of 38.6.4).
 
 ## [0.5.0-beta.1] — 2026-11-28
