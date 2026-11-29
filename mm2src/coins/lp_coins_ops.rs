@@ -140,11 +140,14 @@ async fn lp_coininit_building(
             let params = try_s!(Qrc20ActivationParams::from_legacy_req(req));
             let contract_address = try_s!(qtum::contract_addr_from_str(contract_address));
 
-            try_s!(
+            let token = try_s!(
                 qrc20_coin_from_conf_and_params(ctx, ticker, platform, &coins_en, &params, &secret, contract_address)
                     .await
-            )
-            .into()
+            );
+            // The probe of the contract-event history repeats by itself while the capability rule is not met (CRD
+            // ch.51 R100 item 4); the repeat holds the token weakly and ends with its disable or drop.
+            token.start_capability_repeat();
+            token.into()
         },
         CoinProtocol::BCH { slp_prefix } => {
             let prefix = try_s!(CashAddrPrefix::from_str(slp_prefix));

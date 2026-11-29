@@ -5032,6 +5032,24 @@ token's swap paths were read only for the set of methods they send
 > same client, and at the first result; its text is unchanged. Item 5 is
 > unchanged: two distinct hosts that have answered with a result, or the
 > trusted server.
+>
+> **Status note (2026-11-29, clean side; Reloaded-original; maintainer
+> decision of 2026-11-29; amends the probe of item 6 and the status note of
+> 2026-11-28, not the capability rule of item 5).** (a) *Repeat.* While such a
+> token is active and its proof is missing, the probe repeats by itself, with
+> no refusal and no read needed to start it. A server whose last series ended
+> without a result is probed again about one minute after that series ended,
+> and a server whose every request was answered with an error about one hour
+> after it. The repeat sends no request while the proof is held, and it ends
+> when the token is disabled or dropped. A refusal and an undetermined read
+> start the probe as before. (b) *Kind of a failure.* The record of a failed
+> server keeps the kind of the last request of its series: answered with an
+> error, no answer in time, connection failed, or an answer that could not be
+> read. The refusal text and the log line show that kind after each failed
+> host, and the log line is logged again when a kind changes. No text of a
+> server's answer is shown. (c) *Refusal text.* The refusal of a token over
+> two or more hosts no longer says that the check repeats within a minute; it
+> says when a failed host is asked again. Item 5 is unchanged.
 
 ### 38.6.5 UTXO balance event streaming
 R38.6.5 For Electrum-backed UTXO coins the project shall emit balance-change
@@ -6907,3 +6925,8 @@ R38.8.6 **Tests (two-direction, observable).**
   Reloaded-original; it records the maintainer's decision of 2026-11-28; no
   reference input and no forbidden-class input; no sentence of the chapter is
   changed.
+- *Clean-side addition of 2026-11-29 (PR #563):* the status note at the end of
+  38.6.4 on the repeat of the contract-event history probe of a QRC20 token
+  and the kind of a failure shown for each failed host. Reloaded-original; it
+  records the maintainer's decision of 2026-11-29; no reference input and no
+  forbidden-class input; no sentence of the chapter is changed.
