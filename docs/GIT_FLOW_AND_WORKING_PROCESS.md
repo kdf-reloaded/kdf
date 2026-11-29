@@ -21,10 +21,26 @@ GPL-2.0-only base that the project's distribution rights rest on (see
 available for provenance and review even though no further work will land on
 it.
 
-Promotion is one-way and explicit:
+Promotion is explicit:
 1. Feature branch → `dev` after PR review + green CI.
 2. `dev` → `staging` when a release candidate is ready.
 3. `staging` → `main` after QA sign-off, then tag `vX.Y.Z` (annotated, GPG-signed).
+
+`dev` carries the next alpha version (for example `0.6.0-alpha.1` once the
+0.5.0 line is on `staging`).
+
+### Fixes to a release line: `staging` first
+
+A fix for the release line on `staging` goes there first:
+1. Branch the fix from `origin/staging`.
+2. Open its pull request into `staging`; merge it after review + green CI.
+3. Merge `staging` back into `dev` through a pull request, with a merge commit.
+   `dev` keeps its own alpha version, and its CHANGELOG takes over the release
+   section below `[Unreleased]`.
+
+`staging` stays an ancestor of `dev`: after each fix or release step on
+`staging`, merge it back. How a release that carries a fix is numbered is in
+[RELEASE.md](./RELEASE.md#version-numbers).
 
 Release tags use the `v*` convention and drive the signed release pipeline
 ([`.github/workflows/release.yml`](../.github/workflows/release.yml)):
@@ -53,8 +69,10 @@ The deprecated upstream `mm2.1` branch is not used in Reloaded.
 ## Feature branches
 
 - Lifetime ≤ 1–2 weeks. Decompose larger work into multiple feature branches.
-- Branch from `origin/dev`. Never branch from `main`, `staging`, or
-  `reloaded-gplv2-base`.
+- Branch from `origin/dev`. The exception is a fix for the release line on
+  `staging`, which branches from `origin/staging`
+  (see [Fixes to a release line](#fixes-to-a-release-line-staging-first)).
+  Never branch from `main` for ordinary work, or from `reloaded-gplv2-base`.
 - Hotfixes for `main` are exceptional and must be back-merged into
   `staging` and `dev` immediately after.
 
