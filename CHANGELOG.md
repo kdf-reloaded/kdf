@@ -25,7 +25,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   rule itself is unchanged: two servers on distinct hosts, or the trusted one. Detail: PR #564; CRD ch.38 (status
   note of 2026-11-29 at the end of 38.6.4).
 
-## [0.5.0-beta.1] — 2026-11-28
+## [0.5.0-beta.1] — 2026-11-29
 
 ### Highlights
 
