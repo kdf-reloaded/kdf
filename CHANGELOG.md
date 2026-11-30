@@ -29,7 +29,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - *Without `force_disable`:* disable every token first and the platform last. A platform that is already
     passive is removed only by the forced call.
   - A token activated by the legacy `enable` is not removed with its platform: disable it by itself.
-  - Detail: PR #570; CRD ch.43 §43.1E and §43.1F (R43.1E.5, R43.1F.2, R43.1F.4).
+  - Detail: PR #571; CRD ch.43 §43.1E and §43.1F (R43.1E.5, R43.1F.2, R43.1F.4).
 
 ## [0.5.0-beta.2] — 2026-11-29
 
