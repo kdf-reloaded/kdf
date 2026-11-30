@@ -747,6 +747,9 @@ enum EstablishError {
     Removed(String),
     /// The server is suspended and tried again later.
     Recoverable(String),
+    /// The server is on hold after a resource-limit refusal: nothing was sent, and the attempt is no failure of the
+    /// server (it neither suspends nor removes it).
+    Held(String),
 }
 
 /// The hold of a server that refused a request for its resource limit (CRD ch.38 R38.6.4d item 3): while it runs, no
@@ -1585,7 +1588,16 @@ impl PoolShared {
     /// Establishes a connection to the server: resolves, connects, does the TLS handshake where
     /// configured and negotiates the protocol version, all within the server's establishment bound
     /// (R38.6.4e item 1). A connection whose negotiation did not succeed is never returned.
+    ///
+    /// The one place that opens a connection: a server on hold is not reached by any path. The attempt sends nothing,
+    /// does not lengthen the hold and does not count as a failed attempt for the suspension.
     async fn establish(self: &Arc<Self>, slot: &ServerSlot) -> Result<Arc<Session>, EstablishError> {
+        if let Some(left) = slot.hold_left(now_float()) {
+            return Err(EstablishError::Held(format!(
+                "the server is on hold after a resource-limit refusal, for another {:.0} s",
+                left.ceil()
+            )));
+        }
         let spec = slot
             .spec
             .as_ref()
@@ -1822,15 +1834,6 @@ impl PoolShared {
         if let Some(session) = slot.live_session() {
             return Ok((session, false));
         }
-        // The one place that establishes a connection: no path (maintenance pass, retry, directed request, probe,
-        // re-measure) reaches a server that is on hold. The attempt sends nothing, does not lengthen the hold and does
-        // not count as a failed attempt for the suspension.
-        if let Some(left) = slot.hold_left(now_float()) {
-            return Err(format!(
-                "the server is on hold after a resource-limit refusal, for another {:.0} s",
-                left.ceil()
-            ));
-        }
         match self.establish(slot).await {
             Ok(session) => {
                 {
@@ -1870,6 +1873,7 @@ impl PoolShared {
                 slot.state().removed = Some(reason.clone());
                 reason
             },
+            EstablishError::Held(text) => text,
             EstablishError::Recoverable(error) => {
                 let secs = slot.state().suspension.on_failure(
                     now_float(),
@@ -3411,9 +3415,9 @@ impl PoolShared {
         }
     }
 
-    /// A re-measure round (R38.6.4l items 2 and 7): every server that is not maintained, not suspended and not
-    /// removed is connected and sent one header request, at most [`REMEASURE_IN_FLIGHT`] connection attempts at a
-    /// time (R38.6.4o item 8). The connections are released, but for the one that replaces the poor connection,
+    /// A re-measure round (R38.6.4l items 2 and 7): every server that is not maintained, not suspended, not on hold
+    /// and not removed is connected and sent one header request, at most [`REMEASURE_IN_FLIGHT`] connection attempts
+    /// at a time (R38.6.4o item 8). The connections are released, but for the one that replaces the poor connection,
     /// which joins the maintained set over the connection it was measured on.
     pub(super) async fn run_remeasure_round(self: &Arc<Self>) {
         let Some(mode) = self.measuring() else { return };
@@ -3430,7 +3434,7 @@ impl PoolShared {
         let candidates: Vec<Arc<ServerSlot>> = self
             .usable_slots()
             .into_iter()
-            .filter(|slot| !slot.is_maintained() && !slot.is_suspended(started))
+            .filter(|slot| !slot.is_maintained() && !slot.is_suspended(started) && slot.hold_left(started).is_none())
             .collect();
         let mut attempts = futures::stream::iter(candidates)
             .map(|slot| {

@@ -6950,7 +6950,14 @@ fn a_resource_refusal_at_server_version_holds_the_server_against_every_path() {
         let held = StubServer::start(StubBehavior::Answer).await;
         held.set_version_error(Some(refusal()));
         let other = StubServer::start(StubBehavior::BlackHoleRequests).await;
-        let client = pool_client(&[&held, &other], 1, None, test_timings());
+        let client = measured_pool(
+            &[&held, &other],
+            None,
+            ServerOrder::Measured,
+            test_timings(),
+            None,
+            script_draw(&identity(2), 0.5),
+        );
         client.pool.run_pass().await;
         let state = snap(&client, 0);
         assert!(!state.removed && !state.connected && !state.maintained, "{state:?}");
@@ -6976,6 +6983,9 @@ fn a_resource_refusal_at_server_version_holds_the_server_against_every_path() {
             .await
             .unwrap_err();
         assert!(error.contains("on hold after a resource-limit refusal"), "{error}");
+        // A re-measure round, once the suspension of the first refusal is over: the server is no candidate.
+        Timer::sleep(0.4).await;
+        client.pool.run_remeasure_round().await;
         // A probe of the server and the activation probe.
         assert!(!client.pool.probe_server(&held.addr(), ms(500)).await);
         client.activation_probe().await.unwrap();
@@ -7198,5 +7208,74 @@ fn a_served_host_that_is_refused_stays_in_the_served_list() {
         assert_eq!(ask(&client, GET_TX).await.unwrap(), servers[1].addr());
         assert!(snap(&client, 0).hold_left.is_some());
         assert_eq!(client.pool.contract_history_servers().0, vec![servers[0].addr()]);
+    });
+}
+
+/// A re-measure round leaves a held server alone: no connection, no change of the hold, of its doubling or of its
+/// suspension; the other servers are measured; once the hold has lapsed the next round connects the server. A -101
+/// answer to `server.version` of a measuring connection starts a hold.
+#[test]
+fn a_remeasure_round_does_not_connect_a_held_server() {
+    block_on(async {
+        let held = stub_at(5, 100).await;
+        let other = stub_at(5, 100).await;
+        held.set_version_error(Some(refusal()));
+        let client = measured_pool(
+            &[&held, &other],
+            None,
+            ServerOrder::Measured,
+            test_timings(),
+            None,
+            script_draw(&identity(2), 0.5),
+        );
+        // A -101 at `server.version` of a measuring connection, no hold running: a hold starts.
+        client.pool.run_remeasure_round().await;
+        let before = snap_of(&client, &held);
+        assert!(before.hold_left.is_some() && before.hold_refusals == 1, "{before:?}");
+        assert_eq!(held.accepted(), 1);
+        assert_eq!(other.requests(HEADERS), 1);
+        // The suspensions of the first round are over.
+        Timer::sleep(0.4).await;
+        client.pool.run_remeasure_round().await;
+        let after = snap_of(&client, &held);
+        assert_eq!(held.accepted(), 1, "nothing reached the held server");
+        assert_eq!(held.requests("server.version"), 1);
+        assert_eq!(after.hold_refusals, 1, "{after:?}");
+        assert!(after.hold_left.unwrap() <= before.hold_left.unwrap(), "{after:?}");
+        assert_eq!(after.suspension_level, before.suspension_level, "{after:?}");
+        assert_eq!(other.requests(HEADERS), 2, "the other server is measured again");
+        // The hold lapses: the next round connects the server.
+        held.set_version_error(None);
+        client.pool.lapse_hold_for_test(&held.addr());
+        client.pool.run_remeasure_round().await;
+        assert_eq!(held.accepted(), 2);
+        assert_eq!(held.requests(HEADERS), 1);
+    });
+}
+
+/// A -101 answer to the header request of a measurement, no hold running, starts a hold; the server is not asked again
+/// by the next round.
+#[test]
+fn a_resource_refusal_at_the_header_request_of_a_measurement_starts_a_hold() {
+    block_on(async {
+        let server = stub_at(5, 100).await;
+        server.set_error_object(HEADERS, refusal());
+        let client = measured_pool(
+            &[&server],
+            None,
+            ServerOrder::Measured,
+            test_timings(),
+            None,
+            script_draw(&identity(1), 0.5),
+        );
+        client.pool.run_remeasure_round().await;
+        let state = snap(&client, 0);
+        assert!(state.hold_left.is_some() && state.hold_refusals == 1, "{state:?}");
+        assert_eq!(server.requests(HEADERS), 1);
+        Timer::sleep(0.4).await;
+        client.pool.run_remeasure_round().await;
+        assert_eq!(server.accepted(), 1);
+        assert_eq!(server.requests(HEADERS), 1);
+        assert_eq!(snap(&client, 0).hold_refusals, 1);
     });
 }
