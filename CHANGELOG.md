@@ -24,7 +24,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   -102) to a read is passed on to the next server in the same way. The log names the cause: `Electrum server ...
   refused the request: its resource limit for this client address is used up (excessive resource usage); it is not
   asked for 300 s`. Nodes that reach such a server from one address, for example through a proxy, share its limit.
-  Nothing needs to be done. Detail: CRD ch.38 (status note of 2026-11-30 after R38.6.4f).
+  Nothing needs to be done. Detail: PR #570; CRD ch.38 (status note of 2026-11-30 after R38.6.4f).
 
 ## [0.5.0-beta.2] — 2026-11-29
 

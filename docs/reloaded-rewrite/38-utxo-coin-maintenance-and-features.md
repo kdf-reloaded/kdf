@@ -6982,10 +6982,10 @@ R38.8.6 **Tests (two-direction, observable).**
   and the kind of a failure shown for each failed host. Reloaded-original; it
   records the maintainer's decision of 2026-11-29; no reference input and no
   forbidden-class input; no sentence of the chapter is changed.
-- *Clean-side addition of 2026-11-30:* the status note after R38.6.4f on an
-  Electrum server that refuses a request for its resource limit: which error
-  answer to `server.version` removes a server, the hold, the routing of the
-  refused request and the texts. Reloaded-original; it records the
-  maintainer's decision of 2026-11-30; its inputs are the public source of the
-  server software and answers of public servers; no reference input and no
-  forbidden-class input; no sentence of the chapter is changed.
+- *Clean-side addition of 2026-11-30 (PR #570):* the status note after
+  R38.6.4f on an Electrum server that refuses a request for its resource
+  limit: which error answer to `server.version` removes a server, the hold,
+  the routing of the refused request and the texts. Reloaded-original; it
+  records the maintainer's decision of 2026-11-30; its inputs are the public
+  source of the server software and answers of public servers; no reference
+  input and no forbidden-class input; no sentence of the chapter is changed.
