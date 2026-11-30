@@ -40,7 +40,7 @@ use super::*;
 use crate::swap_evidence::NotReadyKind;
 use crate::swap_evidence::{agree_with_tips, distinct_hosts, effective_policy, insufficient_refusal, node_name,
                            Agreement, SwapFamily, Undetermined, UndeterminedReason};
-use crate::utxo::rpc_clients::electrum_pool::{ProbeEnd, ProbeFailure};
+use crate::utxo::rpc_clients::electrum_pool::{is_resource_refusal, ProbeEnd, ProbeFailure};
 use crate::SwapEvidencePolicy;
 use common::custom_futures::FutureTimerExt;
 use common::executor::Timer;
@@ -311,8 +311,8 @@ pub(super) static SERIES_SETTINGS_FOR_TESTS: std::sync::Mutex<Option<crate::swap
 /// The series of tries one probe of `server` is: up to `settings.attempts` requests of the contract-event history,
 /// each bounded by `settings.probe_timeout_s`, `settings.retry_gap_s` apart, ending at the first served answer. How it
 /// ended is marked on `guard`: unmarked when a try was served, `Refused` when every try was answered with a JSON-RPC
-/// error, `Failed` with the kind of the last try otherwise (a timeout, a transport failure or an answer that could
-/// not be read among the tries).
+/// error, `Failed` with the kind of the last try otherwise (a timeout, a transport failure, an answer that could
+/// not be read, or a resource refusal or a hold of the server among the tries).
 async fn probe_series(
     mut guard: ProbeGuard,
     settings: crate::swap_evidence::ReadinessSettings,
@@ -332,9 +332,16 @@ async fn probe_series(
         last = Some(match request.timeout_secs(settings.probe_timeout_s).await {
             Ok(Ok(_)) => return,
             Ok(Err(error)) => match error.error {
+                // A resource refusal is not an answer of a server that lacks the method: the series keeps the
+                // ordinary gap.
+                JsonRpcErrorType::Response(_, ref answer) if is_resource_refusal(answer) => ProbeFailure::ResourceLimit,
                 JsonRpcErrorType::Response(..) => {
                     answered_with_error += 1;
                     ProbeFailure::ErrorAnswer
+                },
+                // A try that never reached the server because it is on hold after a resource refusal.
+                JsonRpcErrorType::Transport(_) if guard.client.is_server_on_hold(&guard.server) => {
+                    ProbeFailure::ResourceLimit
                 },
                 JsonRpcErrorType::Transport(_) => ProbeFailure::ConnectionFailed,
                 _ => ProbeFailure::Unreadable,

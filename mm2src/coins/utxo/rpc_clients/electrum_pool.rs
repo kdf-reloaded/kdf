@@ -61,6 +61,10 @@ pub struct ElectrumPoolTimings {
     pub suspension_base: Duration,
     /// The longest suspension of a server (R38.6.4d item 1).
     pub suspension_cap: Duration,
+    /// The first hold of a server that refused a request for its resource limit (CRD ch.38 R38.6.4d item 3).
+    pub resource_hold_base: Duration,
+    /// The longest hold of a server that refused a request for its resource limit.
+    pub resource_hold_cap: Duration,
     /// The default overall budget *B* of a call (R38.6.4j item 1).
     pub call_budget: Duration,
     /// The part of *B* no round may use up (R38.6.4j item 2).
@@ -97,6 +101,32 @@ pub struct ElectrumPoolTimings {
     pub out_of_date_warn_delay: Duration,
 }
 
+/// The first hold of a server that refused a request for its resource limit.
+pub(crate) const RESOURCE_HOLD_BASE: Duration = Duration::from_secs(300);
+
+/// The longest hold of a server that refused a request for its resource limit.
+pub(crate) const RESOURCE_HOLD_CAP: Duration = Duration::from_secs(3600);
+
+/// The least time between two WARN lines about the same server answering `server.version` with "server busy", in
+/// seconds.
+const BUSY_WARN_GAP_SECS: f64 = 300.;
+
+/// The JSON-RPC error code of a server that refuses a request because the resource limit of the client's address
+/// group is used up; the server closes the session after it.
+const RESOURCE_REFUSAL_CODE: i64 = -101;
+
+/// The JSON-RPC error code of a server that gives up one request that timed out on its side; the session stays open.
+const SERVER_BUSY_CODE: i64 = -102;
+
+/// The JSON-RPC error code of a server that rejects the protocol versions offered.
+const VERSION_REJECTED_CODE: i64 = 1;
+
+/// The failure reason of a server that refused a request for its resource limit.
+const RESOURCE_LIMIT_REASON: &str = "refused for its resource limit";
+
+/// The failure reason of a server that answered a request "server busy".
+const SERVER_BUSY_REASON: &str = "answered server busy";
+
 /// The default of [`ElectrumPoolTimings::out_of_date_warn_delay`], in seconds.
 const OUT_OF_DATE_WARN_DELAY_SECS: f64 = 5.0;
 
@@ -111,6 +141,8 @@ impl Default for ElectrumPoolTimings {
             short_repass: Duration::from_secs(1),
             suspension_base: SUSPENSION_BASE,
             suspension_cap: SUSPENSION_CAP,
+            resource_hold_base: RESOURCE_HOLD_BASE,
+            resource_hold_cap: RESOURCE_HOLD_CAP,
             call_budget: Duration::from_secs(60),
             budget_reserve: Duration::from_secs(5),
             round_floor: Duration::from_secs(5),
@@ -500,6 +532,8 @@ pub(crate) enum ProbeFailure {
     ConnectionFailed,
     /// The answer could not be read, or the request could not be made.
     Unreadable,
+    /// The server refused the try for its resource limit, or is on hold after such a refusal.
+    ResourceLimit,
 }
 
 impl ProbeFailure {
@@ -511,6 +545,7 @@ impl ProbeFailure {
             ProbeFailure::NoAnswerInTime => "no answer in time",
             ProbeFailure::ConnectionFailed => "connection failed",
             ProbeFailure::Unreadable => "answer could not be read",
+            ProbeFailure::ResourceLimit => RESOURCE_LIMIT_REASON,
         }
     }
 }
@@ -532,12 +567,54 @@ pub(crate) enum ProbeEnd {
 /// The failed servers come with the kind of the failure of their last try.
 pub(crate) type ContractHistoryLists = (Vec<String>, Vec<(String, ProbeFailure)>, Vec<String>);
 
-/// The failure of a server that answered `request` with a JSON-RPC error, when that answer moves the request on
-/// (D38.6.4Q.2 status note): `request` is a single request of [`ERROR_FAILOVER_METHODS`], `response` is an error
-/// answer, and the error is not exactly `{"code": 1, "message": "history too large"}`, which is final (item 2).
+/// The code of a JSON-RPC error value: the integer `code` of an object, `None` for every other value.
+fn error_code(error: &Json) -> Option<i64> { error.as_object()?.get("code")?.as_i64() }
+
+/// Whether `error` is a resource refusal: an error object whose `code` is exactly -101.
+pub(crate) fn is_resource_refusal(error: &Json) -> bool { error_code(error) == Some(RESOURCE_REFUSAL_CODE) }
+
+/// Whether `error` is a busy answer: an error object whose `code` is exactly -102.
+fn is_busy_answer(error: &Json) -> bool { error_code(error) == Some(SERVER_BUSY_CODE) }
+
+/// Whether any answer in `response` (every element of a batch answer) has an error that `test` accepts.
+fn any_error(response: &JsonRpcResponseEnum, test: fn(&Json) -> bool) -> bool {
+    match response {
+        JsonRpcResponseEnum::Single(single) => test(&single.error),
+        JsonRpcResponseEnum::Batch(batch) => batch.iter().any(|single| test(&single.error)),
+    }
+}
+
+/// How a server's answer moves a request on to the next server (CRD ch.38 R38.6.4f item 1).
+struct MovesOn {
+    /// The failure reason of the server in the error of the request.
+    failure: String,
+    /// Whether the server counts as having answered with an error answer (the contract reads), as opposed to a
+    /// server that could not serve the request.
+    error_answer: bool,
+}
+
+/// The failure of a server that answered `request` with a JSON-RPC error, when that answer moves the request on:
+/// - a resource refusal (code -101) in any answer, for every request, single or batch (R38.6.4f item 1);
+/// - a busy answer (code -102) in any answer, when `request` is read-only (a broadcast that timed out on the server may
+///   have gone through, so for any other request the answer stays the answer);
+/// - for a single request of [`ERROR_FAILOVER_METHODS`], any error answer but exactly
+///   `{"code": 1, "message": "history too large"}`, which is final (D38.6.4Q.2 status note, items 1 and 2).
+///
 /// `None` for everything else: a result, an answer that cannot be read (the pool does not judge shapes), and every
-/// other method, whose error answer ends the request as before (R38.6.4f item 1).
-fn error_answer_failure(request: &JsonRpcRequestEnum, response: &JsonRpcResponseEnum) -> Option<String> {
+/// other request, whose error answer ends the request as before (R38.6.4f item 1).
+fn error_answer_failure(request: &JsonRpcRequestEnum, response: &JsonRpcResponseEnum) -> Option<MovesOn> {
+    if any_error(response, is_resource_refusal) {
+        return Some(MovesOn {
+            failure: RESOURCE_LIMIT_REASON.to_owned(),
+            error_answer: false,
+        });
+    }
+    if is_read_only(request) && any_error(response, is_busy_answer) {
+        return Some(MovesOn {
+            failure: SERVER_BUSY_REASON.to_owned(),
+            error_answer: false,
+        });
+    }
     let (JsonRpcRequestEnum::Single(request), JsonRpcResponseEnum::Single(response)) = (request, response) else {
         return None;
     };
@@ -547,7 +624,10 @@ fn error_answer_failure(request: &JsonRpcRequestEnum, response: &JsonRpcResponse
     {
         return None;
     }
-    Some(format!("the server answered with an error: {}", response.error))
+    Some(MovesOn {
+        failure: format!("the server answered with an error: {}", response.error),
+        error_answer: true,
+    })
 }
 
 /// The Electrum method of an unspent-list request (R38.6.4a item 1 and its amendment of 2026-11-15).
@@ -669,11 +749,51 @@ enum EstablishError {
     Recoverable(String),
 }
 
+/// The hold of a server that refused a request for its resource limit (CRD ch.38 R38.6.4d item 3): while it runs, no
+/// connection to the server is made, by any path. The length is [`RESOURCE_HOLD_BASE`], doubled by every further
+/// refusal up to [`RESOURCE_HOLD_CAP`]; a negotiated connection brings it back to the base. Like
+/// [`Suspension`] it is a pure function of the times it was given.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct ResourceHold {
+    /// The refusals that started a hold since the last negotiated connection.
+    refusals: u32,
+    /// The time (seconds since the epoch) the hold lapses.
+    until: f64,
+}
+
+impl ResourceHold {
+    /// A refusal at `now`. Starts a hold and returns its length in seconds; `None` when a hold runs already (a refusal
+    /// of a request that was in flight when it began is part of that hold and does not lengthen it).
+    pub(crate) fn on_refusal(&mut self, now: f64, base: Duration, cap: Duration) -> Option<f64> {
+        if self.left(now).is_some() {
+            return None;
+        }
+        let secs = (base.as_secs_f64() * 2f64.powi(self.refusals.min(60) as i32)).min(cap.as_secs_f64());
+        self.refusals = self.refusals.saturating_add(1);
+        self.until = now + secs;
+        Some(secs)
+    }
+
+    /// A connection was negotiated: the next hold is the base one again.
+    pub(crate) fn on_negotiated(&mut self) { self.refusals = 0; }
+
+    /// The seconds the hold has left at `now`; `None` when no hold runs.
+    pub(crate) fn left(&self, now: f64) -> Option<f64> { (now < self.until).then(|| self.until - now) }
+
+    /// Ends the hold now, keeping the doubling (tests move a hold to its end without waiting).
+    #[cfg(test)]
+    pub(crate) fn lapse(&mut self) { self.until = 0.; }
+}
+
 struct SlotState {
     removed: Option<String>,
     maintained: bool,
     session: Option<Arc<Session>>,
     suspension: Suspension,
+    /// The hold after a resource refusal; it keeps every connection path from the server (see [`ResourceHold`]).
+    hold: ResourceHold,
+    /// When the last WARN line about a "server busy" answer to `server.version` was logged.
+    busy_warned_at: Option<f64>,
     /// What the measured order knows about the server (R38.6.4l); unused under `random` and `listed`.
     quality: ServerQuality,
     /// The activation probe has a header request in flight over the server's connection (R38.6.4l item 2). The
@@ -729,6 +849,8 @@ impl ServerSlot {
                 maintained: false,
                 session: None,
                 suspension: Suspension::default(),
+                hold: ResourceHold::default(),
+                busy_warned_at: None,
                 quality: ServerQuality::default(),
                 probing: false,
                 header_resolved: false,
@@ -751,6 +873,9 @@ impl ServerSlot {
     fn is_maintained(&self) -> bool { self.state().maintained }
 
     fn is_suspended(&self, now: f64) -> bool { self.state().suspension.is_suspended(now) }
+
+    /// The seconds the server's hold has left at `now`; `None` when it is not on hold.
+    fn hold_left(&self, now: f64) -> Option<f64> { self.state().hold.left(now) }
 
     /// The established connection, if the server has one that is still open.
     fn live_session(&self) -> Option<Arc<Session>> {
@@ -827,6 +952,15 @@ impl Failures {
     fn record(&mut self, addr: &str, error: String) {
         self.1.remove(addr);
         self.store(addr, error);
+    }
+
+    /// A server whose answer moved the request on (see [`error_answer_failure`]).
+    fn record_moved_on(&mut self, addr: &str, moves_on: MovesOn) {
+        if moves_on.error_answer {
+            self.record_error_answer(addr, moves_on.failure);
+        } else {
+            self.record(addr, moves_on.failure);
+        }
     }
 
     /// A server that answered with an error answer.
@@ -916,6 +1050,10 @@ pub struct ServerStateSnapshot {
     pub removed: bool,
     pub suspended_until: Option<f64>,
     pub suspension_level: u32,
+    /// Seconds the hold after a resource refusal has left; `None` when the server is not on hold.
+    pub hold_left: Option<f64>,
+    /// The refusals that started a hold since the last negotiated connection.
+    pub hold_refusals: u32,
     /// The smoothed latency of the maintained connection and the samples behind it (R38.6.4l item 2).
     pub smoothed_ms: Option<f64>,
     pub samples: u32,
@@ -1244,6 +1382,20 @@ impl PoolShared {
 
     pub(super) fn usable_count(&self) -> usize { self.usable_slots().len() }
 
+    /// Whether the server `addr` (as listed, or its label) is on hold after a resource refusal at this moment.
+    pub(super) fn is_on_hold(&self, addr: &str) -> bool {
+        self.slot_by_addr(addr)
+            .map_or(false, |slot| slot.hold_left(now_float()).is_some())
+    }
+
+    /// Ends the hold of the server `addr` without waiting for it (tests).
+    #[cfg(test)]
+    pub(super) fn lapse_hold_for_test(&self, addr: &str) {
+        if let Some(slot) = self.slot_by_addr(addr) {
+            slot.state().hold.lapse();
+        }
+    }
+
     /// The addresses of the servers not removed from the pool, in priority order.
     pub(super) fn usable_addrs(&self) -> Vec<String> {
         self.usable_slots().into_iter().map(|slot| slot.addr.clone()).collect()
@@ -1409,6 +1561,8 @@ impl PoolShared {
                     removed: state.removed.is_some(),
                     suspended_until: suspended.then_some(state.suspension.until()),
                     suspension_level: state.suspension.failures(),
+                    hold_left: state.hold.left(now),
+                    hold_refusals: state.hold.refusals,
                     smoothed_ms: state.quality.smoothed.value_ms(),
                     samples: state.quality.smoothed.samples(),
                     activation_ms: state.quality.activation_ms,
@@ -1468,7 +1622,7 @@ impl PoolShared {
             // The session is closed again unless the negotiation succeeds, also when this future is dropped.
             let guard = CloseOnDrop(Some(session.clone()));
             if let Some(client_name) = &self.client_name {
-                self.negotiate_version(&session, client_name, slot.establish_timeout)
+                self.negotiate_version(slot, &session, client_name, slot.establish_timeout)
                     .await?;
             }
             guard.defuse();
@@ -1486,6 +1640,7 @@ impl PoolShared {
     /// `server.version` with the client's supported range (R38.6.4e item 1), over a connection being established.
     async fn negotiate_version(
         &self,
+        slot: &ServerSlot,
         session: &Session,
         client_name: &str,
         timeout: Duration,
@@ -1515,12 +1670,7 @@ impl PoolShared {
             },
         };
         if !single.error.is_null() {
-            return Err(EstablishError::Removed(format!(
-                "the server rejected the protocol versions offered ({}..{}): {}",
-                self.protocol_version.start(),
-                self.protocol_version.end(),
-                single.error
-            )));
+            return Err(self.version_error(slot, &single.error));
         }
         let version: ElectrumProtocolVersion = json::from_value(single.result).map_err(|e| {
             EstablishError::Recoverable(format!("the answer to server.version could not be read: {}", e))
@@ -1544,6 +1694,84 @@ impl PoolShared {
             session.addr()
         );
         Ok(())
+    }
+
+    /// What an error answer to `server.version` does to the server (CRD ch.38 R38.6.4e item 1, R38.6.4d item 3). Only
+    /// the code of the error object decides, never its text:
+    /// - code 1, the rejection of the protocol versions offered: the server is removed;
+    /// - code -101, a resource refusal: the server is put on hold, and the establishment fails as recoverable;
+    /// - code -102, a busy answer, and every other error value: a recoverable failure with the usual suspension.
+    fn version_error(&self, slot: &ServerSlot, error: &Json) -> EstablishError {
+        match error_code(error) {
+            Some(VERSION_REJECTED_CODE) => EstablishError::Removed(format!(
+                "the server rejected the protocol versions offered ({}..{}): {}",
+                self.protocol_version.start(),
+                self.protocol_version.end(),
+                error
+            )),
+            Some(RESOURCE_REFUSAL_CODE) => {
+                self.start_hold(slot);
+                EstablishError::Recoverable(RESOURCE_LIMIT_REASON.to_owned())
+            },
+            Some(SERVER_BUSY_CODE) => {
+                let now = now_float();
+                let warn_now = {
+                    let mut state = slot.state();
+                    let due = state.busy_warned_at.map_or(true, |at| now - at >= BUSY_WARN_GAP_SECS);
+                    if due {
+                        state.busy_warned_at = Some(now);
+                    }
+                    due
+                };
+                if warn_now {
+                    warn!(
+                        "{}: Electrum server {} is busy (it answered server.version with \"server busy\"); it is tried again later",
+                        self.ticker, slot.label
+                    );
+                }
+                EstablishError::Recoverable(SERVER_BUSY_REASON.to_owned())
+            },
+            _ => EstablishError::Recoverable(format!("the server answered server.version with an error: {error}")),
+        }
+    }
+
+    /// Puts `slot` on hold after a resource refusal, when it is not on hold already, and logs the start of the hold.
+    fn start_hold(&self, slot: &ServerSlot) {
+        let started = slot.state().hold.on_refusal(
+            now_float(),
+            self.timings.resource_hold_base,
+            self.timings.resource_hold_cap,
+        );
+        if let Some(secs) = started {
+            warn!(
+                "{}: Electrum server {} refused the request: its resource limit for this client address is used up (excessive resource usage); it is not asked for {:.0} s",
+                self.ticker, slot.label, secs
+            );
+        }
+    }
+
+    /// What `response`, an answer of `slot` over `session`, says about the server's resource limit: a resource
+    /// refusal in it (in any element of a batch answer) puts the server on hold and closes the session, which the
+    /// server closes too (CRD ch.38 R38.6.4d item 3). The server stays in the pool. Returns whether there was one. A
+    /// busy answer changes nothing here. With `stored` the session is the slot's own and its end is recorded; else
+    /// the caller owns the session and releases it.
+    fn note_resource_refusal(
+        &self,
+        slot: &ServerSlot,
+        session: &Session,
+        response: &JsonRpcResponseEnum,
+        stored: bool,
+    ) -> bool {
+        if !any_error(response, is_resource_refusal) {
+            return false;
+        }
+        self.start_hold(slot);
+        if stored {
+            self.close_slot_session(slot, session);
+        } else {
+            session.close();
+        }
+        true
     }
 
     /// The connection of `slot`, established first if there is none (R38.6.4e item 1, R38.6.4g). The
@@ -1583,6 +1811,15 @@ impl PoolShared {
         if let Some(session) = slot.live_session() {
             return Ok((session, false));
         }
+        // The one place that establishes a connection: no path (maintenance pass, retry, directed request, probe,
+        // re-measure) reaches a server that is on hold. The attempt sends nothing, does not lengthen the hold and does
+        // not count as a failed attempt for the suspension.
+        if let Some(left) = slot.hold_left(now_float()) {
+            return Err(format!(
+                "the server is on hold after a resource-limit refusal, for another {:.0} s",
+                left.ceil()
+            ));
+        }
         match self.establish(slot).await {
             Ok(session) => {
                 {
@@ -1590,6 +1827,7 @@ impl PoolShared {
                     state.session = Some(session.clone());
                     state.header_resolved = false;
                     state.suspension.on_success();
+                    state.hold.on_negotiated();
                 }
                 if session.is_closed() {
                     self.session_ended(slot.id, session.id());
@@ -2589,6 +2827,10 @@ impl PoolShared {
             },
         };
         let latency_ms = (now_float() - started) * 1000.;
+        if self.note_resource_refusal(slot, session, &response, stored) {
+            slot.state().header_resolved = true;
+            return None;
+        }
         let answer = match response {
             JsonRpcResponseEnum::Single(single) if single.error.is_null() => {
                 single.result["height"].as_u64().map(|height| HeaderAnswer {
@@ -3343,10 +3585,11 @@ impl PoolShared {
             let now = now_float();
             let maintained: Vec<usize> = self.maintained_slots().iter().map(|slot| slot.rank()).collect();
             let need = self.floor().saturating_sub(maintained.len());
+            // A server on hold is not a candidate, also when the pass would stay short of the floor without it.
             let candidates: Vec<Arc<ServerSlot>> = self
                 .usable_slots()
                 .into_iter()
-                .filter(|slot| !slot.is_maintained() && !considered.contains(&slot.id))
+                .filter(|slot| !slot.is_maintained() && !considered.contains(&slot.id) && slot.hold_left(now).is_none())
                 .collect();
             let unsuspended: Vec<Arc<ServerSlot>> = candidates
                 .iter()
@@ -3569,6 +3812,10 @@ impl PoolShared {
         let started = now_float();
         match session.request(request, timeout).await {
             Ok(response) => {
+                // A resource refusal holds the server and closes the session; the answer still goes to the caller.
+                if self.note_resource_refusal(slot, session, &response, true) {
+                    return Ok(response);
+                }
                 self.record_sample(slot, session.id(), (now_float() - started) * 1000.);
                 slot.state().last_answer = Some(now_float());
                 if served_contract_event_history(request, &response) {
@@ -3750,8 +3997,8 @@ impl PoolShared {
                 // An error answer to one of the three contract reads moves the request on and closes nothing
                 // (D38.6.4Q.2 status note).
                 Ok(response) => match error_answer_failure(request, &response) {
-                    Some(failure) => {
-                        failures.record_error_answer(&slot.label, failure);
+                    Some(moves_on) => {
+                        failures.record_moved_on(&slot.label, moves_on);
                         error_answered.insert(slot.id);
                     },
                     None => return Some((JsonRpcRemoteAddr(slot.label.clone()), response)),
@@ -3800,7 +4047,7 @@ impl PoolShared {
             };
             match result {
                 Ok(response) => match error_answer_failure(request, &response) {
-                    Some(failure) => failures.record_error_answer(&slot.label, failure),
+                    Some(moves_on) => failures.record_moved_on(&slot.label, moves_on),
                     None => return Some((JsonRpcRemoteAddr(slot.label.clone()), response)),
                 },
                 Err(e) => failures.record(&slot.label, e),
@@ -3827,6 +4074,9 @@ impl PoolShared {
         let mut answer = None;
         for (addr, result) in join_all(pings).await {
             match result {
+                Ok(response) if any_error(&response, is_resource_refusal) => {
+                    failures.record(&addr, RESOURCE_LIMIT_REASON.to_owned())
+                },
                 Ok(response) if answer.is_none() => answer = Some((JsonRpcRemoteAddr(addr), response)),
                 Ok(_) => (),
                 Err(e) => failures.record(&addr, e),

@@ -9,6 +9,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 <!-- How to add an entry: put it under the matching ### group and #### area (add the area heading if it is missing), as a bold one-sentence summary in plain words, then the detail, ending with "Detail: PR #N; CRD ch.X RY". A change that an older version can no longer read or undo, or that needs a step from the user before or after upgrading, also gets an emphasized plain-words item under "### Breaking changes and upgrade notes" at the top of the section. -->
 <!-- The same PR updates every affected document: the CRD chapter, the plan body and its "Plans touched" row, RELOADED_VS_GLEEC.md, docs/GLEEC_COMPATIBILITY.md and "Known limitations" below; a plan's Status line is left to the maintainer. -->
 
+### Fixed
+
+#### UTXO coins and Electrum
+
+- **An Electrum server that refuses a request because its resource limit is used up is no longer dropped until the
+  coin is enabled again.** Servers of the ElectrumX family answer `excessive resource usage` (error code -101) when
+  the resource limit they keep per client address is used up, also to the first request of a new connection. KDF
+  Reloaded took that answer for a rejected protocol version and removed the server from the coin's servers until the
+  coin was enabled again; for a QRC20 token the server also stopped counting as one of the two servers that swaps
+  need. Now only a real rejection of the protocol versions (error code 1) removes a server. After such a refusal the
+  server is left alone for 5 minutes, and for twice as long each time it refuses again, up to 1 hour; then it is used
+  again by itself. The request that was refused is answered by the next server. A `server busy` answer (error code
+  -102) to a read is passed on to the next server in the same way. The log names the cause: `Electrum server ...
+  refused the request: its resource limit for this client address is used up (excessive resource usage); it is not
+  asked for 300 s`. Nodes that reach such a server from one address, for example through a proxy, share its limit.
+  Nothing needs to be done. Detail: CRD ch.38 (status note of 2026-11-30 after R38.6.4f).
+
 ## [0.5.0-beta.2] — 2026-11-29
 
 0.5.0-beta.1 was tagged but not published. 0.5.0-beta.2 is the first published 0.5.0 release: it contains

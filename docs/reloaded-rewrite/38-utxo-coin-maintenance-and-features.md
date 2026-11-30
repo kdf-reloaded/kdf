@@ -1992,6 +1992,56 @@ R38.6.4f **Routing of ordinary requests.**
    out of date (R38.6.4o item 4) are tried after the up-to-date ones, for
    reads and broadcasts alike.
 
+> **Status note (2026-11-30, clean side; Reloaded-original; maintainer
+> decision of 2026-11-30; amends R38.6.4d item 3, R38.6.4e item 1 and R38.6.4f
+> item 1, and adds a kind to the status note of 2026-11-29 at the end of
+> 38.6.4).** An Electrum server of the ElectrumX family answers a request with
+> the JSON-RPC error code -101 when the resource limit it keeps for the
+> client's address is used up, and closes the connection; for a new connection
+> that is the answer to `server.version`. It answers a request that timed out
+> on its side with the code -102 and keeps the connection. Both are temporary.
+> The client reads the code from the error object and compares no message
+> text; an error value without an integer code has no code.
+>
+> (a) *Version negotiation.* An error answer to `server.version` removes the
+> server only when its code is 1, the code with which these servers reject the
+> offered protocol versions. Every other error answer is a recoverable failure
+> (R38.6.4d item 1). A version answer outside the client's range removes the
+> server as before.
+>
+> (b) *Hold.* A server that answers any request with the code -101 is put on
+> hold. While the hold runs, no connection to the server is made: not by a
+> maintenance pass, also one that is below the floor, and not by the
+> all-servers retry, a directed request, the contract-event history probe of a
+> QRC20 token or a re-measurement. An attempt on a held server fails at once
+> without network traffic; it does not lengthen the hold and is not a failed
+> attempt in the sense of R38.6.4d item 1. The first hold lasts 300 s. Each
+> further refusal after a hold has lapsed doubles the length, up to 3600 s,
+> and an established connection brings it back to 300 s. The client closes the
+> connection over which the refusal came. The server stays in the pool: it is
+> named in a failure under R38.6.4i, it keeps its record of the contract-event
+> history read, and it is used again by itself when the hold lapses. The code
+> -102 starts no hold and closes nothing.
+>
+> (c) *Routing.* An answer with the code -101, as a single answer or in any
+> element of a batch answer, is not the answer to the request, whatever the
+> method: the request moves on to the next server, and that server is not
+> asked again within the request. An answer with the code -102 moves a
+> read-only query (R38.6.4a item 1) on in the same way; for every other
+> request it stays the answer, since a request that timed out on the server
+> may have taken effect. A request that ended this way on every server fails
+> as R38.6.4i describes. A directed request returns the refusal as its
+> failure.
+>
+> (d) *Texts.* The start of a hold is logged as a warning that names the
+> server and the length of the hold, and a -102 answer to `server.version` as
+> a warning at most once per server in 300 s; both texts are fixed and show no
+> text of the server's answer. In the failure of a request the two reasons
+> read "refused for its resource limit" and "answered server busy". A server
+> of the contract-event history probe whose try was refused, or that is on
+> hold, is shown with a kind of its own, "refused for its resource limit", and
+> is probed again after about one minute.
+
 R38.6.4g **Directed requests.** A request addressed to one named server --
 header retrieval from a chosen server, the per-server block-count survey, and
 the version negotiation itself -- uses that server's connection, opening it
@@ -6931,4 +6981,11 @@ R38.8.6 **Tests (two-direction, observable).**
   38.6.4 on the repeat of the contract-event history probe of a QRC20 token
   and the kind of a failure shown for each failed host. Reloaded-original; it
   records the maintainer's decision of 2026-11-29; no reference input and no
+  forbidden-class input; no sentence of the chapter is changed.
+- *Clean-side addition of 2026-11-30:* the status note after R38.6.4f on an
+  Electrum server that refuses a request for its resource limit: which error
+  answer to `server.version` removes a server, the hold, the routing of the
+  refused request and the texts. Reloaded-original; it records the
+  maintainer's decision of 2026-11-30; its inputs are the public source of the
+  server software and answers of public servers; no reference input and no
   forbidden-class input; no sentence of the chapter is changed.
