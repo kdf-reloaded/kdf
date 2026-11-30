@@ -9,6 +9,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 <!-- How to add an entry: put it under the matching ### group and #### area (add the area heading if it is missing), as a bold one-sentence summary in plain words, then the detail, ending with "Detail: PR #N; CRD ch.X RY". A change that an older version can no longer read or undo, or that needs a step from the user before or after upgrading, also gets an emphasized plain-words item under "### Breaking changes and upgrade notes" at the top of the section. -->
 <!-- The same PR updates every affected document: the CRD chapter, the plan body and its "Plans touched" row, RELOADED_VS_GLEEC.md, docs/GLEEC_COMPATIBILITY.md and "Known limitations" below; a plan's Status line is left to the maintainer. -->
 
+### Breaking changes and upgrade notes
+
+- **To change the nodes of a platform coin, remove the platform and its tokens first.** Nothing changes in this
+  release: this note states a rule of 0.5.0 that is easy to miss. Activating a platform again does not always apply
+  the `nodes` of the request, and the answer does not say so.
+  - *After the legacy `disable_coin` without `force_disable`:* a platform with active tokens is passive, not
+    removed, and the answer says `"passivized": true`. `enable_eth_with_tokens` and the other
+    platform-with-tokens methods then activate the same instance again and answer success. The request's nodes
+    are not applied: the platform and its tokens keep the nodes they had. The same holds for the request's signing
+    policy, swap-contract settings, required confirmations and `tx_history`.
+  - *After the `mmrpc: "2.0"` `disable_coin`:* the platform is removed and its tokens stay registered. The next
+    activation builds the platform with the request's nodes and keeps the registered tokens. A kept EVM token goes
+    on using the nodes of the removed platform.
+  - *What to do:* send the legacy `disable_coin` with `"force_disable": true`. Check that the answer says
+    `"passivized": false` and that `get_enabled_coins` lists neither the platform nor its tokens, then activate
+    the platform with the new nodes. The forced call is refused if the platform or one of its tokens has a running
+    swap or an order that is being matched.
+  - *Without `force_disable`:* disable every token first and the platform last. A platform that is already
+    passive is removed only by the forced call.
+  - A token activated by the legacy `enable` is not removed with its platform: disable it by itself.
+  - Detail: PR #570; CRD ch.43 §43.1E and §43.1F (R43.1E.5, R43.1F.2, R43.1F.4).
+
 ## [0.5.0-beta.2] — 2026-11-29
 
 0.5.0-beta.1 was tagged but not published. 0.5.0-beta.2 is the first published 0.5.0 release: it contains
