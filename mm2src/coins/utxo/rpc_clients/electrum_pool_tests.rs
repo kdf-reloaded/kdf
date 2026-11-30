@@ -6858,10 +6858,10 @@ fn refusal() -> Json { json!({"code": -101, "message": REFUSAL}) }
 
 fn busy() -> Json { json!({"code": -102, "message": "server busy - request timed out"}) }
 
-/// The hold lengths are 300 s, 600 s, 1200 s, 2400 s, then 3600 s; a negotiated connection brings them back to 300 s.
+/// The hold lengths are 300 s, 600 s, 1200 s, 2400 s, then 3600 s; a served request brings them back to 300 s.
 /// A refusal that arrives while a hold runs is part of that hold.
 #[test]
-fn the_hold_doubles_up_to_the_cap_and_a_negotiated_connection_resets_it() {
+fn the_hold_doubles_up_to_the_cap_and_a_served_request_resets_it() {
     let mut hold = ResourceHold::default();
     let mut now = 1_000_000.;
     assert!(hold.left(now).is_none());
@@ -6877,7 +6877,18 @@ fn the_hold_doubles_up_to_the_cap_and_a_negotiated_connection_resets_it() {
         now += secs;
     }
     assert_eq!(lengths, vec![300, 600, 1200, 2400, 3600, 3600]);
-    hold.on_negotiated();
+    // An answer served while the hold runs proves nothing: the doubling stays.
+    let secs = hold.on_refusal(now, RESOURCE_HOLD_BASE, RESOURCE_HOLD_CAP).unwrap();
+    hold.on_served(now + 1.);
+    assert!(secs > 0. && hold.left(now + 1.).is_some());
+    hold.lapse();
+    assert_eq!(
+        hold.on_refusal(now + 2., RESOURCE_HOLD_BASE, RESOURCE_HOLD_CAP)
+            .map(|secs| secs as u64),
+        Some(3600)
+    );
+    hold.lapse();
+    hold.on_served(now + 3.);
     assert_eq!(
         hold.on_refusal(now, RESOURCE_HOLD_BASE, RESOURCE_HOLD_CAP)
             .map(|secs| secs as u64),
@@ -6931,7 +6942,8 @@ fn other_error_answers_to_server_version_suspend_and_do_not_remove() {
 
 /// -101 at `server.version`: the server stays in the pool and is on hold; no path connects it while the hold runs
 /// (maintenance pass, the retry of an ordinary request, a directed request, a probe, the activation probe); after the
-/// hold lapses it connects and serves, and the doubling starts over.
+/// hold lapses it connects and serves, and the doubling starts over (the served request resets it, the connection
+/// alone does not).
 #[test]
 fn a_resource_refusal_at_server_version_holds_the_server_against_every_path() {
     block_on(async {
@@ -6986,6 +6998,65 @@ fn a_resource_refusal_at_server_version_holds_the_server_against_every_path() {
         assert_eq!(held.accepted(), 2);
         let state = snap(&client, 0);
         assert!(state.hold_left.is_none() && state.hold_refusals == 0, "{state:?}");
+    });
+}
+
+/// A server that accepts `server.version` and refuses the first request with -101, again and again: the holds double
+/// (the establishment does not reset the doubling); after a served request the next hold is the base one again.
+#[test]
+fn a_refusal_after_a_negotiated_connection_keeps_the_doubling_until_a_request_is_served() {
+    block_on(async {
+        let server = StubServer::start(StubBehavior::Answer).await;
+        server.set_error_object(GET_TX, refusal());
+        let client = pool_client(&[&server], 1, None, test_timings());
+        let base = test_timings().resource_hold_base.as_secs_f64();
+        for (round, factor) in [(1u32, 1.), (2, 2.), (3, 4.)] {
+            let _ = client.pool.route_directed(rpc(GET_TX, vec![]), &server.addr()).await;
+            let state = snap(&client, 0);
+            let left = state.hold_left.expect("on hold");
+            assert!(
+                left <= base * factor && left > base * factor * 0.5,
+                "{round}: {left} {state:?}"
+            );
+            assert_eq!(state.hold_refusals, round, "{state:?}");
+            client.pool.lapse_hold_for_test(&server.addr());
+        }
+        assert_eq!(server.requests(GET_TX), 3);
+        // The server serves a request: the next hold is the base one again.
+        server.clear_error(GET_TX);
+        client
+            .pool
+            .route_directed(rpc(GET_TX, vec![]), &server.addr())
+            .await
+            .unwrap();
+        assert_eq!(snap(&client, 0).hold_refusals, 0);
+        server.set_error_object(GET_TX, refusal());
+        let _ = client.pool.route_directed(rpc(GET_TX, vec![]), &server.addr()).await;
+        let state = snap(&client, 0);
+        assert_eq!(state.hold_refusals, 1, "{state:?}");
+        assert!(state.hold_left.unwrap() <= base, "{state:?}");
+    });
+}
+
+/// A busy answer is not a served request: it does not reset the doubling.
+#[test]
+fn a_busy_answer_does_not_reset_the_doubling() {
+    block_on(async {
+        let server = StubServer::start(StubBehavior::Answer).await;
+        server.set_error_object(GET_TX, refusal());
+        let client = pool_client(&[&server], 1, None, test_timings());
+        for _ in 0..2 {
+            let _ = client.pool.route_directed(rpc(GET_TX, vec![]), &server.addr()).await;
+            client.pool.lapse_hold_for_test(&server.addr());
+        }
+        assert_eq!(snap(&client, 0).hold_refusals, 2);
+        server.set_error_object(GET_TX, busy());
+        let _ = client.pool.route_directed(rpc(GET_TX, vec![]), &server.addr()).await;
+        assert_eq!(snap(&client, 0).hold_refusals, 2);
+        // An ordinary error answer counts as served.
+        server.set_error_object(GET_TX, json!({"code": -32603, "message": "internal error"}));
+        let _ = client.pool.route_directed(rpc(GET_TX, vec![]), &server.addr()).await;
+        assert_eq!(snap(&client, 0).hold_refusals, 0);
     });
 }
 

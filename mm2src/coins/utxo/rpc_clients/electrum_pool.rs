@@ -751,11 +751,12 @@ enum EstablishError {
 
 /// The hold of a server that refused a request for its resource limit (CRD ch.38 R38.6.4d item 3): while it runs, no
 /// connection to the server is made, by any path. The length is [`RESOURCE_HOLD_BASE`], doubled by every further
-/// refusal up to [`RESOURCE_HOLD_CAP`]; a negotiated connection brings it back to the base. Like
+/// refusal up to [`RESOURCE_HOLD_CAP`]; a request served while no hold runs brings it back to the base (establishing a
+/// connection does not, nor does an answer that arrives during a hold). Like
 /// [`Suspension`] it is a pure function of the times it was given.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct ResourceHold {
-    /// The refusals that started a hold since the last negotiated connection.
+    /// The refusals that started a hold since the server last served a request while no hold ran.
     refusals: u32,
     /// The time (seconds since the epoch) the hold lapses.
     until: f64,
@@ -774,8 +775,13 @@ impl ResourceHold {
         Some(secs)
     }
 
-    /// A connection was negotiated: the next hold is the base one again.
-    pub(crate) fn on_negotiated(&mut self) { self.refusals = 0; }
+    /// The server served a request at `now` over an established connection: the next hold is the base one again. An
+    /// answer that arrives while a hold runs belongs to a request sent before the refusal and changes nothing.
+    pub(crate) fn on_served(&mut self, now: f64) {
+        if self.left(now).is_none() {
+            self.refusals = 0;
+        }
+    }
 
     /// The seconds the hold has left at `now`; `None` when no hold runs.
     pub(crate) fn left(&self, now: f64) -> Option<f64> { (now < self.until).then(|| self.until - now) }
@@ -1052,7 +1058,7 @@ pub struct ServerStateSnapshot {
     pub suspension_level: u32,
     /// Seconds the hold after a resource refusal has left; `None` when the server is not on hold.
     pub hold_left: Option<f64>,
-    /// The refusals that started a hold since the last negotiated connection.
+    /// The refusals that started a hold since the server last served a request while no hold ran.
     pub hold_refusals: u32,
     /// The smoothed latency of the maintained connection and the samples behind it (R38.6.4l item 2).
     pub smoothed_ms: Option<f64>,
@@ -1753,8 +1759,10 @@ impl PoolShared {
     /// What `response`, an answer of `slot` over `session`, says about the server's resource limit: a resource
     /// refusal in it (in any element of a batch answer) puts the server on hold and closes the session, which the
     /// server closes too (CRD ch.38 R38.6.4d item 3). The server stays in the pool. Returns whether there was one. A
-    /// busy answer changes nothing here. With `stored` the session is the slot's own and its end is recorded; else
-    /// the caller owns the session and releases it.
+    /// busy answer changes nothing here. An answer with neither (a result or an ordinary error answer in every
+    /// element) means the server served the request: when no hold runs, the doubling of its hold starts over. With
+    /// `stored` the session is the slot's own and its end is recorded; else the caller owns the session and releases
+    /// it.
     fn note_resource_refusal(
         &self,
         slot: &ServerSlot,
@@ -1763,6 +1771,9 @@ impl PoolShared {
         stored: bool,
     ) -> bool {
         if !any_error(response, is_resource_refusal) {
+            if !any_error(response, is_busy_answer) {
+                slot.state().hold.on_served(now_float());
+            }
             return false;
         }
         self.start_hold(slot);
@@ -1827,7 +1838,6 @@ impl PoolShared {
                     state.session = Some(session.clone());
                     state.header_resolved = false;
                     state.suspension.on_success();
-                    state.hold.on_negotiated();
                 }
                 if session.is_closed() {
                     self.session_ended(slot.id, session.id());

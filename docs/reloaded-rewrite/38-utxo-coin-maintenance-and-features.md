@@ -2016,12 +2016,14 @@ R38.6.4f **Routing of ordinary requests.**
 > QRC20 token or a re-measurement. An attempt on a held server fails at once
 > without network traffic; it does not lengthen the hold and is not a failed
 > attempt in the sense of R38.6.4d item 1. The first hold lasts 300 s. Each
-> further refusal after a hold has lapsed doubles the length, up to 3600 s,
-> and an established connection brings it back to 300 s. The client closes the
-> connection over which the refusal came. The server stays in the pool: it is
-> named in a failure under R38.6.4i, it keeps its record of the contract-event
-> history read, and it is used again by itself when the hold lapses. The code
-> -102 starts no hold and closes nothing.
+> further refusal after a hold has lapsed doubles the length, up to 3600 s. A
+> request that the server serves while no hold runs brings the length back to
+> 300 s; an established connection alone does not, and neither does an answer
+> with the code -102. The client closes the connection over which the refusal
+> came. The server stays in the pool: it is named in a failure under R38.6.4i,
+> it keeps its record of the contract-event history read, and it is used again
+> by itself when the hold lapses. The code -102 starts no hold and closes
+> nothing.
 >
 > (c) *Routing.* An answer with the code -101, as a single answer or in any
 > element of a batch answer, is not the answer to the request, whatever the
