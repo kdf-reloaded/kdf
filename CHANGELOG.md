@@ -22,13 +22,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - *After the `mmrpc: "2.0"` `disable_coin`:* the platform is removed and its tokens stay registered. The next
     activation builds the platform with the request's nodes and keeps the registered tokens. A kept EVM token goes
     on using the nodes of the removed platform.
-  - *What to do:* send the legacy `disable_coin` with `"force_disable": true`. Check that the answer says
+  - *What to do:* send the legacy `disable_coin` with `"force_disable": true`. A token activated by the legacy
+    `enable` is not removed with its platform: disable it by itself. Check that the answer says
     `"passivized": false` and that `get_enabled_coins` lists neither the platform nor its tokens, then activate
     the platform with the new nodes. The forced call is refused if the platform or one of its tokens has a running
     swap or an order that is being matched.
   - *Without `force_disable`:* disable every token first and the platform last. A platform that is already
     passive is removed only by the forced call.
-  - A token activated by the legacy `enable` is not removed with its platform: disable it by itself.
   - Detail: PR #571; CRD ch.43 §43.1E and §43.1F (R43.1E.5, R43.1F.2, R43.1F.4).
 
 ## [0.5.0-beta.2] — 2026-11-29
