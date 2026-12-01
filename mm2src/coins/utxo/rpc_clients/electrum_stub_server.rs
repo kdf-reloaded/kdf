@@ -30,7 +30,7 @@ pub enum StubBehavior {
     /// Serves the first `n` connections like [`StubBehavior::Answer`] and closes the later ones at once.
     /// `RefuseAfter(0)` refuses every connection after accepting it.
     RefuseAfter(usize),
-    /// Answers `server.version` with a JSON-RPC error: the offered protocol versions are rejected.
+    /// Answers `server.version` with the JSON-RPC error `{"code": 1, ..}`: the offered protocol versions are rejected.
     BadVersion,
     /// Answers `server.version` and `server.ping`, and every other request with a JSON-RPC error.
     JsonRpcError,
@@ -58,6 +58,8 @@ struct StubState {
     behavior: Mutex<StubBehavior>,
     /// The protocol version `server.version` answers.
     version: Mutex<String>,
+    /// The error value `server.version` answers instead of a result, when set (see [`StubServer::set_version_error`]).
+    version_error: Mutex<Option<Json>>,
     /// How long the stub waits before it serves an accepted connection.
     accept_delay: Mutex<Duration>,
     /// While set, an accepted connection is not served (see [`StubServer::hold_new_connections`]).
@@ -136,6 +138,7 @@ impl StubServer {
         let state = Arc::new(StubState {
             behavior: Mutex::new(behavior),
             version: Mutex::new("1.4".to_owned()),
+            version_error: Mutex::new(None),
             accept_delay: Mutex::new(Duration::ZERO),
             hold_new_connections: AtomicBool::new(false),
             results: Mutex::new(HashMap::new()),
@@ -239,6 +242,10 @@ impl StubServer {
 
     /// The protocol version `server.version` answers (default `1.4`).
     pub fn set_version(&self, version: &str) { *self.state.version.lock().unwrap() = version.to_owned(); }
+
+    /// Makes `server.version` answer the error value `error` (any JSON value, an object with or without a `code`
+    /// among them) instead of a result; `None` makes it answer normally again.
+    pub fn set_version_error(&self, error: Option<Json>) { *self.state.version_error.lock().unwrap() = error; }
 
     /// Makes the stub wait before it serves an accepted connection.
     pub fn set_accept_delay(&self, delay: Duration) { *self.state.accept_delay.lock().unwrap() = delay; }
@@ -553,7 +560,12 @@ fn answer(state: &StubState, behavior: StubBehavior, request: &Json, subscribed:
     let rule = find_param_rule(state, &method, &request["params"]);
     match (behavior, method.as_str()) {
         (StubBehavior::Silent, _) | (StubBehavior::Down, _) => None,
-        (StubBehavior::BadVersion, "server.version") => error("unsupported protocol version"),
+        (StubBehavior::BadVersion, "server.version") => {
+            error_object(json!({"code": 1, "message": "unsupported protocol version: 1.4"}))
+        },
+        (_, "server.version") if state.version_error.lock().unwrap().is_some() => {
+            error_object(state.version_error.lock().unwrap().clone().unwrap_or_default())
+        },
         (_, "server.version") => {
             let version = state.version.lock().unwrap().clone();
             result(json!(["StubElectrum 0.1", version]))
