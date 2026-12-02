@@ -15,7 +15,7 @@
 //! Every duration is held in [`ElectrumPoolTimings`]; production uses [`ElectrumPoolTimings::default`],
 //! tests build the pool with millisecond values.
 
-use super::electrum_chain_view::{base_of, split_header_list, ChainView, TipPlan};
+use super::electrum_chain_view::{base_of, ChainView, TipPlan};
 use super::electrum_measure::{agreed_tip, block_interval_from_conf, common_height, eligible_servers,
                               first_reports_above, header_differences, is_beyond_tolerance, is_far_ahead, is_slow,
                               lag, lead, near_sessions, next_round_at, note_first_reports, out_of_date_states,
@@ -75,6 +75,9 @@ pub struct ElectrumPoolTimings {
     /// How long the build waits, after its first connection, for the other servers' heights and the comparisons
     /// before it judges whether the servers agree about the chain (R38.6.4o item 12, D38.6.4o.10).
     pub activation_window: Duration,
+    /// How long, counted from the first judgment of the activation, a server that is only far ahead may stay far
+    /// ahead before the activation fails (R38.6.4o item 12, status note of 2026-12-02).
+    pub activation_recheck: Duration,
     /// The least time between two comparisons of the same two servers (R38.6.4o item 12).
     pub compare_limit: Duration,
     /// The floor of the confirmation period: after activation a disagreement about the chain must last this long, or
@@ -117,6 +120,7 @@ impl Default for ElectrumPoolTimings {
             remeasure_limit: Duration::from_secs(5 * 60),
             remeasure_cap: Duration::from_secs(60 * 60),
             activation_window: Duration::from_secs(5),
+            activation_recheck: Duration::from_secs(30),
             compare_limit: Duration::from_secs(5 * 60),
             confirm_floor: Duration::from_secs(60),
             poor_demotion: Duration::from_secs(15 * 60),
@@ -1822,7 +1826,10 @@ impl PoolShared {
     /// D38.6.4o.10). It waits, up to the activation window after the first connection, until every connected server
     /// has answered its header request and every comparison has ended, and judges on what arrived: a server that has
     /// not answered by then is not judged. With the tip checks off it does nothing. On disagreement it returns the
-    /// error of the activation, naming every server with a height.
+    /// error of the activation, naming every server with a height. A judgment that finds a server far ahead and no
+    /// divergence is followed by a re-check of at most the re-check bound (status note of 2026-12-02): the
+    /// activation fails at once on a divergence, goes on when the servers do not disagree, and fails at the bound
+    /// when a server is still far ahead then.
     pub(super) async fn judge_activation(self: &Arc<Self>) -> Result<(), String> {
         if !self.tip_checks {
             return Ok(());
@@ -1850,12 +1857,30 @@ impl PoolShared {
             }
             Timer::sleep(0.01).await;
         }
-        match self.disagreement_servers() {
-            Some(servers) => Err(self.disagreement_text(&servers, true)),
-            None => {
+        // The first judgment. Only a server far ahead starts the re-check.
+        if !(self.is_diverged() || self.is_far_ahead_now()) {
+            self.update_disagreement();
+            return Ok(());
+        }
+        let bound = now_float() + self.timings.activation_recheck.as_secs_f64();
+        loop {
+            let (far, diverged) = (self.is_far_ahead_now(), self.is_diverged());
+            if diverged || (far && secs_left(bound).is_zero()) {
+                let servers = self.live_servers_with_heights();
+                let stayed = (!diverged).then(|| self.timings.activation_recheck.as_secs());
+                return Err(self.disagreement_text_with(&servers, true, stayed));
+            }
+            if !far && (secs_left(bound).is_zero() || (self.settled() && self.due_comparisons(true).is_empty())) {
                 self.update_disagreement();
-                Ok(())
-            },
+                return Ok(());
+            }
+            // The comparisons that are due run as tasks of their own; their end is polled, not awaited, so that
+            // nothing waits past the bound.
+            let pairs = self.due_comparisons(true);
+            if !pairs.is_empty() {
+                drop(self.spawn_comparisons(pairs));
+            }
+            Timer::sleep(0.01).await;
         }
     }
 
@@ -1892,9 +1917,10 @@ impl PoolShared {
     }
 
     /// The comparisons that are due now (item 12): two servers more than *T* apart when exactly two heights are known;
-    /// at activation, the server at the agreed tip against each server within *T* of it; the pairs of item 7 whose
-    /// heights have come at least *T* above the height of the difference. A pair compared within the limit is left
-    /// out, unless one of its heights moved by more than *T* since.
+    /// at activation, the server at the agreed tip against each server within *T* of it, and, with three or more
+    /// heights, against each server more than *T* above it; the pairs of item 7 whose heights have come at least *T*
+    /// above the height of the difference. A pair compared within the limit is left out, unless one of its heights
+    /// moved by more than *T* since.
     fn due_comparisons(&self, activation: bool) -> Vec<(Arc<ServerSlot>, Arc<ServerSlot>, u64)> {
         let heights = self.live_heights();
         let tolerance = self.tolerance;
@@ -1914,7 +1940,11 @@ impl PoolShared {
         if let (true, Some(tip)) = (activation, agreed_tip(&plain)) {
             if let Some((top, top_height)) = heights.iter().find(|(_, height)| *height == tip) {
                 for (slot, height) in &heights {
-                    if slot.id != top.id && height.abs_diff(tip) <= tolerance {
+                    // A server far ahead of the tip is compared too, with three or more heights (status note of
+                    // 2026-12-02): at the common height, the tip minus *T*.
+                    let near = height.abs_diff(tip) <= tolerance;
+                    let far_ahead = heights.len() >= 3 && lead(tip, *height) > tolerance;
+                    if slot.id != top.id && (near || far_ahead) {
                         wanted.push((top.id, slot.id, common_height(*top_height, *height, tolerance), false));
                     }
                 }
@@ -2084,24 +2114,37 @@ impl PoolShared {
     /// The servers with a height, in rank order with their heights, when the coin's servers disagree about the chain:
     /// a server is far ahead of the agreed tip, or a comparison found different headers (item 12).
     fn disagreement_servers(&self) -> Option<Vec<(String, u64)>> {
+        (self.is_far_ahead_now() || self.is_diverged()).then(|| self.live_servers_with_heights())
+    }
+
+    /// The servers with an open connection that has a height, in rank order, with their labels and heights.
+    fn live_servers_with_heights(&self) -> Vec<(String, u64)> {
+        self.live_heights()
+            .iter()
+            .map(|(slot, height)| (slot.label.clone(), *height))
+            .collect()
+    }
+
+    /// Whether, with three or more heights, a server is far ahead of the agreed tip (item 12).
+    fn is_far_ahead_now(&self) -> bool {
         if !self.tip_checks {
-            return None;
+            return false;
+        }
+        let plain: Vec<u64> = self.live_heights().iter().map(|(_, height)| *height).collect();
+        is_far_ahead(&plain, self.tolerance)
+    }
+
+    /// Whether a comparison found different headers between two servers that are both connected (item 12).
+    fn is_diverged(&self) -> bool {
+        if !self.tip_checks {
+            return false;
         }
         let heights = self.live_heights();
-        let plain: Vec<u64> = heights.iter().map(|(_, height)| *height).collect();
-        let diverged = {
-            let state = self.disagreement.lock().unwrap_or_else(|p| p.into_inner());
-            state.comparisons.iter().any(|((a, b), known)| {
-                known.diverged
-                    && heights.iter().any(|(slot, _)| slot.id == *a)
-                    && heights.iter().any(|(slot, _)| slot.id == *b)
-            })
-        };
-        (is_far_ahead(&plain, self.tolerance) || diverged).then(|| {
-            heights
-                .iter()
-                .map(|(slot, height)| (slot.label.clone(), *height))
-                .collect()
+        let state = self.disagreement.lock().unwrap_or_else(|p| p.into_inner());
+        state.comparisons.iter().any(|((a, b), known)| {
+            known.diverged
+                && heights.iter().any(|(slot, _)| slot.id == *a)
+                && heights.iter().any(|(slot, _)| slot.id == *b)
         })
     }
 
@@ -2194,6 +2237,12 @@ impl PoolShared {
     /// The error text of item 12: `activation` gives the text of the failed activation, otherwise the text of the
     /// refusals and the ERROR line.
     fn disagreement_text(&self, servers: &[(String, u64)], activation: bool) -> String {
+        self.disagreement_text_with(servers, activation, None)
+    }
+
+    /// Like [`Self::disagreement_text`]; `stayed` is the re-check bound in whole seconds when a server stayed far ahead
+    /// for that long (status note of 2026-12-02).
+    fn disagreement_text_with(&self, servers: &[(String, u64)], activation: bool, stayed: Option<u64>) -> String {
         let list = servers
             .iter()
             .map(|(label, height)| format!("{label} at {height}"))
@@ -2203,9 +2252,15 @@ impl PoolShared {
         } else {
             "New orders, swaps and withdrawals are refused until they agree again; remove the servers that follow the other chain from the coin's list, or activate the coin again with servers that agree"
         };
+        let stayed = stayed.map_or(String::new(), |secs| {
+            format!(
+                "; a server stayed more than {} blocks ahead for {} s",
+                self.tolerance, secs
+            )
+        });
         format!(
-            "{}: the Electrum servers disagree about the chain ({}; tolerance {} blocks). {}",
-            self.ticker, list, self.tolerance, tail
+            "{}: the Electrum servers disagree about the chain ({}; tolerance {} blocks{}). {}",
+            self.ticker, list, self.tolerance, stayed, tail
         )
     }
 
@@ -2518,13 +2573,13 @@ impl PoolShared {
             };
             if behind > self.tolerance {
                 warn!(
-                    "{}: Electrum server {} is {} blocks behind the other servers (tip {})",
-                    self.ticker, slot.label, behind, tip
+                    "{}: Electrum server {} is at {}, {} blocks behind the other servers (their tip is {})",
+                    self.ticker, slot.label, m.height, behind, tip
                 );
             } else if ahead > self.tolerance {
                 warn!(
-                    "{}: Electrum server {} is {} blocks ahead of the other servers (tip {})",
-                    self.ticker, slot.label, ahead, tip
+                    "{}: Electrum server {} is at {}, {} blocks ahead of the other servers (their tip is {})",
+                    self.ticker, slot.label, m.height, ahead, tip
                 );
             }
         }
@@ -2813,25 +2868,47 @@ impl PoolShared {
         self.may_feed_chain_view(report.server, report.session_id, &states)
     }
 
-    /// `count` consecutive base headers from `from`, asked of the server at `addr` with one directed
-    /// `blockchain.block.headers` request (R38.6.4g). `None` when the request failed or was not answered within the
-    /// request bound, or the answer is not a list of `count` headers that splits at an even stride: nothing is
-    /// concluded from it.
+    /// The base headers of the heights `from .. from + count`, asked of the server at `addr` one by one: one
+    /// `blockchain.block.header` request for each height, all sent as one directed batch (R38.6.4g; a lone request
+    /// when `count` is 1). Each answer is matched to its height by the request id. The base header of a height is
+    /// the first 80 bytes of its answer. `None` when the batch failed or was not answered within the request bound,
+    /// the number of answers is not `count`, or an answer is an error, not a hex string, or shorter than a base
+    /// header: nothing is concluded from it.
     async fn directed_base_headers(self: &Arc<Self>, addr: &str, from: u64, count: u64) -> Option<Vec<Vec<u8>>> {
-        let request = JsonRpcRequestEnum::Single(JsonRpcRequest {
-            jsonrpc: "2.0".into(),
-            id: self.fresh_request_id(),
-            method: "blockchain.block.headers".into(),
-            params: vec![json::json!(from), json::json!(count)],
-        });
-        let Ok((_, JsonRpcResponseEnum::Single(single))) = self.route_directed(request, addr).await else {
-            return None;
-        };
-        if !single.error.is_null() || single.result["count"].as_u64() != Some(count) {
+        if count == 0 {
             return None;
         }
-        let bytes = hex::decode(single.result["hex"].as_str()?).ok()?;
-        split_header_list(&bytes, count)
+        let requests: Vec<JsonRpcRequest> = (from..from.checked_add(count)?)
+            .map(|height| JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: self.fresh_request_id(),
+                method: "blockchain.block.header".into(),
+                params: vec![json::json!(height)],
+            })
+            .collect();
+        let ids: Vec<String> = requests.iter().map(|request| request.id.clone()).collect();
+        let request = match requests.as_slice() {
+            [single] => JsonRpcRequestEnum::Single(single.clone()),
+            _ => JsonRpcRequestEnum::new_batch(requests),
+        };
+        let (_, response) = self.route_directed(request, addr).await.ok()?;
+        let answers: Vec<JsonRpcResponse> = match response {
+            JsonRpcResponseEnum::Single(single) => vec![single],
+            JsonRpcResponseEnum::Batch(batch) => batch.into_iter().collect(),
+        };
+        if answers.len() as u64 != count {
+            return None;
+        }
+        ids.iter()
+            .map(|id| {
+                let answer = answers.iter().find(|answer| answer.id == *id)?;
+                if !answer.error.is_null() {
+                    return None;
+                }
+                let header = hex::decode(answer.result.as_str()?).ok()?;
+                (header.len() >= BASE_HEADER_LEN).then(|| base_of(&header))
+            })
+            .collect()
     }
 
     /// The per-tip check of the chain view (item 2) for the tip of `report`.
@@ -3002,13 +3079,23 @@ impl PoolShared {
                 continue;
             }
             match state {
+                // The own height is the one the lag or lead was computed from: `lag = tip - height`,
+                // `lead = height - tip`.
                 Some(OutOfDate::Behind { lag, tip }) => warn!(
-                    "{}: Electrum server {} is {} blocks behind the other servers (tip {})",
-                    self.ticker, slot.label, lag, tip
+                    "{}: Electrum server {} is at {}, {} blocks behind the other servers (their tip is {})",
+                    self.ticker,
+                    slot.label,
+                    tip - lag,
+                    lag,
+                    tip
                 ),
                 Some(OutOfDate::Ahead { lead, tip }) => warn!(
-                    "{}: Electrum server {} is {} blocks ahead of the other servers (tip {})",
-                    self.ticker, slot.label, lead, tip
+                    "{}: Electrum server {} is at {}, {} blocks ahead of the other servers (their tip is {})",
+                    self.ticker,
+                    slot.label,
+                    tip + lead,
+                    lead,
+                    tip
                 ),
                 Some(OutOfDate::Stuck { height, reported_secs }) => warn!(
                     "{}: Electrum server {} has not reported block {}, which another server reported {} s ago",

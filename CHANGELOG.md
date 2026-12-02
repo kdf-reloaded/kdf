@@ -9,6 +9,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 <!-- How to add an entry: put it under the matching ### group and #### area (add the area heading if it is missing), as a bold one-sentence summary in plain words, then the detail, ending with "Detail: PR #N; CRD ch.X RY". A change that an older version can no longer read or undo, or that needs a step from the user before or after upgrading, also gets an emphasized plain-words item under "### Breaking changes and upgrade notes" at the top of the section. -->
 <!-- The same PR updates every affected document: the CRD chapter, the plan body and its "Plans touched" row, RELOADED_VS_GLEEC.md, docs/GLEEC_COMPATIBILITY.md and "Known limitations" below; a plan's Status line is left to the maintainer. -->
 
+## [0.5.1-beta.1] — not released yet
+
+### Fixed
+
+#### UTXO coins and Electrum
+
+- **Activating a coin no longer fails when one of its Electrum servers is a few blocks ahead of the others for a few
+  seconds.** Some chains produce several blocks within seconds (VRSC is one), and the servers of a coin announce
+  such a run a few seconds apart. An activation that fell into that gap failed with "the Electrum servers disagree
+  about the chain", although every server was on the same chain, and the next attempt succeeded. The node now
+  compares a header of the server that is ahead with the other servers. Different headers fail the activation at
+  once, as before. Otherwise the node waits for the other servers to follow, for at most 30 seconds, and the
+  activation fails only when the server is still that far ahead then; the error says so. An activation takes
+  longer only in that case. The tolerance in blocks and the checks after activation are unchanged. Detail: PR
+  #NNN; CRD ch.38 R38.6.4o item 12 (status note of 2026-12-02).
+- **The log lines about an Electrum server that is behind or ahead of the others name both heights.** They now
+  read, for example, "is at 4347317, 6 blocks ahead of the other servers (their tip is 4347311)". The old text
+  gave one height and did not say whose it was. A script that matches the old text needs the new one. Detail: PR
+  #NNN; CRD ch.38 R38.6.4o item 9 (status note of 2026-12-02).
+- **A reorganization of the chain is noticed on coins whose block headers differ in length.** The node keeps the
+  headers of the last few blocks to notice a reorganization, and then checks the stored transaction history
+  again. It asked for those headers as one list and cut the list into equal parts, which is wrong when the
+  headers have different lengths, as on VRSC: a reorganization could be noticed late, reported from a wrong
+  height, or missed. The headers are now asked one by one. A reorganization that had not happened was never
+  reported. Detail: PR #NNN; CRD ch.38 §38.5C (status note of 2026-12-02).
+
 ## [0.5.0-beta.2] — 2026-11-29
 
 0.5.0-beta.1 was tagged but not published. 0.5.0-beta.2 is the first published 0.5.0 release: it contains

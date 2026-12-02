@@ -1008,6 +1008,24 @@ the status note above). How the client sees that its chain changed.*
      fed and no change is seen; the history then relies on the passes that
      run anyway.
 
+*Status note (2026-12-02, clean side; Reloaded-original; maintainer decision
+of 2026-12-02; amends items 2 and 7 of the amendment above).* The headers of
+a check are asked one by one: one `blockchain.block.header` request for each
+height, all of them sent to the same connection as one directed batch
+(R38.6.4g). The base header of a height is the first 80 bytes of its answer.
+The check no longer uses `blockchain.block.headers`, and no list is split. A
+batch concludes nothing when it fails, is not answered within the per-request
+bound, or holds an answer that is an error or shorter than 80 bytes. The edge
+of item 7 about a list that cannot be split no longer applies. *Reason.* A
+list was cut into equal parts, which is right only when every header of the
+list has the same length. VRSC headers have many lengths (1487 to 3855 bytes
+over 360 heights on 2026-12-02). Over every run of those heights, a list of
+two headers was cut right in 27 % of the cases and a list of six or more in
+none; for 2, 4 and 8 headers the bytes always divided, so a wrong cut was not
+refused. By the code, the first header of a list was always cut right, so no
+change of the chain was reported that had not happened; a real change could
+be reported late, from a wrong height, or not at all.
+
 *Acceptance rows for a mock backend.* Each row names what the mock answers
 and what the node does. *Parity* is the reference behavior bound above;
 where a D-item would change the expected result, the row says so.
@@ -1064,6 +1082,20 @@ T38.5C.10 *Activation does not rebuild.* With a non-empty stored history
 that holds every listed hash complete, an activation with `tx_history` true
 shall make one listing request and no detail request, and shall leave the
 stored history as it was (R38.5C.5 item 2).
+
+T38.5C.11 *Headers of different lengths.* With a stub whose headers have
+different lengths and a view that holds height *H*: when the stub reports the
+tip *H* + 4 on the same chain, the client shall ask it for the headers at
+*H* to *H* + 3 with `blockchain.block.header`, shall send no
+`blockchain.block.headers` request, and shall hold the first 80 bytes of each
+header at its height afterwards, with no WARN line and no chain-changed event
+(status note of 2026-12-02).
+
+T38.5C.12 *A change over headers of different lengths.* With the same stub
+and a view that holds *H* − 3 to *H*: when the stub reports the tip *H* + 2
+of a chain that differs from height *H* − 1, the client shall log one WARN
+line naming height *H* − 1, shall send one chain-changed event, and shall
+hold the new chain's base headers afterwards.
 
 *Not established.* (1) Native mode was read only as far as the listing is a
 source; whether a daemon's wallet listing still contains a transaction that
@@ -2870,6 +2902,17 @@ holds under every value of `electrum_server_order` unless it says otherwise.
    project on coins with bursty blocks and a tolerance of one block, each node
    logged about ten behind or ahead lines a day; each state ended within one
    second, with no demotion and no replacement.
+
+   *Status note (2026-12-02, clean side; Reloaded-original; maintainer
+   decision of 2026-12-02; amends the text of the behind and ahead lines of
+   item 9, not the states).* The two lines name the server's own height and
+   the other servers' tip, on a change of state and in a measurement round:
+   `<ticker>: Electrum server <host:port> is at <own height>, <lag> blocks behind the other servers (their tip is <height>)`
+   and
+   `<ticker>: Electrum server <host:port> is at <own height>, <lead> blocks ahead of the other servers (their tip is <height>)`.
+   The tip is the agreed tip the server was judged against, as before; when
+   the lines are logged is unchanged. *Reason.* The old text gave one height
+   and did not say whose it was.
 10. *The `electrum_servers` request (Reloaded-only RPC).* An mmrpc 2.0 method
     `electrum_servers` with the parameter `coin` (a ticker) answers, for an
     active coin served by the Electrum client, a snapshot of its pool:
@@ -3006,6 +3049,46 @@ holds under every value of `electrum_server_order` unless it says otherwise.
     wait for a confirmation (D38.6.4o.10). The state still ends as soon as
     neither condition holds. The length of the period is watched in field runs
     and evaluated; it can change.
+
+    *Status note (2026-12-02, clean side; Reloaded-original; maintainer
+    decision of 2026-12-02; amends "At activation" above and D38.6.4o.10;
+    D38.6.4o.9 stands).* A server far ahead fails the activation only when it
+    stays far ahead.
+    - *(a) Comparison.* At activation a comparison also runs between the
+      server at the agreed tip and each server that is far ahead of it, at
+      their common height, the agreed tip minus *T*. Different headers fail
+      the activation at once, as every divergence does.
+    - *(b) Re-check.* When the judgment after the wait of D38.6.4o.10 finds a
+      server far ahead and no divergence, the activation does not fail yet.
+      The node judges again whenever a server reports a new height, a server
+      gains or loses its connection, or a comparison ends. The activation goes
+      on as soon as a judgment finds that the servers do not disagree and no
+      comparison that is due is still running. A divergence found meanwhile
+      fails the activation at once.
+    - *(c) Bound.* The re-check lasts at most 30 s, counted on the node's
+      clock from the first judgment. When a server is still far ahead then,
+      the activation fails with the error above, with the heights of the last
+      judgment, and its parenthesis ends
+      `...; tolerance <T> blocks; a server stayed more than <T> blocks ahead for 30 s)`.
+      A comparison still running then is not waited for.
+    - *(d) Unchanged.* The tolerance (item 1), the wait of D38.6.4o.10 before
+      the first judgment, the judgment with two heights, and everything after
+      activation.
+
+    *Reason.* On a chain whose blocks come in runs, the servers of a coin
+    announce a run seconds apart, and an activation that fell into such a gap
+    failed although every server was on the same chain. Measured on VRSC
+    (*T* = 3) on 2026-12-02 over 4400 blocks: a minted block that followed a
+    minted block came 1 s later by median, and runs of four or more minted
+    blocks came 57 times a day. A server was more than *T* ahead of the others
+    for 1.2 to 8.4 s in a lab run, and for 0 to 11 s in the field log of
+    D38.6.4o.15. Two other measures were considered and not chosen. *A lead by
+    header times:* for the same steps the header times of the two tips were 48
+    to 350 s apart; mined blocks were announced 88 to 215 s after their header
+    time, and 67 of 4399 header times lay below the previous block's. *A
+    larger tolerance:* it delays the detection of a stopped server and still
+    fails at a longer run. The time a lead lasts, on the node's own clock,
+    tells an announcement gap from a standing lead.
 13. *Fewer than three servers.* When a coin is activated with fewer than three
     servers in its pool that are not removed, the activation logs one WARN:
     `<ticker>: only <n> Electrum servers are listed; with fewer than three the node cannot always tell a stale server from one on another chain`
@@ -3677,6 +3760,35 @@ then 0 confirmations, the wait shall stay on *A*, and the count shall start
 again. With `electrum_tip_checks` `false`, error answers of *A* shall keep the
 wait on *A* until its deadline (item 6, status note of 2026-11-21).
 
+T38.6.4o.25 *A lead that ends lets the activation pass.* With three stubs on
+one chain, two at height *H* and one at *H* + *T* + 2: when the two report
+*H* + *T* + 2 after the first judgment and within the bound of the re-check,
+the activation shall succeed, without waiting for the bound to pass. The stub
+that was far ahead shall have been asked for the header at *H* − *T* (item 12,
+status note of 2026-12-02).
+
+T38.6.4o.26 *A lead that stays fails the activation.* With the same stubs and
+the two staying at *H*, the activation shall fail when the bound has passed
+and not before, with the activation error of item 12 whose parenthesis ends
+with the stayed-ahead clause of the status note of 2026-12-02. The coin shall
+not be registered.
+
+T38.6.4o.27 *A far-ahead server on another chain fails at once.* With the
+same heights and the far-ahead stub answering another header at *H* − *T*,
+the activation shall fail without waiting for the bound, with the activation
+error of item 12 as it was.
+
+T38.6.4o.28 *The re-check leaves the other judgments alone.* With two stubs
+on one chain more than *T* apart, the activation shall succeed as before,
+with no re-check. With three stubs within *T* of each other, the activation
+shall take no longer than before.
+
+T38.6.4o.29 *The lines name both heights.* A maintained stub that stays more
+than *T* below the other two for 5 s shall be logged with the *behind* line of
+the status note of 2026-12-02 after item 9, naming its own height, its lag
+and the agreed tip; a stub that stays more than *T* above them, with the
+*ahead* line.
+
 D38.6.4l.1 *(Resolved 2026-10-28, maintainer decision.)* *When `mixed`
 becomes the default.* The plan intends `mixed` as the default and left the
 moment to the maintainer: with the implementation, or after a field run on a
@@ -3891,6 +4003,11 @@ heights and comparisons, then judges on what arrived. Waiting for every server
 would let a server that never answers delay the activation by its whole
 establishment bound again; judging only on what is known when the build
 returns would almost never see more than one height.
+
+*Status note (2026-12-02, maintainer decision).* A judgment that finds only a
+server far ahead is followed by a re-check of at most 30 s (item 12, status
+note of 2026-12-02). D38.6.4o.9 stands: a server that stays far ahead fails
+the activation.
 
 D38.6.4o.11 *(Decided 2026-11-09, maintainer.)* *A disagreement after
 activation.* The coin refuses new orders, new swaps and withdrawals until the
@@ -6932,3 +7049,12 @@ R38.8.6 **Tests (two-direction, observable).**
   and the kind of a failure shown for each failed host. Reloaded-original; it
   records the maintainer's decision of 2026-11-29; no reference input and no
   forbidden-class input; no sentence of the chapter is changed.
+- *Clean-side addition of 2026-12-02:* the status notes after R38.6.4o item 9
+  (the behind and ahead lines name both heights), after item 12 and
+  D38.6.4o.10 (a re-check of at most 30 s before a server far ahead fails the
+  activation; a comparison with the far-ahead server), and in §38.5C (the
+  chain view asks single headers), with T38.6.4o.25 -- T38.6.4o.29 and
+  T38.5C.11 -- T38.5C.12. Reloaded-original; they record the maintainer's
+  decisions of 2026-12-02 and this project's measurements on public servers;
+  no reference input and no forbidden-class input; no sentence of the chapter
+  is changed.
