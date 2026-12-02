@@ -7049,12 +7049,12 @@ R38.8.6 **Tests (two-direction, observable).**
   and the kind of a failure shown for each failed host. Reloaded-original; it
   records the maintainer's decision of 2026-11-29; no reference input and no
   forbidden-class input; no sentence of the chapter is changed.
-- *Clean-side addition of 2026-12-02:* the status notes after R38.6.4o item 9
-  (the behind and ahead lines name both heights), after item 12 and
-  D38.6.4o.10 (a re-check of at most 30 s before a server far ahead fails the
-  activation; a comparison with the far-ahead server), and in §38.5C (the
-  chain view asks single headers), with T38.6.4o.25 -- T38.6.4o.29 and
-  T38.5C.11 -- T38.5C.12. Reloaded-original; they record the maintainer's
-  decisions of 2026-12-02 and this project's measurements on public servers;
-  no reference input and no forbidden-class input; no sentence of the chapter
-  is changed.
+- *Clean-side addition of 2026-12-02 (PR #572):* the status notes after
+  R38.6.4o item 9 (the behind and ahead lines name both heights), after item
+  12 and D38.6.4o.10 (a re-check of at most 30 s before a server far ahead
+  fails the activation; a comparison with the far-ahead server), and in
+  §38.5C (the chain view asks single headers), with T38.6.4o.25 --
+  T38.6.4o.29 and T38.5C.11 -- T38.5C.12. Reloaded-original; they record the
+  maintainer's decisions of 2026-12-02 and this project's measurements on
+  public servers; no reference input and no forbidden-class input; no
+  sentence of the chapter is changed.
