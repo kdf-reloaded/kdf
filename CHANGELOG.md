@@ -11,6 +11,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [0.5.1-beta.1] — not released yet
 
+### Security
+
+- **The Noise handshake library of the P2P layer is updated.** `snow` moves from 0.9.6 to 0.9.7, the release that
+  fixes RUSTSEC-2026-0626. Nothing else in the dependency tree moves. Detail: PR #572.
+- **One new advisory is accepted until 0.6.0.** RUSTSEC-2026-0620 concerns a backend of `curve25519-dalek` that
+  the 4.1.3 release uses only when it is compiled with a nightly compiler; the builds of this project use a pinned
+  stable compiler. The fixed release is a major version that several dependencies do not accept yet. The entry
+  and its reason are in `deny.toml`. Detail: PR #572.
+
 ### Fixed
 
 #### UTXO coins and Electrum
