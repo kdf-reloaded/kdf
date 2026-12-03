@@ -48,6 +48,41 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   asked for 300 s`. Nodes that reach such a server from one address, for example through a proxy, share its limit.
   Nothing needs to be done. Detail: PR #570; CRD ch.38 (status note of 2026-11-30 after R38.6.4f).
 
+## [0.5.1-beta.1] — not released yet
+
+### Security
+
+- **The Noise handshake library of the P2P layer is updated.** `snow` moves from 0.9.6 to 0.9.7, the release that
+  fixes RUSTSEC-2026-0626. Nothing else in the dependency tree moves. Detail: PR #572.
+- **One new advisory is accepted until 0.6.0.** RUSTSEC-2026-0620 concerns a backend of `curve25519-dalek` that
+  the 4.1.3 release uses only when it is compiled with a nightly compiler; the builds of this project use a pinned
+  stable compiler. The fixed release is a major version that several dependencies do not accept yet. The entry
+  and its reason are in `deny.toml`. Detail: PR #572.
+
+### Fixed
+
+#### UTXO coins and Electrum
+
+- **Activating a coin no longer fails when one of its Electrum servers is a few blocks ahead of the others for a few
+  seconds.** Some chains produce several blocks within seconds (VRSC is one), and the servers of a coin announce
+  such a run a few seconds apart. An activation that fell into that gap failed with "the Electrum servers disagree
+  about the chain", although every server was on the same chain, and the next attempt succeeded. The node now
+  compares a header of the server that is ahead with the other servers. Different headers fail the activation at
+  once, as before. Otherwise the node waits for the other servers to follow, for at most 30 seconds, and the
+  activation fails only when the server is still that far ahead then; the error says so. An activation takes
+  longer only in that case. The tolerance in blocks and the checks after activation are unchanged. Detail: PR
+  #572; CRD ch.38 R38.6.4o item 12 (status note of 2026-12-02).
+- **The log lines about an Electrum server that is behind or ahead of the others name both heights.** They now
+  read, for example, "is at 4347317, 6 blocks ahead of the other servers (their tip is 4347311)". The old text
+  gave one height and did not say whose it was. A script that matches the old text needs the new one. Detail: PR
+  #572; CRD ch.38 R38.6.4o item 9 (status note of 2026-12-02).
+- **A reorganization of the chain is noticed on coins whose block headers differ in length.** The node keeps the
+  headers of the last few blocks to notice a reorganization, and then checks the stored transaction history
+  again. It asked for those headers as one list and cut the list into equal parts, which is wrong when the
+  headers have different lengths, as on VRSC: a reorganization could be noticed late, reported from a wrong
+  height, or missed. The headers are now asked one by one. A reorganization that had not happened was never
+  reported. Detail: PR #572; CRD ch.38 §38.5C (status note of 2026-12-02).
+
 ## [0.5.0-beta.2] — 2026-11-29
 
 0.5.0-beta.1 was tagged but not published. 0.5.0-beta.2 is the first published 0.5.0 release: it contains

@@ -21,7 +21,8 @@ pub(super) enum TipPlan {
     /// The view is empty, or the height is further above its highest than the view reaches: there is nothing to
     /// compare. The view starts again at the new tip.
     Restart,
-    /// One directed request for `count` base headers from height `from` up to the one below the new tip.
+    /// One directed batch of `count` single-header requests, for the heights from `from` up to the one below the new
+    /// tip.
     Request { from: u64, count: u64 },
 }
 
@@ -34,21 +35,6 @@ pub(super) struct ChainView {
 
 /// The first [`BASE_HEADER_LEN`] bytes of `header`.
 pub(super) fn base_of(header: &[u8]) -> Vec<u8> { header[..header.len().min(BASE_HEADER_LEN)].to_vec() }
-
-/// Splits the `count` consecutive headers that a `blockchain.block.headers` answer served as `bytes` into their base
-/// headers. The headers are cut at an even stride, `bytes.len() / count` (the stride of the header-list rule of
-/// CRD ch.37); `None` when `count` is zero, the bytes do not divide by it, or the stride is shorter than a base header.
-pub(super) fn split_header_list(bytes: &[u8], count: u64) -> Option<Vec<Vec<u8>>> {
-    let count = usize::try_from(count).ok().filter(|count| *count > 0)?;
-    if bytes.len() % count != 0 {
-        return None;
-    }
-    let stride = bytes.len() / count;
-    if stride < BASE_HEADER_LEN {
-        return None;
-    }
-    Some(bytes.chunks(stride).map(base_of).collect())
-}
 
 impl ChainView {
     pub(super) fn new(tolerance: u64) -> ChainView {
@@ -159,20 +145,6 @@ mod tests {
         assert_eq!(view.plan(104), TipPlan::Request { from: 100, count: 4 });
         assert_eq!(view.plan(108), TipPlan::Request { from: 100, count: 8 });
         assert_eq!(view.plan(109), TipPlan::Restart);
-    }
-
-    #[test]
-    fn a_header_list_is_cut_at_an_even_stride() {
-        let mut bytes = vec![1u8; 100];
-        bytes.extend(vec![2u8; 100]);
-        let list = split_header_list(&bytes, 2).unwrap();
-        assert_eq!(list, vec![vec![1u8; 80], vec![2u8; 80]]);
-        assert!(split_header_list(&bytes, 3).is_none());
-        assert!(split_header_list(&bytes, 0).is_none());
-        assert!(
-            split_header_list(&[1u8; 150], 2).is_none(),
-            "a stride below the base header"
-        );
     }
 
     #[test]
