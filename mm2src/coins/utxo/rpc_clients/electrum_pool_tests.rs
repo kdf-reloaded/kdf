@@ -7361,7 +7361,7 @@ fn a_resource_refusal_at_server_version_holds_the_server_against_every_path() {
 
 /// A server that accepts `server.version` and refuses the first request with -101, again and again: the holds double
 /// (the establishment does not reset the doubling); after a served request the next hold is the base one again. The
-/// pool has three usable servers: with fewer the holds do not double.
+/// pool has three usable servers and the two others are free of a hold: otherwise the holds do not double.
 #[test]
 fn a_refusal_after_a_negotiated_connection_keeps_the_doubling_until_a_request_is_served() {
     block_on(async {
@@ -7719,6 +7719,86 @@ fn a_pool_that_drops_to_two_usable_servers_stops_doubling_the_hold() {
             snap_of(&client, &servers[0]).hold_refusals,
             3,
             "no served request brought the hold back to the base"
+        );
+    });
+}
+
+/// Makes `server` refuse the transaction request once and returns what the hold that started has left, in seconds.
+/// The hold keeps running.
+async fn refusal_that_stays(client: &ElectrumClientImpl, server: &StubServer) -> f64 {
+    server.set_error_object(GET_TX, refusal());
+    let _ = client.pool.route_directed(rpc(GET_TX, vec![]), &server.addr()).await;
+    snap_of(client, server)
+        .hold_left
+        .expect("the refused server is on hold")
+}
+
+/// Three servers that all refuse: while the two others are on hold, a server that refuses again and again, each time
+/// after its own hold lapsed, gets the base length each time, and its refusals are counted all the same.
+#[test]
+fn the_hold_does_not_double_while_both_other_servers_are_on_hold() {
+    block_on(async {
+        let servers = three_answering().await;
+        let client = pool_client(&[&servers[0], &servers[1], &servers[2]], 1, None, test_timings());
+        assert_eq!(client.pool.usable_count(), 3);
+        for other in &servers[1..] {
+            let left = refusal_that_stays(&client, other).await;
+            assert!(
+                is_hold_of(left, 1.),
+                "the first hold of another server has the base length"
+            );
+        }
+        let lengths = refusal_rounds(&client, &servers[0], 3).await;
+        assert_eq!(servers[0].requests(GET_TX), 3, "each round reached the server");
+        assert!(
+            lengths.iter().all(|left| is_hold_of(*left, 1.)),
+            "every hold has the base length while both other servers are on hold"
+        );
+        assert_eq!(
+            snap_of(&client, &servers[0]).hold_refusals,
+            3,
+            "every refusal was counted"
+        );
+        assert!(
+            servers[1..]
+                .iter()
+                .all(|other| snap_of(&client, other).hold_left.is_some()),
+            "both other servers stayed on hold to the end"
+        );
+        assert_eq!(client.pool.usable_count(), 3);
+    });
+}
+
+/// Three servers, one of them on hold: a second one that refuses twice, its own hold lapsed in between, gets the base
+/// length both times, since only two servers are free of a hold. Once the hold of the first server has lapsed, three
+/// servers are free, and the next hold of the second one is the doubled one that its count of refusals gives.
+#[test]
+fn the_hold_doubles_by_the_count_once_the_other_servers_are_free_again() {
+    block_on(async {
+        let servers = three_answering().await;
+        let client = pool_client(&[&servers[0], &servers[1], &servers[2]], 1, None, test_timings());
+        assert_eq!(client.pool.usable_count(), 3);
+        refusal_that_stays(&client, &servers[0]).await;
+        let lengths = refusal_rounds(&client, &servers[1], 2).await;
+        assert!(
+            lengths.iter().all(|left| is_hold_of(*left, 1.)),
+            "both holds have the base length while another server is on hold"
+        );
+        assert!(
+            snap_of(&client, &servers[0]).hold_left.is_some(),
+            "the first server stayed on hold through both refusals"
+        );
+
+        client.pool.lapse_hold_for_test(&servers[0].addr());
+        let lengths = refusal_rounds(&client, &servers[1], 1).await;
+        assert!(
+            is_hold_of(lengths[0], 4.),
+            "the third hold is four times the base once every other server is free of a hold"
+        );
+        assert_eq!(
+            snap_of(&client, &servers[1]).hold_refusals,
+            3,
+            "every refusal was counted"
         );
     });
 }

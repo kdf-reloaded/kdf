@@ -51,8 +51,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   with two servers did not trade until then: `buy` and `sell` answered "swap evidence not available (fewer than
   two hosts answering)". Now only a real rejection of the protocol versions (error code 1) removes a server. After
   such a refusal the server is left alone for 5 minutes and then used again by itself. Each time it refuses again
-  it is left alone for twice as long, up to 1 hour, but only when the coin has three or more servers: with fewer
-  the pause is 5 minutes each time. While a server is left alone it does not count as one of the two servers that
+  it is left alone for twice as long, up to 1 hour, but only when at least two other servers of the coin are
+  neither dropped nor left alone at that moment; otherwise the pause is 5 minutes each time, so a coin with two
+  servers never waits longer. While a server is left alone it does not count as one of the two servers that
   swaps need, so a coin with two servers starts no swap for those 5 minutes and trades again afterwards; a third
   server avoids the pause. The request that was refused is answered by the next server. A `server busy` answer
   (error code -102) to a read is passed on to the next server in the same way. The log names the cause: `Electrum
@@ -60,6 +61,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   usage); it is not asked for 300 s`. Nodes that reach such a server from one address, for example through a
   proxy, share its limit. Nothing needs to be done. Detail: PR #570, PR #574; CRD ch.38 (status notes of
   2026-11-30 and 2026-12-03 after R38.6.4f).
+
+#### Swaps
+
+- **A swap asks a little longer whether its own payment was already sent before it gives up.** Before a swap
+  sends its payment it asks the chain whether the payment is already there. When that cannot be decided, it asks
+  again every 30 seconds; after the last of these attempts it sends nothing any more, and it fails once the
+  answer is "not sent". It now asks 12 times instead of 10, so the attempts cover 330 seconds. That is longer
+  than the 5 minutes for which an Electrum server is left alone after it refused a request for its resource limit
+  (the item above); during that time a coin with two servers cannot decide the question. Nothing needs to be
+  done. Detail: PR #574; CRD ch.39 (status note of 2026-12-03 before T39.11.5A.2).
 
 ## [0.5.0-beta.2] — 2026-11-29
 

@@ -2083,11 +2083,16 @@ R38.6.4f **Routing of ordinary requests.**
 > listed with two servers needs both for its swaps (ch.51 R100 items 3 and
 > 7), so a server on hold stops its trading for the length of the hold.
 >
-> (a) *No doubling in a small pool.* When the pool has fewer than three
-> servers that are not removed at the moment a hold starts, the hold lasts
-> 300 s, however often the server refused before. With three or more such
-> servers the doubling of item (b) of the note above is unchanged. The
-> condition is judged anew at each start of a hold.
+> (a) *No doubling while fewer than three servers are free.* A hold doubles,
+> as item (b) of the note above says, only when at least three servers of
+> the pool are free at the moment it starts: not removed and not on hold.
+> The refusing server counts as free at that moment, so at least two other
+> servers are free beside a doubled hold. With fewer than three free servers
+> the hold lasts 300 s, however often the server refused before; its
+> refusals are counted on. The condition is judged anew at each start of a
+> hold. A coin with two servers therefore never waits longer than 300 s for
+> a server, and of a coin with three servers at most one is on a longer
+> hold at a time.
 >
 > (b) *Readiness.* A server on hold is not answering in the sense of the
 > readiness check, whenever it last answered: nothing can be asked of it
@@ -7139,8 +7144,8 @@ R38.8.6 **Tests (two-direction, observable).**
   public servers; no reference input and no forbidden-class input; no
   sentence of the chapter is changed.
 - *Clean-side addition of 2026-12-03 (PR #574):* the status note of
-  2026-12-03 after R38.6.4f: no doubling of the hold in a pool with fewer
-  than three usable servers, and a server on hold is not answering for the
-  readiness check of ch.51 R100. Reloaded-original; it records the
-  maintainer's decisions of 2026-12-03; no reference input and no
-  forbidden-class input; no sentence of the chapter is changed.
+  2026-12-03 after R38.6.4f: no doubling of the hold while fewer than three
+  servers of the pool are free of a hold, and a server on hold is not
+  answering for the readiness check of ch.51 R100. Reloaded-original; it
+  records the maintainer's decisions of 2026-12-03; no reference input and
+  no forbidden-class input; no sentence of the chapter is changed.

@@ -104,16 +104,18 @@ pub struct ElectrumPoolTimings {
     pub out_of_date_warn_delay: Duration,
 }
 
-/// The first hold of a server that refused a request for its resource limit, and the length of every hold in a pool
-/// with fewer than [`DOUBLING_HOLD_MIN_SERVERS`] usable servers.
+/// The first hold of a server that refused a request for its resource limit, and the length of every hold that starts
+/// while fewer than [`DOUBLING_HOLD_MIN_SERVERS`] usable servers of the pool are free of a hold.
 pub(crate) const RESOURCE_HOLD_BASE: Duration = Duration::from_secs(300);
 
 /// The longest hold of a server that refused a request for its resource limit; reached only by the doubling, so only
-/// in a pool with at least [`DOUBLING_HOLD_MIN_SERVERS`] usable servers.
+/// by a hold that starts while at least [`DOUBLING_HOLD_MIN_SERVERS`] usable servers of the pool are free of a hold.
 pub(crate) const RESOURCE_HOLD_CAP: Duration = Duration::from_secs(3600);
 
-/// The fewest usable servers (servers not removed) a pool must have, when a hold starts, for the hold to double with
-/// every further refusal. A pool with fewer needs each of its servers, so there every hold has the base length.
+/// The fewest usable servers (servers not removed) of a pool that must be free of a hold, when a hold starts, for
+/// that hold to double with every further refusal; the refusing server is one of them, since it is free of a hold at
+/// that moment. So a doubled hold leaves at least two other servers free. With fewer the pool cannot spare a server
+/// for longer, and the hold has the base length.
 const DOUBLING_HOLD_MIN_SERVERS: usize = 3;
 
 /// The least time between two WARN lines about the same server answering `server.version` with "server busy", in
@@ -766,8 +768,8 @@ enum EstablishError {
 /// connection to the server is made, by any path. The length is the base it is given, doubled by every further
 /// refusal up to the cap it is given; a request served while no hold runs brings it back to the base (establishing a
 /// connection does not, nor does an answer that arrives during a hold). The pool gives [`RESOURCE_HOLD_BASE`] and
-/// [`RESOURCE_HOLD_CAP`], and the base as the cap too while it has fewer than three usable servers, so that such a
-/// pool's holds do not double ([`PoolShared::start_hold`]). Like
+/// [`RESOURCE_HOLD_CAP`], and the base as the cap too for a hold that starts while fewer than three of its usable
+/// servers are free of a hold, so that such a hold is not a doubled one ([`PoolShared::start_hold`]). Like
 /// [`Suspension`] it is a pure function of the times it was given.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct ResourceHold {
@@ -1404,6 +1406,17 @@ impl PoolShared {
 
     pub(super) fn usable_count(&self) -> usize { self.usable_slots().len() }
 
+    /// How many servers are free of a hold at `now`: not removed from the pool, and no hold running.
+    fn free_of_hold_count(&self, now: f64) -> usize {
+        self.slots()
+            .iter()
+            .filter(|slot| {
+                let state = slot.state();
+                state.removed.is_none() && state.hold.left(now).is_none()
+            })
+            .count()
+    }
+
     /// Whether the server `addr` (as listed, or its label) is on hold after a resource refusal at this moment.
     pub(super) fn is_on_hold(&self, addr: &str) -> bool {
         self.slot_by_addr(addr)
@@ -1767,18 +1780,21 @@ impl PoolShared {
     }
 
     /// Puts `slot` on hold after a resource refusal, when it is not on hold already, and logs the start of the hold.
-    /// With three or more usable servers in the pool at this moment the hold doubles with every further refusal, up
-    /// to the cap; with fewer than three it has the base length however often the server refused before, since such
-    /// a pool needs each of its servers. The rule is judged anew at each start of a hold.
+    /// With three or more usable servers of the pool free of a hold at this moment (`slot` is one of them: a refusal
+    /// during a running hold starts nothing) the hold doubles with every further refusal, up to the cap, and at least
+    /// two other servers are free when it starts. With fewer than three it has the base length however often the
+    /// server refused before, since the pool cannot spare a server for longer then. The refusal is counted either
+    /// way. The rule is judged anew at each start of a hold.
     fn start_hold(&self, slot: &ServerSlot) {
         let base = self.timings.resource_hold_base;
+        let now = now_float();
         // Counted before the slot's state is locked: the count locks the state of every slot.
-        let cap = if self.usable_count() < DOUBLING_HOLD_MIN_SERVERS {
+        let cap = if self.free_of_hold_count(now) < DOUBLING_HOLD_MIN_SERVERS {
             base
         } else {
             self.timings.resource_hold_cap
         };
-        let started = slot.state().hold.on_refusal(now_float(), base, cap);
+        let started = slot.state().hold.on_refusal(now, base, cap);
         if let Some(secs) = started {
             warn!(
                 "{}: Electrum server {} refused the request: its resource limit for this client address is used up (excessive resource usage); it is not asked for {:.0} s",
