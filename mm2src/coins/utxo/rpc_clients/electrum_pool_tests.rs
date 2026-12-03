@@ -5,7 +5,8 @@
 
 use super::electrum_measure::{OutOfDate, NEAR_OFFSET_DEFAULT_MS};
 use super::electrum_pool::{parse_server_order, ElectrumPoolOptions, ElectrumPoolTimings, OpenedByCall, ProbeEnd,
-                           ProbeFailure, ServerOrder, ServerStateSnapshot};
+                           ProbeFailure, ResourceHold, ServerOrder, ServerStateSnapshot, RESOURCE_HOLD_BASE,
+                           RESOURCE_HOLD_CAP};
 use super::electrum_stub_server::{StubBehavior, StubServer};
 use super::*;
 use crate::utxo::UtxoRpcMode;
@@ -32,6 +33,8 @@ fn test_timings() -> ElectrumPoolTimings {
         short_repass: ms(30),
         suspension_base: ms(300),
         suspension_cap: ms(2_400),
+        resource_hold_base: ms(6_000),
+        resource_hold_cap: ms(72_000),
         call_budget: ms(3_000),
         budget_reserve: ms(100),
         round_floor: ms(100),
@@ -7191,5 +7194,662 @@ fn t38_5c_12_a_change_is_found_at_the_right_height_with_headers_of_different_len
                 H - 1
             )]);
         }
+    });
+}
+
+// ---- the resource refusal and the busy answer (CRD ch.38 R38.6.4d item 3, R38.6.4e item 1, R38.6.4f item 1) ------
+
+const GET_TX: &str = "blockchain.transaction.get";
+const REFUSAL: &str = "excessive resource usage";
+
+fn refusal() -> Json { json!({"code": -101, "message": REFUSAL}) }
+
+fn busy() -> Json { json!({"code": -102, "message": "server busy - request timed out"}) }
+
+/// The hold lengths are 300 s, 600 s, 1200 s, 2400 s, then 3600 s; a served request brings them back to 300 s.
+/// A refusal that arrives while a hold runs is part of that hold.
+#[test]
+fn the_hold_doubles_up_to_the_cap_and_a_served_request_resets_it() {
+    let mut hold = ResourceHold::default();
+    let mut now = 1_000_000.;
+    assert!(hold.left(now).is_none());
+    let mut lengths = Vec::new();
+    for _ in 0..6 {
+        let secs = hold.on_refusal(now, RESOURCE_HOLD_BASE, RESOURCE_HOLD_CAP).unwrap();
+        assert!(hold.left(now).is_some() && hold.left(now + secs - 0.5).is_some());
+        assert!(hold.left(now + secs).is_none());
+        // A second refusal while the hold runs neither starts a hold nor lengthens it.
+        assert_eq!(hold.on_refusal(now + 1., RESOURCE_HOLD_BASE, RESOURCE_HOLD_CAP), None);
+        assert!(hold.left(now + secs).is_none());
+        lengths.push(secs as u64);
+        now += secs;
+    }
+    assert_eq!(lengths, vec![300, 600, 1200, 2400, 3600, 3600]);
+    // An answer served while the hold runs proves nothing: the doubling stays.
+    let secs = hold.on_refusal(now, RESOURCE_HOLD_BASE, RESOURCE_HOLD_CAP).unwrap();
+    hold.on_served(now + 1.);
+    assert!(secs > 0. && hold.left(now + 1.).is_some());
+    hold.lapse();
+    assert_eq!(
+        hold.on_refusal(now + 2., RESOURCE_HOLD_BASE, RESOURCE_HOLD_CAP)
+            .map(|secs| secs as u64),
+        Some(3600)
+    );
+    hold.lapse();
+    hold.on_served(now + 3.);
+    assert_eq!(
+        hold.on_refusal(now, RESOURCE_HOLD_BASE, RESOURCE_HOLD_CAP)
+            .map(|secs| secs as u64),
+        Some(300)
+    );
+}
+
+/// An error answer to `server.version` with code 1 removes the server, as before.
+#[test]
+fn a_version_rejection_with_code_one_removes_the_server() {
+    block_on(async {
+        let server = StubServer::start(StubBehavior::Answer).await;
+        server.set_version_error(Some(json!({"code": 1, "message": "unsupported protocol version: 1.4"})));
+        let client = pool_client(&[&server], 1, None, test_timings());
+        client.pool.run_pass().await;
+        let state = snap(&client, 0);
+        assert!(state.removed && state.hold_left.is_none(), "{state:?}");
+    });
+}
+
+/// -102 at `server.version`, any other code, no code and a value that is no object: not removed, suspended like after a
+/// failed attempt, not on hold.
+#[test]
+fn other_error_answers_to_server_version_suspend_and_do_not_remove() {
+    block_on(async {
+        for error in [
+            busy(),
+            json!({"code": -32603, "message": "internal error"}),
+            json!({"message": "no code"}),
+            json!({"code": "-101", "message": "a string code is no code"}),
+            json!("a plain string"),
+        ] {
+            let server = StubServer::start(StubBehavior::Answer).await;
+            server.set_version_error(Some(error.clone()));
+            let client = pool_client(&[&server], 1, None, test_timings());
+            client.pool.run_pass().await;
+            let state = snap(&client, 0);
+            assert!(!state.removed, "{error}: {state:?}");
+            assert!(
+                state.suspended_until.is_some() && state.suspension_level == 1,
+                "{error}: {state:?}"
+            );
+            assert!(
+                state.hold_left.is_none() && state.hold_refusals == 0,
+                "{error}: {state:?}"
+            );
+            assert!(!state.connected, "{error}");
+        }
+    });
+}
+
+/// -101 at `server.version`: the server stays in the pool and is on hold; no path connects it while the hold runs
+/// (maintenance pass, the retry of an ordinary request, a directed request, a probe, the activation probe); after the
+/// hold lapses it connects and serves, and the doubling starts over (the served request resets it, the connection
+/// alone does not).
+#[test]
+fn a_resource_refusal_at_server_version_holds_the_server_against_every_path() {
+    block_on(async {
+        let held = StubServer::start(StubBehavior::Answer).await;
+        held.set_version_error(Some(refusal()));
+        let other = StubServer::start(StubBehavior::BlackHoleRequests).await;
+        let client = measured_pool(
+            &[&held, &other],
+            None,
+            ServerOrder::Measured,
+            test_timings(),
+            None,
+            script_draw(&identity(2), 0.5),
+        );
+        client.pool.run_pass().await;
+        let state = snap(&client, 0);
+        assert!(!state.removed && !state.connected && !state.maintained, "{state:?}");
+        assert!(state.hold_left.is_some() && state.hold_refusals == 1, "{state:?}");
+        assert_eq!(held.accepted(), 1);
+        assert_eq!(held.requests("server.version"), 1);
+        // The held server counts as usable.
+        assert_eq!(client.pool.usable_count(), 2);
+
+        // A maintenance pass, also when it is short of the floor, leaves it alone.
+        client.pool.run_pass().await;
+        // An ordinary request that no maintained server answers: the retry names the held server once, at once.
+        let error = ask(&client, "blockchain.block.header").await.unwrap_err();
+        assert_eq!(error.matches(held.addr().as_str()).count(), 1, "{error}");
+        assert!(
+            error.contains("on hold after a resource-limit refusal, for another"),
+            "{error}"
+        );
+        // A directed request.
+        let error = client
+            .pool
+            .route_directed(rpc(GET_TX, vec![]), &held.addr())
+            .await
+            .unwrap_err();
+        assert!(error.contains("on hold after a resource-limit refusal"), "{error}");
+        // A re-measure round, once the suspension of the first refusal is over: the server is no candidate.
+        Timer::sleep(0.4).await;
+        client.pool.run_remeasure_round().await;
+        // A probe of the server and the activation probe.
+        assert!(!client.pool.probe_server(&held.addr(), ms(500)).await);
+        client.activation_probe().await.unwrap();
+        wait_until("the probe to end", || client.pool.probe_ended()).await;
+        assert_eq!(held.accepted(), 1, "nothing reached the held server");
+        assert_eq!(held.requests("server.version"), 1);
+        // The attempts did not count as failures of the suspension and did not lengthen the hold.
+        let state = snap(&client, 0);
+        assert_eq!(state.suspension_level, 1, "{state:?}");
+        assert_eq!(state.hold_refusals, 1, "{state:?}");
+
+        // The hold lapses: the server connects on a directed request and serves, and the doubling starts over.
+        held.set_version_error(None);
+        client.pool.lapse_hold_for_test(&held.addr());
+        client
+            .pool
+            .route_directed(rpc(GET_TX, vec![]), &held.addr())
+            .await
+            .unwrap();
+        assert_eq!(held.accepted(), 2);
+        let state = snap(&client, 0);
+        assert!(state.hold_left.is_none() && state.hold_refusals == 0, "{state:?}");
+    });
+}
+
+/// A server that accepts `server.version` and refuses the first request with -101, again and again: the holds double
+/// (the establishment does not reset the doubling); after a served request the next hold is the base one again. The
+/// pool has three usable servers: with fewer the holds do not double.
+#[test]
+fn a_refusal_after_a_negotiated_connection_keeps_the_doubling_until_a_request_is_served() {
+    block_on(async {
+        let server = StubServer::start(StubBehavior::Answer).await;
+        let second = StubServer::start(StubBehavior::Answer).await;
+        let third = StubServer::start(StubBehavior::Answer).await;
+        server.set_error_object(GET_TX, refusal());
+        let client = pool_client(&[&server, &second, &third], 1, None, test_timings());
+        assert_eq!(client.pool.usable_count(), 3);
+        let base = test_timings().resource_hold_base.as_secs_f64();
+        for (round, factor) in [(1u32, 1.), (2, 2.), (3, 4.)] {
+            let _ = client.pool.route_directed(rpc(GET_TX, vec![]), &server.addr()).await;
+            let state = snap(&client, 0);
+            let left = state.hold_left.expect("on hold");
+            assert!(
+                left <= base * factor && left > base * factor * 0.5,
+                "{round}: {left} {state:?}"
+            );
+            assert_eq!(state.hold_refusals, round, "{state:?}");
+            client.pool.lapse_hold_for_test(&server.addr());
+        }
+        assert_eq!(server.requests(GET_TX), 3);
+        // The server serves a request: the next hold is the base one again.
+        server.clear_error(GET_TX);
+        client
+            .pool
+            .route_directed(rpc(GET_TX, vec![]), &server.addr())
+            .await
+            .unwrap();
+        assert_eq!(snap(&client, 0).hold_refusals, 0);
+        server.set_error_object(GET_TX, refusal());
+        let _ = client.pool.route_directed(rpc(GET_TX, vec![]), &server.addr()).await;
+        let state = snap(&client, 0);
+        assert_eq!(state.hold_refusals, 1, "{state:?}");
+        assert!(state.hold_left.unwrap() <= base, "{state:?}");
+    });
+}
+
+/// A busy answer is not a served request: it does not reset the doubling.
+#[test]
+fn a_busy_answer_does_not_reset_the_doubling() {
+    block_on(async {
+        let server = StubServer::start(StubBehavior::Answer).await;
+        server.set_error_object(GET_TX, refusal());
+        let client = pool_client(&[&server], 1, None, test_timings());
+        for _ in 0..2 {
+            let _ = client.pool.route_directed(rpc(GET_TX, vec![]), &server.addr()).await;
+            client.pool.lapse_hold_for_test(&server.addr());
+        }
+        assert_eq!(snap(&client, 0).hold_refusals, 2);
+        server.set_error_object(GET_TX, busy());
+        let _ = client.pool.route_directed(rpc(GET_TX, vec![]), &server.addr()).await;
+        assert_eq!(snap(&client, 0).hold_refusals, 2);
+        // An ordinary error answer counts as served.
+        server.set_error_object(GET_TX, json!({"code": -32603, "message": "internal error"}));
+        let _ = client.pool.route_directed(rpc(GET_TX, vec![]), &server.addr()).await;
+        assert_eq!(snap(&client, 0).hold_refusals, 0);
+    });
+}
+
+/// A resource refusal on an established session of a server: the request moves on, the server is on hold, its session
+/// is closed, it stays in the pool and in the maintained order of the others; a batch likewise.
+#[test]
+fn a_resource_refusal_moves_the_request_on_and_holds_the_server() {
+    block_on(async {
+        let (servers, client) = three_maintained(false).await;
+        servers[0].set_error_object(GET_TX, refusal());
+        assert_eq!(ask(&client, GET_TX).await.unwrap(), servers[1].addr());
+        assert_eq!(servers[0].requests(GET_TX), 1);
+        assert_eq!(servers[2].requests(GET_TX), 0);
+        wait_until("the session of the first server to close", || {
+            servers[0].open_connections() == 0
+        })
+        .await;
+        let state = snap(&client, 0);
+        assert!(!state.removed && !state.maintained && !state.connected, "{state:?}");
+        assert!(state.hold_left.is_some(), "{state:?}");
+        assert_eq!(maintained(&client), vec![1, 2]);
+        // Not asked again, by the next request either (no session, held).
+        assert_eq!(ask(&client, GET_TX).await.unwrap(), servers[1].addr());
+        assert_eq!(servers[0].requests(GET_TX), 1);
+        assert_eq!(servers[0].accepted(), 1);
+
+        // A batch with a resource refusal in one element.
+        let balance = "blockchain.scripthash.get_balance";
+        servers[1].set_error_object(balance, refusal());
+        let batch = batch_of(&[balance, "blockchain.scripthash.listunspent"]);
+        assert_eq!(route_to(&client, batch).await.unwrap(), servers[2].addr());
+        assert_eq!(servers[1].requests(balance), 1);
+        assert!(snap(&client, 1).hold_left.is_some());
+        assert_eq!(maintained(&client), vec![2]);
+    });
+}
+
+/// The refusal moves every request on, a broadcast included.
+#[test]
+fn a_resource_refusal_moves_a_broadcast_on() {
+    block_on(async {
+        let (servers, client) = three_maintained(false).await;
+        servers[0].set_error_object(BROADCAST, refusal());
+        assert_eq!(ask(&client, BROADCAST).await.unwrap(), servers[1].addr());
+        assert!(snap(&client, 0).hold_left.is_some());
+    });
+}
+
+/// A busy answer moves a read-only request on and closes nothing, holds nothing; any other request keeps that answer.
+#[test]
+fn a_busy_answer_moves_a_read_only_request_on_and_stays_the_answer_of_any_other() {
+    block_on(async {
+        let (servers, client) = three_maintained(false).await;
+        servers[0].set_error_object(GET_TX, busy());
+        assert_eq!(ask(&client, GET_TX).await.unwrap(), servers[1].addr());
+        assert_eq!(servers[0].requests(GET_TX), 1);
+        assert_eq!(servers[0].open_connections(), 1);
+        assert_eq!(maintained(&client), vec![0, 1, 2]);
+        let state = snap(&client, 0);
+        assert!(state.hold_left.is_none() && state.hold_refusals == 0, "{state:?}");
+
+        // A broadcast that timed out on the server may have gone through: the busy answer is the answer.
+        servers[0].set_error_object(BROADCAST, busy());
+        let (addr, response) = client
+            .pool
+            .route(rpc(BROADCAST, vec![]), client.pool.timings.call_budget)
+            .await
+            .unwrap();
+        assert_eq!(addr.0, servers[0].addr());
+        match response {
+            JsonRpcResponseEnum::Single(single) => assert_eq!(single.error["code"], json!(-102)),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(servers[1].requests(BROADCAST), 0);
+        assert_eq!(servers[0].open_connections(), 1);
+    });
+}
+
+/// Every server refusing: the request fails and names each server once with its reason, which is not the
+/// "every server answered an error" kind.
+#[test]
+fn every_server_refusing_fails_the_request_naming_each_server_once() {
+    block_on(async {
+        let (servers, client) = three_maintained(false).await;
+        for server in &servers {
+            server.set_error_object(GET_TX, refusal());
+        }
+        let error = ask(&client, GET_TX).await.unwrap_err();
+        for server in &servers {
+            assert_eq!(error.matches(server.addr().as_str()).count(), 1, "{error}");
+            assert_eq!(server.requests(GET_TX), 1);
+        }
+        assert_eq!(error.matches("refused for its resource limit").count(), 3, "{error}");
+        assert!(!error.contains(REFUSAL), "no text of the server: {error}");
+        assert!(
+            !super::electrum_pool::every_server_answered_an_error(TICKER, &error),
+            "{error}"
+        );
+        assert!((0..3).all(|rank| snap(&client, rank).hold_left.is_some()));
+        assert_eq!(client.pool.usable_count(), 3);
+    });
+}
+
+/// A directed request returns the refusal itself as the answer of that server, and the server is held.
+#[test]
+fn a_directed_request_returns_the_refusal_and_holds_the_server() {
+    block_on(async {
+        let (servers, client) = three_maintained(false).await;
+        servers[1].set_error_object(GET_TX, refusal());
+        let (_, response) = client
+            .pool
+            .route_directed(rpc(GET_TX, vec![]), &servers[1].addr())
+            .await
+            .unwrap();
+        match response {
+            JsonRpcResponseEnum::Single(single) => assert_eq!(single.error["code"], json!(-101)),
+            other => panic!("{other:?}"),
+        }
+        assert!(snap(&client, 1).hold_left.is_some());
+        assert!(client
+            .pool
+            .route_directed(rpc(GET_TX, vec![]), &servers[1].addr())
+            .await
+            .unwrap_err()
+            .contains("on hold"));
+    });
+}
+
+/// A served host of the capability rule that gets a resource refusal stays in the served list.
+#[test]
+fn a_served_host_that_is_refused_stays_in_the_served_list() {
+    block_on(async {
+        let (servers, client) = three_maintained(false).await;
+        let history = "blockchain.contract.event.get_history";
+        servers[0].set_result(history, json!([]));
+        assert_eq!(ask(&client, history).await.unwrap(), servers[0].addr());
+        assert_eq!(client.pool.contract_history_servers().0, vec![servers[0].addr()]);
+        servers[0].set_error_object(GET_TX, refusal());
+        assert_eq!(ask(&client, GET_TX).await.unwrap(), servers[1].addr());
+        assert!(snap(&client, 0).hold_left.is_some());
+        assert_eq!(client.pool.contract_history_servers().0, vec![servers[0].addr()]);
+    });
+}
+
+/// A re-measure round leaves a held server alone: no connection, no change of the hold, of its doubling or of its
+/// suspension; the other servers are measured; once the hold has lapsed the next round connects the server. A -101
+/// answer to `server.version` of a measuring connection starts a hold.
+#[test]
+fn a_remeasure_round_does_not_connect_a_held_server() {
+    block_on(async {
+        let held = stub_at(5, 100).await;
+        let other = stub_at(5, 100).await;
+        held.set_version_error(Some(refusal()));
+        let client = measured_pool(
+            &[&held, &other],
+            None,
+            ServerOrder::Measured,
+            test_timings(),
+            None,
+            script_draw(&identity(2), 0.5),
+        );
+        // A -101 at `server.version` of a measuring connection, no hold running: a hold starts.
+        client.pool.run_remeasure_round().await;
+        let before = snap_of(&client, &held);
+        assert!(before.hold_left.is_some() && before.hold_refusals == 1, "{before:?}");
+        assert_eq!(held.accepted(), 1);
+        assert_eq!(other.requests(HEADERS), 1);
+        // The suspensions of the first round are over.
+        Timer::sleep(0.4).await;
+        client.pool.run_remeasure_round().await;
+        let after = snap_of(&client, &held);
+        assert_eq!(held.accepted(), 1, "nothing reached the held server");
+        assert_eq!(held.requests("server.version"), 1);
+        assert_eq!(after.hold_refusals, 1, "{after:?}");
+        assert!(after.hold_left.unwrap() <= before.hold_left.unwrap(), "{after:?}");
+        assert_eq!(after.suspension_level, before.suspension_level, "{after:?}");
+        assert_eq!(other.requests(HEADERS), 2, "the other server is measured again");
+        // The hold lapses: the next round connects the server.
+        held.set_version_error(None);
+        client.pool.lapse_hold_for_test(&held.addr());
+        client.pool.run_remeasure_round().await;
+        assert_eq!(held.accepted(), 2);
+        assert_eq!(held.requests(HEADERS), 1);
+    });
+}
+
+/// A -101 answer to the header request of a measurement, no hold running, starts a hold; the server is not asked again
+/// by the next round.
+#[test]
+fn a_resource_refusal_at_the_header_request_of_a_measurement_starts_a_hold() {
+    block_on(async {
+        let server = stub_at(5, 100).await;
+        server.set_error_object(HEADERS, refusal());
+        let client = measured_pool(
+            &[&server],
+            None,
+            ServerOrder::Measured,
+            test_timings(),
+            None,
+            script_draw(&identity(1), 0.5),
+        );
+        client.pool.run_remeasure_round().await;
+        let state = snap(&client, 0);
+        assert!(state.hold_left.is_some() && state.hold_refusals == 1, "{state:?}");
+        assert_eq!(server.requests(HEADERS), 1);
+        Timer::sleep(0.4).await;
+        client.pool.run_remeasure_round().await;
+        assert_eq!(server.accepted(), 1);
+        assert_eq!(server.requests(HEADERS), 1);
+        assert_eq!(snap(&client, 0).hold_refusals, 1);
+    });
+}
+
+/// Makes `server` refuse the transaction request `rounds` times, each time after the hold of the refusal before has
+/// lapsed, and returns what each hold had left right after it started, in seconds.
+async fn refusal_rounds(client: &ElectrumClientImpl, server: &StubServer, rounds: usize) -> Vec<f64> {
+    server.set_error_object(GET_TX, refusal());
+    let mut lengths = Vec::new();
+    for _ in 0..rounds {
+        let _ = client.pool.route_directed(rpc(GET_TX, vec![]), &server.addr()).await;
+        lengths.push(
+            snap_of(client, server)
+                .hold_left
+                .expect("the refused server is on hold"),
+        );
+        client.pool.lapse_hold_for_test(&server.addr());
+    }
+    lengths
+}
+
+/// Whether `left`, read right after a hold started, is that of a hold of `factor` times the base length.
+fn is_hold_of(left: f64, factor: f64) -> bool {
+    let base = test_timings().resource_hold_base.as_secs_f64();
+    left <= base * factor && left > base * factor * 0.5
+}
+
+/// A pool of two servers needs both: the hold of a server that refuses again and again has the base length each time.
+#[test]
+fn the_hold_does_not_double_in_a_pool_of_two_servers() {
+    block_on(async {
+        let server = StubServer::start(StubBehavior::Answer).await;
+        let other = StubServer::start(StubBehavior::Answer).await;
+        let client = pool_client(&[&server, &other], 1, None, test_timings());
+        assert_eq!(client.pool.usable_count(), 2);
+        let lengths = refusal_rounds(&client, &server, 3).await;
+        assert_eq!(server.requests(GET_TX), 3, "each round reached the server");
+        assert!(
+            lengths.iter().all(|left| is_hold_of(*left, 1.)),
+            "every hold of a pool of two servers has the base length"
+        );
+    });
+}
+
+/// Three servers listed, one of them removed (it rejects the protocol versions offered): two usable servers are left,
+/// and the hold of one of them that refuses again and again has the base length each time.
+#[test]
+fn the_hold_does_not_double_when_a_removed_server_leaves_two_usable_servers() {
+    block_on(async {
+        let servers = three_answering().await;
+        servers[2].set_version_error(Some(json!({"code": 1, "message": "unsupported protocol version: 1.4"})));
+        let client = pool_client(&[&servers[0], &servers[1], &servers[2]], 1, None, test_timings());
+        client.pool.run_pass().await;
+        assert!(snap_of(&client, &servers[2]).removed, "the third server was removed");
+        assert_eq!(client.pool.usable_count(), 2);
+        let lengths = refusal_rounds(&client, &servers[0], 3).await;
+        assert_eq!(servers[0].requests(GET_TX), 3, "each round reached the server");
+        assert!(
+            lengths.iter().all(|left| is_hold_of(*left, 1.)),
+            "every hold has the base length while two usable servers are left"
+        );
+    });
+}
+
+/// The rule is judged anew at each start of a hold: with three usable servers the second hold is doubled; once one of
+/// the others is removed, the next hold has the base length, although the server was served no request in between.
+#[test]
+fn a_pool_that_drops_to_two_usable_servers_stops_doubling_the_hold() {
+    block_on(async {
+        let servers = three_answering().await;
+        let client = pool_client(&[&servers[0], &servers[1], &servers[2]], 1, None, test_timings());
+        assert_eq!(client.pool.usable_count(), 3);
+        let lengths = refusal_rounds(&client, &servers[0], 2).await;
+        assert!(
+            is_hold_of(lengths[0], 1.) && is_hold_of(lengths[1], 2.),
+            "the holds double with three usable servers"
+        );
+
+        servers[2].set_version_error(Some(json!({"code": 1, "message": "unsupported protocol version: 1.4"})));
+        client.pool.run_pass().await;
+        assert!(snap_of(&client, &servers[2]).removed, "the third server was removed");
+        assert_eq!(client.pool.usable_count(), 2);
+        let lengths = refusal_rounds(&client, &servers[0], 1).await;
+        assert!(
+            is_hold_of(lengths[0], 1.),
+            "the hold has the base length with two usable servers"
+        );
+        assert_eq!(
+            snap_of(&client, &servers[0]).hold_refusals,
+            3,
+            "no served request brought the hold back to the base"
+        );
+    });
+}
+
+/// Whether each usable server is answering in the readiness view, in priority order.
+fn answering(client: &ElectrumClientImpl) -> Vec<bool> {
+    client
+        .pool
+        .readiness_view(now_float())
+        .iter()
+        .map(|server| server.answering)
+        .collect()
+}
+
+/// The readiness view of the check before a swap starts (CRD ch.51 R100): a server that answered a moment ago and is
+/// then refused is not answering while its hold runs, whatever its last answer; it stays in the view, and the other
+/// server stays answering. Once the hold has lapsed the old rule applies again.
+#[test]
+fn a_server_on_hold_is_not_answering_in_the_readiness_view() {
+    block_on(async {
+        let held = StubServer::start(StubBehavior::Answer).await;
+        let other = StubServer::start(StubBehavior::Answer).await;
+        let client = pool_client(&[&held, &other], 1, None, test_timings());
+        for server in [&held, &other] {
+            client
+                .pool
+                .route_directed(rpc(GET_TX, vec![]), &server.addr())
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            answering(&client),
+            vec![true, true],
+            "both servers answered within the window"
+        );
+
+        held.set_error_object(GET_TX, refusal());
+        let _ = client.pool.route_directed(rpc(GET_TX, vec![]), &held.addr()).await;
+        assert!(
+            snap_of(&client, &held).hold_left.is_some(),
+            "the refused server is on hold"
+        );
+        assert_eq!(
+            answering(&client),
+            vec![false, true],
+            "the held server is in the view and is not answering; the other one is"
+        );
+
+        // The hold lapses: the answer from before the refusal is still within the window and counts again.
+        held.clear_error(GET_TX);
+        client.pool.lapse_hold_for_test(&held.addr());
+        assert_eq!(
+            answering(&client),
+            vec![true, true],
+            "the old rule applies once the hold has lapsed"
+        );
+        client
+            .pool
+            .route_directed(rpc(GET_TX, vec![]), &held.addr())
+            .await
+            .unwrap();
+        assert_eq!(
+            answering(&client),
+            vec![true, true],
+            "the server served a request again"
+        );
+    });
+}
+
+/// The readiness check before a swap starts, end to end, for a coin over two servers on two hosts: while one of them
+/// is on hold the coin is not ready, with the kind "fewer than two hosts answering", and the check reaches the held
+/// server by no connection; once the hold has lapsed the check passes.
+#[test]
+fn the_readiness_check_refuses_a_two_server_coin_while_one_server_is_on_hold() {
+    use crate::swap_evidence::{ReadyMode, SwapEvidencePolicy};
+    block_on(async {
+        let other = StubServer::start(StubBehavior::Answer).await;
+        // Another loopback address: the policy counts hosts, not servers.
+        let held = StubServer::start_on("127.0.0.2", StubBehavior::Answer).await;
+        let client = pool_client(&[&other, &held], 1, None, test_timings());
+        let policy = SwapEvidencePolicy::TwoNodes {
+            hosts: vec!["127.0.0.1".to_owned(), "127.0.0.2".to_owned()],
+        };
+        let electrum = ElectrumClient(client.clone());
+        for server in [&other, &held] {
+            client
+                .pool
+                .route_directed(rpc(GET_TX, vec![]), &server.addr())
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            electrum
+                .swap_evidence_ready(TICKER, TICKER, &policy, false, ReadyMode::Strict)
+                .await,
+            Ok(())
+        );
+
+        held.set_error_object(GET_TX, refusal());
+        let _ = client.pool.route_directed(rpc(GET_TX, vec![]), &held.addr()).await;
+        assert!(
+            snap_of(&client, &held).hold_left.is_some(),
+            "the refused server is on hold"
+        );
+        let (accepted, pings) = (held.accepted(), held.requests("server.ping"));
+        assert_eq!(
+            electrum
+                .swap_evidence_ready(TICKER, TICKER, &policy, false, ReadyMode::Strict)
+                .await,
+            Err(format!(
+                "{TICKER}: swap evidence not available (fewer than two hosts answering)"
+            ))
+        );
+        assert_eq!(
+            held.accepted(),
+            accepted,
+            "the check opened no connection to the held server"
+        );
+        assert_eq!(
+            held.requests("server.ping"),
+            pings,
+            "the check sent the held server nothing"
+        );
+
+        held.clear_error(GET_TX);
+        client.pool.lapse_hold_for_test(&held.addr());
+        assert_eq!(
+            electrum
+                .swap_evidence_ready(TICKER, TICKER, &policy, false, ReadyMode::Strict)
+                .await,
+            Ok(())
+        );
     });
 }

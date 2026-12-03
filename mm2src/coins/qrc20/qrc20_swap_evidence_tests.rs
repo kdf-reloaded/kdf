@@ -1877,3 +1877,52 @@ fn the_trusted_refusal_shows_the_kind() {
         );
     });
 }
+
+/// A resource refusal of a try, and a host that is on hold, show "refused for its resource limit" in the lists and in the
+/// refusal; the kind is not the one of the long gap.
+#[test]
+fn a_resource_refusal_and_a_hold_show_the_resource_limit_kind() {
+    block_on(async {
+        let refusal = json!({"code": -101, "message": "excessive resource usage"});
+        failed_second_host(
+            "QRCK6",
+            |hosts| hosts.b().set_error_object(GET_HISTORY, refusal.clone()),
+            ProbeFailure::ResourceLimit,
+            "refused for its resource limit",
+        )
+        .await;
+        failed_second_host(
+            "QRCK7",
+            |hosts| hosts.b().set_version_error(Some(refusal.clone())),
+            ProbeFailure::ResourceLimit,
+            "refused for its resource limit",
+        )
+        .await;
+    });
+}
+
+/// A series that ends with a resource refusal keeps the short gap, even when every try ended so.
+#[test]
+fn a_resource_refusal_series_keeps_the_short_gap() {
+    block_on(async {
+        let hosts = Hosts::start(2).await;
+        let _series = SeriesGuard::set(2, 0.4, 0.05);
+        hosts.b().set_error_object(
+            GET_HISTORY,
+            json!({"code": -101, "message": "excessive resource usage"}),
+        );
+        let ctx = new_ctx();
+        let coin = token_on(&ctx, "QRCK8", &hosts.urls(), None).await;
+        let client = client_of(&coin);
+        wait_for("the failed list", || client.contract_history_servers().1.len() == 1).await;
+        assert_eq!(client.contract_history_servers().1, vec![(
+            hosts.name(1),
+            ProbeFailure::ResourceLimit
+        )]);
+        assert_eq!(
+            client.claim_contract_history_probes(0., 3600., Some(&hosts.name(1))),
+            vec![hosts.name(1)]
+        );
+        client.end_contract_history_probe(&hosts.name(1), ProbeEnd::Unmarked);
+    });
+}

@@ -714,6 +714,9 @@ impl ElectrumClientImpl {
         self.pool.end_contract_history_probe(server, common::now_float(), end)
     }
 
+    /// Whether the server `server` is on hold after a refusal for its resource limit (CRD ch.38 R38.6.4d item 3).
+    pub(crate) fn is_server_on_hold(&self, server: &str) -> bool { self.pool.is_on_hold(server) }
+
     /// Whether `lists` differ from those the last INFO line of the probes of this client showed (or none was logged
     /// yet); when they do they are kept as the lists of the line now to be logged. Tokens that share the client share
     /// this record.
@@ -873,7 +876,8 @@ impl ElectrumClient {
     /// Whether the coin `ticker` may start a swap under `policy` over this client's usable servers. A server counts
     /// as answering when the pool saw it answer within the window or it keeps a maintained connection that answers
     /// its pings; otherwise, and only while the answering hosts are not enough, it gets one directed `server.ping`
-    /// bounded by the probe timeout, in a series of attempts, at most once per window per host. With
+    /// bounded by the probe timeout, in a series of attempts, at most once per window per host. A server on hold after
+    /// a resource refusal does not count as answering, and a probe of it fails at once without a connection. With
     /// `contract_history` only the servers that have served the contract-event history count (a QRC20 token). The
     /// probe carries that bound itself and the series bounds it again by the same figure; whichever ends it first,
     /// the connection the probe opened is released. `platform` names the coin whose servers these are, in the host

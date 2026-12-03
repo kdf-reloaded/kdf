@@ -227,6 +227,10 @@ impl JsonRpcBatchResponse {
     /// Whether the batch is empty.
     #[inline]
     pub fn is_empty(&self) -> bool { self.0.is_empty() }
+
+    /// The answers of the batch, each with its own `error` member.
+    #[inline]
+    pub fn iter(&self) -> std::slice::Iter<'_, JsonRpcResponse> { self.0.iter() }
 }
 
 impl IntoIterator for JsonRpcBatchResponse {
