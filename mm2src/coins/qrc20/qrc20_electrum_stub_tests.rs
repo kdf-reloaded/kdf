@@ -671,7 +671,8 @@ fn t38_6_4q_6_history_request_error_is_a_retry_and_only_the_exact_history_too_la
         let outcome = coin.request_tx_history(env.ctx.metrics.clone()).await;
         assert!(matches!(outcome, RequestTxHistoryResult::Retry { .. }));
 
-        // Exactly `{"code": 1, "message": "history too large"}` ends the collector.
+        // Exactly `{"code": 1, "message": "history too large"}` ends the collector (and so does the same message
+        // with the code 10001, see `t38_6_4q_6_history_too_large_with_the_code_10001_ends_the_history_request`).
         server.set_error_object(GET_HISTORY, json!({"code": 1, "message": "history too large"}));
         let outcome = coin.request_tx_history(env.ctx.metrics.clone()).await;
         assert!(matches!(outcome, RequestTxHistoryResult::HistoryTooLarge));
@@ -990,6 +991,57 @@ fn t38_6_4q_6_history_too_large_ends_the_collector_with_error_minus_one_and_the_
 
         // The balance still answers.
         assert_eq!(coin.my_balance().compat().await.unwrap().spendable, balance_of(42));
+    });
+}
+
+/// The error object of ElectrumX 2.0.x, `{"code": 10001, "message": "history too large"}`, ends the history request
+/// like the one with the code 1, and is not a pass that counts towards the end of the collector by error answers.
+/// Another message with the code 10001 is a retry.
+#[test]
+fn t38_6_4q_6_history_too_large_with_the_code_10001_ends_the_history_request() {
+    block_on(async {
+        let env = token_env(Some(8));
+        let server = token_stub(1).await;
+        let coin = init_token(&env, &[&server], false).await.unwrap();
+        let metrics = || env.ctx.metrics.clone();
+
+        server.set_error_object(GET_HISTORY, json!({"code": 10001, "message": "another message"}));
+        let (outcome, kind) = coin.request_tx_history_counted(metrics()).await;
+        assert!(matches!(outcome, RequestTxHistoryResult::Retry { .. }));
+        assert_eq!(kind, HistoryPassKind::EveryServerAnsweredAnError);
+
+        server.set_error_object(GET_HISTORY, json!({"code": 10001, "message": "history too large"}));
+        let (outcome, kind) = coin.request_tx_history_counted(metrics()).await;
+        assert!(matches!(outcome, RequestTxHistoryResult::HistoryTooLarge));
+        assert_eq!(kind, HistoryPassKind::Other);
+    });
+}
+
+/// The collector ends at `{"code": 10001, "message": "history too large"}` as it does at the code 1: the history
+/// state is the error with this project's own code -1 and text, which only the end of the collector at
+/// `history too large` sets, after one history request. (That no request follows for the instance's life is waited
+/// for in the test of the code 1; the path after the outcome is the same.)
+#[test]
+fn t38_6_4q_6_history_too_large_with_the_code_10001_ends_the_collector_with_error_minus_one() {
+    block_on(async {
+        let env = token_env(Some(8));
+        let server = token_stub(42).await;
+        server.set_error_object(GET_HISTORY, json!({"code": 10001, "message": "history too large"}));
+        let coin = init_token(&env, &[&server], true).await.unwrap();
+
+        wait_until("the history error state", 10., || {
+            matches!(coin.history_sync_status(), HistorySyncState::Error(_))
+        })
+        .await;
+        let HistorySyncState::Error(error) = coin.history_sync_status() else {
+            unreachable!()
+        };
+        assert_eq!(error["code"], json!(HISTORY_TOO_LARGE_ERR_CODE));
+        assert_eq!(
+            error["message"],
+            json!("Got `history too large` error from Electrum server. History is not available")
+        );
+        assert_eq!(server.requests(GET_HISTORY), 1);
     });
 }
 

@@ -3,7 +3,8 @@
 //! The servers listed at activation form the pool for the coin's lifetime. The pool keeps a *maintained
 //! set* of connections between a floor and a ceiling, prefers the servers ranked first (the order
 //! drawn once at activation, or the listed order, see [`ServerOrder`]), suspends a
-//! server that keeps failing for a growing time, routes every request through the maintained set in
+//! server that keeps failing for a growing time (for the base time only while fewer than three usable servers are
+//! free of a hold), routes every request through the maintained set in
 //! priority order, retries over every server of the pool when the maintained set fails, and derives
 //! the time each attempt may take from the call's overall budget (R38.6.4j).
 //!
@@ -57,9 +58,11 @@ pub struct ElectrumPoolTimings {
     pub maintenance_interval: Duration,
     /// The pause before a pass that ended below the floor is repeated (R38.6.4c item 4).
     pub short_repass: Duration,
-    /// The first suspension of a server (R38.6.4d item 1).
+    /// The first suspension of a server (R38.6.4d item 1), and the length of every suspension that starts while fewer
+    /// than three usable servers of the pool are free of a hold.
     pub suspension_base: Duration,
-    /// The longest suspension of a server (R38.6.4d item 1).
+    /// The longest suspension of a server (R38.6.4d item 1); reached only by the doubling, so only by a suspension
+    /// that starts while at least three usable servers of the pool are free of a hold.
     pub suspension_cap: Duration,
     /// The first hold of a server that refused a request for its resource limit (CRD ch.38 R38.6.4d item 3).
     pub resource_hold_base: Duration,
@@ -116,6 +119,9 @@ pub(crate) const RESOURCE_HOLD_CAP: Duration = Duration::from_secs(3600);
 /// that hold to double with every further refusal; the refusing server is one of them, since it is free of a hold at
 /// that moment. So a doubled hold leaves at least two other servers free. With fewer the pool cannot spare a server
 /// for longer, and the hold has the base length.
+///
+/// The same count decides whether a suspension that starts doubles with every further failure
+/// ([`PoolShared::suspension_cap_at`]): with fewer servers free of a hold it has the base length.
 const DOUBLING_HOLD_MIN_SERVERS: usize = 3;
 
 /// The least time between two WARN lines about the same server answering `server.version` with "server busy", in
@@ -129,6 +135,10 @@ const RESOURCE_REFUSAL_CODE: i64 = -101;
 /// The JSON-RPC error code of a server that gives up one request that timed out on its side; the session stays open.
 const SERVER_BUSY_CODE: i64 = -102;
 
+/// The JSON-RPC error code "internal error": the handler of the request failed on the server's side (for example
+/// while an index is not available or the connection to the daemon was lost); the session stays open.
+const INTERNAL_ERROR_CODE: i64 = -32603;
+
 /// The JSON-RPC error code of a server that rejects the protocol versions offered.
 const VERSION_REJECTED_CODE: i64 = 1;
 
@@ -137,6 +147,9 @@ const RESOURCE_LIMIT_REASON: &str = "refused for its resource limit";
 
 /// The failure reason of a server that answered a request "server busy".
 const SERVER_BUSY_REASON: &str = "answered server busy";
+
+/// The failure reason of a server that answered a read-only request "internal error".
+const INTERNAL_ERROR_REASON: &str = "answered internal error";
 
 /// The default of [`ElectrumPoolTimings::out_of_date_warn_delay`], in seconds.
 const OUT_OF_DATE_WARN_DELAY_SECS: f64 = 5.0;
@@ -596,6 +609,9 @@ fn any_error(response: &JsonRpcResponseEnum, test: fn(&Json) -> bool) -> bool {
     }
 }
 
+/// Whether `error` is an "internal error" answer: an error object whose `code` is exactly -32603.
+fn is_internal_error_answer(error: &Json) -> bool { error_code(error) == Some(INTERNAL_ERROR_CODE) }
+
 /// How a server's answer moves a request on to the next server (CRD ch.38 R38.6.4f item 1).
 struct MovesOn {
     /// The failure reason of the server in the error of the request.
@@ -609,8 +625,13 @@ struct MovesOn {
 /// - a resource refusal (code -101) in any answer, for every request, single or batch (R38.6.4f item 1);
 /// - a busy answer (code -102) in any answer, when `request` is read-only (a broadcast that timed out on the server may
 ///   have gone through, so for any other request the answer stays the answer);
-/// - for a single request of [`ERROR_FAILOVER_METHODS`], any error answer but exactly
-///   `{"code": 1, "message": "history too large"}`, which is final (D38.6.4Q.2 status note, items 1 and 2).
+/// - for a single request of [`ERROR_FAILOVER_METHODS`], any error answer but `history too large` (the message with
+///   the code 1 or with the code 10001, see [`crate::utxo::utxo_common::is_history_too_large`]), which is final
+///   (D38.6.4Q.2 status note, items 1 and 2). An "internal error" answer (code -32603) to such a request is one of
+///   these error answers and is counted as one, not by the next rule;
+/// - an "internal error" answer (code -32603) in any answer, when `request` is read-only and not such a single
+///   request: the handler failed on the server's side and another server may serve the read. For any other request
+///   (a broadcast) the answer stays the answer.
 ///
 /// `None` for everything else: a result, an answer that cannot be read (the pool does not judge shapes), and every
 /// other request, whose error answer ends the request as before (R38.6.4f item 1).
@@ -621,25 +642,35 @@ fn error_answer_failure(request: &JsonRpcRequestEnum, response: &JsonRpcResponse
             error_answer: false,
         });
     }
-    if is_read_only(request) && any_error(response, is_busy_answer) {
+    let read_only = is_read_only(request);
+    if read_only && any_error(response, is_busy_answer) {
         return Some(MovesOn {
             failure: SERVER_BUSY_REASON.to_owned(),
             error_answer: false,
         });
     }
-    let (JsonRpcRequestEnum::Single(request), JsonRpcResponseEnum::Single(response)) = (request, response) else {
-        return None;
-    };
-    if !ERROR_FAILOVER_METHODS.contains(&request.method.as_str())
-        || response.error.is_null()
-        || crate::utxo::utxo_common::HISTORY_TOO_LARGE_ERROR.eq(&response.error)
-    {
-        return None;
+    if let JsonRpcRequestEnum::Single(single) = request {
+        if ERROR_FAILOVER_METHODS.contains(&single.method.as_str()) {
+            // The handling these reads had before the "internal error" rule, whatever the code of the error.
+            let JsonRpcResponseEnum::Single(response) = response else {
+                return None;
+            };
+            if response.error.is_null() || crate::utxo::utxo_common::is_history_too_large(&response.error) {
+                return None;
+            }
+            return Some(MovesOn {
+                failure: format!("the server answered with an error: {}", response.error),
+                error_answer: true,
+            });
+        }
     }
-    Some(MovesOn {
-        failure: format!("the server answered with an error: {}", response.error),
-        error_answer: true,
-    })
+    if read_only && any_error(response, is_internal_error_answer) {
+        return Some(MovesOn {
+            failure: INTERNAL_ERROR_REASON.to_owned(),
+            error_answer: false,
+        });
+    }
+    None
 }
 
 /// The Electrum method of an unspent-list request (R38.6.4a item 1 and its amendment of 2026-11-15).
@@ -1417,6 +1448,26 @@ impl PoolShared {
             .count()
     }
 
+    /// The cap of a hold or of a suspension that starts at `now`: `doubling_cap` when at least
+    /// [`DOUBLING_HOLD_MIN_SERVERS`] usable servers of the pool are free of a hold at that moment, else `base`, so that
+    /// the hold or suspension has the base length however often the server refused or failed before. The count locks
+    /// the state of every slot, so the caller must not hold a slot's state lock.
+    fn cap_at(&self, now: f64, base: Duration, doubling_cap: Duration) -> Duration {
+        if self.free_of_hold_count(now) < DOUBLING_HOLD_MIN_SERVERS {
+            base
+        } else {
+            doubling_cap
+        }
+    }
+
+    /// The cap of a suspension that starts at `now` (see [`Self::cap_at`]): the suspension doubles with every further
+    /// failure only while at least three usable servers of the pool are free of a hold; a suspended server counts as
+    /// free. With fewer the pool cannot spare a server for longer, and the suspension has the base length. The rule is
+    /// judged anew at each start of a suspension, and the failures are counted either way.
+    fn suspension_cap_at(&self, now: f64) -> Duration {
+        self.cap_at(now, self.timings.suspension_base, self.timings.suspension_cap)
+    }
+
     /// Whether the server `addr` (as listed, or its label) is on hold after a resource refusal at this moment.
     pub(super) fn is_on_hold(&self, addr: &str) -> bool {
         self.slot_by_addr(addr)
@@ -1789,11 +1840,7 @@ impl PoolShared {
         let base = self.timings.resource_hold_base;
         let now = now_float();
         // Counted before the slot's state is locked: the count locks the state of every slot.
-        let cap = if self.free_of_hold_count(now) < DOUBLING_HOLD_MIN_SERVERS {
-            base
-        } else {
-            self.timings.resource_hold_cap
-        };
+        let cap = self.cap_at(now, base, self.timings.resource_hold_cap);
         let started = slot.state().hold.on_refusal(now, base, cap);
         if let Some(secs) = started {
             warn!(
@@ -1806,10 +1853,10 @@ impl PoolShared {
     /// What `response`, an answer of `slot` over `session`, says about the server's resource limit: a resource
     /// refusal in it (in any element of a batch answer) puts the server on hold and closes the session, which the
     /// server closes too (CRD ch.38 R38.6.4d item 3). The server stays in the pool. Returns whether there was one. A
-    /// busy answer changes nothing here. An answer with neither (a result or an ordinary error answer in every
-    /// element) means the server served the request: when no hold runs, the doubling of its hold starts over. With
-    /// `stored` the session is the slot's own and its end is recorded; else the caller owns the session and releases
-    /// it.
+    /// busy answer and an "internal error" answer (code -32603) change nothing here: neither is a served request. An
+    /// answer with none of the three (a result or an ordinary error answer in every element) means the server served
+    /// the request: when no hold runs, the doubling of its hold starts over. With `stored` the session is the slot's
+    /// own and its end is recorded; else the caller owns the session and releases it.
     fn note_resource_refusal(
         &self,
         slot: &ServerSlot,
@@ -1818,7 +1865,7 @@ impl PoolShared {
         stored: bool,
     ) -> bool {
         if !any_error(response, is_resource_refusal) {
-            if !any_error(response, is_busy_answer) {
+            if !any_error(response, is_busy_answer) && !any_error(response, is_internal_error_answer) {
                 slot.state().hold.on_served(now_float());
             }
             return false;
@@ -1897,7 +1944,8 @@ impl PoolShared {
     }
 
     /// Records a failed establishment: the server is removed or suspended (R38.6.4d items 1 and 3). Returns the
-    /// failure.
+    /// failure. The suspension doubles only while three usable servers are free of a hold
+    /// ([`Self::suspension_cap_at`]).
     fn note_establish_failure(&self, slot: &ServerSlot, error: EstablishError) -> String {
         match error {
             EstablishError::Removed(reason) => {
@@ -1910,11 +1958,13 @@ impl PoolShared {
             },
             EstablishError::Held(text) => text,
             EstablishError::Recoverable(error) => {
-                let secs = slot.state().suspension.on_failure(
-                    now_float(),
-                    self.timings.suspension_base,
-                    self.timings.suspension_cap,
-                );
+                let now = now_float();
+                // Counted before the slot's state is locked: the count locks the state of every slot.
+                let cap = self.suspension_cap_at(now);
+                let secs = slot
+                    .state()
+                    .suspension
+                    .on_failure(now, self.timings.suspension_base, cap);
                 debug!(
                     "{}: Electrum server {} could not be connected ({}), suspended for {:.0} s",
                     self.ticker, slot.label, error, secs
@@ -1925,11 +1975,15 @@ impl PoolShared {
     }
 
     /// A connection ended, whatever the reason (a dropped transport, the idle cutoff, a close by this
-    /// client): the server leaves the maintained set and is suspended (R38.6.4d item 1), the
+    /// client): the server leaves the maintained set and is suspended (R38.6.4d item 1; the suspension doubles only
+    /// while three usable servers are free of a hold, see [`Self::suspension_cap_at`]), the
     /// subscriptions it carried are to be placed again (R38.6.4h), and a pass runs at once if the
     /// maintained set fell below the floor (R38.6.4c item 1). Ending the same connection twice is harmless.
     fn session_ended(&self, id: usize, session_id: u64) {
         let Some(slot) = self.slot_by_id(id) else { return };
+        let now = now_float();
+        // Counted before the slot's state is locked: the count locks the state of every slot.
+        let cap = self.suspension_cap_at(now);
         let was_maintained = {
             let mut state = slot.state();
             if state.session.as_ref().map(|session| session.id()) != Some(session_id) {
@@ -1938,9 +1992,7 @@ impl PoolShared {
             let was_maintained = state.maintained;
             state.session = None;
             state.maintained = false;
-            state
-                .suspension
-                .on_failure(now_float(), self.timings.suspension_base, self.timings.suspension_cap);
+            state.suspension.on_failure(now, self.timings.suspension_base, cap);
             was_maintained
         };
         self.session_epoch.fetch_add(1, AtomicOrdering::Relaxed);
@@ -3522,14 +3574,16 @@ impl PoolShared {
         }
     }
 
-    /// Releases a measuring connection: closed, and the server suspended (R38.6.4d item 1).
+    /// Releases a measuring connection: closed, and the server suspended (R38.6.4d item 1; the suspension doubles
+    /// only while three usable servers are free of a hold, see [`Self::suspension_cap_at`]).
     fn release_measuring(&self, slot: &ServerSlot, session: &Session) {
         session.close();
+        let now = now_float();
+        // Counted before the slot's state is locked: the count locks the state of every slot.
+        let cap = self.suspension_cap_at(now);
         let mut state = slot.state();
         if state.session.is_none() {
-            state
-                .suspension
-                .on_failure(now_float(), self.timings.suspension_base, self.timings.suspension_cap);
+            state.suspension.on_failure(now, self.timings.suspension_base, cap);
         }
     }
 

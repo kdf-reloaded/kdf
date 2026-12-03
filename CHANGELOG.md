@@ -61,6 +61,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   usage); it is not asked for 300 s`. Nodes that reach such a server from one address, for example through a
   proxy, share its limit. Nothing needs to be done. Detail: PR #570, PR #574; CRD ch.38 (status notes of
   2026-11-30 and 2026-12-03 after R38.6.4f).
+- **A read that an Electrum server answers with "internal error" is passed on to the next server.** Servers answer
+  `internal error` (error code -32603) when a request failed on their side, for example while an index is not
+  available or the connection to the coin daemon is lost. The request ended with that error although another
+  server of the coin could have answered it. A read is now passed on to the next server, as for `server busy`,
+  and the server stays in use. A broadcast keeps the answer, since it may have taken effect. Detail: PR #574; CRD
+  ch.38 (status note of 2026-12-03 after R38.6.4f).
+- **A coin with few servers takes a server back quickly after an outage.** A server whose connection fails or
+  ends is left out for 20 seconds, and for twice as long after each further failure, up to 12 hours. After a long
+  outage the node could go on with the other servers and connect to the returned one only hours later, which
+  matters most for a coin with two servers, since swaps need both. The pause now doubles only while at least
+  three servers of the coin are neither dropped nor left alone after a resource refusal; otherwise it stays at 20
+  seconds. Detail: PR #574; CRD ch.38 (status note of 2026-12-03 after R38.6.4f).
+- **"History too large" from ElectrumX 2.0 servers is recognized.** ElectrumX 2.0 answers a transaction history
+  that is too large for it with the error code 10001; older versions use the code 1, and only that form was
+  recognized. With the new code the node asked for the history again and again. Both forms now end the retrieval
+  with the known status "Got `history too large` error from Electrum server. History is not available", for UTXO
+  coins and for QRC20 tokens. Detail: PR #574; CRD ch.38 (status note of 2026-12-03 after R38.6.4f).
 
 #### Swaps
 

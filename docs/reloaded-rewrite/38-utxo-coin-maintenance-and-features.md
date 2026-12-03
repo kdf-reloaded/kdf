@@ -2077,9 +2077,12 @@ R38.6.4f **Routing of ordinary requests.**
 > is probed again after about one minute.
 
 > **Status note (2026-12-03, clean side; Reloaded-original; maintainer
-> decisions of 2026-12-03; adds to item (b) of the status note of 2026-11-30
-> above and to the readiness check before a swap starts, ch.51 R100, status
-> notes of 2026-11-26 and 2026-11-27).** It changes no sentence above. A coin
+> decisions of 2026-12-03; adds to items (b) and (c) of the status note of
+> 2026-11-30 above, to the suspension of R38.6.4d item 1, to the answer
+> `history too large` wherever this chapter names it, and to the readiness
+> check before a swap starts, ch.51 R100, status notes of 2026-11-26 and
+> 2026-11-27).** Its inputs are the public source of the server software and
+> answers of public servers. It changes no sentence above. A coin
 > listed with two servers needs both for its swaps (ch.51 R100 items 3 and
 > 7), so a server on hold stops its trading for the length of the hold.
 >
@@ -2101,6 +2104,33 @@ R38.6.4f **Routing of ordinary requests.**
 > asks any host not heard from. A coin that needs two hosts and is listed
 > with two servers is therefore not ready while one of them is on hold, and
 > is ready again by itself afterwards.
+>
+> (c) *An internal error on a read.* Servers answer a request that failed
+> on their side with the JSON-RPC error code -32603. Such an answer, as a
+> single answer or in any element of a batch answer, moves a read-only
+> query (R38.6.4a item 1) on to the next server, as item (c) of the note
+> above says for the code -102, and that server is not asked again within
+> the request; for every other request it stays the answer. It starts no
+> hold and no suspension and closes nothing. Like an answer with the code
+> -102 it is not a served request for the length of the hold (item (b) of
+> the note above). In the failure of a request its reason reads "answered
+> internal error". The requests of the contract reads that move on after
+> any error answer (D38.6.4Q.2) are handled as before, and so is an error
+> answer to `server.version`.
+>
+> (d) *Short suspensions.* The suspension of R38.6.4d item 1 doubles only
+> when at least three servers of the pool are free, in the sense of item
+> (a), at the moment it starts; a suspended server counts as free. With
+> fewer the suspension lasts 20 s, however often the server failed before;
+> its failures are counted on. A server of a coin with two servers is
+> therefore never suspended for longer than 20 s.
+>
+> (e) *History too large.* A server answers a history that is too large for
+> it with an error object whose message is `history too large` and whose
+> code is 1 or, from ElectrumX 2.0 on, 10001. Both objects are that answer
+> wherever this chapter names it: for the transaction history, for the
+> contract-event history of a QRC20 token, and as the answer that is final
+> for the contract reads.
 
 R38.6.4g **Directed requests.** A request addressed to one named server --
 header retrieval from a chosen server, the per-server block-count survey, and
@@ -7144,8 +7174,11 @@ R38.8.6 **Tests (two-direction, observable).**
   public servers; no reference input and no forbidden-class input; no
   sentence of the chapter is changed.
 - *Clean-side addition of 2026-12-03 (PR #574):* the status note of
-  2026-12-03 after R38.6.4f: no doubling of the hold while fewer than three
-  servers of the pool are free of a hold, and a server on hold is not
-  answering for the readiness check of ch.51 R100. Reloaded-original; it
-  records the maintainer's decisions of 2026-12-03; no reference input and
-  no forbidden-class input; no sentence of the chapter is changed.
+  2026-12-03 after R38.6.4f: no doubling of the hold or of the suspension
+  while fewer than three servers of the pool are free of a hold, a server on
+  hold is not answering for the readiness check of ch.51 R100, an internal
+  error on a read moves the read on, and `history too large` is recognized
+  with the code 10001 too. Reloaded-original; it records the maintainer's
+  decisions of 2026-12-03; its inputs are the public source of the server
+  software and answers of public servers; no reference input and no
+  forbidden-class input; no sentence of the chapter is changed.
