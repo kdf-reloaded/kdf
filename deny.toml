@@ -99,6 +99,16 @@ ignore = [
     # entry when crypto-bigint leaves the lockfile at 0.5.x.
     "RUSTSEC-2026-0387", # crypto-bigint 0.5.5 (elliptic-curve 0.13 / k256 / ecdsa 0.16)
 
+    # --- curve25519-dalek 4.1.3 (ed25519-dalek 2, x25519-dalek 2, libp2p-identity) ---
+    # RUSTSEC-2026-0620 concerns one optional backend of the crate. By the advisory,
+    # versions 4.0.0 to 4.1.3 use that backend only when the crate is compiled with a
+    # nightly compiler; every build of this repository uses the stable toolchain
+    # pinned in rust-toolchain.toml, and RUSTC_BOOTSTRAP in .cargo/config.toml does
+    # not name this crate. Fixed only in curve25519-dalek >= 5.1.0, a major move of
+    # the dalek stack and of its consumers, planned for 0.6.0. Accepted 2026-12-02;
+    # remove this entry when curve25519-dalek leaves the lockfile at 4.x.
+    "RUSTSEC-2026-0620", # curve25519-dalek 4.1.3 (stable toolchain; bump planned for 0.6.0)
+
     # --- Bundled SQLite (libsqlite3-sys 0.35.0 via rusqlite 0.37.0, db_common) ---
     # RUSTSEC-2026-0459 / CVE-2026-119375: SQLite before 3.54.0 can return
     # uninitialized page-cache memory when a process opens a database file
