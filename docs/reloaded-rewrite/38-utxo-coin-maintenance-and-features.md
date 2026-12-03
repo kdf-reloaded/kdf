@@ -7138,9 +7138,9 @@ R38.8.6 **Tests (two-direction, observable).**
   maintainer's decisions of 2026-12-02 and this project's measurements on
   public servers; no reference input and no forbidden-class input; no
   sentence of the chapter is changed.
-- *Clean-side addition of 2026-12-03:* the status note of 2026-12-03 after
-  R38.6.4f: no doubling of the hold in a pool with fewer than three usable
-  servers, and a server on hold is not answering for the readiness check of
-  ch.51 R100. Reloaded-original; it records the maintainer's decisions of
-  2026-12-03; no reference input and no forbidden-class input; no sentence of
-  the chapter is changed.
+- *Clean-side addition of 2026-12-03 (PR #574):* the status note of
+  2026-12-03 after R38.6.4f: no doubling of the hold in a pool with fewer
+  than three usable servers, and a server on hold is not answering for the
+  readiness check of ch.51 R100. Reloaded-original; it records the
+  maintainer's decisions of 2026-12-03; no reference input and no
+  forbidden-class input; no sentence of the chapter is changed.
