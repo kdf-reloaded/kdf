@@ -597,6 +597,13 @@ has since closed.
 >    under R100, is undetermined is asked again as item 2 says. No other
 >    family has a read for a failed send. Detail: PR #558.
 
+> **Status note (2026-12-03, Reloaded-original, clean side; maintainer
+> decision of 2026-12-03).** The stage of item 2 of the note above asks at
+> most 12 times, not 10, as the status note of 2026-12-03 before T39.11.5A.2
+> in [chapter 39](39-zcash---z_coin-shielded-coin.md) records; the pace and
+> the bound of 10 min are unchanged. No existing sentence is changed.
+> Detail: PR #574.
+
 **R30.** *Await spend.* `STAGE-AWAIT-TAKER-PAYMENT-SPEND` MUST
 repeatedly broadcast the taker payment message on a fifteen-second
 interval and, when the coin pair supports third-party watchers and both
@@ -4093,3 +4100,8 @@ reference rows alike.
   transaction. Reloaded-original; it records the maintainer's decision of
   2026-11-28, takes no reference input and no forbidden-class input, and
   changes no sentence of the chapter.
+- *Clean-side addition of 2026-12-03 (PR #574):* the status note after R29,
+  a second one, on the number of times the payment stage asks for its own
+  payment (12, not 10). Reloaded-original; it records the maintainer's
+  decision of 2026-12-03, takes no reference input and no forbidden-class
+  input, and changes no sentence of the chapter.

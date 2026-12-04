@@ -7,7 +7,9 @@
 //! # Public exports
 //!
 //! - [`Suspension`] — the state of one server.
-//! - [`SUSPENSION_BASE`] / [`SUSPENSION_CAP`] — the schedule both backends use: 20 s, doubling, up to 12 hours.
+//! - [`SUSPENSION_BASE`] / [`SUSPENSION_CAP`] — the schedule both backends use: 20 s, doubling, up to 12 hours. The
+//!   Electrum pool gives the base as the cap for a suspension that starts while fewer than three of its usable
+//!   servers are free of a hold, so that such a suspension is not a doubled one.
 //!
 //! # Invariants
 //!

@@ -43,6 +43,51 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   headers have different lengths, as on VRSC: a reorganization could be noticed late, reported from a wrong
   height, or missed. The headers are now asked one by one. A reorganization that had not happened was never
   reported. Detail: PR #572; CRD ch.38 §38.5C (status note of 2026-12-02).
+- **An Electrum server that refuses a request because its resource limit is used up is no longer dropped until the
+  coin is enabled again.** Servers of the ElectrumX family answer `excessive resource usage` (error code -101) when
+  the resource limit they keep per client address is used up, also to the first request of a new connection. KDF
+  Reloaded took that answer for a rejected protocol version and removed the server from the coin's servers until the
+  coin was enabled again. The server also stopped counting as one of the two servers that swaps need, so a coin
+  with two servers did not trade until then: `buy` and `sell` answered "swap evidence not available (fewer than
+  two hosts answering)". Now only a real rejection of the protocol versions (error code 1) removes a server. After
+  such a refusal the server is left alone for 5 minutes and then used again by itself. Each time it refuses again
+  it is left alone for twice as long, up to 1 hour, but only when at least two other servers of the coin are
+  neither dropped nor left alone at that moment; otherwise the pause is 5 minutes each time, so a coin with two
+  servers never waits longer. While a server is left alone it does not count as one of the two servers that
+  swaps need, so a coin with two servers starts no swap for those 5 minutes and trades again afterwards; a third
+  server avoids the pause. The request that was refused is answered by the next server. A `server busy` answer
+  (error code -102) to a read is passed on to the next server in the same way. The log names the cause: `Electrum
+  server ... refused the request: its resource limit for this client address is used up (excessive resource
+  usage); it is not asked for 300 s`. Nodes that reach such a server from one address, for example through a
+  proxy, share its limit. Nothing needs to be done. Detail: PR #570, PR #574; CRD ch.38 (status notes of
+  2026-11-30 and 2026-12-03 after R38.6.4f).
+- **A read that an Electrum server answers with "internal error" is passed on to the next server.** Servers answer
+  `internal error` (error code -32603) when a request failed on their side, for example while an index is not
+  available or the connection to the coin daemon is lost. The request ended with that error although another
+  server of the coin could have answered it. A read is now passed on to the next server, as for `server busy`,
+  and the server stays in use. A broadcast keeps the answer, since it may have taken effect. Detail: PR #574; CRD
+  ch.38 (status note of 2026-12-03 after R38.6.4f).
+- **A coin with few servers takes a server back quickly after an outage.** A server whose connection fails or
+  ends is left out for 20 seconds, and for twice as long after each further failure, up to 12 hours. After a long
+  outage the node could go on with the other servers and connect to the returned one only hours later, which
+  matters most for a coin with two servers, since swaps need both. The pause now doubles only while at least
+  three servers of the coin are neither dropped nor left alone after a resource refusal; otherwise it stays at 20
+  seconds. Detail: PR #574; CRD ch.38 (status note of 2026-12-03 after R38.6.4f).
+- **"History too large" from ElectrumX 2.0 servers is recognized.** ElectrumX 2.0 answers a transaction history
+  that is too large for it with the error code 10001; older versions use the code 1, and only that form was
+  recognized. With the new code the node asked for the history again and again. Both forms now end the retrieval
+  with the known status "Got `history too large` error from Electrum server. History is not available", for UTXO
+  coins and for QRC20 tokens. Detail: PR #574; CRD ch.38 (status note of 2026-12-03 after R38.6.4f).
+
+#### Swaps
+
+- **A swap asks a little longer whether its own payment was already sent before it gives up.** Before a swap
+  sends its payment it asks the chain whether the payment is already there. When that cannot be decided, it asks
+  again every 30 seconds; after the last of these attempts it sends nothing any more, and it fails once the
+  answer is "not sent". It now asks 12 times instead of 10, so the attempts cover 330 seconds. That is longer
+  than the 5 minutes for which an Electrum server is left alone after it refused a request for its resource limit
+  (the item above); during that time a coin with two servers cannot decide the question. Nothing needs to be
+  done. Detail: PR #574; CRD ch.39 (status note of 2026-12-03 before T39.11.5A.2).
 
 ## [0.5.0-beta.2] — 2026-11-29
 

@@ -2024,6 +2024,114 @@ R38.6.4f **Routing of ordinary requests.**
    out of date (R38.6.4o item 4) are tried after the up-to-date ones, for
    reads and broadcasts alike.
 
+> **Status note (2026-11-30, clean side; Reloaded-original; maintainer
+> decision of 2026-11-30; amends R38.6.4d item 3, R38.6.4e item 1 and R38.6.4f
+> item 1, and adds a kind to the status note of 2026-11-29 at the end of
+> 38.6.4).** An Electrum server of the ElectrumX family answers a request with
+> the JSON-RPC error code -101 when the resource limit it keeps for the
+> client's address is used up, and closes the connection; for a new connection
+> that is the answer to `server.version`. It answers a request that timed out
+> on its side with the code -102 and keeps the connection. Both are temporary.
+> The client reads the code from the error object and compares no message
+> text; an error value without an integer code has no code.
+>
+> (a) *Version negotiation.* An error answer to `server.version` removes the
+> server only when its code is 1, the code with which these servers reject the
+> offered protocol versions. Every other error answer is a recoverable failure
+> (R38.6.4d item 1). A version answer outside the client's range removes the
+> server as before.
+>
+> (b) *Hold.* A server that answers any request with the code -101 is put on
+> hold. While the hold runs, no connection to the server is made: not by a
+> maintenance pass, also one that is below the floor, and not by the
+> all-servers retry, a directed request, the contract-event history probe of a
+> QRC20 token or a re-measurement. An attempt on a held server fails at once
+> without network traffic; it does not lengthen the hold and is not a failed
+> attempt in the sense of R38.6.4d item 1. The first hold lasts 300 s. Each
+> further refusal after a hold has lapsed doubles the length, up to 3600 s. A
+> request that the server serves while no hold runs brings the length back to
+> 300 s; an established connection alone does not, and neither does an answer
+> with the code -102. The client closes the connection over which the refusal
+> came. The server stays in the pool: it is named in a failure under R38.6.4i,
+> it keeps its record of the contract-event history read, and it is used again
+> by itself when the hold lapses. The code -102 starts no hold and closes
+> nothing.
+>
+> (c) *Routing.* An answer with the code -101, as a single answer or in any
+> element of a batch answer, is not the answer to the request, whatever the
+> method: the request moves on to the next server, and that server is not
+> asked again within the request. An answer with the code -102 moves a
+> read-only query (R38.6.4a item 1) on in the same way; for every other
+> request it stays the answer, since a request that timed out on the server
+> may have taken effect. A request that ended this way on every server fails
+> as R38.6.4i describes. A directed request returns the refusal as its
+> failure.
+>
+> (d) *Texts.* The start of a hold is logged as a warning that names the
+> server and the length of the hold, and a -102 answer to `server.version` as
+> a warning at most once per server in 300 s; both texts are fixed and show no
+> text of the server's answer. In the failure of a request the two reasons
+> read "refused for its resource limit" and "answered server busy". A server
+> of the contract-event history probe whose try was refused, or that is on
+> hold, is shown with a kind of its own, "refused for its resource limit", and
+> is probed again after about one minute.
+
+> **Status note (2026-12-03, clean side; Reloaded-original; maintainer
+> decisions of 2026-12-03; adds to items (b) and (c) of the status note of
+> 2026-11-30 above, to the suspension of R38.6.4d item 1, to the answer
+> `history too large` wherever this chapter names it, and to the readiness
+> check before a swap starts, ch.51 R100, status notes of 2026-11-26 and
+> 2026-11-27).** Its inputs are the public source of the server software and
+> answers of public servers. It changes no sentence above. A coin
+> listed with two servers needs both for its swaps (ch.51 R100 items 3 and
+> 7), so a server on hold stops its trading for the length of the hold.
+>
+> (a) *No doubling while fewer than three servers are free.* A hold doubles,
+> as item (b) of the note above says, only when at least three servers of
+> the pool are free at the moment it starts: not removed and not on hold.
+> The refusing server counts as free at that moment, so at least two other
+> servers are free beside a doubled hold. With fewer than three free servers
+> the hold lasts 300 s, however often the server refused before; its
+> refusals are counted on. The condition is judged anew at each start of a
+> hold. A coin with two servers therefore never waits longer than 300 s for
+> a server, and of a coin with three servers at most one is on a longer
+> hold at a time.
+>
+> (b) *Readiness.* A server on hold is not answering in the sense of the
+> readiness check, whenever it last answered: nothing can be asked of it
+> while the hold runs. It stays a server of the pool. Once the hold has
+> lapsed it is judged as any other server again, and the check asks it as it
+> asks any host not heard from. A coin that needs two hosts and is listed
+> with two servers is therefore not ready while one of them is on hold, and
+> is ready again by itself afterwards.
+>
+> (c) *An internal error on a read.* Servers answer a request that failed
+> on their side with the JSON-RPC error code -32603. Such an answer, as a
+> single answer or in any element of a batch answer, moves a read-only
+> query (R38.6.4a item 1) on to the next server, as item (c) of the note
+> above says for the code -102, and that server is not asked again within
+> the request; for every other request it stays the answer. It starts no
+> hold and no suspension and closes nothing. Like an answer with the code
+> -102 it is not a served request for the length of the hold (item (b) of
+> the note above). In the failure of a request its reason reads "answered
+> internal error". The requests of the contract reads that move on after
+> any error answer (D38.6.4Q.2) are handled as before, and so is an error
+> answer to `server.version`.
+>
+> (d) *Short suspensions.* The suspension of R38.6.4d item 1 doubles only
+> when at least three servers of the pool are free, in the sense of item
+> (a), at the moment it starts; a suspended server counts as free. With
+> fewer the suspension lasts 20 s, however often the server failed before;
+> its failures are counted on. A server of a coin with two servers is
+> therefore never suspended for longer than 20 s.
+>
+> (e) *History too large.* A server answers a history that is too large for
+> it with an error object whose message is `history too large` and whose
+> code is 1 or, from ElectrumX 2.0 on, 10001. Both objects are that answer
+> wherever this chapter names it: for the transaction history, for the
+> contract-event history of a QRC20 token, and as the answer that is final
+> for the contract reads.
+
 R38.6.4g **Directed requests.** A request addressed to one named server --
 header retrieval from a chosen server, the per-server block-count survey, and
 the version negotiation itself -- uses that server's connection, opening it
@@ -7049,6 +7157,13 @@ R38.8.6 **Tests (two-direction, observable).**
   and the kind of a failure shown for each failed host. Reloaded-original; it
   records the maintainer's decision of 2026-11-29; no reference input and no
   forbidden-class input; no sentence of the chapter is changed.
+- *Clean-side addition of 2026-11-30 (PR #570):* the status note after
+  R38.6.4f on an Electrum server that refuses a request for its resource
+  limit: which error answer to `server.version` removes a server, the hold,
+  the routing of the refused request and the texts. Reloaded-original; it
+  records the maintainer's decision of 2026-11-30; its inputs are the public
+  source of the server software and answers of public servers; no reference
+  input and no forbidden-class input; no sentence of the chapter is changed.
 - *Clean-side addition of 2026-12-02 (PR #572):* the status notes after
   R38.6.4o item 9 (the behind and ahead lines name both heights), after item
   12 and D38.6.4o.10 (a re-check of at most 30 s before a server far ahead
@@ -7058,3 +7173,12 @@ R38.8.6 **Tests (two-direction, observable).**
   maintainer's decisions of 2026-12-02 and this project's measurements on
   public servers; no reference input and no forbidden-class input; no
   sentence of the chapter is changed.
+- *Clean-side addition of 2026-12-03 (PR #574):* the status note of
+  2026-12-03 after R38.6.4f: no doubling of the hold or of the suspension
+  while fewer than three servers of the pool are free of a hold, a server on
+  hold is not answering for the readiness check of ch.51 R100, an internal
+  error on a read moves the read on, and `history too large` is recognized
+  with the code 10001 too. Reloaded-original; it records the maintainer's
+  decisions of 2026-12-03; its inputs are the public source of the server
+  software and answers of public servers; no reference input and no
+  forbidden-class input; no sentence of the chapter is changed.
