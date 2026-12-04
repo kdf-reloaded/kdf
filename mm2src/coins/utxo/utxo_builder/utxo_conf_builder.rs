@@ -1,4 +1,5 @@
 use crate::utxo::header_layout_fallback::ChainVariant;
+use crate::utxo::min_fee_retry::{min_fee_retry_enabled, MinFeeRetry, MIN_FEE_RETRY_KEY};
 use crate::utxo::rpc_clients::EstimateFeeMode;
 use crate::utxo::{parse_hex_encoded_u32, UtxoCoinConf, DEFAULT_DYNAMIC_FEE_VOLATILITY_PERCENT, KMD_MTP_BLOCK_COUNT,
                   MATURE_CONFIRMATIONS_DEFAULT};
@@ -305,12 +306,21 @@ pub(crate) fn require_suffix_counterparty_from_conf(conf: &Json) -> UtxoConfResu
         })
 }
 
+/// Reads the top-level `min_fee_retry` of the node's configuration (CRD ch.38 R38.6.6o item 9): `None` when the
+/// key is absent or not a boolean. The coin's own key wins over it and the default is on.
+pub fn min_fee_retry_node_switch(ctx: &MmArc) -> Option<bool> {
+    ctx.conf.get(MIN_FEE_RETRY_KEY).and_then(Json::as_bool)
+}
+
 pub struct UtxoConfBuilder<'a> {
     conf: &'a Json,
     ticker: &'a str,
     params: &'a UtxoActivationParams,
     /// The node switch `header_layout_fallback_families`, resolved by the caller from `ctx.conf`.
     header_layout_fallback_families: Vec<String>,
+    /// The top-level `min_fee_retry` of `ctx.conf`, resolved by the caller (CRD ch.38 R38.6.6o item 9): `None`
+    /// when the key is absent.
+    min_fee_retry_node_switch: Option<bool>,
     unrecognised_enum_policy: UnrecognisedEnumPolicy,
 }
 
@@ -324,6 +334,7 @@ impl<'a> UtxoConfBuilder<'a> {
                 .iter()
                 .map(|f| (*f).to_owned())
                 .collect(),
+            min_fee_retry_node_switch: None,
             unrecognised_enum_policy: UnrecognisedEnumPolicy::default(),
         }
     }
@@ -331,6 +342,12 @@ impl<'a> UtxoConfBuilder<'a> {
     /// Sets the node-level `header_layout_fallback_families` policy (see [`header_layout_fallback_families`]).
     pub fn with_header_layout_fallback_families(mut self, families: Vec<String>) -> Self {
         self.header_layout_fallback_families = families;
+        self
+    }
+
+    /// Sets the node-level `min_fee_retry` switch (CRD ch.38 R38.6.6o item 9); see [`min_fee_retry_node_switch`].
+    pub fn with_min_fee_retry_node_switch(mut self, switch: Option<bool>) -> Self {
+        self.min_fee_retry_node_switch = switch;
         self
     }
 
@@ -467,6 +484,7 @@ impl<'a> UtxoConfBuilder<'a> {
             header_layout_fallback_families: self.header_layout_fallback_families.clone(),
             header_layout_fallback_logged: Arc::new(AtomicBool::new(false)),
             header_time_only_logged: Arc::new(AtomicBool::new(false)),
+            min_fee_retry: MinFeeRetry::new(min_fee_retry_enabled(self.conf, self.min_fee_retry_node_switch)),
         };
         Ok((conf, warnings))
     }

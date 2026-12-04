@@ -1,6 +1,7 @@
 // qrc20_helpers — Constructor, builder, internal methods, and UTXO trait implementations.
 
 use super::*;
+use crate::utxo::min_fee_retry::{send_with_min_fee_retry, BuildFailure, BuiltSend, SendRate};
 
 pub(crate) struct Qrc20CoinBuilder<'a> {
     ctx: &'a MmArc,
@@ -178,15 +179,46 @@ impl Qrc20Coin {
     /// The lock of the address, the shared recently-spent record's guard, is held from the listing through the
     /// broadcast and the entry (CRD ch.38 D38.6.4Q.4 status note, items 3 and 4). A broadcast the backend refused
     /// enters nothing. The process-wide `UTXO_LOCK` is not taken.
+    ///
+    /// A broadcast the backend refuses for a fee below the node's minimum is repeated once with the
+    /// per-kilobyte part of the fee at a raised rate; the gas part is unchanged (CRD ch.38 R38.6.6o). The unspents
+    /// and the guard of the first attempt are used again.
     pub async fn send_contract_calls(
         &self,
         outputs: Vec<ContractCallOutput>,
     ) -> Result<TransactionEnum, TransactionErr> {
-        let (GenerateQrc20TxResult { signed, spent, .. }, mut recently_spent) = self
-            .generate_qrc20_transaction(outputs)
+        let (unspents, mut recently_spent) = self
+            .qrc20_unspents()
             .await
             .map_err(|e| TransactionErr::Plain(ERRL!("{}", e)))?;
-        try_tx_s!(self.utxo.rpc_client.send_transaction(&signed).compat().await, signed);
+        let (signed, spent) = send_with_min_fee_retry(
+            &self.utxo,
+            true,
+            |rate| {
+                let (unspents, outputs) = (unspents.clone(), outputs.clone());
+                async move {
+                    let (GenerateQrc20TxResult { signed, spent, .. }, normal_fee) = self
+                        .build_qrc20_transaction(unspents, outputs, rate)
+                        .await
+                        .map_err(|e| BuildFailure::Failed(TransactionErr::Plain(ERRL!("{}", e))))?;
+                    Ok(BuiltSend {
+                        tx: signed,
+                        spent,
+                        normal_fee,
+                    })
+                }
+            },
+            |tx| async move {
+                self.utxo
+                    .rpc_client
+                    .send_transaction(&tx)
+                    .compat()
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| format!("{}:{}] {:?}", file!(), line!(), e))
+            },
+        )
+        .await?;
         recently_spent.add_spent(spent, signed.hash(), signed.outputs.clone());
         Ok(signed.into())
     }
@@ -200,9 +232,29 @@ impl Qrc20Coin {
         &self,
         contract_outputs: Vec<ContractCallOutput>,
     ) -> Result<(GenerateQrc20TxResult, RecentlySpentOutPointsGuard<'_>), MmError<Qrc20GenTxError>> {
-        let my_address = self.utxo.derivation_method.iguana_or_err().mm_err(Into::into)?;
-        let (unspents, recently_spent) = self.get_unspent_ordered_list(my_address).await.mm_err(Into::into)?;
+        let (unspents, recently_spent) = self.qrc20_unspents().await?;
+        let (generated, _) = self
+            .build_qrc20_transaction(unspents, contract_outputs, SendRate::First { kept_rate: None })
+            .await?;
+        Ok((generated, recently_spent))
+    }
 
+    /// The unspents of the coin's address in ascending order and the guard of the shared recently-spent record.
+    async fn qrc20_unspents(
+        &self,
+    ) -> Result<(Vec<UnspentInfo>, RecentlySpentOutPointsGuard<'_>), MmError<Qrc20GenTxError>> {
+        let my_address = self.utxo.derivation_method.iguana_or_err().mm_err(Into::into)?;
+        self.get_unspent_ordered_list(my_address).await.mm_err(Into::into)
+    }
+
+    /// Builds and signs the transaction of `contract_outputs` over `unspents` at `rate`, and returns it with the
+    /// coin's normal fee of it (CRD ch.38 R38.6.6o).
+    async fn build_qrc20_transaction(
+        &self,
+        unspents: Vec<UnspentInfo>,
+        contract_outputs: Vec<ContractCallOutput>,
+        rate: SendRate,
+    ) -> Result<(GenerateQrc20TxResult, ActualTxFee), MmError<Qrc20GenTxError>> {
         let mut gas_fee = 0;
         let mut outputs = Vec::with_capacity(contract_outputs.len());
         for output in contract_outputs {
@@ -210,13 +262,11 @@ impl Qrc20Coin {
             outputs.push(TransactionOutput::from(output));
         }
 
-        let (unsigned, data) = UtxoTxBuilder::new(self)
+        let builder = UtxoTxBuilder::new(self)
             .add_available_inputs(unspents)
             .add_outputs(outputs)
-            .with_gas_fee(gas_fee)
-            .build()
-            .await
-            .mm_err(Into::into)?;
+            .with_gas_fee(gas_fee);
+        let ((unsigned, data), normal_fee) = rate.apply(builder).build_with_normal_fee().await.mm_err(Into::into)?;
 
         let spent = unsigned
             .inputs
@@ -249,7 +299,7 @@ impl Qrc20Coin {
                 miner_fee,
                 gas_fee,
             },
-            recently_spent,
+            normal_fee,
         ))
     }
 

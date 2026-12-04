@@ -67,6 +67,9 @@ struct StubState {
     results: Mutex<HashMap<String, Json>>,
     /// Methods that answer a JSON-RPC error with the given message instead of a result; they win over `results`.
     errors: Mutex<HashMap<String, String>>,
+    /// Methods whose next answers are a JSON-RPC error with the given message, and how many are left (see
+    /// [`StubServer::set_error_times`]); they win over `errors` and `results`.
+    errors_left: Mutex<HashMap<String, (String, usize)>>,
     /// Canned results of the script-hash methods, per `(method, script hash)`; they win over `results`.
     scripthash_results: Mutex<HashMap<(String, String), Json>>,
     /// Methods that answer the given JSON-RPC error object (`{"code": .., "message": ..}`) instead of a result; they
@@ -143,6 +146,7 @@ impl StubServer {
             hold_new_connections: AtomicBool::new(false),
             results: Mutex::new(HashMap::new()),
             errors: Mutex::new(HashMap::new()),
+            errors_left: Mutex::new(HashMap::new()),
             scripthash_results: Mutex::new(HashMap::new()),
             error_objects: Mutex::new(HashMap::new()),
             param_rules: Mutex::new(Vec::new()),
@@ -268,6 +272,16 @@ impl StubServer {
             .lock()
             .unwrap()
             .insert(method.to_owned(), message.to_owned());
+    }
+
+    /// Makes `method` answer a JSON-RPC error with `message` for its next `times` requests, then its canned result
+    /// again.
+    pub fn set_error_times(&self, method: &str, message: &str, times: usize) {
+        self.state
+            .errors_left
+            .lock()
+            .unwrap()
+            .insert(method.to_owned(), (message.to_owned(), times));
     }
 
     /// Makes `method` answer its canned result again (a message of [`Self::set_error`] and an object of
@@ -536,6 +550,17 @@ fn find_param_rule(state: &StubState, method: &str, params: &Json) -> Option<Res
         .map(|rule| rule.outcome.clone())
 }
 
+/// The message of a scripted error of `method` that is still due (see [`StubServer::set_error_times`]); one is used up.
+fn take_scripted_error(state: &StubState, method: &str) -> Option<String> {
+    let mut left = state.errors_left.lock().unwrap();
+    let (message, times) = left.get_mut(method)?;
+    if *times == 0 {
+        return None;
+    }
+    *times -= 1;
+    Some(message.clone())
+}
+
 /// Answers one request; `None` stays unanswered. `subscribed` is set when the connection is answered a header
 /// subscription.
 fn answer(state: &StubState, behavior: StubBehavior, request: &Json, subscribed: &AtomicBool) -> Option<Json> {
@@ -558,6 +583,7 @@ fn answer(state: &StubState, behavior: StubBehavior, request: &Json, subscribed:
     let error = |message: &str| Some(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -1, "message": message}}));
     let error_object = |error: Json| Some(json!({"jsonrpc": "2.0", "id": id, "error": error}));
     let rule = find_param_rule(state, &method, &request["params"]);
+    let scripted_error = take_scripted_error(state, &method);
     match (behavior, method.as_str()) {
         (StubBehavior::Silent, _) | (StubBehavior::Down, _) => None,
         (StubBehavior::BadVersion, "server.version") => {
@@ -573,6 +599,7 @@ fn answer(state: &StubState, behavior: StubBehavior, request: &Json, subscribed:
         (_, "server.ping") => result(Json::Null),
         (StubBehavior::BlackHoleRequests, _) => None,
         (StubBehavior::JsonRpcError, _) => error("stub error"),
+        _ if scripted_error.is_some() => error(scripted_error.as_deref().unwrap_or_default()),
         _ if state.errors.lock().unwrap().contains_key(&method) => {
             let message = state.errors.lock().unwrap().get(&method).cloned().unwrap_or_default();
             error(&message)
