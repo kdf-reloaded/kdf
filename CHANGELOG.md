@@ -88,7 +88,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   own sends of that coin; fee previews, trade fees and minimum volumes do not change. This covers the taker fee,
   both swap payments, the claims and refunds of the legacy swap protocol and QRC20 contract calls. It does not
   cover `withdraw` and `send_raw_transaction`; a withdraw can name its own fee. `"min_fee_retry": false`, in a
-  coin's entry of the coins file or at the top level of `MM2.json`, turns the retry off. Detail: PR #NNN; CRD ch.38
+  coin's entry of the coins file or at the top level of `MM2.json`, turns the retry off. Detail: PR #575; CRD ch.38
   R38.6.6o.
 
 #### Swaps

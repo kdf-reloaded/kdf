@@ -7351,7 +7351,7 @@ R38.8.6 **Tests (two-direction, observable).**
   decisions of 2026-12-03; its inputs are the public source of the server
   software and answers of public servers; no reference input and no
   forbidden-class input; no sentence of the chapter is changed.
-- *Clean-side addition of 2026-12-04 (PR #NNN):* R38.6.6o with T38.6.6o.1 --
+- *Clean-side addition of 2026-12-04 (PR #575):* R38.6.6o with T38.6.6o.1 --
   T38.6.6o.6: a send that the chain node refuses for a fee below its minimum
   is sent once more at a raised rate, limited to ten times the coin's normal
   rate, the rate is kept for 60 minutes, and `min_fee_retry` switches the
