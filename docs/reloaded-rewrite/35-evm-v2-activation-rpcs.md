@@ -783,8 +783,9 @@ the send has reported success. A field report of 2026-12-05 showed a token
 payment on Polygon that a node accepted and that no node knew afterwards. The
 sender's approval, sent two seconds earlier, had taken nonce *n* one second
 before the payment was reported as sent, and the chain holds no transaction of
-the sender with nonce *n* + 1. Whether the payment carried the approval's
-nonce was not established. The following binds Reloaded:
+the sender with nonce *n* + 1. The payment's raw bytes, supplied by the
+reporter afterwards, hash to the reported transaction id and carry nonce *n*,
+the approval's nonce. The following binds Reloaded:
 
 1. **Record.** When a broadcast of step 2 is accepted, the running node
    records the nonce of that transaction for the pair of chain and sending
@@ -3017,6 +3018,7 @@ is decided together with this item.
 - *Clean-side addition of 2026-12-05 (PR #580, forbidden corpus not
   consulted):* R35.1.12A and T35.39 -- T35.41, after the code-quality finding
   under R35.1.12. They record the maintainer's decision of 2026-12-05 and rest
-  on public chain data of Polygon and on this repository's code. They take no
+  on public chain data of Polygon, on the raw transaction the reporter
+  supplied and on this repository's code. They take no
   forbidden-class input, so chapter 01 R38 is not engaged and no gate pass is
   required. No cleared sentence was edited.
