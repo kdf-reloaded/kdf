@@ -7290,6 +7290,25 @@ fn internal_error() -> Json { json!({"code": -32603, "message": INTERNAL_ERROR_W
 /// An error answer with a code that no rule of the pool knows: it is the answer of the request.
 fn ordinary_error() -> Json { json!({"code": 2, "message": "daemon error"}) }
 
+/// A refusal of a certificate is warned about once for each kind, until the server is connected again.
+#[test]
+fn a_kind_of_certificate_refusal_is_noted_once_until_the_record_is_cleared() {
+    use super::electrum_pool::CertRefusalsWarned;
+    use super::electrum_rpc_client::CertRefusal;
+
+    let mut warned = CertRefusalsWarned::default();
+    assert!(warned.note(CertRefusal::Expired));
+    assert!(!warned.note(CertRefusal::Expired));
+    // Another kind is another line; the first stays noted.
+    assert!(warned.note(CertRefusal::UnknownIssuer));
+    assert!(!warned.note(CertRefusal::UnknownIssuer));
+    assert!(!warned.note(CertRefusal::Expired));
+    warned.clear();
+    assert!(warned.note(CertRefusal::Expired));
+    assert!(warned.note(CertRefusal::UnknownIssuer));
+    assert!(!warned.note(CertRefusal::Expired));
+}
+
 /// The hold lengths are 300 s, 600 s, 1200 s, 2400 s, then 3600 s; a served request brings them back to 300 s.
 /// A refusal that arrives while a hold runs is part of that hold.
 #[test]
