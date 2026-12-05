@@ -770,6 +770,82 @@ and when every node rejects it the caller sees the last node's rejection
 > act. Reloaded's own send path has the same shape and is covered by the same
 > proposal.
 
+R35.1.12A **A stale pending nonce (Reloaded-original; maintainer decision of
+2026-12-05; not corpus-sourced).**
+Steps 1 to 3 of R35.1.12 rest on the nodes that answer. They allow this
+sequence: the coin sends a transaction with nonce *n*; its next send asks the
+nodes again; the nodes that answer have not yet seen the first transaction and
+report *n*; the second transaction is signed with *n* and sent to exactly
+those nodes, which accept it; the wait of step 3 ends at once, because some
+node reports a pending nonce above *n* on account of the first transaction.
+When the first transaction is mined the second one can no longer be mined, and
+the send has reported success. A field report of 2026-12-05 showed a token
+payment on Polygon that a node accepted and that no node knew afterwards. The
+sender's approval, sent two seconds earlier, had taken nonce *n* one second
+before the payment was reported as sent, and the chain holds no transaction of
+the sender with nonce *n* + 1. Whether the payment carried the approval's
+nonce was not established. The following binds Reloaded:
+
+1. **Record.** When a broadcast of step 2 is accepted, the running node
+   records the nonce of that transaction for the pair of chain and sending
+   address, in memory only. A higher nonce replaces a lower one. Coins of one
+   chain that send from the same address, a platform coin and its tokens,
+   share the record; coins of different chains do not. The chain is the coin's
+   chain id; a coin without one is keyed by the ticker of its platform coin,
+   so a token and a platform of which only one has a chain id do not share
+   the record.
+2. **Stale answer.** When a record exists for the pair and the highest pending
+   nonce that step 1 returns is not above the recorded nonce, the answer is
+   stale: the nodes that answered do not know the last accepted transaction.
+   Step 1 is then made again after one second, and again, for as long as the
+   answer stays stale, up to 30 seconds counted from the first stale answer.
+   The first stale answer of a send is logged once, at warn level:
+   `[<ticker>] the nodes report pending nonce <h> for addr <address>, not
+   above nonce <r> of the last accepted transaction; asking again`. A step 1
+   that fails under its own rule (no node answers in six rounds) fails the
+   send as before.
+3. **After the bound.** When the answer is still stale after the 30 seconds,
+   the record is deleted and the send goes on with the nodes' answer, as it
+   would without this rule; the last accepted transaction is taken as dropped
+   by the pools. A warn line says so: `[<ticker>] the nodes still report
+   pending nonce <h> for addr <address> after 30 s; going on with it`. This
+   rule never chooses a nonce that no node reported, so it cannot open a gap
+   in the address's sequence.
+4. **Where items 1 to 3 apply.** To every send that goes through steps 1 and
+   2 of R35.1.12. They do not apply to the polls of step 3, nor to a nonce
+   read that is not followed by step 2 in the same call.
+
+Not covered, left to a later release by the maintainer's decision of
+2026-12-05: a check after step 3 that the nonce was not taken by another
+transaction (it would fail a send whose nonce is used on chain while no node
+has a receipt for it; no swap step looks on the chain for its own payment after
+such a failure today, so that look comes first); signing the transaction again
+with a fresh nonce; an early end of a confirmation wait for a payment that is
+absent; a bound on the wait of step 3 (D35.9). A check that only asks a node
+whether it knows the hash right after the send would not tell the two cases
+apart: the node that accepted the transaction knows it for as long as it has
+not seen the other one.
+
+T35.39 *A stale answer is asked again (R35.1.12A items 1 and 2).* Three stub
+nodes. A first send is accepted with nonce 7. For the second send node one
+answers the nonce request with HTTP 429, and nodes two and three report a
+pending nonce of 7 in the first round and 8 in the second. The second
+transaction shall be signed with nonce 8 and sent after the second round, and
+the warn line of item 2 shall be logged once, as a whole text. No real wait of
+a second: the pause is injected.
+
+T35.40 *The bound (R35.1.12A item 3).* As T35.39, but the nodes report 7 for
+the whole 30 seconds on a test clock. The second transaction shall be signed
+with nonce 7, the warn line of item 3 shall be logged, and the record shall be
+gone. With that second broadcast refused by the nodes, so that it writes no
+new record, a third send whose nodes again report 7 shall not wait.
+
+T35.41 *Whom the record binds (R35.1.12A items 1 and 4).* Without a record a
+send does not wait, whatever the nodes report. A record made by a platform
+coin's send makes the send of a token of the same chain and address wait. A
+record of the same address on another chain does not. The polls of step 3
+never wait under item 2.
+
 R35.1.13 **Token-metadata reads (informative; Reloaded choice).** In both
 reference rows the reads of an ERC-20 contract's `symbol` and `decimals`
 (`get_token_info`, and the on-chain decimals read of R35.1.2 phase 5) do not
@@ -2938,3 +3014,9 @@ is decided together with this item.
   is judged with it. **KDF Dirty Gate: PASS on 2026-11-22, measure 0.03, no
   findings**, as recorded in chapter 51 §51.16. No cleared sentence was
   edited.
+- *Clean-side addition of 2026-12-05 (PR #NNN, forbidden corpus not
+  consulted):* R35.1.12A and T35.39 -- T35.41, after the code-quality finding
+  under R35.1.12. They record the maintainer's decision of 2026-12-05 and rest
+  on public chain data of Polygon and on this repository's code. They take no
+  forbidden-class input, so chapter 01 R38 is not engaged and no gate pass is
+  required. No cleared sentence was edited.

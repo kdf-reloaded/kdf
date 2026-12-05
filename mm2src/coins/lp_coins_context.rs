@@ -283,6 +283,8 @@ pub struct CoinsContext {
     pub(crate) account_balance_task_manager: AccountBalanceTaskManagerShared,
     /// The fee estimates that order-posting requests obtained (CRD ch.38 R38.6.6j item 2).
     pub(crate) fee_estimate_cache: Arc<FeeEstimateCache>,
+    /// The nonces of the last accepted EVM broadcasts, by chain and sending address (CRD ch.35 R35.1.12A item 1).
+    pub(crate) evm_accepted_nonces: crate::eth::AcceptedNonces,
     /// The tickers whose last activation relaxed their swap evidence to a single host (`swap_evidence_allow_single_host`).
     single_host_relaxed: parking_lot::Mutex<BTreeSet<String>>,
     /// The BCH tickers whose last activation relaxed their SLP token reads to a single bchd host. A set apart from
@@ -400,6 +402,7 @@ impl CoinsContext {
                 scan_addresses_manager: ScanAddressesTaskManager::new_shared(),
                 account_balance_task_manager: AccountBalanceTaskManager::new_shared(),
                 fee_estimate_cache: Arc::new(FeeEstimateCache::for_node(ctx)),
+                evm_accepted_nonces: Default::default(),
                 single_host_relaxed: parking_lot::Mutex::new(BTreeSet::new()),
                 single_bchd_host_relaxed: parking_lot::Mutex::new(BTreeSet::new()),
                 #[cfg(target_arch = "wasm32")]
