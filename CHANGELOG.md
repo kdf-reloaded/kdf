@@ -78,6 +78,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   recognized. With the new code the node asked for the history again and again. Both forms now end the retrieval
   with the known status "Got `history too large` error from Electrum server. History is not available", for UTXO
   coins and for QRC20 tokens. Detail: PR #574; CRD ch.38 (status note of 2026-12-03 after R38.6.4f).
+- **A transaction that the network refuses for a too-low fee is sent again with a higher fee.** When the mempool of
+  a coin is full, its nodes ask for more than the usual minimum fee and refuse cheaper transactions ("mempool min
+  fee not met"). A coin with a fixed fee in the coins file, which most UTXO coins have, could then not send at all:
+  a swap failed at its first transaction, and a claim or refund of a swap payment stayed unsent until the mempool
+  had drained. The node now builds such a transaction once more, at the larger of the server's fee estimate and the
+  minimum the refusal names plus a quarter, and never above ten times the coin's normal fee rate. If that is not
+  enough, the send fails as before and the error says why. The raised rate is kept for 60 minutes for the node's
+  own sends of that coin; fee previews, trade fees and minimum volumes do not change. This covers the taker fee,
+  both swap payments, the claims and refunds of the legacy swap protocol and QRC20 contract calls. It does not
+  cover `withdraw` and `send_raw_transaction`; a withdraw can name its own fee. `"min_fee_retry": false`, in a
+  coin's entry of the coins file or at the top level of `MM2.json`, turns the retry off. Detail: PR #575; CRD ch.38
+  R38.6.6o.
 
 #### Swaps
 

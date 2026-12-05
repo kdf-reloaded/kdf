@@ -12,8 +12,9 @@ use crate::utxo::rpc_clients::{ElectrumClient, ElectrumClientImpl, ElectrumOwner
                                ElectrumPoolTimings, ElectrumRpcRequest, EstimateFeeMethod, UtxoRpcClientEnum};
 use crate::utxo::tx_cache::{UtxoVerboseCacheOps, UtxoVerboseCacheShared};
 use crate::utxo::utxo_block_header_storage::{BlockHeaderStorage, InitBlockHeaderStorageOps};
-use crate::utxo::utxo_builder::utxo_conf_builder::{header_layout_fallback_families, unrecognised_enum_policy,
-                                                   UtxoConfBuilder, UtxoConfError, UtxoConfResult};
+use crate::utxo::utxo_builder::utxo_conf_builder::{header_layout_fallback_families, min_fee_retry_node_switch,
+                                                   unrecognised_enum_policy, UtxoConfBuilder, UtxoConfError,
+                                                   UtxoConfResult};
 use crate::utxo::{output_script, utxo_common, ElectrumBuilderArgs, ElectrumProtoVerifier, RecentlySpentOutPoints,
                   SPVConf, TxFee, UtxoCoinConf, UtxoCoinFields, UtxoHDAccount, UtxoHDWallet, UtxoRpcMode,
                   DEFAULT_GAP_LIMIT, UTXO_DUST_AMOUNT};
@@ -225,6 +226,7 @@ pub trait UtxoFieldsWithIguanaPrivKeyBuilder: UtxoCoinBuilderCommonOps {
     async fn build_utxo_fields_with_iguana_priv_key(&self, priv_key: &[u8]) -> UtxoCoinBuildResult<UtxoCoinFields> {
         let conf = UtxoConfBuilder::new(self.conf(), self.activation_params(), self.ticker())
             .with_header_layout_fallback_families(header_layout_fallback_families(self.ctx()).mm_err(Into::into)?)
+            .with_min_fee_retry_node_switch(min_fee_retry_node_switch(self.ctx()))
             .with_unrecognised_enum_policy(unrecognised_enum_policy(self.ctx()))
             .build()
             .mm_err(Into::into)?;
@@ -332,6 +334,7 @@ pub trait UtxoFieldsWithGlobalHDBuilder: UtxoCoinBuilderCommonOps + UtxoFieldsWi
         let ticker = self.ticker().to_owned();
         let conf = UtxoConfBuilder::new(self.conf(), self.activation_params(), &ticker)
             .with_header_layout_fallback_families(header_layout_fallback_families(self.ctx()).mm_err(Into::into)?)
+            .with_min_fee_retry_node_switch(min_fee_retry_node_switch(self.ctx()))
             .with_unrecognised_enum_policy(unrecognised_enum_policy(self.ctx()))
             .build()
             .mm_err(Into::into)?;
@@ -434,6 +437,7 @@ pub trait UtxoFieldsWithHardwareWalletBuilder: UtxoCoinBuilderCommonOps {
         let ticker = self.ticker().to_owned();
         let conf = UtxoConfBuilder::new(self.conf(), self.activation_params(), &ticker)
             .with_header_layout_fallback_families(header_layout_fallback_families(self.ctx()).mm_err(Into::into)?)
+            .with_min_fee_retry_node_switch(min_fee_retry_node_switch(self.ctx()))
             .with_unrecognised_enum_policy(unrecognised_enum_policy(self.ctx()))
             .build()
             .mm_err(Into::into)?;

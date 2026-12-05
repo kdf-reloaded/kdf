@@ -5893,6 +5893,175 @@ that value; and an SLP token withdraw whose change falls below dust shall
 report in `fee_details.amount` the computed fee plus that remainder, again
 equal to inputs minus outputs.
 
+R38.6.6o *A send refused for a fee below the node's minimum is sent once more
+at a raised rate (Reloaded-original, maintainer decisions of 2026-12-04).*
+A chain node whose mempool is full asks for more than its static relay fee,
+and it refuses a transaction below that minimum. A coin with a fixed rate
+(R38.6.6a) then cannot send at all until the mempool drains. The Electrum
+protocol has no request for that minimum; the refusal names it.
+
+1. *The refusal.* The rule applies when the backend answers the broadcast of
+   a transaction with an error whose message contains, in any letter case,
+   `min fee not met` or `min relay fee not met`. No other refusal is
+   retried.
+2. *The named minimum.* When the message carries, after that phrase, two
+   unsigned decimal numbers in the form `<a> < <b>`, `b` is the fee in base
+   units the chain node asks for the transaction. With `s` the size of the
+   refused transaction as R38.6.6b counts it, the named rate is
+   `ceil(b × 1000 / s)` base units per kilobyte. A message without the two
+   numbers, or with `b` not above `a`, names no minimum.
+3. *The estimate.* The node reads the backend's fee estimate once, afresh,
+   as a dynamic coin does (the coin's own `estimate_fee_blocks` and
+   `estimate_fee_mode`). A positive estimate `e` (coin units per kilobyte) is
+   `floor(e × 10^decimals)` base units per kilobyte. An error answer or a
+   value that is not positive is no estimate.
+4. *The retry rate.* Let `N` be the coin's normal rate: the fixed rate of a
+   fixed-fee coin, or the estimate a dynamic coin's refused transaction was
+   built with. The limit is `10 × N`. The candidate is the larger of the
+   estimate and `ceil(named rate × 5 / 4)`, of those that exist. The retry
+   rate is the candidate, or the limit when the candidate is above it.
+5. *No retry.* The send is not repeated when
+   - the named rate itself is above the limit;
+   - there is neither an estimate nor a named minimum, or the retry rate is
+     not above the rate the refused transaction was built with;
+   - for a spend of an HTLC (item 7b), the raised fee would leave an output
+     below the coin's dust amount, or would not be smaller than the HTLC
+     value (R38.6.6c);
+   - the coin follows the ZIP 317 rule;
+   - the retry is switched off (item 9).
+6. *One retry.* The node builds the transaction again at the retry rate,
+   signs it and broadcasts it once. A second refusal, or a failure to build
+   or sign, ends the send. The rate replaces the rate of R38.6.6a in the
+   arithmetic of R38.6.6b and R38.6.6c; nothing else about the transaction
+   changes. A send through a hardware wallet asks for the signature on the
+   device a second time, with the raised fee shown there.
+7. *Scope.* The rule covers
+   a. every transaction the node funds from the wallet and sends itself
+      through the coin's own send path: the taker fee and both payments of
+      the legacy protocol, the wallet-funded sends of the version-two
+      protocol, and a QRC20 token's contract calls (the per-kilobyte part of
+      their fee; the gas part is unchanged);
+   b. the four spends of a legacy HTLC the node builds and sends itself: the
+      maker's and the taker's claim, and the maker's and the taker's refund.
+   It does not cover a transaction another party has signed in part or
+   pre-signed (the version-two spends and refunds, a watcher's preimage), a
+   transaction given to the node ready-made (`send_raw_transaction`), a
+   withdraw, or an SLP token send.
+8. *The raised rate is kept for 60 minutes.* After a retry the backend
+   accepted, the node builds every transaction of item 7 for that coin at the
+   larger of the normal rate and the retry rate, from its first attempt, for
+   60 minutes. A refusal inside that time follows items 1 to 6 again, with
+   the limit still taken from the normal rate; a retry it leads to replaces
+   the kept rate and starts the 60 minutes again. A first attempt that cannot
+   be built or signed at the kept rate (the balance does not cover the fee,
+   or the fee of an HTLC spend would not leave a valid output) is built at
+   the normal rate instead; a signature refused on a hardware wallet is
+   therefore asked for once more, at the normal rate. The kept rate is held in memory only, per coin (a token and
+   its platform coin each keep their own), and is lost when the coin is
+   enabled again. It is not used for anything outside
+   item 7: fee previews and trade fees (R38.6.6j), the minimum amounts of
+   R38.6.6d and R38.6.6e, the estimates of R38.6.6c that are not one of the
+   four sends of item 7b, and every figure of the version-two protocol stay
+   on the normal rate, because two parties compute them or the trading
+   floors rest on them.
+9. *The switch.* The retry is on by default. The boolean `min_fee_retry` of
+   a coin's configuration entry switches it for that coin; the top-level
+   boolean `min_fee_retry` of the node's configuration switches it for every
+   coin whose entry does not carry the key. A value that is not a JSON
+   boolean is ignored. With `false` a refused send fails as it did before
+   this rule, with the same text.
+10. *Texts.* A retry logs one WARN line: `{ticker}: a transaction was
+    refused for a fee below the node's minimum; sending it again at {retry
+    rate} instead of {rate used} base units per kilobyte`. When the rule
+    applied (item 1, the retry not switched off) and the send still fails,
+    the error keeps the text it has today and ends with one clause:
+    - ` (fee below the node's minimum: the node asks for {named rate} base
+      units per kilobyte, the limit is {limit})`;
+    - ` (fee below the node's minimum: the node names no minimum and the
+      server gave no usable fee estimate)`, when the refusal names no minimum
+      and there is no estimate above the rate used;
+    - ` (fee below the node's minimum: the raised fee would leave less than
+      the dust amount)`;
+    - ` (fee below the node's minimum: sent again at {retry rate} base units
+      per kilobyte and refused again)`, after the text of the second
+      refusal;
+    - ` (fee below the node's minimum: could not be built again at {retry
+      rate} base units per kilobyte)`, after the text of the failure to
+      build or sign.
+    A send that is not repeated although the refusal names a minimum within
+    the limit, because the retry rate is not above the rate used, keeps
+    today's text.
+
+> **Compatibility row (this repository, 2026-12-04; not corpus-sourced).**
+> Reloaded-original. What the reference does on such a refusal was not
+> examined; before this rule Reloaded failed the send with the backend's
+> text. No peer observes either side: the transactions are the node's own, a
+> legacy payment is validated by the value and the script of its HTLC output
+> and a claim or refund is not validated by anyone, so the default follows
+> arm 2 of `docs/COMPAT_SWITCHES.md` "The default-side rule" and
+> `min_fee_retry: false` restores the earlier behaviour.
+
+> **Measurements behind the rule (this project, public servers,
+> 2026-12-04).** A DASH transaction of 226 bytes at the fixed 1,000 per
+> kilobyte was refused with `mempool min fee not met, 226 < 704`. The two
+> listed DASH servers then reported a relay fee of 1,000 per kilobyte, an
+> estimate of about 53,000 per kilobyte and a mempool holding nothing above
+> about 5,000 per kilobyte; the rule sends such a transaction again at
+> 10,000. Of 109 fixed-fee coins asked on the same day, 57 gave no usable
+> estimate and 7 an estimate above ten times their fixed rate.
+
+T38.6.6o.1 *The refusal texts (R38.6.6o items 1 and 2).* The message of an
+Electrum server that wraps the chain node's text and appends the raw
+transaction (`the transaction was rejected by network rules.\n\nmempool min
+fee not met, 226 < 704\n[<raw hex>]`) shall be recognized with `a` = 226 and
+`b` = 704; `min relay fee not met, 100 < 226` likewise; `66: mempool min fee
+not met` and `mempool min fee not met (code 66)` shall be recognized with no
+named minimum; `bad-txns-inputs-missingorspent`, `txn-mempool-conflict` and
+`insufficient fee` shall not be recognized.
+
+T38.6.6o.2 *The rate (items 2 to 5).* With a fixed rate of 1,000 and a
+refused transaction of 226 bytes: `226 < 704` and an estimate of 53,202 shall
+give 10,000; the same refusal with no estimate 3,895; no named minimum and an
+estimate of 4,689 shall give 4,689; a named rate of 9,000 with no estimate
+10,000; a named rate of 12,000 no retry; neither figure no retry; no named
+minimum and an estimate of 500 no retry, with the second clause of item 10.
+With a dynamic coin whose refused
+transaction was built at 2,000, a named rate of 3,000 and a fresh estimate of
+2,500 shall give 3,750, with a limit of 20,000.
+
+T38.6.6o.3 *A wallet send (items 6, 7a, 10).* Against a mocked backend that
+refuses the first broadcast with the DASH text and has no estimate, a send
+from the wallet shall broadcast exactly twice, return the second transaction,
+pay `floor(3,895 × s / 1000)` for its size `s`, enter only the second
+transaction in the record of spent outputs, and log the WARN line. When the
+second broadcast is refused too, the send shall fail with the second text and
+the "refused again" clause, after exactly two broadcasts, with nothing
+entered. A refusal with another text shall lead to one broadcast, no estimate
+request and today's error text unchanged.
+
+T38.6.6o.4 *A spend of an HTLC (items 5, 7b).* Each of the four legacy
+spends, refused once with a named minimum, shall be sent again with an output
+of the HTLC value minus the fee of R38.6.6c at the retry rate. When that
+output would fall below the dust amount, there shall be one broadcast and the
+dust clause.
+
+T38.6.6o.5 *The kept rate (item 8).* After an accepted retry, the next
+wallet send and the next legacy spend of the coin shall be built at the retry
+rate and broadcast once; the trade-fee preview, the HTLC spend-fee estimate
+used outside the four sends, and the minimum trading volume shall be what
+they were before. A wallet send whose balance does not cover the fee at the
+kept rate, and a legacy spend whose fee at the kept rate is not below the
+HTLC value, shall be built at the normal rate and broadcast. After 60 minutes
+of the test clock the next send shall be built at the normal rate.
+
+T38.6.6o.6 *The switch and the exclusions (items 5, 7, 9).* With
+`min_fee_retry: false` in the coin's entry, or at the top level with no key
+in the entry, a refused send shall broadcast once and fail with exactly the
+text it had before this rule; `true` in the entry shall win over `false` at
+the top level. A coin on the ZIP 317 rule shall not retry. A QRC20 contract
+call refused once shall be sent again with the per-kilobyte part of its fee
+at the retry rate and its gas part unchanged.
+
 ### 38.6.7 FIRO Spark verbose-tx support
 R38.6.7 The project shall parse FIRO Spark verbose transactions (the
 Spark-specific script/output types) so FIRO activates and transacts. Acceptance:
@@ -7182,3 +7351,12 @@ R38.8.6 **Tests (two-direction, observable).**
   decisions of 2026-12-03; its inputs are the public source of the server
   software and answers of public servers; no reference input and no
   forbidden-class input; no sentence of the chapter is changed.
+- *Clean-side addition of 2026-12-04 (PR #575):* R38.6.6o with T38.6.6o.1 --
+  T38.6.6o.6: a send that the chain node refuses for a fee below its minimum
+  is sent once more at a raised rate, limited to ten times the coin's normal
+  rate, the rate is kept for 60 minutes, and `min_fee_retry` switches the
+  retry. Reloaded-original; it records the maintainer's decisions of
+  2026-12-04; its inputs are a refused transaction of a field report, answers
+  of public servers and the public source of the Dash Core node for the
+  refusal text; no reference input and no forbidden-class input; no sentence
+  of the chapter is changed.

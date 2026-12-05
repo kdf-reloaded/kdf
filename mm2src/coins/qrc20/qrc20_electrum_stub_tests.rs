@@ -2620,6 +2620,62 @@ fn t38_6_4q_4_send_contract_calls_enters_its_spend_before_it_releases_the_guard_
     });
 }
 
+/// CRD ch.38 T38.6.6o.6 (R38.6.6o item 7a): a contract call refused once for a fee below the node's minimum is sent
+/// again with the per-kilobyte part of its fee at the retry rate and its gas part unchanged; the spent output
+/// is entered once, for the transaction the backend accepted.
+#[test]
+fn t38_6_6o_6_a_contract_call_refused_once_is_sent_again_with_the_per_kilobyte_part_raised() {
+    block_on(async {
+        let _serial = LOCK_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let env = family_env();
+        let server = family_stub().await;
+        let qtum = init_qtum(&env, &[&server]).await;
+        let token = init_token_named(&env, TICKER, &[&server], false).await;
+        let funding = fund(&server, &script_of(qtum.as_ref()), 92, &[1_000_000_000]);
+        let gas = 100_000u64 * 40;
+        let call = || {
+            token
+                .transfer_output(H160::from([0x11; 20]), U256::from(1u64), 100_000, 40)
+                .unwrap()
+        };
+        let refusal = "the transaction was rejected by network rules.\n\nmempool min fee not met, 226 < 704\n[00]";
+        server.set_error_times(BROADCAST, refusal, 1);
+
+        token.send_contract_calls(vec![call()]).await.unwrap();
+
+        let txs = broadcast_txs(&server);
+        assert_eq!(txs.len(), 2, "exactly two broadcasts");
+        let paid = |tx: &UtxoTx| 1_000_000_000 - tx.outputs.iter().map(|output| output.value).sum::<u64>();
+        // The gas part is the same in both; the per-kilobyte part is at 1,000 and then at the retry rate.
+        let size = serialize(&txs[0]).len() as u64;
+        let named = (704 * 1000 + size - 1) / size;
+        let rate = ((named * 5 + 3) / 4).min(10_000);
+        assert!(rate > 1000, "{rate}");
+        let format = token
+            .as_ref()
+            .derivation_method
+            .iguana_or_err()
+            .unwrap()
+            .addr_format
+            .clone();
+        let estimated = |tx: &UtxoTx, rate: u64| {
+            let mut unsigned = tx.clone();
+            for input in unsigned.inputs.iter_mut() {
+                input.script_sig = ScriptBytes::new();
+            }
+            let size = crate::utxo::utxo_common::tx_size_in_v_bytes(&format, &unsigned) as u64;
+            ActualTxFee::FixedPerKb(rate).fee_for_size(size).unwrap()
+        };
+        assert_eq!(paid(&txs[0]), estimated(&txs[0], 1000) + gas);
+        assert_eq!(paid(&txs[1]), estimated(&txs[1], rate) + gas);
+        // Only the second transaction is entered: the listing offers its change alone.
+        let listed = listed_outpoints(&qtum).await;
+        assert!(!listed.is_empty());
+        assert!(listed.iter().all(|(hash, _)| *hash == txid_of(&txs[1])), "{listed:?}");
+        assert_eq!(funding.outputs.len(), 1);
+    });
+}
+
 /// Items 3 and 4: the withdraw of a token and a delegation of QTUM note a pending entry; the broadcast of exactly
 /// their bytes through `send_raw_tx` of either coin is promoted into the one record. A refused broadcast promotes
 /// nothing. Two withdraws built before either is broadcast select the same input; the second one's broadcast is
