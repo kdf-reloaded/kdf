@@ -63,6 +63,7 @@ Read the breaking changes in the [`CHANGELOG`](CHANGELOG.md) before you upgrade.
 - Temporary Electrum server errors no longer stop a coin from trading until it is enabled again.
 - A transaction refused for a fee below the network's minimum is sent once more with a higher fee.
 - Fixes for coin activation and the detection of chain reorganizations, seen on VRSC.
+- A warning that names an Electrum server whose certificate is refused.
 
 ## Next
 
