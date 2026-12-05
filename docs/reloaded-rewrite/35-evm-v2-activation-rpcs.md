@@ -3014,7 +3014,7 @@ is decided together with this item.
   is judged with it. **KDF Dirty Gate: PASS on 2026-11-22, measure 0.03, no
   findings**, as recorded in chapter 51 §51.16. No cleared sentence was
   edited.
-- *Clean-side addition of 2026-12-05 (PR #NNN, forbidden corpus not
+- *Clean-side addition of 2026-12-05 (PR #580, forbidden corpus not
   consulted):* R35.1.12A and T35.39 -- T35.41, after the code-quality finding
   under R35.1.12. They record the maintainer's decision of 2026-12-05 and rest
   on public chain data of Polygon and on this repository's code. They take no

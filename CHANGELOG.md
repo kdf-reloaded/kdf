@@ -110,7 +110,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   it could never be mined; a swap then waited for a payment that could not arrive. The node now remembers the
   nonce of its last accepted transaction. If the chain nodes report nothing higher, it asks again every second,
   for up to 30 seconds, before it signs. The log then says "the nodes report pending nonce <n> for addr <address>,
-  not above nonce <n> of the last accepted transaction; asking again". Nothing needs to be done. Detail: PR #NNN;
+  not above nonce <n> of the last accepted transaction; asking again". Nothing needs to be done. Detail: PR #580;
   CRD ch.35 R35.1.12A.
 
 #### Swaps
