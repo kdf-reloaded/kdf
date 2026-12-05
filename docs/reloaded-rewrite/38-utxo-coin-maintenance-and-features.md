@@ -7388,7 +7388,8 @@ R38.8.6 **Tests (two-direction, observable).**
   of public servers and the public source of the Dash Core node for the
   refusal text; no reference input and no forbidden-class input; no sentence
   of the chapter is changed.
-- *Clean-side addition of 2026-12-05:* the status note after R38.6.4m, on
+- *Clean-side addition of 2026-12-05 (PR #578):* the status note after
+  R38.6.4m, on
   the warning for a server whose certificate is refused. Reloaded-original;
   it records the maintainer's decision of 2026-12-05; its inputs are the
   certificates of two public servers and this repository's code; no

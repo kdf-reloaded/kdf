@@ -99,7 +99,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   valid for this host name", "its issuer is not trusted" and "it was not accepted". The server is treated as
   before: it is tried again later, and `disable_cert_verification` or a pinned key (`spki_sha256`) in the server's
   entry decides whether its certificate is checked. Native builds only; in a browser the browser checks the
-  certificate. Detail: CRD ch.38 (status note of 2026-12-05 after R38.6.4m).
+  certificate. Detail: PR #578; CRD ch.38 (status note of 2026-12-05 after R38.6.4m).
 
 #### Swaps
 
@@ -115,7 +115,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   the coin's servers answer" when the kind is "fewer than two hosts answering" or "the trusted node is not
   answering". The log line it points to reads `swap evidence: host <host:port> of <COIN> is not answering`. The
   `error_type` `SwapEvidenceNotReady` is unchanged. A program that compares the whole text needs the new one.
-  Detail: CRD ch.51 §51.6G (status note of 2026-12-05).
+  Detail: PR #578; CRD ch.51 §51.6G (status note of 2026-12-05).
 
 ## [0.5.0-beta.2] — 2026-11-29
 

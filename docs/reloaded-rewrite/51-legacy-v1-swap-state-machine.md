@@ -4117,7 +4117,8 @@ reference rows alike.
   payment (12, not 10). Reloaded-original; it records the maintainer's
   decision of 2026-12-03, takes no reference input and no forbidden-class
   input, and changes no sentence of the chapter.
-- *Clean-side addition of 2026-12-05:* the status note of that date in
+- *Clean-side addition of 2026-12-05 (PR #578):* the status note of that
+  date in
   §51.6G, on the words a taker's refusal carries about the log.
   Reloaded-original; it records the maintainer's decision of 2026-12-05,
   takes no reference input and no forbidden-class input, and changes no
