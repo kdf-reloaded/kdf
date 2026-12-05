@@ -28,6 +28,7 @@ mod bchd_grpc;
 mod bchd_pb;
 pub mod header_layout_fallback;
 mod header_time_only;
+pub mod min_fee_retry;
 pub mod qtum;
 pub mod rpc_clients;
 pub mod slp;
@@ -73,6 +74,7 @@ pub use keys::{Address, AddressFormat as UtxoAddressFormat, AddressHashEnum, Key
                Type as ScriptType};
 #[cfg(not(target_arch = "wasm32"))]
 use lightning_invoice::Currency as LightningCurrency;
+use min_fee_retry::{send_with_min_fee_retry, BuildFailure, BuiltSend, SendRate};
 use mm2_core::mm_ctx::MmArc;
 use mm2_err_handle::prelude::*;
 use mm2_metrics::MetricsArc;
@@ -406,6 +408,7 @@ impl ActualTxFee {
 }
 
 /// Fee policy applied on transaction creation
+#[derive(Clone)]
 pub enum FeePolicy {
     /// Send the exact amount specified in output(s), fee is added to spent input amount
     SendExact,
@@ -768,6 +771,9 @@ pub struct UtxoCoinConf {
     /// Set once a median-time-past list of this coin was read by size (CRD ch.37 R37.5.10e), so the
     /// info line is logged once per activation.
     pub header_time_only_logged: Arc<AtomicBool>,
+    /// The switch `min_fee_retry` and the raised rate kept after an accepted retry (CRD ch.38 R38.6.6o
+    /// items 8 and 9).
+    pub min_fee_retry: min_fee_retry::MinFeeRetry,
 }
 
 #[derive(Debug)]
@@ -2422,6 +2428,10 @@ where
 /// Generates and sends tx from an already-selected active address. This is used
 /// by V2 swap wallet-funded HTLC creation so HD/Trezor activation does not fall
 /// back to the Iguana address/keypair path.
+///
+/// A broadcast the backend refuses for a fee below the node's minimum is repeated once at a raised rate
+/// (CRD ch.38 R38.6.6o). The unspents and the guard of the first attempt are used again: the refused transaction
+/// spent nothing.
 async fn generate_and_send_tx_from_sender<T>(
     coin: &T,
     sender: ActiveUtxoAddress,
@@ -2434,15 +2444,58 @@ async fn generate_and_send_tx_from_sender<T>(
 where
     T: UtxoCommonOps,
 {
+    let (signed, spent_unspents) = send_with_min_fee_retry(
+        coin.as_ref(),
+        true,
+        |rate| {
+            futures::FutureExt::map(
+                build_and_sign_from_sender(
+                    coin,
+                    &sender,
+                    unspents.clone(),
+                    required_inputs.clone(),
+                    &fee_policy,
+                    outputs.clone(),
+                    rate,
+                ),
+                |built| built.map_err(BuildFailure::Failed),
+            )
+        },
+        |tx| async move {
+            coin.broadcast_tx(&tx)
+                .await
+                .map(|_| ())
+                .map_err(|e| format!("{}:{}] {:?}", file!(), line!(), e))
+        },
+    )
+    .await?;
+
+    recently_spent.add_spent(spent_unspents, signed.hash(), signed.outputs.clone());
+
+    Ok(signed)
+}
+
+async fn build_and_sign_from_sender<T>(
+    coin: &T,
+    sender: &ActiveUtxoAddress,
+    unspents: Vec<UnspentInfo>,
+    required_inputs: Option<Vec<UnspentInfo>>,
+    fee_policy: &FeePolicy,
+    outputs: Vec<TransactionOutput>,
+    rate: SendRate,
+) -> Result<BuiltSend, TransactionErr>
+where
+    T: UtxoCommonOps,
+{
     let mut builder = UtxoTxBuilder::new(coin)
         .with_from_address(sender.address.clone())
         .add_available_inputs(unspents)
         .add_outputs(outputs)
-        .with_fee_policy(fee_policy);
+        .with_fee_policy(fee_policy.clone());
     if let Some(required) = required_inputs {
         builder = builder.add_required_inputs(required);
     }
-    let (unsigned, _) = try_tx_s!(builder.build().await);
+    let ((unsigned, _), normal_fee) = try_tx_s!(rate.apply(builder).build_with_normal_fee().await);
 
     let spent_unspents = unsigned
         .inputs
@@ -2455,9 +2508,9 @@ where
         .collect();
 
     let signed = match coin.as_ref().priv_key_policy {
-        PrivKeyPolicy::Trezor => sign_generated_tx_with_trezor(coin, &sender, unsigned).await?,
+        PrivKeyPolicy::Trezor => sign_generated_tx_with_trezor(coin, sender, unsigned).await?,
         _ => {
-            let key_pair = try_tx_s!(active_sender_key_pair(coin.as_ref(), &sender));
+            let key_pair = try_tx_s!(active_sender_key_pair(coin.as_ref(), sender));
             let p2pk_outpoints = try_tx_s!(electrum_p2pk_outpoints_for_address(coin.as_ref(), &sender.address).await);
             let signature_version = match &sender.address.addr_format {
                 UtxoAddressFormat::Segwit => SignatureVersion::WitnessV0,
@@ -2475,38 +2528,36 @@ where
         },
     };
 
-    try_tx_s!(coin.broadcast_tx(&signed).await, signed);
-
-    recently_spent.add_spent(spent_unspents, signed.hash(), signed.outputs.clone());
-
-    Ok(signed)
+    Ok(BuiltSend {
+        tx: signed,
+        spent: spent_unspents,
+        normal_fee,
+    })
 }
 
-/// Generates and sends tx using unspents and outputs adding new record to the recently_spent in case of success
-async fn generate_and_send_tx<T>(
+#[allow(clippy::too_many_arguments)]
+async fn build_and_sign_iguana<T>(
     coin: &T,
+    my_address: &Address,
+    key_pair: &KeyPair,
+    p2pk_outpoints: &HashSet<OutPoint>,
     unspents: Vec<UnspentInfo>,
     required_inputs: Option<Vec<UnspentInfo>>,
-    fee_policy: FeePolicy,
-    mut recently_spent: RecentlySpentOutPointsGuard<'_>,
+    fee_policy: &FeePolicy,
     outputs: Vec<TransactionOutput>,
-) -> Result<UtxoTx, TransactionErr>
+    rate: SendRate,
+) -> Result<BuiltSend, TransactionErr>
 where
-    T: AsRef<UtxoCoinFields> + UtxoTxGenerationOps + UtxoTxBroadcastOps,
+    T: AsRef<UtxoCoinFields> + UtxoTxGenerationOps,
 {
-    let my_address = try_tx_s!(coin.as_ref().derivation_method.iguana_or_err());
-    let key_pair = try_tx_s!(coin.as_ref().priv_key_policy.key_pair_or_err());
-
-    let p2pk_outpoints = try_tx_s!(electrum_p2pk_outpoints_for_address(coin.as_ref(), my_address).await);
-
     let mut builder = UtxoTxBuilder::new(coin)
         .add_available_inputs(unspents)
         .add_outputs(outputs)
-        .with_fee_policy(fee_policy);
+        .with_fee_policy(fee_policy.clone());
     if let Some(required) = required_inputs {
         builder = builder.add_required_inputs(required);
     }
-    let (unsigned, _) = try_tx_s!(builder.build().await);
+    let ((unsigned, _), normal_fee) = try_tx_s!(rate.apply(builder).build_with_normal_fee().await);
 
     let spent_unspents = unsigned
         .inputs
@@ -2530,10 +2581,109 @@ where
         prev_script,
         signature_version,
         coin.as_ref().conf.fork_id,
-        &p2pk_outpoints,
+        p2pk_outpoints,
     ));
+    Ok(BuiltSend {
+        tx: signed,
+        spent: spent_unspents,
+        normal_fee,
+    })
+}
 
-    try_tx_s!(coin.broadcast_tx(&signed).await, signed);
+/// Generates and sends tx using unspents and outputs adding new record to the recently_spent in case of success
+async fn generate_and_send_tx<T>(
+    coin: &T,
+    unspents: Vec<UnspentInfo>,
+    required_inputs: Option<Vec<UnspentInfo>>,
+    fee_policy: FeePolicy,
+    recently_spent: RecentlySpentOutPointsGuard<'_>,
+    outputs: Vec<TransactionOutput>,
+) -> Result<UtxoTx, TransactionErr>
+where
+    T: AsRef<UtxoCoinFields> + UtxoTxGenerationOps + UtxoTxBroadcastOps,
+{
+    generate_and_send_tx_inner(
+        coin,
+        unspents,
+        required_inputs,
+        fee_policy,
+        recently_spent,
+        outputs,
+        false,
+    )
+    .await
+}
+
+/// As [`generate_and_send_tx`], and a broadcast the backend refuses for a fee below the node's minimum is repeated
+/// once at a raised rate (CRD ch.38 R38.6.6o). The SLP token sends use [`generate_and_send_tx`], which the rule
+/// does not cover.
+async fn generate_and_send_tx_with_min_fee_retry<T>(
+    coin: &T,
+    unspents: Vec<UnspentInfo>,
+    required_inputs: Option<Vec<UnspentInfo>>,
+    fee_policy: FeePolicy,
+    recently_spent: RecentlySpentOutPointsGuard<'_>,
+    outputs: Vec<TransactionOutput>,
+) -> Result<UtxoTx, TransactionErr>
+where
+    T: AsRef<UtxoCoinFields> + UtxoTxGenerationOps + UtxoTxBroadcastOps,
+{
+    generate_and_send_tx_inner(
+        coin,
+        unspents,
+        required_inputs,
+        fee_policy,
+        recently_spent,
+        outputs,
+        true,
+    )
+    .await
+}
+
+async fn generate_and_send_tx_inner<T>(
+    coin: &T,
+    unspents: Vec<UnspentInfo>,
+    required_inputs: Option<Vec<UnspentInfo>>,
+    fee_policy: FeePolicy,
+    mut recently_spent: RecentlySpentOutPointsGuard<'_>,
+    outputs: Vec<TransactionOutput>,
+    min_fee_retry: bool,
+) -> Result<UtxoTx, TransactionErr>
+where
+    T: AsRef<UtxoCoinFields> + UtxoTxGenerationOps + UtxoTxBroadcastOps,
+{
+    let my_address = try_tx_s!(coin.as_ref().derivation_method.iguana_or_err());
+    let key_pair = try_tx_s!(coin.as_ref().priv_key_policy.key_pair_or_err());
+
+    let p2pk_outpoints = try_tx_s!(electrum_p2pk_outpoints_for_address(coin.as_ref(), my_address).await);
+
+    let (signed, spent_unspents) = send_with_min_fee_retry(
+        coin.as_ref(),
+        min_fee_retry,
+        |rate| {
+            futures::FutureExt::map(
+                build_and_sign_iguana(
+                    coin,
+                    my_address,
+                    key_pair,
+                    &p2pk_outpoints,
+                    unspents.clone(),
+                    required_inputs.clone(),
+                    &fee_policy,
+                    outputs.clone(),
+                    rate,
+                ),
+                |built| built.map_err(BuildFailure::Failed),
+            )
+        },
+        |tx| async move {
+            coin.broadcast_tx(&tx)
+                .await
+                .map(|_| ())
+                .map_err(|e| format!("{}:{}] {:?}", file!(), line!(), e))
+        },
+    )
+    .await?;
 
     recently_spent.add_spent(spent_unspents, signed.hash(), signed.outputs.clone());
 

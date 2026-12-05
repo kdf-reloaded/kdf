@@ -214,6 +214,7 @@ pub(crate) fn utxo_coin_fields_for_test(
             header_layout_fallback_families: vec!["BTC".to_owned()],
             header_layout_fallback_logged: Default::default(),
             header_time_only_logged: Default::default(),
+            min_fee_retry: crate::utxo::min_fee_retry::MinFeeRetry::new(true),
         },
         decimals: TEST_COIN_DECIMALS,
         dust_amount: UTXO_DUST_AMOUNT,
@@ -16197,3 +16198,7 @@ mod swap_spend_by_consumed_input_tests {
         assert_eq!(info.spending_tx.inputs[1].previous_output.hash, payment.hash());
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "min_fee_retry_tests.rs"]
+mod min_fee_retry_tests;

@@ -1382,6 +1382,10 @@ node with `netid` unset or `0` refuses to start; set `8762` or `6133`.
 `ntp_servers` set to `[]` turns off the clock check against NTP time servers, a KDF Reloaded
 addition; see its row in [`docs/GLEEC_COMPATIBILITY.md`](docs/GLEEC_COMPATIBILITY.md).
 
+`min_fee_retry` set to `false`, in a coin's entry or at the top level of `MM2.json`, turns off the
+second attempt at a raised fee after a chain node refused a transaction for a fee below its minimum,
+a KDF Reloaded addition; see its row in [`docs/GLEEC_COMPATIBILITY.md`](docs/GLEEC_COMPATIBILITY.md).
+
 ## Detail sections
 
 Detail subsections will be added as features land. Each entry above expands here with: rationale, code locations, test coverage, migration notes, and links to relevant pull requests.

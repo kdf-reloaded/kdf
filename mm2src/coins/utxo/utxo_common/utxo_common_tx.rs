@@ -114,6 +114,9 @@ pub struct UtxoTxBuilder<'a, T: AsRef<UtxoCoinFields> + UtxoTxGenerationOps> {
     available_inputs: Vec<UnspentInfo>,
     fee_policy: FeePolicy,
     fee: Option<ActualTxFee>,
+    /// CRD ch.38 R38.6.6o item 8: the kept rate, in base units per kilobyte, that a fee read by the builder is
+    /// raised to when it is below it.
+    rate_floor: Option<u64>,
     gas_fee: Option<u64>,
     tx: TransactionInputSigner,
     change: u64,
@@ -133,6 +136,7 @@ impl<'a, T: AsRef<UtxoCoinFields> + UtxoTxGenerationOps> UtxoTxBuilder<'a, T> {
             available_inputs: vec![],
             fee_policy: FeePolicy::SendExact,
             fee: None,
+            rate_floor: None,
             gas_fee: None,
             change: 0,
             sum_inputs: 0,
@@ -189,6 +193,14 @@ impl<'a, T: AsRef<UtxoCoinFields> + UtxoTxGenerationOps> UtxoTxBuilder<'a, T> {
 
     pub fn with_fee(mut self, fee: ActualTxFee) -> Self {
         self.fee = Some(fee);
+        self
+    }
+
+    /// CRD ch.38 R38.6.6o item 8: builds at the larger of the coin's fee and `rate_per_kb` (the rate kept after
+    /// an accepted retry). It is ignored when the fee is given with [`UtxoTxBuilder::with_fee`] and for the ZIP 317
+    /// rule, which has no rate.
+    pub fn with_rate_floor(mut self, rate_per_kb: Option<u64>) -> Self {
+        self.rate_floor = rate_per_kb;
         self
     }
 
@@ -290,7 +302,13 @@ impl<'a, T: AsRef<UtxoCoinFields> + UtxoTxGenerationOps> UtxoTxBuilder<'a, T> {
     /// Generates unsigned transaction (TransactionInputSigner) from specified utxos and outputs.
     /// Sends the change (inputs amount - outputs amount) to the [`UtxoTxBuilder::from`] address.
     /// Also returns additional transaction data
-    pub async fn build(mut self) -> GenerateTxResult {
+    pub async fn build(self) -> GenerateTxResult { self.build_with_normal_fee().await.map(|(generated, _)| generated) }
+
+    /// As [`UtxoTxBuilder::build`], and also returns the coin's normal fee of this transaction, before the rate
+    /// floor of [`UtxoTxBuilder::with_rate_floor`] (CRD ch.38 R38.6.6o item 4: the normal rate `N`).
+    pub async fn build_with_normal_fee(
+        mut self,
+    ) -> Result<((TransactionInputSigner, AdditionalTxData), ActualTxFee), MmError<GenerateTxError>> {
         let coin = self.coin;
         let dust: u64 = self.dust();
         let from = self
@@ -299,9 +317,13 @@ impl<'a, T: AsRef<UtxoCoinFields> + UtxoTxGenerationOps> UtxoTxBuilder<'a, T> {
             .or_mm_err(|| GenerateTxError::Internal("'from' address is not specified".to_owned()))?;
         let change_script_pubkey = output_script(&from, ScriptType::P2PKH).to_bytes();
 
-        let actual_tx_fee = match self.fee {
+        let normal_fee = match self.fee {
             Some(fee) => fee,
             None => coin.get_tx_fee().await.mm_err(Into::into)?,
+        };
+        let actual_tx_fee = match self.fee {
+            Some(_) => normal_fee,
+            None => crate::utxo::min_fee_retry::raise_to_kept_rate(normal_fee, self.rate_floor),
         };
 
         true_or!(!self.tx.outputs.is_empty(), GenerateTxError::EmptyOutputs);
@@ -421,10 +443,11 @@ impl<'a, T: AsRef<UtxoCoinFields> + UtxoTxGenerationOps> UtxoTxBuilder<'a, T> {
             kmd_rewards: None,
         };
 
-        Ok(coin
+        let generated = coin
             .calc_interest_if_required(self.tx, data, change_script_pubkey)
             .await
-            .mm_err(Into::into)?)
+            .mm_err(Into::into)?;
+        Ok((generated, normal_fee))
     }
 }
 
@@ -1348,7 +1371,7 @@ where
     if broadcast {
         let sent = match hd_sender {
             None => {
-                generate_and_send_tx(
+                generate_and_send_tx_with_min_fee_retry(
                     coin,
                     unspents.clone(),
                     None,
@@ -1641,7 +1664,7 @@ pub async fn merge_utxo_loop<T>(
             let output = TransactionOutput { value, script_pubkey };
             let merge_tx_res = match hd_sender {
                 None => {
-                    generate_and_send_tx(
+                    generate_and_send_tx_with_min_fee_retry(
                         &coin,
                         unspents,
                         None,

@@ -13,7 +13,7 @@ use script_pubkey::{extract_contract_call_from_script, extract_gas_from_script, 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
-use utxo_common::{HISTORY_TOO_LARGE_ERROR, HISTORY_TOO_LARGE_ERR_CODE};
+use utxo_common::{is_history_too_large, HISTORY_TOO_LARGE_ERR_CODE};
 
 /// The code of the history state error of a collector that ended because no listed server answers the contract-event
 /// history (CRD ch.38 amendment of 2026-11-17 after R38.6.4Q.6). `history too large` has [`HISTORY_TOO_LARGE_ERR_CODE`].
@@ -505,7 +505,7 @@ impl Qrc20Coin {
                 UtxoRpcError::Transport(json_rpc_e) | UtxoRpcError::ResponseParseError(json_rpc_e) => {
                     match json_rpc_e.error {
                         JsonRpcErrorType::Response(_addr, err) => {
-                            return if HISTORY_TOO_LARGE_ERROR.eq(&err) {
+                            return if is_history_too_large(&err) {
                                 (RequestTxHistoryResult::HistoryTooLarge, HistoryPassKind::Other)
                             } else {
                                 (

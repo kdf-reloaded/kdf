@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::swap_evidence::SwapEvidencePolicy;
+use crate::utxo::min_fee_retry::{raise_to_kept_rate, send_with_min_fee_retry, BuildFailure, BuiltSend, SendRate};
 use crate::utxo::rpc_clients::SpentOutputInfo;
 use crate::utxo::zip317::{self, Zip317Bytes};
 use crate::{SpendSafeAmountError, SwapKeyDisagreement};
@@ -48,6 +49,17 @@ pub async fn get_htlc_spend_fee_for_shape<T: UtxoCommonOps>(
     bytes: Zip317Bytes,
 ) -> UtxoRpcResult<u64> {
     let coin_fee = coin.get_tx_fee().await?;
+    htlc_spend_fee_for_shape_at(coin, &coin_fee, tx_size, bytes).await
+}
+
+/// [`get_htlc_spend_fee_for_shape`] under the given `coin_fee` instead of the coin's own: the four legacy spends
+/// use it with the kept or the retry rate of CRD ch.38 R38.6.6o.
+async fn htlc_spend_fee_for_shape_at<T: UtxoCommonOps>(
+    coin: &T,
+    coin_fee: &ActualTxFee,
+    tx_size: u64,
+    bytes: Zip317Bytes,
+) -> UtxoRpcResult<u64> {
     let fee = coin_fee.fee_for_shape(tx_size, bytes);
     apply_min_relay_fee_to_htlc_spend(coin, tx_size, fee).await
 }
@@ -313,6 +325,97 @@ where
     Box::new(send_fut)
 }
 
+/// `try_tx_s!` for the build step of a send (CRD ch.38 R38.6.6o): the same text, as a failed build.
+macro_rules! try_build {
+    ($e: expr) => {
+        match $e {
+            Ok(ok) => ok,
+            Err(err) => {
+                return Err(BuildFailure::Failed(TransactionErr::Plain(format!(
+                    "{}:{}] {:?}",
+                    file!(),
+                    line!(),
+                    err
+                ))))
+            },
+        }
+    };
+}
+
+/// The legacy HTLC spend shared by the four sends below: the output pays the HTLC value minus the R38.6.6c fee to
+/// `my_address`, and a broadcast the backend refuses for a fee below the node's minimum is repeated once at a raised
+/// rate (CRD ch.38 R38.6.6o). The kept rate and the retry rate replace the coin's rate in the R38.6.6c arithmetic of
+/// this send only; the retry also needs an output that stays at or above the coin's dust amount.
+#[allow(clippy::too_many_arguments)]
+async fn send_legacy_htlc_spend<T: UtxoCommonOps>(
+    coin: &T,
+    prev_tx: UtxoTx,
+    redeem_script: Script,
+    script_data: Script,
+    sequence: u32,
+    time_lock: u32,
+    key_pair: &KeyPair,
+    my_address: &Address,
+) -> Result<UtxoTx, TransactionErr> {
+    let spend_bytes = p2sh_spend_to_p2pkh_bytes(script_data.len(), &redeem_script);
+    let (transaction, _) = send_with_min_fee_retry(
+        coin.as_ref(),
+        true,
+        |rate| {
+            let (prev_tx, redeem_script, script_data) = (prev_tx.clone(), redeem_script.clone(), script_data.clone());
+            async move {
+                let normal_fee = try_build!(coin.get_tx_fee().await);
+                let fee_used = match rate {
+                    SendRate::First { kept_rate } => raise_to_kept_rate(normal_fee, kept_rate),
+                    SendRate::Retry(fee) => fee,
+                };
+                let fee = try_build!(
+                    htlc_spend_fee_for_shape_at(coin, &fee_used, DEFAULT_SWAP_TX_SPEND_SIZE, spend_bytes).await
+                );
+                let htlc_value = prev_tx.outputs[0].value;
+                let value = match rate {
+                    SendRate::First { .. } => htlc_spend_output_value(htlc_value, fee)?,
+                    SendRate::Retry(_) => match htlc_value.checked_sub(fee) {
+                        Some(value) if fee < htlc_value && value >= coin.as_ref().dust_amount => value,
+                        _ => return Err(BuildFailure::Dust),
+                    },
+                };
+                let script_pubkey = output_script(my_address, ScriptType::P2PKH).to_bytes();
+                let output = TransactionOutput { value, script_pubkey };
+
+                let transaction = try_build!(
+                    coin.p2sh_spending_tx(
+                        prev_tx,
+                        redeem_script.into(),
+                        vec![output],
+                        script_data,
+                        sequence,
+                        time_lock,
+                        key_pair,
+                    )
+                    .await
+                );
+                Ok(BuiltSend {
+                    tx: transaction,
+                    spent: Vec::new(),
+                    normal_fee,
+                })
+            }
+        },
+        |tx| async move {
+            coin.as_ref()
+                .rpc_client
+                .send_transaction(&tx)
+                .compat()
+                .await
+                .map(|_| ())
+                .map_err(|e| format!("{}:{}] {:?}", file!(), line!(), e))
+        },
+    )
+    .await?;
+    Ok(transaction)
+}
+
 pub fn send_maker_spends_taker_payment<T: UtxoCommonOps>(
     coin: T,
     taker_payment_tx: &[u8],
@@ -357,30 +460,17 @@ pub fn send_maker_spends_taker_payment<T: UtxoCommonOps>(
         key_pair.public(),
     );
     let fut = async move {
-        let spend_bytes = p2sh_spend_to_p2pkh_bytes(script_data.len(), &redeem_script);
-        let fee = try_tx_s!(get_htlc_spend_fee_for_shape(&coin, DEFAULT_SWAP_TX_SPEND_SIZE, spend_bytes).await);
-        let script_pubkey = output_script(&my_address, ScriptType::P2PKH).to_bytes();
-        let output = TransactionOutput {
-            value: htlc_spend_output_value(prev_tx.outputs[0].value, fee)?,
-            script_pubkey,
-        };
-
-        let transaction = try_tx_s!(
-            coin.p2sh_spending_tx(
-                prev_tx,
-                redeem_script.into(),
-                vec![output],
-                script_data,
-                SEQUENCE_FINAL,
-                time_lock,
-                &key_pair,
-            )
-            .await
-        );
-
-        let tx_fut = coin.as_ref().rpc_client.send_transaction(&transaction).compat();
-        try_tx_s!(tx_fut.await, transaction);
-
+        let transaction = send_legacy_htlc_spend(
+            &coin,
+            prev_tx,
+            redeem_script,
+            script_data,
+            SEQUENCE_FINAL,
+            time_lock,
+            &key_pair,
+            &my_address,
+        )
+        .await?;
         Ok(transaction.into())
     };
     Box::new(fut.boxed().compat())
@@ -430,30 +520,17 @@ pub fn send_taker_spends_maker_payment<T: UtxoCommonOps>(
         key_pair.public(),
     );
     let fut = async move {
-        let spend_bytes = p2sh_spend_to_p2pkh_bytes(script_data.len(), &redeem_script);
-        let fee = try_tx_s!(get_htlc_spend_fee_for_shape(&coin, DEFAULT_SWAP_TX_SPEND_SIZE, spend_bytes).await);
-        let script_pubkey = output_script(&my_address, ScriptType::P2PKH).to_bytes();
-        let output = TransactionOutput {
-            value: htlc_spend_output_value(prev_tx.outputs[0].value, fee)?,
-            script_pubkey,
-        };
-
-        let transaction = try_tx_s!(
-            coin.p2sh_spending_tx(
-                prev_tx,
-                redeem_script.into(),
-                vec![output],
-                script_data,
-                SEQUENCE_FINAL,
-                time_lock,
-                &key_pair,
-            )
-            .await
-        );
-
-        let tx_fut = coin.as_ref().rpc_client.send_transaction(&transaction).compat();
-        try_tx_s!(tx_fut.await, transaction);
-
+        let transaction = send_legacy_htlc_spend(
+            &coin,
+            prev_tx,
+            redeem_script,
+            script_data,
+            SEQUENCE_FINAL,
+            time_lock,
+            &key_pair,
+            &my_address,
+        )
+        .await?;
         Ok(transaction.into())
     };
     Box::new(fut.boxed().compat())
@@ -501,30 +578,17 @@ pub fn send_taker_refunds_payment<T: UtxoCommonOps>(
         &try_tx_fus!(Public::from_slice(maker_pub)),
     );
     let fut = async move {
-        let spend_bytes = p2sh_spend_to_p2pkh_bytes(script_data.len(), &redeem_script);
-        let fee = try_tx_s!(get_htlc_spend_fee_for_shape(&coin, DEFAULT_SWAP_TX_SPEND_SIZE, spend_bytes).await);
-        let script_pubkey = output_script(&my_address, ScriptType::P2PKH).to_bytes();
-        let output = TransactionOutput {
-            value: htlc_spend_output_value(prev_tx.outputs[0].value, fee)?,
-            script_pubkey,
-        };
-
-        let transaction = try_tx_s!(
-            coin.p2sh_spending_tx(
-                prev_tx,
-                redeem_script.into(),
-                vec![output],
-                script_data,
-                SEQUENCE_FINAL - 1,
-                time_lock,
-                &key_pair,
-            )
-            .await
-        );
-
-        let tx_fut = coin.as_ref().rpc_client.send_transaction(&transaction).compat();
-        try_tx_s!(tx_fut.await, transaction);
-
+        let transaction = send_legacy_htlc_spend(
+            &coin,
+            prev_tx,
+            redeem_script,
+            script_data,
+            SEQUENCE_FINAL - 1,
+            time_lock,
+            &key_pair,
+            &my_address,
+        )
+        .await?;
         Ok(transaction.into())
     };
     Box::new(fut.boxed().compat())
@@ -571,30 +635,17 @@ pub fn send_maker_refunds_payment<T: UtxoCommonOps>(
         &try_tx_fus!(Public::from_slice(taker_pub)),
     );
     let fut = async move {
-        let spend_bytes = p2sh_spend_to_p2pkh_bytes(script_data.len(), &redeem_script);
-        let fee = try_tx_s!(get_htlc_spend_fee_for_shape(&coin, DEFAULT_SWAP_TX_SPEND_SIZE, spend_bytes).await);
-        let script_pubkey = output_script(&my_address, ScriptType::P2PKH).to_bytes();
-        let output = TransactionOutput {
-            value: htlc_spend_output_value(prev_tx.outputs[0].value, fee)?,
-            script_pubkey,
-        };
-
-        let transaction = try_tx_s!(
-            coin.p2sh_spending_tx(
-                prev_tx,
-                redeem_script.into(),
-                vec![output],
-                script_data,
-                SEQUENCE_FINAL - 1,
-                time_lock,
-                &key_pair,
-            )
-            .await
-        );
-
-        let tx_fut = coin.as_ref().rpc_client.send_transaction(&transaction).compat();
-        try_tx_s!(tx_fut.await, transaction);
-
+        let transaction = send_legacy_htlc_spend(
+            &coin,
+            prev_tx,
+            redeem_script,
+            script_data,
+            SEQUENCE_FINAL - 1,
+            time_lock,
+            &key_pair,
+            &my_address,
+        )
+        .await?;
         Ok(transaction.into())
     };
     Box::new(fut.boxed().compat())
