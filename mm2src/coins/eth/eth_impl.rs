@@ -1548,8 +1548,28 @@ pub(crate) async fn sign_and_send_transaction_priced_impl(
         })
         .await;
     status.status(tags!(), "get_addr_nonce…");
-    let pending =
-        try_tx_s!(pending_nonce_from_nodes(coin.my_address, &coin.web3_instances, NONCE_ROUND_INTERVAL_S).await);
+    let addr = coin.my_address;
+    let web3s = &coin.web3_instances;
+    // CRD ch.35 R35.1.12A items 1 to 4: step 1 is asked again while its answer is not above the nonce of the last
+    // accepted broadcast of the chain and address, and an accepted broadcast is recorded.
+    let stale_guard = if coin.guards_stale_nonce() {
+        Some((try_tx_s!(CoinsContext::from_ctx(&ctx)), coin.nonce_chain()))
+    } else {
+        None
+    };
+    let pending = match &stale_guard {
+        Some((coins_ctx, chain)) => try_tx_s!(
+            super::eth_stale_nonce::pending_nonce_not_stale(
+                &coins_ctx.evm_accepted_nonces,
+                coin.ticker(),
+                chain,
+                addr,
+                || pending_nonce_from_nodes(addr, web3s, NONCE_ROUND_INTERVAL_S)
+            )
+            .await
+        ),
+        None => try_tx_s!(pending_nonce_from_nodes(addr, web3s, NONCE_ROUND_INTERVAL_S).await),
+    };
     let nonce = pending.nonce;
     // CRD R35.6.6 / R35.6A.17: the stored policy decides both the pricing and the serialized form.
     let policy = coin.swap_gas_fee_policy();
@@ -1596,6 +1616,9 @@ pub(crate) async fn sign_and_send_transaction_priced_impl(
         });
     }
     try_tx_s!(broadcast.map_err(|e| ERRL!("{}", e)), signed);
+    if let Some((coins_ctx, chain)) = &stale_guard {
+        coins_ctx.evm_accepted_nonces.record(chain, addr, nonce);
+    }
 
     status.status(tags!(), "get_addr_nonce…");
     loop {

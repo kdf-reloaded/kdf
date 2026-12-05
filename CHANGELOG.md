@@ -101,6 +101,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   entry decides whether its certificate is checked. Native builds only; in a browser the browser checks the
   certificate. Detail: PR #578; CRD ch.38 (status note of 2026-12-05 after R38.6.4m).
 
+#### EVM coins and ERC20 tokens
+
+- **Two transactions sent one right after the other no longer get the same nonce.** Before the node signs a
+  transaction it asks the coin's chain nodes for the address's next nonce. When the chain nodes that answered had
+  not yet seen the transaction the node sent just before, for example the approval that precedes a token payment,
+  the second transaction could get the nonce of the first. A chain node accepted it, it was reported as sent, and
+  it could never be mined; a swap then waited for a payment that could not arrive. The node now remembers the
+  nonce of its last accepted transaction. If the chain nodes report nothing higher, it asks again every second,
+  for up to 30 seconds, before it signs. The log then says "the nodes report pending nonce <n> for addr <address>,
+  not above nonce <n> of the last accepted transaction; asking again". This covers the transactions the node signs
+  and sends in one step: swap payments, spends, refunds and approvals. A transaction built by `withdraw` and sent
+  later is not covered. While the node asks again, its other EVM sends wait, on every chain. Nothing needs to be
+  done. Detail: PR #580; CRD ch.35 R35.1.12A.
+
 #### Swaps
 
 - **A swap asks a little longer whether its own payment was already sent before it gives up.** Before a swap
