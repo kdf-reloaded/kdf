@@ -1,6 +1,6 @@
 # Operator quickstart
 
-This guide takes a clean Linux host to a running KDF Reloaded node from the signed `v0.5.0-beta.2` release:
+This guide takes a clean Linux host to a running KDF Reloaded node from the signed `v0.5.1-beta.1` release:
 download and check the binary, write a minimal configuration, start the node, activate one UTXO coin and one EVM
 coin, and place and cancel an order. It names the settings that are new in 0.5.0 and says where the node keeps its
 logs and data.
@@ -31,7 +31,7 @@ All commands run in one directory, for example `~/kdf`.
 
 ```sh
 mkdir -p ~/kdf && cd ~/kdf
-TAG=v0.5.0-beta.2
+TAG=v0.5.1-beta.1
 BASE=https://github.com/kdf-reloaded/kdf/releases/download/$TAG
 curl -fLO "$BASE/kdf-$TAG-x86_64-unknown-linux-gnu"
 curl -fLO "$BASE/SHA256SUMS"
@@ -229,8 +229,8 @@ PASS='<your rpc_password>'
 curl -s $RPC --data "{\"userpass\":\"$PASS\",\"method\":\"version\"}"
 ```
 
-The answer looks like `{"result":"R0.5.0-beta.2-<hash>","datetime":"<build time>"}`: `R` marks KDF Reloaded,
-`0.5.0-beta.2` is the version and `<hash>` the source revision it was built from. Mention the whole `result` when
+The answer looks like `{"result":"R0.5.1-beta.1-<hash>","datetime":"<build time>"}`: `R` marks KDF Reloaded,
+`0.5.1-beta.1` is the version and `<hash>` the source revision it was built from. Mention the whole `result` when
 you report a problem.
 
 Check that the node reached the network:
