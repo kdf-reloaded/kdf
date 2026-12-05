@@ -25,8 +25,10 @@ use uuid::Uuid;
 /// The wait between two attempts of the fast phase: the pace the refund stages use after a failed read.
 const FAST_INTERVAL_SECS: f64 = 30.;
 /// The attempts of the fast phase, the first one included: long enough for a node that is catching up, short
-/// enough that an answer of "not sent" can still be followed by a send inside the step's deadline.
-const FAST_ATTEMPTS: usize = 10;
+/// enough that an answer of "not sent" can still be followed by a send inside the step's deadline. The last one
+/// starts at least 330 s after the first, so the fast phase outlasts one hold of 300 s of an Electrum server
+/// after a resource refusal.
+const FAST_ATTEMPTS: usize = 12;
 /// No attempt of the fast phase starts later than this after the step began, so slow answers cannot stretch
 /// the phase beyond a known length.
 const FAST_WINDOW_SECS: f64 = 600.;
@@ -246,6 +248,26 @@ mod tests {
 
     const NODE: &str = "node-a.example:8545";
     const PLAIN: &str = "connection refused by node-b.example:8545";
+
+    /// The base hold of an Electrum server after a resource refusal, in seconds: `RESOURCE_HOLD_BASE` of the
+    /// `coins` crate, which is not visible here.
+    const ELECTRUM_BASE_HOLD_SECS: f64 = 300.;
+
+    /// The fast phase of a running swap outlasts one base hold of an Electrum server: its last attempt starts more
+    /// than 300 s after the first, and within the fast window, so the window does not cut it off.
+    #[test]
+    fn the_fast_phase_outlasts_one_base_hold_of_an_electrum_server() {
+        let pacing = RESUMED_PAYMENT_PACING;
+        let last_attempt_starts_secs = (pacing.fast_attempts - 1) as f64 * pacing.fast_interval_secs;
+        assert!(
+            last_attempt_starts_secs > ELECTRUM_BASE_HOLD_SECS,
+            "the last attempt of the fast phase starts within one base hold of an Electrum server"
+        );
+        assert!(
+            last_attempt_starts_secs < pacing.fast_window_secs,
+            "the last attempt of the fast phase starts outside the fast window"
+        );
+    }
 
     /// An error the coin marks as undetermined is shown by its kind for every question: a reason the core knows by
     /// its phrase, any other reason as "undetermined", and never with the node the coin named.

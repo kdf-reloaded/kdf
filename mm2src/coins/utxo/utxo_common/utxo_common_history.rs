@@ -6,10 +6,23 @@ use crate::UnreadableTransaction;
 use std::collections::HashSet;
 
 lazy_static! {
+    /// The error object older Electrum servers answer for a history that is too large.
     pub static ref HISTORY_TOO_LARGE_ERROR: Json = json!({
         "code": 1,
         "message": "history too large"
     });
+    /// The error object ElectrumX 2.0.x answers for a history that is too large: the same message with another code.
+    static ref HISTORY_TOO_LARGE_ERROR_10001: Json = json!({
+        "code": 10001,
+        "message": "history too large"
+    });
+}
+
+/// Whether `error`, the error value of a server's answer, says "history too large": exactly one of the two error
+/// objects servers send for it, the message `history too large` with the code 1 or with the code 10001. The whole
+/// object is compared, so the same message with any other code, and any other message, is not one.
+pub fn is_history_too_large(error: &Json) -> bool {
+    HISTORY_TOO_LARGE_ERROR.eq(error) || HISTORY_TOO_LARGE_ERROR_10001.eq(error)
 }
 
 pub const HISTORY_TOO_LARGE_ERR_CODE: i64 = -1;
@@ -749,7 +762,7 @@ where
                         };
                     },
                     JsonRpcErrorType::Response(_addr, err) => {
-                        if HISTORY_TOO_LARGE_ERROR.eq(err) {
+                        if is_history_too_large(err) {
                             return RequestTxHistoryResult::HistoryTooLarge;
                         } else {
                             return RequestTxHistoryResult::Retry {
@@ -1203,6 +1216,32 @@ pub(crate) fn history_row_for_test(block_height: u64, internal_id: Vec<u8>) -> T
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `history too large` is the message with the code 1 or with the code 10001, as a whole error object; the same
+    /// message with another code, another message with one of the two codes and a value that is no such object are not.
+    #[test]
+    fn history_too_large_is_recognized_with_the_code_1_and_with_the_code_10001() {
+        assert!(is_history_too_large(
+            &json!({"code": 1, "message": "history too large"})
+        ));
+        assert!(is_history_too_large(
+            &json!({"code": 10001, "message": "history too large"})
+        ));
+        for other in [
+            json!({"code": -1, "message": "history too large"}),
+            json!({"code": 2, "message": "history too large"}),
+            json!({"code": 10002, "message": "history too large"}),
+            json!({"code": "10001", "message": "history too large"}),
+            json!({"code": 10001, "message": "another message"}),
+            json!({"code": 1, "message": "another message"}),
+            json!({"code": 10001, "message": "history too large", "data": null}),
+            json!({"message": "history too large"}),
+            json!("history too large"),
+            Json::Null,
+        ] {
+            assert!(!is_history_too_large(&other), "not a history too large object");
+        }
+    }
 
     fn row(block_height: u64, id_byte: u8) -> TransactionDetails {
         history_row_for_test(block_height, vec![id_byte; 32])

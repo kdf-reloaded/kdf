@@ -8194,6 +8194,22 @@ coin as the paying coin.
 > step under R39.11.19. The rule is in the status note of 2026-11-28 after
 > R29 in [chapter 51](51-legacy-v1-swap-state-machine.md).
 
+> **Status note (2026-12-03, this repository; not corpus-sourced).** By the
+> maintainer's decision of 2026-12-03, the fast phase of item 1 of the note
+> of 2026-11-22 above asks at most 12 times counting the first, not 10. The
+> pace of 30 s and the bound of 10 min are unchanged. The last attempt then
+> starts 330 s after the first. That is longer than the 300 s for which an
+> Electrum server is not asked after it refused a request for its resource
+> limit (chapter 38, status notes of 2026-11-30 and 2026-12-03 after
+> R38.6.4f); during that time the query of a coin with two servers cannot
+> be decided. The figure holds for every swap that asks within the bounds
+> of that note. No sentence above is changed. Detail: PR #574.
+
+> **Status note (2026-12-05, this repository; not corpus-sourced).** The
+> 330 s of the note of 2026-12-03 above is the least value: each wait of
+> 30 s begins when the attempt before it has answered, so the last attempt
+> starts at least 330 s after the first. No sentence above is changed.
+
 **T39.11.5A.2** *EVM state decides first (R39.11.5A.3).* With the contract
 state `Uninitialized`, the answer is "not sent" and no block-number or log
 request is made. With a failing state read the answer is an error.
@@ -9682,6 +9698,18 @@ entries in its list cannot be told apart. Passing the position to the fallback c
   and the cleared text of R39.11.19 and chapter 51 R17 and R29, takes no
   forbidden-class input, so chapter 01 R38 is not engaged and no gate pass
   is required. No cleared sentence is edited.
+- *Status note added 2026-12-03 -- before T39.11.5A.2, a second one.*
+  Reloaded-original, clean side: it records the maintainer's decision of
+  2026-12-03 on the number of attempts of the fast phase (12, not 10) and
+  this repository's code (PR #574), rests only on this repository's own
+  swap code and chapter 38, takes no forbidden-class input, so chapter 01
+  R38 is not engaged and no gate pass is required. No cleared sentence is
+  edited.
+- *Status note added 2026-12-05 -- before T39.11.5A.2, a third one.*
+  Reloaded-original, clean side: it makes the figure of the note of
+  2026-12-03 exact (at least 330 s) from this repository's own swap code,
+  takes no forbidden-class input, so chapter 01 R38 is not engaged and no
+  gate pass is required. No cleared sentence is edited.
 - *Reloaded-original addition (2026-11-25) -- the status note of that date under
   R39.8.0ag1.* The spending of internal-scope (change-address) notes, as built.
   It describes this repository's code and ZIP 32's internal key; no
