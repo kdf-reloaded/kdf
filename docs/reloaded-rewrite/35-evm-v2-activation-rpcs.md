@@ -816,8 +816,15 @@ the approval's nonce. The following binds Reloaded:
    2 of R35.1.12. They do not apply to the polls of step 3, nor to a nonce
    read that is not followed by step 2 in the same call.
 
+Known cost: while step 1 is repeated under item 2, the lock that orders the
+EVM sends of the node stays held. It is one lock for all EVM coins, so every
+EVM send of the node, on any chain, waits with it, for up to the 30 seconds.
+
 Not covered, left to a later release by the maintainer's decision of
-2026-12-05: a check after step 3 that the nonce was not taken by another
+2026-12-05: the nonce read of a transaction that is built and returned without
+broadcast (`withdraw`, the raw-transaction signer), which neither reads nor
+writes the record, so that a send right after such a transaction is broadcast,
+or such a build right after a send, is not protected; a check after step 3 that the nonce was not taken by another
 transaction (it would fail a send whose nonce is used on chain while no node
 has a receipt for it; no swap step looks on the chain for its own payment after
 such a failure today, so that look comes first); signing the transaction again
