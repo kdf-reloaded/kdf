@@ -8700,8 +8700,8 @@ mod tendermint_saved_orders {
             let error = block_on(lp_auto_buy(&node.ctx, &base, &rel, input)).expect_err("refused");
             assert!(
                 error.contains(
-                    "REL: swap evidence not available (fewer than two hosts answering); try again when the coin's \
-                     servers answer"
+                    "REL: swap evidence not available (fewer than two hosts answering); the log names the host that \
+                     is not answering; try again when the coin's servers answer"
                 ),
                 "{error}"
             );
@@ -8710,6 +8710,45 @@ mod tendermint_saved_orders {
 
             let typed = TakerOrderError::SwapEvidenceNotReady("x".to_owned());
             assert_eq!(typed.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+
+        /// The text a taker gets says that the log names the host for the two kinds whose silent host the node names
+        /// in an INFO line, and for no other kind.
+        #[test]
+        fn the_taker_text_points_to_the_log_for_the_kinds_whose_host_is_named() {
+            for kind in [NotReadyKind::TooFewHostsAnswering, NotReadyKind::TrustedNodeSilent] {
+                let not_ready = not_ready_text("REL", kind);
+                assert_eq!(
+                    taker_refusal_text(&not_ready),
+                    format!(
+                        "{not_ready}; the log names the host that is not answering; try again when the coin's servers \
+                         answer"
+                    )
+                );
+            }
+            for kind in [
+                NotReadyKind::TooFewNodes,
+                NotReadyKind::OwnDaemonSilent,
+                NotReadyKind::TooFewContractHistoryHosts,
+                NotReadyKind::TrustedNodeNoContractHistory,
+            ] {
+                let not_ready = not_ready_text("REL", kind);
+                assert_eq!(
+                    taker_refusal_text(&not_ready),
+                    format!("{not_ready}; try again when the coin's servers answer")
+                );
+            }
+            // The whole text of each form, once.
+            assert_eq!(
+                taker_refusal_text(&not_ready_text("REL", NotReadyKind::TrustedNodeSilent)),
+                "REL: swap evidence not available (the trusted node is not answering); the log names the host that is \
+                 not answering; try again when the coin's servers answer"
+            );
+            assert_eq!(
+                taker_refusal_text(&not_ready_text("REL", NotReadyKind::OwnDaemonSilent)),
+                "REL: swap evidence not available (the own daemon is not answering); try again when the coin's servers \
+                 answer"
+            );
         }
     }
 

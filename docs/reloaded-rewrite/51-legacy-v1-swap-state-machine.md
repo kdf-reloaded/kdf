@@ -2209,6 +2209,18 @@ also logs one warning per new order that starts paused:
 "<base>/<rel>: new maker order <uuid> is saved but paused, not announced until
 its coins are ready (<reason>)", with the same reason text.
 
+*Status note (2026-12-05, clean side; Reloaded-original; maintainer decision of
+2026-12-05). The taker's refusal points to the log.* It changes no sentence
+above and adds no condition to R100. The refusal a taker gets under item 3 of
+the status note of 2026-11-26 carries, after the coin's text
+("<ticker>: swap evidence not available (<kind>)"), the words "the log names
+the host that is not answering" when the kind is "fewer than two hosts
+answering" or "the trusted node is not answering". These are the two kinds
+whose silent host the node names in a host line (item 5 of the status note of
+2026-11-27). For every other kind the refusal is as before. The refusal names
+no host itself. Its `error_type`, the reason text of a paused order and the log
+lines are unchanged.
+
 > **Status note (2026-11-27, Reloaded-original, clean side; maintainer
 > decision of 2026-11-27).** The confirmation wait of an EVM coin under
 > the agreed-reads policy is agreed by two nodes for every caller. The
@@ -4105,3 +4117,9 @@ reference rows alike.
   payment (12, not 10). Reloaded-original; it records the maintainer's
   decision of 2026-12-03, takes no reference input and no forbidden-class
   input, and changes no sentence of the chapter.
+- *Clean-side addition of 2026-12-05 (PR #578):* the status note of that
+  date in
+  §51.6G, on the words a taker's refusal carries about the log.
+  Reloaded-original; it records the maintainer's decision of 2026-12-05,
+  takes no reference input and no forbidden-class input, and changes no
+  sentence of the chapter.

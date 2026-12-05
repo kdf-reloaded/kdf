@@ -321,7 +321,9 @@ announced again by the next order refresh once the coin's servers answer; nothin
 is not paused, these members are absent.
 
 A taker's `buy` or `sell` on such a coin is refused with the `error_type` `SwapEvidenceNotReady` and a text that
-names the coin and the reason; try again when its servers answer.
+names the coin and the reason; try again when its servers answer. When a server does not answer, the log names it:
+`swap evidence: host <host:port> of <COIN> is not answering`. An Electrum server that is refused for its
+certificate also gets a warning that says why, for example `its certificate was refused (it has expired)`.
 
 List and cancel your orders:
 

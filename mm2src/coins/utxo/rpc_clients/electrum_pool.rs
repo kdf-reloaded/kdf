@@ -24,8 +24,8 @@ use super::electrum_measure::{agreed_tip, block_interval_from_conf, common_heigh
                               round_agreed_tip, same_block, shuffle, signed_lag, stale_limit, stuck_period,
                               tolerance_blocks, Draw, Measurement, Measuring, OutOfDate, PoorReason, RoundServer,
                               ServerQuality, BASE_HEADER_LEN, NEAR_FACTOR_DEFAULT, NEAR_OFFSET_DEFAULT_MS};
-use super::electrum_rpc_client::{open_session, server_spec, HeaderNotified, HeaderSource, ServerSpec, Session,
-                                 SessionEnded, TlsNotice};
+use super::electrum_rpc_client::{open_session, server_spec, CertRefusal, HeaderNotified, HeaderSource, ServerSpec,
+                                 Session, SessionEnded, TlsNotice};
 use super::*;
 use crate::endpoint_suspension::{Suspension, SUSPENSION_BASE, SUSPENSION_CAP};
 use crate::swap_evidence::READY_WINDOW_SECS;
@@ -790,9 +790,33 @@ enum EstablishError {
     Removed(String),
     /// The server is suspended and tried again later.
     Recoverable(String),
+    /// The TLS library refused the server's certificate. The server is suspended and tried again later, as after any
+    /// other recoverable failure; the kind of the refusal is for the WARN line only.
+    CertificateRefused(String, CertRefusal),
     /// The server is on hold after a resource-limit refusal: nothing was sent, and the attempt is no failure of the
     /// server (it neither suspends nor removes it).
     Held(String),
+}
+
+/// The kinds of certificate refusal a WARN line has named for a server since the coin was activated, or since the
+/// server's last successful connection: each kind is warned about once, and a later failure of the same kind stays at
+/// DEBUG.
+#[derive(Debug, Default)]
+pub(crate) struct CertRefusalsWarned(Vec<CertRefusal>);
+
+impl CertRefusalsWarned {
+    /// Records a refusal of the kind `refusal`. `true` when it is the first of its kind since the record was last
+    /// cleared: the caller logs the WARN line then.
+    pub(crate) fn note(&mut self, refusal: CertRefusal) -> bool {
+        if self.0.contains(&refusal) {
+            return false;
+        }
+        self.0.push(refusal);
+        true
+    }
+
+    /// The server was connected: the next refusal of any kind is warned about again.
+    pub(crate) fn clear(&mut self) { self.0.clear(); }
 }
 
 /// The hold of a server that refused a request for its resource limit (CRD ch.38 R38.6.4d item 3): while it runs, no
@@ -848,6 +872,8 @@ struct SlotState {
     hold: ResourceHold,
     /// When the last WARN line about a "server busy" answer to `server.version` was logged.
     busy_warned_at: Option<f64>,
+    /// The kinds of certificate refusal a WARN line has named for the server (see [`CertRefusalsWarned`]).
+    cert_refusals_warned: CertRefusalsWarned,
     /// What the measured order knows about the server (R38.6.4l); unused under `random` and `listed`.
     quality: ServerQuality,
     /// The activation probe has a header request in flight over the server's connection (R38.6.4l item 2). The
@@ -905,6 +931,7 @@ impl ServerSlot {
                 suspension: Suspension::default(),
                 hold: ResourceHold::default(),
                 busy_warned_at: None,
+                cert_refusals_warned: CertRefusalsWarned::default(),
                 quality: ServerQuality::default(),
                 probing: false,
                 header_resolved: false,
@@ -1705,13 +1732,17 @@ impl PoolShared {
                 on_header,
             )
             .await
-            .map_err(|error| {
+            .map_err(|failure| {
+                let error = failure.text;
                 // A mismatch is either a key change or an attack, so every occurrence is logged (CRD ch.38 R38.6.4n
                 // item 5). The server is suspended like after any handshake failure, not removed.
                 if error == SPKI_MISMATCH {
                     warn!("{}: Electrum server {}: {}", self.ticker, slot.label, error);
                 }
-                EstablishError::Recoverable(error)
+                match failure.cert_refusal {
+                    Some(refusal) => EstablishError::CertificateRefused(error, refusal),
+                    None => EstablishError::Recoverable(error),
+                }
             })?;
             let session = Arc::new(session);
             // The session is closed again unless the negotiation succeeds, also when this future is dropped.
@@ -1923,6 +1954,7 @@ impl PoolShared {
                     state.session = Some(session.clone());
                     state.header_resolved = false;
                     state.suspension.on_success();
+                    state.cert_refusals_warned.clear();
                 }
                 if session.is_closed() {
                     self.session_ended(slot.id, session.id());
@@ -1957,21 +1989,38 @@ impl PoolShared {
                 reason
             },
             EstablishError::Held(text) => text,
-            EstablishError::Recoverable(error) => {
-                let now = now_float();
-                // Counted before the slot's state is locked: the count locks the state of every slot.
-                let cap = self.suspension_cap_at(now);
-                let secs = slot
-                    .state()
-                    .suspension
-                    .on_failure(now, self.timings.suspension_base, cap);
-                debug!(
-                    "{}: Electrum server {} could not be connected ({}), suspended for {:.0} s",
-                    self.ticker, slot.label, error, secs
-                );
-                error
+            EstablishError::Recoverable(error) => self.suspend_after_failure(slot, error),
+            EstablishError::CertificateRefused(error, refusal) => {
+                // Once per server and kind (see [`CertRefusalsWarned`]), whichever path made the attempt. The line
+                // carries the fixed text of the kind and nothing of the TLS library's error.
+                let first_of_its_kind = slot.state().cert_refusals_warned.note(refusal);
+                if first_of_its_kind {
+                    warn!(
+                        "{}: Electrum server {} cannot be connected: its certificate was refused ({})",
+                        self.ticker,
+                        slot.label,
+                        refusal.phrase()
+                    );
+                }
+                self.suspend_after_failure(slot, error)
             },
         }
+    }
+
+    /// Suspends `slot` after the recoverable failure `error` of an establishment and returns the failure.
+    fn suspend_after_failure(&self, slot: &ServerSlot, error: String) -> String {
+        let now = now_float();
+        // Counted before the slot's state is locked: the count locks the state of every slot.
+        let cap = self.suspension_cap_at(now);
+        let secs = slot
+            .state()
+            .suspension
+            .on_failure(now, self.timings.suspension_base, cap);
+        debug!(
+            "{}: Electrum server {} could not be connected ({}), suspended for {:.0} s",
+            self.ticker, slot.label, error, secs
+        );
+        error
     }
 
     /// A connection ended, whatever the reason (a dropped transport, the idle cutoff, a close by this
@@ -3567,7 +3616,11 @@ impl PoolShared {
         }
         match self.establish(slot).await {
             Ok(session) => {
-                slot.state().suspension.on_success();
+                {
+                    let mut state = slot.state();
+                    state.suspension.on_success();
+                    state.cert_refusals_warned.clear();
+                }
                 Ok((session, true))
             },
             Err(error) => Err(self.note_establish_failure(slot, error)),
