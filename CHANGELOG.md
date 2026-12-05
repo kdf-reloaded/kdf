@@ -90,6 +90,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   cover `withdraw` and `send_raw_transaction`; a withdraw can name its own fee. `"min_fee_retry": false`, in a
   coin's entry of the coins file or at the top level of `MM2.json`, turns the retry off. Detail: PR #575; CRD ch.38
   R38.6.6o.
+- **An Electrum server whose certificate is refused is named in a warning.** A coin listed with two servers needs
+  both for its swaps. When one of them presented a certificate the node refuses, for example an expired one, the
+  coin still activated with success and only a debug line showed the failure; `buy` and `sell` then answered "swap
+  evidence not available (fewer than two hosts answering)", and nothing in the log said why. The node now logs
+  `<TICKER>: Electrum server <host:port> cannot be connected: its certificate was refused (it has expired)`, once
+  per server and reason until the server connects again. The other reasons are "it is not valid yet", "it is not
+  valid for this host name", "its issuer is not trusted" and "it was not accepted". The server is treated as
+  before: it is tried again later, and `disable_cert_verification` or a pinned key (`spki_sha256`) in the server's
+  entry decides whether its certificate is checked. Native builds only; in a browser the browser checks the
+  certificate. Detail: CRD ch.38 (status note of 2026-12-05 after R38.6.4m).
 
 #### Swaps
 
@@ -100,6 +110,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   than the 5 minutes for which an Electrum server is left alone after it refused a request for its resource limit
   (the item above); during that time a coin with two servers cannot decide the question. Nothing needs to be
   done. Detail: PR #574; CRD ch.39 (status note of 2026-12-03 before T39.11.5A.2).
+- **The refusal of `buy` and `sell` for a coin whose servers do not answer says where to look.** The text is now
+  "<TICKER>: swap evidence not available (<kind>); the log names the host that is not answering; try again when
+  the coin's servers answer" when the kind is "fewer than two hosts answering" or "the trusted node is not
+  answering". The log line it points to reads `swap evidence: host <host:port> of <COIN> is not answering`. The
+  `error_type` `SwapEvidenceNotReady` is unchanged. A program that compares the whole text needs the new one.
+  Detail: CRD ch.51 §51.6G (status note of 2026-12-05).
 
 ## [0.5.0-beta.2] — 2026-11-29
 

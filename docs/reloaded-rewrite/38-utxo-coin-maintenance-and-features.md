@@ -2700,6 +2700,34 @@ maintainer decision 2026-11-04).**
 > the behaviors above are what both versions do, not a statement that the
 > two libraries are identical in every rejection text.
 
+> **Status note (2026-12-05, clean side; Reloaded-original; maintainer
+> decision of 2026-12-05; adds to item 7 of R38.6.4m).** It changes no
+> sentence above. When a connection attempt to a server under this rule
+> fails because the TLS library refused the server's certificate, the node
+> logs one WARN line:
+>
+> `<TICKER>: Electrum server <host:port> cannot be connected: its certificate was refused (<kind>)`
+>
+> `<kind>` is one of the fixed texts `it has expired`, `it is not valid yet`,
+> `it is not valid for this host name`, `its issuer is not trusted` and, for
+> every other refusal of the certificate, `it was not accepted`. The last
+> one covers also a certificate that does not parse and a handshake
+> signature that does not verify with the certificate's key, which item 5
+> and R38.6.4n keep checking, so a server with `disable_cert_verification`
+> or a pinned key can get the line with it. A server that presents no
+> certificate gets no such line. The line
+> carries no text of the TLS library. It is logged the first time a server
+> fails with a kind since the coin was activated or since the server's last
+> successful connection, whichever request made the attempt; later failures
+> with the same kind are logged at DEBUG as before. The failure class of
+> item 7, the suspension and the failure text of a request are unchanged. A
+> pinned key that does not match keeps its own warning (R38.6.4n) and gets
+> no second line. A failure that is not a refusal of the certificate logs no
+> warning. A browser build logs nothing (item 9). The reason: a coin listed
+> with two servers needs both for its swaps (ch.51 R100), and a server
+> refused for its certificate showed at DEBUG only, while the coin's
+> activation answered success.
+
 R38.6.4n **Electrum server key pin `spki_sha256` (Reloaded-original;
 maintainer decision 2026-11-04; built).** Opt-in: a server entry without the key
 behaves exactly as R38.6.4m.
@@ -7360,3 +7388,9 @@ R38.8.6 **Tests (two-direction, observable).**
   of public servers and the public source of the Dash Core node for the
   refusal text; no reference input and no forbidden-class input; no sentence
   of the chapter is changed.
+- *Clean-side addition of 2026-12-05:* the status note after R38.6.4m, on
+  the warning for a server whose certificate is refused. Reloaded-original;
+  it records the maintainer's decision of 2026-12-05; its inputs are the
+  certificates of two public servers and this repository's code; no
+  reference input and no forbidden-class input; no sentence of the chapter
+  is changed.
