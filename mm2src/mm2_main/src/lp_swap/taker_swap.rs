@@ -4317,8 +4317,8 @@ mod taker_swap_tests {
         match events.as_slice() {
             [TakerSwapEvent::TakerFeeSendFailed(err)] => assert!(
                 err.error.ends_with(
-                    "MAKERRDY: swap evidence not available (fewer than two hosts answering); try again when the \
-                     coin's servers answer"
+                    "MAKERRDY: swap evidence not available (fewer than two hosts answering); the log names the host \
+                     that is not answering; try again when the coin's servers answer"
                 ),
                 "{}",
                 err.error

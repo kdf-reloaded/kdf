@@ -104,10 +104,26 @@ pub(crate) fn resumed_line(ticker: &str) -> String {
     format!("{ticker}: swap evidence available again; its orders are resumed")
 }
 
+/// The kinds whose silent host the node names in an INFO line of its log.
+const HOST_NAMED_KINDS: [coins::swap_evidence::NotReadyKind; 2] = [
+    coins::swap_evidence::NotReadyKind::TooFewHostsAnswering,
+    coins::swap_evidence::NotReadyKind::TrustedNodeSilent,
+];
+
 /// The text a taker gets: `"{ticker}: swap evidence not available ({kind}); try again when the coin's servers
-/// answer"`.
+/// answer"`. For the kinds whose silent host the log names ([`HOST_NAMED_KINDS`]) it says so before the advice:
+/// `"{ticker}: swap evidence not available ({kind}); the log names the host that is not answering; try again when the
+/// coin's servers answer"`. `not_ready` is the coin's text (`coins::swap_evidence::not_ready_text`), which ends with
+/// the phrase of its kind in parentheses.
 pub(crate) fn taker_refusal_text(not_ready: &str) -> String {
-    format!("{not_ready}; try again when the coin's servers answer")
+    let host_named = HOST_NAMED_KINDS
+        .iter()
+        .any(|kind| not_ready.ends_with(&format!("({})", kind.phrase())));
+    if host_named {
+        format!("{not_ready}; the log names the host that is not answering; try again when the coin's servers answer")
+    } else {
+        format!("{not_ready}; try again when the coin's servers answer")
+    }
 }
 
 /// The text of the first coin of the pair that cannot start a swap now (`MmCoin::swap_evidence_ready`), base first;

@@ -2563,6 +2563,68 @@ lazy_static! {
     static ref UNSAFE_TLS_CONFIG: Arc<ClientConfig> = rustls_client_config(true);
 }
 
+/// Why the TLS library refused a server's certificate: the closed set of kinds a log line names. A browser build does
+/// its TLS in the browser and never makes one.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CertRefusal {
+    Expired,
+    NotValidYet,
+    WrongName,
+    UnknownIssuer,
+    /// Every other refusal of the certificate.
+    Other,
+}
+
+impl CertRefusal {
+    /// The fixed text of the kind.
+    pub(crate) fn phrase(&self) -> &'static str {
+        match self {
+            CertRefusal::Expired => "it has expired",
+            CertRefusal::NotValidYet => "it is not valid yet",
+            CertRefusal::WrongName => "it is not valid for this host name",
+            CertRefusal::UnknownIssuer => "its issuer is not trusted",
+            CertRefusal::Other => "it was not accepted",
+        }
+    }
+}
+
+/// Why a session could not be opened: the text of the failure and, when the TLS library refused the server's
+/// certificate, the kind of the refusal.
+#[derive(Debug)]
+pub(crate) struct OpenFailure {
+    pub(crate) text: String,
+    pub(crate) cert_refusal: Option<CertRefusal>,
+}
+
+impl From<String> for OpenFailure {
+    fn from(text: String) -> OpenFailure {
+        OpenFailure {
+            text,
+            cert_refusal: None,
+        }
+    }
+}
+
+/// The kind of the certificate refusal behind a failed connection attempt, read from the typed error of the TLS
+/// library that the I/O error carries and never from its text; `None` when the attempt failed for another reason. A
+/// key that matches no pin is not a refusal of the certificate (the error of the mismatch is not the library's).
+#[cfg(not(target_arch = "wasm32"))]
+fn cert_refusal_of(error: &io::Error) -> Option<CertRefusal> {
+    use rustls::CertificateError;
+
+    let rustls::Error::InvalidCertificate(reason) = error.get_ref()?.downcast_ref::<rustls::Error>()? else {
+        return None;
+    };
+    Some(match reason {
+        CertificateError::Expired | CertificateError::ExpiredContext { .. } => CertRefusal::Expired,
+        CertificateError::NotValidYet | CertificateError::NotValidYetContext { .. } => CertRefusal::NotValidYet,
+        CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. } => CertRefusal::WrongName,
+        CertificateError::UnknownIssuer => CertRefusal::UnknownIssuer,
+        _ => CertRefusal::Other,
+    })
+}
+
 /// Connects the server and starts the tasks that move the bytes of the session. Resolving the
 /// address, connecting and the TLS handshake happen here; the caller bounds the time they take
 /// (CRD ch.38 R38.6.4e item 1).
@@ -2574,7 +2636,7 @@ pub(crate) async fn open_session(
     idle_cutoff: Duration,
     on_end: SessionEnded,
     on_header: HeaderNotified,
-) -> Result<Session, String> {
+) -> Result<Session, OpenFailure> {
     open_session_with_tls(id, spec, event_handlers, idle_cutoff, on_end, on_header, None).await
 }
 
@@ -2589,7 +2651,7 @@ async fn open_session_with_tls(
     on_end: SessionEnded,
     on_header: HeaderNotified,
     validating_tls_config: Option<Arc<ClientConfig>>,
-) -> Result<Session, String> {
+) -> Result<Session, OpenFailure> {
     let addr = spec.addr.clone();
     let connect_f = match &spec.config {
         ElectrumConfig::TCP => {
@@ -2637,7 +2699,10 @@ async fn open_session_with_tls(
         },
     };
 
-    let stream = connect_f.await.map_err(|e| e.to_string())?;
+    let stream = connect_f.await.map_err(|e| OpenFailure {
+        text: e.to_string(),
+        cert_refusal: cert_refusal_of(&e),
+    })?;
     stream.as_ref().set_nodelay(true).map_err(|e| e.to_string())?;
     info!("Electrum client connected to {}", addr);
     event_handlers.on_connected(addr.clone())?;
@@ -2735,7 +2800,7 @@ pub(crate) async fn open_session(
     idle_cutoff: Duration,
     on_end: SessionEnded,
     on_header: HeaderNotified,
-) -> Result<Session, String> {
+) -> Result<Session, OpenFailure> {
     use mm2_net::wasm_ws::ws_transport;
     use std::sync::atomic::AtomicUsize;
 
@@ -3375,7 +3440,8 @@ mod tls_tests {
             let error = open_session(1, &spec, vec![], Duration::from_secs(60), on_end, on_header)
                 .await
                 .err()
-                .expect("the lookup fails");
+                .expect("the lookup fails")
+                .text;
             assert!(!error.is_empty());
             assert!(!error.contains("empty.test"), "the error names no server: {}", error);
         });
@@ -3493,7 +3559,7 @@ mod tls_tests {
     }
 
     /// Opens a session to a fresh loopback server (restricted to `version`, serving `cert` with `key`) the way the pool
-    /// does, for a server entry with `pin` and `flag`. The error is the establishment failure.
+    /// does, for a server entry with `pin` and `flag`. The error is the text of the establishment failure.
     async fn dial(
         version: &'static SupportedProtocolVersion,
         key: &KeyPair,
@@ -3501,6 +3567,19 @@ mod tls_tests {
         pin: Option<Json>,
         flag: bool,
     ) -> Result<(), String> {
+        dial_failure(version, key, cert, pin, flag)
+            .await
+            .map_err(|failure| failure.text)
+    }
+
+    /// [`dial`], with the whole establishment failure as the error.
+    async fn dial_failure(
+        version: &'static SupportedProtocolVersion,
+        key: &KeyPair,
+        cert: CertificateDer<'static>,
+        pin: Option<Json>,
+        flag: bool,
+    ) -> Result<(), OpenFailure> {
         let server = spawn_server_with_cert(&[version], cert, key.serialize_der()).await;
         let request = ElectrumRpcRequest {
             disable_cert_verification: flag,
@@ -3952,6 +4031,446 @@ mod tls_tests {
                 infos
             );
         }
+    }
+
+    // ---- The WARN line of a server whose certificate the TLS library refused (maintainer decision of 2026-12-05) ----
+
+    use crate::utxo::rpc_clients::electrum_stub_server::{StubBehavior, StubServer};
+    use rustls::server::{ClientHello, ResolvesServerCert};
+    use rustls::sign::CertifiedKey;
+    use std::sync::atomic::AtomicUsize;
+
+    /// Presents one certificate and signs with one key, whether the two belong together or not.
+    #[derive(Debug)]
+    struct FixedKey(Arc<CertifiedKey>);
+
+    impl ResolvesServerCert for FixedKey {
+        fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> { Some(self.0.clone()) }
+    }
+
+    /// A TLS 1.3 server configuration that presents `cert` and signs the handshake with `signing`.
+    fn config_presenting(cert: CertificateDer<'static>, signing: &KeyPair) -> ServerConfig {
+        let key = rustls::pki_types::PrivateKeyDer::try_from(signing.serialize_der()).expect("key");
+        let signing_key = rustls_ring::sign::any_supported_type(&key).expect("a signing key");
+        ServerConfig::builder_with_provider(Arc::new(rustls_ring::default_provider()))
+            .with_protocol_versions(&[&TLS13])
+            .expect("protocol versions")
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(FixedKey(Arc::new(CertifiedKey::new(vec![cert], signing_key)))))
+    }
+
+    struct SwitchedServer {
+        port: u16,
+        /// The index of the configuration the next connection is served with.
+        selected: Arc<AtomicUsize>,
+        /// The connections whose handshake succeeded.
+        handshakes: Arc<AtomicUsize>,
+    }
+
+    /// A loopback TLS server on one port that serves each connection with the configuration `selected` names when the
+    /// connection arrives, so that one listed server can present another certificate later. A connection whose
+    /// handshake succeeds is counted and closed once four bytes of it were read.
+    async fn spawn_switched_server(configs: Vec<ServerConfig>) -> SwitchedServer {
+        let acceptors: Vec<TlsAcceptor> = configs
+            .into_iter()
+            .map(|config| TlsAcceptor::from(Arc::new(config)))
+            .collect();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let (selected, handshakes) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        tokio::spawn({
+            let (selected, handshakes) = (selected.clone(), handshakes.clone());
+            async move {
+                while let Ok((tcp, _)) = listener.accept().await {
+                    let acceptor = acceptors[selected.load(AtomicOrdering::SeqCst)].clone();
+                    if let Ok(mut tls) = acceptor.accept(tcp).await {
+                        handshakes.fetch_add(1, AtomicOrdering::SeqCst);
+                        let mut buf = [0u8; 4];
+                        let _ = tls.read_exact(&mut buf).await;
+                    }
+                }
+            }
+        });
+        SwitchedServer {
+            port,
+            selected,
+            handshakes,
+        }
+    }
+
+    fn expired(params: &mut CertificateParams) {
+        params.not_before = date_time_ymd(2001, 1, 1);
+        params.not_after = date_time_ymd(2002, 1, 1);
+    }
+
+    fn not_valid_yet(params: &mut CertificateParams) {
+        params.not_before = date_time_ymd(2101, 1, 1);
+        params.not_after = date_time_ymd(2102, 1, 1);
+    }
+
+    /// The pool of the coin `ticker` over `servers`, with the default settings but the tip checks off.
+    fn pool_of(ticker: &str, servers: &[ElectrumRpcRequest]) -> Arc<ElectrumClientImpl> {
+        let mut client = ElectrumClientImpl::new(ticker.to_owned(), vec![]);
+        client.configure_pool(ElectrumPoolOptions {
+            tip_checks: false,
+            ..Default::default()
+        });
+        assert!(client.add_servers(servers).is_empty());
+        Arc::new(client)
+    }
+
+    /// The failed attempts of the server `addr` since its last successful connection.
+    fn failures_of(client: &ElectrumClientImpl, addr: &str) -> u32 {
+        let snapshot = client.pool_snapshot();
+        let server = snapshot
+            .iter()
+            .find(|server| server.addr == addr)
+            .expect("a listed server");
+        assert!(!server.removed);
+        server.suspension_level
+    }
+
+    /// One connection attempt of the server `addr` by the readiness probe; it fails.
+    async fn failed_attempt(client: &Arc<ElectrumClientImpl>, addr: &str) {
+        assert!(!client.pool.probe_server(addr, Duration::from_secs(10)).await);
+    }
+
+    /// The WARN lines about the coin `ticker` captured so far, in order, but for the short-list warning of R38.6.4o
+    /// item 13, which is about the list.
+    fn warns_about(ticker: &str) -> Vec<String> {
+        captured_log_lines()
+            .into_iter()
+            .filter(|line| line.starts_with("WARN ") && line.contains(ticker))
+            .filter(|line| !line.contains("Electrum servers are listed"))
+            .collect()
+    }
+
+    fn refused_line(ticker: &str, server: &str, kind: &str) -> String {
+        format!("WARN {ticker}: Electrum server {server} cannot be connected: its certificate was refused ({kind})")
+    }
+
+    /// How many DEBUG lines say that the server `server` of `ticker` could not be connected.
+    fn debug_failures(ticker: &str, server: &str) -> usize {
+        let start = format!("DEBUG {ticker}: Electrum server {server} could not be connected (");
+        captured_log_lines()
+            .iter()
+            .filter(|line| line.starts_with(&start))
+            .count()
+    }
+
+    #[test]
+    fn the_kinds_of_refusal_have_fixed_texts() {
+        assert_eq!(CertRefusal::Expired.phrase(), "it has expired");
+        assert_eq!(CertRefusal::NotValidYet.phrase(), "it is not valid yet");
+        assert_eq!(CertRefusal::WrongName.phrase(), "it is not valid for this host name");
+        assert_eq!(CertRefusal::UnknownIssuer.phrase(), "its issuer is not trusted");
+        assert_eq!(CertRefusal::Other.phrase(), "it was not accepted");
+    }
+
+    #[test]
+    fn only_a_certificate_the_tls_library_refused_has_a_kind() {
+        use rustls::CertificateError;
+        let tls = |error: rustls::Error| io::Error::new(io::ErrorKind::InvalidData, error);
+        let kind = |reason: CertificateError| cert_refusal_of(&tls(rustls::Error::InvalidCertificate(reason)));
+        assert_eq!(kind(CertificateError::Expired), Some(CertRefusal::Expired));
+        assert_eq!(kind(CertificateError::NotValidYet), Some(CertRefusal::NotValidYet));
+        assert_eq!(kind(CertificateError::NotValidForName), Some(CertRefusal::WrongName));
+        assert_eq!(kind(CertificateError::UnknownIssuer), Some(CertRefusal::UnknownIssuer));
+        for other in [
+            CertificateError::BadEncoding,
+            CertificateError::BadSignature,
+            CertificateError::Revoked,
+            CertificateError::UnhandledCriticalExtension,
+            CertificateError::InvalidPurpose,
+            CertificateError::ApplicationVerificationFailure,
+        ] {
+            assert_eq!(kind(other), Some(CertRefusal::Other));
+        }
+        // A failure of the TLS library that is no refusal of the certificate, the text of a pin mismatch and a
+        // failure of the connection have none.
+        assert_eq!(cert_refusal_of(&tls(rustls::Error::General("x".to_owned()))), None);
+        assert_eq!(cert_refusal_of(&tls(rustls::Error::NoCertificatesPresented)), None);
+        assert_eq!(cert_refusal_of(&tls(rustls::Error::HandshakeNotComplete)), None);
+        assert_eq!(
+            cert_refusal_of(&io::Error::new(io::ErrorKind::InvalidData, SPKI_MISMATCH)),
+            None
+        );
+        assert_eq!(
+            cert_refusal_of(&io::Error::from(io::ErrorKind::ConnectionRefused)),
+            None
+        );
+        assert_eq!(cert_refusal_of(&io::Error::from(io::ErrorKind::UnexpectedEof)), None);
+    }
+
+    #[test]
+    fn a_refused_handshake_carries_the_kind_of_its_refusal() {
+        let _guard = localhost_map();
+        run(async {
+            for version in [&TLS12, &TLS13] {
+                let key = &KeyPair::generate().unwrap();
+                let refusal_of = |cert: CertificateDer<'static>| async move {
+                    dial_failure(version, key, cert, None, false)
+                        .await
+                        .expect_err("the default verification refuses the certificate")
+                        .cert_refusal
+                };
+                // Self-signed: no bundled root has issued it.
+                let cert = certificate_for(key, &[PIN_HOST], |_| {});
+                assert_eq!(refusal_of(cert).await, Some(CertRefusal::UnknownIssuer));
+                let cert = certificate_for(key, &[PIN_HOST], expired);
+                assert_eq!(refusal_of(cert).await, Some(CertRefusal::Expired));
+                let cert = certificate_for(key, &[PIN_HOST], not_valid_yet);
+                assert_eq!(refusal_of(cert).await, Some(CertRefusal::NotValidYet));
+                // A certificate of a certificate authority, presented as the server's own.
+                let cert = certificate_for(key, &[PIN_HOST], |params| {
+                    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained)
+                });
+                assert_eq!(refusal_of(cert).await, Some(CertRefusal::Other));
+
+                // A trusted certificate for another name than the server's.
+                let server = spawn_server(&[version], &[PIN_HOST]).await;
+                let spec = spec_of(format!("other.test:{}", server.port), ElectrumProtocol::SSL);
+                let (on_end, on_header) = no_op_callbacks();
+                let trusting = Some(trusting(&server.cert));
+                let failure =
+                    open_session_with_tls(1, &spec, vec![], Duration::from_secs(60), on_end, on_header, trusting)
+                        .await
+                        .err()
+                        .expect("the certificate is not for this name");
+                assert_eq!(failure.cert_refusal, Some(CertRefusal::WrongName));
+
+                // A key that matches no pin is not a refusal of the certificate.
+                let cert = certificate_for(key, &[PIN_HOST], |_| {});
+                let wrong = Some(json::json!(pin_of(&KeyPair::generate().unwrap())));
+                let failure = dial_failure(version, key, cert, wrong, false)
+                    .await
+                    .expect_err("the key is not the pinned one");
+                assert_eq!(failure.text, SPKI_MISMATCH);
+                assert_eq!(failure.cert_refusal, None);
+            }
+
+            // Nothing listens: the connection is refused, not the certificate.
+            let down = StubServer::start(StubBehavior::Down).await;
+            let spec = spec_of(format!("{}:{}", PIN_HOST, port_of(&down)), ElectrumProtocol::SSL);
+            let (on_end, on_header) = no_op_callbacks();
+            let failure = open_session(1, &spec, vec![], Duration::from_secs(60), on_end, on_header)
+                .await
+                .err()
+                .expect("nothing listens");
+            assert_eq!(failure.cert_refusal, None);
+        });
+    }
+
+    fn port_of(stub: &StubServer) -> String { stub.addr().rsplit(':').next().expect("a port").to_owned() }
+
+    #[test]
+    fn a_refused_certificate_is_warned_about_once_and_the_other_server_serves() {
+        let capturing = install_log_capture();
+        let _guard = localhost_map();
+        common::block_on(async {
+            let ticker = "CERTONCE";
+            let key = KeyPair::generate().unwrap();
+            // Self-signed: the default verification does not trust its issuer.
+            let cert = certificate_for(&key, &[PIN_HOST], |_| {});
+            let refused = spawn_server_with_cert(&[&TLS13], cert, key.serialize_der()).await;
+            let refused_addr = format!("{}:{}", PIN_HOST, refused.port);
+            let serving = StubServer::start(StubBehavior::Answer).await;
+            let client = pool_of(ticker, &[
+                request_of(refused_addr.clone(), ElectrumProtocol::SSL),
+                serving.request(),
+            ]);
+
+            // The activation succeeds over the other server; the attempt of the refused one ends beside it.
+            client.activation_probe().await.expect("the other server connects");
+            let started = std::time::Instant::now();
+            while failures_of(&client, &refused_addr) < 1 {
+                assert!(
+                    started.elapsed() < Duration::from_secs(8),
+                    "the attempt of the refused server did not end"
+                );
+                common::executor::Timer::sleep(0.01).await;
+            }
+            // A second attempt by the readiness probe and a third by a directed request.
+            failed_attempt(&client, &refused_addr).await;
+            let request = || {
+                JsonRpcRequestEnum::Single(JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: client.pool.fresh_request_id(),
+                    method: "blockchain.relayfee".into(),
+                    params: vec![],
+                })
+            };
+            let directed = client
+                .pool
+                .route_directed(request(), &refused_addr)
+                .await
+                .expect_err("the certificate is refused");
+            // The server is suspended after each attempt, as after any other failed one.
+            assert_eq!(failures_of(&client, &refused_addr), 3);
+            let snapshot = client.pool_snapshot();
+            assert!(snapshot.iter().all(|server| !server.removed));
+            assert!(snapshot
+                .iter()
+                .any(|server| server.addr == refused_addr && server.suspended_until.is_some()));
+            // The failure of a request does not take the words of the warning.
+            let failure = directed
+                .strip_prefix(&format!("{ticker}: Electrum server {refused_addr}: "))
+                .expect("the failure names the coin and the server");
+            assert!(!failure.contains("its certificate was refused"));
+
+            // The coin's other server serves a request.
+            let budget = client.pool.timings.call_budget;
+            let (answered_by, _) = client
+                .pool
+                .route(request(), budget)
+                .await
+                .expect("the other server serves the request");
+            assert_eq!(answered_by.0, serving.addr());
+
+            if capturing {
+                assert_eq!(warns_about(ticker), vec![refused_line(
+                    ticker,
+                    &refused_addr,
+                    "its issuer is not trusted"
+                )]);
+                // The DEBUG line of every attempt stays, with the failure a request reports.
+                let debug_line =
+                    format!("DEBUG {ticker}: Electrum server {refused_addr} could not be connected ({failure}), ");
+                let lines = captured_log_lines();
+                assert_eq!(lines.iter().filter(|line| line.starts_with(&debug_line)).count(), 3);
+            }
+        });
+    }
+
+    #[test]
+    fn each_kind_of_refusal_is_warned_about_once_for_a_server() {
+        let capturing = install_log_capture();
+        let _guard = localhost_map();
+        common::block_on(async {
+            let ticker = "CERTKINDS";
+            let key = KeyPair::generate().unwrap();
+            let server = spawn_switched_server(vec![
+                config_presenting(certificate_for(&key, &[PIN_HOST], expired), &key),
+                config_presenting(certificate_for(&key, &[PIN_HOST], not_valid_yet), &key),
+            ])
+            .await;
+            let addr = format!("{}:{}", PIN_HOST, server.port);
+            let client = pool_of(ticker, &[request_of(addr.clone(), ElectrumProtocol::SSL)]);
+
+            // Expired, twice: one line.
+            failed_attempt(&client, &addr).await;
+            failed_attempt(&client, &addr).await;
+            // The same server with another fault: one line of the other kind.
+            server.selected.store(1, AtomicOrdering::SeqCst);
+            failed_attempt(&client, &addr).await;
+            failed_attempt(&client, &addr).await;
+            // The first fault again: it was warned about already.
+            server.selected.store(0, AtomicOrdering::SeqCst);
+            failed_attempt(&client, &addr).await;
+
+            assert_eq!(server.handshakes.load(AtomicOrdering::SeqCst), 0);
+            assert_eq!(failures_of(&client, &addr), 5);
+            if capturing {
+                assert_eq!(warns_about(ticker), vec![
+                    refused_line(ticker, &addr, "it has expired"),
+                    refused_line(ticker, &addr, "it is not valid yet"),
+                ]);
+                assert_eq!(debug_failures(ticker, &addr), 5);
+            }
+        });
+    }
+
+    #[test]
+    fn a_successful_connection_lets_a_new_refusal_be_warned_about_again() {
+        let capturing = install_log_capture();
+        let _guard = localhost_map();
+        common::block_on(async {
+            let ticker = "CERTAGAIN";
+            let (key, other) = (KeyPair::generate().unwrap(), KeyPair::generate().unwrap());
+            let cert = certificate_for(&key, &[PIN_HOST], |_| {});
+            // The server presents the pinned certificate. Signing the handshake with another key, it does not prove
+            // that the certificate is its own, and the TLS library refuses the certificate; signing with the
+            // certificate's key, it is accepted by the pin.
+            let server = spawn_switched_server(vec![
+                config_presenting(cert.clone(), &other),
+                config_presenting(cert, &key),
+            ])
+            .await;
+            let addr = format!("{}:{}", PIN_HOST, server.port);
+            let client = pool_of(ticker, &[ElectrumRpcRequest {
+                spki_sha256: Some(json::json!(pin_of(&key))),
+                ..request_of(addr.clone(), ElectrumProtocol::SSL)
+            }]);
+            let warned = || warns_about(ticker).len();
+
+            failed_attempt(&client, &addr).await;
+            failed_attempt(&client, &addr).await;
+            assert_eq!(server.handshakes.load(AtomicOrdering::SeqCst), 0);
+            if capturing {
+                assert_eq!(warned(), 1);
+            }
+
+            // The server is connected; the test server then closes the connection, so the probe gets no answer.
+            server.selected.store(1, AtomicOrdering::SeqCst);
+            failed_attempt(&client, &addr).await;
+            assert_eq!(server.handshakes.load(AtomicOrdering::SeqCst), 1);
+            if capturing {
+                assert_eq!(warned(), 1);
+            }
+
+            // Refused again after the connection: warned about again, once.
+            server.selected.store(0, AtomicOrdering::SeqCst);
+            failed_attempt(&client, &addr).await;
+            failed_attempt(&client, &addr).await;
+            assert_eq!(server.handshakes.load(AtomicOrdering::SeqCst), 1);
+            if capturing {
+                let line = refused_line(ticker, &addr, "it was not accepted");
+                assert_eq!(warns_about(ticker), vec![line.clone(), line]);
+            }
+        });
+    }
+
+    #[test]
+    fn a_failure_that_is_no_refusal_of_the_certificate_gets_no_such_warning() {
+        let capturing = install_log_capture();
+        let _guard = localhost_map();
+        common::block_on(async {
+            let ticker = "CERTNONE";
+            // Nothing listens on the port of the first server.
+            let down = StubServer::start(StubBehavior::Down).await;
+            let down_addr = format!("{}:{}", PIN_HOST, port_of(&down));
+            // The second closes every connection at once: the handshake fails before any certificate is seen.
+            let closing = StubServer::start(StubBehavior::RefuseAfter(0)).await;
+            let closing_addr = format!("other.test:{}", port_of(&closing));
+            // The third has another key than the pinned one.
+            let key = KeyPair::generate().unwrap();
+            let cert = certificate_for(&key, &[PIN_HOST], |_| {});
+            let mismatched = spawn_server_with_cert(&[&TLS13], cert, key.serialize_der()).await;
+            let mismatched_addr = format!("{}:{}", PIN_HOST, mismatched.port);
+            let client = pool_of(ticker, &[
+                request_of(down_addr.clone(), ElectrumProtocol::SSL),
+                request_of(closing_addr.clone(), ElectrumProtocol::SSL),
+                ElectrumRpcRequest {
+                    spki_sha256: Some(json::json!(pin_of(&KeyPair::generate().unwrap()))),
+                    ..request_of(mismatched_addr.clone(), ElectrumProtocol::SSL)
+                },
+            ]);
+
+            // Every attempt has ended when the activation fails.
+            client.activation_probe().await.expect_err("no server connects");
+            for addr in [&down_addr, &closing_addr, &mismatched_addr] {
+                assert_eq!(failures_of(&client, addr), 1);
+            }
+            if capturing {
+                // The mismatch keeps its own line and gets no second one; the two others have none.
+                assert_eq!(warns_about(ticker), vec![format!(
+                    "WARN {ticker}: Electrum server {mismatched_addr}: {SPKI_MISMATCH}"
+                )]);
+                for addr in [&down_addr, &closing_addr, &mismatched_addr] {
+                    assert_eq!(debug_failures(ticker, addr), 1);
+                }
+            }
+        });
     }
 }
 
