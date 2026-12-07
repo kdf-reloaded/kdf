@@ -2917,7 +2917,7 @@ Writes to the record of one swap do not overlap, whoever makes them.
 >   released: both are first released together.
 >
 > Run on 2026-12-07: `cargo test -p coins --lib` passed 3,751 tests;
-> `cargo test -p mm2_main --lib` passed 1,560 tests, and the same 12 tests
+> `cargo test -p mm2_main --lib` passed 1,580 tests, and the same 12 tests
 > that start a node process failed as before this section.
 
 ## 51.7 Bound Message Contract
@@ -4970,7 +4970,7 @@ reference rows alike.
   pointers to §51.6I are to cleared text, and it takes no other reference
   input and no forbidden-class input. The guard of the status note of
   2026-11-26 in §51.6D is extended to legacy swaps by R104.
-- *Clean-side addition of 2026-12-07 (PR #N):* §51.6J (R114 to R118) and
+- *Clean-side addition of 2026-12-07 (PR #585):* §51.6J (R114 to R118) and
   T47 to T50: the entry written before a broadcast, the recovery preview, the
   repeated recovery that answers a recorded transaction, and the entry of
   the swap's own run. Reloaded-original; it records the maintainer's

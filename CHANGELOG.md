@@ -47,7 +47,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   preview needs both coins activated, as a recovery does, and while it runs a recovery call for the same swap
   is answered as a second recovery is. Without the member the method works as before and asks no server. For a
   swap of version two the preview is not available and the request is answered with an error.
-  Detail: PR #N; CRD ch.51 R116.
+  Detail: PR #585; CRD ch.51 R116.
 - **A recovery records its transaction before the broadcast, and tells a refusal from an outcome that is not
   known.** On UTXO coins that use the common swap path (standard UTXO coins, Qtum, BCH) and on shielded coins in a
   native build, a recovery of a legacy swap now writes its entry with the built transaction and
@@ -59,7 +59,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   say that the transaction is not on the chain: a server also refuses a transaction it already has. When the fee
   retry builds a second transaction in the same attempt, the first one is kept in the list `refused_before` of
   the entry. An entry that still reads `sending` while no recovery runs was left by a node that stopped; read it
-  as `unknown`. On other coin families a recovery is recorded as before. Detail: PR #N; CRD ch.51 R114, R115.
+  as `unknown`. On other coin families a recovery is recorded as before. Detail: PR #585; CRD ch.51 R114, R115.
 - **A repeated recovery can answer the transaction that is already recorded, instead of building another one.**
   `recover_funds_of_swap` takes the optional member `use_recorded_tx` in `params`. With
   `"use_recorded_tx": true`, for a legacy swap on the coins named in the item above: where the recovery finds
@@ -75,13 +75,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   already known, and the recovery then builds a second transaction for the same payment; only one of the two
   can be mined, and both pay the same owner. The call is refused, with a text that says to call again without
   the member, when the record holds a transaction on another coin family, when the record cannot be read, and
-  for a swap of version two. Without the member the call works as before. Detail: PR #N; CRD ch.51 R117.
+  for a swap of version two. Without the member the call works as before. Detail: PR #585; CRD ch.51 R117.
 - **A claim or a refund that the swap itself could not send is in the recovery record.** When the run of a
   legacy swap ends a claim or a refund step as failed and the transaction had been built, the node adds an entry
   with `"origin": "swap"`, `"broadcast": "unknown"`, the action, the coin, the transaction and the error text
   of the step. Every entry now has the member `origin`: `recovery` for an entry of a `recover_funds_of_swap`
   call, `swap` for an entry of the swap's own run. The saved swap and its events are unchanged.
-  Detail: PR #N; CRD ch.51 R118.
+  Detail: PR #585; CRD ch.51 R118.
 
 ### Changed
 
