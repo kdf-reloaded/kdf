@@ -26,7 +26,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   recovery call, or was restarted, can read what happened before it calls the recovery again. The record is one
   file per swap in `SWAPS/RECOVERY/` of the database directory; the saved swap is not changed, and nothing is
   sent to other nodes. Equal refusals in a row are kept as one entry with a counter, and a record holds at most
-  50 entries. Detail: CRD ch.51 §51.6H.
+  50 entries. Detail: PR #583; CRD ch.51 §51.6H.
 
 ### Changed
 
@@ -36,7 +36,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   one is still running is answered at once with "A recovery of this swap is already running; wait for its
   answer". This was already so for swaps of version two; it now holds for legacy swaps as well, where a second
   call used to run beside the first. A program that sends the call twice in parallel needs to wait for the first
-  answer, or ask `my_swap_recovery_status`. Detail: CRD ch.51 R104.
+  answer, or ask `my_swap_recovery_status`. Detail: PR #583; CRD ch.51 R104.
 
 ## [0.5.1-beta.1] — 2026-12-06
 

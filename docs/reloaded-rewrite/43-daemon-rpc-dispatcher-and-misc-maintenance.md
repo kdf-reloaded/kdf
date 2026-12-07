@@ -3081,7 +3081,7 @@ shall be wound down as part of shutdown rather than abandoned.
   `OrderNotMatchableMissingCapability` of the table under R43.1R.4.* The
   typed form of the refusal of chapter 59 R59.4C.6. No forbidden-class input;
   it needs no Dirty Gate pass.
-- *Reloaded-original addition (2026-12-07) -- the paragraph on
+- *Reloaded-original addition (2026-12-07, PR #583) -- the paragraph on
   `my_swap_recovery_status` after the phases of the versioned-surface plan.*
   The method is bound by chapter 51 §51.6H. No forbidden-class input; it
   needs no Dirty Gate pass.

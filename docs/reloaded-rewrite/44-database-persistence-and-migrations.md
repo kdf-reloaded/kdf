@@ -921,7 +921,7 @@ section, the highest ledger value is still `15` (R44.9.5).
   under R44.9A.5. It is Reloaded-original, rests only on this repository's own
   start-up code and the cleared text of §44.9A, and changes no sentence of the
   chapter.
-- *Clean-side addition of 2026-12-07:* the Reloaded status update before
+- *Clean-side addition of 2026-12-07 (PR #583):* the Reloaded status update before
   §44.9A.5 on the directory of the recovery records. It is Reloaded-original,
   rests only on this repository's own write code and the cleared text of
   §44.9A, and changes no sentence of the chapter.

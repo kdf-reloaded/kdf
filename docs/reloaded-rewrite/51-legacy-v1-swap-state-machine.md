@@ -4528,8 +4528,8 @@ reference rows alike.
   Reloaded-original; it records the maintainer's decision of 2026-12-05,
   takes no reference input and no forbidden-class input, and changes no
   sentence of the chapter.
-- *Clean-side addition of 2026-12-07:* §51.6H (R101 to R105) and T39 to
-  T41, the recovery record and the recovery status. Reloaded-original; it
+- *Clean-side addition of 2026-12-07 (PR #583):* §51.6H (R101 to R105) and
+  T39 to T41, the recovery record and the recovery status. Reloaded-original; it
   records the maintainer's decisions of 2026-12-06 and changes no sentence
   of the chapter. It was written before §51.6I reached the clean side; its
   pointers to §51.6I are to cleared text, and it takes no other reference
