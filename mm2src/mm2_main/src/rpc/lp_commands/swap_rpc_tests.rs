@@ -565,7 +565,7 @@ fn legacy_shaped_body_with_an_mmrpc_key_answers_invalid_request_for_both_methods
 
 // ----- `my_swap_recovery_status` -----
 
-/// CRD ch.51 R105, T41: the method on both surfaces, under the one name it has. A saved legacy swap gives the result
+/// CRD ch.51 R105, T46: the method on both surfaces, under the one name it has. A saved legacy swap gives the result
 /// with every member; a uuid without a saved swap is the typed refusal `NoSwapWithUuid` (HTTP 400) on the versioned
 /// surface and, on the legacy surface, the text that `recover_funds_of_swap` answers for it.
 #[test]

@@ -3912,7 +3912,7 @@ time `L`:
 
 *(T36–T38 added 2026-11-22 with §51.6E; gate status as §51.6E states.)*
 
-**T39.** *The recovery record (R101, R102).* With stub coins and a legacy
+**T44.** *The recovery record (R101, R102).* With stub coins and a legacy
 swap, for the maker and for the taker:
 
 1. a call refused by the clock ("Too early to refund") writes an entry with
@@ -3946,24 +3946,24 @@ For a swap of version two: an answer of items 4 and 5 of the status note of
 2026-11-26 in §51.6D writes `none` without `stage`; a refund that was
 broadcast writes `accepted`.
 
-**T40.** *An attempt runs to its end, one at a time (R103, R104).* For a
+**T45.** *An attempt runs to its end, one at a time (R103, R104).* For a
 legacy swap: a call whose caller stops waiting while the attempt is in a
 stage still writes its entry; a second call while the first runs is answered
 at once with the text of the version-two guard, enters no stage and writes
 no entry; after the first has ended a further call runs.
 
-**T41.** *The recovery status (R105).* With no coin activated: the result
+**T46.** *The recovery status (R105).* With no coin activated: the result
 for a legacy maker swap and a legacy taker swap holds every member of R105,
 with `refund_not_before` equal to the own payment's lock time plus 3,700;
 `recorded_by_swap` names the refund or the claim of the saved events with
-its source; `attempts` gives the entries of T39 in order;
+its source; `attempts` gives the entries of T44 in order;
 `recovery_running` is true while an attempt runs and false after it. For a
 swap of version two the result has no `refund_not_before`, and an entry of
 `recorded_by_swap` has `tx_hex` and no `tx_hash`. A uuid without a
 saved swap is an error in both forms of the method. No call of the method
 changes a file of the saved swap or of the record.
 
-*(T39–T41 added 2026-12-06 with §51.6H, Reloaded-original.)*
+*(T44–T46 added 2026-12-06 with §51.6H, Reloaded-original.)*
 
 ## 51.13 Deferred Work
 
@@ -4529,7 +4529,7 @@ reference rows alike.
   takes no reference input and no forbidden-class input, and changes no
   sentence of the chapter.
 - *Clean-side addition of 2026-12-07 (PR #583):* §51.6H (R101 to R105) and
-  T39 to T41, the recovery record and the recovery status. Reloaded-original; it
+  T44 to T46, the recovery record and the recovery status. Reloaded-original; it
   records the maintainer's decisions of 2026-12-06 and changes no sentence
   of the chapter. It was written before §51.6I reached the clean side; its
   pointers to §51.6I are to cleared text, and it takes no other reference

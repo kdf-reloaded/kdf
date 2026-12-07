@@ -299,7 +299,7 @@ mod spawn_highload_future_tests {
         assert_eq!(error, "computed error");
     }
 
-    /// CRD ch.51 R103, T40: once started, the handler runs to its end on the blocking pool when whoever waits for the
+    /// CRD ch.51 R103, T45: once started, the handler runs to its end on the blocking pool when whoever waits for the
     /// answer stops waiting. `recover_funds_of_swap` writes its record entry inside the handler, so the entry is
     /// written as well.
     #[test]

@@ -4849,7 +4849,7 @@ mod taker_swap_tests {
         taker_swap
     }
 
-    /// CRD ch.51 T39 items 1 and 11, taker: a refusal by the clock is `none`, with the stage and the answered text.
+    /// CRD ch.51 T44 items 1 and 11, taker: a refusal by the clock is `none`, with the stage and the answered text.
     #[test]
     fn test_recovery_record_taker_refusal_by_the_clock_is_none_with_its_stage() {
         let (taker_swap, _, _) = taker_swap_with_saved_htlc_key();
@@ -4868,7 +4868,7 @@ mod taker_swap_tests {
         assert_eq!(logged_lines_naming(&uuid), vec![entry.recorded_line(&uuid)]);
     }
 
-    /// CRD ch.51 T39 item 3, taker: a refund whose send returns the transaction is `accepted`.
+    /// CRD ch.51 T44 item 3, taker: a refund whose send returns the transaction is `accepted`.
     #[test]
     fn test_recovery_record_taker_refund_returned_is_accepted() {
         let (taker_swap, _, _) = taker_swap_with_saved_htlc_key();
@@ -4891,7 +4891,7 @@ mod taker_swap_tests {
         assert_eq!(logged_lines_naming(&uuid), vec![entry.recorded_line(&uuid)]);
     }
 
-    /// CRD ch.51 T39 items 3 and 4, taker: a claim whose send returns the transaction is `accepted` with
+    /// CRD ch.51 T44 items 3 and 4, taker: a claim whose send returns the transaction is `accepted` with
     /// `SpentOtherPayment`; a claim send whose error keeps the transaction is `unknown` with it, one without it is
     /// `unknown` without a hash or hex.
     #[test]

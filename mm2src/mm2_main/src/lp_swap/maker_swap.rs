@@ -4576,7 +4576,7 @@ mod maker_swap_tests {
         (answer, entries, uuid)
     }
 
-    /// T39 item 11: the attempt logged the line of R101 once, and no other line of the record.
+    /// T44 item 11: the attempt logged the line of R101 once, and no other line of the record.
     fn assert_logged_once(uuid: &Uuid, entry: &RecoveryEntry) {
         assert_eq!(logged_lines_naming(uuid), vec![entry.recorded_line(uuid)]);
     }
@@ -4589,7 +4589,7 @@ mod maker_swap_tests {
         maker_swap
     }
 
-    /// CRD ch.51 T39 items 1 and 11, maker: a refusal by the clock is `none`, with the stage the attempt was in and the
+    /// CRD ch.51 T44 items 1 and 11, maker: a refusal by the clock is `none`, with the stage the attempt was in and the
     /// answered text.
     #[test]
     fn test_recovery_record_maker_refusal_by_the_clock_is_none_with_its_stage() {
@@ -4611,7 +4611,7 @@ mod maker_swap_tests {
         std::fs::remove_dir_all(dbdir).ok();
     }
 
-    /// CRD ch.51 T39 items 3 and 11, maker: a refund whose send returns the transaction is `accepted`.
+    /// CRD ch.51 T44 items 3 and 11, maker: a refund whose send returns the transaction is `accepted`.
     #[test]
     fn test_recovery_record_maker_refund_returned_is_accepted() {
         let maker_swap = maker_swap_before_its_refund();
@@ -4635,7 +4635,7 @@ mod maker_swap_tests {
         std::fs::remove_dir_all(dbdir).ok();
     }
 
-    /// CRD ch.51 T39 item 4, maker: a refund send that ends with an error keeping the transaction is `unknown` with the
+    /// CRD ch.51 T44 item 4, maker: a refund send that ends with an error keeping the transaction is `unknown` with the
     /// transaction; one that ends with an error without it is `unknown` without a hash or hex. The publish of a kept
     /// transaction on the helper topic stays.
     #[test]
@@ -4697,7 +4697,7 @@ mod maker_swap_tests {
         maker_swap
     }
 
-    /// CRD ch.51 T39 items 3, 4 and 11, maker claim: a claim whose send returns the transaction is `accepted` with
+    /// CRD ch.51 T44 items 3, 4 and 11, maker claim: a claim whose send returns the transaction is `accepted` with
     /// `SpentOtherPayment` on the taker coin; one whose send ends with an error that kept the transaction is `unknown`
     /// with it.
     #[test]
@@ -4742,7 +4742,7 @@ mod maker_swap_tests {
         std::fs::remove_dir_all(dbdir).ok();
     }
 
-    /// CRD ch.51 T40, first sentence: the recorded attempt is spawned, it waits in the refund stage, the caller's side
+    /// CRD ch.51 T45, first sentence: the recorded attempt is spawned, it waits in the refund stage, the caller's side
     /// is dropped, and the stage is then released: the attempt runs to its end and writes its entry. The attempt is
     /// spawned on a pool of this thread, because the stub coin's mocks hold on this thread only.
     #[test]
@@ -4805,7 +4805,7 @@ mod maker_swap_tests {
         futures::executor::block_on(load_attempts(record_ctx, uuid)).unwrap()
     }
 
-    /// CRD ch.51 T39 item 5, maker: the total bound reached in the refund stage is `unknown`; reached in the search
+    /// CRD ch.51 T44 item 5, maker: the total bound reached in the refund stage is `unknown`; reached in the search
     /// stage it is `none`.
     #[test]
     fn test_recovery_record_maker_bound_reached_in_a_sending_stage_is_unknown() {
@@ -4832,7 +4832,7 @@ mod maker_swap_tests {
         std::fs::remove_dir_all(dbdir).ok();
     }
 
-    /// CRD ch.51 T39 item 9, maker: with a store that cannot be written the answer is the same, and one error line
+    /// CRD ch.51 T44 item 9, maker: with a store that cannot be written the answer is the same, and one error line
     /// names the uuid.
     #[test]
     fn test_recovery_record_maker_unwritable_store_changes_no_answer() {

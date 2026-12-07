@@ -406,7 +406,7 @@ mod tests {
         }
     }
 
-    /// T39 item 6: three equal refusals in a row are one entry with `repeats` 3, the `started_at` of the first and
+    /// T44 item 6: three equal refusals in a row are one entry with `repeats` 3, the `started_at` of the first and
     /// the `ended_at` of the third; a different refusal after them is a second entry.
     #[test]
     fn equal_refusals_in_a_row_are_merged_into_one_entry() {
@@ -436,7 +436,7 @@ mod tests {
         assert_eq!(attempts.iter().map(|e| e.repeats).collect::<Vec<_>>(), vec![1, 1]);
     }
 
-    /// T39 item 7: with 50 entries of which the oldest holds a transaction and the second holds none, one more entry
+    /// T44 item 7: with 50 entries of which the oldest holds a transaction and the second holds none, one more entry
     /// removes the second. With every entry holding a transaction, the oldest goes.
     #[test]
     fn the_cap_removes_the_oldest_entry_without_a_transaction() {
@@ -483,7 +483,7 @@ mod tests {
     }
 
     /// A version-two attempt enters no stage: an error answer without a failed send is `none` without `stage`, a send
-    /// that failed is `unknown`, a refund that was broadcast is `accepted` (T39, the paragraph on version two).
+    /// that failed is `unknown`, a refund that was broadcast is `accepted` (T44, the paragraph on version two).
     #[test]
     fn a_version_two_attempt_is_classified_without_a_stage() {
         let stages = RecoveryStages::default();
@@ -526,7 +526,7 @@ mod tests {
             .into_mm_arc()
     }
 
-    /// T39 item 8 and R102 item 2: the record is `SWAPS/RECOVERY/<uuid>.json`, no temporary file is left, and a store
+    /// T44 item 8 and R102 item 2: the record is `SWAPS/RECOVERY/<uuid>.json`, no temporary file is left, and a store
     /// opened anew on the same directory answers the same entries.
     #[test]
     fn a_store_opened_anew_answers_the_same_entries() {

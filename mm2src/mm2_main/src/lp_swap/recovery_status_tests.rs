@@ -1,5 +1,5 @@
 //! Tests of the recovery record at the end of `recover_funds_of_swap` and of `my_swap_recovery_status` (CRD ch.51
-//! §51.6H; T39 items 2 and 10, T40, T41). No coin is activated, no network is used.
+//! §51.6H; T44 items 2 and 10, T45, T46). No coin is activated, no network is used.
 
 use super::maker_swap_v2::MakerSwapEvent as MakerV2Event;
 use super::recovery_record::{load_attempts, logged_lines_naming, record_attempt, RecoveryBroadcast, RecoveryEntry};
@@ -103,7 +103,7 @@ impl Drop for Node {
     fn drop(&mut self) { std::fs::remove_dir_all(&self.dbdir).ok(); }
 }
 
-/// T39 items 2, 10 and 11, maker and taker: a call that ends before its first stage (a coin of the swap is not
+/// T44 items 2, 10 and 11, maker and taker: a call that ends before its first stage (a coin of the swap is not
 /// activated) writes an entry without `stage`, with `broadcast` `none` and the answered text; the saved swap keeps its
 /// bytes.
 #[test]
@@ -133,7 +133,7 @@ fn an_attempt_without_an_activated_coin_is_recorded_without_a_stage() {
     }
 }
 
-/// T39 item 6 through the call: three equal refusals in a row leave one entry with `repeats` 3, the `started_at` of
+/// T44 item 6 through the call: three equal refusals in a row leave one entry with `repeats` 3, the `started_at` of
 /// the first and the `ended_at` of the third.
 #[test]
 fn equal_refusals_through_the_call_are_one_entry() {
@@ -152,9 +152,9 @@ fn equal_refusals_through_the_call_are_one_entry() {
     assert_eq!(logged_lines_naming(&uuid).len(), 3);
 }
 
-/// T40: a second call while an attempt of the same legacy swap runs is answered at once with the text of the guard,
+/// T45: a second call while an attempt of the same legacy swap runs is answered at once with the text of the guard,
 /// writes no entry and changes nothing; after the first has ended a further call runs. `recovery_running` follows the
-/// guard (T41).
+/// guard (T46).
 #[test]
 fn a_second_call_while_one_runs_is_refused_and_writes_nothing() {
     let node = Node::new();
@@ -196,7 +196,7 @@ fn entry(started_at: u64, broadcast: RecoveryBroadcast, error: Option<&str>) -> 
     }
 }
 
-/// T41, legacy maker: every member of R105, `refund_not_before` the own payment's lock time plus 3700, the claim of
+/// T46, legacy maker: every member of R105, `refund_not_before` the own payment's lock time plus 3700, the claim of
 /// the saved events with its source, and the entries of the record in order. The method changes no file.
 #[test]
 fn the_status_of_a_legacy_maker_swap() {
@@ -257,11 +257,11 @@ fn the_status_of_a_legacy_maker_swap() {
 
     assert_eq!(node.saved_bytes(&uuid), saved_before);
     assert_eq!(std::fs::read(node.record_path(&uuid)).unwrap(), record_before);
-    // T41, last sentence: no file under SWAPS changed, and no file was added or removed.
+    // T46, last sentence: no file under SWAPS changed, and no file was added or removed.
     assert_eq!(node.files_under_swaps(), files_before);
 }
 
-/// T41, legacy taker: a claim of the node's own run and one of a watcher, each with its source; no record gives an
+/// T46, legacy taker: a claim of the node's own run and one of a watcher, each with its source; no record gives an
 /// empty list of attempts.
 #[test]
 fn the_status_of_a_legacy_taker_swap_names_a_watcher_transaction() {
@@ -300,7 +300,7 @@ fn the_status_of_a_legacy_taker_swap_names_a_watcher_transaction() {
     assert!(!node.record_path(&uuid).exists());
 }
 
-/// T41, version two: the role and the claim and refund of the saved events; `finished` from the finished flag of the
+/// T46, version two: the role and the claim and refund of the saved events; `finished` from the finished flag of the
 /// stored record; no `refund_not_before`, and a recorded transaction without `tx_hash`, which the events do not hold.
 #[test]
 fn the_status_of_a_version_two_swap_has_no_refund_time_and_no_hash() {
@@ -366,7 +366,7 @@ fn the_status_of_a_version_two_swap_has_no_refund_time_and_no_hash() {
     );
 }
 
-/// T41: a uuid without a saved swap is an error; in the legacy form its text is the text `recover_funds_of_swap`
+/// T46: a uuid without a saved swap is an error; in the legacy form its text is the text `recover_funds_of_swap`
 /// answers for it, behind the `file:line] ` token.
 #[test]
 fn a_uuid_without_a_saved_swap_is_an_error() {
@@ -393,7 +393,7 @@ fn a_uuid_without_a_saved_swap_is_an_error() {
     assert!(!node.record_path(&uuid).exists());
 }
 
-/// T39 items 3, 4 and 10 through `recover_funds_of_swap`: a refund sent by the stub coin writes its entry, and the bytes
+/// T44 items 3, 4 and 10 through `recover_funds_of_swap`: a refund sent by the stub coin writes its entry, and the bytes
 /// of the saved swap file are the same before and after; so are they after a refusal (see also
 /// `an_attempt_without_an_activated_coin_is_recorded_without_a_stage`).
 #[test]
