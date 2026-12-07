@@ -2440,6 +2440,7 @@ pub(super) async fn recover_maker_swap_v2<M, T>(
     storage: MakerSwapStorage,
     maker_coin: M,
     taker_coin: T,
+    trace: &super::RecoveryStages,
 ) -> Result<super::RecoveredSwap, String>
 where
     M: MmCoin + MakerCoinSwapOpsV2,
@@ -2493,7 +2494,16 @@ where
             "{}",
             history_lacks_inputs_reason(CappedRead::MakerRefundLook, sm.taker_coin.ticker())
         ),
-        MakerRefundAttempt::RefundFailed(reason) => ERR!("{}", reason),
+        MakerRefundAttempt::RefundFailed(reason) => {
+            // The refund send failed: a transaction may have reached the network. The attempt's answer keeps only
+            // the text of the error, not the transaction.
+            trace.send_failed(
+                super::RecoveredSwapAction::RefundedMyPayment,
+                sm.maker_coin.ticker(),
+                None,
+            );
+            ERR!("{}", reason)
+        },
     }
 }
 

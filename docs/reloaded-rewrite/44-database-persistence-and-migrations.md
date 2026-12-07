@@ -784,6 +784,15 @@ with a reference build, the following hold.
 > are not told apart. Against a reference build on the same directory the
 > timestamp rule of R44.9A.8 remains the only protection (item 5).
 
+> **Reloaded status update (2026-12-07, Reloaded-original; informative).**
+> RELOADED keeps the recovery records of chapter 51 §51.6H in the directory
+> `SWAPS/RECOVERY/` of the database directory, one file `<uuid>.json` per
+> swap, written by the same durable write as a saved swap (the status update
+> of 2026-11-22 above). The directory is none of the three of R44.9A.10, so
+> no read of R44.9A.11 opens it, and no file of the three directories is
+> changed for it. In a browser build the records are in a database of their
+> own; the swap database keeps its version.
+
 ### 44.9A.5 Tests
 
 T44.9A.1 *Lock content form.* After RELOADED takes a swap lock and after each
@@ -912,3 +921,7 @@ section, the highest ledger value is still `15` (R44.9.5).
   under R44.9A.5. It is Reloaded-original, rests only on this repository's own
   start-up code and the cleared text of §44.9A, and changes no sentence of the
   chapter.
+- *Clean-side addition of 2026-12-07 (PR #583):* the Reloaded status update before
+  §44.9A.5 on the directory of the recovery records. It is Reloaded-original,
+  rests only on this repository's own write code and the cleared text of
+  §44.9A, and changes no sentence of the chapter.
