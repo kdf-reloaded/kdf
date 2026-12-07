@@ -158,7 +158,11 @@ async fn save_my_taker_swap_event(ctx: &MmArc, swap: &TakerSwap, event: TakerSav
         try_s!(new_swap.save_to_db(ctx).await);
         Ok(())
     } else {
-        ERR!("Expected SavedSwap::Taker, got {:?}", swap)
+        // The text names the swap and the two roles only, never the content of the record.
+        ERR!(
+            "Expected SavedSwap::Taker, got SavedSwap::Maker for the swap {}",
+            swap.uuid()
+        )
     }
 }
 
@@ -541,6 +545,32 @@ pub struct TakerSwapData {
     pub taker_coin_htlc_pubkey: Option<H264Json>,
     /// Temporary privkey used to sign P2P messages when applicable
     pub p2p_privkey: Option<SerializableSecp256k1Keypair>,
+}
+
+impl TakerSwapData {
+    /// Blanks the redaction set of a taker's start event (CRD ch.51 R50A item 3): the maker's public key is zeroed;
+    /// when the swap signed its peer-to-peer traffic with a per-swap key, the node's own persistent public key is
+    /// zeroed; the per-swap peer-to-peer key and the two per-swap HTLC private keys are emptied. No other field is
+    /// touched.
+    ///
+    /// This is the one place that names the set for the taker role: [`SavedSwap::hide_secrets`] applies it to the
+    /// start event of a record, and the swap-status stream applies it to the copy of a start event that it sends
+    /// (CRD ch.51 §51.6I (status note of 2026-12-07)). The data is modified in place: callers pass a copy, never
+    /// the data that the swap holds or stores.
+    pub(super) fn hide_secrets(&mut self) {
+        self.maker = H256Json::default();
+        if self.p2p_privkey.is_some() {
+            self.my_persistent_pub = H264Json::default();
+        }
+        self.maker_coin_htlc_privkey = None;
+        self.taker_coin_htlc_privkey = None;
+        self.p2p_privkey = None;
+    }
+
+    /// Whether the data is that of a redacted copy: the maker's public key is the all-zero value that
+    /// [`TakerSwapData::hide_secrets`] writes. The start event of a swap that this role ran holds there the key
+    /// that signed the maker's reservation, which is never all-zero. See [`SavedSwap::is_redacted_copy`].
+    pub(super) fn is_redacted(&self) -> bool { self.maker == H256Json::default() }
 }
 
 pub struct TakerSwapMut {
@@ -5679,6 +5709,53 @@ mod taker_swap_tests {
             NegotiationDataMsg::V2(data) => assert_eq!(data.persistent_pubkey, node_pubkey),
             other => panic!("one key for both coins must be sent as shape 2, got {other:?}"),
         }
+    }
+
+    /// A stored record of the other role under the swap's uuid is refused when an event is saved, and the text of
+    /// the refusal is the place, the two roles and the uuid, nothing else of the record (CRD ch.51 §51.6I (status
+    /// note of 2026-12-07)). The stored record is not changed.
+    #[test]
+    fn saving_an_event_over_a_record_of_the_other_role_names_the_uuid_and_the_roles_only() {
+        use crate::mm2::lp_swap::swap_rpc::terminal_report_tests::{record, Outcome, Role};
+        use crate::mm2::lp_swap::{my_swap_file_path, my_swaps_dir};
+
+        let key_pair =
+            key_pair_from_seed("spice describe gravity federal blast come thank unfair canal monkey style afraid")
+                .unwrap();
+        let dbdir = std::env::temp_dir().join(format!("kdf-taker-record-role-{}", new_uuid()));
+        let ctx = MmCtxBuilder::default()
+            .with_conf(json!({"netid": 8762, "dbdir": dbdir.to_string_lossy()}))
+            .with_secp256k1_key_pair(key_pair)
+            .into_mm_arc();
+        std::fs::create_dir_all(my_swaps_dir(&ctx)).unwrap();
+        let swap = taker_swap_for_negotiation(ctx.clone());
+        let stored = record(swap.uuid, Role::Maker, "RIN", "KMD", Outcome::Success, true);
+        block_on(stored.save_to_db(&ctx)).unwrap();
+        let stored_file = std::fs::read(my_swap_file_path(&ctx, &swap.uuid)).unwrap();
+
+        let event = TakerSavedEvent {
+            timestamp: 0,
+            event: TakerSwapEvent::Finished,
+        };
+        let Err(text) = block_on(save_my_taker_swap_event(&ctx, &swap, event)) else {
+            panic!("a record of the other role is refused");
+        };
+
+        let roles_and_uuid = format!(
+            "] Expected SavedSwap::Taker, got SavedSwap::Maker for the swap {}",
+            swap.uuid
+        );
+        let place = text.strip_suffix(roles_and_uuid.as_str()).unwrap_or_default();
+        let line = place.strip_prefix("taker_swap:").unwrap_or_default();
+        assert!(
+            !line.is_empty() && line.chars().all(|c| c.is_ascii_digit()),
+            "the text is the place, the two roles and the uuid"
+        );
+        assert!(
+            std::fs::read(my_swap_file_path(&ctx, &swap.uuid)).unwrap() == stored_file,
+            "the stored record is unchanged"
+        );
+        std::fs::remove_dir_all(&dbdir).ok();
     }
 
     // ---------------------------------------------------------------------------------------------

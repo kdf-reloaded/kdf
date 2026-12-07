@@ -9,6 +9,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 <!-- How to add an entry: put it under the matching ### group and #### area (add the area heading if it is missing), as a bold one-sentence summary in plain words, then the detail, ending with "Detail: PR #N; CRD ch.X RY". A change that an older version can no longer read or undo, or that needs a step from the user before or after upgrading, also gets an emphasized plain-words item under "### Breaking changes and upgrade notes" at the top of the section. -->
 <!-- The same PR updates every affected document: the CRD chapter, the plan body and its "Plans touched" row, RELOADED_VS_GLEEC.md, docs/GLEEC_COMPATIBILITY.md and "Known limitations" below; a plan's Status line is left to the maintainer. -->
 
+### Breaking changes and upgrade notes
+
+- **The answers about a node's own swaps carry a legacy swap record redacted, and such a copy cannot be imported.**
+  `my_swap_status`, `my_recent_swaps` and `active_swaps` with `include_status` answer the record with the fields
+  blanked that the swap report blanks, and so does the start event on the swap-status event stream (see *Changed*
+  below). A program that read one of those fields from these answers no longer gets it. A record copied from these
+  answers is not a complete swap record, and `import_swaps` now skips it. To move or back up a swap, keep the
+  record the node stores (on a native build the file `SWAPS/MY/<uuid>.json` in the node's database directory).
+
 ### Added
 
 #### Swaps
@@ -37,6 +46,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   answer". This was already so for swaps of version two; it now holds for legacy swaps as well, where a second
   call used to run beside the first. A program that sends the call twice in parallel needs to wait for the first
   answer, or ask `my_swap_recovery_status`. Detail: PR #583; CRD ch.51 R104.
+- **`my_swap_status`, `my_recent_swaps` and `active_swaps` answer a legacy swap record redacted.** The start event
+  of the record in these answers has the same fields blanked as in the report a node publishes at the end of a
+  swap. In a maker's record these are the swap's secret and the taker's public key, in a taker's record the
+  maker's public key. In both they are the per-swap peer-to-peer key, the two per-swap HTLC private keys, and the
+  node's own persistent public key when the swap used a per-swap peer-to-peer key. A blanked field keeps its place:
+  the secret and a public key read as zeros, the per-swap keys as `null`. This holds for the request form without
+  `mmrpc` and for `mmrpc: "2.0"`, where the record is the `swap_data` of a `MakerV1` or `TakerV1` answer.
+  Everything else in the answers is unchanged, `my_info` and `recoverable` included, and so are the answers for
+  version-two swaps. The start event of a legacy swap that the swap-status event stream sends to its subscribers
+  has the same fields blanked; the other events of the stream are unchanged. The record the node stores is not
+  changed: a swap that resumes after a restart and `recover_funds_of_swap` read the stored record. There is no
+  switch. Detail: PR #N; CRD ch.51 §51.6I (status note of 2026-12-07).
+- **`import_swaps` skips a record that is a redacted copy.** A record taken from one of the answers above, or from
+  a published swap report, lacks the blanked fields and is not a complete swap record. `import_swaps` used to
+  store whatever it was given, also over the complete record of the same swap. It now leaves such a record out:
+  its uuid is listed in `skipped` with the text "the record is a redacted copy; only a complete swap record can be
+  imported", nothing is stored, and the other records of the call are imported as before. A complete record is
+  imported as before. Such a copy is recognized by the all-zero public key of the other side in its start event.
+  Detail: PR #N; CRD ch.51 §51.6I (status note of 2026-12-07).
+- **The error about a stored record of the other role names the swap and the two roles only.** When a swap finds
+  a stored record of the other role under its uuid, the error text in the log is now, for example, "Expected
+  SavedSwap::Maker, got SavedSwap::Taker for the swap <uuid>". It used to print the record. Detail: PR #N; CRD
+  ch.51 §51.6I (status note of 2026-12-07).
 
 ## [0.5.1-beta.1] — 2026-12-06
 
