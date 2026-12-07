@@ -2230,6 +2230,211 @@ lines are unchanged.
 > confirmation read is shared by the legacy and the v2 swap path. No
 > sentence of R100 is changed.
 
+## 51.6I Reference Behavior of Swap Recovery: Status Report, Repeated Recovery, Concurrent Recovery
+
+> **Status (2026-12-06; KDF Spec Reader).** This section is a reference
+> record. It was read at the rows `v2.6.0-beta` and `v3.0.0-beta` of
+> chapter 02 §2.15A, and the two rows behave alike in every rule below.
+> **Gate status: passed the KDF Dirty Gate on 2026-12-07, measure 0.03, no
+> findings, at the reference rows `v2.6.0-beta` and `v3.0.0-beta` (chapter
+> 01 R40; attestation in §51.16). The section may be relayed.**
+> R106–R113 state what the reference does. They change no sentence of this
+> chapter and bind no Reloaded behavior: none of what they describe is
+> carried on the peer-to-peer wire. A Reloaded extension in this area must
+> keep the RPC shapes of R107 and R110, because operators' tooling reads
+> them. The reading was of source only. Nothing here was observed on a
+> running reference node.
+
+The section answers three questions. Its short answers are:
+
+1. *Is there a read-only report of a swap's recovery state?* No dedicated
+   method exists (R106). The closest reports are the derived members and the
+   stored events that `my_swap_status` returns (R107–R109).
+2. *Does a repeated recovery return the earlier result?* No. A repeat acts
+   again, or answers an error once the chain shows the earlier transaction
+   (R110–R112).
+3. *Are two concurrent recoveries of one legacy swap stopped?* No (R113).
+
+**R106.** *No recovery-status method.* Neither reference row has an RPC
+method, on the legacy surface or on the versioned surface, that reports
+the recovery state of a swap by its uuid without acting. In particular, no
+method reports any of the following:
+
+- whether a refund or a claim is possible now, or from which time;
+- whether a recovery transaction was already built or broadcast;
+- which coin and which transaction a recovery produced.
+
+The one recovery method, `recover_funds_of_swap`, always acts (R110).
+
+**R107.** *What `my_swap_status` reports read-only.* Both forms of the swap
+status method read only the stored swap record. Neither looks at a chain,
+so neither can say whether a refund is possible *now*.
+
+1. *Legacy form* (`uuid` inside a `params` object). For a legacy maker or
+   taker swap, `result` is the stored swap record: its `type`, `uuid`, the
+   ordered `events` and its other record members, with the swap's secret
+   material blanked. Four derived members are added:
+   - `recoverable` (boolean). It is derived from the stored events only and
+     is false while the swap is not finished. For a finished swap it is
+     derived as follows.
+     - *Maker swap:* false when the record holds a start failure, a
+       negotiation failure, a failed validation of the taker fee, a
+       confirmed spend of the taker payment, or a refund of the maker
+       payment. Otherwise true.
+     - *Taker swap:* false when the record holds a start failure, a
+       negotiation failure, a failure to send the taker fee, a failed
+       validation of the maker payment, a failed wait for the maker
+       payment's confirmation, a refund of the taker payment (by the node or
+       by a watcher), or a confirmed spend of the maker payment. It is also
+       false when the record holds a spend of the maker payment (by the node
+       or by a watcher) with no later failure to confirm that spend.
+       Otherwise true.
+   - `is_finished` (boolean): the last stored event is the finishing event.
+   - `is_success` (boolean): present only when success can be determined.
+   - `my_info` (object or null): the node's coins, amounts and start time.
+
+   For a version-two swap, the legacy form returns the version-two record of
+   item 2 as `result`, without these derived members.
+2. *Versioned form* (request member `uuid`). `result` is the tagged swap
+   record: `swap_type` is `MakerV1`, `TakerV1`, `MakerV2` or `TakerV2`, and
+   `swap_data` holds the record.
+   - *Legacy swap:* `swap_data` is the stored record as it is. It has none
+     of the members `recoverable`, `is_finished`, `is_success` and `my_info`.
+   - *Version-two swap:* `swap_data` carries `my_coin`, `other_coin`, `uuid`,
+     `started_at`, `is_finished`, `events`, the two volumes, `premium`,
+     `dex_fee`, `lock_duration`, the confirmation and notarization settings
+     of both coins, and `swap_version`. It has no recoverable flag.
+   - *Errors:* an unknown uuid answers an error of the not-found kind. An
+     unknown stored swap kind answers an error of the unsupported-kind kind.
+
+**R108.** *What the stored events tell.* The stored events are the only
+read-only source of refund information. They record what the swap's own run
+did and never what `recover_funds_of_swap` did (R110).
+
+1. *Legacy swaps.* The events are tagged by `type` and `data`.
+   - A wait for the refund time is recorded by
+     `MakerPaymentWaitRefundStarted` or `TakerPaymentWaitRefundStarted`.
+     Its data carries `wait_until`, an unsigned integer in seconds since the
+     epoch.
+   - A refund made by the run is recorded by `MakerPaymentRefunded` or
+     `TakerPaymentRefunded`. A watcher's refund of the taker payment is
+     recorded by `TakerPaymentRefundedByWatcher`. The data of these events is
+     a transaction identifier (`tx_hex`, `tx_hash`) or null.
+   - A failed refund is recorded by `MakerPaymentRefundFailed` or
+     `TakerPaymentRefundFailed`, with an error text.
+2. *Version-two swaps.* The events are tagged by `event_type` and
+   `event_data`.
+   - The refund-required events (`MakerPaymentRefundRequired`,
+     `TakerPaymentRefundRequired`, `TakerFundingRefundRequired`) carry the
+     payment or funding transaction and a reason.
+   - The refunded events (`MakerPaymentRefunded`, `TakerPaymentRefunded`,
+     `TakerFundingRefunded`) carry the original transaction, the refund
+     transaction and a reason.
+   - `Aborted` carries a reason.
+
+   No version-two event carries a refund time.
+
+**R109.** *Survival across a restart.* Everything R107 and R108 report
+survives a restart, because each call reads it from the persisted swap
+record. The `recoverable` flag is recomputed from the persisted events on
+every call. What a recovery call did is never reported, before or after a
+restart (R110).
+
+**R110.** *The recovery keeps no record of its own.* `recover_funds_of_swap`
+(legacy surface, request `params.uuid`) loads the stored record of a legacy
+swap, acts, and answers. A successful answer is `result` with these members:
+
+- `action`: `RefundedMyPayment` or `SpentOtherPayment`;
+- `coin`: the coin's ticker, a string;
+- `tx_hash`: a hex string;
+- `tx_hex`: a hex string.
+
+The call appends no event, writes no record and keeps no result in memory.
+The answer exists only in the response to the call that made it.
+
+**R111.** *A repeat acts again and never returns the earlier result.* No
+request member and no condition makes the reference return an earlier
+recovery answer. A repeated call reads the stored record and looks at the
+chains again, exactly as the first call did:
+
+1. *The earlier recovery transaction is already visible on its chain* as
+   the spend or the refund of the payment concerned. The repeat answers an
+   error (the legacy `error` string) saying that the payment was already
+   refunded or already spent. The error names the transaction hash and, in
+   most cases, the coin. No transaction is built.
+2. *The earlier transaction is not yet visible to the chain search*, for
+   example because it is unconfirmed and the coin's search does not find
+   it. The repeat goes on as the first call did, and builds and broadcasts a
+   recovery transaction again. Depending on the coin and its network, that
+   second broadcast may succeed, may duplicate the first, or may be rejected
+   by the chain. The answer follows from that: either the success shape of
+   R110, or an error carrying the coin's broadcast failure.
+3. *The guards that read the stored record* are evaluated from the record
+   alone. They are: the swap must be finished; a record that already holds
+   the run's own refund is refused; a record that already holds a confirmed
+   claim is refused. Because a recovery writes nothing to the record, a
+   refund made by an earlier *recovery* call never triggers these guards.
+
+**R112.** *Scope of the recovery method.* `recover_funds_of_swap` covers
+legacy maker and taker swaps only.
+
+- It reads only the legacy swap store. The uuid of a version-two swap
+  therefore answers the not-found error, the same as an unknown uuid.
+- Both coins of the swap must be enabled. Otherwise the call answers an
+  error that names the coin.
+- The reference has no manual recovery method for version-two swaps. Their
+  own state machines make their refunds, including after a restart.
+
+**R113.** *No guard against concurrent recoveries.* The reference neither
+serializes nor refuses two concurrent `recover_funds_of_swap` calls for the
+same legacy swap.
+
+- Each call reads the record and the chains on its own, and each may build
+  and broadcast its own recovery transaction.
+- There is no "in progress" answer and no error kind for "a recovery of
+  this swap is already running".
+- The second call gets whatever R111 item 1 or item 2 gives at the moment
+  it looks at the chain.
+
+The only exclusion is against the swap's own run. A swap that is not
+finished is refused, so a recovery never overlaps the run loop of the same
+swap.
+
+> **Relation to this chapter (informative).**
+>
+> - R107 item 1 agrees with R76: the recoverable flag is derived from the
+>   events and says nothing about the chain.
+> - The status note of 2026-11-26 in §51.6D is Reloaded-original. It extends
+>   `recover_funds_of_swap` to version-two swaps (the reference has no such
+>   extension, R112), and it runs the recovery of one version-two swap once
+>   at a time (the reference has no such guard, R113). Its statements that a
+>   repeated call after a refund is refused by the chain, and that a
+>   recovery records no event, agree with R110 and R111.
+> - The response members of `recover_funds_of_swap` in chapter 43's
+>   legacy-surface table agree with R110.
+> - Any of the following would be a Reloaded-original extension with no
+>   reference counterpart: a read-only recovery-status method, a repeat that
+>   returns an earlier answer, or a concurrency guard for legacy swaps.
+
+> **Upstream divergence (informative).** For a legacy swap, the two forms
+> of `my_swap_status` disagree. Only the legacy form adds `recoverable`,
+> `is_finished`, `is_success` and `my_info`, and only the legacy form blanks
+> secret material (R107). This is the reference's own design and goes beyond
+> any public specification.
+
+> **Code-quality finding (informative; trigger: apparent with little extra
+> effort, two paths read side by side).** For a legacy swap, the versioned
+> form of `my_swap_status` returns the stored record without the redaction
+> the legacy form applies. The response therefore carries the swap's secret
+> and, when present, its temporary per-swap messaging key pair. Proposed
+> remedy for Reloaded:
+>
+> - apply the same redaction on every surface that returns a legacy swap
+>   record (status, recent swaps, active swaps);
+> - test that no response of any surface carries those values.
+>
+> Whether Reloaded already does this was not checked in this pass.
+
 ## 51.7 Bound Message Contract
 
 **R41.** *Six message kinds, one envelope.* The legacy swap message
@@ -4123,3 +4328,37 @@ reference rows alike.
   Reloaded-original; it records the maintainer's decision of 2026-12-05,
   takes no reference input and no forbidden-class input, and changes no
   sentence of the chapter.
+- *Scoped addition (2026-12-06), KDF Spec Reader -- §51.6I (R106–R113,
+  one upstream-divergence note, one code-quality finding).* The
+  forbidden-class input was taken through the two-team procedure of
+  chapter 01 §1.4A, from the rows `v2.6.0-beta` and `v3.0.0-beta` of
+  chapter 02 §2.15A. No state outside the table was read.
+  - *Facts taken:* which RPC methods report or act on a swap's recovery;
+    the request and response members of the swap status method and of the
+    recovery method; how the recoverable flag is derived; which stored
+    events carry refund information; what a repeated recovery and two
+    concurrent recoveries answer; and which swap kinds the recovery
+    covers.
+  - *Names used:* public RPC methods, their request and response members,
+    and the serialized event tags of the swap record.
+  - *Not reproduced:* no private identifier, function body, helper
+    decomposition, log literal or error literal.
+  - *Authorship and edits:* the proposed remedy in the finding is the
+    author's own. No cleared sentence was edited.
+  - **KDF Dirty Gate: PASS on 2026-12-07, measure 0.03, no findings**
+    (chapter 01 R40), at the chapter 02 §2.15A rows `v2.6.0-beta` and
+    `v3.0.0-beta`, both of which are tabled. The section may be relayed. The
+    renumbering was re-gated on 2026-12-07 with the same result.
+  - *Dirty Gate clearance (chapter 01 T1, R40):* PASS, 2026-12-07, measure
+    0.03, no findings.
+    - *Extent:* swap recovery and swap-status reporting at the rows
+      `v2.6.0-beta` and `v3.0.0-beta`. The comparison covered nine files:
+      the legacy and versioned swap-status methods, the recovery method, how
+      the recoverable flag is derived, the stored legacy and version-two
+      event tags, the conditions under which a recovery is refused, the
+      checks that both coins are enabled, and which methods the dispatcher
+      exposes.
+    - *Method:* line-by-line reading against the compared state. Every
+      backticked name is a public RPC or serialized name. The section embeds
+      no code blocks.
+    - *Measure:* 0.03.
