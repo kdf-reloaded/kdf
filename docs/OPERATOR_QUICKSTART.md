@@ -355,7 +355,9 @@ after a restart and before the coins are activated.
   - `<dbdir>/` itself holds wallet files that do not belong to one identity.
 
 Back up the whole `dbdir` while the node is stopped. The seed phrase alone restores the funds, but not the record of
-running swaps: a swap that was in progress needs its files to claim or refund.
+running swaps: a swap that was in progress needs its files to claim or refund. The answers of `my_swap_status`,
+`my_recent_swaps` and `active_swaps` carry a swap's record with some fields blanked, so a copy taken from them does
+not replace the files under `SWAPS/MY`, and `import_swaps` skips such a copy.
 
 ## 9. Upgrade and downgrade
 

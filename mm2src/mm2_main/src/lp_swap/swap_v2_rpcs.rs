@@ -23,14 +23,16 @@
 //! - Error enum variant names (`NoSwapWithUuid`, `UnsupportedSwapType`,
 //!   `DbError`, `FromUuidSwapNotFound`, `InvalidTimeStampRange`, `Internal`)
 //!   surface in the `error_type` JSON field and must not change.
+//! - A legacy record (`MakerV1`, `TakerV1`) is answered redacted, on every handler (CRD ch.51 §51.6I (status note
+//!   of 2026-12-07)).
 
 use super::maker_swap::MakerSavedSwap;
 use super::maker_swap_v2::MakerSwapEvent;
 use super::my_swaps_storage::{MySwapsError, MySwapsOps, MySwapsStorage};
 use super::taker_swap::TakerSavedSwap;
 use super::taker_swap_v2::TakerSwapEvent;
-use super::{active_swaps, active_swaps_using_coin, MySwapsFilter, SavedSwap, SavedSwapError, SavedSwapIo,
-            LEGACY_SWAP_TYPE, MAKER_SWAP_V2_TYPE, TAKER_SWAP_V2_TYPE};
+use super::{active_swaps, active_swaps_using_coin, MySwapsFilter, SavedSwap, SavedSwapError, LEGACY_SWAP_TYPE,
+            MAKER_SWAP_V2_TYPE, TAKER_SWAP_V2_TYPE};
 use common::log::{error, warn};
 use common::mm_number::{BigDecimal, MmNumber, MmNumberMultiRepr};
 use common::{calc_total_pages, HttpStatusCode, PagingOptions};
@@ -396,10 +398,15 @@ impl From<SwapV2DbError> for FetchSwapErr {
 /// Dispatches to the right backing store based on the persisted
 /// `swap_type` discriminant, then projects the row into a
 /// [`SwapRpcData`] variant.
+///
+/// A legacy record is the redacted copy of [`SavedSwap::load_my_swap_secrets_hidden`] (CRD ch.51 §51.6I (status
+/// note of 2026-12-07); the set of fields is CRD ch.51 R50A item 3).
 async fn fetch_swap_data(ctx: &MmArc, uuid: Uuid, swap_type: u8) -> MmResult<Option<SwapRpcData>, FetchSwapErr> {
     match swap_type {
         LEGACY_SWAP_TYPE => {
-            let saved = SavedSwap::load_my_swap_from_db(ctx, uuid).await.mm_err(Into::into)?;
+            let saved = SavedSwap::load_my_swap_secrets_hidden(ctx, uuid)
+                .await
+                .mm_err(Into::into)?;
             Ok(saved.map(|swap| match swap {
                 SavedSwap::Maker(m) => SwapRpcData::MakerV1(m),
                 SavedSwap::Taker(t) => SwapRpcData::TakerV1(t),

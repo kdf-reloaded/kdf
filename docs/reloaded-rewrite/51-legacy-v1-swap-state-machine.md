@@ -2582,6 +2582,70 @@ swap.
 >
 > Whether Reloaded already does this was not checked in this pass.
 
+*Status note (2026-12-07, clean side; Reloaded-original; maintainer decisions
+of 2026-12-07). Reloaded returns a legacy swap record redacted wherever it
+leaves the node.* It changes no sentence above. It answers the last sentence
+of the finding: since PR #584 Reloaded applies the remedy the finding proposes,
+and three rules that follow from it.
+
+1. *The answers.* The RPC answers that return a legacy saved-swap record
+   return a copy of it in which exactly the fields of R50A item 3 are altered,
+   together with Reloaded's two per-swap HTLC private-key fields (the as-built
+   note of 2026-10-28 under R50A). The answers are `my_swap_status`,
+   `my_recent_swaps`, and `active_swaps` when `include_status` is set, each in
+   the legacy request form and in the versioned form, where the record is the
+   content of the `MakerV1` and `TakerV1` variants. An altered field keeps its
+   place and its type, as in the published report: a fixed-width field holds
+   its all-zero value and an emptied key field holds no value. The shapes of
+   R107 are kept. The derived members of the legacy form (`recoverable`,
+   `my_info`) are unchanged; neither is computed from an altered field. The
+   error texts of the events are not changed in these answers, so the last
+   sentence of the status note of 2026-11-28 under R50A still holds for the
+   names of nodes. The answers for version-two swaps
+   ([chapter 52](52-swap-v2-state-machine.md)) are built from named columns
+   that hold neither the swap's secret nor a peer-to-peer key, and are
+   unchanged.
+2. *The swap-status stream.* The start event of a legacy swap that the node
+   sends to the subscribers of its swap-status event stream is a copy with
+   the same fields altered: the streamer alters every message it takes from
+   its queue before it serializes it, so no sender can pass it by. Every
+   other event, and the form of the stream message, is unchanged. The set of
+   fields is written once per role and used for the record and for the
+   stream.
+3. *The saved record is not changed.* In both cases the copy is redacted
+   after it is loaded or made. The node's own saved record is not changed,
+   and the swap machines, the resumption of a swap after a restart and funds
+   recovery read the saved record.
+4. *A redacted copy is not imported.* A record copied from one of these
+   answers, or from a published report, is not a complete saved record.
+   `import_swaps` does not store such a record: its uuid is listed in
+   `skipped` with a fixed text, nothing is written, and the other records of
+   the call are imported as before. A redacted copy is recognized by the
+   all-zero public key of the other side in its start event (`taker` in a
+   maker's record, `maker` in a taker's record): a record that a swap wrote
+   holds there the key that signed the other side's order-matching message.
+   The maker's secret is not used for the rule, because a record made by
+   `recreate_swap_data` holds an all-zero secret and is meant to be
+   imported. A record without events, or whose first event is not the start
+   event, is treated as before.
+5. *An error text.* The error that a swap raises when it finds a saved
+   record of the other role under its uuid names the uuid and the two roles
+   only, not the record.
+
+No configuration switch selects the earlier behavior of items 1, 2 and 4.
+
+*Relation to the reference.* In the legacy form of `my_swap_status` the
+reference blanks the swap's secret material (R107 item 1); Reloaded's set is
+that of R50A item 3 with its own two fields. In the versioned form the
+reference returns the stored record of a legacy swap as it is (R107 item 2):
+there Reloaded differs on purpose, as a documented Reloaded-original
+divergence. This chapter records no reference behavior for `my_recent_swaps`,
+for `active_swaps`, for the event stream or for an import of a redacted copy;
+items 1, 2 and 4 are Reloaded's own rules for them.
+
+Tests: `swap_status_answer_tests.rs` (item 1) and `redacted_copy_tests.rs`
+(items 2 and 4) in `mm2src/mm2_main/src/lp_swap/`.
+
 ## 51.7 Bound Message Contract
 
 **R41.** *Six message kinds, one envelope.* The legacy swap message
@@ -4569,3 +4633,11 @@ reference rows alike.
       backticked name is a public RPC or serialized name. The section embeds
       no code blocks.
     - *Measure:* 0.03.
+- *Clean-side addition of 2026-12-07 (PR #584):* the status note of that
+  date at the end of §51.6I, on the redaction of a legacy record in the
+  answers about a node's own swaps (`my_swap_status`, `my_recent_swaps`,
+  `active_swaps`) and on the swap-status event stream, and on `import_swaps`
+  and a redacted copy. Reloaded-original; it records the maintainer's
+  decisions of 2026-12-07. Its two sentences on the reference point to R107,
+  which is cleared text; it takes no other reference input and no
+  forbidden-class input, and changes no sentence of the chapter.

@@ -58,7 +58,7 @@ pub(crate) enum Outcome {
     PaymentStageFailure,
 }
 
-const ROLES: [Role; 2] = [Role::Maker, Role::Taker];
+pub(super) const ROLES: [Role; 2] = [Role::Maker, Role::Taker];
 const OUTCOMES: [Outcome; 3] = [
     Outcome::Success,
     Outcome::NegotiationRefusal,
@@ -266,14 +266,14 @@ pub(crate) fn record(
 }
 
 /// A node: an in-memory SQLite store, a database directory, and a P2P command channel the test reads from.
-struct TestNode {
-    ctx: MmArc,
+pub(super) struct TestNode {
+    pub(super) ctx: MmArc,
     rx: mpsc::Receiver<AdexBehaviourCmd>,
     dir: std::path::PathBuf,
 }
 
 impl TestNode {
-    fn new() -> TestNode { TestNode::with_conf(json!({})) }
+    pub(super) fn new() -> TestNode { TestNode::with_conf(json!({})) }
 
     /// A node whose `MM2.json` sets the key `price_urls` to `price_urls`.
     fn with_price_urls(price_urls: Value) -> TestNode { TestNode::with_conf(json!({ "price_urls": price_urls })) }
@@ -302,7 +302,7 @@ impl TestNode {
     }
 
     /// The node's own persisted record, as the run loop leaves it before the terminal report.
-    fn store_own_record(&self, swap: &SavedSwap) { block_on(swap.save_to_db(&self.ctx)).unwrap(); }
+    pub(super) fn store_own_record(&self, swap: &SavedSwap) { block_on(swap.save_to_db(&self.ctx)).unwrap(); }
 
     /// Makes the terminal report exactly as [`broadcast_my_swap_status`] does (load and redact, store natively,
     /// publish); the live path's price fetch is replaced by the canned price-service response.
@@ -484,6 +484,36 @@ fn start_event_data(swap: &mut Value) -> &mut serde_json::Map<String, Value> {
     swap["events"][0]["event"]["data"].as_object_mut().unwrap()
 }
 
+/// The names of the start-event fields that the redaction blanks in a record of `role` (CRD ch.51 R50A item 3);
+/// `ephemeral` is whether the swap signed its peer-to-peer traffic with a per-swap key.
+pub(super) fn redaction_set(role: Role, ephemeral: bool) -> Vec<&'static str> {
+    let mut fields = match role {
+        Role::Maker => vec!["secret", "taker"],
+        Role::Taker => vec!["maker"],
+    };
+    if ephemeral {
+        fields.push("my_persistent_pub");
+    }
+    fields.extend(["maker_coin_htlc_privkey", "taker_coin_htlc_privkey", "p2p_privkey"]);
+    fields
+}
+
+/// The JSON of the redacted record: `stored` with exactly the fields of [`redaction_set`] set to their blank
+/// values, each field in its place.
+pub(super) fn with_redaction_set_blanked(stored: &Value, role: Role, ephemeral: bool) -> Value {
+    let mut expected = stored.clone();
+    let data = start_event_data(&mut expected);
+    for field in redaction_set(role, ephemeral) {
+        let blank = match field {
+            "secret" | "taker" | "maker" => json!(zero_32()),
+            "my_persistent_pub" => json!(zero_33()),
+            _ => Value::Null,
+        };
+        data.insert(field.into(), blank);
+    }
+    expected
+}
+
 /// T27: the redaction touches exactly the specified fields of the start event, nothing else.
 #[test]
 fn t27_redaction_set_is_exact() {
@@ -498,25 +528,7 @@ fn t27_redaction_set_is_exact() {
             let redacted_json = json::to_value(&redacted).unwrap();
 
             // The expected record: the stored one with exactly the specified fields changed.
-            let mut expected = stored_json.clone();
-            {
-                let data = start_event_data(&mut expected);
-                match role {
-                    Role::Maker => {
-                        data.insert("secret".into(), json!(zero_32()));
-                        data.insert("taker".into(), json!(zero_32()));
-                    },
-                    Role::Taker => {
-                        data.insert("maker".into(), json!(zero_32()));
-                    },
-                }
-                if ephemeral {
-                    data.insert("my_persistent_pub".into(), json!(zero_33()));
-                }
-                data.insert("maker_coin_htlc_privkey".into(), Value::Null);
-                data.insert("taker_coin_htlc_privkey".into(), Value::Null);
-                data.insert("p2p_privkey".into(), Value::Null);
-            }
+            let expected = with_redaction_set_blanked(&stored_json, role, ephemeral);
             assert_eq!(redacted_json, expected, "{:?} ephemeral={}", role, ephemeral);
 
             // The listed fields, one by one, in the published record.

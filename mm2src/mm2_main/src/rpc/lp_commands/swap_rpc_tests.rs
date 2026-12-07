@@ -335,6 +335,62 @@ fn import_swaps_answers_a_record_that_cannot_be_stored_in_skipped() {
     );
 }
 
+/// A record that is a redacted copy (the record as the RPC answers carry it) is not imported, on both surfaces: it is
+/// an entry of `skipped` with one fixed text, inside a success, and the other record of the call is imported (CRD
+/// ch.51 §51.6I (status note of 2026-12-07)). The requests run through the whole server path.
+#[test]
+fn import_swaps_skips_a_redacted_copy_on_both_surfaces() {
+    let node = SwapNode::new();
+    let ctx = &node.ctx;
+    let text = "the record is a redacted copy; only a complete swap record can be imported";
+    let redacted_json = |uuid: Uuid, role: Role| {
+        let mut swap = record(uuid, role, "RIN", "KMD", Outcome::Success, false);
+        swap.hide_secrets();
+        json::to_value(swap).unwrap()
+    };
+    let (legacy_complete, legacy_copy) = (Uuid::new_v4(), Uuid::new_v4());
+    let (versioned_complete, versioned_copy) = (Uuid::new_v4(), Uuid::new_v4());
+
+    let mut skipped = json::Map::new();
+    skipped.insert(legacy_copy.to_string(), json!(text));
+    same(
+        &legacy_success(
+            ctx,
+            "import_swaps",
+            json!({ "swaps": [record_json(legacy_complete, Role::Maker), redacted_json(legacy_copy, Role::Maker)] }),
+        ),
+        &json::to_string(&json!({ "result": { "imported": [legacy_complete], "skipped": skipped } })).unwrap(),
+        "the legacy body",
+    );
+
+    let result = versioned_result(
+        versioned(
+            ctx,
+            "import_swaps",
+            Some(json!({
+                "swaps": [redacted_json(versioned_copy, Role::Taker), record_json(versioned_complete, Role::Taker)]
+            })),
+            215,
+        ),
+        215,
+    );
+    let mut skipped = json::Map::new();
+    skipped.insert(versioned_copy.to_string(), json!(text));
+    same(
+        &result,
+        &json!({ "imported": [versioned_complete], "skipped": skipped }),
+        "the versioned result",
+    );
+
+    // Only the two complete records are in the swap index.
+    let listed: Json = json::from_str(&legacy_success(ctx, "all_swaps_uuids_by_filter", json!({}))).unwrap();
+    same(
+        &sorted_uuids(&listed["result"]),
+        &sorted(&[legacy_complete, versioned_complete]),
+        "the listing after the two imports",
+    );
+}
+
 /// A request without a list of swaps is refused: the legacy handler reads the `swaps` member of the body with the
 /// text of the decoder, the versioned dispatcher answers `InvalidRequest` (string, 400) before the core runs.
 #[test]
