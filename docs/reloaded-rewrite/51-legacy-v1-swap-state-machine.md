@@ -2230,6 +2230,153 @@ lines are unchanged.
 > confirmation read is shared by the legacy and the v2 swap path. No
 > sentence of R100 is changed.
 
+## 51.6H Bound Recovery Record and Recovery Status
+
+> **Scope and provenance (2026-12-06).** Reloaded-original, clean side;
+> maintainer decisions of 2026-12-06. Until this section the outcome of a
+> `recover_funds_of_swap` call existed only in the answer of that call: R76
+> and the status note of 2026-11-26 in §51.6D keep it out of the saved swap.
+> A caller that lost the answer, or a node that was restarted, could learn
+> the outcome only from the chain or the log. This section adds a local
+> record of the recovery attempts and a method that reads it. It changes no
+> sentence of R75 to R84 and no answer of `recover_funds_of_swap`, except
+> for the second of two concurrent calls on a legacy swap (R104). Nothing of
+> it is sent to a peer. The reference has no counterpart of the record, of
+> the method or of the guard (§51.6I: R106, R110, R113); the shapes that
+> §51.6I asks an extension to keep (R107, R110) are kept.
+
+**R101.** *Each recovery attempt is recorded.* A call of
+`recover_funds_of_swap` that finds the saved record of the swap, legacy or
+version two, is one attempt. When the attempt ends, and before the call
+answers, the node writes one entry to the recovery record of the swap. An
+entry holds:
+
+1. `started_at` and `ended_at`, in milliseconds since the epoch;
+2. `stage`: the last recovery stage the attempt entered (chapter 39
+   R39.5.5), as one of `resolve_htlc_key`, `check_payment_sent`,
+   `search_spend`, `spend_other_payment`, `check_refund_gate`,
+   `refund_my_payment`. The member is absent when the attempt ended before
+   its first stage, and for a swap of version two;
+3. `broadcast`, one of:
+   - `none`: the attempt ended without entering a stage that sends
+     (`spend_other_payment`, `refund_my_payment`); for a swap of version
+     two, with an answer that builds no transaction (items 4 and 5 of the
+     status note of 2026-11-26 in §51.6D). The attempt built and sent
+     nothing;
+   - `accepted`: the send returned its transaction, so a node accepted the
+     broadcast;
+   - `unknown`: a stage that sends was entered and the attempt ended with an
+     error or at the total bound of R39.5.5; for a swap of version two, the
+     send of a refund or of a claim ended with an error. A transaction may
+     have reached the network;
+4. `action` and `coin`, whenever `broadcast` is not `none`: the action in
+   the spelling of the call's answer (`RefundedMyPayment`,
+   `SpentOtherPayment`) and the ticker of the coin the transaction is on;
+5. `tx_hash` and `tx_hex`: with `accepted` always; with `unknown` when the
+   error kept the built transaction, and absent otherwise;
+6. `error`: the text the call answered, absent when the call succeeded;
+7. `repeats`: how many attempts the entry stands for (R102 item 3), at
+   least 1.
+
+An entry holds no private key. When an entry is written, or merged under
+R102 item 3, the node logs one line at `info`:
+"Swap <uuid>: recovery attempt recorded: broadcast <state>", followed by
+", <action> on <coin>" when the entry has an action and by
+", transaction <hash>" when it has a transaction.
+
+**R102.** *The record is kept apart from the saved swap and survives a
+restart.*
+
+1. The recovery record is not an event of the swap and no part of the saved
+   swap: R76 and the status note of 2026-11-26 in §51.6D stay as they are,
+   and the bytes of the saved swap are not changed by an attempt.
+2. There is one record per swap, in a store of the node that holds nothing
+   else. In a native build it is the file `<uuid>.json` in the directory
+   `SWAPS/RECOVERY/` of the node's database directory, written through a
+   temporary file whose extension is not `json` and forced to stable
+   storage before the call answers. In a browser build it is a database of
+   its own; the swap database and its version are not changed.
+3. When a new entry has no transaction and has the same `stage`,
+   `broadcast` and `error` as the last entry of the record, and that entry
+   has no transaction either, the node does not add it: it sets the last
+   entry's `ended_at` to the new one and adds one to its `repeats`.
+4. A record holds at most 50 entries. When a 51st would be added, the oldest
+   entry without a transaction is removed; when every entry holds a
+   transaction, the oldest entry.
+5. When the record cannot be written, the node logs one error line with the
+   swap's uuid and the reason, and the answer of the call is what it would
+   have been (maintainer decision of 2026-12-06).
+6. The node does not delete a record. A record that exists and cannot be
+   read is left as it is: each further attempt for that swap answers as it
+   would have, logs the error line of item 5 and writes nothing, and the
+   method of R105 answers an error for that swap.
+
+**R103.** *An attempt runs to its end.* Once an attempt has begun it runs to
+its end, within the total bound of R39.5.5, and writes its entry whether or
+not the caller still waits for the answer.
+
+**R104.** *One attempt per swap at a time.* The rule of the status note of
+2026-11-26 in §51.6D, that a second call for the same swap while one is
+running gets an error answer at once, holds for a legacy swap as well, with
+the same text. The refused call builds nothing, is not an attempt and writes
+no entry. The guard lives in memory.
+
+**R105.** *The recovery status.* The method `my_swap_recovery_status` takes the
+member `uuid` and answers from the saved swap and the recovery record only.
+It asks no node, needs no coin to be activated, builds and sends nothing and
+writes nothing. It exists in the versioned form and in the legacy form, like
+`coins_needed_for_kick_start`. Its result holds:
+
+1. `uuid`;
+2. `role`: `maker` or `taker`; `version`: `legacy` or `v2`;
+3. `finished`: whether the swap has ended;
+4. `recoverable`: for a legacy swap the flag that `my_swap_status` gives,
+   which is derived from the events and is no statement about the chain
+   (R76); for a swap of version two, whether its saved events have one of
+   the recoverable endings of the status note of 2026-11-26 in §51.6D;
+5. `refund_not_before`, for a legacy swap only: the lock time of the node's
+   own payment plus 3,700 seconds (R18, R31), in seconds since the epoch.
+   Before that time `recover_funds_of_swap` refuses a refund by the clock;
+   after it the chain can still ask for more time (chapter 39 R39.5.13);
+6. `recorded_by_swap`: the claim and the refund that the saved events of the
+   swap hold, each with `action`, `coin`, `tx_hash`, `tx_hex` and `source`
+   (`swap` for the node's own run, `watcher` for an event that names a
+   watcher's transaction); an empty list when the events hold none. The
+   saved events of a swap of version two hold the bytes of a transaction
+   and not its hash, and the method reaches no coin that could compute it:
+   for such a swap `tx_hash` is absent and `tx_hex` is given;
+7. `recovery_running`: whether an attempt for this swap is running now
+   (R104);
+8. `attempts`: the entries of the recovery record, oldest first; an empty
+   list when there is none.
+
+A uuid without a saved swap is answered with an error. In the legacy form
+the text is the one `recover_funds_of_swap` answers for it.
+
+> **Compatibility.** The record and the method are local to the node. The
+> reference neither reads the directory of R102 nor is asked anything new;
+> what it does in this area is recorded in §51.6I.
+
+> **As built (2026-12-07).** In `mm2src/mm2_main/src/lp_swap/`:
+> `recovery_record.rs` holds the entry, the merge and cap rules and the two
+> stores (native: `write_json_durable` to `SWAPS/RECOVERY/<uuid>.json`;
+> browser: the database `swap_recovery`); `recovery_status.rs` holds the
+> method; the stage tracker of `recovery_bound.rs` also keeps the last stage
+> and the send that was begun, and the five legacy sends of
+> `recover_funds_tracked` (maker: claim, refund; taker: two claims, refund)
+> hand it the transaction a failed send kept. `recover_funds_of_swap` in
+> `swap_rpc.rs` takes the guard and writes the entry. R103 needed no change:
+> a native build runs the call on a task that does not end with the caller's
+> connection, and a browser build handles its calls one at a time, so the
+> guard of R104 never refuses there. Known limits: a failed refund send of a
+> version-two swap keeps no transaction, so its entry is `unknown` without
+> one; in a browser build the recovery of a version-two swap is not
+> available, as before, while the status method answers for it; the `error`
+> of an entry is the answered text as it is. Run on 2026-12-07:
+> `cargo test -p mm2_main --lib` passed 1,539 tests; the 12 tests that start
+> a node process did not run, because the node of this local build refuses
+> the netid they use.
+
 ## 51.6I Reference Behavior of Swap Recovery: Status Report, Repeated Recovery, Concurrent Recovery
 
 > **Status (2026-12-06; KDF Spec Reader).** This section is a reference
@@ -3765,6 +3912,59 @@ time `L`:
 
 *(T36–T38 added 2026-11-22 with §51.6E; gate status as §51.6E states.)*
 
+**T39.** *The recovery record (R101, R102).* With stub coins and a legacy
+swap, for the maker and for the taker:
+
+1. a call refused by the clock ("Too early to refund") writes an entry with
+   `broadcast` `none`, the stage the attempt was in, the answered text as
+   `error`, and no `action`, `coin`, `tx_hash` or `tx_hex`;
+2. a call that ends before its first stage (a coin of the swap is not
+   activated) writes an entry without `stage`, with `broadcast` `none`;
+3. a refund whose send returns the transaction writes `accepted` with
+   `RefundedMyPayment`, the coin, the hash and the hex, and no `error`; a
+   claim likewise with `SpentOtherPayment`;
+4. a send that ends with an error that kept the transaction writes
+   `unknown` with the action, the coin, the hash, the hex and the text; a
+   send that ends with an error without a transaction writes `unknown` with
+   the action, the coin and the text, and no hash or hex;
+5. the total bound reached in a stage that sends writes `unknown`; reached
+   in any other stage it writes `none`;
+6. three equal refusals in a row leave one entry with `repeats` 3, the
+   `started_at` of the first and the `ended_at` of the third; a different
+   refusal after them adds a second entry;
+7. with 50 entries of which the oldest holds a transaction and the second
+   holds none, one more entry removes the second;
+8. a store opened anew on the same directory answers the same entries;
+9. with a store that cannot be written the call answers exactly as with one
+   that can, and one error line names the uuid;
+10. the bytes of the saved swap are the same before and after each of these
+    calls.
+11. each of these calls logs the line of R101 once, with the state, the
+    action, the coin and the hash of its entry.
+
+For a swap of version two: an answer of items 4 and 5 of the status note of
+2026-11-26 in §51.6D writes `none` without `stage`; a refund that was
+broadcast writes `accepted`.
+
+**T40.** *An attempt runs to its end, one at a time (R103, R104).* For a
+legacy swap: a call whose caller stops waiting while the attempt is in a
+stage still writes its entry; a second call while the first runs is answered
+at once with the text of the version-two guard, enters no stage and writes
+no entry; after the first has ended a further call runs.
+
+**T41.** *The recovery status (R105).* With no coin activated: the result
+for a legacy maker swap and a legacy taker swap holds every member of R105,
+with `refund_not_before` equal to the own payment's lock time plus 3,700;
+`recorded_by_swap` names the refund or the claim of the saved events with
+its source; `attempts` gives the entries of T39 in order;
+`recovery_running` is true while an attempt runs and false after it. For a
+swap of version two the result has no `refund_not_before`, and an entry of
+`recorded_by_swap` has `tx_hex` and no `tx_hash`. A uuid without a
+saved swap is an error in both forms of the method. No call of the method
+changes a file of the saved swap or of the record.
+
+*(T39–T41 added 2026-12-06 with §51.6H, Reloaded-original.)*
+
 ## 51.13 Deferred Work
 
 **D1.** *Migration of the legacy machines onto the chapter-14 runtime.*
@@ -4328,6 +4528,13 @@ reference rows alike.
   Reloaded-original; it records the maintainer's decision of 2026-12-05,
   takes no reference input and no forbidden-class input, and changes no
   sentence of the chapter.
+- *Clean-side addition of 2026-12-07:* §51.6H (R101 to R105) and T39 to
+  T41, the recovery record and the recovery status. Reloaded-original; it
+  records the maintainer's decisions of 2026-12-06 and changes no sentence
+  of the chapter. It was written before §51.6I reached the clean side; its
+  pointers to §51.6I are to cleared text, and it takes no other reference
+  input and no forbidden-class input. The guard of the status note of
+  2026-11-26 in §51.6D is extended to legacy swaps by R104.
 - *Scoped addition (2026-12-06), KDF Spec Reader -- §51.6I (R106–R113,
   one upstream-divergence note, one code-quality finding).* The
   forbidden-class input was taken through the two-team procedure of

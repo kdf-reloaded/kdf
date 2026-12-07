@@ -446,6 +446,15 @@ added.*
 > the swap architecture decisions; `stats_swap_status` and `get_trade_fee`
 > stay legacy-only for good. With this the extension of the plan is complete:
 > 40 methods. Per-method shapes and error tables: §43.1R (dated amendment).
+>
+> *Addition of 2026-12-07 (Reloaded-original; not part of the plan above):*
+> `my_swap_recovery_status` is routed on both surfaces. Its request, its result
+> and its meaning are bound by chapter 51 §51.6H (R105). On the versioned
+> surface a uuid without a saved swap is the error type `NoSwapWithUuid`
+> (400) and a saved swap or record that cannot be read is `InternalError`
+> (500). The legacy form reads `uuid` inside `params`, as
+> `recover_funds_of_swap` does (R43.1B.2), and answers the legacy `error`
+> string, for a uuid without a saved swap with the text of that method.
 
 **D43.1A.2** *Implement the reference's legacy-to-versioned fallback
 (R43.1A.1)?* Options: (i) parity — a legacy request for an unknown legacy
@@ -3072,3 +3081,7 @@ shall be wound down as part of shutdown rather than abandoned.
   `OrderNotMatchableMissingCapability` of the table under R43.1R.4.* The
   typed form of the refusal of chapter 59 R59.4C.6. No forbidden-class input;
   it needs no Dirty Gate pass.
+- *Reloaded-original addition (2026-12-07) -- the paragraph on
+  `my_swap_recovery_status` after the phases of the versioned-surface plan.*
+  The method is bound by chapter 51 §51.6H. No forbidden-class input; it
+  needs no Dirty Gate pass.

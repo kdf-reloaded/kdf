@@ -13,7 +13,8 @@ use crate::mm2::lp_ordermatch::{best_orders_rpc, buy, cancel_all_orders_rpc, can
                                 set_price, update_maker_order_rpc};
 use crate::mm2::lp_swap::{active_swaps_rpc, all_swaps_uuids_by_filter, ban_pubkey_rpc, coins_needed_for_kick_start,
                           import_swaps, list_banned_pubkeys_rpc, max_taker_vol, my_recent_swaps_rpc, my_swap_status,
-                          recover_funds_of_swap, stats_swap_status, unban_pubkeys_rpc};
+                          recover_funds_of_swap, stats_swap_status, swap_recovery_status, unban_pubkeys_rpc,
+                          SWAP_RECOVERY_STATUS_METHOD};
 use crate::mm2::rpc::legacy_adapter::{legacy_bare, legacy_result};
 use crate::mm2::rpc::rate_limiter::{process_rate_limit, RateLimitContext};
 use coins::{get_enabled_coins, get_trade_fee, my_tx_history, show_priv_key};
@@ -119,6 +120,7 @@ pub fn dispatcher(req: Json, ctx: MmArc) -> DispatcherRes {
         "setprice" => hyres(set_price(ctx, req)),
         "stats_swap_status" => hyres(stats_swap_status(ctx, req)),
         "stop" => hyres(stop(ctx)),
+        SWAP_RECOVERY_STATUS_METHOD => hyres(swap_recovery_status(ctx, req)),
         "trade_preimage" => hyres(into_legacy::trade_preimage(ctx, req)),
         "unban_pubkeys" => hyres(unban_pubkeys_rpc(ctx, req)),
         "update_maker_order" => hyres(update_maker_order_rpc(ctx, req)),
@@ -295,6 +297,29 @@ mod spawn_highload_future_tests {
         let handler: HyRes = Box::new(futures01::future::err("computed error".to_owned()));
         let error = common::block_on(spawn_highload_future(move || handler).compat()).unwrap_err();
         assert_eq!(error, "computed error");
+    }
+
+    /// CRD ch.51 R103, T40: once started, the handler runs to its end on the blocking pool when whoever waits for the
+    /// answer stops waiting. `recover_funds_of_swap` writes its record entry inside the handler, so the entry is
+    /// written as well.
+    #[test]
+    fn test_spawn_highload_future_runs_the_handler_to_its_end_when_the_caller_stops_waiting() {
+        let (release_tx, release_rx) = futures::channel::oneshot::channel::<()>();
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let handler = async move {
+            started_tx.send(()).map_err(|e| e.to_string())?;
+            release_rx.await.map_err(|e| e.to_string())?;
+            done_tx.send(()).map_err(|e| e.to_string())?;
+            Response::builder().body(Vec::new()).map_err(|e| e.to_string())
+        };
+        let mut answer = Box::pin(spawn_highload_future(move || hyres(handler)).compat());
+        let first_poll_pending = common::block_on(async { answer.as_mut().now_or_never().is_none() });
+        assert!(first_poll_pending);
+        started_rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+        drop(answer);
+        release_tx.send(()).unwrap();
+        done_rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
     }
 
     #[test]

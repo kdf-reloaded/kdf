@@ -562,3 +562,63 @@ fn legacy_shaped_body_with_an_mmrpc_key_answers_invalid_request_for_both_methods
         assert_eq!(body["id"], 3, "{method}: id");
     }
 }
+
+// ----- `my_swap_recovery_status` -----
+
+/// CRD ch.51 R105, T41: the method on both surfaces, under the one name it has. A saved legacy swap gives the result
+/// with every member; a uuid without a saved swap is the typed refusal `NoSwapWithUuid` (HTTP 400) on the versioned
+/// surface and, on the legacy surface, the text that `recover_funds_of_swap` answers for it.
+#[test]
+fn my_swap_recovery_status_answers_on_both_surfaces() {
+    use crate::mm2::lp_swap::{SavedSwapIo, SWAP_RECOVERY_STATUS_METHOD};
+    // The method's name, as the maintainer chose it; both surfaces route it through this one constant.
+    assert_eq!(SWAP_RECOVERY_STATUS_METHOD, "my_swap_recovery_status");
+    let node = SwapNode::new();
+    let ctx = &node.ctx;
+    let uuid = Uuid::new_v4();
+    block_on(record(uuid, Role::Maker, "RIN", "KMD", Outcome::Success, false).save_to_db(ctx)).unwrap();
+
+    let result = versioned_result(
+        versioned(ctx, SWAP_RECOVERY_STATUS_METHOD, Some(json!({ "uuid": uuid })), 3),
+        3,
+    );
+    let mut members: Vec<&str> = result
+        .as_object()
+        .expect("an object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    members.sort();
+    assert_eq!(members, vec![
+        "attempts",
+        "finished",
+        "recorded_by_swap",
+        "recoverable",
+        "recovery_running",
+        "refund_not_before",
+        "role",
+        "uuid",
+        "version"
+    ]);
+    assert_eq!(result["uuid"], json!(uuid));
+    assert_eq!(result["attempts"], json!([]));
+
+    let unknown = Uuid::new_v4();
+    let answer = versioned(ctx, SWAP_RECOVERY_STATUS_METHOD, Some(json!({ "uuid": unknown })), 4);
+    assert_typed_refusal(&answer, 400, "NoSwapWithUuid", Some("string"), 4);
+
+    let text = legacy_refusal(
+        ctx,
+        SWAP_RECOVERY_STATUS_METHOD,
+        json!({ "params": { "uuid": unknown } }),
+        "recovery_status",
+    );
+    assert_eq!(text, "swap data is not found");
+    let recover_text = legacy_refusal(
+        ctx,
+        "recover_funds_of_swap",
+        json!({ "params": { "uuid": unknown } }),
+        "swap_rpc",
+    );
+    assert_eq!(recover_text, text);
+}

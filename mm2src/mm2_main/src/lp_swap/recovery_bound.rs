@@ -4,8 +4,8 @@
 //! share one tracker: a stage is entered (and logged) just before the coin call it names, and when the bound
 //! is reached the tracker says which stage was waiting, on which coin and payment.
 
-use super::RecoveredSwap;
-use coins::MmCoinEnum;
+use super::{RecoveredSwap, RecoveredSwapAction};
+use coins::{MmCoinEnum, TransactionEnum};
 use common::custom_futures::FutureTimerExt;
 use common::log::info;
 use parking_lot::Mutex;
@@ -16,8 +16,9 @@ use std::time::Duration;
 /// `recover_funds_of_swap` returns within this long, for every coin (R39.5.5).
 pub(crate) const RECOVER_FUNDS_TOTAL_BOUND: Duration = Duration::from_secs(600);
 
-/// The stages of a recovery.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// The stages of a recovery. The serialized names are those of the recovery record (CRD ch.51 R101 item 2).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum RecoveryStage {
     ResolveHtlcKey,
     CheckPaymentSent,
@@ -43,6 +44,23 @@ impl RecoveryStage {
     fn may_have_broadcast(self) -> bool {
         matches!(self, RecoveryStage::SpendOtherPayment | RecoveryStage::RefundMyPayment)
     }
+
+    /// The action of the call's answer that a stage which sends would give.
+    fn send_action(self) -> Option<RecoveredSwapAction> {
+        match self {
+            RecoveryStage::SpendOtherPayment => Some(RecoveredSwapAction::SpentOtherPayment),
+            RecoveryStage::RefundMyPayment => Some(RecoveredSwapAction::RefundedMyPayment),
+            _ => None,
+        }
+    }
+}
+
+/// A send that a recovery began: the action, the coin, and the built transaction when the send's error kept it.
+#[derive(Clone)]
+pub(crate) struct SendAttempt {
+    pub(crate) action: RecoveredSwapAction,
+    pub(crate) coin: String,
+    pub(crate) kept_tx: Option<TransactionEnum>,
 }
 
 /// The parameters of the HTLC a detection stage looks at, in the order the coin's detection builds the
@@ -63,10 +81,12 @@ struct CurrentStage {
     detection: Option<HtlcDetectionParams>,
 }
 
-/// The stage a recovery is in. Shared by the maker and the taker `recover_funds`.
+/// The stage a recovery is in. Shared by the maker and the taker `recover_funds`. It also carries what the recovery
+/// record needs when the attempt ends (CRD ch.51 R101): the last stage, and the send that was begun.
 #[derive(Default)]
 pub(crate) struct RecoveryStages {
     current: Mutex<Option<CurrentStage>>,
+    send: Mutex<Option<SendAttempt>>,
 }
 
 impl RecoveryStages {
@@ -92,6 +112,13 @@ impl RecoveryStages {
             coin.ticker(),
             payment
         );
+        if let Some(action) = stage.send_action() {
+            *self.send.lock() = Some(SendAttempt {
+                action,
+                coin: coin.ticker().to_owned(),
+                kept_tx: None,
+            });
+        }
         *self.current.lock() = Some(CurrentStage {
             stage,
             coin: coin.clone(),
@@ -99,6 +126,22 @@ impl RecoveryStages {
             detection,
         });
     }
+
+    /// Records that the send of `action` on `coin` ended with an error, with the built transaction when the error
+    /// kept it. A recovery of version two, which enters no stage, says so here as well.
+    pub(crate) fn send_failed(&self, action: RecoveredSwapAction, coin: &str, kept_tx: Option<TransactionEnum>) {
+        *self.send.lock() = Some(SendAttempt {
+            action,
+            coin: coin.to_owned(),
+            kept_tx,
+        });
+    }
+
+    /// The last stage entered, `None` before the first.
+    pub(crate) fn last_stage(&self) -> Option<RecoveryStage> { self.current.lock().as_ref().map(|c| c.stage) }
+
+    /// The send that was begun, `None` when the attempt entered no stage that sends.
+    pub(crate) fn send_attempt(&self) -> Option<SendAttempt> { self.send.lock().clone() }
 
     /// The error returned when `bound` was reached: the stage, the coin and the payment; what a shielded
     /// coin's detection read last; and, for a spend or a refund, that the transaction may have been sent.
@@ -134,14 +177,17 @@ impl RecoveryStages {
     }
 }
 
-/// Runs `work` with a stage tracker, and returns the error of [`RecoveryStages::deadline_error`] when it
+/// Runs `work` with the stage tracker `stages`, and returns the error of [`RecoveryStages::deadline_error`] when it
 /// has not finished within `bound`. The work in flight is dropped. Works on native and wasm.
-pub(crate) async fn recover_within<F, Fut>(bound: Duration, work: F) -> Result<RecoveredSwap, String>
+pub(crate) async fn recover_within<F, Fut>(
+    bound: Duration,
+    stages: Arc<RecoveryStages>,
+    work: F,
+) -> Result<RecoveredSwap, String>
 where
     F: FnOnce(Arc<RecoveryStages>) -> Fut,
     Fut: Future<Output = Result<RecoveredSwap, String>>,
 {
-    let stages = Arc::new(RecoveryStages::default());
     match Box::pin(work(stages.clone())).timeout(bound).await {
         Ok(result) => result,
         Err(_) => Err(stages.deadline_error(bound)),

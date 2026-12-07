@@ -340,7 +340,9 @@ Cancelling an order works at any time, also while new orders are refused.
 Keep the node running until its swaps have finished: a swap needs the node for its claim or refund.
 `my_recent_swaps` lists the swaps and `my_swap_status` shows one. A swap whose chain reads stay undetermined ends
 as refund failed after a bounded wait, with a text that names the fix; after fixing the server list, run
-`recover_funds_of_swap` for it.
+`recover_funds_of_swap` for it. `my_swap_recovery_status` shows, for one swap, what earlier recovery calls did:
+whether a transaction was sent, which one, or why not. It reads the node's own files only, so it also answers
+after a restart and before the coins are activated.
 
 ## 8. Logs and data
 

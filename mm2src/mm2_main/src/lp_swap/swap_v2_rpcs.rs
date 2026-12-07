@@ -160,6 +160,18 @@ pub(crate) struct MySwapForRpc<T> {
     taker_coin_usd_price: String,
 }
 
+impl<T> MySwapForRpc<T> {
+    /// The finished flag of the stored record, as `my_swap_status` answers it.
+    pub(super) fn is_finished(&self) -> bool { self.is_finished }
+
+    pub(super) fn events(&self) -> &[T] { &self.events }
+
+    /// The node's own coin: the maker coin for a maker swap, the taker coin for a taker swap.
+    pub(super) fn my_coin(&self) -> &str { &self.my_coin }
+
+    pub(super) fn other_coin(&self) -> &str { &self.other_coin }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 impl<T: DeserializeOwned> MySwapForRpc<T> {
     /// Decodes one row of the joined `my_swaps` × `my_swaps_v2` view.

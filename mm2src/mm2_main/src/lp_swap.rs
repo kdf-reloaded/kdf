@@ -108,6 +108,11 @@ pub(crate) use dex_fee::{compute_dex_fee_v2_with_taker_pubkey_from_coin, dex_fee
 #[path = "lp_swap/my_swaps_storage.rs"] mod my_swaps_storage;
 #[path = "lp_swap/pubkey_banning.rs"] mod pubkey_banning;
 #[path = "lp_swap/recovery_bound.rs"] mod recovery_bound;
+#[path = "lp_swap/recovery_record.rs"] mod recovery_record;
+#[path = "lp_swap/recovery_status.rs"] mod recovery_status;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "lp_swap/recovery_status_tests.rs"]
+mod recovery_status_tests;
 #[path = "lp_swap/recreate_swap_data.rs"] mod recreate_swap_data;
 #[path = "lp_swap/refund_retry.rs"] mod refund_retry;
 #[path = "lp_swap/resumed_payment.rs"] mod resumed_payment;
@@ -151,6 +156,7 @@ use my_swaps_storage::{MySwapsOps, MySwapsStorage};
 use pubkey_banning::BannedPubkey;
 pub use pubkey_banning::{ban_pubkey_core, ban_pubkey_rpc, is_pubkey_banned, list_banned_pubkeys_core,
                          list_banned_pubkeys_rpc, unban_pubkeys_core, unban_pubkeys_rpc};
+pub use recovery_status::{swap_recovery_status, swap_recovery_status_core, SWAP_RECOVERY_STATUS_METHOD};
 pub use recreate_swap_data::recreate_swap_data;
 #[allow(unused_imports)]
 pub use saved_swap::{SavedSwap, SavedSwapError, SavedSwapIo, SavedSwapResult};
@@ -252,7 +258,7 @@ const _SWAP_DEFAULT_MAX_CONFIRMS: u32 = 6;
 /// MM2 checks that swap payment is confirmed every WAIT_CONFIRM_INTERVAL seconds
 const WAIT_CONFIRM_INTERVAL: u64 = 15;
 
-#[derive(Debug, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 pub enum RecoveredSwapAction {
     RefundedMyPayment,
     SpentOtherPayment,
@@ -388,6 +394,9 @@ struct SwapsContext {
     pub taker_swap_watchers: PaMutex<WatcherEntryMap>,
     #[cfg(target_arch = "wasm32")]
     swap_db: ConstructibleDb<SwapDb>,
+    /// The database of the recovery records (CRD ch.51 R102 item 2), apart from the swap database.
+    #[cfg(target_arch = "wasm32")]
+    recovery_record_db: ConstructibleDb<recovery_record::RecoveryRecordDb>,
 }
 
 impl SwapsContext {
@@ -419,6 +428,8 @@ impl SwapsContext {
                 taker_swap_watchers: PaMutex::new(HashMap::new()),
                 #[cfg(target_arch = "wasm32")]
                 swap_db: ConstructibleDb::new(ctx),
+                #[cfg(target_arch = "wasm32")]
+                recovery_record_db: ConstructibleDb::new(ctx),
             })
         })))
     }
@@ -479,6 +490,12 @@ impl SwapsContext {
 
     #[cfg(target_arch = "wasm32")]
     pub async fn swap_db(&self) -> InitDbResult<SwapDbLocked<'_>> { Ok(self.swap_db.get_or_initialize().await?) }
+
+    /// Opens the database of the recovery records the way [`SwapsContext::swap_db`] opens the swap database.
+    #[cfg(target_arch = "wasm32")]
+    async fn recovery_record_db(&self) -> InitDbResult<DbLocked<'_, recovery_record::RecoveryRecordDb>> {
+        Ok(self.recovery_record_db.get_or_initialize().await?)
+    }
 }
 
 /// How much of a trade fee that is not itself skimmed from a payment the payer

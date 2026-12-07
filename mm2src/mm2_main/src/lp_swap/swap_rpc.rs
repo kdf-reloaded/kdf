@@ -787,12 +787,22 @@ pub async fn coins_needed_for_kick_start(ctx: MmArc) -> Result<Response<Vec<u8>>
     )
 }
 
+/// `recover_funds_of_swap`. One recovery of a swap runs at a time (CRD ch.51 R104), and each attempt writes one entry
+/// to the swap's recovery record before it answers (R101, R102).
 pub async fn recover_funds_of_swap(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>, String> {
+    use super::recovery_record::recorded_attempt;
+    use super::swap_v2_common::RecoveryInFlight;
+
     let uuid: Uuid = try_s!(json::from_value(req["params"]["uuid"].clone()));
     // A swap of version two is recovered from its own record (CRD ch.51 §51.6D, status note of 2026-11-24).
     if let Ok(Some(swap_type)) = super::swap_v2_rpcs::get_swap_type(&ctx, &uuid).await {
         if swap_type == super::MAKER_SWAP_V2_TYPE || swap_type == super::TAKER_SWAP_V2_TYPE {
-            let recover_data = super::swap_v2_common::recover_funds_of_swap_v2(&ctx, uuid, swap_type).await?;
+            let _in_flight = RecoveryInFlight::enter(uuid)?;
+            let recover_data = recorded_attempt(&ctx, uuid, |trace| {
+                let ctx = ctx.clone();
+                async move { super::swap_v2_common::recover_funds_of_swap_v2(&ctx, uuid, swap_type, &trace).await }
+            })
+            .await?;
             let res = try_s!(json::to_vec(&recovered_swap_response(&recover_data)));
             return Ok(try_s!(Response::builder().body(res)));
         }
@@ -803,7 +813,13 @@ pub async fn recover_funds_of_swap(ctx: MmArc, req: Json) -> Result<Response<Vec
         Err(e) => return ERR!("{}", e),
     };
 
-    let recover_data = try_s!(swap.recover_funds(ctx).await);
+    let _in_flight = RecoveryInFlight::enter(uuid)?;
+    // The entry holds the text the call answers, so the error is given its `file:line] ` token before it is recorded.
+    let recover_data = recorded_attempt(&ctx, uuid, |trace| {
+        let ctx = ctx.clone();
+        async move { swap.recover_funds_traced(ctx, trace).await.map_err(|e| ERRL!("{}", e)) }
+    })
+    .await?;
     let res = try_s!(json::to_vec(&recovered_swap_response(&recover_data)));
     Ok(try_s!(Response::builder().body(res)))
 }

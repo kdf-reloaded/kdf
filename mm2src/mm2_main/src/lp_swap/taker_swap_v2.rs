@@ -2922,6 +2922,7 @@ pub(super) async fn recover_taker_swap_v2<M, T>(
     storage: TakerSwapStorage,
     maker_coin: M,
     taker_coin: T,
+    trace: &super::RecoveryStages,
 ) -> Result<super::RecoveredSwap, String>
 where
     M: MmCoin + MakerCoinSwapOpsV2,
@@ -2971,7 +2972,10 @@ where
                     recovery_unanswered_text(&ticker, read.read_kind(), &e, "taker funding")
                 )
             },
-            FundingRefundAttempt::RefundFailed(reason) => return ERR!("{}", reason),
+            FundingRefundAttempt::RefundFailed(reason) => {
+                note_failed_refund_send(trace, &reason, &ticker);
+                return ERR!("{}", reason);
+            },
         },
     };
     match payment_state.refund_attempt(&sm, claim_inputs.as_ref()).await {
@@ -2985,6 +2989,7 @@ where
                 &payment_state.negotiation_data,
                 &inputs.maker_payment,
                 &taker_payment_spend,
+                Some(trace),
             )
             .await;
             match claim {
@@ -3019,7 +3024,22 @@ where
         TakerRefundAttempt::HistoryLacksInputs => {
             ERR!("{}", history_lacks_inputs_reason(CappedRead::TakerRefundLook, &ticker))
         },
-        TakerRefundAttempt::RefundFailed(reason) => ERR!("{}", reason),
+        TakerRefundAttempt::RefundFailed(reason) => {
+            note_failed_refund_send(trace, &reason, &ticker);
+            ERR!("{}", reason)
+        },
+    }
+}
+
+/// Notes in `trace` a refund whose send failed (CRD ch.51 R101 item 3): the abort reasons of the two refund sends. A
+/// refund that failed before its send (`InternalError`) built nothing. The answer keeps only the text of the send's
+/// error, not the transaction.
+fn note_failed_refund_send(trace: &super::RecoveryStages, reason: &AbortReason, ticker: &str) {
+    if matches!(
+        reason,
+        AbortReason::TakerPaymentRefundFailed(_) | AbortReason::TakerFundingRefundFailed(_)
+    ) {
+        trace.send_failed(super::RecoveredSwapAction::RefundedMyPayment, ticker, None);
     }
 }
 
@@ -3051,17 +3071,19 @@ async fn send_claim_of_maker_payment_again<M: MmCoin + MakerCoinSwapOpsV2, T: Mm
             _ => None,
         })
         .ok_or(HISTORY_LACKS_INPUTS)?;
-    let claim = claim_maker_payment(sm, negotiation_data, &maker_payment, &taker_payment_spend).await?;
+    let claim = claim_maker_payment(sm, negotiation_data, &maker_payment, &taker_payment_spend, None).await?;
     Ok(claim.tx_hex().into())
 }
 
 /// Claims the maker payment with the secret of the maker's spend of the taker payment, taken only when its hash
-/// matches (CRD ch.52 R32). Errors are for the debug log or the recovery's answer.
+/// matches (CRD ch.52 R32). Errors are for the debug log or the recovery's answer. A recovery passes its `trace`, which
+/// notes a send that ended with an error (CRD ch.51 R101).
 async fn claim_maker_payment<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2>(
     sm: &TakerSwapStateMachine<M, T>,
     negotiation_data: &StoredTakerNegotiationData,
     maker_payment: &BytesJson,
     taker_payment_spend: &BytesJson,
+    trace: Option<&super::RecoveryStages>,
 ) -> Result<M::Tx, String> {
     let spend_tx = sm
         .taker_coin
@@ -3091,10 +3113,16 @@ async fn claim_maker_payment<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCo
         swap_unique_data: &unique_data,
         amount: sm.maker_volume.to_decimal(),
     };
-    sm.maker_coin
-        .spend_maker_payment_v2(spend_args)
-        .await
-        .map_err(|e| format!("{:?}", e))
+    sm.maker_coin.spend_maker_payment_v2(spend_args).await.map_err(|e| {
+        if let Some(trace) = trace {
+            trace.send_failed(
+                super::RecoveredSwapAction::SpentOtherPayment,
+                sm.maker_coin.ticker(),
+                e.get_tx(),
+            );
+        }
+        format!("{:?}", e)
+    })
 }
 
 /// The values the taker's refund step reads from the swap's saved events, because the event of

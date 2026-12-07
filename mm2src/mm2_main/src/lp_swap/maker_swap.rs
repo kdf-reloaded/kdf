@@ -1838,10 +1838,23 @@ impl MakerSwap {
 
     /// [`MakerSwap::recover_funds`] with the total bound given, so a test can shorten it.
     pub(crate) async fn recover_funds_within(&self, bound: std::time::Duration) -> Result<RecoveredSwap, String> {
-        // CRD ch.51 §51.6G R100 item 9: a recovery that ends on an undetermined read says how to fix it.
-        recover_within(bound, |stages| async move { self.recover_funds_tracked(&stages).await })
+        self.recover_funds_traced(bound, Arc::new(RecoveryStages::default()))
             .await
-            .map_err(with_fix_hint)
+    }
+
+    /// [`MakerSwap::recover_funds_within`] with the stage tracker given, which holds afterwards what the recovery
+    /// record needs (CRD ch.51 R101).
+    pub(crate) async fn recover_funds_traced(
+        &self,
+        bound: std::time::Duration,
+        stages: Arc<RecoveryStages>,
+    ) -> Result<RecoveredSwap, String> {
+        // CRD ch.51 §51.6G R100 item 9: a recovery that ends on an undetermined read says how to fix it.
+        recover_within(bound, stages, |stages| async move {
+            self.recover_funds_tracked(&stages).await
+        })
+        .await
+        .map_err(with_fix_hint)
     }
 
     async fn recover_funds_tracked(&self, stages: &RecoveryStages) -> Result<RecoveredSwap, String> {
@@ -1958,7 +1971,14 @@ impl MakerSwap {
                 )
                 .compat()
                 .await
-                .map_err(|e| ERRL!("{:?}", e))
+                .map_err(|e| {
+                    stages.send_failed(
+                        RecoveredSwapAction::SpentOtherPayment,
+                        selfi.taker_coin.ticker(),
+                        e.get_tx(),
+                    );
+                    ERRL!("{:?}", e)
+                })
         }
 
         if self.finished_at.load(Ordering::Relaxed) == 0 {
@@ -2243,6 +2263,11 @@ impl MakerSwap {
                                 &self.node_key_pair,
                             );
                         }
+                        stages.send_failed(
+                            RecoveredSwapAction::RefundedMyPayment,
+                            self.maker_coin.ticker(),
+                            err.get_tx(),
+                        );
 
                         return ERR!("{}", err.get_plain_text_format());
                     },
@@ -3242,6 +3267,8 @@ pub async fn calc_max_maker_vol(
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod maker_swap_tests {
     use super::*;
+    use crate::mm2::lp_swap::recovery_record::{load_attempts, logged_lines_naming, recorded_attempt,
+                                               RecoveryBroadcast, RecoveryEntry};
     use crate::mm2::lp_swap::SWAP_WIRE_PUBKEY_LEN;
     use coins::eth::{addr_from_str, signed_eth_tx_from_bytes, SignedEthTx};
     use coins::{HtlcPaymentCheck, MarketCoinOps, MmCoin, SwapOps, TestCoin};
@@ -4523,6 +4550,312 @@ mod maker_swap_tests {
             coin: "ticker".to_string(),
             transaction: eth_tx_for_test().into(),
         });
+    }
+
+    /// A context whose database directory is a new temporary one, for the recovery record of a test.
+    fn record_ctx() -> (MmArc, std::path::PathBuf) {
+        let dbdir = std::env::temp_dir().join(format!("kdf-recovery-record-{}", Uuid::new_v4()));
+        let ctx = MmCtxBuilder::default()
+            .with_conf(json!({ "dbdir": dbdir.to_string_lossy() }))
+            .into_mm_arc();
+        (ctx, dbdir)
+    }
+
+    /// One recorded attempt of `maker_swap`'s recovery within `bound` (CRD ch.51 R101): the answer, the entries of the
+    /// record afterwards, and the uuid the record and its log lines are kept under.
+    fn recorded_maker_attempt(
+        maker_swap: &MakerSwap,
+        record_ctx: &MmArc,
+        bound: std::time::Duration,
+    ) -> (Result<RecoveredSwap, String>, Vec<RecoveryEntry>, Uuid) {
+        let uuid = Uuid::new_v4();
+        let answer = block_on(recorded_attempt(record_ctx, uuid, |stages| {
+            maker_swap.recover_funds_traced(bound, stages)
+        }));
+        let entries = block_on(load_attempts(record_ctx, &uuid)).unwrap();
+        (answer, entries, uuid)
+    }
+
+    /// T39 item 11: the attempt logged the line of R101 once, and no other line of the record.
+    fn assert_logged_once(uuid: &Uuid, entry: &RecoveryEntry) {
+        assert_eq!(logged_lines_naming(uuid), vec![entry.recorded_line(uuid)]);
+    }
+
+    /// The swap's own payment is sent and unspent; its refund is next.
+    fn maker_swap_before_its_refund() -> MakerSwap {
+        let (maker_swap, _, _) = maker_swap_with_saved_htlc_key();
+        TestCoin::search_for_swap_tx_spend_my
+            .mock_safe(|_, _, _, _, _, _, _, _| MockResult::Return(Box::pin(futures::future::ready(Ok(None)))));
+        maker_swap
+    }
+
+    /// CRD ch.51 T39 items 1 and 11, maker: a refusal by the clock is `none`, with the stage the attempt was in and the
+    /// answered text.
+    #[test]
+    fn test_recovery_record_maker_refusal_by_the_clock_is_none_with_its_stage() {
+        let maker_swap = maker_swap_before_its_refund();
+        maker_swap.w().data.maker_payment_lock = now_ms() / 1000;
+        let (record_ctx, dbdir) = record_ctx();
+        let (answer, entries, uuid) = recorded_maker_attempt(&maker_swap, &record_ctx, RECOVER_FUNDS_TOTAL_BOUND);
+        let text = answer.unwrap_err();
+        assert!(text.contains("Too early to refund"), "{text}");
+        assert_eq!(entries.len(), 1);
+        let entry = &entries[0];
+        assert_eq!(entry.stage, Some(RecoveryStage::SearchSpend));
+        assert_eq!(entry.broadcast, RecoveryBroadcast::None);
+        assert_eq!(entry.error.as_deref(), Some(text.as_str()));
+        assert!(entry.action.is_none() && entry.coin.is_none() && entry.tx_hash.is_none() && entry.tx_hex.is_none());
+        assert_eq!(entry.repeats, 1);
+        assert!(entry.started_at <= entry.ended_at);
+        assert_logged_once(&uuid, entry);
+        std::fs::remove_dir_all(dbdir).ok();
+    }
+
+    /// CRD ch.51 T39 items 3 and 11, maker: a refund whose send returns the transaction is `accepted`.
+    #[test]
+    fn test_recovery_record_maker_refund_returned_is_accepted() {
+        let maker_swap = maker_swap_before_its_refund();
+        TestCoin::send_maker_refunds_payment.mock_safe(|_, _, _, _, _, _, _| {
+            MockResult::Return(Box::new(futures01::future::ok(eth_tx_for_test().into())))
+        });
+        let (record_ctx, dbdir) = record_ctx();
+        let (answer, entries, uuid) = recorded_maker_attempt(&maker_swap, &record_ctx, RECOVER_FUNDS_TOTAL_BOUND);
+        assert!(answer.is_ok());
+        let tx: TransactionEnum = eth_tx_for_test().into();
+        assert_eq!(entries.len(), 1);
+        let entry = &entries[0];
+        assert_eq!(entry.stage, Some(RecoveryStage::RefundMyPayment));
+        assert_eq!(entry.broadcast, RecoveryBroadcast::Accepted);
+        assert_eq!(entry.action, Some(RecoveredSwapAction::RefundedMyPayment));
+        assert_eq!(entry.coin.as_deref(), Some("ticker"));
+        assert_eq!(entry.tx_hash, Some(tx.tx_hash()));
+        assert_eq!(entry.tx_hex, Some(BytesJson::from(tx.tx_hex())));
+        assert!(entry.error.is_none());
+        assert_logged_once(&uuid, entry);
+        std::fs::remove_dir_all(dbdir).ok();
+    }
+
+    /// CRD ch.51 T39 item 4, maker: a refund send that ends with an error keeping the transaction is `unknown` with the
+    /// transaction; one that ends with an error without it is `unknown` without a hash or hex. The publish of a kept
+    /// transaction on the helper topic stays.
+    #[test]
+    fn test_recovery_record_maker_refund_error_is_unknown_with_the_kept_transaction() {
+        let maker_swap = maker_swap_before_its_refund();
+        let (tx_sender, _p2p_commands) = futures::channel::mpsc::channel(8);
+        crate::mm2::lp_network::P2PContext::new(tx_sender).store_to_mm_arc(&maker_swap.ctx);
+        TestCoin::send_maker_refunds_payment.mock_safe(|_, _, _, _, _, _, _| {
+            MockResult::Return(Box::new(futures01::future::err(TransactionErr::TxRecoverable(
+                eth_tx_for_test().into(),
+                "the node did not answer".to_string(),
+            ))))
+        });
+        let (record_ctx, dbdir) = record_ctx();
+        let (answer, entries, uuid) = recorded_maker_attempt(&maker_swap, &record_ctx, RECOVER_FUNDS_TOTAL_BOUND);
+        let text = answer.unwrap_err();
+        let tx: TransactionEnum = eth_tx_for_test().into();
+        let entry = &entries[0];
+        assert_eq!(entry.broadcast, RecoveryBroadcast::Unknown);
+        assert_eq!(entry.stage, Some(RecoveryStage::RefundMyPayment));
+        assert_eq!(entry.action, Some(RecoveredSwapAction::RefundedMyPayment));
+        assert_eq!(entry.coin.as_deref(), Some("ticker"));
+        assert_eq!(entry.tx_hash, Some(tx.tx_hash()));
+        assert_eq!(entry.tx_hex, Some(BytesJson::from(tx.tx_hex())));
+        assert_eq!(entry.error.as_deref(), Some(text.as_str()));
+        assert_logged_once(&uuid, entry);
+
+        TestCoin::send_maker_refunds_payment.mock_safe(|_, _, _, _, _, _, _| {
+            MockResult::Return(Box::new(futures01::future::err(TransactionErr::Plain(
+                "the node refused".to_string(),
+            ))))
+        });
+        let (answer, entries, _) = recorded_maker_attempt(&maker_swap, &record_ctx, RECOVER_FUNDS_TOTAL_BOUND);
+        let text = answer.unwrap_err();
+        let entry = &entries[0];
+        assert_eq!(entry.broadcast, RecoveryBroadcast::Unknown);
+        assert_eq!(entry.action, Some(RecoveredSwapAction::RefundedMyPayment));
+        assert_eq!(entry.coin.as_deref(), Some("ticker"));
+        assert!(entry.tx_hash.is_none() && entry.tx_hex.is_none());
+        assert_eq!(entry.error.as_deref(), Some(text.as_str()));
+        std::fs::remove_dir_all(dbdir).ok();
+    }
+
+    /// The swap's own payment is spent and the taker payment is not; the claim of the taker payment is next.
+    fn maker_swap_before_its_claim() -> MakerSwap {
+        let (maker_swap, _, _) = maker_swap_with_saved_htlc_key();
+        let taker_payment: TransactionEnum = eth_tx_for_test().into();
+        maker_swap.w().taker_payment = Some(TransactionIdentifier {
+            tx_hex: BytesJson::from(taker_payment.tx_hex()),
+            tx_hash: taker_payment.tx_hash(),
+        });
+        TestCoin::search_for_swap_tx_spend_my.mock_safe(|_, _, _, _, _, _, _, _| {
+            MockResult::Return(Box::pin(futures::future::ready(Ok(Some(FoundSwapTxSpend::Spent(
+                eth_tx_for_test().into(),
+            ))))))
+        });
+        TestCoin::search_for_swap_tx_spend_other
+            .mock_safe(|_, _, _, _, _, _, _, _| MockResult::Return(Box::pin(futures::future::ready(Ok(None)))));
+        maker_swap
+    }
+
+    /// CRD ch.51 T39 items 3, 4 and 11, maker claim: a claim whose send returns the transaction is `accepted` with
+    /// `SpentOtherPayment` on the taker coin; one whose send ends with an error that kept the transaction is `unknown`
+    /// with it.
+    #[test]
+    fn test_recovery_record_maker_claim_is_accepted_or_unknown_with_the_kept_transaction() {
+        let maker_swap = maker_swap_before_its_claim();
+        TestCoin::send_maker_spends_taker_payment.mock_safe(|_, _, _, _, _, _, _| {
+            MockResult::Return(Box::new(futures01::future::ok(eth_tx_for_test().into())))
+        });
+        let (record_ctx, dbdir) = record_ctx();
+        let (answer, entries, uuid) = recorded_maker_attempt(&maker_swap, &record_ctx, RECOVER_FUNDS_TOTAL_BOUND);
+        assert_eq!(answer.map(|r| r.action), Ok(RecoveredSwapAction::SpentOtherPayment));
+        let tx: TransactionEnum = eth_tx_for_test().into();
+        assert_eq!(entries.len(), 1);
+        let entry = &entries[0];
+        assert_eq!(entry.stage, Some(RecoveryStage::SpendOtherPayment));
+        assert_eq!(entry.broadcast, RecoveryBroadcast::Accepted);
+        assert_eq!(entry.action, Some(RecoveredSwapAction::SpentOtherPayment));
+        assert_eq!(entry.coin.as_deref(), Some("ticker"));
+        assert_eq!(entry.tx_hash, Some(tx.tx_hash()));
+        assert_eq!(entry.tx_hex, Some(BytesJson::from(tx.tx_hex())));
+        assert!(entry.error.is_none());
+        assert_logged_once(&uuid, entry);
+
+        TestCoin::send_maker_spends_taker_payment.mock_safe(|_, _, _, _, _, _, _| {
+            MockResult::Return(Box::new(futures01::future::err(TransactionErr::TxRecoverable(
+                eth_tx_for_test().into(),
+                "the node did not answer".to_string(),
+            ))))
+        });
+        let (answer, entries, uuid) = recorded_maker_attempt(&maker_swap, &record_ctx, RECOVER_FUNDS_TOTAL_BOUND);
+        let text = answer.unwrap_err();
+        assert_eq!(entries.len(), 1);
+        let entry = &entries[0];
+        assert_eq!(entry.stage, Some(RecoveryStage::SpendOtherPayment));
+        assert_eq!(entry.broadcast, RecoveryBroadcast::Unknown);
+        assert_eq!(entry.action, Some(RecoveredSwapAction::SpentOtherPayment));
+        assert_eq!(entry.coin.as_deref(), Some("ticker"));
+        assert_eq!(entry.tx_hash, Some(tx.tx_hash()));
+        assert_eq!(entry.tx_hex, Some(BytesJson::from(tx.tx_hex())));
+        assert_eq!(entry.error.as_deref(), Some(text.as_str()));
+        assert_logged_once(&uuid, entry);
+        std::fs::remove_dir_all(dbdir).ok();
+    }
+
+    /// CRD ch.51 T40, first sentence: the recorded attempt is spawned, it waits in the refund stage, the caller's side
+    /// is dropped, and the stage is then released: the attempt runs to its end and writes its entry. The attempt is
+    /// spawned on a pool of this thread, because the stub coin's mocks hold on this thread only.
+    #[test]
+    fn test_recovery_record_maker_attempt_whose_caller_stops_waiting_writes_its_entry() {
+        use futures::task::LocalSpawnExt;
+        static RELEASE: std::sync::Mutex<Option<futures::channel::oneshot::Receiver<()>>> = std::sync::Mutex::new(None);
+        let maker_swap = Arc::new(maker_swap_before_its_refund());
+        let (release_tx, release_rx) = futures::channel::oneshot::channel();
+        *RELEASE.lock().unwrap() = Some(release_rx);
+        TestCoin::send_maker_refunds_payment.mock_safe(|_, _, _, _, _, _, _| {
+            let release = RELEASE.lock().unwrap().take();
+            MockResult::Return(Box::new(futures::TryFutureExt::compat(Box::pin(async move {
+                if let Some(release) = release {
+                    let _ = release.await;
+                }
+                Ok::<TransactionEnum, TransactionErr>(eth_tx_for_test().into())
+            }))))
+        });
+        let (record_ctx, dbdir) = record_ctx();
+        let uuid = Uuid::new_v4();
+        let (answer_tx, answer_rx) = futures::channel::oneshot::channel();
+
+        block_on(async {
+            let mut pool = futures::executor::LocalPool::new();
+            let (ctx, swap) = (record_ctx.clone(), maker_swap.clone());
+            pool.spawner()
+                .spawn_local(async move {
+                    let answer = recorded_attempt(&ctx, uuid, move |stages| async move {
+                        swap.recover_funds_traced(RECOVER_FUNDS_TOTAL_BOUND, stages).await
+                    })
+                    .await;
+                    let _ = answer_tx.send(answer);
+                })
+                .unwrap();
+            pool.run_until_stalled();
+            assert!(
+                RELEASE.lock().unwrap().is_none(),
+                "the attempt reached the send of the refund"
+            );
+            assert!(
+                block_on_entries(&record_ctx, &uuid).is_empty(),
+                "the attempt waits in its stage"
+            );
+
+            drop(answer_rx);
+            release_tx.send(()).unwrap();
+            pool.run();
+        });
+
+        let entries = block_on_entries(&record_ctx, &uuid);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].stage, Some(RecoveryStage::RefundMyPayment));
+        assert_eq!(entries[0].broadcast, RecoveryBroadcast::Accepted);
+        assert_eq!(entries[0].action, Some(RecoveredSwapAction::RefundedMyPayment));
+        std::fs::remove_dir_all(dbdir).ok();
+    }
+
+    /// The entries of the record of `uuid`, read without an executor of its own.
+    fn block_on_entries(record_ctx: &MmArc, uuid: &Uuid) -> Vec<RecoveryEntry> {
+        futures::executor::block_on(load_attempts(record_ctx, uuid)).unwrap()
+    }
+
+    /// CRD ch.51 T39 item 5, maker: the total bound reached in the refund stage is `unknown`; reached in the search
+    /// stage it is `none`.
+    #[test]
+    fn test_recovery_record_maker_bound_reached_in_a_sending_stage_is_unknown() {
+        let maker_swap = maker_swap_before_its_refund();
+        TestCoin::send_maker_refunds_payment
+            .mock_safe(|_, _, _, _, _, _, _| MockResult::Return(Box::new(futures01::future::empty())));
+        let (record_ctx, dbdir) = record_ctx();
+        let bound = std::time::Duration::from_millis(20);
+        let (answer, entries, _) = recorded_maker_attempt(&maker_swap, &record_ctx, bound);
+        let entry = &entries[0];
+        assert_eq!(entry.stage, Some(RecoveryStage::RefundMyPayment));
+        assert_eq!(entry.broadcast, RecoveryBroadcast::Unknown);
+        assert_eq!(entry.action, Some(RecoveredSwapAction::RefundedMyPayment));
+        assert_eq!(entry.error, answer.err());
+
+        let (maker_swap, _, _) = maker_swap_with_saved_htlc_key();
+        TestCoin::search_for_swap_tx_spend_my
+            .mock_safe(|_, _, _, _, _, _, _, _| MockResult::Return(Box::pin(futures::future::pending())));
+        let (_, entries, _) = recorded_maker_attempt(&maker_swap, &record_ctx, bound);
+        let entry = &entries[0];
+        assert_eq!(entry.stage, Some(RecoveryStage::SearchSpend));
+        assert_eq!(entry.broadcast, RecoveryBroadcast::None);
+        assert!(entry.action.is_none() && entry.coin.is_none());
+        std::fs::remove_dir_all(dbdir).ok();
+    }
+
+    /// CRD ch.51 T39 item 9, maker: with a store that cannot be written the answer is the same, and one error line
+    /// names the uuid.
+    #[test]
+    fn test_recovery_record_maker_unwritable_store_changes_no_answer() {
+        let maker_swap = maker_swap_before_its_refund();
+        maker_swap.w().data.maker_payment_lock = now_ms() / 1000;
+        let (writable_ctx, writable_dir) = record_ctx();
+        let (expected, _, _) = recorded_maker_attempt(&maker_swap, &writable_ctx, RECOVER_FUNDS_TOTAL_BOUND);
+
+        let (broken_ctx, broken_dir) = record_ctx();
+        // The record's directory is a file, so the store cannot be written.
+        let swaps_dir = broken_ctx.dbdir().join("SWAPS");
+        std::fs::create_dir_all(&swaps_dir).unwrap();
+        std::fs::write(swaps_dir.join("RECOVERY"), b"not a directory").unwrap();
+        let uuid = Uuid::new_v4();
+        let answer = block_on(recorded_attempt(&broken_ctx, uuid, |stages| {
+            maker_swap.recover_funds_traced(RECOVER_FUNDS_TOTAL_BOUND, stages)
+        }));
+        assert_eq!(answer, expected);
+        let lines = logged_lines_naming(&uuid);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with(&format!("Swap {uuid}: the recovery attempt could not be recorded: ")));
+        std::fs::remove_dir_all(writable_dir).ok();
+        std::fs::remove_dir_all(broken_dir).ok();
     }
 
     #[test]

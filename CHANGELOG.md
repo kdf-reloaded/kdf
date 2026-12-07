@@ -9,6 +9,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 <!-- How to add an entry: put it under the matching ### group and #### area (add the area heading if it is missing), as a bold one-sentence summary in plain words, then the detail, ending with "Detail: PR #N; CRD ch.X RY". A change that an older version can no longer read or undo, or that needs a step from the user before or after upgrading, also gets an emphasized plain-words item under "### Breaking changes and upgrade notes" at the top of the section. -->
 <!-- The same PR updates every affected document: the CRD chapter, the plan body and its "Plans touched" row, RELOADED_VS_GLEEC.md, docs/GLEEC_COMPATIBILITY.md and "Known limitations" below; a plan's Status line is left to the maintainer. -->
 
+### Added
+
+#### Swaps
+
+- **A recovery of a swap is recorded, and a new method shows the record.** Each call of `recover_funds_of_swap`
+  now leaves an entry in a record that the node keeps for the swap: when the call ran, the stage it ended in,
+  whether a transaction was sent, the action, the coin and the transaction when there is one, and the error text.
+  The member `broadcast` is `none` when nothing was built or sent, `accepted` when a node took the transaction,
+  and `unknown` when a send ended with an error or ran into the time limit of the call, so that the transaction
+  may still have reached the network. The record survives a restart. The new method `my_swap_recovery_status` takes
+  the `uuid` of a swap and answers from the saved swap and that record: whether the swap has ended, the
+  `recoverable` flag, for a legacy swap the earliest time at which a refund is not refused by the clock, the
+  claim or refund that the swap itself recorded, whether a recovery is running now, and the recorded attempts.
+  It asks no server, sends nothing and works before any coin is activated. A program that lost the answer of a
+  recovery call, or was restarted, can read what happened before it calls the recovery again. The record is one
+  file per swap in `SWAPS/RECOVERY/` of the database directory; the saved swap is not changed, and nothing is
+  sent to other nodes. Equal refusals in a row are kept as one entry with a counter, and a record holds at most
+  50 entries. Detail: CRD ch.51 §51.6H.
+
+### Changed
+
+#### Swaps
+
+- **Only one recovery of a swap runs at a time.** A second `recover_funds_of_swap` call for the same swap while
+  one is still running is answered at once with "A recovery of this swap is already running; wait for its
+  answer". This was already so for swaps of version two; it now holds for legacy swaps as well, where a second
+  call used to run beside the first. A program that sends the call twice in parallel needs to wait for the first
+  answer, or ask `my_swap_recovery_status`. Detail: CRD ch.51 R104.
+
 ## [0.5.1-beta.1] — 2026-12-06
 
 ### Security

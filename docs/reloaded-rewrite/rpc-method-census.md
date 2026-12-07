@@ -433,6 +433,7 @@ asserted here.
 | Reloaded method string | Legacy surface | V2 surface | Note |
 | --- | --- | --- | --- |
 | `peer_connection_healthcheck` | routed | routed (listed above) | on both surfaces in Reloaded |
+| `my_swap_recovery_status` | routed (since 2026-12-07) | routed | Reloaded-original, chapter 51 §51.6H; reads the saved swap and the recovery record only |
 | `sim_panic` | routed only with the test-only Cargo feature `sim-panic-rpc` (since 2026-11-10; absent from shipped builds) | not routed | test helper that panics the process; not a client method |
 
 Reloaded's legacy table therefore routes 54 distinct strings with that feature, 53 without it. Twelve of them are also
@@ -440,6 +441,10 @@ routed on V2 in Reloaded: the census's nine, `peer_connection_healthcheck`, and
 `max_taker_vol` and `min_trading_vol`, which Reloaded's V2 dispatcher routes and the
 reference V2 table above does not list. The totals and the 232 / 223 reconciliation
 below are unchanged, because they count the reference.
+
+*Addition of 2026-12-07.* The row `my_swap_recovery_status` adds one string to
+Reloaded's legacy table and one to its V2 table. The counts of the paragraph
+above are those of 2026-11-10 and are not recounted here.
 
 ## Distinct method-string totals per surface
 
