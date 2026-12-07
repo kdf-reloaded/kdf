@@ -2585,7 +2585,7 @@ swap.
 *Status note (2026-12-07, clean side; Reloaded-original; maintainer decisions
 of 2026-12-07). Reloaded returns a legacy swap record redacted wherever it
 leaves the node.* It changes no sentence above. It answers the last sentence
-of the finding: since PR #N Reloaded applies the remedy the finding proposes,
+of the finding: since PR #584 Reloaded applies the remedy the finding proposes,
 and three rules that follow from it.
 
 1. *The answers.* The RPC answers that return a legacy saved-swap record
@@ -4633,7 +4633,7 @@ reference rows alike.
       backticked name is a public RPC or serialized name. The section embeds
       no code blocks.
     - *Measure:* 0.03.
-- *Clean-side addition of 2026-12-07 (PR #N):* the status note of that
+- *Clean-side addition of 2026-12-07 (PR #584):* the status note of that
   date at the end of §51.6I, on the redaction of a legacy record in the
   answers about a node's own swaps (`my_swap_status`, `my_recent_swaps`,
   `active_swaps`) and on the swap-status event stream, and on `import_swaps`
