@@ -2716,12 +2716,14 @@ transaction). Outside a recovery attempt the two paths behave as before.
    refused as R114 item 2 says, and `error` holds the answered text.
    `refused` is no statement that the transaction is not on the chain: a
    server also refuses a transaction that it already has.
-4. When the fee retry of R38.6.6o builds a second transaction in the same
-   attempt, the first one, which a server refused for its fee, moves into
-   the member `refused_before` of the entry: a list whose items hold
-   `tx_hash`, `tx_hex` and `error`. The entry then carries the second
-   transaction and is written again as item 1 says, before the second
-   broadcast. The member is absent when no transaction was replaced.
+4. When a covered path builds a second transaction in the same attempt,
+   the first one moves into the member `refused_before` of the entry: a
+   list whose items hold `tx_hash`, `tx_hex` and `error`, the text of the
+   outcome of its broadcast. Today the only such case is the fee retry of
+   R38.6.6o, which builds again after a server refused the first
+   transaction for its fee. The entry then carries the second transaction
+   and is written again as item 1 says, before the second broadcast. The
+   member is absent when no transaction was replaced.
 5. An entry that still reads `sending` while no attempt runs
    (`recovery_running` false) was left by a node that stopped, or that
    could not write, before the end of the attempt. The node does not change
@@ -2912,6 +2914,13 @@ Writes to the record of one swap do not overlap, whoever makes them.
 >   transaction after a refused second broadcast;
 > - the end line of R116 item 6 is also logged for a preview that was not
 >   run because an attempt was running;
+> - when the total bound of R39.5.5 ends an attempt while the write of
+>   R115 item 1 is still under way, that write can land after the entry of
+>   the end of the attempt, and the record then keeps `sending` for that
+>   attempt, which R115 item 5 reads as `unknown`;
+> - the repeated recovery takes a recorded transaction by its action and
+>   its coin. A swap has one payment per side, so a record holds no
+>   transaction of the same action and coin for another payment;
 > - a record with the values `sending`, `refused` or `found` is not read by
 >   a build that has §51.6H without this section. No such build is
 >   released: both are first released together.
