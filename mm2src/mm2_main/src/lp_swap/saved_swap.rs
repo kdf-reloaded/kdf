@@ -110,6 +110,11 @@ impl SavedSwap {
             Ok(None) => return ERR!("Coin {} is not activated", taker_ticker),
             Err(e) => return ERR!("Error {} on {} coin find attempt", e, taker_ticker),
         };
+        // CRD ch.51 R117 item 2: a record that cannot be read, or a recorded transaction on a coin that is not
+        // covered, refuses the repeated recovery before its first stage.
+        if let Some(refusal) = stages.use_recorded_tx_refusal(&[&maker_coin, &taker_coin]) {
+            return ERR!("{}", refusal);
+        }
         match self {
             SavedSwap::Maker(saved) => {
                 let (maker_swap, _) = try_s!(MakerSwap::load_from_saved(ctx, maker_coin, taker_coin, saved));

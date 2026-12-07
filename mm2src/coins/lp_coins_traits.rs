@@ -226,6 +226,20 @@ pub trait SwapOps {
     /// rules) can reproduce, and keeps asking.
     fn htlc_key_is_random_per_swap(&self) -> bool { false }
 
+    /// Whether this coin's legacy claim and refund are sent by a send path that hands each built transaction and the
+    /// outcome of its broadcast to a recovery attempt ([`crate::broadcast_watch`], CRD ch.51 R114). The default is
+    /// `false`; the common UTXO path and the shielded coin's HTLC spend answer `true`.
+    fn legacy_htlc_spend_is_covered(&self) -> bool { false }
+
+    /// Broadcasts the recorded bytes `tx_hex` of a legacy claim or refund again, builds nothing, and tells the outcome
+    /// (CRD ch.51 R117 item 4). Asked of a covered coin only ([`SwapOps::legacy_htlc_spend_is_covered`]); the default
+    /// sends nothing and answers that the outcome is not known.
+    async fn rebroadcast_recorded_spend(&self, _tx_hex: &[u8]) -> crate::broadcast_watch::RecordedRebroadcast {
+        crate::broadcast_watch::RecordedRebroadcast::Unknown(
+            "this coin does not broadcast a recorded transaction".into(),
+        )
+    }
+
     /// Whether this coin can watch the taker's own payment for the maker's spend, checked before the taker
     /// fee is sent (CRD ch.39 R39.11.28). The error names every source that could not answer.
     ///

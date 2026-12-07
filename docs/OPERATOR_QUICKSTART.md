@@ -342,7 +342,11 @@ Keep the node running until its swaps have finished: a swap needs the node for i
 as refund failed after a bounded wait, with a text that names the fix; after fixing the server list, run
 `recover_funds_of_swap` for it. `my_swap_recovery_status` shows, for one swap, what earlier recovery calls did:
 whether a transaction was sent, which one, or why not. It reads the node's own files only, so it also answers
-after a restart and before the coins are activated.
+after a restart and before the coins are activated. With `"include_recovery_preview": true` and both coins
+activated it also looks at the chain and tells what a recovery of a legacy swap would do now (`would_send` or
+`would_refuse`), and sends nothing. When an earlier recovery call may already have sent its transaction and you
+did not get the answer, call `recover_funds_of_swap` with `"use_recorded_tx": true`: where it can, the node
+answers or broadcasts again the transaction it recorded, in place of building a new one.
 
 ## 8. Logs and data
 

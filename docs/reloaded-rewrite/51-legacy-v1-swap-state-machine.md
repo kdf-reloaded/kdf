@@ -2337,7 +2337,11 @@ writes nothing. It exists in the versioned form and in the legacy form, like
 5. `refund_not_before`, for a legacy swap only: the lock time of the node's
    own payment plus 3,700 seconds (R18, R31), in seconds since the epoch.
    Before that time `recover_funds_of_swap` refuses a refund by the clock;
-   after it the chain can still ask for more time (chapter 39 R39.5.13);
+   after it the chain can still ask for more time (chapter 39 R39.5.13).
+   The member is about that call only. The run of the swap asks the coin
+   when its refund can be sent, and that can be earlier: a lab run of
+   2026-12-07 on a shielded coin refunded about eleven minutes after the
+   lock time;
 6. `recorded_by_swap`: the claim and the refund that the saved events of the
    swap hold, each with `action`, `coin`, `tx_hash`, `tx_hex` and `source`
    (`swap` for the node's own run, `watcher` for an event that names a
@@ -2645,6 +2649,276 @@ items 1, 2 and 4 are Reloaded's own rules for them.
 
 Tests: `swap_status_answer_tests.rs` (item 1) and `redacted_copy_tests.rs`
 (items 2 and 4) in `mm2src/mm2_main/src/lp_swap/`.
+
+## 51.6J Bound Record Before a Broadcast, Recovery Preview, and Repeated Recovery
+
+> **Scope and provenance (2026-12-07).** Reloaded-original, clean side;
+> maintainer decisions of 2026-12-06. §51.6H writes the entry of a recovery
+> attempt when the attempt ends. This section adds four things, for legacy
+> swaps only: an entry that is written before a broadcast and that tells
+> what the coin's server answered, for the two send paths of R114; a look at
+> the chain that sends nothing (R116); a repeated recovery that answers a
+> recorded transaction instead of building another one, when the caller asks
+> for it (R117); and an entry for a claim or a refund that the swap's own
+> run could not send (R118). A caller that sets none of the new request
+> members gets every answer of `recover_funds_of_swap` and of
+> `my_swap_recovery_status` as §51.6H leaves it; only an entry of the
+> record gains values and members (R115, R118). Nothing of it is sent to a
+> peer. The shapes that §51.6I asks an extension to keep (R107, R110) are
+> kept: the new members are optional members of a request, and the answer
+> of `recover_funds_of_swap` gains and loses no member. Swaps of version
+> two, and the send paths of the coin families that R114 does not name, are
+> not covered; for them §51.6H holds as it is.
+
+**R114.** *The covered send paths report each built transaction and the
+outcome of its broadcast.* Two send paths are covered:
+
+- the HTLC spend of a shielded coin (chapter 39), which sends the claim
+  and the refund of a legacy swap on such a coin;
+- the legacy HTLC spend of the common UTXO path, which sends through the
+  fee retry of chapter 38 R38.6.6o.
+
+A coin is *covered* when its legacy claim and refund are sent by one of the
+two. While a recovery attempt of a legacy swap (R101) is in a stage that
+sends, a covered path:
+
+1. hands the attempt each transaction it has built and signed, before it
+   asks a server to broadcast that transaction;
+2. hands the attempt the outcome of each broadcast, as one of:
+   - *accepted*: a server took the transaction;
+   - *refused*: the answer that ended the broadcast was a server's refusal
+     of the transaction; the text of the refusal is kept. Only two answers
+     count as such: the refusal a light-wallet server gives in its answer
+     to the broadcast, and an Electrum error answer with code 1, the code
+     a Fulcrum server gives a transaction that its daemon refused;
+   - *unknown*: any other end: no answer, an answer that cannot be read, a
+     connection error, a time limit, an Electrum error answer with another
+     code, and every failed broadcast through a coin daemon's own RPC,
+     whose answer does not tell a refusal from another failure.
+
+Handing over changes nothing in what a path builds, in the order of its
+calls to a server, in its result or in its error (text and kept
+transaction). Outside a recovery attempt the two paths behave as before.
+
+**R115.** *The entry of an attempt is written before the broadcast.*
+
+1. When a covered path hands the attempt a built transaction, the node
+   writes the entry of the attempt at once, before the broadcast is asked
+   for: `broadcast` is `sending`, with `action`, `coin`, `tx_hash`,
+   `tx_hex`, `stage` and `started_at`; `ended_at` is the time of this
+   write. The write is forced to stable storage as R102 item 2 says.
+2. When that write fails, the node logs the error line of R102 item 5 and
+   broadcasts the transaction all the same (maintainer decision of
+   2026-12-06).
+3. When the attempt ends, its entry of R101 takes the place of the entry of
+   item 1, so that one entry per attempt remains. Its `broadcast` is
+   `accepted`, `unknown`, or the new value `refused`: the broadcast was
+   refused as R114 item 2 says, and `error` holds the answered text.
+   `refused` is no statement that the transaction is not on the chain: a
+   server also refuses a transaction that it already has.
+4. When the fee retry of R38.6.6o builds a second transaction in the same
+   attempt, the first one, which a server refused for its fee, moves into
+   the member `refused_before` of the entry: a list whose items hold
+   `tx_hash`, `tx_hex` and `error`. The entry then carries the second
+   transaction and is written again as item 1 says, before the second
+   broadcast. The member is absent when no transaction was replaced.
+5. An entry that still reads `sending` while no attempt runs
+   (`recovery_running` false) was left by a node that stopped, or that
+   could not write, before the end of the attempt. The node does not change
+   such an entry afterwards. A reader treats it as `unknown`.
+6. The line of R101 is logged for each write of this rule, with the state
+   of the entry as written.
+7. For a send path that is not covered, R101 holds unchanged: one entry at
+   the end of the attempt, `accepted` or `unknown`.
+
+The values of `broadcast` are now `none`, `sending`, `accepted`, `refused`,
+`unknown` and `found` (R117).
+
+**R116.** *The recovery preview.* The method `my_swap_recovery_status`
+takes the optional boolean member `include_recovery_preview` (maintainer
+decision of 2026-12-07 on the names of this section). When it is absent or
+false, R105 holds without change. When it is true and the swap is a legacy
+swap, the node runs the recovery of the swap as `recover_funds_of_swap`
+would run it at this moment, up to the point where that call would hand a
+claim or a refund to the coin to be built and sent, and stops there. The
+result of R105 gains the member `recovery_preview`:
+
+1. `outcome`: `would_send` when the recovery reached that point, with
+   `action` and `coin` in the spelling of R101 item 4; `would_refuse` when
+   the recovery ended before it, with `error`, the error text that
+   `recover_funds_of_swap` would have answered. The member `error` is
+   present only with `would_refuse`;
+2. the preview builds no transaction, sends nothing, writes no entry and
+   changes no file. What its reads change in the memory of the node's
+   clients (connections, the standing of a server, the progress of a
+   search) is what the same reads of a recovery change;
+3. the preview needs what the recovery needs: both coins activated, and
+   servers that answer. A coin that is not activated, a read that fails,
+   and the total bound of R39.5.5 each give `would_refuse` with the text of
+   that case;
+4. the preview counts as a running attempt for R104: while it runs,
+   `recovery_running` is true and a `recover_funds_of_swap` call for the
+   swap is refused with the text of R104. When an attempt or another
+   preview of the swap is running, the preview is not run and the member
+   is `would_refuse` with the text of R104;
+5. the member tells what the node read at the moment of the preview. A
+   later `recover_funds_of_swap` call reads the chain again and can answer
+   otherwise;
+6. the node logs at `info`, at the start of a preview that runs,
+   "Swap <uuid>: recovery preview started; nothing is sent", and at the end
+   "Swap <uuid>: recovery preview: would send <action> on <coin>" or
+   "Swap <uuid>: recovery preview: would refuse: <error>". The stage lines
+   of R39.5.5 appear as in a recovery.
+
+For a swap of version two a request with `include_recovery_preview` true is
+answered with an error whose text is "The recovery preview is not available
+for a swap of version two"; no part of the result is given.
+
+**R117.** *A repeated recovery can answer the recorded transaction.* The
+method `recover_funds_of_swap` takes the optional boolean member
+`use_recorded_tx` (maintainer decision of 2026-12-06: a member of the
+request, no switch). When it is absent or false, the call acts as before.
+When it is true and the swap is a legacy swap, the attempt runs the
+recovery as without the member, with these differences:
+
+1. *Recorded transactions.* They are the transactions of the entries of
+   the swap's record, whatever the `origin` of an entry (R118).
+   Transactions of a `refused_before` list are not among them. When the
+   record holds none, the member changes nothing.
+2. *A coin that is not covered, a record that cannot be read.* When a
+   recorded transaction is on a coin that is not covered (R114), the call
+   is refused before its first stage with the text "use_recorded_tx is not
+   available for <coin>; call again without it". Nothing is read from a
+   chain, built or sent, and the entry of the attempt is `none`. When the
+   record of the swap exists and cannot be read (R102 item 6), the call is
+   refused in the same way with the text "use_recorded_tx is not
+   available: the recovery record of this swap cannot be read; call again
+   without it".
+3. *The spend the recovery finds.* Where the recovery finds that the
+   payment it looks at was spent or refunded, and the transaction it found
+   has the id of a recorded transaction, the call answers the `action`,
+   `coin`, `tx_hash` and `tx_hex` of that entry, in the shape of a
+   successful recovery, where without the member it answers an error
+   text. This includes the maker's own claim of the taker payment that the
+   recovery finds, with a confirmation, before a refund (R75 to R78); a
+   claim found there without a confirmation is answered as without the
+   member. The entry of the attempt holds the same four with `broadcast`
+   `found`. Nothing is built or sent. A transaction that is not recorded is
+   answered as without the member.
+4. *The send.* Where the recovery would hand a claim or a refund to the
+   coin to be built and sent, and the record holds a transaction of the
+   same action on the same coin whose entry is not `refused`, the node
+   broadcasts the bytes of the newest such transaction again and builds
+   nothing. It writes the entry of the attempt first, as R115 item 1 says.
+   Then:
+   - the server takes it: the call answers that transaction in the shape
+     of a successful recovery, and the entry is `accepted`;
+   - the server refuses it (R114 item 2): for a coin read through a
+     light-wallet server the node asks that server for the transaction by
+     its id; when the server has it, the call answers as in item 3 and the
+     entry is `found`. In every other case the attempt goes on as without
+     the member: the coin builds and sends, and the entry of the attempt
+     is the one that send gives, with the refused transaction in its
+     `refused_before` list;
+   - any other end: the call answers an error with the text "The recorded
+     transaction <hash> on <coin> was broadcast again and the outcome is
+     not known: <reason>", and the entry is `unknown` with that
+     transaction. No other transaction is built. A later call looks at the
+     chain again.
+5. The second broadcast is a stage of the attempt, inside the total bound
+   of R39.5.5 and under the guard of R104. Its name in `stage` is
+   `send_recorded_again`, and it is a stage that sends. When the coin
+   cannot read the bytes of a recorded transaction it would answer or
+   broadcast, the call answers an error with the text "The recorded
+   transaction <hash> on <coin> cannot be read: <reason>" before that
+   stage is entered; nothing is sent, and the entry of the attempt is
+   `none`.
+6. The node logs at `info`: "Swap <uuid>: the spend found is the recorded
+   transaction <hash> on <coin>; answering it", "Swap <uuid>: broadcasting
+   the recorded transaction <hash> on <coin> again", and "Swap <uuid>: the
+   recorded transaction <hash> on <coin> was refused on the second
+   broadcast: <text>; going on with the recovery".
+
+For a swap of version two a call with `use_recorded_tx` true is refused
+with the text "use_recorded_tx is not available for a swap of version two;
+call again without it", and the entry of the attempt is `none`.
+
+Whether the search of item 3 sees a transaction that is not mined is the
+behavior of the coin's server. Where it does not, item 4 applies while the
+transaction waits: the second broadcast is then refused as already known,
+and the send that follows builds a second transaction on the same payment
+output. Only one of the two can be mined, and both pay the same owner. With
+a coin daemon's own RPC a failed second broadcast is always the last case
+of item 4; a caller that keeps getting that error calls again without the
+member.
+
+**R118.** *The swap's own run records a claim or a refund it could not
+send.* Every entry of the record has the member `origin`: `recovery` for an
+entry of an attempt (R101), `swap` for an entry of this rule. An entry
+stored without the member reads as `recovery`. In the run of a legacy swap,
+when the maker's claim, the maker's refund, the taker's claim or the
+taker's refund ends its step with the failure event of that step
+(`TakerPaymentSpendFailed`, `MakerPaymentRefundFailed`,
+`MakerPaymentSpendFailed`, `TakerPaymentRefundFailed`) and the error of the
+send kept the built transaction, the node adds one entry with `origin`
+`swap`, `broadcast` `unknown`, the `action`, the `coin`, `tx_hash`,
+`tx_hex`, the text of the failure event as `error`, the stage that names
+the send (`spend_other_payment` or `refund_my_payment`), and the time of
+the write as `started_at` and as `ended_at`. A refund that is sent again
+after a refusal for its lock time adds no entry for the refused sends, and
+a step that ends without the failure event adds none. The events of the
+swap, the saved swap and the course of the run are not changed. When the
+write fails, the node logs the error line of R102 item 5 and the run goes
+on as it would have. The run writes no entry before a broadcast: a run that
+was interrupted is resumed and looks at the chain itself (R19, R32, R82).
+Writes to the record of one swap do not overlap, whoever makes them.
+
+> **Compatibility.** Local to the node, as §51.6H. A request without the
+> new members is answered as before. The reference accepts neither member
+> and has no counterpart of either (§51.6I: R106, R111).
+
+> **As built (2026-12-07).** `mm2src/coins/broadcast_watch.rs` holds the
+> hand-over: a watcher that is in scope only while the future of a recovery
+> attempt is polled, so that the two send paths call it without a new
+> argument and outside an attempt the calls do nothing. The paths are the
+> broadcast step of the legacy HTLC spend in
+> `utxo/utxo_common/utxo_common_swap.rs` and the HTLC spend in
+> `z_coin/z_htlc.rs`. The covered coins are the standard UTXO coin, the
+> Qtum coin, the BCH coin and, in a native build, the shielded coin; a
+> coin tells so through `legacy_htlc_spend_is_covered` of its swap
+> operations, and broadcasts recorded bytes through
+> `rebroadcast_recorded_spend`. In `mm2src/mm2_main/src/lp_swap/`:
+> `recovery_record.rs` writes the `sending` entry, the entry of the run
+> (R118) and takes one lock per swap around each write;
+> `recovery_bound.rs` holds what was handed over and the two places a
+> recovery asks before it acts (`answer_found`, `before_send`), which the
+> maker's and the taker's `recover_funds_tracked` call where they find a
+> spend (maker: five places, taker: three) and before each of their five
+> sends (maker: two, taker: three); `swap_rpc.rs` reads `use_recorded_tx`
+> and runs the recovery preview; `recovery_status.rs` reads
+> `include_recovery_preview`.
+> Known limits:
+> - the hand-over of the shielded HTLC spend has no unit test, because the
+>   path needs a shielded coin with its prover; the light-wallet send and
+>   the second broadcast under it are tested over a scripted server, and
+>   the path itself is a row of the lab plan;
+> - when the second broadcast of R117 item 4 is refused and the send that
+>   follows fails before the coin hands over a transaction, the entry of
+>   the attempt is `refused` with the recorded transaction, and its `error`
+>   is the text the call answers; the refusal text is in the log line of
+>   R117 item 6;
+> - the stage of an entry `found` is the stage the recovery was in when it
+>   found the spend, or `send_recorded_again` when the server had the
+>   transaction after a refused second broadcast;
+> - the end line of R116 item 6 is also logged for a preview that was not
+>   run because an attempt was running;
+> - a record with the values `sending`, `refused` or `found` is not read by
+>   a build that has §51.6H without this section. No such build is
+>   released: both are first released together.
+>
+> Run on 2026-12-07: `cargo test -p coins --lib` passed 3,751 tests;
+> `cargo test -p mm2_main --lib` passed 1,560 tests, and the same 12 tests
+> that start a node process failed as before this section.
 
 ## 51.7 Bound Message Contract
 
@@ -4029,6 +4303,103 @@ changes a file of the saved swap or of the record.
 
 *(T44–T46 added 2026-12-06 with §51.6H, Reloaded-original.)*
 
+**T47.** *The entry before a broadcast (R114, R115).* For each covered
+path, over a scripted server: the built transaction is handed over before
+the broadcast is asked for; a server that takes the transaction gives
+*accepted*; a light-wallet server's refusal and an Electrum error answer
+with code 1 give *refused* with the text; no answer, a connection error and
+an Electrum error answer with another code give *unknown*, and so does
+every failure through a client that is not an Electrum client; with no
+attempt running, the path's calls, result and error are the same as before.
+For the common UTXO path with the fee retry: a first transaction refused
+for its fee and a second one taken hand over two transactions, the first
+with *refused*. For a recovery attempt of a legacy swap, maker and taker,
+with a stub coin that hands over as a covered path does:
+
+1. at the moment the stub is asked to broadcast, the record on disk holds
+   the entry of the attempt with `broadcast` `sending`, the action, the
+   coin, the hash and the hex;
+2. after the attempt the record holds one entry for it: `accepted` when the
+   server took the transaction, `refused` with the text when it refused,
+   `unknown` when the broadcast ended any other way or at the total bound;
+3. with a store that cannot be written the transaction is broadcast all the
+   same, the call answers as with a store that can, and the error line
+   names the uuid;
+4. a second transaction of the same attempt leaves one entry that carries
+   it, with the first in `refused_before`;
+5. a record whose last entry reads `sending`, read with no attempt running,
+   is answered by the status method as it is stored;
+6. each write logs the line of R101 with the state written;
+7. a send path that hands nothing over writes its entry as T44 says.
+
+**T48.** *The recovery preview (R116).* For a legacy maker swap and a
+legacy taker swap with stub coins: before the refund time the member is
+`would_refuse` with, as `error`, the text `recover_funds_of_swap` answers at
+that moment; after it, with the payment unspent, it is `would_send` with
+`RefundedMyPayment` and the coin, and has no `error`; with the other payment
+to claim it is `would_send` with `SpentOtherPayment`; in none of these cases
+is a send of the stub coin called, an entry written or a file changed; a
+coin that is not activated gives `would_refuse` with the text of that case;
+while a preview runs, a `recover_funds_of_swap` call is refused with the
+text of R104, and while an attempt runs the preview is `would_refuse` with
+that text; without the member, and with it false, the result has no
+`recovery_preview` and no coin is reached; for a swap of version two a
+request with the member true is an error with the text of R116 in both
+forms of the method; the three log lines appear with their texts.
+
+**T49.** *A repeated recovery with `use_recorded_tx` (R117).* For a legacy
+swap, maker and taker, with a stub coin that is covered, with the member
+true:
+
+1. an empty record: the attempt runs as without the member;
+2. the recovery finds its payment refunded by a recorded transaction: the
+   call answers the action, coin, hash and hex of that entry in the shape
+   of a successful recovery, no send of the stub is called, and the entry
+   is `found`; the same for a claim found, and for the maker's own claim
+   of the taker payment found before a refund;
+3. the recovery finds a spend whose id is not recorded: the answer is the
+   one without the member;
+4. the recovery reaches a send, and the record holds a transaction of that
+   action and coin whose entry is not `refused`: the bytes of the newest
+   such transaction are broadcast again, the record holds `sending` at
+   that moment, and no build of the stub is called. Taken: the success
+   shape and `accepted`. Refused, with a stub that answers for the
+   transaction by its id: the success shape and `found`. Refused
+   otherwise: the stub builds and sends as without the member. No answer:
+   the error text of R117 item 4, and the entry is `unknown` with that
+   transaction;
+5. the recovery reaches a send, and the only recorded transaction of that
+   action is in an entry that is `refused`, or is of the other action: the
+   stub builds and sends as without the member, and nothing is broadcast
+   again;
+6. an entry with `origin` `swap` is taken like any other;
+7. a recorded transaction on a coin that is not covered: the refusal text
+   of R117 item 2, no stage entered, entry `none`; a record that cannot be
+   read: the second refusal text of R117 item 2, no stage entered; recorded
+   bytes the coin cannot read: the error text of R117 item 5, nothing
+   sent, entry `none`;
+8. a swap of version two: the refusal text of R117, entry `none`;
+9. the member absent or false: every case of T44 as before, and a spend
+   found that is recorded is answered with the error text as before.
+
+The stage `send_recorded_again` appears in the entries of case 4, and the
+log lines of R117 item 6 appear with their texts.
+
+**T50.** *The run's own entry (R118).* In the run of a legacy swap with a
+stub coin, for each of the four sends: a step that ends with its failure
+event after an error that kept the transaction adds one entry with `origin`
+`swap`, `broadcast` `unknown`, the action, the coin, the hash, the hex and
+the text of the event; an error without a transaction adds none; a refund
+that is refused for its lock time and sent again adds none for the refused
+send; the events of the swap and the bytes of the saved swap are what they
+are without this rule; with a store that cannot be written the run ends as
+it would have, and one error line names the uuid. An entry stored without
+`origin` reads as `recovery`, and every entry of an attempt is written with
+`origin` `recovery`. Two writes to the record of one swap that are started
+together both end up in the record.
+
+*(T47–T50 added 2026-12-07 with §51.6J, Reloaded-original.)*
+
 ## 51.13 Deferred Work
 
 **D1.** *Migration of the legacy machines onto the chapter-14 runtime.*
@@ -4599,6 +4970,17 @@ reference rows alike.
   pointers to §51.6I are to cleared text, and it takes no other reference
   input and no forbidden-class input. The guard of the status note of
   2026-11-26 in §51.6D is extended to legacy swaps by R104.
+- *Clean-side addition of 2026-12-07 (PR #N):* §51.6J (R114 to R118) and
+  T47 to T50: the entry written before a broadcast, the recovery preview, the
+  repeated recovery that answers a recorded transaction, and the entry of
+  the swap's own run. Reloaded-original; it records the maintainer's
+  decisions of 2026-12-06 and of 2026-12-07 (the names of the request and
+  result members). It adds two sentences to R105 item 5, on the time the
+  swap's own run can refund, after a lab run of 2026-12-07, and changes no
+  other sentence of the chapter. Its pointers to §51.6I are to cleared
+  text; the Electrum error code of R114 item 2 is read from the published
+  source of the Fulcrum server. It takes no other reference input and no
+  forbidden-class input.
 - *Scoped addition (2026-12-06), KDF Spec Reader -- §51.6I (R106–R113,
   one upstream-divergence note, one code-quality finding).* The
   forbidden-class input was taken through the two-team procedure of

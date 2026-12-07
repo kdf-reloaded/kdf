@@ -202,6 +202,12 @@ impl SwapOps for ZCoin {
         Box::new(fut.boxed().compat())
     }
 
+    fn legacy_htlc_spend_is_covered(&self) -> bool { true }
+
+    async fn rebroadcast_recorded_spend(&self, tx_hex: &[u8]) -> crate::broadcast_watch::RecordedRebroadcast {
+        crate::broadcast_watch::rebroadcast_over(self.rpc_client(), tx_hex.to_vec()).await
+    }
+
     fn validate_fee(&self, args: ValidateFeeArgs<'_>) -> Box<dyn Future<Item = (), Error = String> + Send> {
         let z_tx = match args.fee_tx {
             TransactionEnum::ZTransaction(t) => t.clone(),

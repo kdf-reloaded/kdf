@@ -29,13 +29,59 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   and `unknown` when a send ended with an error or ran into the time limit of the call, so that the transaction
   may still have reached the network. The record survives a restart. The new method `my_swap_recovery_status` takes
   the `uuid` of a swap and answers from the saved swap and that record: whether the swap has ended, the
-  `recoverable` flag, for a legacy swap the earliest time at which a refund is not refused by the clock, the
+  `recoverable` flag, for a legacy swap the earliest time at which `recover_funds_of_swap` does not refuse a
+  refund by the clock (`refund_not_before`; the swap's own run can refund earlier, when the coin allows it), the
   claim or refund that the swap itself recorded, whether a recovery is running now, and the recorded attempts.
   It asks no server, sends nothing and works before any coin is activated. A program that lost the answer of a
   recovery call, or was restarted, can read what happened before it calls the recovery again. The record is one
   file per swap in `SWAPS/RECOVERY/` of the database directory; the saved swap is not changed, and nothing is
   sent to other nodes. Equal refusals in a row are kept as one entry with a counter, and a record holds at most
   50 entries. Detail: PR #583; CRD ch.51 §51.6H.
+- **The recovery status can look at the chain and tell what a recovery would do, without sending anything.**
+  `my_swap_recovery_status` takes the optional member `include_recovery_preview`. With
+  `"include_recovery_preview": true`, for a legacy swap, the node runs the recovery up to the point where it
+  would build and send a claim or a refund, and stops there. The answer gains the member `recovery_preview`:
+  `{"outcome": "would_send", "action": ..., "coin": ...}`, or `{"outcome": "would_refuse", "error": ...}` with
+  the error text that `recover_funds_of_swap` would answer at that moment (too early to refund, a coin that is
+  not activated, a payment already spent, and so on). Nothing is built, sent or written to the record. The
+  preview needs both coins activated, as a recovery does, and while it runs a recovery call for the same swap
+  is answered as a second recovery is. Without the member the method works as before and asks no server. For a
+  swap of version two the preview is not available and the request is answered with an error.
+  Detail: PR #N; CRD ch.51 R116.
+- **A recovery records its transaction before the broadcast, and tells a refusal from an outcome that is not
+  known.** On UTXO coins that use the common swap path (standard UTXO coins, Qtum, BCH) and on shielded coins in a
+  native build, a recovery of a legacy swap now writes its entry with the built transaction and
+  `"broadcast": "sending"` before it asks a server to broadcast, so a node that stops in that moment leaves the
+  transaction in the record. When the attempt ends, the entry reads `accepted`, `unknown`, or the new value
+  `refused`: the server answered that it does not take the transaction, and `error` holds its text. `refused` is
+  given only where the answer itself shows a refusal: the answer of a light-wallet server, or an Electrum error
+  answer with code 1. A failed broadcast through a coin daemon's own RPC is always `unknown`. `refused` does not
+  say that the transaction is not on the chain: a server also refuses a transaction it already has. When the fee
+  retry builds a second transaction in the same attempt, the first one is kept in the list `refused_before` of
+  the entry. An entry that still reads `sending` while no recovery runs was left by a node that stopped; read it
+  as `unknown`. On other coin families a recovery is recorded as before. Detail: PR #N; CRD ch.51 R114, R115.
+- **A repeated recovery can answer the transaction that is already recorded, instead of building another one.**
+  `recover_funds_of_swap` takes the optional member `use_recorded_tx` in `params`. With
+  `"use_recorded_tx": true`, for a legacy swap on the coins named in the item above: where the recovery finds
+  its payment already claimed or refunded by a transaction that is in the swap's recovery record, the call
+  answers that transaction in the shape of a successful recovery, where it otherwise answers an error text; and
+  where the recovery would build and send a claim or a refund while the record holds one for the same action
+  and coin, the node broadcasts the recorded bytes again and builds nothing. It answers the recorded
+  transaction when the server takes it, or, on a light-wallet server, when the server refuses it and has it
+  already. When the server refuses it otherwise, the recovery goes on and builds a new transaction, as without
+  the member. When the outcome of the second broadcast is not known, the call answers an error and builds
+  nothing; a later call looks at the chain again. The new values of `broadcast` for these cases are `found` and
+  `refused`. A server that does not show a transaction before it is mined can refuse the second broadcast as
+  already known, and the recovery then builds a second transaction for the same payment; only one of the two
+  can be mined, and both pay the same owner. The call is refused, with a text that says to call again without
+  the member, when the record holds a transaction on another coin family, when the record cannot be read, and
+  for a swap of version two. Without the member the call works as before. Detail: PR #N; CRD ch.51 R117.
+- **A claim or a refund that the swap itself could not send is in the recovery record.** When the run of a
+  legacy swap ends a claim or a refund step as failed and the transaction had been built, the node adds an entry
+  with `"origin": "swap"`, `"broadcast": "unknown"`, the action, the coin, the transaction and the error text
+  of the step. Every entry now has the member `origin`: `recovery` for an entry of a `recover_funds_of_swap`
+  call, `swap` for an entry of the swap's own run. The saved swap and its events are unchanged.
+  Detail: PR #N; CRD ch.51 R118.
 
 ### Changed
 
