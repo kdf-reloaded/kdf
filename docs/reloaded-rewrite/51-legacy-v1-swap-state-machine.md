@@ -3180,7 +3180,7 @@ R59.4.5.
 > between the reference's input and Reloaded's, apparent while reading
 > both side by side; the dispatch also asked for this comparison.)*
 
-> **As built (2026-12-08, clean side; PR #NNN).** The fix proposed in the
+> **As built (2026-12-08, clean side; PR #586).** The fix proposed in the
 > finding above is made. In
 > `mm2src/mm2_main/src/lp_ordermatch/ordermatch_trading.rs` the maker's and
 > the taker's legacy swap start give the rule the two names that
@@ -5394,7 +5394,7 @@ reference rows alike.
       embeds no code block.
     - *Measure:* 0.03 on the discretionary-expression basis of chapter 01
       R35; zero discretionary leaks.
-- *Clean-side addition of 2026-12-08 (PR #NNN):* the as-built note at the
+- *Clean-side addition of 2026-12-08 (PR #586):* the as-built note at the
   end of §51.6K, the test T51 and the deferred item D9. Reloaded-original;
   it records how the fix proposed under R127 was made and what stays open.
   It edits no sentence of §51.6K and takes no reference input besides the

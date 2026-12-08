@@ -136,7 +136,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   before any payment was made. KDF Reloaded now gives the rule the orderbook ticker as well, as maker and as
   taker. A swap with `BTC-segwit` therefore locks the taker payment for 8 h 40 min and the maker payment for
   17 h 20 min, as a swap with `BTC` does. A coin without `orderbook_ticker` is looked at by its own name, as
-  before. In the default coin configuration `BTC-segwit` is the only coin this changes. Detail: PR #NNN; CRD
+  before. In the default coin configuration `BTC-segwit` is the only coin this changes. Detail: PR #586; CRD
   ch.51 §51.6K (R119 to R127).
 
 ## [0.5.1-beta.1] — 2026-12-06
