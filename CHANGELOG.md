@@ -139,6 +139,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   before. In the default coin configuration `BTC-segwit` is the only coin this changes. Detail: PR #586; CRD
   ch.51 §51.6K (R119 to R127).
 
+#### Shielded coins
+
+- **A payment or withdrawal of a shielded coin waits for its wallet database and no longer ends with "database is
+  locked".** A shielded coin in Light mode (ARRR) keeps its wallet in one database file. The background sync writes
+  that file, and so does the building of a transaction. A transaction that was being built while the file was held
+  for writing failed at once with "database is locked". For a maker that ended the swap with
+  `MakerPaymentTransactionFailed` before the maker sent anything, after the taker had paid the swap fee. The sync
+  and the building of a transaction now each wait for the file, for up to 15 seconds. A transaction that still
+  finds the file held is built again every 2 seconds, for up to 2 minutes, before anything is sent. If the file is
+  still held then, the error says so and names the time waited. Detail: CRD ch.39 R39.8.0ay.
+
 ## [0.5.1-beta.1] — 2026-12-06
 
 ### Security

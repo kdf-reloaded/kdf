@@ -972,7 +972,9 @@ pub(crate) struct InFlightSpend {
 /// a 600 s in-flight wait retried every 15 s (aligned with the reference's budget) and a 4000 s
 /// confirmation wait polled every 10 s, through
 /// [`SendPacing::default`], and tests shorten them so the bounded in-flight wait (R39.8.0at) can be
-/// exercised in milliseconds.
+/// exercised in milliseconds. The same holds for the waits of a build that finds the shielded wallet
+/// database held by another connection (R39.8.0ay): production installs a 15 s wait for the file, a 2 s
+/// pause before the build is repeated and a 120 s budget for the repeats.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct SendPacing {
@@ -984,6 +986,13 @@ pub(crate) struct SendPacing {
     pub(crate) confirmation_wait_secs: u64,
     /// Gap between confirmation checks, in seconds.
     pub(crate) confirmation_check_secs: u64,
+    /// How long a build's connection to the shielded wallet database waits for the file while another
+    /// connection holds it (R39.8.0ay item 1).
+    pub(crate) wallet_db_busy_wait: std::time::Duration,
+    /// Pause before a build that was refused the wallet database is repeated (R39.8.0ay item 4).
+    pub(crate) wallet_db_busy_retry: std::time::Duration,
+    /// How long, from its first refusal, a build is repeated before it fails (R39.8.0ay item 4).
+    pub(crate) wallet_db_busy_budget: std::time::Duration,
 }
 
 pub struct ZCoinFields {

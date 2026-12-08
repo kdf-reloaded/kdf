@@ -3,7 +3,7 @@
 //! The wallet stays Sapling-only. This module holds the pieces a Sapling wallet needs to *pay* an
 //! Ironwood address: the address form, the withdraw-only payment type and the fixed fee. The anchor
 //! and flags of the Ironwood bundle are set where the transaction is built
-//! (`z_coin_ops::build_from_wallet_db`, R39.6.5d--R39.6.5e). Nothing here lets a swap path express an
+//! (`z_coin_ops::build_from_wallet_db_waiting`, R39.6.5d--R39.6.5e). Nothing here lets a swap path express an
 //! Ironwood recipient: [`IronwoodPayment`] is not a [`ZOutput`](super::ZOutput) and no function of
 //! the swap paths accepts it.
 
