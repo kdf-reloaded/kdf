@@ -2847,12 +2847,15 @@ call again without it", and the entry of the attempt is `none`.
 
 Whether the search of item 3 sees a transaction that is not mined is the
 behavior of the coin's server. Where it does not, item 4 applies while the
-transaction waits: the second broadcast is then refused as already known,
-and the send that follows builds a second transaction on the same payment
-output. Only one of the two can be mined, and both pay the same owner. With
-a coin daemon's own RPC a failed second broadcast is always the last case
-of item 4; a caller that keeps getting that error calls again without the
-member.
+transaction waits, and what a server does with bytes it already has is its
+behavior as well. In the lab run for this section a light-wallet server and
+an Electrum server each took the same bytes a second time, and the entry
+was `accepted`. Where a server refuses them and the second case of item 4
+does not end as `found`, the send that follows builds a second transaction
+on the same payment output. Only one of the two can be mined, and both pay
+the same owner. With a coin daemon's own RPC a failed second broadcast is
+always the last case of item 4; a caller that keeps getting that error
+calls again without the member.
 
 **R118.** *The swap's own run records a claim or a refund it could not
 send.* Every entry of the record has the member `origin`: `recovery` for an
