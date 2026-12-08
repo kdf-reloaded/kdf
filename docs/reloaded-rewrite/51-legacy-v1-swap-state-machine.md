@@ -2932,6 +2932,254 @@ Writes to the record of one swap do not overlap, whoever makes them.
 > `cargo test -p mm2_main --lib` passed 1,580 tests, and the same 12 tests
 > that start a node process failed as before this section.
 
+## 51.6K Bound Lock Duration of a Coin Pair and Its Slow-Coin Factors
+
+> **Status (2026-12-08; KDF Spec Reader; decision LJV).** This section
+> states the rule behind the *lock duration* of R10, R11, R22, R24 and
+> R25. It was read at the rows `v2.4.0-beta`, `v2.6.0-beta` and
+> `v3.0.0-beta` of chapter 02 §2.15A. The three rows behave alike in
+> every rule below. R126 also rests on the rows `v1.0.0-beta` to
+> `v2.3.0-beta`, on `mm2-af57160` and on `PR #1548 (merged 2022-11-18)`,
+> which were read for one fact only: which ticker the rule takes. It also
+> rests on the baseline anchor. **Gate status: passed the KDF Dirty Gate on
+> 2026-12-08, measure 0.03, no findings (chapter 01 R40; record in §51.16).
+> The section may be relayed.** It changes no
+> earlier sentence of this chapter. The reading was of source only.
+> Nothing here was observed on a running reference node.
+
+The *lock duration* is one number of seconds for the coin pair of a
+swap. Both sides compute it when the swap starts. The taker payment
+locks for one lock duration (R22). The maker payment locks for the lock
+duration times the maker-locktime multiplier of the taker coin, rounded
+up (R10). The section answers three questions:
+
+1. *How is the lock duration of a pair made?* A base value, times at
+   most one factor (R119–R123).
+2. *Which name of each coin does the rule look at?* The coin's orderbook
+   ticker, as the node's own coin configuration sets it (R124).
+3. *How does each side check the other?* Each side computes the value on
+   its own, and each checks the other's declared locktime for exact
+   equality (R125).
+
+**R119.** *Base value.* The base value is 7800 seconds (two hours and
+ten minutes). A release build of the reference has this value fixed. It
+cannot be changed by configuration or by an RPC call.
+
+> *Informative.* A test build of the reference instead reads the base
+> value from the startup configuration key `payment_locktime`. When the
+> key is missing, it uses 900 seconds. A release build ignores the key.
+> No peer on the public mesh runs such a build on purpose. This chapter
+> binds the release value.
+
+**R120.** *Two forms of the rule, and which one applies.* The rule has
+two forms: the *plain form* (R121) and the *settings form* (R122). Each
+side picks the form from the order-matching message it received from the
+other side ([chapter 59](59-legacy-ordermatch-negotiation.md)):
+
+- The maker looks at the taker's request.
+- The taker looks at the maker's reservation.
+
+If that message carries the confirmation and notarization settings, the
+side uses the settings form. If not, it uses the plain form. At every
+reference row read here, a request or reservation that arrives over the
+network always carries the settings, because the network form of both
+messages has them as a required member. Between two reference nodes the
+settings form is therefore the one that applies. The plain form is
+reached only when the settings are absent.
+
+**R121.** *Plain form.* The lock duration is:
+
+1. ten times the base value, if the maker coin or the taker coin is
+   `BTC` (by the name of R124);
+2. otherwise, four times the base value, if the maker coin or the taker
+   coin is `BCH`, `BTG` or `SBTC`;
+3. otherwise, the base value.
+
+The plain form looks at no notarization setting and at no Lightning
+coin.
+
+**R122.** *Settings form.* The lock duration is:
+
+1. twelve times the base value, if the name of the taker coin (R124)
+   contains the text `-lightning`. This case comes first and is checked
+   only on the taker coin. A Lightning maker coin does not trigger it;
+2. otherwise, four times the base value, if any of these holds:
+   - the maker coin or the taker coin is `BTC`;
+   - the maker coin or the taker coin is `BCH`, `BTG` or `SBTC`;
+   - either of the two settings sets the side holds asks for
+     notarization of either coin. These are its own settings and its
+     view of the other side's settings, so four flags in all;
+3. otherwise, the base value.
+
+In both forms at most one factor applies. Factors are never multiplied
+together. A pair of `BTC` and a notarized coin gets four times the base
+value, not sixteen.
+
+**R123.** *The complete list of conditions that add a factor, and how the
+list is defined.*
+
+| Condition | Plain form | Settings form | How it is defined |
+| --- | --- | --- | --- |
+| Either coin is `BTC` | × 10 | × 4 | Fixed ticker, exact and case-sensitive match on the name of R124 |
+| Either coin is `BCH`, `BTG` or `SBTC` | × 4 | × 4 | Fixed list of three tickers, exact and case-sensitive match on the name of R124 |
+| The taker coin's name contains `-lightning` | none | × 12 (checked first) | Text search in the name of R124; the taker coin only |
+| A notarization flag is set for either coin in either side's settings | none | × 4 | The swap's confirmation and notarization settings (below) |
+| Anything else | × 1 | × 1 | |
+
+Nothing else adds a factor. In particular:
+
+- the block time of a coin does not;
+- its protocol type, UTXO or other, does not;
+- no coin-configuration field marks a coin as slow. The only
+  configuration value the rule reads is the orderbook ticker of R124.
+
+The list is written into the software. A coin that is not named in it
+gets no factor, however slow its blocks are, unless notarization applies.
+`LTC` is not in the list. Neither is any `LTC` variant.
+
+The notarization flags come from the per-order settings: the `base_nota`
+and `rel_nota` parameters of the order RPC methods (chapter 43). When an
+order does not set them, a coin's flag defaults to the coin's own
+requirement. That requirement is the `requires_notarization` activation
+parameter, or, when that is absent, the coin-configuration field of the
+same name. Its default is false. The two sides then settle the flags as
+chapter 59 R59.4.3 describes. A coin without notarization support, such
+as `BTC` or `LTC`, normally has every flag false.
+
+**R124.** *The name each side gives the rule.* For each coin, each side
+gives the rule the coin's *orderbook ticker*, never its own ticker:
+
+- The orderbook ticker is the value of the coin-configuration field
+  `orderbook_ticker` in that node's own coin configuration.
+- When the field is absent, the orderbook ticker is the coin's own
+  ticker.
+- The tickers carried in the counterpart's messages are not used for the
+  rule. Each side maps its own coins through its own configuration.
+
+The maker gives the rule its order's base and rel coins. The taker
+gives it the maker coin and the taker coin of its own order, so both
+sides pass the same coin in the same role.
+
+A variant ticker counts as its orderbook ticker. In the public coin
+configuration:
+
+- `BTC-segwit` has orderbook ticker `BTC`, so it counts as `BTC`. With
+  the settings form, a pair with `BTC-segwit` on either side gets four
+  times the base value.
+- `LTC-segwit` has orderbook ticker `LTC`, so it gets no factor.
+
+If two nodes' coin configurations differ in this field for a coin of the
+pair, the two nodes compute different lock durations. The swap then
+fails at negotiation (R125).
+
+**R125.** *Each side computes its value on its own, and checks the other
+for exact equality.* No message carries the lock duration. Each side
+computes it once, when the swap starts, from its own inputs (R120–R124).
+It stores the value with the swap's start parameters and does not
+compute it again (R10). Each side then checks the other side's declared
+payment locktime in the negotiation step:
+
+- *Taker side.* The taker receives the maker's negotiation message first
+  (R23). After the 60-second start-time check, the taker requires the
+  maker's declared payment locktime to equal the maker's declared start
+  time plus its own lock duration times the taker coin's maker-locktime
+  multiplier, rounded up. The multiplier is 2 for every coin except a
+  Lightning taker coin, for which it is 1.5. This is the "twice the lock
+  duration" of R24. Any difference fails the swap with `NegotiateFailed`
+  (R24). The taker sends no refusal (R33). The maker's wait for the reply
+  then ends at the receive budget (R11 check 1, R46).
+- *Maker side.* If the taker accepted, the maker requires the taker's
+  declared payment locktime to equal the taker's declared start time plus
+  its own lock duration, with no multiplier (R11 check 3). Any difference
+  ends the swap with `NegotiateFailed` and the refusal signal (R34).
+
+Both checks use exact equality, with no tolerance. The only tolerance in
+negotiation is the 60 seconds of R11 check 2 and R12. It bounds the
+difference between the two start times only, and it does not apply to
+the locktime. Both sides compare the other side's locktime with the other
+side's own declared start time, so clock skew cannot cause a mismatch
+here. Only a different lock duration, or a different multiplier, can.
+
+The same lock duration is used before the swap starts, in the
+protocol-support check of the matching step (chapter 59 R59.4.5). In
+that check the maker scales it by the multiplier and the taker does not.
+The payment-validation steps later compare each payment's time lock
+with the locktime fixed in negotiation, not with a new computation.
+
+**R126.** *Stability across reference states.* At the rows
+`v2.4.0-beta`, `v2.6.0-beta` and `v3.0.0-beta`, these are all the same:
+
+- the base value;
+- both forms and their factors;
+- the fixed ticker list;
+- the Lightning case;
+- the notarization condition;
+- what selects the form;
+- the orderbook-ticker input;
+- the maker-locktime multipliers;
+- both exact-equality checks.
+
+The orderbook-ticker input of R124 is present at every tabled release
+from `v1.0.0-beta` on. It first appears at `PR #1548 (merged
+2022-11-18)`. At the baseline anchor the rule took each coin's own
+ticker. The anchor also had no Lightning case. A reference node of any
+tabled release therefore gives `BTC-segwit` the `BTC` factor.
+
+> *Worked case (informative).* A taker with `BTC-segwit` as taker coin
+> swaps with a `v2.4.0-beta` maker whose maker coin is `LTC-segwit`. The
+> maker uses the settings form (R120) and maps `BTC-segwit` to `BTC`
+> (R124), so its lock duration is 4 × 7800 = 31200 seconds. It declares a
+> maker payment locktime of its start time plus 2 × 31200 = 62400
+> seconds. A taker that maps `BTC-segwit` to itself gets no factor. It
+> computes 7800 seconds and expects start plus 15600 seconds. The
+> taker's check of R125 fails. This is a rule difference, not clock skew:
+> the check compares the maker's locktime with the maker's own declared
+> start time.
+
+**R127.** *Bound for Reloaded.* Reloaded MUST compute the lock duration
+of a legacy swap exactly as R119–R125 state, at both the maker's and the
+taker's swap start:
+
+- it MUST give the rule each coin's orderbook ticker, as R124 defines
+  it;
+- it MUST keep the fixed ticker list, the factors, the precedence of the
+  Lightning case and the selection of the form unchanged, on netid `8762`
+  and on netid `6133` (R69);
+- it MUST keep both checks of R125 as exact equality.
+
+The same value MUST feed the protocol-support check of chapter 59
+R59.4.5.
+
+> **Code-quality finding (informative).** At the time of this pass,
+> Reloaded's legacy swap start, on both the maker side and the taker side,
+> gives the lock-duration rule each coin's *own* ticker. That is the
+> baseline anchor's input, not the orderbook ticker. Reloaded's copy of
+> the rule otherwise matches R119–R121 and the non-Lightning part of
+> R122. So for a coin whose own ticker differs from an orderbook ticker in
+> the list, Reloaded computes a shorter lock duration than every reference
+> release since `v1.0.0-beta`. `BTC-segwit` is the case in the public coin
+> configuration. Every swap of such a coin against a reference peer fails
+> at negotiation:
+>
+> - as taker, by R125's taker check;
+> - as maker, by the reference taker's check of Reloaded's declared
+>   locktime.
+>
+> This is the field failure of decision LJV. *Proposed fix:* at both swap
+> starts, pass the orderbook tickers that the order already holds,
+> instead of the coins' own tickers. Leave the rule itself unchanged.
+> Then add a test that a `BTC-segwit` and `LTC-segwit` pair gets four
+> times the base value under the settings form and ten times under the
+> plain form.
+>
+> Two smaller gaps sit beside it, and both concern only a Lightning taker
+> coin. Reloaded's copy of the settings form has no Lightning case
+> (R122 item 1). Reloaded's legacy machines also scale the maker leg by a
+> fixed 2 rather than by the taker coin's multiplier (R10, R125). Neither
+> matters for a pair of on-chain coins. *(Trigger: a contradiction
+> between the reference's input and Reloaded's, apparent while reading
+> both side by side; the dispatch also asked for this comparison.)*
+
 ## 51.7 Bound Message Contract
 
 **R41.** *Six message kinds, one envelope.* The legacy swap message
@@ -5035,3 +5283,56 @@ reference rows alike.
   decisions of 2026-12-07. Its two sentences on the reference point to R107,
   which is cleared text; it takes no other reference input and no
   forbidden-class input, and changes no sentence of the chapter.
+- *Scoped addition (2026-12-08), KDF Spec Reader -- §51.6K (R119–R127,
+  one code-quality finding), decision LJV.* The forbidden-class input was
+  taken through the two-team procedure of chapter 01 §1.4A. It came from
+  the rows `v2.4.0-beta`, `v2.6.0-beta` and `v3.0.0-beta` of chapter 02
+  §2.15A. For the ticker input only, it also came from the rows
+  `v1.0.0-beta` to `v2.3.0-beta`, `mm2-af57160` and
+  `PR #1548 (merged 2022-11-18)`. The last of these is added to the table
+  in this pass. The baseline anchor was read as permitted input. No state
+  outside the table was read.
+  - *Facts taken:*
+    - the base value of the lock duration;
+    - the two forms of the rule, their factors and their precedence;
+    - the fixed ticker list and the Lightning case;
+    - the notarization condition and where its flags come from;
+    - what selects the form;
+    - which ticker each side gives the rule;
+    - the maker-locktime multipliers;
+    - the two exact-equality negotiation checks;
+    - that all of these are the same at the three rows, and the state at
+      which the ticker input changed.
+  - *Names used:* public coin tickers, public coin-configuration fields,
+    public activation and order RPC parameters, a public startup
+    configuration key, and event names this chapter already binds.
+  - *Not reproduced:* no private identifier, function body, helper
+    decomposition, log literal, error literal or test content.
+  - *Authorship and edits:* the proposed fix in the finding is the
+    author's own. No cleared sentence was edited.
+  - **KDF Dirty Gate: PASS on 2026-12-08, measure 0.03, no findings**
+    (chapter 01 R40), together with the row `PR #1548 (merged
+    2022-11-18)` of chapter 02 §2.15A and the pointer notes after chapter
+    52 R11 and chapter 59 R59.4.5. The section may be relayed.
+  - *Dirty Gate clearance (chapter 01 T1, R40):* PASS, 2026-12-08, measure
+    0.03, no findings.
+    - *Extent:* the reference rule for a legacy swap's lock duration and
+      its inputs. That covers the base value and its test-build override;
+      both forms and what selects them; the fixed ticker list and the
+      Lightning case; the notarization condition and its flag sources;
+      the orderbook-ticker input at both swap starts and in both
+      matching-step protocol-support checks; the network form of the
+      request and reservation messages; the maker-locktime multipliers;
+      both exact-equality negotiation checks; and the hand-off to the
+      version-two machine. All of it was read in full at the rows
+      `v2.4.0-beta`, `v2.6.0-beta` and `v3.0.0-beta`, about eight source
+      files per row. The ticker input alone was also read at every
+      release row from `v1.0.0-beta` to `v2.3.0-beta`, including
+      `mm2-af57160`, at `PR #1548 (merged 2022-11-18)` and its parent, and
+      at the baseline anchor. The hand-off to the version-two machine was
+      read at `v3.0.0-beta`.
+    - *Method:* reading plus a mechanical search across the listed
+      states. The comparison tool was not run, because the candidate
+      embeds no code block.
+    - *Measure:* 0.03 on the discretionary-expression basis of chapter 01
+      R35; zero discretionary leaks.

@@ -230,6 +230,14 @@ a protocol the maker cannot actually honour for the longer maker leg.
 > *(Trigger: contradiction apparent between the reference's call shape
 > and reloaded's, seen side by side while establishing R59.3.2.)*
 
+> **Pointer (informative; KDF Spec Reader 2026-12-08; passed the KDF
+> Dirty Gate with chapter 51 §51.6K on 2026-12-08).**
+> The negotiated atomic lock time for the pair that R59.4.5 uses is the
+> lock duration of [chapter 51](51-legacy-v1-swap-state-machine.md)
+> §51.6K. That section gives its base value, its slow-coin and
+> notarization factors, and the orderbook-ticker input (R119–R124).
+> R59.4.5 is not edited.
+
 **R59.4.6** *An update that changes nothing is not broadcast.*
 *Reloaded-original (2026-10-28); no forbidden-class input; outside the
 clearance of this section's reference-sourced material.* When an

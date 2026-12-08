@@ -272,6 +272,15 @@ and compares in R25; the ⅔ deadline bounds both the maker's search for
 the funding spend (R18) and its wait for the taker payment's
 confirmations (R19).
 
+> **Pointer (informative; KDF Spec Reader 2026-12-08; passed the KDF
+> Dirty Gate with chapter 51 §51.6K on 2026-12-08).**
+> At the rows `v2.6.0-beta` and `v3.0.0-beta`, the matching step computes
+> one lock duration for the pair before it chooses between the legacy and
+> the version-two machine. The version-two machine receives that same
+> value. Its rule (base value, slow-coin and notarization factors,
+> orderbook-ticker input) is [chapter 51](51-legacy-v1-swap-state-machine.md)
+> §51.6K R119–R124. R11 is not edited.
+
 **R12.** *Initialize.* `STATE-INITIALIZE` MUST, in order: read the
 maker coin's current block height; read the taker coin's current block
 height; obtain the sender-side trade-fee estimate for the maker coin at
