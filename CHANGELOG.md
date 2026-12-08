@@ -148,7 +148,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `MakerPaymentTransactionFailed` before the maker sent anything, after the taker had paid the swap fee. The sync
   and the building of a transaction now each wait for the file, for up to 15 seconds. A transaction that still
   finds the file held is built again every 2 seconds, for up to 2 minutes, before anything is sent. If the file is
-  still held then, the error says so and names the time waited. Detail: CRD ch.39 R39.8.0ay.
+  still held then, the error says so and names the time waited. Detail: PR #587; CRD ch.39 R39.8.0ay.
 
 ## [0.5.1-beta.1] — 2026-12-06
 

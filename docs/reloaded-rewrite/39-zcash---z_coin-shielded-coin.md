@@ -4015,7 +4015,7 @@ for it, and a build shall not end a send because the file was held:
    item 1; when it still fails, the outcome is the one the status update under
    R39.8.0at describes, and the send does not fail.
 
-> **As built (2026-12-08, clean side).** One helper opens a writing connection
+> **As built (2026-12-08, clean side; PR #587).** One helper opens a writing connection
 > (`open_wallet_db_for_writing`: transactions start with `BEGIN IMMEDIATE`, the
 > wait is set as SQLite's busy timeout) and one a reading connection
 > (`open_wallet_db_for_reading`, and `open_wallet_db_connection_for_reading` for
@@ -9829,7 +9829,7 @@ entries in its list cannot be told apart. Passing the position to the fallback c
   R39.6.5f.* The fixed fee of a shielded coin without `txfee`, as built. It
   describes this repository's code; no forbidden-class input, so it needs no
   Dirty Gate pass.
-- *Reloaded-original addition (2026-12-08) -- R39.8.0ay, the as-built note of that
+- *Reloaded-original addition (2026-12-08, PR #587) -- R39.8.0ay, the as-built note of that
   date under R39.8.0at, T39.8.0l and D39.8.0k.* What a connection does when the
   wallet database file is held by another connection. It rests on this
   repository's code, on the published SQLite documentation of locking and of the
