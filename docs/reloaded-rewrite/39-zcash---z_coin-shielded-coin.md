@@ -4006,7 +4006,12 @@ for it, and a build shall not end a send because the file was held:
    failure. It then fails with the same typed error, which names the time
    waited. Nothing has been broadcast or recorded at that point (R39.8.0ap), so
    every selected note is immediately selectable again. This holds for a swap
-   payment and for a withdrawal alike. No other error is repeated.
+   payment and for a withdrawal alike. No other error is repeated. The repeat
+   does not lengthen the time a send may take before its broadcast: a refused
+   build is not repeated once the bound of the send's wait under R39.8.0at has
+   passed, and a build waits for the file no longer than the time left to that
+   bound. A send whose bound passes while the file is held fails with the
+   typed error.
 5. *The section may be held across this repeat.* The connection that holds the
    file does not need the critical section of R39.8.0at to finish, so holding
    the section while a build is repeated cannot block it. A send that waits for
@@ -4037,6 +4042,21 @@ for it, and a build shall not end a send because the file was held:
 > first refusal of a build and one line when a repeated build succeeded. The
 > database phase of a build and the record of a sent transaction run on a thread
 > that may sleep, because a wait inside SQLite sleeps the calling thread.
+>
+> The bound of a send is one instant taken at its start, 600 s later as built.
+> The passes of the wait for an in-flight spend and the repeat compare against
+> it, and a pass checks it again after its pause, so no pass builds after it.
+> The first build of a send is made as before, even when waiting for the
+> critical section has used up the bound; it then does not wait for the file.
+> A build that is not part of a send, such as a withdrawal's, has the budget
+> alone.
+>
+> The wallet database calls of the send path, of the sync pass and of the
+> admission's read of the scanned state run on a thread that may sleep. Not
+> moved there, and so able to hold an executor thread for up to the 15 seconds
+> while the file is shut to reads: the reads behind the balance and the history
+> requests, the reads around the broadcast of a withdrawal, the read of a swap's
+> restart check for its own recorded payment, and activation.
 >
 > Measured in the test of T39.8.0l: with the write lock held by a second
 > connection, the tree call of a build (the witness of a note, which writes its
@@ -4115,7 +4135,9 @@ while the lock is still held fails with the typed error, is repeated, and
 succeeds once the lock is released within the budget of item 4; that a build
 for which the lock is held past the whole budget ends in the typed error naming
 the time waited, with nothing broadcast, nothing recorded, the balance
-unchanged and its notes selected again by the next build; that a scan started
+unchanged and its notes selected again by the next build; that a send whose
+bound under R39.8.0at is shorter than the budget of item 4 ends at that bound
+with the typed error, with nothing broadcast; that a scan started
 while the lock is held, and released within the wait, completes and leaves the
 wallet marked as scanned; that a read started while the file is shut to reads,
 and released within the wait, succeeds; that the record of a sent transaction,
@@ -4126,7 +4148,7 @@ neither given the typed error nor repeated; and that the wait, the pause and
 the budget are installed with the values of R39.8.0ay.
 
 > **Coverage (2026-12-08).** Every case is covered, in the harness of T39.8.0h
-> (`z_note_lock_tests/wallet_db_busy.rs`, 14 tests), together with one test of
+> (`z_note_lock_tests/wallet_db_busy.rs`, 15 tests), together with one test of
 > the reason for item 1 of the rule: a transaction that reads and then writes is
 > refused at once on a connection opened the former way, and waits on a writing
 > connection. The cases that build a transaction need the Sapling parameter

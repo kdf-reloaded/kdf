@@ -488,23 +488,26 @@ impl ZCoinShieldedHistory {
         skip_sync_params: bool,
         progress: &(dyn Fn(u64, u64) + Send + Sync),
     ) -> Result<u64, ShieldedFetchError> {
-        // Local wallet storage that cannot be read means the sync cannot start.
-        let had_scanned_state = self.scanned_height().map_err(ShieldedFetchError::BeforeSync)?.is_some();
-        let Some(fetch_plan) = self
-            .lightwalletd_fetch_plan(
+        // Local wallet storage that cannot be read means the sync cannot start. The reads of the wallet
+        // database in this function and the ones it calls wait for a held file, so they run where a
+        // thread may sleep (R39.8.0ay item 2).
+        let (had_scanned_state, fetch_plan) = tokio::task::block_in_place(|| {
+            let had_scanned_state = self.scanned_height()?.is_some();
+            let fetch_plan = self.lightwalletd_fetch_plan(
                 consensus_params,
                 target_height,
                 requested_start_height,
                 skip_sync_params,
-            )
-            .map_err(ShieldedFetchError::BeforeSync)?
-        else {
+            )?;
+            Ok::<_, String>((had_scanned_state, fetch_plan))
+        })
+        .map_err(ShieldedFetchError::BeforeSync)?;
+        let Some(fetch_plan) = fetch_plan else {
             log::info!(
                 "ZCoin shielded wallet DB already scanned through requested lightwalletd target height {}",
                 target_height
             );
-            return Ok(self
-                .scanned_height()
+            return Ok(tokio::task::block_in_place(|| self.scanned_height())
                 .map_err(ShieldedFetchError::BeforeSync)?
                 .unwrap_or(0));
         };
@@ -772,14 +775,14 @@ impl ZCoinShieldedHistory {
                 "ZCoin shielded wallet DB has stale empty checkpoint; resetting before fetching from height {}",
                 start_height
             );
-            self.reset_empty_wallet_scan_state()
+            tokio::task::block_in_place(|| self.reset_empty_wallet_scan_state())
                 .map_err(ShieldedFetchError::BeforeSync)?;
         } else if fetch_plan.reset_scan_state {
             log::info!(
                 "ZCoin shielded wallet DB scan state reset requested before fetching from height {}",
                 start_height
             );
-            self.reset_wallet_scan_state().map_err(ShieldedFetchError::BeforeSync)?;
+            tokio::task::block_in_place(|| self.reset_wallet_scan_state()).map_err(ShieldedFetchError::BeforeSync)?;
         }
 
         // A rewind past a chain divergence lowers the anchor, so the fetch has to
@@ -802,9 +805,9 @@ impl ZCoinShieldedHistory {
             start_height
         };
 
-        let mut fetched_height = self
-            .compact_cache_resume_height(start_height, target_height)
-            .map_err(ShieldedFetchError::DuringSync)?;
+        let mut fetched_height =
+            tokio::task::block_in_place(|| self.compact_cache_resume_height(start_height, target_height))
+                .map_err(ShieldedFetchError::DuringSync)?;
         progress(fetched_height, target_height);
         let mut batch_start = fetched_height
             .checked_add(1)
@@ -1094,24 +1097,29 @@ impl ZCoinShieldedHistory {
         checkpoint_height: u64,
         level: log::log_crate::Level,
     ) -> Result<u64, String> {
-        let scanned_height = self.scanned_block_height()?;
-        if scanned_height.is_some_and(|height| height != checkpoint_height) {
-            return Err(format!(
-                "Shielded wallet is scanned through height {:?}, but compact fetching requires chain state at {}",
-                scanned_height, checkpoint_height
-            ));
-        }
+        // The wallet database calls of this function wait for a held file, so they run where a thread
+        // may sleep (R39.8.0ay item 2).
+        tokio::task::block_in_place(|| {
+            let scanned_height = self.scanned_block_height()?;
+            if scanned_height.is_some_and(|height| height != checkpoint_height) {
+                return Err(format!(
+                    "Shielded wallet is scanned through height {:?}, but compact fetching requires chain state at {}",
+                    scanned_height, checkpoint_height
+                ));
+            }
 
-        let wallet_db = open_wallet_db(&self.wallet_db_path, consensus_params.clone())?;
-        let has_account = !wallet_db.get_account_ids().map_err(|e| e.to_string())?.is_empty();
-        drop(wallet_db);
-        if scanned_height.is_none() && has_account {
-            // The prior process stopped after importing the account birthday but
-            // before scanning its first block. The birthday stores only the tree
-            // size, not the frontier, so rebuild the still-empty wallet and fetch
-            // the checkpoint again rather than guessing state.
-            self.reset_unscanned_wallet_db()?;
-        }
+            let wallet_db = open_wallet_db(&self.wallet_db_path, consensus_params.clone())?;
+            let has_account = !wallet_db.get_account_ids().map_err(|e| e.to_string())?.is_empty();
+            drop(wallet_db);
+            if scanned_height.is_none() && has_account {
+                // The prior process stopped after importing the account birthday but
+                // before scanning its first block. The birthday stores only the tree
+                // size, not the frontier, so rebuild the still-empty wallet and fetch
+                // the checkpoint again rather than guessing state.
+                self.reset_unscanned_wallet_db()?;
+            }
+            Ok(())
+        })?;
 
         // A wallet that scanned to the chain tip may hold a block a later reorg
         // dropped. That makes the stored anchor stale, not corrupt, so rewind past
@@ -1139,7 +1147,9 @@ impl ZCoinShieldedHistory {
                 ));
             }
 
-            match self.init_wallet_checkpoint_from_tree_state(consensus_params.clone(), tree_state)? {
+            match tokio::task::block_in_place(|| {
+                self.init_wallet_checkpoint_from_tree_state(consensus_params.clone(), tree_state)
+            })? {
                 CheckpointOutcome::Accepted => return Ok(anchor_height),
                 CheckpointOutcome::Diverged if attempt == ZCOIN_MAX_REORG_REWINDS => break,
                 CheckpointOutcome::Diverged => {},
@@ -1156,7 +1166,7 @@ impl ZCoinShieldedHistory {
             // checkpoint is not fatal -- it only means this wallet cannot be
             // rewound, so fall through to the rebuild rather than replacing one
             // permanent failure with another.
-            let truncated = match self.truncate_wallet_to_height(requested) {
+            let truncated = match tokio::task::block_in_place(|| self.truncate_wallet_to_height(requested)) {
                 Ok(truncated) => truncated,
                 Err(error) => {
                     log::warn!(
@@ -1214,7 +1224,9 @@ impl ZCoinShieldedHistory {
         tree_states: &mut S,
         consensus_params: ZcoinConsensusParams,
     ) -> Result<u64, String> {
-        let sync_start = self.wallet_sync_start_height()?.ok_or_else(|| {
+        // The wallet database calls of this function wait for a held file, so they run where a thread
+        // may sleep (R39.8.0ay item 2).
+        let sync_start = tokio::task::block_in_place(|| self.wallet_sync_start_height())?.ok_or_else(|| {
             "Shielded wallet diverges from the chain and has no recorded sync start to rebuild at; refusing to rebuild without it"
                 .to_owned()
         })?;
@@ -1240,7 +1252,7 @@ impl ZCoinShieldedHistory {
             ));
         }
         let chain_state = chain_state_from_tree_state(&consensus_params, &tree_state)?;
-        self.rebuild_wallet_at_anchor(chain_state)?;
+        tokio::task::block_in_place(|| self.rebuild_wallet_at_anchor(chain_state))?;
         log::info!(
             "ZCoin shielded wallet rebuilt at its sync start: anchored at height {}, rescanning from {}",
             anchor_height,

@@ -3247,23 +3247,27 @@ impl ZCoin {
         };
 
         let mut rebuilt = HashMap::with_capacity(observed.len());
-        for receipt in observed {
-            match self.z_fields.shielded_history.transaction_is_scanned(&receipt.txid) {
-                Ok(true) => continue,
-                Ok(false) => {},
-                // If we cannot tell whether it is already scanned, leave it out:
-                // under-reporting a pending amount is a display gap, whereas
-                // over-reporting risks showing the same value twice.
-                Err(e) => {
-                    log::debug!(
-                        "ZCoin pending receipts for {}: scan-state check failed: {e}",
-                        self.ticker()
-                    );
-                    continue;
-                },
+        // The scanned-state reads wait for a held wallet database, so they run where a thread may sleep
+        // (R39.8.0ay item 2).
+        tokio::task::block_in_place(|| {
+            for receipt in observed {
+                match self.z_fields.shielded_history.transaction_is_scanned(&receipt.txid) {
+                    Ok(true) => continue,
+                    Ok(false) => {},
+                    // If we cannot tell whether it is already scanned, leave it out:
+                    // under-reporting a pending amount is a display gap, whereas
+                    // over-reporting risks showing the same value twice.
+                    Err(e) => {
+                        log::debug!(
+                            "ZCoin pending receipts for {}: scan-state check failed: {e}",
+                            self.ticker()
+                        );
+                        continue;
+                    },
+                }
+                rebuilt.insert((receipt.txid, receipt.output_index), receipt.value);
             }
-            rebuilt.insert((receipt.txid, receipt.output_index), receipt.value);
-        }
+        });
 
         // One assignment under the lock, so a concurrent balance query sees
         // either the whole previous set or the whole new one.

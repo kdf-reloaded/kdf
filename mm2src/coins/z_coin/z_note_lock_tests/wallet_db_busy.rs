@@ -438,6 +438,53 @@ async fn t39_8_0l_a_send_held_out_past_the_budget_fails_typed_and_changes_nothin
     assert_eq!(fixture.broadcasts(), 1);
 }
 
+/// T39.8.0l, a send whose bound under R39.8.0at is shorter than the budget of R39.8.0ay item 4: with the
+/// file held exclusively from the start of the first build and never released, the send ends with the
+/// typed error at its bound of 1 s, long before the budget of 30 s; nothing reached the backend and nothing
+/// is recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t39_8_0l_a_send_ends_at_its_bound_before_the_busy_budget() {
+    let Some(fixture) = LightCoinFixture::with_notes(1, 1) else {
+        return;
+    };
+    let fixture = with_busy_pacing(
+        fixture,
+        Duration::from_millis(200),
+        Duration::from_millis(100),
+        Duration::from_secs(30),
+    );
+    let path = fixture.history().wallet_db_path().to_path_buf();
+    let attempts_before = build_attempts(&path);
+
+    let holder = hold_at_next_build(&path, Hold::Exclusive);
+    let started = Instant::now();
+    let err = fixture.send(100_000_000).await.expect_err("the file is never released");
+    let elapsed = started.elapsed();
+    holder
+        .lock()
+        .take()
+        .expect("the file was held")
+        .execute_batch("COMMIT")
+        .unwrap();
+
+    match err.get_inner() {
+        SendOutputsErr::GenTxError(e) => assert!(busy_waited_secs(e).is_some(), "{err:?}"),
+        _ => panic!("expected the typed busy error, got {err:?}"),
+    }
+    assert!(
+        elapsed >= Duration::from_secs(1),
+        "the send ended after {elapsed:?}, before its bound"
+    );
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "the send ended after {elapsed:?}: the busy budget, not its bound, ended it"
+    );
+    assert!(build_attempts(&path) - attempts_before > 1, "the build was repeated");
+    assert_eq!(fixture.broadcasts(), 0, "nothing reached the backend");
+    assert_eq!(unmined_records(&fixture), 0, "nothing was recorded as sent");
+    assert!(fixture.in_flight().is_empty());
+}
+
 /// T39.8.0l, fourth case: the third case for a withdrawal. The build ends in the typed error and the
 /// withdrawal request in the error a plain wallet database error gives it; nothing changed, and once the
 /// file is released the build selects the same note. The write lock is held, so the build is refused at

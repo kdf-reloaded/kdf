@@ -343,7 +343,11 @@ impl ZCoin {
                 Ok(scanned_height)
             },
             Err(err) => {
-                if let Ok(Some(scanned_height)) = self.z_fields.shielded_history.scanned_height() {
+                // A read of the wallet database waits for a held file, so it runs where a thread may
+                // sleep (R39.8.0ay item 2).
+                if let Ok(Some(scanned_height)) =
+                    tokio::task::block_in_place(|| self.z_fields.shielded_history.scanned_height())
+                {
                     self.z_fields
                         .wallet_db_scanned_through
                         .store(scanned_height, AtomicOrdering::Relaxed);
@@ -474,7 +478,7 @@ impl ZCoin {
         self.forget_released_in_flight_spends();
         // Only this entry point names the cause: `send_outputs` calls `gen_tx_locked` directly and
         // waits out a transient shortfall, so it must keep seeing the plain error (D39.8.0e).
-        self.gen_tx_locked(t_outputs, z_outputs, ironwood)
+        self.gen_tx_locked(t_outputs, z_outputs, ironwood, None)
             .await
             .map_err(|e| e.map(|e| explain_shortfall(e, self.in_flight_spend_total(), self.decimals())))
     }
@@ -505,13 +509,16 @@ impl ZCoin {
 
     /// Selects notes and builds the transaction. The caller must already hold
     /// `z_unspent_mutex` and must keep holding it through broadcast and recording
-    /// (R39.8.0at).
+    /// (R39.8.0at). `send_deadline` is the bound of a send's wait (R39.8.0at), which also bounds the
+    /// repeat of a Light-mode build refused a held wallet database (R39.8.0ay item 4); a build that is
+    /// not part of a send has none.
     #[cfg(not(target_arch = "wasm32"))]
     async fn gen_tx_locked(
         &self,
         t_outputs: Vec<TxOut>,
         z_outputs: Vec<ZOutput>,
         ironwood: Option<z_pirate1::IronwoodPayment>,
+        send_deadline: Option<std::time::Instant>,
     ) -> Result<(ZTransaction, AdditionalTxData), MmError<GenTxError>> {
         // A transaction with an Ironwood output pays a fixed fee and never reads the configured one
         // (R39.6.5f).
@@ -538,7 +545,7 @@ impl ZCoin {
         };
         if self.is_light() {
             return self
-                .gen_tx_from_shielded_wallet_db(t_outputs, z_outputs, ironwood, tx_fee, builder_height)
+                .gen_tx_from_shielded_wallet_db(t_outputs, z_outputs, ironwood, tx_fee, builder_height, send_deadline)
                 .await;
         }
 
@@ -706,6 +713,12 @@ impl ZCoin {
     /// items 4 and 5). Nothing is broadcast or recorded before a build succeeds, so a failed one leaves
     /// every note selectable. No other error is repeated. The section stays held across the pauses: the
     /// connection holding the file does not need it to finish.
+    ///
+    /// With a `send_deadline` (the bound of a send's wait, R39.8.0at) the repeat does not lengthen the
+    /// time before a broadcast either (R39.8.0ay item 4): no build is repeated once the bound has passed,
+    /// the repeat then ends with the typed error, a pause ends at the bound at the latest, and the wait of
+    /// a build's connection is the smaller of the paced wait and the time left to the bound. A build that
+    /// is not a repeat but starts with no time left waits for the file not at all.
     #[cfg(not(target_arch = "wasm32"))]
     async fn gen_tx_from_shielded_wallet_db(
         &self,
@@ -714,6 +727,7 @@ impl ZCoin {
         ironwood: Option<z_pirate1::IronwoodPayment>,
         tx_fee: BigDecimal,
         builder_height: u32,
+        send_deadline: Option<std::time::Instant>,
     ) -> Result<(ZTransaction, AdditionalTxData), MmError<GenTxError>> {
         if !self.shielded_wallet_db_scan_complete() {
             return MmError::err(GenTxError::ShieldedWalletDb(
@@ -722,8 +736,28 @@ impl ZCoin {
         }
 
         let pacing = self.z_fields.send_pacing;
-        let mut first_refusal: Option<std::time::Instant> = None;
+        let left_to_deadline =
+            || send_deadline.map(|deadline| deadline.saturating_duration_since(std::time::Instant::now()));
+        let busy_error = |error: String, first: std::time::Instant| {
+            MmError::new(GenTxError::ShieldedWalletDbBusy {
+                error,
+                waited_secs: first.elapsed().as_secs(),
+            })
+        };
+        // The first refusal of this repeat and the text of the last one.
+        let mut refused: Option<(std::time::Instant, String)> = None;
         loop {
+            let busy_wait = match left_to_deadline() {
+                None => pacing.wallet_db_busy_wait,
+                Some(left) => {
+                    if left.is_zero() {
+                        if let Some((first, error)) = refused {
+                            return Err(busy_error(error, first));
+                        }
+                    }
+                    pacing.wallet_db_busy_wait.min(left)
+                },
+            };
             let inputs = WalletDbBuild {
                 ticker: self.ticker(),
                 decimals: self.decimals(),
@@ -735,7 +769,7 @@ impl ZCoin {
             };
             let error = match build_from_wallet_db_waiting(
                 &inputs,
-                pacing.wallet_db_busy_wait,
+                busy_wait,
                 t_outputs.clone(),
                 z_outputs.clone(),
                 ironwood.clone(),
@@ -747,7 +781,7 @@ impl ZCoin {
                     _ => return Err(e),
                 },
                 Ok(built) => {
-                    if let Some(first) = first_refusal {
+                    if let Some((first, _)) = refused {
                         log::info!(
                             "ZCoin {}: the build from the shielded wallet DB succeeded {:?} after the DB was first \
                              found held by another connection",
@@ -758,27 +792,31 @@ impl ZCoin {
                     return Ok(built);
                 },
             };
-            let first = match first_refusal {
-                Some(first) => first,
+            let first = match refused {
+                Some((first, _)) => first,
                 None => {
+                    let limit = left_to_deadline().map_or(pacing.wallet_db_busy_budget, |left| {
+                        left.min(pacing.wallet_db_busy_budget)
+                    });
                     log::warn!(
                         "ZCoin {}: the shielded wallet DB is held by another connection ({}); the build is \
                          repeated for up to {:?}",
                         self.ticker(),
                         error,
-                        pacing.wallet_db_busy_budget
+                        limit
                     );
-                    *first_refusal.insert(std::time::Instant::now())
+                    std::time::Instant::now()
                 },
             };
-            let waited = first.elapsed();
-            if waited >= pacing.wallet_db_busy_budget {
-                return MmError::err(GenTxError::ShieldedWalletDbBusy {
-                    error,
-                    waited_secs: waited.as_secs(),
-                });
+            let deadline_passed = left_to_deadline().is_some_and(|left| left.is_zero());
+            if first.elapsed() >= pacing.wallet_db_busy_budget || deadline_passed {
+                return Err(busy_error(error, first));
             }
-            Timer::sleep(pacing.wallet_db_busy_retry.as_secs_f64()).await;
+            refused = Some((first, error));
+            let pause = left_to_deadline().map_or(pacing.wallet_db_busy_retry, |left| {
+                left.min(pacing.wallet_db_busy_retry)
+            });
+            Timer::sleep(pause.as_secs_f64()).await;
         }
     }
 
@@ -792,7 +830,9 @@ impl ZCoin {
         self.prepare_shielded_build().await.mm_err(SendOutputsErr::from)?;
 
         let pacing = self.z_fields.send_pacing;
-        let deadline = now_ms() / 1000 + pacing.in_flight_wait_secs;
+        // One clock for the send's bound: the passes below and the repeat of a build refused a held
+        // wallet database compare against the same monotonic instant (R39.8.0at, R39.8.0ay item 4).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(pacing.in_flight_wait_secs);
         let tx = loop {
             // Selection, construction, broadcast and recording are one critical
             // section. Selecting outside it would let a second send choose the same
@@ -802,7 +842,10 @@ impl ZCoin {
                 let _lock = self.z_fields.z_unspent_mutex.lock().await;
                 self.forget_released_in_flight_spends();
 
-                match self.gen_tx_locked(t_outputs.clone(), z_outputs.clone(), None).await {
+                match self
+                    .gen_tx_locked(t_outputs.clone(), z_outputs.clone(), None, Some(deadline))
+                    .await
+                {
                     Ok((tx, additional_data)) => {
                         let mut tx_bytes = Vec::with_capacity(1024);
                         tx.write(&mut tx_bytes).expect("Write should not fail");
@@ -832,13 +875,18 @@ impl ZCoin {
             match broadcast {
                 Some(tx) => break tx,
                 None => {
-                    if now_ms() / 1000 >= deadline {
+                    if std::time::Instant::now() >= deadline {
                         return MmError::err(SendOutputsErr::InFlightSpendWaitTimeout(pacing.in_flight_wait_secs));
                     }
                     // Deliberately outside the section: the shortfall clears only when
                     // the scanner advances, and it cannot advance while we hold the
                     // section (R39.8.0at).
                     Timer::sleep(pacing.in_flight_retry_secs).await;
+                    // No pass starts a build once the bound has passed, so the pause cannot carry
+                    // the send past it (R39.8.0ay item 4).
+                    if std::time::Instant::now() >= deadline {
+                        return MmError::err(SendOutputsErr::InFlightSpendWaitTimeout(pacing.in_flight_wait_secs));
+                    }
                 },
             }
         };
@@ -905,7 +953,8 @@ impl ZCoin {
             tx,
             fee_sat,
         ) {
-            Ok(()) => self.note_in_flight_spend(tx),
+            // The value is read back from the wallet database, which waits for a held file.
+            Ok(()) => tokio::task::block_in_place(|| self.note_in_flight_spend(tx)),
             Err(e) => log::warn!(
                 "ZCoin {}: could not record sent transaction {:?} in the shielded wallet DB: {}. \
                  Its notes stay selectable until the containing block is scanned.",
@@ -996,17 +1045,22 @@ impl ZCoin {
     /// transaction's notes are free again, so this map and the database release together. Without
     /// the second rule a broadcast transaction that is never mined, and so never scanned, would stay here for the
     /// life of the process.
+    ///
+    /// Its reads of the wallet database wait for a held file, so they run where a thread may sleep
+    /// (R39.8.0ay item 2); every caller is async and on the send path.
     #[cfg(not(target_arch = "wasm32"))]
     fn forget_released_in_flight_spends(&self) {
-        let target_height = self.wallet_db_target_height();
-        let mut in_flight = match self.z_fields.in_flight_spends.lock() {
-            Ok(in_flight) => in_flight,
-            Err(_) => return,
-        };
-        in_flight.retain(|txid, spend| {
-            let scanned = matches!(self.z_fields.shielded_history.transaction_is_scanned(txid), Ok(true));
-            !scanned && !in_flight_spend_expired(spend, target_height)
-        });
+        tokio::task::block_in_place(|| {
+            let target_height = self.wallet_db_target_height();
+            let mut in_flight = match self.z_fields.in_flight_spends.lock() {
+                Ok(in_flight) => in_flight,
+                Err(_) => return,
+            };
+            in_flight.retain(|txid, spend| {
+                let scanned = matches!(self.z_fields.shielded_history.transaction_is_scanned(txid), Ok(true));
+                !scanned && !in_flight_spend_expired(spend, target_height)
+            });
+        })
     }
 
     /// Total value currently committed to this process's in-flight spends.
