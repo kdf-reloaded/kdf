@@ -6,38 +6,71 @@
 //! `swap_recovery` of its own, so the swap database and its version stay as they are. The record is never an event of the swap, and the saved swap is never written by an attempt (R76).
 
 use super::{RecoveredSwap, RecoveredSwapAction, RecoveryStage, RecoveryStages};
+use coins::broadcast_watch::{watch_broadcasts, BroadcastOutcome, BroadcastWatcher};
+use coins::TransactionEnum;
 use common::log::{error, info};
 use common::now_ms;
+use futures::future::BoxFuture;
 use mm2_core::mm_ctx::MmArc;
+use parking_lot::Mutex;
 use rpc::v1::types::Bytes as BytesJson;
+use std::collections::HashMap;
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use uuid::Uuid;
 
 /// A record holds at most this many entries (R102 item 4).
 pub(super) const MAX_RECOVERY_ENTRIES: usize = 50;
 
-/// Whether an attempt may have put a transaction on the network (R101 item 3).
+/// Whether an attempt may have put a transaction on the network (R101 item 3, R115, R117).
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum RecoveryBroadcast {
     /// The attempt built and sent nothing.
     None,
+    /// A covered send path handed over its transaction and the attempt has not ended (R115 item 1).
+    Sending,
     /// The send returned its transaction: a node accepted the broadcast.
     Accepted,
+    /// The broadcast of a covered send path was refused (R114 item 2, R115 item 3).
+    Refused,
     /// A send was begun and the attempt ended with an error or at the total bound: a transaction may have reached
     /// the network.
     Unknown,
+    /// The recorded transaction is on the chain or known to the server, and was answered (R117).
+    Found,
 }
 
 impl RecoveryBroadcast {
     fn name(self) -> &'static str {
         match self {
             RecoveryBroadcast::None => "none",
+            RecoveryBroadcast::Sending => "sending",
             RecoveryBroadcast::Accepted => "accepted",
+            RecoveryBroadcast::Refused => "refused",
             RecoveryBroadcast::Unknown => "unknown",
+            RecoveryBroadcast::Found => "found",
         }
     }
+}
+
+/// Who wrote an entry (R118). An entry stored without the member reads as `recovery`, the one default of the record.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum RecoveryOrigin {
+    /// An attempt of `recover_funds_of_swap` (R101).
+    #[default]
+    Recovery,
+    /// The swap's own run (R118).
+    Swap,
+}
+
+/// A transaction of an attempt that the fee retry replaced (R115 item 4).
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub(crate) struct RefusedTx {
+    pub(super) tx_hash: BytesJson,
+    pub(super) tx_hex: BytesJson,
+    pub(super) error: String,
 }
 
 /// One entry of the recovery record (R101). It holds no private key.
@@ -56,20 +89,26 @@ pub(super) struct RecoveryEntry {
     pub(super) tx_hash: Option<BytesJson>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) tx_hex: Option<BytesJson>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) refused_before: Vec<RefusedTx>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) error: Option<String>,
     pub(super) repeats: u32,
+    #[serde(default)]
+    pub(super) origin: RecoveryOrigin,
 }
 
 impl RecoveryEntry {
     /// The entry of an attempt that ran from `started_at` to `ended_at` (milliseconds since the epoch), with the
-    /// tracker it ran with and the answer of the call (R101).
+    /// tracker it ran with and the answer of the call (R101). What a covered send path handed over decides between
+    /// `refused` and `unknown`, and gives the transaction when the error kept none (R115 item 3).
     pub(super) fn of_attempt(
         started_at: u64,
         ended_at: u64,
         stages: &RecoveryStages,
         answer: &Result<RecoveredSwap, String>,
     ) -> RecoveryEntry {
+        let handed = stages.handed_over();
         let mut entry = RecoveryEntry {
             started_at,
             ended_at,
@@ -79,12 +118,18 @@ impl RecoveryEntry {
             coin: None,
             tx_hash: None,
             tx_hex: None,
+            refused_before: handed.refused_before,
             error: None,
             repeats: 1,
+            origin: RecoveryOrigin::Recovery,
         };
         match answer {
             Ok(recovered) => {
-                entry.broadcast = RecoveryBroadcast::Accepted;
+                entry.broadcast = if stages.found_recorded() {
+                    RecoveryBroadcast::Found
+                } else {
+                    RecoveryBroadcast::Accepted
+                };
                 entry.action = Some(recovered.action);
                 entry.coin = Some(recovered.coin.clone());
                 entry.tx_hash = Some(recovered.transaction.tx_hash());
@@ -93,10 +138,13 @@ impl RecoveryEntry {
             Err(text) => {
                 entry.error = Some(text.clone());
                 if let Some(send) = stages.send_attempt() {
-                    entry.broadcast = RecoveryBroadcast::Unknown;
+                    entry.broadcast = match handed.outcome {
+                        Some(BroadcastOutcome::Refused(_)) => RecoveryBroadcast::Refused,
+                        _ => RecoveryBroadcast::Unknown,
+                    };
                     entry.action = Some(send.action);
                     entry.coin = Some(send.coin);
-                    if let Some(tx) = send.kept_tx {
+                    if let Some(tx) = send.kept_tx.or(handed.tx) {
                         entry.tx_hash = Some(tx.tx_hash());
                         entry.tx_hex = Some(BytesJson::from(tx.tx_hex()));
                     }
@@ -104,6 +152,26 @@ impl RecoveryEntry {
             },
         }
         entry
+    }
+
+    /// The entry written when a covered send path hands over `tx` (R115 item 1): `sending`, with the stage and the
+    /// send of `stages`, the transactions it replaced, and the time of the write as `ended_at`.
+    fn sending(started_at: u64, stages: &RecoveryStages, tx: &TransactionEnum, refused_before: Vec<RefusedTx>) -> Self {
+        let send = stages.send_attempt();
+        RecoveryEntry {
+            started_at,
+            ended_at: now_ms(),
+            stage: stages.last_stage(),
+            broadcast: RecoveryBroadcast::Sending,
+            action: send.as_ref().map(|s| s.action),
+            coin: send.map(|s| s.coin),
+            tx_hash: Some(tx.tx_hash()),
+            tx_hex: Some(BytesJson::from(tx.tx_hex())),
+            refused_before,
+            error: None,
+            repeats: 1,
+            origin: RecoveryOrigin::Recovery,
+        }
     }
 
     fn has_transaction(&self) -> bool { self.tx_hex.is_some() }
@@ -173,43 +241,205 @@ fn note_logged(_line: &str) {
         .push(_line.to_owned());
 }
 
-/// Adds `entry` to the record of `uuid` and writes it. A record that cannot be read or written is logged with one
-/// error line naming the uuid and the reason; the caller's answer does not change (R102 item 5).
-pub(super) async fn record_attempt(ctx: &MmArc, uuid: &Uuid, entry: RecoveryEntry) {
+/// Logs `line` at `info` (and keeps it for the tests).
+pub(super) fn log_info(line: String) {
+    note_logged(&line);
+    info!("{}", line);
+}
+
+/// Logs `line` at `error` (and keeps it for the tests).
+pub(super) fn log_error(line: String) {
+    note_logged(&line);
+    error!("{}", line);
+}
+
+/// One lock per swap around every load-modify-save of its record, so that writes to one record do not overlap,
+/// whoever makes them (R118).
+static RECORD_LOCKS: LazyLock<Mutex<HashMap<Uuid, Arc<futures::lock::Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// A write's share of the lock of one record. When the last share is dropped, the lock leaves the map, so that the
+/// map holds only the records being written.
+struct RecordLock {
+    uuid: Uuid,
+    lock: Arc<futures::lock::Mutex<()>>,
+}
+
+impl RecordLock {
+    fn of(uuid: &Uuid) -> RecordLock {
+        RecordLock {
+            uuid: *uuid,
+            lock: RECORD_LOCKS.lock().entry(*uuid).or_default().clone(),
+        }
+    }
+}
+
+impl Drop for RecordLock {
+    fn drop(&mut self) {
+        let mut locks = RECORD_LOCKS.lock();
+        // Shares are taken under the map's mutex, so two counts here are the map's and this one: no one else waits.
+        if Arc::strong_count(&self.lock) == 2 {
+            locks.remove(&self.uuid);
+        }
+    }
+}
+
+/// Writes `entry` to the record of `uuid`: in the place of `replaces` when the record holds that entry, otherwise
+/// added under the merge and cap rules. A record that cannot be read or written is logged with one error line naming
+/// the uuid and the reason; the caller's answer does not change (R102 item 5).
+async fn write_entry(ctx: &MmArc, uuid: &Uuid, entry: RecoveryEntry, replaces: Option<RecoveryEntry>) {
+    let share = RecordLock::of(uuid);
+    let _guard = share.lock.lock().await;
     let written = async {
         let mut attempts = store::load(ctx, uuid).await?;
-        let recorded = add_entry(&mut attempts, entry);
+        let place = replaces.and_then(|old| attempts.iter().rposition(|e| *e == old));
+        let recorded = match place {
+            Some(place) => {
+                attempts[place] = entry.clone();
+                entry
+            },
+            None => add_entry(&mut attempts, entry),
+        };
         store::save(ctx, uuid, &attempts).await?;
         Ok::<_, String>(recorded)
     }
     .await;
     match written {
-        Ok(recorded) => {
-            let line = recorded.recorded_line(uuid);
-            note_logged(&line);
-            info!("{}", line);
-        },
-        Err(reason) => {
-            let line = format!("Swap {}: the recovery attempt could not be recorded: {}", uuid, reason);
-            note_logged(&line);
-            error!("{}", line);
-        },
+        Ok(recorded) => log_info(recorded.recorded_line(uuid)),
+        Err(reason) => log_error(format!(
+            "Swap {}: the recovery attempt could not be recorded: {}",
+            uuid, reason
+        )),
     }
 }
 
-/// Runs one attempt of `recover_funds_of_swap` for `uuid` and writes its entry before the answer is given (R101). The
-/// answer is the one `work` gives, whether or not the entry could be written.
-pub(super) async fn recorded_attempt<F, Fut>(ctx: &MmArc, uuid: Uuid, work: F) -> Result<RecoveredSwap, String>
+/// Adds `entry` to the record of `uuid` and writes it (see [`write_entry`]).
+pub(super) async fn record_attempt(ctx: &MmArc, uuid: &Uuid, entry: RecoveryEntry) {
+    write_entry(ctx, uuid, entry, None).await
+}
+
+/// The side of an attempt that the covered send paths hand over to (R114, R115). Each built transaction is written
+/// as the attempt's `sending` entry before its broadcast; the entry of the end of the attempt takes its place.
+struct AttemptWatcher {
+    ctx: MmArc,
+    uuid: Uuid,
+    started_at: u64,
+    stages: Arc<RecoveryStages>,
+    /// The entry this attempt last wrote, for the next write to take its place.
+    written: Mutex<Option<RecoveryEntry>>,
+}
+
+impl BroadcastWatcher for AttemptWatcher {
+    fn built(&self, tx: TransactionEnum) -> BoxFuture<'static, ()> {
+        let refused_before = self.stages.hand_over_built(tx.clone());
+        let entry = RecoveryEntry::sending(self.started_at, &self.stages, &tx, refused_before);
+        let replaces = self.written.lock().replace(entry.clone());
+        let (ctx, uuid) = (self.ctx.clone(), self.uuid);
+        Box::pin(async move { write_entry(&ctx, &uuid, entry, replaces).await })
+    }
+
+    fn outcome(&self, outcome: BroadcastOutcome) { self.stages.hand_over_outcome(outcome); }
+}
+
+/// Runs one attempt of `recover_funds_of_swap` for `uuid` with the tracker `stages` and writes its entry before the
+/// answer is given (R101). An attempt of a legacy swap is run with its watcher scoped, so that a covered send path
+/// writes the entry before its broadcast (R115). The answer is the one `work` gives, whether or not an entry could
+/// be written.
+pub(super) async fn recorded_attempt<F, Fut>(
+    ctx: &MmArc,
+    uuid: Uuid,
+    stages: RecoveryStages,
+    work: F,
+) -> Result<RecoveredSwap, String>
 where
     F: FnOnce(Arc<RecoveryStages>) -> Fut,
     Fut: Future<Output = Result<RecoveredSwap, String>>,
 {
     let started_at = now_ms();
-    let stages = Arc::new(RecoveryStages::default());
-    let answer = work(stages.clone()).await;
+    let stages = Arc::new(stages);
+    let watcher = Arc::new(AttemptWatcher {
+        ctx: ctx.clone(),
+        uuid,
+        started_at,
+        stages: stages.clone(),
+        written: Mutex::new(None),
+    });
+    let answer = if stages.watches_broadcasts() {
+        watch_broadcasts(watcher.clone(), work(stages.clone())).await
+    } else {
+        work(stages.clone()).await
+    };
     let entry = RecoveryEntry::of_attempt(started_at, now_ms(), &stages, &answer);
-    record_attempt(ctx, &uuid, entry).await;
+    let replaces = watcher.written.lock().take();
+    write_entry(ctx, &uuid, entry, replaces).await;
     answer
+}
+
+/// The entry of a claim or a refund that the swap's own run could not send (R118), when the error kept the built
+/// transaction: written with `origin` `swap` and `broadcast` `unknown`. Without a kept transaction nothing is written.
+pub(super) async fn record_run_send_failure(
+    ctx: &MmArc,
+    uuid: &Uuid,
+    action: RecoveredSwapAction,
+    coin: &str,
+    kept_tx: Option<TransactionEnum>,
+    event_text: &str,
+) {
+    let Some(tx) = kept_tx else {
+        return;
+    };
+    let stage = match action {
+        RecoveredSwapAction::SpentOtherPayment => RecoveryStage::SpendOtherPayment,
+        RecoveredSwapAction::RefundedMyPayment => RecoveryStage::RefundMyPayment,
+    };
+    let at = now_ms();
+    let entry = RecoveryEntry {
+        started_at: at,
+        ended_at: at,
+        stage: Some(stage),
+        broadcast: RecoveryBroadcast::Unknown,
+        action: Some(action),
+        coin: Some(coin.to_owned()),
+        tx_hash: Some(tx.tx_hash()),
+        tx_hex: Some(BytesJson::from(tx.tx_hex())),
+        refused_before: Vec::new(),
+        error: Some(event_text.to_owned()),
+        repeats: 1,
+        origin: RecoveryOrigin::Swap,
+    };
+    write_entry(ctx, uuid, entry, None).await
+}
+
+/// A transaction of the record that a repeated recovery can answer (R117 item 1).
+#[derive(Clone, Debug)]
+pub(crate) struct RecordedTx {
+    pub(crate) action: RecoveredSwapAction,
+    pub(crate) coin: String,
+    pub(crate) tx_hash: BytesJson,
+    pub(crate) tx_hex: BytesJson,
+    /// Whether the broadcast of its entry was refused (R117 item 4).
+    pub(crate) refused: bool,
+}
+
+/// The transactions of the entries of `attempts`, newest first, whatever their origin; those of a `refused_before`
+/// list are not among them (R117 item 1).
+pub(super) fn recorded_transactions(attempts: &[RecoveryEntry]) -> Vec<RecordedTx> {
+    attempts
+        .iter()
+        .rev()
+        .filter_map(
+            |entry| match (entry.action, &entry.coin, &entry.tx_hash, &entry.tx_hex) {
+                (Some(action), Some(coin), Some(tx_hash), Some(tx_hex)) => Some(RecordedTx {
+                    action,
+                    coin: coin.clone(),
+                    tx_hash: tx_hash.clone(),
+                    tx_hex: tx_hex.clone(),
+                    refused: entry.broadcast == RecoveryBroadcast::Refused,
+                }),
+                _ => None,
+            },
+        )
+        .collect()
 }
 
 /// The entries of the record of `uuid`, oldest first; an empty list when there is no record.
@@ -386,8 +616,10 @@ mod tests {
             coin: None,
             tx_hash: None,
             tx_hex: None,
+            refused_before: Vec::new(),
             error: Some(text.to_owned()),
             repeats: 1,
+            origin: RecoveryOrigin::Recovery,
         }
     }
 
@@ -401,8 +633,10 @@ mod tests {
             coin: Some("RIN".to_owned()),
             tx_hash: Some(BytesJson::from(vec![byte; 32])),
             tx_hex: Some(BytesJson::from(vec![byte; 4])),
+            refused_before: Vec::new(),
             error: None,
             repeats: 1,
+            origin: RecoveryOrigin::Recovery,
         }
     }
 
@@ -497,8 +731,10 @@ mod tests {
             coin: None,
             tx_hash: None,
             tx_hex: None,
+            refused_before: Vec::new(),
             error: Some("This swap is not recoverable".to_owned()),
             repeats: 1,
+            origin: RecoveryOrigin::Recovery,
         });
 
         stages.send_failed(RecoveredSwapAction::RefundedMyPayment, "RIN", None);
@@ -548,6 +784,114 @@ mod tests {
             common::block_on(load_attempts(&ctx, &Uuid::new_v4())).unwrap(),
             Vec::new()
         );
+        std::fs::remove_dir_all(&dbdir).ok();
+    }
+
+    /// T50: an entry stored without `origin` reads as `recovery`; every entry is written with its `origin`, and the
+    /// members of R115 are written by their names.
+    #[test]
+    fn an_entry_without_origin_reads_as_recovery_and_origin_is_always_written() {
+        let mut stored = serde_json::to_value(refund(1, 2)).unwrap();
+        assert_eq!(stored["origin"], "recovery");
+        stored.as_object_mut().unwrap().remove("origin");
+        let read: RecoveryEntry = serde_json::from_value(stored).unwrap();
+        assert_eq!(read, refund(1, 2));
+
+        let mut sending = refund(1, 2);
+        sending.broadcast = RecoveryBroadcast::Sending;
+        sending.origin = RecoveryOrigin::Swap;
+        sending.refused_before = vec![RefusedTx {
+            tx_hash: BytesJson::from(vec![3; 32]),
+            tx_hex: BytesJson::from(vec![4; 4]),
+            error: "fee too low".to_owned(),
+        }];
+        let written = serde_json::to_value(&sending).unwrap();
+        assert_eq!(written["broadcast"], "sending");
+        assert_eq!(written["origin"], "swap");
+        assert_eq!(
+            written["refused_before"],
+            json!([{ "tx_hash": "03".repeat(32), "tx_hex": "04040404", "error": "fee too low" }])
+        );
+        for (state, name) in [
+            (RecoveryBroadcast::Refused, "refused"),
+            (RecoveryBroadcast::Found, "found"),
+        ] {
+            sending.broadcast = state;
+            assert_eq!(serde_json::to_value(&sending).unwrap()["broadcast"], name);
+        }
+        assert!(serde_json::to_value(refund(1, 2))
+            .unwrap()
+            .get("refused_before")
+            .is_none());
+    }
+
+    /// T49 items 1 and 6: the recorded transactions are those of the entries with an action, a coin, a hash and a
+    /// hex, newest first, whatever their origin; a `refused` entry is marked; a `refused_before` list is not among
+    /// them.
+    #[test]
+    fn the_recorded_transactions_are_newest_first_whatever_their_origin() {
+        let mut by_the_run = refund(1, 1);
+        by_the_run.origin = RecoveryOrigin::Swap;
+        by_the_run.broadcast = RecoveryBroadcast::Unknown;
+        let mut refused = refund(2, 2);
+        refused.broadcast = RecoveryBroadcast::Refused;
+        refused.refused_before = vec![RefusedTx {
+            tx_hash: BytesJson::from(vec![9; 32]),
+            tx_hex: BytesJson::from(vec![9; 4]),
+            error: "x".to_owned(),
+        }];
+        let attempts = vec![by_the_run, refusal(3, 3, "Too early to refund"), refused];
+        let recorded = recorded_transactions(&attempts);
+        assert_eq!(
+            recorded
+                .iter()
+                .map(|r| (r.tx_hash.clone(), r.refused, r.coin.clone(), r.action))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    BytesJson::from(vec![2; 32]),
+                    true,
+                    "RIN".to_owned(),
+                    RecoveredSwapAction::RefundedMyPayment
+                ),
+                (
+                    BytesJson::from(vec![1; 32]),
+                    false,
+                    "RIN".to_owned(),
+                    RecoveredSwapAction::RefundedMyPayment
+                ),
+            ]
+        );
+        assert!(recorded_transactions(&[]).is_empty());
+    }
+
+    /// T50, last sentence: two writes to the record of one swap that are started together both end up in it.
+    #[test]
+    fn two_writes_started_together_both_end_up_in_the_record() {
+        let dbdir = std::env::temp_dir().join(format!("kdf-recovery-record-{}", Uuid::new_v4()));
+        let ctx = ctx_in(&dbdir);
+        let uuid = Uuid::new_v4();
+        common::block_on(async {
+            futures::join!(
+                record_attempt(&ctx, &uuid, refund(1, 1)),
+                record_run_send_failure(
+                    &ctx,
+                    &uuid,
+                    RecoveredSwapAction::SpentOtherPayment,
+                    "KMD",
+                    Some(TransactionEnum::from(coins::utxo::UtxoTx::default())),
+                    "the claim failed",
+                ),
+                record_attempt(&ctx, &uuid, refund(3, 3)),
+            )
+        });
+        let entries = common::block_on(load_attempts(&ctx, &uuid)).unwrap();
+        assert_eq!(entries.len(), 3, "{entries:?}");
+        assert!(entries.contains(&refund(1, 1)) && entries.contains(&refund(3, 3)));
+        assert!(!RECORD_LOCKS.lock().contains_key(&uuid), "the lock left the map");
+        assert!(entries.iter().any(|e| e.origin == RecoveryOrigin::Swap
+            && e.error.as_deref() == Some("the claim failed")
+            && e.coin.as_deref() == Some("KMD")));
         std::fs::remove_dir_all(&dbdir).ok();
     }
 }

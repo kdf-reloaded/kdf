@@ -3,6 +3,7 @@ use super::check_balance::{check_my_coin_balance_for_swap, CheckBalanceError, Ch
 use super::evidence_wait::{clock_secs, non_final_retry_text, refund_cap_text, refund_gate_cap_text,
                            retry_while_undetermined, undetermined_refund_deadline, with_fix_hint, Read, WaitLog};
 use super::pubkey_banning::ban_pubkey_on_failed_swap;
+use super::recovery_record::record_run_send_failure;
 use super::resumed_payment::{ask_already_sent_resumed, failed_send_undetermined_at_cap_text,
                              not_sent_after_bound_text, undetermined_at_cap_text, PaymentQuestion,
                              ResumedPaymentAnswer, ResumedPaymentPacing, RESUMED_PAYMENT_PACING};
@@ -2101,8 +2102,19 @@ impl TakerSwap {
                     );
                 };
 
+                let text = ERRL!("{}", err.get_plain_text_format());
+                // CRD ch.51 R118: a claim the run could not send is recorded with the transaction the error kept.
+                record_run_send_failure(
+                    &self.ctx,
+                    &self.uuid,
+                    RecoveredSwapAction::SpentOtherPayment,
+                    self.maker_coin.ticker(),
+                    err.get_tx(),
+                    &text,
+                )
+                .await;
                 return Ok((Some(TakerSwapCommand::Finish), vec![
-                    TakerSwapEvent::MakerPaymentSpendFailed(ERRL!("{}", err.get_plain_text_format()).into()),
+                    TakerSwapEvent::MakerPaymentSpendFailed(text.into()),
                 ]));
             },
         };
@@ -2269,8 +2281,19 @@ impl TakerSwap {
                         );
                     }
 
+                    let text = ERRL!("{:?}", rejection);
+                    // CRD ch.51 R118: a refund the run could not send is recorded with the transaction the error kept.
+                    record_run_send_failure(
+                        &self.ctx,
+                        &self.uuid,
+                        RecoveredSwapAction::RefundedMyPayment,
+                        self.taker_coin.ticker(),
+                        err.get_tx(),
+                        &text,
+                    )
+                    .await;
                     return Ok((Some(TakerSwapCommand::Finish), vec![
-                        TakerSwapEvent::TakerPaymentRefundFailed(ERRL!("{:?}", rejection).into()),
+                        TakerSwapEvent::TakerPaymentRefundFailed(text.into()),
                     ]));
                 },
             }
@@ -2758,20 +2781,27 @@ impl TakerSwap {
                     .await
                 {
                     Ok(Some(FoundSwapTxSpend::Spent(tx))) => {
+                        // CRD ch.51 R117 item 3: a found spend that is a recorded transaction is answered.
+                        if let Some(answer) = stages.answer_found(&self.uuid, &self.maker_coin, &tx) {
+                            return answer;
+                        }
                         return ERR!(
                             "Maker payment was already spent by {} tx {:02x} (matched the {})",
                             self.maker_coin.ticker(),
                             tx.tx_hash(),
                             $maker_key.kind.label()
-                        )
+                        );
                     },
                     Ok(Some(FoundSwapTxSpend::Refunded(tx))) => {
+                        if let Some(answer) = stages.answer_found(&self.uuid, &self.maker_coin, &tx) {
+                            return answer;
+                        }
                         return ERR!(
                             "Maker payment was already refunded by {} tx {:02x} (matched the {})",
                             self.maker_coin.ticker(),
                             tx.tx_hash(),
                             $maker_key.kind.label()
-                        )
+                        );
                     },
                     Err(e) => return ERR!("Error {} when trying to find maker payment spend", e),
                     Ok(None) => (), // payment is not spent, continue
@@ -2832,6 +2862,19 @@ impl TakerSwap {
                 Some(&maker_payment),
                 None,
             );
+            // CRD ch.51 R116, R117 item 4: a recovery preview stops here; a repeated recovery may answer a
+            // recorded claim.
+            if let Some(answer) = stages
+                .before_send(
+                    &self.uuid,
+                    &self.maker_coin,
+                    RecoveredSwapAction::SpentOtherPayment,
+                    &maker_payment,
+                )
+                .await
+            {
+                return answer;
+            }
             let fut = self.maker_coin.send_taker_spends_maker_payment(
                 &maker_payment,
                 self.maker_payment_lock.load(Ordering::Relaxed) as u32,
@@ -2910,6 +2953,19 @@ impl TakerSwap {
                         Some(&maker_payment),
                         None,
                     );
+                    // CRD ch.51 R116, R117 item 4: a recovery preview stops here; a repeated recovery may answer a
+                    // recorded claim.
+                    if let Some(answer) = stages
+                        .before_send(
+                            &self.uuid,
+                            &self.maker_coin,
+                            RecoveredSwapAction::SpentOtherPayment,
+                            &maker_payment,
+                        )
+                        .await
+                    {
+                        return answer;
+                    }
                     let fut = self.maker_coin.send_taker_spends_maker_payment(
                         &maker_payment,
                         self.maker_payment_lock.load(Ordering::Relaxed) as u32,
@@ -2947,11 +3003,17 @@ impl TakerSwap {
                         transaction,
                     })
                 },
-                FoundSwapTxSpend::Refunded(tx) => ERR!(
-                    "Taker payment has been refunded already by transaction {:02x} (matched the {})",
-                    tx.tx_hash(),
-                    taker_key.kind.label()
-                ),
+                FoundSwapTxSpend::Refunded(tx) => {
+                    // CRD ch.51 R117 item 3: a found refund that is a recorded transaction is answered.
+                    if let Some(answer) = stages.answer_found(&self.uuid, &self.taker_coin, &tx) {
+                        return answer;
+                    }
+                    ERR!(
+                        "Taker payment has been refunded already by transaction {:02x} (matched the {})",
+                        tx.tx_hash(),
+                        taker_key.kind.label()
+                    )
+                },
             },
             None => {
                 if now_ms() / 1000 < self.r().data.taker_payment_lock + 3700 {
@@ -2995,6 +3057,19 @@ impl TakerSwap {
                     Some(&taker_payment),
                     None,
                 );
+                // CRD ch.51 R116, R117 item 4: a recovery preview stops here; a repeated recovery may answer a
+                // recorded refund.
+                if let Some(answer) = stages
+                    .before_send(
+                        &self.uuid,
+                        &self.taker_coin,
+                        RecoveredSwapAction::RefundedMyPayment,
+                        &taker_payment,
+                    )
+                    .await
+                {
+                    return answer;
+                }
                 let fut = self.taker_coin.send_taker_refunds_payment(
                     &taker_payment,
                     taker_payment_lock as u32,
@@ -4859,9 +4934,12 @@ mod taker_swap_tests {
             .with_conf(json!({ "dbdir": dbdir.to_string_lossy() }))
             .into_mm_arc();
         let uuid = Uuid::new_v4();
-        let answer = block_on(recorded_attempt(&record_ctx, uuid, |stages| {
-            taker_swap.recover_funds_traced(RECOVER_FUNDS_TOTAL_BOUND, stages)
-        }));
+        let answer = block_on(recorded_attempt(
+            &record_ctx,
+            uuid,
+            RecoveryStages::for_legacy(Vec::new()),
+            |stages| taker_swap.recover_funds_traced(RECOVER_FUNDS_TOTAL_BOUND, stages),
+        ));
         let entries = block_on(load_attempts(&record_ctx, &uuid)).unwrap();
         std::fs::remove_dir_all(dbdir).ok();
         (answer, entries, uuid)
@@ -7029,6 +7107,230 @@ mod taker_swap_tests {
             "{err}"
         );
         assert_eq!(SENDS.load(Ordering::SeqCst), 0);
+    }
+
+    /// CRD ch.51 §51.6J, taker side with the stub coin: the entry before a broadcast (T47), the recovery preview (T48),
+    /// the repeated recovery (T49) and the run's own entry (T50).
+    mod recovery_stage_two {
+        use super::*;
+        use crate::mm2::lp_swap::recovery_record::{RecordedTx, RecoveryOrigin};
+        use coins::broadcast_watch::{hand_over_built, hand_over_outcome, BroadcastOutcome, RecordedRebroadcast};
+        use coins::{TransactionEnum, TransactionErr};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        fn eth_tx() -> TransactionEnum { eth_tx_for_test().into() }
+
+        /// Moves `swap` to a node of its own whose records are kept in a new temporary directory, under a uuid of its
+        /// own. Returns the directory.
+        fn with_a_record_of_its_own(swap: &mut TakerSwap) -> std::path::PathBuf {
+            let dbdir = std::env::temp_dir().join(format!("kdf-recovery-record-{}", Uuid::new_v4()));
+            swap.ctx = MmCtxBuilder::default()
+                .with_conf(json!({ "netid": 8762, "dbdir": dbdir.to_string_lossy() }))
+                .with_secp256k1_key_pair(key_pair_from_seed(SEED).unwrap())
+                .into_mm_arc();
+            swap.uuid = Uuid::new_v4();
+            let (tx_sender, rx) = futures::channel::mpsc::channel(10);
+            crate::mm2::lp_network::P2PContext::new(tx_sender).store_to_mm_arc(&swap.ctx);
+            Box::leak(Box::new(rx));
+            dbdir
+        }
+
+        fn entries_of(swap: &TakerSwap) -> Vec<RecoveryEntry> {
+            block_on(load_attempts(&swap.ctx, &swap.uuid)).unwrap()
+        }
+
+        fn attempt(swap: &TakerSwap, recorded: Vec<RecordedTx>) -> (Result<RecoveredSwap, String>, Vec<RecoveryEntry>) {
+            let answer = block_on(recorded_attempt(
+                &swap.ctx,
+                swap.uuid,
+                RecoveryStages::for_legacy(recorded),
+                |stages| swap.recover_funds_traced(RECOVER_FUNDS_TOTAL_BOUND, stages),
+            ));
+            (answer, entries_of(swap))
+        }
+
+        fn recorded(action: RecoveredSwapAction, tx: &TransactionEnum) -> RecordedTx {
+            RecordedTx {
+                action,
+                coin: "ticker".to_owned(),
+                tx_hash: tx.tx_hash(),
+                tx_hex: BytesJson::from(tx.tx_hex()),
+                refused: false,
+            }
+        }
+
+        fn assert_carries(entry: &RecoveryEntry, action: RecoveredSwapAction) {
+            assert_eq!(entry.action, Some(action));
+            assert_eq!(entry.coin.as_deref(), Some("ticker"));
+            assert_eq!(entry.tx_hash, Some(eth_tx().tx_hash()));
+            assert_eq!(entry.tx_hex, Some(BytesJson::from(eth_tx().tx_hex())));
+        }
+
+        fn counting(counter: &'static AtomicUsize) -> coins::TransactionFut {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Box::new(futures01::future::ok(eth_tx()))
+        }
+
+        /// The swap's own payment is sent and unspent; its refund is next.
+        fn taker_swap_before_its_refund() -> TakerSwap {
+            let (swap, _, _) = taker_swap_with_saved_htlc_key();
+            TestCoin::search_for_swap_tx_spend_my
+                .mock_safe(|_, _, _, _, _, _, _, _| MockResult::Return(Box::pin(futures::future::ready(Ok(None)))));
+            swap
+        }
+
+        /// T47 items 1 and 2, taker claim: the claim handed over by a covered send is `sending` before its broadcast
+        /// and `accepted` after it.
+        #[test]
+        fn t47_taker_claim_is_sending_at_its_broadcast_and_then_accepted() {
+            let mut swap = taker_swap_before_its_claim();
+            let dbdir = with_a_record_of_its_own(&mut swap);
+            static RECORD: parking_lot::Mutex<Option<(MmArc, Uuid)>> = parking_lot::Mutex::new(None);
+            static SEEN: parking_lot::Mutex<Vec<RecoveryEntry>> = parking_lot::Mutex::new(Vec::new());
+            *RECORD.lock() = Some((swap.ctx.clone(), swap.uuid));
+            TestCoin::send_taker_spends_maker_payment.mock_safe(|_, _, _, _, _, _, _| {
+                MockResult::Return(Box::new(futures::TryFutureExt::compat(Box::pin(async {
+                    hand_over_built(eth_tx).await;
+                    let record = RECORD.lock().clone();
+                    if let Some((ctx, uuid)) = record {
+                        *SEEN.lock() = load_attempts(&ctx, &uuid).await.unwrap_or_default();
+                    }
+                    hand_over_outcome(|| BroadcastOutcome::Accepted);
+                    Ok::<_, TransactionErr>(eth_tx())
+                }))))
+            });
+            let (answer, entries) = attempt(&swap, Vec::new());
+            assert!(answer.is_ok(), "{answer:?}");
+            let seen = SEEN.lock().clone();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0].broadcast, RecoveryBroadcast::Sending);
+            assert_eq!(seen[0].stage, Some(RecoveryStage::SpendOtherPayment));
+            assert_carries(&seen[0], RecoveredSwapAction::SpentOtherPayment);
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].broadcast, RecoveryBroadcast::Accepted);
+            assert_carries(&entries[0], RecoveredSwapAction::SpentOtherPayment);
+            std::fs::remove_dir_all(dbdir).ok();
+        }
+
+        /// T48, taker: the check would send the claim, or the refund, and no send of the stub is called.
+        #[test]
+        fn t48_taker_recovery_preview_stops_before_the_send() {
+            static SENDS: AtomicUsize = AtomicUsize::new(0);
+            TestCoin::send_taker_spends_maker_payment
+                .mock_safe(|_, _, _, _, _, _, _| MockResult::Return(counting(&SENDS)));
+            TestCoin::send_taker_refunds_payment.mock_safe(|_, _, _, _, _, _, _| MockResult::Return(counting(&SENDS)));
+            for (swap, action) in [
+                (taker_swap_before_its_claim(), RecoveredSwapAction::SpentOtherPayment),
+                (taker_swap_before_its_refund(), RecoveredSwapAction::RefundedMyPayment),
+            ] {
+                let stages = Arc::new(RecoveryStages::preview_only());
+                let answer = block_on(swap.recover_funds_traced(RECOVER_FUNDS_TOTAL_BOUND, stages.clone()));
+                assert_eq!(stages.would_send(), Some((action, "ticker".to_owned())), "{answer:?}");
+            }
+            assert_eq!(SENDS.load(Ordering::SeqCst), 0);
+        }
+
+        /// T49 items 2 and 4, taker: a found claim of the maker payment that is recorded is answered as `found`; a
+        /// recorded refund that the recovery reaches is broadcast again and, taken, answered as `accepted` in the
+        /// stage `send_recorded_again`. Nothing is built.
+        #[test]
+        fn t49_taker_recorded_claim_found_and_recorded_refund_broadcast_again() {
+            static SENDS: AtomicUsize = AtomicUsize::new(0);
+            TestCoin::tx_enum_from_bytes
+                .mock_safe(|_, bytes| MockResult::Return(signed_eth_tx_from_bytes(bytes).map(TransactionEnum::from)));
+            TestCoin::send_taker_spends_maker_payment
+                .mock_safe(|_, _, _, _, _, _, _| MockResult::Return(counting(&SENDS)));
+            TestCoin::send_taker_refunds_payment.mock_safe(|_, _, _, _, _, _, _| MockResult::Return(counting(&SENDS)));
+            TestCoin::rebroadcast_recorded_spend
+                .mock_safe(|_, _| MockResult::Return(Box::pin(futures::future::ready(RecordedRebroadcast::Accepted))));
+
+            let mut swap = taker_swap_before_its_claim();
+            TestCoin::search_for_swap_tx_spend_other.mock_safe(|_, _, _, _, _, _, _, _| {
+                MockResult::Return(Box::pin(futures::future::ready(Ok(Some(FoundSwapTxSpend::Spent(
+                    eth_tx(),
+                ))))))
+            });
+            let dbdir = with_a_record_of_its_own(&mut swap);
+            let (answer, entries) = attempt(&swap, vec![recorded(RecoveredSwapAction::SpentOtherPayment, &eth_tx())]);
+            assert_eq!(answer.map(|r| r.action), Ok(RecoveredSwapAction::SpentOtherPayment));
+            assert_eq!(entries[0].broadcast, RecoveryBroadcast::Found);
+            assert_carries(&entries[0], RecoveredSwapAction::SpentOtherPayment);
+            std::fs::remove_dir_all(dbdir).ok();
+
+            let mut swap = taker_swap_before_its_refund();
+            let dbdir = with_a_record_of_its_own(&mut swap);
+            let (answer, entries) = attempt(&swap, vec![recorded(RecoveredSwapAction::RefundedMyPayment, &eth_tx())]);
+            assert_eq!(answer.map(|r| r.action), Ok(RecoveredSwapAction::RefundedMyPayment));
+            assert_eq!(entries[0].broadcast, RecoveryBroadcast::Accepted);
+            assert_eq!(entries[0].stage, Some(RecoveryStage::SendRecordedAgain));
+            assert_carries(&entries[0], RecoveredSwapAction::RefundedMyPayment);
+            std::fs::remove_dir_all(dbdir).ok();
+            assert_eq!(SENDS.load(Ordering::SeqCst), 0);
+        }
+
+        fn kept_tx_error() -> coins::TransactionFut {
+            Box::new(futures01::future::err(TransactionErr::TxRecoverable(
+                eth_tx(),
+                "the node did not answer".to_owned(),
+            )))
+        }
+
+        /// T50, taker claim and refund: a step that ends with its failure event after an error that kept the
+        /// transaction adds one entry with `origin` `swap`, `unknown`, the action, the coin, the hash, the hex and the
+        /// text of the event; an error without a transaction adds none.
+        #[test]
+        fn t50_taker_run_failure_with_a_kept_transaction_is_recorded() {
+            TestCoin::send_taker_spends_maker_payment
+                .mock_safe(|_, _, _, _, _, _, _| MockResult::Return(kept_tx_error()));
+            let mut swap = taker_swap_before_its_claim();
+            let dbdir = with_a_record_of_its_own(&mut swap);
+            let (_, events) = block_on(swap.spend_maker_payment()).unwrap();
+            let text = match events.as_slice() {
+                [TakerSwapEvent::MakerPaymentSpendFailed(err)] => err.error.clone(),
+                other => panic!("{other:?}"),
+            };
+            let entries = entries_of(&swap);
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].origin, RecoveryOrigin::Swap);
+            assert_eq!(entries[0].broadcast, RecoveryBroadcast::Unknown);
+            assert_eq!(entries[0].stage, Some(RecoveryStage::SpendOtherPayment));
+            assert_carries(&entries[0], RecoveredSwapAction::SpentOtherPayment);
+            assert_eq!(entries[0].error.as_deref(), Some(text.as_str()));
+            std::fs::remove_dir_all(dbdir).ok();
+
+            mock_gate_open_counting(Box::leak(Box::new(AtomicUsize::new(0))));
+            TestCoin::send_taker_refunds_payment.mock_safe(|_, _, _, _, _, _, _| MockResult::Return(kept_tx_error()));
+            let (mut swap, _) = taker_swap_ready_to_refund(100);
+            let dbdir = with_a_record_of_its_own(&mut swap);
+            let (_, events) = block_on(swap.refund_taker_payment_paced(fast_pacing())).unwrap();
+            let text = match events.as_slice() {
+                [TakerSwapEvent::TakerPaymentRefundFailed(err)] => err.error.clone(),
+                other => panic!("{other:?}"),
+            };
+            let entries = entries_of(&swap);
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].origin, RecoveryOrigin::Swap);
+            assert_eq!(entries[0].broadcast, RecoveryBroadcast::Unknown);
+            assert_eq!(entries[0].stage, Some(RecoveryStage::RefundMyPayment));
+            assert_carries(&entries[0], RecoveredSwapAction::RefundedMyPayment);
+            assert_eq!(entries[0].error.as_deref(), Some(text.as_str()));
+            assert_eq!(logged_lines_naming(&swap.uuid), vec![
+                entries[0].recorded_line(&swap.uuid)
+            ]);
+            std::fs::remove_dir_all(dbdir).ok();
+
+            // Without a kept transaction: no entry.
+            TestCoin::send_taker_spends_maker_payment.mock_safe(|_, _, _, _, _, _, _| {
+                MockResult::Return(Box::new(futures01::future::err(TransactionErr::Plain(
+                    "the node refused".to_owned(),
+                ))))
+            });
+            let mut swap = taker_swap_before_its_claim();
+            let dbdir = with_a_record_of_its_own(&mut swap);
+            block_on(swap.spend_maker_payment()).unwrap();
+            assert!(entries_of(&swap).is_empty());
+            std::fs::remove_dir_all(dbdir).ok();
+        }
     }
 }
 

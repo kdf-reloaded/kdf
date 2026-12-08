@@ -1,3 +1,4 @@
+use super::recovery_status::RecoveryPreview;
 use super::*;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::mm2::database::stats_swaps::FiatPriceSnapshot;
@@ -793,20 +794,36 @@ pub async fn coins_needed_for_kick_start(ctx: MmArc) -> Result<Response<Vec<u8>>
     )
 }
 
+/// The optional members of the request of `recover_funds_of_swap` (CRD ch.51 R117).
+#[derive(Deserialize)]
+struct RecoverFundsOptions {
+    #[serde(default)]
+    use_recorded_tx: bool,
+}
+
 /// `recover_funds_of_swap`. One recovery of a swap runs at a time (CRD ch.51 R104), and each attempt writes one entry
-/// to the swap's recovery record before it answers (R101, R102).
+/// to the swap's recovery record before it answers (R101, R102). With `use_recorded_tx` a legacy swap's attempt can
+/// answer a recorded transaction (R117).
 pub async fn recover_funds_of_swap(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>, String> {
-    use super::recovery_record::recorded_attempt;
+    use super::recovery_record::{load_attempts, recorded_attempt, recorded_transactions};
     use super::swap_v2_common::RecoveryInFlight;
 
     let uuid: Uuid = try_s!(json::from_value(req["params"]["uuid"].clone()));
+    let options: RecoverFundsOptions = try_s!(json::from_value(req["params"].clone()));
     // A swap of version two is recovered from its own record (CRD ch.51 §51.6D, status note of 2026-11-24).
     if let Ok(Some(swap_type)) = super::swap_v2_rpcs::get_swap_type(&ctx, &uuid).await {
         if swap_type == super::MAKER_SWAP_V2_TYPE || swap_type == super::TAKER_SWAP_V2_TYPE {
             let _in_flight = RecoveryInFlight::enter(uuid)?;
-            let recover_data = recorded_attempt(&ctx, uuid, |trace| {
+            let recover_data = recorded_attempt(&ctx, uuid, RecoveryStages::default(), |trace| {
                 let ctx = ctx.clone();
-                async move { super::swap_v2_common::recover_funds_of_swap_v2(&ctx, uuid, swap_type, &trace).await }
+                async move {
+                    if options.use_recorded_tx {
+                        return ERR!(
+                            "use_recorded_tx is not available for a swap of version two; call again without it"
+                        );
+                    }
+                    super::swap_v2_common::recover_funds_of_swap_v2(&ctx, uuid, swap_type, &trace).await
+                }
             })
             .await?;
             let res = try_s!(json::to_vec(&recovered_swap_response(&recover_data)));
@@ -820,14 +837,65 @@ pub async fn recover_funds_of_swap(ctx: MmArc, req: Json) -> Result<Response<Vec
     };
 
     let _in_flight = RecoveryInFlight::enter(uuid)?;
-    // The entry holds the text the call answers, so the error is given its `file:line] ` token before it is recorded.
-    let recover_data = recorded_attempt(&ctx, uuid, |trace| {
-        let ctx = ctx.clone();
-        async move { swap.recover_funds_traced(ctx, trace).await.map_err(|e| ERRL!("{}", e)) }
-    })
-    .await?;
+    // R117 items 1 and 2: the recorded transactions; a record that cannot be read refuses the repeated recovery before
+    // its first stage. Without the member the record is not read here (R102 item 6).
+    let stages = match options.use_recorded_tx {
+        true => match load_attempts(&ctx, &uuid).await {
+            Ok(attempts) => RecoveryStages::for_legacy(recorded_transactions(&attempts)),
+            Err(_) => RecoveryStages::for_legacy_with_unreadable_record(),
+        },
+        false => RecoveryStages::for_legacy(Vec::new()),
+    };
+    let recover_data = recorded_attempt(&ctx, uuid, stages, |trace| legacy_recovery(ctx.clone(), swap, trace)).await?;
     let res = try_s!(json::to_vec(&recovered_swap_response(&recover_data)));
     Ok(try_s!(Response::builder().body(res)))
+}
+
+/// The recovery of a legacy swap with the tracker `stages`, as `recover_funds_of_swap` answers it. The entry holds the
+/// text the call answers, so the error is given its `file:line] ` token here, before it is recorded; the recovery
+/// preview reads the same text (CRD ch.51 R116 item 1).
+async fn legacy_recovery(ctx: MmArc, swap: SavedSwap, stages: Arc<RecoveryStages>) -> Result<RecoveredSwap, String> {
+    swap.recover_funds_traced(ctx, stages).await.map_err(|e| ERRL!("{}", e))
+}
+
+/// The recovery preview of `my_swap_recovery_status` (CRD ch.51 R116): the recovery of the legacy swap `swap` as
+/// `recover_funds_of_swap` would run it now, up to the point where it would hand a claim or a refund to the coin. It
+/// counts as a running attempt (R104), builds and sends nothing and writes no entry. The error is the case that must
+/// not happen: the routine answered a success, so something was sent.
+pub(super) async fn recovery_preview(ctx: &MmArc, uuid: Uuid, swap: SavedSwap) -> Result<RecoveryPreview, String> {
+    use super::recovery_record::{log_error, log_info};
+    use super::swap_v2_common::RecoveryInFlight;
+
+    let check = match RecoveryInFlight::enter(uuid) {
+        Err(text) => RecoveryPreview::WouldRefuse { error: text },
+        Ok(_in_flight) => {
+            log_info(format!("Swap {}: recovery preview started; nothing is sent", uuid));
+            let stages = Arc::new(RecoveryStages::preview_only());
+            let answer = legacy_recovery(ctx.clone(), swap, stages.clone()).await;
+            match (stages.would_send(), answer) {
+                (Some((action, coin)), _) => RecoveryPreview::WouldSend { action, coin },
+                (None, Err(text)) => RecoveryPreview::WouldRefuse { error: text },
+                (None, Ok(recovered)) => {
+                    let text = format!(
+                        "Swap {}: the recovery preview answered a sent transaction: {:?} on {}, transaction {:02x}",
+                        uuid,
+                        recovered.action,
+                        recovered.coin,
+                        recovered.transaction.tx_hash()
+                    );
+                    log_error(text.clone());
+                    return Err(text);
+                },
+            }
+        },
+    };
+    log_info(match &check {
+        RecoveryPreview::WouldSend { action, coin } => {
+            format!("Swap {}: recovery preview: would send {:?} on {}", uuid, action, coin)
+        },
+        RecoveryPreview::WouldRefuse { error } => format!("Swap {}: recovery preview: would refuse: {}", uuid, error),
+    });
+    Ok(check)
 }
 
 /// The success response of `recover_funds_of_swap`. Its fields are the reference's; none is added (CRD ch.39 R39.5.4).

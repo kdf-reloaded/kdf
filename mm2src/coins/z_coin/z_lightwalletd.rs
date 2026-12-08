@@ -2571,6 +2571,56 @@ impl LightwalletdClient {
         self.0.transaction(txid_display_to_internal(txid_display)).await
     }
 
+    /// The broadcast of `send_raw_transaction`, whose result it answers, with whether that result is the service's
+    /// refusal of the transaction (CRD ch.51 R114 item 2). Any other failure, a "not found" answer included, is no
+    /// refusal.
+    pub(crate) async fn send_raw_transaction_typed(&self, tx: BytesJson) -> (UtxoRpcResult<H256Json>, bool) {
+        // The answer may carry the accepted identifier, which is logged below; the identifier returned
+        // comes from the bytes. The Zcash reader is used because the shared UTXO parser misreads version 5 and 6.
+        let parsed = match ZTransaction::read(tx.0.as_slice(), BranchId::Sapling) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                let error = MmError::new(UtxoRpcError::InvalidResponse(format!(
+                    "cannot read the transaction: {}",
+                    e
+                )));
+                return (Err(error), false);
+            },
+        };
+        let txid = txid_internal_to_display(*parsed.txid().as_ref());
+        match self.0.send_transaction(tx.0).await {
+            Ok(accepted) => {
+                log_accepted_identifier(&format!("{:?}", txid), accepted.as_deref());
+                (Ok(txid), false)
+            },
+            Err(e) => {
+                let refused = matches!(e, LightwalletdError::BroadcastRejected { .. });
+                (Err(e.into_rpc_error("SendTransaction")), refused)
+            },
+        }
+    }
+
+    /// Broadcasts the recorded bytes `tx` again; when the service refuses them, asks it for the transaction by its id
+    /// (CRD ch.51 R117 item 4). Only an answer with the transaction counts as known.
+    pub(crate) async fn rebroadcast_recorded(&self, tx: Vec<u8>) -> crate::broadcast_watch::RecordedRebroadcast {
+        use crate::broadcast_watch::RecordedRebroadcast;
+        let txid_internal = ZTransaction::read(tx.as_slice(), BranchId::Sapling).map(|parsed| *parsed.txid().as_ref());
+        match self.send_raw_transaction_typed(BytesJson::from(tx)).await {
+            (Ok(_), _) => RecordedRebroadcast::Accepted,
+            (Err(e), true) => {
+                let known_to_server = match txid_internal {
+                    Ok(id) => self.0.transaction(id).await.is_ok(),
+                    Err(_) => false,
+                };
+                RecordedRebroadcast::Refused {
+                    text: e.to_string(),
+                    known_to_server,
+                }
+            },
+            (Err(e), false) => RecordedRebroadcast::Unknown(e.to_string()),
+        }
+    }
+
     /// Waits until `tx_hash` (display order) has `confirmations` confirmations, derived locally from
     /// the transaction's mined height and the tip (R39.11.4e). There is no notarized depth to wait
     /// for: a ZHTLC coin has no notarized confirmation count, so `requires_notarization` has no
@@ -2734,24 +2784,7 @@ impl UtxoRpcClientOps for LightwalletdClient {
 
     fn send_raw_transaction(&self, tx: BytesJson) -> UtxoRpcFut<H256Json> {
         let this = self.clone();
-        let fut = async move {
-            // The answer may carry the accepted identifier, which is logged below; the identifier returned
-            // comes from the bytes. The Zcash reader is used because the shared UTXO parser misreads version 5 and 6.
-            let parsed = ZTransaction::read(tx.0.as_slice(), BranchId::Sapling).map_err(|e| {
-                MmError::new(UtxoRpcError::InvalidResponse(format!(
-                    "cannot read the transaction: {}",
-                    e
-                )))
-            })?;
-            let txid = txid_internal_to_display(*parsed.txid().as_ref());
-            let accepted = this
-                .0
-                .send_transaction(tx.0)
-                .await
-                .map_err(|e| e.into_rpc_error("SendTransaction"))?;
-            log_accepted_identifier(&format!("{:?}", txid), accepted.as_deref());
-            Ok(txid)
-        };
+        let fut = async move { this.send_raw_transaction_typed(tx).await.0 };
         Box::new(fut.boxed().compat())
     }
 

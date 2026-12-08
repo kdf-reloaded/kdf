@@ -2,7 +2,8 @@
 //! §51.6H; T44 items 2 and 10, T45, T46). No coin is activated, no network is used.
 
 use super::maker_swap_v2::MakerSwapEvent as MakerV2Event;
-use super::recovery_record::{load_attempts, logged_lines_naming, record_attempt, RecoveryBroadcast, RecoveryEntry};
+use super::recovery_record::{load_attempts, logged_lines_naming, record_attempt, RecoveryBroadcast, RecoveryEntry,
+                             RecoveryOrigin};
 use super::recovery_status::{RecordedSource, RecordedTransaction, SwapRecordVersion, SwapRecoveryStatusError, SwapRole};
 use super::swap_v2_common::{AbortReason, MakerSwapStorage, RecoveryInFlight, RECOVERY_IN_FLIGHT};
 use super::taker_swap::{TakerSavedEvent, TakerSwapEvent};
@@ -75,7 +76,10 @@ impl Node {
     fn status(&self, uuid: &Uuid) -> Result<recovery_status::SwapRecoveryStatus, MmError<SwapRecoveryStatusError>> {
         block_on(swap_recovery_status_core(
             self.ctx.clone(),
-            recovery_status::SwapRecoveryStatusRequest { uuid: *uuid },
+            recovery_status::SwapRecoveryStatusRequest {
+                uuid: *uuid,
+                options: Default::default(),
+            },
         ))
     }
 
@@ -191,8 +195,10 @@ fn entry(started_at: u64, broadcast: RecoveryBroadcast, error: Option<&str>) -> 
         coin: None,
         tx_hash: None,
         tx_hex: None,
+        refused_before: Vec::new(),
         error: error.map(str::to_owned),
         repeats: 1,
+        origin: RecoveryOrigin::Recovery,
     }
 }
 
@@ -304,36 +310,8 @@ fn the_status_of_a_legacy_taker_swap_names_a_watcher_transaction() {
 /// stored record; no `refund_not_before`, and a recorded transaction without `tx_hash`, which the events do not hold.
 #[test]
 fn the_status_of_a_version_two_swap_has_no_refund_time_and_no_hash() {
-    use super::maker_swap_v2::{MakerSwapDbRepr, SerializableKeypairBytes};
     let node = Node::new();
-    let uuid = Uuid::new_v4();
-    let repr = MakerSwapDbRepr {
-        maker_coin: "DOC".into(),
-        maker_volume: MmNumber::from("10"),
-        maker_secret: H256Json::from([0xABu8; 32]),
-        maker_secret_hash: BytesJson::from(vec![1u8; 20]),
-        secret_hash_algo: crypto::secret_hash_algo::SecretHashAlgo::DHASH160,
-        started_at: 1_700_000_000,
-        lock_duration: 7200,
-        taker_coin: "MARTY".into(),
-        taker_volume: MmNumber::from("20"),
-        taker_premium: MmNumber::from("0.1"),
-        dex_fee_amount: MmNumber::from("0.01"),
-        dex_fee_burn: MmNumber::from("0.005"),
-        conf_settings: SwapConfirmationsSettings {
-            maker_coin_confs: 1,
-            maker_coin_nota: false,
-            taker_coin_confs: 1,
-            taker_coin_nota: false,
-        },
-        uuid,
-        p2p_keypair: Some(SerializableKeypairBytes(vec![0xDE; 32])),
-        events: vec![],
-        taker_p2p_pub: BytesJson::from(vec![0x02; 33]),
-        swap_version: 2,
-    };
-    let mut storage = MakerSwapStorage::new(node.ctx.clone());
-    block_on(storage.store_repr(uuid, repr)).unwrap();
+    let (uuid, mut storage) = node.store_v2_maker();
     block_on(storage.store_event(uuid, MakerV2Event::MakerPaymentRefunded {
         maker_payment: BytesJson::from(vec![0x01]),
         maker_payment_refund: BytesJson::from(vec![0x02, 0x03]),
@@ -482,4 +460,326 @@ fn a_record_file_that_cannot_be_read() {
         Err(e) => assert!(matches!(e.get_inner(), SwapRecoveryStatusError::InternalError(_))),
         Ok(_) => panic!("the record cannot be read"),
     }
+}
+
+impl Node {
+    fn status_checking(
+        &self,
+        uuid: &Uuid,
+    ) -> Result<recovery_status::SwapRecoveryStatus, MmError<SwapRecoveryStatusError>> {
+        block_on(swap_recovery_status_core(
+            self.ctx.clone(),
+            recovery_status::SwapRecoveryStatusRequest {
+                uuid: *uuid,
+                options: recovery_status::SwapRecoveryStatusOptions {
+                    include_recovery_preview: true,
+                },
+            },
+        ))
+    }
+
+    /// The legacy form of the status method with `params`, as the body of its answer or its error text.
+    fn legacy_status(&self, params: serde_json::Value) -> Result<serde_json::Value, String> {
+        block_on(swap_recovery_status(self.ctx.clone(), json!({ "params": params })))
+            .map(|answer| serde_json::from_slice(answer.body()).unwrap())
+    }
+
+    /// Saves a legacy maker swap of this node for RIN and KMD whose payment is sent, with the lock time `lock`, and
+    /// returns its uuid; the refund is signed with this node's key.
+    fn save_maker_before_its_refund(&self, lock: u64) -> Uuid {
+        let uuid = Uuid::new_v4();
+        let mut swap = record(uuid, Role::Maker, "RIN", "KMD", Outcome::PaymentStageFailure, false);
+        let node_pub: rpc::v1::types::H264 = H264::from(&**self.ctx.secp256k1_key_pair().public()).into();
+        if let SavedSwap::Maker(saved) = &mut swap {
+            if let super::maker_swap::MakerSwapEvent::Started(data) = &mut saved.events[0].event {
+                data.my_persistent_pub = node_pub;
+                data.maker_coin_htlc_pubkey = Some(node_pub);
+                data.taker_coin_htlc_pubkey = Some(node_pub);
+                data.maker_payment_lock = lock;
+            }
+        }
+        block_on(swap.save_to_db(&self.ctx)).unwrap();
+        uuid
+    }
+
+    /// Stores a version-two maker swap and returns its uuid and its storage.
+    fn store_v2_maker(&self) -> (Uuid, MakerSwapStorage) {
+        use super::maker_swap_v2::{MakerSwapDbRepr, SerializableKeypairBytes};
+        let uuid = Uuid::new_v4();
+        let repr = MakerSwapDbRepr {
+            maker_coin: "DOC".into(),
+            maker_volume: MmNumber::from("10"),
+            maker_secret: H256Json::from([0xABu8; 32]),
+            maker_secret_hash: BytesJson::from(vec![1u8; 20]),
+            secret_hash_algo: crypto::secret_hash_algo::SecretHashAlgo::DHASH160,
+            started_at: 1_700_000_000,
+            lock_duration: 7200,
+            taker_coin: "MARTY".into(),
+            taker_volume: MmNumber::from("20"),
+            taker_premium: MmNumber::from("0.1"),
+            dex_fee_amount: MmNumber::from("0.01"),
+            dex_fee_burn: MmNumber::from("0.005"),
+            conf_settings: SwapConfirmationsSettings {
+                maker_coin_confs: 1,
+                maker_coin_nota: false,
+                taker_coin_confs: 1,
+                taker_coin_nota: false,
+            },
+            uuid,
+            p2p_keypair: Some(SerializableKeypairBytes(vec![0xDE; 32])),
+            events: vec![],
+            taker_p2p_pub: BytesJson::from(vec![0x02; 33]),
+            swap_version: 2,
+        };
+        let mut storage = MakerSwapStorage::new(self.ctx.clone());
+        block_on(storage.store_repr(uuid, repr)).unwrap();
+        (uuid, storage)
+    }
+}
+
+/// CRD ch.51 T47 item 5: a record whose last entry reads `sending`, read with no attempt running, is answered by the
+/// status method as it is stored.
+#[test]
+fn a_sending_entry_is_answered_as_it_is_stored() {
+    let node = Node::new();
+    let uuid = node.save_legacy(Role::Maker);
+    let mut sending = entry(10, RecoveryBroadcast::Sending, None);
+    sending.stage = Some(RecoveryStage::RefundMyPayment);
+    sending.action = Some(RecoveredSwapAction::RefundedMyPayment);
+    sending.coin = Some("RIN".to_owned());
+    sending.tx_hash = Some(BytesJson::from(vec![0x0d; 32]));
+    sending.tx_hex = Some(BytesJson::from(vec![0x0a; 4]));
+    block_on(record_attempt(&node.ctx, &uuid, sending.clone()));
+    let status = node.status(&uuid).unwrap();
+    assert!(!status.recovery_running);
+    assert_eq!(status.attempts, vec![sending]);
+    let body = node.legacy_status(json!({ "uuid": uuid })).unwrap();
+    assert_eq!(body["result"]["attempts"][0]["broadcast"], "sending");
+    assert_eq!(body["result"]["attempts"][0]["origin"], "recovery");
+}
+
+/// CRD ch.51 T48 through the status method, legacy maker: without the member, and with it false, there is no
+/// `recovery_preview` and no coin is reached; with it, the check would send the refund, nothing is sent, no entry is
+/// written and no file changes; while an attempt runs it would refuse with the text of R104, and while it runs a
+/// call of `recover_funds_of_swap` is refused with that text; before the refund time it would refuse with the text
+/// the call answers then. The log lines of R116 appear.
+#[test]
+fn t48_the_recovery_preview_of_the_status_method() {
+    use super::recovery_status::RecoveryPreview;
+    use coins::{MmCoin, SwapOps, TestCoin};
+    use mocktopus::mocking::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static SEARCHES: AtomicUsize = AtomicUsize::new(0);
+    static SENDS: AtomicUsize = AtomicUsize::new(0);
+    static REFUSED_WHILE_CHECKING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let node = Node::with_coins();
+    let uuid = node.save_maker_before_its_refund(1_700_000_000);
+    TestCoin::swap_contract_address.mock_safe(|_| MockResult::Return(None));
+    // While the check runs, the guard of `recover_funds_of_swap` refuses a call (R104).
+    TestCoin::search_for_swap_tx_spend_my.mock_safe(move |_, _, _, _, _, _, _, _| {
+        SEARCHES.fetch_add(1, Ordering::SeqCst);
+        if let Err(text) = RecoveryInFlight::enter(uuid) {
+            REFUSED_WHILE_CHECKING.lock().unwrap().push(text);
+        }
+        MockResult::Return(Box::pin(futures::future::ready(Ok(None))))
+    });
+    TestCoin::send_maker_refunds_payment.mock_safe(|_, _, _, _, _, _, _| {
+        SENDS.fetch_add(1, Ordering::SeqCst);
+        MockResult::Return(Box::new(futures01::future::err(coins::TransactionErr::Plain(
+            "not sent".to_owned(),
+        ))))
+    });
+
+    assert!(node.status(&uuid).unwrap().recovery_preview.is_none());
+    let body = node
+        .legacy_status(json!({ "uuid": uuid, "include_recovery_preview": false }))
+        .unwrap();
+    assert!(body["result"].get("recovery_preview").is_none());
+    assert_eq!(SEARCHES.load(Ordering::SeqCst), 0);
+
+    let files_before = node.files_under_swaps();
+    let status = node.status_checking(&uuid).unwrap();
+    assert_eq!(
+        status.recovery_preview,
+        Some(RecoveryPreview::WouldSend {
+            action: RecoveredSwapAction::RefundedMyPayment,
+            coin: "RIN".to_owned()
+        })
+    );
+    assert_eq!(SENDS.load(Ordering::SeqCst), 0);
+    assert_eq!(node.files_under_swaps(), files_before);
+    assert!(!node.record_path(&uuid).exists());
+    assert_eq!(*REFUSED_WHILE_CHECKING.lock().unwrap(), vec![
+        RECOVERY_IN_FLIGHT.to_owned()
+    ]);
+    assert_eq!(logged_lines_naming(&uuid), vec![
+        format!("Swap {uuid}: recovery preview started; nothing is sent"),
+        format!("Swap {uuid}: recovery preview: would send RefundedMyPayment on RIN"),
+    ]);
+    let body = node
+        .legacy_status(json!({ "uuid": uuid, "include_recovery_preview": true }))
+        .unwrap();
+    assert_eq!(
+        body["result"]["recovery_preview"],
+        json!({ "outcome": "would_send", "action": "RefundedMyPayment", "coin": "RIN" })
+    );
+
+    let running = RecoveryInFlight::enter(uuid).unwrap();
+    assert_eq!(
+        node.status_checking(&uuid).unwrap().recovery_preview,
+        Some(RecoveryPreview::WouldRefuse {
+            error: RECOVERY_IN_FLIGHT.to_owned()
+        })
+    );
+    drop(running);
+    assert!(logged_lines_naming(&uuid).contains(&format!(
+        "Swap {uuid}: recovery preview: would refuse: {RECOVERY_IN_FLIGHT}"
+    )));
+
+    let early = node.save_maker_before_its_refund(common::now_ms() / 1000 + 100_000);
+    let check = node.status_checking(&early).unwrap().recovery_preview;
+    let answered = node.recover(&early).unwrap_err();
+    assert_eq!(check, Some(RecoveryPreview::WouldRefuse { error: answered }));
+    assert_eq!(SENDS.load(Ordering::SeqCst), 0);
+}
+
+/// CRD ch.51 T48: a coin that is not activated gives `would_refuse` with the text of that case.
+#[test]
+fn t48_a_coin_that_is_not_activated_would_refuse() {
+    use super::recovery_status::RecoveryPreview;
+    let node = Node::new();
+    let uuid = node.save_legacy(Role::Maker);
+    match node.status_checking(&uuid).unwrap().recovery_preview {
+        Some(RecoveryPreview::WouldRefuse { error: text }) => {
+            assert!(text.ends_with("Coin RIN is not activated"), "{text}")
+        },
+        other => panic!("{other:?}"),
+    }
+    assert!(!node.record_path(&uuid).exists());
+}
+
+/// CRD ch.51 T48 and T49 item 8, version two: `include_recovery_preview` true is an error with the text of R116 in both
+/// forms of the status method; `use_recorded_tx` true is refused with the text of R117 and its entry is `none`.
+#[test]
+fn t48_t49_a_version_two_swap_refuses_both_members() {
+    let node = Node::new();
+    let (uuid, _storage) = node.store_v2_maker();
+    match node.status_checking(&uuid) {
+        Err(e) => {
+            assert!(matches!(e.get_inner(), SwapRecoveryStatusError::RecoveryPreviewNotAvailable(u) if *u == uuid))
+        },
+        Ok(_) => panic!("the recovery preview is not available"),
+    }
+    let text = node
+        .legacy_status(json!({ "uuid": uuid, "include_recovery_preview": true }))
+        .unwrap_err();
+    assert!(
+        text.contains("The recovery preview is not available for a swap of version two"),
+        "{text}"
+    );
+    assert!(node
+        .legacy_status(json!({ "uuid": uuid, "include_recovery_preview": false }))
+        .is_ok());
+
+    let text = match block_on(recover_funds_of_swap(
+        node.ctx.clone(),
+        json!({ "params": { "uuid": uuid, "use_recorded_tx": true } }),
+    )) {
+        Err(text) => text,
+        Ok(_) => panic!("use_recorded_tx is refused"),
+    };
+    assert!(
+        text.ends_with("use_recorded_tx is not available for a swap of version two; call again without it"),
+        "{text}"
+    );
+    let entries = node.entries(&uuid);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        (entries[0].stage, entries[0].broadcast),
+        (None, RecoveryBroadcast::None)
+    );
+}
+
+/// CRD ch.51 T49 item 7: a recorded transaction on a coin that is not covered refuses `use_recorded_tx` with the text
+/// of R117 item 2, before any stage; the entry is `none`. Without the member the attempt runs.
+#[test]
+fn t49_a_recorded_transaction_on_a_coin_that_is_not_covered_refuses_use_recorded_tx() {
+    use coins::{MmCoin, SwapOps, TestCoin};
+    use mocktopus::mocking::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static SEARCHES: AtomicUsize = AtomicUsize::new(0);
+    let node = Node::with_coins();
+    let uuid = node.save_maker_before_its_refund(1_700_000_000);
+    TestCoin::swap_contract_address.mock_safe(|_| MockResult::Return(None));
+    TestCoin::search_for_swap_tx_spend_my.mock_safe(|_, _, _, _, _, _, _, _| {
+        SEARCHES.fetch_add(1, Ordering::SeqCst);
+        MockResult::Return(Box::pin(futures::future::ready(Err("not asked".to_owned()))))
+    });
+    let mut sent = entry(10, RecoveryBroadcast::Unknown, Some("the refund failed"));
+    sent.stage = Some(RecoveryStage::RefundMyPayment);
+    sent.action = Some(RecoveredSwapAction::RefundedMyPayment);
+    sent.coin = Some("RIN".to_owned());
+    sent.tx_hash = Some(BytesJson::from(vec![0x0d; 32]));
+    sent.tx_hex = Some(BytesJson::from(vec![0x0a; 4]));
+    block_on(record_attempt(&node.ctx, &uuid, sent));
+
+    let text = match block_on(recover_funds_of_swap(
+        node.ctx.clone(),
+        json!({ "params": { "uuid": uuid, "use_recorded_tx": true } }),
+    )) {
+        Err(text) => text,
+        Ok(_) => panic!("use_recorded_tx is refused"),
+    };
+    assert!(
+        text.ends_with("use_recorded_tx is not available for RIN; call again without it"),
+        "{text}"
+    );
+    assert_eq!(SEARCHES.load(Ordering::SeqCst), 0);
+    let entries = node.entries(&uuid);
+    assert_eq!(entries.len(), 2);
+    assert_eq!(
+        (entries[1].stage, entries[1].broadcast),
+        (None, RecoveryBroadcast::None)
+    );
+
+    assert!(node.recover(&uuid).is_err());
+    assert_eq!(SEARCHES.load(Ordering::SeqCst), 1);
+}
+
+/// CRD ch.51 T49 item 7, second case: a record that exists and cannot be read refuses `use_recorded_tx` before any
+/// stage with the second text of R117 item 2; the file is left as it is. Without the member the attempt runs.
+#[test]
+fn t49_a_record_that_cannot_be_read_refuses_use_recorded_tx() {
+    use coins::{MmCoin, SwapOps, TestCoin};
+    use mocktopus::mocking::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static SEARCHES: AtomicUsize = AtomicUsize::new(0);
+    let node = Node::with_coins();
+    let uuid = node.save_maker_before_its_refund(1_700_000_000);
+    TestCoin::swap_contract_address.mock_safe(|_| MockResult::Return(None));
+    TestCoin::search_for_swap_tx_spend_my.mock_safe(|_, _, _, _, _, _, _, _| {
+        SEARCHES.fetch_add(1, Ordering::SeqCst);
+        MockResult::Return(Box::pin(futures::future::ready(Err("not asked".to_owned()))))
+    });
+    std::fs::create_dir_all(node.record_path(&uuid).parent().unwrap()).unwrap();
+    std::fs::write(node.record_path(&uuid), b"not a record").unwrap();
+
+    let text = match block_on(recover_funds_of_swap(
+        node.ctx.clone(),
+        json!({ "params": { "uuid": uuid, "use_recorded_tx": true } }),
+    )) {
+        Err(text) => text,
+        Ok(_) => panic!("use_recorded_tx is refused"),
+    };
+    assert!(
+        text.ends_with(
+            "] use_recorded_tx is not available: the recovery record of this swap cannot be read; call again without it"
+        ),
+        "{text}"
+    );
+    assert_eq!(SEARCHES.load(Ordering::SeqCst), 0);
+    assert_eq!(std::fs::read(node.record_path(&uuid)).unwrap(), b"not a record");
+
+    assert!(node.recover(&uuid).is_err());
+    assert_eq!(SEARCHES.load(Ordering::SeqCst), 1);
 }

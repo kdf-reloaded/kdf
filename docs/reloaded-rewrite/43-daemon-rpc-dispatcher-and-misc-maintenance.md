@@ -455,6 +455,18 @@ added.*
 > (500). The legacy form reads `uuid` inside `params`, as
 > `recover_funds_of_swap` does (R43.1B.2), and answers the legacy `error`
 > string, for a uuid without a saved swap with the text of that method.
+>
+> *Addition of 2026-12-07 (Reloaded-original), second part:* two optional
+> request members, bound by chapter 51 §51.6J. `my_swap_recovery_status`
+> reads the boolean `include_recovery_preview` beside `uuid` in both forms
+> (R116); for a swap of version two the versioned surface answers the error
+> type `RecoveryPreviewNotAvailable` (400), the legacy form its text.
+> `recover_funds_of_swap`, which has the legacy form only, reads the
+> boolean `use_recorded_tx` inside `params` (R117). A member that is not a
+> boolean is a request that cannot be read. Neither member adds a member to
+> the result of `recover_funds_of_swap`; the result of
+> `my_swap_recovery_status` gains `recovery_preview` only when
+> `include_recovery_preview` is true.
 
 **D43.1A.2** *Implement the reference's legacy-to-versioned fallback
 (R43.1A.1)?* Options: (i) parity — a legacy request for an unknown legacy
@@ -3085,3 +3097,7 @@ shall be wound down as part of shutdown rather than abandoned.
   `my_swap_recovery_status` after the phases of the versioned-surface plan.*
   The method is bound by chapter 51 §51.6H. No forbidden-class input; it
   needs no Dirty Gate pass.
+- *Reloaded-original addition (2026-12-07, PR #585) -- the second paragraph
+  on `my_swap_recovery_status` and `recover_funds_of_swap` after the phases
+  of the versioned-surface plan.* The two request members are bound by
+  chapter 51 §51.6J. No forbidden-class input; it needs no Dirty Gate pass.

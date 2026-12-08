@@ -32,6 +32,25 @@ const LEGACY_REFUND_DELAY_SECS: u64 = 3700;
 #[derive(Deserialize)]
 pub struct SwapRecoveryStatusRequest {
     pub uuid: Uuid,
+    #[serde(flatten)]
+    pub options: SwapRecoveryStatusOptions,
+}
+
+/// The optional members of the request (CRD ch.51 R116).
+#[derive(Default, Deserialize)]
+pub struct SwapRecoveryStatusOptions {
+    #[serde(default)]
+    pub include_recovery_preview: bool,
+}
+
+/// What the recovery preview found (CRD ch.51 R116 item 1).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum RecoveryPreview {
+    /// The recovery reached the point where it would hand a claim or a refund to the coin.
+    WouldSend { action: RecoveredSwapAction, coin: String },
+    /// The recovery ended before it, with the text `recover_funds_of_swap` would have answered.
+    WouldRefuse { error: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -84,6 +103,9 @@ pub struct SwapRecoveryStatus {
     pub recorded_by_swap: Vec<RecordedTransaction>,
     pub recovery_running: bool,
     pub(super) attempts: Vec<RecoveryEntry>,
+    /// Only with `include_recovery_preview` (R116).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery_preview: Option<RecoveryPreview>,
 }
 
 /// The failures of `my_swap_recovery_status`. The `Display` text of `NoSwapWithUuid` is the text `recover_funds_of_swap`
@@ -93,6 +115,9 @@ pub struct SwapRecoveryStatus {
 pub enum SwapRecoveryStatusError {
     #[display(fmt = "swap data is not found")]
     NoSwapWithUuid(Uuid),
+    /// `include_recovery_preview` for a swap of version two (R116).
+    #[display(fmt = "The recovery preview is not available for a swap of version two")]
+    RecoveryPreviewNotAvailable(Uuid),
     /// The saved swap or the recovery record could not be read. The payload is the whole text.
     #[display(fmt = "{}", _0)]
     InternalError(String),
@@ -101,7 +126,9 @@ pub enum SwapRecoveryStatusError {
 impl HttpStatusCode for SwapRecoveryStatusError {
     fn status_code(&self) -> StatusCode {
         match self {
-            SwapRecoveryStatusError::NoSwapWithUuid(_) => StatusCode::BAD_REQUEST,
+            SwapRecoveryStatusError::NoSwapWithUuid(_) | SwapRecoveryStatusError::RecoveryPreviewNotAvailable(_) => {
+                StatusCode::BAD_REQUEST
+            },
             SwapRecoveryStatusError::InternalError(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -117,7 +144,11 @@ pub async fn swap_recovery_status_core(
     req: SwapRecoveryStatusRequest,
 ) -> Result<SwapRecoveryStatus, MmError<SwapRecoveryStatusError>> {
     let uuid = req.uuid;
+    let include_recovery_preview = req.options.include_recovery_preview;
     if let Ok(Some(swap_type)) = super::swap_v2_rpcs::get_swap_type(&ctx, &uuid).await {
+        if include_recovery_preview && (swap_type == MAKER_SWAP_V2_TYPE || swap_type == TAKER_SWAP_V2_TYPE) {
+            return MmError::err(SwapRecoveryStatusError::RecoveryPreviewNotAvailable(uuid));
+        }
         // The stored record of a version-two swap holds the finished flag that `my_swap_status` answers; it is used
         // as it is. The coins and the events are read from the same row.
         if swap_type == MAKER_SWAP_V2_TYPE {
@@ -170,15 +201,27 @@ pub async fn swap_recovery_status_core(
         SavedSwap::Maker(_) => SwapRole::Maker,
         SavedSwap::Taker(_) => SwapRole::Taker,
     };
-    status(&ctx, uuid, role, SwapRecordVersion::Legacy, facts).await
+    // R116: without `include_recovery_preview` no coin is reached.
+    let recovery_preview = match include_recovery_preview {
+        true => Some(
+            super::swap_rpc::recovery_preview(&ctx, uuid, swap)
+                .await
+                .map_err(internal)?,
+        ),
+        false => None,
+    };
+    let mut answer = status(&ctx, uuid, role, SwapRecordVersion::Legacy, facts).await?;
+    answer.recovery_preview = recovery_preview;
+    Ok(answer)
 }
 
 /// The legacy `my_swap_recovery_status`: the uuid is `params.uuid`, as for `recover_funds_of_swap`, and the answer is
 /// `{"result": <status>}`.
 pub async fn swap_recovery_status(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>, String> {
     let uuid: Uuid = try_s!(serde_json::from_value(req["params"]["uuid"].clone()));
+    let options: SwapRecoveryStatusOptions = try_s!(serde_json::from_value(req["params"].clone()));
     crate::mm2::rpc::legacy_adapter::legacy_result(
-        swap_recovery_status_core(ctx, SwapRecoveryStatusRequest { uuid }).await,
+        swap_recovery_status_core(ctx, SwapRecoveryStatusRequest { uuid, options }).await,
     )
 }
 
@@ -208,6 +251,7 @@ async fn status(
         recorded_by_swap: facts.recorded_by_swap,
         recovery_running: RecoveryInFlight::is_running(&uuid),
         attempts,
+        recovery_preview: None,
     })
 }
 

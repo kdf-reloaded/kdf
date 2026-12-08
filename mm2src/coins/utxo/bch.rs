@@ -717,6 +717,12 @@ impl SwapOps for BchCoin {
         utxo_common::send_maker_refunds_payment(self.clone(), maker_tx, time_lock, taker_pub, secret_hash, htlc_privkey)
     }
 
+    fn legacy_htlc_spend_is_covered(&self) -> bool { true }
+
+    async fn rebroadcast_recorded_spend(&self, tx_hex: &[u8]) -> crate::broadcast_watch::RecordedRebroadcast {
+        crate::broadcast_watch::rebroadcast_over(&self.as_ref().rpc_client, tx_hex.to_vec()).await
+    }
+
     fn validate_fee(&self, args: ValidateFeeArgs<'_>) -> Box<dyn Future<Item = (), Error = String> + Send> {
         let tx = match args.fee_tx {
             TransactionEnum::UtxoTx(tx) => tx.clone(),
