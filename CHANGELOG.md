@@ -17,6 +17,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   below). A program that read one of those fields from these answers no longer gets it. A record copied from these
   answers is not a complete swap record, and `import_swaps` now skips it. To move or back up a swap, keep the
   record the node stores (on a native build the file `SWAPS/MY/<uuid>.json` in the node's database directory).
+- **A swap on a pair with `BTC-segwit` between two KDF Reloaded nodes needs this version on both sides.** This
+  version works out a longer lock time for such a pair than earlier KDF Reloaded versions did (see *Fixed* below),
+  and each side checks the other side's lock time for exact equality. A swap between this version and an earlier
+  one on such a pair ends in `NegotiateFailed` before any payment is made, so no funds are involved; upgrade both
+  nodes. A swap that is already running keeps the lock time it started with. Pairs without `BTC-segwit` are not
+  affected. With a coin configuration of your own, the same holds for any coin whose `orderbook_ticker` is `BTC`,
+  `BCH`, `BTG` or `SBTC` while its own name is not.
 
 ### Added
 
@@ -115,6 +122,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   a stored record of the other role under its uuid, the error text in the log is now, for example, "Expected
   SavedSwap::Maker, got SavedSwap::Taker for the swap <uuid>". It used to print the record. Detail: PR #584; CRD
   ch.51 §51.6I (status note of 2026-12-07).
+
+### Fixed
+
+#### Swaps
+
+- **A legacy swap with `BTC-segwit` works out the same lock time as a GLEEC KDF peer.** The time a swap payment
+  stays locked is worked out from the coin pair: 2 h 10 min, or four times that when one of the two coins is
+  `BTC`, `BCH`, `BTG` or `SBTC`, or when a notarization setting applies. For that list KDF Reloaded looked at each
+  coin's own name, so `BTC-segwit` was not taken as `BTC`. GLEEC KDF looks at the coin's `orderbook_ticker` from
+  the coin configuration, which is `BTC` for `BTC-segwit`. Each side of a swap checks the other side's lock time
+  for exact equality, so a KDF Reloaded taker on `BTC-segwit` ended in `NegotiateFailed` against a GLEEC KDF maker,
+  before any payment was made. KDF Reloaded now gives the rule the orderbook ticker as well, as maker and as
+  taker. A swap with `BTC-segwit` therefore locks the taker payment for 8 h 40 min and the maker payment for
+  17 h 20 min, as a swap with `BTC` does. A coin without `orderbook_ticker` is looked at by its own name, as
+  before. In the default coin configuration `BTC-segwit` is the only coin this changes. Detail: PR #586; CRD
+  ch.51 §51.6K (R119 to R127).
 
 ## [0.5.1-beta.1] — 2026-12-06
 

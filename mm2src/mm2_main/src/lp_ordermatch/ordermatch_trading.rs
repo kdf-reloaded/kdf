@@ -850,6 +850,24 @@ pub(crate) fn lp_connect_start_bob(ctx: MmArc, maker_match: MakerMatch, maker_or
     spawn(maker_swap_start(ctx, maker_match, maker_order));
 }
 
+/// The names of the maker coin and the taker coin, in this order, that the maker gives the lock-duration rule
+/// (CRD ch.51 §51.6K R124): the orderbook tickers of its order's base and rel, as the order holds them from the
+/// node's own coin configuration; a coin without one is named by its own ticker.
+pub(crate) fn maker_lock_duration_tickers(order: &MakerOrder) -> (&str, &str) {
+    (order.base_orderbook_ticker(), order.rel_orderbook_ticker())
+}
+
+/// The names of the maker coin and the taker coin, in this order, that the taker gives the lock-duration rule
+/// (CRD ch.51 §51.6K R124): the orderbook tickers of its own order, in the roles `TakerOrder::maker_coin_ticker`
+/// and `TakerOrder::taker_coin_ticker` give the two coins, so that both sides pass the same coin in the same role;
+/// a coin without an orderbook ticker is named by its own ticker.
+pub(crate) fn taker_lock_duration_tickers(order: &TakerOrder) -> (&str, &str) {
+    match order.request.action {
+        TakerAction::Buy => (order.base_orderbook_ticker(), order.rel_orderbook_ticker()),
+        TakerAction::Sell => (order.rel_orderbook_ticker(), order.base_orderbook_ticker()),
+    }
+}
+
 /// The maker side of a matched order: finds the coins and starts the swap, unless a rule refuses it.
 pub(crate) async fn maker_swap_start(ctx: MmArc, maker_match: MakerMatch, maker_order: MakerOrder) {
     // aka "maker_loop"
@@ -920,7 +938,9 @@ pub(crate) async fn maker_swap_start(ctx: MmArc, maker_match: MakerMatch, maker_
         },
         None => AtomicLocktimeVersion::V1,
     };
-    let lock_time = lp_atomic_locktime(maker_coin.ticker(), taker_coin.ticker(), atomic_locktime_v);
+    // CRD ch.51 §51.6K R124/R127: the rule takes the orderbook tickers of the order, not the coins' own tickers.
+    let (maker_coin_name, taker_coin_name) = maker_lock_duration_tickers(&maker_order);
+    let lock_time = lp_atomic_locktime(maker_coin_name, taker_coin_name, atomic_locktime_v);
     log_tag!(
         ctx,
         "";
@@ -1032,7 +1052,9 @@ pub(crate) async fn taker_swap_start(ctx: MmArc, taker_order: TakerOrder, taker_
         },
         None => AtomicLocktimeVersion::V1,
     };
-    let locktime = lp_atomic_locktime(maker_coin.ticker(), taker_coin.ticker(), atomic_locktime_v);
+    // CRD ch.51 §51.6K R124/R127: the rule takes the orderbook tickers of the order, not the coins' own tickers.
+    let (maker_coin_name, taker_coin_name) = taker_lock_duration_tickers(&taker_order);
+    let locktime = lp_atomic_locktime(maker_coin_name, taker_coin_name, atomic_locktime_v);
     log_tag!(
         ctx,
         "";
