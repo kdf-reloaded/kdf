@@ -807,7 +807,9 @@ impl FileBranchStore {
 
 impl WalletBranchStore for FileBranchStore {
     fn state(&self) -> Result<WalletBranchState, String> {
-        let has_scanned_state = self.history.has_scanned_blocks()?;
+        // A read of the wallet database waits for a held file, so it runs where a thread may sleep
+        // (R39.8.0ay item 2). The admission that asks is async.
+        let has_scanned_state = tokio::task::block_in_place(|| self.history.has_scanned_blocks())?;
         let recorded = match std::fs::read_to_string(&self.path) {
             Ok(text) => parse_branch_id(&text),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,

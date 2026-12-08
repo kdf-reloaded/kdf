@@ -972,7 +972,9 @@ pub(crate) struct InFlightSpend {
 /// a 600 s in-flight wait retried every 15 s (aligned with the reference's budget) and a 4000 s
 /// confirmation wait polled every 10 s, through
 /// [`SendPacing::default`], and tests shorten them so the bounded in-flight wait (R39.8.0at) can be
-/// exercised in milliseconds.
+/// exercised in milliseconds. The same holds for the waits of a build that finds the shielded wallet
+/// database held by another connection (R39.8.0ay): production installs a 15 s wait for the file, a 2 s
+/// pause before the build is repeated and a 120 s budget for the repeats.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct SendPacing {
@@ -984,6 +986,13 @@ pub(crate) struct SendPacing {
     pub(crate) confirmation_wait_secs: u64,
     /// Gap between confirmation checks, in seconds.
     pub(crate) confirmation_check_secs: u64,
+    /// How long a build's connection to the shielded wallet database waits for the file while another
+    /// connection holds it (R39.8.0ay item 1).
+    pub(crate) wallet_db_busy_wait: std::time::Duration,
+    /// Pause before a build that was refused the wallet database is repeated (R39.8.0ay item 4).
+    pub(crate) wallet_db_busy_retry: std::time::Duration,
+    /// How long, from its first refusal, a build is repeated before it fails (R39.8.0ay item 4).
+    pub(crate) wallet_db_busy_budget: std::time::Duration,
 }
 
 pub struct ZCoinFields {
@@ -3238,23 +3247,27 @@ impl ZCoin {
         };
 
         let mut rebuilt = HashMap::with_capacity(observed.len());
-        for receipt in observed {
-            match self.z_fields.shielded_history.transaction_is_scanned(&receipt.txid) {
-                Ok(true) => continue,
-                Ok(false) => {},
-                // If we cannot tell whether it is already scanned, leave it out:
-                // under-reporting a pending amount is a display gap, whereas
-                // over-reporting risks showing the same value twice.
-                Err(e) => {
-                    log::debug!(
-                        "ZCoin pending receipts for {}: scan-state check failed: {e}",
-                        self.ticker()
-                    );
-                    continue;
-                },
+        // The scanned-state reads wait for a held wallet database, so they run where a thread may sleep
+        // (R39.8.0ay item 2).
+        tokio::task::block_in_place(|| {
+            for receipt in observed {
+                match self.z_fields.shielded_history.transaction_is_scanned(&receipt.txid) {
+                    Ok(true) => continue,
+                    Ok(false) => {},
+                    // If we cannot tell whether it is already scanned, leave it out:
+                    // under-reporting a pending amount is a display gap, whereas
+                    // over-reporting risks showing the same value twice.
+                    Err(e) => {
+                        log::debug!(
+                            "ZCoin pending receipts for {}: scan-state check failed: {e}",
+                            self.ticker()
+                        );
+                        continue;
+                    },
+                }
+                rebuilt.insert((receipt.txid, receipt.output_index), receipt.value);
             }
-            rebuilt.insert((receipt.txid, receipt.output_index), receipt.value);
-        }
+        });
 
         // One assignment under the lock, so a concurrent balance query sees
         // either the whole previous set or the whole new one.

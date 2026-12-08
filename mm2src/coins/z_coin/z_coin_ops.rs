@@ -28,8 +28,18 @@ const CONFIRMATION_WAIT_SECS: u64 = 4000;
 #[cfg(not(target_arch = "wasm32"))]
 const CONFIRMATION_CHECK_SECS: u64 = 10;
 
+/// Pause before a Light-mode build that was refused the shielded wallet database is repeated (CRD ch.39
+/// R39.8.0ay item 4).
+#[cfg(not(target_arch = "wasm32"))]
+const WALLET_DB_BUSY_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long, from its first refusal, such a build is repeated before it fails (R39.8.0ay item 4).
+#[cfg(not(target_arch = "wasm32"))]
+const WALLET_DB_BUSY_BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// The production pacing of `send_outputs`, which is what [`ZCoinBuilder`] installs: an in-flight
-/// wait budget of 600 s retried every 15 s, and the confirmation wait unchanged.
+/// wait budget of 600 s retried every 15 s, and the confirmation wait unchanged. A build waits 15 s
+/// for a held wallet database and is repeated every 2 s for 120 s (R39.8.0ay).
 #[cfg(not(target_arch = "wasm32"))]
 impl Default for SendPacing {
     fn default() -> Self {
@@ -38,6 +48,9 @@ impl Default for SendPacing {
             in_flight_retry_secs: IN_FLIGHT_SPEND_RETRY_SECS,
             confirmation_wait_secs: CONFIRMATION_WAIT_SECS,
             confirmation_check_secs: CONFIRMATION_CHECK_SECS,
+            wallet_db_busy_wait: z_coin_wallet_db::WALLET_DB_BUSY_WAIT,
+            wallet_db_busy_retry: WALLET_DB_BUSY_RETRY,
+            wallet_db_busy_budget: WALLET_DB_BUSY_BUDGET,
         }
     }
 }
@@ -330,7 +343,11 @@ impl ZCoin {
                 Ok(scanned_height)
             },
             Err(err) => {
-                if let Ok(Some(scanned_height)) = self.z_fields.shielded_history.scanned_height() {
+                // A read of the wallet database waits for a held file, so it runs where a thread may
+                // sleep (R39.8.0ay item 2).
+                if let Ok(Some(scanned_height)) =
+                    tokio::task::block_in_place(|| self.z_fields.shielded_history.scanned_height())
+                {
                     self.z_fields
                         .wallet_db_scanned_through
                         .store(scanned_height, AtomicOrdering::Relaxed);
@@ -461,7 +478,7 @@ impl ZCoin {
         self.forget_released_in_flight_spends();
         // Only this entry point names the cause: `send_outputs` calls `gen_tx_locked` directly and
         // waits out a transient shortfall, so it must keep seeing the plain error (D39.8.0e).
-        self.gen_tx_locked(t_outputs, z_outputs, ironwood)
+        self.gen_tx_locked(t_outputs, z_outputs, ironwood, None)
             .await
             .map_err(|e| e.map(|e| explain_shortfall(e, self.in_flight_spend_total(), self.decimals())))
     }
@@ -492,13 +509,16 @@ impl ZCoin {
 
     /// Selects notes and builds the transaction. The caller must already hold
     /// `z_unspent_mutex` and must keep holding it through broadcast and recording
-    /// (R39.8.0at).
+    /// (R39.8.0at). `send_deadline` is the bound of a send's wait (R39.8.0at), which also bounds the
+    /// repeat of a Light-mode build refused a held wallet database (R39.8.0ay item 4); a build that is
+    /// not part of a send has none.
     #[cfg(not(target_arch = "wasm32"))]
     async fn gen_tx_locked(
         &self,
         t_outputs: Vec<TxOut>,
         z_outputs: Vec<ZOutput>,
         ironwood: Option<z_pirate1::IronwoodPayment>,
+        send_deadline: Option<std::time::Instant>,
     ) -> Result<(ZTransaction, AdditionalTxData), MmError<GenTxError>> {
         // A transaction with an Ironwood output pays a fixed fee and never reads the configured one
         // (R39.6.5f).
@@ -524,7 +544,9 @@ impl ZCoin {
             },
         };
         if self.is_light() {
-            return self.gen_tx_from_shielded_wallet_db(t_outputs, z_outputs, ironwood, tx_fee, builder_height);
+            return self
+                .gen_tx_from_shielded_wallet_db(t_outputs, z_outputs, ironwood, tx_fee, builder_height, send_deadline)
+                .await;
         }
 
         let t_output_sat: u64 = t_outputs.iter().fold(0, |cur, out| cur + u64::from(out.value()));
@@ -681,14 +703,31 @@ impl ZCoin {
         Ok((tx, additional_data))
     }
 
+    /// The Light-mode build from the wallet database, of a send and of a withdrawal alike. The caller
+    /// holds `z_unspent_mutex`.
+    ///
+    /// A build that finds the wallet database held by another connection (the typed
+    /// [`GenTxError::ShieldedWalletDbBusy`]) is repeated as a whole, note selection included, after the
+    /// pause of the coin's send pacing, until it succeeds or the pacing's budget, counted from the first
+    /// such refusal, is used up; it then fails with that error naming the time waited (CRD ch.39 R39.8.0ay
+    /// items 4 and 5). Nothing is broadcast or recorded before a build succeeds, so a failed one leaves
+    /// every note selectable. No other error is repeated. The section stays held across the pauses: the
+    /// connection holding the file does not need it to finish.
+    ///
+    /// With a `send_deadline` (the bound of a send's wait, R39.8.0at) the repeat does not lengthen the
+    /// time before a broadcast either (R39.8.0ay item 4): no build is repeated once the bound has passed,
+    /// the repeat then ends with the typed error, a pause ends at the bound at the latest, and the wait of
+    /// a build's connection is the smaller of the paced wait and the time left to the bound. A build that
+    /// is not a repeat but starts with no time left waits for the file not at all.
     #[cfg(not(target_arch = "wasm32"))]
-    fn gen_tx_from_shielded_wallet_db(
+    async fn gen_tx_from_shielded_wallet_db(
         &self,
         t_outputs: Vec<TxOut>,
         z_outputs: Vec<ZOutput>,
         ironwood: Option<z_pirate1::IronwoodPayment>,
         tx_fee: BigDecimal,
         builder_height: u32,
+        send_deadline: Option<std::time::Instant>,
     ) -> Result<(ZTransaction, AdditionalTxData), MmError<GenTxError>> {
         if !self.shielded_wallet_db_scan_complete() {
             return MmError::err(GenTxError::ShieldedWalletDb(
@@ -696,16 +735,89 @@ impl ZCoin {
             ));
         }
 
-        let inputs = WalletDbBuild {
-            ticker: self.ticker(),
-            decimals: self.decimals(),
-            wallet_db_path: self.z_fields.shielded_history.wallet_db_path(),
-            params: &self.z_fields.consensus_params,
-            spending_key: &self.z_fields.z_spending_key,
-            my_addr: &self.z_fields.my_z_addr,
-            prover: &self.z_fields.z_tx_prover,
+        let pacing = self.z_fields.send_pacing;
+        let left_to_deadline =
+            || send_deadline.map(|deadline| deadline.saturating_duration_since(std::time::Instant::now()));
+        let busy_error = |error: String, first: std::time::Instant| {
+            MmError::new(GenTxError::ShieldedWalletDbBusy {
+                error,
+                waited_secs: first.elapsed().as_secs(),
+            })
         };
-        build_from_wallet_db(&inputs, t_outputs, z_outputs, ironwood, tx_fee, builder_height)
+        // The first refusal of this repeat and the text of the last one.
+        let mut refused: Option<(std::time::Instant, String)> = None;
+        loop {
+            let busy_wait = match left_to_deadline() {
+                None => pacing.wallet_db_busy_wait,
+                Some(left) => {
+                    if left.is_zero() {
+                        if let Some((first, error)) = refused {
+                            return Err(busy_error(error, first));
+                        }
+                    }
+                    pacing.wallet_db_busy_wait.min(left)
+                },
+            };
+            let inputs = WalletDbBuild {
+                ticker: self.ticker(),
+                decimals: self.decimals(),
+                wallet_db_path: self.z_fields.shielded_history.wallet_db_path(),
+                params: &self.z_fields.consensus_params,
+                spending_key: &self.z_fields.z_spending_key,
+                my_addr: &self.z_fields.my_z_addr,
+                prover: &self.z_fields.z_tx_prover,
+            };
+            let error = match build_from_wallet_db_waiting(
+                &inputs,
+                busy_wait,
+                t_outputs.clone(),
+                z_outputs.clone(),
+                ironwood.clone(),
+                tx_fee.clone(),
+                builder_height,
+            ) {
+                Err(e) => match e.get_inner() {
+                    GenTxError::ShieldedWalletDbBusy { error, .. } => error.clone(),
+                    _ => return Err(e),
+                },
+                Ok(built) => {
+                    if let Some((first, _)) = refused {
+                        log::info!(
+                            "ZCoin {}: the build from the shielded wallet DB succeeded {:?} after the DB was first \
+                             found held by another connection",
+                            self.ticker(),
+                            first.elapsed()
+                        );
+                    }
+                    return Ok(built);
+                },
+            };
+            let first = match refused {
+                Some((first, _)) => first,
+                None => {
+                    let limit = left_to_deadline().map_or(pacing.wallet_db_busy_budget, |left| {
+                        left.min(pacing.wallet_db_busy_budget)
+                    });
+                    log::warn!(
+                        "ZCoin {}: the shielded wallet DB is held by another connection ({}); the build is \
+                         repeated for up to {:?}",
+                        self.ticker(),
+                        error,
+                        limit
+                    );
+                    std::time::Instant::now()
+                },
+            };
+            let deadline_passed = left_to_deadline().is_some_and(|left| left.is_zero());
+            if first.elapsed() >= pacing.wallet_db_busy_budget || deadline_passed {
+                return Err(busy_error(error, first));
+            }
+            refused = Some((first, error));
+            let pause = left_to_deadline().map_or(pacing.wallet_db_busy_retry, |left| {
+                left.min(pacing.wallet_db_busy_retry)
+            });
+            Timer::sleep(pause.as_secs_f64()).await;
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -718,7 +830,9 @@ impl ZCoin {
         self.prepare_shielded_build().await.mm_err(SendOutputsErr::from)?;
 
         let pacing = self.z_fields.send_pacing;
-        let deadline = now_ms() / 1000 + pacing.in_flight_wait_secs;
+        // One clock for the send's bound: the passes below and the repeat of a build refused a held
+        // wallet database compare against the same monotonic instant (R39.8.0at, R39.8.0ay item 4).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(pacing.in_flight_wait_secs);
         let tx = loop {
             // Selection, construction, broadcast and recording are one critical
             // section. Selecting outside it would let a second send choose the same
@@ -728,7 +842,10 @@ impl ZCoin {
                 let _lock = self.z_fields.z_unspent_mutex.lock().await;
                 self.forget_released_in_flight_spends();
 
-                match self.gen_tx_locked(t_outputs.clone(), z_outputs.clone(), None).await {
+                match self
+                    .gen_tx_locked(t_outputs.clone(), z_outputs.clone(), None, Some(deadline))
+                    .await
+                {
                     Ok((tx, additional_data)) => {
                         let mut tx_bytes = Vec::with_capacity(1024);
                         tx.write(&mut tx_bytes).expect("Write should not fail");
@@ -758,13 +875,18 @@ impl ZCoin {
             match broadcast {
                 Some(tx) => break tx,
                 None => {
-                    if now_ms() / 1000 >= deadline {
+                    if std::time::Instant::now() >= deadline {
                         return MmError::err(SendOutputsErr::InFlightSpendWaitTimeout(pacing.in_flight_wait_secs));
                     }
                     // Deliberately outside the section: the shortfall clears only when
                     // the scanner advances, and it cannot advance while we hold the
                     // section (R39.8.0at).
                     Timer::sleep(pacing.in_flight_retry_secs).await;
+                    // No pass starts a build once the bound has passed, so the pause cannot carry
+                    // the send past it (R39.8.0ay item 4).
+                    if std::time::Instant::now() >= deadline {
+                        return MmError::err(SendOutputsErr::InFlightSpendWaitTimeout(pacing.in_flight_wait_secs));
+                    }
                 },
             }
         };
@@ -831,7 +953,8 @@ impl ZCoin {
             tx,
             fee_sat,
         ) {
-            Ok(()) => self.note_in_flight_spend(tx),
+            // The value is read back from the wallet database, which waits for a held file.
+            Ok(()) => tokio::task::block_in_place(|| self.note_in_flight_spend(tx)),
             Err(e) => log::warn!(
                 "ZCoin {}: could not record sent transaction {:?} in the shielded wallet DB: {}. \
                  Its notes stay selectable until the containing block is scanned.",
@@ -904,11 +1027,9 @@ impl ZCoin {
     /// The height the wallet database judges transaction expiry against, when it has one.
     #[cfg(not(target_arch = "wasm32"))]
     fn wallet_db_target_height(&self) -> Option<u32> {
-        let wallet_db = WalletDb::for_path(
+        let wallet_db = z_coin_wallet_db::open_wallet_db_for_reading(
             self.z_fields.shielded_history.wallet_db_path(),
             self.z_fields.consensus_params.clone(),
-            zcash_client_sqlite::util::SystemClock,
-            os_rng(),
         )
         .ok()?;
         let (target_height, _) = wallet_db.get_target_and_anchor_heights(NonZeroU32::MIN).ok()??;
@@ -924,17 +1045,22 @@ impl ZCoin {
     /// transaction's notes are free again, so this map and the database release together. Without
     /// the second rule a broadcast transaction that is never mined, and so never scanned, would stay here for the
     /// life of the process.
+    ///
+    /// Its reads of the wallet database wait for a held file, so they run where a thread may sleep
+    /// (R39.8.0ay item 2); every caller is async and on the send path.
     #[cfg(not(target_arch = "wasm32"))]
     fn forget_released_in_flight_spends(&self) {
-        let target_height = self.wallet_db_target_height();
-        let mut in_flight = match self.z_fields.in_flight_spends.lock() {
-            Ok(in_flight) => in_flight,
-            Err(_) => return,
-        };
-        in_flight.retain(|txid, spend| {
-            let scanned = matches!(self.z_fields.shielded_history.transaction_is_scanned(txid), Ok(true));
-            !scanned && !in_flight_spend_expired(spend, target_height)
-        });
+        tokio::task::block_in_place(|| {
+            let target_height = self.wallet_db_target_height();
+            let mut in_flight = match self.z_fields.in_flight_spends.lock() {
+                Ok(in_flight) => in_flight,
+                Err(_) => return,
+            };
+            in_flight.retain(|txid, spend| {
+                let scanned = matches!(self.z_fields.shielded_history.transaction_is_scanned(txid), Ok(true));
+                !scanned && !in_flight_spend_expired(spend, target_height)
+            });
+        })
     }
 
     /// Total value currently committed to this process's in-flight spends.
@@ -1092,15 +1218,25 @@ static FIRST_IRONWOOD_BUILD_STARTED: AtomicBool = AtomicBool::new(false);
 /// disabled) of that one output, anchored at the empty-tree root and padded to the default two actions,
 /// and pays the fixed Ironwood fee whatever `tx_fee` says (R39.6.5d,
 /// R39.6.5f). The change stays Sapling.
+///
+/// The build writes the wallet database (the witness cache of the note commitment tree), so it opens it
+/// as a writer that waits up to `busy_wait` for the file while another connection holds it (CRD ch.39
+/// R39.8.0ay item 1). A build refused the file all the same fails with
+/// [`GenTxError::ShieldedWalletDbBusy`], recognized from SQLite's result code (item 3); every other wallet
+/// database error is [`GenTxError::ShieldedWalletDb`]. The database phase and the proving both run in
+/// `block_in_place`, because a wait inside SQLite sleeps the calling thread.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn build_from_wallet_db(
+pub(crate) fn build_from_wallet_db_waiting(
     inputs: &WalletDbBuild<'_>,
+    busy_wait: std::time::Duration,
     t_outputs: Vec<TxOut>,
     z_outputs: Vec<ZOutput>,
     ironwood: Option<z_pirate1::IronwoodPayment>,
     tx_fee: BigDecimal,
     builder_height: u32,
 ) -> Result<(ZTransaction, AdditionalTxData), MmError<GenTxError>> {
+    #[cfg(test)]
+    count_build_attempt(inputs.wallet_db_path);
     let t_output_sat: u64 = t_outputs.iter().fold(0, |cur, out| cur + u64::from(out.value()));
     let z_output_sat: u64 = z_outputs
         .iter()
@@ -1122,66 +1258,65 @@ pub(crate) fn build_from_wallet_db(
         )))
     })?;
 
-    let mut wallet_db = WalletDb::for_path(
-        inputs.wallet_db_path,
-        inputs.params.clone(),
-        zcash_client_sqlite::util::SystemClock,
-        os_rng(),
-    )
-    .map_to_mm(|e| GenTxError::ShieldedWalletDb(e.to_string()))?;
-    let account_id = wallet_db
-        .get_account_ids()
-        .map_to_mm(|e| GenTxError::ShieldedWalletDb(e.to_string()))?
-        .into_iter()
-        .next()
-        .or_mm_err(|| GenTxError::ShieldedWalletDb("shielded wallet DB has no account".to_owned()))?;
-    let (height, anchor_height) = wallet_db
-        .get_target_and_anchor_heights(NonZeroU32::MIN)
-        .map_to_mm(|e| GenTxError::ShieldedWalletDb(e.to_string()))?
-        .or_mm_err(|| GenTxError::ShieldedWalletDb("shielded wallet DB scan is required".to_owned()))?;
-    let selected_notes = wallet_db
-        .select_spendable_notes(
-            account_id,
-            TargetValue::AtLeast(target_value),
-            &[ShieldedPool::Sapling],
-            height,
-            ConfirmationsPolicy::MIN,
-            &[],
-            // The wallet takes no shielded note locks, so lock state is ignored.
-            LockFilter::Unfiltered,
-        )
-        .map_to_mm(|e| GenTxError::ShieldedWalletDb(e.to_string()))?
-        .take_sapling();
-    let selected_value_sat = selected_notes
-        .iter()
-        .try_fold(0u64, |sum, note| {
-            note.note_value()
-                .ok()
-                .and_then(|value| sum.checked_add(u64::from(value)))
-        })
-        .or_mm_err(|| GenTxError::NumConversion(NumConversError("ZCoin selected note overflow".to_owned())))?;
-    if selected_value_sat < total_required_sat {
-        return MmError::err(GenTxError::InsufficientBalance {
-            coin: inputs.ticker.into(),
-            available: big_decimal_from_sat_unsigned(selected_value_sat, inputs.decimals),
-            required: big_decimal_from_sat_unsigned(total_required_sat, inputs.decimals),
-        });
-    }
-
-    let sapling_anchor = wallet_db
-        .with_sapling_tree_mut(|tree| tree.root_at_checkpoint_id(&anchor_height))
-        .map_to_mm(|e| GenTxError::ShieldedWalletDb(e.to_string()))?
-        .or_mm_err(|| GenTxError::ShieldedWalletDb("shielded wallet anchor is unavailable".to_owned()))?;
-    let mut selected_notes_with_paths = Vec::with_capacity(selected_notes.len());
-    for selected in selected_notes {
-        let merkle_path = wallet_db
-            .with_sapling_tree_mut(|tree| {
-                tree.witness_at_checkpoint_id_caching(selected.note_commitment_tree_position(), &anchor_height)
+    let (selected_value_sat, sapling_anchor, selected_notes_with_paths) = tokio::task::block_in_place(|| {
+        let mut wallet_db =
+            z_coin_wallet_db::open_wallet_db_for_writing(inputs.wallet_db_path, inputs.params.clone(), busy_wait)
+                .map_to_mm(|e| wallet_db_build_error(z_coin_wallet_db::sqlite_error_is_busy(&e), e))?;
+        let account_id = wallet_db
+            .get_account_ids()
+            .map_to_mm(|e| wallet_db_build_error(z_coin_wallet_db::wallet_db_error_is_busy(&e), e))?
+            .into_iter()
+            .next()
+            .or_mm_err(|| GenTxError::ShieldedWalletDb("shielded wallet DB has no account".to_owned()))?;
+        let (height, anchor_height) = wallet_db
+            .get_target_and_anchor_heights(NonZeroU32::MIN)
+            .map_to_mm(|e| wallet_db_build_error(z_coin_wallet_db::wallet_db_error_is_busy(&e), e))?
+            .or_mm_err(|| GenTxError::ShieldedWalletDb("shielded wallet DB scan is required".to_owned()))?;
+        let selected_notes = wallet_db
+            .select_spendable_notes(
+                account_id,
+                TargetValue::AtLeast(target_value),
+                &[ShieldedPool::Sapling],
+                height,
+                ConfirmationsPolicy::MIN,
+                &[],
+                // The wallet takes no shielded note locks, so lock state is ignored.
+                LockFilter::Unfiltered,
+            )
+            .map_to_mm(|e| wallet_db_build_error(z_coin_wallet_db::wallet_db_error_is_busy(&e), e))?
+            .take_sapling();
+        let selected_value_sat = selected_notes
+            .iter()
+            .try_fold(0u64, |sum, note| {
+                note.note_value()
+                    .ok()
+                    .and_then(|value| sum.checked_add(u64::from(value)))
             })
-            .map_to_mm(|e| GenTxError::ShieldedWalletDb(e.to_string()))?
-            .or_mm_err(|| GenTxError::FailedToGetMerklePath)?;
-        selected_notes_with_paths.push((selected.spending_key_scope(), selected.note().clone(), merkle_path));
-    }
+            .or_mm_err(|| GenTxError::NumConversion(NumConversError("ZCoin selected note overflow".to_owned())))?;
+        if selected_value_sat < total_required_sat {
+            return MmError::err(GenTxError::InsufficientBalance {
+                coin: inputs.ticker.into(),
+                available: big_decimal_from_sat_unsigned(selected_value_sat, inputs.decimals),
+                required: big_decimal_from_sat_unsigned(total_required_sat, inputs.decimals),
+            });
+        }
+
+        let sapling_anchor = wallet_db
+            .with_sapling_tree_mut(|tree| tree.root_at_checkpoint_id(&anchor_height))
+            .map_to_mm(|e| wallet_db_build_error(z_coin_wallet_db::error_chain_is_busy(&e), e))?
+            .or_mm_err(|| GenTxError::ShieldedWalletDb("shielded wallet anchor is unavailable".to_owned()))?;
+        let mut selected_notes_with_paths = Vec::with_capacity(selected_notes.len());
+        for selected in selected_notes {
+            let merkle_path = wallet_db
+                .with_sapling_tree_mut(|tree| {
+                    tree.witness_at_checkpoint_id_caching(selected.note_commitment_tree_position(), &anchor_height)
+                })
+                .map_to_mm(|e| wallet_db_build_error(z_coin_wallet_db::error_chain_is_busy(&e), e))?
+                .or_mm_err(|| GenTxError::FailedToGetMerklePath)?;
+            selected_notes_with_paths.push((selected.spending_key_scope(), selected.note().clone(), merkle_path));
+        }
+        Ok::<_, MmError<GenTxError>>((selected_value_sat, sapling_anchor, selected_notes_with_paths))
+    })?;
 
     // `height` above only selects notes and picks the anchor from the wallet database. The builder
     // takes the single height authority's value so this path and the HTLC spend/refund path can
@@ -1286,6 +1421,90 @@ pub(crate) fn build_from_wallet_db(
     Ok((tx, additional_data))
 }
 
+/// [`build_from_wallet_db_waiting`] with the wait production installs, for the withdrawal-side tests that
+/// build directly from a wallet database.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn build_from_wallet_db(
+    inputs: &WalletDbBuild<'_>,
+    t_outputs: Vec<TxOut>,
+    z_outputs: Vec<ZOutput>,
+    ironwood: Option<z_pirate1::IronwoodPayment>,
+    tx_fee: BigDecimal,
+    builder_height: u32,
+) -> Result<(ZTransaction, AdditionalTxData), MmError<GenTxError>> {
+    build_from_wallet_db_waiting(
+        inputs,
+        z_coin_wallet_db::WALLET_DB_BUSY_WAIT,
+        t_outputs,
+        z_outputs,
+        ironwood,
+        tx_fee,
+        builder_height,
+    )
+}
+
+/// The error of a build for the wallet database error `error`: [`GenTxError::ShieldedWalletDbBusy`] when
+/// `busy` says that SQLite refused it because another connection holds the file (CRD ch.39 R39.8.0ay item
+/// 3), [`GenTxError::ShieldedWalletDb`] otherwise.
+#[cfg(not(target_arch = "wasm32"))]
+fn wallet_db_build_error(busy: bool, error: impl fmt::Display) -> GenTxError {
+    if busy {
+        GenTxError::ShieldedWalletDbBusy {
+            error: error.to_string(),
+            waited_secs: 0,
+        }
+    } else {
+        GenTxError::ShieldedWalletDb(error.to_string())
+    }
+}
+
+/// How many builds from a wallet database each wallet database file saw, for the tests of the repeat
+/// (CRD ch.39 T39.8.0l).
+#[cfg(all(test, not(target_arch = "wasm32")))]
+static BUILD_ATTEMPTS: std::sync::Mutex<std::collections::BTreeMap<PathBuf, usize>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// What a test runs at the start of the next build from a wallet database file, before the build
+/// touches it (T39.8.0l).
+#[cfg(all(test, not(target_arch = "wasm32")))]
+type BuildAttemptHook = Box<dyn FnOnce() + Send>;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+static BUILD_ATTEMPT_HOOKS: std::sync::Mutex<std::collections::BTreeMap<PathBuf, BuildAttemptHook>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+fn count_build_attempt(wallet_db_path: &Path) {
+    if let Ok(mut attempts) = BUILD_ATTEMPTS.lock() {
+        *attempts.entry(wallet_db_path.to_path_buf()).or_default() += 1;
+    }
+    let hook = BUILD_ATTEMPT_HOOKS
+        .lock()
+        .ok()
+        .and_then(|mut hooks| hooks.remove(wallet_db_path));
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Runs `hook` at the start of the next build from the wallet database at `wallet_db_path`, before the
+/// build opens it.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn on_next_build_attempt(wallet_db_path: &Path, hook: impl FnOnce() + Send + 'static) {
+    if let Ok(mut hooks) = BUILD_ATTEMPT_HOOKS.lock() {
+        hooks.insert(wallet_db_path.to_path_buf(), Box::new(hook));
+    }
+}
+
+/// How many builds were made from the wallet database at `wallet_db_path` so far.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn build_attempts(wallet_db_path: &Path) -> usize {
+    BUILD_ATTEMPTS
+        .lock()
+        .map(|attempts| attempts.get(wallet_db_path).copied().unwrap_or(0))
+        .unwrap_or(0)
+}
+
 /// Writes a transaction this wallet built into the shielded wallet database as sent and
 /// unmined, which marks the notes it spends so `select_spendable_notes` stops offering them.
 /// The wallet database releases them by itself once the transaction is mined (the scan
@@ -1297,11 +1516,22 @@ pub(crate) fn record_sent_in_wallet_db(
     tx: &ZTransaction,
     fee_sat: u64,
 ) -> Result<(), MmError<RecordSentTxErr>> {
-    let mut wallet_db = WalletDb::for_path(
+    // A writer that waits for a held file (CRD ch.39 R39.8.0ay items 1 and 6), on a thread that may sleep
+    // for that wait.
+    tokio::task::block_in_place(|| record_sent_in_open_wallet_db(wallet_db_path, params, tx, fee_sat))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn record_sent_in_open_wallet_db(
+    wallet_db_path: &Path,
+    params: &ZcoinConsensusParams,
+    tx: &ZTransaction,
+    fee_sat: u64,
+) -> Result<(), MmError<RecordSentTxErr>> {
+    let mut wallet_db = z_coin_wallet_db::open_wallet_db_for_writing(
         wallet_db_path,
         params.clone(),
-        zcash_client_sqlite::util::SystemClock,
-        os_rng(),
+        z_coin_wallet_db::WALLET_DB_BUSY_WAIT,
     )
     .map_to_mm(|e| RecordSentTxErr::ShieldedWalletDb(e.to_string()))?;
     let account_id = wallet_db

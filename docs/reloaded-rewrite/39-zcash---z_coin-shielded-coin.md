@@ -3965,6 +3965,108 @@ insufficient-balance error rather than consuming the wait budget.
 > the accepted transaction exactly as the send path does (D39.8.0e, resolved
 > 2026-10-19). A withdrawal that is built and never submitted records nothing.
 
+> **As built (2026-12-08, Reloaded-original) -- the scan and the section.** The
+> sentence of R39.8.0at "the scanner cannot advance while the section is held"
+> does not describe this repository's code. Here the scan of a sync pass does not
+> take the critical section: it runs on a database connection of its own, under
+> the per-file lock that keeps a rebuild from renaming the files under it, and a
+> build does not take that lock. The scan and a build therefore run at the same
+> time and meet only at the lock SQLite keeps on the wallet database file. What
+> R39.8.0at requires is unchanged and met as stated above. What happens when the
+> two meet at the file lock is bound by R39.8.0ay.
+
+R39.8.0ay **A busy wallet database.** *(Reloaded-original, 2026-12-08.)* The
+shielded wallet database is one SQLite file that several connections of one
+process use at the same time: the scan of a sync pass writes it, and the build
+of a transaction reads it and writes the witness cache of the note commitment
+tree. A connection that finds the file held by another connection shall wait
+for it, and a build shall not end a send because the file was held:
+
+1. *A write transaction waits at its start.* Every connection that writes the
+   wallet database -- the scan, the build, the record of a broadcast transaction
+   (R39.8.0ap), the rewind and the rebuild -- shall open each of its
+   transactions as a write transaction from its first statement on, and shall
+   wait for the file for a bounded time, 15 seconds. SQLite refuses a
+   transaction that starts as a read and then writes at once, without any wait,
+   when another connection holds the write lock at that moment; a transaction
+   that asks for the write lock at its start waits instead.
+2. *A connection that only reads waits as long, without the write lock.* A
+   connection that only reads (the balance, the history, the scanned height,
+   the reads a send makes before its build) keeps reading without the write
+   lock, so that a read is not queued behind the scan. When the file is shut to
+   reads as well, it waits for it for the same bounded time.
+3. *Busy is a typed failure of a build.* A build that is refused the wallet
+   database because another connection holds it shall fail with an error of its
+   own, distinct from every other wallet database error. The case is recognized
+   from SQLite's result code ("busy" or "locked"), never from the text of a
+   message.
+4. *Bounded repeat before anything is broadcast.* A build that fails with that
+   error shall be repeated as a whole, note selection included, after a pause of
+   2 seconds, until it succeeds or 120 seconds have passed since its first such
+   failure. It then fails with the same typed error, which names the time
+   waited. Nothing has been broadcast or recorded at that point (R39.8.0ap), so
+   every selected note is immediately selectable again. This holds for a swap
+   payment and for a withdrawal alike. No other error is repeated. The repeat
+   does not lengthen the time a send may take before its broadcast: a refused
+   build is not repeated once the bound of the send's wait under R39.8.0at has
+   passed, and a build waits for the file no longer than the time left to that
+   bound. A send whose bound passes while the file is held fails with the
+   typed error.
+5. *The section may be held across this repeat.* The connection that holds the
+   file does not need the critical section of R39.8.0at to finish, so holding
+   the section while a build is repeated cannot block it. A send that waits for
+   an in-flight spend still waits outside the section, as R39.8.0at states.
+6. *The record of a broadcast transaction stays best effort.* It waits under
+   item 1; when it still fails, the outcome is the one the status update under
+   R39.8.0at describes, and the send does not fail.
+
+> **As built (2026-12-08, clean side; PR #587).** One helper opens a writing connection
+> (`open_wallet_db_for_writing`: transactions start with `BEGIN IMMEDIATE`, the
+> wait is set as SQLite's busy timeout) and one a reading connection
+> (`open_wallet_db_for_reading`, and `open_wallet_db_connection_for_reading` for
+> a plain connection: the same wait, transactions start as reads). The writers
+> are the scan, the build, the record of a sent or broadcast transaction, the
+> rewind, the rebuild, the first checkpoint and the creation or migration of the
+> file. Every other connection the running coin opens to the file is a reader.
+> Left at the library's own 5 seconds: the tooling that runs at activation or
+> upgrade on files nobody else holds (backup, its verification, the schema
+> fingerprint and its probe copy), and the probe of R39.8.0bd item 6, whose job
+> is to report a held file as unreadable.
+>
+> The typed error is `GenTxError::ShieldedWalletDbBusy`; a withdrawal request
+> gives it the error it gives a plain wallet database error, so no RPC shape
+> changes. The repeat sits in the Light-mode build from the wallet database,
+> under the critical section, so a send and a withdrawal both get it and Native
+> mode does not. The wait, the pause and the budget are fields of the send
+> pacing, installed with 15 s, 2 s and 120 s. The log has one warning at the
+> first refusal of a build and one line when a repeated build succeeded. The
+> database phase of a build and the record of a sent transaction run on a thread
+> that may sleep, because a wait inside SQLite sleeps the calling thread.
+>
+> The bound of a send is one instant taken at its start, 600 s later as built.
+> The passes of the wait for an in-flight spend and the repeat compare against
+> it, and a pass checks it again after its pause, so no pass builds after it.
+> The first build of a send is made as before, even when waiting for the
+> critical section has used up the bound; it then does not wait for the file.
+> A build that is not part of a send, such as a withdrawal's, has the budget
+> alone.
+>
+> The wallet database calls of the send path, of the sync pass and of the
+> admission's read of the scanned state run on a thread that may sleep. Not
+> moved there, and so able to hold an executor thread for up to the 15 seconds
+> while the file is shut to reads: the reads behind the balance and the history
+> requests, the reads around the broadcast of a withdrawal, the read of a swap's
+> restart check for its own recorded payment, and activation.
+>
+> Measured in the test of T39.8.0l: with the write lock held by a second
+> connection, the tree call of a build (the witness of a note, which writes its
+> cache) on a connection opened the former way was refused with the busy result
+> code after some tens of milliseconds, far under that connection's 5-second
+> wait; the same call on a writing connection waited for the release and
+> succeeded. Observed in the field (2026-12-08): a maker's build was refused in
+> the second it started, with the error text of that tree call; which connection
+> held the file was not recorded.
+
 #### Tests
 
 T39.8.0h In-flight exclusion tests shall prove, for a Light-mode shielded coin:
@@ -4022,6 +4124,35 @@ broadcast for reusing a nullifier.
 > field installed with the former values, pinned by a test, so the bounded wait can be driven in
 > milliseconds. The tests need the Sapling parameter files and say so and return where they are
 > absent. Native mode is not covered, by design: it needs no wallet-side exclusion.
+
+T39.8.0l Busy-database tests shall prove (R39.8.0ay), for a Light-mode shielded
+coin over a real wallet database, with a second connection of the test holding
+that file for writing -- in one form that leaves the file readable (SQLite's
+reserved lock) and in one that shuts out reads as well (its exclusive lock):
+that a build started while the lock is held, and
+released within the wait of item 1, succeeds; that a build whose wait runs out
+while the lock is still held fails with the typed error, is repeated, and
+succeeds once the lock is released within the budget of item 4; that a build
+for which the lock is held past the whole budget ends in the typed error naming
+the time waited, with nothing broadcast, nothing recorded, the balance
+unchanged and its notes selected again by the next build; that a send whose
+bound under R39.8.0at is shorter than the budget of item 4 ends at that bound
+with the typed error, with nothing broadcast; that a scan started
+while the lock is held, and released within the wait, completes and leaves the
+wallet marked as scanned; that a read started while the file is shut to reads,
+and released within the wait, succeeds; that the record of a sent transaction,
+started while the lock is held and released within the wait, is written; that a
+wallet
+database error other than busy is
+neither given the typed error nor repeated; and that the wait, the pause and
+the budget are installed with the values of R39.8.0ay.
+
+> **Coverage (2026-12-08).** Every case is covered, in the harness of T39.8.0h
+> (`z_note_lock_tests/wallet_db_busy.rs`, 15 tests), together with one test of
+> the reason for item 1 of the rule: a transaction that reads and then writes is
+> refused at once on a connection opened the former way, and waits on a writing
+> connection. The cases that build a transaction need the Sapling parameter
+> files and say so and return where they are absent.
 
 #### Deferred Work
 
@@ -4100,6 +4231,18 @@ of the release. Starting a sync right after a broadcast, so that the change beco
 spendable sooner, is not implemented either; it changes latency only, because the
 exclusion is recorded in the wallet database. Both items are tracked in
 `docs/plans/shielded-in-flight-note-locking.md`.
+
+D39.8.0k **A build that arrives after a failed scan pass is refused, not held.**
+*(Recorded 2026-12-08.)* A scan pass that fails, for any reason, marks the
+wallet as not scanned until a later pass succeeds, and a build in that window
+fails with "shielded wallet DB scan is not complete". R39.8.0ay makes a scan
+pass wait for the file, so a held file is a rarer reason for such a failure, but
+it does not change what a build does in the window. Whether a build should wait
+for the next pass, within a bound, is not decided. The same holds for a read
+that a send makes before its build, such as the read behind the height the
+build is made for: when it is still refused after the wait of R39.8.0ay item 2,
+the send ends with that read's own error, which is not the typed error of
+item 3 and is not repeated.
 
 ### 39.8.1 Envelope, method string & platform gate
 
@@ -9708,3 +9851,10 @@ entries in its list cannot be told apart. Passing the position to the fallback c
   R39.6.5f.* The fixed fee of a shielded coin without `txfee`, as built. It
   describes this repository's code; no forbidden-class input, so it needs no
   Dirty Gate pass.
+- *Reloaded-original addition (2026-12-08, PR #587) -- R39.8.0ay, the as-built note of that
+  date under R39.8.0at, T39.8.0l and D39.8.0k.* What a connection does when the
+  wallet database file is held by another connection. It rests on this
+  repository's code, on the published SQLite documentation of locking and of the
+  busy handler, and on the published `rusqlite` and `zcash_client_sqlite` crates;
+  no forbidden-class input, so it needs no Dirty Gate pass. No cleared sentence
+  is edited.

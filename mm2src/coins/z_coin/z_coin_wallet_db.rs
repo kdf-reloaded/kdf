@@ -7,7 +7,8 @@ use crate::utxo::utxo_common::big_decimal_from_sat_unsigned;
 use crate::z_coin::os_rng;
 use common::mm_number::BigDecimal;
 use common::{calc_total_pages, log, PagingOptionsEnum};
-use db_common::sqlite::rusqlite::{params, types::ValueRef, Connection, OpenFlags, OptionalExtension};
+use db_common::sqlite::rusqlite::{params, types::ValueRef, Connection, Error as SqliteError, ErrorCode, OpenFlags,
+                                  OptionalExtension, TransactionBehavior};
 use futures::StreamExt;
 use lazy_static::lazy_static;
 use mm2_err_handle::prelude::*;
@@ -91,6 +92,11 @@ const ZCOIN_MAX_REORG_REWINDS: u32 = 3;
 const SAPLING_COMMITMENT_ROOT_LEN: usize = 32;
 /// How often a balance read repeats when the unmined notes change while it runs.
 const BALANCE_READ_ATTEMPTS: usize = 3;
+/// How long a connection to the shielded wallet database waits for the file while another connection
+/// holds it (CRD ch.39 R39.8.0ay items 1 and 2). The scan, the rewind, the rebuild, the record of a
+/// broadcast transaction and every reader of the running coin use it as it is; a build takes the wait
+/// installed in the coin's send pacing, which production installs with this value.
+pub(crate) const WALLET_DB_BUSY_WAIT: Duration = Duration::from_secs(15);
 
 pub(crate) type LightwalletdClient = z_coin_grpc::compact_tx_streamer_client::CompactTxStreamerClient<Channel>;
 type ReloadedWalletDb =
@@ -354,7 +360,7 @@ impl ZCoinShieldedHistory {
         init_cache_database(&compact_db)
             .map_err(|e| MmError::new(ZCoinBuildError::SaplingCacheError(e.to_string())))?;
 
-        let mut wallet_db = open_wallet_db(&paths.wallet_db_path, consensus_params.clone())
+        let mut wallet_db = open_wallet_db_writer(&paths.wallet_db_path, consensus_params.clone())
             .map_err(|e| MmError::new(ZCoinBuildError::SaplingCacheError(e)))?;
         init_wallet_db(&mut wallet_db, None)
             .map_err(|e| MmError::new(ZCoinBuildError::SaplingCacheError(e.to_string())))?;
@@ -457,7 +463,7 @@ impl ZCoinShieldedHistory {
         let Some(scanned) = self.scanned_block_height()? else {
             return Ok(0);
         };
-        let conn = Connection::open_with_flags(&self.wallet_db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        let conn = open_wallet_db_connection_for_reading(&self.wallet_db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|e| e.to_string())?;
         self.tx_addresses.prune(scanned, |txid| {
             conn.query_row(
@@ -482,23 +488,26 @@ impl ZCoinShieldedHistory {
         skip_sync_params: bool,
         progress: &(dyn Fn(u64, u64) + Send + Sync),
     ) -> Result<u64, ShieldedFetchError> {
-        // Local wallet storage that cannot be read means the sync cannot start.
-        let had_scanned_state = self.scanned_height().map_err(ShieldedFetchError::BeforeSync)?.is_some();
-        let Some(fetch_plan) = self
-            .lightwalletd_fetch_plan(
+        // Local wallet storage that cannot be read means the sync cannot start. The reads of the wallet
+        // database in this function and the ones it calls wait for a held file, so they run where a
+        // thread may sleep (R39.8.0ay item 2).
+        let (had_scanned_state, fetch_plan) = tokio::task::block_in_place(|| {
+            let had_scanned_state = self.scanned_height()?.is_some();
+            let fetch_plan = self.lightwalletd_fetch_plan(
                 consensus_params,
                 target_height,
                 requested_start_height,
                 skip_sync_params,
-            )
-            .map_err(ShieldedFetchError::BeforeSync)?
-        else {
+            )?;
+            Ok::<_, String>((had_scanned_state, fetch_plan))
+        })
+        .map_err(ShieldedFetchError::BeforeSync)?;
+        let Some(fetch_plan) = fetch_plan else {
             log::info!(
                 "ZCoin shielded wallet DB already scanned through requested lightwalletd target height {}",
                 target_height
             );
-            return Ok(self
-                .scanned_height()
+            return Ok(tokio::task::block_in_place(|| self.scanned_height())
                 .map_err(ShieldedFetchError::BeforeSync)?
                 .unwrap_or(0));
         };
@@ -766,14 +775,14 @@ impl ZCoinShieldedHistory {
                 "ZCoin shielded wallet DB has stale empty checkpoint; resetting before fetching from height {}",
                 start_height
             );
-            self.reset_empty_wallet_scan_state()
+            tokio::task::block_in_place(|| self.reset_empty_wallet_scan_state())
                 .map_err(ShieldedFetchError::BeforeSync)?;
         } else if fetch_plan.reset_scan_state {
             log::info!(
                 "ZCoin shielded wallet DB scan state reset requested before fetching from height {}",
                 start_height
             );
-            self.reset_wallet_scan_state().map_err(ShieldedFetchError::BeforeSync)?;
+            tokio::task::block_in_place(|| self.reset_wallet_scan_state()).map_err(ShieldedFetchError::BeforeSync)?;
         }
 
         // A rewind past a chain divergence lowers the anchor, so the fetch has to
@@ -796,9 +805,9 @@ impl ZCoinShieldedHistory {
             start_height
         };
 
-        let mut fetched_height = self
-            .compact_cache_resume_height(start_height, target_height)
-            .map_err(ShieldedFetchError::DuringSync)?;
+        let mut fetched_height =
+            tokio::task::block_in_place(|| self.compact_cache_resume_height(start_height, target_height))
+                .map_err(ShieldedFetchError::DuringSync)?;
         progress(fetched_height, target_height);
         let mut batch_start = fetched_height
             .checked_add(1)
@@ -868,7 +877,8 @@ impl ZCoinShieldedHistory {
     }
 
     fn wallet_scan_state_is_empty(&self) -> Result<bool, String> {
-        let conn = Connection::open(&self.wallet_db_path).map_err(|e| e.to_string())?;
+        let conn = open_wallet_db_connection_for_reading(&self.wallet_db_path, OpenFlags::default())
+            .map_err(|e| e.to_string())?;
         let has_transactions: bool = conn
             .query_row("SELECT EXISTS(SELECT 1 FROM transactions LIMIT 1)", [], |row| {
                 row.get(0)
@@ -936,7 +946,7 @@ impl ZCoinShieldedHistory {
         // truncation rather than after: a failure in between must not leave a
         // stale anchor pointing above the wallet's new tip.
         *self.initial_chain_state.lock() = None;
-        let mut wallet_db = open_wallet_db(&self.wallet_db_path, self.consensus_params.clone())?;
+        let mut wallet_db = open_wallet_db_writer(&self.wallet_db_path, self.consensus_params.clone())?;
         let requested = BlockHeight::from_u32(height_u32);
         let truncated = match wallet_db.truncate_to_height(requested) {
             Ok(truncated) => truncated,
@@ -989,7 +999,7 @@ impl ZCoinShieldedHistory {
         discard_database(&self.compact_blocks_path)?;
         initialize_compact_db(&self.compact_blocks_path)?;
         initialize_wallet_db(&self.wallet_db_path, self.consensus_params.clone())?;
-        let mut wallet_db = open_wallet_db(&self.wallet_db_path, self.consensus_params.clone())?;
+        let mut wallet_db = open_wallet_db_writer(&self.wallet_db_path, self.consensus_params.clone())?;
         import_wallet_account(&mut wallet_db, &ufvk, anchor.clone())?;
         *self.initial_chain_state.lock() = Some(anchor);
         Ok(())
@@ -1087,24 +1097,29 @@ impl ZCoinShieldedHistory {
         checkpoint_height: u64,
         level: log::log_crate::Level,
     ) -> Result<u64, String> {
-        let scanned_height = self.scanned_block_height()?;
-        if scanned_height.is_some_and(|height| height != checkpoint_height) {
-            return Err(format!(
-                "Shielded wallet is scanned through height {:?}, but compact fetching requires chain state at {}",
-                scanned_height, checkpoint_height
-            ));
-        }
+        // The wallet database calls of this function wait for a held file, so they run where a thread
+        // may sleep (R39.8.0ay item 2).
+        tokio::task::block_in_place(|| {
+            let scanned_height = self.scanned_block_height()?;
+            if scanned_height.is_some_and(|height| height != checkpoint_height) {
+                return Err(format!(
+                    "Shielded wallet is scanned through height {:?}, but compact fetching requires chain state at {}",
+                    scanned_height, checkpoint_height
+                ));
+            }
 
-        let wallet_db = open_wallet_db(&self.wallet_db_path, consensus_params.clone())?;
-        let has_account = !wallet_db.get_account_ids().map_err(|e| e.to_string())?.is_empty();
-        drop(wallet_db);
-        if scanned_height.is_none() && has_account {
-            // The prior process stopped after importing the account birthday but
-            // before scanning its first block. The birthday stores only the tree
-            // size, not the frontier, so rebuild the still-empty wallet and fetch
-            // the checkpoint again rather than guessing state.
-            self.reset_unscanned_wallet_db()?;
-        }
+            let wallet_db = open_wallet_db(&self.wallet_db_path, consensus_params.clone())?;
+            let has_account = !wallet_db.get_account_ids().map_err(|e| e.to_string())?.is_empty();
+            drop(wallet_db);
+            if scanned_height.is_none() && has_account {
+                // The prior process stopped after importing the account birthday but
+                // before scanning its first block. The birthday stores only the tree
+                // size, not the frontier, so rebuild the still-empty wallet and fetch
+                // the checkpoint again rather than guessing state.
+                self.reset_unscanned_wallet_db()?;
+            }
+            Ok(())
+        })?;
 
         // A wallet that scanned to the chain tip may hold a block a later reorg
         // dropped. That makes the stored anchor stale, not corrupt, so rewind past
@@ -1132,7 +1147,9 @@ impl ZCoinShieldedHistory {
                 ));
             }
 
-            match self.init_wallet_checkpoint_from_tree_state(consensus_params.clone(), tree_state)? {
+            match tokio::task::block_in_place(|| {
+                self.init_wallet_checkpoint_from_tree_state(consensus_params.clone(), tree_state)
+            })? {
                 CheckpointOutcome::Accepted => return Ok(anchor_height),
                 CheckpointOutcome::Diverged if attempt == ZCOIN_MAX_REORG_REWINDS => break,
                 CheckpointOutcome::Diverged => {},
@@ -1149,7 +1166,7 @@ impl ZCoinShieldedHistory {
             // checkpoint is not fatal -- it only means this wallet cannot be
             // rewound, so fall through to the rebuild rather than replacing one
             // permanent failure with another.
-            let truncated = match self.truncate_wallet_to_height(requested) {
+            let truncated = match tokio::task::block_in_place(|| self.truncate_wallet_to_height(requested)) {
                 Ok(truncated) => truncated,
                 Err(error) => {
                     log::warn!(
@@ -1207,7 +1224,9 @@ impl ZCoinShieldedHistory {
         tree_states: &mut S,
         consensus_params: ZcoinConsensusParams,
     ) -> Result<u64, String> {
-        let sync_start = self.wallet_sync_start_height()?.ok_or_else(|| {
+        // The wallet database calls of this function wait for a held file, so they run where a thread
+        // may sleep (R39.8.0ay item 2).
+        let sync_start = tokio::task::block_in_place(|| self.wallet_sync_start_height())?.ok_or_else(|| {
             "Shielded wallet diverges from the chain and has no recorded sync start to rebuild at; refusing to rebuild without it"
                 .to_owned()
         })?;
@@ -1233,7 +1252,7 @@ impl ZCoinShieldedHistory {
             ));
         }
         let chain_state = chain_state_from_tree_state(&consensus_params, &tree_state)?;
-        self.rebuild_wallet_at_anchor(chain_state)?;
+        tokio::task::block_in_place(|| self.rebuild_wallet_at_anchor(chain_state))?;
         log::info!(
             "ZCoin shielded wallet rebuilt at its sync start: anchored at height {}, rescanning from {}",
             anchor_height,
@@ -1249,7 +1268,7 @@ impl ZCoinShieldedHistory {
     ) -> Result<CheckpointOutcome, String> {
         let chain_state = chain_state_from_tree_state(&consensus_params, &tree_state)?;
         let checkpoint_height = chain_state.block_height();
-        let mut wallet_db = open_wallet_db(&self.wallet_db_path, consensus_params)?;
+        let mut wallet_db = open_wallet_db_writer(&self.wallet_db_path, consensus_params)?;
         if wallet_db.get_account_ids().map_err(|e| e.to_string())?.is_empty() {
             let ufvk = sapling_ufvk(&self.extfvk)?;
             import_wallet_account(&mut wallet_db, &ufvk, chain_state.clone())?;
@@ -1559,7 +1578,7 @@ impl ZCoinShieldedHistory {
             return Ok(Vec::new());
         };
         let target_height = u32::from(chain_tip).saturating_add(1);
-        let conn = Connection::open_with_flags(&self.wallet_db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        let conn = open_wallet_db_connection_for_reading(&self.wallet_db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
@@ -1669,7 +1688,7 @@ impl ZCoinShieldedHistory {
         );
 
         let block_db = BlockDb::for_path(&self.compact_blocks_path).map_err(|e| e.to_string())?;
-        let mut wallet_db = open_wallet_db(&self.wallet_db_path, consensus_params.clone())?;
+        let mut wallet_db = open_wallet_db_writer(&self.wallet_db_path, consensus_params.clone())?;
         let target_height_u32 = u32::try_from(target_height)
             .map_err(|_| format!("Shielded wallet scan target {} does not fit into u32", target_height))?;
         wallet_db
@@ -1854,7 +1873,8 @@ impl ZCoinShieldedHistory {
             );
             Default::default()
         });
-        let conn = Connection::open(&self.wallet_db_path).map_err(|e| e.to_string())?;
+        let conn = open_wallet_db_connection_for_reading(&self.wallet_db_path, OpenFlags::default())
+            .map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
                 "SELECT
@@ -2701,7 +2721,7 @@ fn migrate_wallet_copy(source: &Path, work_path: &Path, consensus_params: ZcoinC
         vacuum_into(&source_conn, work_path).map_err(|e| format!("failed to create working copy: {}", e))?;
     }
     {
-        let mut wallet_db = open_wallet_db(work_path, consensus_params.clone())?;
+        let mut wallet_db = open_wallet_db_writer(work_path, consensus_params.clone())?;
         init_wallet_db(&mut wallet_db, None).map_err(|e| format!("schema migration failed: {}", e))?;
     }
     // Fold the WAL into the main file so the file alone carries the upgraded database.
@@ -3179,8 +3199,94 @@ fn canonical_sql_value(value: ValueRef<'_>) -> String {
 
 fn quote_sql_identifier(identifier: &str) -> String { format!("\"{}\"", identifier.replace('"', "\"\"")) }
 
+/// Opens a plain connection to the wallet database file at `path` for a party that only reads it (CRD
+/// ch.39 R39.8.0ay item 2). It takes no write lock (its transactions start deferred), but it waits for a
+/// file another connection holds for `WALLET_DB_BUSY_WAIT`, as a writer does, instead of the library's
+/// shorter default. A read still refused after that wait keeps its error and is not repeated.
+pub(crate) fn open_wallet_db_connection_for_reading(path: &Path, flags: OpenFlags) -> Result<Connection, SqliteError> {
+    let conn = Connection::open_with_flags(path, flags)?;
+    conn.busy_timeout(WALLET_DB_BUSY_WAIT)?;
+    Ok(conn)
+}
+
+/// Opens the wallet database at `path` through the wallet library for a party that only reads it: the
+/// connection of [`open_wallet_db_connection_for_reading`] with the array module the library needs
+/// (CRD ch.39 R39.8.0ay item 2).
+pub(crate) fn open_wallet_db_for_reading(
+    path: &Path,
+    consensus_params: ZcoinConsensusParams,
+) -> Result<ReloadedWalletDb, SqliteError> {
+    let conn = open_wallet_db_connection_for_reading(path, OpenFlags::default())?;
+    db_common::sqlite::rusqlite::vtab::array::load_module(&conn)?;
+    Ok(WalletDb::from_connection(conn, consensus_params, SystemClock, os_rng()))
+}
+
+/// [`open_wallet_db_for_reading`] for the readers of this module, which report errors as text.
 fn open_wallet_db(path: &Path, consensus_params: ZcoinConsensusParams) -> Result<ReloadedWalletDb, String> {
-    WalletDb::for_path(path, consensus_params, SystemClock, os_rng()).map_err(|e| e.to_string())
+    open_wallet_db_for_reading(path, consensus_params).map_err(|e| e.to_string())
+}
+
+/// Opens a connection to the shielded wallet database at `path` for a party that writes it (CRD ch.39
+/// R39.8.0ay item 1). Every transaction the connection opens is a write transaction from its first
+/// statement on (`BEGIN IMMEDIATE`) and waits up to `busy_wait` for the file while another connection
+/// holds it. SQLite refuses a transaction that starts as a read and then writes at once, without any
+/// wait, when another connection holds the write lock at that moment; a transaction that asks for the
+/// write lock at its start waits instead.
+///
+/// Apart from that the connection is the one `WalletDb::for_path` opens: the `array` module the wallet
+/// library's queries use is loaded on it.
+///
+/// # Errors
+///
+/// The SQLite error of opening the file, of loading the module or of setting the wait.
+pub(crate) fn open_wallet_db_for_writing(
+    path: &Path,
+    consensus_params: ZcoinConsensusParams,
+    busy_wait: Duration,
+) -> Result<ReloadedWalletDb, SqliteError> {
+    let mut conn = Connection::open(path)?;
+    db_common::sqlite::rusqlite::vtab::array::load_module(&conn)?;
+    conn.busy_timeout(busy_wait)?;
+    conn.set_transaction_behavior(TransactionBehavior::Immediate);
+    Ok(WalletDb::from_connection(conn, consensus_params, SystemClock, os_rng()))
+}
+
+/// [`open_wallet_db_for_writing`] with the wait of [`WALLET_DB_BUSY_WAIT`], for the writers of this
+/// module, which report errors as text.
+fn open_wallet_db_writer(path: &Path, consensus_params: ZcoinConsensusParams) -> Result<ReloadedWalletDb, String> {
+    open_wallet_db_for_writing(path, consensus_params, WALLET_DB_BUSY_WAIT).map_err(|e| e.to_string())
+}
+
+/// Whether SQLite refused the statement because another connection holds the database: the result code
+/// of `err` is "busy" or "locked" (CRD ch.39 R39.8.0ay item 3). The text of the message is not read.
+pub(crate) fn sqlite_error_is_busy(err: &SqliteError) -> bool {
+    matches!(
+        err.sqlite_error_code(),
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+    )
+}
+
+/// [`sqlite_error_is_busy`] for an error that carries the SQLite error as one of its sources, such as an
+/// error of the wallet library's note commitment tree: true when an error of the chain of sources is
+/// an SQLite error with a busy or locked result code.
+pub(crate) fn error_chain_is_busy(err: &(dyn StdError + 'static)) -> bool {
+    let mut next = Some(err);
+    while let Some(current) = next {
+        if current.downcast_ref::<SqliteError>().is_some_and(sqlite_error_is_busy) {
+            return true;
+        }
+        next = current.source();
+    }
+    false
+}
+
+/// [`sqlite_error_is_busy`] for the general error of the wallet library. Its commitment-tree variant
+/// does not give its cause as a source, so that cause is looked into directly.
+pub(crate) fn wallet_db_error_is_busy(err: &SqliteClientError) -> bool {
+    match err {
+        SqliteClientError::CommitmentTree(tree_error) => error_chain_is_busy(tree_error),
+        other => error_chain_is_busy(other),
+    }
 }
 
 fn initialize_compact_db(path: &Path) -> Result<(), String> {
@@ -3189,7 +3295,7 @@ fn initialize_compact_db(path: &Path) -> Result<(), String> {
 }
 
 fn initialize_wallet_db(path: &Path, consensus_params: ZcoinConsensusParams) -> Result<(), String> {
-    let mut wallet_db = open_wallet_db(path, consensus_params)?;
+    let mut wallet_db = open_wallet_db_writer(path, consensus_params)?;
     init_wallet_db(&mut wallet_db, None).map_err(|e| e.to_string())
 }
 
@@ -3677,7 +3783,8 @@ fn per_key_wallet_files(dir: &Path, ticker: &str) -> Vec<PathBuf> {
 /// The transactions held in full by the wallet database at `path` whose bytes contain `script_pubkey`, in
 /// the order they were recorded. An error is the database's, never an empty answer.
 fn recorded_transactions_in(path: &Path, script_pubkey: &[u8]) -> Result<Vec<RecordedTransaction>, String> {
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| e.to_string())?;
+    let conn =
+        open_wallet_db_connection_for_reading(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| e.to_string())?;
     let mut stmt = conn
         .prepare(
             "SELECT raw, mined_height FROM transactions
@@ -9357,7 +9464,7 @@ impl ZCoinShieldedHistory {
     /// value is accounted for through normal note accounting and must not also
     /// be counted as pending (R39.8.0ah).
     pub(crate) fn transaction_is_scanned(&self, txid: &[u8; 32]) -> Result<bool, String> {
-        let conn = Connection::open_with_flags(&self.wallet_db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        let conn = open_wallet_db_connection_for_reading(&self.wallet_db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|e| e.to_string())?;
         // A row alone does not mean scanned: recording a broadcast we made inserts
         // one while the transaction is still unmined (R39.8.0ap), and such a row
@@ -9377,7 +9484,7 @@ impl ZCoinShieldedHistory {
     /// wallet recorded (R39.8.0ap) or a transaction the block scan has seen. `None` when no row exists.
     /// Read-only; an error is the database's, never an empty answer.
     pub(crate) fn known_transaction(&self, txid: &[u8; 32]) -> Result<Option<KnownTransaction>, String> {
-        let conn = Connection::open_with_flags(&self.wallet_db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        let conn = open_wallet_db_connection_for_reading(&self.wallet_db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|e| e.to_string())?;
         conn.query_row(
             "SELECT mined_height FROM transactions WHERE txid = ?1;",
@@ -9437,7 +9544,7 @@ impl ZCoinShieldedHistory {
     /// Total value of the wallet's notes that the transaction `txid` spends, as recorded in
     /// the wallet database. Zero when the transaction is unknown or spends none of them.
     pub(crate) fn spent_value_of_transaction(&self, txid: &[u8; 32]) -> Result<u64, String> {
-        let conn = Connection::open_with_flags(&self.wallet_db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        let conn = open_wallet_db_connection_for_reading(&self.wallet_db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|e| e.to_string())?;
         let total: i64 = conn
             .query_row(
