@@ -3195,6 +3195,13 @@ R59.4.5.
 >   coin names. The matching step of Reloaded starts the legacy machines
 >   only; a version-two machine reads its lock duration from its stored
 >   data.
+> - An order holds the orderbook tickers it was created with. A change of
+>   the coin configuration during the life of an order does not change the
+>   names that order gives the rule.
+> - The tests call the two functions, not the two swap starts: a test
+>   that reaches the lock duration inside a swap start needs a running
+>   swap. The starts themselves are covered by the lab rows of the pull
+>   request.
 > - The protocol-support check of chapter 59 R59.4.5 takes no lock duration
 >   in Reloaded (chapter 59 D1), so the last sentence of R127 has nothing
 >   to feed yet.
@@ -4799,7 +4806,10 @@ R122 item 1, and Reloaded's legacy machines scale the maker leg by a fixed
 2 where R10 and R125 state the taker coin's multiplier. They are not
 closed by the change that made the names of R124 the rule's input
 (as-built note of §51.6K), because either one alone leaves the two sides
-with different values. The public coin configuration holds no such coin.
+with different values. Until both are closed, the two sides of a legacy
+swap with such a taker coin, one of them a reference peer, compute
+different values, and the swap fails the checks of R125 as it did before
+that change. The public coin configuration holds no such coin.
 *(Added 2026-12-08, clean side.)*
 
 ## 51.14 Baseline Verifications
