@@ -21471,3 +21471,199 @@ mod hd_trading_identity_tests {
         assert_eq!(*ctx.rmd160(), hash_key.public().address_hash());
     }
 }
+
+/// CRD ch.51 §51.6K (R119–R127), test T51: each side gives the lock-duration rule the orderbook ticker of each coin,
+/// as its order holds it (R124), in the roles of maker coin and taker coin; the rule itself is unchanged.
+mod t51_lock_duration_orderbook_ticker_tests {
+    use super::*;
+    use crate::mm2::lp_swap::get_payment_locktime;
+
+    fn maker_order(base: (&str, Option<&str>), rel: (&str, Option<&str>)) -> MakerOrder {
+        MakerOrder {
+            base: base.0.into(),
+            rel: rel.0.into(),
+            created_at: now_ms(),
+            updated_at: Some(now_ms()),
+            max_base_vol: 10.into(),
+            min_base_vol: 0.into(),
+            price: 1.into(),
+            matches: HashMap::new(),
+            started_swaps: Vec::new(),
+            uuid: Uuid::new_v4(),
+            conf_settings: None,
+            changes_history: None,
+            save_in_history: false,
+            base_orderbook_ticker: base.1.map(String::from),
+            rel_orderbook_ticker: rel.1.map(String::from),
+            p2p_privkey: None,
+            timeout_in_minutes: None,
+            swap_version: SwapVersion::default(),
+        }
+    }
+
+    fn taker_order(base: (&str, Option<&str>), rel: (&str, Option<&str>), action: TakerAction) -> TakerOrder {
+        TakerOrder {
+            request: TakerRequest {
+                base: base.0.into(),
+                rel: rel.0.into(),
+                uuid: Uuid::new_v4(),
+                dest_pub_key: H256Json::default(),
+                sender_pubkey: H256Json::default(),
+                base_amount: 10.into(),
+                rel_amount: 10.into(),
+                action,
+                match_by: MatchBy::Any,
+                conf_settings: None,
+                base_protocol_info: None,
+                rel_protocol_info: None,
+                swap_version: SwapVersion::default(),
+            },
+            matches: HashMap::new(),
+            created_at: now_ms(),
+            order_type: OrderType::GoodTillCancelled,
+            min_volume: 0.into(),
+            timeout: 30,
+            save_in_history: false,
+            base_orderbook_ticker: base.1.map(String::from),
+            rel_orderbook_ticker: rel.1.map(String::from),
+            p2p_privkey: None,
+        }
+    }
+
+    /// Settings with no notarization flag set.
+    fn no_nota() -> SwapConfirmationsSettings {
+        SwapConfirmationsSettings {
+            maker_coin_confs: 1,
+            maker_coin_nota: false,
+            taker_coin_confs: 1,
+            taker_coin_nota: false,
+        }
+    }
+
+    /// The lock duration under the settings form (R122, no notarization flag set) and under the plain form (R121).
+    fn lock_durations((maker_coin, taker_coin): (&str, &str)) -> (u64, u64) {
+        let settings_form = AtomicLocktimeVersion::V2 {
+            my_conf_settings: no_nota(),
+            other_conf_settings: no_nota(),
+        };
+        (
+            lp_atomic_locktime(maker_coin, taker_coin, settings_form),
+            lp_atomic_locktime(maker_coin, taker_coin, AtomicLocktimeVersion::V1),
+        )
+    }
+
+    const BTC_SEGWIT: (&str, Option<&str>) = ("BTC-segwit", Some("BTC"));
+    const LTC_SEGWIT: (&str, Option<&str>) = ("LTC-segwit", Some("LTC"));
+
+    /// T51: a maker order of `BTC-segwit` and `LTC-segwit`, either way round, names the coins `BTC` and `LTC` and
+    /// gets four times the base value under the settings form and ten times under the plain form.
+    #[test]
+    fn t51_maker_order_names_segwit_coins_by_their_orderbook_tickers() {
+        let base = get_payment_locktime();
+        for (order, expected) in [
+            (maker_order(BTC_SEGWIT, LTC_SEGWIT), ("BTC", "LTC")),
+            (maker_order(LTC_SEGWIT, BTC_SEGWIT), ("LTC", "BTC")),
+        ] {
+            let names = maker_lock_duration_tickers(&order);
+            assert_eq!(names, expected);
+            assert_eq!(lock_durations(names), (base * 4, base * 10), "{names:?}");
+        }
+    }
+
+    /// T51: a taker order of `BTC-segwit` and `LTC-segwit`, both ways round and for both actions, names the maker coin
+    /// and the taker coin by their orderbook tickers in the roles the taker start finds its coins in, and gets the
+    /// same lock durations as the maker.
+    #[test]
+    fn t51_taker_order_names_segwit_coins_by_their_orderbook_tickers_in_both_actions() {
+        let base = get_payment_locktime();
+        for (order, expected_own, expected) in [
+            (
+                taker_order(BTC_SEGWIT, LTC_SEGWIT, TakerAction::Buy),
+                ("BTC-segwit", "LTC-segwit"),
+                ("BTC", "LTC"),
+            ),
+            (
+                taker_order(BTC_SEGWIT, LTC_SEGWIT, TakerAction::Sell),
+                ("LTC-segwit", "BTC-segwit"),
+                ("LTC", "BTC"),
+            ),
+            (
+                taker_order(LTC_SEGWIT, BTC_SEGWIT, TakerAction::Buy),
+                ("LTC-segwit", "BTC-segwit"),
+                ("LTC", "BTC"),
+            ),
+            (
+                taker_order(LTC_SEGWIT, BTC_SEGWIT, TakerAction::Sell),
+                ("BTC-segwit", "LTC-segwit"),
+                ("BTC", "LTC"),
+            ),
+        ] {
+            // The roles are those in which the taker start looks its two coins up.
+            assert_eq!((order.maker_coin_ticker(), order.taker_coin_ticker()), expected_own);
+            let names = taker_lock_duration_tickers(&order);
+            assert_eq!(names, expected, "{:?}", order.request.action);
+            assert_eq!(lock_durations(names), (base * 4, base * 10), "{names:?}");
+        }
+    }
+
+    /// T51: the two sides of one match give the rule the same coin in the same role (R124): a maker order of base
+    /// `BTC-segwit` and rel `LTC-segwit` is matched by a taker that buys the same pair or sells the reversed one.
+    #[test]
+    fn t51_both_sides_of_a_match_name_the_same_coin_in_the_same_role() {
+        let maker = maker_order(BTC_SEGWIT, LTC_SEGWIT);
+        for taker in [
+            taker_order(BTC_SEGWIT, LTC_SEGWIT, TakerAction::Buy),
+            taker_order(LTC_SEGWIT, BTC_SEGWIT, TakerAction::Sell),
+        ] {
+            assert_eq!(
+                taker_lock_duration_tickers(&taker),
+                maker_lock_duration_tickers(&maker),
+                "{:?}",
+                taker.request.action
+            );
+        }
+    }
+
+    /// T51: a coin the order holds without an orderbook ticker is named by its own ticker (R124): `BTC` still gets the
+    /// factor, `BTC-segwit` without an orderbook ticker gets none, and a pair of two coins outside the list gets the
+    /// base value.
+    #[test]
+    fn t51_a_coin_without_an_orderbook_ticker_is_named_by_its_own_ticker() {
+        let base = get_payment_locktime();
+        for (base_coin, rel_coin, expected) in [
+            (("BTC", None), ("KMD", None), (base * 4, base * 10)),
+            (("BTC-segwit", None), ("KMD", None), (base, base)),
+            (("KMD", None), ("DOC", None), (base, base)),
+        ] {
+            let maker = maker_order(base_coin, rel_coin);
+            let maker_names = maker_lock_duration_tickers(&maker);
+            assert_eq!(maker_names, (base_coin.0, rel_coin.0));
+            assert_eq!(lock_durations(maker_names), expected, "maker {maker_names:?}");
+            for action in [TakerAction::Buy, TakerAction::Sell] {
+                let taker = taker_order(base_coin, rel_coin, action.clone());
+                let taker_names = taker_lock_duration_tickers(&taker);
+                assert_eq!(
+                    lock_durations(taker_names),
+                    expected,
+                    "taker {action:?} {taker_names:?}"
+                );
+            }
+        }
+    }
+
+    /// T51: `LTC-segwit` with orderbook ticker `LTC` against a coin outside the list gets the base value; `LTC` is not
+    /// in the list (R123).
+    #[test]
+    fn t51_ltc_segwit_against_a_coin_outside_the_list_gets_the_base_value() {
+        let base = get_payment_locktime();
+        let maker = maker_order(LTC_SEGWIT, ("KMD", None));
+        let maker_names = maker_lock_duration_tickers(&maker);
+        assert_eq!(maker_names, ("LTC", "KMD"));
+        assert_eq!(lock_durations(maker_names), (base, base));
+        for action in [TakerAction::Buy, TakerAction::Sell] {
+            let taker = taker_order(LTC_SEGWIT, ("KMD", None), action.clone());
+            let taker_names = taker_lock_duration_tickers(&taker);
+            assert_eq!(lock_durations(taker_names), (base, base), "{action:?} {taker_names:?}");
+        }
+    }
+}

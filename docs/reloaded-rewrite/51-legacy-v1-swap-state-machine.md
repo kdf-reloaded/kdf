@@ -3180,6 +3180,35 @@ R59.4.5.
 > between the reference's input and Reloaded's, apparent while reading
 > both side by side; the dispatch also asked for this comparison.)*
 
+> **As built (2026-12-08, clean side; PR #NNN).** The fix proposed in the
+> finding above is made. In
+> `mm2src/mm2_main/src/lp_ordermatch/ordermatch_trading.rs` the maker's and
+> the taker's legacy swap start give the rule the two names that
+> `maker_lock_duration_tickers` and `taker_lock_duration_tickers` answer:
+> the orderbook tickers the order holds, the maker coin first. For a taker
+> order the action of the order says which of its base and rel is the maker
+> coin. An order that holds no orderbook ticker for a coin names the coin
+> by its own ticker (R124). The rule itself (`lp_atomic_locktime` in
+> `lp_swap.rs`) is not changed, and the checks of R125 are not changed.
+>
+> - These two starts are the only places that compute a lock duration from
+>   coin names. The matching step of Reloaded starts the legacy machines
+>   only; a version-two machine reads its lock duration from its stored
+>   data.
+> - The protocol-support check of chapter 59 R59.4.5 takes no lock duration
+>   in Reloaded (chapter 59 D1), so the last sentence of R127 has nothing
+>   to feed yet.
+> - The two gaps for a Lightning taker coin that the finding names (the
+>   case of R122 item 1, and the multiplier of the maker leg) are not
+>   closed here: D9.
+> - A build before this change and a build with it compute different lock
+>   durations for a pair with a coin whose orderbook ticker is in the list
+>   of R123 while its own ticker is not. The two fail each other's check
+>   of R125 before a payment is made. In the public coin configuration
+>   `BTC-segwit` is the only such coin.
+>
+> Tests: T51.
+
 ## 51.7 Bound Message Contract
 
 **R41.** *Six message kinds, one envelope.* The legacy swap message
@@ -4660,6 +4689,25 @@ together both end up in the record.
 
 *(T47–T50 added 2026-12-07 with §51.6J, Reloaded-original.)*
 
+**T51.** *The names given to the lock-duration rule (R124, R127).* Without
+a node:
+
+1. a maker order with base `BTC-segwit` (orderbook ticker `BTC`) and rel
+   `LTC-segwit` (orderbook ticker `LTC`) gives the rule `BTC` and `LTC`,
+   and the same pair the other way round gives `LTC` and `BTC`; the lock
+   duration is four times the base value under the settings form with no
+   notarization flag set, and ten times under the plain form;
+2. a taker order gives the same two names in the same roles for both
+   actions of the order, with the same lock durations, and the two sides
+   of one match give the rule the same coin in the same role;
+3. an order that holds no orderbook ticker names each coin by its own
+   ticker: `BTC` gets the factor, `BTC-segwit` held that way gets none,
+   and a pair of two coins outside the list gets the base value;
+4. `LTC-segwit` with the orderbook ticker `LTC`, against a coin outside the
+   list, gets the base value.
+
+*(T51 added 2026-12-08 with the as-built note of §51.6K, clean side.)*
+
 ## 51.13 Deferred Work
 
 **D1.** *Migration of the legacy machines onto the chapter-14 runtime.*
@@ -4743,6 +4791,16 @@ is not changed here.
 
 > **Status note (2026-11-12, Reloaded-original).** The reverse case is decided
 > for this version: see R83 (manual recovery only; the run loop is unchanged).
+
+**D9.** *The lock duration of a pair with a Lightning taker coin.* The
+finding under R127 names two differences that concern only a taker coin
+whose name contains `-lightning`: Reloaded's settings form has no case of
+R122 item 1, and Reloaded's legacy machines scale the maker leg by a fixed
+2 where R10 and R125 state the taker coin's multiplier. They are not
+closed by the change that made the names of R124 the rule's input
+(as-built note of §51.6K), because either one alone leaves the two sides
+with different values. The public coin configuration holds no such coin.
+*(Added 2026-12-08, clean side.)*
 
 ## 51.14 Baseline Verifications
 
@@ -5336,3 +5394,8 @@ reference rows alike.
       embeds no code block.
     - *Measure:* 0.03 on the discretionary-expression basis of chapter 01
       R35; zero discretionary leaks.
+- *Clean-side addition of 2026-12-08 (PR #NNN):* the as-built note at the
+  end of §51.6K, the test T51 and the deferred item D9. Reloaded-original;
+  it records how the fix proposed under R127 was made and what stays open.
+  It edits no sentence of §51.6K and takes no reference input besides the
+  cleared text of that section.
