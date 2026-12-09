@@ -616,7 +616,7 @@ has since closed.
 > which writes a warning when it starts, and not when no further attempt
 > of the first phase follows. The warnings, the stored texts, the pace and
 > the bounds are unchanged. No existing sentence is changed.
-> Detail: PR #N.
+> Detail: PR #588.
 
 **R30.** *Await spend.* `STAGE-AWAIT-TAKER-PAYMENT-SPEND` MUST
 repeatedly broadcast the taker payment message on a fifteen-second
@@ -5423,7 +5423,7 @@ reference rows alike.
   it records how the fix proposed under R127 was made and what stays open.
   It edits no sentence of §51.6K and takes no reference input besides the
   cleared text of that section.
-- *Clean-side addition of 2026-12-09 (PR #N):* the status note after R29,
+- *Clean-side addition of 2026-12-09 (PR #588):* the status note after R29,
   a third one, on the log line that the payment stage writes when it
   starts to wait for the answer about its own payment. Reloaded-original;
   it records the maintainer's decision of 2026-12-09, takes no reference
