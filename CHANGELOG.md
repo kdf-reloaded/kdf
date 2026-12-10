@@ -122,6 +122,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   a stored record of the other role under its uuid, the error text in the log is now, for example, "Expected
   SavedSwap::Maker, got SavedSwap::Taker for the swap <uuid>". It used to print the record. Detail: PR #584; CRD
   ch.51 §51.6I (status note of 2026-12-07).
+- **The log says when a swap waits for the answer whether its own payment was already sent.** Before a legacy swap
+  sends its payment it asks the chain whether the payment is already there. When that cannot be decided, it asks
+  again every 30 seconds, at most 12 times in all, and sends nothing meanwhile. At the default log level nothing was
+  written during that time, so the swap looked stalled for up to ten minutes. The node now writes one line at the
+  `INFO` level when this wait starts. It names the swap, the payment (maker or taker) and the coin, and gives the
+  pace and the bound of the wait. It carries no text of a server or node. The waits themselves, the warnings and
+  the swap's events are unchanged. Detail: PR #588; CRD ch.51 (status note of 2026-12-09 after R29).
 
 ### Fixed
 

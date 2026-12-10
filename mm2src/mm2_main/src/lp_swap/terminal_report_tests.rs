@@ -575,6 +575,79 @@ fn t27_redaction_set_is_exact() {
     }
 }
 
+/// The redaction of a record that an old build wrote. `record_text` is the file of the record as that build left
+/// it, for a swap of `role` that signed its peer-to-peer traffic with the node's own key. The text is written as
+/// the node's own record and loaded with [`SavedSwap::load_my_swap_secrets_hidden`]: the loaded copy is the record
+/// with exactly the redaction set blanked, and the file is unchanged.
+///
+/// No assertion message carries a value or a record: the messages are fixed texts.
+pub(crate) fn assert_old_record_is_redacted_on_load(record_text: &str, role: Role) {
+    let stored: SavedSwap = json::from_str(record_text).unwrap_or_else(|_| panic!("the old record is read"));
+    assert!(
+        matches!(
+            (&stored, role),
+            (SavedSwap::Maker(_), Role::Maker) | (SavedSwap::Taker(_), Role::Taker)
+        ),
+        "the old record is of the given role"
+    );
+    let uuid = *stored.uuid();
+    let node = TestNode::new();
+    let path = my_swap_file_path(&node.ctx, &uuid);
+    std::fs::write(&path, record_text).unwrap();
+
+    let Ok(Some(redacted)) = block_on(SavedSwap::load_my_swap_secrets_hidden(&node.ctx, uuid)) else {
+        panic!("the node holds the old record");
+    };
+    assert!(
+        !stored.is_redacted_copy(),
+        "the old record is not a redacted copy before the redaction"
+    );
+    assert!(redacted.is_redacted_copy(), "the loaded record is a redacted copy");
+
+    let stored_json = json::to_value(&stored).unwrap();
+    let redacted_json = json::to_value(&redacted).unwrap();
+    let stored_start = &stored_json["events"][0]["event"]["data"];
+    let redacted_start = &redacted_json["events"][0]["event"]["data"];
+    let zeroed: &[&str] = match role {
+        Role::Maker => &["secret", "taker"],
+        Role::Taker => &["maker"],
+    };
+    for field in zeroed {
+        assert!(
+            stored_start[*field].is_string() && stored_start[*field] != zero_32(),
+            "the old record sets the field to a value that is not all-zero"
+        );
+        assert!(
+            redacted_start[*field] == zero_32(),
+            "the redacted record carries a stored value"
+        );
+    }
+    for field in ["maker_coin_htlc_privkey", "taker_coin_htlc_privkey", "p2p_privkey"] {
+        assert!(
+            redacted_start[field].is_null(),
+            "the redacted record holds a per-swap key"
+        );
+    }
+    // An old record has no per-swap peer-to-peer key, so the node's own persistent key stays.
+    assert!(
+        stored_start["p2p_privkey"].is_null(),
+        "the old record has no per-swap peer-to-peer key"
+    );
+    assert!(
+        redacted_start["my_persistent_pub"] == stored_start["my_persistent_pub"]
+            && redacted_start["my_persistent_pub"] != zero_33(),
+        "the node's own persistent key of the old record is unchanged"
+    );
+    assert!(
+        redacted_json == with_redaction_set_blanked(&stored_json, role, false),
+        "the redacted record is the old record with exactly the redaction set blanked"
+    );
+    assert!(
+        std::fs::read(&path).unwrap() == record_text.as_bytes(),
+        "the file of the old record is unchanged"
+    );
+}
+
 /// T27: the node's own stored record (its `my_swaps` copy) is not redacted by making the report, and the
 /// published payload is the redacted copy.
 #[test]

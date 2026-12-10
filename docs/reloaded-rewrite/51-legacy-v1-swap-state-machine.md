@@ -604,6 +604,20 @@ has since closed.
 > the bound of 10 min are unchanged. No existing sentence is changed.
 > Detail: PR #574.
 
+> **Status note (2026-12-09, Reloaded-original, clean side; maintainer
+> decision of 2026-12-09).** When the stage of item 2 of the note of
+> 2026-11-28 above gets the first answer that it asks again, it writes one
+> log line at the information level. This holds for a resumed swap and for
+> a swap that was not resumed at the payment stage. The line names the
+> swap, the payment (maker or taker) and the coin. It says that the check
+> is undetermined and that the swap waits and asks again, and it gives the
+> pace and the bound of the wait. It carries no part of the coin's error
+> text. The line is not written for the read after a failed send (item 3),
+> which writes a warning when it starts, and not when no further attempt
+> of the first phase follows. The warnings, the stored texts, the pace and
+> the bounds are unchanged. No existing sentence is changed.
+> Detail: PR #588.
+
 **R30.** *Await spend.* `STAGE-AWAIT-TAKER-PAYMENT-SPEND` MUST
 repeatedly broadcast the taker payment message on a fifteen-second
 interval and, when the coin pair supports third-party watchers and both
@@ -5409,3 +5423,9 @@ reference rows alike.
   it records how the fix proposed under R127 was made and what stays open.
   It edits no sentence of §51.6K and takes no reference input besides the
   cleared text of that section.
+- *Clean-side addition of 2026-12-09 (PR #588):* the status note after R29,
+  a third one, on the log line that the payment stage writes when it
+  starts to wait for the answer about its own payment. Reloaded-original;
+  it records the maintainer's decision of 2026-12-09, takes no reference
+  input and no forbidden-class input, and changes no sentence of the
+  chapter.

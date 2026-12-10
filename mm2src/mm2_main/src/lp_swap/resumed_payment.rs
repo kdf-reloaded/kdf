@@ -17,7 +17,7 @@
 use coins::swap_evidence::{is_undetermined, undetermined_reason_kind};
 use coins::TransactionEnum;
 use common::executor::Timer;
-use common::log::{debug, warn};
+use common::log::{debug, info, warn};
 use common::now_ms;
 use std::future::Future;
 use uuid::Uuid;
@@ -95,9 +95,40 @@ fn shown_error(question: PaymentQuestion, error: &str) -> String {
     }
 }
 
+/// The INFO line of the fast phase when it starts to wait, or `None` when the answer of `attempt` that is asked
+/// again does not start a wait that the log has to show.
+///
+/// The line is written for the already-sent question ([`PaymentQuestion::Resumed`] and
+/// [`PaymentQuestion::NotResumed`]) at its first attempt, when the fast phase has more than one attempt. Every
+/// other answer of the first attempt ends that question, so its first answer that is asked again is the answer of
+/// the first attempt, and the line is written once. [`PaymentQuestion::FailedSend`] writes a WARN line when it
+/// starts, and with one attempt the WARN line of the slow phase follows at once.
+///
+/// The line names the swap, the step and the coin, the pace and the bound. It takes nothing from the coin's error.
+fn fast_wait_line(
+    swap_uuid: &Uuid,
+    role: &str,
+    ticker: &str,
+    question: PaymentQuestion,
+    pacing: &ResumedPaymentPacing,
+    attempt: usize,
+) -> Option<String> {
+    if question == PaymentQuestion::FailedSend || attempt != 1 || pacing.fast_attempts <= 1 {
+        return None;
+    }
+    Some(format!(
+        "Swap {} ({} payment, {}): the already-sent check is undetermined; nothing is sent while the swap waits and \
+         asks again every {} s, at most {} attempts in all within {} s",
+        swap_uuid, role, ticker, pacing.fast_interval_secs, pacing.fast_attempts, pacing.fast_window_secs
+    ))
+}
+
 /// Asks whether the swap's own payment is on chain until the question is decided or `cap_until` (seconds since
 /// the epoch) has passed. `ask` runs one query; `question` says which answers are asked again. `role` is
 /// "maker" or "taker" and, like `ticker`, is only used in the log lines.
+///
+/// When the fast phase of the already-sent question starts to wait, one INFO line says so and gives the pace and
+/// the bound ([`fast_wait_line`]).
 pub(crate) async fn ask_already_sent_resumed<F, Fut>(
     swap_uuid: &Uuid,
     role: &str,
@@ -143,6 +174,9 @@ where
                     "Swap {} ({} payment, {}): the already-sent check is undetermined (attempt {}): {}",
                     swap_uuid, role, ticker, attempt, e
                 );
+                if let Some(line) = fast_wait_line(swap_uuid, role, ticker, question, &pacing, attempt) {
+                    info!("{}", line);
+                }
                 last_error = e;
                 not_sent_once = false;
             },
@@ -321,5 +355,114 @@ mod tests {
                 && failed_send.ends_with("kind of the last error: the read failed"),
             "the cap text of a failed send does not say that nothing more was sent, or does not end with the kind"
         );
+    }
+
+    /// A pacing whose numbers differ from one another and from those of a running swap.
+    const LINE_PACING: ResumedPaymentPacing = ResumedPaymentPacing {
+        fast_interval_secs: 7.,
+        fast_attempts: 5,
+        fast_window_secs: 41.,
+        slow_interval_secs: 13.,
+    };
+
+    const ALREADY_SENT_QUESTIONS: [PaymentQuestion; 2] = [PaymentQuestion::Resumed, PaymentQuestion::NotResumed];
+
+    /// The number of lines of the fast wait that one call writes when every attempt of its fast phase is asked
+    /// again.
+    fn fast_wait_lines_of_a_call(question: PaymentQuestion, pacing: &ResumedPaymentPacing) -> usize {
+        let uuid = Uuid::new_v4();
+        (1..=pacing.fast_attempts)
+            .filter(|attempt| fast_wait_line(&uuid, "maker", "ETH", question, pacing, *attempt).is_some())
+            .count()
+    }
+
+    /// The line of the fast wait names the swap, the step, the coin, the pace and the bound of the pacing it is
+    /// given, and it is the same line for both forms of the already-sent question.
+    #[test]
+    fn the_fast_wait_line_names_the_swap_the_step_the_coin_the_pace_and_the_bound() {
+        let uuid = Uuid::new_v4();
+        let line = fast_wait_line(&uuid, "taker", "RIN", PaymentQuestion::Resumed, &LINE_PACING, 1)
+            .expect("the first answer of a resumed swap that is asked again starts the wait");
+        let swap_step_and_coin = format!("Swap {uuid} (taker payment, RIN): the already-sent check is undetermined");
+        assert!(line.starts_with(&swap_step_and_coin), "{line}");
+        assert!(
+            line.contains("nothing is sent while the swap waits and asks again"),
+            "{line}"
+        );
+        assert!(line.contains("every 7 s"), "{line}");
+        assert!(line.ends_with("at most 5 attempts in all within 41 s"), "{line}");
+        assert_eq!(
+            fast_wait_line(&uuid, "taker", "RIN", PaymentQuestion::NotResumed, &LINE_PACING, 1),
+            Some(line)
+        );
+
+        let running = fast_wait_line(
+            &uuid,
+            "maker",
+            "ETH",
+            PaymentQuestion::Resumed,
+            &RESUMED_PAYMENT_PACING,
+            1,
+        )
+        .expect("the pacing of a running swap has a fast wait");
+        assert!(
+            running.ends_with("asks again every 30 s, at most 12 attempts in all within 600 s"),
+            "{running}"
+        );
+    }
+
+    /// One call writes the line once for the already-sent question, at its first attempt, and never for the read
+    /// of a failed send. A fast phase of one attempt has no wait, so no line is written for any question.
+    #[test]
+    fn the_fast_wait_line_is_written_once_and_only_for_the_already_sent_question() {
+        let one_attempt = ResumedPaymentPacing {
+            fast_attempts: 1,
+            ..LINE_PACING
+        };
+        let uuid = Uuid::new_v4();
+        for pacing in [LINE_PACING, RESUMED_PAYMENT_PACING] {
+            for question in ALREADY_SENT_QUESTIONS {
+                assert_eq!(fast_wait_lines_of_a_call(question, &pacing), 1, "{question:?}");
+                assert!(
+                    fast_wait_line(&uuid, "maker", "ETH", question, &pacing, 1).is_some(),
+                    "{question:?}: the line is not written at the first attempt"
+                );
+            }
+            assert_eq!(fast_wait_lines_of_a_call(PaymentQuestion::FailedSend, &pacing), 0);
+        }
+        for question in [
+            PaymentQuestion::Resumed,
+            PaymentQuestion::NotResumed,
+            PaymentQuestion::FailedSend,
+        ] {
+            assert_eq!(fast_wait_lines_of_a_call(question, &one_attempt), 0, "{question:?}");
+        }
+    }
+
+    /// The line of the fast wait holds no part of an error the coin gave, marked or plain: it is built from the
+    /// swap, the step, the coin and the pacing only.
+    #[test]
+    fn the_fast_wait_line_holds_no_part_of_the_error_of_the_coin() {
+        let uuid = Uuid::new_v4();
+        let marked = undetermined("the nodes disagree", &[NODE]);
+        let parts = [
+            marked.as_str(),
+            NODE,
+            PLAIN,
+            "node-a.example",
+            "node-b.example",
+            "the nodes disagree",
+            "connection refused",
+        ];
+        for question in ALREADY_SENT_QUESTIONS {
+            let line = fast_wait_line(&uuid, "maker", "ETH", question, &RESUMED_PAYMENT_PACING, 1)
+                .expect("the pacing of a running swap has a fast wait");
+            for part in parts {
+                assert!(
+                    !line.contains(part),
+                    "the line of the fast wait holds a part of the error of the coin"
+                );
+            }
+        }
     }
 }
