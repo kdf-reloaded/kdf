@@ -3967,18 +3967,16 @@ so the exception never applies there. The answers of the other methods:
 >    seconds. Before this section, the first error of the one wait ended
 >    the stage. This follows the three endings of R133 and R134 item 4.
 >    The text of the ending at the cut-off is the one used before.
-> 4. *The maker's recovery exception.* The read of R139 is made only on a
->    taker coin whose claim carries a gas limit, which today means an EVM
->    coin or a QRC20 token. Those are the families of R136 whose swaps are
->    on and whose claim can be mined and fail. On every other coin the
->    recovery refuses as R83 item 4 states, without that read. When swaps
->    of another family of R136 are switched on, this condition has to
->    follow.
+> 4. *The maker's recovery exception.* R139 is tried only on a taker coin
+>    of R136 whose claim can be mined and fail and whose swaps are on.
+>    Today that means EVM and QRC20; the gas limit is how the code finds
+>    them. On every other coin the recovery refuses as R83 item 4 states,
+>    without the read of R139. When swaps of another family of R136 are
+>    switched on, this condition has to follow.
 > 5. *The warning of R129* is written by the taker's stage. The maker's
 >    stage writes no such warning, as before.
-> 6. *The helper message.* A claim sent again under R130 is not announced
->    to peers on the transaction-helper topic. A claim sent under R137 is,
->    as the claim step does.
+> 6. *The helper message.* An R130 resend sends no transaction-helper
+>    message. The R137 claim does send one, as R31 states.
 > 7. *Coverage.* T52 to T62 are unit tests with scripted coins and a
 >    scripted clock: 34 engine tests in the modules `ch51_claim_confirm` of
 >    the taker and the maker, the gas steps on an EVM coin and on QRC20
