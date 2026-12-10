@@ -492,6 +492,18 @@ by the last accepted event. Terminal `Finished` events shall not schedule a
 continuation. Recovery entry MUST NOT append a duplicate copy of the event it
 is resuming from; only new events produced after recovery may be appended.
 
+> **Pointer (2026-12-09, clean side; maintainer decisions LKC and LKD of
+> 2026-12-09, LKJ of 2026-12-10).** A legacy swap that sends its claim again
+> under [chapter 51](51-legacy-v1-swap-state-machine.md) §51.6L R130 appends
+> no event, so R44.8A.6 to R44.8A.8 hold without exception. After a restart
+> it reads the latest recorded claim again (R130 item 5). A Reloaded taker
+> again emits `MakerPaymentSpendConfirmed` and
+> `MakerPaymentSpendConfirmFailed` on new swaps (R44.8A.5). The resume of a
+> taker record after `MakerPaymentSpendFailed` follows chapter 51 R132 and
+> R137 instead of the refund chain. Fund-recovery eligibility (R44.8A.9) for
+> a taker swap is stated in chapter 51 R135. No sentence of this chapter is
+> changed.
+
 R44.8A.9 Fund-recovery eligibility is derived from the saved event sequence,
 not from string matching on human-readable status text. A finished swap with a
 known successful counterparty spend is not recoverable by the local refund
