@@ -66,6 +66,16 @@ Read the breaking changes in the [`CHANGELOG`](CHANGELOG.md) before you upgrade.
 - A warning that names an Electrum server whose certificate is refused.
 - Two EVM transactions sent one right after the other no longer get the same nonce.
 
+### 0.5.2-beta.1 (2026-12-11)
+
+- A legacy swap confirms its own claim, sends a failed or unconfirmed one again, and can recover it.
+- A swap recovery is recorded; a new method shows the record and what a recovery would do.
+- The answers about a node's own swaps no longer carry the swap's secret and per-swap keys.
+- Swaps with `BTC-segwit` use the same lock time as `BTC`.
+- A shielded coin send waits for its wallet database instead of failing with "database is locked".
+
+Read the breaking changes in the [`CHANGELOG`](CHANGELOG.md) before you upgrade.
+
 ## Next
 
 These are the next larger pieces of work. No version or date is assigned to them here.
