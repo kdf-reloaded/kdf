@@ -362,6 +362,9 @@ impl SwapOps for UtxoStandardCoin {
         utxo_common::send_maker_refunds_payment(self.clone(), maker_tx, time_lock, taker_pub, secret_hash, htlc_privkey)
     }
 
+    /// CRD ch.51 §51.6L R138: the claim is a UTXO-based transaction.
+    fn claim_is_utxo_transaction(&self) -> bool { true }
+
     fn legacy_htlc_spend_is_covered(&self) -> bool { true }
 
     async fn rebroadcast_recorded_spend(&self, tx_hex: &[u8]) -> crate::broadcast_watch::RecordedRebroadcast {

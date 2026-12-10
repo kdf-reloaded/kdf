@@ -145,6 +145,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   17 h 20 min, as a swap with `BTC` does. A coin without `orderbook_ticker` is looked at by its own name, as
   before. In the default coin configuration `BTC-segwit` is the only coin this changes. Detail: PR #586; CRD
   ch.51 §51.6K (R119 to R127).
+- **A legacy (V1) swap checks that its own claim went through, and sends it again when it did not.** Until now
+  the taker recorded a swap as successful as soon as it had sent its claim of the maker payment. On an EVM chain a
+  claim can be mined and still fail, for example when it runs out of gas. Such a swap was shown as successful, the
+  maker payment stayed in the swap contract, and `recover_funds_of_swap` refused to act. A maker whose claim
+  failed that way waited for its refund and did not claim again. What changes:
+  - The taker now waits for its own claim to confirm, with the confirmation count the swap uses for the maker
+    coin, and never refunds a payment the maker has spent. The swap therefore finishes a little later than before,
+    with `MakerPaymentSpendConfirmed` before `Finished`. It also claims again instead of refunding when it resumes
+    after a failed claim send.
+  - Both sides resend an EVM or QRC20 claim that was mined but failed, up to three times per run, with a gas
+    limit of 1.5, 2 and 3 times the normal one, and each time only after a look at the chain that shows the
+    payment still unspent. They re-broadcast an unconfirmed UTXO-based or Sia claim every ten minutes.
+  - A taker claim that is still not confirmed at the end of the wait, or that failed three times, ends the swap
+    with `MakerPaymentSpendConfirmFailed`. The swap then counts as failed and as recoverable, and no refund is
+    tried.
+  - Manual recovery can resend a taker claim that never confirmed, and a maker claim that was mined but failed
+    while the taker payment is still unspent. It uses three times the normal gas limit. This also works for a
+    swap that an earlier version recorded as successful: when the chain shows the maker payment unspent,
+    `recover_funds_of_swap` sends the claim; when it is spent, the call says so and sends nothing.
+
+  A resend is written to the log and not to the swap's record, and its fee is not reserved in advance. No message
+  between the two nodes changes. Detail: PR #591; CRD ch.51 §51.6L (R128 to R139).
 
 #### Shielded coins
 

@@ -5,7 +5,7 @@ use super::*;
 use crate::eth::tron::swap::send as tron_send;
 use crate::eth::tron::TronAddress;
 use crate::utxo::utxo_common::capped_refund_wait;
-use crate::{wall_clock_refund_eligibility, CanRefundHtlc};
+use crate::{wall_clock_refund_eligibility, CanRefundHtlc, ClaimGasStep, LegacyClaimant};
 
 /// The V1 payment of a TRX or TRC20 coin to the swap contract selected for the swap (CRD ch.21 §21.11C, ch.51
 /// R98). The swap id and the contract's hash argument are made from the 32-byte secret hash as it is: this path
@@ -190,6 +190,56 @@ impl SwapOps for EthCoin {
             self.spend_hash_time_locked_payment(signed, swap_contract_address, secret)
                 .map(TransactionEnum::from),
         )
+    }
+
+    /// CRD ch.51 §51.6L R130 item 10: the claim of the legacy contract with its `gas_limit` claim limit raised by
+    /// `step`. A TRON coin's claim is sent by its own path, which carries no such limit, and is sent as usual.
+    fn send_legacy_claim_at_gas_step(
+        &self,
+        claimant: LegacyClaimant,
+        payment_tx: &[u8],
+        time_lock: u32,
+        other_pub: &[u8],
+        secret: &[u8],
+        htlc_privkey: &[u8],
+        swap_contract_address: &Option<BytesJson>,
+        step: ClaimGasStep,
+    ) -> TransactionFut {
+        if self.is_tron_family() {
+            return match claimant {
+                LegacyClaimant::Maker => self.send_maker_spends_taker_payment(
+                    payment_tx,
+                    time_lock,
+                    other_pub,
+                    secret,
+                    htlc_privkey,
+                    swap_contract_address,
+                ),
+                LegacyClaimant::Taker => self.send_taker_spends_maker_payment(
+                    payment_tx,
+                    time_lock,
+                    other_pub,
+                    secret,
+                    htlc_privkey,
+                    swap_contract_address,
+                ),
+            };
+        }
+        let tx: UnverifiedTransaction = try_tx_fus!(rlp::decode(payment_tx));
+        let signed = try_tx_fus!(SignedEthTx::new(tx));
+        let swap_contract_address = try_tx_fus!(swap_contract_address.try_to_address());
+        Box::new(
+            self.spend_hash_time_locked_payment_at_gas_step(signed, swap_contract_address, secret, Some(step))
+                .map(TransactionEnum::from),
+        )
+    }
+
+    fn legacy_claim_gas_limit(&self, step: ClaimGasStep) -> Option<u64> {
+        match self.coin_type {
+            EthCoinType::Eth => Some(step.limit(self.gas_limit.eth_receiver_spend)),
+            EthCoinType::Erc20 { .. } => Some(step.limit(self.gas_limit.erc20_receiver_spend)),
+            EthCoinType::Tron | EthCoinType::Trc20 { .. } => None,
+        }
     }
 
     fn send_taker_refunds_payment(

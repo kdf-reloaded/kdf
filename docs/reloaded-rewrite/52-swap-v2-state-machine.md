@@ -530,6 +530,24 @@ to `MakerPaymentRefundRequired`.
 > its event holds. No state, event field or discriminant is added. No
 > sentence of R19 is changed.
 
+> *Pointer (2026-12-09, clean side; maintainer decisions LKC and LKD of
+> 2026-12-09, LKJ, LKK, LKL and LKQ of 2026-12-10).* The legacy machines
+> take over this own-claim wait in
+> [chapter 51](51-legacy-v1-swap-state-machine.md) §51.6L (R128 to R139).
+> Like this note, they count at most three resends per run in memory and
+> record no resent claim. They differ in four points, which the
+> informative note after §51.6L R130 records:
+>
+> - they look at the payment before each resend;
+> - they raise the gas limit of each resend;
+> - they end at once when the last resend has failed too;
+> - they broadcast an unconfirmed claim on a UTXO-based coin again.
+>
+> None of these is applied to this chapter. The code-quality finding there
+> (item 2) concerns the marker this note relies on: a QRC20 coin does not
+> give it today, and §51.6L R136 binds it. No sentence of this chapter is
+> changed.
+
 **R20.** *The propagation gate.* Before committing its own payment, the
 maker MUST establish that the taker's funding transaction is actually on
 the network. The gate MUST be: poll the taker coin for the transaction

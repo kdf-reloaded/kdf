@@ -10,6 +10,51 @@ pub enum HtlcPaymentCheck {
     PaysAnotherScript { payment_id: String },
 }
 
+/// The raised gas limit a legacy claim is sent with when it is sent again (CRD ch.51 §51.6L R130 item 10): the
+/// claim's normal gas limit times 1.5, 2 or 3, rounded up to a whole unit of gas. The first claim of a swap keeps
+/// the normal limit and is not sent through this type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClaimGasStep {
+    /// Resend attempt 1 of a run: 1.5 times the normal limit, rounded up.
+    OneAndAHalf,
+    /// Resend attempt 2 of a run: 2 times the normal limit.
+    Double,
+    /// Resend attempt 3 of a run, and the cap: 3 times the normal limit.
+    Triple,
+}
+
+impl ClaimGasStep {
+    /// The cap, three times the normal limit: the highest a resend uses, and the limit of a manual recovery that
+    /// sends a recorded claim again (CRD ch.51 R135 item 4, R139).
+    pub const CAP: ClaimGasStep = ClaimGasStep::Triple;
+
+    /// The step of resend attempt `attempt` of a run, counted from 1. An attempt past the third stays at the cap.
+    pub fn for_resend(attempt: u32) -> ClaimGasStep {
+        match attempt {
+            0 | 1 => ClaimGasStep::OneAndAHalf,
+            2 => ClaimGasStep::Double,
+            _ => ClaimGasStep::Triple,
+        }
+    }
+
+    /// The gas limit of this step for a claim whose normal limit is `normal`.
+    pub fn limit(self, normal: u64) -> u64 {
+        match self {
+            ClaimGasStep::OneAndAHalf => normal.saturating_mul(3).div_ceil(2),
+            ClaimGasStep::Double => normal.saturating_mul(2),
+            ClaimGasStep::Triple => normal.saturating_mul(3),
+        }
+    }
+}
+
+/// Which side of a legacy swap sends a claim: the maker claims the taker payment, the taker claims the maker
+/// payment (CRD ch.51 R30, R31).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LegacyClaimant {
+    Maker,
+    Taker,
+}
+
 /// Swap operations (mostly based on the Hash/Time locked transactions implemented by coin wallets).
 #[async_trait]
 pub trait SwapOps {
@@ -54,6 +99,55 @@ pub trait SwapOps {
         htlc_privkey: &[u8],
         swap_contract_address: &Option<BytesJson>,
     ) -> TransactionFut;
+
+    /// The legacy claim of the counterparty's payment, sent again with the raised gas limit of `step` (CRD ch.51
+    /// §51.6L R130 item 10): `Maker` sends the claim of [`SwapOps::send_maker_spends_taker_payment`], `Taker` the
+    /// claim of [`SwapOps::send_taker_spends_maker_payment`], with the same arguments. Only the gas limit differs; the
+    /// gas price follows the coin's price rule unchanged.
+    ///
+    /// The default ignores `step` and sends the normal claim: a coin whose claim carries no gas limit has nothing to
+    /// raise. A coin whose claim carries one overrides this and [`SwapOps::legacy_claim_gas_limit`].
+    #[allow(clippy::too_many_arguments)]
+    fn send_legacy_claim_at_gas_step(
+        &self,
+        claimant: LegacyClaimant,
+        payment_tx: &[u8],
+        time_lock: u32,
+        other_pub: &[u8],
+        secret: &[u8],
+        htlc_privkey: &[u8],
+        swap_contract_address: &Option<BytesJson>,
+        _step: ClaimGasStep,
+    ) -> TransactionFut {
+        match claimant {
+            LegacyClaimant::Maker => self.send_maker_spends_taker_payment(
+                payment_tx,
+                time_lock,
+                other_pub,
+                secret,
+                htlc_privkey,
+                swap_contract_address,
+            ),
+            LegacyClaimant::Taker => self.send_taker_spends_maker_payment(
+                payment_tx,
+                time_lock,
+                other_pub,
+                secret,
+                htlc_privkey,
+                swap_contract_address,
+            ),
+        }
+    }
+
+    /// The gas limit [`SwapOps::send_legacy_claim_at_gas_step`] uses at `step`, for the log line of a claim sent
+    /// again (CRD ch.51 R130 item 8). `None` for a coin whose claim carries no gas limit, which is the default.
+    fn legacy_claim_gas_limit(&self, _step: ClaimGasStep) -> Option<u64> { None }
+
+    /// Whether this coin's legacy claim is a UTXO-based transaction whose stored bytes a swap may broadcast again
+    /// while it waits for the claim's confirmation (CRD ch.51 §51.6L R138): the standard UTXO coins, BCH, the QTUM
+    /// base coin, QRC20 tokens, SLP tokens, the transparent HTLC side of a shielded coin, and Sia. The bytes are sent
+    /// through [`MarketCoinOps::send_raw_tx_bytes`]. The default is `false`.
+    fn claim_is_utxo_transaction(&self) -> bool { false }
 
     fn send_taker_refunds_payment(
         &self,

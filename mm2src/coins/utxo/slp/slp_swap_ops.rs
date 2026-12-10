@@ -3,6 +3,9 @@ use crate::CanRefundHtlc;
 
 #[async_trait]
 impl SwapOps for SlpToken {
+    /// CRD ch.51 §51.6L R138: the claim is a UTXO-based transaction.
+    fn claim_is_utxo_transaction(&self) -> bool { true }
+
     fn send_taker_fee(&self, dex_fee: &DexFee, fee_addr: &[u8], _uuid: &[u8]) -> TransactionFut {
         let coin = self.clone();
         let fee_pubkey = try_tx_fus!(Public::from_slice(fee_addr));

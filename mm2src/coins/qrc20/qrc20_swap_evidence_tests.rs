@@ -1926,3 +1926,80 @@ fn a_resource_refusal_series_keeps_the_short_gap() {
         client.end_contract_history_probe(&hosts.name(1), ProbeEnd::Unmarked);
     });
 }
+
+/// CRD ch.51 §51.12 T58 item 2: the confirmation read answers a mined swap contract call whose receipt is excepted
+/// with the marker of a claim that was mined and failed, keeping the coin's text, when two hosts agree on it and
+/// from the trusted host alone; a receipt with `excepted` none confirms without it.
+#[test]
+fn t58_2_an_excepted_call_is_answered_with_the_mined_and_failed_marker() {
+    block_on(async {
+        let (hosts, _ctx, coin) = two_host_token().await;
+        let payment = payment_tx(&coin, me(&coin));
+        for server in hosts.both() {
+            serve_payment(server, &payment, counterparty(), SENT);
+        }
+        coin.wait_for_confirmations_and_check_result(payment.clone(), 1, false, now() + 20, 1)
+            .await
+            .expect("a receipt with excepted none confirms");
+        for server in hosts.both() {
+            server.set_params_result(
+                GET_RECEIPT,
+                json!([txid_of(&payment)]),
+                receipt(&payment, vec![], "Revert"),
+            );
+        }
+        let error = coin
+            .wait_for_confirmations_and_check_result(payment.clone(), 1, false, now() + 20, 1)
+            .await
+            .unwrap_err();
+        assert!(crate::swap_evidence::is_mined_and_failed(&error), "{error}");
+        assert!(error.contains("Contract call failed with an error: Revert"), "{error}");
+        assert!(error.contains(&txid_of(&payment)), "{error}");
+    });
+    block_on(async {
+        let (hosts, _ctx, coin) = trusting_token().await;
+        let payment = payment_tx(&coin, me(&coin));
+        serve_payment(hosts.a(), &payment, counterparty(), SENT);
+        hosts.a().set_params_result(
+            GET_RECEIPT,
+            json!([txid_of(&payment)]),
+            receipt(&payment, vec![], "OutOfGas"),
+        );
+        let error = coin
+            .wait_for_confirmations_and_check_result(payment.clone(), 1, false, now() + 20, 1)
+            .await
+            .unwrap_err();
+        assert!(crate::swap_evidence::is_mined_and_failed(&error), "{error}");
+    });
+}
+
+/// CRD ch.51 §51.12 T59 items 2 and 4 and T61 item 6, QRC20: a resend uses 1.5, 2 and 3 times the fixed claim limit
+/// of 100,000, rounded up, in the gas of its contract call; the claim is a UTXO-based transaction.
+#[test]
+fn t59_and_t61_6_the_qrc20_claim_limit_by_step_and_its_rebroadcast() {
+    use crate::{ClaimGasStep, SwapOps};
+    block_on(async {
+        let (_hosts, _ctx, coin) = two_host_token().await;
+        let steps = [ClaimGasStep::OneAndAHalf, ClaimGasStep::Double, ClaimGasStep::Triple];
+        let limits: Vec<Option<u64>> = steps.iter().map(|step| coin.legacy_claim_gas_limit(*step)).collect();
+        assert_eq!(limits, [Some(150_000), Some(200_000), Some(300_000)]);
+        assert_eq!(QRC20_GAS_LIMIT_DEFAULT, 100_000);
+        let first = coin
+            .receiver_spend_output(&swap_contract(), swap_id(), value(), SECRET.to_vec(), counterparty())
+            .unwrap();
+        let resent = coin
+            .receiver_spend_output_with_gas_limit(
+                &swap_contract(),
+                swap_id(),
+                value(),
+                SECRET.to_vec(),
+                counterparty(),
+                ClaimGasStep::Double.limit(QRC20_GAS_LIMIT_DEFAULT),
+            )
+            .unwrap();
+        assert_eq!(first.gas_limit, QRC20_GAS_LIMIT_DEFAULT);
+        assert_eq!(resent.gas_limit, 200_000);
+        assert_eq!(first.gas_price, resent.gas_price, "the price is not touched");
+        assert!(coin.claim_is_utxo_transaction());
+    });
+}
