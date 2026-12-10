@@ -2,7 +2,7 @@
 
 use super::swap::ClaimCheck;
 use super::*;
-use crate::CanRefundHtlc;
+use crate::{CanRefundHtlc, ClaimGasStep, LegacyClaimant};
 
 #[async_trait]
 impl SwapOps for Qrc20Coin {
@@ -125,6 +125,47 @@ impl SwapOps for Qrc20Coin {
         };
         Box::new(fut.boxed().compat())
     }
+
+    /// CRD ch.51 §51.6L R130 item 10: the claim with the fixed claim limit [`QRC20_GAS_LIMIT_DEFAULT`] raised by
+    /// `step`, and with the same read of the payment before the claim as the claim of `claimant` makes.
+    fn send_legacy_claim_at_gas_step(
+        &self,
+        claimant: LegacyClaimant,
+        payment_tx: &[u8],
+        _time_lock: u32,
+        _other_pub: &[u8],
+        secret: &[u8],
+        _htlc_privkey: &[u8],
+        swap_contract_address: &Option<BytesJson>,
+        step: ClaimGasStep,
+    ) -> TransactionFut {
+        let payment_tx: UtxoTx = try_tx_fus!(deserialize(payment_tx).map_err(|e| ERRL!("{:?}", e)));
+        let swap_contract_address = try_tx_fus!(swap_contract_address.try_to_address());
+        let secret = secret.to_vec();
+        let check = match claimant {
+            LegacyClaimant::Maker => ClaimCheck::AgreedPaymentState,
+            LegacyClaimant::Taker => ClaimCheck::SecretAlreadyProven,
+        };
+
+        let selfi = self.clone();
+        let fut = async move {
+            selfi
+                .spend_hash_time_locked_payment_at_gas_step(
+                    payment_tx,
+                    swap_contract_address,
+                    secret,
+                    check,
+                    Some(step),
+                )
+                .await
+        };
+        Box::new(fut.boxed().compat())
+    }
+
+    fn legacy_claim_gas_limit(&self, step: ClaimGasStep) -> Option<u64> { Some(step.limit(QRC20_GAS_LIMIT_DEFAULT)) }
+
+    /// A QRC20 claim is a QTUM transaction (CRD ch.51 §51.6L R138).
+    fn claim_is_utxo_transaction(&self) -> bool { true }
 
     fn send_taker_refunds_payment(
         &self,

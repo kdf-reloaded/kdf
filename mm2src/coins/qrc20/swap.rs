@@ -1,5 +1,6 @@
 use super::history::TransferHistoryBuilder;
 use super::*;
+use crate::ClaimGasStep;
 use common::log::debug;
 use script_pubkey::{extract_contract_addr_from_script, extract_contract_call_from_script, is_contract_call};
 
@@ -83,6 +84,20 @@ impl Qrc20Coin {
         secret: Vec<u8>,
         check: ClaimCheck,
     ) -> Result<TransactionEnum, TransactionErr> {
+        self.spend_hash_time_locked_payment_at_gas_step(payment_tx, swap_contract_address, secret, check, None)
+            .await
+    }
+
+    /// [`Qrc20Coin::spend_hash_time_locked_payment`] with the claim's gas limit raised by `step` (CRD ch.51 §51.6L
+    /// R130 item 10); `None` keeps the fixed claim limit [`QRC20_GAS_LIMIT_DEFAULT`].
+    pub async fn spend_hash_time_locked_payment_at_gas_step(
+        &self,
+        payment_tx: UtxoTx,
+        swap_contract_address: H160,
+        secret: Vec<u8>,
+        check: ClaimCheck,
+        step: Option<ClaimGasStep>,
+    ) -> Result<TransactionEnum, TransactionErr> {
         let agreed = match check {
             ClaimCheck::AgreedPaymentState => self.agreed_swap_reads(),
             ClaimCheck::SecretAlreadyProven => None,
@@ -108,8 +123,15 @@ impl Qrc20Coin {
             return TX_PLAIN_ERR!("Payment state is not PAYMENT_STATE_SENT, got {}", status);
         }
 
-        let spend_output =
-            try_tx_s!(self.receiver_spend_output(&swap_contract_address, swap_id, value, secret, sender));
+        let gas_limit = step.map_or(QRC20_GAS_LIMIT_DEFAULT, |step| step.limit(QRC20_GAS_LIMIT_DEFAULT));
+        let spend_output = try_tx_s!(self.receiver_spend_output_with_gas_limit(
+            &swap_contract_address,
+            swap_id,
+            value,
+            secret,
+            sender,
+            gas_limit
+        ));
         self.send_contract_calls(vec![spend_output]).await
     }
 
@@ -711,6 +733,26 @@ impl Qrc20Coin {
         secret: Vec<u8>,
         sender_addr: H160,
     ) -> Qrc20AbiResult<ContractCallOutput> {
+        self.receiver_spend_output_with_gas_limit(
+            swap_contract_address,
+            id,
+            value,
+            secret,
+            sender_addr,
+            QRC20_GAS_LIMIT_DEFAULT,
+        )
+    }
+
+    /// [`Qrc20Coin::receiver_spend_output`] with the given gas limit (CRD ch.51 §51.6L R130 item 10).
+    pub(super) fn receiver_spend_output_with_gas_limit(
+        &self,
+        swap_contract_address: &H160,
+        id: Vec<u8>,
+        value: U256,
+        secret: Vec<u8>,
+        sender_addr: H160,
+        gas_limit: u64,
+    ) -> Qrc20AbiResult<ContractCallOutput> {
         let function = eth::SWAP_CONTRACT.function("receiverSpend")?;
         let params = function.encode_input(&[
             Token::FixedBytes(id),
@@ -720,7 +762,6 @@ impl Qrc20Coin {
             Token::Address(sender_addr),
         ])?;
 
-        let gas_limit = QRC20_GAS_LIMIT_DEFAULT;
         let gas_price = QRC20_GAS_PRICE_DEFAULT;
         let script_pubkey = generate_contract_call_script_pubkey(
             &params, // params of the function
@@ -996,6 +1037,10 @@ impl Qrc20Coin {
 
 /// Whether every swap contract call of `qtum_tx` (`erc20Payment`, `receiverSpend`, `senderRefund`) that `receipts`
 /// cover completed.
+///
+/// A receipt is the chain's record of a mined transaction, so a swap contract call whose receipt has an `excepted`
+/// value other than none is a mined transaction that failed: its error carries the marker of
+/// [`crate::swap_evidence::mined_and_failed`] (CRD ch.51 §51.6L R136). Every other refusal carries no marker.
 pub(super) fn swap_calls_completed(qtum_tx: &UtxoTx, receipts: &[TxReceipt]) -> Result<(), String> {
     for receipt in receipts {
         let output = try_s!(qtum_tx
@@ -1017,7 +1062,14 @@ pub(super) fn swap_calls_completed(qtum_tx: &UtxoTx, receipts: &[TxReceipt]) -> 
             _ => continue, // skip not etomic swap contract calls
         }
 
-        try_s!(check_if_contract_call_completed(receipt));
+        if let Err(e) = check_if_contract_call_completed(receipt) {
+            let tx_hash = H256Json::from(qtum_tx.hash().reversed());
+            return ERR!(
+                "{} ({})",
+                crate::swap_evidence::mined_and_failed(&format!("{:02x}", tx_hash)),
+                e
+            );
+        }
     }
 
     Ok(())

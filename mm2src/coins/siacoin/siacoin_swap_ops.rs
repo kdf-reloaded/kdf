@@ -796,6 +796,9 @@ fn ed25519_pubkey_from_swap_field(field: &[u8]) -> MmResult<PublicKey, HtlcPubke
 
 #[async_trait]
 impl SwapOps for SiaCoin {
+    /// CRD ch.51 §51.6L R138: the claim is a UTXO-based transaction.
+    fn claim_is_utxo_transaction(&self) -> bool { true }
+
     fn send_taker_fee(&self, dex_fee: &DexFee, fee_addr: &[u8], uuid: &[u8]) -> super::TransactionFut {
         let coin = self.clone();
         let dex_fee = dex_fee.clone();
@@ -1858,6 +1861,89 @@ mod swap_evidence_read_tests {
             assert!(crate::swap_evidence::node_matches(&node, &label), "{url}: {label}");
         }
         assert_eq!(node_name("https://walletd.example/"), "walletd.example:443");
+    }
+
+    /// CRD ch.51 T61 item 8, the coin half: a Sia claim is one the claim stages broadcast again (R138); the stored
+    /// bytes of a claim reach the walletd's own broadcast call, and a refused broadcast is an error.
+    #[test]
+    fn t61_8_sia_claim_bytes_reach_the_walletds_broadcast() {
+        use crate::{MarketCoinOps, SwapOps};
+        use std::sync::Mutex as StdMutex;
+        let (tx, _) = payment();
+        let stored = serde_json::to_vec(&tx).unwrap();
+        let (coin, _) = trusted_coin(|_| tipstate());
+        assert!(SwapOps::claim_is_utxo_transaction(&coin));
+
+        let broadcast_head = "POST /api/txpool/broadcast ";
+        let requests = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let (coin, _) = trusted_coin({
+            let requests = requests.clone();
+            move |request| {
+                requests.lock().unwrap().push(request.to_owned());
+                if request.starts_with(broadcast_head) {
+                    let answer = json!({"basis": {"height": 10, "id": "00".repeat(32)}, "transactions": null, "v2transactions": null});
+                    http_response("200 OK", "application/json", answer.to_string().as_bytes())
+                } else {
+                    http_response("200 OK", "application/json", TIP.as_bytes())
+                }
+            }
+        });
+        let txid = common::block_on(MarketCoinOps::send_raw_tx_bytes(&coin, &stored).compat()).unwrap();
+        assert_eq!(txid, tx.txid().to_string());
+        let broadcasts: Vec<String> = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request.starts_with(broadcast_head))
+            .cloned()
+            .collect();
+        assert_eq!(broadcasts.len(), 1, "{:?}", requests.lock().unwrap());
+        assert!(broadcasts[0].contains("\"v2transactions\":[{"), "{}", broadcasts[0]);
+
+        let (coin, _) = trusted_coin(move |request| {
+            if request.starts_with(broadcast_head) {
+                http_response("400 Bad Request", "text/plain", b"transaction already in pool\n")
+            } else {
+                http_response("200 OK", "application/json", TIP.as_bytes())
+            }
+        });
+        assert!(common::block_on(MarketCoinOps::send_raw_tx_bytes(&coin, &stored).compat()).is_err());
+    }
+
+    /// CRD ch.51 T61 item 8, the coin half: the look before a broadcast (R138 item 2) is the coin's own spend
+    /// search of the counterparty payment, which tells a found refund, an empty answer and an unanswered search
+    /// apart; the unanswered search is undetermined under R100.
+    #[test]
+    fn t61_8_sia_look_tells_a_refund_from_an_unanswered_search() {
+        use crate::SwapOps;
+        let secret_hash = sha256(&[7u8; 32]).take();
+        let (tx, output_id) = payment();
+        let stored = serde_json::to_vec(&tx).unwrap();
+        let other_pub = ed25519_pubkey_to_swap_field(&SiaKeypair::from_private_bytes(&[1u8; 32]).unwrap().public());
+        let look = |coin: &SiaCoin| {
+            common::block_on(SwapOps::search_for_swap_tx_spend_other(
+                coin,
+                LOCK as u32,
+                &[0u8; SWAP_HTLC_PUBKEY_LEN],
+                &other_pub,
+                &secret_hash,
+                &stored,
+                0,
+                &None,
+            ))
+        };
+
+        let refund = spend_events(&output_id, None);
+        let (coin, _) = trusted_coin(move |_| refund.clone());
+        assert!(matches!(look(&coin), Ok(Some(FoundSwapTxSpend::Refunded(_)))));
+
+        let (coin, _) = trusted_coin(|_| http_response("200 OK", "application/json", b"[]"));
+        assert!(matches!(look(&coin), Ok(None)));
+
+        let (coin, _) =
+            trusted_coin(|_| http_response("500 Internal Server Error", "text/plain", b"database is locked\n"));
+        let err = look(&coin).unwrap_err();
+        assert!(crate::swap_evidence::is_undetermined(&err), "{err}");
     }
 }
 
