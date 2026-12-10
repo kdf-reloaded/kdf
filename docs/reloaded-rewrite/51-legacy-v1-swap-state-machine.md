@@ -643,6 +643,18 @@ carrying both the spending transaction and the recovered secret.
 > reference record of §51.6E (R85, R86, R91), which §51.6E permits; no message
 > and no transaction a peer validates changes.
 
+> **Status note (2026-12-09, KDF Spec Reader, parity round; maintainer
+> decision of 2026-12-09).** Reloaded's taker differs from R30 here. In this
+> stage it first waits for its own taker payment's confirmations (the swap's
+> taker-payment confirmation count, until the start time plus four fifths of
+> the lock duration) and only then looks for the maker's spend. When that wait
+> fails it emits `TakerPaymentWaitConfirmFailed` and
+> `TakerPaymentWaitRefundStarted` and enters the refund chain. R30 has no such
+> wait. R31a keeps the funds safe, but the record shows a failure and the
+> taker's claim of the maker payment comes later. R30 without the wait is not
+> built in Reloaded as of 0.5.2; planned for 0.6.0: see
+> [the 0.6.0 parity plan](../plans/0.6.0-crd-parity-gaps.md).
+
 **R31.** *Spend maker payment and refund chain.*
 `STAGE-SPEND-MAKER-PAYMENT` MUST broadcast the spend of the maker
 payment using the recovered secret, emitting `MakerPaymentSpent` on
@@ -1921,6 +1933,19 @@ the peer declared for that coin:
   and no later stage refuses for this reason.
 - *Other families.* A UTXO coin accepts every declared value and selects no
   address.
+
+> **Status note (2026-12-09, KDF Spec Reader, parity round; maintainer
+> decision of 2026-12-09).** Reloaded's taker does not follow the bullet
+> *Taker with a fallback configured*. For an EVM or a QRC20 coin, a maker
+> address it does not accept ends the swap at once with `NegotiateFailed` and
+> no reply, as for a taker without a fallback; the taker never answers with its
+> own fallback. So a maker whose new primary contract keeps the old one as
+> fallback cannot trade with a Reloaded taker that knows only the old one. No
+> funds are at risk: the swap ends before the taker fee. The maker side matches
+> R99. This answers item 6 below for the EVM and QRC20 takers. For QRC20 it
+> states Reloaded's own behavior only; item 4 stays open. Not built in
+> Reloaded as of 0.5.2; planned for 0.6.0: see
+> [the 0.6.0 parity plan](../plans/0.6.0-crd-parity-gaps.md).
 
 *Not established (R93–R99).*
 
@@ -4123,3 +4148,29 @@ reference rows alike.
   Reloaded-original; it records the maintainer's decision of 2026-12-05,
   takes no reference input and no forbidden-class input, and changes no
   sentence of the chapter.
+- *Status notes added 2026-12-09 -- after R30 (the taker's wait for its own
+  payment's confirmations) and after R99 (the taker's answer to a maker
+  address it does not accept).* KDF Spec Reader, parity round; they record
+  the maintainer's decision of 2026-12-09 to note each mismatch between the
+  CRD and the code found by the relevance round of that date. *Extent:* this
+  repository's legacy taker, its await-spend stage
+  (`mm2src/mm2_main/src/lp_swap/taker_swap.rs`, lines 2018–2039 at
+  `origin/staging`, 0.5.2-beta.1 content) and its negotiation stage, with
+  the contract-address negotiation of the EVM and QRC20 coins, at
+  `origin/staging` and `origin/dev`; read against R30, R31a, R99 and item 6
+  of the list after R99. *Method:* side-by-side reading of chapter and code.
+  The notes state no reference fact beyond the cleared text of R30 and R99.
+  The relevance round that found the mismatches took forbidden-class input
+  through the two-team procedure of chapter 01 §1.4A and passed the KDF
+  Dirty Gate on 2026-12-09; none of that input is carried here. No cleared
+  sentence is changed.
+  **KDF Dirty Gate: PASS on 2026-12-09, measure 0.00, no findings** (chapter
+  01 R40; the attestation closes this item).
+  *Dirty Gate clearance (chapter 01 T1, R40):* PASS, 2026-12-09, measure
+  0.00, no findings, in one pass with the notes of the same date in
+  chapters 37 and 38. *Extent:* the reference at the row `dev (as of
+  2026-03-27)` of chapter 02 §2.15A, for the legacy taker's stage graph and
+  the EVM contract-address negotiation (and, for the other two chapters,
+  the PoSV format and its key and SPV chain selection); on the candidate
+  side, the added lines of the three chapters, none removed. *Method:*
+  reading plus targeted searches. *Measure:* 0.00.

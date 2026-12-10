@@ -2192,6 +2192,20 @@ the heavier valid chain. A companion test feeding a divergence that extends to
 the trusted anchor shall assert the bad-starting-header-chain condition is
 reported rather than an unbounded walk-back.
 
+> **Status note (2026-12-09, KDF Spec Reader, parity round; maintainer
+> decision of 2026-12-09).** Nothing in Reloaded compares the cumulative work
+> of two chains, and the mechanism of (a)–(c) does not either. The header store
+> adopts the chain the coin's servers serve, provided each header passes its
+> own proof-of-work and difficulty check (§37.4) and the chain joins the
+> trusted anchor. Read "heavier valid chain" in (b), "heaviest valid chain" in
+> (d), and the same words in the acceptance text above and in the matching
+> bullet of §37.8, as "the valid chain the coin's servers serve". Servers that
+> serve different chains are caught by the disagreement state of
+> [chapter 38](38-utxo-coin-maintenance-and-features.md) R38.6.4o item 12,
+> which refuses rather than picks a side. A chain-work diagnostic is optional
+> future work, not a requirement: see
+> [the 0.6.0 parity plan](../plans/0.6.0-crd-parity-gaps.md).
+
 ## 37.8 Acceptance criteria
 
 - An SPV-enabled UTXO coin activates only with a valid SPV configuration
@@ -3385,3 +3399,26 @@ before the wait is deferred.
   repository builds for it, from the cleared section, the chain's published
   source and public chain data; no forbidden-class input, chapter 01 R38 not
   engaged. Built in PR #468.
+- *Status note added 2026-12-09 -- after the acceptance text of R37.7.2.*
+  KDF Spec Reader, parity round; it records the maintainer's decision of
+  2026-12-09 to note each mismatch between the CRD and the code found by the
+  relevance round of that date. *Extent:* this repository's SPV header-sync
+  loop, its reorganization handling and its header check, at `origin/staging`
+  (0.5.2-beta.1 content) and `origin/dev`, read against R37.7.2 and §37.8;
+  chapter 38 R38.6.4o item 12; the public Electrum protocol, which carries no
+  chain-work field. *Method:* side-by-side reading of chapter and code, and a
+  search of the UTXO and SPV crates for any comparison of cumulative work
+  (none found). The note states no reference fact. The relevance round that
+  found the mismatch took forbidden-class input through the two-team
+  procedure of chapter 01 §1.4A and passed the KDF Dirty Gate on 2026-12-09;
+  none of that input is carried here. No cleared sentence is changed.
+  **KDF Dirty Gate: PASS on 2026-12-09, measure 0.00, no findings** (chapter
+  01 R40; the attestation closes this item).
+  *Dirty Gate clearance (chapter 01 T1, R40):* PASS, 2026-12-09, measure
+  0.00, no findings, in one pass with the notes of the same date in
+  chapters 38 and 51. *Extent:* the reference at the row `dev (as of
+  2026-03-27)` of chapter 02 §2.15A, for SPV chain selection (and, for the
+  other two chapters, the legacy taker's stage graph, the EVM
+  contract-address negotiation, and the PoSV format and its key); on the
+  candidate side, the added lines of the three chapters, none removed.
+  *Method:* reading plus targeted searches. *Measure:* 0.00.
