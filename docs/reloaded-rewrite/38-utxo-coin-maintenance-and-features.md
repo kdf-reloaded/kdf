@@ -1527,6 +1527,19 @@ the network.
 > transaction decoder). A serialize/deserialize round-trip regression test locks
 > the contract. No further feature code was required.
 
+> **Status note (2026-12-09, KDF Spec Reader, parity round; maintainer
+> decision of 2026-12-09).** The as-built note above holds for the PoS layout
+> only (`isPoS`: the time field right after the version). The PoSV layout is
+> not built. Reloaded does not read the `isPoSV` key, and no transaction it
+> writes or reads carries the time field after the lock time, where the PoSV
+> chains (public Reddcoin Core source) place it for every transaction of
+> version above 1: serialized and part of the transaction ID, but outside the
+> legacy signature-hash preimage. For an `isPoSV` coin, a withdrawal builds a
+> transaction its network rejects, and the history shows IDs that differ from
+> the chain's; balances are correct. Not built in Reloaded as of 0.5.2; planned
+> for 0.6.0 for parity (RDD, POT): see
+> [the 0.6.0 parity plan](../plans/0.6.0-crd-parity-gaps.md).
+
 ### 38.6.2 Taproot output handling
 R38.6.2 Until full Taproot spending is supported, a withdraw whose destination is
 a Taproot (witness v1 / bech32m) address shall be rejected with a clear
@@ -7395,3 +7408,32 @@ R38.8.6 **Tests (two-direction, observable).**
   certificates of two public servers and this repository's code; no
   reference input and no forbidden-class input; no sentence of the chapter
   is changed.
+- *Status note added 2026-12-09 -- after the as-built note of R38.6.1.* KDF
+  Spec Reader, parity round; it records the maintainer's decision of
+  2026-12-09 to note each mismatch between the CRD and the code found by the
+  relevance round of that date. *Extent:* this repository's coin-config
+  reading of the proof-of-stake keys and its transaction writer and reader,
+  at `origin/staging` (0.5.2-beta.1 content) and `origin/dev`; the two
+  `isPoSV` coins and the `isPoS` coins of the public netid-8762 coins file;
+  the PoSV transaction layout and legacy signature-hash serializer of the
+  public Reddcoin Core source, repository `reddcoin-project/reddcoin`, read
+  at commit `885b55c01f40f4d51234cb063f948d4f17ddd38b` (MIT; the earliest
+  commit carrying the layout is not established, chapter 01 R14). *Method:*
+  side-by-side reading of chapter and code, and a search of this repository
+  for the `isPoSV` key (not read anywhere). The user-visible effect follows
+  from the public layout; it was not lab-tested. The note adds no reference
+  fact: that PoSV is a port target is already stated by the chapter's
+  cleared scope line. The relevance round that found the mismatch took
+  forbidden-class input through the two-team procedure of chapter 01 §1.4A
+  and passed the KDF Dirty Gate on 2026-12-09; none of that input is
+  carried here. No cleared sentence is changed.
+  **KDF Dirty Gate: PASS on 2026-12-09, measure 0.00, no findings** (chapter
+  01 R40; the attestation closes this item).
+  *Dirty Gate clearance (chapter 01 T1, R40):* PASS, 2026-12-09, measure
+  0.00, no findings, in one pass with the notes of the same date in
+  chapters 37 and 51. *Extent:* the reference at the row `dev (as of
+  2026-03-27)` of chapter 02 §2.15A, for the PoSV format and its key (and,
+  for the other two chapters, SPV chain selection, the legacy taker's stage
+  graph and the EVM contract-address negotiation); on the candidate side,
+  the added lines of the three chapters, none removed. *Method:* reading
+  plus targeted searches. *Measure:* 0.00.
