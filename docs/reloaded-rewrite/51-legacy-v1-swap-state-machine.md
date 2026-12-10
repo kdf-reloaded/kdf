@@ -3944,6 +3944,56 @@ so the exception never applies there. The answers of the other methods:
 >    marker. Its swaps are switched off today; R136 binds the fix for when
 >    they are switched on.
 
+> **As built (2026-12-10, Reloaded-original, clean side; PR #591).** How
+> R128 to R139 were made, and what a reader of the code should know. No
+> sentence of this section is changed.
+>
+> 1. *Where.* Both roles run one wait, in the swap engine's
+>    `legacy_claim_wait.rs`: the reads, the look before a resend, the
+>    resend with its count, and the broadcast of the same bytes. The taker
+>    has two new stages in its command set: the confirm stage of R128 and
+>    the claim stage of R137. The hand-over of R132 sits at the entry of
+>    the taker's refund stage. The version-two machines keep their own
+>    wait and its constants.
+> 2. *The coin layer.* A coin answers three questions through its swap
+>    interface: the claim sent again at a gas step (R130 item 10), the gas
+>    limit of that step for the log line, and whether its claim is a
+>    UTXO-based transaction (R138). EVM coins and QRC20 answer the first
+>    two. The coins of R138's list answer the third. Every other coin
+>    sends its normal claim and is never broadcast again. Every call site
+>    that existed before keeps the normal limit.
+> 3. *The maker's reads.* In `STAGE-CONFIRM-SPEND` a read that ends with an
+>    error before the cut-off is followed by another read after 15
+>    seconds. Before this section, the first error of the one wait ended
+>    the stage. This follows the three endings of R133 and R134 item 4.
+>    The text of the ending at the cut-off is the one used before.
+> 4. *The maker's recovery exception.* The read of R139 is made only on a
+>    taker coin whose claim carries a gas limit, which today means an EVM
+>    coin or a QRC20 token. Those are the families of R136 whose swaps are
+>    on and whose claim can be mined and fail. On every other coin the
+>    recovery refuses as R83 item 4 states, without that read. When swaps
+>    of another family of R136 are switched on, this condition has to
+>    follow.
+> 5. *The warning of R129* is written by the taker's stage. The maker's
+>    stage writes no such warning, as before.
+> 6. *The helper message.* A claim sent again under R130 is not announced
+>    to peers on the transaction-helper topic. A claim sent under R137 is,
+>    as the claim step does.
+> 7. *Coverage.* T52 to T62 are unit tests with scripted coins and a
+>    scripted clock: 34 engine tests in the modules `ch51_claim_confirm` of
+>    the taker and the maker, the gas steps on an EVM coin and on QRC20
+>    (`t59_…`), the QRC20 marker (`t58_2_…`), and Sia's own broadcast and
+>    spend search (`t61_8_…`). T55 item 4 is asserted by the deadline test
+>    of T52 (items 6 and 7). T55 items 1, 3 and 5 and T58 item 1 rest on
+>    the agreement tests of the EVM confirmation read that existed before.
+>    T58 item 3 is shown by the engine tests in which a plain read error
+>    leads to no resend. T61 item 8 is split: the engine's part runs
+>    through the shared path with a scripted UTXO-based coin, and Sia's
+>    part is tested at the coin with the stub its read tests use.
+> 8. *An older test.* The test of R31a for a record that already holds a
+>    spend still passes. It calls the refund function directly, which a
+>    swap with a recorded spend no longer reaches through the stage (R132).
+
 ## 51.7 Bound Message Contract
 
 **R41.** *Six message kinds, one envelope.* The legacy swap message
@@ -6441,3 +6491,7 @@ reference rows alike.
   - *Method:* reading, mechanical checks of tokens and commit identifiers,
     and a search of the reference for each new token.
   - *Measure:* 0.02. **The section may be relayed.**
+- *Clean-side addition of 2026-12-10 (PR #591):* the as-built note at the
+  end of §51.6L. Reloaded-original; it records how R128 to R139 were made
+  and how T52 to T62 are covered. It edits no sentence of §51.6L and takes
+  no reference input besides the cleared text of that section.

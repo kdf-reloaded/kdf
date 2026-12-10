@@ -166,7 +166,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     `recover_funds_of_swap` sends the claim; when it is spent, the call says so and sends nothing.
 
   A resend is written to the log and not to the swap's record, and its fee is not reserved in advance. No message
-  between the two nodes changes. Detail: PR #TBD; CRD ch.51 §51.6L (R128 to R139).
+  between the two nodes changes. Detail: PR #591; CRD ch.51 §51.6L (R128 to R139).
 
 #### Shielded coins
 
