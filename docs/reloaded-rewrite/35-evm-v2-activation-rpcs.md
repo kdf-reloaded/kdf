@@ -755,6 +755,55 @@ coin signs itself (swap payments, spends, refunds, approvals, `withdraw`) is
 > the nonce do not change. A log line is not peer-visible, so nothing here is
 > bound against the reference.
 
+> **Status note (2026-12-11, Reloaded-original, clean side; maintainer
+> decision of 2026-12-11).** Three additions to step 2. No existing sentence
+> is changed. The outcome of step 2 stays as written: the broadcast succeeds
+> with the first acceptance and fails, with the last failure's text, when no
+> asked node accepts.
+>
+> 1. *A line for every node that failed.* Each node whose send failed before
+>    the broadcast ended gets one log line in the R35.1.16 form: `[<ticker>]
+>    Broadcast of transaction <hash> failed (<failure>) on node <host> (node
+>    <i> of <n>)`, followed by `; another node took the transaction` when
+>    one did. `<failure>` is `error <code>: <message>` for a JSON-RPC error
+>    and the transport's own text for a request without an answer within its
+>    bound or a failure of the connection. The line is written at **warn**.
+>    It is written at **debug** when another node took the transaction and
+>    this node answered that it already has it. For the request of step 2
+>    the warn line of R35.1.15 is written at debug, so one failure is not
+>    warned about twice. A node that cannot be named gets the line without
+>    the node part.
+> 2. *The kind of a failed broadcast.* The error of a broadcast that no
+>    asked node accepted carries, besides its text and the signed
+>    transaction, one of three kinds:
+>    - every asked node answered a JSON-RPC error, and none of them says
+>      that the node already has the transaction ("refused by every asked
+>      node");
+>    - an asked node answered that it already has the transaction;
+>    - otherwise: not every asked node answered.
+>
+>    An answer says that the node already has the transaction when the
+>    message of its JSON-RPC error contains, in any letter case, "already
+>    known", "alreadyknown", "known transaction" (not as part of "unknown
+>    transaction"), "already imported" or "already exists". The kind is
+>    typed; no caller reads it from the text.
+> 3. *A second broadcast of the same bytes.* While a swap waits after a
+>    failed send of its payment (chapter 51, status note of 2026-12-11 after
+>    R29), the coin sends the same signed bytes again when the swap asks for
+>    it. Nothing is signed and step 1 is not repeated. The bytes go
+>    concurrently to **every** node of the coin's list, not only to the set
+>    of step 1, each with the per-request bound of step 2. The answer is
+>    *held* as soon as one node accepts the transaction or answers that it
+>    already has it, *refused* when every node answered another JSON-RPC
+>    error, and *open* otherwise. On *held* the nonce is recorded as the
+>    nonce of an accepted broadcast (R35.1.12A item 1). The per-node lines
+>    of item 1 are written at debug for this broadcast. Only the payment
+>    call of the swap is sent again; a token approval is not.
+>
+> The lines are local log lines and no wire shape changes. The reference's
+> behavior on these three points was not checked, so nothing here is bound
+> against it.
+
 A caller-supplied raw transaction submitted through the `send_raw_transaction`
 RPC is **not** a signed-by-the-coin send: it is broadcast through R35.1.8, so a
 JSON-RPC rejection from the first node leads to a submission to the next node,
@@ -977,6 +1026,15 @@ TRON, which is off in this beta, is not bound by it; where TRON code shares
 the EVM transport, its lines take the same form. A log line is not
 peer-visible and no wire shape changes, so no switch exists, for the reason
 given in R35.1.14.
+
+> **Status note (2026-12-11, Reloaded-original, clean side; maintainer
+> decision of 2026-12-11).** The broadcast of R35.1.12 step 2 now has a
+> per-node line of its own, in the form of this rule; the status note of
+> 2026-12-11 after R35.1.12 gives its text and its levels. For that one
+> request the warn line of R35.1.15 is written at debug, because the line
+> of the broadcast names the same node, code and message together with the
+> transaction. Every other request keeps the warn line of R35.1.15. No
+> existing sentence is changed.
 
 > **Closed divergence (2026-10-26).** The gaps described below are closed:
 > Reloaded now follows R35.1.8 -- R35.1.12 and R35.1.14 -- R35.1.15, with the
@@ -3029,3 +3087,13 @@ is decided together with this item.
   supplied and on this repository's code. They take no
   forbidden-class input, so chapter 01 R38 is not engaged and no gate pass is
   required. No cleared sentence was edited.
+- *Clean-side addition of 2026-12-11 (PR #N, forbidden corpus not
+  consulted):* the status notes of 2026-12-11 after R35.1.12 and after
+  R35.1.16 (the per-node line of a failed broadcast, the kind of a failed
+  broadcast, the second broadcast of the same bytes). They record the
+  maintainer's decision of 2026-12-11 and rest on public chain data of BNB
+  Smart Chain, on the answers of public nodes of that chain and on this
+  repository's code. The reference's behavior on these points was not
+  checked and nothing is bound against it. They take no forbidden-class
+  input, so chapter 01 R38 is not engaged and no gate pass is required. No
+  cleared sentence was edited.

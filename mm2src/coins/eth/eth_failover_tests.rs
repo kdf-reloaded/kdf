@@ -102,10 +102,12 @@ fn t35_31_when_both_reject_the_send_fails_with_the_last_rejection() {
         |call| rejection(call, "replacement transaction underpriced"),
     ]);
     let pending = block_on(pending_nonce_from_nodes(my_address(), &nodes, 0.01)).unwrap();
-    let err = block_on(broadcast_signed_tx(&pending.nodes, &[1, 2, 3])).unwrap_err();
+    let failed = block_on(broadcast_signed_tx(&pending.nodes, &[1, 2, 3])).unwrap_err();
+    let err = failed.text;
     assert!(err.contains("replacement transaction underpriced"), "{err}");
     assert!(err.ends_with("(node http://n3.test)"), "{err}");
     assert!(!err.contains("already known"), "{err}");
+    assert_eq!(failed.kind, crate::FailedBroadcastKind::NodeAlreadyHasIt);
 }
 
 #[test]
@@ -119,6 +121,411 @@ fn t35_31_the_broadcast_does_not_wait_for_a_node_that_never_answers() {
     assert!(started.elapsed().as_secs_f64() < DIRECT_BOUND_S / 2.);
     assert_eq!(s2.hosts_for("eth_sendRawTransaction").len(), 1, "asked, not skipped");
     assert_eq!(s3.hosts_for("eth_sendRawTransaction").len(), 1);
+}
+
+// ---- The failures of a signed-transaction broadcast: their kind and their log lines (R35.1.12 step 2) ----
+
+/// The per-request bound of the nodes of the tests below: short, so a node that never answers ends in a test's time.
+const SHORT_BOUND_S: f64 = 0.05;
+
+fn no_funds(call: &Call) -> Reply { rejection(call, "insufficient funds for gas * price + value") }
+
+fn underpriced(call: &Call) -> Reply { rejection(call, "replacement transaction underpriced") }
+
+fn already_known(call: &Call) -> Reply { rejection(call, "already known") }
+
+fn refused_connection(_: &Call) -> Reply { Reply::Fail("connection refused".to_owned()) }
+
+fn silent(_: &Call) -> Reply { Reply::Hang }
+
+/// The nodes one to three of a coin with the ticker `ticker`, as many as `send` has entries, each behind its own
+/// single-node provider with the bound [`SHORT_BOUND_S`]; `send` decides what each of them answers to a
+/// `eth_sendRawTransaction`.
+fn broadcast_nodes(ticker: &str, send: &[fn(&Call) -> Reply]) -> (Vec<Web3Instance>, Vec<StubSender>) {
+    let urls: Vec<String> = [NODE_1, NODE_2, NODE_3][..send.len()]
+        .iter()
+        .map(|url| (*url).to_owned())
+        .collect();
+    let mut instances = Vec::new();
+    let mut senders = Vec::new();
+    for (node, send) in crate::node_url::listed_nodes(ticker, urls).into_iter().zip(send) {
+        let send = *send;
+        let (transport, sender) = stub_transport_of_nodes(vec![node], SHORT_BOUND_S, vec![], move |call| {
+            assert_eq!(call.method, "eth_sendRawTransaction", "only the broadcast is served");
+            send(call)
+        });
+        instances.push(Web3Instance {
+            url: String::new(),
+            web3: provider_from_transport(transport),
+            is_parity: false,
+        });
+        senders.push(sender);
+    }
+    (instances, senders)
+}
+
+const RAW_TX: [u8; 3] = [1, 2, 3];
+
+/// The hash the lines of a broadcast of [`RAW_TX`] name.
+fn raw_tx_hash() -> String { format!("{:#x}", H256::from_slice(Keccak256::digest(&RAW_TX).as_slice())) }
+
+/// The lines captured so far that name the coin `ticker`.
+fn lines_of(ticker: &str) -> Vec<String> {
+    let mark = format!("[{ticker}] ");
+    captured_log_lines().into_iter().filter(|l| l.contains(&mark)).collect()
+}
+
+#[test]
+fn a_failed_broadcast_names_how_the_asked_nodes_answered() {
+    use crate::FailedBroadcastKind::{EveryNodeRefused, NodeAlreadyHasIt, NotEveryNodeAnswered};
+
+    let cases: [(&[fn(&Call) -> Reply], crate::FailedBroadcastKind); 7] = [
+        // Every asked node answered an error of its own.
+        (&[no_funds, underpriced], EveryNodeRefused),
+        (&[no_funds], EveryNodeRefused),
+        // A node that gave no answer leaves it open whether it took the transaction.
+        (&[no_funds, refused_connection], NotEveryNodeAnswered),
+        (&[silent, no_funds], NotEveryNodeAnswered),
+        (&[refused_connection, silent, refused_connection], NotEveryNodeAnswered),
+        // A node that answers that it already has the transaction did not refuse it.
+        (&[no_funds, already_known], NodeAlreadyHasIt),
+        (&[already_known, refused_connection], NodeAlreadyHasIt),
+    ];
+    for (case, (send, kind)) in cases.into_iter().enumerate() {
+        let (nodes, senders) = broadcast_nodes("TBCASTKIND", send);
+        let failed = block_on(broadcast_signed_tx(&nodes, &RAW_TX)).unwrap_err();
+        assert_eq!(failed.kind, kind, "case {case}");
+        for sender in &senders {
+            assert_eq!(sender.hosts_for("eth_sendRawTransaction").len(), 1, "case {case}");
+        }
+    }
+
+    // No node to ask: no node refused.
+    let failed = block_on(broadcast_signed_tx(&[], &RAW_TX)).unwrap_err();
+    assert_eq!(failed.kind, NotEveryNodeAnswered);
+    assert!(failed.text.contains("No node to broadcast the transaction to"));
+}
+
+#[test]
+fn the_kind_of_a_failed_broadcast_is_decided_by_the_failures_of_its_nodes() {
+    use crate::eth::alloy_compat::transport::NotedFailure;
+    use crate::FailedBroadcastKind::{EveryNodeRefused, NodeAlreadyHasIt, NotEveryNodeAnswered};
+
+    let error = |message: &str| NotedFailure::JsonRpc {
+        code: -32000,
+        message: message.to_owned(),
+    };
+    let no_answer = NotedFailure::Other("no answer within 30 s".to_owned());
+    let kind = |failures: &[NotedFailure]| failed_broadcast_kind(failures.iter());
+
+    assert_eq!(kind(&[error("nonce too low")]), EveryNodeRefused);
+    assert_eq!(kind(&[error("nonce too low"), error("underpriced")]), EveryNodeRefused);
+    assert_eq!(kind(&[error("nonce too low"), no_answer.clone()]), NotEveryNodeAnswered);
+    assert_eq!(kind(&[no_answer.clone()]), NotEveryNodeAnswered);
+    assert_eq!(kind(&[]), NotEveryNodeAnswered);
+    assert_eq!(
+        kind(&[error("nonce too low"), error("ALREADY KNOWN")]),
+        NodeAlreadyHasIt
+    );
+    assert_eq!(kind(&[error("already known"), no_answer]), NodeAlreadyHasIt);
+    // The text of a failure that is not a JSON-RPC error is not read for a phrase.
+    assert_eq!(
+        kind(&[NotedFailure::Other("already known".to_owned())]),
+        NotEveryNodeAnswered
+    );
+}
+
+/// Each phrase of the set is matched on its own, in the message of a common client and whatever the letter case;
+/// a refusal is not matched, and "unknown transaction" is not matched by "known transaction".
+#[test]
+fn a_node_that_already_has_the_transaction_is_recognized_by_a_set_of_phrases() {
+    let has_it = [
+        ("already known", "already known"),
+        // A client that writes the phrase without a space.
+        ("alreadyknown", "AlreadyKnown"),
+        (
+            "known transaction",
+            "Known transaction: 5d1cb7c1b0e1d1a0b3b0e1cbe1f2c36b",
+        ),
+        (
+            "already imported",
+            "Transaction with the same hash was already imported.",
+        ),
+        ("already exists", "transaction already exists in the pool"),
+    ];
+    for (phrase, message) in has_it {
+        assert!(node_already_has_tx(message), "a message of the set is not matched");
+        assert!(
+            node_already_has_tx(&message.to_uppercase()),
+            "a message of the set in upper case is not matched"
+        );
+        assert!(
+            message.to_lowercase().contains(phrase),
+            "a message does not hold the phrase it stands for"
+        );
+        let other_phrases = has_it.iter().filter(|(other, _)| *other != phrase);
+        for (other, _) in other_phrases {
+            assert!(
+                !message.to_lowercase().contains(other),
+                "a message holds two phrases of the set, so it does not test one phrase alone"
+            );
+        }
+    }
+    assert_eq!(
+        has_it.len(),
+        NODE_ALREADY_HAS_TX_PHRASES.len(),
+        "the test does not cover the whole set"
+    );
+    for phrase in NODE_ALREADY_HAS_TX_PHRASES {
+        assert!(
+            has_it.iter().any(|(tested, _)| *tested == phrase),
+            "a phrase of the set has no message in the test"
+        );
+        assert_eq!(
+            phrase,
+            phrase.to_lowercase(),
+            "a phrase of the set is not in lower case"
+        );
+    }
+
+    let refusals = [
+        "nonce too low",
+        "replacement transaction underpriced",
+        "transaction underpriced",
+        "insufficient funds for gas * price + value",
+        "max fee per gas less than block base fee",
+        "exceeds block gas limit",
+        "unknown transaction",
+        "Unknown Transaction type",
+        "UnknownTransaction",
+        "",
+    ];
+    for message in refusals {
+        assert!(
+            !node_already_has_tx(message),
+            "a refusal is taken for a held transaction"
+        );
+    }
+}
+
+/// The line of a node that failed a broadcast: the R35.1.16 form with the transaction hash and the failure, and
+/// the note that another node took the transaction when one did.
+#[test]
+fn the_line_of_a_failed_broadcast_names_the_node_the_transaction_and_the_failure() {
+    use crate::eth::alloy_compat::transport::NotedFailure;
+
+    let hash = H256::from_slice(&[0xab; 32]);
+    let hash_text = format!("0x{}", "ab".repeat(32));
+    let named = |before: &str, after: &str| Some(format!("[TLINE] {before}http://n2.test (node 2 of 3){after}"));
+    let refusal = NotedFailure::JsonRpc {
+        code: -32000,
+        message: "nonce too low".to_owned(),
+    };
+    let no_answer = NotedFailure::Other("no answer within 30 s".to_owned());
+
+    assert_eq!(
+        broadcast_failure_log(hash, &refusal, false, named),
+        format!(
+            "[TLINE] Broadcast of transaction {hash_text} failed (error -32000: nonce too low) on node \
+             http://n2.test (node 2 of 3)"
+        )
+    );
+    assert_eq!(
+        broadcast_failure_log(hash, &no_answer, false, named),
+        format!(
+            "[TLINE] Broadcast of transaction {hash_text} failed (no answer within 30 s) on node http://n2.test \
+             (node 2 of 3)"
+        )
+    );
+    assert_eq!(
+        broadcast_failure_log(hash, &refusal, true, named),
+        format!(
+            "[TLINE] Broadcast of transaction {hash_text} failed (error -32000: nonce too low) on node \
+             http://n2.test (node 2 of 3); another node took the transaction"
+        )
+    );
+    // A node that cannot be named keeps both forms without the node part.
+    assert_eq!(
+        broadcast_failure_log(hash, &no_answer, false, |_, _| None),
+        format!("Broadcast of transaction {hash_text} failed (no answer within 30 s)")
+    );
+    assert_eq!(
+        broadcast_failure_log(hash, &no_answer, true, |_, _| None),
+        format!(
+            "Broadcast of transaction {hash_text} failed (no answer within 30 s); another node took the transaction"
+        )
+    );
+}
+
+/// Every node whose failure a failed broadcast saw gets one WARN line, and a node that answered a JSON-RPC error is
+/// not warned about a second time by the line of its transport.
+#[test]
+fn a_failed_broadcast_warns_once_about_every_node_that_failed() {
+    let capturing = install_log_capture();
+    let ticker = "TBCASTWARN";
+    let (nodes, _) = broadcast_nodes(ticker, &[no_funds, silent, refused_connection]);
+    let failed = block_on(broadcast_signed_tx(&nodes, &RAW_TX)).unwrap_err();
+    assert_eq!(failed.kind, crate::FailedBroadcastKind::NotEveryNodeAnswered);
+    if !capturing {
+        return;
+    }
+    let warned: Vec<String> = lines_of(ticker)
+        .into_iter()
+        .filter(|l| l.starts_with("WARN "))
+        .collect();
+    let line = |failure: &str, node: &str| {
+        format!(
+            "WARN [{ticker}] Broadcast of transaction {} failed ({failure}) on node {node}",
+            raw_tx_hash()
+        )
+    };
+    let expected = [
+        line(
+            "error -32000: insufficient funds for gas * price + value",
+            "http://n1.test (node 1 of 3)",
+        ),
+        line("no answer within 0.05 s", "http://n2.test (node 2 of 3)"),
+        line("connection refused", "http://n3.test (node 3 of 3)"),
+    ];
+    for expected in &expected {
+        assert_eq!(
+            warned.iter().filter(|l| *l == expected).count(),
+            1,
+            "the line of a failed node is not written exactly once"
+        );
+    }
+    assert_eq!(warned.len(), 3, "a WARN line beside the one line per failed node");
+}
+
+/// A node whose failure the broadcast saw before another node accepted gets its line too, and the line says that
+/// another node took the transaction.
+#[test]
+fn a_node_that_failed_before_another_accepted_is_warned_about_with_that_note() {
+    let capturing = install_log_capture();
+    let ticker = "TBCASTTOOK";
+    let accept_later: fn(&Call) -> Reply =
+        |call| Reply::BodyAfter(0.02, result_body(&call.request, &format!(r#""{TX_HASH}""#)));
+    let (nodes, _) = broadcast_nodes(ticker, &[underpriced, accept_later]);
+    block_on(broadcast_signed_tx(&nodes, &RAW_TX)).unwrap();
+    if !capturing {
+        return;
+    }
+    let warned: Vec<String> = lines_of(ticker)
+        .into_iter()
+        .filter(|l| l.starts_with("WARN "))
+        .collect();
+    let expected = format!(
+        "WARN [{ticker}] Broadcast of transaction {} failed (error -32000: replacement transaction underpriced) on \
+         node http://n1.test (node 1 of 2); another node took the transaction",
+        raw_tx_hash()
+    );
+    assert_eq!(warned, [expected]);
+}
+
+/// When another node took the transaction, a node that answered that it already has it has the transaction from a
+/// sibling: its line is written at DEBUG, and a node that answered another error keeps its WARN line. When no node
+/// took the transaction, the line of a node that answered that it already has it is a WARN line like the others.
+#[test]
+fn a_node_that_already_has_the_transaction_is_warned_about_only_when_no_node_took_it() {
+    let capturing = install_log_capture();
+    let of_the_broadcast = |ticker: &str, level: &str| {
+        let mark = format!("{level} [{ticker}] Broadcast of transaction {} failed (", raw_tx_hash());
+        let lines: Vec<String> = lines_of(ticker).into_iter().filter(|l| l.starts_with(&mark)).collect();
+        (mark, lines)
+    };
+
+    // Another node took the transaction.
+    let taken = "TBCASTSIBLING";
+    let accept_later: fn(&Call) -> Reply =
+        |call| Reply::BodyAfter(0.02, result_body(&call.request, &format!(r#""{TX_HASH}""#)));
+    let (nodes, _) = broadcast_nodes(taken, &[underpriced, already_known, accept_later]);
+    block_on(broadcast_signed_tx(&nodes, &RAW_TX)).unwrap();
+    // No node took the transaction.
+    let not_taken = "TBCASTNOSIBLING";
+    let (nodes, _) = broadcast_nodes(not_taken, &[no_funds, already_known]);
+    let failed = block_on(broadcast_signed_tx(&nodes, &RAW_TX)).unwrap_err();
+    assert_eq!(failed.kind, crate::FailedBroadcastKind::NodeAlreadyHasIt);
+    if !capturing {
+        return;
+    }
+
+    let (mark, warned) = of_the_broadcast(taken, "WARN");
+    let expected = format!(
+        "{mark}error -32000: replacement transaction underpriced) on node http://n1.test (node 1 of 3); another node \
+         took the transaction"
+    );
+    assert_eq!(warned, [expected]);
+    let (mark, quiet) = of_the_broadcast(taken, "DEBUG");
+    let expected = format!(
+        "{mark}error -32000: already known) on node http://n2.test (node 2 of 3); another node took the transaction"
+    );
+    assert_eq!(quiet, [expected]);
+
+    let (mark, mut warned) = of_the_broadcast(not_taken, "WARN");
+    warned.sort();
+    let line = |failure: &str, node: &str| format!("{mark}error -32000: {failure}) on node {node}");
+    let expected = [
+        line("already known", "http://n2.test (node 2 of 2)"),
+        line(
+            "insufficient funds for gas * price + value",
+            "http://n1.test (node 1 of 2)",
+        ),
+    ];
+    assert_eq!(warned, expected);
+    let (_, quiet) = of_the_broadcast(not_taken, "DEBUG");
+    assert_eq!(
+        quiet.len(),
+        0,
+        "a line of a broadcast that no node took is written at DEBUG"
+    );
+}
+
+/// A re-broadcast answers held, refused or open, asks every node, and writes the lines of its failed nodes at DEBUG.
+#[test]
+fn a_rebroadcast_answers_held_refused_or_open_and_logs_at_debug() {
+    use crate::PaymentRebroadcast::{Held, Open, Refused};
+
+    let capturing = install_log_capture();
+    let ticker = "TREBCAST";
+    let accept_later: fn(&Call) -> Reply =
+        |call| Reply::BodyAfter(0.02, result_body(&call.request, &format!(r#""{TX_HASH}""#)));
+    let cases: [(&[fn(&Call) -> Reply], crate::PaymentRebroadcast); 8] = [
+        (&[no_funds, accept_later], Held),
+        (&[refused_connection, accept], Held),
+        // A node that already has the transaction holds it, whatever the other nodes answer.
+        (&[no_funds, already_known], Held),
+        (&[already_known, silent], Held),
+        (&[no_funds, underpriced, no_funds], Refused),
+        (&[no_funds, refused_connection], Open),
+        (&[silent, no_funds], Open),
+        (&[refused_connection, refused_connection], Open),
+    ];
+    for (case, (send, answer)) in cases.into_iter().enumerate() {
+        let (nodes, senders) = broadcast_nodes(ticker, send);
+        assert_eq!(block_on(rebroadcast_signed_tx(&nodes, &RAW_TX)), answer, "case {case}");
+        if answer != Held {
+            for sender in &senders {
+                assert_eq!(sender.hosts_for("eth_sendRawTransaction").len(), 1, "case {case}");
+            }
+        }
+    }
+    assert_eq!(block_on(rebroadcast_signed_tx(&[], &RAW_TX)), Open, "no node to ask");
+    if !capturing {
+        return;
+    }
+    let lines = lines_of(ticker);
+    let of_the_broadcast = format!("[{ticker}] Broadcast of transaction {} failed (", raw_tx_hash());
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("DEBUG ") && l.contains(&of_the_broadcast)),
+        "the line of a node that failed a re-broadcast is not written at DEBUG"
+    );
+    let above_debug = lines
+        .iter()
+        .filter(|l| l.starts_with("WARN ") || l.starts_with("ERROR ") || l.starts_with("INFO "))
+        .count();
+    assert_eq!(above_debug, 0, "a re-broadcast writes a line above DEBUG");
 }
 
 /// T35.34: a node of the nonce gathering that fails is named with the coin's ticker and its position in the
@@ -351,6 +758,59 @@ fn t35_31_a_signed_swap_send_uses_the_highest_nonce_and_only_its_nodes() {
     );
     assert_eq!(senders[1].hosts_for("eth_sendRawTransaction").len(), 1);
     assert_eq!(senders[2].hosts_for("eth_sendRawTransaction").len(), 1);
+}
+
+/// The error of a signed send whose broadcast no asked node accepted keeps the signed transaction and the text of
+/// the last failure, and names how the asked nodes answered.
+#[test]
+fn a_signed_send_whose_broadcast_failed_keeps_the_transaction_and_names_the_kind() {
+    use crate::FailedBroadcastKind::{EveryNodeRefused, NotEveryNodeAnswered};
+
+    let cases: [(fn(&Call) -> Reply, crate::FailedBroadcastKind); 2] =
+        [(no_funds, EveryNodeRefused), (refused_connection, NotEveryNodeAnswered)];
+    for (node_three, kind) in cases {
+        // Node one is behind and is not sent the transaction; nodes two and three are asked.
+        let (instances, [s1, s2, s3]) = three_nodes([accept, underpriced, node_three]);
+        let (main, _main_sender) = stub_provider(&["http://main.test"], 10., |call| match call.method.as_str() {
+            "eth_gasPrice" => Reply::Body(result_body(&call.request, r#""0x3b9aca00""#)),
+            "eth_feeHistory" => Reply::Body(result_body(
+                &call.request,
+                concat!(
+                    r#"{"oldestBlock":"0x1","baseFeePerGas":["0x3b9aca00","0x3b9aca00"],"#,
+                    r#""gasUsedRatio":[0.5],"reward":[[]]}"#
+                ),
+            )),
+            other => panic!("the main provider must not serve `{other}` here"),
+        });
+        let (ctx, coin) = eth_coin_for_test_with_providers(
+            EthCoinType::Eth,
+            main,
+            instances,
+            None,
+            mm2_net_config::SUPPORTED_NETIDS[0],
+            18,
+        );
+        let err = block_on(sign_and_send_transaction_impl(
+            ctx,
+            coin.clone(),
+            1000000000000u64.into(),
+            Action::Call(coin.my_address),
+            vec![],
+            21000.into(),
+        ))
+        .unwrap_err();
+        let TransactionErr::BroadcastFailed { kind: named, .. } = &err else {
+            panic!("the send did not end with the error of a failed broadcast");
+        };
+        assert_eq!(*named, kind);
+        assert_eq!(err.failed_broadcast_kind(), Some(kind));
+        assert!(err.get_tx().is_some(), "the signed transaction is not kept");
+        assert!(s1.hosts_for("eth_sendRawTransaction").is_empty());
+        assert_eq!(s2.hosts_for("eth_sendRawTransaction").len(), 1);
+        assert_eq!(s3.hosts_for("eth_sendRawTransaction").len(), 1);
+    }
+    // An error that is not a failed broadcast names no kind.
+    assert_eq!(TransactionErr::Plain("no".to_owned()).failed_broadcast_kind(), None);
 }
 
 /// A coin whose failover provider is over nodes A and B (played by `handler`) and whose single-node instances

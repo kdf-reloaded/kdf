@@ -967,6 +967,36 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   [`swap-chain-reading-correctness`](docs/plans/swap-chain-reading-correctness.md) step 4 (PR #496); CRD ch.51,
   status note of 2026-11-22 after §51.6E R92.
 
+- **A maker starts no new payment later than 600 seconds after it validated the taker fee.** Besides the send
+  deadline both have (the swap start plus a third of the lock time, CRD ch.51 R17), a KDF Reloaded maker starts no
+  new maker payment once the taker's budget for the maker payment message has passed, counted from the time the
+  maker validated the taker fee; the swap ends with `MakerPaymentTransactionFailed`. A payment already on chain is
+  still adopted. This is a Reloaded addition; whether GLEEC KDF has a bound besides the deadline of R17 was not
+  checked. The taker has ended the swap by then, so no message a peer acts on changes and no switch exists. CRD
+  ch.51, status note of 2026-12-11 after R29, item 1.
+
+- **A swap payment of an EVM coin whose broadcast failed is broadcast again, and the wait after it has an end.**
+  When no asked node accepted the signed payment transaction of a legacy swap, KDF Reloaded keeps the transaction,
+  signs no new one and asks the chain whether the payment exists (CRD ch.51, status note of 2026-11-28 after R29).
+  While no node returns the transaction and its nonce is unused, it now sends the same signed bytes again to every
+  node of the coin, within a bound: for a maker 600 seconds after the validated taker fee and not past the send
+  deadline, for a taker its deadline for the taker payment. A send that every asked node answered with an error
+  counts as not sent. A maker's wait ends once no node holds the transaction after that bound; a taker's wait runs
+  to the refund deadline. Each node that failed the broadcast is named in a log line of its own. These are
+  Reloaded additions; GLEEC KDF's behavior after a failed payment broadcast was not checked, and its broadcast
+  rule is recorded in CRD ch.35 R35.1.12. The transaction a peer validates is the same signed payment, so no
+  switch exists. CRD ch.35, status note of 2026-12-11 after R35.1.12; ch.51, status note of 2026-12-11 after R29.
+
+- **An EVM node that refuses `eth_getLogs` for a single block is skipped for log reads, and the log window shrinks
+  only to a size a node answered.** KDF Reloaded makes the window of its event searches (`logs_block_range`)
+  smaller when a node refuses a range as too large, and only once the node answers the smaller range. A node
+  that refuses even one block, asked on its own by a swap's chain read, is not asked for logs on its own for ten
+  minutes at a time; the other nodes of the coin are asked instead. These are Reloaded additions. For the
+  payment-sent search and the one-shot spend and refund search GLEEC KDF takes a refused range as an error answer
+  without narrowing (CRD ch.39 R39.11.5A.5); how it handles a node that refuses every range was not checked. No
+  request changes its form and no peer sees it, so no switch exists. CRD ch.17, status note of 2026-12-11 after
+  R17.8.2.
+
 ### Removed / disabled in KDF Reloaded
 
 - iOS build target removed from the alpha release matrix.

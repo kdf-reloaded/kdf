@@ -474,6 +474,59 @@ shrinking would hide that.
   operator can therefore read it at the default log level.
 - Any other failure keeps `W` and is retried as before.
 
+> **Status note (2026-12-11, Reloaded-original, clean side; maintainer
+> decisions of 2026-12-11).** R17.8.2 was written for a window that fails on
+> every node. Since the agreed reads of chapter 51 §51.6G (R100) a node is
+> also asked for logs on its own. Some public nodes refuse `eth_getLogs`
+> outright, with code -32005 for every range, one block included. Such a
+> node, asked on its own, took `W` down to 1 for the whole coin session.
+> Where this note differs from R17.8.2, this note holds. No existing
+> sentence is changed.
+>
+> 1. *`W` shrinks only to a size that was answered.* A refusal of a
+>    window's size does not change `W`. The query asks again at once, from
+>    the same first block, with a smaller range: at most the block count the
+>    message names, when that is below the blocks the refused request
+>    covered; otherwise at most half of those blocks; never below one block.
+>    When such a request is answered, its block count becomes `W` if it is
+>    below the `W` in force, with the INFO line and the once-per-session
+>    WARN line of R17.8.2. The rest of the range is searched with it.
+> 2. *A refusal of a single block is an ordinary failure.* When a request
+>    that covers one block is refused, `W` stays as it is and the query
+>    fails. This holds on the failover path, which by then has asked every
+>    node of the list, and for a node asked on its own.
+> 3. *A node that refuses a single block is skipped for log reads.* This
+>    holds for the reads that ask one node on its own. The node is
+>    remembered for the coin session; a token shares the memory with its
+>    platform. For 600 s after the refusal a log read of that node fails
+>    without a request. The first read after that time asks the node for
+>    the first block of its range only. When the node answers, it is no
+>    longer skipped, and the read goes on with the rest of its range under
+>    `W`; no block is asked twice and none is left out. When it refuses,
+>    it is skipped for another 600 s from that refusal. One read at a time
+>    makes this try; a read that comes meanwhile fails as a skipped one
+>    does. When the try ends without an answer and without a refusal, the
+>    node stays skipped and the next read tries again. In an agreed read a
+>    node whose log read fails counts as a node without an answer, and the
+>    next candidate is asked. The failover path keeps no such memory: it
+>    moves on to the next node by itself.
+> 4. *Log lines.* In the form of [chapter 35](35-evm-v2-activation-rpcs.md)
+>    R35.1.16 (ticker of the node list, host, list position): one WARN line
+>    when a node is skipped for the first time in the coin session, with
+>    the node's answer; one INFO line each time a skipped node answers its
+>    try and serves logs again. A later skip of the same node is logged at
+>    DEBUG.
+> 5. *Kept as it was.* What counts as a refusal of the size (the code and
+>    the phrases of R17.8.2), the start value of `W` and its lower bound,
+>    R17.8.1, R17.8.3 and R17.8.3a are unchanged. A read of one node is
+>    still bounded in time as before; a node that answers its refusals
+>    slowly can use up that bound before the single block is reached, and
+>    is then not remembered.
+>
+> A log line is not peer-visible and no request to a node changes its form,
+> so no switch exists. Whether the reference handles such a node was not
+> checked. Detail: PR #N.
+
 **R17.8.3. The wait for a payment's spend.** While a node waits for one of its
 own V1 payments to be spent, it searches forward from a cursor.
 - The cursor starts at the block of the payment's receipt when that is known,
@@ -1136,3 +1189,12 @@ The chapter relies on one baseline-state claim:
   forbidden corpus, from this repository's own code. It takes no
   forbidden-class input, so chapter 01 R38 is not engaged and no gate pass is
   required.
+- *Clean-side addition (2026-12-11, PR #N) -- the status note of 2026-12-11
+  after R17.8.2.* Reloaded-original. It records the maintainer's decisions of
+  2026-12-11 on a node that refuses `eth_getLogs` for every range. Written by
+  a session that never read the forbidden corpus, from this repository's own
+  code and from the answers of public nodes of BNB Smart Chain to
+  `eth_getLogs` requests of several sizes. The reference's behavior on this
+  point was not checked. It takes no forbidden-class input, so chapter 01 R38
+  is not engaged and no gate pass is required. No cleared sentence was
+  edited.
