@@ -3087,7 +3087,7 @@ is decided together with this item.
   supplied and on this repository's code. They take no
   forbidden-class input, so chapter 01 R38 is not engaged and no gate pass is
   required. No cleared sentence was edited.
-- *Clean-side addition of 2026-12-11 (PR #N, forbidden corpus not
+- *Clean-side addition of 2026-12-11 (PR #594, forbidden corpus not
   consulted):* the status notes of 2026-12-11 after R35.1.12 and after
   R35.1.16 (the per-node line of a failed broadcast, the kind of a failed
   broadcast, the second broadcast of the same bytes). They record the

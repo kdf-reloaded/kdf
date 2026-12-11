@@ -709,7 +709,7 @@ has since closed.
 >    and R32 are unchanged, and no message between the two nodes changes.
 >
 > The reference's behavior on these points was not checked, so nothing
-> here is bound against it. Detail: PR #N.
+> here is bound against it. Detail: PR #594.
 
 **R30.** *Await spend.* `STAGE-AWAIT-TAKER-PAYMENT-SPEND` MUST
 repeatedly broadcast the taker payment message on a fifteen-second
@@ -6569,7 +6569,7 @@ reference rows alike.
   end of §51.6L. Reloaded-original; it records how R128 to R139 were made
   and how T52 to T62 are covered. It edits no sentence of §51.6L and takes
   no reference input besides the cleared text of that section.
-- *Clean-side addition of 2026-12-11 (PR #N):* the status note of
+- *Clean-side addition of 2026-12-11 (PR #594):* the status note of
   2026-12-11 after R29 (a second bound for a new maker payment, the
   broadcast of the kept transaction after a failed send, a send that every
   asked node refused, the end of the maker's wait, the warnings and texts)

@@ -19,7 +19,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   with the default lock time), for example after a restart. Such a payment stayed locked until the maker's refund.
   The maker now starts no new payment later than 600 seconds after it validated the taker fee. The swap then ends
   with `MakerPaymentTransactionFailed` and locks no funds. A payment that is already on chain is still found and
-  adopted, and the older deadline still applies as well. This holds for every maker coin. Detail: PR #N; CRD
+  adopted, and the older deadline still applies as well. This holds for every maker coin. Detail: PR #594; CRD
   ch.51, status note of 2026-12-11 after R29.
 
 ### Fixed
@@ -45,7 +45,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     answered: every asked node refused the transaction, not every asked node answered, or a node answered that it
     already has the transaction.
 
-  No message between the two nodes changes. Detail: PR #N; CRD ch.35 R35.1.12 and ch.51 R29, status notes of
+  No message between the two nodes changes. Detail: PR #594; CRD ch.35 R35.1.12 and ch.51 R29, status notes of
   2026-12-11.
 
 #### EVM coins and ERC20 tokens
@@ -64,7 +64,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - The log has one warning when a node is skipped for the first time, with the coin, the node and its answer,
     and one line at the information level each time such a node serves logs again.
 
-  Other requests to that node are not affected. Detail: PR #N; CRD ch.17 R17.8.2, status note of 2026-12-11.
+  Other requests to that node are not affected. Detail: PR #594; CRD ch.17 R17.8.2, status note of 2026-12-11.
 
 ## [0.5.2-beta.1] — 2026-12-11
 

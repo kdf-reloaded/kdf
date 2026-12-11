@@ -525,7 +525,7 @@ shrinking would hide that.
 >
 > A log line is not peer-visible and no request to a node changes its form,
 > so no switch exists. Whether the reference handles such a node was not
-> checked. Detail: PR #N.
+> checked. Detail: PR #594.
 
 **R17.8.3. The wait for a payment's spend.** While a node waits for one of its
 own V1 payments to be spent, it searches forward from a cursor.
@@ -1189,7 +1189,7 @@ The chapter relies on one baseline-state claim:
   forbidden corpus, from this repository's own code. It takes no
   forbidden-class input, so chapter 01 R38 is not engaged and no gate pass is
   required.
-- *Clean-side addition (2026-12-11, PR #N) -- the status note of 2026-12-11
+- *Clean-side addition (2026-12-11, PR #594) -- the status note of 2026-12-11
   after R17.8.2.* Reloaded-original. It records the maintainer's decisions of
   2026-12-11 on a node that refuses `eth_getLogs` for every range. Written by
   a session that never read the forbidden corpus, from this repository's own
