@@ -9,6 +9,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 <!-- How to add an entry: put it under the matching ### group and #### area (add the area heading if it is missing), as a bold one-sentence summary in plain words, then the detail, ending with "Detail: PR #N; CRD ch.X RY". A change that an older version can no longer read or undo, or that needs a step from the user before or after upgrading, also gets an emphasized plain-words item under "### Breaking changes and upgrade notes" at the top of the section. -->
 <!-- The same PR updates every affected document: the CRD chapter, the plan body and its "Plans touched" row, RELOADED_VS_GLEEC.md, docs/GLEEC_COMPATIBILITY.md and "Known limitations" below; a plan's Status line is left to the maintainer. -->
 
+## [0.5.2-beta.1] — 2026-12-11
+
 ### Breaking changes and upgrade notes
 
 - **The answers about a node's own swaps carry a legacy swap record redacted, and such a copy cannot be imported.**
@@ -24,6 +26,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   nodes. A swap that is already running keeps the lock time it started with. Pairs without `BTC-segwit` are not
   affected. With a coin configuration of your own, the same holds for any coin whose `orderbook_ticker` is `BTC`,
   `BCH`, `BTG` or `SBTC` while its own name is not.
+
+### Security
+
+- **The JSON library is updated.** `serde_json` moves from 1.0.149 to 1.0.157, which fixes RUSTSEC-2026-0649,
+  RUSTSEC-2026-0650 and RUSTSEC-2026-0659. Under RUSTSEC-2026-0650, crafted JSON input can overflow the stack
+  and end the process. No other dependency changes its version. Detail: PR #592.
 
 ### Added
 
@@ -6016,7 +6024,8 @@ Tag `v0.2.0-beta.1` (2026-08-05) was cut on `staging` from the development line 
 2026-11-08; until then its entries were listed under 0.3.0-alpha.1. The correction of its KMD fee
 entry is in the 0.3.0-alpha.1 section (the entry marked "Superseded (issue #11)").
 
-[Unreleased]: https://github.com/kdf-reloaded/kdf/compare/v0.5.1-beta.1...HEAD
+[Unreleased]: https://github.com/kdf-reloaded/kdf/compare/v0.5.2-beta.1...HEAD
+[0.5.2-beta.1]: https://github.com/kdf-reloaded/kdf/compare/v0.5.1-beta.1...v0.5.2-beta.1
 [0.5.1-beta.1]: https://github.com/kdf-reloaded/kdf/compare/v0.5.0-beta.2...v0.5.1-beta.1
 [0.5.0-beta.2]: https://github.com/kdf-reloaded/kdf/compare/v0.5.0-beta.1...v0.5.0-beta.2
 [0.5.0-beta.1]: https://github.com/kdf-reloaded/kdf/compare/v0.4.2-beta.1...v0.5.0-beta.1
