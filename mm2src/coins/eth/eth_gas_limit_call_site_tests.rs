@@ -1472,3 +1472,53 @@ mod t15_taker_fee_quote_at_limit {
         assert!(!token.taker_fee_quote_at_limit);
     }
 }
+
+/// CRD ch.51 §51.12 T59 items 1, 2, 4 and 5, EVM: the first claim uses the claim limit of the `gas_limit` block;
+/// resend attempts 1, 2 and 3 use 1.5, 2 and 3 times it, rounded up, through the same send and so at the price the
+/// coin's rule gives; a configured block sets the normal limit. T61 item 7: an EVM claim is not broadcast again.
+#[test]
+fn t59_a_resend_raises_the_claim_gas_limit_by_step() {
+    use crate::{ClaimGasStep, LegacyClaimant, SwapOps};
+    use rpc::v1::types::Bytes as BytesJson;
+    capture_sent_gas();
+    mock_payment_sent();
+    let swap = Address::from_str("7Bc1bBDD6A0a722fC9bffC49c921B685ECB84b94").unwrap();
+    let steps = [ClaimGasStep::OneAndAHalf, ClaimGasStep::Double, ClaimGasStep::Triple];
+    let eth = eth_coin(json!({}));
+    run(eth.spend_hash_time_locked_payment(payment_tx(&eth), swap, &[5; 32]));
+    for step in steps {
+        run(eth.spend_hash_time_locked_payment_at_gas_step(payment_tx(&eth), swap, &[5; 32], Some(step)));
+    }
+    assert_eq!(sent_gas(), vec![65_000, 97_500, 130_000, 195_000]);
+    assert_eq!(eth.legacy_claim_gas_limit(ClaimGasStep::CAP), Some(195_000));
+    assert!(!eth.claim_is_utxo_transaction());
+
+    capture_sent_gas();
+    let token = token_coin(json!({"gas_limit": {"erc20_receiver_spend": 100_001}}), json!({}));
+    run(token.spend_hash_time_locked_payment(payment_tx(&token), swap, &[5; 32]));
+    for step in steps {
+        run(token.spend_hash_time_locked_payment_at_gas_step(payment_tx(&token), swap, &[5; 32], Some(step)));
+    }
+    assert_eq!(sent_gas(), vec![100_001, 150_002, 200_002, 300_003]);
+    assert_eq!(steps.map(|step| token.legacy_claim_gas_limit(step)), [
+        Some(150_002),
+        Some(200_002),
+        Some(300_003)
+    ]);
+
+    // The trait method the engine calls builds the same claim from the payment's bytes.
+    capture_sent_gas();
+    let payment = rlp::encode(&payment_tx(&eth)).to_vec();
+    let fut = eth.send_legacy_claim_at_gas_step(
+        LegacyClaimant::Taker,
+        &payment,
+        0,
+        &[],
+        &[5; 32],
+        &[1; 32],
+        &Some(BytesJson::from(swap.as_bytes())),
+        ClaimGasStep::Double,
+    );
+    let _ = block_on(fut.compat());
+    assert_eq!(sent_gas(), vec![130_000]);
+}

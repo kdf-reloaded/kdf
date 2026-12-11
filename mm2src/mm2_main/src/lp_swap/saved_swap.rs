@@ -1,13 +1,13 @@
 use crate::mm2::lp_swap::maker_swap::{MakerSavedSwap, MakerSwap, MakerSwapEvent};
 use crate::mm2::lp_swap::taker_swap::{TakerSavedSwap, TakerSwap, TakerSwapEvent};
-use crate::mm2::lp_swap::{MySwapInfo, RecoveredSwap};
+use crate::mm2::lp_swap::{MySwapInfo, RecoveredSwap, RecoveryStages, RECOVER_FUNDS_TOTAL_BOUND};
 use async_trait::async_trait;
 use coins::lp_coinfind;
 use coins::swap_evidence::strip_node_names;
 use derive_more::Display;
 use mm2_core::mm_ctx::MmArc;
 use mm2_err_handle::prelude::*;
-use rpc::v1::types::{H256 as H256Json, H264 as H264Json};
+use std::sync::Arc;
 use uuid::Uuid;
 
 pub type SavedSwapResult<T> = Result<T, MmError<SavedSwapError>>;
@@ -86,6 +86,17 @@ impl SavedSwap {
     }
 
     pub async fn recover_funds(self, ctx: MmArc) -> Result<RecoveredSwap, String> {
+        self.recover_funds_traced(ctx, Arc::new(RecoveryStages::default()))
+            .await
+    }
+
+    /// [`SavedSwap::recover_funds`] with the stage tracker given, which holds afterwards what the recovery record
+    /// needs (CRD ch.51 R101). Nothing here writes the saved swap (R76, R102 item 1).
+    pub(crate) async fn recover_funds_traced(
+        self,
+        ctx: MmArc,
+        stages: Arc<RecoveryStages>,
+    ) -> Result<RecoveredSwap, String> {
         let maker_ticker = try_s!(self.maker_coin_ticker());
         let maker_coin = match lp_coinfind(&ctx, &maker_ticker).await {
             Ok(Some(c)) => c,
@@ -99,14 +110,23 @@ impl SavedSwap {
             Ok(None) => return ERR!("Coin {} is not activated", taker_ticker),
             Err(e) => return ERR!("Error {} on {} coin find attempt", e, taker_ticker),
         };
+        // CRD ch.51 R117 item 2: a record that cannot be read, or a recorded transaction on a coin that is not
+        // covered, refuses the repeated recovery before its first stage.
+        if let Some(refusal) = stages.use_recorded_tx_refusal(&[&maker_coin, &taker_coin]) {
+            return ERR!("{}", refusal);
+        }
         match self {
             SavedSwap::Maker(saved) => {
                 let (maker_swap, _) = try_s!(MakerSwap::load_from_saved(ctx, maker_coin, taker_coin, saved));
-                Ok(try_s!(maker_swap.recover_funds().await))
+                Ok(try_s!(
+                    maker_swap.recover_funds_traced(RECOVER_FUNDS_TOTAL_BOUND, stages).await
+                ))
             },
             SavedSwap::Taker(saved) => {
                 let (taker_swap, _) = try_s!(TakerSwap::load_from_saved(ctx, maker_coin, taker_coin, saved));
-                Ok(try_s!(taker_swap.recover_funds().await))
+                Ok(try_s!(
+                    taker_swap.recover_funds_traced(RECOVER_FUNDS_TOTAL_BOUND, stages).await
+                ))
             },
         }
     }
@@ -118,7 +138,28 @@ impl SavedSwap {
         }
     }
 
-    /// Redacts the record for the terminal swap-status report (CRD ch.51 R48, R50, R50A item 3).
+    /// Loads the node's own record of the swap and redacts the loaded copy with [`SavedSwap::hide_secrets`] before
+    /// it is returned. The stored record is not changed. The set of redacted fields is that of CRD ch.51 R50A
+    /// item 3.
+    ///
+    /// Every RPC answer that returns a legacy swap record loads it through this function (CRD ch.51 §51.6I (status
+    /// note of 2026-12-07)): `my_swap_status`, `my_recent_swaps` and `active_swaps` with `include_status`, in the
+    /// legacy form and in the versioned form. The terminal report loads its copy here too and then also strips the
+    /// node names.
+    ///
+    /// The result and the errors are those of [`SavedSwapIo::load_my_swap_from_db`]: `Ok(None)` when the node has
+    /// no record of the swap.
+    pub(super) async fn load_my_swap_secrets_hidden(ctx: &MmArc, uuid: Uuid) -> SavedSwapResult<Option<SavedSwap>> {
+        let mut loaded = SavedSwap::load_my_swap_from_db(ctx, uuid).await?;
+        if let Some(swap) = loaded.as_mut() {
+            swap.hide_secrets();
+        }
+        Ok(loaded)
+    }
+
+    /// Redacts the record for its two uses: the terminal swap-status report (CRD ch.51 R48, R50, R50A item 3) and
+    /// the RPC answers that return a legacy swap record (CRD ch.51 §51.6I (status note of 2026-12-07); see
+    /// [`SavedSwap::load_my_swap_secrets_hidden`]).
     ///
     /// Exactly the fields of the start event named below are altered; no other event and no other
     /// start-event field is touched:
@@ -128,37 +169,53 @@ impl SavedSwap {
     ///   is a privacy coin), the node's own persistent public key is zeroed, and in every case the ephemeral key
     ///   and the two per-swap HTLC private keys are emptied.
     ///
+    /// The fields are named in one place per role, `MakerSwapData::hide_secrets` and
+    /// `TakerSwapData::hide_secrets`, which the swap-status stream applies as well to the copy of a start event
+    /// that it sends.
+    ///
     /// The record is modified in place: callers must pass a copy, never the node's own stored record.
     pub fn hide_secrets(&mut self) {
         match self {
             SavedSwap::Maker(swap) => {
                 if let Some(ref mut event) = swap.events.first_mut() {
                     if let MakerSwapEvent::Started(ref mut data) = event.event {
-                        data.secret = H256Json::default();
-                        data.taker = H256Json::default();
-                        if data.p2p_privkey.is_some() {
-                            data.my_persistent_pub = H264Json::default();
-                        }
-                        data.maker_coin_htlc_privkey = None;
-                        data.taker_coin_htlc_privkey = None;
-                        data.p2p_privkey = None;
+                        data.hide_secrets();
                     }
                 }
             },
             SavedSwap::Taker(swap) => {
                 if let Some(ref mut event) = swap.events.first_mut() {
                     if let TakerSwapEvent::Started(ref mut data) = event.event {
-                        data.maker = H256Json::default();
-                        if data.p2p_privkey.is_some() {
-                            data.my_persistent_pub = H264Json::default();
-                        }
-                        data.maker_coin_htlc_privkey = None;
-                        data.taker_coin_htlc_privkey = None;
-                        data.p2p_privkey = None;
+                        data.hide_secrets();
                     }
                 }
             },
         };
+    }
+
+    /// Whether the record is a redacted copy, as [`SavedSwap::hide_secrets`] leaves it and as the RPC answers carry
+    /// it (CRD ch.51 §51.6I (status note of 2026-12-07)). `import_swaps` does not store such a record: only a
+    /// complete swap record can be imported.
+    ///
+    /// The rule: the first event is the start event, and the public key of the other side in it (`taker` in a
+    /// maker record, `maker` in a taker record) is all-zero. A record that a swap wrote holds there the key that
+    /// signed the other side's order-matching message, which is never all-zero, and a record made by
+    /// `recreate_swap_data` holds there the persistent public key of the record it was made from. The rule does not
+    /// read the maker's secret (a recreated maker record holds an all-zero secret) and not the three optional key
+    /// fields (many complete records hold none of them).
+    ///
+    /// A record without events, or whose first event is not the start event, is not a redacted copy by this rule.
+    pub fn is_redacted_copy(&self) -> bool {
+        match self {
+            SavedSwap::Maker(swap) => match swap.events.first().map(|saved| &saved.event) {
+                Some(MakerSwapEvent::Started(data)) => data.is_redacted(),
+                _ => false,
+            },
+            SavedSwap::Taker(swap) => match swap.events.first().map(|saved| &saved.event) {
+                Some(TakerSwapEvent::Started(data)) => data.is_redacted(),
+                _ => false,
+            },
+        }
     }
 
     /// Replaces every node name in the error text of every event of the record (see

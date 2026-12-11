@@ -335,6 +335,62 @@ fn import_swaps_answers_a_record_that_cannot_be_stored_in_skipped() {
     );
 }
 
+/// A record that is a redacted copy (the record as the RPC answers carry it) is not imported, on both surfaces: it is
+/// an entry of `skipped` with one fixed text, inside a success, and the other record of the call is imported (CRD
+/// ch.51 §51.6I (status note of 2026-12-07)). The requests run through the whole server path.
+#[test]
+fn import_swaps_skips_a_redacted_copy_on_both_surfaces() {
+    let node = SwapNode::new();
+    let ctx = &node.ctx;
+    let text = "the record is a redacted copy; only a complete swap record can be imported";
+    let redacted_json = |uuid: Uuid, role: Role| {
+        let mut swap = record(uuid, role, "RIN", "KMD", Outcome::Success, false);
+        swap.hide_secrets();
+        json::to_value(swap).unwrap()
+    };
+    let (legacy_complete, legacy_copy) = (Uuid::new_v4(), Uuid::new_v4());
+    let (versioned_complete, versioned_copy) = (Uuid::new_v4(), Uuid::new_v4());
+
+    let mut skipped = json::Map::new();
+    skipped.insert(legacy_copy.to_string(), json!(text));
+    same(
+        &legacy_success(
+            ctx,
+            "import_swaps",
+            json!({ "swaps": [record_json(legacy_complete, Role::Maker), redacted_json(legacy_copy, Role::Maker)] }),
+        ),
+        &json::to_string(&json!({ "result": { "imported": [legacy_complete], "skipped": skipped } })).unwrap(),
+        "the legacy body",
+    );
+
+    let result = versioned_result(
+        versioned(
+            ctx,
+            "import_swaps",
+            Some(json!({
+                "swaps": [redacted_json(versioned_copy, Role::Taker), record_json(versioned_complete, Role::Taker)]
+            })),
+            215,
+        ),
+        215,
+    );
+    let mut skipped = json::Map::new();
+    skipped.insert(versioned_copy.to_string(), json!(text));
+    same(
+        &result,
+        &json!({ "imported": [versioned_complete], "skipped": skipped }),
+        "the versioned result",
+    );
+
+    // Only the two complete records are in the swap index.
+    let listed: Json = json::from_str(&legacy_success(ctx, "all_swaps_uuids_by_filter", json!({}))).unwrap();
+    same(
+        &sorted_uuids(&listed["result"]),
+        &sorted(&[legacy_complete, versioned_complete]),
+        "the listing after the two imports",
+    );
+}
+
 /// A request without a list of swaps is refused: the legacy handler reads the `swaps` member of the body with the
 /// text of the decoder, the versioned dispatcher answers `InvalidRequest` (string, 400) before the core runs.
 #[test]
@@ -561,4 +617,64 @@ fn legacy_shaped_body_with_an_mmrpc_key_answers_invalid_request_for_both_methods
         assert!(body["error_data"].is_string(), "{method}: error_data kind");
         assert_eq!(body["id"], 3, "{method}: id");
     }
+}
+
+// ----- `my_swap_recovery_status` -----
+
+/// CRD ch.51 R105, T46: the method on both surfaces, under the one name it has. A saved legacy swap gives the result
+/// with every member; a uuid without a saved swap is the typed refusal `NoSwapWithUuid` (HTTP 400) on the versioned
+/// surface and, on the legacy surface, the text that `recover_funds_of_swap` answers for it.
+#[test]
+fn my_swap_recovery_status_answers_on_both_surfaces() {
+    use crate::mm2::lp_swap::{SavedSwapIo, SWAP_RECOVERY_STATUS_METHOD};
+    // The method's name, as the maintainer chose it; both surfaces route it through this one constant.
+    assert_eq!(SWAP_RECOVERY_STATUS_METHOD, "my_swap_recovery_status");
+    let node = SwapNode::new();
+    let ctx = &node.ctx;
+    let uuid = Uuid::new_v4();
+    block_on(record(uuid, Role::Maker, "RIN", "KMD", Outcome::Success, false).save_to_db(ctx)).unwrap();
+
+    let result = versioned_result(
+        versioned(ctx, SWAP_RECOVERY_STATUS_METHOD, Some(json!({ "uuid": uuid })), 3),
+        3,
+    );
+    let mut members: Vec<&str> = result
+        .as_object()
+        .expect("an object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    members.sort();
+    assert_eq!(members, vec![
+        "attempts",
+        "finished",
+        "recorded_by_swap",
+        "recoverable",
+        "recovery_running",
+        "refund_not_before",
+        "role",
+        "uuid",
+        "version"
+    ]);
+    assert_eq!(result["uuid"], json!(uuid));
+    assert_eq!(result["attempts"], json!([]));
+
+    let unknown = Uuid::new_v4();
+    let answer = versioned(ctx, SWAP_RECOVERY_STATUS_METHOD, Some(json!({ "uuid": unknown })), 4);
+    assert_typed_refusal(&answer, 400, "NoSwapWithUuid", Some("string"), 4);
+
+    let text = legacy_refusal(
+        ctx,
+        SWAP_RECOVERY_STATUS_METHOD,
+        json!({ "params": { "uuid": unknown } }),
+        "recovery_status",
+    );
+    assert_eq!(text, "swap data is not found");
+    let recover_text = legacy_refusal(
+        ctx,
+        "recover_funds_of_swap",
+        json!({ "params": { "uuid": unknown } }),
+        "swap_rpc",
+    );
+    assert_eq!(recover_text, text);
 }

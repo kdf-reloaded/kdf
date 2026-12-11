@@ -42,6 +42,10 @@ frontend authors, desktop and mobile wallet maintainers), then decide:
 4. **How the user still learns about the problem.**
    - The swap is marked failed at the deadline as today, and a later automatic
      recovery appends a recovery record.
+     (Since 0.5.2 the node keeps a record of the manual recovery attempts
+     of a swap, apart from the saved swap, and `my_swap_recovery_status` reads
+     it: CRD ch.51 §51.6H. An automatic recovery could write to the same
+     record.)
    - A separate "recovering" state instead of failed.
    - What the GUI, the events and the swap statistics show in each case, and
      what wallets built against the reference expect.

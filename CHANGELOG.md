@@ -31,6 +31,184 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     passive is removed only by the forced call.
   - Detail: PR #571; CRD ch.43 §43.1E and §43.1F (R43.1E.5, R43.1F.2, R43.1F.4).
 
+## [0.5.2-beta.1] — 2026-12-11
+
+### Breaking changes and upgrade notes
+
+- **The answers about a node's own swaps carry a legacy swap record redacted, and such a copy cannot be imported.**
+  `my_swap_status`, `my_recent_swaps` and `active_swaps` with `include_status` answer the record with the fields
+  blanked that the swap report blanks, and so does the start event on the swap-status event stream (see *Changed*
+  below). A program that read one of those fields from these answers no longer gets it. A record copied from these
+  answers is not a complete swap record, and `import_swaps` now skips it. To move or back up a swap, keep the
+  record the node stores (on a native build the file `SWAPS/MY/<uuid>.json` in the node's database directory).
+- **A swap on a pair with `BTC-segwit` between two KDF Reloaded nodes needs this version on both sides.** This
+  version works out a longer lock time for such a pair than earlier KDF Reloaded versions did (see *Fixed* below),
+  and each side checks the other side's lock time for exact equality. A swap between this version and an earlier
+  one on such a pair ends in `NegotiateFailed` before any payment is made, so no funds are involved; upgrade both
+  nodes. A swap that is already running keeps the lock time it started with. Pairs without `BTC-segwit` are not
+  affected. With a coin configuration of your own, the same holds for any coin whose `orderbook_ticker` is `BTC`,
+  `BCH`, `BTG` or `SBTC` while its own name is not.
+
+### Security
+
+- **The JSON library is updated.** `serde_json` moves from 1.0.149 to 1.0.157, which fixes RUSTSEC-2026-0649,
+  RUSTSEC-2026-0650 and RUSTSEC-2026-0659. Under RUSTSEC-2026-0650, crafted JSON input can overflow the stack
+  and end the process. No other dependency changes its version. Detail: PR #592.
+
+### Added
+
+#### Swaps
+
+- **A recovery of a swap is recorded, and a new method shows the record.** Each call of `recover_funds_of_swap`
+  now leaves an entry in a record that the node keeps for the swap: when the call ran, the stage it ended in,
+  whether a transaction was sent, the action, the coin and the transaction when there is one, and the error text.
+  The member `broadcast` is `none` when nothing was built or sent, `accepted` when a node took the transaction,
+  and `unknown` when a send ended with an error or ran into the time limit of the call, so that the transaction
+  may still have reached the network. The record survives a restart. The new method `my_swap_recovery_status` takes
+  the `uuid` of a swap and answers from the saved swap and that record: whether the swap has ended, the
+  `recoverable` flag, for a legacy swap the earliest time at which `recover_funds_of_swap` does not refuse a
+  refund by the clock (`refund_not_before`; the swap's own run can refund earlier, when the coin allows it), the
+  claim or refund that the swap itself recorded, whether a recovery is running now, and the recorded attempts.
+  It asks no server, sends nothing and works before any coin is activated. A program that lost the answer of a
+  recovery call, or was restarted, can read what happened before it calls the recovery again. The record is one
+  file per swap in `SWAPS/RECOVERY/` of the database directory; the saved swap is not changed, and nothing is
+  sent to other nodes. Equal refusals in a row are kept as one entry with a counter, and a record holds at most
+  50 entries. Detail: PR #583; CRD ch.51 §51.6H.
+- **The recovery status can look at the chain and tell what a recovery would do, without sending anything.**
+  `my_swap_recovery_status` takes the optional member `include_recovery_preview`. With
+  `"include_recovery_preview": true`, for a legacy swap, the node runs the recovery up to the point where it
+  would build and send a claim or a refund, and stops there. The answer gains the member `recovery_preview`:
+  `{"outcome": "would_send", "action": ..., "coin": ...}`, or `{"outcome": "would_refuse", "error": ...}` with
+  the error text that `recover_funds_of_swap` would answer at that moment (too early to refund, a coin that is
+  not activated, a payment already spent, and so on). Nothing is built, sent or written to the record. The
+  preview needs both coins activated, as a recovery does, and while it runs a recovery call for the same swap
+  is answered as a second recovery is. Without the member the method works as before and asks no server. For a
+  swap of version two the preview is not available and the request is answered with an error.
+  Detail: PR #585; CRD ch.51 R116.
+- **A recovery records its transaction before the broadcast, and tells a refusal from an outcome that is not
+  known.** On UTXO coins that use the common swap path (standard UTXO coins, Qtum, BCH) and on shielded coins in a
+  native build, a recovery of a legacy swap now writes its entry with the built transaction and
+  `"broadcast": "sending"` before it asks a server to broadcast, so a node that stops in that moment leaves the
+  transaction in the record. When the attempt ends, the entry reads `accepted`, `unknown`, or the new value
+  `refused`: the server answered that it does not take the transaction, and `error` holds its text. `refused` is
+  given only where the answer itself shows a refusal: the answer of a light-wallet server, or an Electrum error
+  answer with code 1. A failed broadcast through a coin daemon's own RPC is always `unknown`. `refused` does not
+  say that the transaction is not on the chain: a server also refuses a transaction it already has. When the fee
+  retry builds a second transaction in the same attempt, the first one is kept in the list `refused_before` of
+  the entry. An entry that still reads `sending` while no recovery runs was left by a node that stopped; read it
+  as `unknown`. On other coin families a recovery is recorded as before. Detail: PR #585; CRD ch.51 R114, R115.
+- **A repeated recovery can answer the transaction that is already recorded, instead of building another one.**
+  `recover_funds_of_swap` takes the optional member `use_recorded_tx` in `params`. With
+  `"use_recorded_tx": true`, for a legacy swap on the coins named in the item above: where the recovery finds
+  its payment already claimed or refunded by a transaction that is in the swap's recovery record, the call
+  answers that transaction in the shape of a successful recovery, where it otherwise answers an error text; and
+  where the recovery would build and send a claim or a refund while the record holds one for the same action
+  and coin, the node broadcasts the recorded bytes again and builds nothing. It answers the recorded
+  transaction when the server takes it, or, on a light-wallet server, when the server refuses it and has it
+  already. When the server refuses it otherwise, the recovery goes on and builds a new transaction, as without
+  the member. When the outcome of the second broadcast is not known, the call answers an error and builds
+  nothing; a later call looks at the chain again. The new values of `broadcast` for these cases are `found` and
+  `refused`. A server that does not show a transaction before it is mined can refuse the second broadcast as
+  already known, and the recovery then builds a second transaction for the same payment; only one of the two
+  can be mined, and both pay the same owner. The call is refused, with a text that says to call again without
+  the member, when the record holds a transaction on another coin family, when the record cannot be read, and
+  for a swap of version two. Without the member the call works as before. Detail: PR #585; CRD ch.51 R117.
+- **A claim or a refund that the swap itself could not send is in the recovery record.** When the run of a
+  legacy swap ends a claim or a refund step as failed and the transaction had been built, the node adds an entry
+  with `"origin": "swap"`, `"broadcast": "unknown"`, the action, the coin, the transaction and the error text
+  of the step. Every entry now has the member `origin`: `recovery` for an entry of a `recover_funds_of_swap`
+  call, `swap` for an entry of the swap's own run. The saved swap and its events are unchanged.
+  Detail: PR #585; CRD ch.51 R118.
+
+### Changed
+
+#### Swaps
+
+- **Only one recovery of a swap runs at a time.** A second `recover_funds_of_swap` call for the same swap while
+  one is still running is answered at once with "A recovery of this swap is already running; wait for its
+  answer". This was already so for swaps of version two; it now holds for legacy swaps as well, where a second
+  call used to run beside the first. A program that sends the call twice in parallel needs to wait for the first
+  answer, or ask `my_swap_recovery_status`. Detail: PR #583; CRD ch.51 R104.
+- **`my_swap_status`, `my_recent_swaps` and `active_swaps` answer a legacy swap record redacted.** The start event
+  of the record in these answers has the same fields blanked as in the report a node publishes at the end of a
+  swap. In a maker's record these are the swap's secret and the taker's public key, in a taker's record the
+  maker's public key. In both they are the per-swap peer-to-peer key, the two per-swap HTLC private keys, and the
+  node's own persistent public key when the swap used a per-swap peer-to-peer key. A blanked field keeps its place:
+  the secret and a public key read as zeros, the per-swap keys as `null`. This holds for the request form without
+  `mmrpc` and for `mmrpc: "2.0"`, where the record is the `swap_data` of a `MakerV1` or `TakerV1` answer.
+  Everything else in the answers is unchanged, `my_info` and `recoverable` included, and so are the answers for
+  version-two swaps. The start event of a legacy swap that the swap-status event stream sends to its subscribers
+  has the same fields blanked; the other events of the stream are unchanged. The record the node stores is not
+  changed: a swap that resumes after a restart and `recover_funds_of_swap` read the stored record. There is no
+  switch. Detail: PR #584; CRD ch.51 §51.6I (status note of 2026-12-07).
+- **`import_swaps` skips a record that is a redacted copy.** A record taken from one of the answers above, or from
+  a published swap report, lacks the blanked fields and is not a complete swap record. `import_swaps` used to
+  store whatever it was given, also over the complete record of the same swap. It now leaves such a record out:
+  its uuid is listed in `skipped` with the text "the record is a redacted copy; only a complete swap record can be
+  imported", nothing is stored, and the other records of the call are imported as before. A complete record is
+  imported as before. Such a copy is recognized by the all-zero public key of the other side in its start event.
+  Detail: PR #584; CRD ch.51 §51.6I (status note of 2026-12-07).
+- **The error about a stored record of the other role names the swap and the two roles only.** When a swap finds
+  a stored record of the other role under its uuid, the error text in the log is now, for example, "Expected
+  SavedSwap::Maker, got SavedSwap::Taker for the swap <uuid>". It used to print the record. Detail: PR #584; CRD
+  ch.51 §51.6I (status note of 2026-12-07).
+- **The log says when a swap waits for the answer whether its own payment was already sent.** Before a legacy swap
+  sends its payment it asks the chain whether the payment is already there. When that cannot be decided, it asks
+  again every 30 seconds, at most 12 times in all, and sends nothing meanwhile. At the default log level nothing was
+  written during that time, so the swap looked stalled for up to ten minutes. The node now writes one line at the
+  `INFO` level when this wait starts. It names the swap, the payment (maker or taker) and the coin, and gives the
+  pace and the bound of the wait. It carries no text of a server or node. The waits themselves, the warnings and
+  the swap's events are unchanged. Detail: PR #588; CRD ch.51 (status note of 2026-12-09 after R29).
+
+### Fixed
+
+#### Swaps
+
+- **A legacy swap with `BTC-segwit` works out the same lock time as a GLEEC KDF peer.** The time a swap payment
+  stays locked is worked out from the coin pair: 2 h 10 min, or four times that when one of the two coins is
+  `BTC`, `BCH`, `BTG` or `SBTC`, or when a notarization setting applies. For that list KDF Reloaded looked at each
+  coin's own name, so `BTC-segwit` was not taken as `BTC`. GLEEC KDF looks at the coin's `orderbook_ticker` from
+  the coin configuration, which is `BTC` for `BTC-segwit`. Each side of a swap checks the other side's lock time
+  for exact equality, so a KDF Reloaded taker on `BTC-segwit` ended in `NegotiateFailed` against a GLEEC KDF maker,
+  before any payment was made. KDF Reloaded now gives the rule the orderbook ticker as well, as maker and as
+  taker. A swap with `BTC-segwit` therefore locks the taker payment for 8 h 40 min and the maker payment for
+  17 h 20 min, as a swap with `BTC` does. A coin without `orderbook_ticker` is looked at by its own name, as
+  before. In the default coin configuration `BTC-segwit` is the only coin this changes. Detail: PR #586; CRD
+  ch.51 §51.6K (R119 to R127).
+- **A legacy (V1) swap checks that its own claim went through, and sends it again when it did not.** Until now
+  the taker recorded a swap as successful as soon as it had sent its claim of the maker payment. On an EVM chain a
+  claim can be mined and still fail, for example when it runs out of gas. Such a swap was shown as successful, the
+  maker payment stayed in the swap contract, and `recover_funds_of_swap` refused to act. A maker whose claim
+  failed that way waited for its refund and did not claim again. What changes:
+  - The taker now waits for its own claim to confirm, with the confirmation count the swap uses for the maker
+    coin, and never refunds a payment the maker has spent. The swap therefore finishes a little later than before,
+    with `MakerPaymentSpendConfirmed` before `Finished`. It also claims again instead of refunding when it resumes
+    after a failed claim send.
+  - Both sides resend an EVM or QRC20 claim that was mined but failed, up to three times per run, with a gas
+    limit of 1.5, 2 and 3 times the normal one, and each time only after a look at the chain that shows the
+    payment still unspent. They re-broadcast an unconfirmed UTXO-based or Sia claim every ten minutes.
+  - A taker claim that is still not confirmed at the end of the wait, or that failed three times, ends the swap
+    with `MakerPaymentSpendConfirmFailed`. The swap then counts as failed and as recoverable, and no refund is
+    tried.
+  - Manual recovery can resend a taker claim that never confirmed, and a maker claim that was mined but failed
+    while the taker payment is still unspent. It uses three times the normal gas limit. This also works for a
+    swap that an earlier version recorded as successful: when the chain shows the maker payment unspent,
+    `recover_funds_of_swap` sends the claim; when it is spent, the call says so and sends nothing.
+
+  A resend is written to the log and not to the swap's record, and its fee is not reserved in advance. No message
+  between the two nodes changes. Detail: PR #591; CRD ch.51 §51.6L (R128 to R139).
+
+#### Shielded coins
+
+- **A payment or withdrawal of a shielded coin waits for its wallet database and no longer ends with "database is
+  locked".** A shielded coin in Light mode (ARRR) keeps its wallet in one database file. The background sync writes
+  that file, and so does the building of a transaction. A transaction that was being built while the file was held
+  for writing failed at once with "database is locked". For a maker that ended the swap with
+  `MakerPaymentTransactionFailed` before the maker sent anything, after the taker had paid the swap fee. The sync
+  and the building of a transaction now each wait for the file, for up to 15 seconds. A transaction that still
+  finds the file held is built again every 2 seconds, for up to 2 minutes, before anything is sent. If the file is
+  still held then, the error says so and names the time waited. Detail: PR #587; CRD ch.39 R39.8.0ay.
+
 ## [0.5.1-beta.1] — 2026-12-06
 
 ### Security
@@ -5868,7 +6046,8 @@ Tag `v0.2.0-beta.1` (2026-08-05) was cut on `staging` from the development line 
 2026-11-08; until then its entries were listed under 0.3.0-alpha.1. The correction of its KMD fee
 entry is in the 0.3.0-alpha.1 section (the entry marked "Superseded (issue #11)").
 
-[Unreleased]: https://github.com/kdf-reloaded/kdf/compare/v0.5.1-beta.1...HEAD
+[Unreleased]: https://github.com/kdf-reloaded/kdf/compare/v0.5.2-beta.1...HEAD
+[0.5.2-beta.1]: https://github.com/kdf-reloaded/kdf/compare/v0.5.1-beta.1...v0.5.2-beta.1
 [0.5.1-beta.1]: https://github.com/kdf-reloaded/kdf/compare/v0.5.0-beta.2...v0.5.1-beta.1
 [0.5.0-beta.2]: https://github.com/kdf-reloaded/kdf/compare/v0.5.0-beta.1...v0.5.0-beta.2
 [0.5.0-beta.1]: https://github.com/kdf-reloaded/kdf/compare/v0.4.2-beta.1...v0.5.0-beta.1

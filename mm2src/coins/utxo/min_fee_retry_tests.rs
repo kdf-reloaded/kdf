@@ -622,3 +622,130 @@ fn t38_6_6o_5_a_first_attempt_that_cannot_be_built_at_the_kept_rate_is_built_at_
     assert_eq!(server.requests(BROADCAST), 1);
     assert_eq!(spend_value(&spend), 3_000 - 496);
 }
+
+/// One of the four spends of `payment` run with a [`Recorder`] scoped: the answer (the stub's address written as
+/// `SERVER`, since each stub listens on a port of its own), the hex of every transaction the server was asked to
+/// broadcast, and the hand-overs. Each `built` event carries how many broadcasts the server had
+/// seen at that moment.
+fn watched_spend(
+    spend: Spend,
+    coin: &UtxoStandardCoin,
+    server: Arc<StubServer>,
+    payment: &[u8],
+) -> (Result<String, String>, Vec<String>, Vec<String>) {
+    use crate::broadcast_watch::{watch_broadcasts, Recorder};
+    let key = coin_key(coin);
+    let seen = server.clone();
+    let recorder = Arc::new(Recorder {
+        at_built: Some(Box::new(move || format!("{} broadcasts", seen.requests(BROADCAST)))),
+        ..Default::default()
+    });
+    let sent = block_on(watch_broadcasts(recorder.clone(), spend(coin, payment, &key).compat()));
+    let sent = sent
+        .map(|tx| hex::encode(tx.tx_hex()))
+        .map_err(|e| error_text(e).replace(&server.addr(), "SERVER"));
+    let broadcast = broadcast_txs(&server)
+        .iter()
+        .map(|tx| hex::encode(serialize(tx).take()))
+        .collect();
+    let events = recorder.events.lock().clone();
+    (sent, broadcast, events)
+}
+
+/// The same spend with nothing scoped: the answer and the hex of every transaction broadcast.
+fn unwatched_spend(
+    spend: Spend,
+    coin: &UtxoStandardCoin,
+    server: &StubServer,
+    payment: &[u8],
+) -> (Result<String, String>, Vec<String>) {
+    let key = coin_key(coin);
+    let sent = block_on(spend(coin, payment, &key).compat());
+    let sent = sent
+        .map(|tx| hex::encode(tx.tx_hex()))
+        .map_err(|e| error_text(e).replace(&server.addr(), "SERVER"));
+    (
+        sent,
+        broadcast_txs(server)
+            .iter()
+            .map(|tx| hex::encode(serialize(tx).take()))
+            .collect(),
+    )
+}
+
+/// CRD ch.51 T47, common UTXO path: each of the four legacy spends hands its built transaction over before the
+/// broadcast is asked for, then the outcome: `accepted` when the server takes it, `refused` for an Electrum error
+/// answer with code 1, `unknown` for another code. With nothing scoped the calls, the result and the error are the
+/// same.
+#[test]
+fn t51_t47_each_legacy_spend_hands_over_before_its_broadcast_with_the_outcome() {
+    mock_locktime();
+    let payment = payment_tx_bytes(HTLC_VALUE);
+    for (what, spend) in the_four_spends() {
+        // (error code, error message): none, a refusal with code 1, an error answer with another code.
+        for scripted in [
+            None,
+            Some((
+                1,
+                "the transaction was rejected by network rules.\n\nbad-txns-inputs-missingorspent",
+            )),
+            Some((-32603, "internal error")),
+        ] {
+            let script = |server: &StubServer| {
+                if let Some((code, message)) = scripted {
+                    server.set_error_code(code);
+                    server.set_error(BROADCAST, message);
+                }
+            };
+            let (coin, server) = fixed_coin();
+            script(&server);
+            let (expected, expected_broadcast) = unwatched_spend(spend, &coin, &server, &payment);
+
+            let (coin, server) = fixed_coin();
+            script(&server);
+            let (sent, broadcast, events) = watched_spend(spend, &coin, Arc::new(server), &payment);
+            assert_eq!(sent, expected, "{what} {scripted:?}");
+            assert_eq!(broadcast, expected_broadcast, "{what} {scripted:?}");
+            assert_eq!(broadcast.len(), 1, "{what} {scripted:?}");
+            assert_eq!(events[0], format!("built {} (0 broadcasts)", broadcast[0]), "{what}");
+            let outcome = &events[1];
+            match scripted {
+                None => assert_eq!(outcome, "Accepted", "{what}"),
+                Some((1, _)) => {
+                    assert!(outcome.starts_with("Refused("), "{what}: {outcome}");
+                    assert!(outcome.contains("bad-txns-inputs-missingorspent"), "{what}: {outcome}");
+                },
+                Some(_) => assert!(
+                    outcome.starts_with("Unknown(") && outcome.contains("internal error"),
+                    "{what}: {outcome}"
+                ),
+            }
+            assert_eq!(events.len(), 2, "{what}: {events:?}");
+        }
+    }
+}
+
+/// CRD ch.51 T47, common UTXO path with the fee retry: a first transaction refused for its fee with code 1 and a
+/// second one taken hand over two transactions, the first with `refused`.
+#[test]
+fn t51_t47_a_spend_refused_for_its_fee_and_sent_again_hands_over_two_transactions() {
+    mock_locktime();
+    let payment = payment_tx_bytes(HTLC_VALUE);
+    for (what, spend) in the_four_spends() {
+        let (coin, server) = fixed_coin();
+        server.set_error_code(1);
+        server.set_error_times(BROADCAST, DASH_REFUSAL, 1);
+        let (sent, broadcast, events) = watched_spend(spend, &coin, Arc::new(server), &payment);
+        assert_eq!(sent, Ok(broadcast[1].clone()), "{what}");
+        assert_eq!(broadcast.len(), 2, "{what}");
+        assert_eq!(events.len(), 4, "{what}: {events:?}");
+        assert_eq!(events[0], format!("built {} (0 broadcasts)", broadcast[0]), "{what}");
+        assert!(
+            events[1].starts_with("Refused(") && events[1].contains("226 < 704"),
+            "{what}: {}",
+            events[1]
+        );
+        assert_eq!(events[2], format!("built {} (1 broadcasts)", broadcast[1]), "{what}");
+        assert_eq!(events[3], "Accepted", "{what}");
+    }
+}

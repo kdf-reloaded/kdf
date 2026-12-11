@@ -6,7 +6,8 @@
 // maker payment spend - https://rick.explorer.dexstats.info/tx/6a2dcc866ad75cebecb780a02320073a88bcf5e57ddccbe2657494e7747d591e
 
 use super::ZCoin;
-use crate::utxo::rpc_clients::{UtxoRpcClientEnum, UtxoRpcError};
+use crate::broadcast_watch::{hand_over_built, hand_over_outcome, is_electrum_refusal, outcome_of};
+use crate::utxo::rpc_clients::{UtxoRpcClientEnum, UtxoRpcClientOps, UtxoRpcError};
 use crate::utxo::utxo_common::payment_script;
 use crate::utxo::{sat_from_big_decimal, UtxoAddressFormat};
 use crate::z_coin::z_tx_addresses::AddressSide;
@@ -277,7 +278,20 @@ pub async fn z_p2sh_spend(
         payment_txid,
         spend_txid
     );
-    match coin.rpc_client().send_raw_transaction(tx_buffer.into()).compat().await {
+    // CRD ch.51 R114: the built transaction and the outcome of its broadcast are handed to a recovery attempt that is
+    // scoped around this send. A light-wallet server is sent to through its typed call, which tells its refusal; the
+    // result is the one the plain call answers.
+    hand_over_built(|| zcash_tx.clone().into()).await;
+    let (sent, refused) = match coin.rpc_client() {
+        UtxoRpcClientEnum::LightWalletD(client) => client.send_raw_transaction_typed(tx_buffer.into()).await,
+        client => {
+            let sent = client.send_raw_transaction(tx_buffer.into()).compat().await;
+            let refused = is_electrum_refusal(client, &sent);
+            (sent, refused)
+        },
+    };
+    hand_over_outcome(|| outcome_of(&sent, refused));
+    match sent {
         Ok(_) => log::info!(
             "{}: HTLC spend of payment {}: transaction {} was broadcast",
             ticker,

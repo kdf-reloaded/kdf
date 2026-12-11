@@ -11,7 +11,7 @@ use futures::channel::oneshot;
 use futures::{FutureExt, StreamExt};
 use serde_json::{json, Value as Json};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -70,6 +70,8 @@ struct StubState {
     /// Methods whose next answers are a JSON-RPC error with the given message, and how many are left (see
     /// [`StubServer::set_error_times`]); they win over `errors` and `results`.
     errors_left: Mutex<HashMap<String, (String, usize)>>,
+    /// The code of the errors of `errors` and `errors_left` (see [`StubServer::set_error_code`]); `-1` unless set.
+    error_code: AtomicI64,
     /// Canned results of the script-hash methods, per `(method, script hash)`; they win over `results`.
     scripthash_results: Mutex<HashMap<(String, String), Json>>,
     /// Methods that answer the given JSON-RPC error object (`{"code": .., "message": ..}`) instead of a result; they
@@ -147,6 +149,7 @@ impl StubServer {
             results: Mutex::new(HashMap::new()),
             errors: Mutex::new(HashMap::new()),
             errors_left: Mutex::new(HashMap::new()),
+            error_code: AtomicI64::new(-1),
             scripthash_results: Mutex::new(HashMap::new()),
             error_objects: Mutex::new(HashMap::new()),
             param_rules: Mutex::new(Vec::new()),
@@ -283,6 +286,9 @@ impl StubServer {
             .unwrap()
             .insert(method.to_owned(), (message.to_owned(), times));
     }
+
+    /// Gives the errors of [`Self::set_error`] and [`Self::set_error_times`] the JSON-RPC code `code` instead of `-1`.
+    pub fn set_error_code(&self, code: i64) { self.state.error_code.store(code, Ordering::SeqCst); }
 
     /// Makes `method` answer its canned result again (a message of [`Self::set_error`] and an object of
     /// [`Self::set_error_object`] are both forgotten).
@@ -580,7 +586,8 @@ fn answer(state: &StubState, behavior: StubBehavior, request: &Json, subscribed:
     }
     let id = request["id"].clone();
     let result = |result: Json| Some(json!({"jsonrpc": "2.0", "id": id, "result": result}));
-    let error = |message: &str| Some(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -1, "message": message}}));
+    let code = state.error_code.load(Ordering::SeqCst);
+    let error = |message: &str| Some(json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}));
     let error_object = |error: Json| Some(json!({"jsonrpc": "2.0", "id": id, "error": error}));
     let rule = find_param_rule(state, &method, &request["params"]);
     let scripted_error = take_scripted_error(state, &method);

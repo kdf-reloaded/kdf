@@ -39,6 +39,9 @@ fn test_pacing(in_flight_wait_secs: u64) -> SendPacing {
         in_flight_retry_secs: 0.05,
         confirmation_wait_secs: 60,
         confirmation_check_secs: 1,
+        // The waits for a held wallet database keep their production values (CRD ch.39 R39.8.0ay); the
+        // tests of T39.8.0l shorten them themselves.
+        ..SendPacing::default()
     }
 }
 
@@ -2291,6 +2294,7 @@ mod history_fee;
 mod internal_change;
 mod pirate1_withdraw;
 mod swap_addresses;
+mod wallet_db_busy;
 mod withdraw_balance_change;
 mod withdraw_recipient;
 mod withdraw_unsupported;

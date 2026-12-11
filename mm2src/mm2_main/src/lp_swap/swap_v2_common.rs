@@ -1705,7 +1705,8 @@ async fn recovery_coins<T: GetSwapCoins>(ctx: &MmArc, swap_repr: &T) -> Result<(
     Ok((maker_coin, taker_coin))
 }
 
-/// The answer of `recover_funds_of_swap` for a version-two swap whose recovery is already running.
+/// The answer of `recover_funds_of_swap` for a swap whose recovery is already running, legacy or version two (CRD
+/// ch.51 R104).
 pub(super) const RECOVERY_IN_FLIGHT: &str = "A recovery of this swap is already running; wait for its answer";
 
 static RECOVERIES_IN_FLIGHT: std::sync::Mutex<Vec<Uuid>> = std::sync::Mutex::new(Vec::new());
@@ -1723,6 +1724,14 @@ impl RecoveryInFlight {
         running.push(uuid);
         Ok(RecoveryInFlight(uuid))
     }
+
+    /// Whether a recovery of `uuid` is running now (CRD ch.51 R105 item 7).
+    pub(super) fn is_running(uuid: &Uuid) -> bool {
+        RECOVERIES_IN_FLIGHT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(uuid)
+    }
 }
 
 impl Drop for RecoveryInFlight {
@@ -1734,27 +1743,34 @@ impl Drop for RecoveryInFlight {
 
 /// `recover_funds_of_swap` for a swap of version two (CRD ch.51 §51.6D, status note of 2026-11-24): a swap that
 /// ended at the bound of its refund step runs that step once more with fresh reads; any other ending gets the
-/// RPC's "not recoverable" answer.
+/// RPC's "not recoverable" answer. The caller holds the [`RecoveryInFlight`] guard of the swap. A send that ends with
+/// an error is noted in `trace` for the recovery record (CRD ch.51 R101).
 pub(super) async fn recover_funds_of_swap_v2(
     ctx: &MmArc,
     uuid: Uuid,
     swap_type: u8,
+    trace: &super::RecoveryStages,
 ) -> Result<super::RecoveredSwap, String> {
     use super::maker_swap_v2::recover_maker_swap_v2;
     use super::taker_swap_v2::recover_taker_swap_v2;
 
-    let _in_flight = RecoveryInFlight::enter(uuid)?;
     if swap_type == super::MAKER_SWAP_V2_TYPE {
         let storage = MakerSwapStorage::new(ctx.clone());
         let repr = try_s!(storage.get_repr(uuid).await);
         let (maker_coin, taker_coin) = recovery_coins(ctx, &repr).await?;
         match (maker_coin, taker_coin) {
-            (MmCoinEnum::EthCoin(m), MmCoinEnum::EthCoin(t)) => recover_maker_swap_v2(uuid, repr, storage, m, t).await,
-            (MmCoinEnum::UtxoCoin(m), MmCoinEnum::UtxoCoin(t)) => {
-                recover_maker_swap_v2(uuid, repr, storage, m, t).await
+            (MmCoinEnum::EthCoin(m), MmCoinEnum::EthCoin(t)) => {
+                recover_maker_swap_v2(uuid, repr, storage, m, t, trace).await
             },
-            (MmCoinEnum::UtxoCoin(m), MmCoinEnum::EthCoin(t)) => recover_maker_swap_v2(uuid, repr, storage, m, t).await,
-            (MmCoinEnum::EthCoin(m), MmCoinEnum::UtxoCoin(t)) => recover_maker_swap_v2(uuid, repr, storage, m, t).await,
+            (MmCoinEnum::UtxoCoin(m), MmCoinEnum::UtxoCoin(t)) => {
+                recover_maker_swap_v2(uuid, repr, storage, m, t, trace).await
+            },
+            (MmCoinEnum::UtxoCoin(m), MmCoinEnum::EthCoin(t)) => {
+                recover_maker_swap_v2(uuid, repr, storage, m, t, trace).await
+            },
+            (MmCoinEnum::EthCoin(m), MmCoinEnum::UtxoCoin(t)) => {
+                recover_maker_swap_v2(uuid, repr, storage, m, t, trace).await
+            },
             _ => ERR!("{}", NOT_RECOVERABLE_V2),
         }
     } else if swap_type == super::TAKER_SWAP_V2_TYPE {
@@ -1762,12 +1778,18 @@ pub(super) async fn recover_funds_of_swap_v2(
         let repr = try_s!(storage.get_repr(uuid).await);
         let (maker_coin, taker_coin) = recovery_coins(ctx, &repr).await?;
         match (maker_coin, taker_coin) {
-            (MmCoinEnum::EthCoin(m), MmCoinEnum::EthCoin(t)) => recover_taker_swap_v2(uuid, repr, storage, m, t).await,
-            (MmCoinEnum::UtxoCoin(m), MmCoinEnum::UtxoCoin(t)) => {
-                recover_taker_swap_v2(uuid, repr, storage, m, t).await
+            (MmCoinEnum::EthCoin(m), MmCoinEnum::EthCoin(t)) => {
+                recover_taker_swap_v2(uuid, repr, storage, m, t, trace).await
             },
-            (MmCoinEnum::UtxoCoin(m), MmCoinEnum::EthCoin(t)) => recover_taker_swap_v2(uuid, repr, storage, m, t).await,
-            (MmCoinEnum::EthCoin(m), MmCoinEnum::UtxoCoin(t)) => recover_taker_swap_v2(uuid, repr, storage, m, t).await,
+            (MmCoinEnum::UtxoCoin(m), MmCoinEnum::UtxoCoin(t)) => {
+                recover_taker_swap_v2(uuid, repr, storage, m, t, trace).await
+            },
+            (MmCoinEnum::UtxoCoin(m), MmCoinEnum::EthCoin(t)) => {
+                recover_taker_swap_v2(uuid, repr, storage, m, t, trace).await
+            },
+            (MmCoinEnum::EthCoin(m), MmCoinEnum::UtxoCoin(t)) => {
+                recover_taker_swap_v2(uuid, repr, storage, m, t, trace).await
+            },
             _ => ERR!("{}", NOT_RECOVERABLE_V2),
         }
     } else {

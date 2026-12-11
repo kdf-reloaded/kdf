@@ -492,6 +492,18 @@ by the last accepted event. Terminal `Finished` events shall not schedule a
 continuation. Recovery entry MUST NOT append a duplicate copy of the event it
 is resuming from; only new events produced after recovery may be appended.
 
+> **Pointer (2026-12-09, clean side; maintainer decisions LKC and LKD of
+> 2026-12-09, LKJ of 2026-12-10).** A legacy swap that sends its claim again
+> under [chapter 51](51-legacy-v1-swap-state-machine.md) §51.6L R130 appends
+> no event, so R44.8A.6 to R44.8A.8 hold without exception. After a restart
+> it reads the latest recorded claim again (R130 item 5). A Reloaded taker
+> again emits `MakerPaymentSpendConfirmed` and
+> `MakerPaymentSpendConfirmFailed` on new swaps (R44.8A.5). The resume of a
+> taker record after `MakerPaymentSpendFailed` follows chapter 51 R132 and
+> R137 instead of the refund chain. Fund-recovery eligibility (R44.8A.9) for
+> a taker swap is stated in chapter 51 R135. No sentence of this chapter is
+> changed.
+
 R44.8A.9 Fund-recovery eligibility is derived from the saved event sequence,
 not from string matching on human-readable status text. A finished swap with a
 known successful counterparty spend is not recoverable by the local refund
@@ -784,6 +796,15 @@ with a reference build, the following hold.
 > are not told apart. Against a reference build on the same directory the
 > timestamp rule of R44.9A.8 remains the only protection (item 5).
 
+> **Reloaded status update (2026-12-07, Reloaded-original; informative).**
+> RELOADED keeps the recovery records of chapter 51 §51.6H in the directory
+> `SWAPS/RECOVERY/` of the database directory, one file `<uuid>.json` per
+> swap, written by the same durable write as a saved swap (the status update
+> of 2026-11-22 above). The directory is none of the three of R44.9A.10, so
+> no read of R44.9A.11 opens it, and no file of the three directories is
+> changed for it. In a browser build the records are in a database of their
+> own; the swap database keeps its version.
+
 ### 44.9A.5 Tests
 
 T44.9A.1 *Lock content form.* After RELOADED takes a swap lock and after each
@@ -912,3 +933,7 @@ section, the highest ledger value is still `15` (R44.9.5).
   under R44.9A.5. It is Reloaded-original, rests only on this repository's own
   start-up code and the cleared text of §44.9A, and changes no sentence of the
   chapter.
+- *Clean-side addition of 2026-12-07 (PR #583):* the Reloaded status update before
+  §44.9A.5 on the directory of the recovery records. It is Reloaded-original,
+  rests only on this repository's own write code and the cleared text of
+  §44.9A, and changes no sentence of the chapter.

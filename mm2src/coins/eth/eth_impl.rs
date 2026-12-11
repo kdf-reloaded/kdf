@@ -8,7 +8,7 @@ use super::*;
 use crate::eth::eth_logs_window::REORG_MARGIN_BLOCKS;
 use crate::hd_wallet::{HDAccountOps, HDWalletCoinOps, HDWalletOps};
 use crate::node_url::{host_only, scrub_node_url};
-use crate::{CoinWithDerivationMethod, CryptoCtx, KeyPairPolicy};
+use crate::{ClaimGasStep, CoinWithDerivationMethod, CryptoCtx, KeyPairPolicy};
 use alloy::providers::Provider as _;
 use crypto::{Bip44DerivationPath, HDPathToCoin};
 
@@ -2805,6 +2805,19 @@ impl EthCoin {
         swap_contract_address: Address,
         secret: &[u8],
     ) -> EthTxFut {
+        self.spend_hash_time_locked_payment_at_gas_step(payment, swap_contract_address, secret, None)
+    }
+
+    /// [`EthCoin::spend_hash_time_locked_payment`] with the claim's gas limit raised by `step` (CRD ch.51 §51.6L
+    /// R130 item 10); `None` keeps the normal limit of the coin's `gas_limit` block.
+    pub(crate) fn spend_hash_time_locked_payment_at_gas_step(
+        &self,
+        payment: SignedEthTx,
+        swap_contract_address: Address,
+        secret: &[u8],
+        step: Option<ClaimGasStep>,
+    ) -> EthTxFut {
+        let at_step = move |normal: u64| step.map_or(normal, |step| step.limit(normal));
         let spend_func = try_tx_fus!(SWAP_CONTRACT.function("receiverSpend"));
         let clone = self.clone();
         let secret_vec = secret.to_vec();
@@ -2840,7 +2853,7 @@ impl EthCoin {
                                 0.into(),
                                 Action::Call(swap_contract_address),
                                 data,
-                                U256::from(clone.gas_limit.eth_receiver_spend),
+                                U256::from(at_step(clone.gas_limit.eth_receiver_spend)),
                             )
                         }),
                 )
@@ -2876,7 +2889,7 @@ impl EthCoin {
                                 0.into(),
                                 Action::Call(swap_contract_address),
                                 data,
-                                U256::from(clone.gas_limit.erc20_receiver_spend),
+                                U256::from(at_step(clone.gas_limit.erc20_receiver_spend)),
                             )
                         }),
                 )

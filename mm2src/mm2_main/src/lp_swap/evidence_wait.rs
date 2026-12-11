@@ -29,7 +29,7 @@ pub(crate) fn undetermined_refund_deadline(wait_refund_until: u64, first_could_a
 }
 
 /// What the operator can do about an undetermined read (CRD ch.51 §51.6G R100 item 9).
-const FIX_HINT: &str = "add a server on a second host to the coin's node list or set `swap_evidence_node`";
+pub(crate) const FIX_HINT: &str = "add a server on a second host to the coin's node list or set `swap_evidence_node`";
 
 /// Which read of a refund step could not be determined.
 #[derive(Clone, Copy)]

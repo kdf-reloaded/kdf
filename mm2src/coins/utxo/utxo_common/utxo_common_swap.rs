@@ -1,6 +1,7 @@
 // utxo_common_swap — HTLC/swap operations, payment scripts, validation
 
 use super::*;
+use crate::broadcast_watch::{hand_over_built, hand_over_outcome, is_electrum_refusal, outcome_of};
 use crate::swap_evidence::SwapEvidencePolicy;
 use crate::utxo::min_fee_retry::{raise_to_kept_rate, send_with_min_fee_retry, BuildFailure, BuiltSend, SendRate};
 use crate::utxo::rpc_clients::SpentOutputInfo;
@@ -402,14 +403,18 @@ async fn send_legacy_htlc_spend<T: UtxoCommonOps>(
                 })
             }
         },
+        // CRD ch.51 R114: each built transaction and the outcome of its broadcast are handed to a recovery attempt
+        // that is scoped around this send; with none scoped nothing else happens.
         |tx| async move {
-            coin.as_ref()
-                .rpc_client
-                .send_transaction(&tx)
-                .compat()
-                .await
+            hand_over_built(|| TransactionEnum::from(tx.clone())).await;
+            let client = &coin.as_ref().rpc_client;
+            let result = client.send_transaction(&tx).compat().await;
+            let refused = is_electrum_refusal(client, &result);
+            let sent = result
                 .map(|_| ())
-                .map_err(|e| format!("{}:{}] {:?}", file!(), line!(), e))
+                .map_err(|e| format!("{}:{}] {:?}", file!(), line!(), e));
+            hand_over_outcome(|| outcome_of(&sent, refused));
+            sent
         },
     )
     .await?;
