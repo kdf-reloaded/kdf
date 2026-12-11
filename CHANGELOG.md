@@ -27,6 +27,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   affected. With a coin configuration of your own, the same holds for any coin whose `orderbook_ticker` is `BTC`,
   `BCH`, `BTG` or `SBTC` while its own name is not.
 
+### Security
+
+- **The JSON library is updated.** `serde_json` moves from 1.0.149 to 1.0.157, which fixes RUSTSEC-2026-0649,
+  RUSTSEC-2026-0650 and RUSTSEC-2026-0659. Under RUSTSEC-2026-0650, crafted JSON input can overflow the stack
+  and end the process. No other dependency changes its version. Detail: PR #592.
+
 ### Added
 
 #### Swaps
