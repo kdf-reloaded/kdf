@@ -58,7 +58,7 @@ pub(crate) enum Outcome {
     PaymentStageFailure,
 }
 
-const ROLES: [Role; 2] = [Role::Maker, Role::Taker];
+pub(super) const ROLES: [Role; 2] = [Role::Maker, Role::Taker];
 const OUTCOMES: [Outcome; 3] = [
     Outcome::Success,
     Outcome::NegotiationRefusal,
@@ -266,14 +266,14 @@ pub(crate) fn record(
 }
 
 /// A node: an in-memory SQLite store, a database directory, and a P2P command channel the test reads from.
-struct TestNode {
-    ctx: MmArc,
+pub(super) struct TestNode {
+    pub(super) ctx: MmArc,
     rx: mpsc::Receiver<AdexBehaviourCmd>,
     dir: std::path::PathBuf,
 }
 
 impl TestNode {
-    fn new() -> TestNode { TestNode::with_conf(json!({})) }
+    pub(super) fn new() -> TestNode { TestNode::with_conf(json!({})) }
 
     /// A node whose `MM2.json` sets the key `price_urls` to `price_urls`.
     fn with_price_urls(price_urls: Value) -> TestNode { TestNode::with_conf(json!({ "price_urls": price_urls })) }
@@ -302,7 +302,7 @@ impl TestNode {
     }
 
     /// The node's own persisted record, as the run loop leaves it before the terminal report.
-    fn store_own_record(&self, swap: &SavedSwap) { block_on(swap.save_to_db(&self.ctx)).unwrap(); }
+    pub(super) fn store_own_record(&self, swap: &SavedSwap) { block_on(swap.save_to_db(&self.ctx)).unwrap(); }
 
     /// Makes the terminal report exactly as [`broadcast_my_swap_status`] does (load and redact, store natively,
     /// publish); the live path's price fetch is replaced by the canned price-service response.
@@ -484,6 +484,36 @@ fn start_event_data(swap: &mut Value) -> &mut serde_json::Map<String, Value> {
     swap["events"][0]["event"]["data"].as_object_mut().unwrap()
 }
 
+/// The names of the start-event fields that the redaction blanks in a record of `role` (CRD ch.51 R50A item 3);
+/// `ephemeral` is whether the swap signed its peer-to-peer traffic with a per-swap key.
+pub(super) fn redaction_set(role: Role, ephemeral: bool) -> Vec<&'static str> {
+    let mut fields = match role {
+        Role::Maker => vec!["secret", "taker"],
+        Role::Taker => vec!["maker"],
+    };
+    if ephemeral {
+        fields.push("my_persistent_pub");
+    }
+    fields.extend(["maker_coin_htlc_privkey", "taker_coin_htlc_privkey", "p2p_privkey"]);
+    fields
+}
+
+/// The JSON of the redacted record: `stored` with exactly the fields of [`redaction_set`] set to their blank
+/// values, each field in its place.
+pub(super) fn with_redaction_set_blanked(stored: &Value, role: Role, ephemeral: bool) -> Value {
+    let mut expected = stored.clone();
+    let data = start_event_data(&mut expected);
+    for field in redaction_set(role, ephemeral) {
+        let blank = match field {
+            "secret" | "taker" | "maker" => json!(zero_32()),
+            "my_persistent_pub" => json!(zero_33()),
+            _ => Value::Null,
+        };
+        data.insert(field.into(), blank);
+    }
+    expected
+}
+
 /// T27: the redaction touches exactly the specified fields of the start event, nothing else.
 #[test]
 fn t27_redaction_set_is_exact() {
@@ -498,25 +528,7 @@ fn t27_redaction_set_is_exact() {
             let redacted_json = json::to_value(&redacted).unwrap();
 
             // The expected record: the stored one with exactly the specified fields changed.
-            let mut expected = stored_json.clone();
-            {
-                let data = start_event_data(&mut expected);
-                match role {
-                    Role::Maker => {
-                        data.insert("secret".into(), json!(zero_32()));
-                        data.insert("taker".into(), json!(zero_32()));
-                    },
-                    Role::Taker => {
-                        data.insert("maker".into(), json!(zero_32()));
-                    },
-                }
-                if ephemeral {
-                    data.insert("my_persistent_pub".into(), json!(zero_33()));
-                }
-                data.insert("maker_coin_htlc_privkey".into(), Value::Null);
-                data.insert("taker_coin_htlc_privkey".into(), Value::Null);
-                data.insert("p2p_privkey".into(), Value::Null);
-            }
+            let expected = with_redaction_set_blanked(&stored_json, role, ephemeral);
             assert_eq!(redacted_json, expected, "{:?} ephemeral={}", role, ephemeral);
 
             // The listed fields, one by one, in the published record.
@@ -561,6 +573,79 @@ fn t27_redaction_set_is_exact() {
             );
         }
     }
+}
+
+/// The redaction of a record that an old build wrote. `record_text` is the file of the record as that build left
+/// it, for a swap of `role` that signed its peer-to-peer traffic with the node's own key. The text is written as
+/// the node's own record and loaded with [`SavedSwap::load_my_swap_secrets_hidden`]: the loaded copy is the record
+/// with exactly the redaction set blanked, and the file is unchanged.
+///
+/// No assertion message carries a value or a record: the messages are fixed texts.
+pub(crate) fn assert_old_record_is_redacted_on_load(record_text: &str, role: Role) {
+    let stored: SavedSwap = json::from_str(record_text).unwrap_or_else(|_| panic!("the old record is read"));
+    assert!(
+        matches!(
+            (&stored, role),
+            (SavedSwap::Maker(_), Role::Maker) | (SavedSwap::Taker(_), Role::Taker)
+        ),
+        "the old record is of the given role"
+    );
+    let uuid = *stored.uuid();
+    let node = TestNode::new();
+    let path = my_swap_file_path(&node.ctx, &uuid);
+    std::fs::write(&path, record_text).unwrap();
+
+    let Ok(Some(redacted)) = block_on(SavedSwap::load_my_swap_secrets_hidden(&node.ctx, uuid)) else {
+        panic!("the node holds the old record");
+    };
+    assert!(
+        !stored.is_redacted_copy(),
+        "the old record is not a redacted copy before the redaction"
+    );
+    assert!(redacted.is_redacted_copy(), "the loaded record is a redacted copy");
+
+    let stored_json = json::to_value(&stored).unwrap();
+    let redacted_json = json::to_value(&redacted).unwrap();
+    let stored_start = &stored_json["events"][0]["event"]["data"];
+    let redacted_start = &redacted_json["events"][0]["event"]["data"];
+    let zeroed: &[&str] = match role {
+        Role::Maker => &["secret", "taker"],
+        Role::Taker => &["maker"],
+    };
+    for field in zeroed {
+        assert!(
+            stored_start[*field].is_string() && stored_start[*field] != zero_32(),
+            "the old record sets the field to a value that is not all-zero"
+        );
+        assert!(
+            redacted_start[*field] == zero_32(),
+            "the redacted record carries a stored value"
+        );
+    }
+    for field in ["maker_coin_htlc_privkey", "taker_coin_htlc_privkey", "p2p_privkey"] {
+        assert!(
+            redacted_start[field].is_null(),
+            "the redacted record holds a per-swap key"
+        );
+    }
+    // An old record has no per-swap peer-to-peer key, so the node's own persistent key stays.
+    assert!(
+        stored_start["p2p_privkey"].is_null(),
+        "the old record has no per-swap peer-to-peer key"
+    );
+    assert!(
+        redacted_start["my_persistent_pub"] == stored_start["my_persistent_pub"]
+            && redacted_start["my_persistent_pub"] != zero_33(),
+        "the node's own persistent key of the old record is unchanged"
+    );
+    assert!(
+        redacted_json == with_redaction_set_blanked(&stored_json, role, false),
+        "the redacted record is the old record with exactly the redaction set blanked"
+    );
+    assert!(
+        std::fs::read(&path).unwrap() == record_text.as_bytes(),
+        "the file of the old record is unchanged"
+    );
 }
 
 /// T27: the node's own stored record (its `my_swaps` copy) is not redacted by making the report, and the

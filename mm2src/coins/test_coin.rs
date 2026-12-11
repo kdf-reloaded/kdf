@@ -1,10 +1,11 @@
 use super::{CoinBalance, HistorySyncState, MarketCoinOps, MmCoin, RawTransactionFut, RawTransactionRequest, SwapOps,
             TradeFee, TransactionEnum, TransactionFut};
+use crate::LegacyClaimant;
 use crate::SpendSafeAmountError;
-use crate::{BalanceFut, DexFee, FeeApproxStage, FoundSwapTxSpend, HtlcPaymentCheck, NegotiateSwapContractAddrErr,
-            SignatureResult, TradePreimageFut, TradePreimageResult, TradePreimageValue, UnexpectedDerivationMethod,
-            ValidateAddressResult, ValidateFeeArgs, ValidatePaymentInput, VerificationResult, WatcherOps, WithdrawFut,
-            WithdrawRequest};
+use crate::{BalanceFut, ClaimGasStep, DexFee, FeeApproxStage, FoundSwapTxSpend, HtlcPaymentCheck,
+            NegotiateSwapContractAddrErr, SignatureResult, TradePreimageFut, TradePreimageResult, TradePreimageValue,
+            UnexpectedDerivationMethod, ValidateAddressResult, ValidateFeeArgs, ValidatePaymentInput,
+            VerificationResult, WatcherOps, WithdrawFut, WithdrawRequest};
 use async_trait::async_trait;
 use bigdecimal::BigDecimal;
 use common::mm_number::MmNumber;
@@ -146,6 +147,44 @@ impl SwapOps for TestCoin {
     ) -> TransactionFut {
         unimplemented!()
     }
+
+    // The trait default, listed so a test can mock it (CRD ch.51 R130 item 10).
+    fn send_legacy_claim_at_gas_step(
+        &self,
+        claimant: LegacyClaimant,
+        payment_tx: &[u8],
+        time_lock: u32,
+        other_pub: &[u8],
+        secret: &[u8],
+        htlc_privkey: &[u8],
+        swap_contract_address: &Option<BytesJson>,
+        step: ClaimGasStep,
+    ) -> TransactionFut {
+        match claimant {
+            LegacyClaimant::Maker => self.send_maker_spends_taker_payment(
+                payment_tx,
+                time_lock,
+                other_pub,
+                secret,
+                htlc_privkey,
+                swap_contract_address,
+            ),
+            LegacyClaimant::Taker => self.send_taker_spends_maker_payment(
+                payment_tx,
+                time_lock,
+                other_pub,
+                secret,
+                htlc_privkey,
+                swap_contract_address,
+            ),
+        }
+    }
+
+    // The trait default, listed so a test can mock it.
+    fn legacy_claim_gas_limit(&self, step: ClaimGasStep) -> Option<u64> { None }
+
+    // The trait default, listed so a test can mock it (CRD ch.51 R138).
+    fn claim_is_utxo_transaction(&self) -> bool { false }
 
     fn send_taker_refunds_payment(
         &self,
@@ -296,6 +335,13 @@ impl SwapOps for TestCoin {
     }
 
     fn retriable_refund_rejection(&self, rejection: &str) -> Option<String> { None }
+
+    /// Not covered unless a test mocks it, so that a test can stand in for a covered coin (CRD ch.51 R114).
+    fn legacy_htlc_spend_is_covered(&self) -> bool { false }
+
+    async fn rebroadcast_recorded_spend(&self, tx_hex: &[u8]) -> crate::broadcast_watch::RecordedRebroadcast {
+        crate::broadcast_watch::RecordedRebroadcast::Unknown("the test coin broadcasts nothing unless mocked".into())
+    }
 
     fn refund_gate_closed_note(
         &self,

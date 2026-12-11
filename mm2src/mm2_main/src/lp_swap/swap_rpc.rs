@@ -1,3 +1,4 @@
+use super::recovery_status::RecoveryPreview;
 use super::*;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::mm2::database::stats_swaps::FiatPriceSnapshot;
@@ -208,10 +209,11 @@ impl<'a> From<&'a SavedSwap> for MySwapStatusResponse<'a> {
     }
 }
 
-/// Returns the status of swap performed on `my` node
+/// Returns the status of swap performed on `my` node. The record in the answer is the redacted copy of
+/// [`SavedSwap::load_my_swap_secrets_hidden`] (CRD ch.51 §51.6I (status note of 2026-12-07)).
 pub async fn my_swap_status(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>, String> {
     let uuid: Uuid = try_s!(json::from_value(req["params"]["uuid"].clone()));
-    let status = match SavedSwap::load_my_swap_from_db(&ctx, uuid).await {
+    let status = match SavedSwap::load_my_swap_secrets_hidden(&ctx, uuid).await {
         Ok(Some(status)) => status,
         Ok(None) => return Err("swap data is not found".to_owned()),
         Err(e) => return ERR!("{}", e),
@@ -258,11 +260,10 @@ pub(crate) struct SwapStatus {
 /// Loads the node's own record of the swap and redacts it for the terminal report (CRD ch.51 R50A items 2-3).
 /// The stored record is not changed: only the loaded copy is redacted (secrets hidden, no node named in an error text).
 async fn load_redacted_my_swap(ctx: &MmArc, uuid: Uuid) -> Result<SavedSwap, String> {
-    let mut status = match try_s!(SavedSwap::load_my_swap_from_db(ctx, uuid).await) {
+    let mut status = match try_s!(SavedSwap::load_my_swap_secrets_hidden(ctx, uuid).await) {
         Some(status) => status,
         None => return ERR!("swap data is not found"),
     };
-    status.hide_secrets();
     status.strip_node_names();
     Ok(status)
 }
@@ -410,6 +411,9 @@ fn recent_swap_status_json(uuid: &Uuid, loaded: SavedSwapResult<Option<SavedSwap
     recent_swap_or_log(uuid, loaded).map(|swap| json::to_value(MySwapStatusResponse::from(&swap)).unwrap())
 }
 
+/// The typed list of recent swaps, used inside the node (the simple market maker). Its records are the redacted
+/// copies of [`SavedSwap::load_my_swap_secrets_hidden`], as in the RPC answers: the caller reads the outcome, the
+/// coins, the amounts and the start time of a record, none of which is redacted.
 pub async fn my_recent_swaps(ctx: MmArc, req: MyRecentSwapsReq) -> MyRecentSwapsResult {
     let db_result = match MySwapsStorage::new(ctx.clone())
         .my_recent_swaps_with_filters(&req.filter, Some(&req.paging_options))
@@ -421,7 +425,8 @@ pub async fn my_recent_swaps(ctx: MmArc, req: MyRecentSwapsReq) -> MyRecentSwaps
 
     let mut swaps = Vec::with_capacity(db_result.uuids_and_types.len());
     for (uuid, _swap_type) in db_result.uuids_and_types.iter() {
-        if let Some(swap) = recent_swap_or_log(uuid, SavedSwap::load_my_swap_from_db(&ctx, *uuid).await) {
+        let loaded = SavedSwap::load_my_swap_secrets_hidden(&ctx, *uuid).await;
+        if let Some(swap) = recent_swap_or_log(uuid, loaded) {
             swaps.push(swap);
         }
     }
@@ -438,7 +443,8 @@ pub async fn my_recent_swaps(ctx: MmArc, req: MyRecentSwapsReq) -> MyRecentSwaps
     })
 }
 
-/// Returns the data of recent swaps of `my` node.
+/// Returns the data of recent swaps of `my` node. Each record in the answer is the redacted copy of
+/// [`SavedSwap::load_my_swap_secrets_hidden`] (CRD ch.51 §51.6I (status note of 2026-12-07)).
 pub async fn my_recent_swaps_rpc(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>, String> {
     let req: MyRecentSwapsReq = try_s!(json::from_value(req));
     let db_result = try_s!(
@@ -450,7 +456,8 @@ pub async fn my_recent_swaps_rpc(ctx: MmArc, req: Json) -> Result<Response<Vec<u
     // iterate over uuids trying to parse the corresponding files content and add to result vector
     let mut swaps = Vec::with_capacity(db_result.uuids_and_types.len());
     for (uuid, _swap_type) in db_result.uuids_and_types.iter() {
-        if let Some(swap_json) = recent_swap_status_json(uuid, SavedSwap::load_my_swap_from_db(&ctx, *uuid).await) {
+        let loaded = SavedSwap::load_my_swap_secrets_hidden(&ctx, *uuid).await;
+        if let Some(swap_json) = recent_swap_status_json(uuid, loaded) {
             swaps.push(swap_json);
         }
     }
@@ -787,12 +794,38 @@ pub async fn coins_needed_for_kick_start(ctx: MmArc) -> Result<Response<Vec<u8>>
     )
 }
 
+/// The optional members of the request of `recover_funds_of_swap` (CRD ch.51 R117).
+#[derive(Deserialize)]
+struct RecoverFundsOptions {
+    #[serde(default)]
+    use_recorded_tx: bool,
+}
+
+/// `recover_funds_of_swap`. One recovery of a swap runs at a time (CRD ch.51 R104), and each attempt writes one entry
+/// to the swap's recovery record before it answers (R101, R102). With `use_recorded_tx` a legacy swap's attempt can
+/// answer a recorded transaction (R117).
 pub async fn recover_funds_of_swap(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>, String> {
+    use super::recovery_record::{load_attempts, recorded_attempt, recorded_transactions};
+    use super::swap_v2_common::RecoveryInFlight;
+
     let uuid: Uuid = try_s!(json::from_value(req["params"]["uuid"].clone()));
+    let options: RecoverFundsOptions = try_s!(json::from_value(req["params"].clone()));
     // A swap of version two is recovered from its own record (CRD ch.51 §51.6D, status note of 2026-11-24).
     if let Ok(Some(swap_type)) = super::swap_v2_rpcs::get_swap_type(&ctx, &uuid).await {
         if swap_type == super::MAKER_SWAP_V2_TYPE || swap_type == super::TAKER_SWAP_V2_TYPE {
-            let recover_data = super::swap_v2_common::recover_funds_of_swap_v2(&ctx, uuid, swap_type).await?;
+            let _in_flight = RecoveryInFlight::enter(uuid)?;
+            let recover_data = recorded_attempt(&ctx, uuid, RecoveryStages::default(), |trace| {
+                let ctx = ctx.clone();
+                async move {
+                    if options.use_recorded_tx {
+                        return ERR!(
+                            "use_recorded_tx is not available for a swap of version two; call again without it"
+                        );
+                    }
+                    super::swap_v2_common::recover_funds_of_swap_v2(&ctx, uuid, swap_type, &trace).await
+                }
+            })
+            .await?;
             let res = try_s!(json::to_vec(&recovered_swap_response(&recover_data)));
             return Ok(try_s!(Response::builder().body(res)));
         }
@@ -803,9 +836,66 @@ pub async fn recover_funds_of_swap(ctx: MmArc, req: Json) -> Result<Response<Vec
         Err(e) => return ERR!("{}", e),
     };
 
-    let recover_data = try_s!(swap.recover_funds(ctx).await);
+    let _in_flight = RecoveryInFlight::enter(uuid)?;
+    // R117 items 1 and 2: the recorded transactions; a record that cannot be read refuses the repeated recovery before
+    // its first stage. Without the member the record is not read here (R102 item 6).
+    let stages = match options.use_recorded_tx {
+        true => match load_attempts(&ctx, &uuid).await {
+            Ok(attempts) => RecoveryStages::for_legacy(recorded_transactions(&attempts)),
+            Err(_) => RecoveryStages::for_legacy_with_unreadable_record(),
+        },
+        false => RecoveryStages::for_legacy(Vec::new()),
+    };
+    let recover_data = recorded_attempt(&ctx, uuid, stages, |trace| legacy_recovery(ctx.clone(), swap, trace)).await?;
     let res = try_s!(json::to_vec(&recovered_swap_response(&recover_data)));
     Ok(try_s!(Response::builder().body(res)))
+}
+
+/// The recovery of a legacy swap with the tracker `stages`, as `recover_funds_of_swap` answers it. The entry holds the
+/// text the call answers, so the error is given its `file:line] ` token here, before it is recorded; the recovery
+/// preview reads the same text (CRD ch.51 R116 item 1).
+async fn legacy_recovery(ctx: MmArc, swap: SavedSwap, stages: Arc<RecoveryStages>) -> Result<RecoveredSwap, String> {
+    swap.recover_funds_traced(ctx, stages).await.map_err(|e| ERRL!("{}", e))
+}
+
+/// The recovery preview of `my_swap_recovery_status` (CRD ch.51 R116): the recovery of the legacy swap `swap` as
+/// `recover_funds_of_swap` would run it now, up to the point where it would hand a claim or a refund to the coin. It
+/// counts as a running attempt (R104), builds and sends nothing and writes no entry. The error is the case that must
+/// not happen: the routine answered a success, so something was sent.
+pub(super) async fn recovery_preview(ctx: &MmArc, uuid: Uuid, swap: SavedSwap) -> Result<RecoveryPreview, String> {
+    use super::recovery_record::{log_error, log_info};
+    use super::swap_v2_common::RecoveryInFlight;
+
+    let check = match RecoveryInFlight::enter(uuid) {
+        Err(text) => RecoveryPreview::WouldRefuse { error: text },
+        Ok(_in_flight) => {
+            log_info(format!("Swap {}: recovery preview started; nothing is sent", uuid));
+            let stages = Arc::new(RecoveryStages::preview_only());
+            let answer = legacy_recovery(ctx.clone(), swap, stages.clone()).await;
+            match (stages.would_send(), answer) {
+                (Some((action, coin)), _) => RecoveryPreview::WouldSend { action, coin },
+                (None, Err(text)) => RecoveryPreview::WouldRefuse { error: text },
+                (None, Ok(recovered)) => {
+                    let text = format!(
+                        "Swap {}: the recovery preview answered a sent transaction: {:?} on {}, transaction {:02x}",
+                        uuid,
+                        recovered.action,
+                        recovered.coin,
+                        recovered.transaction.tx_hash()
+                    );
+                    log_error(text.clone());
+                    return Err(text);
+                },
+            }
+        },
+    };
+    log_info(match &check {
+        RecoveryPreview::WouldSend { action, coin } => {
+            format!("Swap {}: recovery preview: would send {:?} on {}", uuid, action, coin)
+        },
+        RecoveryPreview::WouldRefuse { error } => format!("Swap {}: recovery preview: would refuse: {}", uuid, error),
+    });
+    Ok(check)
 }
 
 /// The success response of `recover_funds_of_swap`. Its fields are the reference's; none is added (CRD ch.39 R39.5.4).
@@ -834,8 +924,18 @@ pub struct ImportSwapsResponse {
     pub skipped: HashMap<Uuid, String>,
 }
 
+/// The text that `import_swaps` answers in `skipped` for a record that is a redacted copy
+/// ([`SavedSwap::is_redacted_copy`]).
+const REDACTED_COPY_IS_NOT_IMPORTED: &str =
+    "the record is a redacted copy; only a complete swap record can be imported";
+
 /// The typed core of `import_swaps`: stores each record and lists the new swap in the swap index. A record that cannot
 /// be stored is answered in `skipped`, never as a failure of the call.
+///
+/// A record that is a redacted copy ([`SavedSwap::is_redacted_copy`]) is not imported: nothing is stored, no index row
+/// is written, and its uuid is answered in `skipped` with the text [`REDACTED_COPY_IS_NOT_IMPORTED`]. The other
+/// records of the call are imported as before (CRD ch.51 §51.6I (status note of 2026-12-07)). The legacy form and the
+/// versioned form of the method both run this function.
 pub async fn import_swaps_core(
     ctx: MmArc,
     req: ImportSwapsRequest,
@@ -843,6 +943,10 @@ pub async fn import_swaps_core(
     let mut imported = vec![];
     let mut skipped = HashMap::new();
     for swap in req.swaps {
+        if swap.is_redacted_copy() {
+            skipped.insert(swap.uuid().to_owned(), REDACTED_COPY_IS_NOT_IMPORTED.to_owned());
+            continue;
+        }
         match swap.save_to_db(&ctx).await {
             Ok(_) => {
                 if let Some(info) = swap.get_my_info() {
@@ -887,6 +991,9 @@ struct ActiveSwapsRes {
     statuses: Option<HashMap<Uuid, SavedSwap>>,
 }
 
+/// Returns the UUIDs of the running swaps and, with `include_status`, their legacy records. Each record in the
+/// answer is the redacted copy of [`SavedSwap::load_my_swap_secrets_hidden`] (CRD ch.51 §51.6I (status note of
+/// 2026-12-07)).
 pub async fn active_swaps_rpc(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>, String> {
     let req: ActiveSwapsReq = try_s!(json::from_value(req));
     let uuids_with_types = try_s!(active_swaps(&ctx));
@@ -894,7 +1001,7 @@ pub async fn active_swaps_rpc(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>
     let statuses = if req.include_status {
         let mut map = HashMap::new();
         for uuid in uuids.iter() {
-            let status = match SavedSwap::load_my_swap_from_db(&ctx, *uuid).await {
+            let status = match SavedSwap::load_my_swap_secrets_hidden(&ctx, *uuid).await {
                 Ok(Some(status)) => status,
                 Ok(None) => continue,
                 Err(e) => {
@@ -1437,6 +1544,14 @@ mod lp_swap_tests {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "terminal_report_tests.rs"]
 pub(crate) mod terminal_report_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "swap_status_answer_tests.rs"]
+mod swap_status_answer_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "redacted_copy_tests.rs"]
+mod redacted_copy_tests;
 
 /// The reference prices recorded at swap completion (CRD ch.62 R62.5.1, R62.7): the saved answers of both default
 /// price services, the combination of the sources and the refusals. The services are loopback servers that answer

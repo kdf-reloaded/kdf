@@ -1,0 +1,383 @@
+//! `my_swap_recovery_status` (CRD ch.51 R105): what the node knows about the recovery of one swap, from the saved swap
+//! and the recovery record only. It asks no node, needs no coin to be activated, builds and sends nothing and writes
+//! nothing.
+//!
+//! The method's name lives in [`SWAP_RECOVERY_STATUS_METHOD`] only, which both dispatchers use.
+
+use super::maker_swap::MakerSwapEvent as LegacyMakerEvent;
+use super::maker_swap_v2::{recoverable_maker_refund, MakerSwapEvent as MakerV2Event};
+use super::recovery_record::{load_attempts, RecoveryEntry};
+use super::swap_v2_common::RecoveryInFlight;
+use super::taker_swap::TakerSwapEvent as LegacyTakerEvent;
+use super::taker_swap_v2::{recoverable_taker_refund, TakerSwapEvent as TakerV2Event};
+use super::{RecoveredSwapAction, SavedSwap, SavedSwapIo, TransactionIdentifier, MAKER_SWAP_V2_TYPE, TAKER_SWAP_V2_TYPE};
+use coins::utxo::utxo_standard::UtxoStandardCoin;
+use common::HttpStatusCode;
+use derive_more::Display;
+use http::{Response, StatusCode};
+use mm2_core::mm_ctx::MmArc;
+use mm2_err_handle::prelude::*;
+use rpc::v1::types::Bytes as BytesJson;
+use serde_json::Value as Json;
+use uuid::Uuid;
+
+/// The name of the method on both surfaces. Renaming the method means changing this constant only.
+pub const SWAP_RECOVERY_STATUS_METHOD: &str = "my_swap_recovery_status";
+
+/// After the lock time of its own payment plus this many seconds a legacy swap's refund is no longer refused by the
+/// node's clock (CRD ch.51 R18, R31).
+const LEGACY_REFUND_DELAY_SECS: u64 = 3700;
+
+/// The request of `my_swap_recovery_status`.
+#[derive(Deserialize)]
+pub struct SwapRecoveryStatusRequest {
+    pub uuid: Uuid,
+    #[serde(flatten)]
+    pub options: SwapRecoveryStatusOptions,
+}
+
+/// The optional members of the request (CRD ch.51 R116).
+#[derive(Default, Deserialize)]
+pub struct SwapRecoveryStatusOptions {
+    #[serde(default)]
+    pub include_recovery_preview: bool,
+}
+
+/// What the recovery preview found (CRD ch.51 R116 item 1).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum RecoveryPreview {
+    /// The recovery reached the point where it would hand a claim or a refund to the coin.
+    WouldSend { action: RecoveredSwapAction, coin: String },
+    /// The recovery ended before it, with the text `recover_funds_of_swap` would have answered.
+    WouldRefuse { error: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwapRole {
+    Maker,
+    Taker,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwapRecordVersion {
+    Legacy,
+    V2,
+}
+
+/// Who sent a transaction that the saved events hold.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordedSource {
+    /// The node's own run of the swap.
+    Swap,
+    /// A watcher.
+    Watcher,
+}
+
+/// A claim or a refund that the saved events of the swap hold (R105 item 6).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RecordedTransaction {
+    pub action: RecoveredSwapAction,
+    pub coin: String,
+    /// Absent for a swap of version two: its events hold the bytes of the transaction and not its hash.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tx_hash: Option<BytesJson>,
+    pub tx_hex: BytesJson,
+    pub source: RecordedSource,
+}
+
+/// The result of `my_swap_recovery_status` (R105).
+#[derive(Debug, Serialize)]
+pub struct SwapRecoveryStatus {
+    pub uuid: Uuid,
+    pub role: SwapRole,
+    pub version: SwapRecordVersion,
+    pub finished: bool,
+    pub recoverable: bool,
+    /// For a legacy swap only: the lock time of the node's own payment plus 3700 seconds, in seconds since the epoch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refund_not_before: Option<u64>,
+    pub recorded_by_swap: Vec<RecordedTransaction>,
+    pub recovery_running: bool,
+    pub(super) attempts: Vec<RecoveryEntry>,
+    /// Only with `include_recovery_preview` (R116).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery_preview: Option<RecoveryPreview>,
+}
+
+/// The failures of `my_swap_recovery_status`. The `Display` text of `NoSwapWithUuid` is the text `recover_funds_of_swap`
+/// answers for a uuid without a saved swap.
+#[derive(Debug, Display, Serialize, SerializeErrorType)]
+#[serde(tag = "error_type", content = "error_data")]
+pub enum SwapRecoveryStatusError {
+    #[display(fmt = "swap data is not found")]
+    NoSwapWithUuid(Uuid),
+    /// `include_recovery_preview` for a swap of version two (R116).
+    #[display(fmt = "The recovery preview is not available for a swap of version two")]
+    RecoveryPreviewNotAvailable(Uuid),
+    /// The saved swap or the recovery record could not be read. The payload is the whole text.
+    #[display(fmt = "{}", _0)]
+    InternalError(String),
+}
+
+impl HttpStatusCode for SwapRecoveryStatusError {
+    fn status_code(&self) -> StatusCode {
+        match self {
+            SwapRecoveryStatusError::NoSwapWithUuid(_) | SwapRecoveryStatusError::RecoveryPreviewNotAvailable(_) => {
+                StatusCode::BAD_REQUEST
+            },
+            SwapRecoveryStatusError::InternalError(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+}
+
+fn internal(e: impl ToString) -> MmError<SwapRecoveryStatusError> {
+    MmError::new(SwapRecoveryStatusError::InternalError(e.to_string()))
+}
+
+/// The typed core of `my_swap_recovery_status`: reads the saved swap and the recovery record of `req.uuid`.
+pub async fn swap_recovery_status_core(
+    ctx: MmArc,
+    req: SwapRecoveryStatusRequest,
+) -> Result<SwapRecoveryStatus, MmError<SwapRecoveryStatusError>> {
+    let uuid = req.uuid;
+    let include_recovery_preview = req.options.include_recovery_preview;
+    if let Ok(Some(swap_type)) = super::swap_v2_rpcs::get_swap_type(&ctx, &uuid).await {
+        if include_recovery_preview && (swap_type == MAKER_SWAP_V2_TYPE || swap_type == TAKER_SWAP_V2_TYPE) {
+            return MmError::err(SwapRecoveryStatusError::RecoveryPreviewNotAvailable(uuid));
+        }
+        // The stored record of a version-two swap holds the finished flag that `my_swap_status` answers; it is used
+        // as it is. The coins and the events are read from the same row.
+        if swap_type == MAKER_SWAP_V2_TYPE {
+            let row = super::swap_v2_rpcs::get_maker_swap_data_for_rpc(&ctx, &uuid)
+                .await
+                .map_err(|e| internal(e.get_inner()))?
+                .or_mm_err(|| SwapRecoveryStatusError::NoSwapWithUuid(uuid))?;
+            let (maker_coin, taker_coin) = (row.my_coin(), row.other_coin());
+            return status(&ctx, uuid, SwapRole::Maker, SwapRecordVersion::V2, StatusFacts {
+                finished: row.is_finished(),
+                recoverable: recoverable_maker_refund::<UtxoStandardCoin, UtxoStandardCoin>(row.events()).is_some(),
+                refund_not_before: None,
+                recorded_by_swap: maker_v2_recorded(row.events(), maker_coin, taker_coin),
+            })
+            .await;
+        }
+        if swap_type == TAKER_SWAP_V2_TYPE {
+            let row = super::swap_v2_rpcs::get_taker_swap_data_for_rpc(&ctx, &uuid)
+                .await
+                .map_err(|e| internal(e.get_inner()))?
+                .or_mm_err(|| SwapRecoveryStatusError::NoSwapWithUuid(uuid))?;
+            // The taker's row names its own coin, the taker coin, first.
+            let (maker_coin, taker_coin) = (row.other_coin(), row.my_coin());
+            return status(&ctx, uuid, SwapRole::Taker, SwapRecordVersion::V2, StatusFacts {
+                finished: row.is_finished(),
+                recoverable: recoverable_taker_refund::<UtxoStandardCoin, UtxoStandardCoin>(row.events()).is_some(),
+                refund_not_before: None,
+                recorded_by_swap: taker_v2_recorded(row.events(), maker_coin, taker_coin),
+            })
+            .await;
+        }
+    }
+    let swap = match SavedSwap::load_my_swap_from_db(&ctx, uuid).await {
+        Ok(Some(swap)) => swap,
+        Ok(None) => return MmError::err(SwapRecoveryStatusError::NoSwapWithUuid(uuid)),
+        Err(e) => return Err(internal(e.get_inner())),
+    };
+    let maker_coin = swap.maker_coin_ticker().map_err(internal)?;
+    let taker_coin = swap.taker_coin_ticker().map_err(internal)?;
+    let facts = StatusFacts {
+        finished: match &swap {
+            SavedSwap::Maker(saved) => saved.is_finished(),
+            SavedSwap::Taker(saved) => saved.is_finished(),
+        },
+        recoverable: swap.is_recoverable(),
+        refund_not_before: legacy_refund_not_before(&swap),
+        recorded_by_swap: legacy_recorded(&swap, &maker_coin, &taker_coin),
+    };
+    let role = match swap {
+        SavedSwap::Maker(_) => SwapRole::Maker,
+        SavedSwap::Taker(_) => SwapRole::Taker,
+    };
+    // R116: without `include_recovery_preview` no coin is reached.
+    let recovery_preview = match include_recovery_preview {
+        true => Some(
+            super::swap_rpc::recovery_preview(&ctx, uuid, swap)
+                .await
+                .map_err(internal)?,
+        ),
+        false => None,
+    };
+    let mut answer = status(&ctx, uuid, role, SwapRecordVersion::Legacy, facts).await?;
+    answer.recovery_preview = recovery_preview;
+    Ok(answer)
+}
+
+/// The legacy `my_swap_recovery_status`: the uuid is `params.uuid`, as for `recover_funds_of_swap`, and the answer is
+/// `{"result": <status>}`.
+pub async fn swap_recovery_status(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>, String> {
+    let uuid: Uuid = try_s!(serde_json::from_value(req["params"]["uuid"].clone()));
+    let options: SwapRecoveryStatusOptions = try_s!(serde_json::from_value(req["params"].clone()));
+    crate::mm2::rpc::legacy_adapter::legacy_result(
+        swap_recovery_status_core(ctx, SwapRecoveryStatusRequest { uuid, options }).await,
+    )
+}
+
+/// What the saved swap says.
+struct StatusFacts {
+    finished: bool,
+    recoverable: bool,
+    refund_not_before: Option<u64>,
+    recorded_by_swap: Vec<RecordedTransaction>,
+}
+
+async fn status(
+    ctx: &MmArc,
+    uuid: Uuid,
+    role: SwapRole,
+    version: SwapRecordVersion,
+    facts: StatusFacts,
+) -> Result<SwapRecoveryStatus, MmError<SwapRecoveryStatusError>> {
+    let attempts = load_attempts(ctx, &uuid).await.map_err(internal)?;
+    Ok(SwapRecoveryStatus {
+        uuid,
+        role,
+        version,
+        finished: facts.finished,
+        recoverable: facts.recoverable,
+        refund_not_before: facts.refund_not_before,
+        recorded_by_swap: facts.recorded_by_swap,
+        recovery_running: RecoveryInFlight::is_running(&uuid),
+        attempts,
+        recovery_preview: None,
+    })
+}
+
+/// The lock time of the node's own payment plus 3700, read from the `Started` event; `None` without that event.
+fn legacy_refund_not_before(swap: &SavedSwap) -> Option<u64> {
+    let lock = match swap {
+        SavedSwap::Maker(saved) => saved.events.first().and_then(|e| match &e.event {
+            LegacyMakerEvent::Started(data) => Some(data.maker_payment_lock),
+            _ => None,
+        }),
+        SavedSwap::Taker(saved) => saved.events.first().and_then(|e| match &e.event {
+            LegacyTakerEvent::Started(data) => Some(data.taker_payment_lock),
+            _ => None,
+        }),
+    };
+    lock.map(|lock| lock + LEGACY_REFUND_DELAY_SECS)
+}
+
+fn legacy_tx(
+    action: RecoveredSwapAction,
+    coin: &str,
+    id: &TransactionIdentifier,
+    source: RecordedSource,
+) -> RecordedTransaction {
+    RecordedTransaction {
+        action,
+        coin: coin.to_owned(),
+        tx_hash: Some(id.tx_hash.clone()),
+        tx_hex: id.tx_hex.clone(),
+        source,
+    }
+}
+
+/// The claims and refunds of a legacy swap's events, in the order of the events.
+fn legacy_recorded(swap: &SavedSwap, maker_coin: &str, taker_coin: &str) -> Vec<RecordedTransaction> {
+    use RecordedSource::{Swap, Watcher};
+    use RecoveredSwapAction::{RefundedMyPayment, SpentOtherPayment};
+    match swap {
+        SavedSwap::Maker(saved) => saved
+            .events
+            .iter()
+            .filter_map(|e| match &e.event {
+                LegacyMakerEvent::TakerPaymentSpent(id) => Some(legacy_tx(SpentOtherPayment, taker_coin, id, Swap)),
+                LegacyMakerEvent::MakerPaymentRefunded(id) => Some(legacy_tx(RefundedMyPayment, maker_coin, id, Swap)),
+                _ => None,
+            })
+            .collect(),
+        SavedSwap::Taker(saved) => saved
+            .events
+            .iter()
+            .filter_map(|e| match &e.event {
+                LegacyTakerEvent::MakerPaymentSpent(id) => Some(legacy_tx(SpentOtherPayment, maker_coin, id, Swap)),
+                LegacyTakerEvent::MakerPaymentSpentByWatcher(id) => {
+                    Some(legacy_tx(SpentOtherPayment, maker_coin, id, Watcher))
+                },
+                LegacyTakerEvent::TakerPaymentRefunded(id) => Some(legacy_tx(RefundedMyPayment, taker_coin, id, Swap)),
+                LegacyTakerEvent::TakerPaymentRefundedByWatcher(id) => {
+                    Some(legacy_tx(RefundedMyPayment, taker_coin, id, Watcher))
+                },
+                _ => None,
+            })
+            .collect(),
+    }
+}
+
+fn v2_tx(action: RecoveredSwapAction, coin: &str, tx_hex: &BytesJson) -> RecordedTransaction {
+    RecordedTransaction {
+        action,
+        coin: coin.to_owned(),
+        tx_hash: None,
+        tx_hex: tx_hex.clone(),
+        source: RecordedSource::Swap,
+    }
+}
+
+/// The claim and the refund of a maker swap of version two: the claim of the taker payment, the refund of the maker
+/// payment.
+fn maker_v2_recorded(events: &[MakerV2Event], maker_coin: &str, taker_coin: &str) -> Vec<RecordedTransaction> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            MakerV2Event::TakerPaymentSpent {
+                taker_payment_spend, ..
+            } => Some(v2_tx(
+                RecoveredSwapAction::SpentOtherPayment,
+                taker_coin,
+                taker_payment_spend,
+            )),
+            MakerV2Event::MakerPaymentRefunded {
+                maker_payment_refund, ..
+            } => Some(v2_tx(
+                RecoveredSwapAction::RefundedMyPayment,
+                maker_coin,
+                maker_payment_refund,
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The claim and the refunds of a taker swap of version two: the claim of the maker payment, the refund of the
+/// funding and the refund of the taker payment.
+fn taker_v2_recorded(events: &[TakerV2Event], maker_coin: &str, taker_coin: &str) -> Vec<RecordedTransaction> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            TakerV2Event::MakerPaymentSpent {
+                maker_payment_spend, ..
+            } => Some(v2_tx(
+                RecoveredSwapAction::SpentOtherPayment,
+                maker_coin,
+                maker_payment_spend,
+            )),
+            TakerV2Event::TakerFundingRefunded { funding_tx_refund, .. } => Some(v2_tx(
+                RecoveredSwapAction::RefundedMyPayment,
+                taker_coin,
+                funding_tx_refund,
+            )),
+            TakerV2Event::TakerPaymentRefunded {
+                taker_payment_refund, ..
+            } => Some(v2_tx(
+                RecoveredSwapAction::RefundedMyPayment,
+                taker_coin,
+                taker_payment_refund,
+            )),
+            _ => None,
+        })
+        .collect()
+}

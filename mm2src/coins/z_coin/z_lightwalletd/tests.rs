@@ -795,6 +795,111 @@ async fn t39_6_5a_send_raw_transaction_names_a_mainnet_ironwood_transaction_by_t
     }
 }
 
+/// A client over one fake endpoint `only` whose broadcast answers `send` and whose transaction lookup answers
+/// `lookup`.
+fn client_answering(
+    send: Result<Option<String>, EndpointError>,
+    lookup: Option<Result<RawTx, EndpointError>>,
+) -> (LightwalletdClient, Arc<FakeTransport>) {
+    struct Bound;
+    impl WalletBranchStore for Bound {
+        fn state(&self) -> Result<WalletBranchState, String> { Ok(scanned_wallet(IRONWOOD_BRANCH)) }
+
+        fn record(&self, _: u32) -> Result<(), String> { Ok(()) }
+    }
+    let transport = Arc::new(FakeTransport::default());
+    let mut script = healthy(&[]);
+    script.send = Some(send);
+    script.transaction = lookup;
+    transport.serve("only", script);
+    let backend = backend_over(&transport, &["only"]);
+    backend.bind_wallet(Arc::new(Bound));
+    (LightwalletdClient(Arc::new(backend)), transport)
+}
+
+/// CRD ch.51 T47, light-wallet server: the typed send answers what the plain send answers, and tells a refusal of
+/// the service apart from a transport failure and a "not found" answer, which are not refusals.
+#[tokio::test]
+async fn t51_t47_the_typed_send_tells_a_refusal_and_answers_as_the_plain_send() {
+    use crate::utxo::rpc_clients::UtxoRpcClientOps;
+    use crate::z_coin::z_ironwood_read_tests::WITHDRAW;
+    let rejected = EndpointError::Rejected {
+        code: -26,
+        message: "bad-txns-inputs-spent".to_owned(),
+    };
+    for (send, refused) in [
+        (Ok(None), false),
+        (Err(rejected), true),
+        (Err(EndpointError::Transport("reset".to_owned())), false),
+        (Err(EndpointError::NotFound("gone".to_owned())), false),
+    ] {
+        let bytes = BytesJson::from(WITHDRAW.bytes());
+        let (client, _) = client_answering(send.clone(), None);
+        let (typed, typed_refused) = client.send_raw_transaction_typed(bytes.clone()).await;
+        let (client, _) = client_answering(send.clone(), None);
+        let plain = client.send_raw_transaction(bytes).compat().await;
+        assert_eq!(typed_refused, refused, "{send:?}");
+        assert_eq!(
+            typed.map_err(|e| e.to_string()),
+            plain.map_err(|e| e.to_string()),
+            "{send:?}"
+        );
+    }
+}
+
+/// CRD ch.51 T49 item 4, light-wallet server: a second broadcast of recorded bytes that is taken is `Accepted`; one
+/// that is refused asks for the transaction by its id, and it is known only when the server answers it; any other
+/// failure is not known.
+#[tokio::test]
+async fn t51_t49_a_refused_second_broadcast_asks_the_server_for_the_transaction() {
+    use crate::broadcast_watch::RecordedRebroadcast;
+    use crate::z_coin::z_ironwood_read_tests::WITHDRAW;
+    let rejected = || {
+        Err(EndpointError::Rejected {
+            code: 18,
+            message: "txn-already-known".to_owned(),
+        })
+    };
+    let found = Some(Ok(RawTx {
+        data: WITHDRAW.bytes(),
+        height: Some(ARRR_TIP - 2),
+    }));
+
+    let (client, transport) = client_answering(Ok(None), None);
+    assert_eq!(
+        client.rebroadcast_recorded(WITHDRAW.bytes()).await,
+        RecordedRebroadcast::Accepted
+    );
+    assert_eq!(*transport.sent.lock(), vec![WITHDRAW.bytes()]);
+    assert_eq!(transport.called("only", "tx"), 0);
+
+    let (client, transport) = client_answering(rejected(), found);
+    match client.rebroadcast_recorded(WITHDRAW.bytes()).await {
+        RecordedRebroadcast::Refused { text, known_to_server } => {
+            assert!(known_to_server);
+            assert!(text.contains("txn-already-known"), "{text}");
+        },
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(transport.called("only", "tx"), 1);
+
+    let (client, _) = client_answering(rejected(), Some(Err(EndpointError::NotFound("no".to_owned()))));
+    assert!(matches!(
+        client.rebroadcast_recorded(WITHDRAW.bytes()).await,
+        RecordedRebroadcast::Refused {
+            known_to_server: false,
+            ..
+        }
+    ));
+
+    let (client, transport) = client_answering(Err(EndpointError::Transport("reset".to_owned())), None);
+    assert!(matches!(
+        client.rebroadcast_recorded(WITHDRAW.bytes()).await,
+        RecordedRebroadcast::Unknown(_)
+    ));
+    assert_eq!(transport.called("only", "tx"), 0);
+}
+
 /// The service puts the identifier the node accepted into the message of a successful answer; an empty message
 /// means none was returned, and a non-zero code is a rejection.
 #[test]

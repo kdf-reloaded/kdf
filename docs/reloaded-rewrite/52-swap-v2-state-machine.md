@@ -272,6 +272,15 @@ and compares in R25; the ⅔ deadline bounds both the maker's search for
 the funding spend (R18) and its wait for the taker payment's
 confirmations (R19).
 
+> **Pointer (informative; KDF Spec Reader 2026-12-08; passed the KDF
+> Dirty Gate with chapter 51 §51.6K on 2026-12-08).**
+> At the rows `v2.6.0-beta` and `v3.0.0-beta`, the matching step computes
+> one lock duration for the pair before it chooses between the legacy and
+> the version-two machine. The version-two machine receives that same
+> value. Its rule (base value, slow-coin and notarization factors,
+> orderbook-ticker input) is [chapter 51](51-legacy-v1-swap-state-machine.md)
+> §51.6K R119–R124. R11 is not edited.
+
 **R12.** *Initialize.* `STATE-INITIALIZE` MUST, in order: read the
 maker coin's current block height; read the taker coin's current block
 height; obtain the sender-side trade-fee estimate for the maker coin at
@@ -520,6 +529,24 @@ to `MakerPaymentRefundRequired`.
 > sent again is not stored with the swap; a resumed swap reads the claim
 > its event holds. No state, event field or discriminant is added. No
 > sentence of R19 is changed.
+
+> *Pointer (2026-12-09, clean side; maintainer decisions LKC and LKD of
+> 2026-12-09, LKJ, LKK, LKL and LKQ of 2026-12-10).* The legacy machines
+> take over this own-claim wait in
+> [chapter 51](51-legacy-v1-swap-state-machine.md) §51.6L (R128 to R139).
+> Like this note, they count at most three resends per run in memory and
+> record no resent claim. They differ in four points, which the
+> informative note after §51.6L R130 records:
+>
+> - they look at the payment before each resend;
+> - they raise the gas limit of each resend;
+> - they end at once when the last resend has failed too;
+> - they broadcast an unconfirmed claim on a UTXO-based coin again.
+>
+> None of these is applied to this chapter. The code-quality finding there
+> (item 2) concerns the marker this note relies on: a QRC20 coin does not
+> give it today, and §51.6L R136 binds it. No sentence of this chapter is
+> changed.
 
 **R20.** *The propagation gate.* Before committing its own payment, the
 maker MUST establish that the taker's funding transaction is actually on

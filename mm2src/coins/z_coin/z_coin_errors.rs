@@ -17,6 +17,22 @@ pub enum GenTxError {
     FailedToGetMerklePath,
     #[display(fmt = "ZCoin shielded wallet DB error: {}", _0)]
     ShieldedWalletDb(String),
+    /// The shielded wallet database was held by another connection of this process, such as the scan
+    /// of a sync pass, and the build could not get it (CRD ch.39 R39.8.0ay item 3). Recognized from
+    /// SQLite's busy or locked result code. Nothing was broadcast or recorded.
+    #[display(
+        fmt = "ZCoin shielded wallet DB is held by another connection; the build was repeated for {} s \
+               without getting it: {}",
+        waited_secs,
+        error
+    )]
+    ShieldedWalletDbBusy {
+        /// The wallet database error of the last attempt.
+        error: String,
+        /// How long the build was repeated after its first refusal, in whole seconds; 0 for a build
+        /// that was not repeated.
+        waited_secs: u64,
+    },
     #[display(
         fmt = "Not enough {} to generate a tx: available {}, required at least {}",
         coin,
@@ -164,6 +180,7 @@ impl From<GenTxError> for WithdrawError {
             | GenTxError::GetWitnessErr(_)
             | GenTxError::NumConversion(_)
             | GenTxError::ShieldedWalletDb(_)
+            | GenTxError::ShieldedWalletDbBusy { .. }
             | GenTxError::TxReadError { .. } => WithdrawError::InternalError(gen_tx.to_string()),
             // Actionable by the user (upgrade), so it keeps its own message rather
             // than being flattened into an internal error.

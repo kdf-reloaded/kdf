@@ -1,6 +1,6 @@
 # Operator quickstart
 
-This guide takes a clean Linux host to a running KDF Reloaded node from the signed `v0.5.1-beta.1` release:
+This guide takes a clean Linux host to a running KDF Reloaded node from the signed `v0.5.2-beta.1` release:
 download and check the binary, write a minimal configuration, start the node, activate one UTXO coin and one EVM
 coin, and place and cancel an order. It names the settings that are new in 0.5.0 and says where the node keeps its
 logs and data.
@@ -31,7 +31,7 @@ All commands run in one directory, for example `~/kdf`.
 
 ```sh
 mkdir -p ~/kdf && cd ~/kdf
-TAG=v0.5.1-beta.1
+TAG=v0.5.2-beta.1
 BASE=https://github.com/kdf-reloaded/kdf/releases/download/$TAG
 curl -fLO "$BASE/kdf-$TAG-x86_64-unknown-linux-gnu"
 curl -fLO "$BASE/SHA256SUMS"
@@ -229,8 +229,8 @@ PASS='<your rpc_password>'
 curl -s $RPC --data "{\"userpass\":\"$PASS\",\"method\":\"version\"}"
 ```
 
-The answer looks like `{"result":"R0.5.1-beta.1-<hash>","datetime":"<build time>"}`: `R` marks KDF Reloaded,
-`0.5.1-beta.1` is the version and `<hash>` the source revision it was built from. Mention the whole `result` when
+The answer looks like `{"result":"R0.5.2-beta.1-<hash>","datetime":"<build time>"}`: `R` marks KDF Reloaded,
+`0.5.2-beta.1` is the version and `<hash>` the source revision it was built from. Mention the whole `result` when
 you report a problem.
 
 Check that the node reached the network:
@@ -340,7 +340,13 @@ Cancelling an order works at any time, also while new orders are refused.
 Keep the node running until its swaps have finished: a swap needs the node for its claim or refund.
 `my_recent_swaps` lists the swaps and `my_swap_status` shows one. A swap whose chain reads stay undetermined ends
 as refund failed after a bounded wait, with a text that names the fix; after fixing the server list, run
-`recover_funds_of_swap` for it.
+`recover_funds_of_swap` for it. `my_swap_recovery_status` shows, for one swap, what earlier recovery calls did:
+whether a transaction was sent, which one, or why not. It reads the node's own files only, so it also answers
+after a restart and before the coins are activated. With `"include_recovery_preview": true` and both coins
+activated it also looks at the chain and tells what a recovery of a legacy swap would do now (`would_send` or
+`would_refuse`), and sends nothing. When an earlier recovery call may already have sent its transaction and you
+did not get the answer, call `recover_funds_of_swap` with `"use_recorded_tx": true`: where it can, the node
+answers or broadcasts again the transaction it recorded, in place of building a new one.
 
 ## 8. Logs and data
 
@@ -353,7 +359,9 @@ as refund failed after a bounded wait, with a text that names the fix; after fix
   - `<dbdir>/` itself holds wallet files that do not belong to one identity.
 
 Back up the whole `dbdir` while the node is stopped. The seed phrase alone restores the funds, but not the record of
-running swaps: a swap that was in progress needs its files to claim or refund.
+running swaps: a swap that was in progress needs its files to claim or refund. The answers of `my_swap_status`,
+`my_recent_swaps` and `active_swaps` carry a swap's record with some fields blanked, so a copy taken from them does
+not replace the files under `SWAPS/MY`, and `import_swaps` skips such a copy.
 
 ## 9. Upgrade and downgrade
 

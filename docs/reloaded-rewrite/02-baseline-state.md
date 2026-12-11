@@ -511,6 +511,7 @@ live remote on 2026-10-24 (255 tags).
 | `PR #1878 (merged 2023-10-02)` | pull-request merge (squash) | `a2cb99bfff328da74f9fb5cdfc877ffa1ef7bafe` | 2023-10-02 |
 | `PR #2580 (merged 2025-08-12)` | pull-request merge (squash) | `f5f0b18ccda65fbd363192a4d7631a75786f008a` | 2025-08-12 |
 | `PR #2605 (merged 2025-09-10)` | pull-request merge (squash) | `c6c3cc1b3053571ca785812634b077b8e114e415` | 2025-09-10 |
+| `PR #1548 (merged 2022-11-18)` | pull-request merge (squash); row added 2026-12-08 by the specification author for chapter 51 §51.6K, passed the KDF Dirty Gate with that section on 2026-12-08 | `3c08e14084ba8a1d5bce40f303c6562163a1c1bb` | 2022-11-18 |
 | `PR #2631 (merged 2025-10-06)` | pull-request merge (reverts the changes of the rows `PR #2580` and `PR #2605`; both release rows from `v2.6.0-beta` on descend from it) | `4025b8cd4374439a963047f804d924031abefbb3` | 2025-10-06 |
 | `feat/tron-gasfree (as of 2026-05-04)` | branch tip (the head of an open, unmerged draft pull request against `dev`, opened 2026-03-23; the branch carries nine commits over its base `dev (as of 2026-03-16)`) | `7f8d735d3f5715a15d260f5c98a4e6fddc3e2d16` | 2026-05-04 |
 | `dev (as of 2026-03-16)` | branch tip (the base of the `feat/tron-gasfree (as of 2026-05-04)` row; a first-parent commit of `dev` between the rows `PR #2715 (merged 2026-03-06)` and `dev (as of 2026-03-27)`) | `5d1c6979f312dbe45b947a168d5a4c788550657a` | 2026-03-16 |
