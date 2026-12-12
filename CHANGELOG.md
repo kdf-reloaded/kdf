@@ -45,6 +45,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Tests
 
+- **The local `geth --dev` test harness no longer fails or hangs when tests run in parallel.** The harness picked
+  a free port, released it and then started geth on it; another test could take the port in between. It then
+  either accepted the other test's server as its node or waited without limit for an answer. It now checks that
+  the node on the port is the one it started, takes a new port when it is not, and bounds every call. In 20
+  parallel runs next to tests that open many ports, the geth-based tests hung or failed in 9 runs before and in
+  none after. The harness has its own tests now; the `evm-geth-tests` job runs them. Test support code only.
 - **Unit tests that no CI job ran now run in CI.** Most test jobs select their tests by name, so a test whose name
   matched no job's filter ran nowhere: 744 of the 1,724 library tests of `mm2_main`, 115 of the 122 tests of the
   peer-to-peer crate, and the tests of 38 smaller crates. Three new jobs are catch-alls, so a new test runs in CI
