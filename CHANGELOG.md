@@ -31,6 +31,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     passive is removed only by the forced call.
   - Detail: PR #571; CRD ch.43 §43.1E and §43.1F (R43.1E.5, R43.1F.2, R43.1F.4).
 
+### Fixed
+
+#### WalletConnect
+
+- **A failing WalletConnect relay is no longer connected once per second.** After a lost relay connection the
+  node waited one second and connected again, and it waited longer only while the attempts themselves failed. A
+  relay that accepted the connection and closed it at once was connected again every second, without end, and
+  each round wrote two lines to the log. Now the wait grows with every failure in a row, whether the attempt
+  failed or the new connection was lost again: 1, 2, 4, 8, 16 and 32 seconds, then 60 seconds each time. A
+  connection counts as working once it has been open for 30 seconds; after that a lost connection is opened again
+  after one second, as before. From the third failure in a row on, the rounds are no longer logged one by one. One
+  warning says that the relay keeps failing; it is repeated at most every 5 minutes and then less often. One line
+  says when the connection is restored. A connection that was lost again while the node was still subscribing to
+  its pairings and sessions could go unnoticed, and the node then did not connect again by itself; such a loss is
+  now counted and the node connects again. Nothing needs to be done. Detail: PR #608; CRD ch.22 §22.5.2 (status
+  note of 2026-12-12).
+
 ### Tests
 
 - **Unit tests that no CI job ran now run in CI.** Most test jobs select their tests by name, so a test whose name

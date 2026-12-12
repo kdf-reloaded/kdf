@@ -359,6 +359,60 @@ Lifecycle on relay connect:
 > could not be read), the first eight characters of the topic, the relay tag and
 > the request id; a payload, a key or a full topic is never logged.
 
+> **Status note (2026-12-12, Reloaded-original; informative; maintainer
+> decision of 2026-12-12; adds to the status note of 2026-11-17 above).** The
+> wait between reconnect attempts grew only while the attempts failed. A
+> connection that was opened and lost again at once started the wait over at
+> 1 s. A relay that accepts the connection and then closes it was therefore
+> connected once per second without end, with two log lines per round. The
+> Electrum pool had the same fault (chapter 38, status note of 2026-12-12
+> before R38.6.4g), and the rule is the same:
+>
+> (a) *Failures in a row.* The node counts the relay's failures in a row. A
+> failure is a lost connection or a failed connection attempt. The count
+> starts over only when a connection has been open for 30 s; this is judged
+> when that connection is lost. An opened connection alone does not start it
+> over.
+>
+> (b) *The wait.* The wait before the attempt that follows the n-th failure
+> of a row is 1 s after the first, then 2, 4, 8, 16 and 32 s, and 60 s from
+> the seventh on. A connection that was open for 30 s or longer and is then
+> lost is opened again after 1 s, as before; the relay's regular close for
+> load balancing is such a case. The attempts do not end.
+>
+> (c) *Log lines.* The first two failures of a row are logged as before: the
+> lost connection and a failed attempt at WARN, the restored connection at
+> INFO. From the third failure of a row on, the lines about a lost
+> connection, a failed attempt, a restored connection and a failed
+> re-subscription are written at DEBUG. Instead:
+> - at the third failure of a row a WARN line says that the relay keeps
+>   failing, with the number of failures in a row and the last failure.
+>   While the row goes on the line is repeated at a failure no sooner than
+>   300 s after the last such line, and this wait doubles up to 3600 s;
+> - when a connection opened after two or more failures in a row has been
+>   open for 30 s, one INFO line says that the relay connection is restored
+>   and after how many failures.
+>
+> (d) *Not changed.* The token is signed anew for each attempt. After each
+> opened connection the node subscribes again as the note of 2026-11-17 says,
+> and messages that arrive meanwhile are kept. A request made while the relay
+> is not connected fails as before; it does not start an attempt.
+>
+> (e) *A loss during the re-subscription.* The loss events that are stale
+> are those of the connection that was lost. The node drops them right
+> before each connection attempt and keeps the messages. A loss event that
+> arrives from the start of an attempt on belongs to the connection that the
+> attempt opens: it is a failure of the row like any other loss, and the
+> node connects again after the wait of item (b). Before, the stale events
+> were dropped after the re-subscription, and a loss of the new connection
+> raised while the node subscribed again was dropped with them; the node
+> then stayed without a relay connection and did not try again until
+> another loss event came.
+>
+> *Effect.* A relay that closes every connection at once is connected 7
+> times in the first 63 s and once per 60 s after that, where it was connected
+> once per second.
+
 > **Status note (2026-11-17, Reloaded-original; informative).** The relay
 > identifies a client by the ed25519 key that signs its auth token. The node
 > keeps one such client key for its WalletConnect context: it is created once,
