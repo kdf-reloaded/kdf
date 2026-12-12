@@ -2130,11 +2130,13 @@ impl PoolShared {
             Ok(session) => {
                 {
                     // An established connection does not start the count of failures in a row over; the connection
-                    // does when it has been open for `settled_after` (status note of 2026-12-12, item (a)).
+                    // does when it has been open for `settled_after` (status note of 2026-12-12, item (a)). A
+                    // connected server is not suspended: the suspension ends, the count stays (item (g)).
                     let mut state = slot.state();
                     state.session = Some(session.clone());
                     state.header_resolved = false;
                     state.cert_refusals_warned.clear();
+                    state.suspension.lift();
                 }
                 if session.is_closed() {
                     self.session_ended(slot.id, session.id(), SessionEnd::Failed);
@@ -3837,8 +3839,11 @@ impl PoolShared {
         match self.establish(slot).await {
             Ok(session) => {
                 // The established connection does not start the count of failures in a row over (status note of
-                // 2026-12-12 before R38.6.4g, item (a)).
-                slot.state().cert_refusals_warned.clear();
+                // 2026-12-12 before R38.6.4g, item (a)); the server is not suspended while it is connected (item (g)).
+                let mut state = slot.state();
+                state.cert_refusals_warned.clear();
+                state.suspension.lift();
+                drop(state);
                 Ok((session, true))
             },
             Err(error) => Err(self.note_establish_failure(slot, error)),
@@ -3999,8 +4004,9 @@ impl PoolShared {
                     Some(session)
                 } else if let Some((_, session)) = &chosen {
                     // The connection is kept, so nothing ended and nothing is counted (status note of 2026-12-12
-                    // before R38.6.4g, item (a)).
+                    // before R38.6.4g, item (a)); the connected server is not suspended (item (g)).
                     state.session = Some(session.clone());
+                    state.suspension.lift();
                     Some(session.clone())
                 } else {
                     None

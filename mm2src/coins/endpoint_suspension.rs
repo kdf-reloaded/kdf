@@ -49,6 +49,12 @@ impl Suspension {
     /// A successful answer resets the server: its next suspension is the base one again.
     pub(crate) fn on_success(&mut self) { *self = Suspension::default(); }
 
+    /// Ends the running suspension and keeps the count of failures, so that the next failure doubles from it. The
+    /// Electrum pool calls it when it establishes a connection to the server: a connected server is not suspended, and
+    /// the establishment does not start its count of failures in a row over (CRD ch.38, status note of 2026-12-12
+    /// before R38.6.4g, items (a) and (g)). The lightwalletd backend does not call it.
+    pub(crate) fn lift(&mut self) { self.until = 0.; }
+
     pub(crate) fn is_suspended(&self, now: f64) -> bool { now < self.until }
 
     /// The time (seconds since the epoch) the suspension lapses.
@@ -103,5 +109,20 @@ mod tests {
         assert!(!suspension.is_suspended(1_001.));
         assert_eq!(suspension.on_failure(2_000., SUSPENSION_BASE, SUSPENSION_CAP), 20.);
         assert!(suspension.is_suspended(2_019.9) && !suspension.is_suspended(2_020.));
+    }
+
+    /// Lifting a suspension ends it at once and keeps the count, so that the next failure doubles from the kept count.
+    #[test]
+    fn lifting_ends_the_suspension_and_keeps_the_count() {
+        let mut suspension = Suspension::default();
+        suspension.on_failure(1_000., SUSPENSION_BASE, SUSPENSION_CAP);
+        assert_eq!(suspension.on_failure(1_000., SUSPENSION_BASE, SUSPENSION_CAP), 40.);
+        assert!(suspension.is_suspended(1_001.));
+        suspension.lift();
+        assert!(!suspension.is_suspended(1_001.));
+        assert_eq!(suspension.failures(), 2);
+        assert_eq!(suspension.on_failure(1_002., SUSPENSION_BASE, SUSPENSION_CAP), 80.);
+        assert_eq!(suspension.failures(), 3);
+        assert!(suspension.is_suspended(1_081.9) && !suspension.is_suspended(1_082.));
     }
 }

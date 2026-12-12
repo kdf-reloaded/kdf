@@ -2178,6 +2178,8 @@ R38.6.4f **Routing of ordinary requests.**
 > count, under item (d) of the status note of 2026-12-03 as before. A server
 > whose connections keep ending early is therefore suspended for a growing
 > time where the pool has three free servers.
+> An established connection ends the running suspension and keeps the count:
+> a connected server is not suspended, and it is not shown as suspended.
 >
 > (c) *Retry gap.* After each failure a maintenance pass does not connect the
 > server before its retry gap has lapsed. The gap runs from the failure. It

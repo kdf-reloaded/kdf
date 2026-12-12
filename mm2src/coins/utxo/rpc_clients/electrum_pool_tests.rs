@@ -8815,6 +8815,56 @@ fn t38_6_4_16_f_early_drops_double_the_suspension_only_with_three_free_servers()
     });
 }
 
+/// A server with failures in a row that a pass below the floor connects while its suspension runs is not shown as
+/// suspended while it is connected, neither in the snapshot nor in the `electrum_servers` view (CRD ch.38, status note of
+/// 2026-12-12 before R38.6.4g, item (g)). The establishment keeps its count, so when the connection then drops early
+/// the suspension is the doubled one, with three servers free of a hold (item (b)).
+#[test]
+fn a_server_connected_while_its_suspension_runs_is_not_shown_as_suspended() {
+    block_on(async {
+        let timings = ElectrumPoolTimings {
+            suspension_base: ms(1_000),
+            suspension_cap: ms(60_000),
+            ..test_timings()
+        };
+        let base = timings.suspension_base.as_secs_f64();
+        let a = StubServer::start(StubBehavior::Answer).await;
+        let b = StubServer::start(StubBehavior::Answer).await;
+        let c = StubServer::start(StubBehavior::Down).await;
+        // The floor of two needs B, so a pass connects it while it is suspended.
+        let client = pool_client(&[&a, &b, &c], 2, None, timings);
+        client.pool.run_pass().await;
+        assert!(snap(&client, 1).maintained);
+        for failures in [1u32, 2] {
+            b.kill_connections();
+            wait_until("B to be dropped", || !snap(&client, 1).maintained).await;
+            let state = snap(&client, 1);
+            assert_eq!(state.suspension_level, failures, "{state:?}");
+            assert!(state.suspended_until.is_some(), "{state:?}");
+            wait_until("the gap of B to lapse", || snap(&client, 1).retry_gap_until.is_none()).await;
+            client.pool.run_pass().await;
+            let state = snap(&client, 1);
+            assert!(state.maintained && state.connected, "{state:?}");
+            // The suspension of the failure just counted would still run; the connected server is not shown as suspended.
+            assert_eq!(state.suspended_until, None, "after {failures} failures: {state:?}");
+            assert!(!view_of(&client, &b).suspended, "after {failures} failures");
+            assert_eq!(
+                state.suspension_level, failures,
+                "the establishment keeps the count: {state:?}"
+            );
+        }
+        b.kill_connections();
+        wait_until("B to be dropped", || !snap(&client, 1).maintained).await;
+        let state = snap(&client, 1);
+        assert_eq!(state.suspension_level, 3, "{state:?}");
+        let left = seconds_until(state.suspended_until);
+        assert!(
+            left <= 4. * base && left > 4. * base - 0.5,
+            "the third early drop doubles from the kept count: suspended for {left:.3} s"
+        );
+    });
+}
+
 /// T38.6.4.16 (g): the wait before the next pass below the floor is the earliest lapse of a candidate's gap or hold, at
 /// least the short pause and at most the regular interval.
 #[test]
