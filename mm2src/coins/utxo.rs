@@ -690,6 +690,10 @@ pub struct UtxoCoinConf {
     /// https://en.bitcoin.it/wiki/Proof_of_work
     /// The actual meaning of this is nTime field is used in transaction
     pub is_pos: bool,
+    /// True for a PoSV coin (coins-config key `isPoSV`, e.g. RDD and POT): a transaction of a version above 1
+    /// carries the time after its lock time (CRD ch.38 R38.6.1, status note of 2026-12-09; see
+    /// `Transaction::posv_time`). Independent of `is_pos`, whose time follows the version.
+    pub is_posv: bool,
     /// Special field for Zcash and it's forks
     /// Defines if Overwinter network upgrade was activated
     /// https://z.cash/upgrade/overwinter/
@@ -774,6 +778,14 @@ pub struct UtxoCoinConf {
     /// The switch `min_fee_retry` and the raised rate kept after an accepted retry (CRD ch.38 R38.6.6o
     /// items 8 and 9).
     pub min_fee_retry: min_fee_retry::MinFeeRetry,
+}
+
+impl UtxoCoinConf {
+    /// The PoSV time of a transaction this coin builds now: the current time for a PoSV coin whose
+    /// transaction version is above 1 (the versions that carry the field), `None` for every other coin.
+    pub fn posv_time_now(&self) -> Option<u32> {
+        (self.is_posv && self.tx_version > 1).then(|| (now_ms() / 1000) as u32)
+    }
 }
 
 #[derive(Debug)]
@@ -930,6 +942,7 @@ impl UtxoCoinFields {
         TransactionInputSigner {
             version: self.conf.tx_version,
             n_time,
+            posv_time: self.conf.posv_time_now(),
             overwintered: self.conf.overwintered,
             version_group_id: self.conf.version_group_id,
             consensus_branch_id: self.conf.consensus_branch_id,

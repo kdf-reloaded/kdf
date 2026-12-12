@@ -424,6 +424,7 @@ impl SlpToken {
         let signed = UtxoTx {
             version: unsigned.version,
             n_time: unsigned.n_time,
+            posv_time: unsigned.posv_time,
             overwintered: unsigned.overwintered,
             version_group_id: unsigned.version_group_id,
             inputs: signed_inputs,

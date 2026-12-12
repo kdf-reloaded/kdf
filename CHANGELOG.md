@@ -43,6 +43,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   taker without a fallback ends the swap as before; the maker side does not change. This happens before the taker
   fee, so no funds are at stake. Detail: PR #596; CRD ch.51 R99.
 
+### Fixed
+
+#### UTXO coins and Electrum
+
+- **A withdraw on RDD and POT builds a transaction the network accepts, and their history shows the chain's
+  transaction IDs.** These coins (marked `isPoSV` in the coins file) put a time field after the lock time of every
+  transaction of version 2 or later. KDF Reloaded did not read or write that field, so a withdraw built a transaction
+  the network rejected, and transactions in the history were shown with IDs that differ from the chain's. Balances
+  were correct. Both coins remain wallet-only. Detail: PR #611; CRD ch.38 R38.6.1.
+
 ### Tests
 
 - **Unit tests that no CI job ran now run in CI.** Most test jobs select their tests by name, so a test whose name
@@ -59,6 +69,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Plans touched
 
 - [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-8 built, in PR #596.
+- [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item B-6 built, in PR #611.
 
 ## [0.5.2-beta.1] — 2026-12-11
 
