@@ -3137,6 +3137,6 @@ shall be wound down as part of shutdown rather than abandoned.
   on `my_swap_recovery_status` and `recover_funds_of_swap` after the phases
   of the versioned-surface plan.* The two request members are bound by
   chapter 51 §51.6J. No forbidden-class input; it needs no Dirty Gate pass.
-- *Reloaded-original addition (2026-12-12, PR #611) -- the Reloaded status
+- *Reloaded-original addition (2026-12-12, PR #613) -- the Reloaded status
   note under R43.1C.5.* Swap-side amounts are shown at the decimals of their
   coins. No forbidden-class input; it needs no Dirty Gate pass.

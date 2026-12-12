@@ -6634,7 +6634,7 @@ reference rows alike.
   end of §51.6L. Reloaded-original; it records how R128 to R139 were made
   and how T52 to T62 are covered. It edits no sentence of §51.6L and takes
   no reference input besides the cleared text of that section.
-- *Clean-side addition of 2026-12-12 (PR #611):* the status note of
+- *Clean-side addition of 2026-12-12 (PR #613):* the status note of
   2026-12-12 at the end of §51.6I (swap amounts shown at the decimals of
   their coins). Reloaded-original; it edits no sentence of the chapter and
   takes no reference input. No forbidden-class input; it needs no Dirty Gate
