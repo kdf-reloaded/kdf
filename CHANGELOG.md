@@ -31,6 +31,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     passive is removed only by the forced call.
   - Detail: PR #571; CRD ch.43 §43.1E and §43.1F (R43.1E.5, R43.1F.2, R43.1F.4).
 
+### Changed
+
+#### Swaps
+
+- **A taker with a fallback swap contract answers a maker contract it does not know with that fallback.** For an EVM
+  or QRC20 coin of a legacy swap, when the maker names a swap contract that is neither the taker's primary nor its
+  fallback, a taker whose coin has a fallback contract now sends its fallback in its negotiation answer instead of
+  ending the swap, and the maker goes on if that address is its own primary or fallback. So a maker that has moved
+  to a new contract and keeps the old one as its fallback can trade with a taker that knows only the old one. A
+  taker without a fallback ends the swap as before; the maker side does not change. This happens before the taker
+  fee, so no funds are at stake. Detail: PR #596; CRD ch.51 R99.
+
 ### Fixed
 
 #### UTXO coins and Electrum
@@ -56,6 +68,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Plans touched
 
+- [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-8 built, in PR #596.
 - [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item B-6 built, in PR #N.
 
 ## [0.5.2-beta.1] — 2026-12-11
