@@ -1412,8 +1412,9 @@ impl PoolShared {
     }
 
     /// Adds the servers, given in the listed order, ranked by the pool's order (R38.6.4b-R): the order is
-    /// drawn here, once. Returns the servers this build cannot use: the name a text may use for each (CRD ch.38
-    /// R38.6.9a) and the reason.
+    /// drawn here, once. Returns the servers this build cannot use, in the listed order whatever order was drawn:
+    /// the name a text may use for each (CRD ch.38 R38.6.9a) and the reason (status note of 2026-12-12 after
+    /// R38.6.4k-R, item (b)).
     pub(super) fn add_servers(&self, reqs: &[ElectrumRpcRequest]) -> Vec<(String, String)> {
         let listed: Vec<(usize, ElectrumRpcRequest)> = reqs.iter().cloned().enumerate().collect();
         let ordered = if self.measuring().is_some() {
@@ -1426,10 +1427,34 @@ impl PoolShared {
         } else {
             self.order.arrange(listed)
         };
-        ordered
+        let mut refused: Vec<(usize, String, String)> = ordered
             .into_iter()
-            .filter_map(|(position, req)| self.add_server_at(position, &req).err())
-            .collect()
+            .filter_map(|(position, req)| {
+                self.add_server_at(position, &req)
+                    .err()
+                    .map(|(label, reason)| (position, label, reason))
+            })
+            .collect();
+        refused.sort_by_key(|(position, _, _)| *position);
+        refused.into_iter().map(|(_, label, reason)| (label, reason)).collect()
+    }
+
+    /// The servers removed before any connection because their address, their transport or one of their settings
+    /// cannot be used (R38.6.4d item 3), in the listed order: the name a text may use for each (R38.6.9a) and the
+    /// reason. A server removed later, for a version range it rejected, is not one of them.
+    fn refused_before_connection(&self) -> Vec<(String, String)> {
+        let mut refused: Vec<(usize, String, String)> = self
+            .servers
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .filter_map(|slot| {
+                let reason = slot.spec.as_ref().err()?;
+                Some((slot.listed_position, slot.label.clone(), reason.clone()))
+            })
+            .collect();
+        refused.sort_by_key(|(position, _, _)| *position);
+        refused.into_iter().map(|(_, label, reason)| (label, reason)).collect()
     }
 
     /// The servers in priority order.
@@ -2858,10 +2883,22 @@ impl PoolShared {
         }
         self.probe_ended.store(true, AtomicOrdering::SeqCst);
         if let Some(first_tx) = first_tx.take() {
+            // The servers removed before any connection follow the servers tried, in the listed order (status note
+            // of 2026-12-12 after R38.6.4k-R, item (c)); without such a server the text is as before.
+            let refused = self.refused_before_connection();
+            let not_used = if refused.is_empty() {
+                String::new()
+            } else {
+                let servers: Vec<String> = refused
+                    .iter()
+                    .map(|(label, reason)| format!("{label}: {reason}"))
+                    .collect();
+                format!("; not used ({}): {}", refused.len(), servers.join("; "))
+            };
             let _ = first_tx.send(Err(failures.describe_as(
                 &self.ticker,
                 "no Electrum server could be connected",
-                "",
+                &not_used,
             )));
         }
     }

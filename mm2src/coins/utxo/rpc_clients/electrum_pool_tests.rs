@@ -4102,6 +4102,204 @@ fn t38_6_9_1_servers_are_named_host_and_port_only() {
     });
 }
 
+// ---- CRD ch.38 T38.6.4.15: refused servers are named at activation ------------------------------------------------
+
+/// The reason of an `SSL` server given by an IP address (status note of 2026-12-12 after R38.6.4k-R, item (a)).
+const SSL_BY_IP: &str = "an SSL server must be given by its host name, not by an IP address";
+
+/// Whether `text` carries a source position of the form `file:line]`.
+fn has_source_position(text: &str) -> bool {
+    text.match_indices(']').any(|(end, _)| {
+        let before = &text[..end];
+        let digits = before.len() - before.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+        digits > 0 && before[..before.len() - digits].ends_with(':')
+    })
+}
+
+/// Builds the client of `servers` through the builder every activation goes through and returns its failure text.
+async fn build_failure(servers: Vec<ElectrumRpcRequest>) -> String {
+    use crate::utxo::utxo_builder::build_electrum_client;
+    use crate::utxo::ElectrumBuilderArgs;
+    use mm2_core::mm_ctx::MmCtxBuilder;
+    let ctx = MmCtxBuilder::new().into_mm_arc();
+    let args = ElectrumBuilderArgs {
+        spawn_ping: false,
+        negotiate_version: true,
+        collect_metrics: false,
+    };
+    let conf = json!({ "coin": TICKER });
+    build_electrum_client(&ctx, TICKER, &conf, args, servers, None, None)
+        .await
+        .err()
+        .expect("the build fails")
+        .into_inner()
+        .to_string()
+}
+
+/// T38.6.4.15 (a): an activation whose only server is an `SSL` server with an IP literal as its host fails without a
+/// connection attempt, naming the ticker, the server as `host:port` and the plain reason.
+#[test]
+fn t38_6_4_15_a_an_ssl_server_given_by_an_ip_address_fails_the_build_without_a_connection() {
+    block_on(async {
+        let stub = StubServer::start(StubBehavior::Answer).await;
+        let request = ElectrumRpcRequest {
+            protocol: ElectrumProtocol::SSL,
+            ..stub.request()
+        };
+        let failure = build_failure(vec![request]).await;
+        assert_eq!(
+            failure,
+            format!(
+                "No usable Electrum servers for {TICKER}: every listed server was refused (1): {}: {SSL_BY_IP}",
+                stub.addr()
+            )
+        );
+        assert!(!has_source_position(&failure), "{failure}");
+        Timer::sleep(0.2).await;
+        assert_eq!(stub.accepted(), 0, "a refused server is never connected");
+    });
+}
+
+/// T38.6.4.15 (b): an activation with an empty server list fails with the text for an empty list.
+#[test]
+fn t38_6_4_15_b_an_empty_server_list_fails_the_build_with_its_own_text() {
+    block_on(async {
+        assert_eq!(
+            build_failure(Vec::new()).await,
+            format!("No usable Electrum servers for {TICKER}: none are listed.")
+        );
+    });
+}
+
+/// The three refused servers of T38.6.4.15 (c) in the listed order: an `SSL` server given by an IP address, an address
+/// that cannot be reduced to a host and a port, and a browser transport on a native build.
+fn three_refused() -> Vec<ElectrumRpcRequest> {
+    let entry = |url: &str, protocol| ElectrumRpcRequest {
+        url: url.to_owned(),
+        protocol,
+        disable_cert_verification: false,
+        spki_sha256: None,
+        timeout_sec: None,
+    };
+    vec![
+        entry("127.0.0.1:50002", ElectrumProtocol::SSL),
+        entry("secret-word", ElectrumProtocol::TCP),
+        entry("ws.example:443", ElectrumProtocol::WSS),
+    ]
+}
+
+/// T38.6.4.15 (c): with several refused servers and an injected draw that reverses their order, the failure names them
+/// in the listed order; the unparsable address is named by the placeholder with its list position, and nothing of its
+/// configured string appears.
+#[test]
+fn t38_6_4_15_c_refused_servers_are_named_in_the_listed_order_whatever_the_draw() {
+    use crate::node_url::UNNAMED_SERVER;
+    use crate::utxo::utxo_builder::UtxoCoinBuildError;
+    let listed = three_refused();
+    let mut client = ElectrumClientImpl::new(TICKER.into(), vec![]);
+    client.configure_pool(ElectrumPoolOptions {
+        client_name: Some(CLIENT_NAME.into()),
+        timings: test_timings(),
+        order: ServerOrder::Fixed(vec![2, 1, 0]),
+        ..Default::default()
+    });
+    let refused = client.add_servers(&listed);
+    let reversed: Vec<String> = listed.iter().rev().map(|request| request.url.clone()).collect();
+    assert_eq!(ranked_addrs(&client), reversed, "the draw reverses the listed order");
+    let unnamed = format!("{UNNAMED_SERVER} #2");
+    assert_eq!(refused, vec![
+        ("127.0.0.1:50002".to_owned(), SSL_BY_IP.to_owned()),
+        (unnamed.clone(), "the address is not a host:port address".to_owned()),
+        (
+            "ws.example:443".to_owned(),
+            "'ws' and 'wss' are browser-only Electrum protocols and cannot be used by a native node. Use 'TCP' or 'SSL'"
+                .to_owned()
+        ),
+    ]);
+    let failure = UtxoCoinBuildError::NoUsableElectrumServers {
+        ticker: TICKER.to_owned(),
+        refused,
+    }
+    .to_string();
+    assert_eq!(
+        failure,
+        format!(
+            "No usable Electrum servers for {TICKER}: every listed server was refused (3): 127.0.0.1:50002: \
+             {SSL_BY_IP}; {unnamed}: the address is not a host:port address; ws.example:443: 'ws' and 'wss' are \
+             browser-only Electrum protocols and cannot be used by a native node. Use 'TCP' or 'SSL'"
+        )
+    );
+    assert!(!failure.contains("secret"), "{failure}");
+}
+
+/// T38.6.4.15 (c), through the builder: the failure of the build names the refused servers in the listed order.
+#[test]
+fn t38_6_4_15_c_the_build_names_the_refused_servers_in_the_listed_order() {
+    use crate::node_url::UNNAMED_SERVER;
+    block_on(async {
+        let failure = build_failure(three_refused()).await;
+        let unnamed = format!("{UNNAMED_SERVER} #2");
+        let at = |part: &str| {
+            failure
+                .find(part)
+                .unwrap_or_else(|| panic!("{part} is not named: {failure}"))
+        };
+        assert!(failure.starts_with(&format!(
+            "No usable Electrum servers for {TICKER}: every listed server was refused (3): 127.0.0.1:50002: {SSL_BY_IP}; "
+        )));
+        assert!(
+            at("127.0.0.1:50002") < at(&unnamed) && at(&unnamed) < at("ws.example:443"),
+            "{failure}"
+        );
+        assert!(!failure.contains("secret"), "{failure}");
+    });
+}
+
+/// T38.6.4.15 (d): with one refused server and one server that refuses every connection, the probe's failure names the
+/// second with its failure and then the first under `not used`; a server the probe removed for its version range is a
+/// server tried and is not named again; without a refused server the text has no such part.
+#[test]
+fn t38_6_4_15_d_a_failed_probe_names_the_refused_servers_under_not_used() {
+    block_on(async {
+        let down = StubServer::start(StubBehavior::Down).await;
+        let refused = ElectrumRpcRequest {
+            url: "127.0.0.1:50002".to_owned(),
+            protocol: ElectrumProtocol::SSL,
+            ..down.request()
+        };
+        let not_used = format!("; not used (1): 127.0.0.1:50002: {SSL_BY_IP}");
+        let tried = format!("{TICKER}: no Electrum server could be connected (1): {}: ", down.addr());
+
+        let client = pool_client_of(vec![refused.clone(), down.request()], 1, None, test_timings());
+        let failure = client.activation_probe().await.expect_err("no server connects");
+        assert!(failure.starts_with(&tried), "{failure}");
+        assert!(failure.ends_with(&not_used), "{failure}");
+        assert_eq!(failure.matches("not used").count(), 1, "{failure}");
+        assert!(!has_source_position(&failure), "{failure}");
+
+        // Without a refused server, nothing follows the servers tried.
+        let client = pool_client_of(vec![down.request()], 1, None, test_timings());
+        let plain = client.activation_probe().await.expect_err("no server connects");
+        assert!(plain.starts_with(&tried), "{plain}");
+        assert!(!plain.contains("not used"), "{plain}");
+        assert_eq!(failure, format!("{plain}{not_used}"));
+
+        // A server removed during the probe (it rejects the version range) is named once, among the servers tried.
+        let bad_version = StubServer::start(StubBehavior::BadVersion).await;
+        let client = pool_client_of(vec![bad_version.request(), refused], 1, None, test_timings());
+        let failure = client.activation_probe().await.expect_err("no server connects");
+        assert!(
+            failure.starts_with(&format!(
+                "{TICKER}: no Electrum server could be connected (1): {}: ",
+                bad_version.addr()
+            )),
+            "{failure}"
+        );
+        assert!(failure.ends_with(&not_used), "{failure}");
+        assert_eq!(failure.matches(&bad_version.addr()).count(), 1, "{failure}");
+    });
+}
+
 // ---- CRD ch.38 R38.6.4o: server staleness -----------------------------------------------------------------------
 
 /// The WARN lines of the pool of `ticker` logged so far, in order. Empty when another logger owns the process, in

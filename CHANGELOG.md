@@ -31,6 +31,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     passive is removed only by the forced call.
   - Detail: PR #571; CRD ch.43 §43.1E and §43.1F (R43.1E.5, R43.1F.2, R43.1F.4).
 
+### Fixed
+
+#### UTXO coins and Electrum
+
+- **Enabling a coin whose Electrum servers were all refused now says which server was refused and why.** A server
+  can be refused before the node connects to it: an `SSL` server given by an IP address instead of a host name, a
+  `WS` or `WSS` server on a native build, an address that is not `host:port`, a malformed `spki_sha256`. When that
+  left no server, the answer was one fixed text for every cause ("No usable Electrum servers for ...: none are
+  configured, or every configured server was rejected as unusable by this build (native builds cannot use
+  'ws'/'wss' servers)"), and the cause stood only in the log, as `invalid dns name` for an IP address. The answer
+  now names each refused server and its reason, for example `No usable Electrum servers for RIN: every listed
+  server was refused (1): 203.0.113.5:50002: an SSL server must be given by its host name, not by an IP address`.
+  When other servers were tried and none could be connected, the failure lists the refused ones as well, after
+  `not used`. Which servers are refused is unchanged: an `SSL` server still needs a host name. A script that
+  matches the old text needs the new one. Detail: PR #599; CRD ch.38 R38.6.4k-R (status note of 2026-12-12).
+
 ### Tests
 
 - **Unit tests that no CI job ran now run in CI.** Most test jobs select their tests by name, so a test whose name

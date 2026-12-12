@@ -2272,6 +2272,45 @@ failure, naming each server, from the activation itself.
 > way). No peer observes it, so by the second arm of the default-side rule of
 > `docs/COMPAT_SWITCHES.md` there is no switch.
 
+> **Status note (2026-12-12, clean side; Reloaded-original; maintainer
+> decision of 2026-12-12; adds to R38.6.4d item 3, item 5 above and R38.6.9a
+> item 3).** A server that is removed before any connection, because its
+> address, its transport or one of its settings cannot be used (R38.6.4d item
+> 3), was named with its reason in a log line only. When no listed server was
+> left, the activation failed with one fixed text that named no server and no
+> reason. An `SSL` server given by an IP address (R38.6.4m item 2) as the only
+> server of a coin is the common case.
+>
+> (a) *Reason texts.* The reason of such a removal is a plain sentence. It
+> names the cause. It carries no source position, and it echoes neither the
+> configured address nor the value of a setting. For an `SSL` server whose host
+> is an IP literal it reads `an SSL server must be given by its host name, not
+> by an IP address`.
+>
+> (b) *No usable server.* When every listed server was removed before any
+> connection, the build fails with `No usable Electrum servers for <ticker>:
+> every listed server was refused (<n>): <server>: <reason>; ...`. The servers
+> stand in the listed order, each named as R38.6.9a says. No connection is
+> attempted. The error class of the answer is, for each activation method, the
+> one the fixed text had. An activation request with an empty server list is
+> refused before the build, as before (chapter 55 R55.5.14). A build that is
+> reached with an empty list in another way fails with `No usable Electrum
+> servers for <ticker>: none are listed.`
+>
+> (c) *Refused servers in a failed probe.* When the probe fails under item 5
+> and one or more listed servers were removed before any connection, the
+> failure text names them after the servers tried: `; not used (<n>):
+> <server>: <reason>; ...`, in the listed order. Without such a server the
+> text is as before.
+>
+> (d) The log line for a server that will not be used (R38.6.9a item 3)
+> carries the same reason.
+>
+> Which servers are refused does not change: an IP literal is still refused
+> for `SSL` (R38.6.4m item 2). The wording is informative. The content is
+> binding: the ticker, every refused server by its name, its reason, and
+> nothing else of a configured address.
+
 > **Closed divergence (2026-10-27).** The gaps below are closed: Reloaded now
 > follows R38.6.4b–R38.6.4k. One consequence of R38.6.4c item 3 is worth
 > knowing: the maintenance pass connects candidates one at a time, so with
@@ -3518,6 +3557,24 @@ maintained set shall hold the good stub (R38.6.4k-R item 3, D38.6.4l.2), and a
 balance read with the caller's budget of 20 s (shortened timings scale alike)
 shall be answered by the good stub well within that budget, in every one of
 20 runs (R38.6.4f item 2, R38.6.4j item 1).
+
+T38.6.4.15 *Refused servers are named at activation (added 2026-12-12).*
+- (a) An activation whose only server is an `SSL` server with an IP literal as
+  its host fails without a connection attempt. The failure names the ticker,
+  the server as `host:port` and the reason of item (a) of the status note of
+  2026-12-12 after R38.6.4k-R.
+- (b) A build with an empty server list fails with the text for an empty
+  list.
+- (c) With several refused servers and an injected draw that reverses their
+  order, the failure names them in the listed order. A server whose address
+  cannot be reduced to a host and a port is named by the placeholder with its
+  list position, and nothing of its configured string appears.
+- (d) With one refused server and one server that refuses every connection,
+  the probe's failure names the second with its failure and then the first
+  under `not used`. With no refused server the probe's failure text has no
+  such part.
+- (e) No reason of a removal before any connection carries a source position,
+  on the native build and on the browser build.
 
 T38.6.4j.1 *Sliding retry window.* With an empty maintained set, `max_connected`
 2 and three servers in the visiting order dead (never accepts), refusing (fails
@@ -7437,3 +7494,10 @@ R38.8.6 **Tests (two-direction, observable).**
   graph and the EVM contract-address negotiation); on the candidate side,
   the added lines of the three chapters, none removed. *Method:* reading
   plus targeted searches. *Measure:* 0.00.
+- *Clean-side addition of 2026-12-12 (PR #599):* the status note after
+  R38.6.4k-R, on the activation failure that names the servers refused before
+  any connection, and the test T38.6.4.15. Reloaded-original; it records the
+  maintainer's decision of 2026-12-12; its inputs are this repository's code
+  and a run of the released binary against an activation request whose only
+  server is an `SSL` server given by an IP address; no reference input and no
+  forbidden-class input; no sentence of the chapter is changed.
