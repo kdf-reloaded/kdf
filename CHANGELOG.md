@@ -48,6 +48,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   one hour and 100 seconds after the payment's lock time; after that the refund fails as before and needs
   `recover_funds_of_swap`. The shielded coin already did this. Any other rejection still ends the refund at once.
   Detail: PR #600; CRD ch.51 R88, ch.39 R39.5.13.
+- **An EVM swap payment that the contract shows as sent is checked again when a node does not return its
+  transaction.** Behind a load-balanced endpoint, one request can see the payment while the next one lands on a
+  server that does not return the transaction yet. The validation used to fail the swap at that point, although the
+  payment was good. It now treats the read as undetermined, and the swap reads again until the step's deadline. A
+  transaction that is returned but does not match the swap is still refused at once. This applies to ETH and ERC20
+  tokens. Detail: PR #602; CRD ch.51 R28, R100.
 
 ### Tests
 
@@ -66,6 +72,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-8 built, in PR #596.
 - [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-4 built, in PR #600.
+- [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-3a built, in PR #602.
 
 ## [0.5.2-beta.1] — 2026-12-11
 

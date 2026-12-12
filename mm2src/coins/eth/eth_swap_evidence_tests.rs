@@ -514,7 +514,10 @@ impl Fixture {
     fn forget_requests(&self) { self.world.seen.lock().unwrap().clear(); }
 
     /// Validates the payment as its receiver; `wait_until` 0 makes one attempt.
-    fn validate(&self, wait_until: u64) -> Result<(), String> {
+    fn validate(&self, wait_until: u64) -> Result<(), String> { self.validate_amount("1", wait_until) }
+
+    /// [`Fixture::validate`] with the expected `amount` given; the payment carries 1.
+    fn validate_amount(&self, amount: &str, wait_until: u64) -> Result<(), String> {
         let key_pair = KeyPair::from_secret_slice(&hex::decode(COIN_KEY).unwrap()).unwrap();
         let sender_pub = compressed_secp256k1_public(key_pair.public());
         block_on(
@@ -524,7 +527,7 @@ impl Fixture {
                     self.time_lock,
                     &sender_pub,
                     &secret_hash(),
-                    "1".parse::<BigDecimal>().unwrap(),
+                    amount.parse::<BigDecimal>().unwrap(),
                     self.coin.swap_contract_address,
                     wait_until,
                 )
@@ -740,6 +743,84 @@ fn payment_state_of_a_token_is_agreed_over_the_same_nodes() {
 
     fx.set(B, |node| node.states.clear());
     assert_undetermined(&fx.validate(0).unwrap_err(), "the nodes disagree");
+}
+
+/// The nodes `urls` all show the payment as sent. While none of them returns its transaction, the validation is
+/// undetermined; once they return it, it validates; a returned transaction whose amount is not the expected one is
+/// refused at once (`amount_error`), and so is a contract state other than sent, transaction or not (CRD ch.51
+/// status notes of 2026-11-23 under R17 and R28, §51.6G R100 item 3).
+fn assert_a_missing_payment_transaction_is_read_again(fx: &Fixture, urls: &[&str], amount_error: &str) {
+    for url in urls {
+        fx.set(url, |node| node.knows_payment = false);
+    }
+    let err = fx.validate(0).unwrap_err();
+    assert!(is_undetermined(&err), "not marked undetermined: {err}");
+    assert!(err.contains(PAYMENT_TX_NOT_RETURNED), "{err}");
+    assert!(!err.contains("http://"), "a node is named by a URL: {err}");
+
+    // A second read that returns the transaction validates it.
+    for url in urls {
+        fx.set(url, |node| node.knows_payment = true);
+    }
+    fx.validate(0).unwrap();
+
+    // A returned transaction that does not match is refused at once.
+    let err = fx.validate_amount("2", 0).unwrap_err();
+    assert!(err.contains(amount_error), "{err}");
+    assert!(!is_undetermined(&err), "a mismatch is marked undetermined: {err}");
+
+    // A contract state other than sent is refused at once, with or without the transaction.
+    for url in urls {
+        fx.set(url, |node| {
+            node.states = vec![(90, REFUNDED)];
+            node.knows_payment = false;
+        });
+    }
+    let err = fx.validate(0).unwrap_err();
+    assert!(err.contains("Payment state is not PAYMENT_STATE_SENT, got 3"), "{err}");
+    assert!(!is_undetermined(&err), "{err}");
+}
+
+fn test_token() -> EthCoinType {
+    EthCoinType::Erc20 {
+        platform: "ETH".to_string(),
+        token_addr: Address::from_slice(&hex::decode("c0eb7aed740e1796992a08962c15661bdeb58003").unwrap()),
+    }
+}
+
+#[test]
+fn payment_transaction_not_returned_by_two_agreeing_nodes_is_read_again() {
+    let fx = Fixture::eth(&[A, B], listed(&[A, B]));
+    assert_a_missing_payment_transaction_is_read_again(&fx, &[A, B], "value is invalid");
+    fx.assert_failover_unused();
+
+    let fx = Fixture::new(test_token(), &[A, B], listed(&[A, B]), TIME_LOCK);
+    assert_a_missing_payment_transaction_is_read_again(&fx, &[A, B], "Payment tx value arg");
+    fx.assert_failover_unused();
+}
+
+#[test]
+fn payment_transaction_not_returned_by_the_trusted_node_is_read_again() {
+    let fx = Fixture::eth(&[A, B], trusting("b.example:8545", &[A, B]));
+    assert_a_missing_payment_transaction_is_read_again(&fx, &[B], "value is invalid");
+    assert!(fx.asked(A).is_empty(), "{:?}", fx.asked(A));
+    fx.assert_failover_unused();
+}
+
+#[test]
+fn payment_transaction_not_returned_by_the_single_node_without_a_policy_is_read_again() {
+    for coin_type in [EthCoinType::Eth, test_token()] {
+        let amount_error = match coin_type {
+            EthCoinType::Eth => "value is invalid",
+            _ => "Payment tx value arg",
+        };
+        let fx = Fixture::new(coin_type, &[A], SwapEvidencePolicy::NotAdopted, TIME_LOCK);
+        *fx.world.failover.lock().unwrap() = Some(host_of(A));
+        assert_a_missing_payment_transaction_is_read_again(&fx, &[A], amount_error);
+        // Every read went through the coin's failover provider.
+        assert!(fx.asked(A).is_empty(), "{:?}", fx.asked(A));
+        assert!(!fx.failover.calls().is_empty());
+    }
 }
 
 // ---- S: claimed, refunded or not spent ----

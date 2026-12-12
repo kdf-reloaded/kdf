@@ -528,6 +528,19 @@ has committed only the dex fee, and there is nothing to refund.
 > the deadline, or on any other error, it emits `MakerPaymentValidateFailed` as
 > this rule states.
 
+> **Status note (2026-12-12, as built).** For an EVM coin (ETH and ERC20 on
+> the legacy path), a payment validation whose contract read shows the payment
+> as sent, but whose node does not return the payment transaction, now answers
+> an undetermined read instead of a refusal. This holds on every read path:
+> one node without a policy, two nodes that agree under R100, and the node
+> named by `swap_evidence_node`. So the repeat of this note, and the maker's
+> under R17, reads again until the stage's deadline. A transaction that is
+> returned and does not match is refused at once, and so is a contract state
+> other than sent, as before. TRON validates through its own path and is
+> unchanged. Tests: on each read path, a missing transaction is undetermined,
+> a later read that returns it validates, and a wrong amount or a refunded
+> state is refused at once.
+
 **R29.** *Send taker payment.* `STAGE-SEND-TAKER-PAYMENT` MUST first
 search the chain for a taker payment it may already have broadcast. Only
 if none is found MUST it check that the maker-payment wait deadline has

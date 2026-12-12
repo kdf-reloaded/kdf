@@ -2647,6 +2647,11 @@ impl EthCoin {
     }
 }
 
+/// The reason of the undetermined read a legacy payment validation answers when the contract shows the payment as
+/// sent and the node does not return the payment transaction.
+pub(crate) const PAYMENT_TX_NOT_RETURNED: &str =
+    "the contract shows the payment as sent, but the node does not return its transaction";
+
 #[cfg_attr(test, mockable)]
 impl EthCoin {
     pub(crate) fn sign_and_send_transaction(&self, value: U256, action: Action, data: Vec<u8>, gas: U256) -> EthTxFut {
@@ -3356,7 +3361,17 @@ impl EthCoin {
             };
             let tx_from_rpc = match tx_from_rpc {
                 Some(t) => t,
-                None => return ERR!("Didn't find provided tx {:?} on ETH node", tx),
+                // The contract shows the payment as sent (checked above), but the node does not return its
+                // transaction, as a load-balanced endpoint can answer while one of its backends lags. The read is
+                // undetermined, so the swap step reads again until its deadline (CRD ch.51 status notes of
+                // 2026-11-23 under R17 and R28, §51.6G R100 item 3). Every refusal below stays immediate.
+                None => {
+                    return ERR!(
+                        "Payment tx {:#x}: {}",
+                        tx.hash,
+                        crate::swap_evidence::undetermined(PAYMENT_TX_NOT_RETURNED, &[])
+                    )
+                },
             };
 
             let from_addr = Address::from_slice(tx_from_rpc.inner.signer().as_slice());
