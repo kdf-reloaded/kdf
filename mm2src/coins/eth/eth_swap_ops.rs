@@ -529,6 +529,32 @@ impl SwapOps for EthCoin {
         Some(Box::new(fut.boxed().compat()))
     }
 
+    /// An EVM coin has this op for the kept transaction for which it has the read of
+    /// [`SwapOps::check_if_my_payment_sent_after_failed_send`]: the payment call of the swap. A TRON coin, a
+    /// transaction of another family and a kept transaction that is not that call have none.
+    async fn rebroadcast_payment_after_failed_send(
+        &self,
+        kept_tx: &TransactionEnum,
+        time_lock: u32,
+        secret_hash: &[u8],
+        swap_contract_address: &Option<BytesJson>,
+    ) -> Option<crate::PaymentRebroadcast> {
+        use crate::eth::alloy_compat::assert_send_future;
+
+        if self.is_tron_family() {
+            return None;
+        }
+        let TransactionEnum::SignedEthTx(kept_tx) = kept_tx else {
+            return None;
+        };
+        let swap_contract_address = swap_contract_address.try_to_address().ok()?;
+        let id = self.etomic_swap_id(time_lock, secret_hash);
+        if !self.is_own_payment_call(kept_tx, swap_contract_address, &id) {
+            return None;
+        }
+        Some(assert_send_future(self.rebroadcast_kept_payment(kept_tx)).await)
+    }
+
     /// A TRON coin also compares the stored payment hash with the one of the payment this swap would send;
     /// another hash is a typed error (CRD ch.21 R21.11C.13). An EVM coin
     /// answers as [`SwapOps::check_if_my_payment_sent`] does.
@@ -720,6 +746,18 @@ impl SwapOps for EthCoin {
                 .map(|addr| Some(addr.as_bytes().to_vec().into()))
                 .ok_or_else(|| MmError::new(NegotiateSwapContractAddrErr::NoOtherAddrAndNoFallback)),
         }
+    }
+
+    /// CRD ch.51 R99: a maker address this coin does not accept selects the coin's own fallback contract, when
+    /// one is configured.
+    fn negotiate_swap_contract_addr_as_taker(
+        &self,
+        other_side_address: Option<&[u8]>,
+    ) -> Result<Option<BytesJson>, MmError<NegotiateSwapContractAddrErr>> {
+        crate::taker_selection_with_own_fallback(
+            self.negotiate_swap_contract_addr(other_side_address),
+            self.fallback_swap_contract.as_ref().map(|addr| addr.as_bytes()),
+        )
     }
 
     fn get_htlc_key_pair(&self) -> Option<keys::KeyPair> { None }

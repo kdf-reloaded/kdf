@@ -1,8 +1,9 @@
-//! The shielded refund's retry after a non-final rejection (CRD ch.39 R39.5.13).
+//! The refund's retry after a non-final rejection (CRD ch.39 R39.5.13), for the shielded coin and the UTXO
+//! family of ch.51 R88 item 3.
 //!
 //! A node rejects a refund as non-final while the chain's median time past has not yet passed its lock
-//! time. The refund gate of the shielded coin waits for that, so the rejection can only be a race with
-//! the chain (a reorganization, a lagging server); the refund stage then waits and goes back to the gate
+//! time. The refund gates of these coins wait for that, so the rejection can only be a race with the
+//! chain (a reorganization, a lagging server); the refund stage then waits and goes back to the gate
 //! rather than ending the swap. The coin decides what a retriable rejection looks like; this module
 //! decides when retrying stops: at the refund deadline of the leg (lock time + 3700 s, ch.51 R18/R31).
 
