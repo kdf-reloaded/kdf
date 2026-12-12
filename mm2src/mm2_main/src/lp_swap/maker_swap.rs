@@ -7,9 +7,10 @@ use super::legacy_claim_wait::{classify_claim_look, maker_claim_ended_at_once_te
                                CLAIM_WAIT_PACING};
 use super::pubkey_banning::ban_pubkey_on_failed_swap;
 use super::recovery_record::record_run_send_failure;
-use super::resumed_payment::{ask_already_sent_resumed, failed_send_undetermined_at_cap_text,
-                             not_sent_after_bound_text, undetermined_at_cap_text, PaymentQuestion,
-                             ResumedPaymentAnswer, ResumedPaymentPacing, RESUMED_PAYMENT_PACING};
+use super::resumed_payment::{ask_after_failed_send, ask_already_sent_resumed, failed_send_undetermined_at_cap_text,
+                             no_node_took_it_text, not_sent_after_bound_text, undetermined_at_cap_text,
+                             FailedSendWait, PaymentQuestion, ResumedPaymentAnswer, ResumedPaymentPacing,
+                             RESUMED_PAYMENT_PACING};
 use super::stale_tip_watch::{sleep_observing_tip, StaleTipWatch};
 use super::swap_lock::{hand_over_if_lost, run_while_lock_held, LockOutcome, SwapLock, SwapLockOps};
 use super::trade_preimage::{TradePreimageRequest, TradePreimageRpcError, TradePreimageRpcResult};
@@ -392,11 +393,53 @@ pub struct MakerSwap {
     /// by the kick-start in `run_maker_swap`; such a swap may have sent its payment before the stop (CRD ch.39
     /// §39.11.5A).
     resumed_at_payment_step: AtomicBool,
+    /// When the taker fee was validated, in seconds since the epoch; 0 while it is not known. A running swap notes
+    /// it when it applies `TakerFeeValidated`; a swap restored from its saved log takes the time of the saved
+    /// event. It is not stored.
+    taker_fee_validated_at: AtomicU64,
+}
+
+/// The taker's wait for the maker payment, which the maker's payment step mirrors: a taker that has sent its fee
+/// waits 600 s for the maker-payment message (`MAKER_PAYMENT_WAIT_TIMEOUT` of the taker swap), and then ends the
+/// swap. The grace the taker adds for the way of the message is not counted here. The maker starts no new payment
+/// send, and broadcasts a kept payment transaction no more, later than this many seconds after it validated the
+/// taker fee.
+const TAKER_WAIT_FOR_MAKER_PAYMENT_SECS: u64 = 600;
+
+/// After a maker payment send that ended with an error, and after the bound of
+/// [`TAKER_WAIT_FOR_MAKER_PAYMENT_SECS`]: this many asks in a row that answer that no node returns the kept
+/// transaction and its nonce is unused end the payment step.
+const NO_NODE_TOOK_IT_ASKS: usize = 5;
+
+/// Whether the taker's wait for the maker payment has passed at `now` for a taker fee validated at `validated_at`
+/// (both in seconds since the epoch).
+fn taker_wait_for_maker_payment_passed(now: u64, validated_at: u64) -> bool {
+    now > validated_at + TAKER_WAIT_FOR_MAKER_PAYMENT_SECS
+}
+
+/// The text of the payment-failed event of a maker payment that is not sent because the taker's wait for it has
+/// passed; `now` and `waited_until` are seconds since the epoch.
+fn taker_wait_passed_text(now: u64, waited_until: u64) -> String {
+    format!(
+        "the taker's wait for the maker payment has passed ({} > {}); the maker payment is not sent",
+        now, waited_until
+    )
 }
 
 impl MakerSwap {
     fn w(&self) -> RwLockWriteGuard<'_, MakerSwapMut> { self.mutable.write().unwrap() }
     fn r(&self) -> RwLockReadGuard<'_, MakerSwapMut> { self.mutable.read().unwrap() }
+
+    /// The send deadline of the maker payment (CRD ch.51 R17): the swap start plus a third of the lock duration.
+    fn maker_payment_send_deadline(&self) -> u64 { self.r().data.started_at + self.r().data.lock_duration / 3 }
+
+    /// When the taker fee was validated, in seconds since the epoch; `None` when it is not known.
+    fn taker_fee_validated_at(&self) -> Option<u64> {
+        match self.taker_fee_validated_at.load(Ordering::Relaxed) {
+            0 => None,
+            validated_at => Some(validated_at),
+        }
+    }
 
     fn generate_secret(&self) -> [u8; 32] {
         let mut rng = rand::thread_rng();
@@ -472,7 +515,11 @@ impl MakerSwap {
             MakerSwapEvent::NegotiateFailed(err) => self.errors.lock().push(err),
             // Journal-compat only: this node never emits payment instructions, so there is nothing to apply.
             MakerSwapEvent::MakerPaymentInstructionsReceived(_) => (),
-            MakerSwapEvent::TakerFeeValidated(tx) => self.w().taker_fee = Some(tx),
+            MakerSwapEvent::TakerFeeValidated(tx) => {
+                // The time of a running swap; `load_from_saved` puts the time of the saved event in its place.
+                self.taker_fee_validated_at.store(now_ms() / 1000, Ordering::Relaxed);
+                self.w().taker_fee = Some(tx)
+            },
             MakerSwapEvent::TakerFeeValidateFailed(err) => self.errors.lock().push(err),
             MakerSwapEvent::MakerPaymentSent(tx) => self.w().maker_payment = Some(tx),
             MakerSwapEvent::MakerPaymentTransactionFailed(err) => self.errors.lock().push(err),
@@ -561,6 +608,7 @@ impl MakerSwap {
             p2p_privkey,
             started_in_this_process: AtomicBool::new(false),
             resumed_at_payment_step: AtomicBool::new(false),
+            taker_fee_validated_at: AtomicU64::new(0),
             mutable: RwLock::new(MakerSwapMut {
                 data: MakerSwapData::default(),
                 other_maker_coin_htlc_pub: H264::default(),
@@ -1040,8 +1088,15 @@ impl MakerSwap {
     /// event.
     ///
     /// An error that kept no signed transaction, and a coin without a read for such a send, end the step with the
-    /// send's error at once. Otherwise the payment is possibly sent: nothing is sent again, and the coin's read is
-    /// asked until it finds the payment, answers "not sent" twice in a row, or the refund deadline passes.
+    /// send's error at once. Otherwise the payment is possibly sent: no new payment is signed, and the coin's read
+    /// is asked until it finds the payment, answers "not sent" twice in a row, or the refund deadline passes.
+    ///
+    /// While the read answers that no node returns the kept transaction and its nonce is unused, the transaction
+    /// is broadcast again, not later than the taker's wait for the maker payment and the send deadline allow; a
+    /// re-broadcast that a node took counts as the payment sent. A send that every asked node refused is not
+    /// broadcast again, and that answer of the read is "not sent" for it. After the bound, when the read gives
+    /// that answer [`NO_NODE_TOOK_IT_ASKS`] times in a row, the step ends: the taker has ended the swap by then,
+    /// so the maker payment is not needed any more.
     async fn maker_payment_after_failed_send(
         &self,
         err: &TransactionErr,
@@ -1070,20 +1125,46 @@ impl MakerSwap {
         let mut first_read = Some(first_read);
         let ticker = self.maker_coin.ticker();
         let cap_until = self.wait_refund_until();
-        let question = PaymentQuestion::FailedSend;
-        let answer = ask_already_sent_resumed(&self.uuid, "maker", ticker, question, pacing, cap_until, || {
-            let asked = first_read.take().or_else(&read);
-            async move {
-                match asked {
-                    Some(asked) => asked.compat().await,
-                    None => ERR!("the coin has no read for a payment whose send ended with an error"),
+        // Both bounds of a new send hold for a re-broadcast too; the earlier one ends it.
+        let send_deadline = self.maker_payment_send_deadline();
+        let rebroadcast_until = match self.taker_fee_validated_at() {
+            Some(validated_at) => send_deadline.min(validated_at + TAKER_WAIT_FOR_MAKER_PAYMENT_SECS),
+            None => send_deadline,
+        };
+        let wait = FailedSendWait {
+            kind: err.failed_broadcast_kind(),
+            rebroadcast_until,
+            // The maker's wait ends once the taker's wait has passed and no node holds the transaction. The taker's
+            // wait after its own failed send does not end this way (`taker_payment_after_failed_send`).
+            ends_after_asks: Some(NO_NODE_TOOK_IT_ASKS),
+        };
+        let answer = ask_after_failed_send(
+            &self.uuid,
+            "maker",
+            ticker,
+            pacing,
+            cap_until,
+            wait,
+            &failed_tx,
+            || {
+                let asked = first_read.take().or_else(&read);
+                async move {
+                    match asked {
+                        Some(asked) => asked.compat().await,
+                        None => ERR!("the coin has no read for a payment whose send ended with an error"),
+                    }
                 }
-            }
-        })
+            },
+            || {
+                self.maker_coin
+                    .rebroadcast_payment_after_failed_send(&failed_tx, lock, secret_hash, &swap_contract)
+            },
+        )
         .await;
         match answer {
             ResumedPaymentAnswer::Found(tx) => Ok(*tx),
             ResumedPaymentAnswer::NotSent | ResumedPaymentAnswer::NotSentAfterBound => Err(send_error),
+            ResumedPaymentAnswer::NoNodeTookIt => Err(no_node_took_it_text(ticker, wait.kind)),
             // `Failed` is not an answer to this question; were it given, the payment would not be known to be
             // absent, so it reads as undetermined.
             ResumedPaymentAnswer::UndeterminedAtCap(e) | ResumedPaymentAnswer::Failed(e) => {
@@ -1152,6 +1233,10 @@ impl MakerSwap {
                     ]))
                 },
                 ResumedPaymentAnswer::Failed(e) => Err(e),
+                // Only the wait after a failed send gives this answer; were it given here, nothing is sent.
+                ResumedPaymentAnswer::NoNodeTookIt => Err(ERRL!(
+                    "the already-sent check gave an answer of the wait after a failed send"
+                )),
             }
         };
 
@@ -1160,7 +1245,7 @@ impl MakerSwap {
                 Some(tx) => tx,
                 None => {
                     // ch.51 R17/R29: the send deadline applies only when no payment of ours is on chain yet.
-                    let timeout = self.r().data.started_at + self.r().data.lock_duration / 3;
+                    let timeout = self.maker_payment_send_deadline();
                     let now = now_ms() / 1000;
                     if now > timeout {
                         return Ok((Some(MakerSwapCommand::Finish), vec![
@@ -1168,6 +1253,19 @@ impl MakerSwap {
                                 ERRL!("Timeout {} > {}", now, timeout).into(),
                             ),
                         ]));
+                    }
+                    // A second bound, for every maker coin: no new send is started after the taker's wait for the
+                    // maker payment, counted from the validated taker fee, because the taker has ended the swap by
+                    // then. Without that time only the deadline above applies.
+                    if let Some(validated_at) = self.taker_fee_validated_at() {
+                        if taker_wait_for_maker_payment_passed(now, validated_at) {
+                            let waited_until = validated_at + TAKER_WAIT_FOR_MAKER_PAYMENT_SECS;
+                            return Ok((Some(MakerSwapCommand::Finish), vec![
+                                MakerSwapEvent::MakerPaymentTransactionFailed(
+                                    ERRL!("{}", taker_wait_passed_text(now, waited_until)).into(),
+                                ),
+                            ]));
+                        }
                     }
 
                     let payment_fut = self.maker_coin.send_maker_payment(
@@ -1977,7 +2075,14 @@ impl MakerSwap {
         );
         let command = saved.events.last().unwrap().get_command();
         for saved_event in saved.events {
+            // The saved time of the event, in milliseconds, is when the taker fee was validated.
+            let fee_validated_at =
+                matches!(saved_event.event, MakerSwapEvent::TakerFeeValidated(_)).then_some(saved_event.timestamp);
             swap.apply_event(saved_event.event);
+            if let Some(validated_at_ms) = fee_validated_at {
+                swap.taker_fee_validated_at
+                    .store(validated_at_ms / 1000, Ordering::Relaxed);
+            }
         }
         Ok((swap, command))
     }
@@ -3501,7 +3606,7 @@ mod maker_swap_tests {
                                                RecoveryBroadcast, RecoveryEntry};
     use crate::mm2::lp_swap::SWAP_WIRE_PUBKEY_LEN;
     use coins::eth::{addr_from_str, signed_eth_tx_from_bytes, SignedEthTx};
-    use coins::{HtlcPaymentCheck, MarketCoinOps, MmCoin, SwapOps, TestCoin};
+    use coins::{FailedBroadcastKind, HtlcPaymentCheck, MarketCoinOps, MmCoin, PaymentRebroadcast, SwapOps, TestCoin};
     use common::{block_on, new_uuid};
     use crypto::privkey::key_pair_from_seed;
     use mm2_core::mm_ctx::MmCtxBuilder;
@@ -3607,6 +3712,15 @@ mod maker_swap_tests {
         .0
     }
 
+    /// Puts `swap` inside both bounds of a new maker payment send: it started now, and its taker fee was validated
+    /// now. The saved log of `maker_swap_for_payment_stage` holds the times of 2019 for both. Returns that time.
+    fn start_and_validate_fee_now(swap: &MakerSwap) -> u64 {
+        let now = now_ms() / 1000;
+        swap.w().data.started_at = now;
+        swap.taker_fee_validated_at.store(now, Ordering::Relaxed);
+        now
+    }
+
     /// T21 (CRD ch.51 R17): a maker payment already on chain is adopted when the stage is re-entered after the send
     /// deadline: `MakerPaymentSent` with that transaction, no second broadcast, no payment-failed event.
     #[test]
@@ -3707,7 +3821,7 @@ mod maker_swap_tests {
         static SEND_CALLS: AtomicUsize = AtomicUsize::new(0);
 
         let maker_swap = maker_swap_for_payment_stage();
-        maker_swap.w().data.started_at = now_ms() / 1000;
+        start_and_validate_fee_now(&maker_swap);
         TestCoin::check_if_my_payment_sent
             .mock_safe(|_, _, _, _, _, _, _| MockResult::Return(Box::new(futures01::future::ok(None))));
         TestCoin::send_maker_payment.mock_safe(|_, _, _, _, _, _, _| {
@@ -3739,7 +3853,7 @@ mod maker_swap_tests {
         SEARCHES.with(|c| c.set(0));
         SENDS.with(|c| c.set(0));
         let maker_swap = maker_swap_for_payment_stage();
-        maker_swap.w().data.started_at = now_ms() / 1000;
+        start_and_validate_fee_now(&maker_swap);
         maker_swap.started_in_this_process.store(fresh, Ordering::Relaxed);
         if with_payment_event {
             let tx: coins::TransactionEnum = eth_tx_for_test().into();
@@ -3819,8 +3933,7 @@ mod maker_swap_tests {
         THEN_FOUND.with(|c| c.set(then));
         MARKED_SEARCH_ERRORS.with(|c| c.set(marked_errors));
         let swap = maker_swap_for_payment_stage();
-        let now = now_ms() / 1000;
-        swap.w().data.started_at = now;
+        let now = start_and_validate_fee_now(&swap);
         swap.w().data.maker_payment_lock = now + cap_in_secs - 3700;
         if resumed {
             swap.note_kick_start_command(&MakerSwapCommand::SendPayment);
@@ -3996,15 +4109,37 @@ mod maker_swap_tests {
         }
     }
 
+    /// One answer of the scripted read for a failed send.
+    #[derive(Clone, Copy)]
+    enum Read {
+        /// The payment.
+        Found,
+        /// "Not sent".
+        NotSent,
+        /// A plain error.
+        Fails,
+        /// The coin's marked answer that no node returns the kept transaction and its nonce is unused.
+        NonceUnused,
+    }
+
     thread_local! {
-        /// The answers of the scripted read for a failed send, in order: `Some(true)` the payment, `Some(false)`
-        /// "not sent", `None` an error. After the last one the read answers an error for ever.
-        static READ_SCRIPT: std::cell::RefCell<Vec<Option<bool>>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// The answers of the scripted read for a failed send, in order. After the last one the read answers
+        /// `READ_THEN` for ever.
+        static READ_SCRIPT: std::cell::RefCell<Vec<Read>> = const { std::cell::RefCell::new(Vec::new()) };
+        static READ_THEN: std::cell::Cell<Read> = const { std::cell::Cell::new(Read::Fails) };
         /// How many times the coin was asked for the read, and how many times the read ran.
         static READ_REQUESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         static SEND_KEEPS_TX: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static COIN_HAS_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// The kind the error of the scripted send names, when it names one.
+        static SEND_KIND: std::cell::Cell<Option<FailedBroadcastKind>> = const { std::cell::Cell::new(None) };
+        /// What the scripted re-broadcast answers, call by call, and "open" after the last one; `None` when the
+        /// coin has no such op.
+        static REBROADCAST_SCRIPT: std::cell::Cell<Option<&'static [PaymentRebroadcast]>> =
+            const { std::cell::Cell::new(None) };
+        /// How many times the coin was asked for a re-broadcast.
+        static REBROADCASTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     /// The error of the scripted send.
@@ -4012,38 +4147,75 @@ mod maker_swap_tests {
     /// The error of the scripted read for a failed send; no stored text may carry it.
     const READ_ERROR: &str = "read refused by node-b.example:8545";
 
-    /// Runs the maker payment step of a swap inside its send deadline whose already-sent search answers "not sent"
-    /// and whose send ends with an error. `keeps_tx` is whether the error keeps the signed transaction,
-    /// `coin_has_read` whether the coin has a read for such a send, `read_script` what that read answers (see
-    /// `READ_SCRIPT`); `cap_in_secs` is how far ahead the refund deadline lies. Returns how many payments were sent,
-    /// how many times the read ran, and the result.
-    fn run_maker_payment_step_with_failed_send(
+    /// What a test of a failed maker payment send sets.
+    #[derive(Clone, Copy)]
+    struct FailedSend {
+        /// Whether the send's error keeps the signed transaction.
         keeps_tx: bool,
+        /// Whether the coin has a read for such a send.
         coin_has_read: bool,
-        read_script: &[Option<bool>],
+        /// The kind the send's error names, when it names one.
+        kind: Option<FailedBroadcastKind>,
+        /// How long before the step runs the taker fee was validated, in seconds.
+        fee_validated_secs_ago: u64,
+        /// What the read answers after its script.
+        read_then: Read,
+        /// What the re-broadcast answers (see `REBROADCAST_SCRIPT`).
+        rebroadcast: Option<&'static [PaymentRebroadcast]>,
+        /// How far ahead the refund deadline lies, in seconds.
         cap_in_secs: u64,
-    ) -> (usize, usize, (Option<MakerSwapCommand>, Vec<MakerSwapEvent>)) {
+    }
+
+    /// A send whose error keeps the transaction and names no kind, of a coin with the read and without the
+    /// re-broadcast, in a swap whose taker fee was validated now.
+    const FAILED_SEND: FailedSend = FailedSend {
+        keeps_tx: true,
+        coin_has_read: true,
+        kind: None,
+        fee_validated_secs_ago: 0,
+        read_then: Read::Fails,
+        rebroadcast: None,
+        cap_in_secs: 100_000,
+    };
+
+    /// The error of the scripted send: `SEND_KEEPS_TX` and `SEND_KIND` decide its variant.
+    fn scripted_send_error() -> TransactionErr {
+        let text = SEND_ERROR.to_string();
+        match (SEND_KEEPS_TX.with(|c| c.get()), SEND_KIND.with(|c| c.get())) {
+            (false, _) => TransactionErr::Plain(text),
+            (true, None) => TransactionErr::TxRecoverable(eth_tx_for_test().into(), text),
+            (true, Some(kind)) => TransactionErr::BroadcastFailed {
+                tx: eth_tx_for_test().into(),
+                text,
+                kind,
+            },
+        }
+    }
+
+    /// A maker swap inside its send deadline, with the mocks of `case`: the already-sent search answers "not
+    /// sent", the send ends with an error, and the read for a failed send answers `read_script` in order.
+    fn maker_swap_with_failed_send(case: FailedSend, read_script: &[Read]) -> MakerSwap {
         SENDS.with(|c| c.set(0));
         READ_REQUESTS.with(|c| c.set(0));
         READS.with(|c| c.set(0));
+        REBROADCASTS.with(|c| c.set(0));
         READ_SCRIPT.with(|script| *script.borrow_mut() = read_script.to_vec());
-        SEND_KEEPS_TX.with(|c| c.set(keeps_tx));
-        COIN_HAS_READ.with(|c| c.set(coin_has_read));
+        READ_THEN.with(|c| c.set(case.read_then));
+        SEND_KEEPS_TX.with(|c| c.set(case.keeps_tx));
+        COIN_HAS_READ.with(|c| c.set(case.coin_has_read));
+        SEND_KIND.with(|c| c.set(case.kind));
+        REBROADCAST_SCRIPT.with(|c| c.set(case.rebroadcast));
         let swap = maker_swap_for_payment_stage();
-        let now = now_ms() / 1000;
-        swap.w().data.started_at = now;
-        swap.w().data.maker_payment_lock = now + cap_in_secs - 3700;
+        let now = start_and_validate_fee_now(&swap);
+        swap.taker_fee_validated_at
+            .store(now - case.fee_validated_secs_ago, Ordering::Relaxed);
+        swap.w().data.maker_payment_lock = now + case.cap_in_secs - 3700;
         TestCoin::htlc_key_is_random_per_swap.mock_safe(|_| MockResult::Return(false));
         TestCoin::check_if_my_payment_sent
             .mock_safe(|_, _, _, _, _, _, _| MockResult::Return(Box::new(futures01::future::ok(None))));
         TestCoin::send_maker_payment.mock_safe(|_, _, _, _, _, _, _| {
             SENDS.with(|c| c.set(c.get() + 1));
-            let err = if SEND_KEEPS_TX.with(|c| c.get()) {
-                TransactionErr::TxRecoverable(eth_tx_for_test().into(), SEND_ERROR.to_string())
-            } else {
-                TransactionErr::Plain(SEND_ERROR.to_string())
-            };
-            MockResult::Return(Box::new(futures01::future::err(err)))
+            MockResult::Return(Box::new(futures01::future::err(scripted_send_error())))
         });
         TestCoin::check_if_my_payment_sent_after_failed_send.mock_safe(|_, _, _, _, _, _| {
             READ_REQUESTS.with(|c| c.set(c.get() + 1));
@@ -4051,15 +4223,94 @@ mod maker_swap_tests {
                 return MockResult::Return(None);
             }
             let asked = READS.with(|c| c.replace(c.get() + 1));
-            let answer = match READ_SCRIPT.with(|script| script.borrow().get(asked).copied()) {
-                Some(Some(true)) => Ok(Some(eth_tx_for_test().into())),
-                Some(Some(false)) => Ok(None),
-                Some(None) | None => Err(READ_ERROR.to_string()),
+            let scripted = READ_SCRIPT.with(|script| script.borrow().get(asked).copied());
+            let answer = match scripted.unwrap_or_else(|| READ_THEN.with(|c| c.get())) {
+                Read::Found => Ok(Some(eth_tx_for_test().into())),
+                Read::NotSent => Ok(None),
+                Read::Fails => Err(READ_ERROR.to_string()),
+                Read::NonceUnused => Err(coins::swap_evidence::undetermined(
+                    coins::swap_evidence::FAILED_SEND_NONCE_UNUSED,
+                    &[MARKED_ERROR_NODE],
+                )),
             };
             MockResult::Return(Some(Box::new(futures01::future::result(answer))))
         });
+        TestCoin::rebroadcast_payment_after_failed_send.mock_safe(|_, kept, _, _, _| {
+            let call = REBROADCASTS.with(|c| c.replace(c.get() + 1));
+            let kept_is_the_failed_tx = kept.tx_hash() == coins::TransactionEnum::from(eth_tx_for_test()).tx_hash();
+            assert!(
+                kept_is_the_failed_tx,
+                "another transaction than the kept one is broadcast again"
+            );
+            let outcome = REBROADCAST_SCRIPT
+                .with(|c| c.get())
+                .map(|script| script.get(call).copied().unwrap_or(PaymentRebroadcast::Open));
+            MockResult::Return(Box::pin(futures::future::ready(outcome)))
+        });
+        swap
+    }
+
+    /// What a run of the maker payment step with a failed send did.
+    struct FailedSendRun {
+        sends: usize,
+        reads: usize,
+        rebroadcasts: usize,
+        result: (Option<MakerSwapCommand>, Vec<MakerSwapEvent>),
+    }
+
+    /// Runs the maker payment step of the swap of [`maker_swap_with_failed_send`].
+    fn run_failed_maker_payment_send(case: FailedSend, read_script: &[Read]) -> FailedSendRun {
+        let swap = maker_swap_with_failed_send(case, read_script);
         let result = block_on(swap.maker_payment_paced(TEST_RESUMED_PACING)).unwrap();
-        (SENDS.with(|c| c.get()), READS.with(|c| c.get()), result)
+        FailedSendRun {
+            sends: SENDS.with(|c| c.get()),
+            reads: READS.with(|c| c.get()),
+            rebroadcasts: REBROADCASTS.with(|c| c.get()),
+            result,
+        }
+    }
+
+    /// Runs only the wait that follows the failed send of the swap of [`maker_swap_with_failed_send`], so the
+    /// taker fee of `case` may have been validated longer ago than a new send allows. Returns how many times the
+    /// read ran, how many times the coin was asked for a re-broadcast, and the result of the wait.
+    fn run_wait_after_failed_maker_payment_send(
+        case: FailedSend,
+        read_script: &[Read],
+    ) -> (usize, usize, Result<coins::TransactionEnum, String>) {
+        let swap = maker_swap_with_failed_send(case, read_script);
+        let err = scripted_send_error();
+        let result = block_on(swap.maker_payment_after_failed_send(&err, &[0; 20], TEST_RESUMED_PACING));
+        (READS.with(|c| c.get()), REBROADCASTS.with(|c| c.get()), result)
+    }
+
+    /// Runs the maker payment step of a swap inside its send deadline whose already-sent search answers "not sent"
+    /// and whose send ends with an error. `keeps_tx` is whether the error keeps the signed transaction,
+    /// `coin_has_read` whether the coin has a read for such a send, `read_script` what that read answers:
+    /// `Some(true)` the payment, `Some(false)` "not sent", `None` an error, and an error for ever after the last
+    /// one; `cap_in_secs` is how far ahead the refund deadline lies. Returns how many payments were sent, how many
+    /// times the read ran, and the result.
+    fn run_maker_payment_step_with_failed_send(
+        keeps_tx: bool,
+        coin_has_read: bool,
+        read_script: &[Option<bool>],
+        cap_in_secs: u64,
+    ) -> (usize, usize, (Option<MakerSwapCommand>, Vec<MakerSwapEvent>)) {
+        let case = FailedSend {
+            keeps_tx,
+            coin_has_read,
+            cap_in_secs,
+            ..FAILED_SEND
+        };
+        let read_script: Vec<Read> = read_script
+            .iter()
+            .map(|answer| match answer {
+                Some(true) => Read::Found,
+                Some(false) => Read::NotSent,
+                None => Read::Fails,
+            })
+            .collect();
+        let run = run_failed_maker_payment_send(case, &read_script);
+        (run.sends, run.reads, run.result)
     }
 
     /// Asserts that the step adopted a payment and goes on as after a successful send.
@@ -4167,8 +4418,8 @@ mod maker_swap_tests {
             "the payment-failed text does not say that the payment stayed undetermined"
         );
         assert!(
-            text.contains("nothing more was sent"),
-            "the payment-failed text does not say that nothing more was sent"
+            text.contains("no new payment was signed"),
+            "the payment-failed text does not say that no new payment was signed"
         );
         assert!(
             text.contains("recover_funds_of_swap"),
@@ -4181,6 +4432,359 @@ mod maker_swap_tests {
         assert!(
             !text.contains(READ_ERROR) && !text.contains("node-b.example"),
             "the payment-failed text carries the text of the coin's error"
+        );
+    }
+
+    // ---- The taker's wait for the maker payment as a second bound of a new send ----
+
+    /// The time of the `TakerFeeValidated` event in the saved log of `maker_swap_for_payment_stage`, in seconds.
+    const SAVED_FEE_VALIDATED_AT: u64 = 1_563_744_052;
+
+    /// Runs the maker payment step of a swap that started now, whose taker fee was validated
+    /// `fee_validated_secs_ago` seconds ago (`None`: the time is not known), with the already-sent search finding
+    /// nothing. Returns how many payments were sent, the time the fee was validated at, and the result.
+    fn run_maker_payment_step_after_fee(
+        fee_validated_secs_ago: Option<u64>,
+    ) -> (usize, u64, (Option<MakerSwapCommand>, Vec<MakerSwapEvent>)) {
+        SENDS.with(|c| c.set(0));
+        let swap = maker_swap_for_payment_stage();
+        let now = start_and_validate_fee_now(&swap);
+        let validated_at = fee_validated_secs_ago.map_or(0, |ago| now - ago);
+        swap.taker_fee_validated_at.store(validated_at, Ordering::Relaxed);
+        TestCoin::htlc_key_is_random_per_swap.mock_safe(|_| MockResult::Return(false));
+        TestCoin::check_if_my_payment_sent
+            .mock_safe(|_, _, _, _, _, _, _| MockResult::Return(Box::new(futures01::future::ok(None))));
+        TestCoin::send_maker_payment.mock_safe(|_, _, _, _, _, _, _| {
+            SENDS.with(|c| c.set(c.get() + 1));
+            MockResult::Return(Box::new(futures01::future::ok(eth_tx_for_test().into())))
+        });
+        let result = block_on(swap.maker_payment()).unwrap();
+        (SENDS.with(|c| c.get()), validated_at, result)
+    }
+
+    /// The bound is the taker's wait of 600 s, counted from the validated taker fee: a time of exactly 600 s after
+    /// it is within the bound, one second more is past it.
+    #[test]
+    fn the_taker_wait_for_the_maker_payment_is_600_s_from_the_validated_fee() {
+        assert_eq!(TAKER_WAIT_FOR_MAKER_PAYMENT_SECS, 600);
+        let validated_at = 1_700_000_000;
+        assert!(!taker_wait_for_maker_payment_passed(validated_at, validated_at));
+        assert!(!taker_wait_for_maker_payment_passed(validated_at + 599, validated_at));
+        assert!(!taker_wait_for_maker_payment_passed(validated_at + 600, validated_at));
+        assert!(taker_wait_for_maker_payment_passed(validated_at + 601, validated_at));
+        assert_eq!(
+            taker_wait_passed_text(validated_at + 601, validated_at + 600),
+            "the taker's wait for the maker payment has passed (1700000601 > 1700000600); the maker payment is not sent"
+        );
+    }
+
+    /// A maker payment is not sent later than 600 s after the taker fee was validated, although the send deadline
+    /// has not passed: the step ends with the payment-failed event, whose text gives the two times, and nothing is
+    /// sent.
+    #[test]
+    fn maker_payment_601_s_after_the_validated_fee_fails_without_sending() {
+        let (sends, validated_at, result) = run_maker_payment_step_after_fee(Some(601));
+        assert_eq!(sends, 0, "a maker payment was sent after the taker's wait had passed");
+        let text = maker_payment_failed_text(&result);
+        assert!(
+            text.contains("the taker's wait for the maker payment has passed ("),
+            "the payment-failed text does not say that the taker's wait has passed"
+        );
+        assert!(
+            text.contains(&format!(" > {}); the maker payment is not sent", validated_at + 600)),
+            "the payment-failed text does not give the end of the taker's wait"
+        );
+        assert!(
+            !text.contains("Timeout"),
+            "the payment-failed text names the send deadline, which has not passed"
+        );
+    }
+
+    /// Within 600 s of the validated taker fee the payment is sent as before.
+    #[test]
+    fn maker_payment_599_s_after_the_validated_fee_sends() {
+        let (sends, _, result) = run_maker_payment_step_after_fee(Some(599));
+        assert_eq!(sends, 1);
+        assert_maker_payment_adopted(&result);
+    }
+
+    /// Without the time of the validated taker fee only the send deadline applies.
+    #[test]
+    fn maker_payment_without_the_time_of_the_validated_fee_sends_within_the_send_deadline() {
+        let (sends, _, result) = run_maker_payment_step_after_fee(None);
+        assert_eq!(sends, 1);
+        assert_maker_payment_adopted(&result);
+    }
+
+    /// A payment of the swap that is on chain is adopted whatever the time: the search comes first, and both
+    /// bounds of a new send are far in the past here.
+    #[test]
+    fn maker_payment_on_chain_is_adopted_past_both_bounds_of_a_new_send() {
+        SENDS.with(|c| c.set(0));
+        let swap = maker_swap_for_payment_stage();
+        let now = now_ms() / 1000;
+        assert!(
+            swap.maker_payment_send_deadline() < now,
+            "the send deadline has not passed"
+        );
+        let validated_at = swap.taker_fee_validated_at().expect("the saved log holds the event");
+        assert!(
+            taker_wait_for_maker_payment_passed(now, validated_at),
+            "the taker's wait has not passed"
+        );
+        TestCoin::htlc_key_is_random_per_swap.mock_safe(|_| MockResult::Return(false));
+        TestCoin::check_if_my_payment_sent.mock_safe(|_, _, _, _, _, _, _| {
+            MockResult::Return(Box::new(futures01::future::ok(Some(eth_tx_for_test().into()))))
+        });
+        TestCoin::send_maker_payment.mock_safe(|_, _, _, _, _, _, _| {
+            SENDS.with(|c| c.set(c.get() + 1));
+            MockResult::Return(Box::new(futures01::future::ok(eth_tx_for_test().into())))
+        });
+        let result = block_on(swap.maker_payment()).unwrap();
+        assert_maker_payment_adopted(&result);
+        assert_eq!(SENDS.with(|c| c.get()), 0, "a found payment was sent again");
+    }
+
+    /// A restored swap takes the time from its saved `TakerFeeValidated` event, a running swap takes the time at
+    /// which it applies that event, and a swap whose log does not hold the event has no such time.
+    #[test]
+    fn the_time_of_the_validated_taker_fee_comes_from_the_saved_event_or_the_running_swap() {
+        let restored = maker_swap_for_payment_stage();
+        assert_eq!(restored.taker_fee_validated_at(), Some(SAVED_FEE_VALIDATED_AT));
+
+        // A log that ends before the taker fee was validated.
+        let mut saved: MakerSavedSwap = json::from_str(MAKER_SAVED_PAYMENT_ERRORED_BUT_SENT).unwrap();
+        saved.events.truncate(2);
+        assert!(matches!(saved.events[1].event, MakerSwapEvent::Negotiated { .. }));
+        let key_pair =
+            key_pair_from_seed("spice describe gravity federal blast come thank unfair canal monkey style afraid")
+                .unwrap();
+        let ctx = test_ctx_with_netid(key_pair);
+        let (running, _) = MakerSwap::load_from_saved(
+            ctx.clone(),
+            MmCoinEnum::Test(TestCoin::default()),
+            MmCoinEnum::Test(TestCoin::default()),
+            crate::mm2::lp_swap::recorded_by_maker(saved, &ctx),
+        )
+        .unwrap();
+        assert_eq!(running.taker_fee_validated_at(), None);
+
+        // The swap goes on in this process and validates the taker fee now.
+        let before = now_ms() / 1000;
+        running.apply_event(MakerSwapEvent::TakerFeeValidated(TransactionIdentifier {
+            tx_hex: Vec::new().into(),
+            tx_hash: Vec::new().into(),
+        }));
+        let validated_at = running.taker_fee_validated_at().expect("the event was applied");
+        assert!(
+            (before..=now_ms() / 1000).contains(&validated_at),
+            "the time of the validated fee is not the time the event was applied at"
+        );
+    }
+
+    /// A restored swap whose taker fee was validated more than 600 s before the restart sends no payment, although
+    /// its send deadline has not passed: the time of the saved event decides.
+    #[test]
+    fn a_restored_maker_swap_past_the_taker_wait_fails_without_sending() {
+        SENDS.with(|c| c.set(0));
+        let swap = maker_swap_for_payment_stage();
+        // Inside the send deadline; the time of the validated fee stays the one of the saved event.
+        swap.w().data.started_at = now_ms() / 1000;
+        TestCoin::htlc_key_is_random_per_swap.mock_safe(|_| MockResult::Return(false));
+        TestCoin::check_if_my_payment_sent
+            .mock_safe(|_, _, _, _, _, _, _| MockResult::Return(Box::new(futures01::future::ok(None))));
+        TestCoin::send_maker_payment.mock_safe(|_, _, _, _, _, _, _| {
+            SENDS.with(|c| c.set(c.get() + 1));
+            MockResult::Return(Box::new(futures01::future::ok(eth_tx_for_test().into())))
+        });
+        let result = block_on(swap.maker_payment()).unwrap();
+        assert_eq!(SENDS.with(|c| c.get()), 0);
+        let text = maker_payment_failed_text(&result);
+        assert!(
+            text.contains(&format!(
+                " > {}); the maker payment is not sent",
+                SAVED_FEE_VALIDATED_AT + 600
+            )),
+            "the payment-failed text does not give the end of the taker's wait of the saved event"
+        );
+    }
+
+    // ---- The re-broadcast of the transaction a failed send kept, and the ends of the wait ----
+
+    const NOT_ANSWERED: Option<FailedBroadcastKind> = Some(FailedBroadcastKind::NotEveryNodeAnswered);
+    const REFUSED_BY_ALL: Option<FailedBroadcastKind> = Some(FailedBroadcastKind::EveryNodeRefused);
+
+    /// Asserts that the step ended with `MakerPaymentSent` of the transaction the failed send kept.
+    fn assert_kept_maker_payment_sent(result: &(Option<MakerSwapCommand>, Vec<MakerSwapEvent>)) {
+        assert!(matches!(result.0, Some(MakerSwapCommand::WaitForTakerPayment)));
+        let kept: coins::TransactionEnum = eth_tx_for_test().into();
+        match &result.1[..] {
+            [MakerSwapEvent::MakerPaymentSent(ident)] => {
+                assert_eq!(ident.tx_hash, kept.tx_hash());
+                assert_eq!(ident.tx_hex, kept.tx_hex().into());
+            },
+            _ => panic!("the step did not end with the payment-sent event alone"),
+        }
+    }
+
+    /// A re-broadcast that a node took: the stage goes on as after a successful send, with the kept transaction.
+    /// The transaction is broadcast again for a send whose error names no kind too.
+    #[test]
+    fn maker_payment_failed_send_taken_at_a_rebroadcast_counts_as_sent() {
+        for kind in [NOT_ANSWERED, None, Some(FailedBroadcastKind::NodeAlreadyHasIt)] {
+            let case = FailedSend {
+                kind,
+                read_then: Read::NonceUnused,
+                rebroadcast: Some(&[PaymentRebroadcast::Held]),
+                ..FAILED_SEND
+            };
+            let run = run_failed_maker_payment_send(case, &[]);
+            assert_eq!((run.sends, run.reads, run.rebroadcasts), (1, 1, 1));
+            assert_kept_maker_payment_sent(&run.result);
+        }
+
+        // A re-broadcast that no node took leaves the wait going; a later one is taken.
+        let case = FailedSend {
+            kind: NOT_ANSWERED,
+            read_then: Read::NonceUnused,
+            rebroadcast: Some(&[
+                PaymentRebroadcast::Open,
+                PaymentRebroadcast::Refused,
+                PaymentRebroadcast::Open,
+                PaymentRebroadcast::Held,
+            ]),
+            ..FAILED_SEND
+        };
+        let run = run_failed_maker_payment_send(case, &[]);
+        assert_eq!((run.sends, run.reads, run.rebroadcasts), (1, 4, 4));
+        assert_kept_maker_payment_sent(&run.result);
+    }
+
+    /// No other answer of the read is followed by a re-broadcast.
+    #[test]
+    fn maker_payment_failed_send_is_broadcast_again_only_for_an_unused_nonce() {
+        let case = FailedSend {
+            kind: NOT_ANSWERED,
+            rebroadcast: Some(&[PaymentRebroadcast::Held]),
+            ..FAILED_SEND
+        };
+        let script = [Read::Fails, Read::NotSent, Read::Fails, Read::Found];
+        let run = run_failed_maker_payment_send(case, &script);
+        assert_eq!((run.sends, run.reads, run.rebroadcasts), (1, 4, 0));
+        assert_maker_payment_adopted(&run.result);
+
+        let run = run_failed_maker_payment_send(case, &[Read::NotSent, Read::NotSent]);
+        assert_eq!((run.sends, run.reads, run.rebroadcasts), (1, 2, 0));
+        assert_maker_payment_failed_with_the_send_error(&run.result);
+    }
+
+    /// A send that every asked node refused: the answer of an unused nonce reads as "not sent", so two of them in
+    /// a row end the step with the send's error, and the transaction is not broadcast again.
+    #[test]
+    fn maker_payment_send_refused_by_every_node_ends_as_not_sent_without_a_rebroadcast() {
+        let case = FailedSend {
+            kind: REFUSED_BY_ALL,
+            read_then: Read::NonceUnused,
+            rebroadcast: Some(&[PaymentRebroadcast::Held]),
+            ..FAILED_SEND
+        };
+        let run = run_failed_maker_payment_send(case, &[]);
+        assert_eq!((run.sends, run.reads, run.rebroadcasts), (1, 2, 0));
+        assert_maker_payment_failed_with_the_send_error(&run.result);
+
+        // Another answer between the two starts them again; a payment the read finds is still adopted.
+        let run = run_failed_maker_payment_send(case, &[Read::NonceUnused, Read::Fails]);
+        assert_eq!((run.sends, run.reads, run.rebroadcasts), (1, 4, 0));
+        assert_maker_payment_failed_with_the_send_error(&run.result);
+
+        let run = run_failed_maker_payment_send(case, &[Read::NonceUnused, Read::Found]);
+        assert_eq!((run.sends, run.reads, run.rebroadcasts), (1, 2, 0));
+        assert_maker_payment_adopted(&run.result);
+    }
+
+    /// Once the taker's wait has passed, nothing is broadcast again, and the wait ends when the read answered the
+    /// unused nonce five times in a row: the text names the kind of the send failure and the manual recovery, and
+    /// carries no text of a node.
+    #[test]
+    fn maker_wait_after_a_failed_send_ends_after_five_asks_past_the_taker_wait() {
+        assert_eq!(NO_NODE_TOOK_IT_ASKS, 5);
+        for kind in [NOT_ANSWERED, None] {
+            let case = FailedSend {
+                kind,
+                fee_validated_secs_ago: 700,
+                read_then: Read::NonceUnused,
+                rebroadcast: Some(&[PaymentRebroadcast::Held]),
+                ..FAILED_SEND
+            };
+            let (reads, rebroadcasts, result) = run_wait_after_failed_maker_payment_send(case, &[]);
+            assert_eq!((reads, rebroadcasts), (5, 0));
+            let text = result.expect_err("the wait ended with a payment");
+            assert_eq!(text, no_node_took_it_text("ticker", kind));
+            assert!(
+                text.contains("recover_funds_of_swap") && text.contains("nothing more is sent"),
+                "the text does not name the manual recovery or does not say that nothing more is sent"
+            );
+            assert!(
+                !text.contains(MARKED_ERROR_NODE) && !text.contains(SEND_ERROR),
+                "the text carries a text of a node or of the send's error"
+            );
+        }
+    }
+
+    /// Any other answer of the read starts the five asks again.
+    #[test]
+    fn maker_wait_after_a_failed_send_starts_its_asks_again_after_another_answer() {
+        let case = FailedSend {
+            kind: NOT_ANSWERED,
+            fee_validated_secs_ago: 700,
+            read_then: Read::NonceUnused,
+            rebroadcast: Some(&[PaymentRebroadcast::Held]),
+            ..FAILED_SEND
+        };
+        let unused = Read::NonceUnused;
+        for other in [Read::Fails, Read::NotSent] {
+            let script = [unused, unused, unused, unused, other];
+            let (reads, rebroadcasts, result) = run_wait_after_failed_maker_payment_send(case, &script);
+            assert_eq!((reads, rebroadcasts), (10, 0));
+            assert_eq!(result.unwrap_err(), no_node_took_it_text("ticker", NOT_ANSWERED));
+        }
+        // A payment the read finds before the fifth ask is adopted.
+        let script = [unused, unused, unused, unused, Read::Found];
+        let (reads, rebroadcasts, result) = run_wait_after_failed_maker_payment_send(case, &script);
+        assert_eq!((reads, rebroadcasts), (5, 0));
+        assert!(result.is_ok(), "a found payment was not adopted");
+    }
+
+    /// The whole step: the taker's wait passes while the maker waits after its failed send. Until then the
+    /// transaction is broadcast again at each ask; after it the step ends with the payment-failed event and
+    /// `Finish` once five asks in a row found it held by no node.
+    #[test]
+    fn maker_payment_failed_send_ends_the_step_once_the_taker_wait_has_passed() {
+        let case = FailedSend {
+            kind: NOT_ANSWERED,
+            // The taker's wait ends three seconds after the step starts.
+            fee_validated_secs_ago: 597,
+            read_then: Read::NonceUnused,
+            rebroadcast: Some(&[]),
+            ..FAILED_SEND
+        };
+        let run = run_failed_maker_payment_send(case, &[]);
+        assert_eq!(run.sends, 1);
+        assert!(
+            run.rebroadcasts > 0,
+            "nothing was broadcast again within the taker's wait"
+        );
+        // Each ask within the bound broadcast again; five asks after it ended the wait. One ask may have started
+        // within the bound and ended after it: it neither broadcast nor counted.
+        let asks_after_the_bound = run.reads - run.rebroadcasts;
+        assert!(
+            (5..=6).contains(&asks_after_the_bound),
+            "the wait did not end after five asks past the taker's wait"
+        );
+        let text = maker_payment_failed_text(&run.result);
+        assert!(
+            text.contains(&no_node_took_it_text("ticker", NOT_ANSWERED)),
+            "the payment-failed text is not the one of a wait that no node ended"
         );
     }
 

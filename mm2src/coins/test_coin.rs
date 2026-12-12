@@ -1,6 +1,7 @@
 use super::{CoinBalance, HistorySyncState, MarketCoinOps, MmCoin, RawTransactionFut, RawTransactionRequest, SwapOps,
             TradeFee, TransactionEnum, TransactionFut};
 use crate::LegacyClaimant;
+use crate::PaymentRebroadcast;
 use crate::SpendSafeAmountError;
 use crate::{BalanceFut, ClaimGasStep, DexFee, FeeApproxStage, FoundSwapTxSpend, HtlcPaymentCheck,
             NegotiateSwapContractAddrErr, SignatureResult, TradePreimageFut, TradePreimageResult, TradePreimageValue,
@@ -249,6 +250,17 @@ impl SwapOps for TestCoin {
         search_from_block: u64,
         swap_contract_address: &Option<BytesJson>,
     ) -> Option<Box<dyn Future<Item = Option<TransactionEnum>, Error = String> + Send>> {
+        None
+    }
+
+    // The trait default, listed so a test can mock it.
+    async fn rebroadcast_payment_after_failed_send(
+        &self,
+        kept_tx: &TransactionEnum,
+        time_lock: u32,
+        secret_hash: &[u8],
+        swap_contract_address: &Option<BytesJson>,
+    ) -> Option<PaymentRebroadcast> {
         None
     }
 

@@ -67,6 +67,70 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-8 built, in PR #596.
 - [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-4 built, in PR #600.
 
+## [0.5.3-beta.1] — 2026-12-12
+
+### Changed
+
+#### Swaps
+
+- **A maker no longer sends its payment after the taker has stopped waiting for it.** A taker waits ten minutes,
+  plus a grace of 90 seconds, for the maker's payment message and then ends the swap. Until now a maker could
+  still send a new payment until a third of the lock time had passed since the swap started (about 43 minutes
+  with the default lock time), for example after a restart. Such a payment stayed locked until the maker's refund.
+  The maker now starts no new payment later than 600 seconds after it validated the taker fee. The swap then ends
+  with `MakerPaymentTransactionFailed` and locks no funds. A payment that is already on chain is still found and
+  adopted, and the older deadline still applies as well. This holds for every maker coin. Detail: PR #594; CRD
+  ch.51, status note of 2026-12-11 after R29.
+
+### Fixed
+
+#### Swaps
+
+- **A swap payment on an EVM chain whose send failed is sent again while there is still time.** When the
+  broadcast of a signed swap payment of an EVM coin or token ended with an error, the node kept the signed
+  transaction and asked the chain whether the payment existed, but it did not send the transaction again. A
+  transaction that no node had taken therefore never arrived, and the other side of the swap timed out. What
+  changes:
+  - While no node returns the transaction and its nonce is unused, the node sends the same signed transaction
+    again to every node of the coin, at each check (every 30 seconds at first). It signs no new payment, so no
+    second payment can result. A maker does this for at most 600 seconds after it validated the taker fee, a taker
+    until its deadline for sending the taker payment.
+  - A send that every asked node refused counts as not sent. The payment step then ends after two checks 30
+    seconds apart, and nothing is sent again. Only an answer that refuses the transaction counts: a node that
+    answers a rate limit or an internal error has not answered, and the transaction is sent again as above.
+  - A maker whose transaction no node holds after that time ends the payment step with
+    `MakerPaymentTransactionFailed` after five more checks. Until now it waited until its refund time. The text of
+    the event names `recover_funds_of_swap` for the case that a payment appears later. A taker waits as before.
+  - Each node that failed the broadcast gets a warning in the log with the coin, the node, the transaction hash
+    and the failure; a node that did not answer in time is included. The swap's warning names how the nodes
+    answered: every asked node refused the transaction, not every asked node answered, or a node answered that it
+    already has the transaction.
+
+  No message between the two nodes changes. Detail: PR #594; CRD ch.35 R35.1.12 and ch.51 R29, status notes of
+  2026-12-11.
+
+#### EVM coins and ERC20 tokens
+
+- **A node that refuses every `eth_getLogs` request no longer slows the log searches of a coin for the whole
+  session.** A swap on an EVM chain searches the swap contract's events in windows of at most `logs_block_range`
+  blocks (default 1,000), and it makes the window smaller when a node refuses a range as too large. Some public
+  nodes refuse `eth_getLogs` for every range, one block included. When a swap step asked such a node on its own,
+  the window of the coin and of all its tokens went down to one block and stayed there until the coin was
+  activated again, so every later event search asked one block per request. What changes:
+  - The window becomes smaller only when the refusing node then answers the smaller range. A refusal alone does
+    not change it. A node that answers slowly keeps the size it was last asked for, so its next read goes on
+    from there and does not start again from the full window.
+  - A node that refuses a single block is not asked for logs on its own for ten minutes. After that one request
+    of a single block tries it again; a new refusal skips it for another ten minutes. The other nodes of the
+    coin are asked as before.
+  - The log has one warning when a node is skipped for the first time, with the coin, the node and its answer,
+    and one line at the information level each time such a node serves logs again. Of the node's refused
+    requests only the first is warned about; the smaller requests that follow it and the later single-block
+    tries are logged at the debug level. Any other error the node answers to one of those requests is still
+    warned about.
+
+  Other requests to that node are not affected. Detail: PR #594; CRD ch.17 R17.8.2, status note of 2026-12-11.
+
 ## [0.5.2-beta.1] — 2026-12-11
 
 ### Breaking changes and upgrade notes
@@ -6082,7 +6146,8 @@ Tag `v0.2.0-beta.1` (2026-08-05) was cut on `staging` from the development line 
 2026-11-08; until then its entries were listed under 0.3.0-alpha.1. The correction of its KMD fee
 entry is in the 0.3.0-alpha.1 section (the entry marked "Superseded (issue #11)").
 
-[Unreleased]: https://github.com/kdf-reloaded/kdf/compare/v0.5.2-beta.1...HEAD
+[Unreleased]: https://github.com/kdf-reloaded/kdf/compare/v0.5.3-beta.1...HEAD
+[0.5.3-beta.1]: https://github.com/kdf-reloaded/kdf/compare/v0.5.2-beta.1...v0.5.3-beta.1
 [0.5.2-beta.1]: https://github.com/kdf-reloaded/kdf/compare/v0.5.1-beta.1...v0.5.2-beta.1
 [0.5.1-beta.1]: https://github.com/kdf-reloaded/kdf/compare/v0.5.0-beta.2...v0.5.1-beta.1
 [0.5.0-beta.2]: https://github.com/kdf-reloaded/kdf/compare/v0.5.0-beta.1...v0.5.0-beta.2

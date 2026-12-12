@@ -1336,8 +1336,8 @@ const FAILED_SEND_PENDING: &str = "a node returns the transaction of the failed 
 const FAILED_SEND_MINED_WITHOUT_STATE: &str =
     "the transaction of the failed send is mined, but the swap contract does not report the payment";
 const FAILED_SEND_KNOWN_ELSEWHERE: &str = "another node of the coin returns the transaction of the failed send";
-const FAILED_SEND_NONCE_UNUSED: &str =
-    "no node returns the transaction of the failed send, but its nonce is unused, so it can still be mined";
+// The swap machine tells this reason from the others ([`crate::swap_evidence::is_failed_send_nonce_unused`]).
+use crate::swap_evidence::FAILED_SEND_NONCE_UNUSED;
 
 /// The error of an own-payment read that cannot decide: the marker of [`crate::swap_evidence::undetermined`] with
 /// the fixed `reason`, then `detail` (chain data: a block range, a transaction hash; never a node's text).
