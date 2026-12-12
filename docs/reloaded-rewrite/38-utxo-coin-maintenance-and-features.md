@@ -2217,6 +2217,12 @@ R38.6.4f **Routing of ordinary requests.**
 >   one INFO line says that the server is connected again and after how
 >   many failures.
 >
+> When the row is ended in another way, by the release of a request's
+> connection (item (a)), that line is not written: the released connection
+> was not open for 30 s, and the connection that maintenance opens next is
+> not a quiet one, so its usual lines at INFO show that the server is
+> connected.
+>
 > (g) *Not changed.* The server stays in the pool: a server that is being
 > restarted looks the same for a while. The hold of the status note of
 > 2026-11-30, the removal of R38.6.4d item 3 and the lengths of the
