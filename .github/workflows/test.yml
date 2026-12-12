@@ -899,6 +899,17 @@ jobs:
           restore-keys: |
             test-evm-geth-
 
+      - name: Run the harness's own tests against geth --dev
+        # They start geth themselves and return early where geth is missing, so in
+        # the `other-crates` cell they pass without checking anything. This is the
+        # one job where they do their work; the count guards the filter.
+        shell: bash
+        run: |
+          set -euo pipefail
+          geth version
+          cargo test -p mm2_test_helpers --lib geth_dev:: -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/geth-harness.log"
+          grep -q "test result: ok. 3 passed; 0 failed" "$RUNNER_TEMP/geth-harness.log"
+
       - name: Run eth_swap_dev_tests against geth --dev
         shell: bash
         run: |
