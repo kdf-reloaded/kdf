@@ -43,6 +43,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   taker without a fallback ends the swap as before; the maker side does not change. This happens before the taker
   fee, so no funds are at stake. Detail: PR #596; CRD ch.51 R99.
 
+### Tests
+
+- **Unit tests that no CI job ran now run in CI.** Most test jobs select their tests by name, so a test whose name
+  matched no job's filter ran nowhere: 744 of the 1,724 library tests of `mm2_main`, 115 of the 122 tests of the
+  peer-to-peer crate, and the tests of 38 smaller crates. Three new jobs are catch-alls, so a new test runs in CI
+  without a change to the workflow: every `mm2_main` library test the named jobs skip, all tests of the
+  peer-to-peer crate, and the library and integration tests of every other workspace crate. The test code of the
+  peer-to-peer crate now also compiles for the browser target, which a job checks; its native-only test modules
+  were built for that target too and did not compile. One hostname-lookup test of that crate failed now and then
+  when many tests ran at once, because it relied on the order of two things the runtime does not order; it no
+  longer does, and a new test checks the one-at-a-time rule where the order is fixed. No production code changes.
+  The tests of `coins` are still selected by name; about half of them match no job's filter yet.
+
 ### Plans touched
 
 - [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-8 built, in PR #596.
