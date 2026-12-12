@@ -2319,8 +2319,8 @@ answers HTTP 200.
 
 ## 43.1G Characters `<`, `>` and `&` in a request body (reference behavior)
 
-> **Clearance (chapter 01 R40) — passed the KDF Dirty Gate on 2026-12-12
-> (attestation in §43.7).** This section was written on
+> **Clearance (chapter 01 R40) — passed the KDF Dirty Gate on 2026-12-12,
+> measure 0.02 (attestation in §43.7).** This section was written on
 > 2026-12-12 by the KDF Spec Reader under the two-team procedure of chapter
 > 01 §1.4A, from three inputs: the reference lineage at the rows
 > `v2.6.0-beta`, `v3.0.0-beta` and `main (as of 2026-10-07)` of chapter 02
@@ -2763,8 +2763,7 @@ R43.4.1 No RPC request -- malformed JSON, wrong types, out-of-range values,
 unknown method, or unknown version -- shall be able to panic or crash the daemon.
 Invalid input shall produce a structured JSON error response and the daemon shall
 continue serving. Method handlers in the RPC path shall avoid unwrap/expect on
-caller-controlled data. The characters `<`, `>` and `&` are not invalid input as
-such; §43.1G governs how a body containing them is treated.
+caller-controlled data.
 
 > **Status note (2026-11-10, clean-side record; the maintainer's decision of 2026-11-10).**
 > The legacy method table of this repository routed a test helper,
@@ -2778,6 +2777,10 @@ such; §43.1G governs how a body containing them is treated.
 > in the mmrpc 2.0 envelope, HTTP 400). Tests: the `server_tests` cases for
 > both feature states in `mm2_main/src/rpc.rs`. This records this
 > repository's behavior only and states nothing about the reference.
+
+> **Status note (2026-12-12, clean-side record; the maintainer's decision of 2026-12-12).**
+> The characters `<`, `>` and `&` are not invalid input as such; §43.1G
+> governs how a body containing them is treated.
 
 ## 43.5 Daemon lifecycle & graceful shutdown
 
@@ -3321,10 +3324,20 @@ shall be wound down as part of shutdown rather than abandoned.
   helper decomposition, error, log or comment text was reproduced. The
   compatibility note and the code-quality finding rest on this
   repository's dev branch as of 2026-12-12. *Dirty Gate clearance (chapter
-  01 T1, R40):* PASS, 2026-12-12, on the second pass.
-- *Status note added 2026-12-12 -- the note after D43.1G.1, and the
-  follow-up sentences of R43.3.2, R43.4.1 and §43.6 that cite §43.1G.*
-  Reloaded-original, clean side: the note records the maintainer's decision
-  of 2026-12-12 on D43.1G.1 and the change made under it (PR #604); no cleared
+  01 T1, R40):* PASS, 2026-12-12, on the second pass, measure 0.02, judged
+  over discretionary expression only. *Extent:* the daemon RPC request entry
+  and the answer path (the HTTP entry, the WebAssembly entry, the
+  event-stream endpoint, the request-body character check, the answer
+  character rewriting and the handling of a body that cannot be parsed) at
+  seven rows of chapter 02 §2.15A: the baseline anchor (R1), `v2.1.0-beta`,
+  `v2.2.0-beta`, `v2.3.0-beta`, `v2.6.0-beta`, `v3.0.0-beta` and `main (as of
+  2026-10-07)`. *Method:* reading, plus a mechanical search and diff at each
+  tabled commit; the section has no code blocks, so no gate tool was run.
+  *Measure:* 0.02.
+- *Status notes added 2026-12-12 -- the note after D43.1G.1, the note
+  under R43.4.1, the pointer after R43.3.2 and the §43.6 bullet that cite
+  §43.1G.*
+  Reloaded-original, clean side: they record the maintainer's decision of
+  2026-12-12 on D43.1G.1 and the change made under it (PR #604); no cleared
   sentence was changed and no forbidden-class input was used, chapter 01
   R38 not engaged.
