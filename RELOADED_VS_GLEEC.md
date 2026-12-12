@@ -659,6 +659,15 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   not dial it while that peer is connected. Nothing changes on the wire; no switch. Contract:
   [CRD ch.28 R27a](docs/reloaded-rewrite/28-libp2p-modernization.md). Code:
   `mm2_p2p/src/redial_guard.rs`.
+- **An address that keeps refusing or not answering is held off.** GLEEC KDF dials an
+  unreachable address of a known peer again every 5 minutes while it is short of relays, and
+  asks a random known peer for more peers, connected or not. KDF Reloaded skips such an address
+  after two refused or unanswered dials in a row, for 10 minutes and then twice as long after
+  each further failure, up to 6 hours, until a connection through it succeeds; it asks a
+  connected relay for more peers when one is connected, otherwise a known peer that is not held
+  off. Configured seeds keep the 5-minute rule. Nothing changes on the wire; no switch.
+  Contract: [CRD ch.28 R27d](docs/reloaded-rewrite/28-libp2p-modernization.md). Code:
+  `mm2_p2p/src/redial_guard.rs`, `mm2_p2p/src/peers_exchange.rs`.
 - **One DNS resolver for every name, Google Public DNS by default.** GLEEC KDF looks seeds up
   through Google Public DNS and every other name through the computer's resolver. KDF Reloaded
   looks every name up through the resolver `dns_resolver` chooses: Google Public DNS by default,

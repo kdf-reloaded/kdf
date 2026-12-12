@@ -31,6 +31,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     passive is removed only by the forced call.
   - Detail: PR #571; CRD ch.43 §43.1E and §43.1F (R43.1E.5, R43.1F.2, R43.1F.4).
 
+### Fixed
+
+#### Peer-to-peer network
+
+- **Each peer address is dialed once, and a failed dial says why.** A peer address that other nodes hand out both
+  with and without its trailing peer identifier is stored and dialed once instead of twice. The line that reports a
+  failed outgoing connection names each address and the cause in plain words, "connection refused", "no answer
+  within 20 s" or "timed out", instead of the transport library's text about protocol negotiation; how often such a
+  line is a warning is unchanged.
+  Detail: PR #595; CRD ch.28, status notes of 2026-12-12 after R8c, after R27 and under R27a item 1.
+- **An address that keeps refusing or not answering is held off.** After two refused or unanswered dials in a row,
+  an address that other nodes handed out is not dialed again for 10 minutes, then for twice as long after each
+  further failure, up to 6 hours; a connection through it clears the hold-off. The regular request for more peers goes
+  to a connected relay when one is connected, otherwise to a known peer that is not held off, and a failed request no
+  longer dials one peer after another. Configured seed nodes are never held off. Together with the item above, this
+  settles the known limitation of 0.4.0-beta.1 "The log warns repeatedly about peer addresses that cannot be
+  reached". Detail: PR #607; CRD ch.28 R27d and the status note of 2026-12-12 after R23.
+
 ### Tests
 
 - **Unit tests that no CI job ran now run in CI.** Most test jobs select their tests by name, so a test whose name
@@ -43,6 +61,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   when many tests ran at once, because it relied on the order of two things the runtime does not order; it no
   longer does, and a new test checks the one-at-a-time rule where the order is fixed. No production code changes.
   The tests of `coins` are still selected by name; about half of them match no job's filter yet.
+
+### Plans touched
+
+- [`p2p-dialing-and-discovery`](docs/plans/p2p-dialing-and-discovery.md) — in progress: P9 part A (one form per
+  address, the cause in the failed-dial line) in PR #595; part B (the hold-off for unreachable addresses, the
+  peer-exchange target) in PR #607.
 
 ## [0.5.2-beta.1] — 2026-12-11
 
