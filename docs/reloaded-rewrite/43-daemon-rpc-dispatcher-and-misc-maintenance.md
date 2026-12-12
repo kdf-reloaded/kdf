@@ -2466,8 +2466,8 @@ method's input (R43.1G.5), its original companion -- the answer
 rewriting -- is already gone from Reloaded, and it contradicts R43.3.2.
 
 *Status note (2026-12-12, Reloaded-original).* The maintainer decided
-D43.1G.1 on 2026-12-12: option (a). Reloaded no longer checks the
-characters of a request body on any entry; every body is handled as
+D43.1G.1 on 2026-12-12: option (a). Since PR #604 Reloaded no longer
+checks the characters of a request body on any entry; every body is handled as
 R43.1G.2 describes, and a body that is not valid JSON gets the legacy error
 body with the configured CORS origin header. Compatibility items 1, 2 and 4
 and the code-quality finding above describe this repository before that
@@ -3325,6 +3325,6 @@ shall be wound down as part of shutdown rather than abandoned.
 - *Status note added 2026-12-12 -- the note after D43.1G.1, and the
   follow-up sentences of R43.3.2, R43.4.1 and §43.6 that cite §43.1G.*
   Reloaded-original, clean side: the note records the maintainer's decision
-  of 2026-12-12 on D43.1G.1 and the change made under it; no cleared
+  of 2026-12-12 on D43.1G.1 and the change made under it (PR #604); no cleared
   sentence was changed and no forbidden-class input was used, chapter 01
   R38 not engaged.

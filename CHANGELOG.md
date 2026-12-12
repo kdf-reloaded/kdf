@@ -43,7 +43,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   The node now reads every request body as JSON, as GLEEC KDF does. A body that is not valid JSON gets HTTP 500
   with an `error` member and the CORS origin header, as other malformed bodies already did. Answers were already
   sent unchanged.
-  Detail: CRD ch.43 §43.1G (D43.1G.1).
+  Detail: PR #604; CRD ch.43 §43.1G (D43.1G.1).
 
 ### Tests
 
