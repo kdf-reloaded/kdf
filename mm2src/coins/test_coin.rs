@@ -357,6 +357,13 @@ impl SwapOps for TestCoin {
         unimplemented!()
     }
 
+    fn negotiate_swap_contract_addr_as_taker(
+        &self,
+        other_side_address: Option<&[u8]>,
+    ) -> Result<Option<BytesJson>, MmError<NegotiateSwapContractAddrErr>> {
+        unimplemented!()
+    }
+
     fn get_htlc_key_pair(&self) -> Option<KeyPair> { unimplemented!() }
 
     fn own_signing_key_pair(&self) -> Option<KeyPair> { None }

@@ -386,6 +386,25 @@ pub trait SwapOps {
         other_side_address: Option<&[u8]>,
     ) -> Result<Option<BytesJson>, MmError<NegotiateSwapContractAddrErr>>;
 
+    /// The swap contract the legacy taker selects for this coin when the maker declared `other_side_address`
+    /// (CRD ch.51 R99, R98). The maker judges the taker's reply with [`SwapOps::negotiate_swap_contract_addr`]
+    /// and never substitutes an address.
+    ///
+    /// A coin with a fallback contract answers a maker address it does not accept with its own fallback
+    /// instead of an error, and the taker sends that address in its reply. The default answers what
+    /// [`SwapOps::negotiate_swap_contract_addr`] answers, which is right for every coin without a fallback.
+    ///
+    /// # Errors
+    ///
+    /// The error of [`SwapOps::negotiate_swap_contract_addr`], when the coin has no address to select: the
+    /// taker then ends the swap without a reply.
+    fn negotiate_swap_contract_addr_as_taker(
+        &self,
+        other_side_address: Option<&[u8]>,
+    ) -> Result<Option<BytesJson>, MmError<NegotiateSwapContractAddrErr>> {
+        self.negotiate_swap_contract_addr(other_side_address)
+    }
+
     /// Whether `volume` can be a swap volume of this coin: a coin whose payment address derives from the amount in
     /// its smallest units refuses a volume that is not a whole number of them (CRD ch.40 R40.6D.6). The default
     /// accepts every volume. The order placement and the swap start of both sides ask it (CRD ch.40 §40.6D, S11d).
