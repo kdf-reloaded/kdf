@@ -40,7 +40,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   server that does not return the transaction yet. The validation used to fail the swap at that point, although the
   payment was good. It now treats the read as undetermined, and the swap reads again until the step's deadline. A
   transaction that is returned but does not match the swap is still refused at once. This applies to ETH and ERC20
-  tokens. Detail: PR #N; CRD ch.51 R28, R100.
+  tokens. Detail: PR #602; CRD ch.51 R28, R100.
 
 ### Tests
 
@@ -57,7 +57,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Plans touched
 
-- [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-3a built, in PR #N.
+- [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-3a built, in PR #602.
 
 ## [0.5.2-beta.1] — 2026-12-11
 
