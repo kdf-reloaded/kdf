@@ -394,7 +394,9 @@ impl MmCoin for TestCoin {
 
     fn withdraw(&self, req: WithdrawRequest) -> WithdrawFut { unimplemented!() }
 
-    fn decimals(&self) -> u8 { unimplemented!() }
+    // The refusals of the swap and order code show amounts at the coin's decimals; a test that does not mock
+    // `decimals` gets more places than any figure of those tests has, so that their shown figures are the exact ones.
+    fn decimals(&self) -> u8 { 64 }
 
     fn convert_to_address(&self, from: &str, to_address_format: Json) -> Result<String, String> { unimplemented!() }
 

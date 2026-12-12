@@ -1,9 +1,11 @@
+use crate::mm2::lp_swap::display_amounts::DisplayDecimals;
 use crate::mm2::lp_swap::maker_swap::{MakerSavedSwap, MakerSwap, MakerSwapEvent};
 use crate::mm2::lp_swap::taker_swap::{TakerSavedSwap, TakerSwap, TakerSwapEvent};
 use crate::mm2::lp_swap::{MySwapInfo, RecoveredSwap, RecoveryStages, RECOVER_FUNDS_TOTAL_BOUND};
 use async_trait::async_trait;
 use coins::lp_coinfind;
 use coins::swap_evidence::strip_node_names;
+use common::mm_number::BigDecimal;
 use derive_more::Display;
 use mm2_core::mm_ctx::MmArc;
 use mm2_err_handle::prelude::*;
@@ -155,6 +157,55 @@ impl SavedSwap {
             swap.hide_secrets();
         }
         Ok(loaded)
+    }
+
+    /// Cuts the amounts of the record to the decimals of their coins, for the copy that an RPC answer shows (see
+    /// [`super::display_amounts`]): the top-level amounts, the amounts and fee descriptors of the start event. The
+    /// member `my_info` that the answers derive is computed from the cut copy. Event texts are not changed. The
+    /// decimals come from the active coin, then from the coins configuration, then the cap.
+    ///
+    /// The record is modified in place: callers must pass a copy, never the node's own stored record, and not the
+    /// copy that is published to the peers, stored in the statistics or read by the node itself.
+    pub(super) async fn round_for_display(&mut self, ctx: &MmArc) {
+        let mut tickers: Vec<String> = Vec::new();
+        match self {
+            SavedSwap::Maker(swap) => {
+                tickers.extend(swap.maker_coin.clone());
+                tickers.extend(swap.taker_coin.clone());
+                if let Some(first) = swap.events.first() {
+                    tickers.extend(first.event.display_tickers());
+                }
+            },
+            SavedSwap::Taker(swap) => {
+                tickers.extend(swap.maker_coin.clone());
+                tickers.extend(swap.taker_coin.clone());
+                if let Some(first) = swap.events.first() {
+                    tickers.extend(first.event.display_tickers());
+                }
+            },
+        }
+        let decimals = DisplayDecimals::resolve(ctx, tickers.iter().map(String::as_str)).await;
+        let top = |coin: &Option<String>, amount: &mut Option<BigDecimal>| {
+            if let Some(a) = amount.as_mut() {
+                *a = decimals.truncated(coin.as_deref().unwrap_or(""), a);
+            }
+        };
+        match self {
+            SavedSwap::Maker(swap) => {
+                top(&swap.maker_coin, &mut swap.maker_amount);
+                top(&swap.taker_coin, &mut swap.taker_amount);
+                if let Some(first) = swap.events.first_mut() {
+                    first.event.round_for_display(&decimals);
+                }
+            },
+            SavedSwap::Taker(swap) => {
+                top(&swap.maker_coin, &mut swap.maker_amount);
+                top(&swap.taker_coin, &mut swap.taker_amount);
+                if let Some(first) = swap.events.first_mut() {
+                    first.event.round_for_display(&decimals);
+                }
+            },
+        }
     }
 
     /// Redacts the record for its two uses: the terminal swap-status report (CRD ch.51 R48, R50, R50A item 3) and

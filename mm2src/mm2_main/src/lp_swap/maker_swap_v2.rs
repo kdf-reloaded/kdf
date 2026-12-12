@@ -47,6 +47,7 @@ use serde::{Deserialize, Serialize};
 use std::marker::PhantomData;
 use uuid::Uuid;
 
+use super::display_amounts::{display_rounded_up, display_truncated};
 use super::evidence_wait::{recovery_unanswered_text, Read};
 use super::swap_lock::SwapLock;
 use super::swap_v2_common::*;
@@ -1348,7 +1349,9 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for I
         if spendable < required {
             let reason = AbortReason::InternalError(format!(
                 "Insufficient balance: need {} but have {}",
-                required, spendable
+                // The need is a requirement (rounded up), the balance is truncated, at the coin's decimals.
+                display_rounded_up(&required, sm.maker_coin.decimals()),
+                display_truncated(&spendable, sm.maker_coin.decimals())
             ));
             return Self::change_state(Aborted::new(reason), sm).await;
         }

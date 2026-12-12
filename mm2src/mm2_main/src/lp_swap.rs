@@ -94,6 +94,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 #[path = "lp_swap/check_balance.rs"] mod check_balance;
 #[path = "lp_swap/dex_fee.rs"] mod dex_fee;
+#[path = "lp_swap/display_amounts.rs"]
+pub(crate) mod display_amounts;
 pub(crate) use recovery_bound::{recover_within, HtlcDetectionParams, RecoveryStage, RecoveryStages,
                                 RECOVER_FUNDS_TOTAL_BOUND};
 pub(crate) use refund_retry::{retried_refund_rejection, NON_FINAL_REFUND_RETRY_SECS};
@@ -697,12 +699,16 @@ pub async fn get_locked_amount_rpc(
     ctx: MmArc,
     req: GetLockedAmountReq,
 ) -> Result<GetLockedAmountResp, MmError<GetLockedAmountRpcError>> {
-    lp_coinfind_or_err(&ctx, &req.coin).await.mm_err(Into::into)?;
+    let coin = lp_coinfind_or_err(&ctx, &req.coin).await.mm_err(Into::into)?;
     let locked_amount = get_locked_amount(&ctx, &req.coin);
+
+    // The answer shows the amount at the coin's decimals; `rational` and `fraction` stay exact.
+    let mut locked_amount = MmNumberMultiRepr::from(locked_amount);
+    locked_amount.decimal = display_amounts::display_truncated(&locked_amount.decimal, coin.decimals());
 
     Ok(GetLockedAmountResp {
         coin: req.coin,
-        locked_amount: locked_amount.into(),
+        locked_amount,
     })
 }
 

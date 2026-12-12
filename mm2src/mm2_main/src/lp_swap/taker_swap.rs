@@ -1,5 +1,6 @@
 use super::check_balance::{check_my_coin_balance_for_swap, CheckBalanceError, CheckBalanceResult,
                            TakerFeeAdditionalInfo};
+use super::display_amounts::DisplayDecimals;
 use super::evidence_wait::{clock_secs, non_final_retry_text, refund_cap_text, refund_gate_cap_text,
                            retry_while_undetermined, undetermined_refund_deadline, with_fix_hint, Read, WaitLog,
                            FIX_HINT};
@@ -471,11 +472,22 @@ pub async fn run_taker_swap(swap: RunTakerSwapInput, ctx: MmArc) {
                     status.status(&[&"swap", &("uuid", uuid.as_str())], &event.status_str());
                     // Notify the swap-status streamer of the new V1 taker event
                     // (mirrors the V2 emission in taker_swap_v2.rs).
+                    // The stream's own copy shows the amounts of the start event at the coins' decimals; the
+                    // event that the swap saved above and applies below is not changed.
+                    let stream_event = match event.display_tickers() {
+                        tickers if tickers.is_empty() => event.clone(),
+                        tickers => {
+                            let mut shown = event.clone();
+                            let decimals = DisplayDecimals::resolve(&ctx, tickers.iter().map(String::as_str)).await;
+                            shown.round_for_display(&decimals);
+                            shown
+                        },
+                    };
                     ctx.event_stream_manager
                         .send_fn(&mm2_event_stream::StreamerId::SwapStatus, || {
                             super::swap_events::SwapStatusEvent::TakerV1 {
                                 uuid: running_swap.uuid,
-                                event: event.clone(),
+                                event: stream_event.clone(),
                             }
                         })
                         .ok();
@@ -564,6 +576,40 @@ pub struct TakerSwapData {
 }
 
 impl TakerSwapData {
+    /// The tickers whose decimals [`TakerSwapData::round_for_display`] needs.
+    pub(crate) fn display_tickers(&self) -> Vec<String> {
+        let mut tickers = vec![self.maker_coin.clone(), self.taker_coin.clone()];
+        for fee in [
+            &self.fee_to_send_taker_fee,
+            &self.taker_payment_trade_fee,
+            &self.maker_payment_spend_trade_fee,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            tickers.push(fee.coin().to_owned());
+        }
+        tickers
+    }
+
+    /// The amounts and the fee descriptors at the decimals of their coins, for a shown copy only: the maker amount
+    /// in the maker coin, the taker amount in the taker coin, each fee in its own coin. The copy that is saved,
+    /// published to the peers or stored in the statistics is never passed here.
+    pub(crate) fn round_for_display(&mut self, decimals: &DisplayDecimals) {
+        self.maker_amount = decimals.truncated(&self.maker_coin, &self.maker_amount);
+        self.taker_amount = decimals.truncated(&self.taker_coin, &self.taker_amount);
+        for fee in [
+            &mut self.fee_to_send_taker_fee,
+            &mut self.taker_payment_trade_fee,
+            &mut self.maker_payment_spend_trade_fee,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            fee.round_for_display(decimals);
+        }
+    }
+
     /// Blanks the redaction set of a taker's start event (CRD ch.51 R50A item 3): the maker's public key is zeroed;
     /// when the swap signed its peer-to-peer traffic with a per-swap key, the node's own persistent public key is
     /// zeroed; the per-swap peer-to-peer key and the two per-swap HTLC private keys are emptied. No other field is
@@ -714,6 +760,23 @@ pub enum TakerSwapEvent {
 }
 
 impl TakerSwapEvent {
+    /// The tickers whose decimals [`TakerSwapEvent::round_for_display`] needs: those of the start event, none for
+    /// any other event.
+    pub(crate) fn display_tickers(&self) -> Vec<String> {
+        match self {
+            TakerSwapEvent::Started(data) => data.display_tickers(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The amounts of the start event at the decimals of their coins. Used on the copy that the swap-status stream
+    /// sends; the event that the swap applies and saves is not passed here.
+    pub(crate) fn round_for_display(&mut self, decimals: &DisplayDecimals) {
+        if let TakerSwapEvent::Started(data) = self {
+            data.round_for_display(decimals);
+        }
+    }
+
     /// The error text of a failure event, or `None` for an event that carries none. The match lists every variant
     /// with no wildcard arm, so a variant added later does not compile until it is handled here.
     pub(crate) fn error_text_mut(&mut self) -> Option<&mut String> {
@@ -3573,9 +3636,15 @@ pub async fn taker_swap_trade_preimage(
         .with_match_by(MatchBy::Any)
         .with_conf_settings(conf_settings)
         .with_sender_pubkey(H256Json::from(our_public_id.bytes));
-    let _ = order_builder
-        .build()
-        .map_to_mm(|e| TradePreimageRpcError::from_taker_order_build_error(e, &req.base, &req.rel))?;
+    let _ = order_builder.build().map_to_mm(|e| {
+        TradePreimageRpcError::from_taker_order_build_error(
+            e,
+            &req.base,
+            &req.rel,
+            base_coin.decimals(),
+            rel_coin.decimals(),
+        )
+    })?;
 
     let (base_coin_fee, rel_coin_fee) = match action {
         TakerAction::Sell => (my_coin_trade_fee, other_coin_trade_fee),
@@ -3668,9 +3737,10 @@ async fn max_taker_vol_v2_impl(
         Err(e) => return MmError::err(TradingRpcError::Internal(e.to_string())),
     };
 
+    // The answer shows the volume at the coin's decimals; `amount_fraction` and `amount_rat` stay exact.
     Ok(TradingVolumeResponse {
         coin: coin.ticker().to_owned(),
-        amount: max_vol.into(),
+        amount: DetailedAmount::from(max_vol).with_decimal_truncated(coin.decimals()),
     })
 }
 
@@ -3682,9 +3752,10 @@ pub async fn min_trading_vol_v2(
         .await
         .map_to_mm(TradingRpcError::Internal)?
         .or_mm_err(|| TradingRpcError::NoSuchCoin { coin: req.coin.clone() })?;
+    // A minimum is a requirement: its decimal member is rounded up at the coin's decimals.
     Ok(TradingVolumeResponse {
         coin: req.coin,
-        amount: coin.min_trading_vol().into(),
+        amount: DetailedAmount::from(coin.min_trading_vol()).with_decimal_rounded_up(coin.decimals()),
     })
 }
 
@@ -3786,8 +3857,9 @@ pub async fn calc_max_taker_vol(
             max_dex_fee.to_fraction(),
             max_fee_to_send_taker_fee.amount.to_fraction()
         );
-        max_taker_vol_from_available(net_cfg, min_max_possible, my_coin, other_coin, &min_tx_amount)
-            .mm_err(|e| CheckBalanceError::from_max_taker_vol_error(e, my_coin.to_owned(), locked.to_decimal()))?
+        max_taker_vol_from_available(net_cfg, min_max_possible, my_coin, other_coin, &min_tx_amount).mm_err(|e| {
+            CheckBalanceError::from_max_taker_vol_error(e, my_coin.to_owned(), coin.decimals(), locked.to_decimal())
+        })?
     } else {
         // first case
         debug!(
@@ -3795,8 +3867,9 @@ pub async fn calc_max_taker_vol(
             balance.to_fraction(),
             locked.to_fraction()
         );
-        max_taker_vol_from_available(net_cfg, max_possible, my_coin, other_coin, &min_tx_amount)
-            .mm_err(|e| CheckBalanceError::from_max_taker_vol_error(e, my_coin.to_owned(), locked.to_decimal()))?
+        max_taker_vol_from_available(net_cfg, max_possible, my_coin, other_coin, &min_tx_amount).mm_err(|e| {
+            CheckBalanceError::from_max_taker_vol_error(e, my_coin.to_owned(), coin.decimals(), locked.to_decimal())
+        })?
     };
     // do not check if `max_vol < min_tx_amount`, because it is checked within `max_taker_vol_from_available` already
     Ok(max_vol)
@@ -8622,7 +8695,7 @@ mod ch57_min_trading_vol_tests {
             Err(e) => e,
             Ok(_) => panic!("maker build must be refused"),
         };
-        match TradePreimageRpcError::from_maker_order_build_error(maker_err, "WBTC8", "REL") {
+        match TradePreimageRpcError::from_maker_order_build_error(maker_err, "WBTC8", "REL", 8, 8) {
             TradePreimageRpcError::VolumeTooLow { coin, threshold, .. } => {
                 assert_eq!(coin, "WBTC8");
                 assert_eq!(MmNumber::from(threshold), one_smallest_unit_8());
@@ -8640,7 +8713,7 @@ mod ch57_min_trading_vol_tests {
             Err(e) => e,
             Ok(_) => panic!("taker build must be refused"),
         };
-        match TradePreimageRpcError::from_taker_order_build_error(taker_err, "WBTC8", "REL") {
+        match TradePreimageRpcError::from_taker_order_build_error(taker_err, "WBTC8", "REL", 8, 8) {
             TradePreimageRpcError::VolumeTooLow { coin, threshold, .. } => {
                 assert_eq!(coin, "WBTC8");
                 assert_eq!(MmNumber::from(threshold), one_smallest_unit_8());
