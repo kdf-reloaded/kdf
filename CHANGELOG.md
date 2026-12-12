@@ -31,6 +31,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     passive is removed only by the forced call.
   - Detail: PR #571; CRD ch.43 §43.1E and §43.1F (R43.1E.5, R43.1F.2, R43.1F.4).
 
+### Fixed
+
+#### Peer-to-peer network
+
+- **Each peer address is dialed once, and a failed dial says why.** A peer address that other nodes hand out both
+  with and without its trailing peer identifier is stored and dialed once instead of twice. The line that reports a
+  failed outgoing connection names each address and the cause in plain words, "connection refused" or "no answer
+  within 20 s", instead of the transport library's text about protocol negotiation; how often such a line is a
+  warning is unchanged. An address that never answers is still dialed again; a hold-off for such addresses follows.
+  Detail: PR #595; CRD ch.28, status notes of 2026-12-12 after R8c, after R27 and under R27a item 1.
+
+### Plans touched
+
+- [`p2p-dialing-and-discovery`](docs/plans/p2p-dialing-and-discovery.md) — in progress: P9 part A (one form per
+  address, the cause in the failed-dial line) in PR #595.
+
 ## [0.5.2-beta.1] — 2026-12-11
 
 ### Breaking changes and upgrade notes
