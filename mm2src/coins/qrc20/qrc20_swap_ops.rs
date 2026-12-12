@@ -375,6 +375,18 @@ impl SwapOps for Qrc20Coin {
         }
     }
 
+    /// CRD ch.51 R99: a maker address this token does not accept selects the token's own fallback contract, when
+    /// one is configured.
+    fn negotiate_swap_contract_addr_as_taker(
+        &self,
+        other_side_address: Option<&[u8]>,
+    ) -> Result<Option<BytesJson>, MmError<NegotiateSwapContractAddrErr>> {
+        crate::taker_selection_with_own_fallback(
+            self.negotiate_swap_contract_addr(other_side_address),
+            self.fallback_swap_contract.as_ref().map(|addr| addr.as_bytes()),
+        )
+    }
+
     fn get_htlc_key_pair(&self) -> Option<KeyPair> { utxo_common::get_htlc_key_pair(self) }
 
     fn own_signing_key_pair(&self) -> Option<KeyPair> { utxo_common::own_signing_key_pair(self) }

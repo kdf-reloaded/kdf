@@ -1649,6 +1649,20 @@ refunded now" has one general rule and a few family rules.
 > refund call is sent, for example the tip block's timestamp against the lock
 > time, instead of relying on the local clock.
 
+> **Status note (2026-12-12, as built).** The families of item 3 (the
+> standard UTXO coins, KMD included, BCH and the QTUM base coin) and SLP
+> tokens, whose refund is a transaction of the BCH chain, now answer a
+> refund that the node rejects as not yet final as retriable, as the shielded
+> coin does (chapter 39 R39.5.13): the refund stages of R18 and R31 wait, go
+> back to the gate and send again, until the lock time plus 3700 seconds; at
+> that bound the refund fails as before. A rejection is recognized by the text
+> "non-final" in the node's or the Electrum server's error, in any case, by
+> one helper that both families use. Every other rejection stays terminal, and
+> the other families keep the default, which never retries. Tests: the
+> classifier on coin-daemon and Electrum texts and on other rejections, the
+> answer of each family, and a maker and a taker refund stage that is rejected
+> as non-final and then accepted, or still rejected at the bound.
+
 **R89.** *QRC20: candidates by token history and event presence, the match
 by call data.* The search and the wait work on the token's `Transfer`
 history (chapter 38 R38.6.4Q.8 for the Electrum methods).
@@ -2032,6 +2046,24 @@ the peer declared for that coin:
 > states Reloaded's own behavior only; item 4 stays open. Not built in
 > Reloaded as of 0.5.2; planned for 0.6.0: see
 > [the 0.6.0 parity plan](../plans/0.6.0-crd-parity-gaps.md).
+
+> **Status note (2026-12-12, as built).** Reloaded's taker now follows the
+> bullet *Taker with a fallback configured* for an EVM and a QRC20 coin, on
+> both coins of the pair. A declared value the table does not accept (a
+> length other than 20 bytes, or 20 bytes that are neither contract) selects
+> the taker's own fallback when its coin has one, and the taker sends that
+> address in its reply; the maker then applies the table, and a refusal ends
+> the taker at R26 check 7. A taker without a fallback ends at once with
+> `NegotiateFailed` and no reply, as before. Every other answer is kept: an
+> accepted value, a missing member (row 5), and a coin without a swap
+> contract, which never selects its fallback. The selected address is the one
+> stored at `Negotiated` and used by every later step (R98 *Status*). The
+> maker side is unchanged. A TRON coin, an EVM variant, follows the same
+> rule once its swaps are switched on; while they are off, a TRON coin is
+> wallet-only and no swap with it starts. This supersedes the note of
+> 2026-12-09 above for the taker. Tests: T41's three cases at the taker, for
+> the maker coin and the taker coin, and the table at the coin level for both
+> families.
 
 *Not established (R93–R99).*
 

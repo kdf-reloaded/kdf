@@ -100,33 +100,10 @@ pub(crate) async fn refund_gate(coin: &ZCoin, locktime: u64) -> Result<RefundGat
     Ok(chain_time_gate(locktime, mtp))
 }
 
-/// The marker a node's text carries when it rejects a transaction as not yet final.
-const NON_FINAL_MARKER: &str = "non-final";
-
-/// The characters of context kept before and after the marker when a rejection is quoted in a log line.
-const QUOTE_BEFORE: usize = 120;
-const QUOTE_AFTER: usize = 80;
-
-/// R39.5.13: the node's own text when `rejection`, the plain text of a refund broadcast failure, says the
-/// node rejected the transaction as non-final (zcashd's reject reason, matched case-insensitively);
-/// `None` for any other failure. The rejection text of the shielded coin also carries the built
-/// transaction, so only the neighborhood of the marker is returned.
-pub(crate) fn non_final_rejection(rejection: &str) -> Option<String> {
-    let chars: Vec<char> = rejection.chars().collect();
-    let lower: Vec<char> = rejection.to_lowercase().chars().collect();
-    // Lower-casing can change the length of a text; position the marker in the lower-cased text only
-    // when the two are the same length, otherwise quote from the start.
-    let marker: Vec<char> = NON_FINAL_MARKER.chars().collect();
-    let at = lower.windows(marker.len()).position(|w| w == marker.as_slice())?;
-    let at = if lower.len() == chars.len() { at } else { 0 };
-    let from = at.saturating_sub(QUOTE_BEFORE);
-    let to = (at + marker.len() + QUOTE_AFTER).min(chars.len());
-    Some(chars[from..to].iter().collect())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utxo::utxo_common::non_final_rejection;
 
     #[test]
     fn wall_clock_must_pass_the_lock_time_strictly() {

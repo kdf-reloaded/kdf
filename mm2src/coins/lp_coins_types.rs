@@ -213,6 +213,28 @@ pub enum NegotiateSwapContractAddrErr {
     #[display(fmt = "The coin has no swap contract")]
     NoSwapContract,
 }
+/// The legacy taker's selection for a coin with an optional fallback swap contract (CRD ch.51 R99, bullet "Taker
+/// with a fallback configured"): `answer` is the coin's judgement of the maker's declared value. A declared value
+/// that is not accepted (a length other than 20 bytes, or 20 bytes that are neither contract) selects the taker's
+/// own fallback when it has one. Every other answer stands: an accepted value, a missing value (which already
+/// selects the fallback), and a coin without a swap contract.
+pub(crate) fn taker_selection_with_own_fallback(
+    answer: Result<Option<BytesJson>, MmError<NegotiateSwapContractAddrErr>>,
+    own_fallback: Option<&[u8]>,
+) -> Result<Option<BytesJson>, MmError<NegotiateSwapContractAddrErr>> {
+    match (answer, own_fallback) {
+        (Err(e), Some(fallback))
+            if matches!(
+                e.get_inner(),
+                NegotiateSwapContractAddrErr::InvalidOtherAddrLen(_)
+                    | NegotiateSwapContractAddrErr::UnexpectedOtherAddr(_)
+            ) =>
+        {
+            Ok(Some(fallback.to_vec().into()))
+        },
+        (answer, _) => answer,
+    }
+}
 /// Width of a per-coin hash-time-locked-contract public key, at the coin layer
 /// and on the legacy swap wire alike (CRD ch.51 R62, R63).
 ///
