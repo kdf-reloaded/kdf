@@ -41,11 +41,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   ending the swap, and the maker goes on if that address is its own primary or fallback. So a maker that has moved
   to a new contract and keeps the old one as its fallback can trade with a taker that knows only the old one. A
   taker without a fallback ends the swap as before; the maker side does not change. This happens before the taker
-  fee, so no funds are at stake. Detail: PR #N; CRD ch.51 R99.
+  fee, so no funds are at stake. Detail: PR #596; CRD ch.51 R99.
 
 ### Plans touched
 
-- [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-8 built, in PR #N.
+- [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-8 built, in PR #596.
 
 ## [0.5.2-beta.1] — 2026-12-11
 
