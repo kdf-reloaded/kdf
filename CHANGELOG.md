@@ -49,7 +49,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   serves the next request. After an ordinary lost connection the node reconnects after one second, where it
   reconnected at once. The server stays one of the coin's servers. Where a coin has three or more servers, a
   server whose connections keep ending early is also left out of the regular 5-minute checks for a growing time.
-  Nothing needs to be done. Detail: PR #NNN; CRD ch.38 (status note of 2026-12-12 before R38.6.4g).
+  Nothing needs to be done. Detail: PR #601; CRD ch.38 (status note of 2026-12-12 before R38.6.4g).
 
 ## [0.5.2-beta.1] — 2026-12-11
 

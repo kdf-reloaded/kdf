@@ -7561,7 +7561,7 @@ R38.8.6 **Tests (two-direction, observable).**
   graph and the EVM contract-address negotiation); on the candidate side,
   the added lines of the three chapters, none removed. *Method:* reading
   plus targeted searches. *Measure:* 0.00.
-- *Clean-side addition of 2026-12-12 (PR #NNN):* the status note before
+- *Clean-side addition of 2026-12-12 (PR #601):* the status note before
   R38.6.4g, on the pacing of connections to a failing server, and the test
   T38.6.4.16. Reloaded-original; it records the maintainer's decision of
   2026-12-12; its inputs are a field report of three log lines repeated once
