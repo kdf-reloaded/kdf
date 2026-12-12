@@ -40,11 +40,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   with its refund failed. The swap waits, checks the chain's time again and sends the refund again, until one hour
   and 100 seconds after the payment's lock time; after that the refund fails as before and needs
   `recover_funds_of_swap`. The shielded coin already did this. Any other rejection still ends the refund at once.
-  Detail: PR #N; CRD ch.51 R88, ch.39 R39.5.13.
+  Detail: PR #600; CRD ch.51 R88, ch.39 R39.5.13.
 
 ### Plans touched
 
-- [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-4 built, in PR #N.
+- [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-4 built, in PR #600.
 
 ## [0.5.2-beta.1] — 2026-12-11
 
