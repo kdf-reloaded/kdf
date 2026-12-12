@@ -1697,6 +1697,33 @@ pub(crate) fn capped_refund_wait(remaining_secs: u64) -> CanRefundHtlc {
     CanRefundHtlc::HaveToWait(remaining_secs.min(MAX_REFUND_WAIT_SECS))
 }
 
+/// The marker a node's text carries when it rejects a transaction as not yet final.
+const NON_FINAL_MARKER: &str = "non-final";
+
+/// The characters of context kept before and after the marker when a rejection is quoted in a log line.
+const NON_FINAL_QUOTE_BEFORE: usize = 120;
+const NON_FINAL_QUOTE_AFTER: usize = 80;
+
+/// CRD ch.39 R39.5.13, applied to the UTXO family of ch.51 R88 item 3: the node's own text when
+/// `rejection`, the plain text of a refund broadcast failure, says the node rejected the transaction as
+/// non-final (the reject reason of a bitcoind-family node, zcashd included, whether the node answers
+/// directly or an Electrum or lightwalletd server relays it; matched case-insensitively); `None` for any
+/// other failure. The refund stages retry such a rejection through the refund gate until the leg's refund
+/// deadline. A rejection text can also carry the built transaction, so only the neighborhood of the
+/// marker is returned.
+pub fn non_final_rejection(rejection: &str) -> Option<String> {
+    let chars: Vec<char> = rejection.chars().collect();
+    let lower: Vec<char> = rejection.to_lowercase().chars().collect();
+    // Lower-casing can change the length of a text; position the marker in the lower-cased text only
+    // when the two are the same length, otherwise quote from the start.
+    let marker: Vec<char> = NON_FINAL_MARKER.chars().collect();
+    let at = lower.windows(marker.len()).position(|w| w == marker.as_slice())?;
+    let at = if lower.len() == chars.len() { at } else { 0 };
+    let from = at.saturating_sub(NON_FINAL_QUOTE_BEFORE);
+    let to = (at + marker.len() + NON_FINAL_QUOTE_AFTER).min(chars.len());
+    Some(chars[from..to].iter().collect())
+}
+
 /// Decides refund eligibility from the wall clock `now` (seconds), the HTLC `locktime`, and a lazily
 /// obtained `(p2sh_locktime, mtp)` pair consulted only once the wall-clock lock-time has passed.
 fn refund_eligibility(now: u64, locktime: u64, p2sh_locktime_and_mtp: Option<(u32, u32)>) -> CanRefundHtlc {
@@ -3622,6 +3649,70 @@ mod refund_wait_tests {
             "ticker and kind are expected"
         );
         assert!(!text.contains("srv.example"), "no server name may be in the line");
+    }
+
+    /// A refund as raw hex, long enough that quoting all of it would flood a log line.
+    fn long_raw_refund_hex() -> String { "0400008085202f89".repeat(400) }
+
+    #[test]
+    fn a_non_final_rejection_of_a_coin_daemon_is_recognized_whatever_its_case() {
+        for text in [
+            "non-final (code 64)",
+            "64: non-final",
+            "JsonRpcError { request: \"sendrawtransaction\", error: Response(\"127.0.0.1:9332\", \
+             Object({\"code\": Number(-26), \"message\": String(\"non-final\")})) }",
+            "{\"result\":null,\"error\":{\"code\":-26,\"message\":\"non-final\"},\"id\":\"1\"}",
+            "rpc error: Non-Final (code 64)",
+            "NON-FINAL",
+        ] {
+            let quoted = non_final_rejection(text).unwrap_or_else(|| panic!("recognized: {text}"));
+            assert!(quoted.to_lowercase().contains("non-final"), "{quoted}");
+            assert!(
+                text.contains(quoted.as_str()),
+                "the node's own text is quoted: {quoted}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_non_final_rejection_relayed_by_an_electrum_server_is_recognized_and_quoted_around_the_marker() {
+        let raw = long_raw_refund_hex();
+        let text = format!(
+            "utxo_common_tx.rs:1] JsonRpcError {{ client_info: \"coin: RIN\", request: \
+             \"blockchain.transaction.broadcast\", error: Response(\"electrum1.example:50002\", \
+             Object({{\"code\": Number(1), \"message\": String(\"the transaction was rejected by network \
+             rules.\\n\\nnon-final (code 64)\\n[{raw}]\")}})) }} {raw}"
+        );
+        let quoted = non_final_rejection(&text).expect("recognized");
+        assert!(quoted.contains("non-final (code 64)"), "{quoted}");
+        assert!(quoted.contains("rejected by network"), "{quoted}");
+        assert!(
+            quoted.len() < 400,
+            "the built transaction is not quoted: {} bytes",
+            quoted.len()
+        );
+
+        let upper = text.replace("non-final", "Non-Final");
+        assert!(non_final_rejection(&upper).is_some(), "the case does not matter");
+    }
+
+    #[test]
+    fn a_rejection_that_is_not_non_final_is_not_recognized() {
+        let raw = long_raw_refund_hex();
+        for text in [
+            "bad-txns-inputs-missingorspent".to_owned(),
+            "{\"code\":-25,\"message\":\"bad-txns-inputs-missingorspent\"}".to_owned(),
+            "insufficient fee".to_owned(),
+            "min relay fee not met, 100 < 226 (code 66)".to_owned(),
+            "mandatory-script-verify-flag-failed (Script failed an OP_CHECKLOCKTIMEVERIFY operation) (code 16)"
+                .to_owned(),
+            "non-BIP68-final (code 64)".to_owned(),
+            format!("the transaction was rejected by network rules.\n\nbad-txns-inputs-missingorspent\n[{raw}]"),
+            "every server is unreachable".to_owned(),
+            String::new(),
+        ] {
+            assert_eq!(non_final_rejection(&text), None, "{text:.120}");
+        }
     }
 
     fn empty_tx() -> UtxoTx { UtxoTx::default() }

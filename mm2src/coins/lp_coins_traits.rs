@@ -236,6 +236,24 @@ pub trait SwapOps {
         None
     }
 
+    /// Broadcasts once more the signed payment transaction `kept_tx` whose send ended with an error
+    /// ([`TransactionErr::get_tx`]): the same bytes, to every node of the coin. Nothing is signed. The swap machine
+    /// calls it while it waits after such a send and the read of
+    /// [`SwapOps::check_if_my_payment_sent_after_failed_send`] answers that no node returns the transaction and
+    /// its nonce is unused ([`crate::swap_evidence::is_failed_send_nonce_unused`]).
+    ///
+    /// `None` says that this coin has no such op for `kept_tx`, which is the default. A coin has it only for a
+    /// transaction for which it has the read of [`SwapOps::check_if_my_payment_sent_after_failed_send`].
+    async fn rebroadcast_payment_after_failed_send(
+        &self,
+        _kept_tx: &TransactionEnum,
+        _time_lock: u32,
+        _secret_hash: &[u8],
+        _swap_contract_address: &Option<BytesJson>,
+    ) -> Option<PaymentRebroadcast> {
+        None
+    }
+
     async fn search_for_swap_tx_spend_my(
         &self,
         time_lock: u32,
@@ -385,6 +403,25 @@ pub trait SwapOps {
         &self,
         other_side_address: Option<&[u8]>,
     ) -> Result<Option<BytesJson>, MmError<NegotiateSwapContractAddrErr>>;
+
+    /// The swap contract the legacy taker selects for this coin when the maker declared `other_side_address`
+    /// (CRD ch.51 R99, R98). The maker judges the taker's reply with [`SwapOps::negotiate_swap_contract_addr`]
+    /// and never substitutes an address.
+    ///
+    /// A coin with a fallback contract answers a maker address it does not accept with its own fallback
+    /// instead of an error, and the taker sends that address in its reply. The default answers what
+    /// [`SwapOps::negotiate_swap_contract_addr`] answers, which is right for every coin without a fallback.
+    ///
+    /// # Errors
+    ///
+    /// The error of [`SwapOps::negotiate_swap_contract_addr`], when the coin has no address to select: the
+    /// taker then ends the swap without a reply.
+    fn negotiate_swap_contract_addr_as_taker(
+        &self,
+        other_side_address: Option<&[u8]>,
+    ) -> Result<Option<BytesJson>, MmError<NegotiateSwapContractAddrErr>> {
+        self.negotiate_swap_contract_addr(other_side_address)
+    }
 
     /// Whether `volume` can be a swap volume of this coin: a coin whose payment address derives from the amount in
     /// its smallest units refuses a volume that is not a whole number of them (CRD ch.40 R40.6D.6). The default

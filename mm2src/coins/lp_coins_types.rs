@@ -155,6 +155,48 @@ impl Deref for TransactionEnum {
         }
     }
 }
+
+/// How the nodes that were asked answered the broadcast of a transaction an EVM coin signed, when none of them
+/// accepted it (CRD ch.35 R35.1.12 step 2).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FailedBroadcastKind {
+    /// Every asked node answered a JSON-RPC error that refuses the transaction: none of these errors says that the
+    /// node already has the transaction, and none is an error that says nothing about the transaction (see
+    /// [`FailedBroadcastKind::NotEveryNodeAnswered`]). No asked node took it.
+    EveryNodeRefused,
+    /// At least one asked node gave no answer within its bound, or failed at the transport level, or gave an
+    /// answer that could not be used, or answered a JSON-RPC error that says nothing about the transaction (an
+    /// internal error, a limit of the requests it serves, a method or a resource it does not have).
+    NotEveryNodeAnswered,
+    /// At least one asked node answered a JSON-RPC error which says that the node already has the transaction.
+    NodeAlreadyHasIt,
+}
+
+impl FailedBroadcastKind {
+    /// The fixed phrase of the kind. It carries no text of a node.
+    pub fn phrase(&self) -> &'static str {
+        match self {
+            FailedBroadcastKind::EveryNodeRefused => "every asked node refused the transaction",
+            FailedBroadcastKind::NotEveryNodeAnswered => "not every asked node answered",
+            FailedBroadcastKind::NodeAlreadyHasIt => "an asked node answered that it already has the transaction",
+        }
+    }
+}
+
+/// What a broadcast of a kept payment transaction to every node of the coin showed
+/// ([`SwapOps::rebroadcast_payment_after_failed_send`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PaymentRebroadcast {
+    /// At least one node accepted the transaction, or answered that it already has it.
+    Held,
+    /// Every node answered a JSON-RPC error that refuses the transaction: none of these errors says that the node
+    /// already has the transaction, and none is an error that says nothing about the transaction (see
+    /// [`FailedBroadcastKind::NotEveryNodeAnswered`]).
+    Refused,
+    /// Anything else: at least one node gave no usable answer, and no node holds the transaction.
+    Open,
+}
+
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 pub enum TransactionErr {
@@ -164,10 +206,20 @@ pub enum TransactionErr {
     Plain(String),
     /// CRD ch.56 R5: an EVM node rejected the transaction, or its gas estimation, for a fee cap below the
     /// block base fee. A rejected broadcast keeps its signed transaction, as [`TransactionErr::TxRecoverable`]
-    /// does: a node that did not answer may still have taken it.
+    /// does: a node that did not answer may still have taken it. `broadcast` says how the asked nodes answered a
+    /// rejected broadcast; it is `None` for a rejected gas estimation.
     FeeCapBelowBaseFee {
         rejection: FeeCapBelowBaseFee,
         tx: Option<TransactionEnum>,
+        broadcast: Option<FailedBroadcastKind>,
+    },
+    /// CRD ch.35 R35.1.12 step 2: no asked node accepted the broadcast of a transaction an EVM coin signed. It
+    /// keeps the signed transaction and the error text as [`TransactionErr::TxRecoverable`] does, and says how the
+    /// asked nodes answered.
+    BroadcastFailed {
+        tx: TransactionEnum,
+        text: String,
+        kind: FailedBroadcastKind,
     },
 }
 impl TransactionErr {
@@ -177,6 +229,7 @@ impl TransactionErr {
         match self {
             TransactionErr::TxRecoverable(tx, _) => Some(tx.clone()),
             TransactionErr::FeeCapBelowBaseFee { tx, .. } => tx.clone(),
+            TransactionErr::BroadcastFailed { tx, .. } => Some(tx.clone()),
             TransactionErr::Plain(_) => None,
         }
     }
@@ -188,6 +241,17 @@ impl TransactionErr {
             TransactionErr::TxRecoverable(_, err) => err.to_string(),
             TransactionErr::Plain(err) => err.to_string(),
             TransactionErr::FeeCapBelowBaseFee { rejection, .. } => rejection.to_string(),
+            TransactionErr::BroadcastFailed { text, .. } => text.to_string(),
+        }
+    }
+
+    /// How the asked nodes answered, when the error is a broadcast of an EVM coin that no asked node accepted.
+    #[inline]
+    pub fn failed_broadcast_kind(&self) -> Option<FailedBroadcastKind> {
+        match self {
+            TransactionErr::BroadcastFailed { kind, .. } => Some(*kind),
+            TransactionErr::FeeCapBelowBaseFee { broadcast, .. } => *broadcast,
+            TransactionErr::TxRecoverable(..) | TransactionErr::Plain(_) => None,
         }
     }
 }
@@ -212,6 +276,28 @@ pub enum NegotiateSwapContractAddrErr {
     /// The coin was activated without a swap contract (a wallet-only coin), so it cannot take part in a swap.
     #[display(fmt = "The coin has no swap contract")]
     NoSwapContract,
+}
+/// The legacy taker's selection for a coin with an optional fallback swap contract (CRD ch.51 R99, bullet "Taker
+/// with a fallback configured"): `answer` is the coin's judgement of the maker's declared value. A declared value
+/// that is not accepted (a length other than 20 bytes, or 20 bytes that are neither contract) selects the taker's
+/// own fallback when it has one. Every other answer stands: an accepted value, a missing value (which already
+/// selects the fallback), and a coin without a swap contract.
+pub(crate) fn taker_selection_with_own_fallback(
+    answer: Result<Option<BytesJson>, MmError<NegotiateSwapContractAddrErr>>,
+    own_fallback: Option<&[u8]>,
+) -> Result<Option<BytesJson>, MmError<NegotiateSwapContractAddrErr>> {
+    match (answer, own_fallback) {
+        (Err(e), Some(fallback))
+            if matches!(
+                e.get_inner(),
+                NegotiateSwapContractAddrErr::InvalidOtherAddrLen(_)
+                    | NegotiateSwapContractAddrErr::UnexpectedOtherAddr(_)
+            ) =>
+        {
+            Ok(Some(fallback.to_vec().into()))
+        },
+        (answer, _) => answer,
+    }
 }
 /// Width of a per-coin hash-time-locked-contract public key, at the coin layer
 /// and on the legacy swap wire alike (CRD ch.51 R62, R63).
