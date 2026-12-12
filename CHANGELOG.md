@@ -55,6 +55,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   transaction that is returned but does not match the swap is still refused at once. This applies to ETH and ERC20
   tokens. Detail: PR #602; CRD ch.51 R28, R100.
 
+#### EVM coins and ERC20 tokens
+
+- **A transaction that one node accepted is looked for on the other nodes and sent to them again.** A send of an
+  EVM coin ends when the first node accepts the transaction, so the transaction could rest with that one node. The
+  coin now asks all its nodes for the transaction 15, 45 and 105 seconds after the acceptance. While nodes of fewer
+  than two hosts return it and it is in no block, the same signed bytes go to every node again; one INFO line says
+  so, and one WARN line when that is still the case after the third time. This applies to every swap send, the
+  taker fee and a token approval, on a coin whose node list names at least two hosts; TRON coins are not covered.
+  The send itself, its result and the swap step do not change, and nothing new is signed. Detail: PR #NNN; CRD
+  ch.35, status note of 2026-12-12 after R35.1.12.
+
 ### Tests
 
 - **Unit tests that no CI job ran now run in CI.** Most test jobs select their tests by name, so a test whose name
@@ -73,6 +84,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-8 built, in PR #596.
 - [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-4 built, in PR #600.
 - [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-3a built, in PR #602.
+- [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — new, planning (0.6.0): the EVM
+  transaction after a send, the recovery record for the other coin families and one rule for the EVM nonce reads,
+  built in parts; part 1 built, in PR #NNN.
 
 ## [0.5.3-beta.1] — 2026-12-12
 

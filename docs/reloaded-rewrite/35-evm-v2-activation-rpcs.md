@@ -815,6 +815,66 @@ coin signs itself (swap payments, spends, refunds, approvals, `withdraw`) is
 > behavior on these three points was not checked, so nothing here is bound
 > against it.
 
+> **Status note (2026-12-12, Reloaded-original, clean side; maintainer
+> decision of 2026-12-12).** One addition after step 2: the look after an
+> accepted send. No existing sentence is changed. Steps 1 to 3, the result
+> of the send, its errors and its timing stay as written.
+>
+> Step 2 ends at the first acceptance, so the transaction can rest with one
+> node. After a broadcast of step 2 that a node accepted, the coin asks
+> whether its nodes return the transaction and sends the same signed bytes
+> again while too few of them do.
+>
+> 1. *Which sends.* Every send that goes through steps 1 to 3 (swap sends of
+>    both protocol versions, the taker fee, a token approval), on a coin
+>    whose node list holds nodes of at least two distinct hosts and that is
+>    not of the TRON family. Hosts are told apart as chapter 51 R100 item 7
+>    tells them apart. A coin with one node, or with nodes of one host, has
+>    no look and makes no request for one. A caller-supplied raw
+>    transaction has no look.
+> 2. *Beside the send.* The look is a task of the coin instance, started at
+>    the acceptance. The send does not wait for it. The look holds no nonce
+>    lock and changes neither the record of accepted nonces (R35.1.12A item
+>    1) nor anything the send returns. It is work of the instance that is
+>    registered under the coin's ticker: a send of an instance that is not
+>    registered has no look. The look ends when that instance is removed,
+>    and it makes no further request once the node is stopping. A look that
+>    ended leaves nothing with the instance.
+> 3. *An ask.* Every node of the coin is asked at the same time, each on
+>    its own, for the transaction by its hash. The ask counts the hosts
+>    whose nodes return it.
+>    - A node returns it with a block: the look ends.
+>    - Nodes of two or more hosts return it: the look ends.
+>    - Otherwise, also when a read failed: the same signed bytes are
+>      broadcast again to every node of the coin, as item 3 of the status
+>      note of 2026-12-11 above sends them (nothing is signed, step 1 is
+>      not repeated). When every node refuses the bytes, the look ends.
+>      Otherwise it goes on to the next ask, if there is one.
+> 4. *Pace and bound.* Three asks: 15, 45 and 105 seconds after the
+>    acceptance. After the third ask and its broadcast the look ends.
+> 5. *Lines.* They name the coin and the transaction hash and no node:
+>    - at **info**, once per look, at its first broadcast: `[<ticker>]
+>      transaction <hash>: nodes of <k> of <h> hosts return it <secs> s
+>      after a node accepted it; it is broadcast again to every node`;
+>    - at **warn**, once, when the look ends after the third ask without
+>      two hosts and without a block: `[<ticker>] transaction <hash>: nodes
+>      of <k> of <h> hosts return it <secs> s after a node accepted it; it
+>      was broadcast again <m> times and is not followed further here`. A
+>      look that ends because every node refused the bytes, at the third
+>      ask too, has no such line;
+>    - at **debug**: each ask and every other end of a look. The per-node
+>      lines of the broadcast inside a look are written at debug.
+>
+>    `<secs>` is the measured time of the ask since the acceptance, in
+>    whole seconds. The line a directed read writes for a node's own
+>    failure (R35.1.15) is not a line of the look and is written as for any
+>    other directed read.
+>
+> The look writes no swap event and stores nothing; no wire shape changes.
+> What a swap does with its transaction afterwards is the swap's own rule
+> (chapter 51). The reference's behavior on this point was not checked, so
+> nothing here is bound against it.
+
 A caller-supplied raw transaction submitted through the `send_raw_transaction`
 RPC is **not** a signed-by-the-coin send: it is broadcast through R35.1.8, so a
 JSON-RPC rejection from the first node leads to a submission to the next node,
@@ -3114,5 +3174,12 @@ is decided together with this item.
   chain data of BNB Smart Chain, on the answers of public nodes of that
   chain and on this repository's code. The reference's behavior on these
   points was not checked and nothing is bound against it. They take no
+  forbidden-class input, so chapter 01 R38 is not engaged and no gate pass
+  is required. No cleared sentence was edited.
+- *Clean-side addition of 2026-12-12 (PR #NNN, forbidden corpus not
+  consulted):* the status note of 2026-12-12 after R35.1.12 (the look after
+  an accepted send). It records the maintainer's decision of 2026-12-12 and
+  rests on this repository's code. The reference's behavior on this point
+  was not checked and nothing is bound against it. It takes no
   forbidden-class input, so chapter 01 R38 is not engaged and no gate pass
   is required. No cleared sentence was edited.

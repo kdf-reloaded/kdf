@@ -988,6 +988,16 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   validates is the same signed payment, so no switch exists. CRD ch.35, status note of 2026-12-11 after
   R35.1.12; ch.51, status note of 2026-12-11 after R29.
 
+- **A transaction of an EVM coin that one node accepted is looked for on the other nodes and sent to them again.**
+  Both projects end the broadcast of a transaction the coin signed at the first node that accepts it (CRD ch.35
+  R35.1.12 step 2). KDF Reloaded then asks every node of the coin for the transaction 15, 45 and 105 seconds after
+  the acceptance, and while nodes of fewer than two hosts return it and it is in no block, it sends the same
+  signed bytes to every node again, with one INFO line and, after the third time, one WARN line. This applies to
+  a coin whose node list names at least two hosts and is not a TRON coin. This is a Reloaded addition; whether
+  GLEEC KDF looks for an accepted transaction on its other nodes was not checked. The send, its result and the
+  transaction a peer validates are the same, so no switch exists. CRD ch.35, status note of 2026-12-12 after
+  R35.1.12.
+
 - **An EVM node that refuses `eth_getLogs` for a single block is skipped for log reads, and the log window shrinks
   only to a size a node answered.** KDF Reloaded makes the window of its event searches (`logs_block_range`)
   smaller when a node refuses a range as too large, and only once the node answers the smaller range. A node

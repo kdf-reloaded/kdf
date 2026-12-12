@@ -1523,6 +1523,11 @@ pub async fn sign_and_send_transaction_impl(
 /// [`sign_and_send_transaction_impl`] with the fee of the transaction given instead of fetched, when `fee` is
 /// `Some`: the one fetch that priced the gas-limit estimation of the same transaction (CRD ch.56 R6) also
 /// prices the signature. The nonce lock is taken as always, after which `None` fetches the fee as before.
+///
+/// A broadcast that a node accepted is followed by the look after the send (CRD ch.35 R35.1.12, status note of
+/// 2026-12-12; [`super::eth_look_after_send::start_look_after_send`]): a task of the coin instance that asks
+/// whether the coin's nodes return the transaction and broadcasts the same signed bytes again while too few of them
+/// do. The send does not wait for it, and its result, its errors and what it records do not depend on it.
 pub(crate) async fn sign_and_send_transaction_priced_impl(
     ctx: MmArc,
     coin: EthCoin,
@@ -1531,6 +1536,24 @@ pub(crate) async fn sign_and_send_transaction_priced_impl(
     data: Vec<u8>,
     gas: U256,
     fee: Option<SwapFee>,
+) -> Result<SignedEthTx, TransactionErr> {
+    let look_asks_after_s = super::eth_look_after_send::LOOK_ASKS_AFTER_S;
+    sign_and_send_transaction_paced_impl(ctx, coin, value, action, data, gas, fee, look_asks_after_s).await
+}
+
+/// [`sign_and_send_transaction_priced_impl`] with the pace of the look after the send given: the asks of the look
+/// are made `look_asks_after_s` seconds after the acceptance of the broadcast. Production passes
+/// [`super::eth_look_after_send::LOOK_ASKS_AFTER_S`]; a test passes shorter ones.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn sign_and_send_transaction_paced_impl(
+    ctx: MmArc,
+    coin: EthCoin,
+    value: U256,
+    action: Action,
+    data: Vec<u8>,
+    gas: U256,
+    fee: Option<SwapFee>,
+    look_asks_after_s: [f64; 3],
 ) -> Result<SignedEthTx, TransactionErr> {
     let mut status = ctx.log.status_handle();
     macro_rules! tags {
@@ -1624,6 +1647,9 @@ pub(crate) async fn sign_and_send_transaction_priced_impl(
     if let Some((coins_ctx, chain)) = &stale_guard {
         coins_ctx.evm_accepted_nonces.record(chain, addr, nonce);
     }
+    // CRD ch.35 R35.1.12, status note of 2026-12-12: the look after the accepted send is a task of the coin
+    // instance, started here. The nonce wait below does not wait for it.
+    super::eth_look_after_send::start_look_after_send(&ctx, &coin, bytes, look_asks_after_s);
 
     status.status(tags!(), "get_addr_nonce…");
     loop {
