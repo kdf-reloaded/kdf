@@ -278,7 +278,7 @@ impl TestNode {
     /// A node whose `MM2.json` sets the key `price_urls` to `price_urls`.
     fn with_price_urls(price_urls: Value) -> TestNode { TestNode::with_conf(json!({ "price_urls": price_urls })) }
 
-    fn with_conf(extra: Value) -> TestNode {
+    pub(super) fn with_conf(extra: Value) -> TestNode {
         let dir = std::env::temp_dir().join(format!("kdf-terminal-report-{}", Uuid::new_v4()));
         let mut conf = json!({"netid": 8762, "dbdir": dir.to_str().unwrap()});
         if let (Some(conf), Some(extra)) = (conf.as_object_mut(), extra.as_object()) {

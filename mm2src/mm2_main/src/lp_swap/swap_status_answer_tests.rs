@@ -88,6 +88,11 @@ impl Case {
         if running {
             keep_running_events(&mut stored);
         }
+        Case::from_record(node, uuid, role, ephemeral, stored)
+    }
+
+    /// A node that holds `stored`, a record of `role` with the uuid `uuid`.
+    pub(super) fn from_record(node: TestNode, uuid: Uuid, role: Role, ephemeral: bool, stored: SavedSwap) -> Case {
         node.store_own_record(&stored);
         let info = stored.get_my_info().expect("the record starts with its start event");
         block_on(insert_new_swap_to_db(

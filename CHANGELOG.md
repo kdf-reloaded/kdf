@@ -48,6 +48,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   one hour and 100 seconds after the payment's lock time; after that the refund fails as before and needs
   `recover_funds_of_swap`. The shielded coin already did this. Any other rejection still ends the refund at once.
   Detail: PR #600; CRD ch.51 R88, ch.39 R39.5.13.
+- **Swap amounts are shown with the decimal places of their coin.** A swap amount is an exact fraction. One that does
+  not end as a decimal was written with about 100 decimal places in log lines, RPC answers, error data and the
+  swap-status stream. These now show it with the decimal places its coin has. An amount, a balance or a fee is cut
+  toward zero, as the conversion to the coin's smallest unit does; a required or minimum figure is rounded up, so a
+  balance or a volume that meets the shown figure is enough. This applies to `my_swap_status`, `my_recent_swaps` and
+  `active_swaps` (both request forms; the amounts of a legacy record and the volumes of a version-two swap), the
+  start event of the swap-status stream, `trade_preimage`, `max_maker_vol`, the versioned `max_taker_vol`,
+  `min_trading_vol`, `get_locked_amount`, and the balance and volume refusals of these methods and of `setprice`,
+  `update_maker_order`, `buy` and `sell`. Field names, types and shapes are the same, and the exact members beside
+  a decimal (`rational`, `fraction`, `_rat`, `_fraction`) are not changed. Not changed: the saved swap records, the
+  statistics, the peer-to-peer messages, the orderbook and order answers, and prices. A swap that fails its balance
+  check at the start saves the shorter text from now on; older records keep theirs. A coin that is not active is
+  shown at the decimals of the coins configuration, a coin in neither at 24 places. No switch. CRD ch.51 (status
+  note of 2026-12-12 under §51.6I) and ch.43 (status note under R43.1C.5).
 
 ### Tests
 

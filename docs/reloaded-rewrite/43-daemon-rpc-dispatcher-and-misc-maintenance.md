@@ -846,6 +846,42 @@ no versioned answer to a request gives an exact form without a decimal
 beside it; the events of the two order streams of R43.1C.7, which are not
 answers to a request, carry their quantities as a rational alone.
 
+> *Reloaded status (clean side, 2026-12-12):* the three encodings are kept.
+> By the maintainer's decisions of 2026-12-12 KDF Reloaded shows the decimal
+> of a swap-side amount at the decimals of its coin; before, a fraction that
+> does not end was written with about one hundred decimal places. The exact
+> forms beside a decimal (`rational`, `fraction`, `<name>_rat`,
+> `<name>_fraction`) are not changed.
+>
+> - *The rule.* An amount, a balance or a fee is cut toward zero, which is
+>   the amount the conversion to the coin's smallest unit moves. A figure
+>   that states a requirement or a minimum is rounded up, so that meeting
+>   the shown figure is enough. A value that is exact at the coin's decimals
+>   is shown as it is. The decimals are those of the active coin, then those
+>   of the coins configuration, then 24 places.
+> - *(a)* `max_maker_vol` (`volume`, `balance`, `locked_by_swaps`) and
+>   `get_locked_amount` (`locked_amount`): the `decimal` member is cut. The
+>   entries and totals of `orderbook` and `best_orders` are not changed.
+> - *(b)* `trade_preimage`: the decimal `amount` of each fee object and of
+>   each entry of `total_fees`, and the optional `volume`, are cut; the
+>   `required_balance` of an entry of `total_fees` is rounded up. The same
+>   holds for the decimal of the versioned `max_taker_vol` (cut) and of
+>   `min_trading_vol` in both forms (rounded up).
+> - *(c)* The amounts inside swap records: chapter 51, status note of
+>   2026-12-12 under §51.6I. The amounts inside the `error_data` of the
+>   refusals of the swap and order-building paths (`trade_preimage`,
+>   `max_maker_vol`, `setprice`, `update_maker_order`, `buy`, `sell`): the
+>   not-sufficient-balance family (`available` and `locked_by_swaps` cut,
+>   `required` rounded up) and the volume refusals (`volume` or `max` cut,
+>   `threshold` or `min` rounded up). The refusal texts carry the same
+>   figures. A price is not changed. `withdraw`, `my_tx_history` and the
+>   balance answers are not changed.
+> - *Not changed:* order answers, order logs, the peer-to-peer messages, the
+>   statistics, and everything that is stored.
+>
+> No configuration switch selects the earlier form. This chapter records no
+> number of decimal places for the reference's decimals.
+
 **R43.1C.6** *Success envelope.* **[doc]** A versioned success carries
 `mmrpc`, `result` and `id` (R43.1B.5); **[impl]** exactly as chapter 55
 R55.1.1 binds. `result` is the whole payload, of whatever JSON type the
@@ -3101,3 +3137,6 @@ shall be wound down as part of shutdown rather than abandoned.
   on `my_swap_recovery_status` and `recover_funds_of_swap` after the phases
   of the versioned-surface plan.* The two request members are bound by
   chapter 51 §51.6J. No forbidden-class input; it needs no Dirty Gate pass.
+- *Reloaded-original addition (2026-12-12, PR #613) -- the Reloaded status
+  note under R43.1C.5.* Swap-side amounts are shown at the decimals of their
+  coins. No forbidden-class input; it needs no Dirty Gate pass.

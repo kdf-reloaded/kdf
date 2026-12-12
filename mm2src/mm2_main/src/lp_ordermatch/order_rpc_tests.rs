@@ -822,7 +822,7 @@ shared_conversion_tests!(update_maker_order_conversions, UpdateMakerOrderError);
 fn set_price_classifies_the_order_builder_refusals() {
     let classify = |error: MakerOrderBuildError| {
         let text = error.to_string();
-        let typed = SetPriceError::from_maker_order_build_error(error, "DYN", "KMD");
+        let typed = SetPriceError::from_maker_order_build_error(error, "DYN", "KMD", 8, 8);
         assert_eq!(typed.to_string(), text);
         (token_of(&typed), json::to_value(&typed).unwrap())
     };
@@ -879,7 +879,7 @@ fn set_price_classifies_the_order_builder_refusals() {
 fn update_maker_order_classifies_the_validator_refusals() {
     let classify = |error: MakerOrderBuildError| {
         let text = error.to_string();
-        let typed = UpdateMakerOrderError::from_maker_order_build_error(error, "DYN", "KMD");
+        let typed = UpdateMakerOrderError::from_maker_order_build_error(error, "DYN", "KMD", 8, 8);
         assert_eq!(typed.to_string(), text);
         token_of(&typed)
     };
@@ -2023,7 +2023,7 @@ fn taker_order_conversions_keep_their_text_and_are_classified() {
 fn taker_order_classifies_the_order_builder_refusals() {
     let classify = |error: TakerOrderBuildError| {
         let text = error.to_string();
-        let typed = TakerOrderError::from_taker_order_build_error(error, "DYN", "KMD");
+        let typed = TakerOrderError::from_taker_order_build_error(error, "DYN", "KMD", 8, 8);
         assert!(typed.to_string() == text, "the text of the builder refusal");
         (token_of(&typed), json::to_value(&typed).unwrap())
     };

@@ -21,6 +21,7 @@
 //!   and node-context failures.
 
 use super::*;
+use crate::mm2::lp_swap::display_amounts::{display_rounded_up, display_truncated};
 use crate::mm2::lp_swap::CheckBalanceError;
 use coins::{BalanceError, FeeCapBelowBaseFee, TradePreimageError};
 
@@ -330,19 +331,25 @@ impl_maker_volume_error!(SetPriceError);
 
 impl SetPriceError {
     /// Classifies the refusal of the order builder. `base` and `rel` name the coins whose volume limits it reports.
-    pub(crate) fn from_maker_order_build_error(error: MakerOrderBuildError, base: &str, rel: &str) -> Self {
+    pub(crate) fn from_maker_order_build_error(
+        error: MakerOrderBuildError,
+        base: &str,
+        rel: &str,
+        base_decimals: u8,
+        rel_decimals: u8,
+    ) -> Self {
         match error {
             MakerOrderBuildError::BaseEqualRel => SetPriceError::BaseEqualRel,
             MakerOrderBuildError::TradingNotSupported { coin } => SetPriceError::TradingNotSupported { coin },
             MakerOrderBuildError::MaxBaseVolTooLow { actual, threshold } => SetPriceError::MaxBaseVolTooLow {
                 coin: base.to_owned(),
-                volume: actual.to_decimal(),
-                threshold: threshold.to_decimal(),
+                volume: display_truncated(&actual.to_decimal(), base_decimals),
+                threshold: display_rounded_up(&threshold.to_decimal(), base_decimals),
             },
             MakerOrderBuildError::MinBaseVolTooLow { actual, threshold } => SetPriceError::MinBaseVolTooLow {
                 coin: base.to_owned(),
-                volume: actual.to_decimal(),
-                threshold: threshold.to_decimal(),
+                volume: display_truncated(&actual.to_decimal(), base_decimals),
+                threshold: display_rounded_up(&threshold.to_decimal(), base_decimals),
             },
             MakerOrderBuildError::PriceTooLow { actual, threshold } => SetPriceError::PriceTooLow {
                 price: actual.to_decimal(),
@@ -350,12 +357,12 @@ impl SetPriceError {
             },
             MakerOrderBuildError::RelVolTooLow { actual, threshold } => SetPriceError::RelVolTooLow {
                 coin: rel.to_owned(),
-                volume: actual.to_decimal(),
-                threshold: threshold.to_decimal(),
+                volume: display_truncated(&actual.to_decimal(), rel_decimals),
+                threshold: display_rounded_up(&threshold.to_decimal(), rel_decimals),
             },
             MakerOrderBuildError::MaxBaseVolBelowMinBaseVol { min, max } => SetPriceError::MaxBaseVolBelowMinBaseVol {
-                min: min.to_decimal(),
-                max: max.to_decimal(),
+                min: display_rounded_up(&min.to_decimal(), base_decimals),
+                max: display_truncated(&max.to_decimal(), base_decimals),
             },
             // `setprice` sets the confirmation settings before it builds the order.
             error @ MakerOrderBuildError::ConfSettingsNotSet => SetPriceError::InternalError(error.to_string()),
@@ -557,17 +564,23 @@ impl_maker_volume_error!(UpdateMakerOrderError);
 
 impl UpdateMakerOrderError {
     /// Classifies the refusal of an order validator. `base` and `rel` name the coins whose volume limits it reports.
-    pub(crate) fn from_maker_order_build_error(error: MakerOrderBuildError, base: &str, rel: &str) -> Self {
+    pub(crate) fn from_maker_order_build_error(
+        error: MakerOrderBuildError,
+        base: &str,
+        rel: &str,
+        base_decimals: u8,
+        rel_decimals: u8,
+    ) -> Self {
         match error {
             MakerOrderBuildError::MaxBaseVolTooLow { actual, threshold } => UpdateMakerOrderError::MaxBaseVolTooLow {
                 coin: base.to_owned(),
-                volume: actual.to_decimal(),
-                threshold: threshold.to_decimal(),
+                volume: display_truncated(&actual.to_decimal(), base_decimals),
+                threshold: display_rounded_up(&threshold.to_decimal(), base_decimals),
             },
             MakerOrderBuildError::MinBaseVolTooLow { actual, threshold } => UpdateMakerOrderError::MinBaseVolTooLow {
                 coin: base.to_owned(),
-                volume: actual.to_decimal(),
-                threshold: threshold.to_decimal(),
+                volume: display_truncated(&actual.to_decimal(), base_decimals),
+                threshold: display_rounded_up(&threshold.to_decimal(), base_decimals),
             },
             MakerOrderBuildError::PriceTooLow { actual, threshold } => UpdateMakerOrderError::PriceTooLow {
                 price: actual.to_decimal(),
@@ -575,13 +588,13 @@ impl UpdateMakerOrderError {
             },
             MakerOrderBuildError::RelVolTooLow { actual, threshold } => UpdateMakerOrderError::RelVolTooLow {
                 coin: rel.to_owned(),
-                volume: actual.to_decimal(),
-                threshold: threshold.to_decimal(),
+                volume: display_truncated(&actual.to_decimal(), rel_decimals),
+                threshold: display_rounded_up(&threshold.to_decimal(), rel_decimals),
             },
             MakerOrderBuildError::MaxBaseVolBelowMinBaseVol { min, max } => {
                 UpdateMakerOrderError::MaxBaseVolBelowMinBaseVol {
-                    min: min.to_decimal(),
-                    max: max.to_decimal(),
+                    min: display_rounded_up(&min.to_decimal(), base_decimals),
+                    max: display_truncated(&max.to_decimal(), base_decimals),
                 }
             },
             // The validators of an update (`validate_price`, `validate_and_get_min_vol`, `validate_max_vol`) never
@@ -856,29 +869,35 @@ impl From<capability_presentation::NamedOrdersRefusal> for TakerOrderError {
 
 impl TakerOrderError {
     /// Classifies the refusal of the taker-order builder. `base` and `rel` name the coins whose amounts it reports.
-    pub(crate) fn from_taker_order_build_error(error: TakerOrderBuildError, base: &str, rel: &str) -> Self {
+    pub(crate) fn from_taker_order_build_error(
+        error: TakerOrderBuildError,
+        base: &str,
+        rel: &str,
+        base_decimals: u8,
+        rel_decimals: u8,
+    ) -> Self {
         match error {
             TakerOrderBuildError::BaseEqualRel => TakerOrderError::RelCoinSameAsBase,
             TakerOrderBuildError::TradingNotSupported { coin } => TakerOrderError::TradingNotSupported { coin },
             TakerOrderBuildError::BaseAmountTooLow { actual, threshold } => TakerOrderError::BaseAmountTooLow {
                 coin: base.to_owned(),
-                volume: actual.to_decimal(),
-                threshold: threshold.to_decimal(),
+                volume: display_truncated(&actual.to_decimal(), base_decimals),
+                threshold: display_rounded_up(&threshold.to_decimal(), base_decimals),
             },
             TakerOrderBuildError::RelAmountTooLow { actual, threshold } => TakerOrderError::RelAmountTooLow {
                 coin: rel.to_owned(),
-                volume: actual.to_decimal(),
-                threshold: threshold.to_decimal(),
+                volume: display_truncated(&actual.to_decimal(), rel_decimals),
+                threshold: display_rounded_up(&threshold.to_decimal(), rel_decimals),
             },
             TakerOrderBuildError::MinVolumeTooLow { actual, threshold } => TakerOrderError::MinVolumeTooLow {
                 coin: base.to_owned(),
-                volume: actual.to_decimal(),
-                threshold: threshold.to_decimal(),
+                volume: display_truncated(&actual.to_decimal(), base_decimals),
+                threshold: display_rounded_up(&threshold.to_decimal(), base_decimals),
             },
             TakerOrderBuildError::MaxBaseVolBelowMinBaseVol { min, max } => {
                 TakerOrderError::MaxBaseVolBelowMinBaseVol {
-                    min: min.to_decimal(),
-                    max: max.to_decimal(),
+                    min: display_rounded_up(&min.to_decimal(), base_decimals),
+                    max: display_truncated(&max.to_decimal(), base_decimals),
                 }
             },
             // The sender key is the node's own and the confirmation settings are set before the builder runs: no
@@ -973,5 +992,140 @@ impl HttpStatusCode for OrdersHistoryError {
         match self {
             OrdersHistoryError::DbError(_) | OrdersHistoryError::InternalError(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
+    }
+}
+
+#[cfg(test)]
+mod display_tests {
+    use super::*;
+    use common::mm_number::BigRational;
+
+    fn frac(n: i64, d: i64) -> MmNumber { MmNumber::from(BigRational::new(n.into(), d.into())) }
+
+    /// The refusals of order building that show a volume against a minimum show them at the coin's decimals: the
+    /// volume truncated, the minimum rounded up, the fields and the text alike.
+    #[test]
+    fn setprice_refusals_are_shown_at_the_coins_decimals() {
+        let err = SetPriceError::from_maker_order_build_error(
+            MakerOrderBuildError::MinBaseVolTooLow {
+                actual: frac(1, 3),
+                threshold: frac(1, 3),
+            },
+            "RIN",
+            "KMD",
+            8,
+            6,
+        );
+        let text = err.to_string();
+        let SetPriceError::MinBaseVolTooLow { volume, threshold, .. } = &err else {
+            panic!("the error is MinBaseVolTooLow");
+        };
+        assert_eq!(volume.to_string(), "0.33333333");
+        assert_eq!(threshold.to_string(), "0.33333334");
+        assert!(text.len() < 200, "no 100-digit figure in the text: {text}");
+
+        let err = SetPriceError::from_maker_order_build_error(
+            MakerOrderBuildError::RelVolTooLow {
+                actual: frac(2, 3),
+                threshold: frac(2, 3),
+            },
+            "RIN",
+            "KMD",
+            8,
+            6,
+        );
+        let SetPriceError::RelVolTooLow { volume, threshold, .. } = err else {
+            panic!("the error is RelVolTooLow");
+        };
+        assert_eq!(volume.to_string(), "0.666666");
+        assert_eq!(threshold.to_string(), "0.666667");
+
+        let err = SetPriceError::from_maker_order_build_error(
+            MakerOrderBuildError::MaxBaseVolBelowMinBaseVol {
+                min: frac(2, 3),
+                max: frac(1, 3),
+            },
+            "RIN",
+            "KMD",
+            8,
+            6,
+        );
+        let SetPriceError::MaxBaseVolBelowMinBaseVol { min, max } = err else {
+            panic!("the error is MaxBaseVolBelowMinBaseVol");
+        };
+        assert_eq!(min.to_string(), "0.66666667");
+        assert_eq!(max.to_string(), "0.33333333");
+    }
+
+    #[test]
+    fn update_and_taker_refusals_are_shown_at_the_coins_decimals() {
+        let err = UpdateMakerOrderError::from_maker_order_build_error(
+            MakerOrderBuildError::MaxBaseVolTooLow {
+                actual: frac(1, 3),
+                threshold: frac(1, 3),
+            },
+            "RIN",
+            "KMD",
+            8,
+            6,
+        );
+        let UpdateMakerOrderError::MaxBaseVolTooLow { volume, threshold, .. } = err else {
+            panic!("the error is MaxBaseVolTooLow");
+        };
+        assert_eq!(volume.to_string(), "0.33333333");
+        assert_eq!(threshold.to_string(), "0.33333334");
+
+        let err = TakerOrderError::from_taker_order_build_error(
+            TakerOrderBuildError::BaseAmountTooLow {
+                actual: frac(1, 3),
+                threshold: frac(1, 3),
+            },
+            "RIN",
+            "KMD",
+            8,
+            6,
+        );
+        let TakerOrderError::BaseAmountTooLow { volume, threshold, .. } = &err else {
+            panic!("the error is BaseAmountTooLow");
+        };
+        assert_eq!(volume.to_string(), "0.33333333");
+        assert_eq!(threshold.to_string(), "0.33333334");
+        assert!(err.to_string().len() < 200);
+
+        let err = TakerOrderError::from_taker_order_build_error(
+            TakerOrderBuildError::MinVolumeTooLow {
+                actual: frac(1, 3),
+                threshold: frac(1, 3),
+            },
+            "RIN",
+            "KMD",
+            8,
+            6,
+        );
+        let TakerOrderError::MinVolumeTooLow { volume, threshold, .. } = err else {
+            panic!("the error is MinVolumeTooLow");
+        };
+        assert_eq!(volume.to_string(), "0.33333333");
+        assert_eq!(threshold.to_string(), "0.33333334");
+    }
+
+    /// A value that is exact at the coin's decimals is shown unchanged.
+    #[test]
+    fn an_exact_volume_is_shown_unchanged() {
+        let err = SetPriceError::from_maker_order_build_error(
+            MakerOrderBuildError::MinBaseVolTooLow {
+                actual: frac(1, 4),
+                threshold: frac(1, 2),
+            },
+            "RIN",
+            "KMD",
+            8,
+            6,
+        );
+        let SetPriceError::MinBaseVolTooLow { volume, threshold, .. } = err else {
+            panic!("the error is MinBaseVolTooLow");
+        };
+        assert_eq!(volume.to_string(), "0.25");
+        assert_eq!(threshold.to_string(), "0.5");
     }
 }
