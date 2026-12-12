@@ -47,7 +47,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   to a connected relay when one is connected, otherwise to a known peer that is not held off, and a failed request no
   longer dials one peer after another. Configured seed nodes are never held off. Together with the item above, this
   settles the known limitation of 0.4.0-beta.1 "The log warns repeatedly about peer addresses that cannot be
-  reached". Detail: PR #TBD; CRD ch.28 R27d and the status note of 2026-12-12 after R23.
+  reached". Detail: PR #607; CRD ch.28 R27d and the status note of 2026-12-12 after R23.
 
 ### Tests
 
@@ -66,7 +66,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - [`p2p-dialing-and-discovery`](docs/plans/p2p-dialing-and-discovery.md) — in progress: P9 part A (one form per
   address, the cause in the failed-dial line) in PR #595; part B (the hold-off for unreachable addresses, the
-  peer-exchange target) in PR #TBD.
+  peer-exchange target) in PR #607.
 
 ## [0.5.2-beta.1] — 2026-12-11
 
