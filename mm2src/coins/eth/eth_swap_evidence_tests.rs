@@ -74,8 +74,10 @@ struct Node {
 enum SendAnswer {
     /// The node accepts the transaction.
     Accepts,
-    /// The node answers a JSON-RPC error with this message.
+    /// The node answers a JSON-RPC error with this message, under the code -32000.
     Error(&'static str),
+    /// The node answers a JSON-RPC error with this code and this message.
+    ErrorCode(i64, &'static str),
     /// The request to the node fails before an answer.
     NoAnswer,
 }
@@ -212,6 +214,7 @@ fn answer(world: &World, call: &Call) -> Reply {
                 Reply::Body(result_body(&call.request, &hash))
             },
             Some(SendAnswer::Error(message)) => Reply::Body(error_body(&call.request, -32000, message)),
+            Some(SendAnswer::ErrorCode(code, message)) => Reply::Body(error_body(&call.request, code, message)),
             Some(SendAnswer::NoAnswer) => Reply::Fail("connection refused".to_owned()),
             None => panic!("the scripted node was sent a transaction"),
         };
@@ -1987,6 +1990,38 @@ fn a_rebroadcast_that_not_every_node_answers_stays_open() {
     ]);
     assert_eq!(fx.rebroadcast_payment(), crate::PaymentRebroadcast::Open);
     assert_eq!(fx.recorded_nonce(), None);
+    fx.assert_failover_unused();
+}
+
+/// A re-broadcast of the kept payment to nodes that all answer a JSON-RPC error which says nothing about the
+/// transaction stays open: no node refused the transaction.
+#[test]
+fn a_rebroadcast_that_gets_no_answer_about_the_transaction_stays_open() {
+    const LIMIT: SendAnswer = SendAnswer::ErrorCode(-32005, "limit exceeded");
+    let fx = Fixture::eth(&[A, B, C], listed(&[A, B, C]));
+    fx.sends_answer(&[(A, LIMIT), (B, LIMIT), (C, LIMIT)]);
+    assert_eq!(fx.rebroadcast_payment(), crate::PaymentRebroadcast::Open);
+    for node in [A, B, C] {
+        assert_eq!(fx.sent_to(node), 1);
+    }
+    // One such node beside nodes that refuse the transaction leaves it open too.
+    fx.sends_answer(&[
+        (A, NO_FUNDS),
+        (B, SendAnswer::ErrorCode(-32603, "Internal error")),
+        (C, SendAnswer::Error("nonce too low")),
+    ]);
+    assert_eq!(fx.rebroadcast_payment(), crate::PaymentRebroadcast::Open);
+    fx.sends_answer(&[
+        (A, SendAnswer::Error("Too Many Requests")),
+        (B, SendAnswer::ErrorCode(429, "slow down")),
+        (C, NO_FUNDS),
+    ]);
+    assert_eq!(fx.rebroadcast_payment(), crate::PaymentRebroadcast::Open);
+    assert_eq!(
+        fx.recorded_nonce(),
+        None,
+        "a nonce is recorded although no node took the transaction"
+    );
     fx.assert_failover_unused();
 }
 

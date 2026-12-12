@@ -5,7 +5,9 @@
 //!
 //! Every `eth_getLogs` that an EVM swap path issues covers at most `W` blocks, the inclusive range
 //! `[from, from + W - 1]`. `W` starts at the coin's `logs_block_range` and shrinks, for the rest of the coin's
-//! session, to a smaller size that was answered after a node refused a range. A node that refuses a single block
+//! session, to a smaller size that was answered after a node refused a range. A node that is asked on its own
+//! keeps the size of its next request after a refusal across its reads, so a read that is dropped before a smaller
+//! request is answered does not start the descent again. A node that refuses a single block
 //! when it is asked on its own is not asked for logs on its own for [`SINGLE_BLOCK_SKIP_S`] at a time. The wait
 //! for one of the node's own V1 payments to be spent searches forward from a cursor and leaves at its deadline
 //! whatever the nodes answer. The search for the spend or the refund of a V1 payment scans from the tip downwards
@@ -36,6 +38,13 @@
 //!   (`EthCoinImpl::logs_querier_on`). Such a node gets no log request of a direct read for
 //!   [`SINGLE_BLOCK_SKIP_S`] after its refusal. The first direct read after that asks it for one block, and one
 //!   read at a time does so. The failover path keeps no such memory.
+//! - The next size of a node is kept only for the reads that ask one node on its own. It is written when the node
+//!   refuses a range of more than one block, before the next request is sent, and it never changes `W`. A direct
+//!   read of the node asks at most that size while it is below `W`. It ends when a request that covered at least
+//!   that many blocks is answered (the size then becomes `W` when it is below `W`), when it is no longer below
+//!   `W`, or when the node refuses a single block; it has no time limit. An answered request that covered fewer
+//!   blocks, because the rest of the range was shorter, changes neither the next size nor `W`. The descent of the
+//!   failover path lives in one query.
 //! - The cursors of the spend wait and of the V2 search go back to their start at most once per minute, after a
 //!   poll that reached the tip without a result.
 //! - The spend wait checks its deadline on every iteration, after a failed query as after a successful one.
@@ -116,6 +125,11 @@ struct LogsWindowState {
     /// gives it (ticker of the node list, host, list position). A node stays here for the rest of the session, so
     /// its first skip is warned about once. The lock is never held across an await.
     refusing: Mutex<HashMap<String, RefusingNode>>,
+    /// The next size of each node that is asked on its own, under the name `refusing` knows it by: what the node's
+    /// next request asks at most after its last refusal of a range of more than one block. It is written when the
+    /// refusal is seen, so it outlives a read that is dropped before a smaller request is answered. It has no time
+    /// limit. The lock is never held across an await.
+    next_sizes: Mutex<HashMap<String, SmallerTry>>,
     /// Seconds added to the clock that the skip of a refusing node reads. Only a test sets it.
     skip_clock_ahead_s: AtomicU64,
 }
@@ -390,6 +404,52 @@ impl LogsWindow {
     fn is_refusing(&self, node: &str) -> bool {
         self.with_refusing(|refusing| refusing.get(node).is_some_and(|refused| refused.refused_at.is_some()))
     }
+
+    fn with_next_sizes<R>(&self, f: impl FnOnce(&mut HashMap<String, SmallerTry>) -> R) -> R {
+        let mut sizes = self
+            .0
+            .next_sizes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        f(&mut sizes)
+    }
+
+    /// The block count the next request of a direct read of `node` asks at most, when the node has a next size
+    /// below `window`, the current `W`. A next size at or above `window` is removed: the read asks `W`.
+    fn next_size(&self, node: &str, window: u64) -> Option<u64> {
+        self.with_next_sizes(|sizes| match sizes.get(node) {
+            Some(next) if next.blocks < window => Some(next.blocks),
+            Some(_) => {
+                sizes.remove(node);
+                None
+            },
+            None => None,
+        })
+    }
+
+    /// `node` refused a range of more than one block: `next` is its next size from now on.
+    fn set_next_size(&self, node: &str, next: SmallerTry) {
+        self.with_next_sizes(|sizes| sizes.insert(node.to_owned(), next));
+    }
+
+    /// `node` answered a request of `covered` blocks. When the node has a next size and the request covered at
+    /// least that many blocks, the next size is removed and the answer text of its refusal is returned: the size
+    /// that was answered is to be accepted. A request that covered fewer blocks leaves the next size as it is.
+    fn take_answered_next_size(&self, node: &str, covered: u64) -> Option<String> {
+        self.with_next_sizes(|sizes| match sizes.get(node) {
+            Some(next) if covered >= next.blocks => sizes.remove(node).map(|next| next.answer),
+            _ => None,
+        })
+    }
+
+    /// Removes the next size of `node`.
+    fn forget_next_size(&self, node: &str) { self.with_next_sizes(|sizes| sizes.remove(node)); }
+
+    /// The next size of `node`, when it has one (tests).
+    #[cfg(test)]
+    fn next_size_of(&self, node: &str) -> Option<u64> {
+        self.with_next_sizes(|sizes| sizes.get(node).map(|next| next.blocks))
+    }
 }
 
 /// A node's refusal of a range's size (R17.8.2).
@@ -466,8 +526,8 @@ impl EthCoinImpl {
     }
 
     /// Like [`Self::logs_querier`] over `provider`, the provider of one node addressed on its own: its queries
-    /// share the coin's window `W`, and a node that refused a single block is skipped as the coin's window state
-    /// remembers it.
+    /// share the coin's window `W`, a node that refused a single block is skipped as the coin's window state
+    /// remembers it, and the node's next size after a refusal of a larger range is kept there.
     pub(crate) fn logs_querier_on(&self, provider: KdfProvider) -> LogsQuerier {
         LogsQuerier::direct(
             provider,
@@ -497,12 +557,27 @@ pub(crate) struct LogsQuerier {
     node: Option<String>,
 }
 
-/// The size a query tries after a refusal, until a request is answered.
+/// The size a query tries after a refusal, until a request is answered. On the failover path it lives in one
+/// query; for a node that is asked on its own it is the node's next size in the window state, which outlives the
+/// query.
+#[derive(Debug)]
 struct SmallerTry {
     /// The largest block count of the next request.
     blocks: u64,
     /// The refusal as the transport rendered it; it names the node by host only.
     answer: String,
+}
+
+/// The DEBUG line of a refusal of more than one block by the node of `provider`, which is asked on its own:
+/// `[<ticker>] <host> (node <i> of <n>) refused eth_getLogs for <covered> blocks; its next request of a log read
+/// asks for <next> blocks: <answer>`. `answer` is the refusal without the node's name. `None` when the provider
+/// has no node to name.
+fn next_size_line(provider: &KdfProvider, covered: u64, next: u64, answer: &str) -> Option<String> {
+    let after = format!(
+        " refused eth_getLogs for {} blocks; its next request of a log read asks for {} blocks: {}",
+        covered, next, answer
+    );
+    direct_node_line(provider, "", &after)
 }
 
 /// The WARN line of the first time in a session that the node of `provider` refuses a single block:
@@ -570,6 +645,21 @@ impl LogsQuerier {
     /// count the refusal names when that is below the refused range, else at most half of the refused range. The
     /// size that is answered becomes `W` when it is below `W` (R17.8.2). Any other failure is returned.
     ///
+    /// A querier over one node's provider keeps that smaller size in the coin's window state, as the node's next
+    /// size, from the moment the refusal is seen, so the descent goes on in the next read when this one is dropped
+    /// before a smaller request is answered (the caller bounds the read as a whole):
+    ///
+    /// - while the node has a next size below `W`, a request asks at most that size; a next size at or above `W`
+    ///   is removed, and the request asks `W`;
+    /// - a refusal of more than one block makes the smaller size the node's next size;
+    /// - an answered request that covered at least the next size makes its block count `W` when it is below `W`,
+    ///   and removes the next size; an answered request that covered fewer blocks, because the rest of the range
+    ///   was shorter, changes neither;
+    /// - a refusal of one block removes the next size.
+    ///
+    /// The next size has no time limit. A querier over the failover provider keeps the smaller size for this call
+    /// only.
+    ///
     /// # Errors
     ///
     /// A request failed, or a request of one block was refused; the text then carries
@@ -600,14 +690,18 @@ impl LogsQuerier {
         }
         let mut logs = Vec::new();
         let mut start = from;
+        // The descent of the failover path, which lives in this query. A node that is asked on its own keeps its
+        // descent in the window state instead.
         let mut smaller: Option<SmallerTry> = None;
         while start <= to {
             let window = effective_window(&self.window, self.cap);
-            let size = match (&skip_try, &smaller) {
+            let size = match (&skip_try, &self.node, &smaller) {
                 // The try that follows a skip asks for the first block of the range only.
-                (Some(_), _) => 1,
-                (None, Some(smaller)) => smaller.blocks.min(window),
-                (None, None) => window,
+                (Some(_), _, _) => 1,
+                // A direct read starts from the next size its node has, when that is below `W`.
+                (None, Some(node), _) => self.window.next_size(node, window).unwrap_or(window),
+                (None, None, Some(smaller)) => smaller.blocks.min(window),
+                (None, None, None) => window,
             };
             let end = to.min(start.saturating_add(size - 1));
             // How many blocks the request covers.
@@ -623,6 +717,12 @@ impl LogsQuerier {
                     logs.append(&mut chunk);
                     if let Some(answered) = skip_try.take() {
                         self.serves_again(&answered.node);
+                    } else if let Some(node) = &self.node {
+                        // A request that covered fewer blocks than the node's next size, because the rest of the
+                        // range was shorter, accepts nothing and leaves the next size.
+                        if let Some(answer) = self.window.take_answered_next_size(node, covered) {
+                            self.accept(covered, &answer);
+                        }
                     } else if let Some(smaller) = smaller.take() {
                         self.accept(covered, &smaller.answer);
                     }
@@ -644,6 +744,7 @@ impl LogsQuerier {
                     if covered <= 1 {
                         // A refusal of one block is not about the size: `W` stays, and the failure is returned.
                         if let Some(node) = &self.node {
+                            self.window.forget_next_size(node);
                             let answer = format!("error {}: {}", payload.code, without_node_suffix(&payload.message));
                             self.skip_node(node, &answer);
                         }
@@ -653,10 +754,22 @@ impl LogsQuerier {
                         Some(named) if named < covered => named,
                         _ => covered / 2,
                     };
-                    smaller = Some(SmallerTry {
+                    let next = SmallerTry {
                         blocks,
                         answer: format!("error {}: {}", payload.code, payload.message),
-                    });
+                    };
+                    match &self.node {
+                        // Written before the next request is sent: a read that is dropped after this refusal
+                        // leaves the next size to the read that follows.
+                        Some(node) => {
+                            self.window.set_next_size(node, next);
+                            let answer = format!("error {}: {}", payload.code, without_node_suffix(&payload.message));
+                            if let Some(line) = next_size_line(&self.provider, covered, blocks, &answer) {
+                                debug!("{}", line);
+                            }
+                        },
+                        None => smaller = Some(next),
+                    }
                 },
             }
         }
@@ -710,9 +823,11 @@ impl LogsQuerier {
         }
     }
 
-    /// `node`, the node of this querier, answered the try that follows a skip: it is no longer skipped.
+    /// `node`, the node of this querier, answered the try that follows a skip: it is no longer skipped, and it
+    /// has no next size.
     fn serves_again(&self, node: &str) {
         self.window.note_try_answered(node);
+        self.window.forget_next_size(node);
         if let Some(line) = serves_again_line(&self.provider) {
             info!("{}", line);
         }
@@ -1128,8 +1243,9 @@ mod tests {
                                                                 result_body, stub_transport_of_nodes, Call, Reply};
         use crate::node_url::listed_nodes;
         use common::block_on;
-        use futures::future::{join, select, Either};
+        use futures::future::{join, poll_fn, select, Either};
         use serde_json::{json, Value as Json};
+        use std::task::Poll;
 
         const A: &str = "http://a.example:8545";
         const B: &str = "http://b.example:8545";
@@ -1141,6 +1257,8 @@ mod tests {
         const LOG_EVERY: u64 = 97;
         /// A block count no request reaches: a node that accepts it answers every range.
         const ANY_RANGE: u64 = u64::MAX;
+        /// Seconds a slow node takes for each of its answers.
+        const SLOW_S: f64 = 0.005;
 
         /// What one stub node does with an `eth_getLogs` request.
         #[derive(Clone)]
@@ -1152,6 +1270,8 @@ mod tests {
             message: &'static str,
             /// Seconds the node takes to answer a range it accepts.
             answers_after: f64,
+            /// Seconds the node takes to refuse a range.
+            refuses_after: f64,
             /// The node never answers.
             hangs: bool,
             /// The exchange with the node fails.
@@ -1172,6 +1292,9 @@ mod tests {
         struct World {
             scripts: Mutex<HashMap<String, Script>>,
             asked: Mutex<Vec<Asked>>,
+            /// The place in `asked` from which on a request stays open: it gets no answer. `None`: every request is
+            /// answered as its node's script says.
+            stays_open_from: Mutex<Option<usize>>,
         }
 
         /// The stub nodes of one coin: a provider of each node on its own, a failover provider over all of them,
@@ -1208,16 +1331,23 @@ mod tests {
             assert_eq!(call.method, "eth_getLogs", "only logs are asked");
             let filter = &call.request["params"][0];
             let (from, to) = (block_of(&filter["fromBlock"]), block_of(&filter["toBlock"]));
-            world.asked.lock().unwrap().push(Asked {
-                host: call.host.clone(),
-                from,
-                to,
-                window: effective_window(window, CAP),
-            });
+            let place = {
+                let mut asked = world.asked.lock().unwrap();
+                asked.push(Asked {
+                    host: call.host.clone(),
+                    from,
+                    to,
+                    window: effective_window(window, CAP),
+                });
+                asked.len() - 1
+            };
             let script = match world.scripts.lock().unwrap().get(&call.host) {
                 Some(script) => script.clone(),
                 None => panic!("a node without a script was asked"),
             };
+            if world.stays_open_from.lock().unwrap().is_some_and(|open| place >= open) {
+                return Reply::Hang;
+            }
             if script.down {
                 return Reply::Fail("connection refused".to_owned());
             }
@@ -1225,7 +1355,12 @@ mod tests {
                 return Reply::Hang;
             }
             if to - from + 1 > script.accepts {
-                return Reply::Body(error_body(&call.request, script.code, script.message));
+                let body = error_body(&call.request, script.code, script.message);
+                return if script.refuses_after > 0. {
+                    Reply::BodyAfter(script.refuses_after, body)
+                } else {
+                    Reply::Body(body)
+                };
             }
             let logs: Vec<Json> = (from..=to).filter(|block| block % LOG_EVERY == 0).map(log_in).collect();
             let body = result_body(&call.request, &Json::Array(logs).to_string());
@@ -1246,6 +1381,7 @@ mod tests {
                     code: LIMIT_EXCEEDED_CODE,
                     message: "limit exceeded",
                     answers_after: 0.,
+                    refuses_after: 0.,
                     hangs: false,
                     down: false,
                 });
@@ -1292,6 +1428,47 @@ mod tests {
                     LogsQuerier::failover(self.failover.clone(), self.window.clone(), CAP, self.ticker.clone());
                 block_on(querier.get_logs(H256::zero(), Address::zero(), from, to))
             }
+
+            /// Every answer of node `url` takes [`SLOW_S`], a refusal included.
+            fn slow(&self, url: &str) {
+                self.set(url, |node| {
+                    node.answers_after = SLOW_S;
+                    node.refuses_after = SLOW_S;
+                });
+            }
+
+            /// A direct log read of node `index` over the blocks `from` to `to` that is cut as the bound of its
+            /// caller cuts it: the future of the read is dropped while the request that is the `requests`-th of the
+            /// read is open. That request gets no answer, so the cut does not depend on the time the test takes.
+            /// `None` when the read was cut, its result when it ended before it sent that request.
+            fn read_cut_at(
+                &self,
+                index: usize,
+                from: u64,
+                to: u64,
+                requests: usize,
+            ) -> Option<Result<Vec<Log>, String>> {
+                let open_from = self.asked().len() + requests - 1;
+                *self.world.stays_open_from.lock().unwrap() = Some(open_from);
+                let read = Box::pin(self.querier_on(index).get_logs(H256::zero(), Address::zero(), from, to));
+                // `select` polls the read first, so the cut is seen right after the read sent the open request.
+                let cut = poll_fn(|_| {
+                    if self.asked().len() > open_from {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                });
+                let ended = match block_on(select(read, cut)) {
+                    Either::Left((result, _)) => Some(result),
+                    Either::Right(_) => None,
+                };
+                *self.world.stays_open_from.lock().unwrap() = None;
+                ended
+            }
+
+            /// The next size of node `index`, when it has one.
+            fn next_size_of(&self, index: usize) -> Option<u64> { self.window.next_size_of(&self.name_of(index)) }
 
             /// The name node `index` is remembered under.
             fn name_of(&self, index: usize) -> String { direct_node_line(&self.direct[index], "", "").unwrap() }
@@ -1668,6 +1845,306 @@ mod tests {
             assert_single_block_refusal(nodes.read(5_000, 5_999));
             assert_eq!(nodes.sizes(), both);
             assert_eq!(nodes.window(), CAP);
+        }
+
+        // ---- The next size of a node that is asked on its own: the descent outlives a read that is cut ----
+
+        /// Asserts that `ranges` cover the blocks `from` to `to` in order, without a gap and without a block twice.
+        fn assert_contiguous(ranges: &[(u64, u64)], from: u64, to: u64) {
+            let mut next = from;
+            for (start, end) in ranges {
+                assert_eq!(*start, next, "a request leaves a gap or asks a block twice");
+                assert!(end >= start, "a request covers no block");
+                next = end + 1;
+            }
+            assert_eq!(next, to + 1, "the requests do not end with the last block of the range");
+        }
+
+        #[test]
+        fn a_slow_node_with_a_range_limit_converges_over_reads_that_are_cut() {
+            let nodes = nodes("GLR9", &[A]);
+            nodes.set(A, |node| node.accepts = 100);
+            nodes.slow(A);
+            let (from, to) = (20_000, 21_199);
+
+            // Each read is cut while its second request is open: it sees one refusal and no answer.
+            for next_size in [500, 250, 125, 62] {
+                assert!(nodes.read_cut_at(0, from, to, 2).is_none(), "a read was not cut");
+                assert_eq!(nodes.next_size_of(0), Some(next_size));
+                assert_eq!(nodes.window(), CAP);
+            }
+            // The sizes go down from read to read; no read starts again from the whole window. A request that was
+            // open when its read was cut is the first request of the next read.
+            assert_eq!(nodes.sizes(), [1000, 500, 500, 250, 250, 125, 125, 62]);
+            assert!(nodes
+                .asked()
+                .iter()
+                .all(|asked| asked.from == from && asked.window == CAP));
+
+            // The next read is not cut: its first request, of 62 blocks, is answered and makes the size `W`.
+            nodes.forget_asked();
+            let logs = nodes.read_on(0, from, to).unwrap();
+            let asked = nodes.asked();
+            assert_eq!((asked[0].from, asked[0].to, asked[0].window), (from, from + 61, CAP));
+            assert!(
+                asked[1..].iter().all(|asked| asked.window == 62),
+                "a request after the answered one arrived under another window than the answered size"
+            );
+            assert!(
+                nodes.sizes().iter().all(|size| *size <= 62),
+                "a request asks more than the answered size"
+            );
+            assert_contiguous(&nodes.ranges(), from, to);
+            assert_eq!(blocks_of(&logs), logged_blocks(from, to));
+            assert_eq!(nodes.window(), 62);
+            assert_eq!(nodes.next_size_of(0), None);
+        }
+
+        #[test]
+        fn a_slow_node_that_refuses_every_range_reaches_one_block_over_reads_that_are_cut() {
+            let nodes = nodes("GLR10", &[A]);
+            nodes.set(A, |node| node.accepts = 0);
+            nodes.slow(A);
+
+            for next_size in &DESCENT[1..] {
+                assert!(nodes.read_cut_at(0, 5_000, 5_999, 2).is_none(), "a read was not cut");
+                assert_eq!(nodes.next_size_of(0), Some(*next_size));
+                assert!(!nodes.window.is_refusing(&nodes.name_of(0)));
+            }
+            // The read that asks one block is refused before it sends a second request: the node is remembered.
+            let ended = nodes.read_cut_at(0, 5_000, 5_999, 2).expect("the read ends by itself");
+            let text = assert_single_block_refusal(ended);
+            assert!(
+                text.contains("limit exceeded"),
+                "the node's answer is not in the failure"
+            );
+            // Every size below the first was asked twice: by the read that was cut while the request was open, and
+            // by the read after it, which the node refused.
+            let first_once_then_twice: Vec<u64> = DESCENT
+                .iter()
+                .enumerate()
+                .flat_map(|(i, size)| if i == 0 { vec![*size] } else { vec![*size, *size] })
+                .collect();
+            assert_eq!(nodes.sizes(), first_once_then_twice);
+            assert!(nodes
+                .asked()
+                .iter()
+                .all(|asked| asked.from == 5_000 && asked.window == CAP));
+            assert_eq!(nodes.window(), CAP);
+            assert!(nodes.window.is_refusing(&nodes.name_of(0)));
+            assert_eq!(nodes.next_size_of(0), None);
+
+            // The node is skipped as after a descent within one read.
+            nodes.forget_asked();
+            let text = assert_single_block_refusal(nodes.read_on(0, 5_000, 5_999));
+            assert!(
+                text.ends_with(SINGLE_BLOCK_REFUSED),
+                "a skipped read has no answer to add"
+            );
+            assert_eq!(nodes.asked(), []);
+
+            // The try after the skip is answered: the node serves again and has no next size.
+            nodes.set(A, |node| node.accepts = ANY_RANGE);
+            nodes.window.advance_skip_clock(SINGLE_BLOCK_SKIP_S);
+            nodes.read_on(0, 5_000, 5_999).unwrap();
+            assert_eq!(nodes.ranges(), [(5_000, 5_000), (5_001, 5_999)]);
+            assert_eq!(nodes.next_size_of(0), None);
+            assert_eq!(nodes.window(), CAP);
+        }
+
+        #[test]
+        fn an_answered_request_shorter_than_the_next_size_accepts_nothing_and_keeps_it() {
+            let nodes = nodes("GLR11", &[A]);
+            nodes.set(A, |node| node.accepts = 100);
+            nodes.slow(A);
+            assert!(nodes.read_cut_at(0, 0, 999, 2).is_none(), "the read was not cut");
+            assert_eq!(nodes.next_size_of(0), Some(500));
+
+            // The range of the next read is shorter than the next size: its request is answered, and nothing is
+            // learned about the size the node accepts.
+            nodes.forget_asked();
+            let logs = nodes.read_on(0, 5_000, 5_049).unwrap();
+            assert_eq!(nodes.ranges(), [(5_000, 5_049)]);
+            assert_eq!(blocks_of(&logs), logged_blocks(5_000, 5_049));
+            assert_eq!(nodes.window(), CAP);
+            assert_eq!(nodes.next_size_of(0), Some(500));
+
+            // A read over a longer range goes on from the next size.
+            nodes.forget_asked();
+            let logs = nodes.read_on(0, 5_000, 5_999).unwrap();
+            assert_eq!(nodes.sizes()[..4], [500, 250, 125, 62]);
+            assert_eq!(blocks_of(&logs), logged_blocks(5_000, 5_999));
+            assert_eq!(nodes.window(), 62);
+            assert_eq!(nodes.next_size_of(0), None);
+        }
+
+        #[test]
+        fn a_named_block_count_is_the_next_size() {
+            let nodes = nodes("GLR12", &[A]);
+            nodes.set(A, |node| {
+                node.accepts = 300;
+                node.code = -32602;
+                node.message = "eth_getLogs is limited to 300 blocks";
+            });
+            nodes.slow(A);
+            assert!(nodes.read_cut_at(0, 0, 999, 2).is_none(), "the read was not cut");
+            assert_eq!(nodes.sizes(), [1000, 300]);
+            assert_eq!(nodes.next_size_of(0), Some(300));
+            assert_eq!(nodes.window(), CAP);
+
+            nodes.forget_asked();
+            let logs = nodes.read_on(0, 0, 999).unwrap();
+            assert_eq!(nodes.ranges(), [(0, 299), (300, 599), (600, 899), (900, 999)]);
+            assert_eq!(blocks_of(&logs), logged_blocks(0, 999));
+            assert_eq!(nodes.window(), 300);
+            assert_eq!(nodes.next_size_of(0), None);
+        }
+
+        #[test]
+        fn a_next_size_that_is_not_below_a_lowered_window_is_removed() {
+            let nodes = nodes("GLR13", &[A, B]);
+            nodes.set(A, |node| node.accepts = 400);
+            nodes.slow(A);
+            assert!(nodes.read_cut_at(0, 0, 999, 2).is_none(), "the read was not cut");
+            assert_eq!(nodes.next_size_of(0), Some(500));
+
+            // Another node lowers `W` below the next size of node A in the meantime.
+            nodes.set(B, |node| {
+                node.accepts = 300;
+                node.code = -32602;
+                node.message = "eth_getLogs is limited to 300 blocks";
+            });
+            nodes.read_on(1, 0, 999).unwrap();
+            assert_eq!(nodes.window(), 300);
+            assert_eq!(nodes.next_size_of(1), None);
+            assert_eq!(nodes.next_size_of(0), Some(500));
+
+            // The read of node A asks `W`; its next size is gone, and `W` stays.
+            nodes.forget_asked();
+            let logs = nodes.read_on(0, 0, 999).unwrap();
+            assert_eq!(nodes.ranges(), [(0, 299), (300, 599), (600, 899), (900, 999)]);
+            assert_eq!(blocks_of(&logs), logged_blocks(0, 999));
+            assert_eq!(nodes.window(), 300);
+            assert_eq!(nodes.next_size_of(0), None);
+
+            // A next size equal to `W` is removed as one above it; one below `W` is asked.
+            let window = LogsWindow::default();
+            let next = |blocks| SmallerTry {
+                blocks,
+                answer: String::new(),
+            };
+            window.set_next_size("node", next(500));
+            assert_eq!(window.next_size("node", 501), Some(500));
+            assert_eq!(window.next_size_of("node"), Some(500));
+            assert_eq!(window.next_size("node", 500), None);
+            assert_eq!(window.next_size_of("node"), None);
+            window.set_next_size("node", next(500));
+            assert_eq!(window.next_size("node", 300), None);
+            assert_eq!(window.next_size_of("node"), None);
+        }
+
+        #[test]
+        fn another_node_has_no_next_size_and_the_failover_path_keeps_none() {
+            let nodes = nodes("GLR14", &[A, B]);
+            nodes.set(A, |node| node.accepts = 100);
+            nodes.slow(A);
+            assert!(nodes.read_cut_at(0, 0, 999, 2).is_none(), "the read was not cut");
+            assert_eq!(nodes.next_size_of(0), Some(500));
+
+            // Node B of the same coin has no next size: its read asks `W`.
+            nodes.forget_asked();
+            nodes.read_on(1, 0, 1_999).unwrap();
+            assert_eq!(nodes.ranges(), [(0, 999), (1_000, 1_999)]);
+            assert_eq!(nodes.next_size_of(1), None);
+            assert_eq!(nodes.next_size_of(0), Some(500));
+            assert_eq!(nodes.window(), CAP);
+
+            // The failover path keeps its descent in one read: it writes no next size, and it does not read the
+            // next size of a node.
+            let nodes = self::nodes("GLR14B", &[A, B]);
+            nodes.set(A, |node| node.accepts = 100);
+            nodes.set(B, |node| node.accepts = 100);
+            let logs = nodes.read(0, 999).unwrap();
+            assert_eq!(blocks_of(&logs), logged_blocks(0, 999));
+            assert_eq!(nodes.window(), 62);
+            assert!(nodes.window.with_next_sizes(|sizes| sizes.is_empty()));
+
+            let nodes = self::nodes("GLR14C", &[A, B]);
+            nodes.set(A, |node| node.accepts = 0);
+            nodes.set(B, |node| node.accepts = 0);
+            assert_single_block_refusal(nodes.read(0, 999));
+            assert!(nodes.window.with_next_sizes(|sizes| sizes.is_empty()));
+            // A failover read that is cut leaves nothing behind either: the next one starts from `W`.
+            nodes.forget_asked();
+            let read = Box::pin(
+                LogsQuerier::failover(nodes.failover.clone(), nodes.window.clone(), CAP, nodes.ticker.clone())
+                    .get_logs(H256::zero(), Address::zero(), 0, 999),
+            );
+            *nodes.world.stays_open_from.lock().unwrap() = Some(4);
+            let cut = poll_fn(|_| {
+                if nodes.asked().len() > 4 {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            });
+            assert!(
+                matches!(block_on(select(read, cut)), Either::Right(_)),
+                "the failover read was not cut"
+            );
+            *nodes.world.stays_open_from.lock().unwrap() = None;
+            assert_eq!(nodes.sizes(), [1000, 1000, 500, 500, 250]);
+            assert!(nodes.window.with_next_sizes(|sizes| sizes.is_empty()));
+            nodes.forget_asked();
+            assert_single_block_refusal(nodes.read(0, 999));
+            assert_eq!(nodes.sizes()[..2], [1000, 1000]);
+        }
+
+        #[test]
+        fn a_refusal_that_writes_a_next_size_is_logged_at_debug() {
+            let capturing = install_log_capture();
+            let nodes = nodes("GLR15", &[A, B, C]);
+            assert_eq!(
+                next_size_line(&nodes.direct[1], 1000, 500, "error -32005: limit exceeded").unwrap(),
+                "[GLR15] http://b.example:8545 (node 2 of 3) refused eth_getLogs for 1000 blocks; its next request of \
+                 a log read asks for 500 blocks: error -32005: limit exceeded"
+            );
+
+            nodes.set(B, |node| node.accepts = 300);
+            nodes.read_on(1, 0, 999).unwrap();
+            assert_eq!(nodes.sizes()[..3], [1000, 500, 250]);
+            if capturing {
+                let lines: Vec<String> = captured_log_lines()
+                    .into_iter()
+                    .filter(|line| line.contains("[GLR15] "))
+                    .collect();
+                let of_the_refusal = |covered: u64, next: u64| {
+                    format!(
+                        "DEBUG [GLR15] http://b.example:8545 (node 2 of 3) refused eth_getLogs for {covered} blocks; \
+                         its next request of a log read asks for {next} blocks: error -32005: limit exceeded"
+                    )
+                };
+                for expected in [of_the_refusal(1000, 500), of_the_refusal(500, 250)] {
+                    assert_eq!(
+                        lines.iter().filter(|line| **line == expected).count(),
+                        1,
+                        "the line of a refusal that writes a next size is not written exactly once at DEBUG"
+                    );
+                }
+                let above_debug = lines
+                    .iter()
+                    .filter(|line| !line.starts_with("DEBUG ") && line.contains(" refused eth_getLogs for "))
+                    .count();
+                assert_eq!(above_debug, 0, "a line of a next size is written above DEBUG");
+                // The lines of the answered size are today's, with the refusal the next size kept.
+                let accepted = "INFO [GLR15] eth_getLogs window is 250 blocks (was 1000) after error -32005: limit \
+                                exceeded";
+                assert_eq!(
+                    lines.iter().filter(|line| line.starts_with(accepted)).count(),
+                    1,
+                    "the line of the answered size is not written once with the refusal of the next size"
+                );
+            }
         }
     }
 }

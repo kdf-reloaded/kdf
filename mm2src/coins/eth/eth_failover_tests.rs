@@ -138,6 +138,15 @@ fn refused_connection(_: &Call) -> Reply { Reply::Fail("connection refused".to_o
 
 fn silent(_: &Call) -> Reply { Reply::Hang }
 
+/// A JSON-RPC error that says nothing about the transaction: the internal error of the node.
+fn internal_error(call: &Call) -> Reply { Reply::Body(error_body(&call.request, -32603, "Internal error")) }
+
+/// A JSON-RPC error that says nothing about the transaction: the node limits the requests it serves.
+fn limit_exceeded(call: &Call) -> Reply { Reply::Body(error_body(&call.request, -32005, "limit exceeded")) }
+
+/// The exchange with a node that answers the HTTP status 429, as the HTTP layer of the transport reports it.
+fn http_429(_: &Call) -> Reply { Reply::Fail("HTTP 429 Too Many Requests".to_owned()) }
+
 /// The nodes one to three of a coin with the ticker `ticker`, as many as `send` has entries, each behind its own
 /// single-node provider with the bound [`SHORT_BOUND_S`]; `send` decides what each of them answers to a
 /// `eth_sendRawTransaction`.
@@ -305,6 +314,186 @@ fn a_node_that_already_has_the_transaction_is_recognized_by_a_set_of_phrases() {
             !node_already_has_tx(message),
             "a refusal is taken for a held transaction"
         );
+    }
+}
+
+/// The code of an ordinary refusal: the server error most nodes answer for a transaction they do not take.
+const REFUSAL_CODE: i64 = -32000;
+
+/// A JSON-RPC error of a broadcast is one of three things: the node already has the transaction, the error says
+/// nothing about the transaction (one of a set of codes, whatever the message, or one of a set of phrases, whatever
+/// the code and the letter case), or the node refused the transaction.
+#[test]
+fn the_error_of_a_broadcast_is_a_held_transaction_no_answer_or_a_refusal() {
+    use BroadcastErrorAnswer::{AlreadyHasTx, NoAnswerAboutTx, Refusal};
+
+    // Each code alone: its message holds no phrase of the set, and is a refusal under another code.
+    let codes = [
+        (-32603, "Internal error"),
+        (-32005, "limit exceeded"),
+        (429, "slow down"),
+        (
+            -32601,
+            "the method eth_sendRawTransaction does not exist/is not available",
+        ),
+        (-32004, "method not supported"),
+        (-32002, "resource unavailable"),
+    ];
+    for (code, message) in codes {
+        assert_eq!(
+            broadcast_error_answer(code, message),
+            NoAnswerAboutTx,
+            "a code of the set is taken for an answer about the transaction"
+        );
+        assert_eq!(
+            broadcast_error_answer(code, ""),
+            NoAnswerAboutTx,
+            "a code of the set does not decide without a message"
+        );
+        assert_eq!(
+            broadcast_error_answer(REFUSAL_CODE, message),
+            Refusal,
+            "a message of a code of the set holds a phrase, so it does not test the code alone"
+        );
+    }
+    assert_eq!(
+        codes.len(),
+        NO_ANSWER_ABOUT_TX_CODES.len(),
+        "the test does not cover the whole set of codes"
+    );
+    for code in NO_ANSWER_ABOUT_TX_CODES {
+        assert!(
+            codes.iter().any(|(tested, _)| *tested == code),
+            "a code of the set is not in the test"
+        );
+    }
+
+    // Each phrase alone, under the code of an ordinary refusal and whatever the letter case.
+    let phrases = [
+        ("rate limit", "Rate limit reached for this endpoint"),
+        ("rate-limit", "Request rate-limited, try later"),
+        ("ratelimit", "RateLimit reached"),
+        ("too many requests", "Too Many Requests"),
+        ("throttl", "The request was Throttled"),
+        ("quota", "Daily Quota used up"),
+    ];
+    for (phrase, message) in phrases {
+        for text in [message.to_owned(), message.to_uppercase(), message.to_lowercase()] {
+            assert_eq!(
+                broadcast_error_answer(REFUSAL_CODE, &text),
+                NoAnswerAboutTx,
+                "a phrase of the set is taken for an answer about the transaction"
+            );
+        }
+        assert!(
+            message.to_lowercase().contains(phrase),
+            "a message does not hold the phrase it stands for"
+        );
+        let other_phrases = phrases.iter().filter(|(other, _)| *other != phrase);
+        for (other, _) in other_phrases {
+            assert!(
+                !message.to_lowercase().contains(other),
+                "a message holds two phrases of the set, so it does not test one phrase alone"
+            );
+        }
+    }
+    assert_eq!(
+        phrases.len(),
+        NO_ANSWER_ABOUT_TX_PHRASES.len(),
+        "the test does not cover the whole set of phrases"
+    );
+    for phrase in NO_ANSWER_ABOUT_TX_PHRASES {
+        assert!(
+            phrases.iter().any(|(tested, _)| *tested == phrase),
+            "a phrase of the set has no message in the test"
+        );
+        assert_eq!(
+            phrase,
+            phrase.to_lowercase(),
+            "a phrase of the set is not in lower case"
+        );
+    }
+
+    // A node that already has the transaction wins over a code and over a phrase of the two sets.
+    let held = [
+        (-32603, "already known"),
+        (429, "Already Known"),
+        (REFUSAL_CODE, "already known; rate limit reached"),
+    ];
+    for (code, message) in held {
+        assert_eq!(
+            broadcast_error_answer(code, message),
+            AlreadyHasTx,
+            "a held transaction is not recognized under a code or a phrase of the sets"
+        );
+    }
+
+    // Every other error refuses the transaction.
+    let refusals = [
+        (REFUSAL_CODE, "nonce too low"),
+        (REFUSAL_CODE, "insufficient funds for gas * price + value"),
+        (REFUSAL_CODE, "replacement transaction underpriced"),
+        (REFUSAL_CODE, "exceeds block gas limit"),
+        (REFUSAL_CODE, "max fee per gas less than block base fee"),
+        (REFUSAL_CODE, ""),
+        (-32003, "transaction rejected"),
+        (-32602, "invalid params"),
+    ];
+    for (code, message) in refusals {
+        assert_eq!(
+            broadcast_error_answer(code, message),
+            Refusal,
+            "a refusal is not taken for a refusal"
+        );
+    }
+}
+
+/// A node whose JSON-RPC error says nothing about the transaction counts as a node that did not answer: the kind is
+/// "every asked node refused" only when every asked node refused the transaction.
+#[test]
+fn an_error_that_says_nothing_about_the_transaction_counts_as_no_answer_in_the_kind() {
+    use crate::eth::alloy_compat::transport::NotedFailure;
+    use crate::FailedBroadcastKind::{EveryNodeRefused, NodeAlreadyHasIt, NotEveryNodeAnswered};
+
+    let error = |code: i64, message: &str| NotedFailure::JsonRpc {
+        code,
+        message: message.to_owned(),
+    };
+    let kind = |failures: &[NotedFailure]| failed_broadcast_kind(failures.iter());
+
+    assert_eq!(kind(&[error(-32603, "Internal error")]), NotEveryNodeAnswered);
+    assert_eq!(
+        kind(&[error(-32005, "limit exceeded"), error(REFUSAL_CODE, "nonce too low")]),
+        NotEveryNodeAnswered
+    );
+    assert_eq!(
+        kind(&[error(REFUSAL_CODE, "nonce too low"), error(-32005, "limit exceeded")]),
+        NotEveryNodeAnswered
+    );
+    assert_eq!(
+        kind(&[
+            error(REFUSAL_CODE, "nonce too low"),
+            error(REFUSAL_CODE, "replacement transaction underpriced")
+        ]),
+        EveryNodeRefused
+    );
+    assert_eq!(
+        kind(&[
+            error(REFUSAL_CODE, "rate limit reached"),
+            error(REFUSAL_CODE, "already known")
+        ]),
+        NodeAlreadyHasIt
+    );
+    // Each code and each phrase of the two sets, as the only asked node and beside a node that refused.
+    for code in NO_ANSWER_ABOUT_TX_CODES {
+        assert_eq!(kind(&[error(code, "an error")]), NotEveryNodeAnswered);
+        assert_eq!(
+            kind(&[error(REFUSAL_CODE, "nonce too low"), error(code, "an error")]),
+            NotEveryNodeAnswered
+        );
+    }
+    for phrase in NO_ANSWER_ABOUT_TX_PHRASES {
+        assert_eq!(kind(&[error(REFUSAL_CODE, phrase)]), NotEveryNodeAnswered);
     }
 }
 
@@ -526,6 +715,87 @@ fn a_rebroadcast_answers_held_refused_or_open_and_logs_at_debug() {
         .filter(|l| l.starts_with("WARN ") || l.starts_with("ERROR ") || l.starts_with("INFO "))
         .count();
     assert_eq!(above_debug, 0, "a re-broadcast writes a line above DEBUG");
+}
+
+/// A first broadcast to one node that answers an internal error is not refused: the node said nothing about the
+/// transaction. The same holds for a node that limits its requests and for a node whose HTTP status is 429, which
+/// is a failure of the exchange. The line of the node still names the code and the message of its error.
+#[test]
+fn a_first_broadcast_that_gets_no_answer_about_the_transaction_is_not_refused() {
+    use crate::FailedBroadcastKind::{EveryNodeRefused, NotEveryNodeAnswered};
+
+    let capturing = install_log_capture();
+    let ticker = "TBCASTNOANSWER";
+    let cases: [(&[fn(&Call) -> Reply], crate::FailedBroadcastKind); 7] = [
+        (&[internal_error], NotEveryNodeAnswered),
+        (&[limit_exceeded], NotEveryNodeAnswered),
+        (&[http_429], NotEveryNodeAnswered),
+        (&[limit_exceeded, no_funds], NotEveryNodeAnswered),
+        (&[no_funds, http_429], NotEveryNodeAnswered),
+        (&[internal_error, limit_exceeded, http_429], NotEveryNodeAnswered),
+        // The nodes that refuse the transaction are still told from them.
+        (&[no_funds], EveryNodeRefused),
+    ];
+    for (case, (send, kind)) in cases.into_iter().enumerate() {
+        let (nodes, senders) = broadcast_nodes(ticker, send);
+        let failed = block_on(broadcast_signed_tx(&nodes, &RAW_TX)).unwrap_err();
+        assert_eq!(failed.kind, kind, "case {case}");
+        for sender in &senders {
+            assert_eq!(sender.hosts_for("eth_sendRawTransaction").len(), 1, "case {case}");
+        }
+    }
+    if !capturing {
+        return;
+    }
+    let warned: Vec<String> = lines_of(ticker)
+        .into_iter()
+        .filter(|l| l.starts_with("WARN "))
+        .collect();
+    let line = |failure: &str, node: &str| {
+        format!(
+            "WARN [{ticker}] Broadcast of transaction {} failed ({failure}) on node {node}",
+            raw_tx_hash()
+        )
+    };
+    let expected = [
+        line("error -32603: Internal error", "http://n1.test (node 1 of 1)"),
+        line("error -32005: limit exceeded", "http://n1.test (node 1 of 1)"),
+        line("HTTP 429 Too Many Requests", "http://n1.test (node 1 of 1)"),
+    ];
+    for expected in &expected {
+        assert_eq!(
+            warned.iter().filter(|l| *l == expected).count(),
+            1,
+            "the line of a node that gave no answer about the transaction is not written exactly once"
+        );
+    }
+}
+
+/// A re-broadcast to nodes that all answer an error which says nothing about the transaction stays open: it is
+/// refused only when every node refused the transaction.
+#[test]
+fn a_rebroadcast_that_gets_no_answer_about_the_transaction_stays_open() {
+    use crate::PaymentRebroadcast::{Held, Open, Refused};
+
+    let cases: [(&[fn(&Call) -> Reply], crate::PaymentRebroadcast); 7] = [
+        (&[limit_exceeded, limit_exceeded], Open),
+        (&[internal_error], Open),
+        (&[limit_exceeded, no_funds, underpriced], Open),
+        (&[http_429, no_funds], Open),
+        (&[no_funds, underpriced], Refused),
+        // A node that takes the transaction, or has it, still holds it.
+        (&[limit_exceeded, accept], Held),
+        (&[internal_error, already_known], Held),
+    ];
+    for (case, (send, answer)) in cases.into_iter().enumerate() {
+        let (nodes, senders) = broadcast_nodes("TREBCASTNOANSWER", send);
+        assert_eq!(block_on(rebroadcast_signed_tx(&nodes, &RAW_TX)), answer, "case {case}");
+        if answer != Held {
+            for sender in &senders {
+                assert_eq!(sender.hosts_for("eth_sendRawTransaction").len(), 1, "case {case}");
+            }
+        }
+    }
 }
 
 /// T35.34: a node of the nonce gathering that fails is named with the coin's ticker and its position in the
@@ -811,6 +1081,86 @@ fn a_signed_send_whose_broadcast_failed_keeps_the_transaction_and_names_the_kind
     }
     // An error that is not a failed broadcast names no kind.
     assert_eq!(TransactionErr::Plain("no".to_owned()).failed_broadcast_kind(), None);
+}
+
+/// The two layers of the coin, for a coin with one node. The signed send whose node answers an internal error ends
+/// with the kind "not every asked node answered", which is the kind the swap's wait is given, and keeps the signed
+/// transaction. The re-broadcast of the kept transaction stays open while the node answers that it limits its
+/// requests, and is held once the node accepts: the same bytes each time.
+#[test]
+fn a_signed_send_to_one_node_that_answers_an_internal_error_is_not_refused_and_is_broadcast_again() {
+    use crate::PaymentRebroadcast::{Held, Open};
+
+    // What the node answers to a sent transaction: 0 an internal error, 1 a limit of its requests, 2 it accepts.
+    let answers = Arc::new(AtomicU64::new(0));
+    let sent: Arc<Mutex<Vec<String>>> = Arc::default();
+    let (node, sender) = {
+        let (answers, sent) = (answers.clone(), sent.clone());
+        instance(NODE_1, move |call| match call.method.as_str() {
+            "eth_getTransactionCount" => nonce_reply(call, 7),
+            "eth_sendRawTransaction" => {
+                sent.lock()
+                    .unwrap()
+                    .push(call.request["params"][0].as_str().unwrap().to_owned());
+                match answers.load(AtomicOrd::SeqCst) {
+                    0 => internal_error(call),
+                    1 => limit_exceeded(call),
+                    _ => accept(call),
+                }
+            },
+            other => panic!("the stub node does not serve `{other}`"),
+        })
+    };
+    let (main, _main_sender) = stub_provider(&["http://main.test"], 10., |call| match call.method.as_str() {
+        "eth_gasPrice" => Reply::Body(result_body(&call.request, r#""0x3b9aca00""#)),
+        "eth_feeHistory" => Reply::Body(result_body(
+            &call.request,
+            concat!(
+                r#"{"oldestBlock":"0x1","baseFeePerGas":["0x3b9aca00","0x3b9aca00"],"#,
+                r#""gasUsedRatio":[0.5],"reward":[[]]}"#
+            ),
+        )),
+        other => panic!("the main provider must not serve `{other}` here"),
+    });
+    let (ctx, coin) = eth_coin_for_test_with_providers(
+        EthCoinType::Eth,
+        main,
+        vec![node],
+        None,
+        mm2_net_config::SUPPORTED_NETIDS[0],
+        18,
+    );
+    let err = block_on(sign_and_send_transaction_impl(
+        ctx.clone(),
+        coin.clone(),
+        1000000000000u64.into(),
+        Action::Call(coin.my_address),
+        vec![],
+        21000.into(),
+    ))
+    .unwrap_err();
+    assert_eq!(
+        err.failed_broadcast_kind(),
+        Some(crate::FailedBroadcastKind::NotEveryNodeAnswered),
+        "a send whose only node answered an internal error does not name the kind of an unanswered broadcast"
+    );
+    let Some(TransactionEnum::SignedEthTx(kept)) = err.get_tx() else {
+        panic!("the signed transaction is not kept");
+    };
+    assert_eq!(sender.hosts_for("eth_sendRawTransaction").len(), 1);
+
+    answers.store(1, AtomicOrd::SeqCst);
+    assert_eq!(block_on(coin.rebroadcast_kept_payment(&kept)), Open);
+    answers.store(2, AtomicOrd::SeqCst);
+    assert_eq!(block_on(coin.rebroadcast_kept_payment(&kept)), Held);
+
+    let sent = sent.lock().unwrap();
+    assert_eq!(sent.len(), 3, "the send and two re-broadcasts");
+    let kept_bytes = format!("0x{}", hex::encode(rlp::encode(&kept)));
+    assert!(
+        sent.iter().all(|raw| *raw == kept_bytes),
+        "other bytes than those of the kept transaction were broadcast"
+    );
 }
 
 /// A coin whose failover provider is over nodes A and B (played by `handler`) and whose single-node instances

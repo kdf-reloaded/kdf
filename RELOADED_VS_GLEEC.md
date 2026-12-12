@@ -980,12 +980,13 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   signs no new one and asks the chain whether the payment exists (CRD ch.51, status note of 2026-11-28 after R29).
   While no node returns the transaction and its nonce is unused, it now sends the same signed bytes again to every
   node of the coin, within a bound: for a maker 600 seconds after the validated taker fee and not past the send
-  deadline, for a taker its deadline for the taker payment. A send that every asked node answered with an error
-  counts as not sent. A maker's wait ends once no node holds the transaction after that bound; a taker's wait runs
-  to the refund deadline. Each node that failed the broadcast is named in a log line of its own. These are
-  Reloaded additions; GLEEC KDF's behavior after a failed payment broadcast was not checked, and its broadcast
-  rule is recorded in CRD ch.35 R35.1.12. The transaction a peer validates is the same signed payment, so no
-  switch exists. CRD ch.35, status note of 2026-12-11 after R35.1.12; ch.51, status note of 2026-12-11 after R29.
+  deadline, for a taker its deadline for the taker payment. A send that every asked node refused counts as not
+  sent; a rate limit, an internal error or a method the node does not offer is no refusal. A maker's wait ends
+  once no node holds the transaction after that bound; a taker's wait runs to the refund deadline. Each node
+  that failed the broadcast is named in a log line of its own. These are Reloaded additions; GLEEC KDF's
+  behavior after a failed payment broadcast was not checked, and its broadcast rule is recorded in CRD ch.35
+  R35.1.12. The transaction a peer validates is the same signed payment, so no switch exists. CRD ch.35, status
+  note of 2026-12-11 after R35.1.12; ch.51, status note of 2026-12-11 after R29.
 
 - **An EVM node that refuses `eth_getLogs` for a single block is skipped for log reads, and the log window shrinks
   only to a size a node answered.** KDF Reloaded makes the window of its event searches (`logs_block_range`)

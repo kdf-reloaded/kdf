@@ -35,8 +35,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     again to every node of the coin, at each check (every 30 seconds at first). It signs no new payment, so no
     second payment can result. A maker does this for at most 600 seconds after it validated the taker fee, a taker
     until its deadline for sending the taker payment.
-  - A send that every asked node rejected with an error counts as not sent. The payment step then ends after two
-    checks 30 seconds apart, and nothing is sent again.
+  - A send that every asked node refused counts as not sent. The payment step then ends after two checks 30
+    seconds apart, and nothing is sent again. Only an answer that refuses the transaction counts: a node that
+    answers a rate limit, an internal error or that it does not offer the method has not answered, and the
+    transaction is sent again as above.
   - A maker whose transaction no node holds after that time ends the payment step with
     `MakerPaymentTransactionFailed` after five more checks. Until now it waited until its refund time. The text of
     the event names `recover_funds_of_swap` for the case that a payment appears later. A taker waits as before.
@@ -57,7 +59,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   the window of the coin and of all its tokens went down to one block and stayed there until the coin was
   activated again, so every later event search asked one block per request. What changes:
   - The window becomes smaller only when the refusing node then answers the smaller range. A refusal alone does
-    not change it.
+    not change it. A node that answers slowly keeps the size it was last asked for, so its next read goes on
+    from there and does not start again from the full window.
   - A node that refuses a single block is not asked for logs on its own for ten minutes. After that one request
     of a single block tries it again; a new refusal skips it for another ten minutes. The other nodes of the
     coin are asked as before.

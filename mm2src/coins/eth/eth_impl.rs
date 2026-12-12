@@ -4374,13 +4374,68 @@ pub(crate) const NODE_ALREADY_HAS_TX_PHRASES: [&str; 5] = [
 
 /// Whether `message`, the message of a node's JSON-RPC error to `eth_sendRawTransaction`, says that the node
 /// already has the transaction: it contains one of [`NODE_ALREADY_HAS_TX_PHRASES`], whatever its letter case. A
-/// message that speaks of an "unknown transaction" is not matched by "known transaction". Every other message
-/// counts as a refusal of that node.
+/// message that speaks of an "unknown transaction" is not matched by "known transaction". What any other error
+/// says is decided by [`broadcast_error_answer`].
 pub(crate) fn node_already_has_tx(message: &str) -> bool {
     let message = message.to_lowercase().replace("unknown transaction", "");
     NODE_ALREADY_HAS_TX_PHRASES
         .iter()
         .any(|phrase| message.contains(phrase))
+}
+
+/// The codes of a node's JSON-RPC error to `eth_sendRawTransaction` that say nothing about the transaction,
+/// whatever the message of the error:
+///
+/// - `-32603`: internal error (JSON-RPC 2.0);
+/// - `-32005`: limit exceeded (EIP-1474);
+/// - `429`: too many requests, the HTTP status as the code of the error;
+/// - `-32601`: method not found (JSON-RPC 2.0);
+/// - `-32004`: method not supported (EIP-1474);
+/// - `-32002`: resource unavailable (EIP-1474).
+pub(crate) const NO_ANSWER_ABOUT_TX_CODES: [i64; 6] = [-32603, -32005, 429, -32601, -32004, -32002];
+
+/// The phrases by which the message of a node's JSON-RPC error to `eth_sendRawTransaction` says that the node
+/// limits the requests it serves, in lower case, matched by containment in the lower-cased message. Such an error
+/// says nothing about the transaction, whatever its code.
+pub(crate) const NO_ANSWER_ABOUT_TX_PHRASES: [&str; 6] = [
+    "rate limit",
+    "rate-limit",
+    "ratelimit",
+    "too many requests",
+    "throttl",
+    "quota",
+];
+
+/// What a node's JSON-RPC error to `eth_sendRawTransaction` says about the transaction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BroadcastErrorAnswer {
+    /// The node already has the transaction.
+    AlreadyHasTx,
+    /// The error says nothing about the transaction: the node did not answer whether it takes it.
+    NoAnswerAboutTx,
+    /// The node refused the transaction.
+    Refusal,
+}
+
+/// What the JSON-RPC error with the code `code` and the message `message`, which a node answered to
+/// `eth_sendRawTransaction`, says about the transaction. The checks, in this order:
+///
+/// 1. the node already has the transaction ([`node_already_has_tx`]);
+/// 2. the error says nothing about the transaction: its code is one of [`NO_ANSWER_ABOUT_TX_CODES`], or its
+///    message contains one of [`NO_ANSWER_ABOUT_TX_PHRASES`], whatever its letter case;
+/// 3. every other error is a refusal of the transaction.
+pub(crate) fn broadcast_error_answer(code: i64, message: &str) -> BroadcastErrorAnswer {
+    if node_already_has_tx(message) {
+        return BroadcastErrorAnswer::AlreadyHasTx;
+    }
+    let message = message.to_lowercase();
+    let no_answer = NO_ANSWER_ABOUT_TX_CODES.contains(&code)
+        || NO_ANSWER_ABOUT_TX_PHRASES.iter().any(|phrase| message.contains(phrase));
+    if no_answer {
+        BroadcastErrorAnswer::NoAnswerAboutTx
+    } else {
+        BroadcastErrorAnswer::Refusal
+    }
 }
 
 /// The text of the log line of a node that failed the broadcast of the transaction `hash` with `failure` (CRD
@@ -4402,26 +4457,31 @@ pub(crate) fn broadcast_failure_log(
     node_line(&before, after).unwrap_or_else(|| format!("Broadcast of transaction {hash:#x} failed ({failure}){after}"))
 }
 
-/// How the asked nodes answered a broadcast that none of them accepted, from the failure of each.
+/// How the asked nodes answered a broadcast that none of them accepted, from the failure of each. A node whose
+/// JSON-RPC error says nothing about the transaction ([`BroadcastErrorAnswer::NoAnswerAboutTx`]) counts as a node
+/// that did not answer, as a node whose failure is not a JSON-RPC error does.
 pub(crate) fn failed_broadcast_kind<'a>(
     failures: impl Iterator<Item = &'a NotedFailure>,
 ) -> crate::FailedBroadcastKind {
     use crate::FailedBroadcastKind;
 
-    let (mut asked, mut answered_an_error, mut already_has_it) = (0usize, 0usize, false);
+    let (mut asked, mut refused, mut already_has_it) = (0usize, 0usize, false);
     for failure in failures {
         asked += 1;
-        if let NotedFailure::JsonRpc { message, .. } = failure {
-            answered_an_error += 1;
-            already_has_it |= node_already_has_tx(message);
+        if let NotedFailure::JsonRpc { code, message } = failure {
+            match broadcast_error_answer(*code, message) {
+                BroadcastErrorAnswer::AlreadyHasTx => already_has_it = true,
+                BroadcastErrorAnswer::Refusal => refused += 1,
+                BroadcastErrorAnswer::NoAnswerAboutTx => {},
+            }
         }
     }
     if already_has_it {
         FailedBroadcastKind::NodeAlreadyHasIt
-    } else if asked > 0 && answered_an_error == asked {
+    } else if asked > 0 && refused == asked {
         FailedBroadcastKind::EveryNodeRefused
     } else {
-        // A node gave no usable answer, or no node was asked.
+        // A node gave no answer about the transaction, or no node was asked.
         FailedBroadcastKind::NotEveryNodeAnswered
     }
 }
@@ -4573,8 +4633,9 @@ pub(crate) async fn broadcast_signed_tx(nodes: &[Web3Instance], raw: &[u8]) -> R
 /// Broadcasts the signed transaction `raw` once more, to every node of `nodes`, as [`broadcast_signed_tx`] sends
 /// it: concurrently, each node through its own single-node provider. The answer is
 /// [`crate::PaymentRebroadcast::Held`] as soon as one node accepts the transaction or answers that it already has
-/// it ([`node_already_has_tx`]), [`crate::PaymentRebroadcast::Refused`] when every node answered another JSON-RPC
-/// error, and [`crate::PaymentRebroadcast::Open`] otherwise. The per-node lines are written at DEBUG.
+/// it ([`node_already_has_tx`]), [`crate::PaymentRebroadcast::Refused`] when every node answered a JSON-RPC error
+/// that refuses the transaction ([`BroadcastErrorAnswer::Refusal`]), and [`crate::PaymentRebroadcast::Open`]
+/// otherwise. The per-node lines are written at DEBUG.
 pub(crate) async fn rebroadcast_signed_tx(nodes: &[Web3Instance], raw: &[u8]) -> crate::PaymentRebroadcast {
     use crate::{FailedBroadcastKind, PaymentRebroadcast};
 

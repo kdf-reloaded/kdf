@@ -475,13 +475,13 @@ shrinking would hide that.
 - Any other failure keeps `W` and is retried as before.
 
 > **Status note (2026-12-11, Reloaded-original, clean side; maintainer
-> decisions of 2026-12-11).** R17.8.2 was written for a window that fails on
-> every node. Since the agreed reads of chapter 51 §51.6G (R100) a node is
-> also asked for logs on its own. Some public nodes refuse `eth_getLogs`
-> outright, with code -32005 for every range, one block included. Such a
-> node, asked on its own, took `W` down to 1 for the whole coin session.
-> Where this note differs from R17.8.2, this note holds. No existing
-> sentence is changed.
+> decisions of 2026-12-11 and 2026-12-12).** R17.8.2 was written for a window
+> that fails on every node. Since the agreed reads of chapter 51 §51.6G (R100)
+> a node is also asked for logs on its own. Some public nodes refuse
+> `eth_getLogs` outright, with code -32005 for every range, one block included.
+> Such a node, asked on its own, took `W` down to 1 for the whole coin session.
+> Where this note differs from R17.8.2, this note holds. No existing sentence
+> is changed.
 >
 > 1. *`W` shrinks only to a size that was answered.* A refusal of a
 >    window's size does not change `W`. The query asks again at once, from
@@ -519,9 +519,21 @@ shrinking would hide that.
 > 5. *Kept as it was.* What counts as a refusal of the size (the code and
 >    the phrases of R17.8.2), the start value of `W` and its lower bound,
 >    R17.8.1, R17.8.3 and R17.8.3a are unchanged. A read of one node is
->    still bounded in time as before; a node that answers its refusals
->    slowly can use up that bound before the single block is reached, and
->    is then not remembered.
+>    still bounded in time as before.
+> 6. *The descent of a node asked on its own outlives the read.* A read of
+>    one node can reach its time bound before a smaller request is
+>    answered, when the node answers slowly. So for such a node the size of
+>    item 1 is kept in the coin's window state from the moment the refusal
+>    is seen: the node's next size. The next read of that node asks at most
+>    that size while it is below `W`; a next size at or above `W` is
+>    dropped. An answered request that covered at least the next size makes
+>    its block count `W` by item 1 and ends the next size; an answered
+>    request that covered fewer blocks, because the rest of the range was
+>    shorter, changes neither. A refusal of more than one block makes the
+>    next size smaller by the rule of item 1; a refusal of one block ends
+>    it, and item 3 applies. The next size has no time limit. Each refusal
+>    that sets it is logged at DEBUG in the form of item 4. The failover
+>    path keeps the size of item 1 within one query, as before.
 >
 > A log line is not peer-visible and no request to a node changes its form,
 > so no switch exists. Whether the reference handles such a node was not
@@ -1191,10 +1203,9 @@ The chapter relies on one baseline-state claim:
   required.
 - *Clean-side addition (2026-12-11, PR #594) -- the status note of 2026-12-11
   after R17.8.2.* Reloaded-original. It records the maintainer's decisions of
-  2026-12-11 on a node that refuses `eth_getLogs` for every range. Written by
-  a session that never read the forbidden corpus, from this repository's own
-  code and from the answers of public nodes of BNB Smart Chain to
-  `eth_getLogs` requests of several sizes. The reference's behavior on this
+  2026-12-11 and 2026-12-12 on a node that refuses `eth_getLogs` for every
+  range. Written by a session that never read the forbidden corpus, from this
+  repository's own code and from the answers of public nodes of BNB Smart Chain
+  to `eth_getLogs` requests of several sizes. The reference's behavior on this
   point was not checked. It takes no forbidden-class input, so chapter 01 R38
-  is not engaged and no gate pass is required. No cleared sentence was
-  edited.
+  is not engaged and no gate pass is required. No cleared sentence was edited.

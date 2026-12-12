@@ -160,11 +160,13 @@ impl Deref for TransactionEnum {
 /// accepted it (CRD ch.35 R35.1.12 step 2).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FailedBroadcastKind {
-    /// Every asked node answered a JSON-RPC error, and none of these errors says that the node already has the
-    /// transaction: no asked node took it.
+    /// Every asked node answered a JSON-RPC error that refuses the transaction: none of these errors says that the
+    /// node already has the transaction, and none is an error that says nothing about the transaction (see
+    /// [`FailedBroadcastKind::NotEveryNodeAnswered`]). No asked node took it.
     EveryNodeRefused,
     /// At least one asked node gave no answer within its bound, or failed at the transport level, or gave an
-    /// answer that could not be used.
+    /// answer that could not be used, or answered a JSON-RPC error that says nothing about the transaction (an
+    /// internal error, a limit of the requests it serves, a method or a resource it does not have).
     NotEveryNodeAnswered,
     /// At least one asked node answered a JSON-RPC error which says that the node already has the transaction.
     NodeAlreadyHasIt,
@@ -187,8 +189,9 @@ impl FailedBroadcastKind {
 pub enum PaymentRebroadcast {
     /// At least one node accepted the transaction, or answered that it already has it.
     Held,
-    /// Every node answered a JSON-RPC error, and none of these errors says that the node already has the
-    /// transaction.
+    /// Every node answered a JSON-RPC error that refuses the transaction: none of these errors says that the node
+    /// already has the transaction, and none is an error that says nothing about the transaction (see
+    /// [`FailedBroadcastKind::NotEveryNodeAnswered`]).
     Refused,
     /// Anything else: at least one node gave no usable answer, and no node holds the transaction.
     Open,

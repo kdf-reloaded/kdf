@@ -643,11 +643,11 @@ has since closed.
 > Detail: PR #588.
 
 > **Status note (2026-12-11, Reloaded-original, clean side; maintainer
-> decision of 2026-12-11).** A second bound for a new maker payment, and
-> what the payment stages do after a send that ended with an error. It
-> adds to R17 and R29 and to items 3 and 4 of the note of 2026-11-28
-> above. No existing sentence is changed; where this note differs from
-> that note, this note holds.
+> decisions of 2026-12-11 and 2026-12-12).** A second bound for a new maker
+> payment, and what the payment stages do after a send that ended with an
+> error. It adds to R17 and R29 and to items 3 and 4 of the note of 2026-11-28
+> above. No existing sentence is changed; where this note differs from that
+> note, this note holds.
 >
 > 1. *A second bound for a new maker payment (every maker coin).* When the
 >    search of R17 found no payment and the deadline of R17 has not passed,
@@ -676,12 +676,16 @@ has since closed.
 >    the pace and the time left, one when the bound has passed, and one
 >    when a node holds the transaction.
 > 3. *A send that every asked node refused.* When the send's error says
->    that every asked node answered a JSON-RPC error and none of them has
->    the transaction (chapter 35, the same note, item 2), the transaction
->    is not broadcast again, and the answer "no node returns it and its
->    nonce is unused" counts as "not sent". Two such answers in a row, 30 s
->    apart, end the stage with the payment-failed event and the send's
->    error, as item 3 of that note says for "not sent".
+>    that every asked node refused the transaction (chapter 35, the same
+>    note, item 2), the transaction is not broadcast again, and the answer
+>    "no node returns it and its nonce is unused" counts as "not sent". Two
+>    such answers in a row, 30 s apart, end the stage with the
+>    payment-failed event and the send's error, as item 3 of that note
+>    says for "not sent". Only an answer that refuses the transaction
+>    counts here. A node's error that says nothing about the transaction,
+>    such as a rate limit or an internal error, is a node without an
+>    answer: such a send is broadcast again by item 2, and its wait ends
+>    by item 4 or as before.
 > 4. *The end of the maker's wait.* After the bound of item 2, five asks in
 >    a row that answer "no node returns it and its nonce is unused" end the
 >    maker's stage with `MakerPaymentTransactionFailed`. Any other answer
@@ -6574,8 +6578,8 @@ reference rows alike.
   broadcast of the kept transaction after a failed send, a send that every
   asked node refused, the end of the maker's wait, the warnings and texts)
   and the pointer note of the same date at the end of §51.4.
-  Reloaded-original; they record the maintainer's decision of 2026-12-11
-  and rest on public chain data of BNB Smart Chain and on this
+  Reloaded-original; they record the maintainer's decisions of 2026-12-11
+  and 2026-12-12 and rest on public chain data of BNB Smart Chain and on this
   repository's code. The reference's behavior on these points was not
   checked and nothing is bound against it. They take no reference input
   and no forbidden-class input, and change no sentence of the chapter.

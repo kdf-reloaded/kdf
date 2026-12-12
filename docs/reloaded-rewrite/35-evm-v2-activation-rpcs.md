@@ -756,10 +756,10 @@ coin signs itself (swap payments, spends, refunds, approvals, `withdraw`) is
 > bound against the reference.
 
 > **Status note (2026-12-11, Reloaded-original, clean side; maintainer
-> decision of 2026-12-11).** Three additions to step 2. No existing sentence
-> is changed. The outcome of step 2 stays as written: the broadcast succeeds
-> with the first acceptance and fails, with the last failure's text, when no
-> asked node accepts.
+> decisions of 2026-12-11 and 2026-12-12).** Three additions to step 2. No
+> existing sentence is changed. The outcome of step 2 stays as written: the
+> broadcast succeeds with the first acceptance and fails, with the last
+> failure's text, when no asked node accepts.
 >
 > 1. *A line for every node that failed.* Each node whose send failed before
 >    the broadcast ended gets one log line in the R35.1.16 form: `[<ticker>]
@@ -776,17 +776,25 @@ coin signs itself (swap payments, spends, refunds, approvals, `withdraw`) is
 > 2. *The kind of a failed broadcast.* The error of a broadcast that no
 >    asked node accepted carries, besides its text and the signed
 >    transaction, one of three kinds:
->    - every asked node answered a JSON-RPC error, and none of them says
->      that the node already has the transaction ("refused by every asked
->      node");
+>    - every asked node answered a JSON-RPC error that refuses the
+>      transaction ("refused by every asked node");
 >    - an asked node answered that it already has the transaction;
 >    - otherwise: not every asked node answered.
 >
->    An answer says that the node already has the transaction when the
->    message of its JSON-RPC error contains, in any letter case, "already
->    known", "alreadyknown", "known transaction" (not as part of "unknown
->    transaction"), "already imported" or "already exists". The kind is
->    typed; no caller reads it from the text.
+>    A JSON-RPC error is read in this order. It says that the node already
+>    has the transaction when its message contains, in any letter case,
+>    "already known", "alreadyknown", "known transaction" (not as part of
+>    "unknown transaction"), "already imported" or "already exists". It
+>    says nothing about the transaction when its code is -32603 (internal
+>    error), -32005 (limit exceeded), 429, -32601 (method not found),
+>    -32004 (method not supported) or -32002 (resource unavailable), or
+>    when its message contains, in any letter case, "rate limit",
+>    "rate-limit", "ratelimit", "too many requests", "throttl" or "quota".
+>    Every other JSON-RPC error refuses the transaction. A node whose
+>    error says nothing about the transaction counts as a node that did
+>    not answer, as a node without an answer within the bound and a node
+>    with an HTTP status outside 2xx do. The kind is typed; no caller
+>    reads it from the text.
 > 3. *A second broadcast of the same bytes.* While a swap waits after a
 >    failed send of its payment (chapter 51, status note of 2026-12-11 after
 >    R29), the coin sends the same signed bytes again when the swap asks for
@@ -794,8 +802,9 @@ coin signs itself (swap payments, spends, refunds, approvals, `withdraw`) is
 >    concurrently to **every** node of the coin's list, not only to the set
 >    of step 1, each with the per-request bound of step 2. The answer is
 >    *held* as soon as one node accepts the transaction or answers that it
->    already has it, *refused* when every node answered another JSON-RPC
->    error, and *open* otherwise. On *held* the nonce is recorded as the
+>    already has it, *refused* when every node answered a JSON-RPC error
+>    that refuses the transaction (item 2), and *open* otherwise. On
+>    *held* the nonce is recorded as the
 >    nonce of an accepted broadcast (R35.1.12A item 1). The per-node lines
 >    of item 1 are written at debug for this broadcast. Only the payment
 >    call of the swap is sent again; a token approval is not.
@@ -3091,9 +3100,9 @@ is decided together with this item.
   consulted):* the status notes of 2026-12-11 after R35.1.12 and after
   R35.1.16 (the per-node line of a failed broadcast, the kind of a failed
   broadcast, the second broadcast of the same bytes). They record the
-  maintainer's decision of 2026-12-11 and rest on public chain data of BNB
-  Smart Chain, on the answers of public nodes of that chain and on this
-  repository's code. The reference's behavior on these points was not
-  checked and nothing is bound against it. They take no forbidden-class
-  input, so chapter 01 R38 is not engaged and no gate pass is required. No
-  cleared sentence was edited.
+  maintainer's decisions of 2026-12-11 and 2026-12-12 and rest on public
+  chain data of BNB Smart Chain, on the answers of public nodes of that
+  chain and on this repository's code. The reference's behavior on these
+  points was not checked and nothing is bound against it. They take no
+  forbidden-class input, so chapter 01 R38 is not engaged and no gate pass
+  is required. No cleared sentence was edited.
