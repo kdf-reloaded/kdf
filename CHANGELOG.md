@@ -35,14 +35,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 #### Swaps
 
-- **A taker no longer fails a swap because its own payment's confirmations could not be read in time.** In a
-  legacy swap, the taker waits for its own payment to confirm before it looks for the maker's claim. If that wait
-  failed, for example because a server lagged or did not answer, the swap went into the taker's refund chain and the
-  record showed a failure, even when the maker had already claimed. Now the taker looks for the maker's claim from
-  the start, alongside the wait. A claim that is found ends the wait, and the taker claims the maker's payment at
-  once. A failed wait is only logged, and the search goes on until the payment's lock time, as it did before after
-  a successful wait. A swap stored with the old failure still finishes through the refund chain. Detail: PR #N;
-  CRD ch.51 R30.
+- **A taker no longer fails a swap because its own payment's confirmations could not be read in time.** In a legacy
+  swap, the taker waits for its own payment to confirm before it looks for the maker's claim. If that wait failed,
+  for example because a server lagged or did not answer, the swap went into the taker's refund chain and the record
+  showed a failure, even when the maker had already claimed. Now the taker looks for the maker's claim from the
+  start, alongside the wait. A claim that is found ends the wait, and the taker claims the maker's payment at once. A
+  failed wait is only logged, and the search goes on until the payment's lock time, as it did before after a
+  successful wait. A swap stored with the old failure still finishes through the refund chain. Detail: PR #606; CRD
+  ch.51 R30.
 
 ### Tests
 
@@ -59,7 +59,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Plans touched
 
-- [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-1c built (option 2), in PR #N.
+- [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-1c built (option 2), in PR #606.
 
 ## [0.5.2-beta.1] — 2026-12-11
 
