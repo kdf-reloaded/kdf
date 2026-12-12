@@ -722,6 +722,18 @@ impl SwapOps for EthCoin {
         }
     }
 
+    /// CRD ch.51 R99: a maker address this coin does not accept selects the coin's own fallback contract, when
+    /// one is configured.
+    fn negotiate_swap_contract_addr_as_taker(
+        &self,
+        other_side_address: Option<&[u8]>,
+    ) -> Result<Option<BytesJson>, MmError<NegotiateSwapContractAddrErr>> {
+        crate::taker_selection_with_own_fallback(
+            self.negotiate_swap_contract_addr(other_side_address),
+            self.fallback_swap_contract.as_ref().map(|addr| addr.as_bytes()),
+        )
+    }
+
     fn get_htlc_key_pair(&self) -> Option<keys::KeyPair> { None }
 
     /// An EVM coin with a software signer announces the key its signer signs with, in compressed form (CRD

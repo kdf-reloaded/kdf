@@ -2033,6 +2033,21 @@ the peer declared for that coin:
 > Reloaded as of 0.5.2; planned for 0.6.0: see
 > [the 0.6.0 parity plan](../plans/0.6.0-crd-parity-gaps.md).
 
+> **Status note (2026-12-12, as built).** Reloaded's taker now follows the
+> bullet *Taker with a fallback configured* for an EVM and a QRC20 coin, on
+> both coins of the pair. A declared value the table does not accept (a
+> length other than 20 bytes, or 20 bytes that are neither contract) selects
+> the taker's own fallback when its coin has one, and the taker sends that
+> address in its reply; the maker then applies the table, and a refusal ends
+> the taker at R26 check 7. A taker without a fallback ends at once with
+> `NegotiateFailed` and no reply, as before. Every other answer is kept: an
+> accepted value, a missing member (row 5), and a coin without a swap
+> contract, which never selects its fallback. The selected address is the one
+> stored at `Negotiated` and used by every later step (R98 *Status*). The
+> maker side is unchanged. This supersedes the note of 2026-12-09 above for
+> the taker. Tests: T41's three cases at the taker, for the maker coin and the
+> taker coin, and the table at the coin level for both families.
+
 *Not established (R93–R99).*
 
 1. No outcome was run against a reference binary.
