@@ -429,7 +429,8 @@ mod hostname_lookup {
         }
 
         /// Drives the running lookup and starts the next queued one when the previous one has returned or was
-        /// abandoned at the timeout. At most one lookup task exists at any time. Returns the lookups that finished.
+        /// abandoned at the timeout. At most one lookup is driven at a time; an abandoned one is cancelled, and the
+        /// runtime drops its task shortly after. Returns the lookups that finished.
         pub(super) fn poll(&mut self, cx: &mut Context, is_connected: impl Fn(&PeerId) -> bool) -> Vec<FinishedLookup> {
             let mut finished = Vec::new();
             loop {
@@ -1193,8 +1194,8 @@ mod tests {
     use libp2p::core::Multiaddr;
     use std::collections::{HashMap, HashSet};
     use std::iter::FromIterator;
-    use std::time::Duration;
-    use wasm_timer::Instant;
+    #[cfg(not(target_arch = "wasm32"))] use std::time::Duration;
+    #[cfg(not(target_arch = "wasm32"))] use wasm_timer::Instant;
 
     #[test]
     fn test_peer_id_serde() {
@@ -1393,6 +1394,7 @@ mod tests {
     /// CRD ch.28 T6a (2026-11-02 bullets): one summary after the interval, with the counts per form and the lookup
     /// outcomes; none for a period with nothing skipped; and the counts start again after it. The hour is shortened
     /// through `SkippedAddressSummary::interval`, and the time is an input.
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn test_skipped_summary_is_due_once_per_period_and_only_with_counts() {
         use super::{LookupOutcome, SkippedForm};
@@ -2294,10 +2296,13 @@ mod hostname_tests {
             finished.extend(poll_once(&mut behaviour));
             !finished.is_empty()
         });
-        assert_eq!(finished.len(), 1);
+        // The timeout is reported first. The next lookup may already have returned in the same poll, so it is not
+        // assumed to be reported later.
+        assert_eq!(finished[0].0, "slow.example.com");
         assert!(finished[0].1.as_ref().unwrap().contains("did not return within"));
-        let finished = drain(&mut behaviour);
-        assert_eq!(finished, vec![("next.example.com".to_owned(), None)]);
+        finished.extend(drain(&mut behaviour));
+        assert_eq!(finished.len(), 2);
+        assert_eq!(finished[1], ("next.example.com".to_owned(), None));
         assert_eq!(resolver.calls(), vec![
             "slow.example.com".to_owned(),
             "next.example.com".to_owned()
@@ -2310,6 +2315,54 @@ mod hostname_tests {
         assert!(!behaviour.is_known_peer(&slow));
         assert!(behaviour.request_response.addresses_of_peer(&slow).is_empty());
         assert!(behaviour.is_known_peer(&next));
+        // The peak count of active lookups is not asserted here: an aborted task is dropped later on a runtime worker,
+        // so the next lookup can briefly overlap it. `test_lookups_that_are_not_abandoned_run_one_at_a_time` checks it.
+        assert!(behaviour.lookups.is_idle());
+    }
+
+    #[test]
+    fn test_lookups_that_are_not_abandoned_run_one_at_a_time() {
+        let rt = runtime();
+        let _guard = rt.enter();
+        let resolver = Arc::new(ScriptedResolver::default());
+        resolver.answer("first.example.com", &["216.58.210.142"]);
+        resolver.answer("second.example.com", &["216.58.210.143"]);
+        resolver.block("first.example.com");
+        let mut behaviour = behaviour(&resolver);
+        // Long enough never to fire in this test.
+        behaviour.lookups.timeout = Duration::from_secs(600);
+
+        answer(&mut behaviour, &PeerId::random(), &[
+            (PeerId::random(), vec![dns("first.example.com")]),
+            (PeerId::random(), vec![dns("second.example.com")]),
+        ]);
+        behaviour
+            .lookups
+            .queue
+            .make_contiguous()
+            .sort_by_key(|queued| queued.name != "first.example.com");
+
+        poll_once(&mut behaviour);
+        wait_for(|| resolver.calls().len() == 1);
+        // The first lookup is held: the second one does not start, however often the behaviour is polled.
+        for _ in 0..5 {
+            assert!(poll_once(&mut behaviour).is_empty());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(resolver.calls(), vec!["first.example.com".to_owned()]);
+
+        // A lookup that returns has dropped its counter before its task handle resolves, and the next lookup starts
+        // only after that, so the peak is exactly one.
+        resolver.release();
+        let finished = drain(&mut behaviour);
+        assert_eq!(finished, vec![
+            ("first.example.com".to_owned(), None),
+            ("second.example.com".to_owned(), None)
+        ]);
+        assert_eq!(resolver.calls(), vec![
+            "first.example.com".to_owned(),
+            "second.example.com".to_owned()
+        ]);
         assert_eq!(resolver.max_active.load(Ordering::SeqCst), 1);
         assert!(behaviour.lookups.is_idle());
     }
