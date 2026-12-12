@@ -857,9 +857,12 @@ mod tests {
         Answer(bool),
         /// Answers `bool` after the given milliseconds.
         After(u64, bool),
+        /// Answers `bool` once the node's gate has been opened `usize` times (`Node::open_gate`): the test, not the
+        /// clock, decides when the attempt ends.
+        Held(usize, bool),
         Never,
     }
-    use Step::{After, Answer, Never};
+    use Step::{After, Answer, Held, Never};
 
     /// A scripted node: its label, what the family knows of it, and how its attempts end (the last step repeats).
     #[derive(Clone)]
@@ -867,6 +870,13 @@ mod tests {
         label: &'static str,
         known: HostReadiness,
         script: Vec<Step>,
+        /// How many times the test has opened the gate of the node's `Held` steps.
+        gate: Arc<AtomicUsize>,
+    }
+
+    impl Node {
+        /// Lets the next `Held` attempt of the node end.
+        fn open_gate(&self) { self.gate.fetch_add(1, Ordering::SeqCst); }
     }
 
     fn node(label: &'static str, known: HostReadiness, probe: Option<bool>) -> Node {
@@ -874,6 +884,7 @@ mod tests {
             label,
             known,
             script: vec![probe.map_or(Never, Answer)],
+            gate: Arc::default(),
         }
     }
 
@@ -882,6 +893,7 @@ mod tests {
             label,
             known: Unknown,
             script: script.to_vec(),
+            gate: Arc::default(),
         }
     }
 
@@ -931,6 +943,7 @@ mod tests {
                 let node = node.clone();
                 let calls = calls.clone();
                 let counters = counters.clone();
+                let gate = node.gate.clone();
                 move |_bound| {
                     calls.lock().unwrap().push(node.label);
                     let attempt = {
@@ -940,11 +953,18 @@ mod tests {
                         *entry - 1
                     };
                     let step = *node.script.get(attempt).or(node.script.last()).unwrap();
+                    let gate = gate.clone();
                     async move {
                         match step {
                             Answer(answer) => answer,
                             After(ms, answer) => {
                                 Timer::sleep_ms(ms as u32).await;
+                                answer
+                            },
+                            Held(opened, answer) => {
+                                while gate.load(Ordering::SeqCst) < opened {
+                                    Timer::sleep_ms(2).await;
+                                }
                                 answer
                             },
                             Never => futures::future::pending().await,
@@ -1294,45 +1314,101 @@ mod tests {
         let probes = ReadinessProbes::default();
         let nodes = [
             node("a.example:1", Answering, None),
-            scripted("b.example:1", &[Answer(false), After(150, false), After(150, false)]),
+            // The 2nd and the 3rd attempt end when the test opens the gate, so that the series is in the state the
+            // test looks at, however long the host takes between two steps.
+            scripted("b.example:1", &[Answer(false), Held(1, false), Held(2, false)]),
         ];
         let calls: Calls = Arc::default();
         let strict = run_of(ReadyMode::Strict, 3);
         let pause = run_of(ReadyMode::Pause, 3);
-        // The first attempt failed, retries pending.
-        let started = Instant::now();
+        // The first attempt fails, the second is held: the series has 0 or 1 failures, never more.
         assert_eq!(
             block_on(check_async("T", &two_nodes(), &nodes, &probes, 1000., pause, &calls)),
             Ok(()),
             "the pause counts the host: no pause after 0 failures"
         );
-        assert!(
-            block_on(check_async("T", &two_nodes(), &nodes, &probes, 1000.1, strict, &calls)).is_err(),
-            "a swap start is refused while the series has failed attempts or runs"
-        );
-        // After one failure and after two: still counted by the pause; the swap start stays refused.
-        for failed in [1, 2] {
-            block_on(async {
-                for _ in 0..1000 {
-                    if probes.series_state("T|b.example").is_some_and(|s| s.0 >= failed) {
-                        break;
-                    }
-                    Timer::sleep_ms(5).await;
+        block_on(async {
+            for _ in 0..1000 {
+                if probes.series_state("T|b.example").is_some_and(|s| s.0 >= 1) {
+                    break;
                 }
-            });
-            assert_eq!(
-                block_on(check_async("T", &two_nodes(), &nodes, &probes, 1000.2, pause, &calls)),
-                Ok(()),
-                "pause view after {failed} failed attempts"
-            );
-            assert!(block_on(check_async("T", &two_nodes(), &nodes, &probes, 1000.2, strict, &calls)).is_err());
-        }
+                Timer::sleep_ms(5).await;
+            }
+        });
+        assert_eq!(probes.series_state("T|b.example").map(|s| s.0), Some(1));
+        assert_eq!(
+            block_on(check_async("T", &two_nodes(), &nodes, &probes, 1000.2, pause, &calls)),
+            Ok(()),
+            "pause view after 1 failed attempt"
+        );
+        // A swap start is refused while the series has failed attempts or runs (it waits for the held attempt, which
+        // the test lets end at once).
+        let policy = two_nodes();
+        let (refused, ()) = block_on(async {
+            futures::join!(
+                check_async("T", &policy, &nodes, &probes, 1000.2, strict, &calls),
+                async { nodes[1].open_gate() }
+            )
+        });
+        assert!(refused.is_err());
+        // The 3rd attempt is held until now.
+        nodes[1].open_gate();
         // The 3rd failure: the pause follows.
         block_on(settle(&probes, &nodes, 1000.));
         assert_eq!(probes.series_state("T|b.example"), Some((3, Phase::Failed)));
         assert!(block_on(check_async("T", &two_nodes(), &nodes, &probes, 1000.5, pause, &calls)).is_err());
         assert_eq!(calls.lock().unwrap().len(), 3, "three attempts, no more");
-        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// C2/C4: the views of a series between its attempts, on a series put in each state by hand: the pause counts
+    /// the host after 0, 1 and 2 failed attempts, while a swap start refuses it as soon as one attempt has failed;
+    /// the pause follows the 3rd failure.
+    #[test]
+    fn the_views_of_a_series_between_its_attempts() {
+        let probes = ReadinessProbes::default();
+        let nodes = [node("a.example:1", Answering, None), node("b.example:1", Unknown, None)];
+        let calls: Calls = Arc::default();
+        let settings = fast(3);
+        let view = |mode: ReadyMode| {
+            block_on(check_async(
+                "T",
+                &two_nodes(),
+                &nodes,
+                &probes,
+                1000.2,
+                run_of(mode, 3),
+                &calls,
+            ))
+        };
+        // The series is claimed: its first attempt runs (no probe is built; the key is taken).
+        assert!(probes.claim("T|b.example", 1000., settings));
+        assert_eq!(
+            view(ReadyMode::Pause),
+            Ok(()),
+            "pause view with the first attempt running"
+        );
+        for failed in [1, 2] {
+            probes.end_attempt("T|b.example", 1000., 1000.1, false);
+            assert_eq!(probes.series_state("T|b.example"), Some((failed, Phase::Waiting)));
+            assert_eq!(
+                view(ReadyMode::Pause),
+                Ok(()),
+                "pause view after {failed} failed attempts"
+            );
+            assert!(view(ReadyMode::Strict).is_err(), "a swap start refuses after {failed}");
+            probes.begin_attempt("T|b.example", 1000.);
+            if failed == 1 {
+                assert_eq!(
+                    view(ReadyMode::Pause),
+                    Ok(()),
+                    "pause view with the second attempt running"
+                );
+            }
+        }
+        probes.end_attempt("T|b.example", 1000., 1000.2, false);
+        assert_eq!(probes.series_state("T|b.example"), Some((3, Phase::Failed)));
+        assert!(view(ReadyMode::Pause).is_err(), "the pause follows the 3rd failure");
+        assert!(calls.lock().unwrap().is_empty(), "no probe was built");
     }
 
     /// A pause judge that finds the last attempt in flight waits for it and uses its outcome.
@@ -1341,7 +1417,8 @@ mod tests {
         let probes = ReadinessProbes::default();
         let nodes = [
             node("a.example:1", Answering, None),
-            scripted("b.example:1", &[Answer(false), Answer(false), After(100, false)]),
+            // The last attempt ends when the test opens the gate.
+            scripted("b.example:1", &[Answer(false), Answer(false), Held(1, false)]),
         ];
         let calls: Calls = Arc::default();
         let pause = run_of(ReadyMode::Pause, 3);
@@ -1349,16 +1426,33 @@ mod tests {
             block_on(check_async("T", &two_nodes(), &nodes, &probes, 1000., pause, &calls)),
             Ok(())
         );
+        // The series stands at its last attempt, which is held.
         block_on(async {
             for _ in 0..1000 {
-                if probes.series_state("T|b.example") == Some((2, Phase::Attempting)) {
+                if probes.series_state("T|b.example") == Some((2, Phase::Attempting))
+                    && calls.lock().unwrap().len() == 3
+                {
                     break;
                 }
                 Timer::sleep_ms(2).await;
             }
         });
+        assert_eq!(probes.series_state("T|b.example"), Some((2, Phase::Attempting)));
+        assert_eq!(calls.lock().unwrap().len(), 3, "the last attempt has started");
+        // The judge finds the last attempt in flight and waits for it: polled once, it is pending. The gate is shut,
+        // so nothing but the test can end the attempt.
+        let policy = two_nodes();
+        let outcome = block_on(async {
+            let mut judge = Box::pin(check_async("T", &policy, &nodes, &probes, 1000.1, pause, &calls));
+            assert!(
+                futures::poll!(judge.as_mut()).is_pending(),
+                "the pause judge waits for the attempt in flight"
+            );
+            nodes[1].open_gate();
+            judge.await
+        });
         assert_eq!(
-            block_on(check_async("T", &two_nodes(), &nodes, &probes, 1000.1, pause, &calls)),
+            outcome,
             Err("T: swap evidence not available (fewer than two hosts answering)".to_owned())
         );
     }

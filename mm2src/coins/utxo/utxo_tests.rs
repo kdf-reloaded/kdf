@@ -9850,7 +9850,7 @@ mod order_posting_latency {
     /// so is the one after it by the third; the spent output stays out and its replacement is in.
     #[test]
     fn a_spent_output_stays_excluded_when_another_session_answers_the_read() {
-        use crate::utxo::rpc_clients::electrum_rpc_client::electrum_client_over_stubs;
+        use crate::utxo::rpc_clients::electrum_rpc_client::electrum_client_over_stubs_all_near;
         use crate::utxo::rpc_clients::UnspentInfo;
         use chain::TransactionOutput;
 
@@ -9867,7 +9867,12 @@ mod order_posting_latency {
             script_electrum(server, &p2pkh_hash, &p2pk_hash);
             server.set_result("blockchain.transaction.broadcast", json!("ab".repeat(32)));
         }
-        let client = block_on(electrum_client_over_stubs(&[&servers[0], &servers[1], &servers[2]]));
+        // Every session is near, so the reads go round the servers in turn whatever each one's measured latency.
+        let client = block_on(electrum_client_over_stubs_all_near(&[
+            &servers[0],
+            &servers[1],
+            &servers[2],
+        ]));
         let coin = utxo_coin_from_fields(utxo_coin_fields_for_test(
             UtxoRpcClientEnum::Electrum(client),
             None,
