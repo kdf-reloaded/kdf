@@ -562,6 +562,14 @@ tells that peer more.
 > observation. A lab capture of a reference relay's traffic would
 > confirm it.
 
+> **Status note (2026-12-12, Reloaded-original, clean side; plan
+> `p2p-dialing-and-discovery` item P9).** An accepted address whose last
+> component is `/p2p/<peer id>` naming the entry's own peer is stored
+> without that component, so a peer entry holds each address once, whether
+> it arrived with or without that suffix; an address it already holds in
+> either form is not added again. Later components are otherwise still not
+> examined. Answers this node gives (item 9) carry the stored form.
+
 **R9.** The ping wrapper MUST disconnect a peer after a bounded number
 of consecutive ping failures (the exact count is a substrate-internal
 tuning parameter, not bound here), as opposed to merely logging the
@@ -912,6 +920,19 @@ Peers that remain connected and advertise as relays remain eligible for
 relay-mesh maintenance even when peers-exchange requests to them time
 out, fail, or report unsupported protocol negotiation.
 
+> **Status note (2026-12-12, Reloaded-original, clean side; plan
+> `p2p-dialing-and-discovery` item P9).** The line that reports a failed
+> dial names the address and the cause of the failure in plain words:
+> "connection refused" when the TCP connection was refused, "no answer
+> within 20 s" when the dial ended on the 20-second bound of the transport
+> upgrade, "timed out" when the operating system reported a timeout, and
+> otherwise the transport library's own text. It no longer wraps these
+> causes in the library's wording about protocol negotiation, because no
+> protocol was negotiated. One dial gives one line, which names each of its
+> failed addresses with its cause, separated by "; ", and the count of
+> failures since the last warning once. How often such a line is a warning
+> is unchanged. Nothing on the wire changes.
+
 **R27a.** *Redial guards (added 2026-11-02, batch 0.4.0 item P1).* Item
 1 is parity with the reference, whose facts are those of RQ1a items 3
 and 4, except for the bound on its record. Items 2 and 3 are
@@ -996,6 +1017,13 @@ relay-connection maintenance of RQ1a item 4 MUST follow these rules:
    > "a stuck-peer close, which gossipsub starts, by its clean end" in the
    > as-built note, describe the state before this note. Tests: the T15 cases for the stuck mark in
    > `redial_guard.rs` and the mark tests in the vendored gossipsub.
+
+   > **Status note (2026-12-12, Reloaded-original, clean side; plan
+   > `p2p-dialing-and-discovery` item P9).** Item 1 compares an address
+   > without a trailing `/p2p/<peer id>` component, so the two forms of one
+   > address are one entry of the record, and the maintenance of RQ1a item 4
+   > dials each address of a peer once. Together with the status note after
+   > R8c, a stored address no longer reaches two dials, one per form.
 
 2. **Connected seed.** The node MUST NOT dial a configured bootstrap
    address while the peer that the address belongs to is connected,
@@ -2602,3 +2630,8 @@ per-peer IHAVE and IWANT caps of R13a) MUST be confirmed to add no rule that rea
   public libp2p-noise 0.43.2 manifest and RFC 7748, and takes no
   forbidden-class input, so chapter 01 R38 is not engaged and no gate pass
   is required.
+- *Status notes added 2026-12-12 -- after R8c, after R27 and under R27a
+  item 1.* Reloaded-original, clean side, plan `p2p-dialing-and-discovery`
+  item P9: they record this repository's peer-exchange store, redial
+  guard and dial-failure log, and take no forbidden-class input, so
+  chapter 01 R38 is not engaged and no gate pass is required.
