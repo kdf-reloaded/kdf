@@ -31,6 +31,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     passive is removed only by the forced call.
   - Detail: PR #571; CRD ch.43 §43.1E and §43.1F (R43.1E.5, R43.1F.2, R43.1F.4).
 
+### Changed
+
+#### Swaps
+
+- **A taker no longer fails a swap because its own payment's confirmations could not be read in time.** In a legacy
+  swap, the taker waits for its own payment to confirm before it looks for the maker's claim. If that wait failed,
+  for example because a server lagged or did not answer, the swap went into the taker's refund chain and the record
+  showed a failure, even when the maker had already claimed. Now the taker looks for the maker's claim from the
+  start, alongside the wait. A claim that is found ends the wait, and the taker claims the maker's payment at once. A
+  failed wait is only logged, and the search goes on until the payment's lock time, as it did before after a
+  successful wait. A swap stored with the old failure still finishes through the refund chain. Detail: PR #606; CRD
+  ch.51 R30.
+
 ### Tests
 
 - **Unit tests that no CI job ran now run in CI.** Most test jobs select their tests by name, so a test whose name
@@ -43,6 +56,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   when many tests ran at once, because it relied on the order of two things the runtime does not order; it no
   longer does, and a new test checks the one-at-a-time rule where the order is fixed. No production code changes.
   The tests of `coins` are still selected by name; about half of them match no job's filter yet.
+
+### Plans touched
+
+- [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-1c built (option 2), in PR #606.
 
 ## [0.5.2-beta.1] — 2026-12-11
 
