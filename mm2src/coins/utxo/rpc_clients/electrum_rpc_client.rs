@@ -4516,7 +4516,32 @@ pub(crate) fn electrum_client_over_stub(
 /// ping, so that each has a smoothed latency: a session that has answered nothing takes no read (R38.6.4a item 6).
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) async fn electrum_client_over_stubs(servers: &[&super::electrum_stub_server::StubServer]) -> ElectrumClient {
-    let client = client_without_tip_checks();
+    connect_to_stubs(client_without_tip_checks(), servers).await
+}
+
+/// Like [`electrum_client_over_stubs`], but with `electrum_spread_near_factor` 0, which makes every session near
+/// (R38.6.4a item 8). The reads then go round the servers in their listed order whatever the measured latency of
+/// each session, which a test that counts the reads per server needs on a loaded host.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) async fn electrum_client_over_stubs_all_near(
+    servers: &[&super::electrum_stub_server::StubServer],
+) -> ElectrumClient {
+    let mut client = ElectrumClientImpl::new("MOCK".to_owned(), vec![]);
+    client.configure_pool(ElectrumPoolOptions {
+        tip_checks: false,
+        near_factor: 0.,
+        ..Default::default()
+    });
+    connect_to_stubs(client, servers).await
+}
+
+/// Adds the stubs `servers` to the configured `client`, connects it, and returns once every stub is in the
+/// maintained set and has answered a ping.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+async fn connect_to_stubs(
+    client: ElectrumClientImpl,
+    servers: &[&super::electrum_stub_server::StubServer],
+) -> ElectrumClient {
     for server in servers {
         client.add_server(&server.request()).expect("a stub is a usable server");
     }

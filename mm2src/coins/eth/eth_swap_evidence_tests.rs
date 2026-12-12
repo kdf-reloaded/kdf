@@ -1183,6 +1183,18 @@ fn probes_of(fx: &Fixture, host: &str) -> usize {
         .count()
 }
 
+/// Waits until `host` has been probed at least once. A check that finds two hosts answering returns without waiting
+/// for the others, whose first attempt then runs in the background.
+fn wait_for_first_probe(fx: &Fixture, host: &str) {
+    for _ in 0..1000 {
+        if probes_of(fx, host) >= 1 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(probes_of(fx, host) >= 1, "{host} was never probed");
+}
+
 fn set_down(fx: &Fixture, url: &str, down: bool) {
     fx.world.nodes.lock().unwrap().get_mut(&host_of(url)).unwrap().down = down;
 }
@@ -1198,6 +1210,8 @@ fn readiness_needs_two_answering_hosts_and_probes_once_per_window() {
     set_down(&fx, RC, true);
     assert_eq!(block_on(fx.coin.swap_evidence_ready()), Ok(()));
     assert_eq!(probes_of(&fx, "rdy-a.example"), 1);
+    // The check did not wait for the failed host, whose first attempt runs in the background.
+    wait_for_first_probe(&fx, "rdy-c.example");
     // The answers of the probes count for the window: nothing extra is sent.
     assert_eq!(block_on(fx.coin.swap_evidence_ready()), Ok(()));
     assert_eq!(

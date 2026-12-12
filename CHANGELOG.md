@@ -43,6 +43,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   when many tests ran at once, because it relied on the order of two things the runtime does not order; it no
   longer does, and a new test checks the one-at-a-time rule where the order is fixed. No production code changes.
   The tests of `coins` are still selected by name; about half of them match no job's filter yet.
+- **The remaining `coins` unit tests run in CI too.** 1,960 of the 3,881 library tests of `coins` matched no job's
+  filter. A fourth catch-all job runs them, so every library test of `coins` now runs in some job, and a new
+  test runs without a change to the workflow. Three tests of that set failed now and then on a loaded host,
+  because each assumed how fast the host is: two swap-evidence readiness tests looked at a state between two
+  timed attempts, and one Electrum test counted on all three test servers measuring as equally fast. They now
+  hold the attempt until the test lets it go, wait for the state they look at, or fix the order by construction;
+  what they check is the same. No production code changes.
 
 ## [0.5.2-beta.1] — 2026-12-11
 

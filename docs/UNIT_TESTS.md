@@ -48,6 +48,18 @@ cargo test -p mm2_main --lib -- --skip ordermatch_tests --skip maker_outbox:: --
 # All lib tests of the peer-to-peer crate (the CI row `p2p`)
 cargo test -p mm2_p2p --features application --lib
 
+# Every other lib test of `coins`: all that no other row or job selects by name (the CI row `coins-other`;
+# its `--skip` list is in `.github/workflows/test.yml`)
+cargo test -p coins --lib -- --skip eth::eth_tests::test_addr_from_pubkey_str \
+  --skip eth::eth_tests::test_gas_station_data --skip eth::eth_tests::test_u256 \
+  --skip eth::eth_tests::test_wei_from --skip eth::eth_tests::test_wei_to --skip rpc_response_tests \
+  --skip coin_protocol_capability:: --skip z_coin:: --skip utxo::data_dir_tests \
+  --skip eth::eth_tests::scripted_node_ports:: \
+  --skip eth::eth_tests::search_for_swap_tx_spend_scripted::bounded_windows:: --skip t4a_ --skip withdraw \
+  --skip qtum --skip bch --skip slp --skip siacoin:: --skip tendermint:: \
+  --skip lp_coins_ops::postponed_family_switch_tests --skip utxo::rpc_clients::electrum --skip qrc20:: \
+  --skip eth::eth_swap_dev_tests::
+
 # The lib and integration tests of every other workspace crate (the CI row `other-crates`)
 cargo test --workspace --lib --tests --exclude coins --exclude coins_activation --exclude mm2_main \
   --exclude mm2_p2p --exclude mm2_bin_lib --exclude lightning --exclude lightning-invoice \
@@ -110,13 +122,14 @@ What does not, and why:
 - `polygon_check_if_my_payment_sent`, which skips itself when `POLYGON_RPC_URL` is not set.
 
 No CI job runs a gated test unless it passes the feature on purpose. Most jobs that run unit tests select
-their tests by name; three rows are catch-alls instead, so that a new test runs in CI without a change to the
-workflow: `mm2_main-other` (every `mm2_main` lib test the named rows skip), `p2p` (all of `mm2_p2p`) and
-`other-crates` (every other workspace crate). `coins` has no catch-all row yet: a `coins` test whose name matches
-no row's filter runs in no job. Only the filters of the `withdraw-family` row (`withdraw qtum bch slp`, added in batch 4),
-of the `electrum-qrc20` row (`utxo::rpc_clients::electrum qrc20::`) and of the `node-tests` row
-(`mm2::mm2_tests::`) also match gated tests; those rows run without the feature, so they skip them and run the
-offline tests. The `docker-tests` job selects three gated tests by name
+their tests by name; four rows are catch-alls instead, so that a new test runs in CI without a change to the
+workflow: `mm2_main-other` (every `mm2_main` lib test the named rows skip), `coins-other` (every `coins` lib test
+the named rows and the `evm-geth-tests` job skip), `p2p` (all of `mm2_p2p`) and `other-crates` (every other
+workspace crate). Of the rows that select by name, only the filters of the `withdraw-family` row
+(`withdraw qtum bch slp`, added in batch 4), of the `electrum-qrc20` row (`utxo::rpc_clients::electrum qrc20::`)
+and of the `node-tests` row (`mm2::mm2_tests::`) also match gated tests; a catch-all row takes every gated test
+its `--skip` list leaves in. All these rows run without the feature, so the gated tests are ignored there and
+the offline tests run. The `docker-tests` job selects three gated tests by name
 (`test_withdraw_segwit`, `test_withdraw_cashaddresses` and
 `test_withdraw_to_different_cashaddress_network_should_fail`), so it passes the feature. A new test that needs
 a public server should carry the attribute, and it joins a CI job only if someone adds the feature to that
