@@ -32,7 +32,7 @@ use coins::{CanRefundHtlc, FeeApproxStage, FindPaymentSpendError, FundingTxSpend
             SendTakerFundingArgs, SpendMakerPaymentArgs, SwapTxTypeWithSecretHash, TakerCoinSwapOpsV2, ToBytes,
             TradePreimageValue, Transaction, TxPreimageWithSig, ValidateMakerPaymentArgs};
 use common::executor::Timer;
-use common::log::{debug, error, info, warn};
+use common::log::{debug, error, id_for_log, info, warn};
 use common::mm_number::MmNumber;
 use common::now_ms;
 use crypto::secret_hash_algo::{secret_matches_hash, SecretHashAlgo};
@@ -1583,7 +1583,7 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for I
         // descriptor in hand right now says so.
         let taker_payment_fee_reservable = Some(super::fee_reservable_amount(&taker_payment_trade_fee));
 
-        info!("Taker swap {} has successfully started", sm.uuid);
+        info!("Taker swap {} has successfully started", id_for_log(&sm.uuid));
         Self::change_state(
             Initialized::new(
                 maker_coin_start_block,
@@ -1618,7 +1618,11 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for I
         {
             Ok(msg) => msg,
             Err(e) => {
-                warn!("Swap {}: failed to receive maker negotiation: {}", sm.uuid, e);
+                warn!(
+                    "Swap {}: failed to receive maker negotiation: {}",
+                    id_for_log(&sm.uuid),
+                    e
+                );
                 return Self::change_state(Aborted::new(AbortReason::NegotiationTimeout), sm).await;
             },
         };
@@ -1722,7 +1726,11 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for I
         {
             Ok(msg) => msg,
             Err(e) => {
-                warn!("Swap {}: failed to receive MakerNegotiated: {}", sm.uuid, e);
+                warn!(
+                    "Swap {}: failed to receive MakerNegotiated: {}",
+                    id_for_log(&sm.uuid),
+                    e
+                );
                 return Self::change_state(Aborted::new(AbortReason::NegotiationTimeout), sm).await;
             },
         };
@@ -1808,7 +1816,11 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for N
             },
         };
         let funding_tx_bytes: BytesJson = funding_tx.tx_hex().into();
-        info!("Taker swap {}: funding tx sent: {:?}", sm.uuid, funding_tx.tx_hash());
+        info!(
+            "Taker swap {}: funding tx sent: {:?}",
+            id_for_log(&sm.uuid),
+            funding_tx.tx_hash()
+        );
 
         // Broadcast funding info to maker.
         let funding_info_msg = SwapMessage {
@@ -1857,7 +1869,11 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for T
         {
             Ok(msg) => msg,
             Err(e) => {
-                warn!("Swap {}: did not receive maker payment info: {}", sm.uuid, e);
+                warn!(
+                    "Swap {}: did not receive maker payment info: {}",
+                    id_for_log(&sm.uuid),
+                    e
+                );
                 let reason = AbortReason::DidNotReceiveMakerPayment(e);
                 return self.abort_to_funding_refund_required(reason, sm).await;
             },
@@ -2054,7 +2070,10 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State
                     return Self::change_state(Aborted::new(reason), sm).await;
                 },
             }
-            info!("Swap {}: maker payment confirmed, proceeding to spend funding", sm.uuid);
+            info!(
+                "Swap {}: maker payment confirmed, proceeding to spend funding",
+                id_for_log(&sm.uuid)
+            );
         }
 
         // Step 4: Spend funding → create taker payment.
@@ -2072,7 +2091,7 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State
         let taker_payment_bytes: BytesJson = taker_payment_tx.tx_hex().into();
         info!(
             "Taker swap {}: taker payment sent: {:?}",
-            sm.uuid,
+            id_for_log(&sm.uuid),
             taker_payment_tx.tx_hash()
         );
 
@@ -2185,7 +2204,7 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for M
         let taker_payment_bytes: BytesJson = taker_payment_tx.tx_hex().into();
         info!(
             "Taker swap {}: taker payment sent (post-confirm): {:?}",
-            sm.uuid,
+            id_for_log(&sm.uuid),
             taker_payment_tx.tx_hash()
         );
 
@@ -2356,7 +2375,7 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for T
         match await_taker_payment_spend(sm, &taker_payment_tx, self.maker_coin_start_block).await {
             ReadEnd::Answer(spend_tx) => {
                 let spend_tx_bytes: BytesJson = spend_tx.tx_hex().into();
-                info!("Taker swap {}: taker payment spent by maker", sm.uuid);
+                info!("Taker swap {}: taker payment spent by maker", id_for_log(&sm.uuid));
                 Self::change_state(
                     TakerPaymentSpent::new(
                         self.maker_coin_start_block,
@@ -2371,7 +2390,11 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for T
                 .await
             },
             ReadEnd::Failed(e) => {
-                warn!("Swap {}: maker did not spend taker payment in time: {:?}", sm.uuid, e);
+                warn!(
+                    "Swap {}: maker did not spend taker payment in time: {:?}",
+                    id_for_log(&sm.uuid),
+                    e
+                );
                 let reason = AbortReason::MakerDidNotSpendInTime(format!("{:?}", e));
                 self.abort_to_payment_refund_required(reason, sm).await
             },
@@ -2395,7 +2418,7 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State
     async fn on_changed(self: Box<Self>, sm: &mut Self::StateMachine) -> StateResult<Self::StateMachine> {
         info!(
             "Taker swap {}: skipped generation of taker payment spend preimage (coin does not require it)",
-            sm.uuid
+            id_for_log(&sm.uuid)
         );
 
         let taker_payment_tx = match sm.taker_coin.parse_tx(&self.taker_payment) {
@@ -2412,7 +2435,7 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State
                 let spend_tx_bytes: BytesJson = spend_tx.tx_hex().into();
                 info!(
                     "Taker swap {}: taker payment spent by maker (preimage skipped)",
-                    sm.uuid
+                    id_for_log(&sm.uuid)
                 );
                 Self::change_state(
                     TakerPaymentSpent::new(
@@ -2428,7 +2451,11 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State
                 .await
             },
             ReadEnd::Failed(e) => {
-                warn!("Swap {}: maker did not spend taker payment in time: {:?}", sm.uuid, e);
+                warn!(
+                    "Swap {}: maker did not spend taker payment in time: {:?}",
+                    id_for_log(&sm.uuid),
+                    e
+                );
                 let reason = AbortReason::MakerDidNotSpendInTime(format!("{:?}", e));
                 self.abort_to_payment_refund_required(reason, sm).await
             },
@@ -2509,7 +2536,7 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for T
         let maker_payment_spend_bytes: BytesJson = maker_payment_spend_tx.tx_hex().into();
         info!(
             "Taker swap {}: maker payment spent: {:?}",
-            sm.uuid,
+            id_for_log(&sm.uuid),
             maker_payment_spend_tx.tx_hash()
         );
 
@@ -2568,7 +2595,7 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for M
                 return Self::change_state(Aborted::new(reason), sm).await;
             }
         }
-        info!("Taker swap {} completed successfully", sm.uuid);
+        info!("Taker swap {} completed successfully", id_for_log(&sm.uuid));
         Self::change_state(Completed::new(), sm).await
     }
 }
@@ -2771,7 +2798,7 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> TakerFundin
         match refunded {
             Ok(refund_tx) => FundingRefundAttempt::Refunded(refund_tx),
             Err(e) => {
-                error!("Swap {}: failed to refund taker funding: {:?}", sm.uuid, e);
+                error!("Swap {}: failed to refund taker funding: {:?}", id_for_log(&sm.uuid), e);
                 FundingRefundAttempt::RefundFailed(AbortReason::TakerFundingRefundFailed(format!("{:?}", e)))
             },
         }
@@ -3307,7 +3334,7 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> TakerPaymen
         match sm.taker_coin.refund_combined_taker_payment(refund_args).await {
             Ok(refund_tx) => TakerRefundAttempt::Refunded(refund_tx),
             Err(e) => {
-                error!("Swap {}: failed to refund taker payment: {:?}", sm.uuid, e);
+                error!("Swap {}: failed to refund taker payment: {:?}", id_for_log(&sm.uuid), e);
                 TakerRefundAttempt::RefundFailed(AbortReason::TakerPaymentRefundFailed(format!("{:?}", e)))
             },
         }
@@ -3320,28 +3347,36 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> TakerPaymen
 impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> LastState for TakerFundingRefunded<M, T> {
     type StateMachine = TakerSwapStateMachine<M, T>;
     async fn on_changed(self: Box<Self>, sm: &mut Self::StateMachine) -> () {
-        info!("Taker swap {} ended: funding refunded ({})", sm.uuid, self.reason);
+        info!(
+            "Taker swap {} ended: funding refunded ({})",
+            id_for_log(&sm.uuid),
+            self.reason
+        );
     }
 }
 #[async_trait::async_trait]
 impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> LastState for TakerPaymentRefunded<M, T> {
     type StateMachine = TakerSwapStateMachine<M, T>;
     async fn on_changed(self: Box<Self>, sm: &mut Self::StateMachine) -> () {
-        info!("Taker swap {} ended: taker payment refunded ({})", sm.uuid, self.reason);
+        info!(
+            "Taker swap {} ended: taker payment refunded ({})",
+            id_for_log(&sm.uuid),
+            self.reason
+        );
     }
 }
 #[async_trait::async_trait]
 impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> LastState for Completed<M, T> {
     type StateMachine = TakerSwapStateMachine<M, T>;
     async fn on_changed(self: Box<Self>, sm: &mut Self::StateMachine) -> () {
-        info!("Taker swap {} completed successfully", sm.uuid);
+        info!("Taker swap {} completed successfully", id_for_log(&sm.uuid));
     }
 }
 #[async_trait::async_trait]
 impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> LastState for Aborted<M, T> {
     type StateMachine = TakerSwapStateMachine<M, T>;
     async fn on_changed(self: Box<Self>, sm: &mut Self::StateMachine) -> () {
-        error!("Taker swap {} aborted: {}", sm.uuid, self.reason);
+        error!("Taker swap {} aborted: {}", id_for_log(&sm.uuid), self.reason);
     }
 }
 

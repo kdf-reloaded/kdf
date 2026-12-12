@@ -275,7 +275,8 @@ pub fn process_swap_v2_msg(ctx: MmArc, topic: &str, msg: &[u8]) -> Result<(), St
         if uuid_from_message != uuid {
             return Err(format!(
                 "uuid from message {} doesn't match uuid from topic {}",
-                uuid_from_message, uuid
+                id_for_log(&uuid_from_message),
+                id_for_log(&uuid)
             ));
         }
 

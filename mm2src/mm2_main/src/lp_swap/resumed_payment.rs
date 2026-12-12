@@ -20,7 +20,7 @@
 use coins::swap_evidence::{is_failed_send_nonce_unused, is_undetermined, undetermined_reason_kind};
 use coins::{FailedBroadcastKind, PaymentRebroadcast, TransactionEnum};
 use common::executor::Timer;
-use common::log::{debug, info, warn};
+use common::log::{debug, id_for_log, info, warn};
 use common::now_ms;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -128,7 +128,7 @@ fn failed_send_start_line(swap_uuid: &Uuid, role: &str, ticker: &str, wait: &Fai
     format!(
         "Swap {} ({} payment, {}): the payment send ended with an error after the transaction was signed; kind of \
          the send failure: {}; no new payment is signed, {}, and the chain is asked whether the payment exists",
-        swap_uuid,
+        id_for_log(swap_uuid),
         role,
         ticker,
         send_failure_phrase(wait.kind),
@@ -148,7 +148,12 @@ fn rebroadcast_started_line(
         "Swap {} ({} payment, {}): no node holds the transaction of the failed send; it was broadcast again to every \
          node of the coin, and it is broadcast again at each check while no node holds it (every {} s, later every \
          {} s), for at most {} s more",
-        swap_uuid, role, ticker, pacing.fast_interval_secs, pacing.slow_interval_secs, secs_left
+        id_for_log(swap_uuid),
+        role,
+        ticker,
+        pacing.fast_interval_secs,
+        pacing.slow_interval_secs,
+        secs_left
     )
 }
 
@@ -157,7 +162,9 @@ fn rebroadcast_bound_passed_line(swap_uuid: &Uuid, role: &str, ticker: &str) -> 
     format!(
         "Swap {} ({} payment, {}): no node holds the transaction of the failed send, and the bound for broadcasting \
          it again has passed; it is not broadcast any more",
-        swap_uuid, role, ticker
+        id_for_log(swap_uuid),
+        role,
+        ticker
     )
 }
 
@@ -166,7 +173,9 @@ fn rebroadcast_held_line(swap_uuid: &Uuid, role: &str, ticker: &str) -> String {
     format!(
         "Swap {} ({} payment, {}): a node took the transaction of the failed send at a re-broadcast; the payment \
          counts as sent",
-        swap_uuid, role, ticker
+        id_for_log(swap_uuid),
+        role,
+        ticker
     )
 }
 
@@ -395,7 +404,7 @@ where
         warn!(
             "Swap {} ({} payment, {}): whether the payment of the failed send exists stayed undetermined; no new \
              payment is signed, and the chain is asked every {} s; kind of the last error: {}",
-            swap_uuid,
+            id_for_log(swap_uuid),
             role,
             ticker,
             pacing.slow_interval_secs,

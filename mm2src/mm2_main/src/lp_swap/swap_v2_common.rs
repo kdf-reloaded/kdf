@@ -36,7 +36,7 @@ use coins::swap_evidence::{is_mined_and_failed, is_undetermined};
 use coins::{MakerCoinSwapOpsV2, MmCoin, MmCoinEnum, ParseCoinAssocTypes, TakerCoinSwapOpsV2};
 use common::executor::{spawn, Timer};
 use common::log::log_crate::Level;
-use common::log::{error, info, warn};
+use common::log::{error, id_for_log, info, warn};
 use derive_more::Display;
 use mm2_core::mm_ctx::MmArc;
 use mm2_err_handle::prelude::*;
@@ -1448,12 +1448,18 @@ pub(super) async fn swap_kickstart_coins<T: GetSwapCoins>(
             Ok(None) => {
                 info!(
                     "Can't kickstart the swap {} until the coin {} is activated",
-                    uuid, taker_coin_ticker,
+                    id_for_log(uuid),
+                    taker_coin_ticker,
                 );
                 Timer::sleep(5.).await;
             },
             Err(e) => {
-                error!("Error {} on {} find attempt for swap {}", e, taker_coin_ticker, uuid);
+                error!(
+                    "Error {} on {} find attempt for swap {}",
+                    e,
+                    taker_coin_ticker,
+                    id_for_log(uuid)
+                );
                 return None;
             },
         };
@@ -1466,12 +1472,18 @@ pub(super) async fn swap_kickstart_coins<T: GetSwapCoins>(
             Ok(None) => {
                 info!(
                     "Can't kickstart the swap {} until the coin {} is activated",
-                    uuid, maker_coin_ticker,
+                    id_for_log(uuid),
+                    maker_coin_ticker,
                 );
                 Timer::sleep(5.).await;
             },
             Err(e) => {
-                error!("Error {} on {} find attempt for swap {}", e, maker_coin_ticker, uuid);
+                error!(
+                    "Error {} on {} find attempt for swap {}",
+                    e,
+                    maker_coin_ticker,
+                    id_for_log(uuid)
+                );
                 return None;
             },
         };
@@ -1603,7 +1615,9 @@ fn intercept_nft_v2_maker_restart(
     };
     warn!(
         "NFT V2 {} swap {} restart is parked/refused before generic V2 restoration: {:?}",
-        role, uuid, decision
+        role,
+        id_for_log(&uuid),
+        decision
     );
     true
 }
@@ -1642,7 +1656,9 @@ pub(super) async fn swap_kickstart_handler_for_maker(
             _ => {
                 warn!(
                     "V2 kickstart for maker swap {} not supported for this coin pair ({}/{})",
-                    uuid, swap_repr.maker_coin, swap_repr.taker_coin,
+                    id_for_log(&uuid),
+                    swap_repr.maker_coin,
+                    swap_repr.taker_coin,
                 );
             },
         }
@@ -1683,7 +1699,9 @@ pub(super) async fn swap_kickstart_handler_for_taker(
             _ => {
                 warn!(
                     "V2 kickstart for taker swap {} not supported for this coin pair ({}/{})",
-                    uuid, swap_repr.maker_coin, swap_repr.taker_coin,
+                    id_for_log(&uuid),
+                    swap_repr.maker_coin,
+                    swap_repr.taker_coin,
                 );
             },
         }

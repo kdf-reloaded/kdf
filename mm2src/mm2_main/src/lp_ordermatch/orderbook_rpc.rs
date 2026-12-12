@@ -3,7 +3,7 @@ use super::{is_my_order, mm2_internal_pubkey_hex, orderbook_address, subscribe_t
             RpcOrderbookEntry};
 use crate::mm2::lp_ordermatch::{addr_format_from_protocol_info, RpcOrderbookEntryV2};
 use coins::{coin_conf, is_wallet_only_conf};
-use common::log::warn;
+use common::log::{id_for_log, warn};
 use common::mm_number::{BigRational, MmNumberMultiRepr};
 use common::{mm_number::MmNumber, now_ms, HttpStatusCode};
 use derive_more::Display;
@@ -159,7 +159,7 @@ pub async fn orderbook_rpc(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>, S
                 let address = match orderbook_address(&ctx, &req.base, &base_coin_conf, &ask.pubkey, address_format) {
                     Ok(a) => a.into_legacy_string(),
                     Err(e) => {
-                        warn!("Error {} on getting address for order {}", e, ask.uuid);
+                        warn!("Error {} on getting address for order {}", e, id_for_log(&ask.uuid));
                         continue;
                     },
                 };
@@ -190,7 +190,7 @@ pub async fn orderbook_rpc(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>, S
                 let address = match orderbook_address(&ctx, &req.rel, &rel_coin_conf, &bid.pubkey, address_format) {
                     Ok(a) => a.into_legacy_string(),
                     Err(e) => {
-                        warn!("Error {} on getting address for order {}", e, bid.uuid);
+                        warn!("Error {} on getting address for order {}", e, id_for_log(&bid.uuid));
                         continue;
                     },
                 };
@@ -326,7 +326,7 @@ pub async fn orderbook_rpc_v2(
                 let ask = match orderbook.order_set.get(uuid) {
                     Some(a) => a,
                     None => {
-                        warn!("unordered contains {:?} uuid that is not in order_set", uuid);
+                        warn!("unordered contains {} uuid that is not in order_set", id_for_log(uuid));
                         continue;
                     },
                 };
@@ -339,7 +339,7 @@ pub async fn orderbook_rpc_v2(
                 let address = match orderbook_address(&ctx, &req.base, &base_coin_conf, &ask.pubkey, address_format) {
                     Ok(a) => a,
                     Err(e) => {
-                        warn!("Error {} on getting address for order {}", e, ask.uuid);
+                        warn!("Error {} on getting address for order {}", e, id_for_log(&ask.uuid));
                         continue;
                     },
                 };
@@ -360,7 +360,7 @@ pub async fn orderbook_rpc_v2(
                 let bid = match orderbook.order_set.get(uuid) {
                     Some(b) => b,
                     None => {
-                        warn!("unordered contains {:?} uuid that is not in order_set", uuid);
+                        warn!("unordered contains {} uuid that is not in order_set", id_for_log(uuid));
                         continue;
                     },
                 };
@@ -373,7 +373,7 @@ pub async fn orderbook_rpc_v2(
                 let address = match orderbook_address(&ctx, &req.rel, &rel_coin_conf, &bid.pubkey, address_format) {
                     Ok(a) => a,
                     Err(e) => {
-                        warn!("Error {} on getting address for order {}", e, bid.uuid);
+                        warn!("Error {} on getting address for order {}", e, id_for_log(&bid.uuid));
                         continue;
                     },
                 };
