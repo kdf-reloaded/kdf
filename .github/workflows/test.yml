@@ -268,6 +268,26 @@ jobs:
           # point of those child processes and does nothing when run as a test.
           - name: node-tests
             cmd: "cargo test -p mm2_main --lib --features regtest-netid -- mm2::mm2_tests::"
+          # The catch-all of `mm2_main`: every lib test that the cells `ordermatch`, `maker-outbox` and
+          # `node-tests` do not select by name. Those cells pick their tests with name filters, so a test in
+          # any other module ran in no job (744 of 1,724 tests on 2026-12-12). Each `--skip` below is one
+          # filter of those three cells; keep the two lists the same. A filter missing here only runs some
+          # tests twice; a `--skip` whose cell is gone leaves tests out of every job. A new test module
+          # needs no change here: it runs in this cell. Tests that need a public server stay ignored, as in
+          # every cell without `live-network-tests` (docs/UNIT_TESTS.md).
+          - name: mm2_main-other
+            cmd: "cargo test -p mm2_main --lib -- --skip ordermatch_tests --skip maker_outbox:: --skip t_mp8_harness --skip lp_swap::maker_swap:: --skip lp_clock_check:: --skip rpc::server_tests:: --skip lp_swap::taker_swap:: --skip mm2::mm2_tests::"
+          # All lib tests of the peer-to-peer crate; `application` enables its request tests. Before, only
+          # the `t4a_` tests ran (the `peer-decoding` cell).
+          - name: p2p
+            cmd: "cargo test -p mm2_p2p --features application --lib"
+          # The catch-all of the workspace: the lib and integration tests of every crate except the ones
+          # named. `coins`, `coins_activation`, `mm2_main` and `mm2_p2p` have cells of their own above;
+          # `mm2_bin_lib` is the binary and library wrapper, whose test build links the whole node;
+          # `lightning`, `lightning-invoice`, `lightning-net-tokio` and `testcontainers` are vendored
+          # third-party crates. A new workspace crate needs no change here: its tests run in this cell.
+          - name: other-crates
+            cmd: "cargo test --workspace --lib --tests --exclude coins --exclude coins_activation --exclude mm2_main --exclude mm2_p2p --exclude mm2_bin_lib --exclude lightning --exclude lightning-invoice --exclude lightning-net-tokio --exclude testcontainers"
 
     steps:
       - uses: actions/checkout@v7
@@ -371,6 +391,12 @@ jobs:
       - name: cargo check --tests -p mm2_main (wasm32)
         shell: bash
         run: cargo check --tests --target wasm32-unknown-unknown -p mm2_main
+
+      # The crate's one browser-only test module (`peers_exchange::browser_tests`) is compiled only here; no job
+      # runs it in a browser yet.
+      - name: cargo check --tests -p mm2_p2p (wasm32)
+        shell: bash
+        run: cargo check --tests --target wasm32-unknown-unknown -p mm2_p2p
 
   # Windows-only code in mm2_io: `write_json` and `write_json_durable` retry the final rename when Windows refuses it
   # (PermissionDenied, sharing violation, lock violation) because a virus scanner or indexer holds the file. That
