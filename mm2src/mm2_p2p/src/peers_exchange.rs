@@ -205,6 +205,15 @@ pub(crate) fn strip_p2p_suffix(address: &Multiaddr) -> Multiaddr {
     stripped
 }
 
+/// `address` without its trailing `/p2p/<peer id>` component when that component names `peer` (CRD ch.28 R8c). A
+/// trailing component naming another peer is kept.
+fn strip_own_p2p_suffix(mut address: Multiaddr, peer: &PeerId) -> Multiaddr {
+    if matches!(address.iter().last(), Some(Protocol::P2p(id)) if id == *peer) {
+        address.pop();
+    }
+    address
+}
+
 #[derive(Debug, Clone, Eq, Hash, PartialEq)]
 pub struct PeerIdSerde(PeerId);
 
@@ -610,10 +619,16 @@ impl PeersExchange {
         if !self.known_peers.contains(entry_peer) {
             self.known_peers.push(*entry_peer);
         }
-        let already_known = self.request_response.addresses_of_peer(entry_peer);
+        let mut already_known = self.request_response.addresses_of_peer(entry_peer);
         for address in addresses {
-            if !already_known.contains(&address) {
-                self.request_response.add_address(entry_peer, address);
+            let address = strip_own_p2p_suffix(address, entry_peer);
+            // An address held in either form (with or without the entry's own `/p2p/<peer id>`) is held once.
+            let held = already_known
+                .iter()
+                .any(|stored| *stored == address || strip_own_p2p_suffix(stored.clone(), entry_peer) == address);
+            if !held {
+                self.request_response.add_address(entry_peer, address.clone());
+                already_known.push(address);
             }
         }
     }
@@ -1448,8 +1463,8 @@ mod tests {
         assert!(behaviour.skipped_addresses.counts.is_empty());
     }
 
-    /// CRD ch.28 T6a (2026-11-02 bullets): an accepted address with a trailing `/p2p/<peer id>` is accepted, with
-    /// the trailing component kept, and counts as nothing skipped.
+    /// CRD ch.28 T6a (2026-11-02 bullets): an accepted address with a trailing `/p2p/<peer id>` is accepted, stored
+    /// without the component when it names the entry's own peer, and counts as nothing skipped.
     #[test]
     fn test_accepted_address_with_trailing_p2p_component() {
         let mut behaviour = distributed_behaviour();
@@ -1458,7 +1473,9 @@ mod tests {
 
         behaviour.add_peer_addresses_to_known_peers(&entry, HashSet::from_iter(vec![with_p2p.clone()]));
         assert!(behaviour.is_known_peer(&entry));
-        assert_eq!(behaviour.request_response.addresses_of_peer(&entry), vec![with_p2p]);
+        assert_eq!(behaviour.request_response.addresses_of_peer(&entry), vec![
+            super::strip_p2p_suffix(&with_p2p)
+        ]);
         assert!(behaviour.skipped_addresses.counts.is_empty());
     }
 
@@ -1604,6 +1621,51 @@ mod tests {
         assert_eq!(behaviour.request_response.addresses_of_peer(&reserved), vec![
             reserved_address
         ]);
+    }
+
+    /// CRD ch.28 R8c: an address whose last component names the entry's own peer is stored without it, once, whichever
+    /// form arrives first; a trailing `/p2p` naming another peer is kept as received.
+    #[test]
+    fn test_address_is_stored_once_without_the_entry_peer_suffix() {
+        let mut behaviour = distributed_behaviour();
+        let sender = PeerId::random();
+        let a = PeerId::random();
+        let other = PeerId::random();
+        let bare: Multiaddr = "/ip4/216.58.210.142/tcp/3000".parse().unwrap();
+        let with_a: Multiaddr = format!("{}/p2p/{}", bare, a).parse().unwrap();
+        let with_other: Multiaddr = format!("{}/p2p/{}", bare, other).parse().unwrap();
+
+        // Both forms in one answer: one stored address.
+        let response = HashMap::from_iter(vec![(
+            PeerIdSerde(a),
+            HashSet::from_iter(vec![bare.clone(), with_a.clone()]),
+        )]);
+        assert!(behaviour.process_known_peers_response(&sender, response));
+        assert_eq!(behaviour.request_response.addresses_of_peer(&a), vec![bare.clone()]);
+
+        // A later answer with the other form adds nothing, and neither does an announcement.
+        let response = HashMap::from_iter(vec![(PeerIdSerde(a), HashSet::from_iter(vec![with_a.clone()]))]);
+        assert!(behaviour.process_known_peers_response(&sender, response));
+        behaviour.add_peer_addresses_to_known_peers(&a, HashSet::from_iter(vec![with_a.clone()]));
+        assert_eq!(behaviour.request_response.addresses_of_peer(&a), vec![bare.clone()]);
+
+        // The suffix form arriving first is stored without the suffix; the bare form then adds nothing.
+        let b = PeerId::random();
+        let with_b: Multiaddr = format!("{}/p2p/{}", bare, b).parse().unwrap();
+        behaviour.add_peer_addresses_to_known_peers(&b, HashSet::from_iter(vec![with_b]));
+        behaviour.add_peer_addresses_to_known_peers(&b, HashSet::from_iter(vec![bare.clone()]));
+        assert_eq!(behaviour.request_response.addresses_of_peer(&b), vec![bare.clone()]);
+
+        // A trailing /p2p naming another peer is kept as received.
+        behaviour.add_peer_addresses_to_known_peers(&a, HashSet::from_iter(vec![with_other.clone()]));
+        let stored = behaviour.request_response.addresses_of_peer(&a);
+        assert_eq!(stored.len(), 2);
+        assert!(stored.contains(&bare) && stored.contains(&with_other));
+
+        // The answer this node gives carries the stored form.
+        let answer = behaviour.get_random_known_peers(10);
+        assert_eq!(answer.get(&b.into()), Some(&HashSet::from_iter(vec![bare.clone()])));
+        assert!(!answer.get(&a.into()).unwrap().contains(&with_a));
     }
 
     #[test]
