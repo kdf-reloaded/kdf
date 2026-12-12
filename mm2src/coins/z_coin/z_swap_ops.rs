@@ -436,7 +436,7 @@ impl SwapOps for ZCoin {
     }
 
     fn retriable_refund_rejection(&self, rejection: &str) -> Option<String> {
-        z_refund_gate::non_final_rejection(rejection)
+        utxo_common::non_final_rejection(rejection)
     }
 
     fn refund_gate_closed_note(
