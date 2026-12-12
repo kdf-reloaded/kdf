@@ -5,6 +5,7 @@ use super::*;
 // LP-17: bring alloy `Provider` trait into scope so `RootProvider`'s
 // inherent + trait methods (`client()`, `get_block_number()`, etc.) are
 // callable from the helpers below.
+use crate::eth::alloy_compat::transport::NotedFailure;
 use crate::eth::eth_logs_window::REORG_MARGIN_BLOCKS;
 use crate::hd_wallet::{HDAccountOps, HDWalletCoinOps, HDWalletOps};
 use crate::node_url::{host_only, scrub_node_url};
@@ -1441,6 +1442,7 @@ fn estimation_tx_err(e: MmError<Web3RpcError>) -> TransactionErr {
         Web3RpcError::FeeCapBelowBaseFee(rejection) => TransactionErr::FeeCapBelowBaseFee {
             rejection: rejection.clone(),
             tx: None,
+            broadcast: None,
         },
         _ => TransactionErr::Plain(ERRL!("{:?}", e)),
     }
@@ -1601,21 +1603,24 @@ pub(crate) async fn sign_and_send_transaction_priced_impl(
     // CRD ch.35 R35.1.12 step 2: the transaction goes to the nodes that reported the highest pending nonce,
     // concurrently, instead of through the failover path. Wire-level method (`eth_sendRawTransaction`) and the
     // broadcast bytes are unchanged.
-    let broadcast = broadcast_signed_tx(&pending.nodes, &bytes).await;
-    // CRD ch.56 R5 / D5(b): a rejection for a fee cap below the base fee is returned typed, with the signed
-    // transaction kept as for any failed broadcast; it is neither retried nor signed again.
-    if let Some(rejection) = broadcast
-        .as_ref()
-        .err()
-        .and_then(|e| classify_fee_cap_below_base_fee(e))
-    {
-        discard_cached_gas_price(&coin.ctx, &coin.gas_price_chain());
-        return Err(TransactionErr::FeeCapBelowBaseFee {
-            rejection,
-            tx: Some(TransactionEnum::from(signed)),
+    if let Err(failed) = broadcast_signed_tx(&pending.nodes, &bytes).await {
+        // CRD ch.56 R5 / D5(b): a rejection for a fee cap below the base fee is returned typed, with the signed
+        // transaction kept as for any failed broadcast; it is neither retried nor signed again.
+        if let Some(rejection) = classify_fee_cap_below_base_fee(&failed.text) {
+            discard_cached_gas_price(&coin.ctx, &coin.gas_price_chain());
+            return Err(TransactionErr::FeeCapBelowBaseFee {
+                rejection,
+                tx: Some(TransactionEnum::from(signed)),
+                broadcast: Some(failed.kind),
+            });
+        }
+        // The signed transaction is kept, and the error says how the asked nodes answered.
+        return Err(TransactionErr::BroadcastFailed {
+            tx: TransactionEnum::from(signed),
+            text: format!("{}:{}] {:?}", file!(), line!(), ERRL!("{}", failed.text)),
+            kind: failed.kind,
         });
     }
-    try_tx_s!(broadcast.map_err(|e| ERRL!("{}", e)), signed);
     if let Some((coins_ctx, chain)) = &stale_guard {
         coins_ctx.evm_accepted_nonces.record(chain, addr, nonce);
     }
@@ -4356,39 +4361,313 @@ pub fn get_addr_nonce(addr: Address, web3s: Vec<Web3Instance>) -> Box<dyn Future
 /// out: one node, one bound": the transaction goes to the first node of that set only.
 const BROADCAST_TO_EVERY_HIGHEST_NONCE_NODE: bool = true;
 
+/// The phrases by which the message of a node's JSON-RPC error to `eth_sendRawTransaction` says that the node
+/// already has the transaction, in lower case: the texts of the common clients, matched by containment in the
+/// lower-cased message.
+pub(crate) const NODE_ALREADY_HAS_TX_PHRASES: [&str; 5] = [
+    "already known",
+    "alreadyknown",
+    "known transaction",
+    "already imported",
+    "already exists",
+];
+
+/// Whether `message`, the message of a node's JSON-RPC error to `eth_sendRawTransaction`, says that the node
+/// already has the transaction: it contains one of [`NODE_ALREADY_HAS_TX_PHRASES`], whatever its letter case. A
+/// message that speaks of an "unknown transaction" is not matched by "known transaction". What any other error
+/// says is decided by [`broadcast_error_answer`].
+pub(crate) fn node_already_has_tx(message: &str) -> bool {
+    let message = message.to_lowercase().replace("unknown transaction", "");
+    NODE_ALREADY_HAS_TX_PHRASES
+        .iter()
+        .any(|phrase| message.contains(phrase))
+}
+
+/// The codes of a node's JSON-RPC error to `eth_sendRawTransaction` that say nothing about the transaction,
+/// whatever the message of the error:
+///
+/// - `-32603`: internal error (JSON-RPC 2.0);
+/// - `-32005`: limit exceeded (EIP-1474);
+/// - `429`: too many requests, the HTTP status as the code of the error.
+///
+/// A client may use `-32005` for a refusal of the transaction itself. Such an answer still counts as saying
+/// nothing about the transaction: the transaction is then broadcast again within the bound.
+pub(crate) const NO_ANSWER_ABOUT_TX_CODES: [i64; 3] = [-32603, -32005, 429];
+
+/// The phrases by which the message of a node's JSON-RPC error to `eth_sendRawTransaction` says that the node
+/// limits the requests it serves, in lower case, matched by containment in the lower-cased message. Such an error
+/// says nothing about the transaction, whatever its code.
+pub(crate) const NO_ANSWER_ABOUT_TX_PHRASES: [&str; 6] = [
+    "rate limit",
+    "rate-limit",
+    "ratelimit",
+    "too many requests",
+    "throttl",
+    "quota",
+];
+
+/// What a node's JSON-RPC error to `eth_sendRawTransaction` says about the transaction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BroadcastErrorAnswer {
+    /// The node already has the transaction.
+    AlreadyHasTx,
+    /// The error says nothing about the transaction: the node did not answer whether it takes it.
+    NoAnswerAboutTx,
+    /// The node refused the transaction.
+    Refusal,
+}
+
+/// What the JSON-RPC error with the code `code` and the message `message`, which a node answered to
+/// `eth_sendRawTransaction`, says about the transaction. The checks, in this order:
+///
+/// 1. the node already has the transaction ([`node_already_has_tx`]);
+/// 2. the error says nothing about the transaction: its code is one of [`NO_ANSWER_ABOUT_TX_CODES`], or its
+///    message contains one of [`NO_ANSWER_ABOUT_TX_PHRASES`], whatever its letter case;
+/// 3. every other error is a refusal of the transaction.
+pub(crate) fn broadcast_error_answer(code: i64, message: &str) -> BroadcastErrorAnswer {
+    if node_already_has_tx(message) {
+        return BroadcastErrorAnswer::AlreadyHasTx;
+    }
+    let message = message.to_lowercase();
+    let no_answer = NO_ANSWER_ABOUT_TX_CODES.contains(&code)
+        || NO_ANSWER_ABOUT_TX_PHRASES.iter().any(|phrase| message.contains(phrase));
+    if no_answer {
+        BroadcastErrorAnswer::NoAnswerAboutTx
+    } else {
+        BroadcastErrorAnswer::Refusal
+    }
+}
+
+/// The text of the log line of a node that failed the broadcast of the transaction `hash` with `failure` (CRD
+/// ch.35 R35.1.12 step 2). `node_line(before, after)` builds the node's R35.1.16 line around the two texts, or
+/// gives `None` when the node cannot be named. `another_took_it` says that the broadcast ended because another
+/// node accepted the transaction or answered that it already has it.
+pub(crate) fn broadcast_failure_log(
+    hash: H256,
+    failure: &NotedFailure,
+    another_took_it: bool,
+    node_line: impl Fn(&str, &str) -> Option<String>,
+) -> String {
+    let before = format!("Broadcast of transaction {hash:#x} failed ({failure}) on node ");
+    let after = if another_took_it {
+        "; another node took the transaction"
+    } else {
+        ""
+    };
+    node_line(&before, after).unwrap_or_else(|| format!("Broadcast of transaction {hash:#x} failed ({failure}){after}"))
+}
+
+/// How the asked nodes answered a broadcast that none of them accepted, from the failure of each. A node whose
+/// JSON-RPC error says nothing about the transaction ([`BroadcastErrorAnswer::NoAnswerAboutTx`]) counts as a node
+/// that did not answer, as a node whose failure is not a JSON-RPC error does.
+pub(crate) fn failed_broadcast_kind<'a>(
+    failures: impl Iterator<Item = &'a NotedFailure>,
+) -> crate::FailedBroadcastKind {
+    use crate::FailedBroadcastKind;
+
+    let (mut asked, mut refused, mut already_has_it) = (0usize, 0usize, false);
+    for failure in failures {
+        asked += 1;
+        if let NotedFailure::JsonRpc { code, message } = failure {
+            match broadcast_error_answer(*code, message) {
+                BroadcastErrorAnswer::AlreadyHasTx => already_has_it = true,
+                BroadcastErrorAnswer::Refusal => refused += 1,
+                BroadcastErrorAnswer::NoAnswerAboutTx => {},
+            }
+        }
+    }
+    if already_has_it {
+        FailedBroadcastKind::NodeAlreadyHasIt
+    } else if asked > 0 && refused == asked {
+        FailedBroadcastKind::EveryNodeRefused
+    } else {
+        // A node gave no answer about the transaction, or no node was asked.
+        FailedBroadcastKind::NotEveryNodeAnswered
+    }
+}
+
+/// A broadcast of a signed transaction that no asked node accepted (CRD ch.35 R35.1.12 step 2).
+#[derive(Debug)]
+pub(crate) struct FailedBroadcast {
+    /// The text of the failure that ended last, as the node's provider gave it.
+    pub(crate) text: String,
+    /// How the asked nodes answered.
+    pub(crate) kind: crate::FailedBroadcastKind,
+}
+
+/// What ended a broadcast before every node had answered.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TakenBy {
+    /// A node accepted the transaction.
+    Acceptance,
+    /// A node answered that it already has the transaction.
+    AlreadyHeld,
+}
+
+/// What one broadcast of a signed transaction saw before it ended.
+struct BroadcastRound {
+    /// `None` when every node failed.
+    taken: Option<TakenBy>,
+    /// Every failure that ended before the broadcast did, in the order they ended: the index of the node, the text
+    /// of its provider's error, and the failure.
+    failures: Vec<(usize, String, NotedFailure)>,
+}
+
+/// Sends `raw` to one node through its own single-node provider `provider`. The failure is the text of the
+/// provider's error and the node's failure as the transport noted it.
+async fn send_raw_to_node(
+    provider: super::alloy_compat::KdfProvider,
+    raw: Vec<u8>,
+) -> Result<(), (String, NotedFailure)> {
+    use crate::eth::alloy_compat::provider::provider_with_failures_noted;
+
+    // The line of a failure is written by the broadcast, with the transaction hash, so the transport notes the
+    // failure instead of warning about it.
+    let noting = provider_with_failures_noted(&provider);
+    let sender = noting.as_ref().map_or(&provider, |(noting, _)| noting);
+    // The returned `PendingTransactionBuilder` is discarded: broadcast acceptance is all that is confirmed here;
+    // inclusion is awaited by the nonce-increase wait of the caller.
+    let Err(e) = sender.send_raw_transaction(&raw).await.map(|_pending| ()) else {
+        return Ok(());
+    };
+    let noted = noting
+        .as_ref()
+        .and_then(|(_, notes)| notes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pop());
+    let failure = noted.unwrap_or_else(|| match &e {
+        alloy::transports::TransportError::ErrorResp(payload) => NotedFailure::JsonRpc {
+            code: payload.code,
+            message: payload.message.to_string(),
+        },
+        other => NotedFailure::Other(other.to_string()),
+    });
+    Err((e.to_string(), failure))
+}
+
+/// Sends `raw` to every node of `nodes` concurrently, each through its own single-node provider, so the request
+/// has its own per-request bound and neither the cutoff nor the rotation of the failover path applies. The round
+/// ends with the first acceptance, or, when `already_held_ends`, with the first answer that the node already has
+/// the transaction; a failure that would end later is not waited for. Without such an answer it ends when every
+/// node has failed.
+async fn broadcast_round(nodes: &[Web3Instance], raw: &[u8], already_held_ends: bool) -> BroadcastRound {
+    use crate::eth::alloy_compat::assert_send_future;
+    use futures::stream::{FuturesUnordered, StreamExt};
+
+    let mut sends: FuturesUnordered<_> = nodes
+        .iter()
+        .enumerate()
+        .map(|(index, node)| {
+            let (provider, raw) = (node.web3.clone(), raw.to_vec());
+            assert_send_future(async move { (index, send_raw_to_node(provider, raw).await) })
+        })
+        .collect();
+    let mut round = BroadcastRound {
+        taken: None,
+        failures: Vec::new(),
+    };
+    while let Some((index, answer)) = sends.next().await {
+        match answer {
+            Ok(()) => {
+                round.taken = Some(TakenBy::Acceptance);
+                break;
+            },
+            Err((_, NotedFailure::JsonRpc { ref message, .. }))
+                if already_held_ends && node_already_has_tx(message) =>
+            {
+                round.taken = Some(TakenBy::AlreadyHeld);
+                break;
+            },
+            Err((text, failure)) => round.failures.push((index, text, failure)),
+        }
+    }
+    round
+}
+
+/// Writes the line of every failure `round` saw (CRD ch.35 R35.1.12 step 2, R35.1.16): at WARN, or at DEBUG when
+/// `quiet`. When another node took the transaction, the line of a node that answered that it already has the
+/// transaction ([`node_already_has_tx`]) is written at DEBUG: that node has the transaction from a sibling.
+fn log_broadcast_failures(nodes: &[Web3Instance], raw: &[u8], round: &BroadcastRound, quiet: bool) {
+    let hash = H256::from_slice(Keccak256::digest(raw).as_slice());
+    for (index, _, failure) in &round.failures {
+        let text = broadcast_failure_log(hash, failure, round.taken.is_some(), |before, after| {
+            crate::eth::alloy_compat::provider::direct_node_line(&nodes[*index].web3, before, after)
+        });
+        let has_it_from_a_sibling = round.taken.is_some()
+            && matches!(failure, NotedFailure::JsonRpc { message, .. } if node_already_has_tx(message));
+        if quiet || has_it_from_a_sibling {
+            common::log::debug!("{text}");
+        } else {
+            common::log::warn!("{text}");
+        }
+    }
+}
+
 /// Broadcasts the signed transaction `raw` to `nodes` (CRD ch.35 R35.1.12 step 2), concurrently. Each node is
 /// asked through its own single-node provider, so the request has its own per-request bound and neither the
 /// cutoff nor the rotation of the failover path applies. The broadcast succeeds as soon as one node accepts and
-/// fails only when all of them fail, with the last failure's text. A node that answers "already known" or
-/// "nonce too low" because a sibling took the transaction first does not fail the broadcast.
-pub(crate) async fn broadcast_signed_tx(nodes: &[Web3Instance], raw: &[u8]) -> Result<(), String> {
-    use crate::eth::alloy_compat::assert_send_future;
-
+/// fails only when all of them fail, with the last failure's text and the kind of the nodes' answers. A node that
+/// answers "already known" or "nonce too low" because a sibling took the transaction first does not fail the
+/// broadcast.
+///
+/// Every failure the broadcast saw before it ended is logged, one line per node, with the transaction hash
+/// ([`broadcast_failure_log`]): at WARN, except that the line of a node that answered that it already has the
+/// transaction is written at DEBUG when another node took the transaction.
+pub(crate) async fn broadcast_signed_tx(nodes: &[Web3Instance], raw: &[u8]) -> Result<(), FailedBroadcast> {
     let nodes = if BROADCAST_TO_EVERY_HIGHEST_NONCE_NODE {
         nodes
     } else {
         &nodes[..nodes.len().min(1)]
     };
-    if nodes.is_empty() {
-        return ERR!("No node to broadcast the transaction to");
+    let mut round = broadcast_round(nodes, raw, false).await;
+    log_broadcast_failures(nodes, raw, &round, false);
+    if round.taken.is_some() {
+        return Ok(());
     }
-    let sends = nodes.iter().map(|node| {
-        let provider = node.web3.clone();
-        let raw = raw.to_vec();
-        // `select_ok` needs `Unpin` futures.
-        Box::pin(assert_send_future(async move {
-            // The returned `PendingTransactionBuilder` is discarded: broadcast acceptance is all that is
-            // confirmed here; inclusion is awaited by the nonce-increase wait of the caller.
-            provider
-                .send_raw_transaction(&raw)
-                .await
-                .map(|_pending| ())
-                .map_err(|e| e.to_string())
-        }))
-    });
-    futures::future::select_ok(sends)
-        .await
-        .map(|(accepted, _rest)| accepted)
+    let kind = failed_broadcast_kind(round.failures.iter().map(|(_, _, failure)| failure));
+    let text = match round.failures.pop() {
+        Some((_, text, _)) => text,
+        None => ERRL!("No node to broadcast the transaction to"),
+    };
+    Err(FailedBroadcast { text, kind })
+}
+
+/// Broadcasts the signed transaction `raw` once more, to every node of `nodes`, as [`broadcast_signed_tx`] sends
+/// it: concurrently, each node through its own single-node provider. The answer is
+/// [`crate::PaymentRebroadcast::Held`] as soon as one node accepts the transaction or answers that it already has
+/// it ([`node_already_has_tx`]), [`crate::PaymentRebroadcast::Refused`] when every node answered a JSON-RPC error
+/// that refuses the transaction ([`BroadcastErrorAnswer::Refusal`]), and [`crate::PaymentRebroadcast::Open`]
+/// otherwise. The per-node lines are written at DEBUG.
+pub(crate) async fn rebroadcast_signed_tx(nodes: &[Web3Instance], raw: &[u8]) -> crate::PaymentRebroadcast {
+    use crate::{FailedBroadcastKind, PaymentRebroadcast};
+
+    let round = broadcast_round(nodes, raw, true).await;
+    log_broadcast_failures(nodes, raw, &round, true);
+    if round.taken.is_some() {
+        return PaymentRebroadcast::Held;
+    }
+    match failed_broadcast_kind(round.failures.iter().map(|(_, _, failure)| failure)) {
+        FailedBroadcastKind::EveryNodeRefused => PaymentRebroadcast::Refused,
+        FailedBroadcastKind::NotEveryNodeAnswered | FailedBroadcastKind::NodeAlreadyHasIt => PaymentRebroadcast::Open,
+    }
+}
+
+impl EthCoin {
+    /// Broadcasts `kept`, a payment transaction whose send ended with an error, once more to every node of the
+    /// coin ([`rebroadcast_signed_tx`]): the same signed bytes, nothing is signed. When a node holds the
+    /// transaction, its nonce is recorded as the nonce of an accepted broadcast, as
+    /// [`sign_and_send_transaction_priced_impl`] records it (CRD ch.35 R35.1.12A item 1).
+    pub(crate) async fn rebroadcast_kept_payment(&self, kept: &SignedEthTx) -> crate::PaymentRebroadcast {
+        let raw = rlp::encode(kept).to_vec();
+        let answer = rebroadcast_signed_tx(&self.web3_instances, &raw).await;
+        if answer == crate::PaymentRebroadcast::Held && self.guards_stale_nonce() {
+            let coins_ctx = MmArc::from_weak(&self.ctx).and_then(|ctx| CoinsContext::from_ctx(&ctx).ok());
+            if let Some(coins_ctx) = coins_ctx {
+                coins_ctx
+                    .evm_accepted_nonces
+                    .record(&self.nonce_chain(), self.my_address, kept.nonce);
+            }
+        }
+        answer
+    }
 }
 
 /// Proportional increase: `num + (num / 100) * percent`, integer division applied first.

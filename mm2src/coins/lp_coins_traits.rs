@@ -236,6 +236,24 @@ pub trait SwapOps {
         None
     }
 
+    /// Broadcasts once more the signed payment transaction `kept_tx` whose send ended with an error
+    /// ([`TransactionErr::get_tx`]): the same bytes, to every node of the coin. Nothing is signed. The swap machine
+    /// calls it while it waits after such a send and the read of
+    /// [`SwapOps::check_if_my_payment_sent_after_failed_send`] answers that no node returns the transaction and
+    /// its nonce is unused ([`crate::swap_evidence::is_failed_send_nonce_unused`]).
+    ///
+    /// `None` says that this coin has no such op for `kept_tx`, which is the default. A coin has it only for a
+    /// transaction for which it has the read of [`SwapOps::check_if_my_payment_sent_after_failed_send`].
+    async fn rebroadcast_payment_after_failed_send(
+        &self,
+        _kept_tx: &TransactionEnum,
+        _time_lock: u32,
+        _secret_hash: &[u8],
+        _swap_contract_address: &Option<BytesJson>,
+    ) -> Option<PaymentRebroadcast> {
+        None
+    }
+
     async fn search_for_swap_tx_spend_my(
         &self,
         time_lock: u32,

@@ -34,7 +34,7 @@ use alloy::network::Ethereum;
 use alloy::providers::{Provider, RootProvider};
 use alloy::rpc::client::RpcClient;
 
-use crate::eth::alloy_compat::transport::AlloyTransport;
+use crate::eth::alloy_compat::transport::{AlloyTransport, FailureNotes};
 use crate::node_url::ListedNode;
 use crate::RpcTransportEventHandlerShared;
 
@@ -87,6 +87,18 @@ pub(crate) fn provider_with_cutoff(provider: &KdfProvider, cutoff_s: f64) -> Opt
         .as_any()
         .downcast_ref::<AlloyTransport>()?;
     Some(provider_from_transport(transport.with_cutoff(cutoff_s)))
+}
+
+/// A provider over the same nodes as `provider` whose node failures are noted for the caller, with the notes (see
+/// [`AlloyTransport::with_failures_noted`]). `None` when the provider is not backed by an [`AlloyTransport`].
+pub(crate) fn provider_with_failures_noted(provider: &KdfProvider) -> Option<(KdfProvider, FailureNotes)> {
+    let transport = provider
+        .client()
+        .transport()
+        .as_any()
+        .downcast_ref::<AlloyTransport>()?;
+    let (transport, notes) = transport.with_failures_noted();
+    Some((provider_from_transport(transport), notes))
 }
 
 /// A log line that names the node of a provider that talks to one node on its own, in the form of CRD ch.35
