@@ -36,9 +36,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 #### Swaps
 
 - **A UTXO swap refund that the network rejects as not yet final is tried again.** For the standard UTXO coins (KMD
-  included), BCH and QTUM, a refund that a node or an Electrum server rejects as non-final no longer ends the swap
-  with its refund failed. The swap waits, checks the chain's time again and sends the refund again, until one hour
-  and 100 seconds after the payment's lock time; after that the refund fails as before and needs
+  included), BCH, SLP tokens and QTUM, a refund that a node or an Electrum server rejects as non-final no longer ends
+  the swap with its refund failed. The swap waits, checks the chain's time again and sends the refund again, until
+  one hour and 100 seconds after the payment's lock time; after that the refund fails as before and needs
   `recover_funds_of_swap`. The shielded coin already did this. Any other rejection still ends the refund at once.
   Detail: PR #600; CRD ch.51 R88, ch.39 R39.5.13.
 

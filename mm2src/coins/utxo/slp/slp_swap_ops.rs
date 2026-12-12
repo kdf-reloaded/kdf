@@ -333,6 +333,12 @@ impl SwapOps for SlpToken {
         )
     }
 
+    /// CRD ch.39 R39.5.13, as for the platform coin: the refund is a transaction of the platform chain, so a
+    /// refund its node rejected as non-final goes back to the refund gate until the leg's refund deadline.
+    fn retriable_refund_rejection(&self, rejection: &str) -> Option<String> {
+        utxo_common::non_final_rejection(rejection)
+    }
+
     fn negotiate_swap_contract_addr(
         &self,
         _other_side_address: Option<&[u8]>,

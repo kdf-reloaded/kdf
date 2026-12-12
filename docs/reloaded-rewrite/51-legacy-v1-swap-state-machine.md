@@ -1650,7 +1650,8 @@ refunded now" has one general rule and a few family rules.
 > time, instead of relying on the local clock.
 
 > **Status note (2026-12-12, as built).** The families of item 3 (the
-> standard UTXO coins, KMD included, BCH and the QTUM base coin) now answer a
+> standard UTXO coins, KMD included, BCH and the QTUM base coin) and SLP
+> tokens, whose refund is a transaction of the BCH chain, now answer a
 > refund that the node rejects as not yet final as retriable, as the shielded
 > coin does (chapter 39 R39.5.13): the refund stages of R18 and R31 wait, go
 > back to the gate and send again, until the lock time plus 3700 seconds; at
