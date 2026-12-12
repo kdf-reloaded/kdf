@@ -13,7 +13,8 @@ use mm2_core::mm_ctx::MmArc;
 pub(crate) use common::mm_number::{display_rounded_up, display_truncated};
 
 /// The decimals of `ticker` from the coins configuration: the `decimals` key, the `decimals` of the token
-/// protocol data, or 8 for the protocols that have no other value (UTXO, QTUM, BCH, ZHTLC).
+/// protocol data, or the fixed value of a protocol that has no other: 8 for UTXO, QTUM, BCH and ZHTLC, 18 for `ETH`
+/// (the EVM platform coins). Tokens (ERC20, QRC20, ...) get no default: their decimals come from the contract.
 pub(crate) fn decimals_from_conf(ctx: &MmArc, ticker: &str) -> Option<u8> {
     let conf = coin_conf(ctx, ticker);
     let from_key = |v: &serde_json::Value| v.as_u64().and_then(|d| u8::try_from(d).ok());
@@ -25,6 +26,9 @@ pub(crate) fn decimals_from_conf(ctx: &MmArc, ticker: &str) -> Option<u8> {
     }
     match conf["protocol"]["type"].as_str() {
         Some("UTXO" | "QTUM" | "BCH" | "ZHTLC") => Some(8),
+        // The activation of an EVM platform coin fixes 18 (`eth_activation.rs`, the `CoinProtocol::ETH` arm; the
+        // constant `ETH_DECIMALS` in `coins/eth/eth_types.rs` is `pub(crate)` of the coins crate).
+        Some("ETH") => Some(18),
         _ => None,
     }
 }

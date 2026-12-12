@@ -2815,10 +2815,12 @@ change an amount is shown with the decimal places its coin has.
    their type and name the same amount with fewer digits. The members
    `my_info.my_amount` and `my_info.other_amount` of the legacy form are
    computed from the cut copy and follow it.
-2. *The direction.* An amount is cut toward zero. The conversions of the
-   coin families to the coin's smallest unit cut toward zero as well, so the
-   shown amount is the one the swap sends. A value that is exact at the
-   coin's decimals is shown as it is.
+2. *The direction.* An amount is cut toward zero. The conversion to the
+   coin's smallest unit cuts toward zero as well for the UTXO family (and
+   for the families that use its conversion: Tendermint, the shielded coins,
+   SLP) and for the EVM family, which the tests compare with the cut, and by
+   reading for Sia; for these the shown amount is the one the swap sends. A
+   value that is exact at the coin's decimals is shown as it is.
 3. *The decimals.* They are those of the active coin; for a coin that is not
    active, those of the coins configuration; for a coin that is in neither,
    24 places.

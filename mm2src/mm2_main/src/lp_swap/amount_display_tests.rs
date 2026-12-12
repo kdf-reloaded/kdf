@@ -285,3 +285,20 @@ fn a_taker_failed_start_event_record_round_trips() {
     };
     assert_eq!(json::to_value(&event).unwrap()["event"]["type"], "StartFailed");
 }
+
+#[test]
+fn inactive_coin_decimals_come_from_the_configuration() {
+    let node = TestNode::with_conf(json!({
+        "coins": [
+            {"coin": "EVMP", "protocol": {"type": "ETH"}},
+            {"coin": "EVMK", "decimals": 9, "protocol": {"type": "ETH"}},
+            {"coin": "TOK", "protocol": {"type": "ERC20", "protocol_data": {"platform": "EVMP"}}},
+            {"coin": "UTX", "protocol": {"type": "UTXO"}},
+        ]
+    }));
+    let decimals = |ticker| display_amounts::decimals_from_conf(&node.ctx, ticker);
+    assert_eq!(decimals("EVMP"), Some(18));
+    assert_eq!(decimals("EVMK"), Some(9));
+    assert_eq!(decimals("TOK"), None);
+    assert_eq!(decimals("UTX"), Some(8));
+}
