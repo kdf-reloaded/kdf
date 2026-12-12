@@ -49,7 +49,7 @@ pub type AdexEventRx = Receiver<AdexBehaviourEvent>;
 /// The hook used to spawn background futures on the swarm runtime.
 type AdexSpawnFn = fn(Box<dyn Future<Output = ()> + Send + Unpin + 'static>) -> ();
 
-#[cfg(test)] mod tests;
+#[cfg(all(test, not(target_arch = "wasm32")))] mod tests;
 
 /// Content-addressed gossipsub message id (R13): the payload bytes followed by the sequence number are
 /// fed through `Hash` into the standard library's default hasher, and the 64-bit result is encoded as
