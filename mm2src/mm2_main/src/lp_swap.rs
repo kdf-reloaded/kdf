@@ -59,7 +59,7 @@ use crate::mm2::lp_network::{broadcast_p2p_msg, Libp2pPeerId};
 use async_std::sync as async_std_sync;
 use coins::{lp_coinfind, lp_coinfind_or_err, CoinFindError, HtlcPaymentCheck, MmCoinEnum, TradeFee, TransactionEnum,
             SWAP_HTLC_PUBKEY_LEN};
-use common::log::{debug, warn};
+use common::log::{debug, id_for_log, warn};
 use common::{bits256, calc_total_pages,
              executor::{spawn, Timer},
              log::{error, info},
@@ -538,7 +538,7 @@ fn reserve_v2_amount(ctx: &MmArc, uuid: Uuid, kind: LockedAmountV2Kind, coin: &s
     let swap_ctx = match SwapsContext::from_ctx(ctx) {
         Ok(c) => c,
         Err(e) => {
-            error!("Failed to reserve amount for swap {}: {}", uuid, e);
+            error!("Failed to reserve amount for swap {}: {}", id_for_log(&uuid), e);
             return;
         },
     };
@@ -567,7 +567,7 @@ fn release_v2_amount(ctx: &MmArc, uuid: &Uuid, kind: LockedAmountV2Kind, coin: &
     let swap_ctx = match SwapsContext::from_ctx(ctx) {
         Ok(c) => c,
         Err(e) => {
-            error!("Failed to release amount for swap {}: {}", uuid, e);
+            error!("Failed to release amount for swap {}: {}", id_for_log(uuid), e);
             return;
         },
     };
@@ -602,7 +602,7 @@ fn release_all_v2_locked_amounts(ctx: &MmArc, uuid: &Uuid) {
     let swap_ctx = match SwapsContext::from_ctx(ctx) {
         Ok(c) => c,
         Err(e) => {
-            error!("Failed to release locked amounts for swap {}: {}", uuid, e);
+            error!("Failed to release locked amounts for swap {}: {}", id_for_log(uuid), e);
             return;
         },
     };

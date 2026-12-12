@@ -135,7 +135,7 @@ pub async fn process_msg(ctx: MmArc, topic: &str, msg: &[u8]) {
             match json::from_slice::<SwapStatus>(msg) {
                 Ok(status) => {
                     if let Err(e) = save_stats_swap(&ctx, &status.data).await {
-                        error!("Error saving the swap {} status: {}", status.data.uuid(), e);
+                        error!("Error saving the swap {} status: {}", id_for_log(status.data.uuid()), e);
                     }
                 },
                 Err(swap_status_err) => {
@@ -149,7 +149,7 @@ pub async fn process_msg(ctx: MmArc, topic: &str, msg: &[u8]) {
         },
     };
 
-    debug!("Processing swap msg {:?} for uuid {}", msg, uuid);
+    debug!("Processing swap msg {:?} for uuid {}", msg, id_for_log(&uuid));
     let swap_ctx = SwapsContext::from_ctx(&ctx).unwrap();
     let mut msgs = swap_ctx.swap_msgs.lock().unwrap();
     if let Some(msg_store) = msgs.get_mut(&uuid) {
@@ -163,7 +163,7 @@ pub async fn process_msg(ctx: MmArc, topic: &str, msg: &[u8]) {
                 SwapMsg::TakerPayment(taker_payment) => msg_store.taker_payment = Some(taker_payment),
             }
         } else {
-            warn!("Received message from unexpected sender for swap {}", uuid);
+            warn!("Received message from unexpected sender for swap {}", id_for_log(&uuid));
         }
     }
 }
@@ -279,7 +279,11 @@ pub fn process_swap_v2_msg(ctx: MmArc, topic: &str, msg: &[u8]) -> Result<(), St
             ));
         }
 
-        debug!("Processing swap v2 msg {:?} for uuid {}", swap_message, uuid);
+        debug!(
+            "Processing swap v2 msg {:?} for uuid {}",
+            swap_message,
+            id_for_log(&uuid)
+        );
         match swap_message.inner {
             Some(swap_message::Inner::MakerNegotiation(data)) => msg_store.maker_negotiation = Some(data),
             Some(swap_message::Inner::TakerNegotiation(data)) => msg_store.taker_negotiation = Some(data),
