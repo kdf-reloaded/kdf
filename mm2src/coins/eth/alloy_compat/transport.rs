@@ -235,8 +235,11 @@ impl AlloyTransport {
 
     /// A transport over the same nodes, from this transport's current order, whose node failures are noted for the
     /// caller, with the notes. The caller writes the log line of each failure itself, so this transport logs a
-    /// node's JSON-RPC error at DEBUG instead of the WARN line of CRD ch.35 R35.1.15; a failure is then not
-    /// warned about twice. The signed-transaction broadcast of R35.1.12 uses it.
+    /// node's JSON-RPC error at DEBUG instead of the WARN line of CRD ch.35 R35.1.15, with the same text; a failure
+    /// is then not warned about twice. The signed-transaction broadcast of R35.1.12 uses it. The log reads of a
+    /// node that is asked on its own use it, without reading the notes, for the `eth_getLogs` requests that follow
+    /// a refusal of the node: the first refused request of a descent has the WARN line, the requests after it have
+    /// the line at DEBUG.
     pub(crate) fn with_failures_noted(&self) -> (Self, FailureNotes) {
         let notes = FailureNotes::default();
         let transport = Self {

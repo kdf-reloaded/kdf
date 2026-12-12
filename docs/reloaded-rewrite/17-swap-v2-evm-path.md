@@ -515,7 +515,13 @@ shrinking would hide that.
 >    when a node is skipped for the first time in the coin session, with
 >    the node's answer; one INFO line each time a skipped node answers its
 >    try and serves logs again. A later skip of the same node is logged at
->    DEBUG.
+>    DEBUG. The transport's own WARN line of a node that answered with an
+>    error (chapter 35 R35.1.15) is written for the first refused request
+>    of a node asked on its own. For the requests that follow while the
+>    node has a next size (item 6), and for the single-block request that
+>    tries a skipped node again, that line is written at DEBUG. A node that
+>    refuses every range therefore writes two WARN lines when it is first
+>    met: the transport's line and the line of its skip.
 > 5. *Kept as it was.* What counts as a refusal of the size (the code and
 >    the phrases of R17.8.2), the start value of `W` and its lower bound,
 >    R17.8.1, R17.8.3 and R17.8.3a are unchanged. A read of one node is
@@ -529,11 +535,13 @@ shrinking would hide that.
 >    dropped. An answered request that covered at least the next size makes
 >    its block count `W` by item 1 and ends the next size; an answered
 >    request that covered fewer blocks, because the rest of the range was
->    shorter, changes neither. A refusal of more than one block makes the
->    next size smaller by the rule of item 1; a refusal of one block ends
->    it, and item 3 applies. The next size has no time limit. Each refusal
->    that sets it is logged at DEBUG in the form of item 4. The failover
->    path keeps the size of item 1 within one query, as before.
+>    shorter, changes neither. A refusal of more than one block gives a
+>    size by the rule of item 1, and the node keeps the smaller of that
+>    size and the next size it has, so the next size never grows; a
+>    refusal of one block ends it, and item 3 applies. The next size has no
+>    time limit. Each refusal that sets it is logged at DEBUG in the form of
+>    item 4. The failover path keeps the size of item 1 within one query, as
+>    before.
 >
 > A log line is not peer-visible and no request to a node changes its form,
 > so no switch exists. Whether the reference handles such a node was not

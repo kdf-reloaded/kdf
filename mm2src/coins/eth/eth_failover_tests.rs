@@ -144,6 +144,16 @@ fn internal_error(call: &Call) -> Reply { Reply::Body(error_body(&call.request, 
 /// A JSON-RPC error that says nothing about the transaction: the node limits the requests it serves.
 fn limit_exceeded(call: &Call) -> Reply { Reply::Body(error_body(&call.request, -32005, "limit exceeded")) }
 
+/// A JSON-RPC error whose code is not of the set of codes that say nothing about the transaction, with an ordinary
+/// message: the node refuses the transaction.
+fn method_not_found(call: &Call) -> Reply {
+    Reply::Body(error_body(
+        &call.request,
+        -32601,
+        "the method eth_sendRawTransaction does not exist/is not available",
+    ))
+}
+
 /// The exchange with a node that answers the HTTP status 429, as the HTTP layer of the transport reports it.
 fn http_429(_: &Call) -> Reply { Reply::Fail("HTTP 429 Too Many Requests".to_owned()) }
 
@@ -332,12 +342,6 @@ fn the_error_of_a_broadcast_is_a_held_transaction_no_answer_or_a_refusal() {
         (-32603, "Internal error"),
         (-32005, "limit exceeded"),
         (429, "slow down"),
-        (
-            -32601,
-            "the method eth_sendRawTransaction does not exist/is not available",
-        ),
-        (-32004, "method not supported"),
-        (-32002, "resource unavailable"),
     ];
     for (code, message) in codes {
         assert_eq!(
@@ -365,6 +369,51 @@ fn the_error_of_a_broadcast_is_a_held_transaction_no_answer_or_a_refusal() {
         assert!(
             codes.iter().any(|(tested, _)| *tested == code),
             "a code of the set is not in the test"
+        );
+    }
+
+    // A code that is not of the set decides nothing: method not found (JSON-RPC 2.0), method not supported and
+    // resource unavailable (EIP-1474). With an ordinary message such an error refuses the transaction; with a
+    // phrase of the set it says nothing about the transaction; with a phrase of a held transaction the node has it.
+    let codes_outside_the_set = [
+        (
+            -32601,
+            "the method eth_sendRawTransaction does not exist/is not available",
+        ),
+        (-32004, "method not supported"),
+        (-32002, "resource unavailable"),
+    ];
+    for (code, message) in codes_outside_the_set {
+        assert!(
+            !NO_ANSWER_ABOUT_TX_CODES.contains(&code),
+            "a code that decides nothing is in the set"
+        );
+        assert_eq!(
+            broadcast_error_answer(code, message),
+            Refusal,
+            "a code outside the set with an ordinary message is not a refusal"
+        );
+        assert_eq!(
+            broadcast_error_answer(code, ""),
+            Refusal,
+            "a code outside the set without a message is not a refusal"
+        );
+        for phrase in NO_ANSWER_ABOUT_TX_PHRASES {
+            assert_eq!(
+                broadcast_error_answer(code, &format!("{message}: {phrase}")),
+                NoAnswerAboutTx,
+                "a phrase of the set does not decide under a code outside the set"
+            );
+        }
+        assert_eq!(
+            broadcast_error_answer(code, "Request rate-limited, try later"),
+            NoAnswerAboutTx,
+            "a rate-limit message does not decide under a code outside the set"
+        );
+        assert_eq!(
+            broadcast_error_answer(code, "already known"),
+            AlreadyHasTx,
+            "a held transaction is not recognized under a code outside the set"
         );
     }
 
@@ -494,6 +543,16 @@ fn an_error_that_says_nothing_about_the_transaction_counts_as_no_answer_in_the_k
     }
     for phrase in NO_ANSWER_ABOUT_TX_PHRASES {
         assert_eq!(kind(&[error(REFUSAL_CODE, phrase)]), NotEveryNodeAnswered);
+    }
+    // A code outside the set refuses the transaction with an ordinary message, and says nothing about it with a
+    // phrase of the set.
+    for code in [-32601, -32004, -32002] {
+        assert_eq!(kind(&[error(code, "an error")]), EveryNodeRefused);
+        assert_eq!(
+            kind(&[error(REFUSAL_CODE, "nonce too low"), error(code, "an error")]),
+            EveryNodeRefused
+        );
+        assert_eq!(kind(&[error(code, "rate limit reached")]), NotEveryNodeAnswered);
     }
 }
 
@@ -726,7 +785,7 @@ fn a_first_broadcast_that_gets_no_answer_about_the_transaction_is_not_refused() 
 
     let capturing = install_log_capture();
     let ticker = "TBCASTNOANSWER";
-    let cases: [(&[fn(&Call) -> Reply], crate::FailedBroadcastKind); 7] = [
+    let cases: [(&[fn(&Call) -> Reply], crate::FailedBroadcastKind); 9] = [
         (&[internal_error], NotEveryNodeAnswered),
         (&[limit_exceeded], NotEveryNodeAnswered),
         (&[http_429], NotEveryNodeAnswered),
@@ -735,6 +794,9 @@ fn a_first_broadcast_that_gets_no_answer_about_the_transaction_is_not_refused() 
         (&[internal_error, limit_exceeded, http_429], NotEveryNodeAnswered),
         // The nodes that refuse the transaction are still told from them.
         (&[no_funds], EveryNodeRefused),
+        // A code outside the set with an ordinary message refuses the transaction.
+        (&[method_not_found], EveryNodeRefused),
+        (&[method_not_found, no_funds], EveryNodeRefused),
     ];
     for (case, (send, kind)) in cases.into_iter().enumerate() {
         let (nodes, senders) = broadcast_nodes(ticker, send);
@@ -777,12 +839,15 @@ fn a_first_broadcast_that_gets_no_answer_about_the_transaction_is_not_refused() 
 fn a_rebroadcast_that_gets_no_answer_about_the_transaction_stays_open() {
     use crate::PaymentRebroadcast::{Held, Open, Refused};
 
-    let cases: [(&[fn(&Call) -> Reply], crate::PaymentRebroadcast); 7] = [
+    let cases: [(&[fn(&Call) -> Reply], crate::PaymentRebroadcast); 9] = [
         (&[limit_exceeded, limit_exceeded], Open),
         (&[internal_error], Open),
         (&[limit_exceeded, no_funds, underpriced], Open),
         (&[http_429, no_funds], Open),
         (&[no_funds, underpriced], Refused),
+        // A code outside the set with an ordinary message refuses the transaction.
+        (&[method_not_found], Refused),
+        (&[method_not_found, no_funds], Refused),
         // A node that takes the transaction, or has it, still holds it.
         (&[limit_exceeded, accept], Held),
         (&[internal_error, already_known], Held),

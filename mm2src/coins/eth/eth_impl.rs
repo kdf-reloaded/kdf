@@ -4388,11 +4388,11 @@ pub(crate) fn node_already_has_tx(message: &str) -> bool {
 ///
 /// - `-32603`: internal error (JSON-RPC 2.0);
 /// - `-32005`: limit exceeded (EIP-1474);
-/// - `429`: too many requests, the HTTP status as the code of the error;
-/// - `-32601`: method not found (JSON-RPC 2.0);
-/// - `-32004`: method not supported (EIP-1474);
-/// - `-32002`: resource unavailable (EIP-1474).
-pub(crate) const NO_ANSWER_ABOUT_TX_CODES: [i64; 6] = [-32603, -32005, 429, -32601, -32004, -32002];
+/// - `429`: too many requests, the HTTP status as the code of the error.
+///
+/// A client may use `-32005` for a refusal of the transaction itself. Such an answer still counts as saying
+/// nothing about the transaction: the transaction is then broadcast again within the bound.
+pub(crate) const NO_ANSWER_ABOUT_TX_CODES: [i64; 3] = [-32603, -32005, 429];
 
 /// The phrases by which the message of a node's JSON-RPC error to `eth_sendRawTransaction` says that the node
 /// limits the requests it serves, in lower case, matched by containment in the lower-cased message. Such an error

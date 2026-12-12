@@ -37,8 +37,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     until its deadline for sending the taker payment.
   - A send that every asked node refused counts as not sent. The payment step then ends after two checks 30
     seconds apart, and nothing is sent again. Only an answer that refuses the transaction counts: a node that
-    answers a rate limit, an internal error or that it does not offer the method has not answered, and the
-    transaction is sent again as above.
+    answers a rate limit or an internal error has not answered, and the transaction is sent again as above.
   - A maker whose transaction no node holds after that time ends the payment step with
     `MakerPaymentTransactionFailed` after five more checks. Until now it waited until its refund time. The text of
     the event names `recover_funds_of_swap` for the case that a payment appears later. A taker waits as before.
@@ -65,7 +64,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     of a single block tries it again; a new refusal skips it for another ten minutes. The other nodes of the
     coin are asked as before.
   - The log has one warning when a node is skipped for the first time, with the coin, the node and its answer,
-    and one line at the information level each time such a node serves logs again.
+    and one line at the information level each time such a node serves logs again. Of the node's refused
+    requests only the first is warned about; the smaller requests that follow it and the later single-block
+    tries are logged at the debug level.
 
   Other requests to that node are not affected. Detail: PR #594; CRD ch.17 R17.8.2, status note of 2026-12-11.
 

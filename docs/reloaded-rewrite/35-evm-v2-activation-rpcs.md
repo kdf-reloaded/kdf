@@ -786,15 +786,17 @@ coin signs itself (swap payments, spends, refunds, approvals, `withdraw`) is
 >    "already known", "alreadyknown", "known transaction" (not as part of
 >    "unknown transaction"), "already imported" or "already exists". It
 >    says nothing about the transaction when its code is -32603 (internal
->    error), -32005 (limit exceeded), 429, -32601 (method not found),
->    -32004 (method not supported) or -32002 (resource unavailable), or
->    when its message contains, in any letter case, "rate limit",
->    "rate-limit", "ratelimit", "too many requests", "throttl" or "quota".
->    Every other JSON-RPC error refuses the transaction. A node whose
->    error says nothing about the transaction counts as a node that did
->    not answer, as a node without an answer within the bound and a node
->    with an HTTP status outside 2xx do. The kind is typed; no caller
->    reads it from the text.
+>    error), -32005 (limit exceeded) or 429, or when its message contains,
+>    in any letter case, "rate limit", "rate-limit", "ratelimit", "too many
+>    requests", "throttl" or "quota". Every other JSON-RPC error refuses
+>    the transaction. A node whose error says nothing about the
+>    transaction counts as a node that did not answer, as a node without
+>    an answer within the bound and a node with an HTTP status outside 2xx
+>    do. A client can use -32005 for a refusal of the transaction itself:
+>    Besu answers it for a transaction whose gas limit is above the
+>    block's. Such an answer still counts as saying nothing about the
+>    transaction, and the transaction is then broadcast again within the
+>    bound of item 3. The kind is typed; no caller reads it from the text.
 > 3. *A second broadcast of the same bytes.* While a swap waits after a
 >    failed send of its payment (chapter 51, status note of 2026-12-11 after
 >    R29), the coin sends the same signed bytes again when the swap asks for
@@ -1037,13 +1039,18 @@ peer-visible and no wire shape changes, so no switch exists, for the reason
 given in R35.1.14.
 
 > **Status note (2026-12-11, Reloaded-original, clean side; maintainer
-> decision of 2026-12-11).** The broadcast of R35.1.12 step 2 now has a
-> per-node line of its own, in the form of this rule; the status note of
-> 2026-12-11 after R35.1.12 gives its text and its levels. For that one
-> request the warn line of R35.1.15 is written at debug, because the line
-> of the broadcast names the same node, code and message together with the
-> transaction. Every other request keeps the warn line of R35.1.15. No
-> existing sentence is changed.
+> decisions of 2026-12-11 and 2026-12-12).** The broadcast of R35.1.12 step
+> 2 now has a per-node line of its own, in the form of this rule; the status
+> note of 2026-12-11 after R35.1.12 gives its text and its levels. For that
+> one request the warn line of R35.1.15 is written at debug, because the
+> line of the broadcast names the same node, code and message together with
+> the transaction. The same holds for the `eth_getLogs` requests that
+> follow the first refused one when a node asked on its own goes down to a
+> smaller block range, and for the single-block request that tries a
+> skipped node again ([chapter 17](17-swap-v2-evm-path.md), status note of
+> 2026-12-11 after R17.8.2, item 4): the first refused request keeps the
+> warn line, and the node's skip has a warn line of its own. Every other
+> request keeps the warn line of R35.1.15. No existing sentence is changed.
 
 > **Closed divergence (2026-10-26).** The gaps described below are closed:
 > Reloaded now follows R35.1.8 -- R35.1.12 and R35.1.14 -- R35.1.15, with the
