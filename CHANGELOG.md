@@ -45,7 +45,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   server was refused (1): 203.0.113.5:50002: an SSL server must be given by its host name, not by an IP address`.
   When other servers were tried and none could be connected, the failure lists the refused ones as well, after
   `not used`. Which servers are refused is unchanged: an `SSL` server still needs a host name. A script that
-  matches the old text needs the new one. Detail: PR #NNN; CRD ch.38 R38.6.4k-R (status note of 2026-12-12).
+  matches the old text needs the new one. Detail: PR #599; CRD ch.38 R38.6.4k-R (status note of 2026-12-12).
 
 ## [0.5.2-beta.1] — 2026-12-11
 

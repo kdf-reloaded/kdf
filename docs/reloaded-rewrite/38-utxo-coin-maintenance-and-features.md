@@ -7494,7 +7494,7 @@ R38.8.6 **Tests (two-direction, observable).**
   graph and the EVM contract-address negotiation); on the candidate side,
   the added lines of the three chapters, none removed. *Method:* reading
   plus targeted searches. *Measure:* 0.00.
-- *Clean-side addition of 2026-12-12 (PR #NNN):* the status note after
+- *Clean-side addition of 2026-12-12 (PR #599):* the status note after
   R38.6.4k-R, on the activation failure that names the servers refused before
   any connection, and the test T38.6.4.15. Reloaded-original; it records the
   maintainer's decision of 2026-12-12; its inputs are this repository's code
