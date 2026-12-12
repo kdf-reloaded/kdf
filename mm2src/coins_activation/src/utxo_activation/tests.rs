@@ -103,6 +103,11 @@ fn unusable_electrum_settings_and_internal_build_failures_are_internal() {
     for build_err in [
         UtxoCoinBuildError::NoUsableElectrumServers {
             ticker: "RIN".to_owned(),
+            refused: Vec::new(),
+        },
+        UtxoCoinBuildError::NoUsableElectrumServers {
+            ticker: "RIN".to_owned(),
+            refused: vec![("127.0.0.1:50002".to_owned(), "a reason".to_owned())],
         },
         UtxoCoinBuildError::Internal("boom".to_owned()),
     ] {
@@ -111,6 +116,39 @@ fn unusable_electrum_settings_and_internal_build_failures_are_internal() {
         assert!(wire["error_data"].is_string());
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     }
+}
+
+/// CRD ch.38 T38.6.4.15 (a), (b): the build failure that names the refused servers keeps the wire class the fixed text
+/// had (`Internal`), and its text reaches the answer whole.
+#[test]
+fn t38_6_4_15_the_failure_naming_the_refused_servers_stays_internal() {
+    let refused = UtxoCoinBuildError::NoUsableElectrumServers {
+        ticker: "RIN".to_owned(),
+        refused: vec![(
+            "127.0.0.1:50002".to_owned(),
+            "an SSL server must be given by its host name, not by an IP address".to_owned(),
+        )],
+    };
+    let (wire, status) = wire_of(InitUtxoStandardError::from_build_err(refused, "RIN".to_owned()));
+    assert_eq!(
+        wire,
+        json!({
+            "error_type": "Internal",
+            "error_data": "No usable Electrum servers for RIN: every listed server was refused (1): 127.0.0.1:50002: \
+                           an SSL server must be given by its host name, not by an IP address"
+        })
+    );
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    let empty = UtxoCoinBuildError::NoUsableElectrumServers {
+        ticker: "RIN".to_owned(),
+        refused: Vec::new(),
+    };
+    let (wire, status) = wire_of(InitUtxoStandardError::from_build_err(empty, "RIN".to_owned()));
+    assert_eq!(
+        wire,
+        json!({ "error_type": "Internal", "error_data": "No usable Electrum servers for RIN: none are listed." })
+    );
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
 }
 
 #[test]
