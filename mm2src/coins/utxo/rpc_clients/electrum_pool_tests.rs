@@ -50,6 +50,12 @@ fn test_timings() -> ElectrumPoolTimings {
         latency_floor: ms(300),
         slow_floor: ms(60),
         out_of_date_warn_delay: ms(250),
+        // The retry gaps follow `short_repass` (1 s and 1 s in production); the rest is divided by fifty.
+        retry_gap_base: ms(30),
+        retry_gap_cap: ms(1_800),
+        settled_after: ms(600),
+        keeps_failing_warn_gap: ms(6_000),
+        keeps_failing_warn_cap: ms(72_000),
     }
 }
 
@@ -192,6 +198,29 @@ fn seconds_until(moment: Option<f64>) -> f64 { moment.map_or(0., |moment| moment
 /// Spawns the pool's maintenance loop (and no ping loop).
 fn start(client: &Arc<ElectrumClientImpl>) { client.start_pool(false); }
 
+/// How much sooner than its gap a dial may come in the timing tests of the status note of 2026-12-12 before R38.6.4g:
+/// the rounding of the timers only. The gap runs from a failure, which comes after the accept it is measured from.
+const EARLY: f64 = 0.003;
+
+/// How much later than its gap (beyond half the gap again) a dial may come on a loaded host.
+const LATE: f64 = 0.25;
+
+/// Waits until `server` has accepted `count` connections, for at most `limit`.
+async fn wait_for_accepts(server: &StubServer, count: usize, limit: Duration) {
+    let started = Instant::now();
+    while server.accepted() < count {
+        assert!(
+            started.elapsed() < limit,
+            "timed out waiting for {count} accepted connections, {} so far",
+            server.accepted()
+        );
+        Timer::sleep(0.005).await;
+    }
+}
+
+/// The moment `instant`, which has passed, in seconds since the epoch as `now_float` counts them.
+fn epoch_of(instant: Instant) -> f64 { now_float() - instant.elapsed().as_secs_f64() }
+
 #[test]
 fn t38_6_4_1_bounds_and_validation() {
     let servers = |count: usize| -> Vec<ElectrumRpcRequest> {
@@ -312,6 +341,9 @@ fn t38_6_4_3_floor_refill_from_the_remaining_candidate() {
     });
 }
 
+/// T38.6.4.3 as amended by the status note of 2026-12-12 before R38.6.4g (items (c) and (d)): the pass below the floor
+/// repeats, but each repeat waits for the retry gap of the remaining candidate, which doubles with each failure in a row
+/// from the short pause on.
 #[test]
 fn t38_6_4_3_a_pass_below_the_floor_repeats_on_the_short_pause() {
     block_on(async {
@@ -319,21 +351,36 @@ fn t38_6_4_3_a_pass_below_the_floor_repeats_on_the_short_pause() {
             StubServer::start(StubBehavior::Answer).await,
             StubServer::start(StubBehavior::Answer).await,
         );
-        let client = pool_client(&[&a, &b], 2, Some(2), test_timings());
+        let timings = test_timings();
+        let unit = timings.retry_gap_base.as_secs_f64();
+        let client = pool_client(&[&a, &b], 2, Some(2), timings);
         start(&client);
         wait_until("both servers maintained", || maintained(&client) == vec![0, 1]).await;
 
         // Server A stays reachable at the socket but refuses to serve: no candidate can refill the set.
+        let attempts_then = a.accepted();
         a.set_behavior(StubBehavior::RefuseAfter(0)).await;
+        let dropped = Instant::now();
         a.kill_connections();
         wait_until("the set to fall to server B", || maintained(&client) == vec![1]).await;
-        let attempts_then = a.accepted();
-        Timer::sleep(0.4).await;
-        assert!(
-            a.accepted() >= attempts_then + 3,
-            "the pass repeated {} times in 0.4 s",
-            a.accepted() - attempts_then
-        );
+        // The pass repeats: the drop was the first failure of the row, so the repeats come 1 unit after it and then 2,
+        // 4 and 8 units after each other.
+        wait_for_accepts(&a, attempts_then + 4, Duration::from_secs(8)).await;
+        let times = a.accept_times();
+        let first = times[attempts_then].duration_since(dropped).as_secs_f64();
+        assert!(first >= unit - EARLY, "the first repeat after {first:.3} s");
+        for (k, pair) in times[attempts_then..attempts_then + 4].windows(2).enumerate() {
+            let interval = pair[1].duration_since(pair[0]).as_secs_f64();
+            let gap = unit * 2f64.powi(k as i32 + 1);
+            assert!(
+                interval >= gap - EARLY,
+                "repeat {k} after {interval:.3} s, its gap is {gap:.3} s"
+            );
+            assert!(
+                interval <= 1.5 * gap + LATE,
+                "repeat {k} after {interval:.3} s, its gap is {gap:.3} s"
+            );
+        }
         // The coin stays usable over the remaining connection.
         assert_eq!(ask(&client, "server.ping").await.unwrap(), b.addr());
         assert_eq!(maintained(&client), vec![1]);
@@ -381,7 +428,8 @@ fn t38_6_4_4_suspension_doubles_and_resets() {
         let left = seconds_until(second.suspended_until);
         assert!(left > base && left <= 2. * base, "second suspension: {left}");
 
-        // Reachable again: a successful connection resets the server ...
+        // Reachable again. The established connection alone does not reset the server (status note of 2026-12-12
+        // before R38.6.4g, item (a)) ...
         a.set_behavior(StubBehavior::Answer).await;
         wait_until("the second suspension to lapse", || {
             snap(&client, 0).suspended_until.is_none()
@@ -389,9 +437,12 @@ fn t38_6_4_4_suspension_doubles_and_resets() {
         .await;
         client.pool.run_pass().await;
         assert_eq!(maintained(&client), vec![0, 1]);
-        assert_eq!(snap(&client, 0).suspension_level, 0);
+        assert_eq!(snap(&client, 0).suspension_level, 2);
 
-        // ... so the next disconnection suspends it for the base time again.
+        // ... a connection that has been open for `settled_after` does, so its disconnection suspends the server for
+        // the base time again.
+        Timer::sleep(client.pool.timings.settled_after.as_secs_f64() + 0.05).await;
+        assert!(snap(&client, 0).maintained);
         a.kill_connections();
         wait_until("server A to be dropped", || !snap(&client, 0).maintained).await;
         let dropped = snap(&client, 0);
@@ -409,6 +460,7 @@ fn t38_6_4_4_a_suspended_server_is_connected_when_the_floor_needs_it() {
             suspension_base: ms(1_000),
             ..test_timings()
         };
+        let gap = timings.retry_gap_base.as_secs_f64();
         let client = pool_client(&[&server], 1, None, timings);
         start(&client);
         wait_until("the server maintained", || maintained(&client) == vec![0]).await;
@@ -421,6 +473,15 @@ fn t38_6_4_4_a_suspended_server_is_connected_when_the_floor_needs_it() {
         .await;
         // It did not wait for the one-second suspension to lapse.
         assert!(dropped.elapsed() < ms(800), "{:?}", dropped.elapsed());
+        // It waited for the retry gap of the first failure in a row, which runs from the drop (status note of
+        // 2026-12-12 before R38.6.4g, item (c)).
+        let reconnected = server.accept_times()[1];
+        let failed_at = snap(&client, 0).failed_at;
+        assert!(
+            epoch_of(reconnected) >= failed_at + gap - EARLY,
+            "reconnected {:.3} s after the drop",
+            epoch_of(reconnected) - failed_at
+        );
     });
 }
 
@@ -685,16 +746,27 @@ fn t38_6_4_7_a_failure_below_the_floor_triggers_a_pass() {
             StubServer::start(StubBehavior::Answer).await,
             StubServer::start(StubBehavior::Answer).await,
         );
-        let client = pool_client(&[&a, &b], 2, Some(2), test_timings());
+        let timings = test_timings();
+        let gap = timings.retry_gap_base.as_secs_f64();
+        let client = pool_client(&[&a, &b], 2, Some(2), timings);
         start(&client);
         wait_until("both maintained", || maintained(&client) == vec![0, 1]).await;
         assert_eq!(a.accepted(), 1);
 
         a.set_behavior(StubBehavior::BlackHoleRequests).await;
         assert_eq!(ask(&client, "blockchain.block.header").await.unwrap(), b.addr());
-        // The set fell below the floor, so a pass reconnects the failed server (suspension notwithstanding).
+        // The set fell below the floor, so a pass reconnects the failed server (suspension notwithstanding) ...
         wait_until("a pass to reconnect server A", || a.accepted() >= 2).await;
         wait_until("both maintained again", || maintained(&client) == vec![0, 1]).await;
+        // ... once the retry gap of its failure has lapsed (status note of 2026-12-12 before R38.6.4g, item (c)).
+        let state = snap(&client, 0);
+        assert_eq!(state.suspension_level, 1, "{state:?}");
+        let reconnected = epoch_of(a.accept_times()[1]);
+        assert!(
+            reconnected >= state.failed_at + gap - EARLY,
+            "reconnected {:.3} s after the failure",
+            reconnected - state.failed_at
+        );
     });
 }
 
@@ -8192,9 +8264,10 @@ fn the_suspension_does_not_double_while_another_server_is_on_hold() {
 
 /// The suspension of a server whose measuring connection is released (the end of a re-measure round), after a
 /// connection attempt to the same server failed during the round: what it has left right after the round, in seconds.
-/// The pool has `servers` servers, all free of a hold. The failed attempt is the first failure and the release the
-/// second one, so the release gives the base length when the suspension does not double and twice the base when it
-/// does.
+/// The pool has `servers` servers, all free of a hold. The failed attempt is the first failure; the release of the
+/// measuring connection, which did not fail, starts the row over and is the first failure of a new row (CRD ch.38,
+/// status note of 2026-12-12 before R38.6.4g, item (a)), so it gives the base length whether the suspension can double
+/// or not.
 async fn suspension_of_a_released_measuring_connection(servers: usize) -> f64 {
     let measured = stub_at(300, 100).await;
     let mut others = Vec::new();
@@ -8227,12 +8300,16 @@ async fn suspension_of_a_released_measuring_connection(servers: usize) -> f64 {
     };
     futures::future::join(client.pool.run_remeasure_round(), during_the_round).await;
     let state = snap_of(&client, &measured);
-    assert_eq!(state.suspension_level, 2, "the release counted as the second failure");
+    assert_eq!(
+        state.suspension_level, 1,
+        "the release started the row over and is the first failure of the new one"
+    );
     seconds_until(state.suspended_until)
 }
 
-/// The release of a measuring connection follows the same rule as a failed connection attempt: in a pool of two
-/// servers its suspension has the base length, with three servers free of a hold it is the doubled one.
+/// The release of a measuring connection follows the same rule as any other release (CRD ch.38, status note of
+/// 2026-12-12 before R38.6.4g, item (a)): it starts the row over, so its suspension has the base length in a pool of two
+/// servers and also with three servers free of a hold, after a failed attempt during the round.
 #[test]
 fn the_release_of_a_measuring_connection_follows_the_same_rule() {
     block_on(async {
@@ -8243,9 +8320,76 @@ fn the_release_of_a_measuring_connection_follows_the_same_rule() {
         );
         let left = suspension_of_a_released_measuring_connection(3).await;
         assert!(
-            is_suspension_of(left, 2.),
-            "the suspension is doubled with three servers free of a hold"
+            is_suspension_of(left, 1.),
+            "the release starts the row over: the base length with three servers free of a hold too"
         );
+    });
+}
+
+/// A measuring connection over which the measuring request failed or got no answer is a further failure when it is
+/// released, not the start of a new row (CRD ch.38, status note of 2026-12-12 before R38.6.4g, item (a)): each such round
+/// raises the count, and with three servers free of a hold the suspension doubles. A measurement that is answered
+/// starts the row over again, as [`the_release_of_a_measuring_connection_follows_the_same_rule`] asserts too.
+#[test]
+fn a_measuring_connection_whose_measurement_failed_is_a_further_failure() {
+    block_on(async {
+        let timings = ElectrumPoolTimings {
+            suspension_base: ms(600),
+            suspension_cap: ms(9_600),
+            ..test_timings()
+        };
+        let base = timings.suspension_base.as_secs_f64();
+        let measured = StubServer::start(StubBehavior::JsonRpcError).await;
+        // The tip that the answered measurement at the end reports.
+        measured.set_tip(100);
+        let (second, third) = (stub_at(0, 100).await, stub_at(0, 100).await);
+        let client = measured_pool(
+            &[&measured, &second, &third],
+            None,
+            ServerOrder::Measured,
+            timings,
+            None,
+            script_draw(&identity(3), 0.5),
+        );
+        let lapsed = |client: &ElectrumClientImpl| snap_of(client, &measured).suspended_until.is_none();
+        // The version is negotiated each time; the measuring request gets an error, no answer within the request
+        // timeout, and an error again.
+        let behaviors = [
+            StubBehavior::JsonRpcError,
+            StubBehavior::BlackHoleRequests,
+            StubBehavior::JsonRpcError,
+        ];
+        for (round, behavior) in behaviors.into_iter().enumerate() {
+            measured.set_behavior(behavior).await;
+            wait_until("the suspension of the measured server to lapse", || lapsed(&client)).await;
+            let (versions, headers) = (measured.requests("server.version"), measured.requests(HEADERS));
+            client.pool.run_remeasure_round().await;
+            assert_eq!(measured.requests("server.version"), versions + 1, "round {round}");
+            assert_eq!(measured.requests(HEADERS), headers + 1, "round {round}");
+            let state = snap_of(&client, &measured);
+            assert_eq!(
+                state.suspension_level,
+                round as u32 + 1,
+                "round {round}: the release was a further failure: {state:?}"
+            );
+            let left = seconds_until(state.suspended_until);
+            let expected = base * 2f64.powi(round as i32);
+            assert!(
+                left <= expected && left > expected - 0.3,
+                "round {round}: suspended for {left:.3} s, expected {expected} s"
+            );
+        }
+
+        measured.set_behavior(StubBehavior::Answer).await;
+        wait_until("the suspension of the measured server to lapse", || lapsed(&client)).await;
+        client.pool.run_remeasure_round().await;
+        let state = snap_of(&client, &measured);
+        assert_eq!(
+            state.suspension_level, 1,
+            "the answered measurement started the row over: {state:?}"
+        );
+        let left = seconds_until(state.suspended_until);
+        assert!(left <= base && left > base - 0.3, "suspended for {left:.3} s");
     });
 }
 
@@ -8377,5 +8521,549 @@ fn the_readiness_check_refuses_a_two_server_coin_while_one_server_is_on_hold() {
                 .await,
             Ok(())
         );
+    });
+}
+
+// ---- CRD ch.38 T38.6.4.16: reconnect pacing (status note of 2026-12-12 before R38.6.4g) ---------------------------
+
+/// Asserts that the connections `server` accepted, from the `from`-th on, came after each other at the retry gaps of
+/// `units` (in retry-gap units of `unit` seconds): never sooner, and not much later.
+fn assert_accept_gaps(server: &StubServer, from: usize, units: &[f64], unit: f64) {
+    let times = server.accept_times();
+    let intervals: Vec<f64> = times[from..]
+        .windows(2)
+        .map(|pair| pair[1].duration_since(pair[0]).as_secs_f64())
+        .collect();
+    assert!(intervals.len() >= units.len(), "{intervals:?}");
+    for (k, (interval, units)) in intervals.iter().zip(units).enumerate() {
+        let gap = units * unit;
+        assert!(
+            *interval >= gap - EARLY,
+            "dial {k} came {interval:.3} s after the one before, its gap is {gap:.3} s: {intervals:?}"
+        );
+        assert!(
+            *interval <= 1.5 * gap + LATE,
+            "dial {k} came {interval:.3} s after the one before, its gap is {gap:.3} s: {intervals:?}"
+        );
+    }
+}
+
+/// The gaps of item (c) in units of the first one: 1, 2, 4, 8, 16, 32 and then 60, twice.
+const GAP_UNITS: [f64; 8] = [1., 2., 4., 8., 16., 32., 60., 60.];
+
+/// T38.6.4.16 (a): a coin whose only server drops every connection right after accepting it. Maintenance connects it at
+/// the gaps 1, 2, 4, 8, 16, 32 and then 60 units after each failure, and never more often.
+#[test]
+fn t38_6_4_16_a_a_server_that_drops_every_connection_is_dialed_at_the_doubling_gaps() {
+    block_on(async {
+        let server = StubServer::start(StubBehavior::RefuseAfter(0)).await;
+        let timings = test_timings();
+        let unit = timings.retry_gap_base.as_secs_f64();
+        let client = pool_client(&[&server], 1, None, timings);
+        start(&client);
+        // The pass at activation and eight more.
+        wait_for_accepts(&server, 9, Duration::from_secs(20)).await;
+        assert_accept_gaps(&server, 0, &GAP_UNITS, unit);
+        assert!(client.pool.maintained_count() == 0);
+    });
+}
+
+/// T38.6.4.16 (b): the same for a server that answers the version negotiation and the first request and then drops the
+/// connection; the first request is the header request a connection sends when it joins (R38.6.4o item 3).
+#[test]
+fn t38_6_4_16_b_a_server_that_drops_after_its_first_answer_is_dialed_at_the_doubling_gaps() {
+    block_on(async {
+        let server = StubServer::start(StubBehavior::AnswerThenDrop).await;
+        let timings = test_timings();
+        let unit = timings.retry_gap_base.as_secs_f64();
+        let client = checked_pool(
+            &[&server],
+            PoolSetup {
+                spread_reads: false,
+                ..PoolSetup::new("PACE16B")
+            },
+            timings,
+            script_draw(&[], 0.5),
+        );
+        start(&client);
+        wait_for_accepts(&server, 9, Duration::from_secs(20)).await;
+        assert_accept_gaps(&server, 0, &GAP_UNITS, unit);
+        // Every connection was established: the version and one request were answered each time.
+        assert!(server.ordinary_requests() >= 8, "{}", server.ordinary_requests());
+        assert!(snap_of(&client, &server).suspension_level >= 8);
+    });
+}
+
+/// T38.6.4.16 (c): a request made inside a long gap connects the server at once. It fails, naming the coin and the
+/// server, while the server still drops; it is answered once the server works again, still inside the gap.
+#[test]
+fn t38_6_4_16_c_a_request_inside_a_long_gap_connects_the_server_at_once() {
+    block_on(async {
+        let server = StubServer::start(StubBehavior::RefuseAfter(0)).await;
+        server.set_result(READ, json!("00"));
+        let client = pool_client(&[&server], 1, None, test_timings());
+        start(&client);
+        // Six failures in a row: the gap is 32 units now.
+        wait_until("six failures in a row", || snap(&client, 0).suspension_level >= 6).await;
+        let gap_until = snap(&client, 0).retry_gap_until.expect("the gap runs");
+        let before = server.accepted();
+        let error = ask(&client, READ).await.unwrap_err();
+        assert_eq!(server.accepted(), before + 1, "the request connected the server once");
+        assert!(error.contains(TICKER) && error.contains(&server.addr()), "{error}");
+        assert!(now_float() < gap_until, "the request did not wait for the gap");
+
+        // The server works again: the next request is answered at once, inside the gap of the failure just counted.
+        server.set_behavior(StubBehavior::Answer).await;
+        let gap_until = snap(&client, 0).retry_gap_until.expect("the gap runs");
+        assert_eq!(ask(&client, READ).await.unwrap(), server.addr());
+        assert!(now_float() < gap_until, "the request did not wait for the gap");
+    });
+}
+
+/// T38.6.4.16 (d): a connection that was open for `settled_after` and then drops starts the count over: the server is
+/// connected again after the first gap, not after the gap its earlier failures would give.
+#[test]
+fn t38_6_4_16_d_a_drop_after_thirty_seconds_starts_the_row_over() {
+    block_on(async {
+        let server = StubServer::start(StubBehavior::RefuseAfter(0)).await;
+        let timings = test_timings();
+        let (unit, settled) = (
+            timings.retry_gap_base.as_secs_f64(),
+            timings.settled_after.as_secs_f64(),
+        );
+        let client = pool_client(&[&server], 1, None, timings);
+        start(&client);
+        wait_until("five failures in a row", || snap(&client, 0).suspension_level >= 5).await;
+        server.set_behavior(StubBehavior::Answer).await;
+        wait_until("the server maintained", || maintained(&client) == vec![0]).await;
+        // The established connection alone does not start the count over.
+        let failures = snap(&client, 0).suspension_level;
+        assert!(failures >= 5, "{failures}");
+
+        Timer::sleep(settled + 0.05).await;
+        assert!(snap(&client, 0).maintained);
+        let accepted = server.accepted();
+        server.kill_connections();
+        wait_for_accepts(&server, accepted + 1, Duration::from_secs(8)).await;
+        wait_until("the server maintained again", || maintained(&client) == vec![0]).await;
+        let state = snap(&client, 0);
+        assert_eq!(
+            state.suspension_level, 1,
+            "the drop was the first failure of a new row: {state:?}"
+        );
+        let reconnected = epoch_of(server.accept_times()[accepted]) - state.failed_at;
+        assert!(reconnected >= unit - EARLY, "reconnected after {reconnected:.3} s");
+        // Without the new row the gap would be 32 units or more.
+        assert!(reconnected < 16. * unit, "reconnected after {reconnected:.3} s");
+    });
+}
+
+/// T38.6.4.16 (e), first part: a release and a demotion start the count over. The suspension that follows is the first
+/// one, and so is the gap, although the server had failed three times in a row before; three free servers would let a
+/// further failure double the suspension.
+#[test]
+fn t38_6_4_16_e_a_release_and_a_demotion_start_the_row_over() {
+    block_on(async {
+        let timings = test_timings();
+        let base = timings.suspension_base.as_secs_f64();
+        let unit = timings.retry_gap_base.as_secs_f64();
+
+        // A release: a directed request connects a server outside the set and releases it.
+        let (a, b, c) = (
+            StubServer::start(StubBehavior::Answer).await,
+            StubServer::start(StubBehavior::RefuseAfter(0)).await,
+            StubServer::start(StubBehavior::Down).await,
+        );
+        b.set_result(READ, json!("00"));
+        let client = pool_client(&[&a, &b, &c], 1, Some(1), timings.clone());
+        client.pool.run_pass().await;
+        assert_eq!(maintained(&client), vec![0]);
+        for _ in 0..3 {
+            client
+                .pool
+                .route_directed(rpc(READ, vec![json!(5)]), &b.addr())
+                .await
+                .unwrap_err();
+        }
+        assert_eq!(snap(&client, 1).suspension_level, 3);
+        b.set_behavior(StubBehavior::Answer).await;
+        client
+            .pool
+            .route_directed(rpc(READ, vec![json!(5)]), &b.addr())
+            .await
+            .unwrap();
+        let state = snap(&client, 1);
+        assert!(!state.connected, "{state:?}");
+        assert_eq!(state.suspension_level, 1, "{state:?}");
+        let left = seconds_until(state.suspended_until);
+        assert!(left > 0. && left <= base, "suspension after the release: {left}");
+        assert!(
+            state
+                .retry_gap_until
+                .map_or(true, |at| at - state.failed_at <= unit + 1e-9),
+            "{state:?}"
+        );
+
+        // A demotion: a server that outranks the only member of the set joins, and the member is displaced.
+        let (a, b, c) = (
+            StubServer::start(StubBehavior::Down).await,
+            StubServer::start(StubBehavior::RefuseAfter(0)).await,
+            StubServer::start(StubBehavior::Down).await,
+        );
+        let client = pool_client(&[&a, &b, &c], 1, Some(1), timings.clone());
+        for _ in 0..3 {
+            client
+                .pool
+                .route_directed(rpc(READ, vec![]), &b.addr())
+                .await
+                .unwrap_err();
+        }
+        b.set_behavior(StubBehavior::Answer).await;
+        wait_until("the gap of B to lapse", || snap(&client, 1).retry_gap_until.is_none()).await;
+        client.pool.run_pass().await;
+        assert_eq!(maintained(&client), vec![1]);
+        assert_eq!(
+            snap(&client, 1).suspension_level,
+            3,
+            "joining does not start the row over"
+        );
+        a.set_behavior(StubBehavior::Answer).await;
+        wait_until("A to be free of its suspension and its gap", || {
+            let state = snap(&client, 0);
+            state.suspended_until.is_none() && state.retry_gap_until.is_none()
+        })
+        .await;
+        client.pool.run_pass().await;
+        assert_eq!(maintained(&client), vec![0]);
+        let state = snap(&client, 1);
+        assert!(!state.connected, "{state:?}");
+        assert_eq!(state.suspension_level, 1, "{state:?}");
+        let left = seconds_until(state.suspended_until);
+        assert!(left > 0. && left <= base, "suspension after the demotion: {left}");
+    });
+}
+
+/// T38.6.4.16 (e), second part: a server that is connected for requests and released again and again, each time inside
+/// the gap of the release before, is still connected by the next pass below the floor, which waits for the first gap
+/// only.
+#[test]
+fn t38_6_4_16_e_a_server_released_again_and_again_is_still_connected_below_the_floor() {
+    block_on(async {
+        let (a, b) = (
+            StubServer::start(StubBehavior::Answer).await,
+            StubServer::start(StubBehavior::RefuseAfter(0)).await,
+        );
+        b.set_result(READ, json!("00"));
+        let timings = test_timings();
+        let unit = timings.retry_gap_base;
+        let client = pool_client(&[&a, &b], 2, Some(2), timings);
+        client.pool.run_pass().await;
+        assert_eq!(maintained(&client), vec![0]);
+        b.set_behavior(StubBehavior::Answer).await;
+        for _ in 0..6 {
+            client
+                .pool
+                .route_directed(rpc(READ, vec![json!(5)]), &b.addr())
+                .await
+                .unwrap();
+        }
+        assert_eq!(b.accepted(), 7);
+        assert_eq!(snap(&client, 1).suspension_level, 1);
+        let delay = client.pool.next_pass_delay();
+        assert!(delay <= unit, "the next pass waits {delay:?}");
+        Timer::sleep(delay.as_secs_f64() + 0.01).await;
+        client.pool.run_pass().await;
+        assert_eq!(maintained(&client), vec![0, 1]);
+    });
+}
+
+/// T38.6.4.16 (f): with three servers free, a server whose connections are established and then drop early is
+/// suspended for 20, 40 and 80 s (scaled); with two servers it is suspended for 20 s each time.
+#[test]
+fn t38_6_4_16_f_early_drops_double_the_suspension_only_with_three_free_servers() {
+    block_on(async {
+        let timings = ElectrumPoolTimings {
+            suspension_base: ms(1_000),
+            suspension_cap: ms(60_000),
+            ..test_timings()
+        };
+        let base = timings.suspension_base.as_secs_f64();
+        for three in [true, false] {
+            let a = StubServer::start(StubBehavior::Answer).await;
+            let b = StubServer::start(StubBehavior::Answer).await;
+            let c = StubServer::start(StubBehavior::Down).await;
+            let servers: Vec<&StubServer> = if three { vec![&a, &b, &c] } else { vec![&a, &b] };
+            // The floor of two needs B, so a pass connects it while it is suspended.
+            let client = pool_client(&servers, 2, None, timings.clone());
+            client.pool.run_pass().await;
+            assert!(snap(&client, 1).maintained);
+            for times in [1., 2., 4.] {
+                b.kill_connections();
+                wait_until("B to be dropped", || !snap(&client, 1).maintained).await;
+                let state = snap(&client, 1);
+                let left = seconds_until(state.suspended_until);
+                let expected = if three { times * base } else { base };
+                assert!(
+                    left <= expected && left > expected - 0.5,
+                    "three servers {three}, drop {times}: suspended for {left:.3} s, expected {expected} s"
+                );
+                wait_until("the gap of B to lapse", || snap(&client, 1).retry_gap_until.is_none()).await;
+                client.pool.run_pass().await;
+                assert!(snap(&client, 1).maintained, "three servers {three}, drop {times}");
+            }
+        }
+    });
+}
+
+/// T38.6.4.16 (g): the wait before the next pass below the floor is the earliest lapse of a candidate's gap or hold, at
+/// least the short pause and at most the regular interval.
+#[test]
+fn t38_6_4_16_g_the_next_pass_below_the_floor_waits_for_the_earliest_gap_or_hold() {
+    block_on(async {
+        let timings = ElectrumPoolTimings {
+            resource_hold_base: ms(400),
+            resource_hold_cap: ms(400),
+            ..test_timings()
+        };
+        let (a, b) = (
+            StubServer::start(StubBehavior::RefuseAfter(0)).await,
+            StubServer::start(StubBehavior::Answer).await,
+        );
+        b.set_version_error(Some(refusal()));
+        let client = pool_client(&[&a, &b], 2, None, timings.clone());
+        // No candidate has a gap or a hold: the short pause.
+        assert_eq!(client.pool.next_pass_delay(), timings.short_repass);
+
+        // A fails six times in a row (its gap is 32 units, about 1 s), B refuses for its resource limit (a hold of
+        // 0.4 s): the hold ends first.
+        for _ in 0..6 {
+            client
+                .pool
+                .route_directed(rpc(READ, vec![]), &a.addr())
+                .await
+                .unwrap_err();
+        }
+        client
+            .pool
+            .route_directed(rpc(READ, vec![]), &b.addr())
+            .await
+            .unwrap_err();
+        let delay = client.pool.next_pass_delay().as_secs_f64();
+        let gap_left = seconds_until(snap(&client, 0).retry_gap_until);
+        let hold_left = snap(&client, 1).hold_left.expect("B is on hold");
+        assert!(hold_left < gap_left, "hold {hold_left:.3} s, gap {gap_left:.3} s");
+        assert!(
+            (delay - hold_left).abs() < 0.05,
+            "waits {delay:.3} s, the hold has {hold_left:.3} s left"
+        );
+
+        // The hold ends, and B's own gap has lapsed: B can be connected at once, so the short pause.
+        client.pool.lapse_hold_for_test(&b.addr());
+        wait_until("the gap of B to lapse", || snap(&client, 1).retry_gap_until.is_none()).await;
+        assert_eq!(client.pool.next_pass_delay(), timings.short_repass);
+
+        // A alone: the wait is what its gap has left.
+        let a = StubServer::start(StubBehavior::RefuseAfter(0)).await;
+        let client = pool_client(&[&a], 1, None, timings.clone());
+        for _ in 0..6 {
+            client
+                .pool
+                .route_directed(rpc(READ, vec![]), &a.addr())
+                .await
+                .unwrap_err();
+        }
+        let delay = client.pool.next_pass_delay().as_secs_f64();
+        let gap_left = seconds_until(snap(&client, 0).retry_gap_until);
+        assert!(
+            (delay - gap_left).abs() < 0.05,
+            "waits {delay:.3} s, the gap has {gap_left:.3} s left"
+        );
+        assert!(delay > timings.short_repass.as_secs_f64());
+
+        // A regular interval shorter than the gap caps the wait.
+        let interval = ms(200);
+        let a = StubServer::start(StubBehavior::RefuseAfter(0)).await;
+        let client = pool_client(&[&a], 1, None, ElectrumPoolTimings {
+            maintenance_interval: interval,
+            ..timings
+        });
+        for _ in 0..6 {
+            client
+                .pool
+                .route_directed(rpc(READ, vec![]), &a.addr())
+                .await
+                .unwrap_err();
+        }
+        assert_eq!(client.pool.next_pass_delay(), interval);
+    });
+}
+
+/// T38.6.4.16 (d), (e) and (g), with the maintenance loop running: the only server drops every connection until its gap
+/// is long; then it works again, and one directed request is answered and its connection released. The release starts
+/// the row over and wakes the maintenance loop, whose next pass is timed by the first gap: the server joins long before
+/// the gap of the row before would have lapsed.
+#[test]
+fn t38_6_4_16_g_a_release_that_starts_the_row_over_retimes_the_next_pass() {
+    block_on(async {
+        let server = StubServer::start(StubBehavior::RefuseAfter(0)).await;
+        server.set_result(READ, json!("00"));
+        let timings = test_timings();
+        let unit = timings.retry_gap_base.as_secs_f64();
+        let client = pool_client(&[&server], 1, None, timings);
+        start(&client);
+        // Seven failures in a row: the gap is 60 units now.
+        wait_until("seven failures in a row", || snap(&client, 0).suspension_level >= 7).await;
+        let long_gap_until = snap(&client, 0).retry_gap_until.expect("the gap runs");
+
+        server.set_behavior(StubBehavior::Answer).await;
+        client
+            .pool
+            .route_directed(rpc(READ, vec![json!(5)]), &server.addr())
+            .await
+            .expect("the server answers");
+        let released = now_float();
+        assert!(
+            long_gap_until - released > 40. * unit,
+            "the long gap had {:.3} s left at the release",
+            long_gap_until - released
+        );
+        assert_eq!(snap(&client, 0).suspension_level, 1, "the release started the row over");
+        wait_until("the server maintained", || maintained(&client) == vec![0]).await;
+        let joined = now_float() - released;
+        assert!(
+            joined < 20. * unit,
+            "joined {joined:.3} s after the release; the long gap had {:.3} s left",
+            long_gap_until - released
+        );
+    });
+}
+
+/// The captured lines at `level` that contain `needle`, from every thread.
+fn lines_at(level: &str, needle: &str) -> Vec<String> {
+    use crate::eth::alloy_compat::transport::test_support::captured_log_lines;
+    let prefix = format!("{level} ");
+    captured_log_lines()
+        .into_iter()
+        .filter(|line| line.starts_with(&prefix) && line.contains(needle))
+        .collect()
+}
+
+/// T38.6.4.16 (h): the first two failures of a row write the lines they wrote before; later attempts write nothing above
+/// DEBUG about connecting, the version, a read error or the dropped connection. The WARN line appears at the third
+/// failure and not again before its wait has passed, and it names the server as `host:port`. The INFO line appears once
+/// when a quietly opened connection has been open for `settled_after`, after which the connection's lines have their
+/// usual level again.
+#[test]
+fn t38_6_4_16_h_attempts_from_the_third_on_are_quiet_with_one_warn_and_one_info_line() {
+    let capturing = crate::eth::alloy_compat::transport::test_support::install_log_capture();
+    block_on(async {
+        let ticker = "PACE16H";
+        let server = StubServer::start(StubBehavior::RefuseAfter(0)).await;
+        let addr = server.addr();
+        let timings = test_timings();
+        let settled = timings.settled_after.as_secs_f64();
+        let client = checked_pool(
+            &[&server],
+            PoolSetup {
+                spread_reads: false,
+                tip_checks: false,
+                ..PoolSetup::new(ticker)
+            },
+            timings,
+            script_draw(&[], 0.5),
+        );
+        start(&client);
+        wait_until("six failures in a row", || {
+            snap_of(&client, &server).suspension_level >= 6
+        })
+        .await;
+        if !capturing {
+            return;
+        }
+        let connected = format!("Electrum client connected to {addr}");
+        let dropped = format!("{addr} connection dropped");
+        wait_until("the quiet lines of four attempts", || {
+            lines_at("DEBUG", &connected).len() >= 4
+        })
+        .await;
+        wait_until("the dropped lines of the first two attempts", || {
+            lines_at("INFO", &dropped).len() >= 2
+        })
+        .await;
+        // The two loud attempts wrote their lines as before, the later ones at DEBUG only.
+        assert_eq!(
+            lines_at("INFO", &connected).len(),
+            2,
+            "{:?}",
+            lines_at("INFO", &connected)
+        );
+        assert_eq!(lines_at("INFO", &dropped).len(), 2, "{:?}", lines_at("INFO", &dropped));
+        let loud_session_lines = || -> Vec<String> {
+            ["INFO", "WARN", "ERROR"]
+                .iter()
+                .flat_map(|level| lines_at(level, &addr))
+                .filter(|line| !line.contains(ticker))
+                .collect()
+        };
+        let loud = loud_session_lines();
+        let accepted = server.accepted();
+        wait_for_accepts(&server, accepted + 1, Duration::from_secs(8)).await;
+        wait_until("the quiet lines of one more attempt", || {
+            lines_at("DEBUG", &dropped).len() >= accepted - 1
+        })
+        .await;
+        assert_eq!(loud_session_lines(), loud, "a quiet attempt wrote a line above DEBUG");
+
+        // One WARN line, at the third failure; its wait of 6 s (scaled) has not passed.
+        let warns: Vec<String> = warn_lines(ticker)
+            .into_iter()
+            .filter(|line| line.contains("keeps failing"))
+            .collect();
+        assert_eq!(warns.len(), 1, "{warns:?}");
+        let head = format!("WARN {ticker}: Electrum server {addr} keeps failing: 3 failures in a row (last: ");
+        assert!(warns[0].starts_with(&head), "{}", warns[0]);
+        assert!(
+            warns[0].ends_with("); the coin has no connected server"),
+            "{}",
+            warns[0]
+        );
+
+        // The server is back. The quiet attempt that connects it names the version at DEBUG only, and once the
+        // connection has been open for `settled_after` one INFO line says it is back.
+        server.set_behavior(StubBehavior::Answer).await;
+        wait_until("the server maintained", || maintained(&client) == vec![0]).await;
+        let failures = snap_of(&client, &server).suspension_level;
+        let version = format!("using protocol version 1.4 for Electrum {addr}");
+        assert!(
+            lines_at("INFO", &version).is_empty(),
+            "{:?}",
+            lines_at("INFO", &version)
+        );
+        assert_eq!(
+            lines_at("DEBUG", &version).len(),
+            1,
+            "{:?}",
+            lines_at("DEBUG", &version)
+        );
+        let back = format!("INFO {ticker}: Electrum server {addr} is connected again after {failures} failures");
+        let back_lines = || -> Vec<String> {
+            lines_at("INFO", &addr)
+                .into_iter()
+                .filter(|line| line.contains("is connected again"))
+                .collect()
+        };
+        assert!(back_lines().is_empty());
+        let joined = Instant::now();
+        wait_until("the INFO line saying the server is back", || !back_lines().is_empty()).await;
+        assert!(
+            joined.elapsed().as_secs_f64() >= settled - 0.1,
+            "{:?}",
+            joined.elapsed()
+        );
+        Timer::sleep(settled).await;
+        assert_eq!(back_lines(), vec![back]);
+        // After that the connection's lines have their usual level.
+        server.kill_connections();
+        wait_until("the dropped line at INFO", || lines_at("INFO", &dropped).len() >= 3).await;
     });
 }

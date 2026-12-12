@@ -13,7 +13,7 @@ use serde_json::{json, Value as Json};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 
@@ -37,6 +37,9 @@ pub enum StubBehavior {
     /// Connecting is refused. The port stays reserved by a bound socket that never listens, so the
     /// operating system cannot hand it to another server while this stub lives.
     Down,
+    /// Answers `server.version` like [`StubBehavior::Answer`], then answers the first other request and closes the
+    /// connection right after that answer.
+    AnswerThenDrop,
 }
 
 /// One answer of the stub keyed by the parameters of a request.
@@ -88,6 +91,8 @@ struct StubState {
     requests: Mutex<HashMap<String, usize>>,
     last_requests: Mutex<HashMap<String, Json>>,
     accepted: AtomicUsize,
+    /// When each connection was accepted, in order, refused ones included.
+    accepted_at: Mutex<Vec<Instant>>,
     /// The tip `blockchain.headers.subscribe` answers; without one it answers its canned result.
     tip: Mutex<Option<u64>>,
     /// The header bytes (hex) the tip's header carries in `blockchain.headers.subscribe` answers and notifications.
@@ -158,6 +163,7 @@ impl StubServer {
             requests: Mutex::new(HashMap::new()),
             last_requests: Mutex::new(HashMap::new()),
             accepted: AtomicUsize::new(0),
+            accepted_at: Mutex::new(Vec::new()),
             tip: Mutex::new(None),
             header_hex: Mutex::new("00".to_owned()),
             block_headers: Mutex::new(HashMap::new()),
@@ -204,6 +210,7 @@ impl StubServer {
                     _ = stop_rx => return,
                 };
                 let Ok((stream, _)) = accepted else { return };
+                state.accepted_at.lock().unwrap().push(Instant::now());
                 let number = state.accepted.fetch_add(1, Ordering::SeqCst);
                 let (control_tx, control_rx) = futures_mpsc::unbounded();
                 let subscribed = Arc::new(AtomicBool::new(false));
@@ -467,6 +474,9 @@ impl StubServer {
 
     /// How many connections the stub accepted so far, refused ones included.
     pub fn accepted(&self) -> usize { self.state.accepted.load(Ordering::SeqCst) }
+
+    /// When each connection was accepted so far, in order, refused ones included.
+    pub fn accept_times(&self) -> Vec<Instant> { self.state.accepted_at.lock().unwrap().clone() }
 
     /// How many connections are open now.
     pub fn open_connections(&self) -> usize {
@@ -757,6 +767,8 @@ async fn serve_connection(
             single => answer(&state, behavior, single, &subscribed),
         };
         let Some(response) = response else { continue };
+        let drop_after =
+            behavior == StubBehavior::AnswerThenDrop && methods.iter().any(|method| method != "server.version");
         let delay = {
             let delays = state.reply_delays.lock().unwrap();
             methods.iter().filter_map(|method| delays.get(method)).max().copied()
@@ -777,6 +789,9 @@ async fn serve_connection(
                     .await
                     .is_err()
                 {
+                    return;
+                }
+                if drop_after {
                     return;
                 }
             },

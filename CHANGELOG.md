@@ -31,6 +31,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     passive is removed only by the forced call.
   - Detail: PR #571; CRD ch.43 §43.1E and §43.1F (R43.1E.5, R43.1F.2, R43.1F.4).
 
+### Fixed
+
+#### UTXO coins and Electrum
+
+- **A failing Electrum server is no longer connected once per second.** While none of a coin's Electrum servers
+  was connected, the node tried every server of the coin again each second, without end. A server that accepts
+  a connection and drops it at once was connected 86,400 times a day, and each attempt wrote three lines to the
+  log: `Electrum client connected to ...`, `Error on read Connection reset by peer ...` and `... connection
+  dropped`. A server that answered the first message and then dropped the connection was connected again without
+  any pause. Now the node waits longer after each failure in a row before it tries the server again by itself: 1,
+  2, 4, 8, 16 and 32 seconds, then 60 seconds each time. A connection counts as working once it has been open
+  for 30 seconds. From the third failure in a row on, the attempts are no longer logged one by one. One warning
+  says that the server keeps failing (`Electrum server ... keeps failing: 3 failures in a row (last: ...)`); it
+  is repeated at most every 5 minutes and then less often. One line says when the server is connected again. A
+  request (a balance, a withdrawal, a swap step) still tries every server at once, so a server that is back
+  serves the next request. After an ordinary lost connection the node reconnects after one second, where it
+  reconnected at once. The server stays one of the coin's servers. Where a coin has three or more servers, a
+  server whose connections keep ending early is also left out of the regular 5-minute checks for a growing time.
+  Nothing needs to be done. Detail: PR #NNN; CRD ch.38 (status note of 2026-12-12 before R38.6.4g).
+
 ## [0.5.2-beta.1] — 2026-12-11
 
 ### Breaking changes and upgrade notes

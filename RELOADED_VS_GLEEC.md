@@ -762,6 +762,14 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   listed server at once and succeeds as soon as one connects; GLEEC KDF's per-attempt bounds do not
   depend on how many servers remain, and it does not wait at activation. Row in [`docs/GLEEC_COMPATIBILITY.md`](docs/GLEEC_COMPATIBILITY.md); CRD ch.38
   R38.6.4j.
+- **A failing Electrum server is connected again at a growing interval.** While a coin has fewer connected
+  Electrum servers than it needs, KDF Reloaded tries a server again by itself 1, 2, 4, 8, 16 and 32 seconds after
+  its failures in a row and every 60 seconds after that, counts a connection as working once it has been open for
+  30 seconds, and from the third failure on logs one warning in place of the lines of each attempt. The rule the
+  CRD binds for GLEEC KDF repeats the attempt on every server after about one second for as long as the coin has
+  too few connected servers. Requests still try every server at once. Only how often a node connects its own
+  servers, and its log, change, so there is no switch. Row in [`docs/GLEEC_COMPATIBILITY.md`](docs/GLEEC_COMPATIBILITY.md); CRD ch.38 (status note of
+  2026-12-12 before R38.6.4g).
 - **A shielded coin's `lightwalletd` endpoints are named and suspended on failure.** The endpoint that
   rejected a broadcast is named (host-only) in the error and the log; an endpoint that fails at
   transport level is suspended for 20 s, doubling up to 12 hours, and endpoints that are not
