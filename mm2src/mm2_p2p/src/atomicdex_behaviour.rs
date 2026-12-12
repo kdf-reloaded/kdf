@@ -1,6 +1,6 @@
 use crate::{adex_ping::AdexPing,
             peers_exchange::{strip_p2p_suffix, PeerAddresses, PeersExchange},
-            redial_guard::{LocalClose, RedialGuardConfig, RedialGuards},
+            redial_guard::{LocalClose, RedialGuardConfig, RedialGuards, UnreachableHoldoff},
             request_response::{build_request_response_behaviour, LocalFailure, PeerRequest, PeerResponse,
                                RequestResponseBehaviour, RequestResponseBehaviourEvent, RequestResponseSender},
             runtime::{SwarmRuntimeOps, SWARM_RUNTIME},
@@ -828,9 +828,13 @@ fn maintain_connection_to_relays(
         let dialable_peers: Vec<(PeerId, Vec<Multiaddr>)> = known_peers
             .into_iter()
             .filter_map(|(peer, addresses)| {
-                let dialable = guards.dialable_peer_addresses(addresses, now, |addr| {
-                    swarm.behaviour().gossipsub.is_connected_to_addr(addr)
-                });
+                let holdoff = swarm.behaviour().peers_exchange.holdoff();
+                let dialable = guards.dialable_peer_addresses(
+                    addresses,
+                    now,
+                    |addr| swarm.behaviour().gossipsub.is_connected_to_addr(addr),
+                    |addr| holdoff.is_held_off(addr, now),
+                );
                 (!dialable.is_empty()).then_some((peer, dialable))
             })
             .collect();
@@ -1136,6 +1140,48 @@ fn dial_failure_cause(error: &(dyn std::error::Error + 'static)) -> DialFailureC
         current = error.source();
     }
     DialFailureCause::Other(error.to_string())
+}
+
+/// The addresses of a failed outgoing dial that count toward the hold-off of CRD ch.28 R27d item 1: those of a
+/// transport error whose cause is "connection refused", "no answer within 20 s" or "timed out", except the ones that
+/// `is_exempt` names (item 5). Other causes and other dial errors count nothing.
+fn counting_failure_addresses(error: &DialError, mut is_exempt: impl FnMut(&Multiaddr) -> bool) -> Vec<Multiaddr> {
+    let DialError::Transport(failures) = error else {
+        return Vec::new();
+    };
+    failures
+        .iter()
+        .filter(|(address, failure)| {
+            matches!(
+                dial_failure_cause(failure),
+                DialFailureCause::Refused | DialFailureCause::NoAnswer | DialFailureCause::TimedOut
+            ) && !is_exempt(address)
+        })
+        .map(|(address, _)| address.clone())
+        .collect()
+}
+
+/// Records the counting failures of one dial in the hold-off record and logs each hold-off that starts (R27d items 2
+/// and 7).
+fn record_counting_failures(holdoff: &mut UnreachableHoldoff, addresses: &[Multiaddr], now: Instant) {
+    for address in addresses {
+        if let Some(length) = holdoff.record_failure(address, now) {
+            debug!(
+                "P2P address {} is not dialed for {} min: its dials keep failing",
+                strip_p2p_suffix(address),
+                length.as_secs() / 60
+            );
+        }
+    }
+}
+
+/// The address that an established connection was dialed through: the connection clears the hold-off of that address
+/// (R27d item 3). An inbound connection names none.
+fn dialed_address(endpoint: &ConnectedPoint) -> Option<&Multiaddr> {
+    match endpoint {
+        ConnectedPoint::Dialer { address, .. } => Some(address),
+        ConnectedPoint::Listener { .. } => None,
+    }
 }
 
 /// The text of an outgoing dial failure for the log: for a transport error each failed address, named without a
@@ -1743,6 +1789,9 @@ fn start_gossipsub(
     let mut announce_interval = Interval::new_at(Instant::now() + ANNOUNCE_INITIAL_DELAY, ANNOUNCE_INTERVAL);
     let mut listening = false;
     let mut failure_logs = ConnectionFailureLogs::default();
+    // The configured bootstrap addresses, compared without a trailing `/p2p/<peer id>`: never held off (CRD ch.28 R27d
+    // item 5).
+    let bootstrap_bare: std::collections::HashSet<Multiaddr> = bootstrap.iter().map(strip_p2p_suffix).collect();
     let polling_fut = poll_fn(move |cx: &mut Context| {
         loop {
             match cmd_rx.poll_next_unpin(cx) {
@@ -1753,6 +1802,10 @@ fn start_gossipsub(
         }
 
         loop {
+            // The peer-list request of the peers-exchange behaviour is aimed at a connected relay (CRD ch.28 R27d
+            // item 4), so it is given the relays that are connected now.
+            let relays = swarm.behaviour().gossipsub.connected_relays();
+            swarm.behaviour_mut().peers_exchange.set_connected_relays(relays);
             match swarm.poll_next_unpin(cx) {
                 Poll::Ready(Some(event)) => {
                     // The gossipsub behaviour already dropped the peer from its relay state (CRD ch.28 R27b).
@@ -1778,6 +1831,14 @@ fn start_gossipsub(
                             guards
                                 .early
                                 .connection_established(*connection_id, *peer_id, Instant::now());
+                            // A connection dialed through an address clears its hold-off (CRD ch.28 R27d item 3).
+                            if let Some(address) = dialed_address(endpoint) {
+                                swarm
+                                    .behaviour_mut()
+                                    .peers_exchange
+                                    .holdoff_mut()
+                                    .record_success(address);
+                            }
                         },
                         // How a dialed connection ended decides whether its address may be dialed again early (CRD
                         // ch.28 R27a item 1a). The ping safeguard recorded its close in the ping behaviour and the
@@ -1809,9 +1870,30 @@ fn start_gossipsub(
                                 );
                             }
                         },
-                        SwarmEvent::OutgoingConnectionError { connection_id, .. } => {
+                        SwarmEvent::OutgoingConnectionError {
+                            connection_id,
+                            peer_id,
+                            error,
+                        } => {
                             guards.seeds.dial_failed(*connection_id);
                             guards.early.dial_ended(*connection_id);
+                            // The addresses of a configured bootstrap address and of the peer it reached are never
+                            // held off (CRD ch.28 R27d item 5).
+                            let is_exempt = |address: &Multiaddr| {
+                                let behaviour = swarm.behaviour_mut();
+                                bootstrap_bare.contains(&strip_p2p_suffix(address))
+                                    || peer_id.is_some_and(|peer| guards.seeds.is_seed_peer(&peer))
+                                    || guards.seeds.seed_peers().any(|seed| {
+                                        behaviour.peers_exchange.has_stored_address(seed, address)
+                                            || address.iter().last().is_some_and(|last| last == Protocol::P2p(*seed))
+                                    })
+                            };
+                            let counted = counting_failure_addresses(error, is_exempt);
+                            record_counting_failures(
+                                swarm.behaviour_mut().peers_exchange.holdoff_mut(),
+                                &counted,
+                                Instant::now(),
+                            );
                         },
                         _ => {},
                     }
@@ -2137,6 +2219,98 @@ mod application_tests {
 
         assert!(AtomicDexBehaviour::is_current_timestamp_request(&wrapped));
         assert!(AtomicDexBehaviour::is_current_timestamp_request(&bare));
+    }
+}
+
+/// CRD ch.28 R27d items 1, 3 and 5: which dial results feed the hold-off record.
+#[cfg(test)]
+mod holdoff_feeding_tests {
+    use super::{counting_failure_addresses, dialed_address, record_counting_failures, ErasedTransportError};
+    use crate::redial_guard::{UnreachableHoldoff, HOLDOFF_FIRST};
+    use libp2p::core::transport::{timeout::TransportTimeoutError, TransportError};
+    use libp2p::core::{ConnectedPoint, Endpoint, Multiaddr};
+    use libp2p::swarm::DialError;
+    use std::io::{Error, ErrorKind};
+    use wasm_timer::Instant;
+
+    fn address(n: u8) -> Multiaddr { format!("/ip4/203.0.113.{}/tcp/42845", n).parse().unwrap() }
+
+    fn failure(kind: ErrorKind) -> TransportError<Error> { TransportError::Other(Error::from(kind)) }
+
+    fn no_answer() -> TransportError<Error> {
+        TransportError::Other(Error::other(TransportTimeoutError::<ErasedTransportError>::Timeout))
+    }
+
+    #[test]
+    fn refused_no_answer_and_timed_out_count_and_other_causes_do_not() {
+        let error = DialError::Transport(vec![
+            (address(1), failure(ErrorKind::ConnectionRefused)),
+            (address(2), no_answer()),
+            (address(3), failure(ErrorKind::TimedOut)),
+            (address(4), failure(ErrorKind::ConnectionReset)),
+        ]);
+        assert_eq!(counting_failure_addresses(&error, |_| false), vec![
+            address(1),
+            address(2),
+            address(3)
+        ]);
+        assert!(counting_failure_addresses(&DialError::Aborted, |_| false).is_empty());
+        assert!(counting_failure_addresses(&DialError::NoAddresses, |_| false).is_empty());
+    }
+
+    #[test]
+    fn a_failure_with_another_cause_neither_counts_nor_resets() {
+        let start = Instant::now();
+        let mut record = UnreachableHoldoff::default();
+        let refused = DialError::Transport(vec![(address(1), failure(ErrorKind::ConnectionRefused))]);
+        let other = DialError::Transport(vec![(address(1), failure(ErrorKind::ConnectionReset))]);
+        record_counting_failures(&mut record, &counting_failure_addresses(&refused, |_| false), start);
+        record_counting_failures(&mut record, &counting_failure_addresses(&other, |_| false), start);
+        assert!(!record.is_held_off(&address(1), start));
+        record_counting_failures(&mut record, &counting_failure_addresses(&refused, |_| false), start);
+        assert!(record.is_held_off(&address(1), start));
+        assert!(!record.is_held_off(&address(1), start + HOLDOFF_FIRST));
+    }
+
+    #[test]
+    fn an_exempt_address_is_never_recorded() {
+        let start = Instant::now();
+        let mut record = UnreachableHoldoff::default();
+        let error = DialError::Transport(vec![
+            (address(1), failure(ErrorKind::ConnectionRefused)),
+            (address(2), failure(ErrorKind::ConnectionRefused)),
+        ]);
+        for _ in 0..3 {
+            let counted = counting_failure_addresses(&error, |a| *a == address(1));
+            assert_eq!(counted, vec![address(2)]);
+            record_counting_failures(&mut record, &counted, start);
+        }
+        assert!(!record.is_held_off(&address(1), start));
+        assert!(record.is_held_off(&address(2), start));
+    }
+
+    #[test]
+    fn a_dialed_connection_clears_and_a_listener_connection_does_not() {
+        let start = Instant::now();
+        let mut record = UnreachableHoldoff::default();
+        let error = DialError::Transport(vec![(address(1), failure(ErrorKind::TimedOut))]);
+        let counted = counting_failure_addresses(&error, |_| false);
+        record_counting_failures(&mut record, &counted, start);
+        record_counting_failures(&mut record, &counted, start);
+        assert!(record.is_held_off(&address(1), start));
+
+        let listener = ConnectedPoint::Listener {
+            local_addr: address(9),
+            send_back_addr: address(1),
+        };
+        assert_eq!(dialed_address(&listener), None);
+        let dialer = ConnectedPoint::Dialer {
+            address: address(1),
+            role_override: Endpoint::Dialer,
+        };
+        let dialed = dialed_address(&dialer).expect("a dialer endpoint names the dialed address");
+        record.record_success(dialed);
+        assert!(!record.is_held_off(&address(1), start));
     }
 }
 

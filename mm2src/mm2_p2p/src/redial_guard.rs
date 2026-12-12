@@ -10,6 +10,9 @@
 //! 4. [`EarlyRedials`] (R27a item 1a) lets an address that this node dialed be dialed again before the interval of
 //!    item 1 has passed, when the connection that the dial made lasted a while and was then cut.
 //!
+//! [`UnreachableHoldoff`] (CRD ch.28 R27d) is not part of [`RedialGuards`]: the peers-exchange behaviour owns it, because
+//! its periodic request consults it, and the swarm loop feeds it.
+//!
 //! Every method takes the current time as an argument and never reads the clock itself, so that the tests drive it.
 //! The time must not go backwards: the monotonic clock of the WebAssembly timer asserts on it.
 
@@ -32,6 +35,15 @@ pub(crate) const MAX_DIALED_ADDRESSES: usize = 1024;
 pub(crate) const EARLY_REDIAL_MIN_LIFETIME: Duration = Duration::from_secs(30);
 /// How many early redials of one address are allowed within the guard interval (R27a item 1a).
 pub(crate) const MAX_EARLY_REDIALS: usize = 2;
+/// How long the first hold-off of an unreachable address lasts (CRD ch.28 R27d item 2).
+pub(crate) const HOLDOFF_FIRST: Duration = Duration::from_secs(10 * 60);
+/// The longest hold-off of an unreachable address (CRD ch.28 R27d item 2).
+pub(crate) const HOLDOFF_CAP: Duration = Duration::from_secs(6 * 60 * 60);
+/// The number of counting failures in a row that starts the first hold-off (CRD ch.28 R27d item 2).
+pub(crate) const HOLDOFF_FAILURES_TO_START: u32 = 2;
+/// How many addresses the hold-off record holds (CRD ch.28 R27d item 6). When it is full, the entry with the oldest last
+/// failure is dropped.
+pub(crate) const MAX_HOLDOFF_ENTRIES: usize = 1024;
 /// The text of the error that the bounded close of the multiplexer ends with (R27c).
 const CLOSE_TIMED_OUT_TEXT: &str = "close timed out";
 
@@ -105,6 +117,81 @@ impl DialRecord {
     fn len(&self) -> usize { self.dialed_at.len() }
 }
 
+/// What the hold-off record knows about one address.
+struct HoldoffEntry {
+    /// The counting failures in a row, until the first hold-off starts.
+    failures: u32,
+    /// The end of the current or the last hold-off.
+    held_until: Option<Instant>,
+    /// The length of the current or the last hold-off.
+    last_length: Option<Duration>,
+    /// The time of the last counting failure.
+    last_failure: Instant,
+}
+
+/// The addresses that refused this node's dials or did not answer them, and the periods for which they are not
+/// dialed again (CRD ch.28 R27d). An address is compared without a trailing `/p2p/<peer id>` component. The record is
+/// held in memory only and holds at most [`MAX_HOLDOFF_ENTRIES`] addresses.
+///
+/// The caller decides which failures count (item 1) and which addresses are exempt (item 5); the record only applies
+/// the schedule of item 2.
+#[derive(Default)]
+pub(crate) struct UnreachableHoldoff {
+    entries: HashMap<Multiaddr, HoldoffEntry>,
+}
+
+impl UnreachableHoldoff {
+    /// Records a counting failure of a dial of `address` at `now` (R27d items 1 and 2). Returns the length of the
+    /// hold-off that this failure started, if it started one. A failure during an active hold-off, from a dial that
+    /// was already under way, does not lengthen it.
+    pub(crate) fn record_failure(&mut self, address: &Multiaddr, now: Instant) -> Option<Duration> {
+        let address = strip_p2p_suffix(address);
+        if self.entries.len() >= MAX_HOLDOFF_ENTRIES && !self.entries.contains_key(&address) {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_failure)
+                .map(|(address, _)| address.clone());
+            if let Some(oldest) = oldest {
+                self.entries.remove(&oldest);
+            }
+        }
+        let entry = self.entries.entry(address).or_insert(HoldoffEntry {
+            failures: 0,
+            held_until: None,
+            last_length: None,
+            last_failure: now,
+        });
+        entry.last_failure = now;
+        if entry.held_until.is_some_and(|until| now < until) {
+            return None;
+        }
+        entry.failures += 1;
+        let length = match entry.last_length {
+            Some(last) => (last * 2).min(HOLDOFF_CAP),
+            None if entry.failures >= HOLDOFF_FAILURES_TO_START => HOLDOFF_FIRST,
+            None => return None,
+        };
+        entry.last_length = Some(length);
+        entry.held_until = Some(now + length);
+        Some(length)
+    }
+
+    /// An outbound connection through `address` was established: its count and hold-off are cleared (R27d item 3).
+    pub(crate) fn record_success(&mut self, address: &Multiaddr) { self.entries.remove(&strip_p2p_suffix(address)); }
+
+    /// Whether `address` is held off at `now`.
+    pub(crate) fn is_held_off(&self, address: &Multiaddr, now: Instant) -> bool {
+        self.entries
+            .get(&strip_p2p_suffix(address))
+            .and_then(|entry| entry.held_until)
+            .is_some_and(|until| now < until)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize { self.entries.len() }
+}
+
 /// The peer that each configured bootstrap address belongs to (R27a item 2): the peer that the last outbound
 /// connection established to that address reached.
 ///
@@ -151,6 +238,12 @@ impl SeedPeers {
     pub(crate) fn dial_failed(&mut self, connection_id: ConnectionId) {
         self.pending.retain(|_, pending_id| *pending_id != connection_id);
     }
+
+    /// Whether `peer` is the peer of a bootstrap address (R27a item 2).
+    pub(crate) fn is_seed_peer(&self, peer: &PeerId) -> bool { self.peers.values().any(|seed| seed == peer) }
+
+    /// The peers of the bootstrap addresses (R27a item 2).
+    pub(crate) fn seed_peers(&self) -> impl Iterator<Item = &PeerId> { self.peers.values() }
 
     /// The peer that the bootstrap `address` belongs to, once an outbound connection to it has been established.
     fn peer_of(&self, address: &Multiaddr) -> Option<&PeerId> { self.peers.get(address) }
@@ -475,17 +568,19 @@ impl RedialGuards {
     }
 
     /// The addresses of a known peer that maintenance may dial at `now`: those that are not guarded by the dial
-    /// record (item 1, unless item 1a allows an early redial) and are not the remote address of an open connection (RQ1a item 6).
+    /// record (item 1, unless item 1a allows an early redial), are not the remote address of an open connection (RQ1a
+    /// item 6) and are not held off (CRD ch.28 R27d item 4).
     pub(crate) fn dialable_peer_addresses(
         &self,
         addresses: impl IntoIterator<Item = Multiaddr>,
         now: Instant,
         is_connected_to_addr: impl Fn(&Multiaddr) -> bool,
+        is_held_off: impl Fn(&Multiaddr) -> bool,
     ) -> Vec<Multiaddr> {
         let mut seen = HashSet::new();
         addresses
             .into_iter()
-            .filter(|address| !self.is_guarded(address, now) && !is_connected_to_addr(address))
+            .filter(|address| !self.is_guarded(address, now) && !is_connected_to_addr(address) && !is_held_off(address))
             .filter(|address| seen.insert(strip_p2p_suffix(address)))
             .collect()
     }
@@ -563,17 +658,17 @@ mod tests {
         guards.dialed.record(addresses[0].clone(), start);
 
         for tick in 1..10 {
-            let dialable = guards.dialable_peer_addresses(addresses.clone(), secs(start, tick), |_| false);
+            let dialable = guards.dialable_peer_addresses(addresses.clone(), secs(start, tick), |_| false, |_| false);
             assert_eq!(dialable, vec![addresses[1].clone()], "tick {}", tick);
         }
-        let dialable = guards.dialable_peer_addresses(addresses.clone(), secs(start, 10), |_| false);
+        let dialable = guards.dialable_peer_addresses(addresses.clone(), secs(start, 10), |_| false, |_| false);
         assert_eq!(dialable, addresses);
 
         // A peer whose addresses are all guarded has none left, so it is not chosen as a candidate.
         guards.dialed.record(addresses[1].clone(), secs(start, 11));
         guards.dialed.record(addresses[0].clone(), secs(start, 11));
         assert!(guards
-            .dialable_peer_addresses(addresses, secs(start, 12), |_| false)
+            .dialable_peer_addresses(addresses, secs(start, 12), |_| false, |_| false)
             .is_empty());
     }
 
@@ -585,7 +680,7 @@ mod tests {
         let bootstrap = vec![addr(1), addr(2)];
         let candidates = guards.dialable_bootstrap(&bootstrap, start, |a| *a == bootstrap[0], |_| false);
         assert_eq!(candidates, vec![&bootstrap[1]]);
-        let dialable = guards.dialable_peer_addresses(bootstrap.clone(), start, |a| *a == bootstrap[1]);
+        let dialable = guards.dialable_peer_addresses(bootstrap.clone(), start, |a| *a == bootstrap[1], |_| false);
         assert_eq!(dialable, vec![bootstrap[0].clone()]);
     }
 
@@ -623,9 +718,15 @@ mod tests {
         assert!(guards.is_guarded(&with_peer, secs(start, 1)));
 
         let guards = self::guards();
-        let offered = guards.dialable_peer_addresses(vec![bare.clone(), with_peer.clone(), addr(6)], start, |_| false);
+        let offered = guards.dialable_peer_addresses(
+            vec![bare.clone(), with_peer.clone(), addr(6)],
+            start,
+            |_| false,
+            |_| false,
+        );
         assert_eq!(offered, vec![bare.clone(), addr(6)]);
-        let offered = guards.dialable_peer_addresses(vec![with_peer.clone(), bare.clone()], start, |_| false);
+        let offered =
+            guards.dialable_peer_addresses(vec![with_peer.clone(), bare.clone()], start, |_| false, |_| false);
         assert_eq!(offered, vec![with_peer]);
     }
 
@@ -957,7 +1058,7 @@ mod tests {
             assert!(dialable(&guards, &address, secs(start, 5)));
             // The address of a known peer is dialable in the same way.
             assert_eq!(
-                guards.dialable_peer_addresses(vec![address.clone()], secs(start, 5), |_| false),
+                guards.dialable_peer_addresses(vec![address.clone()], secs(start, 5), |_| false, |_| false),
                 vec![address.clone()]
             );
         }
@@ -1227,7 +1328,7 @@ mod tests {
             .dialable_bootstrap(std::slice::from_ref(&address), secs(start, 8), |_| true, |_| false)
             .is_empty());
         assert!(guards
-            .dialable_peer_addresses(vec![address.clone()], secs(start, 8), |_| true)
+            .dialable_peer_addresses(vec![address.clone()], secs(start, 8), |_| true, |_| false)
             .is_empty());
     }
 
@@ -1251,5 +1352,144 @@ mod tests {
         // Everything is forgotten once the interval has passed and the next entry is made.
         early.allow(addr_port(9_999), secs(start, 60));
         assert_eq!(early.len(), 1);
+    }
+}
+
+/// CRD ch.28 R27d items 1 to 6: the schedule of the hold-off record and its use by the maintenance.
+#[cfg(test)]
+mod holdoff_tests {
+    use super::*;
+
+    const MIN: u64 = 60;
+
+    fn addr(n: usize) -> Multiaddr { format!("/ip4/203.0.113.{}/tcp/42845", n % 250).parse().unwrap() }
+
+    fn at(start: Instant, secs: u64) -> Instant { start + Duration::from_secs(secs) }
+
+    #[test]
+    fn holdoff_one_failure_does_not_hold_off_and_the_second_does_for_ten_minutes() {
+        let start = Instant::now();
+        let mut record = UnreachableHoldoff::default();
+        assert_eq!(record.record_failure(&addr(1), start), None);
+        assert!(!record.is_held_off(&addr(1), start));
+        assert_eq!(record.record_failure(&addr(1), at(start, 1)), Some(HOLDOFF_FIRST));
+        assert!(record.is_held_off(&addr(1), at(start, 1)));
+        assert!(record.is_held_off(&addr(1), at(start, 1 + 10 * MIN - 1)));
+        assert!(!record.is_held_off(&addr(1), at(start, 1 + 10 * MIN)));
+    }
+
+    #[test]
+    fn holdoff_length_doubles_up_to_the_cap() {
+        let start = Instant::now();
+        let mut record = UnreachableHoldoff::default();
+        let mut offset = Duration::ZERO;
+        assert_eq!(record.record_failure(&addr(1), start), None);
+        let mut lengths = Vec::new();
+        for _ in 0..8 {
+            offset += Duration::from_secs(1);
+            let length = record
+                .record_failure(&addr(1), start + offset)
+                .expect("a hold-off starts");
+            lengths.push(length.as_secs() / MIN);
+            offset += length;
+            assert!(!record.is_held_off(&addr(1), start + offset));
+        }
+        assert_eq!(lengths, vec![10, 20, 40, 80, 160, 320, 360, 360]);
+    }
+
+    #[test]
+    fn holdoff_failure_during_an_active_holdoff_does_not_lengthen_it() {
+        let start = Instant::now();
+        let mut record = UnreachableHoldoff::default();
+        record.record_failure(&addr(1), start);
+        record.record_failure(&addr(1), at(start, 1));
+        assert_eq!(record.record_failure(&addr(1), at(start, 5 * MIN)), None);
+        assert_eq!(record.record_failure(&addr(1), at(start, 6 * MIN)), None);
+        assert!(!record.is_held_off(&addr(1), at(start, 1 + 10 * MIN)));
+        // The next failure after the end starts the second hold-off, so the ones in between did not count.
+        assert_eq!(
+            record.record_failure(&addr(1), at(start, 1 + 10 * MIN)),
+            Some(HOLDOFF_FIRST * 2)
+        );
+    }
+
+    #[test]
+    fn holdoff_success_clears_the_count_and_the_holdoff() {
+        let start = Instant::now();
+        let mut record = UnreachableHoldoff::default();
+        record.record_failure(&addr(1), start);
+        record.record_failure(&addr(1), at(start, 1));
+        assert!(record.is_held_off(&addr(1), at(start, 2)));
+        record.record_success(&addr(1));
+        assert!(!record.is_held_off(&addr(1), at(start, 2)));
+        assert_eq!(record.record_failure(&addr(1), at(start, 3)), None);
+        assert!(!record.is_held_off(&addr(1), at(start, 3)));
+        // After a success the schedule starts at the first length again.
+        assert_eq!(record.record_failure(&addr(1), at(start, 4)), Some(HOLDOFF_FIRST));
+    }
+
+    #[test]
+    fn holdoff_address_with_and_without_the_peer_id_is_one_entry() {
+        let start = Instant::now();
+        let bare = addr(1);
+        let with_peer: Multiaddr = format!("{}/p2p/{}", bare, PeerId::random()).parse().unwrap();
+        let mut record = UnreachableHoldoff::default();
+        record.record_failure(&bare, start);
+        assert_eq!(record.record_failure(&with_peer, at(start, 1)), Some(HOLDOFF_FIRST));
+        assert!(record.is_held_off(&bare, at(start, 2)));
+        assert!(record.is_held_off(&with_peer, at(start, 2)));
+        record.record_success(&with_peer);
+        assert!(!record.is_held_off(&bare, at(start, 2)));
+        assert_eq!(record.len(), 0);
+    }
+
+    #[test]
+    fn holdoff_full_record_drops_the_entry_with_the_oldest_last_failure() {
+        let start = Instant::now();
+        let mut record = UnreachableHoldoff::default();
+        let address = |n: usize| -> Multiaddr { format!("/ip4/203.0.113.7/tcp/{}", 1000 + n).parse().unwrap() };
+        for n in 0..MAX_HOLDOFF_ENTRIES {
+            record.record_failure(&address(n), at(start, n as u64));
+        }
+        assert_eq!(record.len(), MAX_HOLDOFF_ENTRIES);
+        // The oldest entry fails again, so the next oldest is the one dropped.
+        record.record_failure(&address(0), at(start, MAX_HOLDOFF_ENTRIES as u64));
+        record.record_failure(&address(MAX_HOLDOFF_ENTRIES), at(start, MAX_HOLDOFF_ENTRIES as u64 + 1));
+        assert_eq!(record.len(), MAX_HOLDOFF_ENTRIES);
+        assert!(!record.entries.contains_key(&address(1)));
+        assert!(record.entries.contains_key(&address(0)));
+        assert!(record.entries.contains_key(&address(MAX_HOLDOFF_ENTRIES)));
+    }
+
+    /// R27d item 4, first bullet: a held-off address of a known peer is not offered by the maintenance; a bootstrap
+    /// candidate is, because bootstrap addresses are never recorded (item 5) and `dialable_bootstrap` does not consult
+    /// the record.
+    #[test]
+    fn holdoff_held_off_peer_address_is_not_offered_and_a_bootstrap_address_is() {
+        let start = Instant::now();
+        let guards = RedialGuards::new(RedialGuardConfig::default());
+        let mut record = UnreachableHoldoff::default();
+        let peer_addresses = vec![addr(1), addr(2)];
+        record.record_failure(&addr(1), start);
+        record.record_failure(&addr(1), at(start, 1));
+        let now = at(start, 2);
+        let offered = guards.dialable_peer_addresses(peer_addresses, now, |_| false, |a| record.is_held_off(a, now));
+        assert_eq!(offered, vec![addr(2)]);
+        let bootstrap = vec![addr(3)];
+        assert_eq!(guards.dialable_bootstrap(&bootstrap, now, |_| false, |_| false), vec![
+            &bootstrap[0]
+        ]);
+    }
+
+    #[test]
+    fn holdoff_seed_peer_is_known_once_a_connection_reached_it() {
+        let mut seeds = SeedPeers::default();
+        let peer = PeerId::random();
+        let connection_id = ConnectionId::new_unchecked(1);
+        seeds.dial_started(addr(1), connection_id);
+        assert!(!seeds.is_seed_peer(&peer));
+        seeds.connection_established(connection_id, peer);
+        assert!(seeds.is_seed_peer(&peer));
+        assert!(!seeds.is_seed_peer(&PeerId::random()));
     }
 }

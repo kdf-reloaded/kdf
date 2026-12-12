@@ -39,8 +39,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   with and without its trailing peer identifier is stored and dialed once instead of twice. The line that reports a
   failed outgoing connection names each address and the cause in plain words, "connection refused", "no answer
   within 20 s" or "timed out", instead of the transport library's text about protocol negotiation; how often such a
-  line is a warning is unchanged. An address that never answers is still dialed again; a hold-off for such addresses follows.
+  line is a warning is unchanged.
   Detail: PR #595; CRD ch.28, status notes of 2026-12-12 after R8c, after R27 and under R27a item 1.
+- **An address that keeps refusing or not answering is held off.** After two refused or unanswered dials in a row,
+  an address that other nodes handed out is not dialed again for 10 minutes, then for twice as long after each
+  further failure, up to 6 hours; a connection through it clears the hold-off. The regular request for more peers goes
+  to a connected relay when one is connected, otherwise to a known peer that is not held off, and a failed request no
+  longer dials one peer after another. Configured seed nodes are never held off. Together with the item above, this
+  settles the known limitation of 0.4.0-beta.1 "The log warns repeatedly about peer addresses that cannot be
+  reached". Detail: PR #TBD; CRD ch.28 R27d and the status note of 2026-12-12 after R23.
 
 ### Tests
 
@@ -58,7 +65,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Plans touched
 
 - [`p2p-dialing-and-discovery`](docs/plans/p2p-dialing-and-discovery.md) — in progress: P9 part A (one form per
-  address, the cause in the failed-dial line) in PR #595.
+  address, the cause in the failed-dial line) in PR #595; part B (the hold-off for unreachable addresses, the
+  peer-exchange target) in PR #TBD.
 
 ## [0.5.2-beta.1] — 2026-12-11
 
