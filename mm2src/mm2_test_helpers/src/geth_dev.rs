@@ -28,6 +28,7 @@ use common::custom_futures::FutureTimerExt;
 use http::Request;
 use mm2_net::transport::slurp_req;
 use serde_json::{json, Value};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -76,6 +77,56 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(20);
 /// Makes the data directory of every started node unique within the process, also when two
 /// attempts or two tests pick the same port.
 static NODE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// The file in the data directory that receives geth's stderr.
+const STDERR_FILE: &str = "geth-stderr.log";
+/// Most lines and most bytes of geth's stderr that go into an error message.
+const STDERR_TAIL_LINES: usize = 10;
+const STDERR_TAIL_BYTES: usize = 2000;
+/// What geth 1.17.2 prints when the HTTP port is taken (checked by running it):
+/// `Fatal: Error starting protocol stack: listen tcp 127.0.0.1:PORT: bind: address already in use`.
+/// Matched case-insensitively; it is the Go error text for EADDRINUSE.
+const ADDRESS_IN_USE: &str = "address already in use";
+
+/// Whether the two paths name the same directory. Equal paths do; otherwise both are
+/// canonicalized (which needs both to exist; if either cannot be resolved they are different).
+fn same_dir(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
+/// The last lines of the stderr file, bounded; a note when it cannot be read or is empty.
+fn stderr_tail(path: &Path) -> String {
+    let text = match std::fs::read(path) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(e) => return format!("(geth's stderr is not readable: {e})"),
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let mut tail = lines[lines.len().saturating_sub(STDERR_TAIL_LINES)..].join("\n");
+    if tail.len() > STDERR_TAIL_BYTES {
+        let mut cut = tail.len() - STDERR_TAIL_BYTES;
+        while !tail.is_char_boundary(cut) {
+            cut += 1;
+        }
+        tail = tail[cut..].to_owned();
+    }
+    if tail.trim().is_empty() {
+        "(geth printed nothing on stderr)".to_owned()
+    } else {
+        tail
+    }
+}
+
+/// Classifies a geth that exited before serving RPC: a lost port only when its stderr says the
+/// address is in use, otherwise a failure that quotes the stderr.
+fn early_exit_error(stderr_path: &Path, context: String) -> AttemptError {
+    let text = std::fs::read(stderr_path)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
+    match text.lines().find(|l| l.to_lowercase().contains(ADDRESS_IN_USE)) {
+        Some(line) => AttemptError::PortLost(format!("{context}: {}", line.trim())),
+        None => AttemptError::Failed(format!("{context}: {}", stderr_tail(stderr_path))),
+    }
+}
 
 /// Why one start attempt gave up.
 enum AttemptError {
@@ -128,11 +179,32 @@ impl GethDev {
     }
 
     /// One start attempt on `port`. On any error the node is dropped (killed, datadir removed).
-    fn start_on(port: u16) -> Result<GethDev, AttemptError> {
+    fn start_on(port: u16) -> Result<GethDev, AttemptError> { Self::start_in(port, &std::env::temp_dir(), &[]) }
+
+    /// [`Self::start_on`] with the directory that holds the node's data directory and extra geth
+    /// arguments as parameters. The tests reach through this seam instead of changing `TMPDIR`,
+    /// which is process-wide.
+    fn start_in(port: u16, base_dir: &Path, extra_args: &[&str]) -> Result<GethDev, AttemptError> {
         let rpc_url = format!("http://127.0.0.1:{}", port);
         let seq = NODE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let datadir = std::env::temp_dir().join(format!("kdf-geth-dev-{}-{}-{}", std::process::id(), port, seq));
+        let datadir = base_dir.join(format!("kdf-geth-dev-{}-{}-{}", std::process::id(), port, seq));
+        // geth answers `admin_datadir` with an absolute path, so the node is given one too.
+        let datadir = match std::path::absolute(&datadir) {
+            Ok(dir) => dir,
+            Err(e) => {
+                return Err(AttemptError::Failed(format!(
+                    "cannot make the data directory {} absolute: {e}",
+                    datadir.display()
+                )))
+            },
+        };
         let _ = std::fs::create_dir_all(&datadir);
+        // geth's stderr says why it exited; the file lives (and dies) with the data directory.
+        let stderr_path = datadir.join(STDERR_FILE);
+        let stderr = match std::fs::File::create(&stderr_path) {
+            Ok(file) => Stdio::from(file),
+            Err(_) => Stdio::null(),
+        };
 
         let spawned = Command::new("geth")
             .args([
@@ -155,8 +227,9 @@ impl GethDev {
                 "--verbosity",
                 "1",
             ])
+            .args(extra_args)
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(stderr)
             .spawn();
         let child = match spawned {
             Ok(child) => child,
@@ -177,14 +250,14 @@ impl GethDev {
 
         // Wait for our own node's RPC to come up. `admin_datadir` answers with the datadir
         // only this node was given, which a foreign server on the port cannot know.
-        let want = node.datadir.to_string_lossy().into_owned();
+        let want = node.datadir.clone();
         let mut last_error = String::from("no answer");
         let mut ready = false;
         for _ in 0..START_POLLS {
             if let Ok(Some(status)) = node.child.try_wait() {
-                return Err(AttemptError::PortLost(format!(
-                    "geth --dev exited with {status} before serving RPC (last RPC error: {last_error})"
-                )));
+                let context =
+                    format!("geth --dev exited with {status} before serving RPC (last RPC error: {last_error})");
+                return Err(early_exit_error(&stderr_path, context));
             }
             match node.rpc_response("admin_datadir", json!([])) {
                 Ok(resp) => {
@@ -195,13 +268,14 @@ impl GethDev {
                         )));
                     }
                     match resp.get("result").and_then(Value::as_str) {
-                        Some(dir) if dir == want => {
+                        Some(dir) if same_dir(Path::new(dir), &want) => {
                             ready = true;
                             break;
                         },
                         other => {
                             return Err(AttemptError::PortLost(format!(
-                                "the node on the port is not the one started: its datadir is {other:?}, expected {want}"
+                                "the node on the port is not the one started: its datadir is {other:?}, expected {}",
+                                want.display()
                             )))
                         },
                     }
@@ -222,7 +296,8 @@ impl GethDev {
         for _ in 0..START_POLLS {
             if let Ok(Some(status)) = node.child.try_wait() {
                 return Err(AttemptError::Failed(format!(
-                    "geth --dev exited with {status} before listing its developer account"
+                    "geth --dev exited with {status} before listing its developer account: {}",
+                    stderr_tail(&stderr_path)
                 )));
             }
             if let Ok(accounts) = node.rpc_result("eth_accounts", json!([])) {
@@ -443,11 +518,124 @@ mod tests {
             }
         });
         match GethDev::start_on(port) {
-            Err(AttemptError::PortLost(why)) => eprintln!("reported: {why}"),
+            Err(AttemptError::PortLost(why)) => {
+                eprintln!("reported: {why}");
+                // geth itself failed to bind (not a timeout of the RPC check).
+                assert!(why.to_lowercase().contains(ADDRESS_IN_USE), "{why}");
+            },
             Err(AttemptError::Failed(why)) => panic!("expected a lost port, got a failure: {why}"),
             Ok(_) => panic!("took a silent server for the geth node"),
         }
         assert_eq!(leftover_dirs(port), 0, "the given-up attempt left its datadir");
+    }
+
+    /// Removes the directory on drop, also when an assert of the test fails.
+    struct RemoveOnDrop(std::path::PathBuf);
+
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+
+    /// A relative base that is not normalized and points into the temp directory: one `..` per
+    /// component of the current directory, then the temp directory without its root, then `name`.
+    /// `None` when the temp directory has a Windows-style prefix, as no common root can be assumed.
+    fn relative_route(name: &str) -> Option<std::path::PathBuf> {
+        use std::path::Component;
+        let temp = std::path::absolute(std::env::temp_dir()).ok()?;
+        let cwd = std::env::current_dir().ok()?;
+        let mut route = std::path::PathBuf::new();
+        for component in cwd.components() {
+            if matches!(component, Component::Normal(_)) {
+                route.push("..");
+            }
+        }
+        for component in temp.components() {
+            match component {
+                Component::Normal(part) => route.push(part),
+                Component::RootDir => {},
+                _ => return None,
+            }
+        }
+        Some(route.join(name))
+    }
+
+    /// A relative (and not normalized) base directory must still end with a node, not with lost
+    /// ports: the node is given an absolute path and answers with one.
+    #[test]
+    fn relative_base_directory_still_starts_a_node() {
+        if !geth_present() {
+            return;
+        }
+        let name = format!("kdf-geth-relbase-{}", std::process::id());
+        let temp = std::path::absolute(std::env::temp_dir()).unwrap();
+        let (base, real) = match relative_route(&name) {
+            Some(route) => (route, temp.join(&name)),
+            None => {
+                eprintln!("no relative route from the current directory to the temp directory; using an absolute base");
+                (temp.join(&name).join("..").join(&name), temp.join(&name))
+            },
+        };
+        let _guard = RemoveOnDrop(real.clone());
+        std::fs::create_dir_all(&base).unwrap();
+        eprintln!("base {base:?} is {real:?}");
+
+        let mut why_lost = Vec::new();
+        for attempt in 1..=START_ATTEMPTS {
+            let port = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            match GethDev::start_in(port, &base, &[]) {
+                Ok(node) => {
+                    assert!(node.datadir.is_absolute(), "{:?}", node.datadir);
+                    let entries: Vec<_> = std::fs::read_dir(&real)
+                        .unwrap()
+                        .map(|e| e.unwrap().file_name())
+                        .collect();
+                    assert_eq!(entries, vec![node.datadir.file_name().unwrap().to_owned()]);
+                    drop(node);
+                    assert_eq!(
+                        std::fs::read_dir(&real).unwrap().count(),
+                        0,
+                        "the node left its datadir in the base"
+                    );
+                    return;
+                },
+                // The port was taken by someone else between bind and start: take the next one.
+                Err(AttemptError::PortLost(why))
+                    if why.to_lowercase().contains(ADDRESS_IN_USE) || why.contains("another JSON-RPC server") =>
+                {
+                    why_lost.push(format!("attempt {attempt} on port {port}: {why}"));
+                },
+                Err(AttemptError::PortLost(why)) => panic!("the node on the port is not the one started: {why}"),
+                Err(AttemptError::Failed(why)) => panic!("the start failed: {why}"),
+            }
+        }
+        panic!("no node in {START_ATTEMPTS} attempts: {}", why_lost.join("; "));
+    }
+
+    /// A geth that exits for a reason other than a taken port is a failure with geth's own words,
+    /// found in one attempt (no new port will help).
+    #[test]
+    fn other_exit_of_geth_is_a_failure_with_its_stderr() {
+        if !geth_present() {
+            return;
+        }
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        match GethDev::start_in(port, &std::env::temp_dir(), &["--no-such-flag-for-the-test"]) {
+            Err(AttemptError::Failed(why)) => {
+                eprintln!("reported: {why}");
+                assert!(why.contains("no-such-flag-for-the-test"), "{why}");
+            },
+            Err(AttemptError::PortLost(why)) => panic!("expected a failure, got a lost port: {why}"),
+            Ok(_) => panic!("geth started with an unknown flag"),
+        }
+        assert_eq!(leftover_dirs(port), 0, "the failed attempt left its datadir");
     }
 
     /// Many nodes started at once, next to code that binds many ports, each talk to their own geth.
