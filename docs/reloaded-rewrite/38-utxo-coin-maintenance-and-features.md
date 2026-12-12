@@ -2145,6 +2145,95 @@ R38.6.4f **Routing of ordinary requests.**
 > contract-event history of a QRC20 token, and as the answer that is final
 > for the contract reads.
 
+> **Status note (2026-12-12, clean side; Reloaded-original; maintainer
+> decision of 2026-12-12; amends R38.6.4c items 1 and 4, R38.6.4d items 1 and
+> 2, and item (d) of the status note of 2026-12-03 above; no switch).** While
+> no server of a coin was connected, the pass of R38.6.4c item 4 came back
+> every second, and by R38.6.4d item 2 it tried every server, whatever its
+> suspension said. A server that fails at once (it accepts the connection and
+> drops it, or refuses it) was therefore connected once per second without
+> end, with three log lines per attempt at INFO and ERROR. A server that
+> answered the version negotiation and then dropped the connection was
+> connected again without any pause: its connection counted as a success,
+> and its end woke a pass at once. A report from the field and a run of the
+> released binary showed both.
+>
+> (a) *Failures in a row.* The client counts, per server, its failures in a
+> row. A failure is a failed establishment, or the end of a connection,
+> whatever ends it; an attempt on a server on hold is none, as before. The
+> count starts over in two cases only:
+> - a connection to the server has been open for 30 s;
+> - the client itself closes a connection of the server that did not fail: a
+>   release (R38.6.4f item 2, R38.6.4g, R38.6.4k-R item 3, a measuring
+>   connection of R38.6.4l) or a demotion (R38.6.4c items 2 and 5).
+>
+> An established connection alone does not start it over any more, and
+> neither does an answered request: a connection that the server or the
+> network ends before it has been open for 30 s, or that the client closes
+> because a request over it failed, is a further failure, whatever it
+> carried. The release or the demotion is itself a failure, the first of a
+> new row, so the suspension it gives is 20 s, as before.
+>
+> (b) *Suspension.* The suspension of R38.6.4d item 1 doubles with this
+> count, under item (d) of the status note of 2026-12-03 as before. A server
+> whose connections keep ending early is therefore suspended for a growing
+> time where the pool has three free servers.
+> An established connection ends the running suspension and keeps the count:
+> a connected server is not suspended, and it is not shown as suspended.
+>
+> (c) *Retry gap.* After each failure a maintenance pass does not connect the
+> server before its retry gap has lapsed. The gap runs from the failure. It
+> is 1 s after the first failure of a row, then 2, 4, 8, 16 and 32 s, and
+> 60 s from the seventh on, for a pool of any size. No pass connects a
+> server inside its gap: not the regular pass, not the pass that considers
+> suspended servers because it would stay short of the floor (R38.6.4d item
+> 2), and not the pass that a lost connection wakes (R38.6.4c item 1). That
+> pass still runs at once, for the other servers.
+>
+> (d) *The next pass below the floor.* A pass that ends below the floor while
+> candidates remain (R38.6.4c item 4) is followed by the next pass at the
+> earliest moment at which one of them can be connected: when its gap
+> lapses, or, for a server on hold, when its hold ends. The wait is never
+> shorter than one second and never longer than the regular 5 minutes.
+>
+> (e) *Requests are not paced.* The all-servers retry of R38.6.4f item 2, a
+> directed request (R38.6.4g), the readiness check and the activation probe
+> connect a server inside its gap, as they connect a suspended one. A caller
+> who asks gets a server that has come back at once. A failure of such a
+> connection counts under item (a).
+>
+> (f) *Log lines.* The first two failures of a row are logged as before. An
+> attempt made while the count stands at two or more writes no line above
+> DEBUG about connecting, the protocol version, a read error or the end of
+> the connection. Lines of other rules keep their level: a removal, a hold,
+> a busy server, a refused certificate. Instead:
+> - at the third failure of a row a WARN line says that the server keeps
+>   failing. It names the coin and the server (R38.6.9a), the number of
+>   failures in a row and the last failure, and it says so when the coin has
+>   no connected server. While the row goes on the line is repeated at a
+>   failure no sooner than 300 s after the last such line, and this wait
+>   doubles up to 3600 s;
+> - when a connection opened by such a quiet attempt has been open for 30 s,
+>   one INFO line says that the server is connected again and after how
+>   many failures.
+>
+> (g) *Not changed.* The server stays in the pool: a server that is being
+> restarted looks the same for a while. The hold of the status note of
+> 2026-11-30, the removal of R38.6.4d item 3 and the lengths of the
+> suspension are as they were.
+>
+> *Effect.* A coin whose only server drops every connection at once is
+> connected by maintenance 7 times in the first 63 s and once per 60 s after
+> that, where it was connected once per second. A lost connection to a
+> working server is opened again after one second, where it was opened
+> again at once.
+>
+> **Reloaded divergence (informative).** R38.6.4c item 4 and R38.6.4d item 2
+> stand above as they were bound. Reloaded departs from them as this note
+> says. No peer observes how often a node connects its own servers, so by
+> the second arm of the default-side rule of `docs/COMPAT_SWITCHES.md`
+> Reloaded's variant is the default and there is no switch.
+
 R38.6.4g **Directed requests.** A request addressed to one named server --
 header retrieval from a chosen server, the per-server block-count survey, and
 the version negotiation itself -- uses that server's connection, opening it
@@ -3518,6 +3607,43 @@ maintained set shall hold the good stub (R38.6.4k-R item 3, D38.6.4l.2), and a
 balance read with the caller's budget of 20 s (shortened timings scale alike)
 shall be answered by the good stub well within that budget, in every one of
 20 runs (R38.6.4f item 2, R38.6.4j item 1).
+
+T38.6.4.16 *Reconnect pacing (added 2026-12-12; status note of 2026-12-12
+before R38.6.4g).* Against stub servers, with shortened timings that scale
+alike:
+- (a) A coin whose only server drops every connection right after accepting
+  it: maintenance connects it at the gaps of item (c), 1, 2, 4, 8, 16, 32 and
+  then 60 units, and never more often.
+- (b) The same for a server that answers the version negotiation and the
+  first request and then drops the connection.
+- (c) A request made inside a long gap connects the server at once. It fails
+  with the failure of R38.6.4i while the server still drops, and it is
+  answered once the server works again.
+- (d) A connection that was open for 30 s and then drops starts the count
+  over: the server is connected again after the first gap.
+- (e) A release and a demotion start the count over: the suspension that
+  follows is the first one and the gap the first one. A server that is
+  connected for requests and released again and again, more often than its
+  gap is long, is still connected by the next pass below the floor.
+- (f) With three servers free, a server whose connections are established
+  and then drop early is suspended for 20, 40 and 80 s. With two servers it
+  is suspended for 20 s each time.
+- (g) The wait before the next pass below the floor is the earliest lapse of
+  a candidate's gap or hold, at least one second and at most the regular
+  interval.
+- (h) Log lines: the first two failures of a row write the lines they wrote
+  before; later attempts write nothing above DEBUG about connecting, the
+  version, a read error or a dropped connection; the WARN line appears at
+  the third failure and not again before its wait has passed; it names the
+  server as `host:port` only; the INFO line appears once when a quietly
+  opened connection has been open for 30 s.
+- (i) The lightwalletd backend's suspension (chapter 39 R39.11.31) is
+  unchanged.
+
+The existing tests of T38.6.4.3, T38.6.4.4 and T38.6.4.7 that assert the
+one-second repeat, the connection of a suspended server below the floor and
+the pass after a failure below the floor are kept and assert the amended
+rule.
 
 T38.6.4j.1 *Sliding retry window.* With an empty maintained set, `max_connected`
 2 and three servers in the visiting order dead (never accepts), refusing (fails
@@ -7437,3 +7563,10 @@ R38.8.6 **Tests (two-direction, observable).**
   graph and the EVM contract-address negotiation); on the candidate side,
   the added lines of the three chapters, none removed. *Method:* reading
   plus targeted searches. *Measure:* 0.00.
+- *Clean-side addition of 2026-12-12 (PR #601):* the status note before
+  R38.6.4g, on the pacing of connections to a failing server, and the test
+  T38.6.4.16. Reloaded-original; it records the maintainer's decision of
+  2026-12-12; its inputs are a field report of three log lines repeated once
+  per second, runs of the released binary against loopback servers and
+  against the reported server, and this repository's code; no reference
+  input and no forbidden-class input; no sentence of the chapter is changed.

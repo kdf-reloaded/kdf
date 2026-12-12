@@ -257,6 +257,37 @@ pub(crate) enum HeaderSource {
 /// item 2, R38.6.4o item 4).
 pub(crate) type HeaderNotified = Arc<dyn Fn(u64, HeaderSource) + Send + Sync>;
 
+/// What a session opened by a quiet attempt needs (CRD ch.38, status note of 2026-12-12 before R38.6.4g, item (f)):
+/// its lines about connecting, a read or write error and its end are written at DEBUG until it has been open for
+/// `quiet_for`, and `on_settled` is called once when it has been open that long and is still open.
+pub(crate) struct QuietStart {
+    pub(crate) quiet_for: Duration,
+    pub(crate) on_settled: Box<dyn FnOnce() + Send>,
+}
+
+/// The level of a session's own lines: DEBUG while the session is quiet, the usual level after.
+#[derive(Clone, Copy)]
+struct SessionLines {
+    /// The lines are quiet until this moment (seconds since the epoch); `0` for a session that is never quiet.
+    quiet_until: f64,
+}
+
+impl SessionLines {
+    fn starting_now(quiet: Option<&QuietStart>) -> SessionLines {
+        SessionLines {
+            quiet_until: quiet.map_or(0., |quiet| now_float() + quiet.quiet_for.as_secs_f64()),
+        }
+    }
+
+    fn level(&self, usual: common::log::log_crate::Level) -> common::log::log_crate::Level {
+        if now_float() < self.quiet_until {
+            common::log::log_crate::Level::Debug
+        } else {
+            usual
+        }
+    }
+}
+
 /// No tip is known yet.
 const NO_TIP: u64 = u64::MAX;
 
@@ -329,6 +360,8 @@ impl HeaderTrack {
 pub(crate) struct Session {
     id: u64,
     addr: String,
+    /// When the connection was made (seconds since the epoch).
+    started_at: f64,
     tx: StdMutex<mpsc::Sender<Vec<u8>>>,
     /// Responses are stored here
     responses: JsonRpcPendingRequestsShared,
@@ -343,6 +376,9 @@ impl Session {
     pub(crate) fn id(&self) -> u64 { self.id }
 
     pub(crate) fn addr(&self) -> &str { &self.addr }
+
+    /// How long the connection has been open at `now` (seconds since the epoch), in seconds.
+    pub(crate) fn age(&self, now: f64) -> f64 { (now - self.started_at).max(0.) }
 
     pub(crate) fn is_closed(&self) -> bool { self.closed.load(AtomicOrdering::Relaxed) }
 
@@ -2627,7 +2663,7 @@ fn cert_refusal_of(error: &io::Error) -> Option<CertRefusal> {
 
 /// Connects the server and starts the tasks that move the bytes of the session. Resolving the
 /// address, connecting and the TLS handshake happen here; the caller bounds the time they take
-/// (CRD ch.38 R38.6.4e item 1).
+/// (CRD ch.38 R38.6.4e item 1). With `quiet` the session's own lines stay at DEBUG for a while (see [`QuietStart`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) async fn open_session(
     id: u64,
@@ -2636,13 +2672,15 @@ pub(crate) async fn open_session(
     idle_cutoff: Duration,
     on_end: SessionEnded,
     on_header: HeaderNotified,
+    quiet: Option<QuietStart>,
 ) -> Result<Session, OpenFailure> {
-    open_session_with_tls(id, spec, event_handlers, idle_cutoff, on_end, on_header, None).await
+    open_session_with_tls(id, spec, event_handlers, idle_cutoff, on_end, on_header, quiet, None).await
 }
 
 /// [`open_session`], with the TLS client configuration of a validating session replaceable. Only the unit tests replace
 /// it (`Some`), to trust a certificate of their own; the node passes `None` and gets the bundled roots.
 #[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
 async fn open_session_with_tls(
     id: u64,
     spec: &ServerSpec,
@@ -2650,6 +2688,7 @@ async fn open_session_with_tls(
     idle_cutoff: Duration,
     on_end: SessionEnded,
     on_header: HeaderNotified,
+    quiet: Option<QuietStart>,
     validating_tls_config: Option<Arc<ClientConfig>>,
 ) -> Result<Session, OpenFailure> {
     let addr = spec.addr.clone();
@@ -2704,7 +2743,13 @@ async fn open_session_with_tls(
         cert_refusal: cert_refusal_of(&e),
     })?;
     stream.as_ref().set_nodelay(true).map_err(|e| e.to_string())?;
-    info!("Electrum client connected to {}", addr);
+    let started_at = now_float();
+    let lines = SessionLines::starting_now(quiet.as_ref());
+    common::log::log_crate::log!(
+        lines.level(common::log::log_crate::Level::Info),
+        "Electrum client connected to {}",
+        addr
+    );
     event_handlers.on_connected(addr.clone())?;
 
     let last_chunk = Arc::new(AtomicU64::new(now_ms()));
@@ -2734,12 +2779,21 @@ async fn open_session_with_tls(
                 match buf_reader.read_line(&mut buffer).await {
                     Ok(c) => {
                         if c == 0 {
-                            info!("EOF from {}", addr);
+                            common::log::log_crate::log!(
+                                lines.level(common::log::log_crate::Level::Info),
+                                "EOF from {}",
+                                addr
+                            );
                             break;
                         }
                     },
                     Err(e) => {
-                        error!("Error on read {} from {}", e, addr);
+                        common::log::log_crate::log!(
+                            lines.level(common::log::log_crate::Level::Error),
+                            "Error on read {} from {}",
+                            e,
+                            addr
+                        );
                         break;
                     },
                 };
@@ -2759,7 +2813,12 @@ async fn open_session_with_tls(
         async move {
             while let Some(Ok(bytes)) = rx.next().await {
                 if let Err(e) = write.write_all(&bytes).await {
-                    error!("Write error {} to {}", e, addr);
+                    common::log::log_crate::log!(
+                        lines.level(common::log::log_crate::Level::Error),
+                        "Write error {} to {}",
+                        e,
+                        addr
+                    );
                     break;
                 }
             }
@@ -2777,11 +2836,14 @@ async fn open_session_with_tls(
         responses.clone(),
         closed.clone(),
         on_end,
+        lines,
+        quiet,
     ));
 
     Ok(Session {
         id,
         addr,
+        started_at,
         tx: StdMutex::new(tx),
         responses,
         closed,
@@ -2791,7 +2853,8 @@ async fn open_session_with_tls(
 }
 
 /// Connects the server and starts the tasks that move the messages of the session. The caller bounds
-/// the time this takes (CRD ch.38 R38.6.4e item 1).
+/// the time this takes (CRD ch.38 R38.6.4e item 1). With `quiet` the session's own lines stay at DEBUG for a while (see
+/// [`QuietStart`]).
 #[cfg(target_arch = "wasm32")]
 pub(crate) async fn open_session(
     id: u64,
@@ -2800,6 +2863,7 @@ pub(crate) async fn open_session(
     idle_cutoff: Duration,
     on_end: SessionEnded,
     on_header: HeaderNotified,
+    quiet: Option<QuietStart>,
 ) -> Result<Session, OpenFailure> {
     use mm2_net::wasm_ws::ws_transport;
     use std::sync::atomic::AtomicUsize;
@@ -2814,7 +2878,13 @@ pub(crate) async fn open_session(
         .await
         .map_err(|e| format!("{:?}", e))?;
 
-    info!("Electrum client connected to {}", addr);
+    let started_at = now_float();
+    let lines = SessionLines::starting_now(quiet.as_ref());
+    common::log::log_crate::log!(
+        lines.level(common::log::log_crate::Level::Info),
+        "Electrum client connected to {}",
+        addr
+    );
     event_handlers.on_connected(addr.clone())?;
 
     let last_chunk = Arc::new(AtomicU64::new(now_ms()));
@@ -2842,7 +2912,12 @@ pub(crate) async fn open_session(
                         electrum_process_json(incoming_json, &responses, Some(&headers)).await;
                     },
                     Err(e) => {
-                        error!("{} error: {:?}", addr, e);
+                        common::log::log_crate::log!(
+                            lines.level(common::log::log_crate::Level::Error),
+                            "{} error: {:?}",
+                            addr,
+                            e
+                        );
                     },
                 }
             }
@@ -2865,7 +2940,12 @@ pub(crate) async fn open_session(
                 event_handlers.on_outgoing_request(&data);
 
                 if let Err(e) = transport_tx.send(raw_json).await {
-                    error!("Error sending to {}: {:?}", addr, e);
+                    common::log::log_crate::log!(
+                        lines.level(common::log::log_crate::Level::Error),
+                        "Error sending to {}: {:?}",
+                        addr,
+                        e
+                    );
                     break;
                 }
             }
@@ -2883,11 +2963,14 @@ pub(crate) async fn open_session(
         responses.clone(),
         closed.clone(),
         on_end,
+        lines,
+        quiet,
     ));
 
     Ok(Session {
         id,
         addr,
+        started_at,
         tx: StdMutex::new(outgoing_tx),
         responses,
         closed,
@@ -2906,7 +2989,9 @@ fn request_methods(request: &JsonRpcRequestEnum) -> String {
 }
 
 /// Runs until the session ends: the read side or the write side stops, the idle cutoff strikes, or
-/// the session is closed. Then it fails the requests still waiting and tells the pool.
+/// the session is closed. Then it fails the requests still waiting and tells the pool. The session of a quiet attempt
+/// calls its `on_settled` once when it has been open for its quiet time (see [`QuietStart`]); the call is part of the
+/// task, so it never comes after the session ended.
 #[allow(clippy::too_many_arguments)]
 async fn session_task(
     id: u64,
@@ -2919,18 +3004,33 @@ async fn session_task(
     responses: JsonRpcPendingRequestsShared,
     closed: Arc<AtomicBool>,
     on_end: SessionEnded,
+    lines: SessionLines,
+    quiet: Option<QuietStart>,
 ) {
     let mut idle_f = Box::pin(idle_cutoff_loop(last_chunk, idle_cutoff)).fuse();
     let mut read_f = Box::pin(read_side).fuse();
     let mut write_f = Box::pin(write_side).fuse();
     let mut shutdown_f = shutdown_rx.compat().fuse();
+    let mut settled_f = Box::pin(async move {
+        if let Some(quiet) = quiet {
+            Timer::sleep(quiet.quiet_for.as_secs_f64()).await;
+            (quiet.on_settled)();
+        }
+        futures::future::pending::<()>().await
+    })
+    .fuse();
     select! {
         _idle = idle_f => (),
         _read = read_f => (),
         _write = write_f => (),
         _shutdown = shutdown_f => (),
+        _settled = settled_f => (),
     }
-    info!("{} connection dropped", addr);
+    common::log::log_crate::log!(
+        lines.level(common::log::log_crate::Level::Info),
+        "{} connection dropped",
+        addr
+    );
     closed.store(true, AtomicOrdering::Relaxed);
     // The requests still waiting get no answer anymore: dropping their senders fails them at once.
     responses.lock().await.clear();
@@ -3415,7 +3515,7 @@ mod tls_tests {
             let accepted = tokio::spawn(async move { listener.accept().await.map(|(stream, _)| stream) });
             let spec = spec_of(format!("electrum.test:{}", port), ElectrumProtocol::TCP);
             let (on_end, on_header) = no_op_callbacks();
-            let session = open_session(1, &spec, vec![], Duration::from_secs(60), on_end, on_header)
+            let session = open_session(1, &spec, vec![], Duration::from_secs(60), on_end, on_header, None)
                 .await
                 .expect("the session opens");
             accepted
@@ -3437,7 +3537,7 @@ mod tls_tests {
         run(async {
             let spec = spec_of("empty.test:50001".to_owned(), ElectrumProtocol::TCP);
             let (on_end, on_header) = no_op_callbacks();
-            let error = open_session(1, &spec, vec![], Duration::from_secs(60), on_end, on_header)
+            let error = open_session(1, &spec, vec![], Duration::from_secs(60), on_end, on_header, None)
                 .await
                 .err()
                 .expect("the lookup fails")
@@ -3471,6 +3571,7 @@ mod tls_tests {
                 Duration::from_secs(60),
                 on_end.clone(),
                 on_header.clone(),
+                None,
                 Some(trusting(&server.cert)),
             )
             .await;
@@ -3485,6 +3586,7 @@ mod tls_tests {
                 Duration::from_secs(60),
                 on_end,
                 on_header,
+                None,
                 Some(trusting(&second.cert)),
             )
             .await;
@@ -3588,7 +3690,7 @@ mod tls_tests {
         };
         let spec = server_spec(&request).expect("a server spec");
         let (on_end, on_header) = no_op_callbacks();
-        open_session(1, &spec, vec![], Duration::from_secs(60), on_end, on_header)
+        open_session(1, &spec, vec![], Duration::from_secs(60), on_end, on_header, None)
             .await
             .map(drop)
     }
@@ -4142,7 +4244,20 @@ mod tls_tests {
             .into_iter()
             .filter(|line| line.starts_with("WARN ") && line.contains(ticker))
             .filter(|line| !line.contains("Electrum servers are listed"))
+            // The line of a row of failures (CRD ch.38, status note of 2026-12-12 before R38.6.4g, item (f)) is no
+            // warning about the certificate.
+            .filter(|line| !line.contains(" keeps failing: "))
             .collect()
+    }
+
+    /// How many WARN lines say that the server `server` of `ticker` keeps failing (CRD ch.38, status note of 2026-12-12
+    /// before R38.6.4g, item (f)).
+    fn keeps_failing_lines(ticker: &str, server: &str) -> usize {
+        let start = format!("WARN {ticker}: Electrum server {server} keeps failing: ");
+        captured_log_lines()
+            .iter()
+            .filter(|line| line.starts_with(&start))
+            .count()
     }
 
     fn refused_line(ticker: &str, server: &str, kind: &str) -> String {
@@ -4232,11 +4347,19 @@ mod tls_tests {
                 let spec = spec_of(format!("other.test:{}", server.port), ElectrumProtocol::SSL);
                 let (on_end, on_header) = no_op_callbacks();
                 let trusting = Some(trusting(&server.cert));
-                let failure =
-                    open_session_with_tls(1, &spec, vec![], Duration::from_secs(60), on_end, on_header, trusting)
-                        .await
-                        .err()
-                        .expect("the certificate is not for this name");
+                let failure = open_session_with_tls(
+                    1,
+                    &spec,
+                    vec![],
+                    Duration::from_secs(60),
+                    on_end,
+                    on_header,
+                    None,
+                    trusting,
+                )
+                .await
+                .err()
+                .expect("the certificate is not for this name");
                 assert_eq!(failure.cert_refusal, Some(CertRefusal::WrongName));
 
                 // A key that matches no pin is not a refusal of the certificate.
@@ -4253,7 +4376,7 @@ mod tls_tests {
             let down = StubServer::start(StubBehavior::Down).await;
             let spec = spec_of(format!("{}:{}", PIN_HOST, port_of(&down)), ElectrumProtocol::SSL);
             let (on_end, on_header) = no_op_callbacks();
-            let failure = open_session(1, &spec, vec![], Duration::from_secs(60), on_end, on_header)
+            let failure = open_session(1, &spec, vec![], Duration::from_secs(60), on_end, on_header, None)
                 .await
                 .err()
                 .expect("nothing listens");
@@ -4376,6 +4499,8 @@ mod tls_tests {
                     refused_line(ticker, &addr, "it is not valid yet"),
                 ]);
                 assert_eq!(debug_failures(ticker, &addr), 5);
+                // Five failures in a row: one line at the third, none again inside the growing gap.
+                assert_eq!(keeps_failing_lines(ticker, &addr), 1);
             }
         });
     }
