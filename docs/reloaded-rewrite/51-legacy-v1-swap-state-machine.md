@@ -413,6 +413,13 @@ refund deadline as its cut-off and emits `TakerPaymentSpendConfirmed`.
 > coin, a claim that is not confirmed is broadcast again (R138). No sentence
 > of R19 is changed.
 
+> **Status note (2026-12-11, Reloaded-original, clean side; maintainer
+> decision of 2026-12-11).** `STAGE-SEND-MAKER-PAYMENT` of R17 has a second
+> bound for a new send: the maker starts none later than 600 s after it
+> validated the taker fee. The status note of 2026-12-11 after R29 in §51.5
+> states it, together with what the stage does after a send that ended with
+> an error. No sentence of R17 is changed.
+
 ## 51.5 Bound Taker Stage Graph
 
 **R20.** *Stage set.* The taker machine MUST have exactly thirteen
@@ -634,6 +641,79 @@ has since closed.
 > of the first phase follows. The warnings, the stored texts, the pace and
 > the bounds are unchanged. No existing sentence is changed.
 > Detail: PR #588.
+
+> **Status note (2026-12-11, Reloaded-original, clean side; maintainer
+> decisions of 2026-12-11 and 2026-12-12).** A second bound for a new maker
+> payment, and what the payment stages do after a send that ended with an
+> error. It adds to R17 and R29 and to items 3 and 4 of the note of 2026-11-28
+> above. No existing sentence is changed; where this note differs from that
+> note, this note holds.
+>
+> 1. *A second bound for a new maker payment (every maker coin).* When the
+>    search of R17 found no payment and the deadline of R17 has not passed,
+>    the maker still starts no new send later than 600 s after it validated
+>    the taker fee. Past that time the stage ends with
+>    `MakerPaymentTransactionFailed` and goes to `STAGE-FINISH`. The 600 s
+>    are the taker's budget for the maker payment message (R46): a taker
+>    that waited so long has ended the swap. A running swap takes the time
+>    at which it applies `TakerFeeValidated`, a swap restored from its
+>    record the saved time of that event; no new field is stored. When the
+>    time is not known, only the deadline of R17 applies. The order of R7
+>    is kept: a payment found on chain is adopted past both bounds.
+> 2. *The kept transaction is broadcast again (EVM).* While the read of
+>    item 3 of that note answers that no node of the coin returns the kept
+>    transaction and its nonce is unused, and for no other answer, the
+>    stage has the coin send the same signed bytes again at each ask
+>    ([chapter 35](35-evm-v2-activation-rpcs.md), status note of 2026-12-11
+>    after R35.1.12, item 3). No new payment is signed. This is done within
+>    a bound: for the maker the earlier of the deadline of R17 and of the
+>    bound of item 1; for the taker the stored `maker_payment_wait`, the
+>    deadline of R29. When a node holds the transaction, the payment counts
+>    as sent and the swap goes on with the kept transaction
+>    (`MakerPaymentSent`, `TakerPaymentSent`). Any other end of the
+>    broadcast leaves the answer of the read as it was. The stage writes
+>    one line at the information level at the first such broadcast, with
+>    the pace and the time left, one when the bound has passed, and one
+>    when a node holds the transaction.
+> 3. *A send that every asked node refused.* When the send's error says
+>    that every asked node refused the transaction (chapter 35, the same
+>    note, item 2), the transaction is not broadcast again, and the answer
+>    "no node returns it and its nonce is unused" counts as "not sent". Two
+>    such answers in a row, 30 s apart, end the stage with the
+>    payment-failed event and the send's error, as item 3 of that note
+>    says for "not sent". Only an answer that refuses the transaction
+>    counts here. A node's error that says nothing about the transaction,
+>    such as a rate limit or an internal error, is a node without an
+>    answer: such a send is broadcast again by item 2, and its wait ends
+>    by item 4 or as before.
+> 4. *The end of the maker's wait.* After the bound of item 2, five asks in
+>    a row that answer "no node returns it and its nonce is unused" end the
+>    maker's stage with `MakerPaymentTransactionFailed`. Any other answer
+>    starts the count again. The stored text names the kind of the send
+>    failure and `recover_funds_of_swap`. This holds whatever the kind of
+>    the send failure. For the maker it replaces the wait until the refund
+>    deadline that item 3 of that note gives such a send. The taker's wait
+>    does not end this way: it runs to the refund deadline as before,
+>    because the maker payment is on chain by then and a late taker payment
+>    is handled by the running swap.
+> 5. *Warnings and texts.* The warning at the start of the wait names the
+>    kind of the send failure by a fixed phrase and says whether the signed
+>    transaction is broadcast again. The kinds are those of chapter 35; a
+>    send error without a kind has a phrase of its own. The warning carries
+>    no text of a node. The warning of the slow phase no longer says that
+>    the chain is asked until the refund deadline. The text of an answer
+>    still undetermined at the refund deadline says that no new payment was
+>    signed, in place of "nothing more was sent", and still names
+>    `recover_funds_of_swap`.
+> 6. *Kept as it was.* No event is written while the stage waits, so a
+>    restart resumes at the payment stage; there item 1 binds a new send of
+>    the maker. The reads, the pace and the two "not sent" answers of that
+>    note are unchanged. No other coin family has the broadcast of item 2
+>    or a read for a failed send. The event sets and the resume maps of R19
+>    and R32 are unchanged, and no message between the two nodes changes.
+>
+> The reference's behavior on these points was not checked, so nothing
+> here is bound against it. Detail: PR #594.
 
 **R30.** *Await spend.* `STAGE-AWAIT-TAKER-PAYMENT-SPEND` MUST
 repeatedly broadcast the taker payment message on a fifteen-second
@@ -6493,3 +6573,13 @@ reference rows alike.
   end of §51.6L. Reloaded-original; it records how R128 to R139 were made
   and how T52 to T62 are covered. It edits no sentence of §51.6L and takes
   no reference input besides the cleared text of that section.
+- *Clean-side addition of 2026-12-11 (PR #594):* the status note of
+  2026-12-11 after R29 (a second bound for a new maker payment, the
+  broadcast of the kept transaction after a failed send, a send that every
+  asked node refused, the end of the maker's wait, the warnings and texts)
+  and the pointer note of the same date at the end of §51.4.
+  Reloaded-original; they record the maintainer's decisions of 2026-12-11
+  and 2026-12-12 and rest on public chain data of BNB Smart Chain and on this
+  repository's code. The reference's behavior on these points was not
+  checked and nothing is bound against it. They take no reference input
+  and no forbidden-class input, and change no sentence of the chapter.
