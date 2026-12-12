@@ -31,6 +31,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     passive is removed only by the forced call.
   - Detail: PR #571; CRD ch.43 §43.1E and §43.1F (R43.1E.5, R43.1F.2, R43.1F.4).
 
+### Fixed
+
+#### UTXO coins and Electrum
+
+- **A withdraw on RDD and POT builds a transaction the network accepts, and their history shows the chain's
+  transaction IDs.** These coins (marked `isPoSV` in the coins file) put a time field after the lock time of every
+  transaction of version 2 or later. KDF Reloaded did not read or write that field, so a withdraw built a
+  transaction the network rejected, and transactions in the history were shown with IDs that differ from the
+  chain's. Balances were correct. Both coins remain wallet-only. Detail: PR #N; CRD ch.38 R38.6.1.
+
 ### Tests
 
 - **Unit tests that no CI job ran now run in CI.** Most test jobs select their tests by name, so a test whose name
@@ -43,6 +53,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   when many tests ran at once, because it relied on the order of two things the runtime does not order; it no
   longer does, and a new test checks the one-at-a-time rule where the order is fixed. No production code changes.
   The tests of `coins` are still selected by name; about half of them match no job's filter yet.
+
+### Plans touched
+
+- [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item B-6 built, in PR #N.
 
 ## [0.5.2-beta.1] — 2026-12-11
 

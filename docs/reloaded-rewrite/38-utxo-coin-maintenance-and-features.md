@@ -1540,6 +1540,22 @@ the network.
 > for 0.6.0 for parity (RDD, POT): see
 > [the 0.6.0 parity plan](../plans/0.6.0-crd-parity-gaps.md).
 
+> **Status note (2026-12-12, as built).** Both coin keys and both layouts are
+> built. `isPoS` keeps the PoS layout (the time right after the version).
+> `isPoSV` selects the PoSV layout: for a transaction of version above 1 that
+> is neither overwintered nor a special transaction, the time follows the lock
+> time, in the serialization with and without witness, and it is part of the
+> transaction ID. It is outside the legacy signature-hash preimage (and BIP-143
+> never carries it). A transaction built for an `isPoSV` coin carries the
+> current time there. When reading, the layout is recognized without a coin
+> flag: a transaction of version above 1 whose standard reading leaves exactly
+> the four bytes of the time is read in the PoSV layout; any other transaction
+> is read as before. Tests: chain transactions of RDD and POT (a coinbase and a
+> coinstake each) are written back byte for byte and hash to their chain IDs,
+> and the coinstakes' signatures verify against the preimage without the time;
+> a built PoSV transaction carries the time after the lock time; standard and
+> PoS transactions read as before.
+
 ### 38.6.2 Taproot output handling
 R38.6.2 Until full Taproot spending is supported, a withdraw whose destination is
 a Taproot (witness v1 / bech32m) address shall be rejected with a clear
