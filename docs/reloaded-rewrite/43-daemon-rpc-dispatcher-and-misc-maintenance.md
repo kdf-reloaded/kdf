@@ -2317,6 +2317,193 @@ T43.1F.12 *Not persisted.* Make a platform passive, restart the node:
 `enable_eth_with_tokens` for the platform then builds a new instance and
 answers HTTP 200.
 
+## 43.1G Characters `<`, `>` and `&` in a request body (reference behavior)
+
+> **Clearance (chapter 01 R40) — passed the KDF Dirty Gate on 2026-12-12
+> (attestation in §43.7).** This section was written on
+> 2026-12-12 by the KDF Spec Reader under the two-team procedure of chapter
+> 01 §1.4A, from three inputs: the reference lineage at the rows
+> `v2.6.0-beta`, `v3.0.0-beta` and `main (as of 2026-10-07)` of chapter 02
+> §2.15A, **which agree on everything in this section**, with the rows
+> `v2.1.0-beta`, `v2.2.0-beta` and `v2.3.0-beta` read for the history of
+> R43.1G.4 only; the baseline;
+> and this repository's own tree. It edits no sentence of §43.1A -- §43.1F
+> or of §43.1R. Numbering: R43.1G.1 -- R43.1G.5, D43.1G.1 and
+> T43.1G.1 -- T43.1G.6.
+
+*Scope.* What the RPC entry of the node does with a request whose body
+contains one of the three characters `<`, `>` or `&`, on every request
+entry the node has, and whether any layer of the RPC path rewrites these
+characters in an answer. R43.4.1 states only that invalid input gives a
+structured error; it does not say that these characters are invalid input,
+and this section supplies that answer.
+
+**R43.1G.1** *No character check at the request entry.* At the three
+current rows the RPC entry applies no check to the characters of a request
+body. A body containing `<`, `>` or `&` -- raw, or written as a JSON
+unicode escape -- is handed to the JSON parser exactly like any other body.
+This holds for every request entry the reference has:
+
+| Entry | Character check |
+| --- | --- |
+| the HTTP entry on the RPC port, plain or, where configured, TLS | none |
+| the in-process entry of the WebAssembly build (the host hands the node an already parsed JSON value) | none, at every row, the baseline included |
+| the event-stream endpoint (a `GET` with no body) | not applicable |
+
+The reference has no WebSocket request entry; WebSocket appears in the
+reference only as a client transport towards coin nodes, which is not an
+RPC entry.
+
+**R43.1G.2** *What such a body then gets.* Because nothing filters it, the
+outcome is decided by JSON parsing and by the method, as for any body:
+
+- the characters sit inside a JSON string (a password, a memo, a message to
+  sign, a label, a URL): the request is parsed and dispatched normally, and
+  the method receives the string with the characters unchanged;
+- the characters sit outside any JSON string, so that the body is not valid
+  JSON (for example a body that is a markup fragment): the answer is the
+  legacy error body of chapter 55 R55.1.10 -- HTTP 500, a JSON object whose
+  only member is `error`, a string describing the parse failure -- and it
+  carries the configured CORS origin header like the other entry-level
+  failures. No request-specific refusal exists that names the three
+  characters.
+
+**R43.1G.3** *No rewriting of the characters on the way out.* At the three
+current rows no layer of the RPC path replaces, escapes or strips `<`, `>`
+or `&` in an answer: the body is written as the handler produced it, and
+the JSON serializer used emits the three characters literally. Legacy-table
+answers built through the shared legacy answer path carry
+`Content-Type: application/json`; the answers of the versioned envelope set
+no content type; no answer carries an `X-Content-Type-Options` header. As
+far as the request entry and the answer path show, nothing rewrites the
+characters before they reach the node's log either.
+
+**R43.1G.4** *History (informative; outcomes at the named rows only).*
+
+| Rows | Request side | Answer side |
+| --- | --- | --- |
+| the baseline -- `v2.1.0-beta` | a body whose raw bytes contain any of the three characters, anywhere, is refused before JSON parsing on the HTTP entry: HTTP 500, `Content-Type: application/json`, the legacy error body with a short fixed text, no CORS origin header; the WebAssembly entry has no such check | every successful answer of the HTTP entry has the three characters replaced by the HTML entities `&lt;`, `&gt;` and `&amp;`, inside JSON strings too |
+| `v2.2.0-beta` | the same refusal, now with the configured CORS origin header and a longer fixed text that names the three characters | not rewritten |
+| `v2.3.0-beta` -- `main (as of 2026-10-07)` | no check | not rewritten |
+
+Nothing replaced either
+removed behavior: no narrower check, no field-specific check and no
+escaping layer elsewhere was introduced in its place at any later row read.
+In particular `v2.6.0-beta`, the reference for netid `8762`, already has
+neither the check nor the answer rewriting.
+
+**R43.1G.5** *Escaped characters at the historical rows.* At the rows where
+the check existed (the baseline -- `v2.2.0-beta`) it looked at the raw
+body only: the same character written as a JSON unicode escape passed the
+check and reached the method as the plain character after parsing. The
+check therefore never kept these characters out of a method's input; it
+only refused the plain spelling of them.
+
+> **Compatibility (this repository on dev, 2026-12-12; its own code, not
+> the reference).**
+>
+> 1. *Request side.* Reloaded still has the check of the baseline row on
+>    its HTTP entry: a body whose raw bytes contain `<`, `>` or `&` anywhere
+>    is refused before JSON parsing and before the request-method check,
+>    with HTTP 500 and the legacy error body carrying the baseline's short
+>    fixed text. The event-stream endpoint is matched before the check and
+>    is not affected; the WebAssembly entry has no check. A body that writes
+>    the same characters as JSON unicode escapes passes and reaches the
+>    method with the plain characters (R43.1G.5).
+> 2. *The refusal has no CORS origin header,* unlike Reloaded's other
+>    entry-level failures (a malformed body, for example, answers HTTP 500
+>    with the configured origin). A browser-hosted client therefore cannot
+>    read the refusal and sees a failed request instead.
+> 3. *Answer side.* Reloaded no longer rewrites the three characters in
+>    answers (the maintainer's decision of 2026-11-18, recorded in chapter
+>    55 §55.1 and chapter 22) and adds `X-Content-Type-Options: nosniff`
+>    to every answer and `Content-Type: application/json` where the method
+>    set none. These two headers are Reloaded-original and are not in the
+>    reference (R43.1G.3).
+> 4. *Wire effect.* A client written against any reference row from
+>    `v2.3.0-beta` on, `v2.6.0-beta` included, may send these characters
+>    plainly in any string member. Against Reloaded the same request fails
+>    as a whole: an RPC password, a wallet password, a memo, a message to
+>    sign, a label or a node URL with a query string that contains one of
+>    them makes the request unusable unless the client happens to escape
+>    it.
+
+> **Code-quality finding (informative; trigger: a contradiction between
+> two things read side by side, this repository's own code).** The startup
+> strength policy of R43.3.2 counts `<`, `>` and `&` as special characters,
+> so an `rpc_password` containing one of them is accepted at startup. Every
+> protected request then carries that password in its body, and the request
+> check of compatibility item 1 refuses each of them unless the client
+> writes the character as a JSON escape. A node configured that way starts
+> but refuses all protected methods sent plainly, with an error that does
+> not mention the password. *Proposed fix:* remove the request check
+> (D43.1G.1 option (a)); if the check is kept in any form, the strength
+> policy should at least refuse these three characters at startup so that
+> the two rules cannot contradict each other.
+
+**D43.1G.1** *(Open, 2026-12-12.)* **The request-body character check.**
+Options:
+
+- (a) *Remove it,* as every reference row from `v2.3.0-beta` on has done,
+  `v2.6.0-beta` included. Bodies are then handled by R43.1G.2. Answers are
+  already unescaped and carry `nosniff` and a JSON content type, so a
+  browser does not render an answer as markup.
+- (b) *Keep it as it is,* and record it as a deliberate divergence under
+  `docs/COMPAT_SWITCHES.md` and `docs/GLEEC_COMPATIBILITY.md`, accepting
+  the wire effect of compatibility item 4 and the contradiction of the
+  code-quality finding.
+- (c) *Keep it, but behind a configuration switch that is off by default,*
+  for operators who want it; when on, the refusal should carry the CORS
+  origin header like the other entry-level failures, and the startup
+  strength policy should refuse the three characters.
+- (d) *Narrow it* to specific members instead of the raw body. Not
+  recommended: the reference has no such check at any row, and no member is
+  known for which these characters are harmful to the node itself.
+
+*Recommendation:* (a). The check is not in the netid-`8762` reference or
+in any later reference row, it does not keep the characters out of a
+method's input (R43.1G.5), its original companion -- the answer
+rewriting -- is already gone from Reloaded, and it contradicts R43.3.2.
+
+*Status note (2026-12-12, Reloaded-original).* The maintainer decided
+D43.1G.1 on 2026-12-12: option (a). Reloaded no longer checks the
+characters of a request body on any entry; every body is handled as
+R43.1G.2 describes, and a body that is not valid JSON gets the legacy error
+body with the configured CORS origin header. Compatibility items 1, 2 and 4
+and the code-quality finding above describe this repository before that
+change; item 3 holds as written. The startup strength policy of R43.3.2 is
+unchanged and still counts `<`, `>` and `&` as special characters, which no
+request rule now contradicts. T43.1G.1 -- T43.1G.4 hold for Reloaded with
+the parity outcome.
+
+T43.1G.1 *Plain characters inside a string.* A legacy `version` request
+whose body has an extra string member containing `<`, `>` and `&` answers
+HTTP 200 with the version. Parity: same answer from Reloaded. Today
+Reloaded answers HTTP 500 (compatibility item 1).
+
+T43.1G.2 *Password with an ampersand.* With an `rpc_password` that
+satisfies R43.3.2 and contains `&`, a protected method sent with that
+password written plainly succeeds. Parity: as in the reference. Today
+Reloaded starts with that password and refuses the request.
+
+T43.1G.3 *JSON-escaped characters.* The request of T43.1G.1 with the three
+characters written as JSON unicode escapes answers HTTP 200, from the
+reference and from Reloaded, and a method that echoes a string member
+returns the plain characters.
+
+T43.1G.4 *Markup body.* A `POST` whose body is a markup fragment that is not
+JSON answers HTTP 500 with a JSON object whose only member is `error`.
+Parity: the configured CORS origin header is present. Today Reloaded answers
+the same status and shape, without the CORS origin header.
+
+T43.1G.5 *Answers are not rewritten.* A method whose answer contains a node
+URL with a query string returns the `&` literally, from the reference and
+from Reloaded.
+
+T43.1G.6 *WebAssembly entry.* In the WebAssembly build a request carrying
+the three characters inside a string member is dispatched normally, from
+the reference and from Reloaded.
+
 ## 43.1R Reloaded versioned forms of the legacy-only methods (Reloaded-original, clean side)
 
 *Added 2026-11-15. This section binds a KDF Reloaded extension (D43.1A.1 status
@@ -2538,6 +2725,11 @@ config) if it fails. The policy shall require **all** of:
 > dropping a character-class requirement, or removing the repeated-character cap)
 > is a regression. Verified: the shipped policy enforces all of the above.
 
+*Pointer (2026-12-12).* The policy counts `<`, `>` and `&` as special
+characters. The code-quality finding of §43.1G records how a request-body
+check once contradicted that; D43.1G.1 removed the check, and the policy is
+unchanged.
+
 > **Code-quality finding (informative, resolved 2026-08-27).** The
 > request-time authentication comparison of R43.3.1 used to substitute an
 > empty string for the configured password whenever `rpc_password` was
@@ -2571,7 +2763,8 @@ R43.4.1 No RPC request -- malformed JSON, wrong types, out-of-range values,
 unknown method, or unknown version -- shall be able to panic or crash the daemon.
 Invalid input shall produce a structured JSON error response and the daemon shall
 continue serving. Method handlers in the RPC path shall avoid unwrap/expect on
-caller-controlled data.
+caller-controlled data. The characters `<`, `>` and `&` are not invalid input as
+such; §43.1G governs how a body containing them is treated.
 
 > **Status note (2026-11-10, clean-side record; the maintainer's decision of 2026-11-10).**
 > The legacy method table of this repository routed a test helper,
@@ -2641,6 +2834,14 @@ shall be wound down as part of shutdown rather than abandoned.
   `id` echoed or `null` (R43.1A.1c); a known legacy method whose handler fails
   answers the legacy error body, HTTP 500, and is not re-dispatched
   (R43.1A.1a).
+- *(§43.1G; passed the KDF Dirty Gate on 2026-12-12; D43.1G.1 decided as
+  option (a) on 2026-12-12.)* A legacy `version` request with an extra string
+  member that contains `<`, `>` and `&` answers HTTP 200 (T43.1G.1); a
+  protected method sent with an `rpc_password` that contains `&`, written
+  plainly, succeeds (T43.1G.2); the same characters written as JSON unicode
+  escapes reach the method as plain characters (T43.1G.3); and a `POST` whose
+  body is a markup fragment answers HTTP 500 with a JSON object whose only
+  member is `error` and the configured CORS origin header (T43.1G.4).
 
 ## 43.7 Provenance Footer
 
@@ -3101,3 +3302,29 @@ shall be wound down as part of shutdown rather than abandoned.
   on `my_swap_recovery_status` and `recover_funds_of_swap` after the phases
   of the versioned-surface plan.* The two request members are bound by
   chapter 51 §51.6J. No forbidden-class input; it needs no Dirty Gate pass.
+- *Scoped addition (2026-12-12) -- §43.1G (R43.1G.1 -- R43.1G.5, the
+  compatibility note, the code-quality finding, D43.1G.1, T43.1G.1 --
+  T43.1G.6) and the follow-up sentences listed with it.* *Inputs:* the
+  forbidden corpus at the rows `v2.6.0-beta`, `v3.0.0-beta` and `main (as
+  of 2026-10-07)` of chapter 02 §2.15A, identical for every fact taken
+  (the request entry, the answer path and the error-body builder differ
+  between them only in copyright-notice lines), consulted **only** to
+  establish: whether a character check exists on any request entry,
+  whether any layer rewrites the three characters in answers, and what
+  status, body and headers a body that is not valid JSON gets; and, for
+  the history of R43.1G.4 only, the rows `v2.1.0-beta`, `v2.2.0-beta` and
+  `v2.3.0-beta`, consulted only for
+  whether the check and the answer rewriting were present, and for the
+  status and headers of the refusal. The baseline was read as allowed
+  input. What crosses is behavior, HTTP statuses, header names and the
+  dictated legacy error-body member; no private identifier, function body,
+  helper decomposition, error, log or comment text was reproduced. The
+  compatibility note and the code-quality finding rest on this
+  repository's dev branch as of 2026-12-12. *Dirty Gate clearance (chapter
+  01 T1, R40):* PASS, 2026-12-12, on the second pass.
+- *Status note added 2026-12-12 -- the note after D43.1G.1, and the
+  follow-up sentences of R43.3.2, R43.4.1 and §43.6 that cite §43.1G.*
+  Reloaded-original, clean side: the note records the maintainer's decision
+  of 2026-12-12 on D43.1G.1 and the change made under it; no cleared
+  sentence was changed and no forbidden-class input was used, chapter 01
+  R38 not engaged.

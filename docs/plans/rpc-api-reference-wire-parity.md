@@ -128,7 +128,8 @@ not confirmed deviations, until the batch that owns them checks them.
 | --- | --- | --- |
 | `task::withdraw::status` reports a failed task as the bare inner error rather than the full error object the other task families put in `details` | withdraw task (ch.49) | W2/W5 |
 | Legacy (v1) error bodies are `{"error": "<file:line chain> <message>"}` and are always HTTP 500, for user errors too | legacy dispatcher (ch.43) | W5/W6 |
-| `&`, `<`, `>` in responses are HTML-escaped before sending, including inside error strings (e.g. a node URL with a query string) | RPC response writer (ch.43) | W2/W5 |
+| Closed 2026-11-18: `&`, `<`, `>` in responses were HTML-escaped before sending; answers are now written as the handler produced them (CRD ch.55 §55.1 status note of 2026-11-18) | RPC response writer (ch.43) | W2/W5 |
+| Closed 2026-12-12: a request body containing `<`, `>` or `&` was refused as a whole before JSON parsing; the check is removed (CRD ch.43 §43.1G, D43.1G.1) | RPC request entry (ch.43) | W2/W5 |
 | The `id` echo: the reference shows `"id": null` when the request had no `id`, and documents echoing a non-null `id` | envelope (ch.43) | W2 |
 | `UnexpectedDerivationMethod` carries a display string in one enum and a bare variant name in another | coin errors used outside activation (my_balance, withdraw, addresses) | W5 |
 | Methods documented with numeric `*_rat` / `*_fraction` companions (orders, trade preimage, max volumes, order status) | legacy and v2 trading methods | W7 |

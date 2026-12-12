@@ -241,6 +241,10 @@ risk.
 > that contains `<`, `>` or `&` remains, unchanged and not decided.
 > Every answer now carries `X-Content-Type-Options: nosniff`, and
 > `Content-Type: application/json` where the method set no content type.
+>
+> *Pointer (2026-12-12).* The request-side refusal named above is described
+> in [Chapter 43](43-daemon-rpc-dispatcher-and-misc-maintenance.md) §43.1G;
+> by D43.1G.1, decided on 2026-12-12, Reloaded no longer refuses such a body.
 
 ---
 
