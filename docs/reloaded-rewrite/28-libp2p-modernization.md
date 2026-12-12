@@ -925,11 +925,13 @@ out, fail, or report unsupported protocol negotiation.
 > dial names the address and the cause of the failure in plain words:
 > "connection refused" when the TCP connection was refused, "no answer
 > within 20 s" when the dial ended on the 20-second bound of the transport
-> upgrade, and otherwise the transport library's own text. It no longer
-> wraps a refused or unanswered TCP connection in the library's wording
-> about protocol negotiation, because no protocol was negotiated. Each
-> failed address of a dial gets its own line. How often such a line is a
-> warning is unchanged. Nothing on the wire changes.
+> upgrade, "timed out" when the operating system reported a timeout, and
+> otherwise the transport library's own text. It no longer wraps these
+> causes in the library's wording about protocol negotiation, because no
+> protocol was negotiated. One dial gives one line, which names each of its
+> failed addresses with its cause, separated by "; ", and the count of
+> failures since the last warning once. How often such a line is a warning
+> is unchanged. Nothing on the wire changes.
 
 **R27a.** *Redial guards (added 2026-11-02, batch 0.4.0 item P1).* Item
 1 is parity with the reference, whose facts are those of RQ1a items 3

@@ -1064,8 +1064,10 @@ impl<K: Hash + Eq> ConnectionFailureLog<K> {
 enum DialFailureCause {
     /// The TCP connection was refused.
     Refused,
-    /// The dial ended on the 20 s bound of the transport upgrade, or on a timed-out I/O operation.
+    /// The dial ended on the 20 s bound of the transport upgrade.
     NoAnswer,
+    /// A timed-out I/O operation of the operating system.
+    TimedOut,
     /// Any other failure: the text of the transport library.
     Other(String),
 }
@@ -1075,6 +1077,7 @@ impl std::fmt::Display for DialFailureCause {
         match self {
             DialFailureCause::Refused => f.write_str("connection refused"),
             DialFailureCause::NoAnswer => write!(f, "no answer within {} s", TRANSPORT_UPGRADE_TIMEOUT.as_secs()),
+            DialFailureCause::TimedOut => f.write_str("timed out"),
             DialFailureCause::Other(text) => f.write_str(text),
         }
     }
@@ -1121,7 +1124,7 @@ fn dial_failure_cause(error: &(dyn std::error::Error + 'static)) -> DialFailureC
         if let Some(io_error) = error.downcast_ref::<std::io::Error>() {
             match io_error.kind() {
                 std::io::ErrorKind::ConnectionRefused => return DialFailureCause::Refused,
-                std::io::ErrorKind::TimedOut => return DialFailureCause::NoAnswer,
+                std::io::ErrorKind::TimedOut => return DialFailureCause::TimedOut,
                 _ => {},
             }
             current = match io_error.get_ref() {
@@ -1135,16 +1138,27 @@ fn dial_failure_cause(error: &(dyn std::error::Error + 'static)) -> DialFailureC
     DialFailureCause::Other(error.to_string())
 }
 
-/// The text of each failure of an outgoing dial for the log: one entry per failed address of a transport error,
-/// naming the address (without a trailing `/p2p/<peer id>`) and its cause; the error's own text otherwise.
-fn outgoing_failure_texts(error: &DialError) -> Vec<String> {
+/// The text of an outgoing dial failure for the log: for a transport error each failed address, named without a
+/// trailing `/p2p/<peer id>`, with its cause, joined by "; "; the error's own text otherwise.
+fn outgoing_failure_text(error: &DialError) -> String {
     match error {
         DialError::Transport(failures) if !failures.is_empty() => failures
             .iter()
             .map(|(address, failure)| format!("{}: {}", strip_p2p_suffix(address), dial_failure_cause(failure)))
-            .collect(),
-        other => vec![other.to_string()],
+            .collect::<Vec<_>>()
+            .join("; "),
+        other => other.to_string(),
     }
+}
+
+/// The log line of an outgoing dial failure; the count of failures since the last warning, when there is one,
+/// ends the line once.
+fn outgoing_failure_line(peer_id: Option<PeerId>, failure: &str, suppressed: Option<u32>) -> String {
+    let mut line = format!("P2P outgoing connection failed for peer {:?}: {}", peer_id, failure);
+    if let Some(n) = suppressed {
+        line.push_str(&format!(" (failures since the last warning: {})", n));
+    }
+    line
 }
 
 /// What an outgoing connection failure is keyed by.
@@ -1449,18 +1463,11 @@ fn log_swarm_event<TBehaviourOutEvent, THandlerErr>(
         },
         SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => {
             let (level, suppressed) = failure_logs.outgoing_level(*peer_id, error, Instant::now());
-            for failure in outgoing_failure_texts(error) {
-                match suppressed {
-                    Some(n) => log::log!(
-                        level,
-                        "P2P outgoing connection failed for peer {:?}: {} (failures since the last warning: {})",
-                        peer_id,
-                        failure,
-                        n
-                    ),
-                    None => log::log!(level, "P2P outgoing connection failed for peer {:?}: {}", peer_id, failure),
-                }
-            }
+            log::log!(
+                level,
+                "{}",
+                outgoing_failure_line(*peer_id, &outgoing_failure_text(error), suppressed)
+            );
         },
         SwarmEvent::NewListenAddr { listener_id, address } => {
             info!("P2P listener {:?} is listening on {}", listener_id, address);
@@ -2137,10 +2144,10 @@ mod application_tests {
 mod connection_failure_log_tests {
     #[cfg(not(target_arch = "wasm32"))]
     use super::build_dns_ws_transport;
-    use super::{connection_closed_log, dial_failure_cause, dial_failure_keys, outgoing_failure_texts,
-                ConnectionClosedLog, ConnectionFailureLog, ConnectionFailureLogs, DialFailureBackoff,
-                DialFailureCause, DialFailureKey, ErasedTransportError, CONNECTION_FAILURE_LOG_INTERVAL,
-                MAX_CONNECTION_FAILURE_LOG_KEYS};
+    use super::{connection_closed_log, dial_failure_cause, dial_failure_keys, outgoing_failure_line,
+                outgoing_failure_text, ConnectionClosedLog, ConnectionFailureLog, ConnectionFailureLogs,
+                DialFailureBackoff, DialFailureCause, DialFailureKey, ErasedTransportError,
+                CONNECTION_FAILURE_LOG_INTERVAL, MAX_CONNECTION_FAILURE_LOG_KEYS};
     use libp2p::core::transport::{timeout::TransportTimeoutError, TransportError};
     use libp2p::core::{ConnectedPoint, Endpoint, Multiaddr, Transport};
     use libp2p::swarm::{ConnectionError, DialError, ListenError};
@@ -2363,19 +2370,23 @@ mod connection_failure_log_tests {
         assert_eq!(dial_failure_cause(&failure), DialFailureCause::Refused);
 
         let error = DialError::Transport(vec![(address, failure)]);
-        assert_eq!(outgoing_failure_texts(&error), vec![format!(
-            "/ip4/127.0.0.1/tcp/{}: connection refused",
-            port
-        )]);
+        assert_eq!(
+            outgoing_failure_text(&error),
+            format!("/ip4/127.0.0.1/tcp/{}: connection refused", port)
+        );
     }
 
     #[test]
     fn dial_failure_cause_of_the_upgrade_bound_is_no_answer() {
         assert_eq!(dial_failure_cause(&timeout_error()), DialFailureCause::NoAnswer);
         assert_eq!(DialFailureCause::NoAnswer.to_string(), "no answer within 20 s");
-        // A timed-out I/O operation reads the same.
-        let io_timeout = TransportError::Other(std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out"));
-        assert_eq!(dial_failure_cause(&io_timeout), DialFailureCause::NoAnswer);
+    }
+
+    #[test]
+    fn dial_failure_cause_of_a_timed_out_io_operation_is_timed_out() {
+        let io_timeout = TransportError::Other(std::io::Error::new(std::io::ErrorKind::TimedOut, "os timeout"));
+        assert_eq!(dial_failure_cause(&io_timeout), DialFailureCause::TimedOut);
+        assert_eq!(DialFailureCause::TimedOut.to_string(), "timed out");
     }
 
     #[test]
@@ -2395,10 +2406,10 @@ mod connection_failure_log_tests {
         assert!(matches!(dial_failure_cause(&timer), DialFailureCause::Other(_)));
     }
 
-    /// Each failed address of one dial gets its own entry, named without a trailing `/p2p/<peer id>`; other dial
-    /// errors keep the library's text.
+    /// The failed addresses of one dial are joined into one text, each named without a trailing `/p2p/<peer id>`
+    /// with its cause; other dial errors keep the library's text.
     #[test]
-    fn outgoing_failure_texts_name_each_address_and_cause() {
+    fn outgoing_failure_text_names_each_address_and_cause() {
         let peer = PeerId::random();
         let refused = TransportError::Other(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
         let error = DialError::Transport(vec![
@@ -2408,13 +2419,28 @@ mod connection_failure_log_tests {
             ),
             ("/ip4/203.0.113.9/tcp/42845".parse().unwrap(), timeout_error()),
         ]);
-        assert_eq!(outgoing_failure_texts(&error), vec![
-            "/ip4/203.0.113.7/tcp/42845: connection refused".to_string(),
-            "/ip4/203.0.113.9/tcp/42845: no answer within 20 s".to_string(),
-        ]);
-        assert_eq!(outgoing_failure_texts(&DialError::Aborted), vec![
+        assert_eq!(
+            outgoing_failure_text(&error),
+            "/ip4/203.0.113.7/tcp/42845: connection refused; /ip4/203.0.113.9/tcp/42845: no answer within 20 s"
+        );
+        assert_eq!(
+            outgoing_failure_text(&DialError::Aborted),
             DialError::Aborted.to_string()
-        ]);
+        );
+    }
+
+    #[test]
+    fn outgoing_failure_line_carries_the_count_once() {
+        let peer = PeerId::random();
+        let text = "a: connection refused; b: no answer within 20 s";
+        let plain = outgoing_failure_line(Some(peer), text, None);
+        assert_eq!(
+            plain,
+            format!("P2P outgoing connection failed for peer {:?}: {}", Some(peer), text)
+        );
+        let counted = outgoing_failure_line(Some(peer), text, Some(7));
+        assert_eq!(counted, format!("{} (failures since the last warning: 7)", plain));
+        assert_eq!(counted.matches("failures since the last warning").count(), 1);
     }
 
     /// An incoming transport negotiation failure is logged at INFO once per source IP per hour; other incoming

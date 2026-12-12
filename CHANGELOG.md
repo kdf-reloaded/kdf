@@ -37,9 +37,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - **Each peer address is dialed once, and a failed dial says why.** A peer address that other nodes hand out both
   with and without its trailing peer identifier is stored and dialed once instead of twice. The line that reports a
-  failed outgoing connection names each address and the cause in plain words, "connection refused" or "no answer
-  within 20 s", instead of the transport library's text about protocol negotiation; how often such a line is a
-  warning is unchanged. An address that never answers is still dialed again; a hold-off for such addresses follows.
+  failed outgoing connection names each address and the cause in plain words, "connection refused", "no answer
+  within 20 s" or "timed out", instead of the transport library's text about protocol negotiation; how often such a
+  line is a warning is unchanged. An address that never answers is still dialed again; a hold-off for such addresses follows.
   Detail: PR #595; CRD ch.28, status notes of 2026-12-12 after R8c, after R27 and under R27a item 1.
 
 ### Plans touched
