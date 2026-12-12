@@ -125,10 +125,11 @@ No CI job runs a gated test unless it passes the feature on purpose. Most jobs t
 their tests by name; four rows are catch-alls instead, so that a new test runs in CI without a change to the
 workflow: `mm2_main-other` (every `mm2_main` lib test the named rows skip), `coins-other` (every `coins` lib test
 the named rows and the `evm-geth-tests` job skip), `p2p` (all of `mm2_p2p`) and `other-crates` (every other
-workspace crate). Only the filters of the `withdraw-family` row (`withdraw qtum bch slp`, added in batch 4),
-of the `electrum-qrc20` row (`utxo::rpc_clients::electrum qrc20::`) and of the `node-tests` row
-(`mm2::mm2_tests::`) also match gated tests; those rows run without the feature, so they skip them and run the
-offline tests. The `docker-tests` job selects three gated tests by name
+workspace crate). Of the rows that select by name, only the filters of the `withdraw-family` row
+(`withdraw qtum bch slp`, added in batch 4), of the `electrum-qrc20` row (`utxo::rpc_clients::electrum qrc20::`)
+and of the `node-tests` row (`mm2::mm2_tests::`) also match gated tests; a catch-all row takes every gated test
+its `--skip` list leaves in. All these rows run without the feature, so the gated tests are ignored there and
+the offline tests run. The `docker-tests` job selects three gated tests by name
 (`test_withdraw_segwit`, `test_withdraw_cashaddresses` and
 `test_withdraw_to_different_cashaddress_network_should_fail`), so it passes the feature. A new test that needs
 a public server should carry the attribute, and it joins a CI job only if someone adds the feature to that

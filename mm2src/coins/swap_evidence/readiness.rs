@@ -1019,6 +1019,14 @@ mod tests {
         }
     }
 
+    /// Like [`run_of`], for a script with `Held` steps: the bound of an attempt is 30 s, so that only the test's gate
+    /// ends a held attempt, however long the host takes between two steps of the test.
+    fn held_run_of(mode: ReadyMode, attempts: u32) -> ReadyRun {
+        let mut run = run_of(mode, attempts);
+        run.settings.probe_timeout_s = 30.;
+        run
+    }
+
     fn run_of(mode: ReadyMode, attempts: u32) -> ReadyRun {
         ReadyRun {
             mode,
@@ -1319,8 +1327,8 @@ mod tests {
             scripted("b.example:1", &[Answer(false), Held(1, false), Held(2, false)]),
         ];
         let calls: Calls = Arc::default();
-        let strict = run_of(ReadyMode::Strict, 3);
-        let pause = run_of(ReadyMode::Pause, 3);
+        let strict = held_run_of(ReadyMode::Strict, 3);
+        let pause = held_run_of(ReadyMode::Pause, 3);
         // The first attempt fails, the second is held: the series has 0 or 1 failures, never more.
         assert_eq!(
             block_on(check_async("T", &two_nodes(), &nodes, &probes, 1000., pause, &calls)),
@@ -1421,7 +1429,7 @@ mod tests {
             scripted("b.example:1", &[Answer(false), Answer(false), Held(1, false)]),
         ];
         let calls: Calls = Arc::default();
-        let pause = run_of(ReadyMode::Pause, 3);
+        let pause = held_run_of(ReadyMode::Pause, 3);
         assert_eq!(
             block_on(check_async("T", &two_nodes(), &nodes, &probes, 1000., pause, &calls)),
             Ok(())
@@ -1440,7 +1448,7 @@ mod tests {
         assert_eq!(probes.series_state("T|b.example"), Some((2, Phase::Attempting)));
         assert_eq!(calls.lock().unwrap().len(), 3, "the last attempt has started");
         // The judge finds the last attempt in flight and waits for it: polled once, it is pending. The gate is shut,
-        // so nothing but the test can end the attempt.
+        // so nothing but the test can end the attempt (its bound is 30 s).
         let policy = two_nodes();
         let outcome = block_on(async {
             let mut judge = Box::pin(check_async("T", &policy, &nodes, &probes, 1000.1, pause, &calls));
