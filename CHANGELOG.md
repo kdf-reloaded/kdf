@@ -45,7 +45,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   warning says that the relay keeps failing; it is repeated at most every 5 minutes and then less often. One line
   says when the connection is restored. A connection that was lost again while the node was still subscribing to
   its pairings and sessions could go unnoticed, and the node then did not connect again by itself; such a loss is
-  now counted and the node connects again. Nothing needs to be done. Detail: PR #NNN; CRD ch.22 §22.5.2 (status
+  now counted and the node connects again. Nothing needs to be done. Detail: PR #608; CRD ch.22 §22.5.2 (status
   note of 2026-12-12).
 
 ### Tests
