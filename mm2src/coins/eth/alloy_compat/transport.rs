@@ -239,7 +239,8 @@ impl AlloyTransport {
     /// is then not warned about twice. The signed-transaction broadcast of R35.1.12 uses it. The log reads of a
     /// node that is asked on its own use it, without reading the notes, for the `eth_getLogs` requests that follow
     /// a refusal of the node: the first refused request of a descent has the WARN line, the requests after it have
-    /// the line at DEBUG.
+    /// the line at DEBUG. When such a request is answered with a JSON-RPC error that is no refusal of the range, the
+    /// log read writes the line at WARN itself, with the same text.
     pub(crate) fn with_failures_noted(&self) -> (Self, FailureNotes) {
         let notes = FailureNotes::default();
         let transport = Self {

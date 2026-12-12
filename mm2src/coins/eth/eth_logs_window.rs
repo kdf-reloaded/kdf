@@ -59,7 +59,9 @@
 //! - The transport's WARN line of a node that answered `eth_getLogs` with a JSON-RPC error (CRD ch.35 R35.1.15) is
 //!   written once per descent of a node that is asked on its own: at WARN for a request that is sent while the node
 //!   has no next size, and at DEBUG, with the same text, for a request that is sent while the node has a next size
-//!   and for the request of one block that follows a skip. The failover path keeps the WARN line for every request.
+//!   and for the request of one block that follows a skip. When a request whose line is written at DEBUG is
+//!   answered with a JSON-RPC error that is no refusal of the range, the read writes the line at WARN itself, with
+//!   the text of the transport, and returns the error. The failover path keeps the WARN line for every request.
 
 use super::alloy_compat::provider::{direct_node_line, provider_with_failures_noted};
 use super::alloy_compat::KdfProvider;
@@ -593,6 +595,16 @@ fn next_size_line(provider: &KdfProvider, covered: u64, next: u64, answer: &str)
     direct_node_line(provider, "", &after)
 }
 
+/// The WARN line of a JSON-RPC error that is no refusal of the range, which the node of `provider`, asked on its
+/// own, answered to a request that follows a refusal of that node:
+/// `[<ticker>] EVM RPC <host> (node <i> of <n>) answered eth_getLogs with error <code>: <message>`, the text the
+/// transport writes for the same answer (CRD ch.35 R35.1.15). `message` is the message of the answer without the
+/// node's name. `None` when the provider has no node to name.
+fn other_error_line(provider: &KdfProvider, code: i64, message: &str) -> Option<String> {
+    let after = format!(" answered eth_getLogs with error {}: {}", code, message);
+    direct_node_line(provider, "EVM RPC ", &after)
+}
+
 /// The WARN line of the first time in a session that the node of `provider` refuses a single block:
 /// `[<ticker>] <host> (node <i> of <n>) refuses eth_getLogs ...: <answer>`. `None` when the provider has no node
 /// to name.
@@ -619,7 +631,8 @@ fn repeated_skip_line(provider: &KdfProvider, answer: &str) -> Option<String> {
 /// A provider over the node of `provider`, which is asked on its own, for the requests of a log read that follow a
 /// refusal of that node: the same node and the same bound, and its transport writes the line of a JSON-RPC error
 /// of the node (CRD ch.35 R35.1.15) at DEBUG instead of WARN, with the same text. The failures that transport
-/// notes are not read. `provider` itself when it is not backed by the transport of the EVM nodes.
+/// notes are not read. When such an error is no refusal of the range, the read writes the line at WARN itself
+/// ([`other_error_line`]). `provider` itself when it is not backed by the transport of the EVM nodes.
 fn provider_of_later_requests(provider: &KdfProvider) -> KdfProvider {
     provider_with_failures_noted(provider).map_or_else(|| provider.clone(), |(later, _)| later)
 }
@@ -685,7 +698,9 @@ impl LogsQuerier {
     /// The transport's line of a node that answered with a JSON-RPC error (CRD ch.35 R35.1.15) is written at WARN
     /// for a request of a querier over one node's provider that is sent while the node has no next size: the first
     /// refused request of a descent. For a request that is sent while the node has a next size, and for the request
-    /// of one block that follows a skip, the line is written at DEBUG with the same text. Every request of a
+    /// of one block that follows a skip, the line is written at DEBUG with the same text. When such a request is
+    /// answered with a JSON-RPC error that is no refusal of the range, the read writes one WARN line with that text
+    /// before it returns the error; the node's next size and its skip stay as they are. Every request of a
     /// querier over the failover provider keeps the WARN line.
     ///
     /// # Errors
@@ -779,6 +794,14 @@ impl LogsQuerier {
                         _ => None,
                     };
                     let Some((refusal, payload)) = refusal else {
+                        // The transport of the requests that follow a refusal wrote its line of this answer at
+                        // DEBUG, and no line of a refusal follows: the read writes the line at WARN.
+                        if let (true, RpcError::ErrorResp(payload)) = (follows_refusal, &e) {
+                            let message = without_node_suffix(&payload.message);
+                            if let Some(line) = other_error_line(&self.provider, payload.code, message) {
+                                warn!("{}", line);
+                            }
+                        }
                         return Err(ERRL!("{}", e));
                     };
                     if covered <= 1 {
@@ -1335,6 +1358,9 @@ mod tests {
             /// The place in `asked` from which on a request stays open: it gets no answer. `None`: every request is
             /// answered as its node's script says.
             stays_open_from: Mutex<Option<usize>>,
+            /// The place in `asked` from which on a request is answered with this JSON-RPC error, as
+            /// `(place, code, message)`, whatever its node's script says. `None`: no request is.
+            other_error_from: Mutex<Option<(usize, i64, &'static str)>>,
         }
 
         /// The stub nodes of one coin: a provider of each node on its own, a failover provider over all of them,
@@ -1387,6 +1413,9 @@ mod tests {
             };
             if world.stays_open_from.lock().unwrap().is_some_and(|open| place >= open) {
                 return Reply::Hang;
+            }
+            if let Some((_, code, message)) = world.other_error_from.lock().unwrap().filter(|error| place >= error.0) {
+                return Reply::Body(error_body(&call.request, code, message));
             }
             if script.down {
                 return Reply::Fail("connection refused".to_owned());
@@ -1448,6 +1477,12 @@ mod tests {
             fn set(&self, url: &str, change: impl FnOnce(&mut Script)) {
                 let mut scripts = self.world.scripts.lock().unwrap();
                 change(scripts.get_mut(&host_of(url)).expect("a node of the test"));
+            }
+
+            /// From the request that is the `place`-th the nodes see (0-based) on, every request is answered with
+            /// the JSON-RPC error `code` and `message`.
+            fn answer_with_error_from(&self, place: usize, code: i64, message: &'static str) {
+                *self.world.other_error_from.lock().unwrap() = Some((place, code, message));
             }
 
             /// A querier over node `index` (0-based) on its own, as `ticker` asks it.
@@ -2360,6 +2395,206 @@ mod tests {
                 lines.iter().all(|line| line.starts_with("WARN [GLR19F] EVM RPC ")),
                 "a line of the failover path is not written at WARN"
             );
+        }
+
+        // ---- Another JSON-RPC error on a request that follows a refusal: the read writes the WARN line ----
+
+        /// The text of the line that says that node `node` of `ticker` answered `eth_getLogs` with `error`.
+        fn error_text(ticker: &str, node: &str, error: &str) -> String {
+            format!("[{ticker}] EVM RPC {node} answered eth_getLogs with error {error}")
+        }
+
+        #[test]
+        fn another_error_of_a_node_that_has_a_next_size_is_warned_about_by_the_read() {
+            let capturing = install_log_capture();
+            let nodes = nodes("GLR20", &[A, B]);
+            assert_eq!(
+                other_error_line(&nodes.direct[1], -32000, "header not found").unwrap(),
+                "[GLR20] EVM RPC http://b.example:8545 (node 2 of 2) answered eth_getLogs with error -32000: header \
+                 not found"
+            );
+
+            // Node A refuses 1000 blocks, which gives it a next size, and answers every request after that one with
+            // an error that is no refusal of the range.
+            nodes.set(A, |node| node.accepts = 0);
+            nodes.answer_with_error_from(1, -32000, "header not found");
+            for requests in [2, 3] {
+                let text = nodes.read_on(0, 0, 999).expect_err("the read fails");
+                assert!(
+                    text.contains("header not found"),
+                    "the node's answer is not in the failure"
+                );
+                assert!(
+                    !text.contains(SINGLE_BLOCK_REFUSED),
+                    "an error that is no refusal is reported as a refusal"
+                );
+                // The answer says nothing about the range: the next size stays, and so does `W`.
+                assert_eq!(nodes.next_size_of(0), Some(500));
+                assert_eq!(nodes.window(), CAP);
+                assert!(!nodes.window.is_refusing(&nodes.name_of(0)));
+                assert_eq!(nodes.asked().len(), requests);
+            }
+            // The first read asks 1000 and 500 blocks, the second starts from the next size.
+            assert_eq!(nodes.sizes(), [1000, 500, 500]);
+            if !capturing {
+                return;
+            }
+
+            let node = "http://a.example:8545 (node 1 of 2)";
+            let refused = error_text("GLR20", node, "-32005: limit exceeded");
+            let other = error_text("GLR20", node, "-32000: header not found");
+            let (other_at_debug, other_at_warn) = (format!("DEBUG {other}"), format!("WARN {other}"));
+            // Each answer with the other error has the transport's line at DEBUG and one line of the read at WARN,
+            // with the same text.
+            assert_eq!(error_lines_of("GLR20"), [
+                format!("WARN {refused}"),
+                other_at_debug.clone(),
+                other_at_warn.clone(),
+                other_at_debug,
+                other_at_warn.clone(),
+            ]);
+            assert_eq!(warn_lines_of("GLR20"), [
+                format!("WARN {refused}"),
+                other_at_warn.clone(),
+                other_at_warn
+            ]);
+        }
+
+        #[test]
+        fn the_line_of_another_error_names_the_node_as_the_transport_does() {
+            /// A node whose configured URL has a path.
+            const K: &str = "http://k.example:8545/v3/NODEPATH";
+            let capturing = install_log_capture();
+            let nodes = nodes("GLR21", &[K]);
+            nodes.set(K, |node| node.accepts = 0);
+            // The message of the answer carries the configured URL, and its end has the form of the node's name
+            // that the transport adds to the error it returns.
+            nodes.answer_with_error_from(1, -32000, "no access to http://k.example:8545/v3/NODEPATH (node 7)");
+            let text = nodes.read_on(0, 0, 999).expect_err("the read fails");
+            assert!(
+                text.contains("no access to "),
+                "the node's answer is not in the failure"
+            );
+            assert_eq!(nodes.sizes(), [1000, 500]);
+            assert_eq!(nodes.next_size_of(0), Some(500));
+            if !capturing {
+                return;
+            }
+
+            // Both lines carry the message as the node sent it, with the URL in its host-only form.
+            let node = "http://k.example:8545 (node 1 of 1)";
+            let other = error_text("GLR21", node, "-32000: no access to http://k.example:8545 (node 7)");
+            let lines = error_lines_of("GLR21");
+            assert_eq!(lines[1..], [format!("DEBUG {other}"), format!("WARN {other}")]);
+            assert!(
+                captured_log_lines()
+                    .iter()
+                    .filter(|line| line.contains("[GLR21] "))
+                    .all(|line| !line.contains("NODEPATH")),
+                "a line of the node carries the path of its URL"
+            );
+        }
+
+        #[test]
+        fn another_error_on_the_try_after_a_skip_is_warned_about_and_the_node_stays_skipped() {
+            let capturing = install_log_capture();
+            let nodes = nodes("GLR22", &[A]);
+            nodes.set(A, |node| node.accepts = 0);
+            assert_single_block_refusal(nodes.read_on(0, 5_000, 5_099));
+            assert_eq!(nodes.sizes(), [100, 50, 25, 12, 6, 3, 1]);
+            assert_eq!(nodes.next_size_of(0), None);
+
+            // The try after the skip time is answered with an error that is no refusal of the range.
+            nodes.forget_asked();
+            nodes.window.advance_skip_clock(SINGLE_BLOCK_SKIP_S);
+            nodes.set(A, |node| {
+                node.code = -32000;
+                node.message = "header not found";
+            });
+            let text = nodes.read_on(0, 5_000, 5_099).expect_err("the read fails");
+            assert!(
+                text.contains("header not found"),
+                "the node's answer is not in the failure"
+            );
+            assert!(
+                !text.contains(SINGLE_BLOCK_REFUSED),
+                "an error that is no refusal is reported as a refusal"
+            );
+            assert_eq!(nodes.ranges(), [(5_000, 5_000)]);
+            assert!(nodes.window.is_refusing(&nodes.name_of(0)));
+            assert_eq!(nodes.next_size_of(0), None);
+            assert_eq!(nodes.window(), CAP);
+
+            // The time of the skip did not start again: the next read makes the try at once, and the node that
+            // answers it is no longer skipped.
+            nodes.forget_asked();
+            nodes.set(A, |node| node.accepts = ANY_RANGE);
+            nodes.read_on(0, 5_000, 5_099).unwrap();
+            assert_eq!(nodes.ranges(), [(5_000, 5_000), (5_001, 5_099)]);
+            assert!(!nodes.window.is_refusing(&nodes.name_of(0)));
+            if !capturing {
+                return;
+            }
+
+            let node = "http://a.example:8545 (node 1 of 1)";
+            let refused = error_text("GLR22", node, "-32005: limit exceeded");
+            let other = error_text("GLR22", node, "-32000: header not found");
+            let lines = error_lines_of("GLR22");
+            // The seven requests of the descent, then the try: the transport's line at DEBUG and the line of the
+            // read at WARN.
+            assert_eq!(lines.len(), 9);
+            assert_eq!(lines[7..], [format!("DEBUG {other}"), format!("WARN {other}")]);
+            // The WARN lines of the node: the first refused request, the skip, and the other error of the try.
+            let skip = first_skip_line(&nodes.direct[0], "error -32005: limit exceeded").unwrap();
+            assert_eq!(warn_lines_of("GLR22"), [
+                format!("WARN {refused}"),
+                format!("WARN {skip}"),
+                format!("WARN {other}")
+            ]);
+            let skipped_again = captured_log_lines()
+                .iter()
+                .filter(|line| {
+                    line.contains("[GLR22] ") && line.contains(" refuses eth_getLogs for a single block again")
+                })
+                .count();
+            assert_eq!(skipped_again, 0, "the other error of the try is logged as a refusal");
+        }
+
+        #[test]
+        fn another_error_on_the_failover_path_has_the_lines_of_the_transport_only() {
+            let capturing = install_log_capture();
+            // Both nodes refuse 1000 blocks, then answer the requests of 500 blocks with an error that is no refusal
+            // of the range.
+            let nodes = nodes("GLR23", &[A, B]);
+            nodes.set(A, |node| node.accepts = 0);
+            nodes.set(B, |node| node.accepts = 0);
+            nodes.answer_with_error_from(2, -32000, "header not found");
+            let text = nodes.read(0, 999).expect_err("the read fails");
+            assert!(
+                text.contains("header not found"),
+                "the node's answer is not in the failure"
+            );
+            assert_eq!(nodes.sizes(), [1000, 1000, 500, 500]);
+            assert_eq!(nodes.window(), CAP);
+            assert!(nodes.window.with_next_sizes(|sizes| sizes.is_empty()));
+            if !capturing {
+                return;
+            }
+
+            let (node_a, node_b) = (
+                "http://a.example:8545 (node 1 of 2)",
+                "http://b.example:8545 (node 2 of 2)",
+            );
+            let at_warn = |node: &str, error: &str| format!("WARN {}", error_text("GLR23", node, error));
+            // One line per request, each written by the transport at WARN.
+            let lines = [
+                at_warn(node_a, "-32005: limit exceeded"),
+                at_warn(node_b, "-32005: limit exceeded"),
+                at_warn(node_a, "-32000: header not found"),
+                at_warn(node_b, "-32000: header not found"),
+            ];
+            assert_eq!(error_lines_of("GLR23"), lines);
+            assert_eq!(warn_lines_of("GLR23"), lines);
         }
 
         #[test]

@@ -521,7 +521,10 @@ shrinking would hide that.
 >    node has a next size (item 6), and for the single-block request that
 >    tries a skipped node again, that line is written at DEBUG. A node that
 >    refuses every range therefore writes two WARN lines when it is first
->    met: the transport's line and the line of its skip.
+>    met: the transport's line and the line of its skip. When one of those
+>    requests is answered with an error that is no refusal of the size, the
+>    read writes that line at WARN itself and returns the error; the node's
+>    next size and its skip stay as they are.
 > 5. *Kept as it was.* What counts as a refusal of the size (the code and
 >    the phrases of R17.8.2), the start value of `W` and its lower bound,
 >    R17.8.1, R17.8.3 and R17.8.3a are unchanged. A read of one node is

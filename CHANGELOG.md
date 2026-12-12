@@ -66,7 +66,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - The log has one warning when a node is skipped for the first time, with the coin, the node and its answer,
     and one line at the information level each time such a node serves logs again. Of the node's refused
     requests only the first is warned about; the smaller requests that follow it and the later single-block
-    tries are logged at the debug level.
+    tries are logged at the debug level. Any other error the node answers to one of those requests is still
+    warned about.
 
   Other requests to that node are not affected. Detail: PR #594; CRD ch.17 R17.8.2, status note of 2026-12-11.
 

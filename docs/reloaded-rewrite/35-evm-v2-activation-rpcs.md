@@ -1049,8 +1049,11 @@ given in R35.1.14.
 > smaller block range, and for the single-block request that tries a
 > skipped node again ([chapter 17](17-swap-v2-evm-path.md), status note of
 > 2026-12-11 after R17.8.2, item 4): the first refused request keeps the
-> warn line, and the node's skip has a warn line of its own. Every other
-> request keeps the warn line of R35.1.15. No existing sentence is changed.
+> warn line, and the node's skip has a warn line of its own. When one of
+> those requests is answered with an error that is no refusal of the block
+> range, the log read writes the warn line of R35.1.15 itself, with the
+> same text, so such an error is still warned about. Every other request
+> keeps the warn line of R35.1.15. No existing sentence is changed.
 
 > **Closed divergence (2026-10-26).** The gaps described below are closed:
 > Reloaded now follows R35.1.8 -- R35.1.12 and R35.1.14 -- R35.1.15, with the
