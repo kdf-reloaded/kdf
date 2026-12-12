@@ -1205,31 +1205,30 @@ mod search_for_swap_tx_spend_scripted {
             if capturing {
                 let warns = lines("GLW1", "WARN");
                 assert_eq!(warns.len(), 1, "{warns:?}");
-                // The WARN reports the first reduction (1000 -> 500); the later ones are debug lines.
-                assert!(warns[0].contains("now 500 blocks"), "{}", warns[0]);
+                // The WARN reports the one reduction, to the size the node answered (1000 -> 62): the refused
+                // sizes in between never were the window.
+                assert!(warns[0].contains("now 62 blocks"), "{}", warns[0]);
                 assert!(
                     warns[0].contains(&format!("(node {})", fx._node.url)),
                     "the node is named by host only: {}",
                     warns[0]
                 );
-                // INFO carries the value: once at the first query, then on every change with its cause.
+                // INFO carries the value: once at the first query, then on the change with its cause.
                 let infos = lines("GLW1", "INFO");
                 let windows: Vec<&String> = infos.iter().filter(|l| l.contains("eth_getLogs window is")).collect();
-                assert_eq!(windows.len(), 5, "{infos:?}");
+                assert_eq!(windows.len(), 2, "{infos:?}");
                 assert!(
                     windows[0].contains("window is 1000 blocks") && !windows[0].contains("was"),
                     "{}",
                     windows[0]
                 );
-                for (line, (w, was)) in
-                    windows[1..]
-                        .iter()
-                        .zip([("500", "1000"), ("250", "500"), ("125", "250"), ("62", "125")])
-                {
-                    assert!(line.contains(&format!("window is {w} blocks (was {was})")), "{line}");
-                    assert!(line.contains("block range too large"), "{line}");
-                    assert!(line.contains(&format!("(node {})", fx._node.url)), "{line}");
-                }
+                assert!(windows[1].contains("window is 62 blocks (was 1000)"), "{}", windows[1]);
+                assert!(windows[1].contains("block range too large"), "{}", windows[1]);
+                assert!(
+                    windows[1].contains(&format!("(node {})", fx._node.url)),
+                    "{}",
+                    windows[1]
+                );
             }
         }
 
@@ -5059,10 +5058,16 @@ mod scripted_node_ports {
             let (_ctx, coin) = token(&node, SwapGasFeePolicy::Legacy);
 
             let err = approve(&coin).expect_err("the node rejects twice");
-            let TransactionErr::FeeCapBelowBaseFee { rejection, tx } = &err else {
+            let TransactionErr::FeeCapBelowBaseFee {
+                rejection,
+                tx,
+                broadcast,
+            } = &err
+            else {
                 panic!("expected the typed fee-cap error, got {err:?}");
             };
             assert!(tx.is_none(), "nothing was signed");
+            assert!(broadcast.is_none(), "nothing was broadcast, so no broadcast failed");
             assert!(rejection.max_fee_per_gas.is_some() && rejection.base_fee.is_some());
             assert!(rejection.max_fee_per_gas < rejection.base_fee);
             assert!(
@@ -5155,10 +5160,22 @@ mod scripted_node_ports {
                 let (_ctx, coin) = token(&node, policy);
                 let err = block_on(coin.send_to_address(spender(), U256::one()).compat())
                     .expect_err("the node rejects the broadcast");
-                let TransactionErr::FeeCapBelowBaseFee { rejection, tx } = &err else {
+                let TransactionErr::FeeCapBelowBaseFee {
+                    rejection,
+                    tx,
+                    broadcast,
+                } = &err
+                else {
                     panic!("{policy:?}: expected the typed fee-cap error, got {err:?}");
                 };
                 assert!(tx.is_some(), "{policy:?}: the signed transaction is kept for recovery");
+                // The one asked node answered with an error of its own, so the send was refused by every asked node.
+                assert_eq!(
+                    *broadcast,
+                    Some(crate::FailedBroadcastKind::EveryNodeRefused),
+                    "{policy:?}"
+                );
+                assert_eq!(err.failed_broadcast_kind(), *broadcast, "{policy:?}");
                 assert!(
                     rejection.max_fee_per_gas.is_some() && rejection.base_fee.is_some(),
                     "{policy:?}"

@@ -8,8 +8,8 @@ use super::legacy_claim_wait::{claim_stage_deadline, classify_claim_look, send_l
                                ClaimWaitPacing, OwnClaim, CLAIM_WAIT_PACING, MAX_CLAIM_ATTEMPTS};
 use super::pubkey_banning::ban_pubkey_on_failed_swap;
 use super::recovery_record::record_run_send_failure;
-use super::resumed_payment::{ask_already_sent_resumed, failed_send_undetermined_at_cap_text,
-                             not_sent_after_bound_text, undetermined_at_cap_text, PaymentQuestion,
+use super::resumed_payment::{ask_after_failed_send, ask_already_sent_resumed, failed_send_undetermined_at_cap_text,
+                             not_sent_after_bound_text, undetermined_at_cap_text, FailedSendWait, PaymentQuestion,
                              ResumedPaymentAnswer, ResumedPaymentPacing, RESUMED_PAYMENT_PACING};
 use super::stale_tip_watch::{sleep_observing_tip, StaleTipWatch};
 use super::swap_lock::{hand_over_if_lost, run_while_lock_held, LockOutcome, SwapLock, SwapLockOps};
@@ -1743,8 +1743,13 @@ impl TakerSwap {
     /// event.
     ///
     /// An error that kept no signed transaction, and a coin without a read for such a send, end the step with the
-    /// send's error at once. Otherwise the payment is possibly sent: nothing is sent again, and the coin's read is
-    /// asked until it finds the payment, answers "not sent" twice in a row, or the refund deadline passes.
+    /// send's error at once. Otherwise the payment is possibly sent: no new payment is signed, and the coin's read
+    /// is asked until it finds the payment, answers "not sent" twice in a row, or the refund deadline passes.
+    ///
+    /// While the read answers that no node returns the kept transaction and its nonce is unused, the transaction
+    /// is broadcast again, not later than the deadline of the taker payment send; a re-broadcast that a node took
+    /// counts as the payment sent. A send that every asked node refused is not broadcast again, and that answer
+    /// of the read is "not sent" for it.
     async fn taker_payment_after_failed_send(
         &self,
         err: &coins::TransactionErr,
@@ -1773,25 +1778,53 @@ impl TakerSwap {
         let mut first_read = Some(first_read);
         let ticker = self.taker_coin.ticker();
         let cap_until = self.wait_refund_until();
-        let question = PaymentQuestion::FailedSend;
-        let answer = ask_already_sent_resumed(&self.uuid, "taker", ticker, question, pacing, cap_until, || {
-            let asked = first_read.take().or_else(&read);
-            async move {
-                match asked {
-                    Some(asked) => asked.compat().await,
-                    None => ERR!("the coin has no read for a payment whose send ended with an error"),
+        let wait = FailedSendWait {
+            kind: err.failed_broadcast_kind(),
+            // The deadline that a new send of the taker payment has.
+            rebroadcast_until: self.r().data.maker_payment_wait,
+            // The roles differ here. The maker's wait ends after a number of asks past its bound, because its
+            // payment is not needed once the taker has ended the swap. The taker's wait does not end that way: the
+            // maker payment is already on chain, and the taker payment decides whether this swap goes on. It ends
+            // with the payment found, with "not sent" twice in a row, or at the refund deadline.
+            ends_after_asks: None,
+        };
+        let answer = ask_after_failed_send(
+            &self.uuid,
+            "taker",
+            ticker,
+            pacing,
+            cap_until,
+            wait,
+            &failed_tx,
+            || {
+                let asked = first_read.take().or_else(&read);
+                async move {
+                    match asked {
+                        Some(asked) => asked.compat().await,
+                        None => ERR!("the coin has no read for a payment whose send ended with an error"),
+                    }
                 }
-            }
-        })
+            },
+            || {
+                self.taker_coin
+                    .rebroadcast_payment_after_failed_send(&failed_tx, lock, &secret_hash, &swap_contract)
+            },
+        )
         .await;
         match answer {
             ResumedPaymentAnswer::Found(tx) => Ok(*tx),
             ResumedPaymentAnswer::NotSent | ResumedPaymentAnswer::NotSentAfterBound => Err(send_error),
-            // `Failed` is not an answer to this question; were it given, the payment would not be known to be
+            // Neither is an answer to this question for the taker: `Failed` belongs to another question, and the
+            // wait above has no number of asks that ends it. Were one given, the payment would not be known to be
             // absent, so it reads as undetermined.
             ResumedPaymentAnswer::UndeterminedAtCap(e) | ResumedPaymentAnswer::Failed(e) => {
                 Err(failed_send_undetermined_at_cap_text("taker", ticker, &e))
             },
+            ResumedPaymentAnswer::NoNodeTookIt => Err(failed_send_undetermined_at_cap_text(
+                "taker",
+                ticker,
+                coins::swap_evidence::FAILED_SEND_NONCE_UNUSED,
+            )),
         }
     }
 
@@ -1844,6 +1877,10 @@ impl TakerSwap {
                     ]))
                 },
                 ResumedPaymentAnswer::Failed(e) => Err(e),
+                // Only the wait after a failed send gives this answer; were it given here, nothing is sent.
+                ResumedPaymentAnswer::NoNodeTookIt => Err(ERRL!(
+                    "the already-sent check gave an answer of the wait after a failed send"
+                )),
             }
         };
         let transaction = match already_sent {
@@ -3918,8 +3955,8 @@ mod taker_swap_tests {
     use crate::mm2::lp_swap::{dex_fee_amount, get_locked_amount_by_other_swaps, SWAP_WIRE_PUBKEY_LEN};
     use coins::eth::{addr_from_str, signed_eth_tx_from_bytes, SignedEthTx};
     use coins::utxo::UtxoTx;
-    use coins::{FoundSwapTxSpend, HtlcPaymentCheck, MarketCoinOps, MmCoin, NegotiateSwapContractAddrErr, SwapOps,
-                TestCoin};
+    use coins::{FailedBroadcastKind, FoundSwapTxSpend, HtlcPaymentCheck, MarketCoinOps, MmCoin,
+                NegotiateSwapContractAddrErr, PaymentRebroadcast, SwapOps, TestCoin};
     use common::{block_on, new_uuid};
     use crypto::privkey::key_pair_from_seed;
     use mm2_core::mm_ctx::MmCtxBuilder;
@@ -4591,8 +4628,8 @@ mod taker_swap_tests {
             "the payment-failed text does not say that the payment stayed undetermined"
         );
         assert!(
-            text.contains("nothing more was sent"),
-            "the payment-failed text does not say that nothing more was sent"
+            text.contains("no new payment was signed"),
+            "the payment-failed text does not say that no new payment was signed"
         );
         assert!(
             text.contains("recover_funds_of_swap"),
@@ -4605,6 +4642,217 @@ mod taker_swap_tests {
         assert!(
             !text.contains(READ_ERROR) && !text.contains("node-b.example"),
             "the payment-failed text carries the text of the coin's error"
+        );
+    }
+
+    // ---- The re-broadcast of the transaction a failed send kept, and the ends of the wait ----
+
+    /// One answer of the scripted read of the tests below.
+    #[derive(Clone, Copy)]
+    enum Read {
+        /// The payment.
+        Found,
+        /// "Not sent".
+        NotSent,
+        /// A plain error.
+        Fails,
+        /// The coin's marked answer that no node returns the kept transaction and its nonce is unused.
+        NonceUnused,
+    }
+
+    thread_local! {
+        /// The answers of the scripted read, in order. After the last one the read answers `KEPT_READ_THEN` for
+        /// ever.
+        static KEPT_READ_SCRIPT: std::cell::RefCell<Vec<Read>> = const { std::cell::RefCell::new(Vec::new()) };
+        static KEPT_READ_THEN: std::cell::Cell<Read> = const { std::cell::Cell::new(Read::Fails) };
+        static KEPT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// The kind the error of the scripted send names, when it names one.
+        static SEND_KIND: std::cell::Cell<Option<FailedBroadcastKind>> = const { std::cell::Cell::new(None) };
+        /// What the scripted re-broadcast answers, call by call, and "open" after the last one; `None` when the
+        /// coin has no such op.
+        static REBROADCAST_SCRIPT: std::cell::Cell<Option<&'static [PaymentRebroadcast]>> =
+            const { std::cell::Cell::new(None) };
+        /// How many times the coin was asked for a re-broadcast.
+        static REBROADCASTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// What a test of a failed taker payment send sets.
+    #[derive(Clone, Copy)]
+    struct FailedSend {
+        /// The kind the send's error names, when it names one.
+        kind: Option<FailedBroadcastKind>,
+        /// How far ahead the deadline of the taker payment send lies, in seconds; in the past when negative.
+        send_deadline_in_secs: i64,
+        /// What the read answers after its script.
+        read_then: Read,
+        /// What the re-broadcast answers (see `REBROADCAST_SCRIPT`).
+        rebroadcast: Option<&'static [PaymentRebroadcast]>,
+        /// How far ahead the refund deadline lies, in seconds.
+        cap_in_secs: u64,
+    }
+
+    /// A send whose error names that not every asked node answered, inside its send deadline, of a coin whose
+    /// re-broadcast is taken by a node at once.
+    const FAILED_SEND: FailedSend = FailedSend {
+        kind: Some(FailedBroadcastKind::NotEveryNodeAnswered),
+        send_deadline_in_secs: 1000,
+        read_then: Read::NonceUnused,
+        rebroadcast: Some(&[PaymentRebroadcast::Held]),
+        cap_in_secs: 100_000,
+    };
+
+    /// The error of the scripted send: it keeps the signed transaction, and `SEND_KIND` decides its variant.
+    fn scripted_send_error() -> coins::TransactionErr {
+        let text = SEND_ERROR.to_string();
+        match SEND_KIND.with(|c| c.get()) {
+            None => coins::TransactionErr::TxRecoverable(eth_tx_for_test().into(), text),
+            Some(kind) => coins::TransactionErr::BroadcastFailed {
+                tx: eth_tx_for_test().into(),
+                text,
+                kind,
+            },
+        }
+    }
+
+    /// A taker swap with the mocks of `case`: the already-sent search answers "not sent", the send ends with an
+    /// error that keeps the signed transaction, and the read for a failed send answers `read_script` in order.
+    fn taker_swap_with_failed_send(case: FailedSend, read_script: &[Read]) -> TakerSwap {
+        SENDS.with(|c| c.set(0));
+        KEPT_READS.with(|c| c.set(0));
+        REBROADCASTS.with(|c| c.set(0));
+        KEPT_READ_SCRIPT.with(|script| *script.borrow_mut() = read_script.to_vec());
+        KEPT_READ_THEN.with(|c| c.set(case.read_then));
+        SEND_KIND.with(|c| c.set(case.kind));
+        REBROADCAST_SCRIPT.with(|c| c.set(case.rebroadcast));
+        let swap = taker_swap_for_payment_stage();
+        let now = now_ms() / 1000;
+        swap.w().data.started_at = now;
+        swap.w().data.maker_payment_wait = now.saturating_add_signed(case.send_deadline_in_secs);
+        swap.w().data.taker_payment_lock = now + case.cap_in_secs - 3700;
+        TestCoin::htlc_key_is_random_per_swap.mock_safe(|_| MockResult::Return(false));
+        TestCoin::check_if_my_payment_sent
+            .mock_safe(|_, _, _, _, _, _, _| MockResult::Return(Box::new(futures01::future::ok(None))));
+        TestCoin::send_taker_payment.mock_safe(|_, _, _, _, _, _, _| {
+            SENDS.with(|c| c.set(c.get() + 1));
+            MockResult::Return(Box::new(futures01::future::err(scripted_send_error())))
+        });
+        TestCoin::check_if_my_payment_sent_after_failed_send.mock_safe(|_, _, _, _, _, _| {
+            let asked = KEPT_READS.with(|c| c.replace(c.get() + 1));
+            let scripted = KEPT_READ_SCRIPT.with(|script| script.borrow().get(asked).copied());
+            let answer = match scripted.unwrap_or_else(|| KEPT_READ_THEN.with(|c| c.get())) {
+                Read::Found => Ok(Some(eth_tx_for_test().into())),
+                Read::NotSent => Ok(None),
+                Read::Fails => Err(READ_ERROR.to_string()),
+                Read::NonceUnused => Err(coins::swap_evidence::undetermined(
+                    coins::swap_evidence::FAILED_SEND_NONCE_UNUSED,
+                    &[MARKED_ERROR_NODE],
+                )),
+            };
+            MockResult::Return(Some(Box::new(futures01::future::result(answer))))
+        });
+        TestCoin::rebroadcast_payment_after_failed_send.mock_safe(|_, kept, _, _, _| {
+            let call = REBROADCASTS.with(|c| c.replace(c.get() + 1));
+            let kept_is_the_failed_tx = kept.tx_hash() == coins::TransactionEnum::from(eth_tx_for_test()).tx_hash();
+            assert!(
+                kept_is_the_failed_tx,
+                "another transaction than the kept one is broadcast again"
+            );
+            let outcome = REBROADCAST_SCRIPT
+                .with(|c| c.get())
+                .map(|script| script.get(call).copied().unwrap_or(PaymentRebroadcast::Open));
+            MockResult::Return(Box::pin(futures::future::ready(outcome)))
+        });
+        swap
+    }
+
+    /// Runs the taker payment step of the swap of [`taker_swap_with_failed_send`]. Returns how many payments were
+    /// sent, how many times the read ran, how many times the coin was asked for a re-broadcast, and the result.
+    fn run_failed_taker_payment_send(
+        case: FailedSend,
+        read_script: &[Read],
+    ) -> (usize, usize, usize, (Option<TakerSwapCommand>, Vec<TakerSwapEvent>)) {
+        let swap = taker_swap_with_failed_send(case, read_script);
+        let result = block_on(swap.send_taker_payment_paced(TEST_RESUMED_PACING)).unwrap();
+        (
+            SENDS.with(|c| c.get()),
+            KEPT_READS.with(|c| c.get()),
+            REBROADCASTS.with(|c| c.get()),
+            result,
+        )
+    }
+
+    /// A re-broadcast that a node took: the stage goes on as after a successful send, with the kept transaction.
+    #[test]
+    fn taker_payment_failed_send_taken_at_a_rebroadcast_counts_as_sent() {
+        for kind in [FAILED_SEND.kind, None] {
+            let case = FailedSend { kind, ..FAILED_SEND };
+            let (sends, reads, rebroadcasts, result) = run_failed_taker_payment_send(case, &[]);
+            assert_eq!((sends, reads, rebroadcasts), (1, 1, 1));
+            assert!(matches!(result.0, Some(TakerSwapCommand::WaitForTakerPaymentSpend)));
+            let kept: coins::TransactionEnum = eth_tx_for_test().into();
+            match &result.1[..] {
+                [TakerSwapEvent::TakerPaymentSent(ident)] => {
+                    assert_eq!(ident.tx_hash, kept.tx_hash());
+                    assert_eq!(ident.tx_hex, kept.tx_hex().into());
+                },
+                _ => panic!("the step did not end with the payment-sent event alone"),
+            }
+        }
+    }
+
+    /// No other answer of the read is followed by a re-broadcast.
+    #[test]
+    fn taker_payment_failed_send_is_broadcast_again_only_for_an_unused_nonce() {
+        let script = [Read::Fails, Read::NotSent, Read::Fails, Read::Found];
+        let (sends, reads, rebroadcasts, result) = run_failed_taker_payment_send(FAILED_SEND, &script);
+        assert_eq!((sends, reads, rebroadcasts), (1, 4, 0));
+        assert_taker_payment_adopted(&result);
+    }
+
+    /// A send that every asked node refused: the answer of an unused nonce reads as "not sent", so two of them in
+    /// a row end the step with the send's error, and the transaction is not broadcast again.
+    #[test]
+    fn taker_payment_send_refused_by_every_node_ends_as_not_sent_without_a_rebroadcast() {
+        let case = FailedSend {
+            kind: Some(FailedBroadcastKind::EveryNodeRefused),
+            ..FAILED_SEND
+        };
+        let (sends, reads, rebroadcasts, result) = run_failed_taker_payment_send(case, &[]);
+        assert_eq!((sends, reads, rebroadcasts), (1, 2, 0));
+        assert_taker_payment_failed_with_the_send_error(&result);
+    }
+
+    /// The taker's wait does not end after a number of asks. Past the deadline of the taker payment send nothing is
+    /// broadcast again, and the wait goes on to the refund deadline, well above the five asks that end the wait of
+    /// a maker payment.
+    #[test]
+    fn taker_wait_after_a_failed_send_runs_to_the_refund_deadline_and_does_not_end_after_five_asks() {
+        let case = FailedSend {
+            send_deadline_in_secs: -10,
+            cap_in_secs: 2,
+            ..FAILED_SEND
+        };
+        let swap = taker_swap_with_failed_send(case, &[]);
+        let result = block_on(swap.taker_payment_after_failed_send(&scripted_send_error(), TEST_RESUMED_PACING));
+        let reads = KEPT_READS.with(|c| c.get());
+        assert!(reads > 20, "the wait did not ask well above five times");
+        assert_eq!(
+            REBROADCASTS.with(|c| c.get()),
+            0,
+            "the transaction was broadcast again past the deadline of the taker payment send"
+        );
+        let text = result.expect_err("the wait ended with a payment");
+        assert!(
+            text.contains("whether the payment reached the chain stayed undetermined until the refund deadline"),
+            "the wait did not end at the refund deadline"
+        );
+        assert!(
+            !text.contains("no node took the transaction"),
+            "the wait of a taker payment ended as the wait of a maker payment does"
+        );
+        assert!(
+            !text.contains(MARKED_ERROR_NODE),
+            "the text carries a node of the coin's error"
         );
     }
 
