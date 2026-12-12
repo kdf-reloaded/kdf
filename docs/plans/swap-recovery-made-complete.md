@@ -19,7 +19,7 @@ The parts are built in this order, each as its own PR into `dev` with its CRD te
 1. **The look after an accepted send.** After a broadcast that a node accepted, the coin asks its nodes for
    the transaction at 15, 45 and 105 seconds and sends the same signed bytes again while nodes of fewer than
    two hosts return it. The send itself and the swap step go on unchanged. CRD ch.35, status note of
-   2026-12-12 after R35.1.12. *Built in PR #NNN.*
+   2026-12-12 after R35.1.12. *Built in PR #616.*
 2. **The fee, the claims and the refunds of a legacy swap after a failed send.** The five sends that are not
    the swap's payment follow a kept transaction as the payment stages do: the same bytes are sent again within
    a bound, a transaction a node holds counts as sent, and the taker's claim that failed in a running swap is

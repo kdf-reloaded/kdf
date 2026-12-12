@@ -63,7 +63,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   than two hosts return it and it is in no block, the same signed bytes go to every node again; one INFO line says
   so, and one WARN line when that is still the case after the third time. This applies to every swap send, the
   taker fee and a token approval, on a coin whose node list names at least two hosts; TRON coins are not covered.
-  The send itself, its result and the swap step do not change, and nothing new is signed. Detail: PR #NNN; CRD
+  The send itself, its result and the swap step do not change, and nothing new is signed. Detail: PR #616; CRD
   ch.35, status note of 2026-12-12 after R35.1.12.
 
 ### Fixed
@@ -102,7 +102,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-3a built, in PR #602.
 - [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — new, planning (0.6.0): the EVM
   transaction after a send, the recovery record for the other coin families and one rule for the EVM nonce reads,
-  built in parts; part 1 built, in PR #NNN.
+  built in parts; part 1 built, in PR #616.
 
 ## [0.5.3-beta.1] — 2026-12-12
 

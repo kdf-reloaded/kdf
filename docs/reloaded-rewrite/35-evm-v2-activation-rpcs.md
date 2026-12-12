@@ -3176,7 +3176,7 @@ is decided together with this item.
   points was not checked and nothing is bound against it. They take no
   forbidden-class input, so chapter 01 R38 is not engaged and no gate pass
   is required. No cleared sentence was edited.
-- *Clean-side addition of 2026-12-12 (PR #NNN, forbidden corpus not
+- *Clean-side addition of 2026-12-12 (PR #616, forbidden corpus not
   consulted):* the status note of 2026-12-12 after R35.1.12 (the look after
   an accepted send). It records the maintainer's decision of 2026-12-12 and
   rests on this repository's code. The reference's behavior on this point
