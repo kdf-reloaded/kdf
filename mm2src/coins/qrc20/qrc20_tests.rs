@@ -1090,6 +1090,74 @@ fn test_negotiate_swap_contract_addr_has_fallback() {
     assert_eq!(Some(fallback_addr.as_bytes().to_vec().into()), result);
 }
 
+/// A token built without any server, for the tests that only read its swap contracts.
+fn offline_qrc20_coin(swap_contract: H160, fallback_swap_contract: Option<H160>) -> Qrc20Coin {
+    use crate::utxo::rpc_clients::{NativeClient, NativeClientImpl};
+    use crate::utxo::utxo_tests::utxo_coin_fields_for_test;
+
+    let client = UtxoRpcClientEnum::Native(NativeClient(Arc::new(NativeClientImpl::default())));
+    Qrc20Coin(Arc::new(Qrc20CoinFields {
+        utxo: utxo_coin_fields_for_test(client, None, false),
+        platform: "QTUM".into(),
+        contract_address: H160::from([7u8; 20]),
+        swap_contract_address: swap_contract,
+        fallback_swap_contract,
+        history_abort: HistoryAbort::new(),
+        capability_probes: CapabilityProbes::new(),
+    }))
+}
+
+/// CRD ch.51 R99 (taker side), T41 at the coin level: a maker address the token does not accept selects the
+/// token's own fallback contract; without a fallback the taker's answer is the maker side's refusal. The maker side
+/// is unchanged and still refuses the same value.
+#[test]
+fn test_negotiate_swap_contract_addr_as_taker() {
+    let primary = H160::from([8u8; 20]);
+    let fallback = H160::from([9u8; 20]);
+    let fallback_bytes: Option<BytesJson> = Some(fallback.as_bytes().to_vec().into());
+    let unknown: &[u8] = &[1; 20];
+    let short: &[u8] = &[1; 1];
+    let empty: &[u8] = &[];
+
+    // Without a fallback: every value the token does not accept still ends the taker's negotiation.
+    let coin = offline_qrc20_coin(primary, None);
+    for declared in [None, Some(unknown), Some(short), Some(empty)] {
+        let as_taker = coin
+            .negotiate_swap_contract_addr_as_taker(declared)
+            .unwrap_err()
+            .into_inner();
+        let as_maker = coin.negotiate_swap_contract_addr(declared).unwrap_err().into_inner();
+        assert_eq!(as_taker, as_maker, "declared {declared:?}");
+    }
+    assert_eq!(
+        coin.negotiate_swap_contract_addr_as_taker(Some(primary.as_bytes()))
+            .unwrap(),
+        Some(primary.as_bytes().to_vec().into())
+    );
+
+    // With a fallback: an unknown value of any length selects the own fallback; a known one is selected as is.
+    let coin = offline_qrc20_coin(primary, Some(fallback));
+    for declared in [None, Some(unknown), Some(short), Some(empty), Some(fallback.as_bytes())] {
+        assert_eq!(
+            coin.negotiate_swap_contract_addr_as_taker(declared).unwrap(),
+            fallback_bytes,
+            "declared {declared:?}"
+        );
+    }
+    assert_eq!(
+        coin.negotiate_swap_contract_addr_as_taker(Some(primary.as_bytes()))
+            .unwrap(),
+        Some(primary.as_bytes().to_vec().into())
+    );
+    // The maker never substitutes: the same unknown value is refused on its side.
+    assert_eq!(
+        coin.negotiate_swap_contract_addr(Some(unknown))
+            .unwrap_err()
+            .into_inner(),
+        NegotiateSwapContractAddrErr::UnexpectedOtherAddr(unknown.to_vec().into())
+    );
+}
+
 #[test]
 #[cfg_attr(not(feature = "live-network-tests"), ignore = "needs public servers")]
 fn test_send_contract_calls_recoverable_tx() {

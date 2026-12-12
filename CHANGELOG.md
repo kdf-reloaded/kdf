@@ -35,6 +35,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 #### Swaps
 
+- **A taker with a fallback swap contract answers a maker contract it does not know with that fallback.** For an EVM
+  or QRC20 coin of a legacy swap, when the maker names a swap contract that is neither the taker's primary nor its
+  fallback, a taker whose coin has a fallback contract now sends its fallback in its negotiation answer instead of
+  ending the swap, and the maker goes on if that address is its own primary or fallback. So a maker that has moved
+  to a new contract and keeps the old one as its fallback can trade with a taker that knows only the old one. A
+  taker without a fallback ends the swap as before; the maker side does not change. This happens before the taker
+  fee, so no funds are at stake. Detail: PR #596; CRD ch.51 R99.
+- **A UTXO swap refund that the network rejects as not yet final is tried again.** For the standard UTXO coins (KMD
+  included), BCH, SLP tokens and QTUM, a refund that a node or an Electrum server rejects as non-final no longer ends
+  the swap with its refund failed. The swap waits, checks the chain's time again and sends the refund again, until
+  one hour and 100 seconds after the payment's lock time; after that the refund fails as before and needs
+  `recover_funds_of_swap`. The shielded coin already did this. Any other rejection still ends the refund at once.
+  Detail: PR #600; CRD ch.51 R88, ch.39 R39.5.13.
 - **An EVM swap payment that the contract shows as sent is checked again when a node does not return its
   transaction.** Behind a load-balanced endpoint, one request can see the payment while the next one lands on a
   server that does not return the transaction yet. The validation used to fail the swap at that point, although the
@@ -57,6 +70,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Plans touched
 
+- [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-8 built, in PR #596.
+- [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-4 built, in PR #600.
 - [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-3a built, in PR #602.
 
 ## [0.5.2-beta.1] — 2026-12-11

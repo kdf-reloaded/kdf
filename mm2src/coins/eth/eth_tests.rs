@@ -2877,6 +2877,71 @@ fn test_negotiate_swap_contract_addr_has_fallback() {
     assert_eq!(Some(fallback.as_bytes().to_vec().into()), result);
 }
 
+/// CRD ch.51 R99 (taker side), T41 at the coin level: a maker address the coin does not accept selects the coin's
+/// own fallback contract; without a fallback the taker's answer is the maker side's refusal. The maker side is
+/// unchanged and still refuses the same value.
+#[test]
+fn test_negotiate_swap_contract_addr_as_taker() {
+    let urls = vec!["http://eth1.cipig.net:8555".to_owned()];
+    let fallback = Address::from_slice(&hex::decode("8500AFc0bc5214728082163326C2FF0C73f4a871").unwrap());
+    let fallback_bytes: Option<BytesJson> = Some(fallback.as_bytes().to_vec().into());
+    let unknown: &[u8] = &[1; 20];
+    let short: &[u8] = &[1; 1];
+    let empty: &[u8] = &[];
+
+    // Without a fallback: every value the coin does not accept still ends the taker's negotiation.
+    let (_, coin) = eth_coin_for_test(EthCoinType::Eth, urls.clone(), None);
+    for declared in [None, Some(unknown), Some(short), Some(empty)] {
+        let as_taker = coin
+            .negotiate_swap_contract_addr_as_taker(declared)
+            .unwrap_err()
+            .into_inner();
+        let as_maker = coin.negotiate_swap_contract_addr(declared).unwrap_err().into_inner();
+        assert_eq!(as_taker, as_maker, "declared {declared:?}");
+    }
+    let primary: &[u8] = coin.swap_contract_address.as_ref();
+    assert_eq!(
+        coin.negotiate_swap_contract_addr_as_taker(Some(primary)).unwrap(),
+        Some(primary.to_vec().into())
+    );
+
+    // With a fallback: an unknown value of any length selects the own fallback; a known one is selected as is.
+    let (_, coin) = eth_coin_for_test(EthCoinType::Eth, urls.clone(), Some(fallback));
+    for declared in [None, Some(unknown), Some(short), Some(empty), Some(fallback.as_bytes())] {
+        assert_eq!(
+            coin.negotiate_swap_contract_addr_as_taker(declared).unwrap(),
+            fallback_bytes,
+            "declared {declared:?}"
+        );
+    }
+    let primary: &[u8] = coin.swap_contract_address.as_ref();
+    assert_eq!(
+        coin.negotiate_swap_contract_addr_as_taker(Some(primary)).unwrap(),
+        Some(primary.to_vec().into())
+    );
+    // The maker never substitutes: the same unknown value is refused on its side.
+    assert_eq!(
+        coin.negotiate_swap_contract_addr(Some(unknown))
+            .unwrap_err()
+            .into_inner(),
+        NegotiateSwapContractAddrErr::UnexpectedOtherAddr(unknown.to_vec().into())
+    );
+
+    // A coin without a swap contract never selects its fallback.
+    let (_, coin) = eth_coin_for_test(EthCoinType::Eth, urls, Some(fallback));
+    let mut inner = Arc::try_unwrap(coin.0).unwrap_or_else(|_| panic!("a fresh coin has one owner"));
+    inner.swap_contract_address = Address::default();
+    let coin = EthCoin(Arc::new(inner));
+    for declared in [None, Some(unknown)] {
+        assert_eq!(
+            coin.negotiate_swap_contract_addr_as_taker(declared)
+                .unwrap_err()
+                .into_inner(),
+            NegotiateSwapContractAddrErr::NoSwapContract
+        );
+    }
+}
+
 #[test]
 fn polygon_check_if_my_payment_sent() {
     // Network-gated: set POLYGON_RPC_URL to run it (Alchemy or Ankr free tier is

@@ -1408,9 +1408,12 @@ impl TakerSwap {
             )]));
         }
 
+        // CRD ch.51 R99: a maker address a coin does not accept selects the taker's own fallback contract when the
+        // coin has one, and the reply below carries it for the maker to judge; without one the swap ends here,
+        // with no reply.
         let maker_coin_swap_contract_addr = match self
             .maker_coin
-            .negotiate_swap_contract_addr(maker_data.maker_coin_swap_contract())
+            .negotiate_swap_contract_addr_as_taker(maker_data.maker_coin_swap_contract())
         {
             Ok(addr) => addr,
             Err(e) => {
@@ -1422,7 +1425,7 @@ impl TakerSwap {
 
         let taker_coin_swap_contract_addr = match self
             .taker_coin
-            .negotiate_swap_contract_addr(maker_data.taker_coin_swap_contract())
+            .negotiate_swap_contract_addr_as_taker(maker_data.taker_coin_swap_contract())
         {
             Ok(addr) => addr,
             Err(e) => {
@@ -3915,7 +3918,8 @@ mod taker_swap_tests {
     use crate::mm2::lp_swap::{dex_fee_amount, get_locked_amount_by_other_swaps, SWAP_WIRE_PUBKEY_LEN};
     use coins::eth::{addr_from_str, signed_eth_tx_from_bytes, SignedEthTx};
     use coins::utxo::UtxoTx;
-    use coins::{FoundSwapTxSpend, HtlcPaymentCheck, MarketCoinOps, MmCoin, SwapOps, TestCoin};
+    use coins::{FoundSwapTxSpend, HtlcPaymentCheck, MarketCoinOps, MmCoin, NegotiateSwapContractAddrErr, SwapOps,
+                TestCoin};
     use common::{block_on, new_uuid};
     use crypto::privkey::key_pair_from_seed;
     use mm2_core::mm_ctx::MmCtxBuilder;
@@ -6086,6 +6090,223 @@ mod taker_swap_tests {
         }
     }
 
+    /// The swap contracts of the tests of CRD ch.51 R99 at the taker (T41): the old contract both sides know, the
+    /// maker's new primary, and a contract only one side knows.
+    const OLD_CONTRACT: [u8; 20] = [0x0a; 20];
+    const NEW_CONTRACT: [u8; 20] = [0x0b; 20];
+    const OTHER_CONTRACT: [u8; 20] = [0x0c; 20];
+
+    /// Both coins of the taker select their contract as an EVM coin does by the table of CRD ch.51 R99, taker side,
+    /// with `primary` as the primary contract and `fallback` as the fallback contract.
+    fn mock_taker_contract_selection(primary: [u8; 20], fallback: Option<[u8; 20]>) {
+        TestCoin::negotiate_swap_contract_addr_as_taker.mock_safe(move |_, declared| {
+            let selected = match (declared, fallback) {
+                (Some(declared), _) if declared == primary.as_slice() => Ok(Some(primary.to_vec().into())),
+                (Some(_) | None, Some(fallback)) => Ok(Some(fallback.to_vec().into())),
+                (Some(declared), None) => MmError::err(NegotiateSwapContractAddrErr::UnexpectedOtherAddr(
+                    declared.to_vec().into(),
+                )),
+                (None, None) => MmError::err(NegotiateSwapContractAddrErr::NoOtherAddrAndNoFallback),
+            };
+            MockResult::Return(selected)
+        });
+    }
+
+    /// What one run of the taker's `STAGE-NEGOTIATE` did: its answer and the swap messages it published.
+    struct NegotiationRun {
+        swap: TakerSwap,
+        answer: Result<(Option<TakerSwapCommand>, Vec<TakerSwapEvent>), String>,
+        published: Vec<SwapMsg>,
+    }
+
+    /// Runs the taker's `STAGE-NEGOTIATE` against a maker whose `Negotiation` declares the two contracts and whose
+    /// acknowledgement, when given, is `maker_ack`. The taker's coins have `primary` as their own primary contract,
+    /// which is what its `Started` data hold.
+    fn run_taker_negotiation(
+        primary: [u8; 20],
+        maker_coin_contract: [u8; 20],
+        taker_coin_contract: [u8; 20],
+        maker_ack: Option<bool>,
+    ) -> NegotiationRun {
+        use crate::mm2::lp_swap::{NegotiationDataV2, SwapsContext};
+        use mm2_p2p::atomicdex_behaviour::AdexBehaviourCmd;
+
+        let key_pair =
+            key_pair_from_seed("spice describe gravity federal blast come thank unfair canal monkey style afraid")
+                .unwrap();
+        let node_pubkey = key_pair.public_slice().to_vec();
+        let ctx = test_ctx_with_netid(key_pair);
+        let swap = taker_swap_for_negotiation(ctx.clone());
+        let started_at = now_ms() / 1000;
+        swap.apply_event(TakerSwapEvent::Started(TakerSwapData {
+            started_at,
+            lock_duration: 7800,
+            uuid: swap.uuid,
+            maker_coin_swap_contract_address: Some(primary.to_vec().into()),
+            taker_coin_swap_contract_address: Some(primary.to_vec().into()),
+            ..TakerSwapData::default()
+        }));
+
+        let (tx, mut rx) = futures::channel::mpsc::channel(64);
+        crate::mm2::lp_network::P2PContext::new(tx).store_to_mm_arc(&ctx);
+        let swap_ctx = SwapsContext::from_ctx(&ctx).unwrap();
+        swap_ctx.init_msg_store(swap.uuid, swap.maker);
+        {
+            let mut stores = swap_ctx.swap_msgs.lock().unwrap();
+            let store = stores.get_mut(&swap.uuid).unwrap();
+            store.negotiation = Some(NegotiationDataMsg::V2(NegotiationDataV2 {
+                started_at,
+                payment_locktime: started_at + 7800 * 2,
+                secret_hash: vec![0x11; 20],
+                persistent_pubkey: node_pubkey,
+                maker_coin_swap_contract: maker_coin_contract.to_vec(),
+                taker_coin_swap_contract: taker_coin_contract.to_vec(),
+            }));
+            store.negotiated = maker_ack;
+        }
+
+        let answer = block_on(swap.negotiate());
+
+        let mut published = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            let msg = match cmd {
+                AdexBehaviourCmd::PublishMsg { msg, .. } | AdexBehaviourCmd::PublishMsgFrom { msg, .. } => msg,
+                _ => continue,
+            };
+            let (swap_msg, _, _) = mm2_p2p::decode_signed::<SwapMsg>(&msg).unwrap();
+            published.push(swap_msg);
+        }
+        NegotiationRun {
+            swap,
+            answer,
+            published,
+        }
+    }
+
+    /// The two contracts of the taker's `NegotiationReply`, each time the reply was published; it must be published.
+    fn replied_contracts(published: &[SwapMsg]) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let replies: Vec<_> = published
+            .iter()
+            .filter_map(|msg| match msg {
+                SwapMsg::NegotiationReply(reply) => Some((
+                    reply.maker_coin_swap_contract().unwrap().to_vec(),
+                    reply.taker_coin_swap_contract().unwrap().to_vec(),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !replies.is_empty(),
+            "the taker must send its reply, published {published:?}"
+        );
+        replies
+    }
+
+    /// The maker coin's and the taker coin's contracts a maker with a new primary declares, the unknown one first
+    /// for the maker coin, then for the taker coin; the other coin declares the old contract.
+    fn declared_with_one_new_contract() -> [([u8; 20], [u8; 20]); 2] {
+        [(NEW_CONTRACT, OLD_CONTRACT), (OLD_CONTRACT, NEW_CONTRACT)]
+    }
+
+    /// CRD ch.51 R99 (taker with a fallback configured), T41: a maker that moved to a new primary contract and keeps
+    /// the old one as its fallback, against a taker whose primary and fallback are the old contract. The taker
+    /// answers the new contract with its fallback instead of ending the swap, and the swap negotiates on the old
+    /// contract, for the maker coin and for the taker coin.
+    #[test]
+    fn taker_answers_an_unknown_maker_contract_with_its_fallback_and_negotiates_on_it() {
+        mock_taker_contract_selection(OLD_CONTRACT, Some(OLD_CONTRACT));
+        for (maker_coin_contract, taker_coin_contract) in declared_with_one_new_contract() {
+            let run = run_taker_negotiation(OLD_CONTRACT, maker_coin_contract, taker_coin_contract, Some(true));
+
+            for replied in replied_contracts(&run.published) {
+                assert_eq!(replied, (OLD_CONTRACT.to_vec(), OLD_CONTRACT.to_vec()));
+            }
+            let (next, events) = run.answer.unwrap();
+            assert!(matches!(next, Some(TakerSwapCommand::SendTakerFee)), "{next:?}");
+            match events.as_slice() {
+                [TakerSwapEvent::Negotiated(data)] => {
+                    assert_eq!(data.maker_coin_swap_contract_addr, Some(OLD_CONTRACT.to_vec().into()));
+                    assert_eq!(data.taker_coin_swap_contract_addr, Some(OLD_CONTRACT.to_vec().into()));
+                },
+                other => panic!("the swap must negotiate, got {other:?}"),
+            }
+        }
+    }
+
+    /// CRD ch.51 R98 "Status", R99: the fallback the taker substituted is the address its `Negotiated` data show and
+    /// the one stored for every later step, in place of its own primary of the `Started` data.
+    #[test]
+    fn the_substituted_fallback_is_the_stored_contract_from_negotiated_on() {
+        mock_taker_contract_selection(OTHER_CONTRACT, Some(OLD_CONTRACT));
+        for (maker_coin_contract, taker_coin_contract) in declared_with_one_new_contract() {
+            let run = run_taker_negotiation(OTHER_CONTRACT, maker_coin_contract, taker_coin_contract, Some(true));
+
+            for replied in replied_contracts(&run.published) {
+                assert_eq!(replied, (OLD_CONTRACT.to_vec(), OLD_CONTRACT.to_vec()));
+            }
+            let (_, events) = run.answer.unwrap();
+            let [event @ TakerSwapEvent::Negotiated(_)] = events.as_slice() else {
+                panic!("the swap must negotiate, got {events:?}")
+            };
+            run.swap.apply_event(event.clone());
+            let state = run.swap.r();
+            let data = &state.data;
+            assert_eq!(
+                data.maker_coin_swap_contract_address,
+                Some(OLD_CONTRACT.to_vec().into())
+            );
+            assert_eq!(
+                data.taker_coin_swap_contract_address,
+                Some(OLD_CONTRACT.to_vec().into())
+            );
+        }
+    }
+
+    /// CRD ch.51 R99 (taker without a fallback), T41: a maker contract the taker does not accept ends the swap at once
+    /// with `NegotiateFailed`, and the taker sends no reply, for the maker coin and for the taker coin.
+    #[test]
+    fn taker_without_a_fallback_ends_on_an_unknown_maker_contract_without_a_reply() {
+        mock_taker_contract_selection(OLD_CONTRACT, None);
+        for (maker_coin_contract, taker_coin_contract) in declared_with_one_new_contract() {
+            let run = run_taker_negotiation(OLD_CONTRACT, maker_coin_contract, taker_coin_contract, None);
+
+            assert!(run.published.is_empty(), "no reply, got {:?}", run.published);
+            let (next, events) = run.answer.unwrap();
+            assert!(matches!(next, Some(TakerSwapCommand::Finish)), "{next:?}");
+            assert!(
+                matches!(events.as_slice(), [TakerSwapEvent::NegotiateFailed(_)]),
+                "{events:?}"
+            );
+        }
+    }
+
+    /// CRD ch.51 R99, R26 check 7, T41: a taker fallback the maker does not know. The taker sends its fallback, the
+    /// maker refuses, and the taker ends with `NegotiateFailed`, for the maker coin and for the taker coin.
+    #[test]
+    fn taker_ends_when_the_maker_refuses_its_fallback() {
+        mock_taker_contract_selection(OLD_CONTRACT, Some(OTHER_CONTRACT));
+        for (maker_coin_contract, taker_coin_contract) in declared_with_one_new_contract() {
+            let run = run_taker_negotiation(OLD_CONTRACT, maker_coin_contract, taker_coin_contract, Some(false));
+
+            let expected = if maker_coin_contract == NEW_CONTRACT {
+                (OTHER_CONTRACT.to_vec(), OLD_CONTRACT.to_vec())
+            } else {
+                (OLD_CONTRACT.to_vec(), OTHER_CONTRACT.to_vec())
+            };
+            for replied in replied_contracts(&run.published) {
+                assert_eq!(replied, expected);
+            }
+            let (next, events) = run.answer.unwrap();
+            assert!(matches!(next, Some(TakerSwapCommand::Finish)), "{next:?}");
+            match events.as_slice() {
+                [TakerSwapEvent::NegotiateFailed(error)] => {
+                    assert!(format!("{error:?}").contains("negotiated = false"), "{error:?}")
+                },
+                other => panic!("the swap must end, got {other:?}"),
+            }
+        }
+    }
+
     /// A stored record of the other role under the swap's uuid is refused when an event is saved, and the text of
     /// the refusal is the place, the two roles and the uuid, nothing else of the record (CRD ch.51 §51.6I (status
     /// note of 2026-12-07)). The stored record is not changed.
@@ -6339,7 +6560,8 @@ mod taker_swap_tests {
     fn a_coin_without_a_retriable_rejection_ends_the_swap_on_a_non_final_rejection() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static SENDS: AtomicUsize = AtomicUsize::new(0);
-        // The coin keeps the default of the trait, which retries nothing, as every transparent coin does.
+        // The coin keeps the default of the trait, which retries nothing, as every coin outside the shielded coin
+        // and the UTXO family does.
         let (taker_swap, mut published) = taker_swap_ready_to_refund(100);
         mock_refund_rejected_then_accepted(usize::MAX, NON_FINAL_TEXT, &SENDS);
 
@@ -6348,6 +6570,68 @@ mod taker_swap_tests {
         assert!(is_refund_failed(&events), "{events:?}");
         assert_eq!(SENDS.load(Ordering::SeqCst), 1);
         assert_eq!(published_count(&mut published), 0);
+    }
+
+    /// A non-final rejection as an Electrum server relays it for a UTXO-family coin (CRD ch.51 R88 item 3).
+    const UTXO_NON_FINAL_TEXT: &str = "JsonRpcError { request: \"blockchain.transaction.broadcast\", error: \
+         Response(\"electrum1.example:50002\", Object({\"code\": Number(1), \"message\": String(\"the \
+         transaction was rejected by network rules.\\n\\nnon-final (code 64)\\n[0100]\")})) }";
+
+    /// What a UTXO-family coin does with a rejection text: the shared classification of the coins crate.
+    fn mock_utxo_family_rejection_recognition() {
+        TestCoin::retriable_refund_rejection
+            .mock_safe(|_, text| MockResult::Return(coins::utxo::utxo_common::non_final_rejection(text)));
+    }
+
+    #[test]
+    fn a_utxo_family_non_final_rejection_is_retried_and_the_next_success_refunds() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SENDS: AtomicUsize = AtomicUsize::new(0);
+        static GATES: AtomicUsize = AtomicUsize::new(0);
+        let (taker_swap, mut published) = taker_swap_ready_to_refund(100);
+        mock_utxo_family_rejection_recognition();
+        mock_gate_open_counting(&GATES);
+        mock_refund_rejected_then_accepted(1, UTXO_NON_FINAL_TEXT, &SENDS);
+
+        let (next, events) = block_on(taker_swap.refund_taker_payment_paced(fast_pacing())).unwrap();
+
+        assert!(matches!(next, Some(TakerSwapCommand::Finish)));
+        assert!(
+            matches!(events.as_slice(), [TakerSwapEvent::TakerPaymentRefunded(_)]),
+            "{events:?}"
+        );
+        assert_eq!(
+            SENDS.load(Ordering::SeqCst),
+            2,
+            "one rejection and the refund that went through"
+        );
+        assert_eq!(
+            published_count(&mut published),
+            1,
+            "only the refund that went through is published"
+        );
+        assert_eq!(GATES.load(Ordering::SeqCst), 2, "the retry goes back through the gate");
+    }
+
+    #[test]
+    fn a_utxo_family_non_final_rejection_still_given_at_the_refund_deadline_is_terminal() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SENDS: AtomicUsize = AtomicUsize::new(0);
+        // The lock time passed 3699 s ago: the deadline (lock time + 3700 s) comes within a second, so the
+        // rejection is retried until then and the one given at the deadline ends the chain.
+        let (taker_swap, mut published) = taker_swap_ready_to_refund(3_699);
+        mock_utxo_family_rejection_recognition();
+        mock_refund_rejected_then_accepted(usize::MAX, UTXO_NON_FINAL_TEXT, &SENDS);
+
+        let (_, events) = block_on(taker_swap.refund_taker_payment_paced(fast_pacing())).unwrap();
+
+        assert!(is_refund_failed(&events), "{events:?}");
+        assert!(
+            SENDS.load(Ordering::SeqCst) >= 2,
+            "retried before the deadline: {} attempts",
+            SENDS.load(Ordering::SeqCst)
+        );
+        assert_eq!(published_count(&mut published), 0, "no rejected refund is published");
     }
 
     const MAKER_SECRET: [u8; 32] = [7; 32];
