@@ -110,6 +110,16 @@ const SPKI_NEEDS_SSL: &str = "spki_sha256 needs protocol SSL";
 #[cfg(target_arch = "wasm32")]
 const SPKI_IN_BROWSER: &str = "spki_sha256 is not supported in a browser";
 
+/// The reason an `SSL` server given by an IP address is refused (CRD ch.38 R38.6.4m item 2; status note of
+/// 2026-12-12 after R38.6.4k-R, item (a)).
+#[cfg(not(target_arch = "wasm32"))]
+const SSL_NEEDS_HOST_NAME: &str = "an SSL server must be given by its host name, not by an IP address";
+
+/// The reason an `SSL` server whose host is neither an IP literal nor a valid DNS name is refused (CRD ch.38
+/// R38.6.4d item 3). The host is not echoed.
+#[cfg(not(target_arch = "wasm32"))]
+const NOT_A_DNS_NAME: &str = "the host is not a valid DNS name";
+
 /// Reads the value of `spki_sha256`: a string, or an array of 1 to 4 strings, each 64 hexadecimal digits in either case
 /// with colons between byte pairs accepted and ignored (CRD ch.38 R38.6.4n items 1 and 5).
 #[cfg(not(target_arch = "wasm32"))]
@@ -159,8 +169,9 @@ impl ServerSpec {
 }
 
 /// Attempts to process the request (parse url, etc) and build up what is needed to connect the server.
-/// An error means that retrying cannot cure it (CRD ch.38 R38.6.4d item 3). No error text echoes the configured
-/// address (CRD ch.38 R38.6.9a).
+/// An error means that retrying cannot cure it (CRD ch.38 R38.6.4d item 3). The error is a plain sentence: no
+/// source position, and no text echoes the configured address or the value of a setting (CRD ch.38 R38.6.9a;
+/// status note of 2026-12-12 after R38.6.4k-R, item (a)).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn server_spec(req: &ElectrumRpcRequest) -> Result<ServerSpec, String> {
     let (host, port) = parse_host_port(&req.url)?;
@@ -178,11 +189,19 @@ pub(crate) fn server_spec(req: &ElectrumRpcRequest) -> Result<ServerSpec, String
                 Some(value) => parse_spki_pins(value)?,
                 None => Vec::new(),
             };
-            let uri: Uri = try_s!(req.url.parse());
-            let host = uri.host().ok_or(ERRL!("Couldn't retrieve a host from the address"))?;
+            // IP literals are rejected, as they always were (CRD ch.38 R38.6.4m item 2). `host` comes from
+            // `parse_host_port`, so an IPv6 literal has lost its brackets.
+            if host.parse::<std::net::IpAddr>().is_ok() {
+                return Err(SSL_NEEDS_HOST_NAME.to_owned());
+            }
+            // The address is `host:port` with a valid port (checked above), so a failure to read it lies in the host.
+            let uri: Uri = req.url.parse().map_err(|_| NOT_A_DNS_NAME.to_owned())?;
+            let host = uri
+                .host()
+                .ok_or_else(|| "Couldn't retrieve a host from the address".to_owned())?;
 
-            // check the dns name (IP literals are rejected here, as they always were)
-            try_s!(DnsName::try_from(host));
+            // check the dns name
+            DnsName::try_from(host).map_err(|_| NOT_A_DNS_NAME.to_owned())?;
 
             ElectrumConfig::SSL {
                 dns_name: host.into(),
@@ -193,7 +212,10 @@ pub(crate) fn server_spec(req: &ElectrumRpcRequest) -> Result<ServerSpec, String
         // Not a missing feature: 'ws'/'wss' are the browser/WASM transport, the same
         // way 'TCP'/'SSL' are rejected by the WASM client below.
         ElectrumProtocol::WS | ElectrumProtocol::WSS => {
-            return ERR!("'ws' and 'wss' are browser-only Electrum protocols and cannot be used by a native node. Use 'TCP' or 'SSL'")
+            return Err(
+                "'ws' and 'wss' are browser-only Electrum protocols and cannot be used by a native node. Use 'TCP' or 'SSL'"
+                    .to_owned(),
+            )
         },
     };
 
@@ -207,29 +229,31 @@ pub(crate) fn server_spec(req: &ElectrumRpcRequest) -> Result<ServerSpec, String
 }
 
 /// Attempts to process the request (parse url, etc) and build up what is needed to connect the server.
-/// An error means that retrying cannot cure it (CRD ch.38 R38.6.4d item 3). No error text echoes the configured
-/// address (CRD ch.38 R38.6.9a).
+/// An error means that retrying cannot cure it (CRD ch.38 R38.6.4d item 3). The error is a plain sentence: no
+/// source position, and no text echoes the configured address or the value of a setting (CRD ch.38 R38.6.9a;
+/// status note of 2026-12-12 after R38.6.4k-R, item (a)).
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn server_spec(req: &ElectrumRpcRequest) -> Result<ServerSpec, String> {
     // The browser does the TLS of `WSS` and cannot be told to pin (CRD ch.38 R38.6.4n item 6).
     if req.spki_sha256.is_some() {
         return Err(SPKI_IN_BROWSER.to_owned());
     }
-    let uri: Uri = try_s!(req.url.parse());
+    let uri: Uri = req.url.parse().map_err(|_| "the address cannot be parsed".to_owned())?;
 
     if uri.scheme().is_some() {
-        return ERR!(
-            "There has not to be a scheme in the url. \
+        return Err("There has not to be a scheme in the url. \
             'ws://' scheme is used by default. \
             Consider using 'protocol: \"WSS\"' in the electrum request to switch to the 'wss://' scheme."
-        );
+            .to_owned());
     }
 
     let (config, ws_url) = match req.protocol {
         ElectrumProtocol::WS => (ElectrumConfig::WS, format!("ws://{}", req.url)),
         ElectrumProtocol::WSS => (ElectrumConfig::WSS, format!("wss://{}", req.url)),
         ElectrumProtocol::TCP | ElectrumProtocol::SSL => {
-            return ERR!("'TCP' and 'SSL' are not supported in a browser. Please use 'WS' or 'WSS' protocols");
+            return Err(
+                "'TCP' and 'SSL' are not supported in a browser. Please use 'WS' or 'WSS' protocols".to_owned(),
+            );
         },
     };
 
@@ -3383,6 +3407,108 @@ mod tls_tests {
         assert!(DnsName::try_from("localhost").is_ok());
         assert!(DnsName::try_from("127.0.0.1").is_err());
         assert!(DnsName::try_from("").is_err());
+    }
+
+    // ---- CRD ch.38 T38.6.4.15: the reasons of a removal before any connection ----
+
+    /// Whether `text` carries a source position of the form `file:line]`.
+    fn has_source_position(text: &str) -> bool {
+        text.match_indices(']').any(|(end, _)| {
+            let before = &text[..end];
+            let digits = before.len() - before.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+            digits > 0 && before[..before.len() - digits].ends_with(':')
+        })
+    }
+
+    /// T38.6.4.15 (a): an `SSL` server whose host is an IP literal, IPv4 or IPv6, is refused with the plain reason; a
+    /// host that is neither an IP literal nor a DNS name has a plain reason of its own. A `TCP` server may still be
+    /// given by an IP address.
+    #[test]
+    fn t38_6_4_15_a_an_ssl_server_given_by_an_ip_address_gets_the_plain_reason() {
+        for url in ["127.0.0.1:50002", "[::1]:50002", "[2001:db8::1]:50002"] {
+            assert_eq!(
+                server_spec(&request_of(url.to_owned(), ElectrumProtocol::SSL))
+                    .err()
+                    .as_deref(),
+                Some("an SSL server must be given by its host name, not by an IP address"),
+                "{url}"
+            );
+            assert!(
+                server_spec(&request_of(url.to_owned(), ElectrumProtocol::TCP)).is_ok(),
+                "{url}"
+            );
+        }
+        for url in ["a..b.example:50002", "-bad.example:50002", "127.1:50002", "[abc]:50002"] {
+            assert_eq!(
+                server_spec(&request_of(url.to_owned(), ElectrumProtocol::SSL))
+                    .err()
+                    .as_deref(),
+                Some("the host is not a valid DNS name"),
+                "{url}"
+            );
+        }
+        assert!(server_spec(&request_of(
+            "electrum.example.org:50002".to_owned(),
+            ElectrumProtocol::SSL
+        ))
+        .is_ok());
+    }
+
+    /// T38.6.4.15 (e), native build: no reason of a removal before any connection carries a source position, the
+    /// configured address or the value of a setting.
+    #[test]
+    fn t38_6_4_15_e_no_removal_reason_carries_a_source_position() {
+        let marker = "marker-value";
+        let with_pin = |url: &str, protocol| ElectrumRpcRequest {
+            spki_sha256: Some(json::json!(marker)),
+            ..request_of(url.to_owned(), protocol)
+        };
+        let valid_pin = |url: &str, protocol| ElectrumRpcRequest {
+            spki_sha256: Some(json::json!("ab".repeat(32))),
+            ..request_of(url.to_owned(), protocol)
+        };
+        let cases = [
+            (
+                request_of("marker-host".to_owned(), ElectrumProtocol::TCP),
+                "marker-host",
+            ),
+            (
+                request_of("user:marker@h.example:1".to_owned(), ElectrumProtocol::TCP),
+                "marker",
+            ),
+            (
+                request_of("marker.example:1/path".to_owned(), ElectrumProtocol::TCP),
+                "marker",
+            ),
+            (request_of("[]:50002".to_owned(), ElectrumProtocol::TCP), "[]"),
+            (with_pin("marker.example:50002", ElectrumProtocol::SSL), marker),
+            (valid_pin("marker.example:50001", ElectrumProtocol::TCP), "marker"),
+            (
+                request_of("127.0.0.9:50002".to_owned(), ElectrumProtocol::SSL),
+                "127.0.0.9",
+            ),
+            (request_of("[::9]:50002".to_owned(), ElectrumProtocol::SSL), "::9"),
+            (
+                request_of("marker..example:50002".to_owned(), ElectrumProtocol::SSL),
+                "marker",
+            ),
+            (
+                request_of("marker.example:50003".to_owned(), ElectrumProtocol::WS),
+                "marker",
+            ),
+            (
+                request_of("marker.example:50004".to_owned(), ElectrumProtocol::WSS),
+                "marker",
+            ),
+        ];
+        for (request, configured) in cases {
+            let reason = server_spec(&request)
+                .err()
+                .unwrap_or_else(|| panic!("{} is refused", request.url));
+            assert!(!has_source_position(&reason), "{reason}");
+            assert!(!reason.contains(configured), "{reason}");
+            assert!(!reason.contains(marker), "{reason}");
+        }
     }
 
     // ---- CRD ch.45 T45.19: the server names go through the node's resolver ----
