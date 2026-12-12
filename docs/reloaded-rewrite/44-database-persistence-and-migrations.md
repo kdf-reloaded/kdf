@@ -832,6 +832,169 @@ T44.9A.5 *Ledger stays at 15.* After RELOADED has run on a state-15 database,
 including a run that uses the lock and the saved-swap changes of this
 section, the highest ledger value is still `15` (R44.9.5).
 
+## 44.9B The `.migration` File in the Database Directory
+
+> **Status note (2026-12-12).** This section was added by the KDF Spec Reader
+> for the housekeeping question on the database-directory marker file.
+> It adds rules and tests only; no sentence of
+> §§44.1-44.9A or §44.10 is changed by it.
+
+Besides the `migration` ledger table inside `MM2.db` (§44.2), the native node
+keeps a small file named `.migration` directly in the node database directory
+of R44.1.1, next to `MM2.db`. This section records what the reference does with
+that file and what follows for RELOADED when both share one data directory.
+"The reference rows" means the rows `v2.6.0-beta` and `v3.0.0-beta` of
+[Chapter 02](02-baseline-state.md) §2.15A. Every reference fact in R44.9B.1
+through R44.9B.5 was read at both rows, at the baseline anchor and at the rows
+`dev (as of 2026-03-27)`, `staging (as of 2026-03-27)` and
+`main (as of 2026-10-07)`, and is the same at all of them. The file name, its
+length and its byte format are on-disk interoperability surface (R36) and are
+normative; nothing else about the reference is.
+
+### 44.9B.1 Reference behavior
+
+R44.9B.1 *Format.* The content of the file is one unsigned 64-bit integer in
+little-endian byte order, exactly 8 bytes, with nothing before or after it.
+The file exists only in native builds; browser builds have no such file
+(R44.1.3).
+
+R44.9B.2 *When it is handled.* The reference handles the file once per start,
+in the same start-up stage that opens the SQLite databases and runs the
+`MM2.db` migrations of this chapter, immediately after those migrations have
+finished. A start that does not reach that stage does not touch the file.
+
+R44.9B.3 *Reading.* The reference reads the whole file and decides as follows.
+
+| What the reference finds | Value it takes |
+| --- | --- |
+| A readable file of exactly 8 bytes | The little-endian value of those bytes, whatever it is, including `0` and values far above `1`. |
+| A readable file of any other length: empty, shorter or longer than 8 bytes, or a text form such as the digit `1` with or without a line break | `0`. |
+| No file, or a path that cannot be read for any reason (missing permission, a directory at that name) | `0`. |
+
+There is no check of the value against anything, no warning and no error at
+this point.
+
+R44.9B.4 *Acting and writing back.* If the value taken is `0`, the reference
+runs its value-`1` step and then takes `1`. The value-`1` step does nothing: it
+changes no file and no database. If the value taken is `1` or more, nothing is
+run and the value is kept as it is; a value higher than `1` is not compared
+with anything, not lowered and not reported. In every case the reference then
+writes the value back as 8 little-endian bytes, replacing the whole content of
+the file in place (no temporary file and rename, no forced flush). The write
+happens at every start, even when the value is unchanged. Consequences:
+
+1. A file of the wrong length, an all-zero file, and a missing or unreadable
+   file are each replaced by the value `1`, silently.
+2. A value higher than `1` is written back unchanged, and start-up continues
+   exactly as for `1`.
+3. If the write fails (for example a read-only file, a read-only directory, or
+   a directory at that name), start-up fails with a database-migration error.
+   At that point the `MM2.db` migrations of R44.9B.2 have already been applied.
+4. A start interrupted during the write can leave the file empty or short;
+   the next start treats it as `0` under R44.9B.3 and writes `1`.
+
+R44.9B.5 *Values ever written.* Every release of the historical record that
+carries the file writes exactly one value, `1`, and none defines a step for
+any higher value. This covers all 178 of the 255 release tags that carry the
+file, from the earliest ones (October 2019, before the baseline anchor; the
+earliest tabled row among them is `v1.1.0`) through the baseline anchor and
+every tabled release row up to `v3.0.0-beta`; the other 77 tags belong to the
+older lineage and have no such file. The highest value any release has written
+is therefore `1`. Before the baseline anchor the value-`1` step once converted
+saved orders; at the baseline anchor and at every later state it does nothing.
+Two unmerged development branches are the only exceptions, and neither is part
+of any release:
+
+- one unmerged development branch from before the baseline anchor, in no
+  release, adds a second step and writes the value `2`;
+- one later unmerged development branch, in no release, removes the handling of the
+  file altogether: it neither reads nor writes it and leaves an existing file
+  as it is.
+
+For builds published without source after `v3.0.0-beta` the value written is
+**not established** (as in R44.9A.1).
+
+R44.9B.6 *Not a migration mechanism.* At every state named in R44.9B.5 the file
+gates nothing: its only step is the empty value-`1` step, and no other part of
+the reference reads the file. All schema and data migration of the native
+database is driven by the `migration` ledger table of §44.2, which is
+independent of the file; the value in the file says nothing about the ledger
+state, and the reference never compares the two. The file has not been
+replaced by another file-based mechanism; at the reference rows it survives
+only as a start-up formality that must be writable. The reference's optional
+alternative database layout, which is off in its default build, adds no
+file-based migration marker of its own.
+
+### 44.9B.2 Consequences for RELOADED
+
+R44.9B.7 *Refusing a value above `1`.* No release of the reference ever writes
+a value other than `1`, and the reference writes back any value of `1` or more
+unchanged (R44.9B.4). A refusal by RELOADED to start on a value above the
+highest one it knows is therefore a RELOADED-only behavior with no reference
+counterpart, and it does not lock out a data directory that only reference
+releases and RELOADED have used: such a directory holds `1`. It would lock out
+a directory last used by the unmerged branch of R44.9B.5 that writes `2`, and
+possibly by a source-less build after `v3.0.0-beta`. The reference gives no
+protection in the other direction: if RELOADED ever wrote a value above `1`,
+the reference would keep it and run on (R44.9B.4 item 2).
+
+R44.9B.8 *Wrong length.* The reference replaces a file of the wrong length with
+`1` without a message (R44.9B.4 item 1). Such a file is never produced by any
+release; a RELOADED refusal on it would therefore not conflict with a shared
+reference directory, and treating it as `0` (as the reference does) is also
+compatible.
+
+R44.9B.9 *Writability.* Because the reference fails start-up when it cannot
+write the file (R44.9B.4 item 3), RELOADED shall leave the file writable for
+the owner of the data directory and shall not replace it with a directory or
+another file type.
+
+> **Reloaded status (informative, 2026-12-12).** At the `dev` branch of this
+> repository as of 2026-12-11, RELOADED handles the file exactly as R44.9B.1
+> through R44.9B.4 describe: it knows the value `1`, runs on and writes back a
+> higher value unchanged, and replaces a file of the wrong length with `1`, in
+> the same start-up stage, after the `MM2.db` migrations. Its refusal of an
+> `MM2.db` ledger above state `15` (the status update under R44.9A.5) is
+> separate from this file.
+
+> **Reloaded status update (2026-12-12, Reloaded-original; informative).**
+> With PR #609 RELOADED adopts the refusal of R44.9B.7 (decided on
+> 2026-12-12): a `.migration` file of exactly 8 bytes whose value is above
+> `1`, the highest value RELOADED knows, stops start-up with an error that
+> names the file and both values. The file is read before the `MM2.db`
+> migrations of this chapter run, so a refused start runs no migration
+> statement and leaves the file byte-for-byte unchanged; an accepted start
+> writes the file after those migrations, as before. The refusal of R44.9B.8
+> is not adopted (decided on the same day): a file of the wrong length, an
+> all-zero file and a missing file count as `0` and are replaced with the
+> value `1`, as the reference does (R44.9B.4 item 1); a file that cannot be
+> read counts as `0` too, and start-up fails if the file cannot then be
+> written (R44.9B.4 item 3). In T44.9B.2 RELOADED therefore takes the first
+> alternative, and in T44.9B.4 the second.
+
+### 44.9B.3 Tests
+
+T44.9B.1 *Fresh directory.* After a first native start on an empty data
+directory, `.migration` exists in the node database directory and its content
+is exactly the 8 bytes of the value `1` in little-endian order.
+
+T44.9B.2 *Wrong length.* With a `.migration` file of 0, 1, 7 and 9 bytes, and
+with one holding the text `1` followed by a line break, a start that accepts
+such files leaves the file at the 8-byte value `1` (or, if RELOADED adopts a
+refusal under R44.9B.8, refuses without changing the file).
+
+T44.9B.3 *Value `1` kept.* With the 8-byte value `1`, a start leaves the file
+byte-for-byte unchanged and runs no step.
+
+T44.9B.4 *Above `1`.* With the 8-byte value `2`, the start either continues and
+leaves the value at `2` (reference behavior) or refuses with an error naming
+both values and leaves the file unchanged (if RELOADED adopts R44.9B.7's
+refusal); in neither case is the value lowered.
+
+T44.9B.5 *Unwritable file.* With a read-only `.migration` file holding the
+8-byte value `1`, start-up fails with a clean error and no panic
+([Chapter 45](45-startup-configuration-and-environment-tolerance.md) R45.7.1).
+
 ## 44.10 Acceptance Criteria
 
 - A fresh native `MM2.db` initializes at state `1`, runs migrations through
@@ -937,3 +1100,21 @@ section, the highest ledger value is still `15` (R44.9.5).
   §44.9A.5 on the directory of the recovery records. It is Reloaded-original,
   rests only on this repository's own write code and the cleared text of
   §44.9A, and changes no sentence of the chapter.
+- *Addition of 2026-12-12 (KDF Spec Reader):* §44.9B
+  (R44.9B.1 through R44.9B.9, T44.9B.1 through T44.9B.5 and its status notes).
+  For §44.9B the forbidden corpus was consulted under the two-team procedure of
+  chapter 01 §1.4A, at the rows `v2.6.0-beta` and `v3.0.0-beta` of chapter 02
+  §2.15A, the baseline anchor, and the rows `dev (as of 2026-03-27)`,
+  `staging (as of 2026-03-27)` and `main (as of 2026-10-07)`, identical at all
+  of them for every fact stated; the handling of the file was compared across
+  every release tag, and two unmerged development branches, one from before
+  the baseline anchor and one later, were read only for the handling of
+  this file. RELOADED's own handling was read at this repository's `dev` branch
+  as of 2026-12-11.
+- *Dirty Gate clearance of §44.9B (clean-side record, 2026-12-12):* PASS on
+  2026-12-12. The section and the bullet above stand here as cleared, without
+  the draft's "gate pending" remarks.
+- *Clean-side addition of 2026-12-12 (PR #609):* the Reloaded status update
+  under R44.9B.9. It is Reloaded-original, rests only on this repository's own
+  start-up code and the cleared text of §44.9B, and changes no sentence of the
+  chapter.

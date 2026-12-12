@@ -30,6 +30,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - *Without `force_disable`:* disable every token first and the platform last. A platform that is already
     passive is removed only by the forced call.
   - Detail: PR #571; CRD ch.43 §43.1E and §43.1F (R43.1E.5, R43.1F.2, R43.1F.4).
+- **A database directory last used by a newer version is refused at start-up.** The node keeps a small marker
+  file, `.migration`, in its database directory, next to `MM2.db`. When that file holds a value above the highest
+  one this build knows (1), start-up now stops with an error that names the file and both values, instead of running
+  on a directory a newer version has changed. The check comes before the database migrations, so a refused start
+  changes nothing. No KDF Reloaded release writes a value above 1, and neither does any GLEEC KDF release published
+  with source, so this matters only for a directory that a later version or an unreleased development build has
+  used. A marker file that is missing, empty or of the wrong length is replaced with the value 1, as before.
+  - *What to do:* start the version that last used the directory.
+  - Detail: PR #609; CRD ch.44 §44.9B (R44.9B.7).
 
 ### Tests
 
