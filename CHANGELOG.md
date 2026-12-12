@@ -31,6 +31,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     passive is removed only by the forced call.
   - Detail: PR #571; CRD ch.43 §43.1E and §43.1F (R43.1E.5, R43.1F.2, R43.1F.4).
 
+### Changed
+
+#### Swaps
+
+- **An EVM swap payment that the contract shows as sent is checked again when a node does not return its
+  transaction.** Behind a load-balanced endpoint, one request can see the payment while the next one lands on a
+  server that does not return the transaction yet. The validation used to fail the swap at that point, although the
+  payment was good. It now treats the read as undetermined, and the swap reads again until the step's deadline. A
+  transaction that is returned but does not match the swap is still refused at once. This applies to ETH and ERC20
+  tokens. Detail: PR #N; CRD ch.51 R28, R100.
+
+### Plans touched
+
+- [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-3a built, in PR #N.
+
 ## [0.5.2-beta.1] — 2026-12-11
 
 ### Breaking changes and upgrade notes
