@@ -6372,7 +6372,8 @@ mod maker_swap_tests {
     fn a_coin_without_a_retriable_rejection_ends_the_swap_on_a_non_final_rejection() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static SENDS: AtomicUsize = AtomicUsize::new(0);
-        // The coin keeps the default of the trait, which retries nothing, as every transparent coin does.
+        // The coin keeps the default of the trait, which retries nothing, as every coin outside the shielded coin
+        // and the UTXO family does.
         let (maker_swap, mut published) = maker_swap_ready_to_refund(100);
         mock_refund_rejected_then_accepted(usize::MAX, NON_FINAL_TEXT, &SENDS);
 
@@ -6381,6 +6382,68 @@ mod maker_swap_tests {
         assert!(is_refund_failed(&events), "{events:?}");
         assert_eq!(SENDS.load(Ordering::SeqCst), 1);
         assert_eq!(published_count(&mut published), 0);
+    }
+
+    /// A non-final rejection as an Electrum server relays it for a UTXO-family coin (CRD ch.51 R88 item 3).
+    const UTXO_NON_FINAL_TEXT: &str = "JsonRpcError { request: \"blockchain.transaction.broadcast\", error: \
+         Response(\"electrum1.example:50002\", Object({\"code\": Number(1), \"message\": String(\"the \
+         transaction was rejected by network rules.\\n\\nnon-final (code 64)\\n[0100]\")})) }";
+
+    /// What a UTXO-family coin does with a rejection text: the shared classification of the coins crate.
+    fn mock_utxo_family_rejection_recognition() {
+        TestCoin::retriable_refund_rejection
+            .mock_safe(|_, text| MockResult::Return(coins::utxo::utxo_common::non_final_rejection(text)));
+    }
+
+    #[test]
+    fn a_utxo_family_non_final_rejection_is_retried_and_the_next_success_refunds() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SENDS: AtomicUsize = AtomicUsize::new(0);
+        static GATES: AtomicUsize = AtomicUsize::new(0);
+        let (maker_swap, mut published) = maker_swap_ready_to_refund(100);
+        mock_utxo_family_rejection_recognition();
+        mock_gate_open_counting(&GATES);
+        mock_refund_rejected_then_accepted(1, UTXO_NON_FINAL_TEXT, &SENDS);
+
+        let (next, events) = block_on(maker_swap.refund_maker_payment_retrying(0.01)).unwrap();
+
+        assert!(matches!(next, Some(MakerSwapCommand::Finish)));
+        assert!(
+            matches!(events.as_slice(), [MakerSwapEvent::MakerPaymentRefunded(_)]),
+            "{events:?}"
+        );
+        assert_eq!(
+            SENDS.load(Ordering::SeqCst),
+            2,
+            "one rejection and the refund that went through"
+        );
+        assert_eq!(
+            published_count(&mut published),
+            1,
+            "only the refund that went through is published"
+        );
+        assert_eq!(GATES.load(Ordering::SeqCst), 2, "the retry goes back through the gate");
+    }
+
+    #[test]
+    fn a_utxo_family_non_final_rejection_still_given_at_the_refund_deadline_is_terminal() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SENDS: AtomicUsize = AtomicUsize::new(0);
+        // The lock time passed 3699 s ago: the deadline (lock time + 3700 s) comes within a second, so the
+        // rejection is retried until then and the one given at the deadline ends the chain.
+        let (maker_swap, mut published) = maker_swap_ready_to_refund(3_699);
+        mock_utxo_family_rejection_recognition();
+        mock_refund_rejected_then_accepted(usize::MAX, UTXO_NON_FINAL_TEXT, &SENDS);
+
+        let (_, events) = block_on(maker_swap.refund_maker_payment_retrying(0.01)).unwrap();
+
+        assert!(is_refund_failed(&events), "{events:?}");
+        assert!(
+            SENDS.load(Ordering::SeqCst) >= 2,
+            "retried before the deadline: {} attempts",
+            SENDS.load(Ordering::SeqCst)
+        );
+        assert_eq!(published_count(&mut published), 0, "no rejected refund is published");
     }
 
     /// T39.5.f: `recover_funds_of_swap` before the gate opens reports "too early", names the chain time it

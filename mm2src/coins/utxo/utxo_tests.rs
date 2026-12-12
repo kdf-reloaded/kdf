@@ -289,6 +289,45 @@ fn test_utxo_families_do_not_opt_in_to_watchers() {
     assert!(!crate::utxo::bch::bch_coin_without_network_for_test().is_supported_by_watchers());
 }
 
+/// CRD ch.39 R39.5.13 applied to the UTXO family of ch.51 R88 item 3: a standard UTXO coin (KMD among them),
+/// BCH and the QTUM base coin retry a refund the node rejected as non-final and keep every other rejection
+/// terminal; an SLP token keeps the default of the trait.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn test_utxo_families_retry_a_non_final_refund_rejection() {
+    use crate::utxo::slp::SlpToken;
+
+    const NON_FINAL: &str = "the transaction was rejected by network rules.\n\nnon-final (code 64)\n[0100]";
+    const MISSING_INPUTS: &str =
+        "the transaction was rejected by network rules.\n\nbad-txns-inputs-missingorspent\n[0100]";
+
+    let fields = || utxo_coin_fields_for_test(UtxoRpcClientEnum::Native(native_client_for_test()), None, false);
+    let utxo = utxo_coin_from_fields(fields());
+    let kmd = software_coin_for_test("KMD");
+    let qtum = QtumCoin::from(UtxoArc::new(fields()));
+    let bch = crate::utxo::bch::bch_coin_without_network_for_test();
+    let answers: [(&str, &dyn SwapOps); 4] = [("UTXO", &utxo), ("KMD", &kmd), ("QTUM", &qtum), ("BCH", &bch)];
+    for (family, coin) in answers {
+        let quoted = coin
+            .retriable_refund_rejection(NON_FINAL)
+            .unwrap_or_else(|| panic!("{family} retries a non-final rejection"));
+        assert!(quoted.contains("non-final (code 64)"), "{family}: {quoted}");
+        assert_eq!(
+            coin.retriable_refund_rejection(MISSING_INPUTS),
+            None,
+            "{family} keeps another rejection terminal"
+        );
+    }
+
+    let token_id = H256::from("bb309e48930671582bea508f9a1d9b491e49b69be3d6f372dc08da2ac6e90eb7");
+    let slp = SlpToken::new(4, "FUSD".into(), token_id, bch.clone(), 0);
+    assert_eq!(
+        slp.retriable_refund_rejection(NON_FINAL),
+        None,
+        "an SLP token keeps the default"
+    );
+}
+
 /// T60.1: exact minimum trading volume values, ticker-independent (R38.6.6e, R38.6.6f).
 #[cfg(not(target_arch = "wasm32"))]
 #[test]

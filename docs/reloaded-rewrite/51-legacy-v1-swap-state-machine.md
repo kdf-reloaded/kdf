@@ -1649,6 +1649,19 @@ refunded now" has one general rule and a few family rules.
 > refund call is sent, for example the tip block's timestamp against the lock
 > time, instead of relying on the local clock.
 
+> **Status note (2026-12-12, as built).** The families of item 3 (the
+> standard UTXO coins, KMD included, BCH and the QTUM base coin) now answer a
+> refund that the node rejects as not yet final as retriable, as the shielded
+> coin does (chapter 39 R39.5.13): the refund stages of R18 and R31 wait, go
+> back to the gate and send again, until the lock time plus 3700 seconds; at
+> that bound the refund fails as before. A rejection is recognized by the text
+> "non-final" in the node's or the Electrum server's error, in any case, by
+> one helper that both families use. Every other rejection stays terminal, and
+> the other families keep the default, which never retries. Tests: the
+> classifier on coin-daemon and Electrum texts and on other rejections, the
+> answer of each family, and a maker and a taker refund stage that is rejected
+> as non-final and then accepted, or still rejected at the bound.
+
 **R89.** *QRC20: candidates by token history and event presence, the match
 by call data.* The search and the wait work on the token's `Transfer`
 history (chapter 38 R38.6.4Q.8 for the Electrum methods).
