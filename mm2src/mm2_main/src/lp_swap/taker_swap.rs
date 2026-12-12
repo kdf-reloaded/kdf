@@ -91,6 +91,16 @@ enum RefundChainLook {
 /// poll interval).
 const SPEND_SEARCH_RESTART_SECS: f64 = 10.;
 
+/// The level of the line that says the search for the spend of the taker payment starts again: `info` the first
+/// time in a run of the stage, `debug` at every later restart of the same run. `restarted` is the run's own flag.
+fn spend_search_restart_log_level(restarted: &mut bool) -> Level {
+    if std::mem::replace(restarted, true) {
+        Level::Debug
+    } else {
+        Level::Info
+    }
+}
+
 const REFUND_PACING: RefundPacing = RefundPacing {
     non_final_retry_secs: NON_FINAL_REFUND_RETRY_SECS,
     max_wait_step_secs: 300.,
@@ -2041,7 +2051,8 @@ impl TakerSwap {
     /// beside R30's search for the maker's spend of that payment (0.6.0 parity item A-1c, option 2). A spend found
     /// ends the wait at once. The end of the wait, a failed one included, leaves the search running alone until
     /// the taker payment locktime, so a failed wait no longer leads into the refund chain. A search that ends with
-    /// an error before the locktime while the wait still runs starts again after `restart_secs`.
+    /// an error before the locktime starts again after `restart_secs`, whether the wait still runs or has ended;
+    /// at or after the locktime R30's exit applies.
     async fn wait_for_taker_payment_spend_paced(
         &self,
         restart_secs: f64,
@@ -2099,41 +2110,56 @@ impl TakerSwap {
                 .compat(),
         );
         let mut spend_search = new_search();
+        let mut restarted = false;
         let found = loop {
-            let Some(wait) = confirm_wait.take() else {
-                break spend_search.await;
+            // The search's end, and the confirmation wait when it still runs.
+            let (search_end, running_wait) = match confirm_wait.take() {
+                Some(wait) => match futures::future::select(wait, spend_search).await {
+                    futures::future::Either::Left((wait_end, running_search)) => {
+                        note_wait_end(wait_end);
+                        spend_search = running_search;
+                        continue;
+                    },
+                    futures::future::Either::Right((search_end, running_wait)) => (search_end, Some(running_wait)),
+                },
+                None => (spend_search.await, None),
             };
-            match futures::future::select(wait, spend_search).await {
-                futures::future::Either::Left((wait_end, running_search)) => {
-                    note_wait_end(wait_end);
-                    spend_search = running_search;
-                },
-                futures::future::Either::Right((Ok(tx), _cut_wait)) => break Ok(tx),
-                futures::future::Either::Right((Err(e), running_wait)) => {
-                    if now_ms() / 1000 >= taker_payment_lock {
-                        break Err(e);
-                    }
-                    debug!(
-                        "Swap {}: {} taker payment spend search: {}",
-                        self.uuid,
-                        ticker,
-                        e.get_plain_text_format()
-                    );
-                    log!({
-                        "Swap {}: the search for the spend of the {} taker payment ended before the lock time; it starts again in {} s",
-                        self.uuid, ticker, restart_secs
-                    });
-                    let pause = Box::pin(Timer::sleep(restart_secs));
-                    confirm_wait = match futures::future::select(running_wait, pause).await {
-                        futures::future::Either::Left((wait_end, _)) => {
-                            note_wait_end(wait_end);
-                            None
-                        },
-                        futures::future::Either::Right((_, running_wait)) => Some(running_wait),
-                    };
-                    spend_search = new_search();
-                },
+            let e = match search_end {
+                Ok(tx) => break Ok(tx),
+                Err(e) => e,
+            };
+            // R30: the search goes on until the taker payment locktime, whether the wait still runs or not.
+            if now_ms() / 1000 >= taker_payment_lock {
+                break Err(e);
             }
+            debug!(
+                "Swap {}: {} taker payment spend search: {}",
+                self.uuid,
+                ticker,
+                e.get_plain_text_format()
+            );
+            common::log::log_crate::log!(
+                spend_search_restart_log_level(&mut restarted),
+                "Swap {}: the search for the spend of the {} taker payment ended before the lock time; it starts again in {} s",
+                self.uuid,
+                ticker,
+                restart_secs
+            );
+            let pause = Box::pin(Timer::sleep(restart_secs));
+            confirm_wait = match running_wait {
+                Some(wait) => match futures::future::select(wait, pause).await {
+                    futures::future::Either::Left((wait_end, _)) => {
+                        note_wait_end(wait_end);
+                        None
+                    },
+                    futures::future::Either::Right((_, running_wait)) => Some(running_wait),
+                },
+                None => {
+                    pause.await;
+                    None
+                },
+            };
+            spend_search = new_search();
         };
         let tx = match found {
             Ok(t) => t,
@@ -8806,6 +8832,114 @@ mod taker_swap_tests {
 
             assert_goes_on_to_spend_the_maker_payment(next, &events, &taker_swap);
             assert_eq!(SEARCHES.load(Ordering::SeqCst), 2);
+        }
+
+        fn ended_confirmation_wait(confirmed: bool) -> ConfirmFut {
+            if confirmed {
+                Box::new(futures01::future::ok(()))
+            } else {
+                failed_confirmation_wait()
+            }
+        }
+
+        /// A search that ends with an error after `delay_secs`, as one that could not read the chain.
+        fn search_failed_after(delay_secs: f64) -> coins::TransactionFut {
+            Box::new(
+                async move {
+                    Timer::sleep(delay_secs).await;
+                    Err(coins::TransactionErr::Plain("the server did not answer".to_owned()))
+                }
+                .boxed()
+                .compat(),
+            )
+        }
+
+        /// Once the confirmation wait has ended, with or without the confirmations, a search that ends with an
+        /// error before the lock time starts again, and the claim the next search finds is taken.
+        #[test]
+        fn after_the_wait_ends_a_search_that_fails_before_the_lock_time_starts_again() {
+            static SEARCHES: AtomicUsize = AtomicUsize::new(0);
+            for confirmed in [true, false] {
+                SEARCHES.store(0, Ordering::SeqCst);
+                let (taker_swap, _published) = taker_swap_awaiting_the_spend(3600);
+                TestCoin::wait_for_confirmations
+                    .mock_safe(move |_, _, _, _, _, _| MockResult::Return(ended_confirmation_wait(confirmed)));
+                TestCoin::wait_for_tx_spend.mock_safe(|_, _, _, _, _| {
+                    let answer = if SEARCHES.fetch_add(1, Ordering::SeqCst) == 0 {
+                        // Ends after the wait has ended.
+                        search_failed_after(0.05)
+                    } else {
+                        spend_found_after(0.)
+                    };
+                    MockResult::Return(answer)
+                });
+                TestCoin::send_taker_spends_maker_payment.mock_safe(|_, _, _, _, _, _, _| {
+                    MockResult::Return(Box::new(futures01::future::ok(eth_tx_for_test().into())))
+                });
+
+                let (next, events) = block_on(taker_swap.wait_for_taker_payment_spend_paced(0.01)).unwrap();
+
+                assert!(!has_wait_confirm_failed(&events), "{confirmed}: {events:?}");
+                assert_goes_on_to_spend_the_maker_payment(next, &events, &taker_swap);
+                assert_eq!(SEARCHES.load(Ordering::SeqCst), 2, "{confirmed}");
+                let (next, events) = block_on(taker_swap.spend_maker_payment()).unwrap();
+                assert!(
+                    matches!(next, Some(TakerSwapCommand::ConfirmMakerPaymentSpend)),
+                    "{confirmed}: {next:?}"
+                );
+                assert!(
+                    matches!(events.as_slice(), [TakerSwapEvent::MakerPaymentSpent(_)]),
+                    "{confirmed}: {events:?}"
+                );
+            }
+        }
+
+        /// Once the confirmation wait has ended, a search that keeps ending with an error is started again until
+        /// the lock time, and then R30's exit leads into the refund chain.
+        #[test]
+        fn after_the_wait_ends_a_search_that_keeps_failing_takes_r30s_exit_at_the_lock_time() {
+            static SEARCHES: AtomicUsize = AtomicUsize::new(0);
+            for confirmed in [true, false] {
+                SEARCHES.store(0, Ordering::SeqCst);
+                let (taker_swap, _published) = taker_swap_awaiting_the_spend(1);
+                TestCoin::wait_for_confirmations
+                    .mock_safe(move |_, _, _, _, _, _| MockResult::Return(ended_confirmation_wait(confirmed)));
+                TestCoin::wait_for_tx_spend.mock_safe(|_, _, _, _, _| {
+                    SEARCHES.fetch_add(1, Ordering::SeqCst);
+                    MockResult::Return(search_failed_after(0.05))
+                });
+
+                let (next, events) = block_on(taker_swap.wait_for_taker_payment_spend_paced(0.01)).unwrap();
+
+                assert!(
+                    matches!(next, Some(TakerSwapCommand::RefundTakerPayment)),
+                    "{confirmed}: {next:?}"
+                );
+                let wait_until = taker_swap.r().data.taker_payment_lock + 3700;
+                assert!(
+                    matches!(events.as_slice(), [
+                        TakerSwapEvent::TakerPaymentWaitForSpendFailed(_),
+                        TakerSwapEvent::TakerPaymentWaitRefundStarted { wait_until: w },
+                    ] if *w == wait_until),
+                    "{confirmed}: {events:?}"
+                );
+                assert!(now_ms() / 1000 >= taker_swap.r().data.taker_payment_lock, "{confirmed}");
+                assert!(
+                    SEARCHES.load(Ordering::SeqCst) >= 2,
+                    "{confirmed}: the search was started again"
+                );
+            }
+        }
+
+        /// The restart line of a run of the stage is written at the information level once, then at the debug
+        /// level.
+        #[test]
+        fn the_first_restart_is_logged_at_info_and_later_ones_at_debug() {
+            let mut restarted = false;
+            let levels: Vec<Level> = (0..3).map(|_| spend_search_restart_log_level(&mut restarted)).collect();
+            assert_eq!(levels, [Level::Info, Level::Debug, Level::Debug]);
+            // A new run of the stage starts with its own flag.
+            assert_eq!(spend_search_restart_log_level(&mut false), Level::Info);
         }
 
         /// The confirmation wait succeeds and the claim comes later: the swap goes on as before.

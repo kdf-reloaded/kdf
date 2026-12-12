@@ -688,22 +688,23 @@ carrying both the spending transaction and the recovered secret.
 
 > **Status note (2026-12-12, as built; maintainer decision of 2026-12-12).**
 > Reloaded deviation from R30, which supersedes the note of 2026-12-09 above.
-> Reloaded's taker keeps its wait for its own taker payment's confirmations,
-> but it now runs R30's search for the spend of the taker payment alongside
-> that wait, from the start of this stage. A spend found while the wait runs
-> ends the wait: the secret is extracted as R30 states, `TakerPaymentSpent` is
-> emitted and the swap goes on to `STAGE-SPEND-MAKER-PAYMENT`. A wait that
-> ends, with or without the confirmations, changes nothing else: a failed wait
-> is written to the log, emits no event and does not enter the refund chain,
-> and the search goes on until the taker payment locktime, where R30's timeout
-> applies (`TakerPaymentWaitForSpendFailed`, `TakerPaymentWaitRefundStarted`,
-> the refund chain with R31a's look). A search that fails before the locktime
-> while the wait still runs is started again after ten seconds. The taker no
-> longer emits `TakerPaymentWaitConfirmFailed`. A record stored before this
-> change that holds it still resumes into the refund chain by R32, so R31a's
-> entry from that event remains for such records only. The broadcasts of this
-> stage are unchanged. Tests: a failed wait with a found claim ends the swap
-> successful with no failure event; a claim found during the wait cuts it
+> Reloaded's taker keeps its wait for its own taker payment's confirmations, but
+> it now runs R30's search for the spend of the taker payment alongside that
+> wait, from the start of this stage. A spend found while the wait runs ends the
+> wait: the secret is extracted as R30 states, `TakerPaymentSpent` is emitted
+> and the swap goes on to `STAGE-SPEND-MAKER-PAYMENT`. A wait that ends, with or
+> without the confirmations, changes nothing else: a failed wait is written to
+> the log, emits no event and does not enter the refund chain, and the search
+> goes on until the taker payment locktime, where R30's timeout applies
+> (`TakerPaymentWaitForSpendFailed`, `TakerPaymentWaitRefundStarted`, the refund
+> chain with R31a's look). A search that fails before the locktime is started
+> again after ten seconds, whether the wait still runs or has ended; the first
+> restart of a stage is logged at info level, later ones at debug level. The
+> taker no longer emits `TakerPaymentWaitConfirmFailed`. A record stored before
+> this change that holds it still resumes into the refund chain by R32, so
+> R31a's entry from that event remains for such records only. The broadcasts of
+> this stage are unchanged. Tests: a failed wait with a found claim ends the
+> swap successful with no failure event; a claim found during the wait cuts it
 > short; a failed wait without a claim ends at R30's timeout; a confirmed
 > payment and a later claim go on as before; a stored
 > `TakerPaymentWaitConfirmFailed` still resumes in the refund chain.
