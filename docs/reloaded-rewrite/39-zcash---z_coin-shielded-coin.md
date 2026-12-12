@@ -599,6 +599,11 @@ same gate and report a "too early" error naming the earliest permitted instant.
 > without a read. The Native path (refused at activation in this release) reads its node's headers
 > through the same `get_current_mtp`; WASM, which cannot build a shielded swap, is unchanged.
 
+> **Status note (2026-12-12, as built).** The non-final classification moved to
+> one helper that the UTXO family uses as well (chapter 51, the status note of
+> 2026-12-12 under R88); the shielded coin's rule, its answer and the refund
+> deadline are unchanged.
+
 > **Divergence (informative).** Against the reference behavior of R39.5.12, three things
 > change: the refund of a shielded leg is broadcast once median time past, not only the wall
 > clock, has passed the locktime; a refund rejected as non-final is retried instead of ending
