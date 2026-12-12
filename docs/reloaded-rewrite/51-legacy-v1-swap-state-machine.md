@@ -2044,9 +2044,12 @@ the peer declared for that coin:
 > accepted value, a missing member (row 5), and a coin without a swap
 > contract, which never selects its fallback. The selected address is the one
 > stored at `Negotiated` and used by every later step (R98 *Status*). The
-> maker side is unchanged. This supersedes the note of 2026-12-09 above for
-> the taker. Tests: T41's three cases at the taker, for the maker coin and the
-> taker coin, and the table at the coin level for both families.
+> maker side is unchanged. A TRON coin, an EVM variant, follows the same
+> rule once its swaps are switched on; while they are off, a TRON coin is
+> wallet-only and no swap with it starts. This supersedes the note of
+> 2026-12-09 above for the taker. Tests: T41's three cases at the taker, for
+> the maker coin and the taker coin, and the table at the coin level for both
+> families.
 
 *Not established (R93–R99).*
 
