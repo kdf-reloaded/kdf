@@ -907,11 +907,12 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
 - **A database directory whose `.migration` file holds a value above 1 is refused at start-up.** Both keep a
   marker file named `.migration` in the node's database directory: 8 bytes, one number. Every release with
   published source writes the value 1. When the file holds a higher value, KDF Reloaded stops at start-up with an
-  error that names the file and both values, before any database migration runs. GLEEC KDF writes the higher value
-  back unchanged and starts. Both replace a file that is missing, all zero or of the wrong length with the value 1.
-  The refusal is compatible with GLEEC KDF: a directory that only released versions of either have used holds 1. No
-  switch exists; row in [`docs/GLEEC_COMPATIBILITY.md`](docs/GLEEC_COMPATIBILITY.md). CRD ch.44 §44.9B (R44.9B.1
-  to R44.9B.9).
+  error that names the file and both values, before any database migration runs. The GLEEC KDF releases with
+  published source write the higher value back unchanged and start. Both replace a file that is missing, all zero
+  or of the wrong length with the value 1. The refusal is compatible with those releases: a directory that only
+  they and KDF Reloaded releases have used holds 1. What the GLEEC KDF builds published without source write is
+  not established; a directory last used by one of them is the possible exception. No switch exists; row in
+  [`docs/GLEEC_COMPATIBILITY.md`](docs/GLEEC_COMPATIBILITY.md). CRD ch.44 §44.9B (R44.9B.1 to R44.9B.9).
 - **The swap's secret is checked against its hash on every coin family.** A taker, and a watcher acting for one,
   uses a value read from the transaction that claimed the taker payment as the swap's secret only when it matches
   the swap's secret hash (RIPEMD-160 of SHA-256 for a 20-byte hash, SHA-256 for a 32-byte one); otherwise the read

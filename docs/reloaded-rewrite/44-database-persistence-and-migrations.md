@@ -1111,9 +1111,21 @@ T44.9B.5 *Unwritable file.* With a read-only `.migration` file holding the
   the baseline anchor and one later, were read only for the handling of
   this file. RELOADED's own handling was read at this repository's `dev` branch
   as of 2026-12-11.
-- *Dirty Gate clearance of §44.9B (clean-side record, 2026-12-12):* PASS on
-  2026-12-12. The section and the bullet above stand here as cleared, without
-  the draft's "gate pending" remarks.
+- *Dirty Gate clearance of §44.9B (chapter 01 T1, R40; clean-side record of
+  the gate's sanitized attestation):* PASS, 2026-12-12, on the second pass,
+  measure 0.03 on the discretionary-expression basis (the marker file's name,
+  its 8-byte little-endian format and the read and write-back outcomes are
+  on-disk interoperability surface). *Extent:* the native start-up handling of
+  the database-directory marker file and its place in the start-up sequence,
+  read at the row `dev (as of 2026-03-27)` and compared mechanically at the
+  rows `staging (as of 2026-03-27)`, `v2.6.0-beta`, `v3.0.0-beta`,
+  `main (as of 2026-10-07)` and the baseline anchor; one source file at six
+  tabled states. *Not covered:* the two unmerged development branch states the
+  section mentions without names, and the count of release tags. *Method:*
+  line-by-line reading plus a hash comparison of the relevant region across
+  the tabled rows; the repository's clean-room gate tool was not applicable
+  because the addition embeds no code blocks. The section and the bullet above
+  stand here as cleared, without the draft's "gate pending" remarks.
 - *Clean-side addition of 2026-12-12 (PR #609):* the Reloaded status update
   under R44.9B.9. It is Reloaded-original, rests only on this repository's own
   start-up code and the cleared text of §44.9B, and changes no sentence of the
