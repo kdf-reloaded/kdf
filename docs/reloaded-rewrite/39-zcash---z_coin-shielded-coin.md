@@ -8070,8 +8070,8 @@ wallet database that cannot be read.
    record cannot be read. This narrows the sentence of R39.11.26 on a record that cannot be read: the
    servers are asked only when no kept transaction counts. The judgment still takes the tip read, and
    that read needs the endpoints admitted, which reads the consensus branch binding from the wallet
-   database. With a wallet database file that cannot be opened at all and no admission still in force,
-   the tip cannot be read and R39.11.26 applies as before.
+   database. With a wallet database whose consensus branch binding cannot be read and no admission still
+   in force, the tip cannot be read and R39.11.26 applies as before.
 3. **When it is removed.** At the end of each scan pass, a kept transaction is removed once the height
    the wallet database has scanned has passed its expiry height, mined or not. One with no expiry height
    is removed once the wallet database shows it mined. The scanned height is never above the tip, so no
@@ -8086,7 +8086,9 @@ divergence rebuild, and after a new coin instance is opened over the same files;
 stops answering once the tip has passed its expiry height; it is removed once the scan has passed that
 height, and one with no expiry height once it is mined; with a wallet database whose record cannot be
 read, a kept transaction that counts answers "sent", and one past its expiry height leaves the question to
-the servers. The first of these fails without the kept record.
+the servers; with no admission in force and a consensus branch binding that cannot be read, a kept
+transaction is not judged and the question is not answered "sent". The first of these fails without the
+kept record.
 
 R39.11.27 **A fresh swap skips the already-sent question for a shielded coin's own
 payment.** *(binding; Reloaded-original, maintainer Decision AK of 2026-10-28;

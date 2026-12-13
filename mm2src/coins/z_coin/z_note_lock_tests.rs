@@ -1942,6 +1942,47 @@ mod own_send_record {
         );
     }
 
+    /// R39.11.26a item 2: judging a kept own send takes the tip read, the tip read needs the endpoints
+    /// admitted, and the admission reads the consensus branch binding from the wallet database. With that
+    /// binding unreadable and no admission in force, the tip cannot be read, so even a kept send that pays
+    /// the HTLC script within its expiry does not answer "sent": R39.11.26 applies as before, and the
+    /// question goes on to the server path, which here fails on the same unreadable database and returns
+    /// the undetermined error.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn without_an_admission_in_force_an_unreadable_branch_binding_leaves_the_kept_own_send_unjudged() {
+        let Some(fixture) = LightCoinFixture::new() else { return };
+        let funding = fund_htlc(&fixture).await;
+        let restarted = fixture.reopen();
+        assert!(
+            methods(&restarted).is_empty(),
+            "a restart makes no request of its own, so no admission is in force"
+        );
+        assert_eq!(
+            restarted
+                .history()
+                .kept_own_sends_containing_in_any_store(&htlc_script_of(&funding))
+                .unwrap()
+                .len(),
+            1,
+            "the send is kept"
+        );
+        std::fs::write(restarted.history().wallet_db_path(), b"this is not a database").unwrap();
+
+        let answer = restarted
+            .coin
+            .check_if_my_payment_sent(TIME_LOCK, &key(MY_KEY), &key(OTHER_KEY), &SECRET_HASH, 0, &None)
+            .compat()
+            .await;
+
+        assert!(
+            !matches!(answer, Ok(Some(_))),
+            "the kept send did not answer \"sent\": {:?}",
+            answer.as_ref().map(Option::is_some)
+        );
+        let error = answer.expect_err("an unjudged kept send never answers, either way");
+        assert!(error.contains("the HTLC could not be searched for"), "{error}");
+    }
+
     /// The own-send record still answers before any Electrum server is asked, even where every
     /// lightwalletd endpoint keeps no address index and a server that would answer "not sent" is listed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
