@@ -63,3 +63,49 @@ async fn test_electrum_display_balances() {
         electrum_client_for_test(&["doc.electrum1.cipig.net:30020", "doc.electrum2.cipig.net:30020"]).await;
     utxo_common_tests::test_electrum_display_balances(&rpc_client).await;
 }
+
+/// CRD ch.38 T38.6.4.15 (e), browser build: no reason of a removal before any connection carries a source position or
+/// the configured address.
+#[wasm_bindgen_test]
+fn t38_6_4_15_e_no_removal_reason_carries_a_source_position_in_a_browser() {
+    use super::rpc_clients::electrum_rpc_client::server_spec;
+    let entry = |url: &str, protocol: ElectrumProtocol, pin: Option<serde_json::Value>| ElectrumRpcRequest {
+        url: url.to_owned(),
+        protocol,
+        disable_cert_verification: false,
+        spki_sha256: pin,
+        timeout_sec: None,
+    };
+    let cases = [
+        (
+            entry(
+                "marker.example:443",
+                ElectrumProtocol::WSS,
+                Some(serde_json::json!("ab")),
+            ),
+            "spki_sha256 is not supported in a browser",
+        ),
+        (
+            entry("marker example:443", ElectrumProtocol::WSS, None),
+            "the address cannot be parsed",
+        ),
+        (
+            entry("wss://marker.example:443", ElectrumProtocol::WSS, None),
+            "There has not to be a scheme in the url. 'ws://' scheme is used by default. Consider using 'protocol: \
+             \"WSS\"' in the electrum request to switch to the 'wss://' scheme.",
+        ),
+        (
+            entry("marker.example:50002", ElectrumProtocol::SSL, None),
+            "'TCP' and 'SSL' are not supported in a browser. Please use 'WS' or 'WSS' protocols",
+        ),
+        (
+            entry("/marker", ElectrumProtocol::WS, None),
+            "the address has no usable host",
+        ),
+    ];
+    for (request, expected) in cases {
+        let reason = server_spec(&request).err().expect("the server is refused");
+        assert_eq!(reason, expected);
+        assert!(!reason.contains("marker"), "{}", reason);
+    }
+}

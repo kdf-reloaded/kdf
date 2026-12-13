@@ -1205,31 +1205,30 @@ mod search_for_swap_tx_spend_scripted {
             if capturing {
                 let warns = lines("GLW1", "WARN");
                 assert_eq!(warns.len(), 1, "{warns:?}");
-                // The WARN reports the first reduction (1000 -> 500); the later ones are debug lines.
-                assert!(warns[0].contains("now 500 blocks"), "{}", warns[0]);
+                // The WARN reports the one reduction, to the size the node answered (1000 -> 62): the refused
+                // sizes in between never were the window.
+                assert!(warns[0].contains("now 62 blocks"), "{}", warns[0]);
                 assert!(
                     warns[0].contains(&format!("(node {})", fx._node.url)),
                     "the node is named by host only: {}",
                     warns[0]
                 );
-                // INFO carries the value: once at the first query, then on every change with its cause.
+                // INFO carries the value: once at the first query, then on the change with its cause.
                 let infos = lines("GLW1", "INFO");
                 let windows: Vec<&String> = infos.iter().filter(|l| l.contains("eth_getLogs window is")).collect();
-                assert_eq!(windows.len(), 5, "{infos:?}");
+                assert_eq!(windows.len(), 2, "{infos:?}");
                 assert!(
                     windows[0].contains("window is 1000 blocks") && !windows[0].contains("was"),
                     "{}",
                     windows[0]
                 );
-                for (line, (w, was)) in
-                    windows[1..]
-                        .iter()
-                        .zip([("500", "1000"), ("250", "500"), ("125", "250"), ("62", "125")])
-                {
-                    assert!(line.contains(&format!("window is {w} blocks (was {was})")), "{line}");
-                    assert!(line.contains("block range too large"), "{line}");
-                    assert!(line.contains(&format!("(node {})", fx._node.url)), "{line}");
-                }
+                assert!(windows[1].contains("window is 62 blocks (was 1000)"), "{}", windows[1]);
+                assert!(windows[1].contains("block range too large"), "{}", windows[1]);
+                assert!(
+                    windows[1].contains(&format!("(node {})", fx._node.url)),
+                    "{}",
+                    windows[1]
+                );
             }
         }
 
@@ -2875,6 +2874,71 @@ fn test_negotiate_swap_contract_addr_has_fallback() {
     let slice: &[u8] = fallback.as_ref();
     let result = coin.negotiate_swap_contract_addr(Some(slice)).unwrap();
     assert_eq!(Some(fallback.as_bytes().to_vec().into()), result);
+}
+
+/// CRD ch.51 R99 (taker side), T41 at the coin level: a maker address the coin does not accept selects the coin's
+/// own fallback contract; without a fallback the taker's answer is the maker side's refusal. The maker side is
+/// unchanged and still refuses the same value.
+#[test]
+fn test_negotiate_swap_contract_addr_as_taker() {
+    let urls = vec!["http://eth1.cipig.net:8555".to_owned()];
+    let fallback = Address::from_slice(&hex::decode("8500AFc0bc5214728082163326C2FF0C73f4a871").unwrap());
+    let fallback_bytes: Option<BytesJson> = Some(fallback.as_bytes().to_vec().into());
+    let unknown: &[u8] = &[1; 20];
+    let short: &[u8] = &[1; 1];
+    let empty: &[u8] = &[];
+
+    // Without a fallback: every value the coin does not accept still ends the taker's negotiation.
+    let (_, coin) = eth_coin_for_test(EthCoinType::Eth, urls.clone(), None);
+    for declared in [None, Some(unknown), Some(short), Some(empty)] {
+        let as_taker = coin
+            .negotiate_swap_contract_addr_as_taker(declared)
+            .unwrap_err()
+            .into_inner();
+        let as_maker = coin.negotiate_swap_contract_addr(declared).unwrap_err().into_inner();
+        assert_eq!(as_taker, as_maker, "declared {declared:?}");
+    }
+    let primary: &[u8] = coin.swap_contract_address.as_ref();
+    assert_eq!(
+        coin.negotiate_swap_contract_addr_as_taker(Some(primary)).unwrap(),
+        Some(primary.to_vec().into())
+    );
+
+    // With a fallback: an unknown value of any length selects the own fallback; a known one is selected as is.
+    let (_, coin) = eth_coin_for_test(EthCoinType::Eth, urls.clone(), Some(fallback));
+    for declared in [None, Some(unknown), Some(short), Some(empty), Some(fallback.as_bytes())] {
+        assert_eq!(
+            coin.negotiate_swap_contract_addr_as_taker(declared).unwrap(),
+            fallback_bytes,
+            "declared {declared:?}"
+        );
+    }
+    let primary: &[u8] = coin.swap_contract_address.as_ref();
+    assert_eq!(
+        coin.negotiate_swap_contract_addr_as_taker(Some(primary)).unwrap(),
+        Some(primary.to_vec().into())
+    );
+    // The maker never substitutes: the same unknown value is refused on its side.
+    assert_eq!(
+        coin.negotiate_swap_contract_addr(Some(unknown))
+            .unwrap_err()
+            .into_inner(),
+        NegotiateSwapContractAddrErr::UnexpectedOtherAddr(unknown.to_vec().into())
+    );
+
+    // A coin without a swap contract never selects its fallback.
+    let (_, coin) = eth_coin_for_test(EthCoinType::Eth, urls, Some(fallback));
+    let mut inner = Arc::try_unwrap(coin.0).unwrap_or_else(|_| panic!("a fresh coin has one owner"));
+    inner.swap_contract_address = Address::default();
+    let coin = EthCoin(Arc::new(inner));
+    for declared in [None, Some(unknown)] {
+        assert_eq!(
+            coin.negotiate_swap_contract_addr_as_taker(declared)
+                .unwrap_err()
+                .into_inner(),
+            NegotiateSwapContractAddrErr::NoSwapContract
+        );
+    }
 }
 
 #[test]
@@ -4994,10 +5058,16 @@ mod scripted_node_ports {
             let (_ctx, coin) = token(&node, SwapGasFeePolicy::Legacy);
 
             let err = approve(&coin).expect_err("the node rejects twice");
-            let TransactionErr::FeeCapBelowBaseFee { rejection, tx } = &err else {
+            let TransactionErr::FeeCapBelowBaseFee {
+                rejection,
+                tx,
+                broadcast,
+            } = &err
+            else {
                 panic!("expected the typed fee-cap error, got {err:?}");
             };
             assert!(tx.is_none(), "nothing was signed");
+            assert!(broadcast.is_none(), "nothing was broadcast, so no broadcast failed");
             assert!(rejection.max_fee_per_gas.is_some() && rejection.base_fee.is_some());
             assert!(rejection.max_fee_per_gas < rejection.base_fee);
             assert!(
@@ -5090,10 +5160,22 @@ mod scripted_node_ports {
                 let (_ctx, coin) = token(&node, policy);
                 let err = block_on(coin.send_to_address(spender(), U256::one()).compat())
                     .expect_err("the node rejects the broadcast");
-                let TransactionErr::FeeCapBelowBaseFee { rejection, tx } = &err else {
+                let TransactionErr::FeeCapBelowBaseFee {
+                    rejection,
+                    tx,
+                    broadcast,
+                } = &err
+                else {
                     panic!("{policy:?}: expected the typed fee-cap error, got {err:?}");
                 };
                 assert!(tx.is_some(), "{policy:?}: the signed transaction is kept for recovery");
+                // The one asked node answered with an error of its own, so the send was refused by every asked node.
+                assert_eq!(
+                    *broadcast,
+                    Some(crate::FailedBroadcastKind::EveryNodeRefused),
+                    "{policy:?}"
+                );
+                assert_eq!(err.failed_broadcast_kind(), *broadcast, "{policy:?}");
                 assert!(
                     rejection.max_fee_per_gas.is_some() && rejection.base_fee.is_some(),
                     "{policy:?}"

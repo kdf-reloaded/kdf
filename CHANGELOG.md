@@ -31,6 +31,61 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     passive is removed only by the forced call.
   - Detail: PR #571; CRD ch.43 §43.1E and §43.1F (R43.1E.5, R43.1F.2, R43.1F.4).
 
+### Changed
+
+#### Swaps
+
+- **A taker with a fallback swap contract answers a maker contract it does not know with that fallback.** For an EVM
+  or QRC20 coin of a legacy swap, when the maker names a swap contract that is neither the taker's primary nor its
+  fallback, a taker whose coin has a fallback contract now sends its fallback in its negotiation answer instead of
+  ending the swap, and the maker goes on if that address is its own primary or fallback. So a maker that has moved
+  to a new contract and keeps the old one as its fallback can trade with a taker that knows only the old one. A
+  taker without a fallback ends the swap as before; the maker side does not change. This happens before the taker
+  fee, so no funds are at stake. Detail: PR #596; CRD ch.51 R99.
+- **A UTXO swap refund that the network rejects as not yet final is tried again.** For the standard UTXO coins (KMD
+  included), BCH, SLP tokens and QTUM, a refund that a node or an Electrum server rejects as non-final no longer ends
+  the swap with its refund failed. The swap waits, checks the chain's time again and sends the refund again, until
+  one hour and 100 seconds after the payment's lock time; after that the refund fails as before and needs
+  `recover_funds_of_swap`. The shielded coin already did this. Any other rejection still ends the refund at once.
+  Detail: PR #600; CRD ch.51 R88, ch.39 R39.5.13.
+- **An EVM swap payment that the contract shows as sent is checked again when a node does not return its
+  transaction.** Behind a load-balanced endpoint, one request can see the payment while the next one lands on a
+  server that does not return the transaction yet. The validation used to fail the swap at that point, although the
+  payment was good. It now treats the read as undetermined, and the swap reads again until the step's deadline. A
+  transaction that is returned but does not match the swap is still refused at once. This applies to ETH and ERC20
+  tokens. Detail: PR #602; CRD ch.51 R28, R100.
+
+### Fixed
+
+#### UTXO coins and Electrum
+
+- **Enabling a coin whose Electrum servers were all refused now says which server was refused and why.** A server
+  can be refused before the node connects to it: an `SSL` server given by an IP address instead of a host name, a
+  `WS` or `WSS` server on a native build, an address that is not `host:port`, a malformed `spki_sha256`. When that
+  left no server, the answer was one fixed text for every cause ("No usable Electrum servers for ...: none are
+  configured, or every configured server was rejected as unusable by this build (native builds cannot use
+  'ws'/'wss' servers)"), and the cause stood only in the log, as `invalid dns name` for an IP address. The answer
+  now names each refused server and its reason, for example `No usable Electrum servers for RIN: every listed
+  server was refused (1): 203.0.113.5:50002: an SSL server must be given by its host name, not by an IP address`.
+  When other servers were tried and none could be connected, the failure lists the refused ones as well, after
+  `not used`. Which servers are refused is unchanged: an `SSL` server still needs a host name. A script that
+  matches the old text needs the new one. Detail: PR #599; CRD ch.38 R38.6.4k-R (status note of 2026-12-12).
+- **A failing Electrum server is no longer connected once per second.** While none of a coin's Electrum servers
+  was connected, the node tried every server of the coin again each second, without end. A server that accepts
+  a connection and drops it at once was connected 86,400 times a day, and each attempt wrote three lines to the
+  log: `Electrum client connected to ...`, `Error on read Connection reset by peer ...` and `... connection
+  dropped`. A server that answered the first message and then dropped the connection was connected again without
+  any pause. Now the node waits longer after each failure in a row before it tries the server again by itself: 1,
+  2, 4, 8, 16 and 32 seconds, then 60 seconds each time. A connection counts as working once it has been open
+  for 30 seconds. From the third failure in a row on, the attempts are no longer logged one by one. One warning
+  says that the server keeps failing (`Electrum server ... keeps failing: 3 failures in a row (last: ...)`); it
+  is repeated at most every 5 minutes and then less often. One line says when the server is connected again. A
+  request (a balance, a withdrawal, a swap step) still tries every server at once, so a server that is back
+  serves the next request. After an ordinary lost connection the node reconnects after one second, where it
+  reconnected at once. The server stays one of the coin's servers. Where a coin has three or more servers, a
+  server whose connections keep ending early is also left out of the regular 5-minute checks for a growing time.
+  Nothing needs to be done. Detail: PR #601; CRD ch.38 (status note of 2026-12-12 before R38.6.4g).
+
 ### Tests
 
 - **Unit tests that no CI job ran now run in CI.** Most test jobs select their tests by name, so a test whose name
@@ -50,6 +105,76 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   timed attempts, and one Electrum test counted on all three test servers measuring as equally fast. They now
   hold the attempt until the test lets it go, wait for the state they look at, or fix the order by construction;
   what they check is the same. No production code changes.
+
+### Plans touched
+
+- [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-8 built, in PR #596.
+- [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-4 built, in PR #600.
+- [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-3a built, in PR #602.
+
+## [0.5.3-beta.1] — 2026-12-12
+
+### Changed
+
+#### Swaps
+
+- **A maker no longer sends its payment after the taker has stopped waiting for it.** A taker waits ten minutes,
+  plus a grace of 90 seconds, for the maker's payment message and then ends the swap. Until now a maker could
+  still send a new payment until a third of the lock time had passed since the swap started (about 43 minutes
+  with the default lock time), for example after a restart. Such a payment stayed locked until the maker's refund.
+  The maker now starts no new payment later than 600 seconds after it validated the taker fee. The swap then ends
+  with `MakerPaymentTransactionFailed` and locks no funds. A payment that is already on chain is still found and
+  adopted, and the older deadline still applies as well. This holds for every maker coin. Detail: PR #594; CRD
+  ch.51, status note of 2026-12-11 after R29.
+
+### Fixed
+
+#### Swaps
+
+- **A swap payment on an EVM chain whose send failed is sent again while there is still time.** When the
+  broadcast of a signed swap payment of an EVM coin or token ended with an error, the node kept the signed
+  transaction and asked the chain whether the payment existed, but it did not send the transaction again. A
+  transaction that no node had taken therefore never arrived, and the other side of the swap timed out. What
+  changes:
+  - While no node returns the transaction and its nonce is unused, the node sends the same signed transaction
+    again to every node of the coin, at each check (every 30 seconds at first). It signs no new payment, so no
+    second payment can result. A maker does this for at most 600 seconds after it validated the taker fee, a taker
+    until its deadline for sending the taker payment.
+  - A send that every asked node refused counts as not sent. The payment step then ends after two checks 30
+    seconds apart, and nothing is sent again. Only an answer that refuses the transaction counts: a node that
+    answers a rate limit or an internal error has not answered, and the transaction is sent again as above.
+  - A maker whose transaction no node holds after that time ends the payment step with
+    `MakerPaymentTransactionFailed` after five more checks. Until now it waited until its refund time. The text of
+    the event names `recover_funds_of_swap` for the case that a payment appears later. A taker waits as before.
+  - Each node that failed the broadcast gets a warning in the log with the coin, the node, the transaction hash
+    and the failure; a node that did not answer in time is included. The swap's warning names how the nodes
+    answered: every asked node refused the transaction, not every asked node answered, or a node answered that it
+    already has the transaction.
+
+  No message between the two nodes changes. Detail: PR #594; CRD ch.35 R35.1.12 and ch.51 R29, status notes of
+  2026-12-11.
+
+#### EVM coins and ERC20 tokens
+
+- **A node that refuses every `eth_getLogs` request no longer slows the log searches of a coin for the whole
+  session.** A swap on an EVM chain searches the swap contract's events in windows of at most `logs_block_range`
+  blocks (default 1,000), and it makes the window smaller when a node refuses a range as too large. Some public
+  nodes refuse `eth_getLogs` for every range, one block included. When a swap step asked such a node on its own,
+  the window of the coin and of all its tokens went down to one block and stayed there until the coin was
+  activated again, so every later event search asked one block per request. What changes:
+  - The window becomes smaller only when the refusing node then answers the smaller range. A refusal alone does
+    not change it. A node that answers slowly keeps the size it was last asked for, so its next read goes on
+    from there and does not start again from the full window.
+  - A node that refuses a single block is not asked for logs on its own for ten minutes. After that one request
+    of a single block tries it again; a new refusal skips it for another ten minutes. The other nodes of the
+    coin are asked as before.
+  - The log has one warning when a node is skipped for the first time, with the coin, the node and its answer,
+    and one line at the information level each time such a node serves logs again. Of the node's refused
+    requests only the first is warned about; the smaller requests that follow it and the later single-block
+    tries are logged at the debug level. Any other error the node answers to one of those requests is still
+    warned about.
+
+  Other requests to that node are not affected. Detail: PR #594; CRD ch.17 R17.8.2, status note of 2026-12-11.
 
 ## [0.5.2-beta.1] — 2026-12-11
 
@@ -6066,7 +6191,8 @@ Tag `v0.2.0-beta.1` (2026-08-05) was cut on `staging` from the development line 
 2026-11-08; until then its entries were listed under 0.3.0-alpha.1. The correction of its KMD fee
 entry is in the 0.3.0-alpha.1 section (the entry marked "Superseded (issue #11)").
 
-[Unreleased]: https://github.com/kdf-reloaded/kdf/compare/v0.5.2-beta.1...HEAD
+[Unreleased]: https://github.com/kdf-reloaded/kdf/compare/v0.5.3-beta.1...HEAD
+[0.5.3-beta.1]: https://github.com/kdf-reloaded/kdf/compare/v0.5.2-beta.1...v0.5.3-beta.1
 [0.5.2-beta.1]: https://github.com/kdf-reloaded/kdf/compare/v0.5.1-beta.1...v0.5.2-beta.1
 [0.5.1-beta.1]: https://github.com/kdf-reloaded/kdf/compare/v0.5.0-beta.2...v0.5.1-beta.1
 [0.5.0-beta.2]: https://github.com/kdf-reloaded/kdf/compare/v0.5.0-beta.1...v0.5.0-beta.2

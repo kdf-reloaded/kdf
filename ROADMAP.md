@@ -76,6 +76,12 @@ Read the breaking changes in the [`CHANGELOG`](CHANGELOG.md) before you upgrade.
 
 Read the breaking changes in the [`CHANGELOG`](CHANGELOG.md) before you upgrade.
 
+### 0.5.3-beta.1 (2026-12-12)
+
+- A swap payment on an EVM chain whose send failed is sent again while there is still time.
+- A maker no longer sends its payment after the taker has stopped waiting for it.
+- A node that refuses every `eth_getLogs` request no longer slows the log searches of a coin for the whole session.
+
 ## Next
 
 These are the next larger pieces of work. No version or date is assigned to them here.

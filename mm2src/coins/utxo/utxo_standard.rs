@@ -497,6 +497,12 @@ impl SwapOps for UtxoStandardCoin {
         )
     }
 
+    /// CRD ch.39 R39.5.13 for the UTXO family of ch.51 R88 item 3: a refund the node rejected as non-final
+    /// goes back to the refund gate until the leg's refund deadline.
+    fn retriable_refund_rejection(&self, rejection: &str) -> Option<String> {
+        utxo_common::non_final_rejection(rejection)
+    }
+
     fn negotiate_swap_contract_addr(
         &self,
         _other_side_address: Option<&[u8]>,
