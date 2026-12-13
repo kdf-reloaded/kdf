@@ -96,6 +96,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   server whose connections keep ending early is also left out of the regular 5-minute checks for a growing time.
   Nothing needs to be done. Detail: PR #601; CRD ch.38 (status note of 2026-12-12 before R38.6.4g).
 
+### Fixed
+
+#### RPC interface
+
+- **Passwords and texts with `<`, `>` or `&` no longer make every RPC call fail.** Until now the node refused a
+  whole request whose body contained one of these characters anywhere, before reading it, with HTTP 500 and the
+  text "Invalid input". An RPC password with `&` was accepted at start-up, and then every call that sent it was
+  refused. The same happened to a wallet password, a memo, a message to sign, a label or a node URL with a query
+  string. The refusal also lacked the CORS origin header, so a browser-hosted client saw only a failed request.
+  The node now reads every request body as JSON, as GLEEC KDF does. A body that is not valid JSON gets HTTP 500
+  with an `error` member and the CORS origin header, as other malformed bodies already did. Answers were already
+  sent unchanged.
+  Detail: PR #604; CRD ch.43 §43.1G (D43.1G.1).
+
 ### Tests
 
 - **Unit tests that no CI job ran now run in CI.** Most test jobs select their tests by name, so a test whose name
