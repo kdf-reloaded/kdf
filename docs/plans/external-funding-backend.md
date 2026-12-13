@@ -19,6 +19,11 @@
 > - a reference backend runs in CI without any third-party wallet.
 >
 > This document is input to a design pass. Nothing here is scheduled for a release.
+>
+> **For a reader on the host wallet's side.** What a host has to provide is in "Operations", "Host
+> states", "Reservation" and "Chain connection and broadcast"; what a host that stops serving costs
+> a running swap is in the section of that name; the questions addressed to the wallet's developers
+> are numbered under "Open questions".
 
 ## What exists today
 
@@ -71,12 +76,14 @@ Read at `dev` 5839c1ab2. Paths are under `mm2src/`.
 
 | | Node | Host (funding backend) |
 |---|---|---|
-| Chain view for swaps (tip, confirmations, HTLC detection) | yes, its own servers | no |
-| Height authority for a funding transaction (target and expiry) | yes | follows the request |
-| Balance of the coin | asks the host | yes |
+| Sync of the wallet, notes, balance | asks the host | yes |
 | Input selection, reservation, build, proof, signature | no | yes |
-| Validation of the built transaction, broadcast | yes | no |
-| HTLC keys, HTLC spend and refund, swap state, recovery | yes | no |
+| Validation of the built transaction | yes | no |
+| Saved requests, written before any broadcast | yes | no |
+| Broadcast | yes, over its chain connection | no |
+| Chain connection for swaps (tip, confirmations, HTLC detection) | its own servers, or a relay in the host (open question 6) | may relay |
+| Height authority for a funding transaction (target and expiry) | yes | follows the request |
+| HTLC keys, secrets, swap state, HTLC spend and refund, recovery | yes | no |
 | Receiving address for proceeds and refunds | stores the host's address | provides it |
 
 The host is the user's own wallet and holds the user's funds, so it is trusted with them. It is not
@@ -137,6 +144,8 @@ answers with one of four states:
 - **A swap in flight goes on.** In every state the coin stays active for chain reads and for the
   spend and refund of an HTLC, and proceeds go to the stored address of the bound wallet. Only
   funding waits for the ready state.
+- **Which of its own modes a host maps to which state is the host's choice** (question 7), within
+  the limits of "What a host that stops serving costs" below.
 
 ### Outputs, validity and fee, in neutral terms
 
@@ -218,6 +227,72 @@ The already-sent answer no longer depends on a wallet database.
 - **No swap of the coin starts when the host cannot fund**, and the node's orders for the coin
   follow the host's balance.
 
+### Chain connection and broadcast
+
+The node needs its own view of the chain for a swap: it watches the counterparty's payment, judges
+confirmations and lock times, and broadcasts the funding transactions, the HTLC spend and the
+refund. There are two ways to give it one.
+
+**A. The node's own servers (as today).** The node connects to the lightwalletd servers named at
+activation, and to Electrum servers as a fallback for three swap questions (CRD ch.39 R39.11.25).
+These connections are the node's own. They do not use the host wallet's transports (Tor and I2P
+among them).
+
+**B. A relay in the host (open question 6).** The host offers a local endpoint that forwards the
+node's lightwalletd calls unchanged over the host's own connections and returns the answers
+unchanged. The node uses it like a lightwalletd server on the same machine. The calls the node's
+swap side makes:
+
+| Call | Used for |
+|---|---|
+| `GetLightdInfo` | chain identity and consensus branch |
+| `GetLatestBlock` | the tip |
+| `GetBlock` | block time (the refund gate's median time past) and block hash at a height |
+| `GetTransaction` | a transaction by its id: the counterparty's payment, confirmations |
+| `GetTaddressTxids`, `GetTaddressBalance`, `GetAddressUtxos` | the HTLC's transparent address: payment found, spent or refunded |
+| `SendTransaction` | broadcast; the server's answer is needed unchanged, so that the node can tell accepted, already known, and refused with its reason apart |
+
+`GetBlockRange`, `GetTreeState` and the mempool stream are not needed in this mode: they serve the
+wallet's scan, which is the host's, and the node's HTLC spend and refund have no shielded input.
+
+What a relay changes on the node's side:
+
+- **Agreement between servers.** The node decides a refund or a claim only on chain reads that
+  agree between two servers on two hosts, or on the answer of the one server the operator names as
+  trusted (CRD ch.51 R100; for this coin the status note of 2026-11-23 in ch.39 §39.11). A coin with
+  one server and no trusted one starts no swap. A relay is one server, so it is named as the trusted
+  one (activation field `swap_evidence_node`) and its answer alone is taken. Comparing servers is
+  then the host's matter: the user trusts the server the host talks to.
+- **Or the relay fans out.** The relay could offer each of the host's servers as an endpoint of its
+  own, and the node would compare two as today. The rule counts servers by host name as written, so
+  two endpoints on the local machine need a rule of their own. Open for the design pass.
+- **The Electrum fallback is outside the relay as asked.** A node with a relay and no Electrum
+  servers of its own has no fallback for those three questions.
+- **Without a relay** nothing changes: way A.
+
+### What a host that stops serving costs, by stage of the swap
+
+"Stops serving" means any host state other than ready and, where the chain connection is a relay,
+the relay as well.
+
+| Stage | What the node needs | When the host does not serve |
+|---|---|---|
+| Before the node's payment is sent | the host, to build and sign; the chain, to broadcast | The swap ends cleanly. A taker whose fee is already paid loses the fee. |
+| The node's payment is sent and the swap goes on | the chain only: watch the counterparty, and spend its payment with the secret before that payment's lock time | With a chain connection, nothing. Without one past the counterparty's lock time, the counterparty can take its payment back while the node's payment has already been spent: the swap amount is lost. This is the position of the side that claims second (the taker in the legacy protocol). |
+| The node's payment is sent and the swap does not complete | the chain only: refund after the node's own lock time | With a chain connection, nothing. Without one, the refund waits until the connection is back; the funds stay locked, not lost. |
+
+What follows:
+
+- With the node's own servers (way A), host states touch funding only, and the second and third
+  stage never lose the chain.
+- With a relay as the only chain connection, one of two things must hold: the relay keeps forwarding
+  in every host state (it carries public chain data and the swap's transparent address, no wallet
+  data), or the node keeps backup servers of its own that it uses only for the spend and refund of
+  an HTLC.
+- A host may want to stop everything on purpose, for example in a decoy mode. That is possible only
+  within these limits: at any time before the node's payment is sent; after that only when the node
+  has backup servers, or for less time than is left before the deadlines.
+
 ### Transport
 
 The node is the client; no listener is added to the node.
@@ -255,6 +330,7 @@ and without a design pass behind them.
 | E6 | Reference backend (today's engine behind the protocol, as a small program) with a CI job | 6 to 10 |
 | E7 | Activation option, behavior of the node's other RPCs, compatibility row, user and integrator documents | 3 to 5 |
 | E8 | Lab rows with the reference backend; rows with a real host wallet when one exists | not sized |
+| E9 | Only if a host provides a relay: activation with the relay as the trusted server, the relay in the callback binding, backup servers used for HTLC spend and refund only | 4 to 7 |
 
 Total E1 to E7: about 37 to 57 days. E1 comes first and is agreed with the first host before E2
 starts. E6 is part of the first delivery, not a follow-up.
@@ -326,6 +402,8 @@ themselves stay as they are for every other activation.
   call cannot be absent today.
 - The host's handling of chain reorganizations is internal; the node judges readiness by the
   host's height and block hash and by its own chain view.
+- With a relay as the only chain connection, the host is in the path of every spend and refund; the
+  table of stages says what that can cost.
 - The "not available" state has no reason and no end time; orders and funding steps of the coin
   wait on it for as long as it lasts.
 - A mode used by one wallet is a standing cost if that wallet stops using it. The reference backend
@@ -351,6 +429,16 @@ themselves stay as they are for every other activation.
    inputs, and a lock for shielded notes?
 5. Wire format of the local socket binding: is JSON acceptable, or is protocol buffers over gRPC
    required on the wallet's side?
+6. **The main new question: would the wallet provide a local relay for the node's chain
+   connection?** It would forward the node's lightwalletd calls (the list is in "Chain connection
+   and broadcast") unchanged over the wallet's own connections, Tor and I2P included, and return
+   the answers unchanged, the result of a broadcast in particular. On mobile, where the node runs
+   in the app's process: as a listener on the loopback address, or as callbacks? If there is no
+   relay, the node keeps its own servers as today.
+7. **Host states.** How should the node see a locked app, a signing lock, a switch to another
+   wallet, a decoy or duress mode, and a re-sync: which of the four states does each map to, and
+   would the relay keep forwarding in each? The limits are in "What a host that stops serving
+   costs": once the node's payment is sent, the node must reach the chain before the deadlines.
 
 ### For the design pass
 
