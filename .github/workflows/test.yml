@@ -272,7 +272,8 @@ jobs:
           # `node-tests` do not select by name. Those cells pick their tests with name filters, so a test in
           # any other module ran in no job (744 of 1,724 tests on 2026-12-12). Each `--skip` below is one
           # filter of those three cells; keep the two lists the same. A filter missing here only runs some
-          # tests twice; a `--skip` whose cell is gone leaves tests out of every job. A new test module
+          # tests twice (so do the `t4a_` tests, which the `peer-decoding` cell also runs); a `--skip` whose
+          # cell is gone leaves tests out of every job. A new test module
           # needs no change here: it runs in this cell. Tests that need a public server stay ignored, as in
           # every cell without `live-network-tests` (docs/UNIT_TESTS.md).
           - name: mm2_main-other
@@ -281,6 +282,15 @@ jobs:
           # the `t4a_` tests ran (the `peer-decoding` cell).
           - name: p2p
             cmd: "cargo test -p mm2_p2p --features application --lib"
+          # The catch-all of `coins`: every lib test that no other cell or job selects by name (1,960 of
+          # 3,881 tests on 2026-12-12). Each `--skip` below is one filter of the cells `eth-utility`,
+          # `rpc-response`, `shielded`, `eth-scripted-node`, `peer-decoding` (`t4a_`), `withdraw-family`,
+          # `tendermint` and `electrum-qrc20`, or of the job `evm-geth-tests` (`eth::eth_swap_dev_tests::`,
+          # which needs a geth node and one test thread); keep the lists the same. A filter missing here
+          # only runs some tests twice; a `--skip` whose cell is gone leaves tests out of every job. A new
+          # test module needs no change here: it runs in this cell.
+          - name: coins-other
+            cmd: "cargo test -p coins --lib -- --skip eth::eth_tests::test_addr_from_pubkey_str --skip eth::eth_tests::test_gas_station_data --skip eth::eth_tests::test_u256 --skip eth::eth_tests::test_wei_from --skip eth::eth_tests::test_wei_to --skip rpc_response_tests --skip coin_protocol_capability:: --skip z_coin:: --skip utxo::data_dir_tests --skip eth::eth_tests::scripted_node_ports:: --skip eth::eth_tests::search_for_swap_tx_spend_scripted::bounded_windows:: --skip t4a_ --skip withdraw --skip qtum --skip bch --skip slp --skip siacoin:: --skip tendermint:: --skip lp_coins_ops::postponed_family_switch_tests --skip utxo::rpc_clients::electrum --skip qrc20:: --skip eth::eth_swap_dev_tests::"
           # The catch-all of the workspace: the lib and integration tests of every crate except the ones
           # named. `coins`, `coins_activation`, `mm2_main` and `mm2_p2p` have cells of their own above;
           # `mm2_bin_lib` is the binary and library wrapper, whose test build links the whole node;
