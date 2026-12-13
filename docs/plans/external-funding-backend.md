@@ -25,6 +25,77 @@
 > a running swap is in the section of that name; the questions addressed to the wallet's developers
 > are numbered under "Open questions".
 
+## Management summary
+
+**What it is.** An optional mode for one coin of the node. The user's wallet (the host; the Pirate
+team's wallet would be the first) has already synced the coin, so the node does not sync it a second
+time. The host funds the two transactions a swap pays with; everything that makes a swap safe stays
+in the node. A counterparty sees no difference.
+
+```
+ the user's device
++----------------------------------------------------------------------+
+|  Host wallet                            Node (KDF Reloaded)           |
+|  seed and spending keys                 orders and matching           |
+|  sync, notes, balance       funding     swap state, saved requests    |
+|  input selection,          interface    HTLC keys, spend, refund      |
+|  reservation              <---------    validation of what was built  |
+|  build, prove, sign       --------->    broadcast                     |
+|                                                                      |
+|  mobile: the node is linked into the app, the interface is callbacks |
+|  desktop: the node is a separate process, the interface is a socket  |
++--------+-----------------------------------------+-------------------+
+         |                                         |
+         | way B (open): the node's calls          | way A: the node's
+         | pass through a relay in the host        | own servers, as today
+         v                                         v
+   the host's chain connections              lightwalletd servers
+```
+
+- The node is the client of the funding interface; the host never calls the node's swap logic.
+- **The node broadcasts, always.** The host returns signed bytes and does not send them.
+- The node's chain connection for swaps is its own servers (way A) or a relay that the host
+  provides (way B). Which one is open (question 6).
+
+**Who does what.**
+
+| Group | Node (KDF Reloaded) | Host wallet | Why |
+|---|---|---|---|
+| Sync and chain view | no wallet scan; its own chain view for swaps (tip, confirmations, HTLC detection) | syncs the wallet once | one sync instead of two is the purpose; the node still has to judge the chain itself |
+| Notes, balance, pools | asks the host; its orders follow the answer | holds the notes; reports fundable, pending, reserved and other funds | only the wallet knows its notes, and which of them can fund a swap payment |
+| Input selection and reservation | none; keeps its ledger of amounts that swaps will need | selects and reserves at build time, durably, shared with its own sends | one authority, so that two engines never pick the same input |
+| Building, proving and signing the fee payment and the swap payment | states the outputs, the heights and the fee rule | builds, proves, signs, returns the bytes | the spending key stays in one place |
+| Validation before broadcast | checks every output, the heights and the fee, as the counterparty will | none | a faulty host can fail a swap step, but cannot make the node send what it did not ask for |
+| Broadcast and chain connection | broadcasts; own servers or the host's relay | may provide a relay (question 6) | the node needs the server's answer unchanged to tell accepted, already known and refused apart |
+| HTLC keys, construction, spend and refund | all of it | provides the receiving address, once | spend and refund must work before their deadlines without the host |
+| Swap state, saved requests, recovery | all of it; a request is saved before any broadcast | answers a look-up by the request's identifier | a restart must not fund twice |
+| Orderbook and matching | all of it; no swap of the coin starts while the host cannot fund | none | the trading protocol is unchanged |
+| Seed and keys | no spending key and no wallet database for the coin; the keys of the HTLCs | seed and spending keys | the keys of the funds are not copied |
+| Host states: lock, wallet switch, decoy | reads one of four states; funds only when the host is ready; can be asked before a stop (`refuse_if_busy`, opt-in) | decides which of its modes maps to which state, and what it shows (question 7) | these are the host's product decisions; the node only needs the chain before the deadlines |
+| Watchers (a separate work) | hands a swap's spend and refund to watchers | nothing | once a watcher has acknowledged, a running swap no longer depends on the node or the relay reaching the chain |
+
+**Main design questions.** Numbers refer to "Open questions": 1 to 7 are for the Pirate team, D1 to
+D9 for the design pass.
+
+- **Relay.** Does the host provide a local relay for the node's chain connection, over its own
+  connections, Tor and I2P included, or does the node keep its own servers? (6)
+- **Host states.** Which of the wallet's modes (locked, signing locked, another wallet in front,
+  decoy, re-sync) map to which of the four states, and does a relay keep forwarding in each? (7)
+- **Transport.** JSON or protocol buffers over gRPC on the local socket; the callback binding for
+  mobile is part of the first delivery. (5, and 1 as answered)
+- **Reservation authority, and what the wallet's core has to add.** A reservation that survives a
+  restart, one lock shared with the wallet's own sends, a build call that does not broadcast, a
+  block hash in the sync status; and is a shielded-funded payment to a script output known to work
+  through the wallet's existing call? (2, 3)
+- **Versioning.** One protocol version in **describe**, checked by the node; what the identifiers of
+  the wallet and of the chain are made from. (D3, D6; work package E1)
+- **Reference backend in CI.** Decided: today's engine behind the protocol, as a small program with
+  a CI job, is part of the first delivery, so that the mode is tested without any third-party
+  wallet. (work package E6)
+- **The node's other RPCs and its orders in this mode.** Refused or forwarded; orders canceled or
+  kept while the host is not ready. (D1, D2)
+- **Other backends later.** A full node's wallet, UTXO wallets, hardware wallets. (4, D8)
+
 ## What exists today
 
 Read at `dev` 5839c1ab2. Paths are under `mm2src/`.
@@ -473,24 +544,25 @@ themselves stay as they are for every other activation.
 
 ### For the design pass
 
-- Which of the node's RPCs for the coin are refused in this mode, and which are forwarded to the
-  host (withdrawal, raw send, history).
-- What happens to the node's open orders for the coin while the host is not ready: canceled at
-  once, or kept for a grace period while no new swap starts. A canceled order is seen by others; a
-  kept one offers funds the node cannot see. In a decoy mode neither may show what the host
+- **D1.** Which of the node's RPCs for the coin are refused in this mode, and which are forwarded to
+  the host (withdrawal, raw send, history).
+- **D2.** What happens to the node's open orders for the coin while the host is not ready: canceled
+  at once, or kept for a grace period while no new swap starts. A canceled order is seen by others;
+  a kept one offers funds the node cannot see. In a decoy mode neither may show what the host
   withholds.
-- What the wallet identifier of **describe** is made from, so that it is stable and says nothing
-  about the wallet.
-- What "the network accepts" and "the network refuses" mean with several servers, when one refuses
-  and another accepts.
-- Whether the wait for one confirmation that today follows every shielded send stays in this mode,
-  where the change is the host's.
-- The chain identifier of **describe**, and how far the host's height may lag the node's tip.
-- How a watcher's premium is paid when the paying coin is funded by the host: as a further funding
-  purpose that the host builds, or as an extra output in the fee payment. The second needs a
+- **D3.** What the wallet identifier of **describe** is made from, so that it is stable and says
+  nothing about the wallet.
+- **D4.** What "the network accepts" and "the network refuses" mean with several servers, when one
+  refuses and another accepts.
+- **D5.** Whether the wait for one confirmation that today follows every shielded send stays in this
+  mode, where the change is the host's.
+- **D6.** The chain identifier of **describe**, and how far the host's height may lag the node's
+  tip.
+- **D7.** How a watcher's premium is paid when the paying coin is funded by the host: as a further
+  funding purpose that the host builds, or as an extra output in the fee payment. The second needs a
   reference-behavior question first. Nothing is decided.
-- Whether the UTXO family is designed before or after the first delivery.
-- The release this targets.
+- **D8.** Whether the UTXO family is designed before or after the first delivery.
+- **D9.** The release this targets.
 
 ## Not in this plan
 
