@@ -1917,7 +1917,7 @@ impl MakerSwap {
                             "Swap {}: the confirmation check of the taker payment spend failed: {}",
                             self.uuid, reason
                         );
-                        if now_ms() / 1000 >= self.wait_refund_until() {
+                        if now_secs() >= self.wait_refund_until() {
                             return Ok((Some(MakerSwapCommand::Finish), vec![
                                 MakerSwapEvent::MakerPaymentRefundFailed(
                                     ERRL!(
@@ -1968,12 +1968,9 @@ impl MakerSwap {
                     let rejection = err.get_plain_text_format();
                     // R39.5.13: a refund the node rejected as non-final goes back to the gate until the
                     // refund deadline; nothing is published, the next attempt builds a fresh refund.
-                    if let Some(node_text) = retried_refund_rejection(
-                        &self.maker_coin,
-                        &rejection,
-                        now_ms() / 1000,
-                        self.wait_refund_until(),
-                    ) {
+                    if let Some(node_text) =
+                        retried_refund_rejection(&self.maker_coin, &rejection, now_secs(), self.wait_refund_until())
+                    {
                         warn!(
                             "{}",
                             non_final_retry_text(&self.uuid, self.maker_coin.ticker(), "maker", non_final_retry_secs)
@@ -7105,19 +7102,37 @@ mod maker_swap_tests {
     fn a_utxo_family_non_final_rejection_still_given_at_the_refund_deadline_is_terminal() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static SENDS: AtomicUsize = AtomicUsize::new(0);
-        // The lock time passed 3699 s ago: the deadline (lock time + 3700 s) comes within a second, so the
-        // rejection is retried until then and the one given at the deadline ends the chain.
-        let (maker_swap, mut published) = maker_swap_ready_to_refund(3_699);
+        // The refund attempts the step makes before its clock reaches the deadline; the rejection given at the
+        // deadline ends the chain.
+        const ATTEMPTS_TO_THE_DEADLINE: u64 = 3;
+        // The wall clock is already past the deadline (the lock time passed 3701 s ago), so only the step's own
+        // clock keeps the rejection retried: a step that read the wall clock would end at the first attempt.
+        let (maker_swap, mut published) = maker_swap_ready_to_refund(3_701);
+        let deadline = maker_swap.wait_refund_until();
+        TEST_NOW.with(|c| c.set(deadline - ATTEMPTS_TO_THE_DEADLINE));
         mock_utxo_family_rejection_recognition();
-        mock_refund_rejected_then_accepted(usize::MAX, UTXO_NON_FINAL_TEXT, &SENDS);
+        // Every refund attempt is rejected as non-final and takes one second on the test clock.
+        TestCoin::send_maker_refunds_payment.mock_safe(|_, _, _, _, _, _, _| {
+            SENDS.fetch_add(1, Ordering::SeqCst);
+            advance_test_clock_by(1);
+            let answer: coins::TransactionFut = Box::new(futures01::future::err(coins::TransactionErr::Plain(
+                UTXO_NON_FINAL_TEXT.to_owned(),
+            )));
+            MockResult::Return(answer)
+        });
 
-        let (_, events) = block_on(maker_swap.refund_maker_payment_retrying(0.01)).unwrap();
+        let (_, events) = block_on(maker_swap.refund_maker_payment_paced(0.01, test_clock)).unwrap();
 
         assert!(is_refund_failed(&events), "{events:?}");
-        assert!(
-            SENDS.load(Ordering::SeqCst) >= 2,
-            "retried before the deadline: {} attempts",
-            SENDS.load(Ordering::SeqCst)
+        assert_eq!(
+            SENDS.load(Ordering::SeqCst) as u64,
+            ATTEMPTS_TO_THE_DEADLINE,
+            "retried before the deadline, ended by the rejection at the deadline"
+        );
+        assert_eq!(
+            test_clock(),
+            deadline,
+            "the step ends when its clock reaches the deadline"
         );
         assert_eq!(published_count(&mut published), 0, "no rejected refund is published");
     }
@@ -7431,6 +7446,9 @@ mod maker_swap_tests {
     const UNDETERMINED_ANSWER_SECS: u64 = 1_000;
 
     fn advance_test_clock() { TEST_NOW.with(|c| c.set(c.get() + UNDETERMINED_ANSWER_SECS)); }
+
+    /// Moves the test clock on by `secs`.
+    fn advance_test_clock_by(secs: u64) { TEST_NOW.with(|c| c.set(c.get() + secs)); }
 
     /// Every search for the spend of the taker payment is undetermined and takes [`UNDETERMINED_ANSWER_SECS`].
     fn mock_undetermined_taker_payment_search(searches: &'static std::sync::atomic::AtomicUsize) {
@@ -8050,16 +8068,29 @@ mod maker_swap_tests {
         static SENDS: AtomicUsize = AtomicUsize::new(0);
         static SEARCHES: AtomicUsize = AtomicUsize::new(0);
         static CHECKS: AtomicUsize = AtomicUsize::new(0);
-        let (maker_swap, mut published) = maker_swap_after_the_claim_step(3_699, vec![spend_failed_event()]);
+        // The rounds of search and confirmation check the step makes before its clock reaches the deadline.
+        const ROUNDS_BEFORE_THE_DEADLINE: u64 = 3;
+        // The wall clock is already past the deadline (the lock time passed 3701 s ago), so only the step's own
+        // clock holds the refund: a step that read the wall clock would end at the first round.
+        let (maker_swap, mut published) = maker_swap_after_the_claim_step(3_701, vec![spend_failed_event()]);
+        let deadline = maker_swap.wait_refund_until();
+        TEST_NOW.with(|c| c.set(deadline - ROUNDS_BEFORE_THE_DEADLINE));
         mock_gate_open_counting(Box::leak(Box::new(AtomicUsize::new(0))));
         mock_taker_payment_search(
             || Ok(Some(FoundSwapTxSpend::Spent(eth_tx_for_test().into()))),
             &SEARCHES,
         );
-        mock_spend_confirmation(|| Err("not confirmed".to_owned()), &CHECKS);
+        // Every confirmation check fails and takes one second on the test clock.
+        mock_spend_confirmation(
+            || {
+                advance_test_clock_by(1);
+                Err("not confirmed".to_owned())
+            },
+            &CHECKS,
+        );
         mock_refund_counting(&SENDS);
 
-        let (next, events) = block_on(maker_swap.refund_maker_payment_retrying(0.2)).unwrap();
+        let (next, events) = block_on(maker_swap.refund_maker_payment_paced(0.01, test_clock)).unwrap();
 
         assert!(matches!(next, Some(MakerSwapCommand::Finish)));
         match events.as_slice() {
@@ -8071,8 +8102,21 @@ mod maker_swap_tests {
             },
             other => panic!("expected a refund failure, got {other:?}"),
         }
-        assert!(SEARCHES.load(Ordering::SeqCst) >= 2, "the search is repeated");
-        assert!(CHECKS.load(Ordering::SeqCst) >= 2, "the confirmation is checked again");
+        assert_eq!(
+            SEARCHES.load(Ordering::SeqCst) as u64,
+            ROUNDS_BEFORE_THE_DEADLINE,
+            "the search is repeated until the deadline"
+        );
+        assert_eq!(
+            CHECKS.load(Ordering::SeqCst) as u64,
+            ROUNDS_BEFORE_THE_DEADLINE,
+            "the confirmation is checked again until the deadline"
+        );
+        assert_eq!(
+            test_clock(),
+            deadline,
+            "the step ends when its clock reaches the deadline"
+        );
         assert_eq!(SENDS.load(Ordering::SeqCst), 0, "no refund is built");
         assert_eq!(published_count(&mut published), 0);
     }

@@ -197,6 +197,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   timed attempts, and one Electrum test counted on all three test servers measuring as equally fast. They now
   hold the attempt until the test lets it go, wait for the state they look at, or fix the order by construction;
   what they check is the same. No production code changes.
+- **Two maker-refund tests no longer depend on timing.** They expected a repeat inside the last second before the
+  refund deadline on the wall clock, which a busy host could miss. The refund step's two deadline checks that read
+  the wall clock now read the clock the step is given, which is the wall clock in production, so behavior does not
+  change; the tests drive a test clock and check exact counts.
 - **Electrum pool tests no longer assume how fast the host is.** Tests of the Electrum connection pool failed now
   and then on a loaded host: a fixed pause stood for "the other task has finished", an elapsed time had to fall
   between two bounds 100 ms apart, or a reply delay stood for the order in which servers answer. Twenty tests now
