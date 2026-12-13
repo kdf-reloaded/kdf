@@ -1,6 +1,7 @@
 use super::{CoinBalance, HistorySyncState, MarketCoinOps, MmCoin, RawTransactionFut, RawTransactionRequest, SwapOps,
             TradeFee, TransactionEnum, TransactionFut};
 use crate::LegacyClaimant;
+use crate::PaymentRebroadcast;
 use crate::SpendSafeAmountError;
 use crate::{BalanceFut, ClaimGasStep, DexFee, FeeApproxStage, FoundSwapTxSpend, HtlcPaymentCheck,
             NegotiateSwapContractAddrErr, SignatureResult, TradePreimageFut, TradePreimageResult, TradePreimageValue,
@@ -252,6 +253,17 @@ impl SwapOps for TestCoin {
         None
     }
 
+    // The trait default, listed so a test can mock it.
+    async fn rebroadcast_payment_after_failed_send(
+        &self,
+        kept_tx: &TransactionEnum,
+        time_lock: u32,
+        secret_hash: &[u8],
+        swap_contract_address: &Option<BytesJson>,
+    ) -> Option<PaymentRebroadcast> {
+        None
+    }
+
     async fn search_for_swap_tx_spend_my(
         &self,
         time_lock: u32,
@@ -401,7 +413,9 @@ impl MmCoin for TestCoin {
 
     fn withdraw(&self, req: WithdrawRequest) -> WithdrawFut { unimplemented!() }
 
-    fn decimals(&self) -> u8 { unimplemented!() }
+    // The refusals of the swap and order code show amounts at the coin's decimals; a test that does not mock
+    // `decimals` gets more places than any figure of those tests has, so that their shown figures are the exact ones.
+    fn decimals(&self) -> u8 { 64 }
 
     fn convert_to_address(&self, from: &str, to_address_format: Json) -> Result<String, String> { unimplemented!() }
 

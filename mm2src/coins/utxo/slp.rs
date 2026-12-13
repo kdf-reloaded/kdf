@@ -1000,6 +1000,7 @@ mod slp_tests {
             TransactionErr::TxRecoverable(_tx, err) => err,
             TransactionErr::Plain(err) => err,
             TransactionErr::FeeCapBelowBaseFee { rejection, .. } => rejection.to_string(),
+            TransactionErr::BroadcastFailed { text, .. } => text,
         };
 
         println!("{:?}", err);

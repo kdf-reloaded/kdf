@@ -1,4 +1,5 @@
 use super::check_balance::CheckBalanceError;
+use super::display_amounts::{display_rounded_up, display_truncated, DisplayDecimals};
 use super::{maker_swap_trade_preimage, taker_swap_trade_preimage, MakerTradePreimage, TakerTradePreimage};
 use crate::mm2::lp_ordermatch::{MakerOrderBuildError, SpendSafetyError, SwapKeyMismatch, TakerAction,
                                 TakerOrderBuildError};
@@ -16,6 +17,45 @@ use std::collections::HashMap;
 construct_detailed!(DetailedAmount, amount);
 construct_detailed!(DetailedVolume, volume);
 construct_detailed!(DetailedRequiredBalance, required_balance);
+
+/// The refusal that the text of an unexpected error prints, with its volumes at the base coin's decimals (volume
+/// truncated, minimum rounded up): the text of such an error must not carry the 100-digit form either.
+fn shown_maker_build_error(error: MakerOrderBuildError, base_decimals: u8) -> MakerOrderBuildError {
+    let up = |n: &MmNumber| MmNumber::from(display_rounded_up(&n.to_decimal(), base_decimals));
+    let down = |n: &MmNumber| MmNumber::from(display_truncated(&n.to_decimal(), base_decimals));
+    match error {
+        MakerOrderBuildError::MinBaseVolTooLow { actual, threshold } => MakerOrderBuildError::MinBaseVolTooLow {
+            actual: down(&actual),
+            threshold: up(&threshold),
+        },
+        MakerOrderBuildError::MaxBaseVolBelowMinBaseVol { min, max } => {
+            MakerOrderBuildError::MaxBaseVolBelowMinBaseVol {
+                min: up(&min),
+                max: down(&max),
+            }
+        },
+        other => other,
+    }
+}
+
+/// As [`shown_maker_build_error`], for the taker-order refusals.
+fn shown_taker_build_error(error: TakerOrderBuildError, base_decimals: u8) -> TakerOrderBuildError {
+    let up = |n: &MmNumber| MmNumber::from(display_rounded_up(&n.to_decimal(), base_decimals));
+    let down = |n: &MmNumber| MmNumber::from(display_truncated(&n.to_decimal(), base_decimals));
+    match error {
+        TakerOrderBuildError::MinVolumeTooLow { actual, threshold } => TakerOrderBuildError::MinVolumeTooLow {
+            actual: down(&actual),
+            threshold: up(&threshold),
+        },
+        TakerOrderBuildError::MaxBaseVolBelowMinBaseVol { min, max } => {
+            TakerOrderBuildError::MaxBaseVolBelowMinBaseVol {
+                min: up(&min),
+                max: down(&max),
+            }
+        },
+        other => other,
+    }
+}
 
 pub type TradePreimageRpcResult<T> = Result<T, MmError<TradePreimageRpcError>>;
 
@@ -43,16 +83,21 @@ async fn trade_preimage_rpc_impl(
     let base_coin = lp_coinfind_or_err(&ctx, &req.base).await.mm_err(Into::into)?;
     let rel_coin = lp_coinfind_or_err(&ctx, &req.rel).await.mm_err(Into::into)?;
 
-    match req.swap_method {
+    // The decimals are read only once the answer exists: a refusal does not need them.
+    let base_coin_for_display = base_coin.clone();
+    let mut response = match req.swap_method {
         TradePreimageMethod::SetPrice => maker_swap_trade_preimage(&ctx, req, base_coin, rel_coin)
             .await
-            .map(TradePreimageResponse::from),
+            .map(TradePreimageResponse::from)?,
         TradePreimageMethod::Buy | TradePreimageMethod::Sell => {
             taker_swap_trade_preimage(&ctx, req, base_coin, rel_coin)
                 .await
-                .map(TradePreimageResponse::from)
+                .map(TradePreimageResponse::from)?
         },
-    }
+    };
+    // The answer shows the amounts at the coins' decimals; the fraction and rational members stay exact.
+    response.round_for_display(&ctx, base_coin_for_display.decimals()).await;
+    Ok(response)
 }
 
 #[derive(Deserialize)]
@@ -168,6 +213,65 @@ impl From<TakerTradePreimage> for TradePreimageResponse {
 }
 
 impl TradePreimageResponse {
+    /// Cuts the `decimal` members to the decimals of their coins: a fee and the volume are truncated, the
+    /// `required_balance` of a total (a requirement) is rounded up. `base_decimals` are those of the base coin, whose
+    /// volume the maker answer carries.
+    async fn round_for_display(&mut self, ctx: &MmArc, base_decimals: u8) {
+        let tickers: Vec<String> = match self {
+            TradePreimageResponse::MakerPreimage {
+                base_coin_fee,
+                rel_coin_fee,
+                total_fees,
+                ..
+            } => [base_coin_fee, rel_coin_fee]
+                .into_iter()
+                .map(|f| f.coin.clone())
+                .chain(total_fees.iter().map(|f| f.coin.clone()))
+                .collect(),
+            TradePreimageResponse::TakerPreimage {
+                base_coin_fee,
+                rel_coin_fee,
+                taker_fee,
+                fee_to_send_taker_fee,
+                total_fees,
+            } => [base_coin_fee, rel_coin_fee, taker_fee, fee_to_send_taker_fee]
+                .into_iter()
+                .map(|f| f.coin.clone())
+                .chain(total_fees.iter().map(|f| f.coin.clone()))
+                .collect(),
+        };
+        let decimals = DisplayDecimals::resolve(ctx, tickers.iter().map(String::as_str)).await;
+        self.apply_display_rounding(&decimals, base_decimals);
+    }
+
+    fn apply_display_rounding(&mut self, decimals: &DisplayDecimals, base_decimals: u8) {
+        match self {
+            TradePreimageResponse::MakerPreimage {
+                base_coin_fee,
+                rel_coin_fee,
+                volume,
+                total_fees,
+            } => {
+                base_coin_fee.round_for_display(decimals);
+                rel_coin_fee.round_for_display(decimals);
+                *volume = volume.take().map(|v| v.with_decimal_truncated(base_decimals));
+                total_fees.iter_mut().for_each(|f| f.round_for_display(decimals));
+            },
+            TradePreimageResponse::TakerPreimage {
+                base_coin_fee,
+                rel_coin_fee,
+                taker_fee,
+                fee_to_send_taker_fee,
+                total_fees,
+            } => {
+                for fee in [base_coin_fee, rel_coin_fee, taker_fee, fee_to_send_taker_fee] {
+                    fee.round_for_display(decimals);
+                }
+                total_fees.iter_mut().for_each(|f| f.round_for_display(decimals));
+            },
+        }
+    }
+
     fn accumulate_total_fees(total_fees: &mut HashMap<String, TotalTradeFee>, fee: TradeFee) {
         use std::collections::hash_map::Entry;
         match total_fees.entry(fee.coin.clone()) {
@@ -379,14 +483,16 @@ impl TradePreimageRpcError {
         maker_order_err: MakerOrderBuildError,
         base: &str,
         rel: &str,
+        base_decimals: u8,
+        rel_decimals: u8,
     ) -> TradePreimageRpcError {
         match maker_order_err {
             MakerOrderBuildError::BaseEqualRel => TradePreimageRpcError::BaseEqualRel,
             MakerOrderBuildError::TradingNotSupported { coin } => TradePreimageRpcError::TradingNotSupported { coin },
             MakerOrderBuildError::MaxBaseVolTooLow { actual, threshold } => TradePreimageRpcError::VolumeTooLow {
                 coin: base.to_owned(),
-                volume: actual.to_decimal(),
-                threshold: threshold.to_decimal(),
+                volume: display_truncated(&actual.to_decimal(), base_decimals),
+                threshold: display_rounded_up(&threshold.to_decimal(), base_decimals),
             },
             MakerOrderBuildError::PriceTooLow { actual, threshold } => TradePreimageRpcError::PriceTooLow {
                 price: actual.to_decimal(),
@@ -394,13 +500,14 @@ impl TradePreimageRpcError {
             },
             MakerOrderBuildError::RelVolTooLow { actual, threshold } => TradePreimageRpcError::VolumeTooLow {
                 coin: rel.to_owned(),
-                volume: actual.to_decimal(),
-                threshold: threshold.to_decimal(),
+                volume: display_truncated(&actual.to_decimal(), rel_decimals),
+                threshold: display_rounded_up(&threshold.to_decimal(), rel_decimals),
             },
             // The errors below may occur due to invalid dummy params.
             error @ MakerOrderBuildError::MinBaseVolTooLow { .. }
             | error @ MakerOrderBuildError::ConfSettingsNotSet
             | error @ MakerOrderBuildError::MaxBaseVolBelowMinBaseVol { .. } => {
+                let error = shown_maker_build_error(error, base_decimals);
                 TradePreimageRpcError::InternalError(format!("Unexpected MakerOrderBuildError: {}", error))
             },
         }
@@ -410,25 +517,28 @@ impl TradePreimageRpcError {
         taker_order_err: TakerOrderBuildError,
         base: &str,
         rel: &str,
+        base_decimals: u8,
+        rel_decimals: u8,
     ) -> TradePreimageRpcError {
         match taker_order_err {
             TakerOrderBuildError::BaseEqualRel => TradePreimageRpcError::BaseEqualRel,
             TakerOrderBuildError::TradingNotSupported { coin } => TradePreimageRpcError::TradingNotSupported { coin },
             TakerOrderBuildError::BaseAmountTooLow { actual, threshold } => TradePreimageRpcError::VolumeTooLow {
                 coin: base.to_owned(),
-                volume: actual.to_decimal(),
-                threshold: threshold.to_decimal(),
+                volume: display_truncated(&actual.to_decimal(), base_decimals),
+                threshold: display_rounded_up(&threshold.to_decimal(), base_decimals),
             },
             TakerOrderBuildError::RelAmountTooLow { actual, threshold } => TradePreimageRpcError::VolumeTooLow {
                 coin: rel.to_owned(),
-                volume: actual.to_decimal(),
-                threshold: threshold.to_decimal(),
+                volume: display_truncated(&actual.to_decimal(), rel_decimals),
+                threshold: display_rounded_up(&threshold.to_decimal(), rel_decimals),
             },
             // The errors below may occur due to invalid dummy params.
             error @ TakerOrderBuildError::MinVolumeTooLow { .. }
             | error @ TakerOrderBuildError::MaxBaseVolBelowMinBaseVol { .. }
             | error @ TakerOrderBuildError::SenderPubkeyIsZero
             | error @ TakerOrderBuildError::ConfsSettingsNotSet => {
+                let error = shown_taker_build_error(error, base_decimals);
                 TradePreimageRpcError::InternalError(format!("Unexpected TakerOrderBuildError: {}", error))
             },
         }
@@ -441,6 +551,12 @@ pub struct TradeFeeResponse {
     #[serde(flatten)]
     amount: DetailedAmount,
     paid_from_trading_vol: bool,
+}
+
+impl TradeFeeResponse {
+    fn round_for_display(&mut self, decimals: &DisplayDecimals) {
+        self.amount = self.amount.clone().with_decimal_truncated(decimals.of(&self.coin));
+    }
 }
 
 impl From<TradeFee> for TradeFeeResponse {
@@ -493,6 +609,15 @@ pub struct TotalTradeFeeResponse {
     required_balance: DetailedRequiredBalance,
 }
 
+impl TotalTradeFeeResponse {
+    /// The total fee is truncated, the balance that the fees require is rounded up.
+    fn round_for_display(&mut self, decimals: &DisplayDecimals) {
+        let places = decimals.of(&self.coin);
+        self.amount = self.amount.clone().with_decimal_truncated(places);
+        self.required_balance = self.required_balance.clone().with_decimal_rounded_up(places);
+    }
+}
+
 impl From<TotalTradeFee> for TotalTradeFeeResponse {
     fn from(orig: TotalTradeFee) -> Self {
         TotalTradeFeeResponse {
@@ -506,6 +631,171 @@ impl From<TotalTradeFee> for TotalTradeFeeResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use common::mm_number::BigRational;
+
+    fn third() -> MmNumber { MmNumber::from(BigRational::new(1.into(), 3.into())) }
+
+    fn fee(coin: &str) -> TradeFeeResponse {
+        TradeFeeResponse {
+            coin: coin.to_owned(),
+            amount: DetailedAmount::from(third()),
+            paid_from_trading_vol: false,
+        }
+    }
+
+    fn total(coin: &str) -> TotalTradeFeeResponse {
+        TotalTradeFeeResponse {
+            coin: coin.to_owned(),
+            amount: DetailedAmount::from(third()),
+            required_balance: DetailedRequiredBalance::from(third()),
+        }
+    }
+
+    /// The answer shows decimals at the decimals of each coin, keeps `fraction` and `rational` exact, and the shown
+    /// `required_balance` is never below the shown fee that it includes.
+    #[test]
+    fn the_maker_answer_is_cut_at_the_coins_decimals() {
+        let mut response = TradePreimageResponse::MakerPreimage {
+            base_coin_fee: fee("RIN"),
+            rel_coin_fee: fee("KMD"),
+            volume: Some(DetailedVolume::from(third())),
+            total_fees: vec![total("RIN"), total("KMD")],
+        };
+        let decimals = DisplayDecimals::from_pairs(&[("RIN", 8), ("KMD", 6)]);
+        response.apply_display_rounding(&decimals, 8);
+        let shown = serde_json::to_value(&response).unwrap();
+        assert_eq!(shown["base_coin_fee"]["amount"], "0.33333333");
+        assert_eq!(shown["rel_coin_fee"]["amount"], "0.333333");
+        assert_eq!(shown["volume"], "0.33333333");
+        assert_eq!(shown["total_fees"][0]["amount"], "0.33333333");
+        assert_eq!(shown["total_fees"][0]["required_balance"], "0.33333334");
+        assert_eq!(shown["total_fees"][1]["amount"], "0.333333");
+        assert_eq!(shown["total_fees"][1]["required_balance"], "0.333334");
+        // The members that are not decimals are the exact ones.
+        let exact = serde_json::to_value(TradeFeeResponse {
+            coin: "RIN".into(),
+            amount: DetailedAmount::from(third()),
+            paid_from_trading_vol: false,
+        })
+        .unwrap();
+        assert_eq!(shown["base_coin_fee"]["amount_fraction"], exact["amount_fraction"]);
+        assert_eq!(shown["base_coin_fee"]["amount_rat"], exact["amount_rat"]);
+        assert_eq!(
+            shown["volume_fraction"],
+            serde_json::to_value(third().to_fraction()).unwrap()
+        );
+        assert_eq!(shown["total_fees"][0]["required_balance_rat"], exact["amount_rat"]);
+        // A required balance is not below the sum of the shown fees that it covers (here the fee of its coin).
+        for (i, coin_fee) in [("0", "base_coin_fee"), ("1", "rel_coin_fee")] {
+            let i: usize = i.parse().unwrap();
+            let required: BigDecimal = shown["total_fees"][i]["required_balance"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let fee_shown: BigDecimal = shown[coin_fee]["amount"].as_str().unwrap().parse().unwrap();
+            assert!(required >= fee_shown);
+        }
+    }
+
+    #[test]
+    fn the_taker_answer_is_cut_at_the_coins_decimals() {
+        let mut response = TradePreimageResponse::TakerPreimage {
+            base_coin_fee: fee("RIN"),
+            rel_coin_fee: fee("KMD"),
+            taker_fee: fee("KMD"),
+            fee_to_send_taker_fee: fee("RIN"),
+            total_fees: vec![total("RIN")],
+        };
+        response.apply_display_rounding(&DisplayDecimals::from_pairs(&[("RIN", 8), ("KMD", 6)]), 8);
+        let shown = serde_json::to_value(&response).unwrap();
+        assert_eq!(shown["taker_fee"]["amount"], "0.333333");
+        assert_eq!(shown["fee_to_send_taker_fee"]["amount"], "0.33333333");
+        assert_eq!(shown["total_fees"][0]["required_balance"], "0.33333334");
+    }
+
+    #[test]
+    fn the_unexpected_error_text_carries_no_long_figure() {
+        let long = |n: i64, d: i64| MmNumber::from(BigRational::new(n.into(), d.into()));
+        let err = TradePreimageRpcError::from_maker_order_build_error(
+            MakerOrderBuildError::MinBaseVolTooLow {
+                actual: long(1, 3),
+                threshold: long(1, 3),
+            },
+            "RIN",
+            "KMD",
+            8,
+            6,
+        );
+        let TradePreimageRpcError::InternalError(text) = err else {
+            panic!("the error is InternalError");
+        };
+        assert!(text.contains("0.33333333") && text.contains("0.33333334"), "{text}");
+        assert!(text.len() < 200, "{text}");
+        let err = TradePreimageRpcError::from_taker_order_build_error(
+            TakerOrderBuildError::MaxBaseVolBelowMinBaseVol {
+                min: long(2, 3),
+                max: long(1, 3),
+            },
+            "RIN",
+            "KMD",
+            8,
+            6,
+        );
+        let TradePreimageRpcError::InternalError(text) = err else {
+            panic!("the error is InternalError");
+        };
+        assert!(text.len() < 200, "{text}");
+    }
+
+    #[test]
+    fn the_build_error_conversions_cut_the_volume_down_and_the_minimum_up() {
+        let long = |n: i64, d: i64| MmNumber::from(BigRational::new(n.into(), d.into()));
+        let err = TradePreimageRpcError::from_maker_order_build_error(
+            MakerOrderBuildError::MaxBaseVolTooLow {
+                actual: long(1, 3),
+                threshold: long(1, 3),
+            },
+            "RIN",
+            "KMD",
+            8,
+            6,
+        );
+        match err {
+            TradePreimageRpcError::VolumeTooLow {
+                coin,
+                volume,
+                threshold,
+            } => {
+                assert_eq!(coin, "RIN");
+                assert_eq!(volume.to_string(), "0.33333333");
+                assert_eq!(threshold.to_string(), "0.33333334");
+            },
+            _ => panic!("the error is VolumeTooLow"),
+        }
+        let err = TradePreimageRpcError::from_taker_order_build_error(
+            TakerOrderBuildError::RelAmountTooLow {
+                actual: long(2, 3),
+                threshold: long(2, 3),
+            },
+            "RIN",
+            "KMD",
+            8,
+            6,
+        );
+        match err {
+            TradePreimageRpcError::VolumeTooLow {
+                coin,
+                volume,
+                threshold,
+            } => {
+                assert_eq!(coin, "KMD");
+                assert_eq!(volume.to_string(), "0.666666");
+                assert_eq!(threshold.to_string(), "0.666667");
+            },
+            _ => panic!("the error is VolumeTooLow"),
+        }
+    }
 
     #[test]
     fn trading_not_supported_maps_to_a_typed_bad_request() {
@@ -515,6 +805,8 @@ mod tests {
             },
             "A",
             "B",
+            8,
+            8,
         );
         assert!(matches!(&rpc, TradePreimageRpcError::TradingNotSupported { coin } if coin == "tBTC-lightning"));
         assert_eq!(rpc.status_code(), StatusCode::BAD_REQUEST);
@@ -523,6 +815,8 @@ mod tests {
             TakerOrderBuildError::TradingNotSupported { coin: "SOL".into() },
             "A",
             "B",
+            8,
+            8,
         );
         assert!(matches!(&rpc, TradePreimageRpcError::TradingNotSupported { coin } if coin == "SOL"));
         assert_eq!(rpc.status_code(), StatusCode::BAD_REQUEST);

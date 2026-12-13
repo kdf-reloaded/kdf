@@ -157,6 +157,15 @@ pub struct SavedTradeFee {
     paid_from_trading_vol: bool,
 }
 
+impl SavedTradeFee {
+    pub(crate) fn coin(&self) -> &str { &self.coin }
+
+    /// The fee amount at the decimals of the fee coin, for a shown copy only (see [`super::display_amounts`]).
+    pub(crate) fn round_for_display(&mut self, decimals: &display_amounts::DisplayDecimals) {
+        self.amount = decimals.truncated(&self.coin, &self.amount);
+    }
+}
+
 impl From<SavedTradeFee> for TradeFee {
     fn from(orig: SavedTradeFee) -> Self {
         // used to calculate locked amount so paid_from_trading_vol doesn't matter here
@@ -213,11 +222,13 @@ impl<'a> From<&'a SavedSwap> for MySwapStatusResponse<'a> {
 /// [`SavedSwap::load_my_swap_secrets_hidden`] (CRD ch.51 §51.6I (status note of 2026-12-07)).
 pub async fn my_swap_status(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>, String> {
     let uuid: Uuid = try_s!(json::from_value(req["params"]["uuid"].clone()));
-    let status = match SavedSwap::load_my_swap_secrets_hidden(&ctx, uuid).await {
+    let mut status = match SavedSwap::load_my_swap_secrets_hidden(&ctx, uuid).await {
         Ok(Some(status)) => status,
         Ok(None) => return Err("swap data is not found".to_owned()),
         Err(e) => return ERR!("{}", e),
     };
+    // The answer shows the amounts at the coins' decimals; the loaded copy is the answer's own.
+    status.round_for_display(&ctx).await;
 
     let res_js = json!({ "result": MySwapStatusResponse::from(&status) });
     let res = try_s!(json::to_vec(&res_js));
@@ -407,8 +418,11 @@ fn recent_swap_or_log(uuid: &Uuid, loaded: SavedSwapResult<Option<SavedSwap>>) -
     }
 }
 
+fn swap_status_json(swap: &SavedSwap) -> Json { json::to_value(MySwapStatusResponse::from(swap)).unwrap() }
+
+#[cfg(test)]
 fn recent_swap_status_json(uuid: &Uuid, loaded: SavedSwapResult<Option<SavedSwap>>) -> Option<Json> {
-    recent_swap_or_log(uuid, loaded).map(|swap| json::to_value(MySwapStatusResponse::from(&swap)).unwrap())
+    recent_swap_or_log(uuid, loaded).map(|swap| swap_status_json(&swap))
 }
 
 /// The typed list of recent swaps, used inside the node (the simple market maker). Its records are the redacted
@@ -457,8 +471,11 @@ pub async fn my_recent_swaps_rpc(ctx: MmArc, req: Json) -> Result<Response<Vec<u
     let mut swaps = Vec::with_capacity(db_result.uuids_and_types.len());
     for (uuid, _swap_type) in db_result.uuids_and_types.iter() {
         let loaded = SavedSwap::load_my_swap_secrets_hidden(&ctx, *uuid).await;
-        if let Some(swap_json) = recent_swap_status_json(uuid, loaded) {
-            swaps.push(swap_json);
+        if let Some(mut swap) = recent_swap_or_log(uuid, loaded) {
+            // The answer shows the amounts at the coins' decimals. The typed `my_recent_swaps` above is not cut:
+            // the market maker computes prices from its amounts.
+            swap.round_for_display(&ctx).await;
+            swaps.push(swap_status_json(&swap));
         }
     }
 
@@ -1001,7 +1018,7 @@ pub async fn active_swaps_rpc(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>
     let statuses = if req.include_status {
         let mut map = HashMap::new();
         for uuid in uuids.iter() {
-            let status = match SavedSwap::load_my_swap_secrets_hidden(&ctx, *uuid).await {
+            let mut status = match SavedSwap::load_my_swap_secrets_hidden(&ctx, *uuid).await {
                 Ok(Some(status)) => status,
                 Ok(None) => continue,
                 Err(e) => {
@@ -1009,6 +1026,7 @@ pub async fn active_swaps_rpc(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>
                     continue;
                 },
             };
+            status.round_for_display(&ctx).await;
             map.insert(*uuid, status);
         }
         Some(map)
@@ -1552,6 +1570,10 @@ mod swap_status_answer_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "redacted_copy_tests.rs"]
 mod redacted_copy_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "amount_display_tests.rs"]
+mod amount_display_tests;
 
 /// The reference prices recorded at swap completion (CRD ch.62 R62.5.1, R62.7): the saved answers of both default
 /// price services, the combination of the sources and the refusals. The services are loopback servers that answer

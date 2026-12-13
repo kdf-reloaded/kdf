@@ -521,15 +521,6 @@ async fn rpc_service_answer(req: Request<Incoming>, ctx_h: u32, client: SocketAd
     // Convert the native Hyper stream into a portable stream of `Bytes`.
     let (req, req_body) = req.into_parts();
     let req_bytes = try_sf!(req_body.collect().await.map(|collected| collected.to_bytes()), ACCESS_CONTROL_ALLOW_ORIGIN => rpc_cors);
-    let req_str = String::from_utf8_lossy(req_bytes.as_ref());
-    let is_invalid_input = req_str.chars().any(|c| c == '<' || c == '>' || c == '&');
-    if is_invalid_input {
-        return Response::builder()
-            .status(500)
-            .header("Content-Type", "application/json")
-            .body(full_body(err_to_rpc_json_string("Invalid input")))
-            .unwrap();
-    }
     let req_json: Json = try_sf!(json::from_slice(&req_bytes), ACCESS_CONTROL_ALLOW_ORIGIN => rpc_cors);
 
     #[cfg(feature = "unsafe-rpc-wire-dump")]
@@ -882,8 +873,15 @@ mod server_tests {
 
     fn start_server() -> (MmArc, SocketAddr) { start_server_with_coins(json!([])) }
 
-    /// Like [`start_server`], with `coins` as the coins configuration and `pw` as the RPC password.
-    fn start_server_with_coins(coins: Json) -> (MmArc, SocketAddr) {
+    /// Like [`start_server`], with `coins` as the coins configuration.
+    fn start_server_with_coins(coins: Json) -> (MmArc, SocketAddr) { start_server_with_coins_and_password(coins, "pw") }
+
+    /// Like [`start_server`], with `password` as the RPC password.
+    fn start_server_with_password(password: &str) -> (MmArc, SocketAddr) {
+        start_server_with_coins_and_password(json!([]), password)
+    }
+
+    fn start_server_with_coins_and_password(coins: Json, password: &str) -> (MmArc, SocketAddr) {
         // Reserve a free port, then hand it to the server (`rpcport: 0` would hide the chosen port).
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
@@ -895,7 +893,7 @@ mod server_tests {
                 "rpcip": "127.0.0.1",
                 "rpcport": port.max(1024),
                 "rpccors": "http://example.test",
-                "rpc_password": "pw",
+                "rpc_password": password,
                 "coins": coins,
             }))
             .into_mm_arc();
@@ -940,10 +938,8 @@ mod server_tests {
         }
     }
 
-    #[test]
-    fn rpc_rejects_markup_in_the_body_with_a_json_error() {
-        let (_ctx, addr) = start_server();
-        let body = "<script>";
+    /// POSTs `body` as it is (no JSON re-serialization) and returns the whole raw response.
+    fn post_raw_body(addr: SocketAddr, body: &str) -> String {
         let mut stream = connect(addr);
         write!(
             stream,
@@ -953,8 +949,75 @@ mod server_tests {
         .unwrap();
         let mut response = String::new();
         stream.read_to_string(&mut response).unwrap();
+        response
+    }
+
+    fn response_payload(response: &str) -> Json {
+        let (_, payload) = response.split_once("\r\n\r\n").expect("a complete response");
+        serde_json::from_str(payload).unwrap_or_else(|e| panic!("{e}: {response}"))
+    }
+
+    /// CRD ch.43 T43.1G.1: markup characters inside a string member of a valid request do not refuse the request.
+    #[test]
+    fn rpc_accepts_markup_characters_inside_a_json_string_member() {
+        let (_ctx, addr) = start_server();
+        let body = r#"{"userpass":"pw","method":"version","note":"a<b>c&d"}"#;
+        let response = post_raw_body(addr, body);
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response_payload(&response)["result"].is_string(), "{response}");
+    }
+
+    /// CRD ch.43 T43.1G.2: an `rpc_password` that passes the startup policy and contains `&` authorizes a protected
+    /// method when the client writes it plainly.
+    #[test]
+    fn rpc_password_containing_an_ampersand_authorizes_a_protected_method() {
+        let password = "Tr0ub4d&r-Xyz!";
+        assert!(
+            crate::mm2::password_policy(password).is_ok(),
+            "the startup policy must accept {password}"
+        );
+        let (_ctx, addr) = start_server_with_password(password);
+        let (status, body) = post(addr, &json!({ "userpass": password, "method": "version" }));
+        assert!(status.contains("200"), "{status} {body}");
+        assert!(body["result"].is_string(), "{body}");
+        let (status, body) = post(addr, &json!({ "userpass": "wrong&pw", "method": "version" }));
+        assert!(status.contains("500"), "{status} {body}");
+    }
+
+    /// CRD ch.43 T43.1G.3: the markup characters written as JSON unicode escapes are accepted too, and a handler
+    /// that echoes a string member receives the plain characters.
+    #[test]
+    fn rpc_accepts_markup_characters_written_as_unicode_escapes() {
+        let (_ctx, addr) = start_server();
+        let body = r#"{"userpass":"pw","method":"version","note":"a\u003cb\u003ec\u0026d"}"#;
+        let response = post_raw_body(addr, body);
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+
+        // `my_balance` for an unknown coin echoes the coin ticker in its error.
+        let body = r#"{"userpass":"pw","method":"my_balance","coin":"A\u003cB\u003eC\u0026D"}"#;
+        let response = post_raw_body(addr, body);
+        let payload = response_payload(&response);
+        let error = payload["error"].as_str().unwrap_or_else(|| panic!("{response}"));
+        assert!(error.contains("No such coin: A<B>C&D"), "{response}");
+    }
+
+    /// CRD ch.43 T43.1G.4: a body that is not JSON (here a markup fragment) is answered by the parse failure: HTTP
+    /// 500, a JSON object whose only member is `error`, and the configured CORS origin header.
+    #[test]
+    fn rpc_answers_a_markup_body_like_any_other_invalid_json() {
+        let (_ctx, addr) = start_server();
+        let response = post_raw_body(addr, "<script>");
         assert!(response.starts_with("HTTP/1.1 500"), "{response}");
-        assert!(response.contains("Invalid input"), "{response}");
+        assert!(
+            response
+                .to_ascii_lowercase()
+                .contains("access-control-allow-origin: http://example.test"),
+            "{response}"
+        );
+        let payload = response_payload(&response);
+        let members: Vec<_> = payload.as_object().expect("an object").keys().collect();
+        assert_eq!(members, ["error"], "{response}");
+        assert!(!response.contains("Invalid input"), "{response}");
     }
 
     #[test]
@@ -2330,7 +2393,6 @@ mod server_tests {
         "Your ip is banned.",
         "Internal error: database is locked",
         "Only POST requests are supported!",
-        "Invalid input",
         "expected value at line 1 column 1",
         "Cannot check the RIN coin spend safety: no fee estimate",
         "Taker payment is not found, swap is not recoverable",
