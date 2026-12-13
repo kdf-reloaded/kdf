@@ -14,10 +14,13 @@
 //! The time must not go backwards: the monotonic clock of the WebAssembly timer asserts on it.
 
 use crate::atomicdex_behaviour::CONNECTED_RELAYS_CHECK_INTERVAL;
+use crate::peers_exchange::strip_p2p_suffix;
 use libp2p::{swarm::{ConnectionError, ConnectionId},
              Multiaddr, PeerId};
 use log::Level;
-use std::{collections::HashMap, io, time::Duration};
+use std::{collections::{HashMap, HashSet},
+          io,
+          time::Duration};
 use wasm_timer::Instant;
 
 /// How long a dialed address is not dialed again (R27a item 1) and how long the short-of-relays WARN line is held
@@ -54,7 +57,8 @@ impl Default for RedialGuardConfig {
 }
 
 /// The addresses this node dialed, with the time of the last dial (R27a item 1). An address is compared as written,
-/// that is, as the `Multiaddr` that was passed to the dial, before any name resolution.
+/// that is, as the `Multiaddr` that was passed to the dial, before any name resolution, and without a trailing
+/// `/p2p/<peer id>` component: the two forms of an address are one entry.
 pub(crate) struct DialRecord {
     interval: Duration,
     max_entries: usize,
@@ -73,13 +77,14 @@ impl DialRecord {
     /// Whether `address` was dialed less than the interval before `now`.
     pub(crate) fn is_guarded(&self, address: &Multiaddr, now: Instant) -> bool {
         self.dialed_at
-            .get(address)
+            .get(&strip_p2p_suffix(address))
             .is_some_and(|dialed_at| now.duration_since(*dialed_at) < self.interval)
     }
 
     /// Records a dial of `address` at `now`. Entries older than the interval are forgotten first. When the record is
     /// still full, the oldest entry is dropped.
     pub(crate) fn record(&mut self, address: Multiaddr, now: Instant) {
+        let address = strip_p2p_suffix(&address);
         let interval = self.interval;
         self.dialed_at
             .retain(|_, dialed_at| now.duration_since(*dialed_at) < interval);
@@ -276,7 +281,7 @@ impl EarlyRedials {
 
     /// A dial of `address`, as written, with the identifier `connection_id` has been started.
     pub(crate) fn dial_started(&mut self, address: Multiaddr, connection_id: ConnectionId) {
-        self.pending.insert(connection_id, address);
+        self.pending.insert(connection_id, strip_p2p_suffix(&address));
     }
 
     /// The dial with `connection_id` has failed, or the swarm refused to schedule it, so no connection follows.
@@ -371,7 +376,7 @@ impl EarlyRedials {
     /// Whether `address` may be dialed at `now` despite the dial record: it is allowed, and it has had fewer than
     /// [`MAX_EARLY_REDIALS`] early redials within the interval.
     pub(crate) fn allows(&self, address: &Multiaddr, now: Instant) -> bool {
-        self.addresses.get(address).is_some_and(|state| {
+        self.addresses.get(&strip_p2p_suffix(address)).is_some_and(|state| {
             let recent = state
                 .redialed_at
                 .iter()
@@ -386,7 +391,7 @@ impl EarlyRedials {
     /// again only by a new connection that lasted long enough.
     fn dial_recorded(&mut self, address: &Multiaddr, now: Instant, early: bool) {
         self.prune(now);
-        if let Some(state) = self.addresses.get_mut(address) {
+        if let Some(state) = self.addresses.get_mut(&strip_p2p_suffix(address)) {
             state.allowed_at = None;
             if early {
                 state.redialed_at.push(now);
@@ -477,9 +482,11 @@ impl RedialGuards {
         now: Instant,
         is_connected_to_addr: impl Fn(&Multiaddr) -> bool,
     ) -> Vec<Multiaddr> {
+        let mut seen = HashSet::new();
         addresses
             .into_iter()
             .filter(|address| !self.is_guarded(address, now) && !is_connected_to_addr(address))
+            .filter(|address| seen.insert(strip_p2p_suffix(address)))
             .collect()
     }
 
@@ -582,7 +589,8 @@ mod tests {
         assert_eq!(dialable, vec![bootstrap[0].clone()]);
     }
 
-    /// The guard compares the address as written: another spelling of the same host is another address.
+    /// The guard compares the address as written, without a trailing `/p2p/<peer id>`: another spelling of the same
+    /// host is another address.
     #[test]
     fn guard_compares_the_address_as_written() {
         let start = Instant::now();
@@ -592,6 +600,33 @@ mod tests {
         record.record(named.clone(), start);
         assert!(record.is_guarded(&named, secs(start, 1)));
         assert!(!record.is_guarded(&resolved, secs(start, 1)));
+    }
+
+    /// The two forms of an address, with and without a trailing `/p2p/<peer id>`, are one entry of the dial record
+    /// and of the early-redial state, and maintenance offers the address once.
+    #[test]
+    fn the_two_forms_of_an_address_are_one_entry() {
+        let start = Instant::now();
+        let bare = addr(5);
+        let with_peer: Multiaddr = format!("{}/p2p/{}", bare, PeerId::random()).parse().unwrap();
+
+        let mut record = DialRecord::new(INTERVAL);
+        record.record(with_peer.clone(), start);
+        assert!(record.is_guarded(&bare, secs(start, 1)));
+        assert!(record.is_guarded(&with_peer, secs(start, 1)));
+        record.record(bare.clone(), secs(start, 2));
+        assert_eq!(record.len(), 1);
+
+        let mut guards = guards();
+        guards.record_dial(&with_peer, start);
+        assert!(guards.is_guarded(&bare, secs(start, 1)));
+        assert!(guards.is_guarded(&with_peer, secs(start, 1)));
+
+        let guards = self::guards();
+        let offered = guards.dialable_peer_addresses(vec![bare.clone(), with_peer.clone(), addr(6)], start, |_| false);
+        assert_eq!(offered, vec![bare.clone(), addr(6)]);
+        let offered = guards.dialable_peer_addresses(vec![with_peer.clone(), bare.clone()], start, |_| false);
+        assert_eq!(offered, vec![with_peer]);
     }
 
     /// R27a item 1: the record forgets an entry after the interval and holds at most 1,024 entries; a full record
