@@ -30,6 +30,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - *Without `force_disable`:* disable every token first and the platform last. A platform that is already
     passive is removed only by the forced call.
   - Detail: PR #571; CRD ch.43 §43.1E and §43.1F (R43.1E.5, R43.1F.2, R43.1F.4).
+- **A database directory last used by a newer version is refused at start-up.** The node keeps a small marker file,
+  `.migration`, in its database directory, next to `MM2.db`. When that file holds a value above the highest one this
+  build knows (1), start-up now stops with an error that names the file and both values, instead of running on a
+  directory a newer version has changed. The check comes before the database migrations, so a refused start runs no
+  database migration and leaves the file unchanged. No KDF Reloaded release writes a value above 1, and neither does
+  any GLEEC KDF release published with source, so this matters only for a directory that a later version or an
+  unreleased development build has used. A marker file that is missing, empty or of the wrong length is replaced with
+  the value 1, as before.
+  - *What to do:* start the version that last used the directory.
+  - Detail: PR #609; CRD ch.44 §44.9B (R44.9B.7).
+
+- **Name lookups go to your computer's resolver by default. To keep Google Public DNS, set
+  `"dns_resolver": "google"`.** A node whose `MM2.json` has no `dns_resolver` key now looks every name up through
+  the computer's own resolver, as other programs do. From 0.4.0 to 0.5.3 it asked Google Public DNS. Most nodes need
+  no step. Set `"dns_resolver": "google"` before you upgrade in two cases: the computer's resolver cannot resolve
+  public names, or you do not want the resolver of your network or VPN to learn which seeds, coin servers and
+  services the node uses. A node that sets the key is not affected. Detail: the entry under Changed, Start-up and
+  configuration.
 
 ### Changed
 
@@ -54,6 +72,36 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   payment was good. It now treats the read as undetermined, and the swap reads again until the step's deadline. A
   transaction that is returned but does not match the swap is still refused at once. This applies to ETH and ERC20
   tokens. Detail: PR #602; CRD ch.51 R28, R100.
+- **Swap amounts are shown with the decimal places of their coin.** A swap amount is an exact fraction. One that does
+  not end as a decimal was written with about 100 decimal places in log lines, RPC answers, error data and the
+  swap-status stream. These now show it with the decimal places its coin has. An amount, a balance or a fee is cut
+  toward zero, as the conversion to the coin's smallest unit does; a required or minimum figure is rounded up, so a
+  balance or a volume that meets the shown figure is enough. This applies to `my_swap_status`, `my_recent_swaps` and
+  `active_swaps` (both request forms; the amounts of a legacy record and the volumes of a version-two swap), the
+  start event of the swap-status stream, `trade_preimage`, `max_maker_vol`, the versioned `max_taker_vol`,
+  `min_trading_vol`, `get_locked_amount`, and the balance and volume refusals of these methods and of `setprice`,
+  `update_maker_order`, `buy` and `sell`. Field names, types and shapes are the same, and the exact members beside
+  a decimal (`rational`, `fraction`, `_rat`, `_fraction`) are not changed. Not changed: the saved swap records, the
+  statistics, the peer-to-peer messages, the orderbook and order answers, and prices. A swap that fails its balance
+  check at the start saves the shorter text from now on; older records keep theirs. A coin that is not active is
+  shown at the decimals of the coins configuration, a coin in neither at 24 places. No switch. CRD ch.51 (status
+  note of 2026-12-12 under §51.6I) and ch.43 (status note under R43.1C.5).
+
+#### Start-up and configuration
+
+- **The default of `dns_resolver` is now `"system"`: a node that does not set the key uses the computer's own
+  resolver.** The default was Google Public DNS, asked directly. On a network that lets DNS queries through only to
+  its own resolver, as some VPN services do, such a node resolved no name: it reached no seed given by name and no
+  coin server. A wallet that writes `MM2.json` itself gave its user no way to set the key. Now an absent key and
+  `null` mean `"system"`. `"google"` and a list of DNS servers work as before. For a node without the key:
+  - names are looked up as for any other program on the computer, with that resolver's own cache;
+  - the node's own cache, and its use of the last answer for up to 24 hours when no DNS server answers, apply only
+    with `"google"` or your own servers;
+  - the resolver the computer uses (your router's, your provider's or your VPN's) learns the names, and Google
+    Public DNS does not.
+
+  The line the node logs at start says which resolver is used. Detail: PR #617; CRD ch.45 R45.6B.2 (status note of
+  2026-12-13); [Network configuration](docs/NETWORK_CONFIG.md#dns-resolver).
 
 #### EVM coins and ERC20 tokens
 
@@ -81,9 +129,98 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   When other servers were tried and none could be connected, the failure lists the refused ones as well, after
   `not used`. Which servers are refused is unchanged: an `SSL` server still needs a host name. A script that
   matches the old text needs the new one. Detail: PR #599; CRD ch.38 R38.6.4k-R (status note of 2026-12-12).
+- **A failing Electrum server is no longer connected once per second.** While none of a coin's Electrum servers
+  was connected, the node tried every server of the coin again each second, without end. A server that accepts
+  a connection and drops it at once was connected 86,400 times a day, and each attempt wrote three lines to the
+  log: `Electrum client connected to ...`, `Error on read Connection reset by peer ...` and `... connection
+  dropped`. A server that answered the first message and then dropped the connection was connected again without
+  any pause. Now the node waits longer after each failure in a row before it tries the server again by itself: 1,
+  2, 4, 8, 16 and 32 seconds, then 60 seconds each time. A connection counts as working once it has been open
+  for 30 seconds. From the third failure in a row on, the attempts are no longer logged one by one. One warning
+  says that the server keeps failing (`Electrum server ... keeps failing: 3 failures in a row (last: ...)`); it
+  is repeated at most every 5 minutes and then less often. One line says when the server is connected again. A
+  request (a balance, a withdrawal, a swap step) still tries every server at once, so a server that is back
+  serves the next request. After an ordinary lost connection the node reconnects after one second, where it
+  reconnected at once. The server stays one of the coin's servers. Where a coin has three or more servers, a
+  server whose connections keep ending early is also left out of the regular 5-minute checks for a growing time.
+  Nothing needs to be done. Detail: PR #601; CRD ch.38 (status note of 2026-12-12 before R38.6.4g).
+
+### Fixed
+
+#### RPC interface
+
+- **Passwords and texts with `<`, `>` or `&` no longer make every RPC call fail.** Until now the node refused a
+  whole request whose body contained one of these characters anywhere, before reading it, with HTTP 500 and the
+  text "Invalid input". An RPC password with `&` was accepted at start-up, and then every call that sent it was
+  refused. The same happened to a wallet password, a memo, a message to sign, a label or a node URL with a query
+  string. The refusal also lacked the CORS origin header, so a browser-hosted client saw only a failed request.
+  The node now reads every request body as JSON, as GLEEC KDF does. A body that is not valid JSON gets HTTP 500
+  with an `error` member and the CORS origin header, as other malformed bodies already did. Answers were already
+  sent unchanged.
+  Detail: PR #604; CRD ch.43 §43.1G (D43.1G.1).
+
+### Changed
+
+#### Swaps
+
+- **A taker no longer fails a swap because its own payment's confirmations could not be read in time.** In a legacy
+  swap, the taker waits for its own payment to confirm before it looks for the maker's claim. If that wait failed,
+  for example because a server lagged or did not answer, the swap went into the taker's refund chain and the record
+  showed a failure, even when the maker had already claimed. Now the taker looks for the maker's claim from the
+  start, alongside the wait. A claim that is found ends the wait, and the taker claims the maker's payment at once. A
+  failed wait is only logged, and the search goes on until the payment's lock time, as it did before after a
+  successful wait. A swap stored with the old failure still finishes through the refund chain. Detail: PR #606; CRD
+  ch.51 R30.
+
+### Fixed
+
+#### WalletConnect
+
+- **A failing WalletConnect relay is no longer connected once per second.** After a lost relay connection the
+  node waited one second and connected again, and it waited longer only while the attempts themselves failed. A
+  relay that accepted the connection and closed it at once was connected again every second, without end, and
+  each round wrote two lines to the log. Now the wait grows with every failure in a row, whether the attempt
+  failed or the new connection was lost again: 1, 2, 4, 8, 16 and 32 seconds, then 60 seconds each time. A
+  connection counts as working once it has been open for 30 seconds; after that a lost connection is opened again
+  after one second, as before. From the third failure in a row on, the rounds are no longer logged one by one. One
+  warning says that the relay keeps failing; it is repeated at most every 5 minutes and then less often. One line
+  says when the connection is restored. A connection that was lost again while the node was still subscribing to
+  its pairings and sessions could go unnoticed, and the node then did not connect again by itself; such a loss is
+  now counted and the node connects again. Nothing needs to be done. Detail: PR #608; CRD ch.22 §22.5.2 (status
+  note of 2026-12-12).
+
+### Fixed
+
+#### Peer-to-peer network
+
+- **Each peer address is dialed once, and a failed dial says why.** A peer address that other nodes hand out both
+  with and without its trailing peer identifier is stored and dialed once instead of twice. The line that reports a
+  failed outgoing connection names each address and the cause in plain words, "connection refused", "no answer
+  within 20 s" or "timed out", instead of the transport library's text about protocol negotiation; how often such a
+  line is a warning is unchanged.
+  Detail: PR #595; CRD ch.28, status notes of 2026-12-12 after R8c, after R27 and under R27a item 1.
+- **An address that keeps refusing or not answering is held off.** After two refused or unanswered dials in a row,
+  an address that other nodes handed out is not dialed again for 10 minutes, then for twice as long after each
+  further failure, up to 6 hours; a connection through it clears the hold-off. The regular request for more peers goes
+  to a connected relay when one is connected, otherwise to a known peer that is not held off, and a failed request no
+  longer dials one peer after another. Configured seed nodes are never held off. Together with the item above, this
+  settles the known limitation of 0.4.0-beta.1 "The log warns repeatedly about peer addresses that cannot be
+  reached". Detail: PR #607; CRD ch.28 R27d and the status note of 2026-12-12 after R23.
 
 ### Tests
 
+- **The local `geth --dev` test harness no longer fails or hangs when tests run in parallel.** The harness picked
+  a free port, released it and then started geth on it; another test could take the port in between. It then
+  either accepted the other test's server as its node or waited without limit for an answer. It now checks that
+  the node on the port is the one it started, takes a new port when it is not, and bounds every call. In 20
+  parallel runs next to tests that open many ports, the geth-based tests hung or failed in 9 runs before and in
+  none after. The harness has its own tests now; the `evm-geth-tests` job runs them. Test support code only.
+- **Five QRC20 swap-evidence tests and one shielded-coin test no longer fail on a heavily loaded host.** The QRC20
+  tests set a test server's error answer after the token was activated; when the first probe came before it, the
+  server answered it, and the test waited for a failure that could not come any more. The error answer is now in
+  place before the activation. The shielded-coin note-lock test gave a waiting send 300 seconds to build its
+  proof, which a heavily loaded host exceeds; that limit only bounds the wait and is now one hour. What the tests
+  check is the same. No production code changes.
 - **Unit tests that no CI job ran now run in CI.** Most test jobs select their tests by name, so a test whose name
   matched no job's filter ran nowhere: 744 of the 1,724 library tests of `mm2_main`, 115 of the 122 tests of the
   peer-to-peer crate, and the tests of 38 smaller crates. Three new jobs are catch-alls, so a new test runs in CI
@@ -94,12 +231,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   when many tests ran at once, because it relied on the order of two things the runtime does not order; it no
   longer does, and a new test checks the one-at-a-time rule where the order is fixed. No production code changes.
   The tests of `coins` are still selected by name; about half of them match no job's filter yet.
+- **The remaining `coins` unit tests run in CI too.** 1,960 of the 3,881 library tests of `coins` matched no job's
+  filter. A fourth catch-all job runs them, so every library test of `coins` now runs in some job, and a new
+  test runs without a change to the workflow. Three tests of that set failed now and then on a loaded host,
+  because each assumed how fast the host is: two swap-evidence readiness tests looked at a state between two
+  timed attempts, and one Electrum test counted on all three test servers measuring as equally fast. They now
+  hold the attempt until the test lets it go, wait for the state they look at, or fix the order by construction;
+  what they check is the same. No production code changes.
+- **Two maker-refund tests no longer depend on timing.** They expected a repeat inside the last second before the
+  refund deadline on the wall clock, which a busy host could miss. The refund step's two deadline checks that read
+  the wall clock now read the clock the step is given, which is the wall clock in production, so behavior does not
+  change; the tests drive a test clock and check exact counts.
+- **Electrum pool tests no longer assume how fast the host is.** Tests of the Electrum connection pool failed now
+  and then on a loaded host: a fixed pause stood for "the other task has finished", an elapsed time had to fall
+  between two bounds 100 ms apart, or a reply delay stood for the order in which servers answer. Twenty tests now
+  hold a test server's connection or answer until the test lets it go, wait for the state they look at, or check
+  that the thing that must not be waited for is still pending; what they check is the same. A test server that is
+  switched off now keeps its port without a moment in which another test could be given it. With two copies of the
+  module side by side on two cores, 51 of 220 runs failed before and 0 of 60 after. Five tests of the dial gap
+  still measure wall-clock time and can fail on a host loaded that heavily. No production code changes.
 
 ### Plans touched
 
 - [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-8 built, in PR #596.
 - [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-4 built, in PR #600.
 - [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-3a built, in PR #602.
+- [`p2p-dialing-and-discovery`](docs/plans/p2p-dialing-and-discovery.md) — item P5: the default resolver is
+  the system resolver, in PR #617.
 - [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — new, planning (0.6.0): the EVM
   transaction after a send, the recovery record for the other coin families and one rule for the EVM nonce reads,
   built in parts; part 1 built, in PR #616.
@@ -167,6 +325,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     warned about.
 
   Other requests to that node are not affected. Detail: PR #594; CRD ch.17 R17.8.2, status note of 2026-12-11.
+
+### Plans touched
+
+- [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-1c built (option 2), in PR #606.
+
+### Plans touched
+
+- [`p2p-dialing-and-discovery`](docs/plans/p2p-dialing-and-discovery.md) — in progress: P9 part A (one form per
+  address, the cause in the failed-dial line) in PR #595; part B (the hold-off for unreachable addresses, the
+  peer-exchange target) in PR #607.
 
 ## [0.5.2-beta.1] — 2026-12-11
 

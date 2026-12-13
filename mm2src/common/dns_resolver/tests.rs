@@ -24,9 +24,13 @@ fn parse(value: serde_json::Value) -> Result<DnsMode, DnsResolverConfError> { pa
 fn fixed(servers: &[&str]) -> DnsMode { DnsMode::Fixed(servers.iter().map(|s| s.parse().unwrap()).collect()) }
 
 #[test]
-fn absent_null_and_google_select_google_public_dns() {
-    assert_eq!(parse_dns_resolver(None).unwrap(), DnsMode::Google);
-    assert_eq!(parse(json!(null)).unwrap(), DnsMode::Google);
+fn absent_and_null_select_the_system_resolver() {
+    assert_eq!(parse_dns_resolver(None).unwrap(), DnsMode::System);
+    assert_eq!(parse(json!(null)).unwrap(), DnsMode::System);
+}
+
+#[test]
+fn google_selects_google_public_dns() {
     assert_eq!(parse(json!("google")).unwrap(), DnsMode::Google);
 }
 
@@ -93,6 +97,14 @@ fn every_other_value_is_refused_with_an_error_that_names_the_key_and_the_value()
             value,
             text
         );
+        // The list of accepted forms names "system" as the default and "google" without that remark.
+        assert!(
+            text.contains("\"system\" (the default, also an absent key or null)"),
+            "{}: {}",
+            value,
+            text
+        );
+        assert!(!text.contains("\"google\" (the default"), "{}: {}", value, text);
     }
 }
 

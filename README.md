@@ -103,9 +103,9 @@ Minimal example:
 > passphrase, `MM2.json` and activation requests, move the coins to the noted address, and
 > upgrade again. Read the upgrade notes in the [`CHANGELOG`](CHANGELOG.md) before you upgrade.
 
-> **Name lookups.** From 0.4.0 the node looks up every name through Google Public
-> DNS unless `dns_resolver` says otherwise. On a network that blocks Google Public
-> DNS, set `"dns_resolver": "system"` or your own DNS servers before you upgrade;
+> **Name lookups.** From 0.6.0 the node looks up every name through your computer's
+> own resolver unless `dns_resolver` says otherwise. Releases 0.4.0 to 0.5.3 used
+> Google Public DNS by default; set `"dns_resolver": "google"` to keep that;
 > see [Network configuration](docs/NETWORK_CONFIG.md#dns-resolver).
 
 > **WalletConnect session storage.** The optional `wc_session_persistence`
