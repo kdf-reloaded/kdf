@@ -2756,9 +2756,15 @@ async fn place_taker_order(
     if let Some(timeout) = req.timeout {
         order_builder = order_builder.with_timeout(timeout);
     }
-    let order = order_builder
-        .build()
-        .map_to_mm(|e| TakerOrderError::from_taker_order_build_error(e, base_coin.ticker(), rel_coin.ticker()))?;
+    let order = order_builder.build().map_to_mm(|e| {
+        TakerOrderError::from_taker_order_build_error(
+            e,
+            base_coin.ticker(),
+            rel_coin.ticker(),
+            base_coin.decimals(),
+            rel_coin.decimals(),
+        )
+    })?;
 
     // The save comes first (CRD ch.32 R-GH8a): a failed save returns its error with nothing subscribed and no
     // request sent.
@@ -3299,9 +3305,9 @@ async fn create_maker_order_impl(
         .with_rel_orderbook_ticker(ordermatch_ctx.orderbook_ticker(rel_coin.ticker()))
         .with_timeout(req.timeout_in_minutes);
 
-    let new_order = builder
-        .build()
-        .map_to_mm(|e| SetPriceError::from_maker_order_build_error(e, &req.base, &req.rel))?;
+    let new_order = builder.build().map_to_mm(|e| {
+        SetPriceError::from_maker_order_build_error(e, &req.base, &req.rel, base_coin.decimals(), rel_coin.decimals())
+    })?;
 
     // An order of a coin whose swap evidence is not available now is accepted and saved, and starts paused: it is
     // announced once the coin is ready (maintainer decision of 2026-11-25/26 under CRD ch.51 R100). Judged before the
@@ -3470,8 +3476,15 @@ async fn update_maker_order_impl(
     // Validate and Add new_price to update_msg if new_price is found in the request
     let new_price = match req.new_price {
         Some(new_price) => {
-            validate_price(new_price.clone())
-                .map_to_mm(|e| UpdateMakerOrderError::from_maker_order_build_error(e, base, rel))?;
+            validate_price(new_price.clone()).map_to_mm(|e| {
+                UpdateMakerOrderError::from_maker_order_build_error(
+                    e,
+                    base,
+                    rel,
+                    base_coin.decimals(),
+                    rel_coin.decimals(),
+                )
+            })?;
             update_msg.with_new_price(new_price.clone().into());
             new_price
         },
@@ -3490,7 +3503,9 @@ async fn update_maker_order_impl(
             Some(min_volume),
             new_price.clone(),
         )
-        .map_to_mm(|e| UpdateMakerOrderError::from_maker_order_build_error(e, base, rel))?;
+        .map_to_mm(|e| {
+            UpdateMakerOrderError::from_maker_order_build_error(e, base, rel, base_coin.decimals(), rel_coin.decimals())
+        })?;
         update_msg.with_new_min_volume(actual_min_vol.into());
     }
 
@@ -3549,7 +3564,9 @@ async fn update_maker_order_impl(
         req.min_volume.clone(),
         new_price,
     )
-    .map_to_mm(|e| UpdateMakerOrderError::from_maker_order_build_error(e, base, rel))?;
+    .map_to_mm(|e| {
+        UpdateMakerOrderError::from_maker_order_build_error(e, base, rel, base_coin.decimals(), rel_coin.decimals())
+    })?;
 
     let order_mutex = {
         match ordermatch_ctx.maker_orders_ctx.lock().get_order(&req.uuid) {

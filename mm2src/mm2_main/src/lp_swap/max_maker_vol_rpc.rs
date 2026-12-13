@@ -1,6 +1,6 @@
 use coins::request_fee_scope::with_request_fee_scope;
 use coins::{is_tron_ticker_without_swaps, lp_coinfind_or_err, CoinFindError, FeeCapBelowBaseFee};
-use common::mm_number::MmNumberMultiRepr;
+use common::mm_number::{MmNumber, MmNumberMultiRepr};
 use common::HttpStatusCode;
 use derive_more::Display;
 use http::StatusCode;
@@ -10,6 +10,7 @@ use ser_error_derive::SerializeErrorType;
 use serde::{Deserialize, Serialize};
 
 use super::check_balance::CheckBalanceError;
+use super::display_amounts::display_truncated;
 use super::maker_swap::{get_max_maker_vol, CoinVolumeInfo};
 
 #[derive(Deserialize)]
@@ -168,10 +169,17 @@ async fn max_maker_vol_impl(
         locked_by_swaps,
     } = get_max_maker_vol(&ctx, &coin).await.mm_err(Into::into)?;
 
+    // The answer shows the amounts at the coin's decimals; `rational` and `fraction` stay exact.
+    let decimals = coin.decimals();
+    let shown = |n: MmNumber| {
+        let mut repr = MmNumberMultiRepr::from(n);
+        repr.decimal = display_truncated(&repr.decimal, decimals);
+        repr
+    };
     Ok(MaxMakerVolResponse {
         coin: req.coin,
-        volume: MmNumberMultiRepr::from(volume),
-        balance: MmNumberMultiRepr::from(balance),
-        locked_by_swaps: MmNumberMultiRepr::from(locked_by_swaps),
+        volume: shown(volume),
+        balance: shown(balance),
+        locked_by_swaps: shown(locked_by_swaps),
     })
 }
