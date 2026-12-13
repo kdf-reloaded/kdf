@@ -19,6 +19,7 @@
 //    eth_types      – constants, ABIs, structs, enums, error conversions
 //    eth_gas_limit  – per-coin `gas_limit` / `gas_limit_v2` overrides (CRD ch. 57)
 //    eth_impl       – EthCoinImpl methods, transaction helpers, utility fns
+//    eth_look_after_send – the look after an accepted send (CRD ch.35 R35.1.12)
 //    eth_swap_ops   – SwapOps + WatcherOps trait impls
 //    eth_swap_evidence – directed per-node reads and the agreed legacy swap reads (CRD ch.51 R100)
 //    eth_market_ops – MarketCoinOps trait impl
@@ -97,6 +98,7 @@ mod eth_activation;
 mod eth_gas_limit;
 mod eth_impl;
 mod eth_logs_window;
+mod eth_look_after_send;
 mod eth_market_ops;
 mod eth_mm_coin;
 mod eth_stale_nonce;
