@@ -225,6 +225,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   refund deadline on the wall clock, which a busy host could miss. The refund step's two deadline checks that read
   the wall clock now read the clock the step is given, which is the wall clock in production, so behavior does not
   change; the tests drive a test clock and check exact counts.
+- **Electrum pool tests no longer assume how fast the host is.** Tests of the Electrum connection pool failed now
+  and then on a loaded host: a fixed pause stood for "the other task has finished", an elapsed time had to fall
+  between two bounds 100 ms apart, or a reply delay stood for the order in which servers answer. Twenty tests now
+  hold a test server's connection or answer until the test lets it go, wait for the state they look at, or check
+  that the thing that must not be waited for is still pending; what they check is the same. A test server that is
+  switched off now keeps its port without a moment in which another test could be given it. With two copies of the
+  module side by side on two cores, 51 of 220 runs failed before and 0 of 60 after. Five tests of the dial gap
+  still measure wall-clock time and can fail on a host loaded that heavily. No production code changes.
 
 ### Plans touched
 
