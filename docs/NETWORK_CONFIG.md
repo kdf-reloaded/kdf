@@ -173,8 +173,8 @@ use. One setting chooses those servers for every name:
 
 | `dns_resolver` | The node asks |
 |---|---|
-| absent, `null` or `"google"` (the default) | Google Public DNS: `8.8.8.8`, `8.8.4.4`, `2001:4860:4860::8888`, `2001:4860:4860::8844` |
-| `"system"` | your computer's own resolver, exactly as other programs do |
+| absent, `null` or `"system"` (the default) | your computer's own resolver, exactly as other programs do |
+| `"google"` | Google Public DNS: `8.8.8.8`, `8.8.4.4`, `2001:4860:4860::8888`, `2001:4860:4860::8844` |
 | an array of up to 8 addresses | only those DNS servers, in the order given |
 
 An address in the array is an IPv4 or IPv6 address, with an optional port (53 by default):
@@ -190,6 +190,11 @@ Any other value (a misspelled keyword, an empty array, a hostname) stops the nod
 an error naming the key. The node never falls back to the default: a resolver you did not choose
 would see every name.
 
+**Which one to choose.** The default works wherever the other programs on your computer can
+resolve names, also on a VPN or a network that lets DNS queries through only to its own
+resolver. `"google"` and your own servers do not depend on the resolver of the local network,
+but they resolve nothing where that network blocks them. Up to 0.5.3 the default was `"google"`.
+
 **When the node looks names up.** Not only at start:
 - A seed is looked up again each time it is redialed, which includes every reconnect after a
   dropped connection.
@@ -204,13 +209,15 @@ would see every name.
 **Cache.** With Google Public DNS or your own servers, answers are kept in memory for as long as
 their DNS records allow, but at least 30 seconds and at most an hour. An answer that a name does
 not exist is kept between 5 seconds and 5 minutes. Nothing is written to disk, so a restart
-starts with an empty cache. With `"system"`, your computer's resolver does its own caching.
+starts with an empty cache. With `"system"`, the default, the node keeps no cache: your
+computer's resolver does its own caching.
 
 **When the resolver can't be reached.** With Google Public DNS or your own servers, the node uses
 the last answer it got for a name, for up to 24 hours after that answer expired, and logs a
 warning once an hour. It does that only when no server answered, or a server reported its own
 failure, never when a server answered that the name does not exist. No other resolver is ever
-asked.
+asked. With `"system"`, the default, the node keeps no earlier answers: a name your computer's
+resolver cannot resolve fails until it can.
 
 **When a name can't be resolved.** Only the connection that needed it fails, and it is retried
 as usual. The node keeps running. A warning, at most once per hour per name, says which resolver
@@ -221,7 +228,9 @@ was asked and that `dns_resolver` chooses it.
 **What the setting does not hide:**
 - DNS queries go unencrypted on port 53, so the networks they cross can see and block them.
 - The names still appear in the TLS handshake and the HTTP headers sent to each server.
-- With the default, Google Public DNS learns every name the node looks up.
+- With the default, the resolver your computer uses learns every name the node looks up. That
+  is usually the resolver of your router, your internet provider or your VPN. With `"google"`,
+  Google Public DNS learns them.
 - With Google Public DNS or your own servers, the computer's hosts file (`/etc/hosts`) is read
   first, when the node starts. A name it lists is answered from it, and a later change to the
   file applies at the next start.
@@ -231,8 +240,8 @@ was asked and that `dns_resolver` chooses it.
 method still use your computer's resolver, whatever `dns_resolver` says.
 
 > **Compatibility:** GLEEC KDF has no such setting. It looks seeds up through Google Public DNS,
-> as KDF Reloaded's default does, and every other name through the computer's resolver, as
-> `"system"` does. No single value reproduces that mix. See
+> as `"google"` does, and every other name through the computer's resolver, as KDF Reloaded's
+> default does. No single value reproduces that mix. See
 > [GLEEC compatibility](GLEEC_COMPATIBILITY.md).
 
 ### Clock Check
