@@ -17,6 +17,12 @@
 //!
 //! An entry never touches note selection or the in-flight exclusion of §39.8.0.7: it holds a
 //! transaction id, an expiry height and a string, and nothing the wallet database does reads it.
+//!
+//! The same file keeps a second record, for the same reason of surviving every rebuild: the whole
+//! transaction of each accepted broadcast `send_outputs` made, with its expiry height (CRD ch.39
+//! R39.11.26a). The wallet database's own record of such a send is lost when the database is
+//! replaced; this one answers the already-sent question of a swap after that, until the transaction
+//! is past its expiry height.
 
 use db_common::sqlite::rusqlite::{params, Connection};
 use std::collections::HashMap;
@@ -28,6 +34,11 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS tx_addresses (
     address TEXT NOT NULL,
     expiry_height INTEGER NOT NULL,
     PRIMARY KEY (txid, side, address)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS own_sends (
+    txid BLOB NOT NULL PRIMARY KEY,
+    expiry_height INTEGER NOT NULL,
+    raw BLOB NOT NULL
 ) WITHOUT ROWID;";
 
 /// Which side of a transaction an address is on.
@@ -155,6 +166,79 @@ impl TxAddressStore {
             removed += conn
                 .execute("DELETE FROM tx_addresses WHERE txid = ?1", params![txid])
                 .map_err(|e| e.to_string())?;
+        }
+        Ok(removed)
+    }
+
+    /// Keeps the whole transaction `raw` the node broadcast as its own, with the id `txid` (internal
+    /// byte order) and the expiry height `expiry_height` (R39.11.26a). The same transaction kept twice
+    /// is one entry.
+    pub(crate) fn keep_own_send(&self, txid: &[u8; 32], expiry_height: u32, raw: &[u8]) -> Result<(), String> {
+        let conn = self.open()?;
+        conn.execute(
+            "INSERT OR REPLACE INTO own_sends (txid, expiry_height, raw) VALUES (?1, ?2, ?3)",
+            params![&txid[..], expiry_height, raw],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// The kept own sends whose bytes contain `script_pubkey`, in the order of their ids. The byte
+    /// match only narrows the entries; the caller decides whether one really pays the script. A
+    /// missing file holds none; an error is the file's, never an empty answer.
+    pub(crate) fn own_sends_containing(&self, script_pubkey: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+        if !self.path.exists() {
+            return Ok(Vec::new());
+        }
+        let conn = self.open()?;
+        let mut stmt = conn
+            .prepare("SELECT raw FROM own_sends WHERE instr(raw, ?1) > 0 ORDER BY txid")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![script_pubkey], |row| row.get::<_, Vec<u8>>(0))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        Ok(rows)
+    }
+
+    /// Removes the kept own sends that no longer need to answer (R39.11.26a): those whose expiry height
+    /// is below `scanned_height`, the highest block the wallet database has scanned, mined or not. A
+    /// transaction mined before its expiry height stays kept until that height has passed too, so a
+    /// reorganization that takes it out of its block and rebuilds the wallet database still finds it
+    /// here. An expiry height of 0 never passes; such an entry goes once `is_mined` answers yes.
+    /// Returns the number of entries removed.
+    pub(crate) fn prune_own_sends(
+        &self,
+        scanned_height: u64,
+        mut is_mined: impl FnMut(&[u8]) -> Result<bool, String>,
+    ) -> Result<usize, String> {
+        if !self.path.exists() {
+            return Ok(0);
+        }
+        let scanned_height = i64::try_from(scanned_height).map_err(|e| e.to_string())?;
+        let conn = self.open()?;
+        let mut removed = conn
+            .execute(
+                "DELETE FROM own_sends WHERE expiry_height != 0 AND expiry_height < ?1",
+                params![scanned_height],
+            )
+            .map_err(|e| e.to_string())?;
+        let never_expiring: Vec<Vec<u8>> = {
+            let mut stmt = conn
+                .prepare("SELECT txid FROM own_sends WHERE expiry_height = 0")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, Vec<u8>>(0))
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?
+        };
+        for txid in never_expiring {
+            if is_mined(&txid)? {
+                removed += conn
+                    .execute("DELETE FROM own_sends WHERE txid = ?1", params![txid])
+                    .map_err(|e| e.to_string())?;
+            }
         }
         Ok(removed)
     }

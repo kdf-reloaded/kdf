@@ -258,12 +258,19 @@ impl ZCoin {
         self.z_fields.wallet_db_scan_complete.load(AtomicOrdering::Relaxed)
     }
 
+    /// Fetches the compact blocks up to `target_height` from the admitted lightwalletd endpoints.
+    ///
+    /// `unfinished_swaps` is the number of saved, unfinished swaps that have this coin on either side
+    /// ([`crate::z_coin::unfinished_swaps_with_coin`]); while it is not zero, an explicit start that
+    /// would reset the scanned wallet is not applied and the fetch goes on from the local state (CRD
+    /// ch.39 R39.8.0be). A caller with no explicit start, or with `skip_sync_params`, passes `0`.
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn fetch_lightwalletd_compact_blocks_to_height(
         &self,
         target_height: u64,
         requested_start_height: Option<u64>,
         skip_sync_params: bool,
+        unfinished_swaps: usize,
         progress: &(dyn Fn(u64, u64) + Send + Sync),
     ) -> Result<u64, ShieldedFetchError> {
         // Only admitted endpoints: an off-branch endpoint above the wallet's anchor would otherwise
@@ -287,10 +294,21 @@ impl ZCoin {
                 target_height,
                 requested_start_height,
                 skip_sync_params,
+                unfinished_swaps,
                 progress,
             )
             .await
     }
+
+    /// Whether this activation kept the wallet's start instead of applying a changed one, because
+    /// swaps of the coin are unfinished (CRD ch.39 R39.8.0be). The start kept is
+    /// [`Self::shielded_wallet_sync_start_height`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn shielded_start_change_deferred(&self) -> bool { self.z_fields.shielded_history.start_change_deferred() }
+
+    /// WASM has no wallet database to reset, so it never defers a start (CRD ch.39 R39.8.0be).
+    #[cfg(target_arch = "wasm32")]
+    pub fn shielded_start_change_deferred(&self) -> bool { false }
 
     /// The height the shielded scan is anchored at (R39.8.0h), used to report
     /// `first_sync_block` unconditionally even when the caller supplied no
@@ -860,6 +878,9 @@ impl ZCoin {
                         // record below, so that the unmined row never shows without them. Only
                         // after the backend accepted the transaction, as the record below.
                         self.record_tx_addresses(&tx, &addresses);
+                        // The send kept where no wallet-database rebuild reaches (R39.11.26a), with the
+                        // address record and before the wallet database's own record.
+                        self.keep_own_send(&tx);
                         // Only after the backend accepted it: a refused broadcast must
                         // leave every selected note immediately reusable (R39.8.0ap).
                         self.record_sent_shielded_tx(&tx, additional_data.fee_amount);
@@ -929,6 +950,35 @@ impl ZCoin {
                     e
                 );
             }
+        }
+    }
+
+    /// Keeps `tx`, a transaction the backend has just accepted, as the node's own send in the file
+    /// of the address record (CRD ch.39 R39.11.26a). No reset, rebuild or rewind of the wallet
+    /// database touches that file, so the already-sent question of a swap still finds the payment
+    /// after one, and after a restart, until it is past its expiry height.
+    ///
+    /// Light mode only, as the wallet database record it backs up. A failure is logged and the
+    /// send goes on: the transaction is on the network by the time this runs.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn keep_own_send(&self, tx: &ZTransaction) {
+        if !self.is_light() {
+            return;
+        }
+        let mut raw = Vec::new();
+        let kept = tx.write(&mut raw).map_err(|e| e.to_string()).and_then(|()| {
+            self.z_fields
+                .shielded_history
+                .keep_own_send(tx.txid().as_ref(), u32::from(tx.expiry_height()), &raw)
+        });
+        if let Err(e) = kept {
+            log::warn!(
+                "ZCoin {}: could not keep sent transaction {:?} outside the shielded wallet DB: {}. \
+                 Only the wallet DB records it.",
+                self.ticker(),
+                tx.txid(),
+                e
+            );
         }
     }
 

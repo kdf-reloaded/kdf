@@ -1728,6 +1728,127 @@ mod own_send_record {
         assert!(address_requests(&restarted) > 0, "{:?}", methods(&restarted));
     }
 
+    /// R39.11.26a: the own-send record answers "sent" after the wallet database was reset for a changed
+    /// start. The payment is unmined and within its expiry, and the servers hold no payment to the HTLC.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_own_send_record_answers_sent_after_a_reset_for_a_changed_start() {
+        let Some(fixture) = LightCoinFixture::new() else { return };
+        let funding = fund_htlc(&fixture).await;
+        let target = fixture.tip.max(12);
+        assert!(
+            fixture
+                .history()
+                .apply_activation_start_for_test(target, Some(3), 0)
+                .unwrap(),
+            "the changed start resets the wallet database"
+        );
+        fixture.transport.calls.lock().clear();
+
+        let found = already_sent(&fixture, MY_KEY, OTHER_KEY).await;
+
+        assert_is(found, &funding);
+        assert_eq!(address_requests(&fixture), 0, "{:?}", methods(&fixture));
+    }
+
+    /// R39.11.26a: the own-send record answers "sent" after the rebuild of a chain divergence, and
+    /// after a restart over the rebuilt files.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_own_send_record_answers_sent_after_a_divergence_rebuild_and_a_restart() {
+        let Some(fixture) = LightCoinFixture::new() else { return };
+        let funding = fund_htlc(&fixture).await;
+        fixture
+            .history()
+            .rebuild_wallet_at_empty_anchor_for_test(WALLET_BIRTHDAY, [9u8; 32])
+            .unwrap();
+        fixture.transport.calls.lock().clear();
+
+        let found = already_sent(&fixture, MY_KEY, OTHER_KEY).await;
+        assert_is(found, &funding);
+        assert_eq!(address_requests(&fixture), 0, "{:?}", methods(&fixture));
+
+        let restarted = fixture.reopen();
+        let found = already_sent(&restarted, MY_KEY, OTHER_KEY).await;
+        assert_is(found, &funding);
+        assert_eq!(address_requests(&restarted), 0, "{:?}", methods(&restarted));
+    }
+
+    /// The script of the HTLC output of `funding`.
+    fn htlc_script_of(funding: &ZTransaction) -> Vec<u8> {
+        funding
+            .transparent_bundle()
+            .unwrap()
+            .vout
+            .iter()
+            .find(|out| out.script_pubkey().0 .0.len() == 23)
+            .unwrap()
+            .script_pubkey()
+            .0
+             .0
+            .clone()
+    }
+
+    /// R39.11.26a: after a rebuild, the kept own send stops answering once the tip has passed its expiry
+    /// height, by the rule of the wallet database's record: the servers are asked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_kept_own_send_stops_answering_once_the_tip_passes_its_expiry() {
+        let Some(fixture) = LightCoinFixture::new() else { return };
+        let funding = fund_htlc(&fixture).await;
+        let expiry: u64 = u32::from(funding.expiry_height()).into();
+        fixture
+            .history()
+            .rebuild_wallet_at_empty_anchor_for_test(WALLET_BIRTHDAY, [9u8; 32])
+            .unwrap();
+        let mut restarted = fixture.reopen();
+        assert_eq!(
+            restarted
+                .history()
+                .kept_own_sends_containing_in_any_store(&htlc_script_of(&funding))
+                .unwrap()
+                .len(),
+            1,
+            "the send is kept"
+        );
+        restarted.set_tip(expiry + 1);
+
+        let found = already_sent(&restarted, MY_KEY, OTHER_KEY).await;
+
+        assert!(found.is_none(), "the expired kept send did not answer");
+        assert!(address_requests(&restarted) > 0, "{:?}", methods(&restarted));
+    }
+
+    /// R39.11.26a: the kept own send is removed by the first scan pass whose scanned height has passed
+    /// its expiry height; a pass at the expiry height itself keeps it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_kept_own_send_is_removed_once_the_scan_passes_its_expiry() {
+        let Some(mut fixture) = LightCoinFixture::new() else {
+            return;
+        };
+        let funding = fund_htlc(&fixture).await;
+        let expiry = u32::from(funding.expiry_height());
+        let script_pubkey = htlc_script_of(&funding);
+        let kept = |fixture: &LightCoinFixture| {
+            fixture
+                .history()
+                .kept_own_sends_containing_in_any_store(&script_pubkey)
+                .unwrap()
+                .len()
+        };
+
+        fixture.advance_empty_blocks_to(expiry);
+        assert_eq!(
+            kept(&fixture),
+            1,
+            "kept while the scanned height has not passed the expiry height"
+        );
+
+        fixture.advance_empty_blocks_to(expiry + 1);
+        assert_eq!(
+            kept(&fixture),
+            0,
+            "removed once the scanned height has passed the expiry height"
+        );
+    }
+
     /// With nothing recorded the answer "not sent" comes from the servers' scripted healthy empty
     /// history; the record contributes nothing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1744,16 +1865,18 @@ mod own_send_record {
         );
     }
 
-    /// A wallet database that cannot be read is no answer either way: the question goes on to the
-    /// server path, which here fails on the same unreadable database (the backend's branch binding
-    /// lives in it) and so returns the undetermined error. The record answered neither "sent" nor
-    /// "not sent".
+    /// A wallet database that cannot be read is no answer either way: with no own send kept outside it
+    /// (R39.11.26a), the question goes on to the server path, which here fails on the same unreadable
+    /// database (the backend's branch binding lives in it) and so returns the undetermined error. The
+    /// record answered neither "sent" nor "not sent".
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_unreadable_record_falls_through_to_the_server_path() {
         let Some(fixture) = LightCoinFixture::new() else { return };
         fund_htlc(&fixture).await;
         let restarted = fixture.reopen();
         std::fs::write(restarted.history().wallet_db_path(), b"this is not a database").unwrap();
+        // Nothing is kept outside the wallet database: a missing address-record file holds no own send.
+        std::fs::remove_file(restarted.history().tx_addresses_path()).unwrap();
 
         let answer = restarted
             .coin
@@ -1762,6 +1885,106 @@ mod own_send_record {
             .await;
 
         let error = answer.expect_err("an unreadable record never answers, either way");
+        assert!(error.contains("the HTLC could not be searched for"), "{error}");
+    }
+
+    /// Reads the chain tip once, as a running coin does before its swap asks the already-sent question:
+    /// the endpoints are admitted, and the admission is kept for the admission interval. The admission
+    /// reads the consensus branch binding from the wallet database, so it is made while that file can
+    /// still be read.
+    async fn admit_endpoints(fixture: &LightCoinFixture) {
+        let UtxoRpcClientEnum::LightWalletD(client) = &fixture.coin.as_ref().rpc_client else {
+            panic!("the fixture's coin is a Light-mode coin");
+        };
+        client.0.chain_tip().await.expect("the endpoints are admitted");
+    }
+
+    /// R39.11.26a: when the wallet database's record cannot be read, the own sends kept outside it are
+    /// still read and judged by the same rule. A kept send that pays exactly the HTLC script and is not
+    /// past its expiry height answers "sent" with that transaction, and no server is asked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_kept_own_send_answers_sent_when_the_wallet_database_record_cannot_be_read() {
+        let Some(fixture) = LightCoinFixture::new() else { return };
+        let funding = fund_htlc(&fixture).await;
+        let restarted = fixture.reopen();
+        admit_endpoints(&restarted).await;
+        std::fs::write(restarted.history().wallet_db_path(), b"this is not a database").unwrap();
+
+        let found = already_sent(&restarted, MY_KEY, OTHER_KEY).await;
+
+        assert_is(found, &funding);
+        assert_eq!(address_requests(&restarted), 0, "{:?}", methods(&restarted));
+    }
+
+    /// R39.11.26a: when the wallet database's record cannot be read and the kept own send is past its
+    /// expiry height against the fresh tip, the kept send does not count and the servers are asked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_expired_kept_own_send_leaves_the_question_to_the_servers_when_the_wallet_database_record_cannot_be_read(
+    ) {
+        let Some(fixture) = LightCoinFixture::new() else { return };
+        let funding = fund_htlc(&fixture).await;
+        let expiry: u64 = u32::from(funding.expiry_height()).into();
+        let mut restarted = fixture.reopen();
+        restarted.set_tip(expiry + 1);
+        admit_endpoints(&restarted).await;
+        std::fs::write(restarted.history().wallet_db_path(), b"this is not a database").unwrap();
+
+        let answer = restarted
+            .coin
+            .check_if_my_payment_sent(TIME_LOCK, &key(MY_KEY), &key(OTHER_KEY), &SECRET_HASH, 0, &None)
+            .compat()
+            .await;
+
+        assert!(
+            !matches!(answer, Ok(Some(_))),
+            "the expired kept send did not answer \"sent\": {:?}",
+            answer.as_ref().map(Option::is_some)
+        );
+        assert!(
+            address_requests(&restarted) > 0,
+            "the servers were asked: {:?}",
+            methods(&restarted)
+        );
+    }
+
+    /// R39.11.26a item 2: judging a kept own send takes the tip read, the tip read needs the endpoints
+    /// admitted, and the admission reads the consensus branch binding from the wallet database. With that
+    /// binding unreadable and no admission in force, the tip cannot be read, so even a kept send that pays
+    /// the HTLC script within its expiry does not answer "sent": R39.11.26 applies as before, and the
+    /// question goes on to the server path, which here fails on the same unreadable database and returns
+    /// the undetermined error.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn without_an_admission_in_force_an_unreadable_branch_binding_leaves_the_kept_own_send_unjudged() {
+        let Some(fixture) = LightCoinFixture::new() else { return };
+        let funding = fund_htlc(&fixture).await;
+        let restarted = fixture.reopen();
+        assert!(
+            methods(&restarted).is_empty(),
+            "a restart makes no request of its own, so no admission is in force"
+        );
+        assert_eq!(
+            restarted
+                .history()
+                .kept_own_sends_containing_in_any_store(&htlc_script_of(&funding))
+                .unwrap()
+                .len(),
+            1,
+            "the send is kept"
+        );
+        std::fs::write(restarted.history().wallet_db_path(), b"this is not a database").unwrap();
+
+        let answer = restarted
+            .coin
+            .check_if_my_payment_sent(TIME_LOCK, &key(MY_KEY), &key(OTHER_KEY), &SECRET_HASH, 0, &None)
+            .compat()
+            .await;
+
+        assert!(
+            !matches!(answer, Ok(Some(_))),
+            "the kept send did not answer \"sent\": {:?}",
+            answer.as_ref().map(Option::is_some)
+        );
+        let error = answer.expect_err("an unjudged kept send never answers, either way");
         assert!(error.contains("the HTLC could not be searched for"), "{error}");
     }
 
