@@ -261,11 +261,14 @@ What a relay changes on the node's side:
   agree between two servers on two hosts, or on the answer of the one server the operator names as
   trusted (CRD ch.51 R100; for this coin the status note of 2026-11-23 in ch.39 §39.11). A coin with
   one server and no trusted one starts no swap. A relay is one server, so it is named as the trusted
-  one (activation field `swap_evidence_node`) and its answer alone is taken. Comparing servers is
-  then the host's matter: the user trusts the server the host talks to.
+  one (activation field `swap_evidence_node`) and its answer alone is taken. The trusted server has
+  to be one of the coin's listed servers (`light_wallet_d_servers`), so the relay is listed there.
+  Comparing servers is then the host's matter: the user trusts the server the host talks to.
 - **Or the relay fans out.** The relay could offer each of the host's servers as an endpoint of its
-  own, and the node would compare two as today. The rule counts servers by host name as written, so
-  two endpoints on the local machine need a rule of their own. Open for the design pass.
+  own, and the node would compare two as today. The rule counts servers by host name as written and
+  resolves no name: two ports on one host are one server, while two spellings of the local machine
+  would count as two. A fan-out design must not rely on that; two endpoints on the local machine
+  need a rule of their own. Open for the design pass.
 - **The Electrum fallback is outside the relay as asked.** A node with a relay and no Electrum
   servers of its own has no fallback for those three questions.
 - **Without a relay** nothing changes: way A.
@@ -278,8 +281,8 @@ the relay as well.
 | Stage | What the node needs | When the host does not serve |
 |---|---|---|
 | Before the node's payment is sent | the host, to build and sign; the chain, to broadcast | The swap ends cleanly. A taker whose fee is already paid loses the fee. |
-| The node's payment is sent and the swap goes on | the chain only: watch the counterparty, and spend its payment with the secret before that payment's lock time | With a chain connection, nothing. Without one past the counterparty's lock time, the counterparty can take its payment back while the node's payment has already been spent: the swap amount is lost. This is the position of the side that claims second (the taker in the legacy protocol). |
-| The node's payment is sent and the swap does not complete | the chain only: refund after the node's own lock time | With a chain connection, nothing. Without one, the refund waits until the connection is back; the funds stay locked, not lost. |
+| The node's payment is sent and the swap goes on | the chain only: watch the counterparty, and spend its payment with the secret before that payment's lock time | With a chain connection, nothing. Without one past the counterparty's lock time, the counterparty can take its payment back while the node's payment has already been spent: the swap amount is lost. This is the position of the side that claims second (the taker in the legacy protocol). For the side that claims first, a missed claim only moves the swap to the third row. |
+| The node's payment is sent and the swap does not complete | the chain only: refund after the node's own lock time | With a chain connection, nothing. Without one, the refund waits until the connection is back. For the side that holds the secret the funds stay locked, not lost. For the other side, the counterparty can still claim the node's payment until it is refunded, which turns this into the second row. |
 
 What follows:
 
@@ -291,7 +294,9 @@ What follows:
   an HTLC.
 - A host may want to stop everything on purpose, for example in a decoy mode. That is possible only
   within these limits: at any time before the node's payment is sent; after that only when the node
-  has backup servers, or for less time than is left before the deadlines.
+  has backup servers, or for less time than is left before the deadlines. For the side that does not
+  hold the secret, the deadline that counts in the third stage is the counterparty's lock time,
+  since the second row can begin at any moment.
 
 ### Transport
 
