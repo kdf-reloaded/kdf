@@ -3279,7 +3279,7 @@ previous sync state (`skip_sync_params`).
    as the coin it receives, whatever it has already paid. They are read through the reader of item 5 of
    R39.8.0bd, once per activation and before the first fetch. If the saved swaps cannot be read, the
    activation is refused with the typed error of that item. A context in which no reader is registered
-   defers nothing.
+   defers nothing. The reader returns legacy swaps; a shielded coin has no version-2 swaps.
 2. **When the rule applies.** Only to a request that R39.8.0h answers with a rewind: an explicit start
    point that differs from the wallet's sync anchor while scanned state exists. A wallet with no scanned
    state uses the requested start. An unchanged start point, an omitted one and `skip_sync_params` behave
@@ -8051,8 +8051,10 @@ R39.11.26a **The own-send record outlives every rebuild of the wallet database.*
 Reloaded-original, maintainer's decision of 2026-12-13.)* A transaction that this wallet recorded as its
 own accepted broadcast shall keep answering "sent" to the already-sent question until the tip has passed
 its expiry height, across every operation that replaces, recreates or rewinds the wallet database, and
-across a restart after it. Those operations are the rewind for a changed start point (R39.8.0h), the
-rebuild after a chain divergence and the reset of a stale empty checkpoint.
+across a restart after it. Among those operations are the rewind for a changed start point (R39.8.0h),
+the rebuild after a chain divergence, the reset of a stale empty checkpoint, the truncation after a chain
+reorganization, the upgrade of a wallet database of an earlier generation, and the setting aside of a
+wallet database that cannot be read.
 
 1. **Where it is kept.** When the backend accepts a broadcast of a Light-mode send, the transaction's
    id, its expiry height and its bytes are written to the address-record file of the key (item 3 of
@@ -8064,21 +8066,27 @@ rebuild after a chain divergence and the reset of a stale empty checkpoint.
    R39.11.26 for an unmined record: an output of exactly the HTLC script, and not past its expiry height
    against the fresh tip read. One that counts answers "sent" and the transaction is returned. A kept
    transaction never answers "not sent"; when the kept transactions cannot be read, a warning is logged
-   and the question goes to the servers.
+   and the question goes to the servers. The kept transactions are read also when the wallet databases'
+   record cannot be read. This narrows the sentence of R39.11.26 on a record that cannot be read: the
+   servers are asked only when no kept transaction counts. The judgment still takes the tip read, and
+   that read needs the endpoints admitted, which reads the consensus branch binding from the wallet
+   database. With a wallet database file that cannot be opened at all and no admission still in force,
+   the tip cannot be read and R39.11.26 applies as before.
 3. **When it is removed.** At the end of each scan pass, a kept transaction is removed once the height
    the wallet database has scanned has passed its expiry height, mined or not. One with no expiry height
-   is removed once the wallet database shows it mined. A wallet database that was just rebuilt scans from
-   its start again, so a send made shortly before the rebuild stays kept.
+   is removed once the wallet database shows it mined. The scanned height is never above the tip, so no
+   transaction that still answers is removed. Only the active key's file is cleaned.
 4. **Not covered.** The exclusion of in-flight notes (§39.8.0.7) is held in the wallet database and is
-   not carried across a rebuild. When the active wallet database's record cannot be read, the question
-   goes to the servers as R39.11.26 says, without a read of the kept transactions.
+   not carried across a rebuild.
 
 T39.11.w *The kept own-send record (R39.11.26a).* Tests with a scripted backend that holds no mined
 payment shall prove: after a send and the rewind for a changed start point, made through the call the
 activation uses, the already-sent question answers "sent" with the sent transaction; the same after the
 divergence rebuild, and after a new coin instance is opened over the same files; the kept transaction
 stops answering once the tip has passed its expiry height; it is removed once the scan has passed that
-height, and one with no expiry height once it is mined. The first of these fails without the kept record.
+height, and one with no expiry height once it is mined; with a wallet database whose record cannot be
+read, a kept transaction that counts answers "sent", and one past its expiry height leaves the question to
+the servers. The first of these fails without the kept record.
 
 R39.11.27 **A fresh swap skips the already-sent question for a shielded coin's own
 payment.** *(binding; Reloaded-original, maintainer Decision AK of 2026-10-28;

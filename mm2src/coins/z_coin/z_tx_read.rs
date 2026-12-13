@@ -483,10 +483,12 @@ fn classify_spend(spend: ZTransaction, input_index: usize) -> Result<FoundSwapTx
 /// After the wallet database's record, and before the servers, the sends kept outside the wallet
 /// database are read (R39.11.26a): a reset, rebuild or rewind of the wallet database loses its record,
 /// and such a send is then found there. A kept send has no mined height, so it is judged as an unmined
-/// record, by the same expiry rule.
+/// record, by the same expiry rule. The kept sends are read also when the wallet database's record
+/// cannot be read: a kept send that counts answers "sent" in that case too.
 ///
-/// `None` means "no counting record", never "not sent": a database that cannot be read, a tip that
-/// cannot be read and an expired record all leave the question to the servers.
+/// `None` means "no counting record", never "not sent": a database that cannot be read with no kept
+/// send that counts, kept sends that cannot be read, a tip that cannot be read and an expired record
+/// all leave the question to the servers.
 async fn recorded_own_send(coin: &ZCoin, client: &LightwalletdClient, script_pubkey: &[u8]) -> Option<ZTransaction> {
     let ticker = &coin.as_ref().conf.ticker;
     let records = match coin
@@ -495,13 +497,15 @@ async fn recorded_own_send(coin: &ZCoin, client: &LightwalletdClient, script_pub
         .recorded_transactions_containing_in_any_wallet(script_pubkey)
     {
         Ok(records) => records,
+        // The kept own sends are still read (R39.11.26a); without one that counts, the servers are asked.
         Err(e) => {
             log::warn!(
-                "ZCoin {}: the wallet database's send record could not be read ({}); asking the servers",
+                "ZCoin {}: the wallet database's send record could not be read ({}); reading the own sends \
+                 kept outside it, then asking the servers",
                 ticker,
                 e
             );
-            return None;
+            Vec::new()
         },
     };
     let mut unmined = Vec::new();

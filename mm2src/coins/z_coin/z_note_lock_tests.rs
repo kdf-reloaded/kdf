@@ -1860,16 +1860,18 @@ mod own_send_record {
         );
     }
 
-    /// A wallet database that cannot be read is no answer either way: the question goes on to the
-    /// server path, which here fails on the same unreadable database (the backend's branch binding
-    /// lives in it) and so returns the undetermined error. The record answered neither "sent" nor
-    /// "not sent".
+    /// A wallet database that cannot be read is no answer either way: with no own send kept outside it
+    /// (R39.11.26a), the question goes on to the server path, which here fails on the same unreadable
+    /// database (the backend's branch binding lives in it) and so returns the undetermined error. The
+    /// record answered neither "sent" nor "not sent".
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_unreadable_record_falls_through_to_the_server_path() {
         let Some(fixture) = LightCoinFixture::new() else { return };
         fund_htlc(&fixture).await;
         let restarted = fixture.reopen();
         std::fs::write(restarted.history().wallet_db_path(), b"this is not a database").unwrap();
+        // Nothing is kept outside the wallet database: a missing address-record file holds no own send.
+        std::fs::remove_file(restarted.history().tx_addresses_path()).unwrap();
 
         let answer = restarted
             .coin
@@ -1879,6 +1881,65 @@ mod own_send_record {
 
         let error = answer.expect_err("an unreadable record never answers, either way");
         assert!(error.contains("the HTLC could not be searched for"), "{error}");
+    }
+
+    /// Reads the chain tip once, as a running coin does before its swap asks the already-sent question:
+    /// the endpoints are admitted, and the admission is kept for the admission interval. The admission
+    /// reads the consensus branch binding from the wallet database, so it is made while that file can
+    /// still be read.
+    async fn admit_endpoints(fixture: &LightCoinFixture) {
+        let UtxoRpcClientEnum::LightWalletD(client) = &fixture.coin.as_ref().rpc_client else {
+            panic!("the fixture's coin is a Light-mode coin");
+        };
+        client.0.chain_tip().await.expect("the endpoints are admitted");
+    }
+
+    /// R39.11.26a: when the wallet database's record cannot be read, the own sends kept outside it are
+    /// still read and judged by the same rule. A kept send that pays exactly the HTLC script and is not
+    /// past its expiry height answers "sent" with that transaction, and no server is asked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_kept_own_send_answers_sent_when_the_wallet_database_record_cannot_be_read() {
+        let Some(fixture) = LightCoinFixture::new() else { return };
+        let funding = fund_htlc(&fixture).await;
+        let restarted = fixture.reopen();
+        admit_endpoints(&restarted).await;
+        std::fs::write(restarted.history().wallet_db_path(), b"this is not a database").unwrap();
+
+        let found = already_sent(&restarted, MY_KEY, OTHER_KEY).await;
+
+        assert_is(found, &funding);
+        assert_eq!(address_requests(&restarted), 0, "{:?}", methods(&restarted));
+    }
+
+    /// R39.11.26a: when the wallet database's record cannot be read and the kept own send is past its
+    /// expiry height against the fresh tip, the kept send does not count and the servers are asked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_expired_kept_own_send_leaves_the_question_to_the_servers_when_the_wallet_database_record_cannot_be_read(
+    ) {
+        let Some(fixture) = LightCoinFixture::new() else { return };
+        let funding = fund_htlc(&fixture).await;
+        let expiry: u64 = u32::from(funding.expiry_height()).into();
+        let mut restarted = fixture.reopen();
+        restarted.set_tip(expiry + 1);
+        admit_endpoints(&restarted).await;
+        std::fs::write(restarted.history().wallet_db_path(), b"this is not a database").unwrap();
+
+        let answer = restarted
+            .coin
+            .check_if_my_payment_sent(TIME_LOCK, &key(MY_KEY), &key(OTHER_KEY), &SECRET_HASH, 0, &None)
+            .compat()
+            .await;
+
+        assert!(
+            !matches!(answer, Ok(Some(_))),
+            "the expired kept send did not answer \"sent\": {:?}",
+            answer.as_ref().map(Option::is_some)
+        );
+        assert!(
+            address_requests(&restarted) > 0,
+            "the servers were asked: {:?}",
+            methods(&restarted)
+        );
     }
 
     /// The own-send record still answers before any Electrum server is asked, even where every

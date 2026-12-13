@@ -189,7 +189,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   replaced: for a changed sync start, after a chain divergence, or for a stale empty checkpoint. After such a
   rebuild the record could not answer for a payment that was broadcast and not mined yet. The sent transaction is
   now also kept in the coin's address-record file, which no rebuild replaces, until its expiry height has passed.
-  Detail: PR #621; CRD ch.39 R39.11.26a.
+  It is read even when the wallet database itself cannot be read. Detail: PR #621; CRD ch.39 R39.11.26a.
 
 ### Tests
 
