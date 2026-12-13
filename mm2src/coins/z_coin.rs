@@ -108,7 +108,7 @@ pub use z_key_switch::{UnfinishedSwapLeg, UnfinishedSwapsView};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod z_htlc_live_probe;
 #[cfg(not(target_arch = "wasm32"))]
-use z_htlc::{z_p2sh_spend, z_send_dex_fee, z_send_htlc};
+use z_htlc::{z_broadcast_saved_dex_fee, z_p2sh_spend, z_send_dex_fee, z_send_dex_fee_saved_first, z_send_htlc};
 
 #[cfg(not(target_arch = "wasm32"))] mod z_rpc;
 #[cfg(not(target_arch = "wasm32"))]

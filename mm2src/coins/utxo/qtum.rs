@@ -525,6 +525,20 @@ impl SwapOps for QtumCoin {
         utxo_common::send_taker_fee(self.clone(), dex_fee, fee_addr)
     }
 
+    async fn send_taker_fee_saved_first(
+        &self,
+        dex_fee: &DexFee,
+        fee_addr: &[u8],
+        _uuid: &[u8],
+        save: crate::saved_fee::SaveSignedFee,
+    ) -> Option<Result<TransactionEnum, TransactionErr>> {
+        Some(utxo_common::send_taker_fee_saved_first(self.clone(), dex_fee, fee_addr, save).await)
+    }
+
+    async fn broadcast_saved_taker_fee(&self, tx_bytes: &[u8]) -> Option<Result<TransactionEnum, TransactionErr>> {
+        Some(utxo_common::broadcast_saved_taker_fee(self, tx_bytes).await)
+    }
+
     fn send_maker_payment(
         &self,
         time_lock: u32,

@@ -3885,6 +3885,15 @@ The window this ordering opens -- between choosing notes and recording the
 broadcast, during which nothing marks them -- is closed by the serialization
 requirement of R39.8.0at, not by moving the record earlier.
 
+> **Status note (2026-12-13, Reloaded-original).** The send of a legacy swap's taker fee hands the built
+> transaction to the swap, which saves it before the broadcast (ch.51 R27a). The save runs inside the
+> serialized section of R39.8.0at and establishes nothing in the wallet: a save that fails, or a refused
+> broadcast, leaves every selected note free, as this rule requires. A broadcast of saved bytes builds and
+> signs nothing. Under the same section it asks the backend for the transaction, fails when the transaction
+> is not shown and its expiry height has passed, otherwise broadcasts, and then writes the records of an
+> accepted send (the addresses, the kept own send of R39.11.26a and the wallet database's record) and waits
+> for the confirmation as a first send does. Light mode only.
+
 R39.8.0aq **Release.** The release in the normal case is the block scan: once the
 block containing the transaction is scanned into the shielded wallet database, the
 notes it spends are recorded as spent there and the separate in-flight exclusion
@@ -9950,3 +9959,7 @@ entries in its list cannot be told apart. Passing the position to the fallback c
   swap of the coin is unfinished, and where the record of the wallet's own sends is kept across a rebuild
   of the wallet database. Both record the maintainer's decisions of 2026-12-13 and this repository's code;
   no forbidden-class input, so it needs no Dirty Gate pass. No cleared sentence is edited.
+- *Reloaded-original addition (2026-12-13, PR number to be set) -- the status note of that date after
+  R39.8.0ap.* The taker fee of a legacy swap is saved by the swap before its broadcast. It describes this
+  repository's code and ch.51 R27a; no forbidden-class input, so it needs no Dirty Gate pass. No cleared
+  sentence is edited.

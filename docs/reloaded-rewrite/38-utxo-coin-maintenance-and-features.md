@@ -6240,6 +6240,11 @@ protocol has no request for that minimum; the refusal names it.
 > 10,000. Of 109 fixed-fee coins asked on the same day, 57 gave no usable
 > estimate and 7 an estimate above ten times their fixed rate.
 
+> **Status note (2026-12-13, Reloaded-original).** On the taker fee of a legacy
+> swap the transaction of the retry is handed to the swap and saved before it
+> is broadcast, as the first one was (ch.51 R27a item 4). It spends at least
+> one input of the refused transaction, so the two cannot both be mined.
+
 T38.6.6o.1 *The refusal texts (R38.6.6o items 1 and 2).* The message of an
 Electrum server that wraps the chain node's text and appends the raw
 transaction (`the transaction was rejected by network rules.\n\nmempool min
@@ -7640,3 +7645,8 @@ R38.8.6 **Tests (two-direction, observable).**
   per second, runs of the released binary against loopback servers and
   against the reported server, and this repository's code; no reference
   input and no forbidden-class input; no sentence of the chapter is changed.
+- *Clean-side addition of 2026-12-13 (PR number to be set):* the status note of
+  that date before T38.6.6o.1 (the retry on the taker fee is saved before its
+  broadcast). Reloaded-original; this repository's code and ch.51 R27a; no
+  reference input and no forbidden-class input; no sentence of the chapter is
+  changed.

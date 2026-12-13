@@ -2,6 +2,7 @@ use super::*;
 use crate::z_coin::{z_refund_gate, z_tx_read};
 use crate::CanRefundHtlc;
 use crate::HtlcPaymentCheck;
+use crate::TransactionErr;
 
 #[async_trait]
 impl SwapOps for ZCoin {
@@ -14,6 +15,39 @@ impl SwapOps for ZCoin {
             Ok(tx.into())
         };
         Box::new(fut.boxed().compat())
+    }
+
+    /// Light mode only (CRD ch.51 R27): a native-mode coin answers `None` and sends its fee as before.
+    async fn send_taker_fee_saved_first(
+        &self,
+        dex_fee: &DexFee,
+        _fee_addr: &[u8],
+        uuid: &[u8],
+        save: crate::saved_fee::SaveSignedFee,
+    ) -> Option<Result<TransactionEnum, TransactionErr>> {
+        if !self.is_light() {
+            return None;
+        }
+        let amount = dex_fee.total_spend_amount().to_decimal();
+        Some(
+            z_send_dex_fee_saved_first(self, amount, uuid, save)
+                .await
+                .map(TransactionEnum::from)
+                .map_err(|e| TransactionErr::Plain(ERRL!("{}", e))),
+        )
+    }
+
+    /// Light mode only (CRD ch.51 R27).
+    async fn broadcast_saved_taker_fee(&self, tx_bytes: &[u8]) -> Option<Result<TransactionEnum, TransactionErr>> {
+        if !self.is_light() {
+            return None;
+        }
+        Some(
+            z_broadcast_saved_dex_fee(self, tx_bytes)
+                .await
+                .map(TransactionEnum::from)
+                .map_err(|e| TransactionErr::Plain(ERRL!("{}", e))),
+        )
     }
 
     fn send_maker_payment(

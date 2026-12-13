@@ -172,6 +172,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   settles the known limitation of 0.4.0-beta.1 "The log warns repeatedly about peer addresses that cannot be
   reached". Detail: PR #607; CRD ch.28 R27d and the status note of 2026-12-12 after R23.
 
+#### Swaps
+
+- **A taker's fee is signed once per swap.** The taker's fee step built, signed and broadcast the fee in one
+  call and saved its event afterwards, and a fee step that ran again signed a new fee. Now the signed fee is
+  saved in the swap's own record before it is broadcast, and a fee step that runs again broadcasts the saved
+  transaction and signs nothing. This holds for standard UTXO
+  coins, BCH, QTUM and shielded coins in Light mode (ARRR); the other coin families send their fee as before.
+  The swap's events and the RPC answers are unchanged, and the new field of the record is in no RPC answer. A
+  saved fee that the network no longer takes ends the swap at the fee step. Detail: PR number to be set; CRD
+  ch.51 R27a.
+
 #### Shielded coins
 
 - **A changed sync start of a shielded coin waits while a swap of the coin is unfinished.** When a shielded coin in
