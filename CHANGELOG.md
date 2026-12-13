@@ -41,6 +41,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - *What to do:* start the version that last used the directory.
   - Detail: PR #609; CRD ch.44 §44.9B (R44.9B.7).
 
+- **Name lookups go to your computer's resolver by default. To keep Google Public DNS, set
+  `"dns_resolver": "google"`.** A node whose `MM2.json` has no `dns_resolver` key now looks every name up through
+  the computer's own resolver, as other programs do. From 0.4.0 to 0.5.3 it asked Google Public DNS. Most nodes need
+  no step. Set `"dns_resolver": "google"` before you upgrade in two cases: the computer's resolver cannot resolve
+  public names, or you do not want the resolver of your network or VPN to learn which seeds, coin servers and
+  services the node uses. A node that sets the key is not affected. Detail: the entry under Changed, Start-up and
+  configuration.
+
 ### Changed
 
 #### Swaps
@@ -78,6 +86,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   check at the start saves the shorter text from now on; older records keep theirs. A coin that is not active is
   shown at the decimals of the coins configuration, a coin in neither at 24 places. No switch. CRD ch.51 (status
   note of 2026-12-12 under §51.6I) and ch.43 (status note under R43.1C.5).
+
+#### Start-up and configuration
+
+- **The default of `dns_resolver` is now `"system"`: a node that does not set the key uses the computer's own
+  resolver.** The default was Google Public DNS, asked directly. On a network that lets DNS queries through only to
+  its own resolver, as some VPN services do, such a node resolved no name: it reached no seed given by name and no
+  coin server. A wallet that writes `MM2.json` itself gave its user no way to set the key. Now an absent key and
+  `null` mean `"system"`. `"google"` and a list of DNS servers work as before. For a node without the key:
+  - names are looked up as for any other program on the computer, with that resolver's own cache;
+  - the node's own cache, and its use of the last answer for up to 24 hours when no DNS server answers, apply only
+    with `"google"` or your own servers;
+  - the resolver the computer uses (your router's, your provider's or your VPN's) learns the names, and Google
+    Public DNS does not.
+
+  The line the node logs at start says which resolver is used. Detail: PR #617; CRD ch.45 R45.6B.2 (status note of
+  2026-12-13); [Network configuration](docs/NETWORK_CONFIG.md#dns-resolver).
 
 ### Fixed
 
@@ -207,6 +231,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-8 built, in PR #596.
 - [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-4 built, in PR #600.
 - [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-3a built, in PR #602.
+- [`p2p-dialing-and-discovery`](docs/plans/p2p-dialing-and-discovery.md) — item P5: the default resolver is
+  the system resolver, in PR #617.
 
 ## [0.5.3-beta.1] — 2026-12-12
 
