@@ -709,9 +709,13 @@ fn t38_6_4_6_pings_go_to_maintained_connections_only() {
         Timer::sleep(0.15).await;
         let pings_of_the_demoted = s3.requests("server.ping");
         let pings_of_the_first = s1.requests("server.ping");
-        Timer::sleep(0.45).await;
+        // The maintained server is pinged three more times, which takes at least three intervals; the demoted one
+        // must have had none of those turns. The wait is for that state, not for a time that stands for it.
+        wait_until("three more pings of the first server", || {
+            s1.requests("server.ping") >= pings_of_the_first + 3
+        })
+        .await;
         assert_eq!(s3.requests("server.ping"), pings_of_the_demoted);
-        assert!(s1.requests("server.ping") >= pings_of_the_first + 3);
     });
 }
 
@@ -1073,7 +1077,14 @@ fn t38_6_4_12_r_the_probe_returns_after_the_live_servers_establishment() {
             StubServer::start(StubBehavior::Silent).await,
             StubServer::start(StubBehavior::Answer).await,
         );
-        let timings = test_timings();
+        // The silent servers' attempts last 4 s, so the build, which ends at the live server's establishment, ends
+        // long before them on a host that is slow by a second or two, and the state shows it: their attempts are
+        // still held when the build returns.
+        let timings = ElectrumPoolTimings {
+            establishment: ms(4_000),
+            call_budget: ms(10_000),
+            ..test_timings()
+        };
         let round = super::electrum_pool::round_budget(
             timings.call_budget,
             3,
@@ -1086,7 +1097,8 @@ fn t38_6_4_12_r_the_probe_returns_after_the_live_servers_establishment() {
         client.activation_probe().await.unwrap();
         let elapsed = started.elapsed();
         assert!(elapsed < round, "{elapsed:?} against the round budget {round:?}");
-        assert!(elapsed < ms(300), "{elapsed:?}");
+        assert!(!client.pool.probe_ended(), "the build waited for the silent servers");
+        assert!(snap(&client, 0).suspended_until.is_none() && snap(&client, 1).suspended_until.is_none());
         assert_eq!(maintained(&client), vec![2]);
 
         // The silent servers run out their establishment bound in the background and are suspended;
@@ -1107,12 +1119,25 @@ fn t38_6_4_12_r_with_every_server_live_the_highest_ranked_stays() {
             StubServer::start(StubBehavior::Answer).await,
             StubServer::start(StubBehavior::Answer).await,
         ];
-        // The highest-ranked server connects last.
-        servers[0].set_accept_delay(ms(120));
-        servers[1].set_accept_delay(ms(60));
-        let client = pool_client(&[&servers[0], &servers[1], &servers[2]], 1, Some(1), test_timings());
+        // The highest-ranked server connects last: the two others are not served until the test lets them go, the
+        // lowest-ranked first. The bounds on an attempt are wide, so that the hold is not cut by a bound.
+        let timings = ElectrumPoolTimings {
+            establishment: ms(5_000),
+            call_budget: ms(15_000),
+            ..test_timings()
+        };
+        servers[0].hold_new_connections(true);
+        servers[1].hold_new_connections(true);
+        let client = pool_client(&[&servers[0], &servers[1], &servers[2]], 1, Some(1), timings.clone());
 
         client.activation_probe().await.unwrap();
+        assert_eq!(maintained(&client), vec![2]);
+        servers[1].hold_new_connections(false);
+        wait_until("the second server to replace the third", || {
+            maintained(&client) == vec![1]
+        })
+        .await;
+        servers[0].hold_new_connections(false);
         wait_for_probe_end(&client).await;
         assert_eq!(maintained(&client), vec![0]);
         for rank in [1, 2] {
@@ -1124,8 +1149,11 @@ fn t38_6_4_12_r_with_every_server_live_the_highest_ranked_stays() {
         }
         assert!(snap(&client, 0).suspended_until.is_none());
         // A server that connected after the first success but did not outrank the member is released at once.
-        let client_two = pool_client(&[&servers[2], &servers[1]], 1, Some(1), test_timings());
+        servers[1].hold_new_connections(true);
+        let client_two = pool_client(&[&servers[2], &servers[1]], 1, Some(1), timings);
         client_two.activation_probe().await.unwrap();
+        assert_eq!(maintained(&client_two), vec![0]);
+        servers[1].hold_new_connections(false);
         wait_for_probe_end(&client_two).await;
         assert_eq!(maintained(&client_two), vec![0]);
     });
@@ -2438,7 +2466,7 @@ async fn three_maintained_listing_ranked(
             tip_checks: false,
             ..PoolSetup::new("QGUARD")
         },
-        test_timings(),
+        roomy(),
         script_draw(&[], 0.5),
     );
     client.pool.run_pass().await;
@@ -3426,6 +3454,19 @@ fn lenient() -> ElectrumPoolTimings {
     }
 }
 
+/// The test timings with the bounds on one attempt and one call widened, for the tests whose servers all answer at
+/// once: the bounds only end a wait that would otherwise be for ever, so a host that is slow by seconds cannot make a
+/// request run out of its bound and drop a session the test counts on. The tests of a server that does not answer
+/// keep the short bounds.
+fn roomy() -> ElectrumPoolTimings {
+    ElectrumPoolTimings {
+        establishment: ms(5_000),
+        request: ms(6_000),
+        call_budget: ms(15_000),
+        ..test_timings()
+    }
+}
+
 /// Runs `asks` requests of `method` at once and waits for all of them.
 async fn ask_together(client: &ElectrumClientImpl, method: &str, asks: usize) {
     let answers = futures::future::join_all((0..asks).map(|_| ask(client, method))).await;
@@ -3459,6 +3500,11 @@ fn t38_6_4l_1_random_and_listed_measure_nothing() {
                 script_draw(&[], 0.5),
             );
             activate_and_start(&client).await;
+            // The header request on joining is sent after the connection is maintained; the reads come after it.
+            wait_until("the header request of each stub on joining", || {
+                servers.iter().all(|server| server.requests(HEADERS) >= 1)
+            })
+            .await;
             // A slow request is a sample of the smoothed latency (R38.6.4a item 7), but nothing is judged by it
             // and a re-measure round does not run.
             servers[0].set_reply_delay("blockchain.block.header", ms(150));
@@ -4587,12 +4633,12 @@ fn t38_6_4o_9_a_lasting_ahead_episode_logs_once_and_clears_once() {
         })
         .await;
         if capturing {
+            // The capture of the log may trail the state by a moment.
+            let again = format!("WARN {ticker}: Electrum server {} is up to date again", c.addr());
+            wait_until("the up to date line", || warn_lines(ticker).len() >= 2).await;
             let lines = warn_lines(ticker);
             assert_eq!(lines.len(), 2, "{lines:?}");
-            assert_eq!(
-                lines[1],
-                format!("WARN {ticker}: Electrum server {} is up to date again", c.addr())
-            );
+            assert_eq!(lines[1], again);
         }
     });
 }
@@ -4716,6 +4762,8 @@ fn t38_6_4o_5_a_silent_connection_is_stuck_while_another_one_hears_news() {
         })
         .await;
         if capturing {
+            // The capture of the log may trail the state by a moment.
+            wait_until("the up to date line", || warn_lines(ticker).len() >= 2).await;
             let lines = warn_lines(ticker);
             assert_eq!(lines.len(), 2, "{lines:?}");
             assert_eq!(
@@ -5624,14 +5672,26 @@ fn t38_6_4o_9_a_round_connects_at_most_four_servers_at_a_time() {
         client.activation_probe().await.unwrap();
         wait_for_probe_released(&client).await;
         client.start_pool(false);
+        // The candidates take a connection and serve it only when let go, so that an attempt of the round cannot end
+        // before the test has looked: the fifth and sixth have no free place for as long as the hold lasts (the
+        // establishment bound of `lenient` is 5 s).
         for candidate in &candidates {
-            candidate.set_accept_delay(ms(600));
+            candidate.hold_new_connections(true);
         }
         // A goes silent: the lone connection turns poor after the stale floor and a round starts.
         wait_until("the first round", || !client.pool.remeasure_rounds().is_empty()).await;
+        let in_flight = || candidates.iter().filter(|candidate| candidate.accepted() >= 2).count();
+        wait_until("four connections of the round to be in flight", || in_flight() >= 4).await;
+        // The width is the limit: give a fifth attempt the chance to start, and see that it does not.
         Timer::sleep(0.2).await;
-        let started = candidates.iter().filter(|candidate| candidate.accepted() >= 2).count();
-        assert_eq!(started, 4, "four connections of the round are in flight, not all six");
+        assert_eq!(
+            in_flight(),
+            4,
+            "four connections of the round are in flight, not all six"
+        );
+        for candidate in &candidates {
+            candidate.hold_new_connections(false);
+        }
         wait_until("every candidate to be measured", || {
             candidates.iter().all(|candidate| candidate.accepted() >= 2)
         })
@@ -5730,7 +5790,7 @@ async fn good_stub() -> StubServer {
 /// answers: a listener that never accepts cannot be told from it in-process, and an address that black-holes depends
 /// on the network of the host), one that refuses every connection at once and one good one, `max_connected` 2 and a
 /// draw that ranks the good stub last, under `mixed` and `random`: when the build returns the maintained set holds the
-/// good stub, and a balance read with the caller's budget (20 s, scaled to 400 ms) is answered by it within that
+/// good stub, and a balance read with the caller's budget (20 s, scaled to 10 s) is answered by it within that
 /// budget, in each of 20 runs.
 #[test]
 fn t38_6_4_14_a_dead_and_a_refusing_server_at_activation() {
@@ -5740,7 +5800,15 @@ fn t38_6_4_14_a_dead_and_a_refusing_server_at_activation() {
             StubServer::start(StubBehavior::Down).await,
         );
         let good = good_stub().await;
-        let budget = ms(400);
+        // The caller's budget is 10 s and the dead stub's attempt would last 20 s, so a build or a read that waited
+        // for the dead stub would run out of the budget, and a slow host (by seconds) cannot make a good answer miss it.
+        let budget = ms(10_000);
+        let timings = ElectrumPoolTimings {
+            establishment: ms(20_000),
+            request: ms(6_000),
+            call_budget: ms(30_000),
+            ..test_timings()
+        };
         for order in [ServerOrder::Mixed, ServerOrder::Fixed(vec![0, 1, 2])] {
             for run in 0..20 {
                 let client = checked_pool(
@@ -5750,7 +5818,7 @@ fn t38_6_4_14_a_dead_and_a_refusing_server_at_activation() {
                         order: order.clone(),
                         ..PoolSetup::new(TICKER)
                     },
-                    test_timings(),
+                    timings.clone(),
                     // The first shuffle leaves the listed order: the good stub ranks last.
                     script_draw(&identity(3), 0.5),
                 );
@@ -5843,7 +5911,14 @@ fn t38_6_4j_1_the_retry_is_a_sliding_window() {
                 tip_checks: false,
                 ..PoolSetup::new(TICKER)
             },
-            test_timings(),
+            // The dead server's attempt would end at the establishment bound, 20 s away: a slow host cannot bring the
+            // good answer past it.
+            ElectrumPoolTimings {
+                establishment: ms(20_000),
+                request: ms(6_000),
+                call_budget: ms(30_000),
+                ..test_timings()
+            },
             script_draw(&[], 0.5),
         );
         assert!(maintained(&client).is_empty());
@@ -5851,8 +5926,10 @@ fn t38_6_4j_1_the_retry_is_a_sliding_window() {
         let answered = ask(&client, READ).await.unwrap();
         let elapsed = started.elapsed();
         assert_eq!(answered, good.addr());
-        // The dead server's attempt ends at the 400 ms establishment bound; the good one answers long before.
-        assert!(elapsed < ms(250), "{elapsed:?}");
+        // The good server answered while the dead one's attempt was still held: the retry did not wait for it, which a
+        // failed attempt (a suspension) would show.
+        assert!(snap_of(&client, &dead).suspended_until.is_none());
+        assert!(elapsed < ms(10_000), "{elapsed:?}");
 
         // Every server is named once when all of them fail (R38.6.4i), and the call ends within its budget.
         good.set_behavior(StubBehavior::Down).await;
@@ -5864,14 +5941,14 @@ fn t38_6_4j_1_the_retry_is_a_sliding_window() {
                 ..PoolSetup::new(TICKER)
             },
             ElectrumPoolTimings {
-                call_budget: ms(1_000),
+                call_budget: ms(4_000),
                 ..test_timings()
             },
             script_draw(&[], 0.5),
         );
         let started = Instant::now();
         let failure = ask(&client, READ).await.unwrap_err();
-        assert!(started.elapsed() < ms(1_000), "{:?}", started.elapsed());
+        assert!(started.elapsed() < ms(4_000), "{:?}", started.elapsed());
         for stub in [&dead, &refusing, &good] {
             assert_eq!(failure.matches(&stub.addr()).count(), 1, "{failure}");
         }
@@ -5923,6 +6000,10 @@ async fn activate_judged(client: &Arc<ElectrumClientImpl>) -> Result<(), String>
 }
 
 /// A pool of `servers` with the tip checks on, in the listed order, for the tests of the disagreement.
+///
+/// The activation window is 5 s: with every stub answering, the judgment ends when the last header has come and the
+/// comparisons have ended, so the window is only the upper bound of that wait, and a slow host does not make the
+/// judgment end before a stub has answered. The tests of a stub that does not answer have their own pool.
 fn agreement_pool(ticker: &'static str, servers: &[&StubServer], tip_checks: bool) -> Arc<ElectrumClientImpl> {
     checked_pool(
         servers,
@@ -5930,7 +6011,10 @@ fn agreement_pool(ticker: &'static str, servers: &[&StubServer], tip_checks: boo
             tip_checks,
             ..PoolSetup::new(ticker)
         },
-        test_timings(),
+        ElectrumPoolTimings {
+            activation_window: ms(5_000),
+            ..roomy()
+        },
         script_draw(&[], 0.5),
     )
 }
@@ -6045,28 +6129,57 @@ fn t38_6_4o_12_two_servers_stale_or_diverged() {
 
 /// T38.6.4o.13: with three stubs, one of them silent, the activation judges the other two and returns within the
 /// window of its first connection, and the silent stub is not named in the error.
+///
+/// The silent stub's own attempt is made to last far longer than the window (20 s against 1 s), so a host that is
+/// slow by seconds cannot move one end past the other. The activation must not wait for it: it ends while the
+/// attempt is still held, which is the state looked at, and a long way inside the end of that attempt.
 #[test]
 fn t38_6_4o_13_the_activation_window_does_not_wait_for_a_silent_server() {
     block_on(async {
         const H: u64 = 1_000;
+        let timings = ElectrumPoolTimings {
+            activation_window: ms(1_000),
+            establishment: ms(20_000),
+            call_budget: ms(20_000),
+            ..test_timings()
+        };
+        let pool = |ticker: &'static str, servers: &[&StubServer]| {
+            checked_pool(
+                servers,
+                PoolSetup {
+                    tip_checks: true,
+                    ..PoolSetup::new(ticker)
+                },
+                timings.clone(),
+                script_draw(&[], 0.5),
+            )
+        };
         let silent = StubServer::start(StubBehavior::Silent).await;
         let (x, y) = (stub_at(5, H).await, stub_at(5, H).await);
         x.set_default_block_header("aa");
         y.set_default_block_header("bb");
-        let client = agreement_pool("WINDOW", &[&silent, &x, &y], true);
+        let client = pool("WINDOW", &[&silent, &x, &y]);
         let started = Instant::now();
         let error = activate_judged(&client).await.unwrap_err();
-        // The window is 300 ms in these tests; the silent stub's own attempt would take 400 ms.
-        assert!(started.elapsed() < ms(380), "{:?}", started.elapsed());
+        // The silent stub's attempt is still held: the activation did not wait for it to end.
+        assert!(
+            !client.pool.probe_ended(),
+            "the activation waited for the silent server"
+        );
+        assert!(started.elapsed() < ms(10_000), "{:?}", started.elapsed());
         assert!(error.contains(&x.addr()) && error.contains(&y.addr()), "{error}");
         assert!(!error.contains(&silent.addr()), "{error}");
 
         // Agreeing servers activate in the same time.
         y.set_default_block_header("aa");
-        let client = agreement_pool("WINDOW2", &[&silent, &x, &y], true);
+        let client = pool("WINDOW2", &[&silent, &x, &y]);
         let started = Instant::now();
         activate_judged(&client).await.unwrap();
-        assert!(started.elapsed() < ms(380), "{:?}", started.elapsed());
+        assert!(
+            !client.pool.probe_ended(),
+            "the activation waited for the silent server"
+        );
+        assert!(started.elapsed() < ms(10_000), "{:?}", started.elapsed());
     });
 }
 
@@ -6321,7 +6434,17 @@ fn t38_6_4o_19_a_short_lead_is_no_disagreement() {
         for stub in &stubs {
             stub.set_default_block_header("aa");
         }
-        let client = agreement_pool(ticker, &[&stubs[0], &stubs[1], &stubs[2]], true);
+        // The confirmation period is long enough that a burst of a tenth of it cannot grow into a lasting lead because
+        // the host is slow: the period is 1.5 s, the burst 0.1 s.
+        let client = checked_pool(
+            &[&stubs[0], &stubs[1], &stubs[2]],
+            PoolSetup::new(ticker),
+            ElectrumPoolTimings {
+                confirm_floor: ms(1_500),
+                ..test_timings()
+            },
+            script_draw(&[], 0.5),
+        );
         activate_judged(&client).await.unwrap();
         client.pool.run_pass().await;
         wait_until("the heights", || {
@@ -6329,7 +6452,7 @@ fn t38_6_4o_19_a_short_lead_is_no_disagreement() {
         })
         .await;
         let period = client.pool.confirm_period();
-        assert!((period - 0.2).abs() < 1e-9, "{period}");
+        assert!((period - 1.5).abs() < 1e-9, "{period}");
 
         // A burst: one server leads by more than T for less than the period, then the others catch up.
         stubs[0].set_tip(H + 5);
@@ -6355,7 +6478,7 @@ fn t38_6_4o_19_a_short_lead_is_no_disagreement() {
         let started = Instant::now();
         assert!(client.chain_disagreement().is_none());
         wait_until("the disagreement state", || client.chain_disagreement().is_some()).await;
-        assert!(started.elapsed() >= ms(150), "{:?}", started.elapsed());
+        assert!(started.elapsed() >= ms(1_125), "{:?}", started.elapsed());
         if capturing {
             let errors = error_lines(ticker);
             assert_eq!(errors.len(), 1, "{errors:?}");
@@ -6719,7 +6842,10 @@ fn recheck_pool(ticker: &'static str, servers: &[&StubServer], recheck: Duration
         PoolSetup::new(ticker),
         ElectrumPoolTimings {
             activation_recheck: recheck,
-            ..test_timings()
+            // Every stub answers, so the window is only the upper bound of the wait for the first judgment (see
+            // `agreement_pool`).
+            activation_window: ms(5_000),
+            ..roomy()
         },
         script_draw(&[], 0.5),
     )
@@ -6746,23 +6872,32 @@ fn t38_6_4o_25_a_lead_that_ends_lets_the_activation_pass() {
         let [far, x, y] = far_ahead_stubs(3).await;
         let client = recheck_pool("RECHECK25", &[&far, &x, &y], Duration::from_secs(10));
         let started = Instant::now();
+        let moved = std::sync::atomic::AtomicBool::new(false);
         let observer = async {
             wait_until("the far server to be asked for the header at H - T", || {
                 far.request_params(BLOCK_HEADER).contains(&json!([H - 1]))
             })
             .await;
-            // The first judgment has been made by now: the comparison ended and the window is over.
+            // The first judgment is made when the comparison has ended; the pause lets the judgment, which looks
+            // every 10 ms, come to its end before the others move.
+            wait_until("the comparison to end", || {
+                client.pool.probe_ended() && client.pool.comparisons_running() == 0
+            })
+            .await;
             Timer::sleep(0.3).await;
             x.set_tip(H + 3);
             y.set_tip(H + 3);
+            moved.store(true, AtomicOrdering::SeqCst);
         };
-        let (result, _) = futures::future::join(activate_judged(&client), observer).await;
+        let activation = async {
+            let result = activate_judged(&client).await;
+            (result, moved.load(AtomicOrdering::SeqCst))
+        };
+        let ((result, moved_when_done), _) = futures::future::join(activation, observer).await;
         result.unwrap();
+        // The activation did not end at the first judgment: it waited for the lead to end.
+        assert!(moved_when_done, "the activation did not wait for the lead to end");
         let elapsed = started.elapsed();
-        assert!(
-            elapsed >= ms(300),
-            "the activation did not wait for the lead to end: {elapsed:?}"
-        );
         assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
         assert!(client.chain_disagreement().is_none());
     });
@@ -7212,9 +7347,11 @@ fn t38_5c_chain_view_an_out_of_date_connection_feeds_nothing() {
     block_on(async {
         const H: u64 = 1_000;
         let (a, b) = (chain_stub(H).await, chain_stub(H).await);
-        // The third server is 4 blocks ahead (more than T = 3), on another chain, and answers last.
+        // The third server is 4 blocks ahead (more than T = 3), on another chain, and answers last: its answer is held
+        // until the two others have reported, so that it cannot come first on a slow host and find no peer to
+        // compare with.
         let c = StubServer::start(StubBehavior::Answer).await;
-        c.set_reply_delay(HEADERS, ms(250));
+        c.hold_replies(HEADERS, true);
         c.set_tip(H + 4);
         serve_chain(&c, 2, H, H + 40);
         let client = checked_pool(
@@ -7227,12 +7364,23 @@ fn t38_5c_chain_view_an_out_of_date_connection_feeds_nothing() {
             // The disagreement is not confirmed during the test.
             ElectrumPoolTimings {
                 confirm_floor: ms(60_000),
+                establishment: ms(5_000),
+                request: ms(6_000),
                 ..quiet_timings()
             },
             script_draw(&[], 0.5),
         );
         let mut events = client.pool.subscribe_chain_changes();
-        join_with_heights(&client, &[&a, &b, &c]).await;
+        client.pool.run_pass().await;
+        wait_until("the heights of the first two servers", || {
+            snap_of(&client, &a).height.is_some() && snap_of(&client, &b).height.is_some()
+        })
+        .await;
+        c.hold_replies(HEADERS, false);
+        wait_until("the height of the third server", || {
+            snap_of(&client, &c).height.is_some()
+        })
+        .await;
         assert_eq!(view_of(&client, &c).out_of_date, Some("ahead"));
         assert!(client.chain_disagreement().is_none());
         Timer::sleep(0.15).await;
@@ -8467,7 +8615,10 @@ fn the_suspension_does_not_double_while_another_server_is_on_hold() {
 /// status note of 2026-12-12 before R38.6.4g, item (a)), so it gives the base length whether the suspension can double
 /// or not.
 async fn suspension_of_a_released_measuring_connection(servers: usize) -> f64 {
-    let measured = stub_at(300, 100).await;
+    // The header answer of the measured server is held back until the test has made the attempt fail: it must not
+    // arrive before that, however fast or slow the host is, and the request bound is wide so that the wait is not cut.
+    let measured = stub_at(0, 100).await;
+    measured.hold_replies(HEADERS, true);
     let mut others = Vec::new();
     for _ in 1..servers {
         others.push(stub_at(0, 100).await);
@@ -8478,7 +8629,12 @@ async fn suspension_of_a_released_measuring_connection(servers: usize) -> f64 {
         &listed,
         None,
         ServerOrder::Measured,
-        suspension_timings(),
+        ElectrumPoolTimings {
+            establishment: ms(5_000),
+            request: ms(6_000),
+            call_budget: ms(15_000),
+            ..suspension_timings()
+        },
         None,
         script_draw(&identity(servers), 0.5),
     );
@@ -8495,6 +8651,7 @@ async fn suspension_of_a_released_measuring_connection(servers: usize) -> f64 {
             1,
             "the failed attempt came before the release of the measuring connection"
         );
+        measured.hold_replies(HEADERS, false);
     };
     futures::future::join(client.pool.run_remeasure_round(), during_the_round).await;
     let state = snap_of(&client, &measured);
@@ -8534,6 +8691,10 @@ fn a_measuring_connection_whose_measurement_failed_is_a_further_failure() {
         let timings = ElectrumPoolTimings {
             suspension_base: ms(600),
             suspension_cap: ms(9_600),
+            // The bound on a connection attempt is wide: the rounds are about the measuring request, not about a
+            // connection that is slow to open.
+            establishment: ms(5_000),
+            call_budget: ms(15_000),
             ..test_timings()
         };
         let base = timings.suspension_base.as_secs_f64();
@@ -9278,6 +9439,8 @@ fn t38_6_4_16_h_attempts_from_the_third_on_are_quiet_with_one_warn_and_one_info_
 
         // The server is back. The quiet attempt that connects it names the version at DEBUG only, and once the
         // connection has been open for `settled_after` one INFO line says it is back.
+        // The connection is made after this moment, so the time since it is at most the time since now.
+        let back_since = Instant::now();
         server.set_behavior(StubBehavior::Answer).await;
         wait_until("the server maintained", || maintained(&client) == vec![0]).await;
         let failures = snap_of(&client, &server).suspension_level;
@@ -9301,12 +9464,11 @@ fn t38_6_4_16_h_attempts_from_the_third_on_are_quiet_with_one_warn_and_one_info_
                 .collect()
         };
         assert!(back_lines().is_empty());
-        let joined = Instant::now();
         wait_until("the INFO line saying the server is back", || !back_lines().is_empty()).await;
         assert!(
-            joined.elapsed().as_secs_f64() >= settled - 0.1,
+            back_since.elapsed().as_secs_f64() >= settled - 0.1,
             "{:?}",
-            joined.elapsed()
+            back_since.elapsed()
         );
         Timer::sleep(settled).await;
         assert_eq!(back_lines(), vec![back]);

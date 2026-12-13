@@ -1,5 +1,6 @@
 use super::check_balance::{check_base_coin_balance_for_swap, check_my_coin_balance_for_swap, CheckBalanceError,
                            CheckBalanceResult};
+use super::display_amounts::{display_decimals, display_rounded_up, display_truncated, DisplayDecimals};
 use super::evidence_wait::{clock_secs, maker_refund_cap_text, maker_refund_gate_cap_text, non_final_retry_text,
                            retry_while_undetermined, undetermined_refund_deadline, with_fix_hint, Read, WaitLog};
 use super::legacy_claim_wait::{classify_claim_look, maker_claim_ended_at_once_text, send_legacy_claim,
@@ -204,6 +205,35 @@ pub struct MakerSwapData {
 }
 
 impl MakerSwapData {
+    /// The tickers whose decimals [`MakerSwapData::round_for_display`] needs.
+    pub(crate) fn display_tickers(&self) -> Vec<String> {
+        let mut tickers = vec![self.maker_coin.clone(), self.taker_coin.clone()];
+        for fee in [&self.maker_payment_trade_fee, &self.taker_payment_spend_trade_fee]
+            .into_iter()
+            .flatten()
+        {
+            tickers.push(fee.coin().to_owned());
+        }
+        tickers
+    }
+
+    /// The amounts and the fee descriptors at the decimals of their coins, for a shown copy only: the maker amount
+    /// in the maker coin, the taker amount in the taker coin, each fee in its own coin. The copy that is saved,
+    /// published to the peers or stored in the statistics is never passed here.
+    pub(crate) fn round_for_display(&mut self, decimals: &DisplayDecimals) {
+        self.maker_amount = decimals.truncated(&self.maker_coin, &self.maker_amount);
+        self.taker_amount = decimals.truncated(&self.taker_coin, &self.taker_amount);
+        for fee in [
+            &mut self.maker_payment_trade_fee,
+            &mut self.taker_payment_spend_trade_fee,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            fee.round_for_display(decimals);
+        }
+    }
+
     /// Blanks the redaction set of a maker's start event (CRD ch.51 R50A item 3): the secret and the taker's public
     /// key are zeroed; when the swap signed its peer-to-peer traffic with a per-swap key, the node's own persistent
     /// public key is zeroed; the per-swap peer-to-peer key and the two per-swap HTLC private keys are emptied. No
@@ -1887,7 +1917,7 @@ impl MakerSwap {
                             "Swap {}: the confirmation check of the taker payment spend failed: {}",
                             self.uuid, reason
                         );
-                        if now_ms() / 1000 >= self.wait_refund_until() {
+                        if now_secs() >= self.wait_refund_until() {
                             return Ok((Some(MakerSwapCommand::Finish), vec![
                                 MakerSwapEvent::MakerPaymentRefundFailed(
                                     ERRL!(
@@ -1938,12 +1968,9 @@ impl MakerSwap {
                     let rejection = err.get_plain_text_format();
                     // R39.5.13: a refund the node rejected as non-final goes back to the gate until the
                     // refund deadline; nothing is published, the next attempt builds a fresh refund.
-                    if let Some(node_text) = retried_refund_rejection(
-                        &self.maker_coin,
-                        &rejection,
-                        now_ms() / 1000,
-                        self.wait_refund_until(),
-                    ) {
+                    if let Some(node_text) =
+                        retried_refund_rejection(&self.maker_coin, &rejection, now_secs(), self.wait_refund_until())
+                    {
                         warn!(
                             "{}",
                             non_final_retry_text(&self.uuid, self.maker_coin.ticker(), "maker", non_final_retry_secs)
@@ -2708,6 +2735,23 @@ pub enum MakerSwapEvent {
 }
 
 impl MakerSwapEvent {
+    /// The tickers whose decimals [`MakerSwapEvent::round_for_display`] needs: those of the start event, none for
+    /// any other event.
+    pub(crate) fn display_tickers(&self) -> Vec<String> {
+        match self {
+            MakerSwapEvent::Started(data) => data.display_tickers(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The amounts of the start event at the decimals of their coins. Used on the copy that the swap-status stream
+    /// sends; the event that the swap applies and saves is not passed here.
+    pub(crate) fn round_for_display(&mut self, decimals: &DisplayDecimals) {
+        if let MakerSwapEvent::Started(data) = self {
+            data.round_for_display(decimals);
+        }
+    }
+
     /// The error text of a failure event, or `None` for an event that carries none. The match lists every variant
     /// with no wildcard arm, so a variant added later does not compile until it is handled here.
     pub(crate) fn error_text_mut(&mut self) -> Option<&mut String> {
@@ -3327,11 +3371,22 @@ pub async fn run_maker_swap(swap: RunMakerSwapInput, ctx: MmArc) {
                     status.status(swap_tags!(), &event.status_str());
                     // Notify the swap-status streamer of the new V1 maker event
                     // (mirrors the V2 emission in maker_swap_v2.rs).
+                    // The stream's own copy shows the amounts of the start event at the coins' decimals; the
+                    // event that the swap saved above and applies below is not changed.
+                    let stream_event = match event.display_tickers() {
+                        tickers if tickers.is_empty() => event.clone(),
+                        tickers => {
+                            let mut shown = event.clone();
+                            let decimals = DisplayDecimals::resolve(&ctx, tickers.iter().map(String::as_str)).await;
+                            shown.round_for_display(&decimals);
+                            shown
+                        },
+                    };
                     ctx.event_stream_manager
                         .send_fn(&mm2_event_stream::StreamerId::SwapStatus, || {
                             super::swap_events::SwapStatusEvent::MakerV1 {
                                 uuid: running_swap.uuid,
-                                event: event.clone(),
+                                event: stream_event.clone(),
                             }
                         })
                         .ok();
@@ -3466,11 +3521,13 @@ pub async fn maker_swap_trade_preimage(
             .mm_err(Into::into)?
             .volume
     } else {
-        let threshold = base_coin.min_trading_vol().to_decimal();
+        // The minimum is a requirement: rounded up at the base coin's decimals; the volume is truncated.
+        let decimals = base_coin.decimals();
+        let threshold = display_rounded_up(&base_coin.min_trading_vol().to_decimal(), decimals);
         if req.volume.is_zero() {
             return MmError::err(TradePreimageRpcError::VolumeTooLow {
                 coin: base_coin_ticker.to_owned(),
-                volume: req.volume.to_decimal(),
+                volume: display_truncated(&req.volume.to_decimal(), decimals),
                 threshold,
             });
         }
@@ -3529,9 +3586,15 @@ pub async fn maker_swap_trade_preimage(
         .with_price(req.price)
         .with_conf_settings(conf_settings);
     // perform an additional validation
-    let _order = builder
-        .build()
-        .map_to_mm(|e| TradePreimageRpcError::from_maker_order_build_error(e, base_coin_ticker, rel_coin_ticker))?;
+    let _order = builder.build().map_to_mm(|e| {
+        TradePreimageRpcError::from_maker_order_build_error(
+            e,
+            base_coin_ticker,
+            rel_coin_ticker,
+            base_coin.decimals(),
+            rel_coin.decimals(),
+        )
+    })?;
 
     let volume = if req.max { Some(volume) } else { None };
     Ok(MakerTradePreimage {
@@ -3573,7 +3636,12 @@ pub async fn calc_max_maker_vol(
         .await
         .mm_err(|e| CheckBalanceError::from_trade_preimage_error(e, ticker))?;
 
-    debug!("{} trade fee {}", trade_fee.coin, trade_fee.amount.to_decimal());
+    let fee_decimals = display_decimals(ctx, &trade_fee.coin).await;
+    debug!(
+        "{} trade fee {}",
+        trade_fee.coin,
+        display_truncated(&trade_fee.amount.to_decimal(), fee_decimals)
+    );
     let mut required_to_pay_fee = MmNumber::from(0);
     if trade_fee.coin == ticker {
         vol = &vol - &trade_fee.amount;
@@ -3585,12 +3653,13 @@ pub async fn calc_max_maker_vol(
     let min_tx_amount = MmNumber::from(coin.min_tx_amount());
     if vol < min_tx_amount {
         let required = min_tx_amount + required_to_pay_fee;
-        return MmError::err(CheckBalanceError::NotSufficientBalance {
-            coin: ticker.to_owned(),
-            available: available.to_decimal(),
-            required: required.to_decimal(),
-            locked_by_swaps: Some(locked.to_decimal()),
-        });
+        return MmError::err(CheckBalanceError::not_sufficient_balance_shown(
+            ticker,
+            coin.decimals(),
+            &available,
+            &required,
+            &locked,
+        ));
     }
     Ok(CoinVolumeInfo {
         volume: vol,
@@ -7033,19 +7102,37 @@ mod maker_swap_tests {
     fn a_utxo_family_non_final_rejection_still_given_at_the_refund_deadline_is_terminal() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static SENDS: AtomicUsize = AtomicUsize::new(0);
-        // The lock time passed 3699 s ago: the deadline (lock time + 3700 s) comes within a second, so the
-        // rejection is retried until then and the one given at the deadline ends the chain.
-        let (maker_swap, mut published) = maker_swap_ready_to_refund(3_699);
+        // The refund attempts the step makes before its clock reaches the deadline; the rejection given at the
+        // deadline ends the chain.
+        const ATTEMPTS_TO_THE_DEADLINE: u64 = 3;
+        // The wall clock is already past the deadline (the lock time passed 3701 s ago), so only the step's own
+        // clock keeps the rejection retried: a step that read the wall clock would end at the first attempt.
+        let (maker_swap, mut published) = maker_swap_ready_to_refund(3_701);
+        let deadline = maker_swap.wait_refund_until();
+        TEST_NOW.with(|c| c.set(deadline - ATTEMPTS_TO_THE_DEADLINE));
         mock_utxo_family_rejection_recognition();
-        mock_refund_rejected_then_accepted(usize::MAX, UTXO_NON_FINAL_TEXT, &SENDS);
+        // Every refund attempt is rejected as non-final and takes one second on the test clock.
+        TestCoin::send_maker_refunds_payment.mock_safe(|_, _, _, _, _, _, _| {
+            SENDS.fetch_add(1, Ordering::SeqCst);
+            advance_test_clock_by(1);
+            let answer: coins::TransactionFut = Box::new(futures01::future::err(coins::TransactionErr::Plain(
+                UTXO_NON_FINAL_TEXT.to_owned(),
+            )));
+            MockResult::Return(answer)
+        });
 
-        let (_, events) = block_on(maker_swap.refund_maker_payment_retrying(0.01)).unwrap();
+        let (_, events) = block_on(maker_swap.refund_maker_payment_paced(0.01, test_clock)).unwrap();
 
         assert!(is_refund_failed(&events), "{events:?}");
-        assert!(
-            SENDS.load(Ordering::SeqCst) >= 2,
-            "retried before the deadline: {} attempts",
-            SENDS.load(Ordering::SeqCst)
+        assert_eq!(
+            SENDS.load(Ordering::SeqCst) as u64,
+            ATTEMPTS_TO_THE_DEADLINE,
+            "retried before the deadline, ended by the rejection at the deadline"
+        );
+        assert_eq!(
+            test_clock(),
+            deadline,
+            "the step ends when its clock reaches the deadline"
         );
         assert_eq!(published_count(&mut published), 0, "no rejected refund is published");
     }
@@ -7359,6 +7446,9 @@ mod maker_swap_tests {
     const UNDETERMINED_ANSWER_SECS: u64 = 1_000;
 
     fn advance_test_clock() { TEST_NOW.with(|c| c.set(c.get() + UNDETERMINED_ANSWER_SECS)); }
+
+    /// Moves the test clock on by `secs`.
+    fn advance_test_clock_by(secs: u64) { TEST_NOW.with(|c| c.set(c.get() + secs)); }
 
     /// Every search for the spend of the taker payment is undetermined and takes [`UNDETERMINED_ANSWER_SECS`].
     fn mock_undetermined_taker_payment_search(searches: &'static std::sync::atomic::AtomicUsize) {
@@ -7978,16 +8068,29 @@ mod maker_swap_tests {
         static SENDS: AtomicUsize = AtomicUsize::new(0);
         static SEARCHES: AtomicUsize = AtomicUsize::new(0);
         static CHECKS: AtomicUsize = AtomicUsize::new(0);
-        let (maker_swap, mut published) = maker_swap_after_the_claim_step(3_699, vec![spend_failed_event()]);
+        // The rounds of search and confirmation check the step makes before its clock reaches the deadline.
+        const ROUNDS_BEFORE_THE_DEADLINE: u64 = 3;
+        // The wall clock is already past the deadline (the lock time passed 3701 s ago), so only the step's own
+        // clock holds the refund: a step that read the wall clock would end at the first round.
+        let (maker_swap, mut published) = maker_swap_after_the_claim_step(3_701, vec![spend_failed_event()]);
+        let deadline = maker_swap.wait_refund_until();
+        TEST_NOW.with(|c| c.set(deadline - ROUNDS_BEFORE_THE_DEADLINE));
         mock_gate_open_counting(Box::leak(Box::new(AtomicUsize::new(0))));
         mock_taker_payment_search(
             || Ok(Some(FoundSwapTxSpend::Spent(eth_tx_for_test().into()))),
             &SEARCHES,
         );
-        mock_spend_confirmation(|| Err("not confirmed".to_owned()), &CHECKS);
+        // Every confirmation check fails and takes one second on the test clock.
+        mock_spend_confirmation(
+            || {
+                advance_test_clock_by(1);
+                Err("not confirmed".to_owned())
+            },
+            &CHECKS,
+        );
         mock_refund_counting(&SENDS);
 
-        let (next, events) = block_on(maker_swap.refund_maker_payment_retrying(0.2)).unwrap();
+        let (next, events) = block_on(maker_swap.refund_maker_payment_paced(0.01, test_clock)).unwrap();
 
         assert!(matches!(next, Some(MakerSwapCommand::Finish)));
         match events.as_slice() {
@@ -7999,8 +8102,21 @@ mod maker_swap_tests {
             },
             other => panic!("expected a refund failure, got {other:?}"),
         }
-        assert!(SEARCHES.load(Ordering::SeqCst) >= 2, "the search is repeated");
-        assert!(CHECKS.load(Ordering::SeqCst) >= 2, "the confirmation is checked again");
+        assert_eq!(
+            SEARCHES.load(Ordering::SeqCst) as u64,
+            ROUNDS_BEFORE_THE_DEADLINE,
+            "the search is repeated until the deadline"
+        );
+        assert_eq!(
+            CHECKS.load(Ordering::SeqCst) as u64,
+            ROUNDS_BEFORE_THE_DEADLINE,
+            "the confirmation is checked again until the deadline"
+        );
+        assert_eq!(
+            test_clock(),
+            deadline,
+            "the step ends when its clock reaches the deadline"
+        );
         assert_eq!(SENDS.load(Ordering::SeqCst), 0, "no refund is built");
         assert_eq!(published_count(&mut published), 0);
     }

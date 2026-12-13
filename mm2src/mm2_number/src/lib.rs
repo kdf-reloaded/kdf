@@ -149,6 +149,46 @@ pub fn rational_to_dec(r: &BigRational) -> BigDecimal {
     BigDecimal::from(r.numer().clone()) / BigDecimal::from(r.denom().clone())
 }
 
+/// The number of decimal places shown for an amount whose coin is not known: the highest decimals of a coin
+/// family of this node (Sia has 24).
+pub const NO_COIN_DISPLAY_DECIMALS: u8 = 24;
+
+/// Cuts `d` to at most `decimals` decimal places, toward zero or upward, and removes the trailing zeros of the
+/// fractional part that the cut left. A value that has no more than `decimals` places is returned as it is.
+/// The cut is made on the integer mantissa: `BigDecimal::round` is not used because it panics on a mantissa that
+/// does not fit 128 bits.
+fn cut_to_decimals(d: &BigDecimal, decimals: u8, up: bool) -> BigDecimal {
+    let (mantissa, scale) = d.as_bigint_and_exponent();
+    let decimals = i64::from(decimals);
+    if scale <= decimals {
+        return d.clone();
+    }
+    let divisor = BigInt::from(10).pow((scale - decimals) as u64);
+    let mut quotient = &mantissa / &divisor;
+    let remainder = &mantissa - &quotient * &divisor;
+    if up && remainder.sign() == Sign::Plus {
+        quotient += 1;
+    }
+    let ten = BigInt::from(10);
+    let mut scale = decimals;
+    while scale > 0 && !quotient.is_zero() && (&quotient % &ten).is_zero() {
+        quotient /= &ten;
+        scale -= 1;
+    }
+    if quotient.is_zero() {
+        scale = 0;
+    }
+    BigDecimal::new(quotient, scale)
+}
+
+/// The amount as it is shown: truncated toward zero at the coin's `decimals`, which is the amount that the
+/// conversion to the coin's smallest units moves. Use it for an amount, a balance or a fee.
+pub fn display_truncated(d: &BigDecimal, decimals: u8) -> BigDecimal { cut_to_decimals(d, decimals, false) }
+
+/// The figure as it is shown when it states a requirement or a minimum: rounded up at the coin's `decimals`, so that
+/// meeting the shown figure is enough.
+pub fn display_rounded_up(d: &BigDecimal, decimals: u8) -> BigDecimal { cut_to_decimals(d, decimals, true) }
+
 // Keep the old names as aliases for backward compatibility with code that uses them.
 pub use dec_to_rational as from_dec_to_ratio;
 pub use rational_to_dec as from_ratio_to_dec;
@@ -561,5 +601,60 @@ mod tests {
     fn big_int_str_debug() {
         let s = BigIntStr(1023.into());
         assert_eq!("1023", format!("{:?}", s));
+    }
+
+    fn dec(s: &str) -> BigDecimal { s.parse().unwrap() }
+
+    #[test]
+    fn display_cuts_a_100_digit_value_without_panic() {
+        let third = rational_to_dec(&BigRational::new(1.into(), 3.into()));
+        assert!(third.to_string().len() > 90);
+        assert_eq!(display_truncated(&third, 8).to_string(), "0.33333333");
+        assert_eq!(display_rounded_up(&third, 8).to_string(), "0.33333334");
+        let two_thirds = rational_to_dec(&BigRational::new(2.into(), 3.into()));
+        assert_eq!(display_truncated(&two_thirds, 8).to_string(), "0.66666666");
+        assert_eq!(display_rounded_up(&two_thirds, 8).to_string(), "0.66666667");
+        assert_eq!(display_truncated(&third, 24).to_string().len(), 26);
+    }
+
+    #[test]
+    fn display_keeps_integers_and_short_values() {
+        for s in ["100", "1", "0", "0.0001", "0.00000001", "123.45", "1E+2", "100.50"] {
+            let d = dec(s);
+            assert_eq!(display_truncated(&d, 8), d, "{s}");
+            assert_eq!(display_rounded_up(&d, 8), d, "{s}");
+        }
+        assert_eq!(display_truncated(&dec("100"), 8).to_string(), "100");
+        assert_eq!(display_truncated(&dec("0.0001"), 8).to_string(), "0.0001");
+    }
+
+    #[test]
+    fn display_strips_the_zeros_the_cut_leaves_but_not_integer_zeros() {
+        // 100 digits of 0.5 followed by zeros
+        let long = dec(&format!("0.5{}", "0".repeat(97)));
+        assert_eq!(display_truncated(&long, 8).to_string(), "0.5");
+        let long = dec(&format!("100.{}", "0".repeat(97)));
+        assert_eq!(display_truncated(&long, 8).to_string(), "100");
+        assert_eq!(display_truncated(&dec("1200.123456789"), 0).to_string(), "1200");
+        assert_eq!(display_rounded_up(&dec("1200.000001"), 0).to_string(), "1201");
+    }
+
+    #[test]
+    fn display_negative_values_and_decimals_zero() {
+        assert_eq!(display_truncated(&dec("-1.23456789"), 4).to_string(), "-1.2345");
+        assert_eq!(display_rounded_up(&dec("-1.23456789"), 4).to_string(), "-1.2345");
+        assert_eq!(display_truncated(&dec("2.9"), 0).to_string(), "2");
+        assert_eq!(display_rounded_up(&dec("2.1"), 0).to_string(), "3");
+        assert_eq!(display_truncated(&dec("0.9"), 0).to_string(), "0");
+        assert_eq!(display_rounded_up(&dec("0.0000000000001"), 8).to_string(), "0.00000001");
+    }
+
+    #[test]
+    fn display_value_exact_at_the_decimals_is_unchanged_in_both_directions() {
+        let d = dec("0.12345678");
+        assert_eq!(display_truncated(&d, 8), d);
+        assert_eq!(display_rounded_up(&d, 8), d);
+        let padded = dec(&format!("0.12345678{}", "0".repeat(60)));
+        assert_eq!(display_rounded_up(&padded, 8).to_string(), "0.12345678");
     }
 }

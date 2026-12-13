@@ -62,9 +62,9 @@ pub fn google_servers() -> Vec<SocketAddr> {
 /// The mode of the resolver (R45.6B.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DnsMode {
-    /// Google Public DNS, the default.
+    /// Google Public DNS.
     Google,
-    /// The operating system's own lookup.
+    /// The operating system's own lookup, the default.
     System,
     /// Only the listed servers, preferred in the order given.
     Fixed(Vec<SocketAddr>),
@@ -95,8 +95,8 @@ impl fmt::Display for DnsResolverConfError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "invalid value {} for the configuration key \"{}\": {}. Accepted forms: \"google\" (the default, also an \
-             absent key or null), \"system\", or a non-empty array of at most {} DNS servers, each \"<IPv4>\", \
+            "invalid value {} for the configuration key \"{}\": {}. Accepted forms: \"system\" (the default, also an \
+             absent key or null), \"google\", or a non-empty array of at most {} DNS servers, each \"<IPv4>\", \
              \"<IPv4>:<port>\", \"<IPv6>\", \"[<IPv6>]\" or \"[<IPv6>]:<port>\" with the port 1 to 65535 (default {})",
             self.value, DNS_RESOLVER_KEY, self.reason, MAX_FIXED_SERVERS, DEFAULT_DNS_PORT
         )
@@ -105,12 +105,12 @@ impl fmt::Display for DnsResolverConfError {
 
 impl std::error::Error for DnsResolverConfError {}
 
-/// Reads the `dns_resolver` key (R45.6B.2). `None` and `null` select the Google mode. Anything else that is not one of
-/// the accepted forms is an error, never replaced by the default: a resolver the operator did not choose would send
-/// the names to servers the operator meant to avoid.
+/// Reads the `dns_resolver` key (R45.6B.2 with the status note of 2026-12-13). `None` and `null` select the system
+/// resolver. Anything else that is not one of the accepted forms is an error, never replaced by the default: a resolver
+/// the operator did not choose would send the names to servers the operator meant to avoid.
 pub fn parse_dns_resolver(value: Option<&Json>) -> Result<DnsMode, DnsResolverConfError> {
     let value = match value {
-        None | Some(Json::Null) => return Ok(DnsMode::Google),
+        None | Some(Json::Null) => return Ok(DnsMode::System),
         Some(value) => value,
     };
     let error = |reason: &str| DnsResolverConfError {

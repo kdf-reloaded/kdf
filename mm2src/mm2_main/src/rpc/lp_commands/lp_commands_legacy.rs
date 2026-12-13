@@ -808,7 +808,8 @@ pub async fn min_trading_vol(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>,
     let min_trading_vol = coin.min_trading_vol();
     let response = MinTradingVolResponse {
         coin: &ticker,
-        volume: min_trading_vol.into(),
+        // A minimum is a requirement: its decimal member is rounded up at the coin's decimals.
+        volume: DetailedMinTradingVol::from(min_trading_vol).with_decimal_rounded_up(coin.decimals()),
     };
     let res = json!({
         "result": response,
