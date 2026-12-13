@@ -166,6 +166,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   the node on the port is the one it started, takes a new port when it is not, and bounds every call. In 20
   parallel runs next to tests that open many ports, the geth-based tests hung or failed in 9 runs before and in
   none after. The harness has its own tests now; the `evm-geth-tests` job runs them. Test support code only.
+- **Five QRC20 swap-evidence tests and one shielded-coin test no longer fail on a heavily loaded host.** The QRC20
+  tests set a test server's error answer after the token was activated; when the first probe came before it, the
+  server answered it, and the test waited for a failure that could not come any more. The error answer is now in
+  place before the activation. The shielded-coin note-lock test gave a waiting send 300 seconds to build its
+  proof, which a heavily loaded host exceeds; that limit only bounds the wait and is now one hour. What the tests
+  check is the same. No production code changes.
 - **Unit tests that no CI job ran now run in CI.** Most test jobs select their tests by name, so a test whose name
   matched no job's filter ran nowhere: 744 of the 1,724 library tests of `mm2_main`, 115 of the 122 tests of the
   peer-to-peer crate, and the tests of 38 smaller crates. Three new jobs are catch-alls, so a new test runs in CI
