@@ -1,3 +1,4 @@
+use crate::redial_guard::UnreachableHoldoff;
 use crate::request_response::Codec;
 use crate::NetworkInfo;
 use futures::StreamExt;
@@ -203,6 +204,15 @@ pub(crate) fn strip_p2p_suffix(address: &Multiaddr) -> Multiaddr {
         stripped.pop();
     }
     stripped
+}
+
+/// `address` without its trailing `/p2p/<peer id>` component when that component names `peer` (CRD ch.28 R8c). A
+/// trailing component naming another peer is kept.
+fn strip_own_p2p_suffix(mut address: Multiaddr, peer: &PeerId) -> Multiaddr {
+    if matches!(address.iter().last(), Some(Protocol::P2p(id)) if id == *peer) {
+        address.pop();
+    }
+    address
 }
 
 #[derive(Debug, Clone, Eq, Hash, PartialEq)]
@@ -475,6 +485,54 @@ mod hostname_lookup {
     }
 }
 
+/// What starts a peer-list request (CRD ch.28 R27d item 4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RequestTrigger {
+    /// The regular tick of R23 item 3.
+    Regular,
+    /// A request to `failed`, or its answer, was rejected; `failed` has been forgotten.
+    AfterFailure { failed: PeerId },
+}
+
+/// The peer a peer-list request goes to (CRD ch.28 R27d item 4), or `None` when no request is sent.
+///
+/// - A regular request goes to a connected relay chosen at random. When no relay is connected, it goes to a known peer
+///   chosen at random among those for which `has_held_off_address` is false.
+/// - A request after a failure goes at once only to a connected relay other than the failed peer, so that a failure
+///   starts no chain of dials; with none, it waits for the next regular request. At most one such follow-up goes out
+///   per regular request: with `follow_up_used` set, nothing is chosen.
+fn choose_request_target(
+    trigger: RequestTrigger,
+    connected_relays: &[PeerId],
+    known_peers: &[PeerId],
+    follow_up_used: bool,
+    rng: &mut impl rand::Rng,
+    mut has_held_off_address: impl FnMut(&PeerId) -> bool,
+) -> Option<PeerId> {
+    let failed = match trigger {
+        RequestTrigger::Regular => None,
+        RequestTrigger::AfterFailure { failed } => Some(failed),
+    };
+    if failed.is_some() && follow_up_used {
+        return None;
+    }
+    let relay = connected_relays
+        .iter()
+        .filter(|relay| Some(**relay) != failed)
+        .collect::<Vec<_>>()
+        .choose(rng)
+        .map(|relay| **relay);
+    if relay.is_some() || failed.is_some() {
+        return relay;
+    }
+    known_peers
+        .iter()
+        .filter(|peer| !has_held_off_address(peer))
+        .collect::<Vec<_>>()
+        .choose(rng)
+        .map(|peer| **peer)
+}
+
 /// Behaviour that requests known peers list from other peers at random
 pub struct PeersExchange {
     request_response: RequestResponse<PeersExchangeCodec>,
@@ -492,6 +550,15 @@ pub struct PeersExchange {
     resolve_hostnames: bool,
     /// `p2p_allow_private_addresses` (CRD ch.28 R8c item 8, decision BH): the routability check is skipped.
     allow_private_addresses: bool,
+    /// The addresses that refused or did not answer this node's dials (CRD ch.28 R27d). The swarm loop feeds it, the
+    /// maintenance and the choice of the request target read it.
+    holdoff: UnreachableHoldoff,
+    /// The relays this node is connected to, as the swarm loop last copied them from the gossipsub behaviour (CRD
+    /// ch.28 R27d item 4). The request target is chosen among them.
+    connected_relays: Vec<PeerId>,
+    /// Whether the one follow-up request after a failure (CRD ch.28 R27d item 4) went out since the last regular
+    /// request.
+    follow_up_used: bool,
     /// The queue, the running lookup and the per-name record of CRD ch.28 R8c item 7 (decision BH).
     #[cfg(not(target_arch = "wasm32"))]
     lookups: hostname_lookup::HostnameLookups,
@@ -518,9 +585,29 @@ impl PeersExchange {
             local_peer_id,
             resolve_hostnames: true,
             allow_private_addresses: false,
+            holdoff: UnreachableHoldoff::default(),
+            connected_relays: Vec::new(),
+            follow_up_used: false,
             #[cfg(not(target_arch = "wasm32"))]
             lookups: hostname_lookup::HostnameLookups::default(),
         }
+    }
+
+    /// The hold-off record of unreachable addresses (CRD ch.28 R27d).
+    pub(crate) fn holdoff(&self) -> &UnreachableHoldoff { &self.holdoff }
+
+    pub(crate) fn holdoff_mut(&mut self) -> &mut UnreachableHoldoff { &mut self.holdoff }
+
+    /// Sets the relays that are connected now. The request target of CRD ch.28 R27d item 4 is chosen among them.
+    pub(crate) fn set_connected_relays(&mut self, relays: Vec<PeerId>) { self.connected_relays = relays; }
+
+    /// Whether `address` is one of the stored addresses of `peer`, compared without a trailing `/p2p/<peer id>`.
+    pub(crate) fn has_stored_address(&mut self, peer: &PeerId, address: &Multiaddr) -> bool {
+        let address = strip_p2p_suffix(address);
+        self.request_response
+            .addresses_of_peer(peer)
+            .iter()
+            .any(|stored| strip_p2p_suffix(stored) == address)
     }
 
     /// Sets the two configuration flags of CRD ch.28 R8c items 8 and 10 (decision BH). `PeersExchange::new` starts
@@ -611,10 +698,16 @@ impl PeersExchange {
         if !self.known_peers.contains(entry_peer) {
             self.known_peers.push(*entry_peer);
         }
-        let already_known = self.request_response.addresses_of_peer(entry_peer);
+        let mut already_known = self.request_response.addresses_of_peer(entry_peer);
         for address in addresses {
-            if !already_known.contains(&address) {
-                self.request_response.add_address(entry_peer, address);
+            let address = strip_own_p2p_suffix(address, entry_peer);
+            // An address held in either form (with or without the entry's own `/p2p/<peer id>`) is held once.
+            let held = already_known
+                .iter()
+                .any(|stored| *stored == address || strip_own_p2p_suffix(stored.clone(), entry_peer) == address);
+            if !held {
+                self.request_response.add_address(entry_peer, address.clone());
+                already_known.push(address);
             }
         }
     }
@@ -712,15 +805,40 @@ impl PeersExchange {
                 self.forget_peer_addresses(&peer);
             }
         }
-        self.request_known_peers_from_random_peer();
+        self.request_known_peers(RequestTrigger::Regular);
     }
 
-    fn request_known_peers_from_random_peer(&mut self) {
-        let mut rng = rand::thread_rng();
-        if let Some(from_peer) = self.known_peers.choose(&mut rng) {
-            debug!("Requesting up to {} peers from peer {}", DEFAULT_PEERS_NUM, from_peer);
-            let request = PeersExchangeRequest::GetKnownPeers { num: DEFAULT_PEERS_NUM };
-            self.request_response.send_request(from_peer, request);
+    /// Sends a peer-list request to the peer that [`choose_request_target`] names, if it names one.
+    fn request_known_peers(&mut self, trigger: RequestTrigger) {
+        let now = Instant::now();
+        if trigger == RequestTrigger::Regular {
+            self.follow_up_used = false;
+        }
+        let target = {
+            let holdoff = &self.holdoff;
+            let request_response = &mut self.request_response;
+            choose_request_target(
+                trigger,
+                &self.connected_relays,
+                &self.known_peers,
+                self.follow_up_used,
+                &mut rand::thread_rng(),
+                |peer| {
+                    request_response
+                        .addresses_of_peer(peer)
+                        .iter()
+                        .any(|address| holdoff.is_held_off(address, now))
+                },
+            )
+        };
+        match target {
+            Some(from_peer) => {
+                self.follow_up_used |= trigger != RequestTrigger::Regular;
+                debug!("Requesting up to {} peers from peer {}", DEFAULT_PEERS_NUM, from_peer);
+                let request = PeersExchangeRequest::GetKnownPeers { num: DEFAULT_PEERS_NUM };
+                self.request_response.send_request(&from_peer, request);
+            },
+            None => debug!("No peers-exchange request now: no connected relay to ask and no known peer to dial"),
         }
     }
 
@@ -792,7 +910,7 @@ impl PeersExchange {
         if peers.len() > DEFAULT_PEERS_NUM {
             // if peer provides invalid response forget it and try to request from other peer
             self.forget_peer(sender);
-            self.request_known_peers_from_random_peer();
+            self.request_known_peers(RequestTrigger::AfterFailure { failed: *sender });
             return false;
         }
 
@@ -1024,7 +1142,7 @@ impl PeersExchange {
                         ),
                     }
                     self.forget_peer(&peer);
-                    self.request_known_peers_from_random_peer();
+                    self.request_known_peers(RequestTrigger::AfterFailure { failed: peer });
                 }
             },
             RequestResponseEvent::InboundFailure { peer, error, .. } => {
@@ -1450,8 +1568,8 @@ mod tests {
         assert!(behaviour.skipped_addresses.counts.is_empty());
     }
 
-    /// CRD ch.28 T6a (2026-11-02 bullets): an accepted address with a trailing `/p2p/<peer id>` is accepted, with
-    /// the trailing component kept, and counts as nothing skipped.
+    /// CRD ch.28 T6a (2026-11-02 bullets): an accepted address with a trailing `/p2p/<peer id>` is accepted, stored
+    /// without the component when it names the entry's own peer, and counts as nothing skipped.
     #[test]
     fn test_accepted_address_with_trailing_p2p_component() {
         let mut behaviour = distributed_behaviour();
@@ -1460,7 +1578,9 @@ mod tests {
 
         behaviour.add_peer_addresses_to_known_peers(&entry, HashSet::from_iter(vec![with_p2p.clone()]));
         assert!(behaviour.is_known_peer(&entry));
-        assert_eq!(behaviour.request_response.addresses_of_peer(&entry), vec![with_p2p]);
+        assert_eq!(behaviour.request_response.addresses_of_peer(&entry), vec![
+            super::strip_p2p_suffix(&with_p2p)
+        ]);
         assert!(behaviour.skipped_addresses.counts.is_empty());
     }
 
@@ -1606,6 +1726,51 @@ mod tests {
         assert_eq!(behaviour.request_response.addresses_of_peer(&reserved), vec![
             reserved_address
         ]);
+    }
+
+    /// CRD ch.28 R8c: an address whose last component names the entry's own peer is stored without it, once, whichever
+    /// form arrives first; a trailing `/p2p` naming another peer is kept as received.
+    #[test]
+    fn test_address_is_stored_once_without_the_entry_peer_suffix() {
+        let mut behaviour = distributed_behaviour();
+        let sender = PeerId::random();
+        let a = PeerId::random();
+        let other = PeerId::random();
+        let bare: Multiaddr = "/ip4/216.58.210.142/tcp/3000".parse().unwrap();
+        let with_a: Multiaddr = format!("{}/p2p/{}", bare, a).parse().unwrap();
+        let with_other: Multiaddr = format!("{}/p2p/{}", bare, other).parse().unwrap();
+
+        // Both forms in one answer: one stored address.
+        let response = HashMap::from_iter(vec![(
+            PeerIdSerde(a),
+            HashSet::from_iter(vec![bare.clone(), with_a.clone()]),
+        )]);
+        assert!(behaviour.process_known_peers_response(&sender, response));
+        assert_eq!(behaviour.request_response.addresses_of_peer(&a), vec![bare.clone()]);
+
+        // A later answer with the other form adds nothing, and neither does an announcement.
+        let response = HashMap::from_iter(vec![(PeerIdSerde(a), HashSet::from_iter(vec![with_a.clone()]))]);
+        assert!(behaviour.process_known_peers_response(&sender, response));
+        behaviour.add_peer_addresses_to_known_peers(&a, HashSet::from_iter(vec![with_a.clone()]));
+        assert_eq!(behaviour.request_response.addresses_of_peer(&a), vec![bare.clone()]);
+
+        // The suffix form arriving first is stored without the suffix; the bare form then adds nothing.
+        let b = PeerId::random();
+        let with_b: Multiaddr = format!("{}/p2p/{}", bare, b).parse().unwrap();
+        behaviour.add_peer_addresses_to_known_peers(&b, HashSet::from_iter(vec![with_b]));
+        behaviour.add_peer_addresses_to_known_peers(&b, HashSet::from_iter(vec![bare.clone()]));
+        assert_eq!(behaviour.request_response.addresses_of_peer(&b), vec![bare.clone()]);
+
+        // A trailing /p2p naming another peer is kept as received.
+        behaviour.add_peer_addresses_to_known_peers(&a, HashSet::from_iter(vec![with_other.clone()]));
+        let stored = behaviour.request_response.addresses_of_peer(&a);
+        assert_eq!(stored.len(), 2);
+        assert!(stored.contains(&bare) && stored.contains(&with_other));
+
+        // The answer this node gives carries the stored form.
+        let answer = behaviour.get_random_known_peers(10);
+        assert_eq!(answer.get(&b.into()), Some(&HashSet::from_iter(vec![bare.clone()])));
+        assert!(!answer.get(&a.into()).unwrap().contains(&with_a));
     }
 
     #[test]
@@ -2496,5 +2661,121 @@ mod browser_tests {
         )]);
         assert!(behaviour.process_known_peers_response(&PeerId::random(), peers));
         assert!(!behaviour.is_known_peer(&entry));
+    }
+}
+
+/// CRD ch.28 R27d item 4: the target of a peer-list request.
+#[cfg(test)]
+mod request_target_tests {
+    use super::{choose_request_target, RequestTrigger};
+    use libp2p::PeerId;
+    use std::collections::HashSet;
+
+    fn peers(n: usize) -> Vec<PeerId> { (0..n).map(|_| PeerId::random()).collect() }
+
+    /// Draws the target many times, so that a random choice shows every peer it can pick.
+    fn targets(
+        trigger: RequestTrigger,
+        relays: &[PeerId],
+        known: &[PeerId],
+        held_off: &HashSet<PeerId>,
+    ) -> HashSet<Option<PeerId>> {
+        let mut rng = rand::thread_rng();
+        (0..200)
+            .map(|_| choose_request_target(trigger, relays, known, false, &mut rng, |peer| held_off.contains(peer)))
+            .collect()
+    }
+
+    #[test]
+    fn regular_request_goes_to_a_connected_relay() {
+        let relays = peers(2);
+        let known = peers(3);
+        let chosen = targets(RequestTrigger::Regular, &relays, &known, &HashSet::new());
+        assert!(chosen.iter().all(|peer| relays.contains(&peer.unwrap())));
+        assert_eq!(chosen.len(), 2);
+    }
+
+    #[test]
+    fn regular_request_without_a_relay_goes_to_a_known_peer_without_a_held_off_address() {
+        let known = peers(3);
+        let held_off: HashSet<PeerId> = known[..2].iter().copied().collect();
+        let chosen = targets(RequestTrigger::Regular, &[], &known, &held_off);
+        assert_eq!(chosen, HashSet::from([Some(known[2])]));
+    }
+
+    #[test]
+    fn regular_request_without_a_relay_and_with_every_known_peer_held_off_is_not_sent() {
+        let known = peers(2);
+        let held_off: HashSet<PeerId> = known.iter().copied().collect();
+        assert_eq!(
+            targets(RequestTrigger::Regular, &[], &known, &held_off),
+            HashSet::from([None])
+        );
+        assert_eq!(
+            targets(RequestTrigger::Regular, &[], &[], &HashSet::new()),
+            HashSet::from([None])
+        );
+    }
+
+    #[test]
+    fn request_after_a_failure_without_a_connected_relay_is_not_sent() {
+        let known = peers(3);
+        let trigger = RequestTrigger::AfterFailure { failed: known[0] };
+        assert_eq!(targets(trigger, &[], &known, &HashSet::new()), HashSet::from([None]));
+    }
+
+    #[test]
+    fn request_after_a_failure_goes_at_once_to_a_connected_relay_other_than_the_failed_peer() {
+        let relays = peers(2);
+        let known = peers(3);
+        let trigger = RequestTrigger::AfterFailure { failed: relays[0] };
+        assert_eq!(
+            targets(trigger, &relays, &known, &HashSet::new()),
+            HashSet::from([Some(relays[1])])
+        );
+        // The only connected relay is the one that failed: nothing is sent.
+        assert_eq!(
+            targets(trigger, &relays[..1], &known, &HashSet::new()),
+            HashSet::from([None])
+        );
+    }
+
+    #[test]
+    fn a_second_follow_up_in_a_row_is_not_sent() {
+        let relays = peers(2);
+        let trigger = RequestTrigger::AfterFailure { failed: relays[0] };
+        let mut rng = rand::thread_rng();
+        assert_eq!(
+            choose_request_target(trigger, &relays, &[], false, &mut rng, |_| false),
+            Some(relays[1])
+        );
+        assert_eq!(
+            choose_request_target(trigger, &relays, &[], true, &mut rng, |_| false),
+            None
+        );
+    }
+
+    /// The follow-up of R27d item 4 is used once per regular request: the failure of the follow-up sends nothing more,
+    /// and the next regular request sends again and allows a new follow-up.
+    #[test]
+    fn follow_up_is_used_once_until_the_next_regular_request() {
+        use crate::{NetworkInfo, NetworkPorts};
+        let network_info = NetworkInfo::Distributed {
+            network_ports: NetworkPorts { tcp: 3000, wss: 3010 },
+        };
+        let relays = peers(2);
+        let mut behaviour = super::PeersExchange::new(network_info, PeerId::random());
+        behaviour.set_connected_relays(relays.clone());
+        let after = |failed| RequestTrigger::AfterFailure { failed };
+
+        behaviour.request_known_peers(after(relays[0]));
+        assert!(behaviour.follow_up_used);
+        // The follow-up to relays[1] fails: relays[0] is a connected relay, but nothing more goes out.
+        behaviour.request_known_peers(after(relays[1]));
+        assert!(behaviour.follow_up_used);
+        behaviour.request_known_peers(RequestTrigger::Regular);
+        assert!(!behaviour.follow_up_used);
+        behaviour.request_known_peers(after(relays[0]));
+        assert!(behaviour.follow_up_used);
     }
 }

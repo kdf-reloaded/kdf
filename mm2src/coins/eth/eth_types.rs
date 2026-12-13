@@ -461,7 +461,8 @@ pub struct EthCoinImpl {
     /// the block range used for eth_getLogs
     pub(crate) logs_block_range: u64,
     /// The `eth_getLogs` window `W` in force, at most `logs_block_range`; it shrinks for the rest of the session
-    /// when a node refuses a range, and a token shares its platform's (CRD ch.17 R17.8.2).
+    /// to a smaller size that is answered after a node refused a range, and a token shares its platform's
+    /// (CRD ch.17 R17.8.2). The state also remembers the nodes that refuse a single block.
     pub(crate) logs_window: LogsWindow,
     /// HD wallet derivation method. Iguana when using a single key pair, HDWallet for BIP44 HD.
     pub derivation_method: DerivationMethod<Address, EthHDWallet>,

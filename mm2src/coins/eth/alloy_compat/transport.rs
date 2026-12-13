@@ -90,7 +90,33 @@ struct Inner {
     /// Seconds one exchange may run from its own start, kept past its cutoff or not (CRD ch.35 D35.11). Equal to
     /// `cutoff_s` for a transport with one node, which has no later node to move on to.
     exchange_bound_s: f64,
+    /// `Some` for a transport made by [`AlloyTransport::with_failures_noted`]: every node failure is noted here for
+    /// the caller, which writes the log line of the failure itself.
+    noted_failures: Option<FailureNotes>,
 }
+
+/// Why a node of a transport made by [`AlloyTransport::with_failures_noted`] did not produce an answer, as the
+/// caller that writes the log line needs it. Every text is scrubbed of the node's URL.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum NotedFailure {
+    /// The node answered 2xx with a JSON-RPC error object.
+    JsonRpc { code: i64, message: String },
+    /// No answer within the exchange bound, a failure of the connection, the status, the body or its framing, or
+    /// an answer the caller could not use. The text says which.
+    Other(String),
+}
+
+impl fmt::Display for NotedFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            NotedFailure::JsonRpc { code, message } => write!(f, "error {code}: {message}"),
+            NotedFailure::Other(text) => write!(f, "{text}"),
+        }
+    }
+}
+
+/// The node failures of a transport made by [`AlloyTransport::with_failures_noted`], in the order they ended.
+pub(crate) type FailureNotes = Arc<Mutex<Vec<NotedFailure>>>;
 
 #[derive(Clone)]
 struct Node {
@@ -184,6 +210,7 @@ impl AlloyTransport {
                 sender,
                 cutoff_s,
                 exchange_bound_s,
+                noted_failures: None,
             }),
         })
     }
@@ -201,8 +228,33 @@ impl AlloyTransport {
                 sender: self.inner.sender.clone(),
                 cutoff_s: self.inner.cutoff_s,
                 exchange_bound_s: self.inner.exchange_bound_s,
+                noted_failures: self.inner.noted_failures.clone(),
             }),
         }
+    }
+
+    /// A transport over the same nodes, from this transport's current order, whose node failures are noted for the
+    /// caller, with the notes. The caller writes the log line of each failure itself, so this transport logs a
+    /// node's JSON-RPC error at DEBUG instead of the WARN line of CRD ch.35 R35.1.15, with the same text; a failure
+    /// is then not warned about twice. The signed-transaction broadcast of R35.1.12 uses it. The log reads of a
+    /// node that is asked on its own use it, without reading the notes, for the `eth_getLogs` requests that follow
+    /// a refusal of the node: the first refused request of a descent has the WARN line, the requests after it have
+    /// the line at DEBUG. When such a request is answered with a JSON-RPC error that is no refusal of the range, the
+    /// log read writes the line at WARN itself, with the same text.
+    pub(crate) fn with_failures_noted(&self) -> (Self, FailureNotes) {
+        let notes = FailureNotes::default();
+        let transport = Self {
+            inner: Arc::new(Inner {
+                nodes: self.inner.nodes.clone(),
+                order: Mutex::new(self.inner.current_order()),
+                event_handlers: self.inner.event_handlers.clone(),
+                sender: self.inner.sender.clone(),
+                cutoff_s: self.inner.cutoff_s,
+                exchange_bound_s: self.inner.exchange_bound_s,
+                noted_failures: Some(notes.clone()),
+            }),
+        };
+        (transport, notes)
     }
 
     /// A transport over the same nodes, from this transport's current order, whose every exchange is bounded by
@@ -220,6 +272,7 @@ impl AlloyTransport {
                 sender: self.inner.sender.clone(),
                 cutoff_s,
                 exchange_bound_s,
+                noted_failures: self.inner.noted_failures.clone(),
             }),
         }
     }
@@ -279,6 +332,17 @@ fn describe(failure: &NodeFailure, cutoff_s: f64) -> String {
         NodeFailure::Cutoff => format!("no answer within {cutoff_s} s"),
         NodeFailure::Transport(text) => text.clone(),
         NodeFailure::JsonRpc(payload) => format!("error code {}: {}", payload.code, payload.message),
+    }
+}
+
+/// What a failure is noted as for the caller of a transport made by [`AlloyTransport::with_failures_noted`].
+fn noted_failure(node: &Node, failure: &NodeFailure, cutoff_s: f64) -> NotedFailure {
+    match failure {
+        NodeFailure::JsonRpc(payload) => NotedFailure::JsonRpc {
+            code: payload.code,
+            message: node.scrub(&payload.message),
+        },
+        other => NotedFailure::Other(describe(other, cutoff_s)),
     }
 }
 
@@ -391,7 +455,19 @@ impl<'a> Walk<'a> {
                 Some(packet)
             },
             Err(failure) => {
-                if let NodeFailure::JsonRpc(payload) = &failure {
+                if let Some(notes) = &self.inner.noted_failures {
+                    // The caller writes the line of this failure, so it is noted and logged here at DEBUG only.
+                    let line = match &failure {
+                        NodeFailure::JsonRpc(payload) => answered_with_error_line(node, self.method, payload),
+                        other => attempt_failed_line(node, self.method, other, self.inner.cutoff_s),
+                    };
+                    debug!("{line}");
+                    notes.lock().unwrap_or_else(PoisonError::into_inner).push(noted_failure(
+                        node,
+                        &failure,
+                        self.inner.cutoff_s,
+                    ));
+                } else if let NodeFailure::JsonRpc(payload) = &failure {
                     warn!("{}", answered_with_error_line(node, self.method, payload));
                 } else {
                     debug!(

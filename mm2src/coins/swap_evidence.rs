@@ -603,6 +603,20 @@ pub fn undetermined_reason_kind(err: &str) -> Option<&'static str> {
     )
 }
 
+/// The fixed reason of the read after a failed payment send
+/// ([`crate::SwapOps::check_if_my_payment_sent_after_failed_send`]) when no node returns the kept transaction and
+/// its nonce is unused. A coin gives it as the reason of [`undetermined`], without node labels.
+pub const FAILED_SEND_NONCE_UNUSED: &str =
+    "no node returns the transaction of the failed send, but its nonce is unused, so it can still be mined";
+
+/// Whether the error text of the read after a failed payment send says that no node returns the kept transaction
+/// and its nonce is unused: the marker of [`undetermined`] followed by [`FAILED_SEND_NONCE_UNUSED`]. The text may
+/// be wrapped (`file:line] `), and chain data may follow the reason. No text of a node is looked at.
+pub fn is_failed_send_nonce_unused(err: &str) -> bool {
+    err.find(UNDETERMINED_PREFIX)
+        .is_some_and(|at| err[at + UNDETERMINED_PREFIX.len()..].starts_with(FAILED_SEND_NONCE_UNUSED))
+}
+
 impl Undetermined {
     /// The error text of this read: [`UNDETERMINED_PREFIX`], the reason, and what each node said, as
     /// `(label: summary; label: summary)`. A summary is the decision or the fixed error text of the node's `ask`,
@@ -1071,6 +1085,39 @@ mod tests {
             assert!(!kind.unwrap().contains("example"), "the phrase must carry no host");
         }
         assert_eq!(undetermined_reason_kind("x.rs:1] connection refused"), None);
+    }
+
+    /// The answer "no node returns the kept transaction and its nonce is unused" is recognized by the marker and
+    /// its fixed reason, wrapped or followed by chain data; the reason without the marker, another reason, and a
+    /// plain error are not.
+    #[test]
+    fn the_unused_nonce_of_a_failed_send_is_recognized_by_its_fixed_reason() {
+        let plain = undetermined(FAILED_SEND_NONCE_UNUSED, &[]);
+        let with_detail = undetermined(FAILED_SEND_NONCE_UNUSED, &["nonce 7, count 7"]);
+        for text in [plain.clone(), with_detail, format!("eth_swap_evidence.rs:10] {plain}")] {
+            assert!(
+                is_failed_send_nonce_unused(&text),
+                "the fixed reason after the marker is not recognized"
+            );
+            assert!(is_undetermined(&text), "the answer is not an undetermined one");
+        }
+        assert!(
+            !is_failed_send_nonce_unused(FAILED_SEND_NONCE_UNUSED),
+            "the reason without the marker is recognized"
+        );
+        for reason in UndeterminedReason::ALL {
+            assert!(
+                !is_failed_send_nonce_unused(&undetermined(reason.phrase(), &[])),
+                "another reason is recognized"
+            );
+        }
+        let other = undetermined("the transaction of the failed send is not mined", &[]);
+        assert!(!is_failed_send_nonce_unused(&other), "another reason is recognized");
+        assert!(
+            !is_failed_send_nonce_unused("connection refused"),
+            "a plain error is recognized"
+        );
+        assert!(!is_failed_send_nonce_unused(""), "an empty text is recognized");
     }
 
     #[test]
