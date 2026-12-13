@@ -235,6 +235,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   the system resolver, in PR #617.
 - [`external-funding-backend`](docs/plans/external-funding-backend.md) — new plan, in planning: a host wallet
   as the funding source of a coin's swap payments; design input and open questions, no code.
+- [`v2-swap-engine-hardening`](docs/plans/v2-swap-engine-hardening.md) — a condition for switching version 2
+  on is recorded: the funding and the maker payment are signed once, saved, then broadcast.
 
 ## [0.5.3-beta.1] — 2026-12-12
 

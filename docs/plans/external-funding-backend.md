@@ -283,6 +283,7 @@ the relay as well.
 | Before the node's payment is sent | the host, to build and sign; the chain, to broadcast | The swap ends cleanly. A taker whose fee is already paid loses the fee. |
 | The node's payment is sent and the swap goes on | the chain only: watch the counterparty, and spend its payment with the secret before that payment's lock time | With a chain connection, nothing. Without one past the counterparty's lock time, the counterparty can take its payment back while the node's payment has already been spent: the swap amount is lost. This is the position of the side that claims second (the taker in the legacy protocol). For the side that claims first, a missed claim only moves the swap to the third row. |
 | The node's payment is sent and the swap does not complete | the chain only: refund after the node's own lock time | With a chain connection, nothing. Without one, the refund waits until the connection is back. For the side that holds the secret the funds stay locked, not lost. For the other side, the counterparty can still claim the node's payment until it is refunded, which turns this into the second row. |
+| With a watcher holding the swap's transactions, in the second and third stage | nothing from the node or the relay, once a watcher has acknowledged the swap | The watcher completes the claim with the secret before the counterparty's lock time and broadcasts the refund after the node's own lock time. The first stage is unchanged, and a swap that no watcher acknowledged keeps the limits of the rows above. |
 
 What follows:
 
@@ -297,6 +298,26 @@ What follows:
   has backup servers, or for less time than is left before the deadlines. For the side that does not
   hold the secret, the deadline that counts in the third stage is the counterparty's lock time,
   since the second row can begin at any moment.
+- Watchers are a separate work (the watcher framework planned for v0.6.0). Nothing in it needs the
+  host: every transaction a watcher holds is an HTLC spend or refund that the node builds alone. For
+  the shielded coin its design builds the spend in full, proof included, and leaves only the place
+  of the secret open. The hand-off to watchers sits between steps 3 and 4 of a funding step. Its
+  design notes will be linked here once its plan is in this directory.
+
+### Stopping the node, or switching the wallet, on purpose
+
+The host stops the node when the app closes, and it has to stop or restart the node to bind another
+wallet. Today `stop` takes no parameter and always answers with success, whatever is open.
+
+- **An optional parameter `refuse_if_busy` on `stop`.** Without it nothing changes, so no existing
+  program is affected. With it, a node that has unfinished swaps or maker orders does not stop and
+  answers with a typed error that lists them. The host asks first and respects the answer: it
+  waits, or it tells its user what a stop would cost now (the table above).
+- **A decoy or duress mode is the host's matter, not the node's.** It is named here so that it is
+  not forgotten: a refusal the user can see would itself show that something runs behind the decoy.
+  What the host does with the answer, and what it shows, is its decision. The node's behavior is
+  not changed for such a mode.
+- The parameter does not depend on the funding mode and can be delivered before it (E10).
 
 ### Transport
 
@@ -336,6 +357,7 @@ and without a design pass behind them.
 | E7 | Activation option, behavior of the node's other RPCs, compatibility row, user and integrator documents | 3 to 5 |
 | E8 | Lab rows with the reference backend; rows with a real host wallet when one exists | not sized |
 | E9 | Only if a host provides a relay: activation with the relay as the trusted server, the relay in the callback binding, backup servers used for HTLC spend and refund only | 4 to 7 |
+| E10 | `refuse_if_busy` on `stop`, in both forms of the RPC: the typed error with the unfinished swaps and the maker orders, tests, the RPC's documentation. Independent of E1 to E9 | 2 to 3 |
 
 Total E1 to E7: about 37 to 57 days. E1 comes first and is agreed with the first host before E2
 starts. E6 is part of the first delivery, not a follow-up.
@@ -395,7 +417,9 @@ themselves stay as they are for every other activation.
   keeps HTLC spend and refund independent of the host.
 - **A dedicated account for the node** (the host activates the coin with an account number it does
   not use itself and a start height at first use, and keeps funding the node's address on chain).
-  Needs no change in the node. Not pursued (maintainer, 2026-12-13).
+  Needs no change in the node. Offered to the first host as an optional interim until this mode
+  exists (maintainer, 2026-12-13); a lab row tests it (an account other than 0 under an HD login,
+  with a swap).
 - **The start at the host's oldest unspent note** in place of the birthday. Shortens the scan and
   keeps one note set shared by two engines with no shared lock. Not pursued.
 
@@ -444,6 +468,8 @@ themselves stay as they are for every other activation.
    wallet, a decoy or duress mode, and a re-sync: which of the four states does each map to, and
    would the relay keep forwarding in each? The limits are in "What a host that stops serving
    costs": once the node's payment is sent, the node must reach the chain before the deadlines.
+   Before it stops the node or switches the wallet, the wallet can ask the node whether swaps or
+   orders are open (`refuse_if_busy`, in "Stopping the node, or switching the wallet, on purpose").
 
 ### For the design pass
 
@@ -460,6 +486,9 @@ themselves stay as they are for every other activation.
 - Whether the wait for one confirmation that today follows every shielded send stays in this mode,
   where the change is the host's.
 - The chain identifier of **describe**, and how far the host's height may lag the node's tip.
+- How a watcher's premium is paid when the paying coin is funded by the host: as a further funding
+  purpose that the host builds, or as an extra output in the fee payment. The second needs a
+  reference-behavior question first. Nothing is decided.
 - Whether the UTXO family is designed before or after the first delivery.
 - The release this targets.
 
@@ -472,4 +501,5 @@ themselves stay as they are for every other activation.
 - Detection of a second instance on the same seed:
   [`shielded-in-flight-note-locking`](shielded-in-flight-note-locking.md).
 - Any reference-behavior question. None arose: the mode has no reference counterpart and changes
-  nothing a counterparty sees. The UTXO fee-check point above would be the first.
+  nothing a counterparty sees. The UTXO fee-check point above would be the first, and an extra
+  output in the shielded fee payment for a watcher's premium the second.
