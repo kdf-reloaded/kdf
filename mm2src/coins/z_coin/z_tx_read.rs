@@ -480,6 +480,11 @@ fn classify_spend(spend: ZTransaction, input_index: usize) -> Result<FoundSwapTx
 /// (R39.11.10a, the tip `wait_for_confirmations` uses). An expiry height of zero never expires.
 /// The tip is read only when no mined record counts, so a mined record is answered with no request.
 ///
+/// After the wallet database's record, and before the servers, the sends kept outside the wallet
+/// database are read (R39.11.26a): a reset, rebuild or rewind of the wallet database loses its record,
+/// and such a send is then found there. A kept send has no mined height, so it is judged as an unmined
+/// record, by the same expiry rule.
+///
 /// `None` means "no counting record", never "not sent": a database that cannot be read, a tip that
 /// cannot be read and an expired record all leave the question to the servers.
 async fn recorded_own_send(coin: &ZCoin, client: &LightwalletdClient, script_pubkey: &[u8]) -> Option<ZTransaction> {
@@ -502,13 +507,7 @@ async fn recorded_own_send(coin: &ZCoin, client: &LightwalletdClient, script_pub
     let mut unmined = Vec::new();
     for record in records {
         let Ok(tx) = read_tx(&record.raw) else { continue };
-        let pays_htlc = tx.transparent_bundle().is_some_and(|bundle| {
-            bundle
-                .vout
-                .iter()
-                .any(|out| out.script_pubkey().0 .0.as_slice() == script_pubkey)
-        });
-        if !pays_htlc {
+        if !pays_script(&tx, script_pubkey) {
             continue;
         }
         match record.mined_height {
@@ -525,19 +524,56 @@ async fn recorded_own_send(coin: &ZCoin, client: &LightwalletdClient, script_pub
             None => unmined.push(tx),
         }
     }
+    let mut kept_txids = Vec::new();
+    match coin
+        .z_fields
+        .shielded_history
+        .kept_own_sends_containing_in_any_store(script_pubkey)
+    {
+        Ok(kept) => {
+            for raw in kept {
+                let Ok(tx) = read_tx(&raw) else { continue };
+                if !pays_script(&tx, script_pubkey) || unmined.iter().any(|known| known.txid() == tx.txid()) {
+                    continue;
+                }
+                kept_txids.push(tx.txid());
+                unmined.push(tx);
+            }
+        },
+        Err(e) => log::warn!(
+            "ZCoin {}: the own sends kept outside the wallet database could not be read ({}); asking the servers",
+            ticker,
+            e
+        ),
+    }
     if unmined.is_empty() {
         return None;
     }
     let (tx, tip) = counting_unmined(client, ticker, unmined).await?;
     log::info!(
-        "ZCoin {}: the wallet's own send record answers the already-sent question: payment {} \
+        "ZCoin {}: the wallet's own send record{} answers the already-sent question: payment {} \
          (unmined, not past its expiry height {}{}); no address query made",
         ticker,
+        if kept_txids.contains(&tx.txid()) {
+            " kept outside the wallet database"
+        } else {
+            ""
+        },
         hex::encode(txid_display(&tx).0),
         u32::from(tx.expiry_height()),
         tip.map_or_else(String::new, |tip| format!(" at tip {}", tip))
     );
     Some(tx)
+}
+
+/// Whether `tx` has a transparent output of exactly `script_pubkey`.
+fn pays_script(tx: &ZTransaction, script_pubkey: &[u8]) -> bool {
+    tx.transparent_bundle().is_some_and(|bundle| {
+        bundle
+            .vout
+            .iter()
+            .any(|out| out.script_pubkey().0 .0.as_slice() == script_pubkey)
+    })
 }
 
 /// The first of the unmined recorded sends that still counts, and the tip that judged it when the routed tip did.
@@ -623,7 +659,8 @@ pub(crate) fn check_if_my_payment_sent(
             UtxoRpcClientEnum::LightWalletD(client) => {
                 let script_pubkey = Builder::build_p2sh(&hash.into()).to_bytes();
                 // The wallet's own record of what it sent answers "sent" before any server is asked
-                // (R39.11.26); it never answers "not sent".
+                // (R39.11.26), also when kept outside a rebuilt wallet database (R39.11.26a); it never
+                // answers "not sent".
                 if let Some(tx) = recorded_own_send(&coin, client, &script_pubkey).await {
                     return Ok(Some(TransactionEnum::from(tx)));
                 }

@@ -192,6 +192,9 @@ pub(crate) struct ZCoinShieldedHistory {
     /// The lightwalletd endpoint that served the last successful compact-block fetch, so
     /// that a pass served by another endpoint is logged at `info`.
     last_fetch_server: Arc<Mutex<Option<String>>>,
+    /// Set once a fetch of this activation kept the wallet's start instead of resetting it for a
+    /// changed start, because swaps of the coin are unfinished (CRD ch.39 R39.8.0be).
+    start_change_deferred: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -421,8 +424,14 @@ impl ZCoinShieldedHistory {
             birth_anchor_height,
             first_pass_done: Arc::new(AtomicBool::new(false)),
             last_fetch_server: Arc::new(Mutex::new(None)),
+            start_change_deferred: Arc::new(AtomicBool::new(false)),
         })
     }
+
+    /// Whether a fetch of this activation kept the wallet's start instead of resetting the wallet for
+    /// a changed start, because swaps of the coin are unfinished (CRD ch.39 R39.8.0be). The start kept
+    /// is [`Self::wallet_sync_start_height`].
+    pub(crate) fn start_change_deferred(&self) -> bool { self.start_change_deferred.load(AtomicOrdering::Relaxed) }
 
     pub(crate) fn wallet_db_path(&self) -> &Path { &self.wallet_db_path }
 
@@ -475,6 +484,61 @@ impl ZCoinShieldedHistory {
         })
     }
 
+    /// Keeps the transaction `raw` the node broadcast as its own (CRD ch.39 R39.11.26a), with its id
+    /// `txid` (internal byte order) and expiry height, in the file of the address record, which no
+    /// rebuild, reset or rewind of the wallet database touches.
+    pub(crate) fn keep_own_send(&self, txid: &[u8; 32], expiry_height: u32, raw: &[u8]) -> Result<(), String> {
+        self.tx_addresses.keep_own_send(txid, expiry_height, raw)
+    }
+
+    /// The own sends kept outside the wallet database (R39.11.26a) whose bytes contain `script_pubkey`,
+    /// over the address-record file of every key of this ticker in the login's directory, the active one
+    /// first (R39.8.0bd): a send kept while another key was active still answers. An error of the active
+    /// file is returned; a sibling that cannot be read is logged and skipped.
+    pub(crate) fn kept_own_sends_containing_in_any_store(&self, script_pubkey: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+        let mut kept = self.tx_addresses.own_sends_containing(script_pubkey)?;
+        let Some(dir) = self.tx_addresses.path().parent() else {
+            return Ok(kept);
+        };
+        for sibling in per_key_files(dir, &self.ticker, TX_ADDRESSES_STEM) {
+            if sibling == self.tx_addresses.path() {
+                continue;
+            }
+            match TxAddressStore::new(sibling.clone()).own_sends_containing(script_pubkey) {
+                Ok(found) => kept.extend(found),
+                Err(e) => log::warn!(
+                    "ZCoin {}: the own sends kept in {} could not be read ({}); they are not consulted",
+                    self.ticker,
+                    sibling.display(),
+                    e
+                ),
+            }
+        }
+        Ok(kept)
+    }
+
+    /// Removes the kept own sends of this key that no longer need to answer (R39.11.26a): past their
+    /// expiry height by the scanned height, or, for one that never expires, mined in the wallet database.
+    ///
+    /// Called at the end of each scan pass, next to the pruning of the address record. A wallet database
+    /// that was rebuilt is rescanning from its start, so its scanned height is below the expiry height of
+    /// a send made just before the rebuild and the send stays kept.
+    fn prune_kept_own_sends(&self) -> Result<usize, String> {
+        let Some(scanned) = self.scanned_block_height()? else {
+            return Ok(0);
+        };
+        let conn = open_wallet_db_connection_for_reading(&self.wallet_db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| e.to_string())?;
+        self.tx_addresses.prune_own_sends(scanned, |txid| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM transactions WHERE txid = ?1 AND mined_height IS NOT NULL)",
+                params![txid],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(|e| e.to_string())
+        })
+    }
+
     pub(crate) fn compact_blocks_path(&self) -> &Path { &self.compact_blocks_path }
 
     pub(crate) async fn fetch_compact_blocks_from_lightwalletd(
@@ -486,6 +550,7 @@ impl ZCoinShieldedHistory {
         target_height: u64,
         requested_start_height: Option<u64>,
         skip_sync_params: bool,
+        unfinished_swaps: usize,
         progress: &(dyn Fn(u64, u64) + Send + Sync),
     ) -> Result<u64, ShieldedFetchError> {
         // Local wallet storage that cannot be read means the sync cannot start. The reads of the wallet
@@ -493,11 +558,12 @@ impl ZCoinShieldedHistory {
         // thread may sleep (R39.8.0ay item 2).
         let (had_scanned_state, fetch_plan) = tokio::task::block_in_place(|| {
             let had_scanned_state = self.scanned_height()?.is_some();
-            let fetch_plan = self.lightwalletd_fetch_plan(
+            let fetch_plan = self.fetch_plan_deferring_start_change(
                 consensus_params,
                 target_height,
                 requested_start_height,
                 skip_sync_params,
+                unfinished_swaps,
             )?;
             Ok::<_, String>((had_scanned_state, fetch_plan))
         })
@@ -611,6 +677,49 @@ impl ZCoinShieldedHistory {
         } else {
             log::log_crate::Level::Info
         }
+    }
+
+    /// [`Self::lightwalletd_fetch_plan`], with a changed start deferred while swaps of the coin are not
+    /// finished (CRD ch.39 R39.8.0be).
+    ///
+    /// When the explicit start would reset a wallet that has scanned state and `unfinished_swaps` (the
+    /// saved, unfinished swaps with this coin on either side) is not zero, the reset does not happen: the
+    /// plan is the one `skip_sync_params` gives, which goes on from the local state, and one warning is
+    /// logged per activation. Nothing is stored for later; the first activation that asks for the start
+    /// while no such swap exists applies it. Every other plan is returned as it is.
+    fn fetch_plan_deferring_start_change(
+        &self,
+        consensus_params: &ZcoinConsensusParams,
+        target_height: u64,
+        requested_start_height: Option<u64>,
+        skip_sync_params: bool,
+        unfinished_swaps: usize,
+    ) -> Result<Option<LightwalletdFetchPlan>, String> {
+        let plan = self.lightwalletd_fetch_plan(
+            consensus_params,
+            target_height,
+            requested_start_height,
+            skip_sync_params,
+        )?;
+        let (Some(requested), Some(planned)) = (requested_start_height, plan) else {
+            return Ok(plan);
+        };
+        if !planned.reset_scan_state || unfinished_swaps == 0 {
+            return Ok(plan);
+        }
+        let kept_start = self.wallet_sync_start_height()?;
+        if !self.start_change_deferred.swap(true, AtomicOrdering::Relaxed) {
+            log::warn!(
+                "ZCoin {}: the requested shielded sync start {} is not applied while {} unfinished swap(s) use \
+                 this coin; the wallet keeps its start {} and goes on from its local state. The new start applies \
+                 at the first activation without an unfinished swap of the coin.",
+                self.ticker,
+                requested,
+                unfinished_swaps,
+                kept_start.map_or_else(|| "(none recorded)".to_owned(), |start| start.to_string()),
+            );
+        }
+        self.lightwalletd_fetch_plan(consensus_params, target_height, requested_start_height, true)
     }
 
     fn lightwalletd_fetch_plan(
@@ -1640,6 +1749,10 @@ impl ZCoinShieldedHistory {
         // that the next pass removes.
         if let Err(e) = self.prune_tx_addresses() {
             log::warn!("Could not prune the shielded address record: {}", e);
+        }
+        // The prune point of the kept own sends (R39.11.26a), with the same best effort.
+        if let Err(e) = self.prune_kept_own_sends() {
+            log::warn!("Could not prune the kept own sends: {}", e);
         }
         Ok(scanned)
     }
@@ -3750,11 +3863,21 @@ pub(crate) fn unreadable_wallet_files(dir: &Path, ticker: &str) -> Vec<(PathBuf,
         .collect()
 }
 
+/// The name part of the wallet databases, `<TICKER>_RELOADED_WALLET[.<fingerprint>].db`.
+const WALLET_DB_STEM: &str = "RELOADED_WALLET";
+
+/// The name part of the address-record files, `<TICKER>_RELOADED_TX_ADDRESSES[.<fingerprint>].db`.
+const TX_ADDRESSES_STEM: &str = "RELOADED_TX_ADDRESSES";
+
 /// The wallet databases of `ticker` in `dir`: the default file and every per-key file (R39.8.0bd), sorted.
 /// Only names of exactly those two shapes count; backups and other files do not.
-fn per_key_wallet_files(dir: &Path, ticker: &str) -> Vec<PathBuf> {
-    let default_name = format!("{}_RELOADED_WALLET.db", ticker);
-    let key_prefix = format!("{}_RELOADED_WALLET.", ticker);
+fn per_key_wallet_files(dir: &Path, ticker: &str) -> Vec<PathBuf> { per_key_files(dir, ticker, WALLET_DB_STEM) }
+
+/// The files `<ticker>_<stem>.db` and `<ticker>_<stem>.<fingerprint>.db` in `dir` (R39.8.0bd), sorted. Only
+/// names of exactly those two shapes count; backups and other files do not.
+fn per_key_files(dir: &Path, ticker: &str, stem: &str) -> Vec<PathBuf> {
+    let default_name = format!("{}_{}.db", ticker, stem);
+    let key_prefix = format!("{}_{}.", ticker, stem);
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -4874,6 +4997,129 @@ pub(crate) mod tests {
                 reset_scan_state: false,
             })
         );
+    }
+
+    /// R39.8.0be: a changed start with an unfinished swap of the coin does not reset the wallet; it goes
+    /// on from the local state, keeps its start and its transactions, and reports the deferral.
+    #[test]
+    fn a_changed_start_is_deferred_while_a_swap_of_the_coin_is_unfinished() {
+        let history = open_test_history();
+        insert_history_fixture(&history);
+        let kept_start = history.wallet_sync_start_height().unwrap();
+        let skip_plan = history
+            .lightwalletd_fetch_plan(&test_params(), 11, Some(5), true)
+            .unwrap();
+
+        let plan = history
+            .fetch_plan_deferring_start_change(&test_params(), 11, Some(5), false, 1)
+            .unwrap();
+        assert_eq!(plan, skip_plan, "the plan is the one skip_sync_params gives");
+        assert!(history.start_change_deferred());
+
+        assert!(
+            !history.apply_activation_start_for_test(11, Some(5), 2).unwrap(),
+            "no reset"
+        );
+        assert_eq!(
+            history.wallet_sync_start_height().unwrap(),
+            kept_start,
+            "the start is kept"
+        );
+        assert!(
+            !history.wallet_scan_state_is_empty().unwrap(),
+            "the transactions are kept"
+        );
+    }
+
+    /// R39.8.0be: with no unfinished swap the changed start resets the wallet as before.
+    #[test]
+    fn a_changed_start_without_an_unfinished_swap_resets_as_before() {
+        let history = open_test_history();
+        insert_history_fixture(&history);
+
+        let plan = history
+            .fetch_plan_deferring_start_change(&test_params(), 11, Some(5), false, 0)
+            .unwrap();
+        assert_eq!(
+            plan,
+            history
+                .lightwalletd_fetch_plan(&test_params(), 11, Some(5), false)
+                .unwrap()
+        );
+        assert!(plan.unwrap().reset_scan_state);
+
+        assert!(
+            history.apply_activation_start_for_test(11, Some(5), 0).unwrap(),
+            "reset"
+        );
+        assert!(history.wallet_scan_state_is_empty().unwrap());
+        assert!(!history.start_change_deferred());
+    }
+
+    /// R39.8.0be: a wallet without scanned state has nothing to lose: the requested start is used even
+    /// with an unfinished swap; an unchanged request and `skip_sync_params` give the plans they gave.
+    #[test]
+    fn a_start_that_would_not_reset_is_unchanged_by_an_unfinished_swap() {
+        let fresh = open_test_history();
+        assert_eq!(
+            fresh
+                .fetch_plan_deferring_start_change(&test_params(), 10_000, Some(7_000), false, 1)
+                .unwrap(),
+            Some(LightwalletdFetchPlan {
+                start_height: 7_000,
+                reset_stale_empty_checkpoint: false,
+                reset_scan_state: false,
+            })
+        );
+        assert!(!fresh.start_change_deferred());
+
+        let anchored = open_checkpointed_test_history(42);
+        for (requested, skip) in [(Some(43), false), (Some(7_000), true), (None, false), (None, true)] {
+            assert_eq!(
+                anchored
+                    .fetch_plan_deferring_start_change(&test_params(), 10_000, requested, skip, 1)
+                    .unwrap(),
+                anchored
+                    .lightwalletd_fetch_plan(&test_params(), 10_000, requested, skip)
+                    .unwrap(),
+                "requested {requested:?}, skip {skip}"
+            );
+        }
+        assert!(!anchored.start_change_deferred());
+    }
+
+    /// R39.11.26a: the kept own sends are removed once the scanned height has passed their expiry height;
+    /// one that never expires is removed once it is mined.
+    #[test]
+    fn kept_own_sends_are_removed_past_their_expiry_or_once_mined_when_they_never_expire() {
+        let store = TxAddressStore::new(test_db_dir("kept-own-sends").join("ARRR_RELOADED_TX_ADDRESSES.db"));
+        store.keep_own_send(&[1; 32], 20, b"tx-one-script").unwrap();
+        store.keep_own_send(&[2; 32], 0, b"tx-two-script").unwrap();
+        let count = || store.own_sends_containing(b"script").unwrap().len();
+        assert_eq!(count(), 2);
+
+        assert_eq!(
+            store.prune_own_sends(20, |_| Ok(false)).unwrap(),
+            0,
+            "at the expiry height"
+        );
+        assert_eq!(
+            store.prune_own_sends(21, |_| Ok(false)).unwrap(),
+            1,
+            "past the expiry height"
+        );
+        assert_eq!(count(), 1);
+        assert_eq!(
+            store.prune_own_sends(1_000_000, |_| Ok(false)).unwrap(),
+            0,
+            "never expires"
+        );
+        assert_eq!(
+            store.prune_own_sends(21, |txid| Ok(txid == [2; 32])).unwrap(),
+            1,
+            "mined"
+        );
+        assert_eq!(count(), 0);
     }
 
     #[test]
@@ -9280,6 +9526,30 @@ pub(crate) mod tests {
             hash: [u8; 32],
         ) -> Result<(), String> {
             self.rebuild_wallet_at_anchor(ChainState::empty(BlockHeight::from_u32(height), BlockHash(hash)))
+        }
+
+        /// Test access to the local reset an activation makes before its compact-block fetch: the fetch
+        /// plan for the explicit start `requested` at `target` with `unfinished_swaps` swaps of the coin
+        /// unfinished (R39.8.0be), and the reset of the wallet database and the compact-block cache that
+        /// plan asks for, as the fetch makes it. Returns whether the wallet was reset.
+        pub(crate) fn apply_activation_start_for_test(
+            &self,
+            target: u64,
+            requested: Option<u64>,
+            unfinished_swaps: usize,
+        ) -> Result<bool, String> {
+            let plan = self.fetch_plan_deferring_start_change(
+                &self.consensus_params,
+                target,
+                requested,
+                false,
+                unfinished_swaps,
+            )?;
+            match plan {
+                Some(plan) if plan.reset_stale_empty_checkpoint => self.reset_empty_wallet_scan_state().map(|_| true),
+                Some(plan) if plan.reset_scan_state => self.reset_wallet_scan_state().map(|_| true),
+                _ => Ok(false),
+            }
         }
     }
 }

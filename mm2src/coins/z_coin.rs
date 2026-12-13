@@ -102,6 +102,8 @@ pub use z_htlc_key::derive_swap_htlc_key_pair;
 mod z_key_switch;
 #[cfg(not(target_arch = "wasm32"))]
 use z_key_switch::check_activation_against_unfinished_swaps;
+#[cfg(not(target_arch = "wasm32"))]
+pub use z_key_switch::unfinished_swaps_with_coin;
 pub use z_key_switch::{UnfinishedSwapLeg, UnfinishedSwapsView};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod z_htlc_live_probe;
@@ -3107,7 +3109,7 @@ impl ShieldedSyncPassSteps for ZCoinShieldedSyncSteps<'_> {
     async fn download_blocks(&self, tip: u64) -> Result<(), String> {
         let no_progress = |_: u64, _: u64| {};
         self.0
-            .fetch_lightwalletd_compact_blocks_to_height(tip, None, true, &no_progress)
+            .fetch_lightwalletd_compact_blocks_to_height(tip, None, true, 0, &no_progress)
             .await
             .map(|_| ())
             .map_err(|e| e.to_string())
