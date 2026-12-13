@@ -1296,8 +1296,8 @@ mod tests {
         use common::dns_resolver::{installed_mode, startup_lines_logged, DnsMode};
         let _guard = common::dns_resolver::lock_resolver_for_test();
         let cases = [
-            (json!({}), DnsMode::Google),
-            (json!({ "dns_resolver": null }), DnsMode::Google),
+            (json!({}), DnsMode::System),
+            (json!({ "dns_resolver": null }), DnsMode::System),
             (json!({ "dns_resolver": "google" }), DnsMode::Google),
             (json!({ "dns_resolver": "system" }), DnsMode::System),
             (
