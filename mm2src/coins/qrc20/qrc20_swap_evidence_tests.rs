@@ -1100,9 +1100,25 @@ async fn probed_second_host(
     gap: f64,
     delay: std::time::Duration,
 ) -> (Hosts, MmArc, Qrc20Coin, SeriesGuard) {
+    probed_second_host_answering(attempts, timeout, gap, delay, None).await
+}
+
+/// As [`probed_second_host`], with the error answer of the event history (if any) set on the second host before
+/// the token is activated: the probe series starts with the activation, and an error set afterwards can come after
+/// its first try, which the server then serves, so that the series ends served and the host is never failed.
+async fn probed_second_host_answering(
+    attempts: u32,
+    timeout: f64,
+    gap: f64,
+    delay: std::time::Duration,
+    error: Option<&str>,
+) -> (Hosts, MmArc, Qrc20Coin, SeriesGuard) {
     let hosts = Hosts::start(2).await;
     let series = SeriesGuard::set(attempts, timeout, gap);
     hosts.b().set_reply_delay(GET_HISTORY, delay);
+    if let Some(message) = error {
+        hosts.b().set_error(GET_HISTORY, message);
+    }
     let ctx = new_ctx();
     let coin = token_on(&ctx, "QRC20", &hosts.urls(), None).await;
     (hosts, ctx, coin, series)
@@ -1154,8 +1170,8 @@ fn a_server_that_never_answers_is_failed_after_the_series_and_keeps_the_short_ga
 #[test]
 fn a_server_that_answers_every_try_with_an_error_keeps_the_long_gap() {
     block_on(async {
-        let (hosts, _ctx, coin, _series) = probed_second_host(3, 0.4, 0.05, std::time::Duration::ZERO).await;
-        hosts.b().set_error(GET_HISTORY, "unknown method");
+        let (hosts, _ctx, coin, _series) =
+            probed_second_host_answering(3, 0.4, 0.05, std::time::Duration::ZERO, Some("unknown method")).await;
         let client = client_of(&coin);
         wait_for("the failed list", || client.contract_history_servers().1.len() == 1).await;
         assert_eq!(hosts.b().requests(GET_HISTORY), 3);
@@ -1185,8 +1201,8 @@ fn a_server_that_answers_every_try_with_an_error_keeps_the_long_gap() {
 #[test]
 fn a_series_of_error_answers_and_timeouts_keeps_the_short_gap() {
     block_on(async {
-        let (hosts, _ctx, coin, _series) = probed_second_host(3, 0.2, 0.3, std::time::Duration::ZERO).await;
-        hosts.b().set_error(GET_HISTORY, "unknown method");
+        let (hosts, _ctx, coin, _series) =
+            probed_second_host_answering(3, 0.2, 0.3, std::time::Duration::ZERO, Some("unknown method")).await;
         let client = client_of(&coin);
         // The first try is answered with an error; the next two get no answer.
         wait_for("the first try", || hosts.b().requests(GET_HISTORY) >= 1).await;
@@ -1779,8 +1795,8 @@ fn a_host_that_is_down_shows_connection_failed() {
 #[test]
 fn the_kind_comes_from_the_last_try_and_the_gap_from_all_of_them() {
     block_on(async {
-        let (hosts, _ctx, coin, _series) = probed_second_host(3, 0.2, 0.3, std::time::Duration::ZERO).await;
-        hosts.b().set_error(GET_HISTORY, "unknown method");
+        let (hosts, _ctx, coin, _series) =
+            probed_second_host_answering(3, 0.2, 0.3, std::time::Duration::ZERO, Some("unknown method")).await;
         let client = client_of(&coin);
         wait_for("the first try", || hosts.b().requests(GET_HISTORY) >= 1).await;
         hosts.b().set_reply_delay(GET_HISTORY, NO_ANSWER);
@@ -1824,8 +1840,8 @@ fn a_timeout_and_then_an_error_answer_shows_the_error_kind_and_keeps_the_short_g
 #[test]
 fn three_error_answers_show_the_error_kind_and_keep_the_long_gap() {
     block_on(async {
-        let (hosts, _ctx, coin, _series) = probed_second_host(3, 0.4, 0.05, std::time::Duration::ZERO).await;
-        hosts.b().set_error(GET_HISTORY, "unknown method");
+        let (hosts, _ctx, coin, _series) =
+            probed_second_host_answering(3, 0.4, 0.05, std::time::Duration::ZERO, Some("unknown method")).await;
         let client = client_of(&coin);
         wait_for("the failed list", || client.contract_history_servers().1.len() == 1).await;
         assert_eq!(client.contract_history_servers().1, vec![(
@@ -1842,8 +1858,8 @@ fn three_error_answers_show_the_error_kind_and_keep_the_long_gap() {
 #[test]
 fn a_served_answer_clears_the_kind() {
     block_on(async {
-        let (hosts, _ctx, coin, _series) = probed_second_host(2, 0.4, 0.05, std::time::Duration::ZERO).await;
-        hosts.b().set_error(GET_HISTORY, "unknown method");
+        let (hosts, _ctx, coin, _series) =
+            probed_second_host_answering(2, 0.4, 0.05, std::time::Duration::ZERO, Some("unknown method")).await;
         let client = client_of(&coin);
         wait_for("the failed list", || client.contract_history_servers().1.len() == 1).await;
         hosts.b().clear_error(GET_HISTORY);

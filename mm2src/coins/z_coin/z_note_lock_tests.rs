@@ -950,7 +950,9 @@ async fn two_overlapping_sends_select_different_notes_and_neither_reuses_a_nulli
 /// and its next attempt selects what the scan freed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_waiting_send_re_selects_when_the_scan_frees_the_change() {
-    let Some(mut fixture) = LightCoinFixture::with_notes(1, 60) else {
+    // The send's own bound of its wait for the change is long as well: the test scans the change a moment after the
+    // send starts, but on a loaded host that moment can be long, and the send must still be waiting then.
+    let Some(mut fixture) = LightCoinFixture::with_notes(1, 600) else {
         return;
     };
     let first = fixture.send(100_000_000).await.unwrap();
@@ -964,7 +966,10 @@ async fn a_waiting_send_re_selects_when_the_scan_frees_the_change() {
     assert_eq!(fixture.broadcasts(), 1);
 
     fixture.scan_block_containing(&first, 12);
-    let second = tokio::time::timeout(Duration::from_secs(300), waiting)
+    // The bound is only an upper bound of the wait: once the change is scanned the send builds its proof, which
+    // takes minutes of processor time in a test build. Measured on two cores shared by seven copies of this test,
+    // the build took about 15 minutes after the scan.
+    let second = tokio::time::timeout(Duration::from_secs(3600), waiting)
         .await
         .expect("the waiting send gave up")
         .unwrap()
