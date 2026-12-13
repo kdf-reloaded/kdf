@@ -779,6 +779,29 @@ carrying both the spending transaction and the recovered secret.
 > built in Reloaded as of 0.5.2; planned for 0.6.0: see
 > [the 0.6.0 parity plan](../plans/0.6.0-crd-parity-gaps.md).
 
+> **Status note (2026-12-12, as built; maintainer decision of 2026-12-12).**
+> Reloaded deviation from R30, which supersedes the note of 2026-12-09 above.
+> Reloaded's taker keeps its wait for its own taker payment's confirmations, but
+> it now runs R30's search for the spend of the taker payment alongside that
+> wait, from the start of this stage. A spend found while the wait runs ends the
+> wait: the secret is extracted as R30 states, `TakerPaymentSpent` is emitted
+> and the swap goes on to `STAGE-SPEND-MAKER-PAYMENT`. A wait that ends, with or
+> without the confirmations, changes nothing else: a failed wait is written to
+> the log, emits no event and does not enter the refund chain, and the search
+> goes on until the taker payment locktime, where R30's timeout applies
+> (`TakerPaymentWaitForSpendFailed`, `TakerPaymentWaitRefundStarted`, the refund
+> chain with R31a's look). A search that fails before the locktime is started
+> again after ten seconds, whether the wait still runs or has ended; the first
+> restart of a stage is logged at info level, later ones at debug level. The
+> taker no longer emits `TakerPaymentWaitConfirmFailed`. A record stored before
+> this change that holds it still resumes into the refund chain by R32, so
+> R31a's entry from that event remains for such records only. The broadcasts of
+> this stage are unchanged. Tests: a failed wait with a found claim ends the
+> swap successful with no failure event; a claim found during the wait cuts it
+> short; a failed wait without a claim ends at R30's timeout; a confirmed
+> payment and a later claim go on as before; a stored
+> `TakerPaymentWaitConfirmFailed` still resumes in the refund chain.
+
 **R31.** *Spend maker payment and refund chain.*
 `STAGE-SPEND-MAKER-PAYMENT` MUST broadcast the spend of the maker
 payment using the recovered secret, emitting `MakerPaymentSpent` on
@@ -2885,6 +2908,66 @@ items 1, 2 and 4 are Reloaded's own rules for them.
 
 Tests: `swap_status_answer_tests.rs` (item 1) and `redacted_copy_tests.rs`
 (items 2 and 4) in `mm2src/mm2_main/src/lp_swap/`.
+
+*Status note (2026-12-12, clean side; Reloaded-original; maintainer decisions
+of 2026-12-12). The answers and the stream show the amounts of a swap at the
+decimals of their coins.* It changes no sentence above. It adds to items 1
+and 2 of the note of 2026-12-07, and it narrows two of their sentences, as
+said in items 1 and 5 below.
+
+A swap amount is an exact fraction. Written as a decimal, a fraction that
+does not end was shown with about one hundred decimal places. Since this
+change an amount is shown with the decimal places its coin has.
+
+1. *The answers of item 1 above.* In the copy that those answers return, the
+   amounts are cut to the decimals of their coins as well: the top-level
+   `maker_amount` and `taker_amount`; in the start event `maker_amount`,
+   `taker_amount` and the `amount` of each fee descriptor
+   (`maker_payment_trade_fee` and `taker_payment_spend_trade_fee` in a maker's
+   record; `fee_to_send_taker_fee`, `taker_payment_trade_fee` and
+   `maker_payment_spend_trade_fee` in a taker's record), each fee in the coin
+   it names. The sentence "exactly the fields of R50A item 3 are altered"
+   therefore holds for the secret material; the amounts keep their place and
+   their type and name the same amount with fewer digits. The members
+   `my_info.my_amount` and `my_info.other_amount` of the legacy form are
+   computed from the cut copy and follow it.
+2. *The direction.* An amount is cut toward zero. The conversion to the
+   coin's smallest unit cuts toward zero as well for the UTXO family (and
+   for the families that use its conversion: Tendermint, the shielded coins,
+   SLP) and for the EVM family, which the tests compare with the cut, and by
+   reading for Sia; for these the shown amount is the one the swap sends. A
+   value that is exact at the coin's decimals is shown as it is.
+3. *The decimals.* They are those of the active coin; for a coin that is not
+   active, those of the coins configuration; for a coin that is in neither,
+   24 places.
+4. *The swap-status stream.* The start event of item 2 above is sent with the
+   same amounts cut. The event that the swap saves and applies is not cut.
+5. *Version-two swaps.* In the versioned answers for a version-two swap the
+   `decimal` member of `maker_volume`, `taker_volume`, `premium` and
+   `dex_fee` is cut in the same way; the `rational` and `fraction` members
+   beside it are exact. The last sentence of item 1 above ("are unchanged")
+   holds for everything else in those answers.
+6. *What is not cut.* The node's own saved record (item 3 above), the copy
+   in the peer-to-peer swap-status message and in the statistics, the answer
+   of `recreate_swap_data`, and the record that the node's own market maker
+   reads. `import_swaps` takes a record as before.
+7. *The error texts of the events.* The answers still do not change them. A
+   swap that fails its balance check at the start now saves a text whose
+   figures are at the coin's decimals: what is available or locked is cut
+   toward zero, what is required is rounded up, so that a balance that meets
+   the shown figure is enough. A record saved before this change keeps its
+   text.
+
+No configuration switch selects the earlier form.
+
+*Relation to the reference.* This chapter records no number of decimal
+places for the reference's answers, and no rule above says that a decimal is
+exact; items 1 to 7 are Reloaded's own rules.
+
+Tests: `amount_display_tests.rs` and the `display_tests` of
+`check_balance.rs` in `mm2src/mm2_main/src/lp_swap/`; the cut itself in
+`mm2src/mm2_number/src/lib.rs` and, against the conversions to the smallest
+unit, in `mm2src/coins/amount_display_tests.rs`.
 
 ## 51.6J Bound Record Before a Broadcast, Recovery Preview, and Repeated Recovery
 
@@ -6679,3 +6762,8 @@ reference rows alike.
   repository's code. The reference's behavior on these points was not
   checked and nothing is bound against it. They take no reference input
   and no forbidden-class input, and change no sentence of the chapter.
+- *Clean-side addition of 2026-12-12 (PR #613):* the status note of
+  2026-12-12 at the end of §51.6I (swap amounts shown at the decimals of
+  their coins). Reloaded-original; it edits no sentence of the chapter and
+  takes no reference input. No forbidden-class input; it needs no Dirty Gate
+  pass.

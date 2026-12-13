@@ -20,6 +20,7 @@ use pairing::Pairing;
 use parking_lot::Mutex;
 use relay_client::websocket::{Client, PublishedMessage};
 use relay_client::{ConnectionOptions, MessageIdGenerator};
+use relay_pacing::{LineLevel, LogLine, PacingTimings, RelayPacing};
 use relay_rpc::auth::ed25519_dalek::SigningKey;
 use relay_rpc::auth::AuthToken;
 use relay_rpc::domain::MessageId;
@@ -45,6 +46,7 @@ pub mod inbound_message;
 pub mod integration;
 pub mod metadata;
 pub mod pairing;
+mod relay_pacing;
 pub mod session;
 pub mod storage;
 
@@ -64,21 +66,6 @@ const RELAY_AUTH_TTL_SECS: u64 = 8 * 60 * 60;
 const SESSION_REQUEST_METHOD: &str = "wc_sessionRequest";
 /// IRN relay tag for an outbound `wc_sessionRequest`.
 const SESSION_REQUEST_TAG: u32 = 1108;
-
-/// First wait before a relay reconnect attempt; it doubles after every failed attempt.
-const RECONNECT_BACKOFF_START_SECS: u64 = 1;
-/// Longest wait between two relay reconnect attempts.
-const RECONNECT_BACKOFF_MAX_SECS: u64 = 60;
-
-/// The wait before reconnect attempt number `attempt` (counted from zero): 1 s, 2 s, 4 s, ... capped at
-/// [`RECONNECT_BACKOFF_MAX_SECS`].
-fn reconnect_backoff(attempt: u32) -> Duration {
-    let secs = RECONNECT_BACKOFF_START_SECS
-        .checked_shl(attempt)
-        .unwrap_or(RECONNECT_BACKOFF_MAX_SECS)
-        .min(RECONNECT_BACKOFF_MAX_SECS);
-    Duration::from_secs(secs)
-}
 
 /// What is needed to open the relay connection again after it was lost.
 struct RelayConnectParams {
@@ -362,7 +349,13 @@ impl WalletConnectCtx {
 
         handle.restore_sessions().await?;
 
-        common::executor::spawn(run_inbound_loop(Arc::downgrade(&handle), inbound_rx));
+        common::executor::spawn(run_inbound_loop(
+            LiveRelay {
+                handle: Arc::downgrade(&handle),
+            },
+            relay_pacing::RELAY_PACING,
+            inbound_rx,
+        ));
 
         Ok(handle)
     }
@@ -625,11 +618,12 @@ impl WalletConnectCtx {
     }
 
     /// Subscribes to every topic of [`Self::topics_to_subscribe`] again. The relay forgets subscriptions together
-    /// with the connection that held them. A failure of one topic is logged and does not stop the others.
-    async fn resubscribe_all(&self) {
+    /// with the connection that held them. A failure of one topic is logged at `failure_level` and does not stop the
+    /// others.
+    async fn resubscribe_all(&self, failure_level: LineLevel) {
         for topic in self.topics_to_subscribe() {
             let result = self.client.subscribe(topic.clone()).await;
-            log_subscribe("re-subscribe after reconnect", &topic, &result);
+            log_subscribe_at("re-subscribe after reconnect", &topic, &result, failure_level);
         }
     }
 
@@ -1105,64 +1099,190 @@ async fn open_storage(ctx: &MmArc) -> Result<Arc<dyn storage::WcStorageOps>, Wal
     Ok(Arc::new(storage::indexed_db::IndexedDbSessionStorage::new(ctx)))
 }
 
-/// Drains the inbound relay channel, dispatching each message until the handle
-/// is dropped or the relay closes the channel.
-async fn run_inbound_loop(handle: Weak<WalletConnectCtx>, mut inbound_rx: UnboundedReceiver<RelayEvent>) {
+/// What wakes the inbound loop.
+enum LoopWake {
+    /// An event of the relay connection.
+    Event(RelayEvent),
+    /// The time given to [`RelayDriver::next_event`] has come.
+    Timer,
+    /// The channel is closed.
+    Closed,
+}
+
+/// What the inbound loop uses outside itself: the clock, the relay connection, the routing of messages and the log.
+/// The handle is held only for the duration of one call, so dropping it ends the loop. A test replaces this with a
+/// scripted relay and a fake clock.
+#[async_trait::async_trait]
+trait RelayDriver: Send {
+    /// The present time, since an origin of the driver's choice.
+    fn now(&self) -> Duration;
+
+    /// Waits for `duration`.
+    async fn sleep(&mut self, duration: Duration);
+
+    /// The next event of `inbound_rx`, or [`LoopWake::Timer`] when the time `timer` (in the terms of
+    /// [`Self::now`]) comes first. Waiting for the timer does not delay an event.
+    async fn next_event(&mut self, inbound_rx: &mut UnboundedReceiver<RelayEvent>, timer: Option<Duration>)
+        -> LoopWake;
+
+    /// Opens the relay connection; `attempt` is the number of this attempt since the loss, for the debug log.
+    /// `None` when the handle was dropped.
+    async fn connect(&mut self, attempt: u32) -> Option<Result<(), WalletConnectError>>;
+
+    /// Subscribes to every topic again after a connection was opened. `false` when the handle was dropped.
+    async fn resubscribe(&mut self, failure_level: LineLevel) -> bool;
+
+    /// Routes an inbound message. `false` when the handle was dropped.
+    async fn dispatch(&mut self, message: PublishedMessage) -> bool;
+
+    /// Whether the handle still exists.
+    fn alive(&self) -> bool;
+
+    /// Writes a line of the reconnect path to the log.
+    fn write(&mut self, line: LogLine);
+}
+
+/// The driver of the running node: the subsystem handle, the executor's timer and the node log.
+struct LiveRelay {
+    handle: Weak<WalletConnectCtx>,
+}
+
+#[async_trait::async_trait]
+impl RelayDriver for LiveRelay {
+    fn now(&self) -> Duration { Duration::from_secs_f64(common::now_float().max(0.0)) }
+
+    async fn sleep(&mut self, duration: Duration) { common::executor::Timer::sleep(duration.as_secs_f64()).await }
+
+    async fn next_event(
+        &mut self,
+        inbound_rx: &mut UnboundedReceiver<RelayEvent>,
+        timer: Option<Duration>,
+    ) -> LoopWake {
+        let received = match timer {
+            None => inbound_rx.recv().await,
+            Some(at) => {
+                let wait = at.saturating_sub(self.now());
+                let recv = Box::pin(inbound_rx.recv());
+                let sleep = Box::pin(common::executor::Timer::sleep(wait.as_secs_f64()));
+                match futures::future::select(recv, sleep).await {
+                    futures::future::Either::Left((received, _)) => received,
+                    futures::future::Either::Right(_) => return LoopWake::Timer,
+                }
+            },
+        };
+        received.map_or(LoopWake::Closed, LoopWake::Event)
+    }
+
+    async fn connect(&mut self, attempt: u32) -> Option<Result<(), WalletConnectError>> {
+        let ctx = self.handle.upgrade()?;
+        Some(match ctx.connect_params.options(attempt) {
+            Ok(opts) => ctx.client.connect(&opts).await.map_err(WalletConnectError::from),
+            Err(e) => Err(e),
+        })
+    }
+
+    async fn resubscribe(&mut self, failure_level: LineLevel) -> bool {
+        let Some(ctx) = self.handle.upgrade() else {
+            return false;
+        };
+        ctx.resubscribe_all(failure_level).await;
+        true
+    }
+
+    async fn dispatch(&mut self, message: PublishedMessage) -> bool {
+        let Some(ctx) = self.handle.upgrade() else {
+            return false;
+        };
+        ctx.dispatch_inbound(message).await;
+        true
+    }
+
+    fn alive(&self) -> bool { self.handle.strong_count() > 0 }
+
+    fn write(&mut self, line: LogLine) { line.write() }
+}
+
+/// Drains the inbound relay channel, dispatching each message until the handle is dropped or the relay closes the
+/// channel. A loss of the connection is answered by [`reconnect_relay`], paced by [`RelayPacing`] (chapter 22
+/// §22.5.2, status note of 2026-12-12).
+async fn run_inbound_loop<D: RelayDriver>(
+    mut driver: D,
+    timings: PacingTimings,
+    mut inbound_rx: UnboundedReceiver<RelayEvent>,
+) {
     // Messages that arrived while a reconnect was running; they are routed before the channel is read again.
     let mut backlog: VecDeque<PublishedMessage> = VecDeque::new();
+    let mut pacing = RelayPacing::new(timings, driver.now());
     loop {
         if let Some(message) = backlog.pop_front() {
-            match handle.upgrade() {
-                Some(ctx) => ctx.dispatch_inbound(message).await,
-                None => break,
+            if !driver.dispatch(message).await {
+                break;
             }
             continue;
         }
-        match inbound_rx.recv().await {
-            Some(RelayEvent::Message(message)) => match handle.upgrade() {
-                Some(ctx) => ctx.dispatch_inbound(message).await,
-                None => break,
-            },
-            Some(RelayEvent::Lost(reason)) => {
-                common::log::warn!("walletconnect: relay connection lost ({reason}), reconnecting");
-                if !reconnect_relay(&handle).await {
+        match driver.next_event(&mut inbound_rx, pacing.restored_line_at()).await {
+            LoopWake::Event(RelayEvent::Message(message)) => {
+                if !driver.dispatch(message).await {
                     break;
                 }
-                // Loss events raised by the connection that was just replaced are stale; keep only the messages.
-                while let Ok(event) = inbound_rx.try_recv() {
-                    if let RelayEvent::Message(message) = event {
-                        backlog.push_back(message);
-                    }
+            },
+            LoopWake::Event(RelayEvent::Lost(reason)) => {
+                for line in pacing.lost(driver.now(), &reason) {
+                    driver.write(line);
+                }
+                if !reconnect_relay(&mut driver, &mut pacing, &mut inbound_rx, &mut backlog).await {
+                    break;
                 }
             },
-            None => break,
+            LoopWake::Timer => {
+                if !driver.alive() {
+                    break;
+                }
+                if let Some(line) = pacing.settled(driver.now()) {
+                    driver.write(line);
+                }
+            },
+            LoopWake::Closed => break,
         }
     }
 }
 
-/// Opens the relay connection again, retrying with a growing wait (see [`reconnect_backoff`]) until it succeeds, and
+/// Opens the relay connection again, retrying after the wait of [`RelayPacing::wait`] until it succeeds, and
 /// subscribes to the topics of the pairings and sessions again. Returns `false` when the handle was dropped meanwhile.
-/// The handle is held only for the duration of one attempt, so dropping it stops the retries.
-async fn reconnect_relay(handle: &Weak<WalletConnectCtx>) -> bool {
+///
+/// Right before each attempt the channel is drained: the loss events in it were raised by the connection that was
+/// lost and are stale, the messages go to `backlog` in their order. An event that arrives from the start of an attempt
+/// on is left in the channel, so a loss of the connection the attempt opens is handled as a loss of the present
+/// connection once the loop reads the channel again.
+async fn reconnect_relay<D: RelayDriver>(
+    driver: &mut D,
+    pacing: &mut RelayPacing,
+    inbound_rx: &mut UnboundedReceiver<RelayEvent>,
+    backlog: &mut VecDeque<PublishedMessage>,
+) -> bool {
     let mut attempt: u32 = 0;
     loop {
-        common::executor::Timer::sleep(reconnect_backoff(attempt).as_secs_f64()).await;
-        let Some(ctx) = handle.upgrade() else {
-            return false;
-        };
-        let outcome = match ctx.connect_params.options(attempt + 1) {
-            Ok(opts) => ctx.client.connect(&opts).await.map_err(WalletConnectError::from),
-            Err(e) => Err(e),
-        };
-        match outcome {
-            Ok(()) => {
-                ctx.resubscribe_all().await;
-                common::log::info!("walletconnect: relay connection restored (attempt {})", attempt + 1);
+        driver.sleep(pacing.wait()).await;
+        while let Ok(event) = inbound_rx.try_recv() {
+            if let RelayEvent::Message(message) = event {
+                backlog.push_back(message);
+            }
+        }
+        attempt = attempt.saturating_add(1);
+        match driver.connect(attempt).await {
+            None => return false,
+            Some(Ok(())) => {
+                let restored = pacing.opened(driver.now(), attempt);
+                if !driver.resubscribe(pacing.resubscribe_failure_level()).await {
+                    return false;
+                }
+                driver.write(restored);
                 return true;
             },
-            Err(e) => {
-                common::log::warn!("walletconnect: relay reconnect attempt {} failed: {e}", attempt + 1);
-                attempt = attempt.saturating_add(1);
+            Some(Err(e)) => {
+                for line in pacing.attempt_failed(driver.now(), attempt, &e.to_string()) {
+                    driver.write(line);
+                }
             },
         }
     }
@@ -1200,13 +1320,27 @@ fn topic_prefix(topic: &Topic) -> String { topic.as_ref().chars().take(8).collec
 
 /// Logs the outcome of a relay subscribe: the topic prefix and "ok" at debug level, or the error kind at warn level.
 fn log_subscribe<R, T>(what: &str, topic: &Topic, result: &Result<R, relay_client::error::Error<T>>) {
+    log_subscribe_at(what, topic, result, LineLevel::Warn)
+}
+
+/// As [`log_subscribe`], with the error kind at `failure_level`.
+fn log_subscribe_at<R, T>(
+    what: &str,
+    topic: &Topic,
+    result: &Result<R, relay_client::error::Error<T>>,
+    failure_level: LineLevel,
+) {
     match result {
         Ok(_) => common::log::debug!("walletconnect: {what} topic={}.. ok", topic_prefix(topic)),
-        Err(e) => common::log::warn!(
-            "walletconnect: {what} topic={}.. failed: {}",
-            topic_prefix(topic),
-            error::relay_call_error_kind(e)
-        ),
+        Err(e) => LogLine {
+            level: failure_level,
+            text: format!(
+                "walletconnect: {what} topic={}.. failed: {}",
+                topic_prefix(topic),
+                error::relay_call_error_kind(e)
+            ),
+        }
+        .write(),
     }
 }
 
@@ -1777,10 +1911,440 @@ mod reconnect_tests {
 
     #[test]
     fn reconnect_backoff_doubles_and_is_capped() {
-        let secs: Vec<u64> = (0..9).map(|attempt| reconnect_backoff(attempt).as_secs()).collect();
+        let pacing = relay_pacing::RELAY_PACING;
+        let secs: Vec<u64> = (1..=9).map(|failures| pacing.wait_after(failures).as_secs()).collect();
         assert_eq!(secs, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
-        assert_eq!(reconnect_backoff(200).as_secs(), RECONNECT_BACKOFF_MAX_SECS);
-        assert_eq!(reconnect_backoff(u32::MAX).as_secs(), RECONNECT_BACKOFF_MAX_SECS);
+        assert_eq!(pacing.wait_after(201), pacing.max_wait);
+        assert_eq!(pacing.wait_after(u32::MAX), pacing.max_wait);
+    }
+
+    /// The outcome of one scripted connect attempt.
+    #[derive(Clone, Copy)]
+    enum Outcome {
+        /// The attempt fails.
+        Refused,
+        /// The connection opens and is lost after the given number of units, or stays open (`None`).
+        Opens(Option<u32>),
+    }
+
+    /// A scripted relay with a fake clock, counted in whole units. Events are scheduled at unit times. A sleep moves
+    /// the clock and puts the events scheduled before its end into the channel, as the relay client would while the
+    /// loop waits; the re-subscription after an opened connection puts the events due by then into the channel, as
+    /// the relay client would while the node subscribes again. So an event at the time of an attempt arrives from the
+    /// start of that attempt on. The loop ends when the script is used up: the next connect finds the handle dropped,
+    /// and a wait for an event with nothing scheduled finds the channel closed.
+    struct ScriptedRelay {
+        unit: Duration,
+        now: u32,
+        tx: tokio::sync::mpsc::UnboundedSender<RelayEvent>,
+        script: VecDeque<Outcome>,
+        /// Events not yet delivered, by unit time; kept in time order.
+        scheduled: Vec<(u32, RelayEvent)>,
+        /// The handle is dropped from this unit on.
+        dropped_from: Option<u32>,
+        /// Unit times of the connect attempts.
+        connects: Vec<u32>,
+        lines: Vec<(u32, LogLine)>,
+        dispatched: Vec<(u32, MessageId)>,
+        resubscribe_levels: Vec<LineLevel>,
+    }
+
+    impl ScriptedRelay {
+        fn new(
+            unit: Duration,
+            script: &[Outcome],
+            scheduled: Vec<(u32, RelayEvent)>,
+        ) -> (Self, UnboundedReceiver<RelayEvent>) {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let relay = ScriptedRelay {
+                unit,
+                now: 0,
+                tx,
+                script: script.iter().copied().collect(),
+                scheduled,
+                dropped_from: None,
+                connects: Vec::new(),
+                lines: Vec::new(),
+                dispatched: Vec::new(),
+                resubscribe_levels: Vec::new(),
+            };
+            (relay, rx)
+        }
+
+        fn schedule(&mut self, at: u32, event: RelayEvent) {
+            let index = self.scheduled.partition_point(|(time, _)| *time <= at);
+            self.scheduled.insert(index, (at, event));
+        }
+
+        /// Puts the events scheduled before unit `end` into the channel, in their order.
+        fn deliver_before(&mut self, end: u32) {
+            while self.scheduled.first().is_some_and(|(at, _)| *at < end) {
+                let (_, event) = self.scheduled.remove(0);
+                self.tx.send(event).expect("the loop holds the receiver");
+            }
+        }
+
+        fn units(&self, duration: Duration) -> u32 {
+            let units = duration.as_nanos() / self.unit.as_nanos();
+            assert_eq!(units * self.unit.as_nanos(), duration.as_nanos(), "whole units only");
+            u32::try_from(units).expect("fits")
+        }
+
+        fn lines_at(&self, level: LineLevel) -> Vec<(u32, String)> {
+            self.lines
+                .iter()
+                .filter(|(_, line)| line.level == level)
+                .map(|(at, line)| (*at, line.text.clone()))
+                .collect()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl RelayDriver for &mut ScriptedRelay {
+        fn now(&self) -> Duration { self.unit * self.now }
+
+        async fn sleep(&mut self, duration: Duration) {
+            let target = self.now + self.units(duration);
+            self.deliver_before(target);
+            self.now = target;
+        }
+
+        async fn next_event(
+            &mut self,
+            inbound_rx: &mut UnboundedReceiver<RelayEvent>,
+            timer: Option<Duration>,
+        ) -> LoopWake {
+            if let Ok(event) = inbound_rx.try_recv() {
+                return LoopWake::Event(event);
+            }
+            let timer = timer.map(|at| self.units(at).max(self.now));
+            match (self.scheduled.first().map(|(at, _)| *at), timer) {
+                // An event at the same time as the timer comes first, as in the live driver.
+                (Some(event_at), timer) if timer.is_none_or(|timer| event_at <= timer) => {
+                    let (_, event) = self.scheduled.remove(0);
+                    self.now = event_at.max(self.now);
+                    LoopWake::Event(event)
+                },
+                (_, Some(timer)) => {
+                    self.now = timer;
+                    LoopWake::Timer
+                },
+                // Nothing scheduled and no timer: the script is over.
+                (_, None) => LoopWake::Closed,
+            }
+        }
+
+        async fn connect(&mut self, _attempt: u32) -> Option<Result<(), WalletConnectError>> {
+            if !self.alive() {
+                return None;
+            }
+            let outcome = self.script.pop_front()?;
+            self.connects.push(self.now);
+            match outcome {
+                Outcome::Refused => Some(Err(WalletConnectError::Internal("refused".to_string()))),
+                Outcome::Opens(life) => {
+                    if let Some(life) = life {
+                        self.schedule(self.now + life, RelayEvent::Lost("closed".to_string()));
+                    }
+                    Some(Ok(()))
+                },
+            }
+        }
+
+        async fn resubscribe(&mut self, failure_level: LineLevel) -> bool {
+            self.resubscribe_levels.push(failure_level);
+            self.deliver_before(self.now + 1);
+            self.alive()
+        }
+
+        async fn dispatch(&mut self, message: PublishedMessage) -> bool {
+            self.dispatched.push((self.now, message.message_id));
+            self.alive()
+        }
+
+        fn alive(&self) -> bool { self.dropped_from.is_none_or(|from| self.now < from) }
+
+        fn write(&mut self, line: LogLine) { self.lines.push((self.now, line)) }
+    }
+
+    /// The production figures with 1 s replaced by `unit`.
+    fn scaled(unit: Duration) -> relay_pacing::PacingTimings {
+        relay_pacing::PacingTimings {
+            first_wait: unit,
+            max_wait: unit * 60,
+            settled: unit * 30,
+            warn_first_wait: unit * 300,
+            warn_max_wait: unit * 3600,
+        }
+    }
+
+    const UNIT: Duration = Duration::from_millis(10);
+
+    /// Runs the inbound loop on `relay` to its end and returns the relay with its record.
+    fn run(mut relay: ScriptedRelay, rx: UnboundedReceiver<RelayEvent>) -> ScriptedRelay {
+        block_on(run_inbound_loop(&mut relay, scaled(UNIT), rx));
+        relay
+    }
+
+    fn lost_at(at: u32) -> (u32, RelayEvent) { (at, RelayEvent::Lost("closed".to_string())) }
+
+    fn gaps(times: &[u32]) -> Vec<u32> { times.windows(2).map(|pair| pair[1] - pair[0]).collect() }
+
+    #[test]
+    fn a_relay_that_drops_every_connection_at_once_is_connected_at_doubling_waits() {
+        // The connection opened at start is dropped at once, and so is every later one.
+        let (relay, rx) = ScriptedRelay::new(UNIT, &[Outcome::Opens(Some(0)); 8], vec![lost_at(0)]);
+        let relay = run(relay, rx);
+        assert_eq!(relay.connects, [1, 3, 7, 15, 31, 63, 123, 183]);
+        assert_eq!(gaps(&[&[0], relay.connects.as_slice()].concat()), [
+            1, 2, 4, 8, 16, 32, 60, 60
+        ]);
+        // Seven connections in the first 63 units, the one opened at start (unit 0) included.
+        assert_eq!(1 + relay.connects.iter().filter(|at| **at <= 63).count(), 7);
+    }
+
+    #[test]
+    fn failed_attempts_and_early_losses_count_into_the_same_row() {
+        let script = [
+            Outcome::Refused,
+            Outcome::Opens(Some(0)),
+            Outcome::Refused,
+            Outcome::Opens(Some(5)),
+            Outcome::Opens(None),
+        ];
+        let (relay, rx) = ScriptedRelay::new(UNIT, &script, vec![lost_at(0)]);
+        let relay = run(relay, rx);
+        // Failures: loss at 0, refused at 1, loss at 3, refused at 7, loss at 20 (open for 5 units).
+        assert_eq!(relay.connects, [1, 3, 7, 15, 36]);
+        assert_eq!(
+            relay.lines_at(LineLevel::Info).last(),
+            Some(&(
+                66,
+                "walletconnect: relay connection restored after 5 failures".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn a_settled_connection_that_is_lost_is_opened_again_after_one_unit_with_a_count_of_one() {
+        let script = [
+            Outcome::Refused,
+            Outcome::Refused,
+            Outcome::Refused,
+            Outcome::Opens(Some(45)),
+            Outcome::Opens(None),
+        ];
+        let (relay, rx) = ScriptedRelay::new(UNIT, &script, vec![lost_at(0)]);
+        let relay = run(relay, rx);
+        // Four failures (waits 1, 2, 4, 8), open at 15 for 45 units, lost at 60, opened again at 61.
+        assert_eq!(relay.connects, [1, 3, 7, 15, 61]);
+        let warns = relay.lines_at(LineLevel::Warn);
+        assert_eq!(
+            warns.last(),
+            Some(&(
+                60,
+                "walletconnect: relay connection lost (closed), reconnecting".to_string()
+            )),
+            "the loss of the settled connection is the first failure of a new row, logged as before"
+        );
+        assert_eq!(
+            relay.lines.last(),
+            Some(&(61, LogLine {
+                level: LineLevel::Info,
+                text: "walletconnect: relay connection restored (attempt 1)".to_string()
+            }))
+        );
+    }
+
+    #[test]
+    fn reconnect_lines_go_quiet_from_the_third_failure_with_one_warning_and_one_late_info() {
+        let script = [
+            Outcome::Opens(Some(0)),
+            Outcome::Refused,
+            Outcome::Opens(Some(29)),
+            Outcome::Refused,
+            Outcome::Opens(None),
+        ];
+        let (relay, rx) = ScriptedRelay::new(UNIT, &script, vec![lost_at(0)]);
+        let relay = run(relay, rx);
+        // Loss at 0; open at 1, lost at once; refused at 3; open at 7 (quietly), lost at 36 before it settled;
+        // refused at 44; open at 60 (quietly) and settled at 90.
+        assert_eq!(relay.connects, [1, 3, 7, 44, 60]);
+        let line = |at: u32, level: LineLevel, text: &str| {
+            (at, LogLine {
+                level,
+                text: text.to_string(),
+            })
+        };
+        use LineLevel::{Debug, Info, Warn};
+        assert_eq!(relay.lines, [
+            line(0, Warn, "walletconnect: relay connection lost (closed), reconnecting"),
+            line(1, Info, "walletconnect: relay connection restored (attempt 1)"),
+            line(1, Warn, "walletconnect: relay connection lost (closed), reconnecting"),
+            line(
+                3,
+                Debug,
+                "walletconnect: relay reconnect attempt 1 failed: internal error: refused"
+            ),
+            line(
+                3,
+                Warn,
+                "walletconnect: the relay keeps failing: 3 failures in a row (last: internal error: refused)"
+            ),
+            line(7, Debug, "walletconnect: relay connection restored (attempt 2)"),
+            line(36, Debug, "walletconnect: relay connection lost (closed), reconnecting"),
+            line(
+                44,
+                Debug,
+                "walletconnect: relay reconnect attempt 1 failed: internal error: refused"
+            ),
+            line(60, Debug, "walletconnect: relay connection restored (attempt 2)"),
+            line(90, Info, "walletconnect: relay connection restored after 5 failures"),
+        ]);
+        assert_eq!(relay.resubscribe_levels, [Warn, Debug, Debug]);
+    }
+
+    /// An inbound message event with the given message id.
+    fn message(id: u64) -> RelayEvent {
+        RelayEvent::Message(PublishedMessage {
+            message_id: MessageId::new(id),
+            subscription_id: relay_rpc::domain::SubscriptionId::from("sub".to_string()),
+            topic: Topic::from("topic".to_string()),
+            message: Arc::from("payload"),
+            tag: 1108,
+            published_at: chrono::Utc::now(),
+            received_at: chrono::Utc::now(),
+        })
+    }
+
+    /// The lines of a lost connection (not the "keeps failing" lines).
+    fn loss_lines(relay: &ScriptedRelay) -> Vec<(u32, LogLine)> {
+        relay
+            .lines
+            .iter()
+            .filter(|(_, line)| line.text.contains("relay connection lost ("))
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn messages_of_a_reconnect_are_routed_afterwards_and_its_stale_losses_count_nothing() {
+        let scheduled = vec![
+            (0, message(1)),
+            lost_at(10),
+            // During the wait of the reconnect: a message and a stale loss of the connection that was lost.
+            (10, message(2)),
+            lost_at(10),
+        ];
+        let (relay, rx) = ScriptedRelay::new(UNIT, &[Outcome::Opens(None)], scheduled);
+        let relay = run(relay, rx);
+        assert_eq!(relay.connects, [11]);
+        assert_eq!(
+            relay
+                .lines
+                .iter()
+                .filter(|(_, line)| line.text.contains("connection lost"))
+                .count(),
+            1,
+            "the stale loss counts nothing"
+        );
+        assert_eq!(relay.dispatched, [(0, MessageId::new(1)), (11, MessageId::new(2))]);
+    }
+
+    #[test]
+    fn a_loss_of_the_new_connection_during_the_resubscription_is_counted_and_reconnected() {
+        // Every opened connection is lost while the node subscribes again, the last one stays.
+        let script = [
+            Outcome::Opens(Some(0)),
+            Outcome::Opens(Some(0)),
+            Outcome::Opens(Some(0)),
+            Outcome::Opens(None),
+        ];
+        let (relay, rx) = ScriptedRelay::new(UNIT, &script, vec![lost_at(0)]);
+        let relay = run(relay, rx);
+        assert_eq!(relay.connects, [1, 3, 7, 15], "the wait doubles with each loss");
+        assert_eq!(
+            loss_lines(&relay).iter().map(|(at, _)| *at).collect::<Vec<_>>(),
+            [0, 1, 3, 7],
+            "each loss raised during the re-subscription is counted"
+        );
+        assert!(relay.lines.contains(&(3, LogLine {
+            level: LineLevel::Warn,
+            text: "walletconnect: the relay keeps failing: 3 failures in a row \
+                       (last: connection lost after 0 s: closed)"
+                .to_string()
+        })));
+        assert_eq!(
+            relay.lines_at(LineLevel::Info).last(),
+            Some(&(
+                45,
+                "walletconnect: relay connection restored after 4 failures".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn losses_of_the_old_connection_raised_before_the_attempt_count_once() {
+        let scheduled = vec![
+            (10, RelayEvent::Lost("closed by the relay".to_string())),
+            (10, RelayEvent::Lost("inbound error: connection reset".to_string())),
+        ];
+        let (relay, rx) = ScriptedRelay::new(UNIT, &[Outcome::Opens(None)], scheduled);
+        let relay = run(relay, rx);
+        assert_eq!(relay.connects, [11]);
+        assert_eq!(relay.lines, [
+            (10, LogLine {
+                level: LineLevel::Warn,
+                text: "walletconnect: relay connection lost (closed by the relay), reconnecting".to_string()
+            }),
+            (11, LogLine {
+                level: LineLevel::Info,
+                text: "walletconnect: relay connection restored (attempt 1)".to_string()
+            }),
+        ]);
+    }
+
+    #[test]
+    fn messages_before_the_attempt_and_during_the_resubscription_are_routed_in_order() {
+        let scheduled = vec![
+            lost_at(0),
+            // Before the attempt at 1.
+            (0, message(1)),
+            (0, message(2)),
+            // From the start of the attempt on: during the re-subscription.
+            (1, message(3)),
+            (1, message(4)),
+        ];
+        let (relay, rx) = ScriptedRelay::new(UNIT, &[Outcome::Opens(None)], scheduled);
+        let relay = run(relay, rx);
+        assert_eq!(relay.connects, [1]);
+        assert_eq!(
+            relay.dispatched,
+            (1..=4).map(|id| (1, MessageId::new(id))).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn dropping_the_handle_ends_the_retries_and_the_restored_timer() {
+        // Retries: the handle is dropped while the relay refuses.
+        let (mut relay, rx) = ScriptedRelay::new(UNIT, &[Outcome::Refused; 20], vec![lost_at(0)]);
+        relay.dropped_from = Some(5);
+        let relay = run(relay, rx);
+        assert_eq!(relay.connects, [1, 3], "no attempt after the handle was dropped");
+
+        // Timer: a quietly opened connection waits for its "restored after" line, and the handle is dropped first.
+        let script = [Outcome::Refused, Outcome::Refused, Outcome::Opens(None)];
+        let (mut relay, rx) = ScriptedRelay::new(UNIT, &script, vec![lost_at(0)]);
+        relay.dropped_from = Some(20);
+        let relay = run(relay, rx);
+        assert_eq!(relay.connects, [1, 3, 7]);
+        assert!(
+            relay
+                .lines_at(LineLevel::Info)
+                .iter()
+                .all(|(_, text)| !text.contains("after")),
+            "no line once the handle is gone"
+        );
     }
 
     #[test]

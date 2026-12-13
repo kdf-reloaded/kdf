@@ -1,3 +1,4 @@
+use super::display_amounts::{display_decimals, display_rounded_up, display_truncated};
 use super::taker_swap::MaxTakerVolumeLessThanDust;
 use super::{get_locked_amount, get_locked_amount_by_other_swaps};
 use coins::{BalanceError, FeeCapBelowBaseFee, MmCoinEnum, TradeFee, TradePreimageError};
@@ -75,12 +76,13 @@ pub async fn check_my_coin_balance_for_swap(
     let available = &balance - &locked;
 
     if available < required {
-        return MmError::err(CheckBalanceError::NotSufficientBalance {
-            coin: ticker.to_owned(),
-            available: available.to_decimal(),
-            required: required.to_decimal(),
-            locked_by_swaps: Some(locked.to_decimal()),
-        });
+        return MmError::err(CheckBalanceError::not_sufficient_balance_shown(
+            ticker,
+            coin.decimals(),
+            &available,
+            &required,
+            &locked,
+        ));
     }
 
     Ok(spendable_balance)
@@ -115,12 +117,13 @@ pub async fn check_other_coin_balance_for_swap(
             required.to_fraction(),
         );
         if available < required {
-            return MmError::err(CheckBalanceError::NotSufficientBalance {
-                coin: ticker.to_owned(),
-                available: available.to_decimal(),
-                required: required.to_decimal(),
-                locked_by_swaps: Some(locked.to_decimal()),
-            });
+            return MmError::err(CheckBalanceError::not_sufficient_balance_shown(
+                ticker,
+                coin.decimals(),
+                &available,
+                &required,
+                &locked,
+            ));
         }
     } else {
         let base_coin_balance: MmNumber = coin.base_coin_balance().compat().await.mm_err(Into::into)?.into();
@@ -157,11 +160,13 @@ pub async fn check_base_coin_balance_for_swap(
         locked.to_fraction()
     );
     if available < required {
+        let decimals = display_decimals(ctx, ticker).await;
         MmError::err(CheckBalanceError::NotSufficientBaseCoinBalance {
             coin: ticker.to_owned(),
-            available: available.to_decimal(),
-            required: required.to_decimal(),
-            locked_by_swaps: Some(locked.to_decimal()),
+            available: display_truncated(&available.to_decimal(), decimals),
+            // A requirement is rounded up, an amount that is available or locked is truncated.
+            required: display_rounded_up(&required.to_decimal(), decimals),
+            locked_by_swaps: Some(display_truncated(&locked.to_decimal(), decimals)),
         })
     } else {
         Ok(())
@@ -280,16 +285,116 @@ impl CheckBalanceError {
         }
     }
 
+    /// `decimals` are the decimals of `coin`; the figures are cut for display (see [`super::display_amounts`]).
     pub fn from_max_taker_vol_error(
         max_vol_err: MaxTakerVolumeLessThanDust,
         coin: String,
+        decimals: u8,
         locked_by_swaps: BigDecimal,
     ) -> CheckBalanceError {
         CheckBalanceError::NotSufficientBalance {
             coin,
-            available: max_vol_err.max_vol.to_decimal(),
-            required: max_vol_err.min_tx_amount.to_decimal(),
-            locked_by_swaps: Some(locked_by_swaps),
+            available: display_truncated(&max_vol_err.max_vol.to_decimal(), decimals),
+            required: display_rounded_up(&max_vol_err.min_tx_amount.to_decimal(), decimals),
+            locked_by_swaps: Some(display_truncated(&locked_by_swaps, decimals)),
         }
+    }
+
+    /// The `NotSufficientBalance` of a check of `ticker`, whose figures are cut at `decimals` for display:
+    /// `available` and `locked` are truncated, `required` is rounded up (it is a requirement).
+    pub(crate) fn not_sufficient_balance_shown(
+        ticker: &str,
+        decimals: u8,
+        available: &MmNumber,
+        required: &MmNumber,
+        locked: &MmNumber,
+    ) -> CheckBalanceError {
+        CheckBalanceError::NotSufficientBalance {
+            coin: ticker.to_owned(),
+            available: display_truncated(&available.to_decimal(), decimals),
+            required: display_rounded_up(&required.to_decimal(), decimals),
+            locked_by_swaps: Some(display_truncated(&locked.to_decimal(), decimals)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod display_tests {
+    use super::*;
+    use crate::mm2::lp_swap::display_amounts::display_truncated;
+    use common::mm_number::BigRational;
+
+    fn frac(n: i64, d: i64) -> MmNumber { MmNumber::from(BigRational::new(n.into(), d.into())) }
+
+    #[test]
+    fn requirement_is_rounded_up_and_available_is_truncated() {
+        // 1/3 of an 8-decimal coin: the requirement shows ...34 (meeting it is enough), the balance shows ...33.
+        let err = CheckBalanceError::not_sufficient_balance_shown("RIN", 8, &frac(1, 3), &frac(1, 3), &frac(2, 3));
+        let CheckBalanceError::NotSufficientBalance {
+            available,
+            required,
+            locked_by_swaps,
+            ..
+        } = &err
+        else {
+            panic!("the variant is NotSufficientBalance");
+        };
+        assert_eq!(required.to_string(), "0.33333334");
+        assert_eq!(available.to_string(), "0.33333333");
+        assert_eq!(locked_by_swaps.as_ref().unwrap().to_string(), "0.66666666");
+        let text = err.to_string();
+        assert!(text.contains("required at least 0.33333334"), "{text}");
+        assert!(text.contains("available 0.33333333"), "{text}");
+        assert!(text.len() < 200, "the text carries no 100-digit figure: {text}");
+    }
+
+    #[test]
+    fn a_requirement_exact_at_the_decimals_is_shown_unchanged() {
+        let err = CheckBalanceError::not_sufficient_balance_shown("KMD", 8, &frac(1, 4), &frac(1, 2), &frac(0, 1));
+        assert!(err.to_string().contains("required at least 0.5,"), "{err}");
+    }
+
+    #[test]
+    fn shown_required_is_never_below_the_exact_requirement_or_the_shown_available() {
+        for (n, d) in [(1, 3), (2, 3), (1, 7), (22, 7), (5, 9)] {
+            let exact = frac(n, d);
+            for decimals in [0u8, 2, 6, 8, 18] {
+                let err = CheckBalanceError::not_sufficient_balance_shown("X", decimals, &exact, &exact, &exact);
+                let CheckBalanceError::NotSufficientBalance {
+                    required, available, ..
+                } = err
+                else {
+                    panic!("the variant is NotSufficientBalance");
+                };
+                assert!(required >= exact.to_decimal());
+                assert!(available <= exact.to_decimal());
+                assert!(required >= available);
+            }
+        }
+    }
+
+    #[test]
+    fn max_taker_vol_error_shows_the_minimum_up_and_the_volume_down() {
+        let err = CheckBalanceError::from_max_taker_vol_error(
+            MaxTakerVolumeLessThanDust {
+                max_vol: frac(1, 3),
+                min_tx_amount: frac(1, 3),
+            },
+            "RIN".to_owned(),
+            8,
+            frac(1, 3).to_decimal(),
+        );
+        let CheckBalanceError::NotSufficientBalance {
+            available,
+            required,
+            locked_by_swaps,
+            ..
+        } = err
+        else {
+            panic!("the variant is NotSufficientBalance");
+        };
+        assert_eq!(available.to_string(), "0.33333333");
+        assert_eq!(required.to_string(), "0.33333334");
+        assert_eq!(locked_by_swaps, Some(display_truncated(&frac(1, 3).to_decimal(), 8)));
     }
 }

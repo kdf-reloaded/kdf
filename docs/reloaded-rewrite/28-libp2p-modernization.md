@@ -562,6 +562,14 @@ tells that peer more.
 > observation. A lab capture of a reference relay's traffic would
 > confirm it.
 
+> **Status note (2026-12-12, Reloaded-original, clean side; plan
+> `p2p-dialing-and-discovery` item P9).** An accepted address whose last
+> component is `/p2p/<peer id>` naming the entry's own peer is stored
+> without that component, so a peer entry holds each address once, whether
+> it arrived with or without that suffix; an address it already holds in
+> either form is not added again. Later components are otherwise still not
+> examined. Answers this node gives (item 9) carry the stored form.
+
 **R9.** The ping wrapper MUST disconnect a peer after a bounded number
 of consecutive ping failures (the exact count is a substrate-internal
 tuning parameter, not bound here), as opposed to merely logging the
@@ -874,6 +882,13 @@ the attempted address and a failure reason. A failed seed dial MUST
 NOT by itself make swarm startup fail after the local transport and
 listeners have been created.
 
+> **Status note (2026-12-12, Reloaded-original, clean side; plan
+> `p2p-dialing-and-discovery` item P9 part B).** The target of the
+> periodic peer-exchange request of item 3 is chosen under R27d item 4: a
+> connected relay first, otherwise a known peer none of whose addresses
+> is held off. A failed request is followed at once by at most one
+> request, and only to a connected relay.
+
 **R24.** NAT traversal is bound to a *structural* solution: relay
 nodes MUST be deployed at globally-routable addresses, and client
 nodes that sit behind NAT reach the mesh exclusively via at least one
@@ -911,6 +926,19 @@ startup condition merely because no relay mesh has formed yet.
 Peers that remain connected and advertise as relays remain eligible for
 relay-mesh maintenance even when peers-exchange requests to them time
 out, fail, or report unsupported protocol negotiation.
+
+> **Status note (2026-12-12, Reloaded-original, clean side; plan
+> `p2p-dialing-and-discovery` item P9).** The line that reports a failed
+> dial names the address and the cause of the failure in plain words:
+> "connection refused" when the TCP connection was refused, "no answer
+> within 20 s" when the dial ended on the 20-second bound of the transport
+> upgrade, "timed out" when the operating system reported a timeout, and
+> otherwise the transport library's own text. It no longer wraps these
+> causes in the library's wording about protocol negotiation, because no
+> protocol was negotiated. One dial gives one line, which names each of its
+> failed addresses with its cause, separated by "; ", and the count of
+> failures since the last warning once. How often such a line is a warning
+> is unchanged. Nothing on the wire changes.
 
 **R27a.** *Redial guards (added 2026-11-02, batch 0.4.0 item P1).* Item
 1 is parity with the reference, whose facts are those of RQ1a items 3
@@ -996,6 +1024,13 @@ relay-connection maintenance of RQ1a item 4 MUST follow these rules:
    > "a stuck-peer close, which gossipsub starts, by its clean end" in the
    > as-built note, describe the state before this note. Tests: the T15 cases for the stuck mark in
    > `redial_guard.rs` and the mark tests in the vendored gossipsub.
+
+   > **Status note (2026-12-12, Reloaded-original, clean side; plan
+   > `p2p-dialing-and-discovery` item P9).** Item 1 compares an address
+   > without a trailing `/p2p/<peer id>` component, so the two forms of one
+   > address are one entry of the record, and the maintenance of RQ1a item 4
+   > dials each address of a peer once. Together with the status note after
+   > R8c, a stored address no longer reaches two dials, one per form.
 
 2. **Connected seed.** The node MUST NOT dial a configured bootstrap
    address while the peer that the address belongs to is connected,
@@ -1131,6 +1166,80 @@ finish.
 > the extended
 > `connection_closed_is_classified_by_cause_type_and_remaining_connections`
 > in `mm2_p2p`.
+
+**R27d.** *Hold-off for unreachable addresses (added 2026-12-12, plan
+`p2p-dialing-and-discovery` item P9 part B; Reloaded-original;
+maintainer's decisions of 2026-12-12).* An address that refuses this
+node's dials or does not answer them is not dialed again for a period
+that grows with each further failure:
+
+1. **Failures that count.** A failed outgoing dial counts toward the
+   hold-off of its address when its cause, as the status note after R27
+   names it, is "connection refused", "no answer within 20 s" or "timed
+   out". Every outgoing dial to an address that item 5 does not exempt
+   counts, whichever path started it: the maintenance of RQ1a item 4 or
+   a peer-exchange request that has to dial its peer. A failure with
+   another cause neither counts nor clears the count. An address is
+   compared without a trailing `/p2p/<peer id>` component, as in R27a
+   item 1.
+2. **Start and length.** The hold-off starts at the second counting
+   failure in a row and lasts **10 minutes**. Each counting failure of a
+   dial made after a hold-off has ended starts the next one at twice the
+   length of the previous, up to **6 hours**: 10, 20, 40, 80, 160 and 320
+   minutes, then 6 hours each time.
+3. **Clearing.** An outbound connection established through the address
+   clears its count and its hold-off. An inbound connection from the
+   same peer does not, because it does not show that the address
+   answers.
+4. **Effect.**
+   - The maintenance of RQ1a item 4 does not offer an address while it
+     is held off. The dial guard of R27a item 1 and its early redial
+     (item 1a) apply as before; an address is dialed only when neither
+     the guard nor a hold-off holds it.
+   - The periodic peer-exchange request of R23 item 3 goes to a
+     connected relay chosen at random. When no relay is connected, it
+     goes to a known peer chosen at random among those none of whose
+     stored addresses is held off; when there is none, no request is
+     sent at that tick.
+   - When a request fails, or its answer is dropped under the
+     all-or-nothing rule of R8c, the peer is forgotten as before, and
+     one more request follows at once only if a connected relay other
+     than that peer is left to ask; otherwise, and after a failure of
+     that follow-up, the next request waits for the next regular
+     request of R23 item 3. A failed request therefore starts no chain
+     of dials or requests.
+5. **Configured seeds.** Configured bootstrap addresses (R23) are never
+   held off, and neither are the addresses of a peer that a bootstrap
+   address reached (R27a item 2). Their dials stay under R27a items 1
+   and 2 only, so a node whose seeds are all down keeps trying them
+   every 5 minutes while it is short of relays.
+6. **Memory.** The counts and hold-offs are held in memory only, so a
+   restart starts afresh. At most **1,024** addresses are held; when the
+   record is full, the entry with the oldest last failure is dropped.
+   Forgetting a known peer does not drop its addresses' entries, so an
+   address that comes back in a later peer-exchange answer keeps its
+   hold-off.
+7. **Logging.** The start of a hold-off and its length are logged at
+   DEBUG with the address. The failed-dial line of R27 and its warning
+   schedule are unchanged; fewer dials give fewer such lines.
+
+*Why.* In a 29-hour run of the desktop wallet, 557 dial warnings named
+33 addresses of 32 peers that other nodes hand out in the peer exchange
+and that accepted no connection. The 5-minute guard of R27a item 1
+spaces the dials to such an address but never stops them, and a
+peer-exchange request aimed at such a peer dials it, fails, and asks
+another known peer at once.
+
+> **Compatibility (informative).** Reloaded-original. No wire shape
+> changes. A peer that is down receives fewer dials; a connected relay
+> receives the periodic peer-exchange request more often than a peer
+> chosen from all known peers would. By RQ1a items 3 and 4, a reference
+> node keeps the 5-minute guard only and dials an unreachable address
+> again whenever it is short of relays, and by R23 item 3 it aims the
+> request at any known peer, connected or not. Under
+> `docs/COMPAT_SWITCHES.md`, "The default-side rule", the change falls in
+> arm 2: it affects only this node's own dials and requests, so
+> Reloaded's behavior is the default, with no switch.
 
 ## 28.9A Required Port — Peer Health-check, Time-sync Admission, Expirable Bans (driving-spec)
 
@@ -2602,3 +2711,15 @@ per-peer IHAVE and IWANT caps of R13a) MUST be confirmed to add no rule that rea
   public libp2p-noise 0.43.2 manifest and RFC 7748, and takes no
   forbidden-class input, so chapter 01 R38 is not engaged and no gate pass
   is required.
+- *Status notes added 2026-12-12 -- after R8c, after R27 and under R27a
+  item 1.* Reloaded-original, clean side, plan `p2p-dialing-and-discovery`
+  item P9: they record this repository's peer-exchange store, redial
+  guard and dial-failure log, and take no forbidden-class input, so
+  chapter 01 R38 is not engaged and no gate pass is required.
+- *R27d added and a status note after R23, 2026-12-12.* Reloaded-
+  original, clean side, plan `p2p-dialing-and-discovery` item P9 part B,
+  maintainer's decisions of 2026-12-12: they record this repository's
+  hold-off for unreachable addresses and the choice of the peer-exchange
+  target, and take no forbidden-class input, so chapter 01 R38 is not
+  engaged and no gate pass is required. The reference facts cited (R23
+  item 3, RQ1a items 3 and 4) are cleared text of this chapter.
