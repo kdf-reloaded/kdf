@@ -297,3 +297,11 @@ annotated where this repository's own verification changed the picture)
 Total mechanical-dedup yield unchanged from the original estimate: roughly
 −700…−900 lines in `lp_swap/` with net-zero behavior change from Phase 1.
 The one real correctness fix (P2.0) is done.
+
+## Condition for switching version 2 on (added 2026-12-13)
+
+- Before fresh version-2 swaps are switched on, the taker funding and the maker payment are signed
+  once, saved, then broadcast, so that a step that runs again cannot send a second transaction (CRD
+  ch.52 R4 and its test T2). Today each state is saved after its send. No production path starts a
+  version-2 swap (order matching starts legacy swaps only), so nothing changes now. The method being
+  built for the legacy taker fee is the tool for it.
