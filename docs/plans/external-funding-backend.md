@@ -57,6 +57,13 @@ Read at `dev` 5839c1ab2. Paths are under `mm2src/`.
   single-process core and no listener. It derives its shielded key on the path the node uses
   (`m/32'/141'/account'`), hands the node the seed, activates the coin on the node from the
   wallet's birthday, and moves the swap amount to the node's address on chain before a swap.
+- **How that wallet runs the node** (its build scripts at the same commit). It pins this project's
+  release artifacts: the executable on Windows, Linux and macOS, started as a separate process and
+  stopped with the app, and the static library on Android and iOS, linked into the app and run in
+  its process. On every platform the node stops when the app does.
+- **One note set, two engines.** Where the wallet and the node hold the same key, both select from
+  the same notes with no shared lock, so a send by one can make a payment the other built fail.
+  That is a property of the current integration until one engine does the selecting.
 
 ## Design
 
@@ -82,9 +89,10 @@ not ask for.
 Names are placeholders until the protocol document is written.
 
 1. **describe** — protocol version, the chain the host is on (a chain identifier the node compares
-   with its own), and the output kinds and options the host can build.
-2. **status** — the height and block hash the host's wallet is complete through, and whether it can
-   fund now (with a reason when it cannot).
+   with its own), the output kinds and options the host can build, and an identifier of the wallet
+   that answers (opaque to the node, stable for that wallet).
+2. **status** — the height and block hash the host's wallet is complete through, and one of the
+   host states below.
 3. **balance** — `fundable` (can be an input of a funding request now), `pending`, `reserved`, and
    `other` (held by the wallet, not usable for a funding request under the chain's rules).
 4. **receive address** — an address of the host for swap proceeds and refunds.
@@ -100,6 +108,32 @@ Names are placeholders until the protocol document is written.
    records it as its own send.
 
 No sync-progress event stream is part of version 1; it is added only if a host asks for it.
+
+### Host states
+
+A host that runs is not always a host that may serve. The wallet read for this plan can be locked
+as a whole, have signing locked for one wallet, be switched to another of its wallets, run in a
+decoy mode that hides the real wallet, or be syncing again after a reset. **status** therefore
+answers with one of four states:
+
+| State | Meaning | Balance | Build funding |
+|---|---|---|---|
+| ready | synced and unlocked | answered | answered |
+| catching up | syncing or rebuilding; height and hash say how far | answered, may be behind | refused |
+| signing locked | the wallet can be read, not spent from | answered | refused |
+| not available | the host does not serve now, and gives no reason | refused | refused |
+
+- **"Not available" carries no reason on purpose.** A locked app, another wallet in front and a
+  decoy mode look the same to the node, so the answer does not tell which of them it is.
+- **The node is bound to one wallet.** The identifier of **describe** is stored at the first
+  activation in this mode. A host that answers with another identifier is treated as not available:
+  its balance, address and transactions are never taken for the bound wallet's.
+- **No remembered balance.** While the host is not available the node shows no balance for the coin
+  (an error that names the mode, not the last figure it saw), so that the node does not show what
+  the host withholds.
+- **A swap in flight goes on.** In every state the coin stays active for chain reads and for the
+  spend and refund of an HTLC, and proceeds go to the stored address of the bound wallet. Only
+  funding waits for the ready state.
 
 ### Outputs, validity and fee, in neutral terms
 
@@ -166,8 +200,12 @@ The already-sent answer no longer depends on a wallet database.
 - **Funding steps need the host.** If it is absent then, nothing is sent and the step fails; a taker
   whose fee is already paid loses the fee, as with any failed taker payment.
 - **Spend, refund and recovery of an HTLC must not need the host.** The receiving address is stored
-  by the node. Activation in this mode succeeds without a reachable host once an address is stored;
-  the coin is then active for chain reads, HTLC spend and refund, and refuses to fund.
+  by the node. Activation in this mode succeeds without a host that is reachable and ready once an
+  address is stored; the coin is then active for chain reads, HTLC spend and refund, and refuses to
+  fund.
+- **What this rule is for.** Where the node runs in the app's process or is stopped with the app, a
+  closed app stops both, and the rule changes nothing. It is for a host that runs and does not
+  serve: the host states above, which can last as long as the user leaves them.
 - **No swap of the coin starts when the host cannot fund**, and the node's orders for the coin
   follow the host's balance.
 
@@ -175,10 +213,13 @@ The already-sent answer no longer depends on a wallet database.
 
 The node is the client; no listener is added to the node.
 
-- **Local socket binding** (desktop): a socket on the same machine with a shared secret. The wire
-  format (protocol buffers over gRPC, as the request prefers, or JSON) is open.
-- **Callback binding** (the node linked as a library): functions the embedding program registers at
-  start, with the same operations and semantics.
+- **Local socket binding** (the node as a separate process, as on desktop): a socket on the same
+  machine with a shared secret. The wire format (protocol buffers over gRPC, as the request prefers,
+  or JSON) is open.
+- **Callback binding** (the node linked into the app, as on Android and iOS): functions the
+  embedding program registers at start, with the same operations and semantics. The calls are
+  asynchronous: the node hands over a request and a completion function, and the host answers later
+  from any thread, since a proof can take minutes. Both bindings are needed for the first host.
 
 ### Activation and the node's other RPCs in this mode
 
@@ -274,6 +315,8 @@ themselves stay as they are for every other activation.
   call cannot be absent today.
 - The host's handling of chain reorganizations is internal; the node judges readiness by the
   host's height and block hash and by its own chain view.
+- The "not available" state has no reason and no end time; orders and funding steps of the coin
+  wait on it for as long as it lasts.
 - A mode used by one wallet is a standing cost if that wallet stops using it. The reference backend
   and the neutral interface are what limit this.
 
@@ -282,7 +325,9 @@ themselves stay as they are for every other activation.
 ### For the Pirate team
 
 1. How does the node run inside the wallet on mobile: as a process, as a linked library, or not
-   yet? The callback binding depends on the answer.
+   yet? *Answered 2026-12-13 from the wallet's public build scripts:* as the static library, linked
+   into the app, on Android and iOS; as a separate process on desktop. The callback binding is
+   therefore part of the first delivery.
 2. Would the wallet's core add what a host needs: a reservation made at build time that survives a
    restart; one lock around spends, shared with the wallet's own sends; a funding call that takes
    the outputs as given and returns signed bytes without broadcasting; a block hash in the sync
@@ -300,8 +345,12 @@ themselves stay as they are for every other activation.
 
 - Which of the node's RPCs for the coin are refused in this mode, and which are forwarded to the
   host (withdrawal, raw send, history).
-- What happens to the node's open orders for the coin when the host stops answering: canceled at
-  once, or kept for a grace period while no new swap starts.
+- What happens to the node's open orders for the coin while the host is not ready: canceled at
+  once, or kept for a grace period while no new swap starts. A canceled order is seen by others; a
+  kept one offers funds the node cannot see. In a decoy mode neither may show what the host
+  withholds.
+- What the wallet identifier of **describe** is made from, so that it is stable and says nothing
+  about the wallet.
 - Whether the wait for one confirmation that today follows every shielded send stays in this mode,
   where the change is the host's.
 - The chain identifier of **describe**, and how far the host's height may lag the node's tip.
