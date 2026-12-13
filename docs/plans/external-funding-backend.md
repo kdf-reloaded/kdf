@@ -116,18 +116,21 @@ as a whole, have signing locked for one wallet, be switched to another of its wa
 decoy mode that hides the real wallet, or be syncing again after a reset. **status** therefore
 answers with one of four states:
 
-| State | Meaning | Balance | Build funding |
-|---|---|---|---|
-| ready | synced and unlocked | answered | answered |
-| catching up | syncing or rebuilding; height and hash say how far | answered, may be behind | refused |
-| signing locked | the wallet can be read, not spent from | answered | refused |
-| not available | the host does not serve now, and gives no reason | refused | refused |
+| State | Meaning | Balance | Build funding | Look up, release, sent, receive address |
+|---|---|---|---|---|
+| ready | synced and unlocked | answered | answered | answered |
+| catching up | syncing or rebuilding; height and hash say how far | answered, may be behind | refused | answered |
+| signing locked | the wallet can be read, not spent from | answered | refused | answered |
+| not available | the host does not serve now, and gives no reason | refused | refused | refused |
 
 - **"Not available" carries no reason on purpose.** A locked app, another wallet in front and a
   decoy mode look the same to the node, so the answer does not tell which of them it is.
+- **"Release" and "sent" are kept by the node** while the host does not answer them, and repeated
+  until the host is ready again.
 - **The node is bound to one wallet.** The identifier of **describe** is stored at the first
   activation in this mode. A host that answers with another identifier is treated as not available:
-  its balance, address and transactions are never taken for the bound wallet's.
+  its balance, address and transactions are never taken for the bound wallet's. In its RPC answers
+  and its log the node reports this case with the same error as any other "not available".
 - **No remembered balance.** While the host is not available the node shows no balance for the coin
   (an error that names the mode, not the last figure it saw), so that the node does not show what
   the host withholds.
@@ -168,21 +171,27 @@ broadcast with the same result.
 1. The node asks the host to build (identifier, outputs, validity, fee rule).
 2. The node validates the answer.
 3. The node saves the identifier and the raw transaction in its own storage, marked as built.
-4. The node broadcasts through its own servers. When the network accepts the transaction, the saved
-   request is marked as accepted. When the network refuses it, the saved request is removed and the
-   reservation released.
+4. The node broadcasts through its own servers. When the network accepts the transaction, or
+   answers that it already has it, the saved request is marked as accepted. When the network refuses
+   it and the chain does not show it, the saved request is removed and the reservation released.
+   With no clear answer the request stays as it is and the question is undetermined.
 5. The node tells the host "sent" and returns the transaction to the swap engine.
 
 A saved request answers "sent" only once it is marked as accepted, or when the chain shows the
-transaction. One that is only marked as built never counts as sent by itself.
+transaction. One that is only marked as built never counts as sent by itself, and it is never
+removed while the chain may still show its transaction.
 
 After a restart the node reads its own saved request first, then the chain:
 
 - accepted, neither mined nor expired: the answer is "sent", and the transaction is broadcast again;
-- built only: the transaction is broadcast again, and the result decides as in step 4; when the
-  servers give no answer, the question stays undetermined and nothing new is built;
+- built only: the chain is asked for the transaction first, since the broadcast may have gone
+  through before the stop; if the chain shows it, the request is marked as accepted. Otherwise the
+  transaction is broadcast again and step 4 decides;
 - expired without being mined: the saved request is removed and the reservation released;
 - no saved request: the host is asked by the identifier, which covers a stop between steps 1 and 3.
+  While the host is not ready, or answers as another wallet, the question is undetermined.
+
+While a question is undetermined nothing new is built.
 
 The already-sent answer no longer depends on a wallet database.
 
@@ -252,7 +261,7 @@ starts. E6 is part of the first delivery, not a follow-up.
 
 ### Rules of CRD ch.39 that the mode sets aside
 
-The design changes what four binding rules of ch.39 say, for a coin activated in this mode only. E1
+The design changes what these binding rules of ch.39 say, for a coin activated in this mode only. E1
 names them in chapter 64 and adds a dated status note at each rule that points there; the rules
 themselves stay as they are for every other activation.
 
@@ -262,6 +271,8 @@ themselves stay as they are for every other activation.
 | R39.8.0m | activation returns only after its own scan reached the tip | activation returns without a scan, and without a reachable host once a receiving address is stored |
 | R39.8.0at | selection, construction, broadcast and recording in one critical section per wallet | selection and construction are under the host's lock; the node keeps the order of the funding step above |
 | R39.11.26 | the wallet database's record of an accepted broadcast answers "sent" first | the node's saved request answers, under the rule above that only an accepted one counts |
+| R39.8.0ao to R39.8.0as | notes of an own unmined send are excluded from selection: established after a successful broadcast, released by the block scan, with a bounded release, durable | the host's reservation takes their place: made at build time, ended when mined, at the stated expiry, or on release |
+| the other rules of §39.8.0 on the node's own scanner, background sync, pending receipts and wallet database files | the node's wallet database and how it is kept | do not apply: the node keeps no wallet database for the coin |
 
 ### Conditions of the first delivery
 
@@ -351,6 +362,8 @@ themselves stay as they are for every other activation.
   withholds.
 - What the wallet identifier of **describe** is made from, so that it is stable and says nothing
   about the wallet.
+- What "the network accepts" and "the network refuses" mean with several servers, when one refuses
+  and another accepts.
 - Whether the wait for one confirmation that today follows every shielded send stays in this mode,
   where the change is the host's.
 - The chain identifier of **describe**, and how far the host's height may lag the node's tip.
