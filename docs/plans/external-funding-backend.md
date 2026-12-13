@@ -111,8 +111,9 @@ No sync-progress event stream is part of version 1; it is added only if a host a
 - A **family profile** in the protocol document says which output kinds, options and validity
   fields a family uses, and what `fundable` means for it. The shielded profile is the first: the
   swap payment is `script` then `data` with no other transparent output; the fee payment is one
-  `address` output with memo and disclosure key; target and expiry heights are required; `fundable`
-  counts only the funds that the chain accepts as inputs of a script output.
+  `address` output with memo and disclosure key, in the pool that key belongs to (Sapling, as the
+  counterparty's check decrypts a Sapling output); target and expiry heights are required;
+  `fundable` counts only the funds that the chain accepts as inputs of a script output.
 
 ### Trust boundary: what the node checks before it broadcasts
 
@@ -132,13 +133,23 @@ broadcast with the same result.
 
 1. The node asks the host to build (identifier, outputs, validity, fee rule).
 2. The node validates the answer.
-3. The node saves the identifier and the raw transaction in its own storage.
-4. The node broadcasts through its own servers.
+3. The node saves the identifier and the raw transaction in its own storage, marked as built.
+4. The node broadcasts through its own servers. When the network accepts the transaction, the saved
+   request is marked as accepted. When the network refuses it, the saved request is removed and the
+   reservation released.
 5. The node tells the host "sent" and returns the transaction to the swap engine.
 
-After a restart the node reads its own saved request first, then the chain. A saved transaction that
-is neither mined nor expired is broadcast again; an expired one is released. A request the node has
-no record of is looked up at the host by its identifier, which covers a stop between steps 1 and 3.
+A saved request answers "sent" only once it is marked as accepted, or when the chain shows the
+transaction. One that is only marked as built never counts as sent by itself.
+
+After a restart the node reads its own saved request first, then the chain:
+
+- accepted, neither mined nor expired: the answer is "sent", and the transaction is broadcast again;
+- built only: the transaction is broadcast again, and the result decides as in step 4; when the
+  servers give no answer, the question stays undetermined and nothing new is built;
+- expired without being mined: the saved request is removed and the reservation released;
+- no saved request: the host is asked by the identifier, which covers a stop between steps 1 and 3.
+
 The already-sent answer no longer depends on a wallet database.
 
 ### Reservation
@@ -186,7 +197,7 @@ and without a design pass behind them.
 
 | # | Work package | Size |
 |---|---|---|
-| E1 | Protocol document: operations, data model, shielded profile, failure rules, versioning; CRD chapter (independent work of this project, next free number 64, with the chapter lists of ch.00 and ch.30 updated) | 6 to 9 |
+| E1 | Protocol document: operations, data model, shielded profile, failure rules, versioning; CRD chapter (independent work of this project, next free number 64, with the chapter lists of ch.00 and ch.30 updated) and the status notes in ch.39 listed below | 6 to 9 |
 | E2 | Seam in the shielded coin: a funding source held by the coin in place of the wallet database, spending key, spend prover and send lock; today's engine as the first implementation; about ten call sites | 8 to 12 |
 | E3 | Protocol client with both bindings, local authentication, version check | 5 to 8 |
 | E4 | Validator of a host-built transaction, with tests against wrong answers | 4 to 6 |
@@ -197,6 +208,19 @@ and without a design pass behind them.
 
 Total E1 to E7: about 37 to 57 days. E1 comes first and is agreed with the first host before E2
 starts. E6 is part of the first delivery, not a follow-up.
+
+### Rules of CRD ch.39 that the mode sets aside
+
+The design changes what four binding rules of ch.39 say, for a coin activated in this mode only. E1
+names them in chapter 64 and adds a dated status note at each rule that points there; the rules
+themselves stay as they are for every other activation.
+
+| Rule | What it binds today | In this mode |
+|---|---|---|
+| R39.8.0g, R39.8.0h | the sync start point, and the reset on a changed start | do not apply: the node scans nothing |
+| R39.8.0m | activation returns only after its own scan reached the tip | activation returns without a scan, and without a reachable host once a receiving address is stored |
+| R39.8.0at | selection, construction, broadcast and recording in one critical section per wallet | selection and construction are under the host's lock; the node keeps the order of the funding step above |
+| R39.11.26 | the wallet database's record of an accepted broadcast answers "sent" first | the node's saved request answers, under the rule above that only an accepted one counts |
 
 ### Conditions of the first delivery
 
