@@ -125,6 +125,12 @@ drops a connection soon after it was made is redialed up to 5 minutes later. It 
 seed it is already connected to, whichever side opened the connection. While nothing is left to
 dial, the warning "P2P relays below low watermark" appears at most once per 5 minutes.
 
+**Unreachable addresses.** An address of a known peer that refuses two dials in a row, or does not
+answer them, is skipped for 10 minutes, then for twice as long after each further failure, up to
+6 hours; a connection through it ends the hold-off. Configured seeds are never skipped this way.
+A failed dial is logged with its cause: "connection refused", "no answer within 20 s" or "timed
+out". The hold-off is kept in memory, so a restart starts afresh.
+
 ### Hostnames from Other Peers
 
 Nodes ask each other for peer addresses every five minutes, and some peers give a seed by its
