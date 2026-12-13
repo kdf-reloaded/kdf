@@ -76,7 +76,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - the resolver the computer uses (your router's, your provider's or your VPN's) learns the names, and Google
     Public DNS does not.
 
-  The line the node logs at start says which resolver is used. Detail: PR #NNN; CRD ch.45 R45.6B.2 (status note of
+  The line the node logs at start says which resolver is used. Detail: PR #617; CRD ch.45 R45.6B.2 (status note of
   2026-12-13); [Network configuration](docs/NETWORK_CONFIG.md#dns-resolver).
 
 ### Fixed
@@ -129,7 +129,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-4 built, in PR #600.
 - [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-3a built, in PR #602.
 - [`p2p-dialing-and-discovery`](docs/plans/p2p-dialing-and-discovery.md) — item P5: the default resolver is
-  the system resolver, in PR #NNN.
+  the system resolver, in PR #617.
 
 ## [0.5.3-beta.1] — 2026-12-12
 

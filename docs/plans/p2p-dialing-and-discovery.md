@@ -58,7 +58,7 @@ lookups of R8c item 7 onto the shared resolver, and they become asynchronous wit
   - A mistyped value refuses the start. A failed lookup never stops the node, and no other
     resolver is ever asked.
   - The last known answer may be served for up to 24 hours when the resolver is unreachable.
-  - On 2026-12-13 the maintainer changed the default to the system resolver (PR #NNN; CRD ch.45,
+  - On 2026-12-13 the maintainer changed the default to the system resolver (PR #617; CRD ch.45,
     status note of that day after R45.6B.2). `"google"` stays as an explicit choice. The cache and
     the last known answer apply only with `"google"` or fixed servers.
   - The library is the maintained successor of the old one. The old one leaves the build in

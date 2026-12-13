@@ -1301,7 +1301,7 @@ crate is deferred until it drops that dependency.
   Gate. The statement that the reference resolves other names through the
   operating system restates this repository's own source as inherited at the
   anchor; later reference releases were not examined for it.
-- *Clean-side addition of 2026-12-13 (PR #NNN):* the status note after
+- *Clean-side addition of 2026-12-13 (PR #617):* the status note after
   R45.6B.2, on the default of `dns_resolver`. Reloaded-original; it records
   the maintainer's decision of 2026-12-13; its inputs are field reports of a
   node that resolved no name on a VPN and this repository's code and
