@@ -24,7 +24,7 @@
 | P5c | **Encrypted DNS** for the Google and fixed modes. | ch.45 D45.7 | Plan row only, no estimate |
 | P6 | **Bounded connection close:** a 30 s deadline on every close, in the vendored yamux wrapper. | ch.28 R27c, RQ1 item 5, D8 | Implemented in batch 3: PR #280; lab row L-CLOSE passed (2026-11-07); its memory criterion was restated after the run, from "back to baseline" to "flat after the close, where the control keeps growing" |
 | P8 | **Lab capture** confirming that GLEEC KDF relays send nothing on the peers topic. | ch.28, note after R8c | Lab only, any time |
-| P9 | **Unreachable peer addresses.** After repeated refused or timed-out dials, an address is skipped as a peer-exchange target and as a maintenance candidate for a period that grows with each failure; a connected relay is preferred as the peer-exchange target; the dial address list carries each address once; the warning names the TCP cause instead of the transport library's negotiation wording. Reloaded-original. | a new ch.28 rule, to be written | Planning, after 0.4.0-beta.1 (CHANGELOG, Known limitations) |
+| P9 | **Unreachable peer addresses.** After repeated refused or timed-out dials, an address is skipped as a peer-exchange target and as a maintenance candidate for a period that grows with each failure; a connected relay is preferred as the peer-exchange target; the dial address list carries each address once; the warning names the TCP cause instead of the transport library's negotiation wording. Reloaded-original. | ch.28 status notes of 2026-12-12 after R8c, after R27 and under R27a item 1 (part A); ch.28 R27d and the status note of 2026-12-12 after R23 (part B) | Part A (each address stored and dialed once; the failed-dial line names the cause): PR #595. Part B (the hold-off; the peer-exchange target; periods by the maintainer's decisions of 2026-12-12): PR #607 |
 
 Item P7 (asynchronous hostname lookups) was dropped from 0.4.0 on 2026-11-02. P5 brings the
 lookups of R8c item 7 onto the shared resolver, and they become asynchronous with it.
@@ -70,9 +70,9 @@ lookups of R8c item 7 onto the shared resolver, and they become asynchronous wit
 ## Open points
 
 - **P4:** whether the threshold changes at all. Open after this beta; it waits for field data.
-- **P9:** the hold-off periods and the failure count that starts them; open after this beta, with
-  its ch.28 rule. In a 29-hour run of the desktop wallet on Windows, 557 dial warnings named 33
-  addresses of 32 peers that other nodes hand out in the peer exchange and that accepted no connection.
+- **P9:** settled by the maintainer's decisions of 2026-12-12 (ch.28 R27d). In a 29-hour run of
+  the desktop wallet on Windows, 557 dial warnings named 33 addresses of 32 peers that other nodes
+  hand out in the peer exchange and that accepted no connection.
 - **P5b, P5c, P8:** open after this beta. P5b follows in a later release, P5c has no estimate,
   P8 is lab-only, as their rows say. No code of theirs is in 0.4.0.
 
