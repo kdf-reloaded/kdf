@@ -644,6 +644,129 @@ never replaced by the default.
 > they do. The price is stated in item (b): no cache and no last known
 > answers of the node's own, and the local resolver learns the names.
 
+> **Status note (2026-12-14, Reloaded-original; maintainer decision of
+> 2026-12-14).** Lookups through the operating system's name-lookup service
+> are bounded, shared and retried once. This note adds to R45.6B.2 and to
+> item (b) of the status note of 2026-12-13. Their texts stay as written and
+> are read with this note.
+>
+> (a) *Where it applies.* To every lookup the node makes through the
+> operating system's name-lookup service: every lookup of the system mode,
+> and the lookups of R45.6B.8 item 3. The Google and the fixed modes are
+> unchanged.
+>
+> (b) *Bound.* At most 32 calls of the operating system's lookup service are
+> in progress in the process at one time. A lookup that finds 32 in progress
+> waits for its turn, in the order of arrival. A call stays in progress, and
+> keeps its place among the 32, until the operating system has returned from
+> it, also when no caller waits for its result any longer: the call cannot be
+> stopped.
+>
+> (c) *One lookup per name.* While a lookup of a name waits for its turn or
+> is in progress, a further lookup of the same name joins it and makes no
+> call of its own. Two names are the same when they differ only in letter
+> case or in a trailing dot. Every joined lookup receives the same outcome,
+> the addresses or the failure, and applies its own port and its own address
+> family to it. This is not a cache: when the lookup has ended, the next
+> lookup of the name asks the operating system again.
+>
+> (d) *A caller that stops waiting.* It leaves the lookup, and the lookup
+> goes on for the callers that remain. A lookup that no caller waits for any
+> longer makes no further call: not the first one if its turn has not come,
+> and not the second one of item (e).
+>
+> (e) *One retry.* When the operating system reports a temporary failure
+> (the name could not be resolved now and may be resolved later), the node
+> waits 1 second and asks once more. The lookup keeps its place among the 32
+> during the wait and makes the second call in that place. The outcome of the
+> second call is the outcome of the lookup. Every other failure, such as a
+> name that does not exist or has no address, is not retried. A lookup that
+> no caller waits for any longer (item (d)) gives its place up at once.
+>
+> (f) *How the temporary failure is known.* On Windows by the error code of
+> the system (`WSATRY_AGAIN`). On the other systems the failure reaches the
+> node as a text only, and the node compares it with the text that the
+> system's own C library gives for the temporary failure (`EAI_AGAIN`). A
+> failure the node cannot tell to be temporary is not retried, and the lookup
+> fails as it did before this note.
+>
+> (g) *Time, failure line and metrics.* For its caller a lookup lasts from
+> the moment it was asked to its outcome, the waiting for a turn and the
+> retry included, and the caller's own time bound runs through all of it (for
+> an Electrum server the bound of its connection attempt, chapter 38). The
+> node adds no time bound of its own to a call: the waiting times of the
+> operating system apply, as item (b) of the status note of 2026-12-13 says.
+> Each lookup a caller asked for counts once in `dns.lookups.count`, whether
+> it joined another and whether it was retried. `dns.failures.count` and the
+> WARN line of R45.6B.6 count and report only the outcome a caller received,
+> never a first call that the retry made good. The texts of the lines are
+> unchanged.
+>
+> (h) *Statements read with this note.*
+> - *R45.6B.2, the row of `"system"`, and item (b) of the status note of
+>   2026-12-13:* the node still keeps no cache and no last known answer in
+>   the system mode. The bound, the joined lookups and the one retry are
+>   behavior of the node's own.
+> - *R45.6B.6:* the connection's own logic still retries a failed lookup.
+>   The retry of item (e) comes before it and is part of the one lookup.
+>
+> (i) *Tests.* None of them uses the operating system's resolver or the
+> network: a stand-in takes the place of the operating system's call.
+> - *T45.32, the bound (item (b)).* With a stand-in that records how many
+>   calls are in progress, 360 lookups of distinct names started at once
+>   never have more than 32 calls in progress, and all resolve. With a
+>   stand-in that reports a temporary failure whenever more than 60 calls are
+>   in progress, all 360 resolve. A call whose caller stopped waiting keeps
+>   its place until the stand-in returns: with 32 such calls in progress, a
+>   further lookup makes no call before one of them has returned.
+> - *T45.33, one lookup per name (items (c) and (d)).* Lookups of one name
+>   started at once, written in different letter case, with and without a
+>   trailing dot, with different ports and address families, make one call;
+>   each receives the addresses with its own port and of its own family. A
+>   failure is received by all of them. A lookup after the end makes a second
+>   call. When one of two callers stops waiting, the other still receives the
+>   outcome. A lookup whose only caller stopped waiting before its turn makes
+>   no call.
+> - *T45.34, the retry (items (e) and (g)).* A temporary failure followed by
+>   an answer: the lookup resolves after two calls, with the wait between
+>   them, no failure is counted and no WARN line is logged. Two temporary
+>   failures: the lookup fails after two calls, one failure is counted and
+>   one WARN line is logged. A failure that is not temporary: one call, no
+>   retry. During the wait the lookup keeps its place: with every place held
+>   by a lookup in its wait, a further lookup makes no call before a wait has
+>   ended. A lookup whose only caller stops waiting during the wait frees its
+>   place and makes no second call.
+> - *T45.35, the temporary failure (item (f)).* The failure that the
+>   system's lookup reports as temporary is known as temporary; a name that
+>   does not exist, a name without an address and an input/output error are
+>   not.
+> - *T45.36, lab.* A node without the key, in a network namespace whose only
+>   DNS server takes 0.3 seconds for an answer and answers a refusal while
+>   more than 150 queries are in work, activates 40 coins at once, each with
+>   three servers given by name: every name is resolved. The same with a
+>   limit of 60 queries in work: every name is resolved.
+>
+> *Why.* A field report of December 2026: a desktop wallet on a node with
+> the system resolver as its default could not enable some coins. The node
+> logged, in one second, that the system resolver could not resolve six
+> server names, each with the system's text for a temporary failure. The
+> cause on the reporter's computer was not established. It was reproduced
+> here in this form: on one Linux host with the resolver of its local
+> network, 360 lookups of distinct server names started at once failed for
+> 221 names with that text; started at most 64 at a time, none failed with
+> it. Before this note every connection attempt made its own call, and
+> nothing bounded how many ran at once: a wallet that enables many coins at
+> start made hundreds of calls at once, and several for a name that several
+> coins list. The bound of 32 leaves a margin under the 64 that passed. The
+> retry covers a failure that still comes through. A temporary failure can
+> come back within milliseconds, and a place given up at once would go to the
+> next waiting lookup, which would meet the same overloaded resolver: in a
+> run against a DNS server that refuses queries above a limit, the lookups
+> then failed one after another without waiting. So the lookup keeps its
+> place for the second of the wait, and the node asks more slowly for as long
+> as the resolver reports that it cannot keep up. A cache and last known
+> answers in the system mode are not part of this note.
+
 R45.6B.3 **Queries in the Google and fixed modes.** The node asks the servers
 of its mode directly, over UDP, and repeats a query over TCP when the answer is
 truncated. Each query waits up to 5 s for an answer, and a lookup as a whole
@@ -1308,6 +1431,14 @@ crate is deferred until it drops that dependency.
   documents. Its statements about the reference restate the divergence note
   of §45.11 with the two values exchanged; no reference input and no
   forbidden-class input; no sentence of the chapter is changed.
+- *Clean-side addition of 2026-12-14 (PR #623):* the status note after
+  R45.6B.2 on lookups through the operating system's name-lookup service
+  (bound, one lookup per name, one retry), with the tests T45.32 to T45.36.
+  Reloaded-original; it records the maintainer's decision of 2026-12-14; its
+  inputs are a field report of names that a node could not resolve, runs on
+  this project's own host and this repository's code and documents. No
+  reference input and no forbidden-class input; no sentence of the chapter is
+  changed.
 - *Section 45.6C (clock check against time servers):* Reloaded-original,
   written on 2026-11-14 from the maintainer's order of that day, this
   repository's own source (chapter 28 RP2 and the version-2 swap started-at
