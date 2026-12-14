@@ -279,6 +279,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   switched off now keeps its port without a moment in which another test could be given it. With two copies of the
   module side by side on two cores, 51 of 220 runs failed before and 0 of 60 after. Five tests of the dial gap
   still measure wall-clock time and can fail on a host loaded that heavily. No production code changes.
+- **Two more tests no longer fail on a loaded host.** A swap-evidence readiness test closed a test server's
+  connection and started the check before the client had seen that connection end. The check then failed at once
+  over the dead connection and never waited for the silent server. The test now waits until the client has seen
+  the connection end. A maker-refund recovery test gave an attempt 50 ms in all, which the write of the recovery
+  record to stable storage used up on a busy disk before the broadcast began. The test now gives it 5 seconds, and
+  it also checks that the time bound ended the attempt in the refund step. With eight copies side by side on two
+  cores, the readiness test failed in 12 of 56 runs before and in none of 408 after; the recovery test failed in 1
+  of 304 runs before, its module in 40 of 56 runs next to a build, and neither in 408 and 168 runs after. No
+  production code changes.
 
 ### Plans touched
 
