@@ -351,6 +351,16 @@ impl SwapOps for TestCoin {
         None
     }
 
+    fn spend_search_progress(
+        &self,
+        _time_lock: u32,
+        _first_pub: &[u8],
+        _second_pub: &[u8],
+        _secret_hash: &[u8],
+    ) -> Option<String> {
+        None
+    }
+
     fn htlc_key_is_random_per_swap(&self) -> bool { false }
 
     async fn ensure_own_payment_watchable(&self) -> Result<(), String> { Ok(()) }

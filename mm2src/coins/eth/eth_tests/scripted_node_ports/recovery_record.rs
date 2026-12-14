@@ -7,8 +7,12 @@
 //! transaction of a test.
 //!
 //! No test rests on a margin of real time: every stub node answers at once, and a test reads what was handed over,
-//! what the nodes received and what the coin recorded after the call it made has ended. One wait remains, after
-//! which a task must still be absent ([`PAST_THE_START_OF_A_LOOK`]); a slow host cannot make that test fail.
+//! what the nodes received and what the coin recorded after the call it made has ended. The look that a second
+//! broadcast starts is a task of its own, so its tests fix the order of events by the events: a look that was
+//! started shows at once in the hash the coin instance keeps, an ask that must not be made inside a test is set an
+//! hour ahead ([`NOT_IN_THIS_TEST`]), and a look whose end a test needs is waited for. Two kinds of waits remain,
+//! and neither can fail on a slow host: a wait for an event that must come ([`comes`]), and a wait after which the
+//! requests of a look must still be absent ([`PAST_THE_START_OF_A_LOOK`]).
 //!
 //! The module is a child of `scripted_node_ports` because the `eth-scripted-node` cell of the test workflow
 //! selects the tests of `coins` by that path.
@@ -18,11 +22,14 @@ use super::*;
 use crate::broadcast_watch::{watch_broadcasts, BroadcastOutcome, RecordedRebroadcast, Recorder};
 use crate::eth::alloy_compat::provider::provider_from_transport;
 use crate::eth::alloy_compat::transport::test_support::*;
+use crate::eth::eth_look_after_send::KeptSendLooks;
 use crate::{FailedBroadcastKind, TransactionErr};
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrd};
 use std::time::Duration;
 
 const A: &str = "http://a.example:8545";
+/// A second node of the host of [`A`].
+const A2: &str = "http://a.example:9545";
 const B: &str = "http://b.example:8545";
 const MAIN: &str = "http://main.example:8545";
 
@@ -30,14 +37,30 @@ const MAIN: &str = "http://main.example:8545";
 /// the bound is never the way a request ends.
 const NODE_BOUND_S: f64 = 3_600.;
 
-/// The pending nonce every node reports until a node has accepted a transaction.
-const NONCE: u64 = 7;
+/// The transaction count every node reports until a node has accepted a transaction: the nonce of the next
+/// transaction of the coin's address. It is a function with a conversion, and not a constant, so that no fixed
+/// value of this module is passed where a nonce is expected.
+fn pending_count() -> u64 { 7u8.into() }
 
 /// The block the failover provider names for a transaction it returns.
 const MINED_IN: u64 = 90;
 
-/// How long a test waits for a task that must not be started. A slow host cannot make such a test fail.
+/// The asks of a look that a test runs to its end, in seconds after its start.
+const PACE: [f64; 3] = [0.02, 0.04, 0.08];
+
+/// The asks of a look that makes every ask as soon as it may.
+const AT_ONCE: [f64; 3] = [0., 0., 0.];
+
+/// The asks of a look that makes no ask while a test runs.
+const NOT_IN_THIS_TEST: [f64; 3] = [3_600., 7_200., 14_400.];
+
+/// How long a test waits for the requests of a look that must not be started; such a look would make its asks
+/// [`AT_ONCE`]. A slow host cannot make such a test fail.
 const PAST_THE_START_OF_A_LOOK: Duration = Duration::from_millis(1_000);
+
+/// How long [`comes`] waits for an event that must come. The event comes within milliseconds; the bound only turns
+/// a build in which it never comes into a failed test instead of a test that does not end.
+const MUST_COME_WITHIN: Duration = Duration::from_secs(600);
 
 /// What a node answers to `eth_sendRawTransaction`.
 #[derive(Clone, Copy)]
@@ -52,6 +75,19 @@ enum Takes {
     Limits,
     /// A JSON-RPC error that refuses the transaction for a fee cap below the block base fee.
     FeeCapTooLow,
+}
+
+/// What a node of the coin's list answers when it is asked for the recorded transaction of a test. The asks of a
+/// look are such requests.
+#[derive(Clone, Copy)]
+enum Returns {
+    /// The node does not return the transaction, unless the state of the test says that the nodes of the list
+    /// return it ([`State::ReturnedByTheListOnly`]).
+    Nothing,
+    /// The node returns the transaction without a block.
+    NotMined,
+    /// The node returns the transaction without a block from the second time it is asked on.
+    NotMinedFromTheSecondAsk,
 }
 
 /// What the reads of the state of the recorded transaction of a test are answered.
@@ -127,17 +163,27 @@ fn rpc_receipt(tx: &SignedEthTx, succeeded: bool) -> Json {
     })
 }
 
-/// What a node of the coin's list with the script `takes` answers to `call`.
-fn node_answer(call: &Call, takes: Takes, world: &World) -> Reply {
+/// The `eth_getTransactionByHash` result of the transaction `tx` without a block.
+fn rpc_tx_not_mined(tx: &SignedEthTx) -> Json {
+    let mut not_mined = rpc_tx(tx, 0);
+    for member in ["blockHash", "blockNumber", "transactionIndex"] {
+        not_mined[member] = Json::Null;
+    }
+    not_mined
+}
+
+/// What a node of the coin's list with the script `takes` and `returns` answers to `call`. `asks` counts how many
+/// times the node was asked for a transaction before.
+fn node_answer(call: &Call, takes: Takes, returns: Returns, asks: &AtomicUsize, world: &World) -> Reply {
     match call.method.as_str() {
-        // The pending nonce moves once a node accepted a transaction.
+        // The pending count moves once a node accepted a transaction.
         "eth_getTransactionCount" => {
-            let nonce = if world.accepted.lock().unwrap().is_some() {
-                NONCE + 1
+            let count = if world.accepted.lock().unwrap().is_some() {
+                pending_count() + 1
             } else {
-                NONCE
+                pending_count()
             };
-            Reply::Body(result_body(&call.request, &format!(r#""{nonce:#x}""#)))
+            Reply::Body(result_body(&call.request, &format!(r#""{count:#x}""#)))
         },
         "eth_sendRawTransaction" => {
             let raw = hex::decode(call.request["params"][0].as_str().unwrap().trim_start_matches("0x")).unwrap();
@@ -159,13 +205,18 @@ fn node_answer(call: &Call, takes: Takes, world: &World) -> Reply {
                 )),
             }
         },
-        // A node of the list returns only the recorded transaction of a test whose state says so.
+        // A node of the list returns only the recorded transaction of a test, and only when the state of the test
+        // or the script of the node says so.
         "eth_getTransactionByHash" => {
-            let returned = match &*world.recorded.lock().unwrap() {
-                Some((tx, State::ReturnedByTheListOnly))
-                    if call.request["params"][0] == json!(format!("{:#x}", tx.tx_hash())) =>
-                {
-                    rpc_tx(tx, MINED_IN).to_string()
+            let asked_before = asks.fetch_add(1, AtomicOrd::SeqCst);
+            let recorded = world.recorded.lock().unwrap().clone();
+            let asked_for =
+                recorded.filter(|(tx, _)| call.request["params"][0] == json!(format!("{:#x}", tx.tx_hash())));
+            let returned = match (asked_for, returns) {
+                (Some((tx, State::ReturnedByTheListOnly)), _) => rpc_tx(&tx, MINED_IN).to_string(),
+                (Some((tx, _)), Returns::NotMined) => rpc_tx_not_mined(&tx).to_string(),
+                (Some((tx, _)), Returns::NotMinedFromTheSecondAsk) if asked_before >= 1 => {
+                    rpc_tx_not_mined(&tx).to_string()
                 },
                 _ => "null".to_owned(),
             };
@@ -232,8 +283,34 @@ struct Fixture {
 
 impl Fixture {
     /// A coin of `kind` over the nodes `scripts`, each behind its own single-node provider. The coin is not
-    /// registered, so a send of it starts no look.
+    /// registered, so neither a send nor a second broadcast of it makes a look, and the script of no node returns
+    /// the recorded transaction of the test ([`Returns::Nothing`]).
     fn new(kind: Kind, scripts: &[(&'static str, Takes)]) -> Fixture {
+        let scripts: Vec<_> = scripts
+            .iter()
+            .map(|(url, takes)| (*url, *takes, Returns::Nothing))
+            .collect();
+        Fixture::build(kind, &scripts, None)
+    }
+
+    /// A coin of `kind` over the nodes `scripts`, registered as the instance of its ticker, as an activation does,
+    /// so that a look of it is made. Its looks for kept transactions make their asks at `asks_after_s`.
+    fn registered(kind: Kind, scripts: &[(&'static str, Takes, Returns)], asks_after_s: [f64; 3]) -> Fixture {
+        Fixture::build(kind, scripts, Some(asks_after_s))
+    }
+
+    /// A registered coin of `kind` over two nodes that both answer `takes` and whose scripts do not return the
+    /// recorded transaction of the test ([`Returns::Nothing`]): nodes of two hosts, or of one host, which is a coin
+    /// without a look.
+    fn registered_on(kind: Kind, hosts: usize, takes: Takes, asks_after_s: [f64; 3]) -> Fixture {
+        let second = if hosts == 2 { B } else { A2 };
+        let scripts = [(A, takes, Returns::Nothing), (second, takes, Returns::Nothing)];
+        Fixture::registered(kind, &scripts, asks_after_s)
+    }
+
+    /// The coin of [`Fixture::new`] and of [`Fixture::registered`]: with `look_asks_after_s` the coin is registered
+    /// and its looks for kept transactions have that pace.
+    fn build(kind: Kind, scripts: &[(&'static str, Takes, Returns)], look_asks_after_s: Option<[f64; 3]>) -> Fixture {
         let world = Arc::new(World::default());
         let (coin_type, ticker) = match kind {
             Kind::Coin => (EthCoinType::Eth, "ETH"),
@@ -245,16 +322,17 @@ impl Fixture {
                 "JST",
             ),
         };
-        let urls: Vec<String> = scripts.iter().map(|(url, _)| (*url).to_owned()).collect();
+        let urls: Vec<String> = scripts.iter().map(|(url, _, _)| (*url).to_owned()).collect();
         let mut instances = Vec::new();
         let mut nodes = Vec::new();
-        for (node, (url, takes)) in crate::node_url::listed_nodes(ticker, urls)
+        for (node, (url, takes, returns)) in crate::node_url::listed_nodes(ticker, urls)
             .into_iter()
             .zip(scripts.iter().copied())
         {
             let node_world = world.clone();
+            let asks = AtomicUsize::new(0);
             let (transport, sender) = stub_transport_of_nodes(vec![node], NODE_BOUND_S, vec![], move |call| {
-                node_answer(call, takes, &node_world)
+                node_answer(call, takes, returns, &asks, &node_world)
             });
             instances.push(Web3Instance {
                 url: url.to_owned(),
@@ -265,7 +343,7 @@ impl Fixture {
         }
         let main_world = world.clone();
         let (main_provider, main) = stub_provider(&[MAIN], NODE_BOUND_S, move |call| main_answer(call, &main_world));
-        let (ctx, coin) = eth_coin_for_test_with_providers(
+        let (ctx, mut coin) = eth_coin_for_test_with_providers(
             coin_type,
             main_provider,
             instances,
@@ -273,6 +351,13 @@ impl Fixture {
             mm2_net_config::SUPPORTED_NETIDS[0],
             18,
         );
+        if let Some(asks_after_s) = look_asks_after_s {
+            Arc::get_mut(&mut coin.0)
+                .expect("the coin is not shared yet")
+                .kept_send_looks = KeptSendLooks::with_asks_after_s(asks_after_s);
+            let coins_ctx = CoinsContext::from_ctx(&ctx).unwrap();
+            block_on(coins_ctx.add_coin(coin.clone().into())).unwrap();
+        }
         Fixture {
             ctx,
             coin,
@@ -287,6 +372,25 @@ impl Fixture {
 
     /// How many times each node of the coin's list was sent a transaction.
     fn broadcasts(&self) -> Vec<usize> { requests_of(&self.nodes, "eth_sendRawTransaction") }
+
+    /// How many times each node of the coin's list was asked for a transaction.
+    fn asks(&self) -> Vec<usize> { requests_of(&self.nodes, "eth_getTransactionByHash") }
+
+    /// The requests of a look that each node of the coin's list received so far: the asks and the sent
+    /// transactions.
+    fn seen(&self) -> (Vec<usize>, Vec<usize>) { (self.asks(), self.broadcasts()) }
+
+    /// How many looks are bound to the registered instance of the coin now.
+    fn looks(&self) -> Option<usize> {
+        let coins_ctx = CoinsContext::from_ctx(&self.ctx).unwrap();
+        block_on(coins_ctx.coin_work(self.coin.ticker())).map(|work| work.len())
+    }
+
+    /// How many hashes the coin instance keeps of the transactions it started a look for.
+    fn hashes_kept(&self) -> usize { self.coin.kept_send_looks.kept() }
+
+    /// Removes the instance of the coin, which ends a look that waits.
+    fn end(self) { block_on(crate::disable_coin(&self.ctx, self.coin.ticker())).unwrap(); }
 
     /// The nonce the coin recorded as that of an accepted broadcast.
     fn recorded_nonce(&self) -> Option<U256> {
@@ -338,7 +442,7 @@ impl Fixture {
                 )
             },
         };
-        rlp::encode(&self.sign(NONCE - 1, value, data)).to_vec()
+        rlp::encode(&self.sign(pending_count() - 1, value, data)).to_vec()
     }
 
     /// The claim or the refund of `payment`, as the swap asks the coin for it.
@@ -384,12 +488,32 @@ impl Fixture {
         block_on(self.spend(spend, &payment).compat())
     }
 
-    /// A transaction with the nonce [`NONCE`] that the coin's own address signed, as the recorded transaction of
-    /// the test: the reads of its state are answered `state`.
+    /// A transaction with the nonce [`pending_count`] that the coin's own address signed, as the recorded
+    /// transaction of the test: the reads of its state are answered `state`.
     fn recorded(&self, state: State) -> SignedEthTx {
-        let tx = self.sign(NONCE, 0.into(), vec![1, 2, 3]);
+        let tx = self.sign(pending_count(), 0.into(), vec![1, 2, 3]);
         *self.world.recorded.lock().unwrap() = Some((tx.clone(), state));
         tx
+    }
+
+    /// A transaction as the recorded one of the test that another address signed.
+    fn signed_by_another_address(&self) -> SignedEthTx {
+        let other_key = Secret::from_str("4646464646464646464646464646464646464646464646464646464646464646").unwrap();
+        let foreign = UnSignedEthTx {
+            nonce: pending_count().into(),
+            value: 0.into(),
+            action: Action::Call(self.coin.swap_contract_address),
+            data: vec![1, 2, 3],
+            gas: 200_000.into(),
+            gas_price: 1_000_000_000u64.into(),
+        }
+        .sign(&other_key, None);
+        assert_ne!(
+            foreign.sender(),
+            self.coin.my_address,
+            "the other key is the coin's key"
+        );
+        foreign
     }
 
     /// The second broadcast of the recorded bytes `tx_hex`.
@@ -660,7 +784,7 @@ fn outside_a_watcher_a_send_gives_the_result_the_error_text_and_the_kept_transac
                 (Takes::Accepts, Ok(_)) => {
                     assert_eq!(
                         outside.recorded_nonce(),
-                        Some(NONCE.into()),
+                        Some(pending_count().into()),
                         "the nonce of the accepted send is not recorded"
                     );
                 },
@@ -875,17 +999,7 @@ fn recorded_bytes_that_are_not_a_transaction_of_the_coins_address_answer_unknown
     for kind in KINDS {
         let fx = Fixture::of_two(kind, Takes::Accepts);
         let own = fx.recorded(State::Returned);
-        let other_key = Secret::from_str("4646464646464646464646464646464646464646464646464646464646464646").unwrap();
-        let foreign = UnSignedEthTx {
-            nonce: NONCE.into(),
-            value: 0.into(),
-            action: Action::Call(fx.coin.swap_contract_address),
-            data: vec![1, 2, 3],
-            gas: 200_000.into(),
-            gas_price: 1_000_000_000u64.into(),
-        }
-        .sign(&other_key, None);
-        assert_ne!(foreign.sender(), fx.coin.my_address, "the other key is the coin's key");
+        let foreign = fx.signed_by_another_address();
         let cut_short = own.tx_hex()[..20].to_vec();
         let signatures = count_signatures();
 
@@ -904,25 +1018,354 @@ fn recorded_bytes_that_are_not_a_transaction_of_the_coins_address_answer_unknown
     }
 }
 
-/// T69 item 3: a second broadcast that a node takes starts no look after the send. The coin is the registered
-/// instance of its ticker and has nodes of two hosts, so a send of it would start one.
-#[test]
-fn a_second_broadcast_that_a_node_takes_starts_no_look() {
-    let fx = Fixture::of_two(Kind::Coin, Takes::Accepts);
-    assert!(fx.coin.has_look_after_send(), "the coin of the test has no look");
-    let coins_ctx = CoinsContext::from_ctx(&fx.ctx).unwrap();
-    block_on(coins_ctx.add_coin(fx.coin.clone().into())).unwrap();
-    let recorded = fx.recorded(State::Gone);
-    let bound_tasks = || block_on(coins_ctx.coin_work(fx.coin.ticker())).map(|work| work.len());
+/// Waits for an event that must come: until `met` answers `true`. The answer is whether it did within
+/// [`MUST_COME_WITHIN`].
+fn comes(met: impl Fn() -> bool) -> bool {
+    let started = std::time::Instant::now();
+    while started.elapsed() < MUST_COME_WITHIN {
+        if met() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    met()
+}
 
-    assert_eq!(fx.rebroadcast(&recorded.tx_hex()), RecordedRebroadcast::Accepted);
+/// The answer of a second broadcast that every node refused, for a transaction the nodes have (`known`) or do not
+/// have.
+fn refused(known: bool) -> RecordedRebroadcast {
+    RecordedRebroadcast::Refused {
+        text: "every asked node refused the transaction".to_owned(),
+        known_to_server: known,
+    }
+}
+
+/// The answer of a second broadcast that every node refused when the read of the state could not decide.
+fn state_not_read() -> RecordedRebroadcast {
+    RecordedRebroadcast::Unknown(
+        "every asked node refused the transaction, and the state of the transaction could not be read".to_owned(),
+    )
+}
+
+/// The answer of a second broadcast in which a node gave no answer about the transaction.
+fn not_every_node_answered() -> RecordedRebroadcast {
+    RecordedRebroadcast::Unknown("not every asked node answered".to_owned())
+}
+
+/// Asserts that no look was started for the coins of `cases`, each with what its nodes had received when its second
+/// broadcast was over ([`Fixture::seen`]). The looks of these coins would make their asks at once.
+fn assert_no_look_was_started(cases: &[(Fixture, (Vec<usize>, Vec<usize>))]) {
+    for (fx, _) in cases {
+        assert_eq!(fx.hashes_kept(), 0, "a hash was kept although no look may start");
+    }
     std::thread::sleep(PAST_THE_START_OF_A_LOOK);
-    assert_eq!(bound_tasks(), Some(0), "a task was bound to the coin instance");
+    for (fx, seen) in cases {
+        assert_eq!(&fx.seen(), seen, "a request of a look reached a node");
+        assert_eq!(fx.looks(), Some(0), "a task was bound to the coin instance");
+        assert_eq!(fx.hashes_kept(), 0, "a hash was kept although no look may start");
+    }
+}
+
+/// T69 item 7: a second broadcast that a node takes starts one look. The first node accepts the bytes and returns
+/// the transaction; the second one returns it from the second ask on. So the look sees one host at its first ask,
+/// sends the same bytes again, and ends at its second ask. The answer and the record of the nonce are those of
+/// item 3.
+#[test]
+fn a_second_broadcast_that_a_node_takes_starts_one_look() {
+    for kind in KINDS {
+        let scripts = [
+            (A, Takes::Accepts, Returns::NotMined),
+            (B, Takes::Limits, Returns::NotMinedFromTheSecondAsk),
+        ];
+        let fx = Fixture::registered(kind, &scripts, PACE);
+        assert!(fx.coin.has_look_after_send(), "the coin of the test has no look");
+        let recorded = fx.recorded(State::Gone);
+        let signatures = count_signatures();
+
+        assert_eq!(fx.rebroadcast(&recorded.tx_hex()), RecordedRebroadcast::Accepted);
+        assert_eq!(fx.hashes_kept(), 1, "the hash of the recorded transaction was not kept");
+        assert!(
+            comes(|| fx.asks() == [2, 2] && fx.looks() == Some(0)),
+            "the look did not end at its second ask"
+        );
+        // The second broadcast and the one of the look each end when the first node accepts, so the first node got
+        // both and the second node at most both.
+        let broadcasts = fx.broadcasts();
+        assert_eq!(broadcasts[0], 2, "the look did not send the transaction once more");
+        assert!(broadcasts[1] <= 2, "the second node was sent the transaction too often");
+        let accepted = fx.world.accepted.lock().unwrap().clone();
+        assert_eq!(
+            accepted.map(|accepted| accepted.tx_hex()),
+            Some(recorded.tx_hex()),
+            "the look sent other bytes than the recorded ones"
+        );
+        assert_eq!(signatures.load(AtomicOrd::SeqCst), 0, "a transaction was signed");
+        assert_eq!(
+            fx.recorded_nonce(),
+            Some(recorded.nonce),
+            "the nonce of the transaction a node took is not recorded"
+        );
+        assert_eq!(fx.state_reads(), 0, "the state of an accepted transaction was read");
+    }
+}
+
+/// T69 item 7: a second broadcast that a node answers with "already known" starts the look too. Both nodes return
+/// the transaction, so the look ends at its first ask without a broadcast of its own.
+#[test]
+fn a_second_broadcast_that_a_node_already_has_starts_the_look() {
+    for kind in KINDS {
+        let scripts = [
+            (A, Takes::AlreadyHas, Returns::NotMined),
+            (B, Takes::AlreadyHas, Returns::NotMined),
+        ];
+        let fx = Fixture::registered(kind, &scripts, PACE);
+        let recorded = fx.recorded(State::Gone);
+
+        assert_eq!(fx.rebroadcast(&recorded.tx_hex()), RecordedRebroadcast::Accepted);
+        assert_eq!(fx.hashes_kept(), 1, "the hash of the recorded transaction was not kept");
+        assert!(
+            comes(|| fx.asks() == [1, 1] && fx.looks() == Some(0)),
+            "the look did not end at its first ask"
+        );
+        // The second broadcast ends at the first answer, and the look made none.
+        let broadcasts = fx.broadcasts();
+        assert!(
+            broadcasts.iter().sum::<usize>() >= 1 && broadcasts.iter().all(|sent| *sent <= 1),
+            "the look broadcast the transaction again"
+        );
+        assert_eq!(
+            fx.recorded_nonce(),
+            Some(recorded.nonce),
+            "the nonce of the transaction a node already has is not recorded"
+        );
+        assert_eq!(fx.state_reads(), 0, "the state of a transaction a node has was read");
+    }
+}
+
+/// T69 item 7: when every node refuses the bytes and a node returns the transaction not mined, the look starts and
+/// the answer is the one of item 3. The look sees one host at its first ask and sends the same bytes again; every
+/// node refuses them, which ends the look.
+#[test]
+fn a_refused_second_broadcast_of_a_transaction_that_is_not_mined_starts_the_look() {
+    for kind in KINDS {
+        let scripts = [
+            (A, Takes::Refuses, Returns::NotMined),
+            (B, Takes::Refuses, Returns::NotMinedFromTheSecondAsk),
+        ];
+        let fx = Fixture::registered(kind, &scripts, PACE);
+        let recorded = fx.recorded(State::Returned);
+        let signatures = count_signatures();
+
+        assert_eq!(fx.rebroadcast(&recorded.tx_hex()), refused(true));
+        assert_eq!(fx.hashes_kept(), 1, "the hash of the recorded transaction was not kept");
+        assert!(
+            comes(|| fx.asks() == [1, 1] && fx.broadcasts() == [2, 2] && fx.looks() == Some(0)),
+            "the look did not ask every node once and send the transaction once more"
+        );
+        assert_eq!(signatures.load(AtomicOrd::SeqCst), 0, "a transaction was signed");
+        assert_eq!(
+            fx.recorded_nonce(),
+            None,
+            "a nonce is recorded for a refused transaction"
+        );
+    }
+}
+
+/// T69 item 7: when every node refuses the bytes and the transaction is mined and succeeded, no look starts,
+/// although the answer is the one of a transaction that is not mined.
+#[test]
+fn a_refused_second_broadcast_of_a_transaction_that_is_mined_and_succeeded_starts_no_look() {
+    let mut cases = Vec::new();
+    for kind in KINDS {
+        let scripts = [
+            (A, Takes::Refuses, Returns::NotMined),
+            (B, Takes::Refuses, Returns::NotMined),
+        ];
+        let fx = Fixture::registered(kind, &scripts, AT_ONCE);
+        let recorded = fx.recorded(State::MinedSucceeded);
+
+        assert_eq!(fx.rebroadcast(&recorded.tx_hex()), refused(true));
+        let seen = fx.seen();
+        cases.push((fx, seen));
+    }
+    assert_no_look_was_started(&cases);
+}
+
+/// T69 item 7: every other end of a second broadcast starts no look: every node refuses the bytes and the
+/// transaction is mined and failed, gone or not taken, or the read cannot decide; a node gives no answer about the
+/// transaction; the bytes are not a transaction of the coin's own address. The answers are those of item 3.
+#[test]
+fn every_other_end_of_a_second_broadcast_starts_no_look() {
+    let mut cases = Vec::new();
+    let refusals = [
+        (State::MinedFailed, refused(false)),
+        (State::Gone, refused(false)),
+        (State::NotTaken, refused(false)),
+        (State::ReadFails, state_not_read()),
+        (State::ReturnedByTheListOnly, state_not_read()),
+    ];
+    for (state, answer) in refusals {
+        for kind in KINDS {
+            // What the read asked the nodes of the list is part of what they had received when the call was over.
+            let fx = Fixture::registered_on(kind, 2, Takes::Refuses, AT_ONCE);
+            let recorded = fx.recorded(state);
+            assert_eq!(fx.rebroadcast(&recorded.tx_hex()), answer);
+            let seen = fx.seen();
+            cases.push((fx, seen));
+        }
+    }
+    for kind in KINDS {
+        let scripts = [
+            (A, Takes::Refuses, Returns::NotMined),
+            (B, Takes::Limits, Returns::NotMined),
+        ];
+        let fx = Fixture::registered(kind, &scripts, AT_ONCE);
+        let recorded = fx.recorded(State::Returned);
+        assert_eq!(fx.rebroadcast(&recorded.tx_hex()), not_every_node_answered());
+        let seen = fx.seen();
+        cases.push((fx, seen));
+
+        let fx = Fixture::registered_on(kind, 2, Takes::Accepts, AT_ONCE);
+        let foreign = fx.signed_by_another_address();
+        assert_eq!(
+            fx.rebroadcast(&foreign.tx_hex()),
+            RecordedRebroadcast::Unknown(
+                "the recorded bytes are not a transaction that the address of the coin signed".to_owned()
+            )
+        );
+        let seen = fx.seen();
+        cases.push((fx, seen));
+    }
+    assert_no_look_was_started(&cases);
+}
+
+/// T69 item 7: a second broadcast of the same recorded transaction starts no second look, whether the first one
+/// started the look because a node has the transaction or because the read found it not mined. The first ask of a
+/// look is an hour ahead, so a look that was started stays bound to the coin instance while the test runs. Another
+/// recorded transaction starts a look of its own.
+#[test]
+fn a_second_broadcast_of_the_same_recorded_transaction_starts_no_second_look() {
+    let ends = [
+        (Takes::AlreadyHas, State::Gone, RecordedRebroadcast::Accepted),
+        (Takes::Refuses, State::Returned, refused(true)),
+    ];
+    let mut cases = Vec::new();
+    for (takes, state, answer) in ends {
+        for kind in KINDS {
+            let fx = Fixture::registered_on(kind, 2, takes, NOT_IN_THIS_TEST);
+            let recorded = fx.recorded(state);
+
+            assert_eq!(fx.rebroadcast(&recorded.tx_hex()), answer);
+            assert_eq!(fx.hashes_kept(), 1, "the first broadcast kept no hash");
+            assert!(comes(|| fx.looks() == Some(1)), "the first broadcast started no look");
+            assert_eq!(fx.rebroadcast(&recorded.tx_hex()), answer);
+            assert_eq!(fx.hashes_kept(), 1, "the second broadcast kept a second hash");
+            cases.push(fx);
+        }
+    }
+    // A second look would be bound to the instance within milliseconds.
+    std::thread::sleep(PAST_THE_START_OF_A_LOOK);
+    for fx in &cases {
+        assert_eq!(fx.looks(), Some(1), "the second broadcast started a second look");
+        assert_eq!(fx.asks(), [0, 0], "an ask was made before its time");
+    }
+
+    // Another recorded transaction of the same coin has a look of its own. The nodes of the first case answer
+    // that they have whatever they are sent.
+    let fx = &cases[0];
+    let other = fx.sign(pending_count() + 1, 0.into(), vec![1, 2, 3]);
+    assert_eq!(fx.rebroadcast(&other.tx_hex()), RecordedRebroadcast::Accepted);
     assert_eq!(
-        requests_of(&fx.nodes, "eth_getTransactionByHash"),
-        [0, 0],
-        "a request of a look reached a node"
+        fx.hashes_kept(),
+        2,
+        "the hash of another recorded transaction was not kept"
     );
+    assert!(
+        comes(|| fx.looks() == Some(2)),
+        "another recorded transaction started no look"
+    );
+
+    // Ends the looks that wait.
+    for fx in cases {
+        fx.end();
+    }
+}
+
+/// T69 item 7: the answers of a second broadcast and the record of the nonce are those of item 3 in every row, on a
+/// coin with a look (nodes of two hosts) and on a coin without one (nodes of one host), and only the coin with a
+/// look starts one. The first ask of a look is an hour ahead, so no look makes a request while the test runs.
+#[test]
+fn the_answers_of_a_second_broadcast_are_the_same_with_and_without_a_look() {
+    // What the nodes answer to the bytes, the state of the transaction, the answer, whether the nonce is recorded,
+    // and whether a coin with a look starts one.
+    let rows = [
+        (Takes::Accepts, State::Gone, RecordedRebroadcast::Accepted, true, true),
+        (
+            Takes::AlreadyHas,
+            State::Gone,
+            RecordedRebroadcast::Accepted,
+            true,
+            true,
+        ),
+        (Takes::Refuses, State::Returned, refused(true), false, true),
+        (Takes::Refuses, State::MinedSucceeded, refused(true), false, false),
+        (Takes::Refuses, State::MinedFailed, refused(false), false, false),
+        (Takes::Refuses, State::Gone, refused(false), false, false),
+        (Takes::Refuses, State::NotTaken, refused(false), false, false),
+        (Takes::Refuses, State::ReadFails, state_not_read(), false, false),
+        (
+            Takes::Refuses,
+            State::ReturnedByTheListOnly,
+            state_not_read(),
+            false,
+            false,
+        ),
+        (Takes::Limits, State::Returned, not_every_node_answered(), false, false),
+    ];
+    for (takes, state, answer, records_the_nonce, starts_a_look) in rows {
+        for kind in KINDS {
+            let with = Fixture::registered_on(kind, 2, takes, NOT_IN_THIS_TEST);
+            let without = Fixture::registered_on(kind, 1, takes, NOT_IN_THIS_TEST);
+            assert!(
+                with.coin.has_look_after_send(),
+                "the coin with nodes of two hosts has no look"
+            );
+            assert!(
+                !without.coin.has_look_after_send(),
+                "the coin with nodes of one host has a look"
+            );
+            let recorded = (with.recorded(state), without.recorded(state));
+
+            let answers = (
+                with.rebroadcast(&recorded.0.tx_hex()),
+                without.rebroadcast(&recorded.1.tx_hex()),
+            );
+            assert_eq!(
+                answers.0, answers.1,
+                "the look changed the answer of a second broadcast"
+            );
+            assert_eq!(answers.0, answer, "the second broadcast has another answer");
+            assert_eq!(
+                with.recorded_nonce(),
+                without.recorded_nonce(),
+                "the look changed the record of the nonce"
+            );
+            assert_eq!(
+                with.recorded_nonce(),
+                records_the_nonce.then_some(recorded.0.nonce),
+                "the record of the nonce is another one"
+            );
+            assert_eq!(without.hashes_kept(), 0, "the coin without a look kept a hash");
+            if starts_a_look {
+                assert_eq!(with.hashes_kept(), 1, "the coin with a look kept no hash");
+                assert!(comes(|| with.looks() == Some(1)), "the coin with a look started none");
+            } else {
+                assert_eq!(with.hashes_kept(), 0, "the coin with a look started one");
+            }
+            // Ends a look that waits.
+            with.end();
+        }
+    }
 }
 
 /// The coin types of the TRON family.
@@ -985,7 +1428,7 @@ fn a_coin_of_the_tron_family_broadcasts_no_recorded_bytes() {
 #[test]
 fn the_bytes_of_a_signed_legacy_and_of_a_signed_type_2_transaction_are_read_back_with_the_same_id() {
     let fx = Fixture::of_two(Kind::Coin, Takes::Accepts);
-    let legacy = fx.sign(NONCE, 1_000.into(), vec![1, 2, 3]);
+    let legacy = fx.sign(pending_count(), 1_000.into(), vec![1, 2, 3]);
     assert!(
         matches!(legacy.kind, TxKind::Legacy { .. }),
         "the legacy transaction of the test is not one"
@@ -997,7 +1440,7 @@ fn the_bytes_of_a_signed_legacy_and_of_a_signed_type_2_transaction_are_read_back
     let typed = typed_coin
         .sign_eip1559_tx_for_send(Eip1559Transaction {
             chain_id: typed_coin.chain_id.expect("the coin of the test has no chain id"),
-            nonce: NONCE.into(),
+            nonce: pending_count().into(),
             max_priority_fee_per_gas: 1_000_000_000u64.into(),
             max_fee_per_gas: 3_000_000_000u64.into(),
             gas: 200_000.into(),

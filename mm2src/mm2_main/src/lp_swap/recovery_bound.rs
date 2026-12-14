@@ -365,7 +365,8 @@ impl RecoveryStages {
     pub(crate) fn send_attempt(&self) -> Option<SendAttempt> { self.send.lock().clone() }
 
     /// The error returned when `bound` was reached: the stage, the coin and the payment; what a shielded
-    /// coin's detection read last; and, for a spend or a refund, that the transaction may have been sent.
+    /// coin's detection read last; for the search for a spend, what the coin's spend search has done so far, when
+    /// the coin reports it; and, for a spend or a refund, that the transaction may have been sent.
     fn deadline_error(&self, bound: Duration) -> String {
         let guard = self.current.lock();
         let Some(current) = guard.as_ref() else {
@@ -388,6 +389,18 @@ impl RecoveryStages {
         });
         if let Some(progress) = progress {
             message.push_str(&format!("; the HTLC detection was reading last: {}", progress));
+        }
+        // CRD ch.39, status note of 2026-12-13 after R39.5.5: what the coin's spend search has done so far.
+        let search = match (current.stage, current.detection.as_ref()) {
+            (RecoveryStage::SearchSpend, Some(d)) => {
+                current
+                    .coin
+                    .spend_search_progress(d.time_lock, &d.first_pub, &d.second_pub, &d.secret_hash)
+            },
+            _ => None,
+        };
+        if let Some(search) = search {
+            message.push_str(&format!("; the progress of the spend search: {}", search));
         }
         if current.stage.may_have_broadcast() {
             message.push_str(

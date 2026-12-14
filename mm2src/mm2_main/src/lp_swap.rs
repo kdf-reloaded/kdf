@@ -112,6 +112,9 @@ pub(crate) use dex_fee::{compute_dex_fee_v2_with_taker_pubkey_from_coin, dex_fee
 #[path = "lp_swap/my_swaps_storage.rs"] mod my_swaps_storage;
 #[path = "lp_swap/pubkey_banning.rs"] mod pubkey_banning;
 #[path = "lp_swap/recovery_bound.rs"] mod recovery_bound;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "lp_swap/recovery_bound_tests.rs"]
+mod recovery_bound_tests;
 #[path = "lp_swap/recovery_record.rs"] mod recovery_record;
 #[path = "lp_swap/recovery_status.rs"] mod recovery_status;
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -1532,7 +1535,7 @@ struct SwapNegotiationData {
     persistent_pubkey: H264,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct TransactionIdentifier {
     /// Raw bytes of signed transaction in hexadecimal string, this should be sent as is to send_raw_transaction RPC to broadcast the transaction
     tx_hex: BytesJson,

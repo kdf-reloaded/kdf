@@ -6,9 +6,18 @@
 //! can rest with one node. After such a broadcast the coin asks whether its nodes return the transaction, and sends
 //! the same signed bytes again to every node while too few of them do.
 //!
+//! A send that ended with an error starts no look, since no node accepted it. When the coin then finds that a node
+//! holds the transaction such a send kept, the same look is started for it, once per transaction (CRD ch.35, status
+//! note of 2026-12-14 after R35.1.12).
+//!
 //! # Public exports
 //!
 //! - [`start_look_after_send`]: starts the look of one accepted send as a task of the coin instance.
+//! - `EthCoin::start_look_for_kept_send`: starts the look for a kept transaction that a node holds, once per
+//!   transaction, and `EthCoin::rebroadcast_kept_send_with_look`: the second broadcast of a kept transaction that
+//!   starts it.
+//! - [`KeptSendLooks`]: what a coin instance holds for these looks, their pace and the hashes they were started
+//!   for, at most [`KEPT_SEND_LOOKS_CAP`].
 //! - [`look_as_instance_work`]: the look bound to the registered instance of the coin.
 //! - [`look_after_send`]: the look itself, and [`LookEnd`], how it ended.
 //! - [`LOOK_ASKS_AFTER_S`]: when the asks of a look are made.
@@ -28,12 +37,18 @@
 //!   that run or wait, and none of the looks that have ended.
 //! - A line of the look names the coin and the transaction hash, never a node, a host or a node's text. The per-node
 //!   lines of a broadcast inside a look are those of [`rebroadcast_signed_tx`], at DEBUG.
+//! - A kept transaction starts at most one look per coin instance while its hash is among the last
+//!   [`KEPT_SEND_LOOKS_CAP`] the instance kept. A coin without a look keeps no hash. A token keeps its own hashes.
+//! - The look for a kept transaction changes no answer: the second broadcast and the read of a kept transaction
+//!   answer, and record the nonce, as they do without it, and neither waits for the look.
 
 use super::*;
 use crate::coin_work::CoinWork;
 use crate::swap_evidence::distinct_hosts;
 use crate::{MmCoinEnum, PaymentRebroadcast};
 use common::log::{debug, info, warn};
+use std::collections::VecDeque;
+use std::sync::PoisonError;
 
 /// When the asks of a look are made, in seconds after the acceptance of the broadcast: three asks, with waits of
 /// 15, 30 and 60 seconds between the acceptance and the first ask and between two asks (CRD ch.35 R35.1.12, status
@@ -308,4 +323,106 @@ pub(crate) fn start_look_after_send(ctx: &MmArc, coin: &EthCoin, raw: Vec<u8>, a
     common::executor::spawn(async move {
         look_as_instance_work(coin, ctx, raw, accepted_at, asks_after_s).await;
     });
+}
+
+/// The most hashes a coin instance keeps of the kept transactions for which it started a look (CRD ch.35, status
+/// note of 2026-12-14 after R35.1.12, item 2).
+pub(crate) const KEPT_SEND_LOOKS_CAP: usize = 1_024;
+
+/// What a coin instance holds for the looks it starts for kept transactions that a node holds (CRD ch.35, status
+/// note of 2026-12-14 after R35.1.12, items 2 and 3): the hashes of the transactions for which it started such a
+/// look, and the pace of these looks. It lives as long as the instance, in memory only. A token has its own.
+#[derive(Debug)]
+pub(crate) struct KeptSendLooks {
+    /// The hashes, the oldest first, at most [`KEPT_SEND_LOOKS_CAP`] of them.
+    hashes: Mutex<VecDeque<H256>>,
+    /// When the asks of such a look are made, in seconds after its start: [`LOOK_ASKS_AFTER_S`], except in a test
+    /// that builds its coin with shorter ones.
+    asks_after_s: [f64; 3],
+}
+
+impl Default for KeptSendLooks {
+    fn default() -> Self {
+        KeptSendLooks {
+            hashes: Mutex::default(),
+            asks_after_s: LOOK_ASKS_AFTER_S,
+        }
+    }
+}
+
+impl KeptSendLooks {
+    /// The state of a test coin whose looks for kept transactions make their asks at `asks_after_s`.
+    #[cfg(test)]
+    pub(crate) fn with_asks_after_s(asks_after_s: [f64; 3]) -> Self {
+        KeptSendLooks {
+            hashes: Mutex::default(),
+            asks_after_s,
+        }
+    }
+
+    /// Keeps `hash` and answers `true`, unless it is kept already: then nothing changes and the answer is `false`.
+    /// When [`KEPT_SEND_LOOKS_CAP`] hashes are kept, the oldest one is dropped for the new one.
+    pub(crate) fn keep(&self, hash: H256) -> bool {
+        let mut hashes = self.hashes.lock().unwrap_or_else(PoisonError::into_inner);
+        if hashes.contains(&hash) {
+            return false;
+        }
+        if hashes.len() >= KEPT_SEND_LOOKS_CAP {
+            hashes.pop_front();
+        }
+        hashes.push_back(hash);
+        true
+    }
+
+    /// When the asks of a look for a kept transaction are made, in seconds after its start.
+    pub(crate) fn asks_after_s(&self) -> [f64; 3] { self.asks_after_s }
+
+    /// How many hashes are kept.
+    #[cfg(test)]
+    pub(crate) fn kept(&self) -> usize { self.hashes.lock().unwrap_or_else(PoisonError::into_inner).len() }
+}
+
+impl EthCoin {
+    /// Starts the look for `kept`, the signed transaction of a send that ended with an error, which a node of the
+    /// coin holds (CRD ch.35, status note of 2026-12-14 after R35.1.12, items 1 to 3). The callers are the second
+    /// broadcast of a kept transaction that answered that a node holds it
+    /// ([`EthCoin::rebroadcast_kept_send_with_look`]) and the read of a kept transaction that found it returned by
+    /// a node and not mined. The second broadcast of the recorded transaction of a legacy claim or refund
+    /// ([`EthCoin::rebroadcast_recorded`]) is a caller in both ways (CRD ch.51 §51.6J, status note of 2026-12-14).
+    ///
+    /// The look is the one of an accepted send ([`start_look_after_send`]), with the same signed bytes, and its
+    /// times count from this call. The caller does not wait for it.
+    ///
+    /// Nothing is started, and no hash is kept, for a coin without a look
+    /// ([`EthCoinImpl::has_look_after_send`]), for a transaction another address signed, and when the node is gone.
+    /// A transaction whose hash the instance keeps ([`KeptSendLooks`]) starts no second look.
+    pub(crate) fn start_look_for_kept_send(&self, kept: &SignedEthTx) {
+        if !self.has_look_after_send() || kept.sender() != self.my_address {
+            return;
+        }
+        let Some(ctx) = MmArc::from_weak(&self.ctx) else {
+            return;
+        };
+        let raw = rlp::encode(kept).to_vec();
+        // The hash the look itself names: the one of the signed bytes.
+        let hash = H256::from_slice(Keccak256::digest(&raw).as_slice());
+        if !self.kept_send_looks.keep(hash) {
+            return;
+        }
+        start_look_after_send(&ctx, self, raw, self.kept_send_looks.asks_after_s());
+    }
+
+    /// The second broadcast of `kept`, the signed transaction of a send that ended with an error
+    /// ([`EthCoin::rebroadcast_kept_payment`]), for the swap ops and for the second broadcast of a recorded
+    /// transaction ([`EthCoin::rebroadcast_recorded`]): when it answers that a node holds the transaction
+    /// ([`PaymentRebroadcast::Held`]), the look for the kept transaction is started
+    /// ([`EthCoin::start_look_for_kept_send`]; CRD ch.35, status note of 2026-12-14 after R35.1.12, item 1). The
+    /// answer and the record of the nonce are those of the broadcast, which does not wait for the look (item 4).
+    pub(crate) async fn rebroadcast_kept_send_with_look(&self, kept: &SignedEthTx) -> PaymentRebroadcast {
+        let answer = self.rebroadcast_kept_payment(kept).await;
+        if answer == PaymentRebroadcast::Held {
+            self.start_look_for_kept_send(kept);
+        }
+        answer
+    }
 }

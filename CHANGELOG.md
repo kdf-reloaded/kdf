@@ -11,6 +11,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Breaking changes and upgrade notes
 
+- **`my_swap_recovery_status` gives the bytes of a claim transaction only on request.** Since 0.5.2 the answer held
+  `tx_hex` of every transaction in `attempts` and in `recorded_by_swap`. From this release an entry or an item of a
+  claim (`"action": "SpentOtherPayment"`) has its `tx_hash` and an empty `tx_hex`, and so has each item of the
+  entry's `refused_before`, unless the request sets `"include_claim_bytes": true`. The bytes of a claim hold the
+  swap's secret. An entry of `attempts` that holds a transaction and names no action is answered like a claim. An
+  entry or an item of a refund answers as before, and the record file on disk is unchanged.
+  - *What to do:* a client that reads the bytes of a claim from this answer adds `"include_claim_bytes": true` to
+    the request. A client that reads the id only changes nothing.
+  - Detail: PR #627; CRD ch.51, status note of 2026-12-14 after R105 (items 10 and 11).
 - **To change the nodes of a platform coin, remove the platform and its tokens first.** Nothing changes in this
   release: this note states a rule of 0.5.0 that is easy to miss. Activating a platform again does not always apply
   the `nodes` of the request, and the answer does not say so.
@@ -100,6 +109,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `recover_funds_of_swap`. The taker now looks at the chain for a spend or a refund of the maker payment and sends
   the claim again, with at most three sends inside the deadline of the claim stage, as it already did after a
   restart. This applies to every coin family. Detail: PR #625; CRD ch.51 §51.6M (R145).
+- **A failed send in a legacy swap names its transaction in the swap's events.** Six failure events of a legacy swap
+  (`MakerPaymentTransactionFailed`, `TakerPaymentTransactionFailed`, `TakerPaymentSpendFailed`,
+  `MakerPaymentSpendFailed`, `MakerPaymentRefundFailed`, `TakerPaymentRefundFailed`) gain the optional member
+  `failed_tx` with `tx_hash` and `tx_hex`, set when the send's error kept the signed transaction. The stored swap
+  record holds both. `my_swap_status`, `my_recent_swaps`, `active_swaps` with `include_status`, the swap-status
+  event stream and the published swap report give the id with an empty `tx_hex`. `my_swap_recovery_status` lists
+  each of them in the new member `failed_sends`: the id always, the bytes of a payment or a refund always, and
+  the bytes of a claim when the request sets `"include_claim_bytes": true`. An event without a kept transaction
+  has no such key, and a record stored by an earlier version reads as before. Detail: PR #627; CRD ch.51, status
+  notes of 2026-12-14 after R50A, after R105 and in §51.6I; ch.44, status note of 2026-12-14 after R44.8A.2.
+- **`my_swap_recovery_status` takes `include_claim_bytes`.** The optional boolean request member, false when
+  absent, decides whether the answer holds the bytes of a claim transaction: in `failed_sends`, in `attempts` with
+  `refused_before`, and in `recorded_by_swap`. Without it a claim is answered with its id and an empty `tx_hex`.
+  For `attempts` and `recorded_by_swap` this changes a released answer: see the breaking changes above. Detail:
+  PR #627; CRD ch.51, status note of 2026-12-14 after R105 (items 10 and 11); ch.43, addition of 2026-12-14.
 - **The recovery record and the repeated recovery cover ETH and ERC20 tokens.** A `recover_funds_of_swap` call for
   a legacy swap on an EVM coin now writes its entry with the signed transaction and `"broadcast": "sending"`
   before a node is asked to broadcast it, as it already did on UTXO and shielded coins. When the attempt ends,
@@ -110,8 +134,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   nothing is signed. The call answers the recorded transaction when a node takes it or already has it, and when
   every node refuses it while a node returns it or it is mined and succeeded. When every node refuses it and it
   is mined and failed, or no node returns it, the recovery goes on and signs a new transaction. When the outcome
-  is not known, the call answers an error and signs nothing. TRON coins are not covered. Without the member the
-  call works as before. Detail: PR #630; CRD ch.51 §51.6J (status note of 2026-12-14).
+  is not known, the call answers an error and signs nothing. A recorded transaction that a node takes or already
+  has, or that a node returns unmined after every node refused it, gets the look for a kept transaction that a
+  node holds (PR #629), once per transaction; the call does not wait for it. TRON coins are not covered. Without
+  the member the call works as before. Detail: PR #630; CRD ch.51 §51.6J (status note of 2026-12-14 and its
+  addition).
 
 #### Start-up and configuration
 
@@ -146,6 +173,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   taker fee and a token approval, on a coin whose node list names at least two hosts; TRON coins are not covered.
   The send itself, its result and the swap step do not change, and nothing new is signed. Detail: PR #616; CRD
   ch.35, status note of 2026-12-12 after R35.1.12.
+- **A transaction of a failed send that a node holds is looked for on the other nodes too.** A send that ended
+  with an error started no such look, since no node had accepted the transaction. When the coin later finds that a
+  node holds the kept transaction (a second broadcast that a node takes or already has, or a read that shows it
+  returned by a node and not mined), it now starts the same look for it, once per transaction. The answers of
+  that broadcast and of that read, and the swap steps that use them, do not change. Detail: PR #629; CRD ch.35,
+  status note of 2026-12-14 after R35.1.12.
+- **Each EVM node keeps its own range for event-log requests.** When a node refused an `eth_getLogs` request for
+  its block range and then answered a smaller one, that smaller range became the window of the whole coin for the
+  rest of the session, so one node with a low limit made every node of the coin search in small steps. In the
+  reads that ask each node on its own (the swap reads of a legacy swap and `recover_funds_of_swap`), the smaller
+  range is now kept for that node only; the other nodes go on with the window of the coin, which is its
+  `logs_block_range` unless the read through the node failover lowered it. The first reduction of a node is logged
+  at WARN with the node and its new range. The read through the node failover is unchanged. This applies to ETH
+  and ERC20 tokens. Detail: PR #631; CRD ch.17, status note of 2026-12-14 after R17.8.2.
 - **One rule decides the nonce of every EVM transaction the node signs.** Four changes to how the node reads and
   guards the next nonce of an address:
   - *The nonce the chain nodes agree on.* The node took the highest pending nonce that any chain node reported.
@@ -202,6 +243,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   reconnected at once. The server stays one of the coin's servers. Where a coin has three or more servers, a
   server whose connections keep ending early is also left out of the regular 5-minute checks for a growing time.
   Nothing needs to be done. Detail: PR #601; CRD ch.38 (status note of 2026-12-12 before R38.6.4g).
+
+#### EVM coins and ERC20 tokens
+
+- **The search for the claim or the refund of an EVM payment no longer depends on how far the payment lies behind
+  the chain tip.** For a payment that the swap contract shows as claimed or refunded, `recover_funds_of_swap` and
+  the looks of a running swap read the event logs of each node from the tip downward and kept nothing between two
+  searches, so the number of requests grew with the distance to the tip, and a call that ended at its time limit
+  started again at the tip. Each node's search now takes its windows in turn from the tip and from the payment, so
+  a claim or a refund near the payment is found within the first requests. The blocks a node has answered are
+  remembered for the session, so a repeated call goes on where the last one stopped. A node whose read of the
+  payment's receipt fails searches from the swap's start block instead of giving no answer. When
+  `recover_funds_of_swap` still ends at its 10-minute limit in this search, its error says how far each node got
+  and that the coin's nodes have to serve event logs back to the payment. This applies to ETH and ERC20 tokens.
+  An error of `recover_funds_of_swap` that ended on an undetermined read named the fix twice, once in the coin's
+  words and once in the swap's; it now names it once, on every coin family. Detail: PR #624; CRD ch.17, status
+  note of 2026-12-13 after R17.8.3a; ch.39, status note of 2026-12-13 after R39.5.5.
 
 ### Fixed
 
@@ -359,8 +416,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — new, planning (0.6.0): the EVM
   transaction after a send, the recovery record for the other coin families and one rule for the EVM nonce reads,
   built in parts; part 1 built, in PR #616.
+- [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 11 added and built: the log
+  search of an EVM node asked on its own, in PR #624.
 - [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 2 built: the fee, the claims
   and the refunds of a legacy swap after a failed send, in PR #625.
+- [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 4, legacy swaps, built: the
+  transaction of a failed send in the swap events, in PR #627.
+- [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 13 added and built: the look
+  for a kept transaction that a node holds, in PR #629.
+- [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 12 added and built: a log
+  window per EVM node, in PR #631.
 - [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 5 built: EVM coins and ERC20
   tokens in the recovery record, in PR #630.
 - [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 10 built: one rule for every

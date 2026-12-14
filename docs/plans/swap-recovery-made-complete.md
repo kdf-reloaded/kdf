@@ -26,13 +26,18 @@ The parts are built in this order, each as its own PR into `dev` with its CRD te
    sent again as after a restart, on every coin family. CRD ch.51 §51.6M (R140 to R146). *Built in PR #625.*
 3. **The EVM steps of swap protocol v2 after a failed send.** After the shape of the v2 events and abort
    reasons is set (plan [`swap-v2-state-and-abort-reason-naming`](swap-v2-state-and-abort-reason-naming.md)).
+13. **The look for a kept transaction that a node holds.** A transaction of a failed send that a node holds
+    (part 2) gets the look of part 1, once per transaction: at a second broadcast that a node takes or already
+    has, and at a read that shows it returned by a node and not mined. CRD ch.35, status note of 2026-12-14
+    after R35.1.12. *Built in PR #629.*
 
 ### Recovery status, stage 2
 
 4. **The transaction of a failed send in the swap events.** The six send-failure events of a legacy swap carry
    the id and the bytes of the transaction whose send failed. The stored record keeps both; every redacted
    copy (status answers, event stream, published report) keeps the id only; `my_swap_recovery_status` lists
-   them in full. The v2 counterpart follows part 3.
+   them in full. The v2 counterpart follows part 3. CRD ch.51, status notes of 2026-12-14 after R50A, after R105
+   and in §51.6I; ch.44, status note of 2026-12-14 after R44.8A.2. *Built for legacy swaps in PR #627.*
 5. **EVM and ERC20 in the recovery record.** The recovery entry before the broadcast, its outcome and the
    repeated recovery with the recorded transaction, as §51.6J has them for UTXO coins. CRD ch.51 §51.6J, status
    note of 2026-12-14. *Built in PR #630.*
@@ -49,6 +54,18 @@ The parts are built in this order, each as its own PR into `dev` with its CRD te
     of a send is held per chain and address. The wait for the pending nonce after an accepted send gets a
     bound and a pause after a failed read (CRD ch.35 D35.9). Built after part 5. CRD ch.35, status note of
     2026-12-14 after T35.41. *Built.*
+
+### EVM: the search for a claim or a refund
+
+11. **The log search of a node asked on its own.** For a payment the swap contract shows as claimed or refunded,
+    each node's search takes its windows in turn from the tip and from the payment, keeps the blocks it has
+    scanned for the session, and goes on without the payment's receipt. The error of the recovery's time limit
+    says how far each node got. CRD ch.17, status note of 2026-12-13 after R17.8.3a; ch.39, status note of
+    2026-12-13 after R39.5.5. Added by the maintainer's order of 2026-12-13. *Built in PR #624.*
+12. **A log window per node.** A node that is asked on its own keeps the range it answers as its own window; the
+    limit of one node no longer shrinks the window of the coin's other nodes. A coin's `logs_block_range` can
+    then be set to what its widest node serves. CRD ch.17, status note of 2026-12-14 after R17.8.2. Added by the
+    maintainer's decision of 2026-12-14. *Built in PR #631.*
 
 ## Non-goals
 

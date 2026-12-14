@@ -13,6 +13,9 @@ use crate::{CanRefundHtlc, SwapEvidencePolicy};
 use common::block_on;
 use crypto::secret_hash_algo::SecretHashAlgo;
 
+// The log search of a node asked on its own (CRD ch.17 T17.8.14 to T17.8.18), over the fixtures of this file.
+#[path = "eth_agreed_spend_scan_tests.rs"] mod agreed_spend_scan;
+
 const A: &str = "http://a.example:8545";
 /// A second port of the host of [`A`].
 const A2: &str = "http://a.example:9545";
@@ -93,7 +96,12 @@ struct World {
     failover: Mutex<Option<String>>,
     /// The hosts that answer every `eth_getLogs` with the error -32005 "limit exceeded", whatever its range.
     refuses_logs: Mutex<Vec<String>>,
+    /// Answers a request in place of the node's script when it returns a reply; the request is noted in `seen`
+    /// first.
+    hook: Mutex<Option<AnswerHook>>,
 }
+
+type AnswerHook = Arc<dyn Fn(&Call) -> Option<Reply> + Send + Sync>;
 
 fn event_topic(event: &str) -> String {
     let signature = match SWAP_CONTRACT.event(event) {
@@ -192,6 +200,10 @@ fn answer(world: &World, call: &Call) -> Reply {
         .lock()
         .unwrap()
         .push((call.host.clone(), call.method.clone(), params.clone()));
+    let hook = world.hook.lock().unwrap().clone();
+    if let Some(reply) = hook.and_then(|hook| hook(call)) {
+        return reply;
+    }
     let node = match world.nodes.lock().unwrap().get(&host) {
         Some(node) => node.clone(),
         None => panic!("no script for the node {}", host),
