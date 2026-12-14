@@ -15,7 +15,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `tx_hex` of every transaction in `attempts` and in `recorded_by_swap`. From this release an entry or an item of a
   claim (`"action": "SpentOtherPayment"`) has its `tx_hash` and an empty `tx_hex`, and so has each item of the
   entry's `refused_before`, unless the request sets `"include_claim_bytes": true`. The bytes of a claim hold the
-  swap's secret. Refunds answer as before, and the record file on disk is unchanged.
+  swap's secret. An entry of `attempts` that holds a transaction and names no action is answered like a claim. An
+  entry or an item of a refund answers as before, and the record file on disk is unchanged.
   - *What to do:* a client that reads the bytes of a claim from this answer adds `"include_claim_bytes": true` to
     the request. A client that reads the id only changes nothing.
   - Detail: PR #627; CRD ch.51, status note of 2026-12-14 after R105 (items 10 and 11).
