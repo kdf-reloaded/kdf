@@ -2521,6 +2521,7 @@ mod fixed_fee;
 mod history_fee;
 mod internal_change;
 mod pirate1_withdraw;
+mod saved_fee;
 mod swap_addresses;
 mod wallet_db_busy;
 mod withdraw_balance_change;

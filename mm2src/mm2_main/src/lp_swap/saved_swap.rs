@@ -224,6 +224,9 @@ impl SavedSwap {
     /// `TakerSwapData::hide_secrets`, which the swap-status stream applies as well to the copy of a start event
     /// that it sends.
     ///
+    /// Outside the events, a taker record loses the signed fee transaction its fee step saved before the broadcast
+    /// (CRD ch.51 R27): no RPC answer and no report carries it.
+    ///
     /// The record is modified in place: callers must pass a copy, never the node's own stored record.
     pub fn hide_secrets(&mut self) {
         match self {
@@ -235,6 +238,7 @@ impl SavedSwap {
                 }
             },
             SavedSwap::Taker(swap) => {
+                swap.signed_taker_fee = None;
                 if let Some(ref mut event) = swap.events.first_mut() {
                     if let TakerSwapEvent::Started(ref mut data) = event.event {
                         data.hide_secrets();

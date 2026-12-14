@@ -513,6 +513,74 @@ Otherwise it MUST broadcast the fee transaction, emitting
 `TakerFeeSendFailed` and transitioning to `STAGE-FINISH` on failure and
 `TakerFeeSent` on success.
 
+**R27a.** *The taker fee is saved before it is broadcast.*
+*(Reloaded-original, maintainer's decision of 2026-12-13; how the fee stage
+meets R7 for a coin family of item 6.)* Within one swap at most one fee
+transaction can be mined. The fee stage signs a fee transaction, saves its
+bytes in the swap's own saved record, and broadcasts them only once the save
+is durable. A fee stage that runs again broadcasts the saved bytes and signs
+nothing. A second fee transaction is signed only to replace one that the
+backend refused for its fee (item 4).
+
+1. *Order.* The checks of R27 come first, also when the stage runs again:
+   the deadline, the readiness of both coins (§51.6G), the no-fee
+   descriptor. Then: a record that holds saved bytes goes to item 3;
+   otherwise the coin signs, the swap saves, and the coin broadcasts. A
+   save that fails emits `TakerFeeSendFailed`, and nothing was broadcast.
+2. *Where the bytes are saved.* In one optional field of the taker's saved
+   record, outside the event list, written with the durable replace of an
+   event (ch.44 R44.8A.6). There is no new event and no new event type, and
+   a record written by an earlier build loads unchanged. The field is in no
+   RPC answer, no report and no statistics copy, and an error text of the
+   stage that would quote the bytes carries a placeholder in their place.
+   So before `TakerFeeSent` the bytes are in no answer, report or copy that
+   the node makes; that event carries the fee transaction, as it always
+   has. The field may stay in the record after `TakerFeeSent`. A save is
+   refused when the record already holds other bytes, unless this run of
+   the stage handed those bytes to its save before (the exception of item
+   4); nothing is then broadcast, the record keeps the bytes it held, and
+   the stage emits `TakerFeeSendFailed`. A save of the bytes the record
+   already holds succeeds and writes nothing. The save reads the record
+   once and then writes it; it does not serialize two writers of one
+   record.
+3. *Broadcast of saved bytes.* The coin first asks its backend for the
+   transaction by its id. A transaction the backend shows, waiting or
+   mined, counts as sent, and nothing is broadcast. Otherwise the bytes are
+   broadcast as they are. An answer that means the backend already has the
+   transaction, waiting or in a block, counts as sent. After any other
+   error the backend is asked once more, and only if it still does not show
+   the transaction is the error returned. The same one more look follows
+   the first broadcast of newly signed bytes.
+4. *No replacement, with one exception.* Saved bytes that cannot be
+   broadcast and that the backend does not show end the stage with
+   `TakerFeeSendFailed`; the stage does not sign another fee for the swap.
+   The exception is inside a single send: the repeat at a raised fee rate
+   after a refusal for a fee below the node's minimum (ch.38 R38.6.6o) signs
+   a second transaction in place of the refused one. It is saved before its
+   broadcast, so the record holds the bytes about to be broadcast, and it
+   spends at least one input of the refused one, so at most one of the two
+   can be mined.
+5. *Inputs.* The save runs inside the coin's own send, while the family's
+   exclusion of the fee's inputs from its other sends is held. A refused
+   broadcast leaves the inputs free, as before.
+6. *Families.* The rule holds for standard UTXO coins, BCH and QTUM, and for
+   a shielded coin in Light mode (ch.39, status note of 2026-12-13 after
+   R39.8.0ap). Every other family sends its fee as R27 states until it
+   implements the two coin calls of this rule; a record that holds saved
+   bytes for such a family ends the stage with `TakerFeeSendFailed`.
+7. *Unchanged.* `TakerFeeSent` and its fields, the fee message of R45, the
+   maker's validation of the fee, and both payment stages.
+
+> **Notes to R27a (2026-12-13, as built; maintainer's decisions of that
+> date).**
+>
+> - *A full node without a transaction index.* Asked by id, such a node
+>   shows a waiting transaction only. A saved fee that is already mined is
+>   then recognized by the node's answer to the broadcast, which says that
+>   the transaction is already in the chain (item 3). Kept as built.
+> - *Imported records.* `import_swaps` takes a taker record as it is given,
+>   the field of item 2 included. Kept as built.
+
 **R28.** *Await and validate maker payment.* `STAGE-AWAIT-MAKER-PAYMENT`
 MUST repeatedly broadcast the taker fee message (R45) and wait for the
 maker payment message within the maker-payment budget (R46). Failure to
@@ -5917,6 +5985,34 @@ found unspent:
 6. no event is written;
 7. a UTXO taker coin never meets the exception.
 
+**T63.** *The fee is signed once (R27a).* With a scripted coin that gives a
+new transaction for every signature and notes every broadcast it is asked
+for:
+
+1. a fee stage that broadcast its fee and ended before `TakerFeeSent` was
+   saved, run again from the saved record, asks for the broadcast of one
+   distinct transaction in all, and signs once;
+2. a save that fails broadcasts nothing and ends the stage with
+   `TakerFeeSendFailed`;
+3. saved bytes that cannot be broadcast and are not on the chain end the
+   stage with `TakerFeeSendFailed`, and nothing is signed;
+4. a coin on the default sends its fee as before;
+5. a record of an earlier build loads and runs, and the saved field is in
+   no redacted copy of the record;
+6. an error text that quotes the saved bytes carries the placeholder;
+7. for a UTXO coin: the bytes are saved before they are broadcast, the
+   transaction of the repeat of R38.6.6o is saved before its own broadcast
+   and spends an input of the refused one, a transaction the backend shows
+   is not broadcast again, an "already known" answer counts as sent, and a
+   refused broadcast leaves the inputs free;
+8. for a shielded coin in Light mode: the same order, the three records and
+   the confirmation wait after a broadcast of saved bytes, and a saved fee
+   past its expiry height that the backend does not show ends the send;
+9. a save that finds other bytes in the record, which this run of the stage
+   did not save, is refused, nothing is broadcast and the record keeps its
+   bytes; the second save of one send replaces the first; a save of the
+   same bytes succeeds.
+
 ## 51.13 Deferred Work
 
 **D1.** *Migration of the legacy machines onto the chapter-14 runtime.*
@@ -6767,3 +6863,7 @@ reference rows alike.
   their coins). Reloaded-original; it edits no sentence of the chapter and
   takes no reference input. No forbidden-class input; it needs no Dirty Gate
   pass.
+- *Clean-side addition of 2026-12-13 (PR #622):* R27a with T63.
+  Reloaded-original; it records the maintainer's decision of 2026-12-13 and
+  this repository's code, edits no sentence of the chapter and takes no
+  reference input. No forbidden-class input; it needs no Dirty Gate pass.
