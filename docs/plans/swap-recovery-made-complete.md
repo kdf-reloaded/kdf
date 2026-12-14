@@ -36,7 +36,8 @@ The parts are built in this order, each as its own PR into `dev` with its CRD te
 4. **The transaction of a failed send in the swap events.** The six send-failure events of a legacy swap carry
    the id and the bytes of the transaction whose send failed. The stored record keeps both; every redacted
    copy (status answers, event stream, published report) keeps the id only; `my_swap_recovery_status` lists
-   them in full. The v2 counterpart follows part 3.
+   them in full. The v2 counterpart follows part 3. CRD ch.51, status notes of 2026-12-14 after R50A, after R105
+   and in §51.6I; ch.44, status note of 2026-12-14 after R44.8A.2. *Built for legacy swaps in PR #627.*
 5. **EVM and ERC20 in the recovery record.** The recovery entry before the broadcast, its outcome and the
    repeated recovery with the recorded transaction, as §51.6J has them for UTXO coins.
 6. **QRC20 and SLP.**
@@ -51,6 +52,14 @@ The parts are built in this order, each as its own PR into `dev` with its CRD te
     the agreement of the nodes; a node whose answer stands alone is logged and left out of that read. The lock
     of a send is held per chain and address. The wait for the pending nonce after an accepted send gets a
     bound and a pause after a failed read (CRD ch.35 D35.9). Built after part 5.
+
+### EVM: the search for a claim or a refund
+
+11. **The log search of a node asked on its own.** For a payment the swap contract shows as claimed or refunded,
+    each node's search takes its windows in turn from the tip and from the payment, keeps the blocks it has
+    scanned for the session, and goes on without the payment's receipt. The error of the recovery's time limit
+    says how far each node got. CRD ch.17, status note of 2026-12-13 after R17.8.3a; ch.39, status note of
+    2026-12-13 after R39.5.5. Added by the maintainer's order of 2026-12-13. *Built in PR #624.*
 
 ## Non-goals
 

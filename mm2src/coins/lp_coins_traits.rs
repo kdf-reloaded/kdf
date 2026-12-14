@@ -393,6 +393,23 @@ pub trait SwapOps {
         None
     }
 
+    /// What the coin's search for the spend of the payment with these parameters has done so far, for the error of
+    /// the recovery bound when its stage is the search for a spend (CRD ch.39 R39.5.5, status note of 2026-12-13).
+    /// The parameters are those of the search call: `first_pub` is the refund key, `second_pub` the spend key.
+    /// The text names a node by host and port only and holds no text of a node.
+    ///
+    /// The default is `None`: only a coin whose spend search keeps its progress between two calls has anything to
+    /// report.
+    fn spend_search_progress(
+        &self,
+        _time_lock: u32,
+        _first_pub: &[u8],
+        _second_pub: &[u8],
+        _secret_hash: &[u8],
+    ) -> Option<String> {
+        None
+    }
+
     /// Whether this coin's HTLC script is unique to one swap by construction: the key it pays to is
     /// unique per swap (random, or derived from the swap's unique input, see
     /// [`SwapOps::derives_swap_htlc_key`]) and the secret hash is fresh, so no payment to

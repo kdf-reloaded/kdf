@@ -11,6 +11,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Breaking changes and upgrade notes
 
+- **`my_swap_recovery_status` gives the bytes of a claim transaction only on request.** Since 0.5.2 the answer held
+  `tx_hex` of every transaction in `attempts` and in `recorded_by_swap`. From this release an entry or an item of a
+  claim (`"action": "SpentOtherPayment"`) has its `tx_hash` and an empty `tx_hex`, and so has each item of the
+  entry's `refused_before`, unless the request sets `"include_claim_bytes": true`. The bytes of a claim hold the
+  swap's secret. An entry of `attempts` that holds a transaction and names no action is answered like a claim. An
+  entry or an item of a refund answers as before, and the record file on disk is unchanged.
+  - *What to do:* a client that reads the bytes of a claim from this answer adds `"include_claim_bytes": true` to
+    the request. A client that reads the id only changes nothing.
+  - Detail: PR #627; CRD ch.51, status note of 2026-12-14 after R105 (items 10 and 11).
 - **To change the nodes of a platform coin, remove the platform and its tokens first.** Nothing changes in this
   release: this note states a rule of 0.5.0 that is easy to miss. Activating a platform again does not always apply
   the `nodes` of the request, and the answer does not say so.
@@ -100,6 +109,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `recover_funds_of_swap`. The taker now looks at the chain for a spend or a refund of the maker payment and sends
   the claim again, with at most three sends inside the deadline of the claim stage, as it already did after a
   restart. This applies to every coin family. Detail: PR #625; CRD ch.51 §51.6M (R145).
+- **A failed send in a legacy swap names its transaction in the swap's events.** Six failure events of a legacy swap
+  (`MakerPaymentTransactionFailed`, `TakerPaymentTransactionFailed`, `TakerPaymentSpendFailed`,
+  `MakerPaymentSpendFailed`, `MakerPaymentRefundFailed`, `TakerPaymentRefundFailed`) gain the optional member
+  `failed_tx` with `tx_hash` and `tx_hex`, set when the send's error kept the signed transaction. The stored swap
+  record holds both. `my_swap_status`, `my_recent_swaps`, `active_swaps` with `include_status`, the swap-status
+  event stream and the published swap report give the id with an empty `tx_hex`. `my_swap_recovery_status` lists
+  each of them in the new member `failed_sends`: the id always, the bytes of a payment or a refund always, and
+  the bytes of a claim when the request sets `"include_claim_bytes": true`. An event without a kept transaction
+  has no such key, and a record stored by an earlier version reads as before. Detail: PR #627; CRD ch.51, status
+  notes of 2026-12-14 after R50A, after R105 and in §51.6I; ch.44, status note of 2026-12-14 after R44.8A.2.
+- **`my_swap_recovery_status` takes `include_claim_bytes`.** The optional boolean request member, false when
+  absent, decides whether the answer holds the bytes of a claim transaction: in `failed_sends`, in `attempts` with
+  `refused_before`, and in `recorded_by_swap`. Without it a claim is answered with its id and an empty `tx_hex`.
+  For `attempts` and `recorded_by_swap` this changes a released answer: see the breaking changes above. Detail:
+  PR #627; CRD ch.51, status note of 2026-12-14 after R105 (items 10 and 11); ch.43, addition of 2026-12-14.
 
 #### Start-up and configuration
 
@@ -171,6 +195,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   reconnected at once. The server stays one of the coin's servers. Where a coin has three or more servers, a
   server whose connections keep ending early is also left out of the regular 5-minute checks for a growing time.
   Nothing needs to be done. Detail: PR #601; CRD ch.38 (status note of 2026-12-12 before R38.6.4g).
+
+#### EVM coins and ERC20 tokens
+
+- **The search for the claim or the refund of an EVM payment no longer depends on how far the payment lies behind
+  the chain tip.** For a payment that the swap contract shows as claimed or refunded, `recover_funds_of_swap` and
+  the looks of a running swap read the event logs of each node from the tip downward and kept nothing between two
+  searches, so the number of requests grew with the distance to the tip, and a call that ended at its time limit
+  started again at the tip. Each node's search now takes its windows in turn from the tip and from the payment, so
+  a claim or a refund near the payment is found within the first requests. The blocks a node has answered are
+  remembered for the session, so a repeated call goes on where the last one stopped. A node whose read of the
+  payment's receipt fails searches from the swap's start block instead of giving no answer. When
+  `recover_funds_of_swap` still ends at its 10-minute limit in this search, its error says how far each node got
+  and that the coin's nodes have to serve event logs back to the payment. This applies to ETH and ERC20 tokens.
+  An error of `recover_funds_of_swap` that ended on an undetermined read named the fix twice, once in the coin's
+  words and once in the swap's; it now names it once, on every coin family. Detail: PR #624; CRD ch.17, status
+  note of 2026-12-13 after R17.8.3a; ch.39, status note of 2026-12-13 after R39.5.5.
 
 ### Fixed
 
@@ -306,6 +346,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   switched off now keeps its port without a moment in which another test could be given it. With two copies of the
   module side by side on two cores, 51 of 220 runs failed before and 0 of 60 after. Five tests of the dial gap
   still measure wall-clock time and can fail on a host loaded that heavily. No production code changes.
+- **Two more tests no longer fail on a loaded host.** A swap-evidence readiness test closed a test server's
+  connection and started the check before the client had seen that connection end. The check then failed at once
+  over the dead connection and never waited for the silent server. The test now waits until the client has seen
+  the connection end. A maker-refund recovery test gave an attempt 50 ms in all, which the write of the recovery
+  record to stable storage used up on a busy disk before the broadcast began. The test now gives it 5 seconds, and
+  it also checks that the time bound ended the attempt in the refund step. With eight copies side by side on two
+  cores, the readiness test failed in 12 of 56 runs before and in none of 408 after. The recovery test failed in 1
+  of 304 runs before, and its module in 40 of 56 runs next to a build; after, the test passed all 408 runs and
+  the module all 168. No production code changes.
 
 ### Plans touched
 
@@ -319,8 +368,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — new, planning (0.6.0): the EVM
   transaction after a send, the recovery record for the other coin families and one rule for the EVM nonce reads,
   built in parts; part 1 built, in PR #616.
+- [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 11 added and built: the log
+  search of an EVM node asked on its own, in PR #624.
 - [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 2 built: the fee, the claims
   and the refunds of a legacy swap after a failed send, in PR #625.
+- [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 4, legacy swaps, built: the
+  transaction of a failed send in the swap events, in PR #627.
 - [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 13 added and built: the look
   for a kept transaction that a node holds, in PR #629.
 

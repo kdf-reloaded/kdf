@@ -14,6 +14,8 @@
 //! - `EthCoin::agreed_swap_reads`: the policy the reads are agreed under, `None` while the coin reads as before.
 //! - `EthCoin::agreed_payment_read`, `EthCoin::agreed_swap_tx_spend`, `EthCoin::wait_for_agreed_payment_spend`,
 //!   `EthCoin::agreed_refund_gate`: the three reads.
+//! - `EthCoin::agreed_spend_scan_progress`: what the log search of the spend read has done on each node, for the
+//!   error of the recovery's bound (CRD ch.39, status note of 2026-12-13 after R39.5.5).
 //! - `EthCoin::own_payment_state`, `EthCoin::find_own_sent_payment`, `EthCoin::is_own_payment_call`,
 //!   `EthCoin::failed_send_left_no_payment`: the reads behind the already-sent question of the wallet's own payment
 //!   (CRD ch.51, status note of 2026-11-28 after R29).
@@ -31,10 +33,14 @@
 //!   node is asked to outvote them.
 //! - An undetermined read never yields "valid", "not spent" or an open refund gate.
 //! - A node is named by host and port only, in every log line and error text.
+//! - The log search of the spend read keeps, per node and payment, the blocks the node answered without the event,
+//!   and scans the blocks its record does not hold from both ends in turn (CRD ch.17, status note of 2026-12-13
+//!   after R17.8.3a). The record lives in the coin's window state (`eth_logs_window`).
 
 use super::alloy_compat::assert_send_future;
+use super::alloy_compat::provider::direct_node_line;
 use super::alloy_compat::transport::NODE_CUTOFF_S;
-use super::eth_logs_window::{LogsQuerier, PaymentKey, REORG_MARGIN_BLOCKS};
+use super::eth_logs_window::{LogsQuerier, NodeReadFailure, NodeScanState, PaymentKey, SpendEvent, REORG_MARGIN_BLOCKS};
 use super::eth_swap_ops::{evm_refund_eligibility, secret_of_claim_call, secret_of_spent_logs};
 use super::*;
 use crate::eth::abi::Contract;
@@ -150,6 +156,14 @@ impl EthCoin {
 impl Web3Instance {
     /// The form in which a log line or an error text names this node: `host[:port]`.
     pub(crate) fn node_name(&self) -> String { node_name(&self.url) }
+
+    /// The name under which the coin's window state keeps what it remembers of this node when the node is asked
+    /// on its own: the name the transport gives it (the ticker of the node list, the host and the list position),
+    /// which a token and its platform have in common. A provider that is not backed by the transport of the EVM
+    /// nodes names no node; its node is then kept under [`Self::node_name`].
+    pub(crate) fn scan_name(&self) -> String {
+        direct_node_line(&self.web3, "", "").unwrap_or_else(|| self.node_name())
+    }
 
     /// One readiness probe of this node (maintainer decision of 2026-11-25/26 under CRD ch.51 R100): an
     /// `eth_blockNumber` whose exchange is bounded by `bound` seconds itself, not by the lower-layer bound of the
@@ -576,8 +590,28 @@ impl<D: fmt::Debug> fmt::Debug for AtHeight<D> {
     }
 }
 
-/// The spend read of one node at block `upto`. The contract's state decides; for a claimed or a refunded payment
-/// the node's own logs name the transaction, searched from `upto` downwards.
+/// The spend read of one node at block `upto`, the node's latest block. The contract's state decides; for a claimed
+/// or a refunded payment the node's own logs name the transaction (CRD ch.17, status note of 2026-12-13 after
+/// R17.8.3a):
+///
+/// - The blocks the node answered without the event are kept in the coin's window state, per node and payment, and
+///   a read scans only the blocks that record does not hold. The record belongs to the event the state names.
+/// - The unscanned blocks between the low end and `upto` are scanned from both ends in turn: the newest window of
+///   the highest unscanned run, then the oldest window of the lowest one. A window has at most `W` blocks, `W` read
+///   afresh for every window, and is recorded after it was answered without the event.
+/// - The low end is the higher of `search_from_block` and 12 blocks below the block of the payment's receipt, as a
+///   reorganization can move the payment. When the node returns no receipt, or its receipt read fails, the low end
+///   is `search_from_block`. A receipt block the node gave is kept with its record and not read again, until a
+///   read scans its whole range without the event.
+/// - The kind of a failed request, and a whole range scanned without the event, is kept with the record as the
+///   node's last failure, and a read that ends without a failure clears it.
+///
+/// # Errors
+///
+/// A request failed; what the node answered before stays recorded. Or the logs hold no event in the whole range
+/// while the state names one; the scanned blocks and the receipt block of the node's record are then cleared, so
+/// the next read reads the receipt again and scans the range again, and the record keeps the range of this read and
+/// that outcome as the kind of its last failure.
 async fn spend_read_on(
     coin: EthCoin,
     node: Web3Instance,
@@ -588,67 +622,150 @@ async fn spend_read_on(
     upto: u64,
 ) -> Result<SpendRead, String> {
     let (swap_contract_address, id) = (key.0, key.1.as_slice());
-    let state = node
+    let scans = coin.logs_window.clone();
+    let name = node.scan_name();
+    let failed = |failure: NodeReadFailure| scans.note_node_failure(&name, &key, search_from_block, failure);
+
+    let state = match node
         .payment_state_at(coin.my_address, swap_contract_address, id, upto)
-        .await?;
-    let claimed = if state == U256::from(PAYMENT_STATE_UNINITIALIZED) || state == U256::from(PAYMENT_STATE_SENT) {
+        .await
+    {
+        Ok(state) => state,
+        Err(e) => {
+            failed(NodeReadFailure::PaymentState);
+            return Err(e);
+        },
+    };
+    let searched = if state == U256::from(PAYMENT_STATE_UNINITIALIZED) || state == U256::from(PAYMENT_STATE_SENT) {
+        scans.clear_node_failure(&name, &key);
         return Ok(SpendRead::NotSpent);
     } else if state == U256::from(PAYMENT_STATE_SPENT) {
-        true
+        SpendEvent::Claim
     } else if state == U256::from(_PAYMENT_STATE_REFUNDED) {
-        false
+        SpendEvent::Refund
     } else {
+        failed(NodeReadFailure::PaymentState);
         return Err(format!("unknown payment state {state}"));
     };
+    let claimed = searched == SpendEvent::Claim;
     let event = if claimed { "ReceiverSpent" } else { "SenderRefunded" };
     let topic = SWAP_CONTRACT.event(event).map_err(|e| e.to_string())?.signature();
 
-    // The spend cannot precede the payment; the low end is 12 blocks below the payment's block, as a
-    // reorganization can move the payment.
-    let floor = match node.transaction_block(payment_hash).await? {
+    let kept_receipt = scans.begin_node_scan(&name, &key, searched, search_from_block);
+    // A receipt the node does not return and a receipt read that fails both leave the search's start block as the
+    // low end, and the read goes on.
+    let read_receipt = match kept_receipt {
+        Some(_) => None,
+        None => node.transaction_block(payment_hash).await.ok().flatten(),
+    };
+    let floor = match kept_receipt.or(read_receipt) {
         Some(block) => search_from_block.max(block.saturating_sub(REORG_MARGIN_BLOCKS)),
         None => search_from_block,
     };
-    let mut top = upto;
+    scans.set_node_range(&name, &key, read_receipt, floor, upto);
+
+    // What this read has not asked yet: the blocks above `top` and below `bottom` were asked, so no block is asked
+    // twice, the newest blocks that are never recorded included.
+    let (mut bottom, mut top) = (floor, upto);
+    let mut from_top = true;
     let found = loop {
-        if top < floor {
+        let window = scans.next_node_window(&name, &key, (bottom, top), coin.logs_window(), from_top);
+        let Some((from, to)) = window else {
             break None;
-        }
-        let from = floor.max(top.saturating_add(1).saturating_sub(coin.logs_window()));
+        };
         let querier = coin.logs_querier_on(node.web3.clone());
-        let logs = node.swap_logs(querier, topic, swap_contract_address, from, top).await?;
+        let logs = match node.swap_logs(querier, topic, swap_contract_address, from, to).await {
+            Ok(logs) => logs,
+            Err(e) => {
+                failed(NodeReadFailure::LogRequest);
+                return Err(e);
+            },
+        };
         if let Some(log) = logs.into_iter().find(|log| log.data.0.get(..32) == Some(id)) {
             break Some(log);
         }
-        match from.checked_sub(1) {
-            Some(below) => top = below,
-            None => break None,
+        // Recorded window by window, so a read that its caller drops keeps what was answered. A window in which
+        // the event matches is not recorded.
+        scans.mark_node_scanned(&name, &key, from, to, upto);
+        let moved = if from_top {
+            from.checked_sub(1).map(|below| top = below)
+        } else {
+            to.checked_add(1).map(|above| bottom = above)
+        };
+        if moved.is_none() {
+            break None;
         }
+        from_top = !from_top;
     };
     let Some(log) = found else {
+        // The logs contradict the state. A node that lagged behind its own tip can have answered a window as empty,
+        // so the scanned blocks and the receipt block are cleared and the next read reads the receipt and scans
+        // the range again; the record stays.
+        scans.note_node_range_without_event(&name, &key, floor, upto);
         return Err(format!(
             "the swap contract reports the payment as {} at block {upto}, but no {event} log of it is in blocks \
              {floor} to {upto}",
             if claimed { "claimed" } else { "refunded" }
         ));
     };
-    let Some(spend_hash) = log.transaction_hash else {
-        return Err(format!("the {event} log of the payment has no transaction hash"));
-    };
-    let Some(transaction) = node.transaction_by_hash(spend_hash).await? else {
-        return Err(format!("the {event} transaction {:02x} is missing", spend_hash));
-    };
-    let tx = Box::new(signed_tx_from_alloy_tx(transaction)?);
-    if !claimed {
-        return Ok(SpendRead::Refunded { tx });
+    let read = async {
+        let Some(spend_hash) = log.transaction_hash else {
+            return Err(format!("the {event} log of the payment has no transaction hash"));
+        };
+        let Some(transaction) = node.transaction_by_hash(spend_hash).await? else {
+            return Err(format!("the {event} transaction {:02x} is missing", spend_hash));
+        };
+        let tx = Box::new(signed_tx_from_alloy_tx(transaction)?);
+        if !claimed {
+            return Ok(SpendRead::Refunded { tx });
+        }
+        let spent_log = (
+            log.topics.first().map(|topic| topic.as_bytes().to_vec()),
+            log.data.0.clone(),
+        );
+        let proven = secret_of_claim_call(&tx.data, &secret_hash)?.is_some()
+            || secret_of_spent_logs(&[spent_log], &secret_hash)?.is_some();
+        Ok(SpendRead::Claimed { tx, proven })
     }
-    let spent_log = (
-        log.topics.first().map(|topic| topic.as_bytes().to_vec()),
-        log.data.0.clone(),
-    );
-    let proven = secret_of_claim_call(&tx.data, &secret_hash)?.is_some()
-        || secret_of_spent_logs(&[spent_log], &secret_hash)?.is_some();
-    Ok(SpendRead::Claimed { tx, proven })
+    .await;
+    match &read {
+        Ok(_) => scans.clear_node_failure(&name, &key),
+        Err(_) => failed(NodeReadFailure::EventTransaction),
+    }
+    read
+}
+
+/// The progress text of the log search of nodes asked on their own (CRD ch.39, status note of 2026-12-13 after
+/// R39.5.5), over the records of `nodes`, each with the node's name by host and port; `None` without a record.
+///
+/// The low end the text names is the lowest low end of the nodes, and the tip the highest latest block a node
+/// showed. A node that scans from a higher low end of its own (it gave the payment's receipt, another node did not)
+/// has that low end named with its count. A node that keeps the kind of a last failure is listed with its count
+/// and that kind, so a node whose next read is under way shows how far it got. The text holds block numbers,
+/// counts, node names by host and port and fixed words only.
+fn spend_scan_progress_text(nodes: &[(String, NodeScanState)]) -> Option<String> {
+    let low_end = nodes.iter().map(|(_, state)| state.low_end).min()?;
+    let tip = nodes.iter().filter_map(|(_, state)| state.tip).max();
+    let mut text = match tip {
+        Some(tip) => {
+            let blocks = if tip >= low_end { tip - low_end + 1 } else { 0 };
+            format!("the event logs of blocks {low_end} to {tip} are searched, {blocks} blocks")
+        },
+        None => format!("the event logs are searched back to block {low_end}"),
+    };
+    for (name, state) in nodes {
+        text.push_str(&format!("; {name}: {} blocks scanned", state.scanned));
+        if state.low_end != low_end {
+            text.push_str(&format!(" from block {}", state.low_end));
+        }
+        if let Some(failure) = state.last_failure {
+            text.push_str(&format!(" (last failure: {})", failure.phrase()));
+        }
+    }
+    text.push_str(&format!(
+        "; the coin's nodes have to serve event logs back to block {low_end}"
+    ));
+    Some(text)
 }
 
 /// [`EthCoin::agreed_swap_reads`] for a coin that answers `policy`; `tron_family` is whether it is a TRX or TRC20
@@ -708,8 +825,29 @@ impl EthCoin {
         R: Fn(Web3Instance, u64) -> Fut,
         Fut: StdFuture<Output = Result<T, String>>,
     {
+        self.agree_at_own_tips_noting(policy, with_rest, read, classify, proves_itself, |_| ())
+            .await
+    }
+
+    /// [`Self::agree_at_own_tips`] for a read that keeps the kind of a node's failure: `tip_not_read` is called
+    /// with each node whose latest block was not read.
+    async fn agree_at_own_tips_noting<T, D, R, Fut>(
+        &self,
+        policy: &SwapEvidencePolicy,
+        with_rest: bool,
+        read: R,
+        classify: impl Fn(&T) -> D,
+        proves_itself: impl Fn(&T) -> bool,
+        tip_not_read: impl Fn(&Web3Instance),
+    ) -> Agreement<AtTip<T>, AtHeight<D>>
+    where
+        D: PartialEq + fmt::Debug,
+        R: Fn(Web3Instance, u64) -> Fut,
+        Fut: StdFuture<Output = Result<T, String>>,
+    {
         let instances = self.evidence_instances(policy, with_rest);
         let read = &read;
+        let tip_not_read = &tip_not_read;
         agree_with_tips(
             policy,
             &instances,
@@ -717,7 +855,13 @@ impl EthCoin {
             |instance| {
                 let instance = instance.clone();
                 async move {
-                    let tip = instance.latest_block().await?;
+                    let tip = match instance.latest_block().await {
+                        Ok(tip) => tip,
+                        Err(e) => {
+                            tip_not_read(&instance);
+                            return Err(e);
+                        },
+                    };
                     let read = read(instance, tip.height).await?;
                     Ok(AtTip { tip, read })
                 }
@@ -877,8 +1021,9 @@ impl EthCoin {
         // payment's secret hash proves itself and is taken from any one of them (CRD ch.51 R100). This holds under
         // an `Insufficient` policy too: `agree` then asks the coin's nodes for such a claim only and ignores every
         // other answer, so "not spent" and a claim without the secret stay undetermined.
+        let (scans, failed_key) = (self.logs_window.clone(), key.clone());
         Ok(self
-            .agree_at_own_tips(
+            .agree_at_own_tips_noting(
                 policy,
                 true,
                 move |node: Web3Instance, at: u64| {
@@ -894,8 +1039,36 @@ impl EthCoin {
                 },
                 spend_decision,
                 |read| matches!(read, SpendRead::Claimed { proven: true, .. }),
+                // The kind of the failure is kept with the node's record of the payment, as the read of the node
+                // keeps its own (CRD ch.17, status note of 2026-12-13 after R17.8.3a, item 5).
+                move |node: &Web3Instance| {
+                    let failure = NodeReadFailure::LatestBlock;
+                    scans.note_node_failure(&node.scan_name(), &failed_key, search_from_block, failure)
+                },
             )
             .await)
+    }
+
+    /// What the log search for the spend of the payment with the swap id `id` has done on the nodes it asked on
+    /// their own, for the error of the recovery's bound (CRD ch.39, status note of 2026-12-13 after R39.5.5): the
+    /// low end of the search and the number of blocks between it and the highest latest block a node showed; for
+    /// each node with a record, in the order of the coin's node list and named by host and port only, the number
+    /// of blocks it has scanned and, when it keeps one, the kind of its last failure; and that the coin's nodes
+    /// have to serve event logs back to the low end. `None` when no node has a record of that payment.
+    pub(crate) fn agreed_spend_scan_progress(&self, id: &[u8]) -> Option<String> {
+        let records = self.logs_window.node_scans_of(id);
+        let nodes: Vec<(String, NodeScanState)> = self
+            .web3_instances
+            .iter()
+            .filter_map(|instance| {
+                let scan_name = instance.scan_name();
+                records
+                    .iter()
+                    .find(|(name, _)| *name == scan_name)
+                    .map(|(_, state)| (instance.node_name(), *state))
+            })
+            .collect();
+        spend_scan_progress_text(&nodes)
     }
 
     /// Whether the payment `payment_tx` (swap id `id`) is claimed, refunded or not spent, under `policy`
