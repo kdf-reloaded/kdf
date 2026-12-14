@@ -225,6 +225,12 @@ failure, never when a server answered that the name does not exist. No other res
 asked. With `"system"`, the default, the node keeps no earlier answers: a name your computer's
 resolver cannot resolve fails until it can.
 
+**Many lookups at once.** With `"system"`, the default, the node asks your computer's resolver
+for at most 32 names at a time, and further lookups wait their turn. Lookups of the same name at
+the same moment are made once. When the resolver reports a temporary failure, the node asks once
+more after a second. A wallet that enables many coins at start would otherwise send hundreds of
+lookups in one burst, which the resolver of a home or office network may leave partly unanswered.
+
 **When a name can't be resolved.** Only the connection that needed it fails, and it is retried
 as usual. The node keeps running. A warning, at most once per hour per name, says which resolver
 was asked and that `dns_resolver` chooses it.

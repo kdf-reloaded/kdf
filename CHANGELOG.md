@@ -100,6 +100,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - the resolver the computer uses (your router's, your provider's or your VPN's) learns the names, and Google
     Public DNS does not.
 
+  Lookups through the computer's resolver are paced (PR #623). At most 32 run at a time and the rest wait their
+  turn. Lookups of the same name at the same moment are made once. When the resolver reports a temporary failure,
+  the node asks once more after a second. Without this, a node that enabled many coins at once sent hundreds of
+  lookups in one burst. On a test network most of a burst of 360 came back as `Temporary failure in name
+  resolution`, and a coin whose servers all failed that way could not be enabled. Detail: CRD ch.45 (status note of
+  2026-12-14 after R45.6B.2).
+
   The line the node logs at start says which resolver is used. Detail: PR #617; CRD ch.45 R45.6B.2 (status note of
   2026-12-13); [Network configuration](docs/NETWORK_CONFIG.md#dns-resolver).
 
@@ -303,6 +310,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-3a built, in PR #602.
 - [`p2p-dialing-and-discovery`](docs/plans/p2p-dialing-and-discovery.md) — item P5: the default resolver is
   the system resolver, in PR #617.
+- [`p2p-dialing-and-discovery`](docs/plans/p2p-dialing-and-discovery.md) — item P5: lookups through the system
+  resolver are bounded, shared per name and retried once, in PR #623.
 - [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — new, planning (0.6.0): the EVM
   transaction after a send, the recovery record for the other coin families and one rule for the EVM nonce reads,
   built in parts; part 1 built, in PR #616.
