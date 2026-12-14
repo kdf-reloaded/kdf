@@ -7824,7 +7824,7 @@ R38.8.6 **Tests (two-direction, observable).**
   broadcast). Reloaded-original; this repository's code and ch.51 R27a; no
   reference input and no forbidden-class input; no sentence of the chapter is
   changed.
-- *Clean-side addition of 2026-12-14 (PR #NNN):* the status note of that date
+- *Clean-side addition of 2026-12-14 (PR #634):* the status note of that date
   under R38.6.4o item 6 (a confirmation wait leaves a server that is not
   maintained, and the agreed check is asked during the wait), the note of the
   same date under D38.6.4o.3, the status note of that date before R38.6.4g (a

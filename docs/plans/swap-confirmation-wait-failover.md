@@ -86,7 +86,7 @@ One Electrum server of the taker coin made to stop following the chain, or to re
 during a taker's confirmation wait, with a healthy second server: the wait ends on the healthy server
 once it has the confirmations, and an INFO line names the change.
 
-### 4. The wait leaves a server that is not maintained, and the agreed check runs during the wait (added 2026-12-14, PR #NNN)
+### 4. The wait leaves a server that is not maintained, and the agreed check runs during the wait (added 2026-12-14, PR #634)
 
 A field report of 2026-12-14: a maker's wait for its own payment ran to its deadline on a server the pool
 had released a few minutes after the wait started. Step 1 did not apply, because a server that is not

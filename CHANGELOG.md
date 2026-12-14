@@ -238,7 +238,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     could be skipped several times in a row, and a server asked more often than every 20 seconds was skipped
     without end. Such a short connection no longer sets the server aside.
 
-  Nothing needs to be done. Detail: PR #NNN; CRD ch.38 R38.6.4o item 6 (status note of 2026-12-14) and the status
+  Nothing needs to be done. Detail: PR #634; CRD ch.38 R38.6.4o item 6 (status note of 2026-12-14) and the status
   note of 2026-12-14 before R38.6.4g.
 
 #### EVM coins and ERC20 tokens
@@ -426,7 +426,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 5 built: EVM coins and ERC20
   tokens in the recovery record, in PR #630.
 - [`swap-confirmation-wait-failover`](docs/plans/swap-confirmation-wait-failover.md) — step 4 added and built: the
-  wait leaves a server that is not kept connected and asks two servers every 5 minutes, in PR #NNN.
+  wait leaves a server that is not kept connected and asks two servers every 5 minutes, in PR #634.
 
 ## [0.5.3-beta.1] — 2026-12-12
 
