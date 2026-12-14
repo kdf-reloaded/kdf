@@ -2,6 +2,7 @@
 //! utility functions, and coin construction.
 
 use super::*;
+use crate::broadcast_watch::{hand_over_built, hand_over_outcome, BroadcastOutcome, RecordedRebroadcast};
 // LP-17: bring alloy `Provider` trait into scope so `RootProvider`'s
 // inherent + trait methods (`client()`, `get_block_number()`, etc.) are
 // callable from the helpers below.
@@ -1528,6 +1529,13 @@ pub async fn sign_and_send_transaction_impl(
 /// 2026-12-12; [`super::eth_look_after_send::start_look_after_send`]): a task of the coin instance that asks
 /// whether the coin's nodes return the transaction and broadcasts the same signed bytes again while too few of them
 /// do. The send does not wait for it, and its result, its errors and what it records do not depend on it.
+///
+/// The send is a covered send path of a recovery attempt of a legacy swap (CRD ch.51 §51.6J, status note of
+/// 2026-12-14, items 1 and 2; [`crate::broadcast_watch`]): inside an attempt it hands over the signed transaction
+/// before a node is asked to broadcast it, under the nonce lock, and then the outcome of the broadcast
+/// ([`failed_broadcast_outcome`]). A send that ends before a transaction is signed hands over nothing. Outside an
+/// attempt both calls do nothing, and in either case the result of the send, its error with the kept transaction,
+/// the nonce it records and its look are the same.
 pub(crate) async fn sign_and_send_transaction_priced_impl(
     ctx: MmArc,
     coin: EthCoin,
@@ -1539,6 +1547,21 @@ pub(crate) async fn sign_and_send_transaction_priced_impl(
 ) -> Result<SignedEthTx, TransactionErr> {
     let look_asks_after_s = super::eth_look_after_send::LOOK_ASKS_AFTER_S;
     sign_and_send_transaction_paced_impl(ctx, coin, value, action, data, gas, fee, look_asks_after_s).await
+}
+
+/// The outcome that a broadcast of an EVM coin's send which no asked node took hands to a recovery attempt of a
+/// legacy swap (CRD ch.51 §51.6J, status note of 2026-12-14, item 1): a refusal when every asked node refused the
+/// transaction, and unknown for every other kind, among them a node that gave no answer about the transaction and a
+/// node that answered that it already has it. `text` is the text of the error the send returns.
+fn failed_broadcast_outcome(kind: crate::FailedBroadcastKind, text: String) -> BroadcastOutcome {
+    use crate::FailedBroadcastKind;
+
+    match kind {
+        FailedBroadcastKind::EveryNodeRefused => BroadcastOutcome::Refused(text),
+        FailedBroadcastKind::NotEveryNodeAnswered | FailedBroadcastKind::NodeAlreadyHasIt => {
+            BroadcastOutcome::Unknown(text)
+        },
+    }
 }
 
 /// [`sign_and_send_transaction_priced_impl`] with the pace of the look after the send given: the asks of the look
@@ -1621,29 +1644,41 @@ pub(crate) async fn sign_and_send_transaction_paced_impl(
         SwapTx::Eip1559(tx) => try_tx_s!(coin.sign_eip1559_tx_for_send(tx)),
     };
     let bytes = rlp::encode(&signed).to_vec();
+    // CRD ch.51 §51.6J, status note of 2026-12-14, items 1 and 2: a recovery attempt of a legacy swap is handed the
+    // signed transaction here, after the signing and before a node is asked to broadcast it, while the send holds
+    // its nonce lock. Outside an attempt nothing is built and nothing is waited for.
+    hand_over_built(|| TransactionEnum::from(signed.clone())).await;
     status.status(tags!(), "send_raw_transaction…");
 
     // CRD ch.35 R35.1.12 step 2: the transaction goes to the nodes that reported the highest pending nonce,
     // concurrently, instead of through the failover path. Wire-level method (`eth_sendRawTransaction`) and the
     // broadcast bytes are unchanged.
     if let Err(failed) = broadcast_signed_tx(&pending.nodes, &bytes).await {
+        let kind = failed.kind;
         // CRD ch.56 R5 / D5(b): a rejection for a fee cap below the base fee is returned typed, with the signed
         // transaction kept as for any failed broadcast; it is neither retried nor signed again.
-        if let Some(rejection) = classify_fee_cap_below_base_fee(&failed.text) {
+        let err = if let Some(rejection) = classify_fee_cap_below_base_fee(&failed.text) {
             discard_cached_gas_price(&coin.ctx, &coin.gas_price_chain());
-            return Err(TransactionErr::FeeCapBelowBaseFee {
+            TransactionErr::FeeCapBelowBaseFee {
                 rejection,
                 tx: Some(TransactionEnum::from(signed)),
-                broadcast: Some(failed.kind),
-            });
-        }
-        // The signed transaction is kept, and the error says how the asked nodes answered.
-        return Err(TransactionErr::BroadcastFailed {
-            tx: TransactionEnum::from(signed),
-            text: format!("{}:{}] {:?}", file!(), line!(), ERRL!("{}", failed.text)),
-            kind: failed.kind,
-        });
+                broadcast: Some(kind),
+            }
+        } else {
+            // The signed transaction is kept, and the error says how the asked nodes answered.
+            TransactionErr::BroadcastFailed {
+                tx: TransactionEnum::from(signed),
+                text: format!("{}:{}] {:?}", file!(), line!(), ERRL!("{}", failed.text)),
+                kind,
+            }
+        };
+        // CRD ch.51 §51.6J, status note of 2026-12-14, item 1: every end of a broadcast that no node took is handed
+        // over, with the text of the error the send returns.
+        hand_over_outcome(|| failed_broadcast_outcome(kind, err.get_plain_text_format()));
+        return Err(err);
     }
+    // CRD ch.51 §51.6J, status note of 2026-12-14, item 1: a node took the transaction.
+    hand_over_outcome(|| BroadcastOutcome::Accepted);
     if let Some((coins_ctx, chain)) = &stale_guard {
         coins_ctx.evm_accepted_nonces.record(chain, addr, nonce);
     }
@@ -4711,7 +4746,98 @@ impl EthCoin {
         }
         answer
     }
+
+    /// The second broadcast of the recorded bytes `tx_hex` of a legacy claim or refund (CRD ch.51 §51.6J, status
+    /// note of 2026-12-14, item 4; R117 item 4). The bytes are read as a signed transaction of this coin's own
+    /// address and go to every node of the coin as [`EthCoin::rebroadcast_kept_payment`] sends them: nothing is
+    /// signed.
+    ///
+    /// - A node takes the transaction, or answers that it already has it: [`RecordedRebroadcast::Accepted`]. Its
+    ///   nonce is recorded as the nonce of an accepted broadcast (CRD ch.35 R35.1.12A item 1).
+    /// - Every node refuses it: the state of the transaction is read ([`EthCoin::kept_transaction_read`], CRD
+    ///   ch.51 §51.6M R141). Held is [`RecordedRebroadcast::Refused`] with `known_to_server: true`; mined and
+    ///   failed, gone, and not taken (no node returns it and its nonce is unused) are
+    ///   [`RecordedRebroadcast::Refused`] with `known_to_server: false`; a read that cannot decide is
+    ///   [`RecordedRebroadcast::Unknown`].
+    /// - Any other end of the broadcast: [`RecordedRebroadcast::Unknown`].
+    ///
+    /// The look for a kept transaction that a node holds is started for the recorded transaction, once per
+    /// transaction, as the second broadcast and the read of a kept transaction start it (CRD ch.51 §51.6J, status
+    /// note of 2026-12-14; CRD ch.35, status note of 2026-12-14 after R35.1.12):
+    ///
+    /// - when a node takes the transaction or answers that it already has it
+    ///   ([`EthCoin::rebroadcast_kept_send_with_look`]);
+    /// - when every node refuses it and the read shows that a node returns it and it is not mined
+    ///   ([`EthCoin::start_look_for_kept_send`]).
+    ///
+    /// A read that shows it mined and succeeded starts no look, and neither does any other end. The answers above
+    /// and the record of the nonce are the same with and without the look, and the call does not wait for it.
+    ///
+    /// Bytes that are not a signed transaction of this coin's own address, and every call of a coin of the TRON
+    /// family, answer [`RecordedRebroadcast::Unknown`] and send nothing. Every text of an answer is one of the
+    /// fixed texts of this function and carries no text of a node.
+    pub(crate) async fn rebroadcast_recorded(&self, tx_hex: &[u8]) -> RecordedRebroadcast {
+        use super::eth_swap_evidence::{KeptSend, KeptTransactionRead};
+        use crate::swap_evidence::is_failed_send_nonce_unused;
+        use crate::{FailedBroadcastKind, KeptTransactionState, PaymentRebroadcast};
+
+        if self.is_tron_family() {
+            return RecordedRebroadcast::Unknown(RECORDED_TX_ON_TRON_FAMILY.to_owned());
+        }
+        let Ok(recorded) = signed_eth_tx_from_bytes(tx_hex).map(TransactionEnum::from) else {
+            return RecordedRebroadcast::Unknown(RECORDED_TX_NOT_OWN.to_owned());
+        };
+        let Some(recorded) = self.own_kept_transaction(&recorded) else {
+            return RecordedRebroadcast::Unknown(RECORDED_TX_NOT_OWN.to_owned());
+        };
+        // A broadcast that answers that a node holds the transaction starts the look for it.
+        match self.rebroadcast_kept_send_with_look(recorded).await {
+            PaymentRebroadcast::Held => RecordedRebroadcast::Accepted,
+            PaymentRebroadcast::Open => {
+                RecordedRebroadcast::Unknown(FailedBroadcastKind::NotEveryNodeAnswered.phrase().to_owned())
+            },
+            PaymentRebroadcast::Refused => {
+                let text = FailedBroadcastKind::EveryNodeRefused.phrase().to_owned();
+                let read = self.kept_transaction_read(KeptSend::of(recorded)).await;
+                // Only a transaction that a node returns and that is not mined starts the look.
+                if matches!(read, Ok(KeptTransactionRead::HeldNotMined)) {
+                    self.start_look_for_kept_send(recorded);
+                }
+                match read.map(KeptTransactionRead::state) {
+                    Ok(KeptTransactionState::Held) => RecordedRebroadcast::Refused {
+                        text,
+                        known_to_server: true,
+                    },
+                    Ok(KeptTransactionState::MinedFailed | KeptTransactionState::Gone) => {
+                        RecordedRebroadcast::Refused {
+                            text,
+                            known_to_server: false,
+                        }
+                    },
+                    Err(e) if is_failed_send_nonce_unused(&e) => RecordedRebroadcast::Refused {
+                        text,
+                        known_to_server: false,
+                    },
+                    Err(_) => RecordedRebroadcast::Unknown(RECORDED_TX_STATE_NOT_READ.to_owned()),
+                }
+            },
+        }
+    }
 }
+
+/// The text of the answer of [`EthCoin::rebroadcast_recorded`] for bytes that are not a signed transaction of the
+/// coin's own address.
+pub(crate) const RECORDED_TX_NOT_OWN: &str =
+    "the recorded bytes are not a transaction that the address of the coin signed";
+
+/// The text of the answer of [`EthCoin::rebroadcast_recorded`] of a coin of the TRON family.
+pub(crate) const RECORDED_TX_ON_TRON_FAMILY: &str =
+    "a coin of the TRON family does not broadcast a recorded transaction";
+
+/// The text of the answer of [`EthCoin::rebroadcast_recorded`] when every node refused the transaction and the read
+/// of its state could not decide.
+pub(crate) const RECORDED_TX_STATE_NOT_READ: &str =
+    "every asked node refused the transaction, and the state of the transaction could not be read";
 
 /// Proportional increase: `num + (num / 100) * percent`, integer division applied first.
 ///

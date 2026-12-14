@@ -976,6 +976,23 @@ coin signs itself (swap payments, spends, refunds, approvals, `withdraw`) is
 > whose nodes are of one host starts none; the answers of the second
 > broadcast and of the read are the same with and without a look.
 
+> **Status note (2026-12-14, Reloaded-original, clean side; maintainer
+> order of 2026-12-12).** Inside a recovery attempt of a legacy swap, the
+> send of this rule hands the attempt the signed transaction before step 2
+> and the outcome of step 2 afterwards, and a recorded transaction of such
+> an attempt can be broadcast again to every node of the coin (chapter 51
+> §51.6J, status note of 2026-12-14). Outside such an attempt nothing
+> changes, and no sentence above is changed. A coin of the TRON family is
+> not covered.
+>
+> *Addition of 2026-12-14.* That second broadcast of a recorded transaction
+> starts the look of the status note above (the look for a kept transaction
+> that a node holds), as the second broadcast and the read of its item 1
+> do: when a node takes the transaction or answers that it already has it,
+> and when every node refuses it and the read answers that a node returns
+> it and it is not mined. Items 2 to 4 of that note hold for it. Test row:
+> chapter 51 T69 item 7.
+
 A caller-supplied raw transaction submitted through the `send_raw_transaction`
 RPC is **not** a signed-by-the-coin send: it is broadcast through R35.1.8, so a
 JSON-RPC rejection from the first node leads to a submission to the next node,
@@ -3301,3 +3318,13 @@ is decided together with this item.
   The reference's behavior on this point was not checked and nothing is
   bound against it. It takes no forbidden-class input, so chapter 01 R38 is
   not engaged and no gate pass is required. No cleared sentence was edited.
+- *Clean-side addition of 2026-12-14 (PR #630; forbidden corpus not
+  consulted):* the status note of 2026-12-14 after R35.1.12 (the hand-over
+  of the send
+  to a recovery attempt). It points at chapter 51 §51.6J, records the
+  maintainer's order of 2026-12-12 and rests on this repository's code. It
+  takes no forbidden-class input, so chapter 01 R38 is not engaged and no
+  gate pass is required. No cleared sentence was edited. Its addition of
+  2026-12-14 names the look of the status note of the same day (PR #629)
+  for the second broadcast of a recorded transaction and records the
+  maintainer's decision of 2026-12-14.

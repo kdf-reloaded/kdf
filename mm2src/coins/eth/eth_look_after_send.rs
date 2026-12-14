@@ -387,7 +387,8 @@ impl EthCoin {
     /// coin holds (CRD ch.35, status note of 2026-12-14 after R35.1.12, items 1 to 3). The callers are the second
     /// broadcast of a kept transaction that answered that a node holds it
     /// ([`EthCoin::rebroadcast_kept_send_with_look`]) and the read of a kept transaction that found it returned by
-    /// a node and not mined.
+    /// a node and not mined. The second broadcast of the recorded transaction of a legacy claim or refund
+    /// ([`EthCoin::rebroadcast_recorded`]) is a caller in both ways (CRD ch.51 §51.6J, status note of 2026-12-14).
     ///
     /// The look is the one of an accepted send ([`start_look_after_send`]), with the same signed bytes, and its
     /// times count from this call. The caller does not wait for it.
@@ -412,7 +413,8 @@ impl EthCoin {
     }
 
     /// The second broadcast of `kept`, the signed transaction of a send that ended with an error
-    /// ([`EthCoin::rebroadcast_kept_payment`]), for the swap ops: when it answers that a node holds the transaction
+    /// ([`EthCoin::rebroadcast_kept_payment`]), for the swap ops and for the second broadcast of a recorded
+    /// transaction ([`EthCoin::rebroadcast_recorded`]): when it answers that a node holds the transaction
     /// ([`PaymentRebroadcast::Held`]), the look for the kept transaction is started
     /// ([`EthCoin::start_look_for_kept_send`]; CRD ch.35, status note of 2026-12-14 after R35.1.12, item 1). The
     /// answer and the record of the nonce are those of the broadcast, which does not wait for the look (item 4).

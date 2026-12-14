@@ -422,12 +422,19 @@ pub trait SwapOps {
 
     /// Whether this coin's legacy claim and refund are sent by a send path that hands each built transaction and the
     /// outcome of its broadcast to a recovery attempt ([`crate::broadcast_watch`], CRD ch.51 R114). The default is
-    /// `false`; the common UTXO path and the shielded coin's HTLC spend answer `true`.
+    /// `false`; the common UTXO path and the shielded coin's HTLC spend answer `true`, and so do an EVM coin and an
+    /// ERC20 token, whose send of a signed transaction is the third covered path (CRD ch.51 §51.6J, status note of
+    /// 2026-12-14, items 1 and 3). A coin of the TRON family answers `false` (item 5 of that note).
     fn legacy_htlc_spend_is_covered(&self) -> bool { false }
 
     /// Broadcasts the recorded bytes `tx_hex` of a legacy claim or refund again, builds nothing, and tells the outcome
     /// (CRD ch.51 R117 item 4). Asked of a covered coin only ([`SwapOps::legacy_htlc_spend_is_covered`]); the default
     /// sends nothing and answers that the outcome is not known.
+    ///
+    /// An EVM coin and an ERC20 token send the bytes to every node of the coin and sign nothing (CRD ch.51 §51.6J,
+    /// status note of 2026-12-14, item 4). When every node refuses the bytes, such a coin reads the state of the
+    /// transaction, and `known_to_server` of its refusal tells whether the coin's nodes hold the transaction: a
+    /// node returns it, or it is mined and succeeded.
     async fn rebroadcast_recorded_spend(&self, _tx_hex: &[u8]) -> crate::broadcast_watch::RecordedRebroadcast {
         crate::broadcast_watch::RecordedRebroadcast::Unknown(
             "this coin does not broadcast a recorded transaction".into(),
