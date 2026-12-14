@@ -1473,6 +1473,33 @@ enum FailedSendFate {
     MinedFailed,
 }
 
+/// What the read of a kept transaction shows when it can decide ([`EthCoin::kept_transaction_read`]). It is the
+/// answer of the swap op, [`KeptTransactionState`], with the held transaction told apart: only a transaction that a
+/// node returns and that is not mined starts the look for a kept transaction (CRD ch.35, status note of 2026-12-14
+/// after R35.1.12, item 1).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum KeptTransactionRead {
+    /// A node of the coin returns the transaction and it is not mined.
+    HeldNotMined,
+    /// The transaction is mined and succeeded.
+    MinedSucceeded,
+    /// The transaction is mined and failed.
+    MinedFailed,
+    /// No node of the coin returns the transaction and another transaction has used its nonce.
+    Gone,
+}
+
+impl KeptTransactionRead {
+    /// The answer of the swap op for this read ([`crate::SwapOps::read_kept_transaction`]).
+    pub(crate) fn state(self) -> KeptTransactionState {
+        match self {
+            KeptTransactionRead::HeldNotMined | KeptTransactionRead::MinedSucceeded => KeptTransactionState::Held,
+            KeptTransactionRead::MinedFailed => KeptTransactionState::MinedFailed,
+            KeptTransactionRead::Gone => KeptTransactionState::Gone,
+        }
+    }
+}
+
 /// The fate of a transaction no node returns, by the sender's transaction `count`: the count is the next unused
 /// nonce of the account.
 fn unknown_fate(count: U256, nonce: U256) -> FailedSendFate {
@@ -1806,11 +1833,15 @@ impl EthCoin {
     /// ch.35, status note of 2026-12-13 after R35.1.12, item 1). It answers for the transaction only and asks no
     /// swap contract for a state:
     ///
-    /// - [`KeptTransactionState::Held`]: a node returns the transaction and it is not mined, or it is mined and
-    ///   succeeded;
-    /// - [`KeptTransactionState::MinedFailed`]: it is mined and failed;
-    /// - [`KeptTransactionState::Gone`]: no node of the coin returns it and the signer's transaction count is above
+    /// - [`KeptTransactionRead::HeldNotMined`]: a node returns the transaction and it is not mined;
+    /// - [`KeptTransactionRead::MinedSucceeded`]: it is mined and succeeded;
+    /// - [`KeptTransactionRead::MinedFailed`]: it is mined and failed;
+    /// - [`KeptTransactionRead::Gone`]: no node of the coin returns it and the signer's transaction count is above
     ///   its nonce. Every node of the coin was asked for the transaction once more before this answer.
+    ///
+    /// The answer of the swap op is [`KeptTransactionRead::state`]. The first two answers are one answer there;
+    /// they are told apart here because only the first starts the look for the kept transaction (CRD ch.35, status
+    /// note of 2026-12-14 after R35.1.12, item 1).
     ///
     /// The fates are read as [`EthCoin::failed_send_left_no_payment`] reads them ([`EthCoin::failed_send_fate`]).
     ///
@@ -1820,16 +1851,17 @@ impl EthCoin {
     /// and its nonce is unused (the reason [`crate::swap_evidence::is_failed_send_nonce_unused`] recognizes), the
     /// nonce reads as used while a node of the coin returns the transaction, a read failed, the nodes disagree, too
     /// few of them answer, or the trusted node is silent.
-    pub(crate) async fn kept_transaction_state(&self, kept: KeptSend) -> Result<KeptTransactionState, String> {
+    pub(crate) async fn kept_transaction_read(&self, kept: KeptSend) -> Result<KeptTransactionRead, String> {
         let transaction = format!(" ({:#x})", kept.hash);
         match self.failed_send_fate(kept, kept_transaction_undetermined).await? {
-            FailedSendFate::Pending | FailedSendFate::Mined => Ok(KeptTransactionState::Held),
-            FailedSendFate::MinedFailed => Ok(KeptTransactionState::MinedFailed),
+            FailedSendFate::Pending => Ok(KeptTransactionRead::HeldNotMined),
+            FailedSendFate::Mined => Ok(KeptTransactionRead::MinedSucceeded),
+            FailedSendFate::MinedFailed => Ok(KeptTransactionRead::MinedFailed),
             FailedSendFate::UnknownNonceUsed => {
                 if self.any_node_returns(kept.hash).await {
                     return Err(kept_transaction_undetermined(FAILED_SEND_KNOWN_ELSEWHERE, &transaction));
                 }
-                Ok(KeptTransactionState::Gone)
+                Ok(KeptTransactionRead::Gone)
             },
             FailedSendFate::UnknownNonceUnused => {
                 Err(kept_transaction_undetermined(FAILED_SEND_NONCE_UNUSED, &transaction))

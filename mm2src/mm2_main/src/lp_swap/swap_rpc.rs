@@ -6,6 +6,7 @@ use crate::mm2::database::stats_swaps::FiatPriceSnapshot;
 use crate::mm2::lp_ordermatch::price_service::{fetch_combined, pair_usd_prices, PriceServiceContext, PriceSource,
                                                PriceTable};
 use crate::mm2::rpc::legacy_adapter::legacy_result;
+use std::fmt;
 
 /// The tickers of the maker coin and the taker coin of `swap`.
 #[cfg(not(target_arch = "wasm32"))]
@@ -187,17 +188,68 @@ impl From<TradeFee> for SavedTradeFee {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+/// The payload of a failure event of a legacy swap: the text of the error and, in a send-failure event, the
+/// transaction whose send failed.
+///
+/// CRD ch.51, the status notes of 2026-12-14 after R50A, after R105 and in §51.6I; CRD ch.44, the status note of
+/// 2026-12-14 after R44.8A.2. `failed_tx` is set in the six send-failure events (`MakerPaymentTransactionFailed`,
+/// `TakerPaymentSpendFailed`, `MakerPaymentRefundFailed` of a maker; `TakerPaymentTransactionFailed`,
+/// `MakerPaymentSpendFailed`, `TakerPaymentRefundFailed` of a taker) when the event ends a send whose error kept the
+/// signed transaction. The stored record holds the id and the bytes. A redacted copy keeps the id and holds no bytes.
+/// The member is absent from the JSON when it is not set, and an event stored without it reads with the member unset.
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
 pub struct SwapError {
     pub(crate) error: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) failed_tx: Option<TransactionIdentifier>,
+}
+
+impl SwapError {
+    /// The error of a send-failure event: the text, and the id and the bytes of the transaction that the error of the
+    /// send kept (`TransactionErr::get_tx`), when it kept one.
+    pub(crate) fn of_failed_send(error: String, kept_tx: Option<&TransactionEnum>) -> Self {
+        SwapError {
+            error,
+            failed_tx: kept_tx.map(|tx| TransactionIdentifier {
+                tx_hex: tx.tx_hex().into(),
+                tx_hash: tx.tx_hash(),
+            }),
+        }
+    }
+
+    /// A redacted copy keeps the id and holds no bytes.
+    pub(super) fn hide_failed_tx_bytes(&mut self) {
+        if let Some(tx) = self.failed_tx.as_mut() {
+            tx.tx_hex = BytesJson::default();
+        }
+    }
+}
+
+/// The text is the one the type had before `failed_tx`: `SwapError { error: ".." }` when the member is not set. With
+/// the member it names the id and the number of the bytes.
+impl fmt::Debug for SwapError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut text = f.debug_struct("SwapError");
+        text.field("error", &self.error);
+        if let Some(tx) = self.failed_tx.as_ref() {
+            text.field("failed_tx_hash", &format_args!("{:02x}", tx.tx_hash));
+            text.field("failed_tx_hex_len", &tx.tx_hex.0.len());
+        }
+        text.finish()
+    }
 }
 
 impl From<String> for SwapError {
-    fn from(error: String) -> Self { SwapError { error } }
+    fn from(error: String) -> Self { SwapError { error, failed_tx: None } }
 }
 
 impl From<&str> for SwapError {
-    fn from(e: &str) -> Self { SwapError { error: e.to_owned() } }
+    fn from(e: &str) -> Self {
+        SwapError {
+            error: e.to_owned(),
+            failed_tx: None,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -270,6 +322,9 @@ pub(crate) struct SwapStatus {
 
 /// Loads the node's own record of the swap and redacts it for the terminal report (CRD ch.51 R50A items 2-3).
 /// The stored record is not changed: only the loaded copy is redacted (secrets hidden, no node named in an error text).
+/// In the copy, the member `failed_tx` of every event that carries a swap error keeps the id and holds no bytes (CRD
+/// ch.51, status note of 2026-12-14 after R50A, item 3); the same copy is the one stored in the node's own statistics
+/// store.
 async fn load_redacted_my_swap(ctx: &MmArc, uuid: Uuid) -> Result<SavedSwap, String> {
     let mut status = match try_s!(SavedSwap::load_my_swap_secrets_hidden(ctx, uuid).await) {
         Some(status) => status,
@@ -1570,6 +1625,10 @@ mod swap_status_answer_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "redacted_copy_tests.rs"]
 mod redacted_copy_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "failed_send_event_tests.rs"]
+mod failed_send_event_tests;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "amount_display_tests.rs"]

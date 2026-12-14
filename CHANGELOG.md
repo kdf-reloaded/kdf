@@ -11,6 +11,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Breaking changes and upgrade notes
 
+- **`my_swap_recovery_status` gives the bytes of a claim transaction only on request.** Since 0.5.2 the answer held
+  `tx_hex` of every transaction in `attempts` and in `recorded_by_swap`. From this release an entry or an item of a
+  claim (`"action": "SpentOtherPayment"`) has its `tx_hash` and an empty `tx_hex`, and so has each item of the
+  entry's `refused_before`, unless the request sets `"include_claim_bytes": true`. The bytes of a claim hold the
+  swap's secret. An entry of `attempts` that holds a transaction and names no action is answered like a claim. An
+  entry or an item of a refund answers as before, and the record file on disk is unchanged.
+  - *What to do:* a client that reads the bytes of a claim from this answer adds `"include_claim_bytes": true` to
+    the request. A client that reads the id only changes nothing.
+  - Detail: PR #627; CRD ch.51, status note of 2026-12-14 after R105 (items 10 and 11).
 - **To change the nodes of a platform coin, remove the platform and its tokens first.** Nothing changes in this
   release: this note states a rule of 0.5.0 that is easy to miss. Activating a platform again does not always apply
   the `nodes` of the request, and the answer does not say so.
@@ -100,6 +109,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `recover_funds_of_swap`. The taker now looks at the chain for a spend or a refund of the maker payment and sends
   the claim again, with at most three sends inside the deadline of the claim stage, as it already did after a
   restart. This applies to every coin family. Detail: PR #625; CRD ch.51 §51.6M (R145).
+- **A failed send in a legacy swap names its transaction in the swap's events.** Six failure events of a legacy swap
+  (`MakerPaymentTransactionFailed`, `TakerPaymentTransactionFailed`, `TakerPaymentSpendFailed`,
+  `MakerPaymentSpendFailed`, `MakerPaymentRefundFailed`, `TakerPaymentRefundFailed`) gain the optional member
+  `failed_tx` with `tx_hash` and `tx_hex`, set when the send's error kept the signed transaction. The stored swap
+  record holds both. `my_swap_status`, `my_recent_swaps`, `active_swaps` with `include_status`, the swap-status
+  event stream and the published swap report give the id with an empty `tx_hex`. `my_swap_recovery_status` lists
+  each of them in the new member `failed_sends`: the id always, the bytes of a payment or a refund always, and
+  the bytes of a claim when the request sets `"include_claim_bytes": true`. An event without a kept transaction
+  has no such key, and a record stored by an earlier version reads as before. Detail: PR #627; CRD ch.51, status
+  notes of 2026-12-14 after R50A, after R105 and in §51.6I; ch.44, status note of 2026-12-14 after R44.8A.2.
+- **`my_swap_recovery_status` takes `include_claim_bytes`.** The optional boolean request member, false when
+  absent, decides whether the answer holds the bytes of a claim transaction: in `failed_sends`, in `attempts` with
+  `refused_before`, and in `recorded_by_swap`. Without it a claim is answered with its id and an empty `tx_hex`.
+  For `attempts` and `recorded_by_swap` this changes a released answer: see the breaking changes above. Detail:
+  PR #627; CRD ch.51, status note of 2026-12-14 after R105 (items 10 and 11); ch.43, addition of 2026-12-14.
 
 #### Start-up and configuration
 
@@ -134,6 +158,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   taker fee and a token approval, on a coin whose node list names at least two hosts; TRON coins are not covered.
   The send itself, its result and the swap step do not change, and nothing new is signed. Detail: PR #616; CRD
   ch.35, status note of 2026-12-12 after R35.1.12.
+- **A transaction of a failed send that a node holds is looked for on the other nodes too.** A send that ended
+  with an error started no such look, since no node had accepted the transaction. When the coin later finds that a
+  node holds the kept transaction (a second broadcast that a node takes or already has, or a read that shows it
+  returned by a node and not mined), it now starts the same look for it, once per transaction. The answers of
+  that broadcast and of that read, and the swap steps that use them, do not change. Detail: PR #629; CRD ch.35,
+  status note of 2026-12-14 after R35.1.12.
 - **Each EVM node keeps its own range for event-log requests.** When a node refused an `eth_getLogs` request for
   its block range and then answered a smaller one, that smaller range became the window of the whole coin for the
   rest of the session, so one node with a low limit made every node of the coin search in small steps. In the
@@ -350,6 +380,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   search of an EVM node asked on its own, in PR #624.
 - [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 2 built: the fee, the claims
   and the refunds of a legacy swap after a failed send, in PR #625.
+- [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 4, legacy swaps, built: the
+  transaction of a failed send in the swap events, in PR #627.
+- [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 13 added and built: the look
+  for a kept transaction that a node holds, in PR #629.
 - [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 12 added and built: a log
   window per EVM node, in PR #631.
 

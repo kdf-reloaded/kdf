@@ -1866,6 +1866,8 @@ impl EthCoin {
             swap_gas_fee_policy: Mutex::new(self.swap_gas_fee_policy()),
             erc20_tokens_infos: Default::default(),
             custom_token,
+            // A token keeps its own hashes (CRD ch.35, status note of 2026-12-14 after R35.1.12, item 2).
+            kept_send_looks: Default::default(),
         };
         EthCoin(Arc::new(token_impl))
     }
