@@ -55,6 +55,10 @@ The parts are built in this order, each as its own PR into `dev` with its CRD te
     scanned for the session, and goes on without the payment's receipt. The error of the recovery's time limit
     says how far each node got. CRD ch.17, status note of 2026-12-13 after R17.8.3a; ch.39, status note of
     2026-12-13 after R39.5.5. Added by the maintainer's order of 2026-12-13. *Built in PR #624.*
+12. **A log window per node.** A node that is asked on its own keeps the range it answers as its own window; the
+    limit of one node no longer shrinks the window of the coin's other nodes. A coin's `logs_block_range` can
+    then be set to what its widest node serves. CRD ch.17, status note of 2026-12-14 after R17.8.2. Added by the
+    maintainer's decision of 2026-12-14.
 
 ## Non-goals
 

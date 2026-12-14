@@ -1,5 +1,6 @@
 //! The log search of an EVM node that is asked on its own (CRD ch.17, status note of 2026-12-13 after R17.8.3a,
-//! T17.8.14 to T17.8.18) and its progress text (CRD ch.39, status note of 2026-12-13 after R39.5.5).
+//! T17.8.14 to T17.8.18) and its progress text (CRD ch.39, status note of 2026-12-13 after R39.5.5), with the row of
+//! T17.8.19 about that search (CRD ch.17, status note of 2026-12-14 after R17.8.2, item 5).
 //!
 //! The nodes are the scripted nodes of the swap-evidence tests. A test that needs a request to fail, to stay open
 //! or to be refused puts a hook before the script of the node. Nothing reaches a network and no test waits for a
@@ -53,6 +54,17 @@ fn scanned(fx: &Fixture, url: &str) -> Vec<(u64, u64)> {
     fx.coin
         .logs_window
         .node_scanned_intervals(&instance.scan_name(), &payment_key(fx))
+}
+
+/// The window of the node `url` when it is asked on its own.
+fn node_window(fx: &Fixture, url: &str) -> u64 {
+    let instance = fx
+        .coin
+        .web3_instances
+        .iter()
+        .find(|instance| instance.url == url)
+        .expect("a node of the fixture");
+    fx.coin.node_logs_window(&instance.scan_name())
 }
 
 fn progress(fx: &Fixture) -> Option<String> { fx.coin.agreed_spend_scan_progress(&fx.id) }
@@ -449,7 +461,8 @@ fn t17_8_18_a_read_for_the_other_event_starts_the_record_anew() {
 }
 
 /// A window of the top end that the node refuses for its size is asked again in two halves: every block of the
-/// window is asked once more, and the windows that follow have the size that was answered.
+/// window is asked once more, and the windows that follow have the size that was answered, which is the window of
+/// the node and not `W` of the coin.
 #[test]
 fn a_window_from_the_top_that_has_to_shrink_is_asked_in_parts() {
     let fx = fixture_at(&[A, B], trusting(TRUSTED_A, &[A, B]), TIP);
@@ -464,7 +477,8 @@ fn a_window_from_the_top_that_has_to_shrink_is_asked_in_parts() {
         (80, 579),
         (8_580, 9_079)
     ]);
-    assert_eq!(fx.coin.logs_window(), 500);
+    assert_eq!(fx.coin.logs_window(), 1_000);
+    assert_eq!(node_window(&fx, A), 500);
     // Without the refused request, the windows before the one with the event leave no gap at either end and no
     // block is in two of them.
     let (last, answered) = ranges[1..].split_last().expect("windows were asked");
@@ -491,7 +505,8 @@ fn a_window_from_the_bottom_that_has_to_shrink_is_asked_in_parts() {
         (580, 1_079),
         (8_580, 9_079)
     ]);
-    assert_eq!(fx.coin.logs_window(), 500);
+    assert_eq!(fx.coin.logs_window(), 1_000);
+    assert_eq!(node_window(&fx, A), 500);
     let answered: Vec<(u64, u64)> = ranges.iter().copied().filter(|range| *range != (80, 1_079)).collect();
     let (last, answered) = answered.split_last().expect("windows were asked");
     assert_eq!(*last, (5_080, 5_579));
@@ -500,6 +515,48 @@ fn a_window_from_the_bottom_that_has_to_shrink_is_asked_in_parts() {
     assert_eq!(top.len() + bottom.len(), answered.len());
     assert_covers_once(&top, 5_580, TIP);
     assert_covers_once(&bottom, START, 4_579);
+}
+
+/// T17.8.19, the search of a node's record: two nodes are asked on their own, and node A refuses a range above 500
+/// blocks. The search of node A cuts its windows by the window of node A, at both ends in turn, and records them in
+/// that size; the search of node B cuts by `W`, which is unchanged.
+#[test]
+fn t17_8_19_the_search_of_a_nodes_record_cuts_its_windows_by_the_window_of_that_node() {
+    let fx = fixture_at(&[A, B], listed(&[A, B]), TIP);
+    let refund = fx.refunded_on(&[A, B], 5_500);
+    fx.refuse_wide_logs(A, u64::MAX);
+    assert_eq!(fx.search(), Ok(refunded(&refund)));
+    assert_eq!(fx.coin.logs_window(), 1_000);
+    assert_eq!(node_window(&fx, A), 500);
+    assert_eq!(node_window(&fx, B), 1_000);
+    assert_eq!(fx.log_ranges(B), WINDOWS_TO_THE_MIDDLE);
+
+    // Node A: the first window, of `W` blocks, is refused and asked again in two halves. Every window after it has
+    // 500 blocks, taken from the bottom and from the top in turn, down to the one that holds the event.
+    let ranges = fx.log_ranges(A);
+    assert_eq!(ranges[..7], [
+        (9_080, 10_079),
+        (9_080, 9_579),
+        (9_580, 10_079),
+        (80, 579),
+        (8_580, 9_079),
+        (580, 1_079),
+        (8_080, 8_579)
+    ]);
+    assert!(
+        ranges[1..].iter().all(|(from, to)| to - from + 1 == 500),
+        "a window of node A after the refused one has another size than the window of the node"
+    );
+    assert_eq!(ranges.last(), Some(&(5_080, 5_579)));
+    assert_eq!(scanned(&fx, A), [(80, 4_079), (5_580, 10_067)]);
+    assert_eq!(scanned(&fx, B), [(80, 4_079), (6_080, 10_067)]);
+
+    // The next read of each node cuts what its record does not hold by the same windows, and node A is not refused.
+    fx.forget_requests();
+    assert_eq!(fx.search(), Ok(refunded(&refund)));
+    assert_eq!(fx.log_ranges(A), [(10_068, 10_079), (4_080, 4_579), (5_080, 5_579)]);
+    assert_eq!(fx.log_ranges(B), [(10_068, 10_079), (4_080, 5_079), (5_080, 6_079)]);
+    assert_eq!(fx.coin.logs_window(), 1_000);
 }
 
 /// The newest 12 blocks below the tip a node showed are never recorded, so an event that a replaced block of them
