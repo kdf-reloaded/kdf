@@ -853,6 +853,24 @@ mod readiness {
         servers.iter().map(|server| server.requests("server.ping")).collect()
     }
 
+    /// Waits until the client has seen its connection to `server` end, after the stub closed it (the client learns it
+    /// from its own reader, some time after the stub's side is closed). Fails the test when that does not happen
+    /// within 10 s.
+    async fn until_disconnected(client: &ElectrumClient, server: &StubServer) {
+        let addr = server.addr();
+        for _ in 0..1000 {
+            let connected = client
+                .pool_snapshot()
+                .iter()
+                .any(|snapshot| snapshot.addr == addr && snapshot.connected);
+            if !connected {
+                return;
+            }
+            common::executor::Timer::sleep(0.01).await;
+        }
+        panic!("the client still holds a connection to {addr} that the stub closed");
+    }
+
     /// Two of three hosts answering: ready, and nothing extra is sent; one of three: not ready.
     #[test]
     fn two_of_three_hosts_answering_is_ready_one_is_not() {
@@ -921,6 +939,9 @@ mod readiness {
             let coin = utxo_coin(&[&servers[0], &servers[1]], None);
             let client = client_of(&coin);
             servers[1].set_behavior(StubBehavior::Down).await;
+            // The probe must open a connection of its own to the silent host: over the connection the stub has just
+            // closed, which the client may not have seen end yet, it would fail at once.
+            until_disconnected(&client, &servers[1]).await;
             client.forget_readiness_answers();
             servers[1].set_behavior(StubBehavior::Silent).await;
             let started = std::time::Instant::now();
