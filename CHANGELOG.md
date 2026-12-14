@@ -41,6 +41,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - *What to do:* start the version that last used the directory.
   - Detail: PR #609; CRD ch.44 §44.9B (R44.9B.7).
 
+- **Name lookups go to your computer's resolver by default. To keep Google Public DNS, set
+  `"dns_resolver": "google"`.** A node whose `MM2.json` has no `dns_resolver` key now looks every name up through
+  the computer's own resolver, as other programs do. From 0.4.0 to 0.5.3 it asked Google Public DNS. Most nodes need
+  no step. Set `"dns_resolver": "google"` before you upgrade in two cases: the computer's resolver cannot resolve
+  public names, or you do not want the resolver of your network or VPN to learn which seeds, coin servers and
+  services the node uses. A node that sets the key is not affected. Detail: the entry under Changed, Start-up and
+  configuration.
+
 ### Changed
 
 #### Swaps
@@ -78,6 +86,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   check at the start saves the shorter text from now on; older records keep theirs. A coin that is not active is
   shown at the decimals of the coins configuration, a coin in neither at 24 places. No switch. CRD ch.51 (status
   note of 2026-12-12 under §51.6I) and ch.43 (status note under R43.1C.5).
+
+#### Start-up and configuration
+
+- **The default of `dns_resolver` is now `"system"`: a node that does not set the key uses the computer's own
+  resolver.** The default was Google Public DNS, asked directly. On a network that lets DNS queries through only to
+  its own resolver, as some VPN services do, such a node resolved no name: it reached no seed given by name and no
+  coin server. A wallet that writes `MM2.json` itself gave its user no way to set the key. Now an absent key and
+  `null` mean `"system"`. `"google"` and a list of DNS servers work as before. For a node without the key:
+  - names are looked up as for any other program on the computer, with that resolver's own cache;
+  - the node's own cache, and its use of the last answer for up to 24 hours when no DNS server answers, apply only
+    with `"google"` or your own servers;
+  - the resolver the computer uses (your router's, your provider's or your VPN's) learns the names, and Google
+    Public DNS does not.
+
+  The line the node logs at start says which resolver is used. Detail: PR #617; CRD ch.45 R45.6B.2 (status note of
+  2026-12-13); [Network configuration](docs/NETWORK_CONFIG.md#dns-resolver).
+
+#### EVM coins and ERC20 tokens
+
+- **A transaction that one node accepted is looked for on the other nodes and sent to them again.** A send of an
+  EVM coin ends when the first node accepts the transaction, so the transaction could rest with that one node. The
+  coin now asks all its nodes for the transaction 15, 45 and 105 seconds after the acceptance. While nodes of fewer
+  than two hosts return it and it is in no block, the same signed bytes go to every node again; one INFO line says
+  so, and one WARN line when that is still the case after the third time. This applies to every swap send, the
+  taker fee and a token approval, on a coin whose node list names at least two hosts; TRON coins are not covered.
+  The send itself, its result and the swap step do not change, and nothing new is signed. Detail: PR #616; CRD
+  ch.35, status note of 2026-12-12 after R35.1.12.
 
 ### Fixed
 
@@ -177,11 +212,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **A taker's fee is signed once per swap.** The taker's fee step built, signed and broadcast the fee in one
   call and saved its event afterwards, and a fee step that ran again signed a new fee. Now the signed fee is
   saved in the swap's own record before it is broadcast, and a fee step that runs again broadcasts the saved
-  transaction and signs nothing. This holds for standard UTXO
-  coins, BCH, QTUM and shielded coins in Light mode (ARRR); the other coin families send their fee as before.
-  The swap's events and the RPC answers are unchanged, and the new field of the record is in no RPC answer. A
-  saved fee that the network no longer takes ends the swap at the fee step. Detail: PR number to be set; CRD
-  ch.51 R27a.
+  transaction and signs nothing. This holds for standard UTXO coins, BCH, QTUM and shielded coins in Light mode
+  (ARRR); the other coin families send their fee as before. The swap's events and the RPC answers are unchanged,
+  and the new field of the record is in no RPC answer. A saved fee that the network no longer takes ends the
+  swap at the fee step. Detail: PR #622; CRD ch.51 R27a.
 
 #### Shielded coins
 
@@ -200,7 +234,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   replaced: for a changed sync start, after a chain divergence, or for a stale empty checkpoint. After such a
   rebuild the record could not answer for a payment that was broadcast and not mined yet. The sent transaction is
   now also kept in the coin's address-record file, which no rebuild replaces, until its expiry height has passed.
-  Detail: PR #621; CRD ch.39 R39.11.26a.
+  It is read even when the wallet database itself cannot be read. Detail: PR #621; CRD ch.39 R39.11.26a.
 
 ### Tests
 
@@ -210,6 +244,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   the node on the port is the one it started, takes a new port when it is not, and bounds every call. In 20
   parallel runs next to tests that open many ports, the geth-based tests hung or failed in 9 runs before and in
   none after. The harness has its own tests now; the `evm-geth-tests` job runs them. Test support code only.
+- **Five QRC20 swap-evidence tests and one shielded-coin test no longer fail on a heavily loaded host.** The QRC20
+  tests set a test server's error answer after the token was activated; when the first probe came before it, the
+  server answered it, and the test waited for a failure that could not come any more. The error answer is now in
+  place before the activation. The shielded-coin note-lock test gave a waiting send 300 seconds to build its
+  proof, which a heavily loaded host exceeds; that limit only bounds the wait and is now one hour. What the tests
+  check is the same. No production code changes.
 - **Unit tests that no CI job ran now run in CI.** Most test jobs select their tests by name, so a test whose name
   matched no job's filter ran nowhere: 744 of the 1,724 library tests of `mm2_main`, 115 of the 122 tests of the
   peer-to-peer crate, and the tests of 38 smaller crates. Three new jobs are catch-alls, so a new test runs in CI
@@ -227,12 +267,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   timed attempts, and one Electrum test counted on all three test servers measuring as equally fast. They now
   hold the attempt until the test lets it go, wait for the state they look at, or fix the order by construction;
   what they check is the same. No production code changes.
+- **Two maker-refund tests no longer depend on timing.** They expected a repeat inside the last second before the
+  refund deadline on the wall clock, which a busy host could miss. The refund step's two deadline checks that read
+  the wall clock now read the clock the step is given, which is the wall clock in production, so behavior does not
+  change; the tests drive a test clock and check exact counts.
+- **Electrum pool tests no longer assume how fast the host is.** Tests of the Electrum connection pool failed now
+  and then on a loaded host: a fixed pause stood for "the other task has finished", an elapsed time had to fall
+  between two bounds 100 ms apart, or a reply delay stood for the order in which servers answer. Twenty tests now
+  hold a test server's connection or answer until the test lets it go, wait for the state they look at, or check
+  that the thing that must not be waited for is still pending; what they check is the same. A test server that is
+  switched off now keeps its port without a moment in which another test could be given it. With two copies of the
+  module side by side on two cores, 51 of 220 runs failed before and 0 of 60 after. Five tests of the dial gap
+  still measure wall-clock time and can fail on a host loaded that heavily. No production code changes.
 
 ### Plans touched
 
 - [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-8 built, in PR #596.
 - [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-4 built, in PR #600.
 - [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-3a built, in PR #602.
+- [`p2p-dialing-and-discovery`](docs/plans/p2p-dialing-and-discovery.md) — item P5: the default resolver is
+  the system resolver, in PR #617.
+- [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — new, planning (0.6.0): the EVM
+  transaction after a send, the recovery record for the other coin families and one rule for the EVM nonce reads,
+  built in parts; part 1 built, in PR #616.
 
 ## [0.5.3-beta.1] — 2026-12-12
 

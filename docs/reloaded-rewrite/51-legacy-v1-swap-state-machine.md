@@ -533,15 +533,16 @@ backend refused for its fee (item 4).
    a record written by an earlier build loads unchanged. The field is in no
    RPC answer, no report and no statistics copy, and an error text of the
    stage that would quote the bytes carries a placeholder in their place.
-   So before `TakerFeeSent` the bytes are nowhere outside the record; that
-   event carries the fee transaction, as it always has. The field may stay
-   in the record after `TakerFeeSent`. A save is refused when the record
-   already holds other bytes, unless this run of the stage handed those
-   bytes to its save before (the exception of item 4); nothing is then
-   broadcast, the record keeps the bytes it held, and the stage emits
-   `TakerFeeSendFailed`. A save of the bytes the record already holds
-   succeeds and writes nothing. The save reads the record once and then
-   writes it; it does not serialize two writers of one record.
+   So before `TakerFeeSent` the bytes are in no answer, report or copy that
+   the node makes; that event carries the fee transaction, as it always
+   has. The field may stay in the record after `TakerFeeSent`. A save is
+   refused when the record already holds other bytes, unless this run of
+   the stage handed those bytes to its save before (the exception of item
+   4); nothing is then broadcast, the record keeps the bytes it held, and
+   the stage emits `TakerFeeSendFailed`. A save of the bytes the record
+   already holds succeeds and writes nothing. The save reads the record
+   once and then writes it; it does not serialize two writers of one
+   record.
 3. *Broadcast of saved bytes.* The coin first asks its backend for the
    transaction by its id. A transaction the backend shows, waiting or
    mined, counts as sent, and nothing is broadcast. Otherwise the bytes are
@@ -6862,7 +6863,7 @@ reference rows alike.
   their coins). Reloaded-original; it edits no sentence of the chapter and
   takes no reference input. No forbidden-class input; it needs no Dirty Gate
   pass.
-- *Clean-side addition of 2026-12-13 (PR number to be set):* R27a with T63.
+- *Clean-side addition of 2026-12-13 (PR #622):* R27a with T63.
   Reloaded-original; it records the maintainer's decision of 2026-12-13 and
   this repository's code, edits no sentence of the chapter and takes no
   reference input. No forbidden-class input; it needs no Dirty Gate pass.

@@ -7645,7 +7645,7 @@ R38.8.6 **Tests (two-direction, observable).**
   per second, runs of the released binary against loopback servers and
   against the reported server, and this repository's code; no reference
   input and no forbidden-class input; no sentence of the chapter is changed.
-- *Clean-side addition of 2026-12-13 (PR number to be set):* the status note of
+- *Clean-side addition of 2026-12-13 (PR #622):* the status note of
   that date before T38.6.6o.1 (the retry on the taker fee is saved before its
   broadcast). Reloaded-original; this repository's code and ch.51 R27a; no
   reference input and no forbidden-class input; no sentence of the chapter is

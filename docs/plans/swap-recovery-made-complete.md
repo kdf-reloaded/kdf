@@ -1,0 +1,61 @@
+# Plan: recovery made complete (0.6.0)
+
+**Status:** planning (0.6.0; ordered 2026-12-12; built in parts, one PR each) — **Last reviewed:** 2026-12-12
+
+> **Context.** 0.5.2 gave legacy swaps a recovery record, a recovery preview and the `my_swap_recovery_status`
+> RPC for the UTXO coins of the common swap path and for shielded coins (CRD ch.51 §51.6J). 0.5.3 made a
+> legacy swap follow its EVM payment after a broadcast that no node accepted (CRD ch.35, status note of
+> 2026-12-11 after R35.1.12; ch.51, status note of 2026-12-11 after R29). This plan carries both to the other
+> sends and the other coin families, and puts the nonce reads of an EVM coin under one rule. Every part is a
+> KDF Reloaded addition from the maintainer's order of 2026-12-12 and takes no reference input. Each part
+> states in its CRD text what a peer or a client can see of it.
+
+## Parts
+
+The parts are built in this order, each as its own PR into `dev` with its CRD text, tests and changelog entry.
+
+### EVM: the coin's own transaction after a send
+
+1. **The look after an accepted send.** After a broadcast that a node accepted, the coin asks its nodes for
+   the transaction at 15, 45 and 105 seconds and sends the same signed bytes again while nodes of fewer than
+   two hosts return it. The send itself and the swap step go on unchanged. CRD ch.35, status note of
+   2026-12-12 after R35.1.12. *Built in PR #616.*
+2. **The fee, the claims and the refunds of a legacy swap after a failed send.** The five sends that are not
+   the swap's payment follow a kept transaction as the payment stages do: the same bytes are sent again within
+   a bound, a transaction a node holds counts as sent, and the taker's claim that failed in a running swap is
+   sent again as after a restart, on every coin family.
+3. **The EVM steps of swap protocol v2 after a failed send.** After the shape of the v2 events and abort
+   reasons is set (plan [`swap-v2-state-and-abort-reason-naming`](swap-v2-state-and-abort-reason-naming.md)).
+
+### Recovery status, stage 2
+
+4. **The transaction of a failed send in the swap events.** The six send-failure events of a legacy swap carry
+   the id and the bytes of the transaction whose send failed. The stored record keeps both; every redacted
+   copy (status answers, event stream, published report) keeps the id only; `my_swap_recovery_status` lists
+   them in full. The v2 counterpart follows part 3.
+5. **EVM and ERC20 in the recovery record.** The recovery entry before the broadcast, its outcome and the
+   repeated recovery with the recorded transaction, as §51.6J has them for UTXO coins.
+6. **QRC20 and SLP.**
+7. **Tendermint and Sia**, each with its own statement of what a refused broadcast is.
+8. **The recovery preview for swap protocol v2.**
+9. **Solana and Lightning**, covered in full.
+
+### EVM nonce handling
+
+10. **One rule for every nonce read.** `withdraw` and the other signing sites use the guarded read and the
+    record of accepted nonces that the swap send uses (CRD ch.35 R35.1.12A). The nonce of a send comes from
+    the agreement of the nodes; a node whose answer stands alone is logged and left out of that read. The lock
+    of a send is held per chain and address. The wait for the pending nonce after an accepted send gets a
+    bound and a pause after a failed read (CRD ch.35 D35.9). Built after part 5.
+
+## Non-goals
+
+- No automatic retry of a failed recovery: that is the decision of plan
+  [`swap-recovery-retry-switch`](swap-recovery-retry-switch.md).
+- No change to what a peer validates in a swap.
+
+## Related
+
+- [`swap-transaction-path-hardening`](swap-transaction-path-hardening.md), areas 2 and 3.
+- [`swap-v2-state-and-abort-reason-naming`](swap-v2-state-and-abort-reason-naming.md).
+- CRD ch.51 §51.6J and §51.6L; CRD ch.35 R35.1.12, R35.1.12A and D35.9.

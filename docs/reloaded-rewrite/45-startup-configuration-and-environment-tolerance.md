@@ -581,6 +581,69 @@ tolerance rule of §45.5: a resolver the operator did not choose would send ever
 name to servers the operator meant to avoid, so a mistyped value is refused,
 never replaced by the default.
 
+> **Status note (2026-12-13, Reloaded-original; maintainer decision of
+> 2026-12-13).** The default of `dns_resolver` is the system resolver. This
+> note amends R45.6B.2 and the statements listed in item (e). Their texts stay
+> as written and are read with this note.
+>
+> (a) *The key.* An absent key and `null` select the system resolver.
+> `"google"` selects Google Public DNS as before and is no longer the default.
+> `"system"` and the array of fixed servers are unchanged. Every other value
+> refuses the launch as before; the error lists `"system"` as the default
+> among the accepted forms.
+>
+> (b) *A node that does not set the key.* Every name is looked up by the
+> operating system's name-lookup service, with the resolver, the hosts file,
+> the search domains, the cache and the waiting times the operating system is
+> set up with. The queries of R45.6B.3, the node's cache (R45.6B.4) and its
+> last known answers of up to 24 hours (R45.6B.5) do not apply. A name the
+> system resolver cannot resolve fails the connection that needed it
+> (R45.6B.6), and the node serves no earlier answer in its place. The names
+> are learned by the resolver the operating system uses, which is usually the
+> resolver of the local network or of a VPN, and not by Google Public DNS.
+> A name that is an IP address needs no lookup, as before.
+>
+> (c) *Startup line (R45.6B.7).* The texts of the lines are unchanged. A node
+> that does not set the key logs the line of the system resolver. The line
+> that names Google Public DNS and points to `"system"` is logged for
+> `"google"`.
+>
+> (d) *Failure line and metrics (R45.6B.6, R45.6B.10).* Unchanged. In the
+> system mode `dns.stale_served.count` and `dns.last_known.entries` stay 0.
+>
+> (e) *Statements read with this note.*
+> - *The "Why" paragraph above:* the default now is the resolver of the
+>   computer, which depends on the local network. The operator still has one
+>   setting for all names.
+> - *R45.6B.12, third item:* Google Public DNS learns every name the node
+>   looks up in the Google mode, which is no longer the default.
+> - *R45.6B.13:* a node that does not set the key and is upgraded from a
+>   release whose default was Google Public DNS uses the system resolver from
+>   then on. Where the system resolver cannot resolve public names, such a
+>   node resolves no name until `dns_resolver` is set to `"google"` or to a
+>   reachable server. An operator who does not want the resolver of the local
+>   network to learn the names sets `"google"` or fixed servers.
+> - *T45.16:* absent and `null` → the system resolver; `"google"` → Google
+>   Public DNS. The other rows are unchanged.
+> - *T45.22, case 1:* it is the case of `"google"`. A node that does not set
+>   the key behaves as in case 2.
+> - *§45.11, the divergence note on name resolution:* with `dns_resolver`
+>   absent, every name goes through the operating system's resolver, so coin
+>   servers and services match the reference and seeds diverge. With
+>   `"google"`, seeds match the reference and coin servers and services
+>   diverge. No value reproduces the reference's mix, as before.
+>
+> *Why.* On a network that lets DNS queries through only to its own resolver,
+> a node in the Google mode resolves no name (R45.6B.13): it reaches no seed
+> that is given by name and no coin server. Some VPN services are such
+> networks. Field reports of December 2026 came from users of a desktop wallet
+> on a VPN; they were not reproduced here. A wallet application that writes
+> the node's configuration itself leaves its user no way to set the key, so
+> the default has to work on such a network. The system resolver is the one
+> the other programs of the computer use: the node resolves names wherever
+> they do. The price is stated in item (b): no cache and no last known
+> answers of the node's own, and the local resolver learns the names.
+
 R45.6B.3 **Queries in the Google and fixed modes.** The node asks the servers
 of its mode directly, over UDP, and repeats a query over TCP when the answer is
 truncated. Each query waits up to 5 s for an answer, and a lookup as a whole
@@ -1238,6 +1301,13 @@ crate is deferred until it drops that dependency.
   Gate. The statement that the reference resolves other names through the
   operating system restates this repository's own source as inherited at the
   anchor; later reference releases were not examined for it.
+- *Clean-side addition of 2026-12-13 (PR #617):* the status note after
+  R45.6B.2, on the default of `dns_resolver`. Reloaded-original; it records
+  the maintainer's decision of 2026-12-13; its inputs are field reports of a
+  node that resolved no name on a VPN and this repository's code and
+  documents. Its statements about the reference restate the divergence note
+  of §45.11 with the two values exchanged; no reference input and no
+  forbidden-class input; no sentence of the chapter is changed.
 - *Section 45.6C (clock check against time servers):* Reloaded-original,
   written on 2026-11-14 from the maintainer's order of that day, this
   repository's own source (chapter 28 RP2 and the version-2 swap started-at

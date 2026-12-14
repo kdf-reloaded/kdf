@@ -5497,6 +5497,11 @@ mod scripted_node_ports {
             );
         }
     }
+
+    /// CRD ch.35 R35.1.12, status note of 2026-12-12: the look after an accepted send. Its nodes are stub senders,
+    /// not scripted sockets; the module is a child of this one so that the test workflow's cell for this path runs
+    /// it.
+    mod look_after_send;
 }
 
 /// ch.57 T10 (R57.7A.1, R57.7A.3): an EVM coin's minimum trading volume is exactly one smallest unit,
