@@ -5,9 +5,12 @@
 //!
 //! Every `eth_getLogs` that an EVM swap path issues covers at most `W` blocks, the inclusive range
 //! `[from, from + W - 1]`. `W` starts at the coin's `logs_block_range` and shrinks, for the rest of the coin's
-//! session, to a smaller size that was answered after a node refused a range. A node that is asked on its own
-//! keeps the size of its next request after a refusal across its reads, so a read that is dropped before a smaller
-//! request is answered does not start the descent again. A node that refuses a single block
+//! session, to a smaller size that was answered on the failover path after the nodes refused a range. A node that
+//! is asked on its own has a window of its own (CRD ch.17, status note of 2026-12-14 after R17.8.2): a smaller size
+//! that such a node answered after its refusal becomes the window of that node and leaves `W` as it is, so one node
+//! with a low limit does not make the other nodes of the coin search in small windows. Such a node also keeps the
+//! size of its next request after a refusal across its reads, so a read that is dropped before a smaller request is
+//! answered does not start the descent again. A node that refuses a single block
 //! when it is asked on its own is not asked for logs on its own for [`SINGLE_BLOCK_SKIP_S`] at a time. The wait
 //! for one of the node's own V1 payments to be spent searches forward from a cursor and leaves at its deadline
 //! whatever the nodes answer. The search for the spend or the refund of a V1 payment scans from the tip downwards
@@ -17,7 +20,8 @@
 //!
 //! # Public exports
 //!
-//! - [`LogsWindow`]: the per-coin window state; a token shares its platform's.
+//! - [`LogsWindow`]: the per-coin window state, with the window of each node that is asked on its own; a token
+//!   shares its platform's.
 //! - [`PaymentScans`]: the blocks already scanned for each payment, per coin session (R17.8.3a); it lives in the
 //!   [`LogsWindow`] state, so a token shares it with its platform.
 //! - [`NodeScans`]: the record of each node asked on its own, per payment: the blocks that node answered without
@@ -28,6 +32,7 @@
 //! - `EthCoinImpl::logs_window`, `EthCoinImpl::log_window_end`, `EthCoinImpl::logs_querier`: the current `W`,
 //!   the end of the window that starts at a block, and the owned handle that runs the bounded query
 //!   (`EthCoinImpl::logs_querier_on` over the provider of one node).
+//! - `EthCoinImpl::node_logs_window`: the window of one node that is asked on its own.
 //! - [`SINGLE_BLOCK_REFUSED`], [`SINGLE_BLOCK_SKIP_S`]: the failure text of a read whose node refuses a single
 //!   block, and how long the direct log reads of such a node are skipped.
 //! - `EthCoin::wait_for_payment_spend`: the V1 spend wait (R17.8.3).
@@ -37,20 +42,29 @@
 //! - `W` is never above `logs_block_range` and never below 1.
 //! - Windows of one range neither overlap nor skip a block.
 //! - `W` shrinks only to a size that was answered: after a refusal of the range's size the query tries a smaller
-//!   range, and the size becomes `W` when that request is answered. A refusal alone never changes `W`. A refusal
-//!   of a single block is returned as a failure, and so is every other failure (a bare -32602 without a range or
-//!   limit phrase can come from a malformed request of our own).
+//!   range, and on the failover path the size becomes `W` when that request is answered. A refusal alone never
+//!   changes `W`. A refusal of a single block is returned as a failure, and so is every other failure (a bare
+//!   -32602 without a range or limit phrase can come from a malformed request of our own).
+//! - Only the failover path reduces `W`, and the INFO and WARN lines about `W` are written for a change of `W`
+//!   only (CRD ch.17, status note of 2026-12-14 after R17.8.2, items 4 and 6). A read that asks one node on its
+//!   own (`EthCoinImpl::logs_querier_on`) never changes `W`.
+//! - The window of a node that is asked on its own (the same status note, items 1 to 3) is the smallest block count
+//!   that node answered after a refusal of a larger range. It is kept per node for the coin session, under the name
+//!   the transport gives the node, so a token shares it with its platform. It never grows, it is never below 1,
+//!   and it is read as at most `W`: a `W` that the failover path reduced bounds every node's window from then on.
+//!   A node without a window of its own asks at most `W`. The first reduction of a node's window in the session is
+//!   logged at WARN and every later one at INFO, in the transport's form of ticker, host and list position.
 //! - The nodes that refused a single block are remembered only for the reads that ask one node on its own
 //!   (`EthCoinImpl::logs_querier_on`). Such a node gets no log request of a direct read for
 //!   [`SINGLE_BLOCK_SKIP_S`] after its refusal. The first direct read after that asks it for one block, and one
 //!   read at a time does so. The failover path keeps no such memory.
 //! - The next size of a node is kept only for the reads that ask one node on its own. It is written when the node
 //!   refuses a range of more than one block, before the next request is sent, and it never changes `W`. A direct
-//!   read of the node asks at most that size while it is below `W`. It ends when a request that covered at least
-//!   that many blocks is answered (the size then becomes `W` when it is below `W`), when it is no longer below
-//!   `W`, or when the node refuses a single block; it has no time limit. An answered request that covered fewer
-//!   blocks, because the rest of the range was shorter, changes neither the next size nor `W`. The descent of the
-//!   failover path lives in one query.
+//!   read of the node asks at most that size while it is below the window of the node. It ends when a request that
+//!   covered at least that many blocks is answered (the size then becomes the window of the node when it is below
+//!   that window), when it is no longer below the window of the node, or when the node refuses a single block; it
+//!   has no time limit. An answered request that covered fewer blocks, because the rest of the range was shorter,
+//!   changes neither the next size nor the window of the node. The descent of the failover path lives in one query.
 //! - The cursors of the spend wait and of the V2 search go back to their start at most once per minute, after a
 //!   poll that reached the tip without a result.
 //! - The spend wait checks its deadline on every iteration, after a failed query as after a successful one.
@@ -122,14 +136,15 @@ pub(crate) const SCANNED_INTERVALS_CAP: usize = 16;
 /// What identifies a V1 payment in [`PaymentScans`]: the swap contract and the payment's swap id.
 pub(crate) type PaymentKey = (Address, Vec<u8>);
 
-/// The state of the window `W` of one coin. Clones share it, so a token and its platform share one `W` (they
-/// ask the same nodes).
+/// The state of the window `W` of one coin. Clones share it, so a token and its platform share one `W` and the
+/// window of each node that is asked on its own (they ask the same nodes).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LogsWindow(Arc<LogsWindowState>);
 
 #[derive(Debug, Default)]
 struct LogsWindowState {
-    /// The reduced `W`; 0 while `W` has not been reduced, in which case it is the coin's `logs_block_range`.
+    /// The reduced `W`; 0 while `W` has not been reduced, in which case it is the coin's `logs_block_range`. Only
+    /// the failover path reduces it.
     reduced_to: AtomicU64,
     /// Whether the first reduction has been logged at WARN.
     warned: AtomicBool,
@@ -152,6 +167,12 @@ struct LogsWindowState {
     /// gave. It is written when a refusal is seen, so it outlives a read that is dropped before a smaller request
     /// is answered. It has no time limit. The lock is never held across an await.
     next_sizes: Mutex<HashMap<String, SmallerTry>>,
+    /// The window of each node that is asked on its own, under the name `refusing` knows it by (CRD ch.17, status
+    /// note of 2026-12-14 after R17.8.2, items 1 and 2): the smallest block count the node answered after a refusal
+    /// of a larger range. A node is here from the first reduction of its window on, for the rest of the session; a
+    /// node that is not here asks at most `W`. A value never grows and is never below 1; it is read as at most `W`.
+    /// The lock is never held across an await.
+    node_windows: Mutex<HashMap<String, u64>>,
     /// Seconds added to the clock that the skip of a refusing node reads. Only a test sets it.
     skip_clock_ahead_s: AtomicU64,
 }
@@ -771,8 +792,43 @@ impl LogsWindow {
         f(&mut sizes)
     }
 
+    fn with_node_windows<R>(&self, f: impl FnOnce(&mut HashMap<String, u64>) -> R) -> R {
+        let mut windows = self
+            .0
+            .node_windows
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        f(&mut windows)
+    }
+
+    /// The window of `node`, a node that is asked on its own, while the window of the coin is `w` (CRD ch.17, status
+    /// note of 2026-12-14 after R17.8.2, items 1, 2 and 4): the window the node has, read as at most `w`, or `w`
+    /// when the node has none.
+    pub(crate) fn node_window(&self, node: &str, w: u64) -> u64 {
+        self.with_node_windows(|windows| windows.get(node).map_or(w, |own| (*own).min(w)))
+    }
+
+    /// `node` answered a request of `accepted` blocks after its refusal of a larger range, while the window of the
+    /// coin is `w`. `accepted` becomes the window of the node when it is below the window the node has, or below `w`
+    /// when the node has none (the same status note, items 1 to 3); so the window of a node only becomes smaller,
+    /// and it is never below 1. The answer is `None` when the window stays as it is, else the window that was in
+    /// force for the node and whether this is the first reduction of the node's window in the session.
+    fn lower_node_window(&self, node: &str, accepted: u64, w: u64) -> Option<(u64, bool)> {
+        let accepted = accepted.max(1);
+        self.with_node_windows(|windows| {
+            let own = windows.get(node).copied();
+            let in_force = own.map_or(w, |own| own.min(w));
+            if accepted >= in_force {
+                return None;
+            }
+            windows.insert(node.to_owned(), accepted);
+            Some((in_force, own.is_none()))
+        })
+    }
+
     /// The block count the next request of a direct read of `node` asks at most, when the node has a next size
-    /// below `window`, the current `W`. A next size at or above `window` is removed: the read asks `W`.
+    /// below `window`, the window of the node (CRD ch.17, status note of 2026-12-14 after R17.8.2, item 3). A next
+    /// size at or above `window` is removed: the read asks the window of the node.
     fn next_size(&self, node: &str, window: u64) -> Option<u64> {
         self.with_next_sizes(|sizes| match sizes.get(node) {
             Some(next) if next.blocks < window => Some(next.blocks),
@@ -871,9 +927,14 @@ fn parse_count(word: &str) -> Option<u64> {
 }
 
 impl EthCoinImpl {
-    /// The current window `W`: the coin's `logs_block_range` until a smaller range is answered after a refusal,
-    /// then the reduced value; never above `logs_block_range`, never below 1.
+    /// The current window `W`: the coin's `logs_block_range` until a smaller range is answered on the failover path
+    /// after a refusal, then the reduced value; never above `logs_block_range`, never below 1.
     pub(crate) fn logs_window(&self) -> u64 { effective_window(&self.logs_window, self.logs_block_range) }
+
+    /// The window of the node that the coin's window state knows as `node` when the node is asked on its own (CRD
+    /// ch.17, status note of 2026-12-14 after R17.8.2, items 1, 2 and 5): the smallest block count the node answered
+    /// after a refusal of a larger range, read as at most `W`; `W` for a node that has no window of its own.
+    pub(crate) fn node_logs_window(&self, node: &str) -> u64 { self.logs_window.node_window(node, self.logs_window()) }
 
     /// The last block of the window that starts at `from` and is cut off at `tip`: `from + W - 1`, or `tip` when
     /// that is lower.
@@ -892,8 +953,10 @@ impl EthCoinImpl {
     }
 
     /// Like [`Self::logs_querier`] over `provider`, the provider of one node addressed on its own: its queries
-    /// share the coin's window `W`, a node that refused a single block is skipped as the coin's window state
-    /// remembers it, and the node's next size after a refusal of a larger range is kept there.
+    /// ask at most the window of that node, which is at most the coin's window `W`, and never change `W` (CRD
+    /// ch.17, status note of 2026-12-14 after R17.8.2, items 1 and 4); a node that refused a single block is skipped
+    /// as the coin's window state remembers it, and the node's window and its next size after a refusal of a larger
+    /// range are kept there.
     pub(crate) fn logs_querier_on(&self, provider: KdfProvider) -> LogsQuerier {
         LogsQuerier::direct(
             provider,
@@ -942,6 +1005,29 @@ fn next_size_line(provider: &KdfProvider, covered: u64, next: u64, answer: &str)
     let after = format!(
         " refused eth_getLogs for {} blocks; its next request of a log read asks for {} blocks: {}",
         covered, next, answer
+    );
+    direct_node_line(provider, "", &after)
+}
+
+/// The WARN line of the first time in a session that the window of the node of `provider`, which is asked on its
+/// own, is reduced (CRD ch.17, status note of 2026-12-14 after R17.8.2, item 6):
+/// `[<ticker>] <host> (node <i> of <n>) refused an eth_getLogs block range; its window is now <window> blocks:
+/// <answer>`. `answer` is the refusal without the node's name. `None` when the provider has no node to name.
+fn first_node_window_line(provider: &KdfProvider, window: u64, answer: &str) -> Option<String> {
+    let after = format!(
+        " refused an eth_getLogs block range; its window is now {} blocks: {}",
+        window, answer
+    );
+    direct_node_line(provider, "", &after)
+}
+
+/// The INFO line of every later reduction of the window of the node of `provider` (the same item):
+/// `[<ticker>] <host> (node <i> of <n>) refused an eth_getLogs block range again; its window is now <window> blocks
+/// (was <was>): <answer>`.
+fn later_node_window_line(provider: &KdfProvider, window: u64, was: u64, answer: &str) -> Option<String> {
+    let after = format!(
+        " refused an eth_getLogs block range again; its window is now {} blocks (was {}): {}",
+        window, was, answer
     );
     direct_node_line(provider, "", &after)
 }
@@ -1024,27 +1110,31 @@ impl LogsQuerier {
     }
 
     /// The logs of `address` whose first topic is `topic`, from block `from` to block `to`, both inclusive
-    /// (R17.8.1). The range is searched as consecutive windows of at most `W` blocks.
+    /// (R17.8.1). The range is searched as consecutive windows of at most `W` blocks; a querier over one node's
+    /// provider asks at most the window of that node, which is at most `W` (CRD ch.17, status note of 2026-12-14
+    /// after R17.8.2, item 1).
     ///
     /// A window that a node refuses for its size is tried again at once with a smaller range: at most the block
-    /// count the refusal names when that is below the refused range, else at most half of the refused range. The
-    /// size that is answered becomes `W` when it is below `W` (R17.8.2). Any other failure is returned.
+    /// count the refusal names when that is below the refused range, else at most half of the refused range. On
+    /// the failover path the size that is answered becomes `W` when it is below `W` (R17.8.2). Any other failure
+    /// is returned.
     ///
-    /// A querier over one node's provider keeps that smaller size in the coin's window state, as the node's next
-    /// size, from the moment the refusal is seen, so the descent goes on in the next read when this one is dropped
-    /// before a smaller request is answered (the caller bounds the read as a whole):
+    /// A querier over one node's provider never changes `W` (the same status note, item 4). It keeps that smaller
+    /// size in the coin's window state, as the node's next size, from the moment the refusal is seen, so the
+    /// descent goes on in the next read when this one is dropped before a smaller request is answered (the caller
+    /// bounds the read as a whole), and the size that is answered becomes the window of the node (items 1 to 3):
     ///
-    /// - while the node has a next size below `W`, a request asks at most that size; a next size at or above `W`
-    ///   is removed, and the request asks `W`;
+    /// - while the node has a next size below its window, a request asks at most that size; a next size at or above
+    ///   the window of the node is removed, and the request asks that window;
     /// - a refusal of more than one block makes the smaller size the node's next size, unless the node has a next
     ///   size at or below it already: the next size only becomes smaller;
-    /// - an answered request that covered at least the next size makes its block count `W` when it is below `W`,
-    ///   and removes the next size; an answered request that covered fewer blocks, because the rest of the range
-    ///   was shorter, changes neither;
+    /// - an answered request that covered at least the next size makes its block count the window of the node when
+    ///   it is below the window the node has, or below `W` when the node has none, and removes the next size; an
+    ///   answered request that covered fewer blocks, because the rest of the range was shorter, changes neither;
     /// - a refusal of one block removes the next size.
     ///
-    /// The next size has no time limit. A querier over the failover provider keeps the smaller size for this call
-    /// only.
+    /// The next size has no time limit, and the window of a node holds for the coin session. A querier over the
+    /// failover provider keeps the smaller size for this call only.
     ///
     /// The transport's line of a node that answered with a JSON-RPC error (CRD ch.35 R35.1.15) is written at WARN
     /// for a request of a querier over one node's provider that is sent while the node has no next size: the first
@@ -1096,10 +1186,14 @@ impl LogsQuerier {
             let (size, follows_refusal) = match (&skip_try, &self.node, &smaller) {
                 // The try that follows a skip asks for the first block of the range only.
                 (Some(_), _, _) => (1, true),
-                // A direct read starts from the next size its node has, when that is below `W`.
-                (None, Some(node), _) => match self.window.next_size(node, window) {
-                    Some(next) => (next, true),
-                    None => (window, false),
+                // A direct read asks at most the window of its node, and starts from the next size the node has when
+                // that is below it.
+                (None, Some(node), _) => {
+                    let of_node = self.window.node_window(node, window);
+                    match self.window.next_size(node, of_node) {
+                        Some(next) => (next, true),
+                        None => (of_node, false),
+                    }
                 },
                 (None, None, Some(smaller)) => (smaller.blocks.min(window), false),
                 (None, None, None) => (window, false),
@@ -1125,9 +1219,10 @@ impl LogsQuerier {
                         self.serves_again(&answered.node);
                     } else if let Some(node) = &self.node {
                         // A request that covered fewer blocks than the node's next size, because the rest of the
-                        // range was shorter, accepts nothing and leaves the next size.
+                        // range was shorter, accepts nothing and leaves the next size. The size that is accepted
+                        // becomes the window of the node, not `W`.
                         if let Some(answer) = self.window.take_answered_next_size(node, covered) {
-                            self.accept(covered, &answer);
+                            self.accept_for_node(node, covered, &answer);
                         }
                     } else if let Some(smaller) = smaller.take() {
                         self.accept(covered, &smaller.answer);
@@ -1190,8 +1285,31 @@ impl LogsQuerier {
         Ok(logs)
     }
 
-    /// Makes `accepted`, the block count of a request that was answered after a refusal of a larger range, the
-    /// window `W` when it is below `W` (R17.8.2). `answer` is that refusal as the transport rendered it; it names
+    /// Makes `accepted`, the block count of a request that `node`, the node of this querier, answered after its
+    /// refusal of a larger range, the window of that node when it is below the window the node has, or below `W`
+    /// when the node has none (CRD ch.17, status note of 2026-12-14 after R17.8.2, items 1 to 3). `W` stays as it
+    /// is, and no line about `W` is written. The reduction is logged at WARN the first time in the session and at
+    /// INFO afterwards (item 6). `answer` is that refusal as the transport rendered it.
+    fn accept_for_node(&self, node: &str, accepted: u64, answer: &str) {
+        let w = effective_window(&self.window, self.cap);
+        let Some((was, first)) = self.window.lower_node_window(node, accepted, w) else {
+            return;
+        };
+        // The line names the node in front, so the refusal comes without the node's name.
+        let answer = without_node_suffix(answer);
+        if first {
+            if let Some(line) = first_node_window_line(&self.provider, accepted, answer) {
+                warn!("{}", line);
+            }
+        } else if let Some(line) = later_node_window_line(&self.provider, accepted, was, answer) {
+            info!("{}", line);
+        }
+    }
+
+    /// Makes `accepted`, the block count of a request that was answered on the failover path after a refusal of a
+    /// larger range, the window `W` when it is below `W` (R17.8.2). Only a querier over the failover provider calls
+    /// it (CRD ch.17, status note of 2026-12-14 after R17.8.2, item 4), so the INFO and WARN lines about `W` are
+    /// written for a change of `W` only (item 6). `answer` is that refusal as the transport rendered it; it names
     /// the node by host only.
     fn accept(&self, accepted: u64, answer: &str) {
         let cap = self.cap.max(1);
@@ -1718,6 +1836,8 @@ mod tests {
         /// and the coin's window state.
         struct Nodes {
             ticker: String,
+            /// The coin's `logs_block_range`.
+            cap: u64,
             window: LogsWindow,
             direct: Vec<KdfProvider>,
             failover: KdfProvider,
@@ -1744,7 +1864,7 @@ mod tests {
             })
         }
 
-        fn answer(world: &World, window: &LogsWindow, call: &Call) -> Reply {
+        fn answer(world: &World, window: &LogsWindow, cap: u64, call: &Call) -> Reply {
             assert_eq!(call.method, "eth_getLogs", "only logs are asked");
             let filter = &call.request["params"][0];
             let (from, to) = (block_of(&filter["fromBlock"]), block_of(&filter["toBlock"]));
@@ -1754,7 +1874,7 @@ mod tests {
                     host: call.host.clone(),
                     from,
                     to,
-                    window: effective_window(window, CAP),
+                    window: effective_window(window, cap),
                 });
                 asked.len() - 1
             };
@@ -1791,8 +1911,12 @@ mod tests {
             }
         }
 
-        /// A coin whose node list is `urls` under `ticker`. Every node answers every range at once.
-        fn nodes(ticker: &str, urls: &[&str]) -> Nodes {
+        /// A coin whose node list is `urls` under `ticker`, with the `logs_block_range` [`CAP`]. Every node answers
+        /// every range at once.
+        fn nodes(ticker: &str, urls: &[&str]) -> Nodes { nodes_with_range(ticker, urls, CAP) }
+
+        /// [`nodes`] for a coin whose `logs_block_range` is `cap`.
+        fn nodes_with_range(ticker: &str, urls: &[&str], cap: u64) -> Nodes {
             let world = Arc::new(World::default());
             let window = LogsWindow::default();
             for url in urls {
@@ -1809,7 +1933,7 @@ mod tests {
             let provider_over = |listed: Vec<crate::node_url::ListedNode>| {
                 let (world, window) = (world.clone(), window.clone());
                 let (transport, _) =
-                    stub_transport_of_nodes(listed, 10., vec![], move |call| answer(&world, &window, call));
+                    stub_transport_of_nodes(listed, 10., vec![], move |call| answer(&world, &window, cap, call));
                 provider_from_transport(transport)
             };
             let listed = listed_nodes(ticker, urls.iter().map(|url| (*url).to_owned()).collect());
@@ -1817,6 +1941,7 @@ mod tests {
             let failover = provider_over(listed);
             Nodes {
                 ticker: ticker.to_owned(),
+                cap,
                 window,
                 direct,
                 failover,
@@ -1838,7 +1963,12 @@ mod tests {
 
             /// A querier over node `index` (0-based) on its own, as `ticker` asks it.
             fn querier_of(&self, ticker: &str, index: usize) -> LogsQuerier {
-                LogsQuerier::direct(self.direct[index].clone(), self.window.clone(), CAP, ticker.to_owned())
+                LogsQuerier::direct(
+                    self.direct[index].clone(),
+                    self.window.clone(),
+                    self.cap,
+                    ticker.to_owned(),
+                )
             }
 
             fn querier_on(&self, index: usize) -> LogsQuerier { self.querier_of(&self.ticker, index) }
@@ -1850,8 +1980,12 @@ mod tests {
 
             /// A log read over the failover provider.
             fn read(&self, from: u64, to: u64) -> Result<Vec<Log>, String> {
-                let querier =
-                    LogsQuerier::failover(self.failover.clone(), self.window.clone(), CAP, self.ticker.clone());
+                let querier = LogsQuerier::failover(
+                    self.failover.clone(),
+                    self.window.clone(),
+                    self.cap,
+                    self.ticker.clone(),
+                );
                 block_on(querier.get_logs(H256::zero(), Address::zero(), from, to))
             }
 
@@ -1899,7 +2033,12 @@ mod tests {
             /// The name node `index` is remembered under.
             fn name_of(&self, index: usize) -> String { direct_node_line(&self.direct[index], "", "").unwrap() }
 
-            fn window(&self) -> u64 { effective_window(&self.window, CAP) }
+            /// The window of node `index`: at most `W`, and `W` when the node has none of its own.
+            fn node_window_of(&self, index: usize) -> u64 {
+                self.window.node_window(&self.name_of(index), self.window())
+            }
+
+            fn window(&self) -> u64 { effective_window(&self.window, self.cap) }
 
             fn asked(&self) -> Vec<Asked> { self.world.asked.lock().unwrap().clone() }
 
@@ -2307,14 +2446,15 @@ mod tests {
                 .iter()
                 .all(|asked| asked.from == from && asked.window == CAP));
 
-            // The next read is not cut: its first request, of 62 blocks, is answered and makes the size `W`.
+            // The next read is not cut: its first request, of 62 blocks, is answered and makes the size the window
+            // of the node. `W` stays as it is.
             nodes.forget_asked();
             let logs = nodes.read_on(0, from, to).unwrap();
             let asked = nodes.asked();
             assert_eq!((asked[0].from, asked[0].to, asked[0].window), (from, from + 61, CAP));
             assert!(
-                asked[1..].iter().all(|asked| asked.window == 62),
-                "a request after the answered one arrived under another window than the answered size"
+                asked.iter().all(|asked| asked.window == CAP),
+                "a request of a node that is asked on its own arrived under a changed window of the coin"
             );
             assert!(
                 nodes.sizes().iter().all(|size| *size <= 62),
@@ -2322,7 +2462,8 @@ mod tests {
             );
             assert_contiguous(&nodes.ranges(), from, to);
             assert_eq!(blocks_of(&logs), logged_blocks(from, to));
-            assert_eq!(nodes.window(), 62);
+            assert_eq!(nodes.window(), CAP);
+            assert_eq!(nodes.node_window_of(0), 62);
             assert_eq!(nodes.next_size_of(0), None);
         }
 
@@ -2393,14 +2534,17 @@ mod tests {
             assert_eq!(nodes.ranges(), [(5_000, 5_049)]);
             assert_eq!(blocks_of(&logs), logged_blocks(5_000, 5_049));
             assert_eq!(nodes.window(), CAP);
+            assert_eq!(nodes.node_window_of(0), CAP);
             assert_eq!(nodes.next_size_of(0), Some(500));
 
-            // A read over a longer range goes on from the next size.
+            // A read over a longer range goes on from the next size; the size that is answered is the window of
+            // the node, not `W`.
             nodes.forget_asked();
             let logs = nodes.read_on(0, 5_000, 5_999).unwrap();
             assert_eq!(nodes.sizes()[..4], [500, 250, 125, 62]);
             assert_eq!(blocks_of(&logs), logged_blocks(5_000, 5_999));
-            assert_eq!(nodes.window(), 62);
+            assert_eq!(nodes.window(), CAP);
+            assert_eq!(nodes.node_window_of(0), 62);
             assert_eq!(nodes.next_size_of(0), None);
         }
 
@@ -2422,7 +2566,8 @@ mod tests {
             let logs = nodes.read_on(0, 0, 999).unwrap();
             assert_eq!(nodes.ranges(), [(0, 299), (300, 599), (600, 899), (900, 999)]);
             assert_eq!(blocks_of(&logs), logged_blocks(0, 999));
-            assert_eq!(nodes.window(), 300);
+            assert_eq!(nodes.window(), CAP);
+            assert_eq!(nodes.node_window_of(0), 300);
             assert_eq!(nodes.next_size_of(0), None);
         }
 
@@ -2434,18 +2579,33 @@ mod tests {
             assert!(nodes.read_cut_at(0, 0, 999, 2).is_none(), "the read was not cut");
             assert_eq!(nodes.next_size_of(0), Some(500));
 
-            // Another node lowers `W` below the next size of node A in the meantime.
-            nodes.set(B, |node| {
+            // A direct read of another node makes the size that node answers the window of that node: `W` and the
+            // next size of node A stay.
+            let limited_to_300 = |node: &mut Script| {
                 node.accepts = 300;
                 node.code = -32602;
                 node.message = "eth_getLogs is limited to 300 blocks";
-            });
+            };
+            nodes.set(B, limited_to_300);
             nodes.read_on(1, 0, 999).unwrap();
-            assert_eq!(nodes.window(), 300);
+            assert_eq!(nodes.window(), CAP);
+            assert_eq!(nodes.node_window_of(1), 300);
             assert_eq!(nodes.next_size_of(1), None);
             assert_eq!(nodes.next_size_of(0), Some(500));
 
-            // The read of node A asks `W`; its next size is gone, and `W` stays.
+            // The failover path lowers `W` below the next size of node A in the meantime, while both nodes refuse
+            // more than 300 blocks.
+            nodes.set(A, limited_to_300);
+            nodes.read(0, 999).unwrap();
+            assert_eq!(nodes.window(), 300);
+            assert_eq!(nodes.next_size_of(0), Some(500));
+            nodes.set(A, |node| {
+                node.accepts = 400;
+                node.code = LIMIT_EXCEEDED_CODE;
+                node.message = "limit exceeded";
+            });
+
+            // The read of node A asks `W`, the bound of its window; its next size is gone, and `W` stays.
             nodes.forget_asked();
             let logs = nodes.read_on(0, 0, 999).unwrap();
             assert_eq!(nodes.ranges(), [(0, 299), (300, 599), (600, 899), (900, 999)]);
@@ -2453,7 +2613,7 @@ mod tests {
             assert_eq!(nodes.window(), 300);
             assert_eq!(nodes.next_size_of(0), None);
 
-            // A next size equal to `W` is removed as one above it; one below `W` is asked.
+            // A next size equal to the window of the node is removed as one above it; one below it is asked.
             let window = LogsWindow::default();
             let next = |blocks| SmallerTry {
                 blocks,
@@ -2620,6 +2780,328 @@ mod tests {
             );
         }
 
+        // ---- The window of a node that is asked on its own (CRD ch.17 T17.8.19, status note of 2026-12-14 after
+        // R17.8.2) ----
+
+        /// The `logs_block_range` of the coin in the tests of the window of a node.
+        const WIDE: u64 = 4_000;
+
+        /// The node refuses a range above `blocks` and names that limit in `message`.
+        fn limit(node: &mut Script, blocks: u64, message: &'static str) {
+            node.accepts = blocks;
+            node.code = -32602;
+            node.message = message;
+        }
+
+        /// Two nodes of a coin whose `logs_block_range` is [`WIDE`]: node A answers every range, node B refuses a
+        /// range above 1,000 blocks and names that limit.
+        fn one_node_limited_to_1000(ticker: &str) -> Nodes {
+            let nodes = nodes_with_range(ticker, &[A, B], WIDE);
+            nodes.set(B, |node| limit(node, 1_000, "eth_getLogs is limited to 1000 blocks"));
+            nodes
+        }
+
+        /// T17.8.19, first row: after a read of each node, node A still asks windows of `W` blocks and node B asks
+        /// 1,000; `W` is unchanged.
+        #[test]
+        fn t17_8_19_each_node_asks_with_its_own_window_and_the_window_of_the_coin_stays() {
+            let nodes = one_node_limited_to_1000("GLN1");
+            let logs = nodes.read_on(0, 0, 9_999).unwrap();
+            assert_eq!(nodes.ranges(), [(0, 3_999), (4_000, 7_999), (8_000, 9_999)]);
+            assert_eq!(blocks_of(&logs), logged_blocks(0, 9_999));
+
+            // Node B refuses the window of the coin once and asks the limit it named for the rest of the range.
+            nodes.forget_asked();
+            let logs = nodes.read_on(1, 0, 9_999).unwrap();
+            let ranges = nodes.ranges();
+            assert_eq!(ranges[0], (0, 3_999));
+            assert_contiguous(&ranges[1..], 0, 9_999);
+            assert!(
+                nodes.sizes()[1..].iter().all(|size| *size == 1_000),
+                "node B asks another size than the limit it named"
+            );
+            assert_eq!(blocks_of(&logs), logged_blocks(0, 9_999));
+            assert!(
+                nodes.asked().iter().all(|asked| asked.window == WIDE),
+                "a request arrived under a changed window of the coin"
+            );
+            assert_eq!(nodes.window(), WIDE);
+            assert_eq!(nodes.node_window_of(0), WIDE);
+            assert_eq!(nodes.node_window_of(1), 1_000);
+            assert_eq!(nodes.next_size_of(1), None);
+
+            // The next read of each: node A asks windows of `W` blocks, node B asks 1,000 and is not refused.
+            nodes.forget_asked();
+            nodes.read_on(0, 20_000, 27_999).unwrap();
+            assert_eq!(nodes.ranges(), [(20_000, 23_999), (24_000, 27_999)]);
+            nodes.forget_asked();
+            nodes.read_on(1, 20_000, 22_499).unwrap();
+            assert_eq!(nodes.ranges(), [(20_000, 20_999), (21_000, 21_999), (22_000, 22_499)]);
+            assert_eq!(nodes.window(), WIDE);
+        }
+
+        /// T17.8.19, second row: the window of a node only becomes smaller, and a later refusal that names a lower
+        /// limit lowers it again.
+        #[test]
+        fn t17_8_19_the_window_of_a_node_only_becomes_smaller() {
+            let nodes = one_node_limited_to_1000("GLN2");
+            nodes.read_on(1, 0, 3_999).unwrap();
+            assert_eq!(nodes.node_window_of(1), 1_000);
+
+            // A later refusal names a lower limit: the window of the node is lowered again.
+            nodes.set(B, |node| limit(node, 300, "eth_getLogs is limited to 300 blocks"));
+            nodes.forget_asked();
+            let logs = nodes.read_on(1, 0, 1_199).unwrap();
+            assert_eq!(nodes.ranges(), [
+                (0, 999),
+                (0, 299),
+                (300, 599),
+                (600, 899),
+                (900, 1_199)
+            ]);
+            assert_eq!(blocks_of(&logs), logged_blocks(0, 1_199));
+            assert_eq!(nodes.node_window_of(1), 300);
+
+            // The node answers every range from now on: its window does not grow.
+            nodes.set(B, |node| node.accepts = ANY_RANGE);
+            nodes.forget_asked();
+            nodes.read_on(1, 0, 899).unwrap();
+            assert_eq!(nodes.ranges(), [(0, 299), (300, 599), (600, 899)]);
+            assert_eq!(nodes.node_window_of(1), 300);
+            assert_eq!(nodes.node_window_of(0), WIDE);
+            assert_eq!(nodes.window(), WIDE);
+
+            // The same on the window state alone: a size at or above the window in force changes nothing, a smaller
+            // one lowers the window, the first time as the first reduction of the node; the window is never below 1,
+            // and it is read as at most the window of the coin.
+            let window = LogsWindow::default();
+            assert_eq!(window.node_window("node", WIDE), WIDE);
+            assert_eq!(window.lower_node_window("node", 1_000, WIDE), Some((WIDE, true)));
+            assert_eq!(window.lower_node_window("node", 1_000, WIDE), None);
+            assert_eq!(window.lower_node_window("node", 2_000, WIDE), None);
+            assert_eq!(window.node_window("node", WIDE), 1_000);
+            assert_eq!(window.lower_node_window("node", 300, WIDE), Some((1_000, false)));
+            assert_eq!(window.node_window("node", WIDE), 300);
+            assert_eq!(window.node_window("node", 200), 200);
+            assert_eq!(window.lower_node_window("node", 250, 200), None);
+            assert_eq!(window.lower_node_window("node", 0, WIDE), Some((300, false)));
+            assert_eq!(window.node_window("node", WIDE), 1);
+            // Another node has no window of its own, and the window of the coin was not touched.
+            assert_eq!(window.node_window("other", WIDE), WIDE);
+            assert_eq!(effective_window(&window, WIDE), WIDE);
+        }
+
+        /// T17.8.19, third row: a `W` that the failover path reduced below the window of a node is the bound of
+        /// that node's next read. The lines about `W` are written for those changes of `W`, and for nothing else.
+        #[test]
+        fn t17_8_19_a_window_of_the_coin_that_the_failover_path_reduced_bounds_the_next_read_of_a_node() {
+            let capturing = install_log_capture();
+            let nodes = one_node_limited_to_1000("GLN3");
+            nodes.read_on(1, 0, 3_999).unwrap();
+            assert_eq!(nodes.node_window_of(1), 1_000);
+            assert_eq!(nodes.window(), WIDE);
+            let all = |change: fn(&mut Script)| {
+                for url in [A, B] {
+                    nodes.set(url, change);
+                }
+            };
+
+            // The failover path reduces `W` to 2,000 blocks, which is above the window of node B: node B asks its
+            // own window, and node A, which has none, asks `W`.
+            all(|node| limit(node, 2_000, "eth_getLogs is limited to 2000 blocks"));
+            nodes.read(0, 3_999).unwrap();
+            assert_eq!(nodes.window(), 2_000);
+            all(|node| node.accepts = ANY_RANGE);
+            nodes.forget_asked();
+            nodes.read_on(1, 0, 1_999).unwrap();
+            assert_eq!(nodes.ranges(), [(0, 999), (1_000, 1_999)]);
+            nodes.forget_asked();
+            nodes.read_on(0, 0, 3_999).unwrap();
+            assert_eq!(nodes.ranges(), [(0, 1_999), (2_000, 3_999)]);
+            assert_eq!((nodes.node_window_of(0), nodes.node_window_of(1)), (2_000, 1_000));
+
+            // The failover path reduces `W` to 500 blocks, which is below the window of node B: the next read of
+            // node B asks 500 blocks, and so does the read of node A.
+            all(|node| limit(node, 500, "eth_getLogs is limited to 500 blocks"));
+            nodes.read(0, 3_999).unwrap();
+            assert_eq!(nodes.window(), 500);
+            all(|node| node.accepts = ANY_RANGE);
+            nodes.forget_asked();
+            nodes.read_on(1, 0, 1_999).unwrap();
+            assert_eq!(nodes.ranges(), [(0, 499), (500, 999), (1_000, 1_499), (1_500, 1_999)]);
+            nodes.forget_asked();
+            nodes.read_on(0, 0, 999).unwrap();
+            assert_eq!(nodes.ranges(), [(0, 499), (500, 999)]);
+            assert_eq!((nodes.node_window_of(0), nodes.node_window_of(1)), (500, 500));
+            if !capturing {
+                return;
+            }
+
+            let lines: Vec<String> = captured_log_lines()
+                .into_iter()
+                .filter(|line| line.contains("[GLN3] "))
+                .collect();
+            let starting_with = |start: &str| lines.iter().filter(|line| line.starts_with(start)).count();
+            // The two changes of `W` have their INFO lines, and the first of them the WARN line of the coin.
+            assert_eq!(
+                starting_with("INFO [GLN3] eth_getLogs window is 2000 blocks (was 4000) after "),
+                1
+            );
+            assert_eq!(
+                starting_with("INFO [GLN3] eth_getLogs window is 500 blocks (was 2000) after "),
+                1
+            );
+            let changes_of_w = lines
+                .iter()
+                .filter(|line| line.contains(" eth_getLogs window is ") && line.contains(" (was "))
+                .count();
+            assert_eq!(
+                changes_of_w, 2,
+                "a line about a change of the coin's window has no change of it"
+            );
+            assert_eq!(
+                starting_with("WARN [GLN3] a node refused the eth_getLogs block range; the window is now 2000 blocks "),
+                1
+            );
+            assert_eq!(
+                starting_with("WARN [GLN3] a node refused the eth_getLogs block range; "),
+                1
+            );
+            // The one reduction of a node's window is the first read of node B. A `W` that bounds the window of a
+            // node writes no line of that node.
+            let of_a_node = lines
+                .iter()
+                .filter(|line| line.contains(" refused an eth_getLogs block range"))
+                .count();
+            assert_eq!(
+                of_a_node, 1,
+                "a line of a node's window is written without a reduction of it"
+            );
+            assert_eq!(
+                starting_with(
+                    "WARN [GLN3] http://b.example:8545 (node 2 of 2) refused an eth_getLogs block range; its window \
+                     is now 1000 blocks: "
+                ),
+                1
+            );
+        }
+
+        /// T17.8.19, fourth row: a token asks with the window its platform's node has.
+        #[test]
+        fn t17_8_19_a_token_asks_with_the_window_of_its_platforms_node() {
+            let nodes = one_node_limited_to_1000("GLN4");
+            nodes.read_on(1, 0, 3_999).unwrap();
+            let read_of_token = |index: usize, from: u64, to: u64| {
+                let token = nodes.querier_of("GLN4-TOKEN", index);
+                block_on(token.get_logs(H256::zero(), Address::zero(), from, to))
+            };
+
+            // The token asks node B with the window the read of its platform gave that node, and is not refused.
+            nodes.forget_asked();
+            let logs = read_of_token(1, 5_000, 6_999).unwrap();
+            assert_eq!(nodes.ranges(), [(5_000, 5_999), (6_000, 6_999)]);
+            assert_eq!(blocks_of(&logs), logged_blocks(5_000, 6_999));
+
+            // A window that a read of the token gives a node is the window the platform asks that node with.
+            nodes.set(A, |node| limit(node, 2_000, "eth_getLogs is limited to 2000 blocks"));
+            nodes.forget_asked();
+            read_of_token(0, 0, 3_999).unwrap();
+            assert_eq!(nodes.ranges(), [(0, 3_999), (0, 1_999), (2_000, 3_999)]);
+            nodes.forget_asked();
+            nodes.read_on(0, 0, 3_999).unwrap();
+            assert_eq!(nodes.ranges(), [(0, 1_999), (2_000, 3_999)]);
+            assert_eq!(nodes.window(), WIDE);
+        }
+
+        /// T17.8.19, last row: the first reduction of a node's window writes one WARN line, and a later one an INFO
+        /// line.
+        #[test]
+        fn t17_8_19_the_first_reduction_of_a_node_is_warned_about_and_a_later_one_is_logged_at_info() {
+            let capturing = install_log_capture();
+            let nodes = one_node_limited_to_1000("GLN5");
+            assert_eq!(
+                first_node_window_line(
+                    &nodes.direct[1],
+                    1_000,
+                    "error -32602: eth_getLogs is limited to 1000 blocks"
+                )
+                .unwrap(),
+                "[GLN5] http://b.example:8545 (node 2 of 2) refused an eth_getLogs block range; its window is now 1000 \
+                 blocks: error -32602: eth_getLogs is limited to 1000 blocks"
+            );
+            assert_eq!(
+                later_node_window_line(
+                    &nodes.direct[1],
+                    300,
+                    1_000,
+                    "error -32602: eth_getLogs is limited to 300 blocks"
+                )
+                .unwrap(),
+                "[GLN5] http://b.example:8545 (node 2 of 2) refused an eth_getLogs block range again; its window is \
+                 now 300 blocks (was 1000): error -32602: eth_getLogs is limited to 300 blocks"
+            );
+
+            // Node B: a first reduction, to 1,000 blocks, then two later ones, to 300 and to 100 blocks.
+            nodes.read_on(1, 0, 3_999).unwrap();
+            nodes.set(B, |node| limit(node, 300, "eth_getLogs is limited to 300 blocks"));
+            nodes.read_on(1, 0, 999).unwrap();
+            nodes.set(B, |node| limit(node, 100, "eth_getLogs is limited to 100 blocks"));
+            nodes.read_on(1, 0, 299).unwrap();
+            // Node A: one reduction, to 2,000 blocks.
+            nodes.set(A, |node| limit(node, 2_000, "eth_getLogs is limited to 2000 blocks"));
+            nodes.read_on(0, 0, 3_999).unwrap();
+            assert_eq!((nodes.node_window_of(0), nodes.node_window_of(1)), (2_000, 100));
+            assert_eq!(nodes.window(), WIDE);
+            if !capturing {
+                return;
+            }
+
+            let lines: Vec<String> = captured_log_lines()
+                .into_iter()
+                .filter(|line| line.contains("[GLN5] "))
+                .collect();
+            let written = |expected: String| lines.iter().filter(|line| **line == expected).count();
+            let node_a = "[GLN5] http://a.example:8545 (node 1 of 2)";
+            let node_b = "[GLN5] http://b.example:8545 (node 2 of 2)";
+            let first = |node: &str, window: u64| {
+                format!(
+                    "WARN {node} refused an eth_getLogs block range; its window is now {window} blocks: error \
+                     -32602: eth_getLogs is limited to {window} blocks"
+                )
+            };
+            let later = |node: &str, window: u64, was: u64| {
+                format!(
+                    "INFO {node} refused an eth_getLogs block range again; its window is now {window} blocks (was \
+                     {was}): error -32602: eth_getLogs is limited to {window} blocks"
+                )
+            };
+            assert_eq!(written(first(node_b, 1_000)), 1);
+            assert_eq!(written(later(node_b, 300, 1_000)), 1);
+            assert_eq!(written(later(node_b, 100, 300)), 1);
+            assert_eq!(written(first(node_a, 2_000)), 1);
+            // No other line of a node's window: one WARN line per node, and one INFO line per later reduction.
+            let at_level = |level: &str| {
+                lines
+                    .iter()
+                    .filter(|line| line.starts_with(level) && line.contains(" refused an eth_getLogs block range"))
+                    .count()
+            };
+            assert_eq!(at_level("WARN "), 2);
+            assert_eq!(at_level("INFO "), 2);
+            // `W` did not change, so no line about a change of `W` is written.
+            let about_w = lines
+                .iter()
+                .filter(|line| {
+                    (line.contains(" eth_getLogs window is ") && line.contains(" (was "))
+                        || line.contains(" a node refused the eth_getLogs block range")
+                })
+                .count();
+            assert_eq!(
+                about_w, 0,
+                "a line about a change of the coin's window is written without a change of it"
+            );
+        }
+
         // ---- The transport's line of a node that answered with an error: WARN once per descent of a node that is
         // asked on its own ----
 
@@ -2688,7 +3170,8 @@ mod tests {
             // The later read is refused for 500, 250 and 125 blocks, and answered for 62.
             nodes.read_on(0, 0, 999).unwrap();
             assert_eq!(nodes.sizes()[..6], [1000, 500, 500, 250, 125, 62]);
-            assert_eq!(nodes.window(), 62);
+            assert_eq!(nodes.window(), CAP);
+            assert_eq!(nodes.node_window_of(0), 62);
             if !capturing {
                 return;
             }
@@ -2984,14 +3467,20 @@ mod tests {
                     .filter(|line| !line.starts_with("DEBUG ") && line.contains(" refused eth_getLogs for "))
                     .count();
                 assert_eq!(above_debug, 0, "a line of a next size is written above DEBUG");
-                // The lines of the answered size are today's, with the refusal the next size kept.
-                let accepted = "INFO [GLR15] eth_getLogs window is 250 blocks (was 1000) after error -32005: limit \
-                                exceeded";
+                // The answered size is the window of the node: its line is the one of a node's first reduction,
+                // with the refusal the next size kept, and no line about a change of `W` is written.
+                let accepted = "WARN [GLR15] http://b.example:8545 (node 2 of 3) refused an eth_getLogs block range; \
+                                its window is now 250 blocks: error -32005: limit exceeded";
                 assert_eq!(
-                    lines.iter().filter(|line| line.starts_with(accepted)).count(),
+                    lines.iter().filter(|line| **line == accepted).count(),
                     1,
                     "the line of the answered size is not written once with the refusal of the next size"
                 );
+                let about_w = lines
+                    .iter()
+                    .filter(|line| line.contains(" eth_getLogs window is ") && line.contains(" (was "))
+                    .count();
+                assert_eq!(about_w, 0, "a line about a change of the coin's window is written");
             }
         }
     }

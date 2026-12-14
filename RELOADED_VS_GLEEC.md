@@ -1075,6 +1075,13 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   its form and no peer sees it, so no switch exists. Detail: PR #624; CRD ch.17, status note of 2026-12-13 after
   R17.8.3a; ch.39, status note of 2026-12-13 after R39.5.5.
 
+- **An EVM node that is asked on its own keeps its own window for event-log requests.** When such a node refuses a
+  range as too large and then answers a smaller one, KDF Reloaded keeps the smaller range for that node only; the
+  window of the coin (`logs_block_range`) and the windows of the coin's other nodes stay as they are. The window
+  of the coin is narrowed by the read through the node failover only. This is a Reloaded addition to a Reloaded
+  read; GLEEC KDF's behavior on this point was not checked. No request changes its form and no peer sees it, so no
+  switch exists. Detail: PR #631; CRD ch.17, status note of 2026-12-14 after R17.8.2.
+
 ### Removed / disabled in KDF Reloaded
 
 - iOS build target removed from the alpha release matrix.

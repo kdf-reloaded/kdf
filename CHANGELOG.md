@@ -164,6 +164,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   returned by a node and not mined), it now starts the same look for it, once per transaction. The answers of
   that broadcast and of that read, and the swap steps that use them, do not change. Detail: PR #629; CRD ch.35,
   status note of 2026-12-14 after R35.1.12.
+- **Each EVM node keeps its own range for event-log requests.** When a node refused an `eth_getLogs` request for
+  its block range and then answered a smaller one, that smaller range became the window of the whole coin for the
+  rest of the session, so one node with a low limit made every node of the coin search in small steps. In the
+  reads that ask each node on its own (the swap reads of a legacy swap and `recover_funds_of_swap`), the smaller
+  range is now kept for that node only; the other nodes go on with the coin's `logs_block_range`. The first
+  reduction of a node is logged at WARN with the node and its new range. The read through the node failover is
+  unchanged. This applies to ETH and ERC20 tokens. Detail: PR #631; CRD ch.17, status note of 2026-12-14 after
+  R17.8.2.
 
 ### Fixed
 
@@ -376,6 +384,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   transaction of a failed send in the swap events, in PR #627.
 - [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 13 added and built: the look
   for a kept transaction that a node holds, in PR #629.
+- [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 12 added and built: a log
+  window per EVM node, in PR #631.
 
 ## [0.5.3-beta.1] — 2026-12-12
 

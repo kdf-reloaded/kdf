@@ -597,8 +597,9 @@ impl<D: fmt::Debug> fmt::Debug for AtHeight<D> {
 /// - The blocks the node answered without the event are kept in the coin's window state, per node and payment, and
 ///   a read scans only the blocks that record does not hold. The record belongs to the event the state names.
 /// - The unscanned blocks between the low end and `upto` are scanned from both ends in turn: the newest window of
-///   the highest unscanned run, then the oldest window of the lowest one. A window has at most `W` blocks, `W` read
-///   afresh for every window, and is recorded after it was answered without the event.
+///   the highest unscanned run, then the oldest window of the lowest one. A window has at most as many blocks as the
+///   window of the node (CRD ch.17, status note of 2026-12-14 after R17.8.2, item 5), which is at most `W` and is
+///   read afresh for every window, and is recorded after it was answered without the event.
 /// - The low end is the higher of `search_from_block` and 12 blocks below the block of the payment's receipt, as a
 ///   reorganization can move the payment. When the node returns no receipt, or its receipt read fails, the low end
 ///   is `search_from_block`. A receipt block the node gave is kept with its record and not read again, until a
@@ -669,7 +670,8 @@ async fn spend_read_on(
     let (mut bottom, mut top) = (floor, upto);
     let mut from_top = true;
     let found = loop {
-        let window = scans.next_node_window(&name, &key, (bottom, top), coin.logs_window(), from_top);
+        // Cut by the window of this node, not by `W`.
+        let window = scans.next_node_window(&name, &key, (bottom, top), coin.node_logs_window(&name), from_top);
         let Some((from, to)) = window else {
             break None;
         };
