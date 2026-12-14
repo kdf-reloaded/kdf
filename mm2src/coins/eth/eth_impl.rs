@@ -1901,6 +1901,8 @@ impl EthCoin {
             swap_gas_fee_policy: Mutex::new(self.swap_gas_fee_policy()),
             erc20_tokens_infos: Default::default(),
             custom_token,
+            // A token keeps its own hashes (CRD ch.35, status note of 2026-12-14 after R35.1.12, item 2).
+            kept_send_looks: Default::default(),
         };
         EthCoin(Arc::new(token_impl))
     }
@@ -4752,7 +4754,7 @@ impl EthCoin {
     ///
     /// - A node takes the transaction, or answers that it already has it: [`RecordedRebroadcast::Accepted`]. Its
     ///   nonce is recorded as the nonce of an accepted broadcast (CRD ch.35 R35.1.12A item 1).
-    /// - Every node refuses it: the state of the transaction is read ([`EthCoin::kept_transaction_state`], CRD
+    /// - Every node refuses it: the state of the transaction is read ([`EthCoin::kept_transaction_read`], CRD
     ///   ch.51 §51.6M R141). Held is [`RecordedRebroadcast::Refused`] with `known_to_server: true`; mined and
     ///   failed, gone, and not taken (no node returns it and its nonce is unused) are
     ///   [`RecordedRebroadcast::Refused`] with `known_to_server: false`; a read that cannot decide is
@@ -4763,7 +4765,7 @@ impl EthCoin {
     /// family, answer [`RecordedRebroadcast::Unknown`] and send nothing. Every text of an answer is one of the
     /// fixed texts of this function and carries no text of a node.
     pub(crate) async fn rebroadcast_recorded(&self, tx_hex: &[u8]) -> RecordedRebroadcast {
-        use super::eth_swap_evidence::KeptSend;
+        use super::eth_swap_evidence::{KeptSend, KeptTransactionRead};
         use crate::swap_evidence::is_failed_send_nonce_unused;
         use crate::{FailedBroadcastKind, KeptTransactionState, PaymentRebroadcast};
 
@@ -4783,7 +4785,8 @@ impl EthCoin {
             },
             PaymentRebroadcast::Refused => {
                 let text = FailedBroadcastKind::EveryNodeRefused.phrase().to_owned();
-                match self.kept_transaction_state(KeptSend::of(recorded)).await {
+                let read = self.kept_transaction_read(KeptSend::of(recorded)).await;
+                match read.map(KeptTransactionRead::state) {
                     Ok(KeptTransactionState::Held) => RecordedRebroadcast::Refused {
                         text,
                         known_to_server: true,

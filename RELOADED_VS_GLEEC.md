@@ -40,6 +40,14 @@ The developer-facing rule (mandatory for AI assistants, strong recommendation fo
   Reloaded addition. Detail: PR #630.
 - For a legacy swap, a recovery entry written before the broadcast, a recovery preview, and a repeated recovery that answers the recorded transaction (CRD ch.51 §51.6J): on the UTXO coins of the common swap path and on shielded coins, a recovery writes its entry with the built transaction before the broadcast and then tells `accepted`, `refused` or `unknown`; `my_swap_recovery_status` with `include_recovery_preview` tells what a recovery would do now and sends nothing; `recover_funds_of_swap` with `use_recorded_tx` answers or broadcasts again the transaction already in the record; a claim or refund that the swap's own run could not send gets an entry with `origin` `swap`. Both members are optional, and a request without them is answered as before. This is a Reloaded addition.
 - A record of the recovery attempts of a swap and the read-only method `my_swap_recovery_status` (CRD ch.51 §51.6H): each `recover_funds_of_swap` call leaves an entry (stage, whether a transaction was sent, action, coin, transaction, error text) in a file per swap under `SWAPS/RECOVERY/`, which survives a restart; the method answers from the saved swap and that record without asking a server. The saved swap is not changed and nothing is sent to a peer. This is a Reloaded addition.
+- The transaction of a failed send in the failure events of a legacy swap (CRD ch.51, status notes of 2026-12-14
+  after R50A, after R105 and in §51.6I): six send-failure events gain the optional member `failed_tx` with the id
+  and the bytes of the transaction whose send failed. The stored record holds both; the answers about a node's own
+  swaps, the swap-status event stream and the published swap report give the id with an empty `tx_hex`;
+  `my_swap_recovery_status` lists them in `failed_sends`, with the bytes of a payment or a refund, and with the
+  bytes of a claim when the request sets `include_claim_bytes`. The same request member decides whether the claims
+  in `attempts` and `recorded_by_swap` of that answer have their bytes. The CRD records no such member for GLEEC KDF.
+  This is a Reloaded addition.
 - A readiness check before a swap starts (CRD ch.51 §51.6G, status note of 2026-11-26): a maker answers a taker's request only while both coins' swap reads can be agreed, and pauses the announcement of its orders with a coin that cannot; a taker refuses `buy`/`sell` and stops before the taker fee in that case. This is a Reloaded addition.
 - The `setprice` answer says when the new order starts paused (`paused`, `paused_reason`), and `my_orders` and `order_status` show `paused` for an own maker order that is paused now (CRD ch.51 §51.6G, status note of 2026-11-28). These are added members, present only for a paused order. This is a Reloaded addition.
 - The swap report a node shares with the network at the end of a legacy swap names no node in its error texts: each node name is replaced by `<node>` (CRD ch.51 R50A, status note of 2026-11-28). The form of the report is unchanged, so every peer reads it as before. This is a Reloaded divergence.
@@ -1031,6 +1039,13 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   transaction a peer validates are the same, so no switch exists. CRD ch.35, status note of 2026-12-12 after
   R35.1.12.
 
+- **A transaction of a failed send that a node holds gets the same look.** A send that ended with an error starts
+  no look. When KDF Reloaded later finds that a node holds the kept transaction, at a second broadcast that a node
+  takes or already has, or at a read that shows it returned by a node and not mined, it starts the look above for
+  that transaction, once per transaction. This is a Reloaded addition; GLEEC KDF's behavior on this point was not
+  checked. Nothing a peer sees changes, so no switch exists. Detail: PR #629; CRD ch.35, status note of
+  2026-12-14 after R35.1.12.
+
 - **The fee, the claims and the refunds of a legacy swap follow a transaction of an EVM coin whose broadcast
   failed, and a taker whose claim send failed claims again in the same run.** When no asked node accepted the
   signed transaction of a taker fee, a claim or a refund, KDF Reloaded keeps the transaction, signs no new one and
@@ -1054,6 +1069,17 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   without narrowing (CRD ch.39 R39.11.5A.5); how it handles a node that refuses every range was not checked. No
   request changes its form and no peer sees it, so no switch exists. CRD ch.17, status note of 2026-12-11 after
   R17.8.2.
+
+- **The spend search of an EVM node that is asked on its own scans from both ends and remembers what it
+  scanned.** Under the agreed chain reads (CRD ch.51 R100), KDF Reloaded asks each node for the payment's state
+  first and reads that node's event logs only for a payment the contract shows as claimed or refunded. That log
+  search takes its windows in turn from the node's tip and from the payment, keeps per node the blocks answered
+  without the event for the session, and goes on from the swap's start block when the node does not return the
+  payment's receipt. The error of `recover_funds_of_swap` at its time limit then says how far each node got.
+  These are Reloaded additions to a Reloaded read. GLEEC KDF's search walks the event logs upward from the swap's
+  start block (CRD ch.51 R87); whether it keeps anything between two searches was not checked. No request changes
+  its form and no peer sees it, so no switch exists. Detail: PR #624; CRD ch.17, status note of 2026-12-13 after
+  R17.8.3a; ch.39, status note of 2026-12-13 after R39.5.5.
 
 ### Removed / disabled in KDF Reloaded
 

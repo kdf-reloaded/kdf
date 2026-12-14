@@ -11,13 +11,19 @@
 //! when it is asked on its own is not asked for logs on its own for [`SINGLE_BLOCK_SKIP_S`] at a time. The wait
 //! for one of the node's own V1 payments to be spent searches forward from a cursor and leaves at its deadline
 //! whatever the nodes answer. The search for the spend or the refund of a V1 payment scans from the tip downwards
-//! and remembers, per payment, the blocks it has scanned (R17.8.3a).
+//! and remembers, per payment, the blocks it has scanned (R17.8.3a). The log search of a node that is asked on its
+//! own keeps the blocks that node answered without the event, per node and payment, and scans the unscanned blocks
+//! from both ends in turn (status note of 2026-12-13 after R17.8.3a).
 //!
 //! # Public exports
 //!
 //! - [`LogsWindow`]: the per-coin window state; a token shares its platform's.
 //! - [`PaymentScans`]: the blocks already scanned for each payment, per coin session (R17.8.3a); it lives in the
 //!   [`LogsWindow`] state, so a token shares it with its platform.
+//! - [`NodeScans`]: the record of each node asked on its own, per payment: the blocks that node answered without
+//!   the event, the event they were scanned for, the node's receipt block of the payment, the range of its last
+//!   read and the kind of its last failure ([`NodeReadFailure`]). It lives in the [`LogsWindow`] state too.
+//!   [`SpendEvent`] names the event, [`NodeScanState`] is what the progress text reads of one record.
 //! - [`range_refusal`]: classifies a JSON-RPC error as a refusal of the range's size (R17.8.2).
 //! - `EthCoinImpl::logs_window`, `EthCoinImpl::log_window_end`, `EthCoinImpl::logs_querier`: the current `W`,
 //!   the end of the window that starts at a block, and the owned handle that runs the bounded query
@@ -53,6 +59,13 @@
 //!   answered a window as empty), not its receipt block.
 //! - The scanned blocks are bounded per payment (`SCANNED_INTERVALS_CAP` intervals) and in all
 //!   (`SCANNED_PAYMENTS_CAP` payments, least recently used first out). Forgetting only costs a rescan.
+//! - The record of a node asked on its own is kept under the same rules: `SCANNED_INTERVALS_CAP` intervals per
+//!   node and payment, `SCANNED_PAYMENTS_CAP` payments with the least recently used first out, and never a block
+//!   closer than `REORG_MARGIN_BLOCKS` below the tip that node showed. It belongs to one of the two events; a read
+//!   for the other event clears its scanned blocks and keeps the receipt block. A read that scanned its whole range
+//!   without the event clears the scanned blocks and the receipt block, so the next read reads the receipt again
+//!   and scans the range again; the record stays, with the range of that read and that outcome as the kind of the
+//!   node's last failure.
 //! - The log lines name a node by host only: the all-failed error of the transport already carries the host-only
 //!   label of the node whose answer it renders (CRD ch.35 R35.1.14), and the lines about a skipped node are built
 //!   by the transport in its form of ticker, host and list position (R35.1.16).
@@ -104,7 +117,7 @@ pub(crate) const SCANNED_PAYMENTS_CAP: usize = 1024;
 /// How many disjoint scanned intervals one payment keeps. A scan cut short leaves its newest windows as a separate
 /// interval above the older one; the next call closes the gap, so more than a few are not expected. Past the cap the
 /// narrowest interval is forgotten.
-const SCANNED_INTERVALS_CAP: usize = 16;
+pub(crate) const SCANNED_INTERVALS_CAP: usize = 16;
 
 /// What identifies a V1 payment in [`PaymentScans`]: the swap contract and the payment's swap id.
 pub(crate) type PaymentKey = (Address, Vec<u8>);
@@ -124,6 +137,9 @@ struct LogsWindowState {
     announced: AtomicBool,
     /// The blocks scanned for each V1 payment (R17.8.3a). The lock is never held across an await.
     payments: Mutex<PaymentScans>,
+    /// The record of each node that is asked on its own, per V1 payment (status note of 2026-12-13 after R17.8.3a).
+    /// The lock is never held across an await.
+    node_payments: Mutex<NodeScans>,
     /// The time between two returns of a wait's cursor to its start, in milliseconds; 0 while it has the
     /// default `CURSOR_RESET_EVERY_MS`. Only a test sets it.
     cursor_reset_ms: AtomicU64,
@@ -257,6 +273,164 @@ impl PaymentScan {
         }
         Some((floor, highest))
     }
+
+    /// The lowest run of unscanned blocks in `[floor, end]`, as `(lowest, highest)`; `None` when every block of
+    /// the range is scanned.
+    fn lowest_unscanned(&self, floor: u64, end: u64) -> Option<(u64, u64)> {
+        if end < floor {
+            return None;
+        }
+        let mut lowest = floor;
+        for &(lo, hi) in &self.scanned {
+            if lo > end {
+                break;
+            }
+            if hi < lowest {
+                continue;
+            }
+            if lo <= lowest {
+                // The interval covers the bottom of what is left; continue above it.
+                if hi >= end {
+                    return None;
+                }
+                lowest = hi + 1;
+                continue;
+            }
+            return Some((lowest, lo - 1));
+        }
+        Some((lowest, end))
+    }
+}
+
+/// The event of the swap contract that a node's logs are searched for: the one the contract's state of the payment
+/// names.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum SpendEvent {
+    /// The receiver claimed the payment (`ReceiverSpent`).
+    Claim,
+    /// The sender refunded the payment (`SenderRefunded`).
+    Refund,
+}
+
+/// The kind of the last failure of the spend read of one node for one payment (CRD ch.17, status note of
+/// 2026-12-13 after R17.8.3a, item 5). It holds no text of the node.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum NodeReadFailure {
+    /// The node's latest block was not read.
+    LatestBlock,
+    /// The payment's state was not read from the swap contract.
+    PaymentState,
+    /// A log request failed.
+    LogRequest,
+    /// The transaction of the event was not read.
+    EventTransaction,
+    /// The node's logs of the whole range hold no event of the payment, while its state of the payment names one.
+    NoEventInLogs,
+}
+
+impl NodeReadFailure {
+    /// The fixed words that name the kind in the progress text of the spend search.
+    pub(crate) fn phrase(self) -> &'static str {
+        match self {
+            NodeReadFailure::LatestBlock => "its latest block was not read",
+            NodeReadFailure::PaymentState => "the payment's state was not read",
+            NodeReadFailure::LogRequest => "a log request failed",
+            NodeReadFailure::EventTransaction => "the transaction of the event was not read",
+            NodeReadFailure::NoEventInLogs => "its logs hold no event of the payment",
+        }
+    }
+}
+
+/// The record of each node that is asked on its own, per V1 payment, for the rest of the coin's session (CRD ch.17,
+/// status note of 2026-12-13 after R17.8.3a). At most `SCANNED_PAYMENTS_CAP` payments are kept, the least recently
+/// used one is forgotten first.
+#[derive(Debug, Default)]
+struct NodeScans {
+    payments: HashMap<PaymentKey, PaymentNodes>,
+    /// Counts the uses, to find the least recently used payment.
+    clock: u64,
+}
+
+/// The records of one payment, each under the name the window state gives its node.
+#[derive(Debug, Default)]
+struct PaymentNodes {
+    nodes: HashMap<String, NodeScan>,
+    last_used: u64,
+}
+
+/// What one node, asked on its own, has shown of the spend of one payment.
+#[derive(Debug)]
+struct NodeScan {
+    /// The block of the payment's receipt as this node gave it, and the blocks this node answered without the
+    /// event. Its `last_used` is not read: the payment carries the use count.
+    scan: PaymentScan,
+    /// The event the blocks were scanned for; `None` until a log search of the node began.
+    event: Option<SpendEvent>,
+    /// The low end of the node's search: the search's start block until a log search of the node began, then the
+    /// low end of its last log search.
+    low_end: u64,
+    /// The latest block the node showed to its last log search.
+    tip: Option<u64>,
+    /// The kind of the node's last failure; `None` after a read that ended without one.
+    last_failure: Option<NodeReadFailure>,
+}
+
+impl NodeScan {
+    fn new(low_end: u64) -> NodeScan {
+        NodeScan {
+            scan: PaymentScan::default(),
+            event: None,
+            low_end,
+            tip: None,
+            last_failure: None,
+        }
+    }
+}
+
+/// What the progress text of the spend search reads of the record of one node.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct NodeScanState {
+    /// The low end of the node's search.
+    pub(crate) low_end: u64,
+    /// The latest block the node showed to its last log search.
+    pub(crate) tip: Option<u64>,
+    /// How many blocks from the low end upwards the node answered without the event.
+    pub(crate) scanned: u64,
+    pub(crate) last_failure: Option<NodeReadFailure>,
+}
+
+impl NodeScans {
+    /// The record of `node` for the payment, made with the low end `start_block` when there is none. A new payment
+    /// past the cap replaces the least recently used one.
+    fn record(&mut self, node: &str, key: &PaymentKey, start_block: u64) -> &mut NodeScan {
+        self.clock += 1;
+        let clock = self.clock;
+        if !self.payments.contains_key(key) && self.payments.len() >= SCANNED_PAYMENTS_CAP {
+            let least_recent = self
+                .payments
+                .iter()
+                .min_by_key(|(_, nodes)| nodes.last_used)
+                .map(|(key, _)| key.clone());
+            if let Some(least_recent) = least_recent {
+                self.payments.remove(&least_recent);
+            }
+        }
+        let nodes = self.payments.entry(key.clone()).or_default();
+        nodes.last_used = clock;
+        nodes
+            .nodes
+            .entry(node.to_owned())
+            .or_insert_with(|| NodeScan::new(start_block))
+    }
+
+    /// The record of `node` for the payment, when there is one. A record that was forgotten is not made again.
+    fn existing(&mut self, node: &str, key: &PaymentKey) -> Option<&mut NodeScan> {
+        self.clock += 1;
+        let clock = self.clock;
+        let nodes = self.payments.get_mut(key)?;
+        nodes.last_used = clock;
+        nodes.nodes.get_mut(node)
+    }
 }
 
 impl LogsWindow {
@@ -335,6 +509,183 @@ impl LogsWindow {
     /// How many payments are remembered (tests).
     #[cfg(test)]
     pub(crate) fn remembered_payments(&self) -> usize { self.with_scans(|scans| scans.payments.len()) }
+
+    fn with_node_scans<R>(&self, f: impl FnOnce(&mut NodeScans) -> R) -> R {
+        let mut scans = self
+            .0
+            .node_payments
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        f(&mut scans)
+    }
+
+    /// Keeps `failure` as the kind of the last failure of `node` for the payment. A node without a record gets one
+    /// with the low end `start_block`, the start block of the search.
+    pub(crate) fn note_node_failure(&self, node: &str, key: &PaymentKey, start_block: u64, failure: NodeReadFailure) {
+        self.with_node_scans(|scans| scans.record(node, key, start_block).last_failure = Some(failure));
+    }
+
+    /// A read of `node` for the payment ended without a failure: the kind of its last failure is cleared.
+    pub(crate) fn clear_node_failure(&self, node: &str, key: &PaymentKey) {
+        self.with_node_scans(|scans| {
+            if let Some(record) = scans.existing(node, key) {
+                record.last_failure = None;
+            }
+        });
+    }
+
+    /// A log search of `node` for `event` of the payment begins. A record that was scanned for the other event
+    /// starts anew: its scanned blocks are cleared. A node without a record gets one with the low end
+    /// `start_block`. The answer is the block of the payment's receipt, when the node gave it to an earlier read.
+    pub(crate) fn begin_node_scan(
+        &self,
+        node: &str,
+        key: &PaymentKey,
+        event: SpendEvent,
+        start_block: u64,
+    ) -> Option<u64> {
+        self.with_node_scans(|scans| {
+            let record = scans.record(node, key, start_block);
+            if record.event != Some(event) {
+                record.scan.scanned.clear();
+                record.event = Some(event);
+            }
+            record.scan.receipt_block
+        })
+    }
+
+    /// Keeps the range of the log search of `node` for the payment that is about to scan: its low end and the
+    /// node's latest block, and with them the block of the payment's receipt when the node gave one to this read.
+    pub(crate) fn set_node_range(
+        &self,
+        node: &str,
+        key: &PaymentKey,
+        receipt_block: Option<u64>,
+        low_end: u64,
+        tip: u64,
+    ) {
+        self.with_node_scans(|scans| {
+            if let Some(record) = scans.existing(node, key) {
+                if receipt_block.is_some() {
+                    record.scan.receipt_block = receipt_block;
+                }
+                record.low_end = low_end;
+                record.tip = Some(tip);
+            }
+        });
+    }
+
+    /// The next window of a log search of `node` for the payment in `[bottom, top]`, the blocks the read has not
+    /// asked yet: with `from_top` the newest `window` blocks of the highest run the node's record does not hold,
+    /// otherwise the oldest `window` blocks of the lowest such run. `None` when the record holds every block of
+    /// the range.
+    pub(crate) fn next_node_window(
+        &self,
+        node: &str,
+        key: &PaymentKey,
+        (bottom, top): (u64, u64),
+        window: u64,
+        from_top: bool,
+    ) -> Option<(u64, u64)> {
+        let window = window.max(1);
+        let run = self.with_node_scans(|scans| match (scans.existing(node, key), from_top) {
+            (Some(record), true) => record.scan.highest_unscanned(bottom, top),
+            (Some(record), false) => record.scan.lowest_unscanned(bottom, top),
+            (None, _) => (bottom <= top).then_some((bottom, top)),
+        });
+        run.map(|(lowest, highest)| {
+            if from_top {
+                (lowest.max(highest.saturating_add(1).saturating_sub(window)), highest)
+            } else {
+                (lowest, highest.min(lowest.saturating_add(window - 1)))
+            }
+        })
+    }
+
+    /// Records the inclusive range `[from, to]` as answered by `node` without the event of the payment. Blocks
+    /// closer than `REORG_MARGIN_BLOCKS` below `tip`, the latest block the node showed, are never recorded: a
+    /// reorganization can replace them, so the next read asks them again.
+    pub(crate) fn mark_node_scanned(&self, node: &str, key: &PaymentKey, from: u64, to: u64, tip: u64) {
+        let to = to.min(tip.saturating_sub(REORG_MARGIN_BLOCKS));
+        // With a tip below the margin nothing is old enough to record.
+        if tip < REORG_MARGIN_BLOCKS || from > to {
+            return;
+        }
+        self.with_node_scans(|scans| {
+            if let Some(record) = scans.existing(node, key) {
+                record.scan.mark(from, to);
+            }
+        });
+    }
+
+    /// A log search of `node` scanned its whole range, `low_end` to `tip`, without the event of the payment. The
+    /// scanned blocks of the record are cleared: a node that lagged behind its own tip can have answered a window
+    /// as empty, so the next read scans the range again. The block of the payment's receipt is cleared with them:
+    /// a receipt block the node gave can be wrong, and the payment can have moved further down than the margin
+    /// below it, so the next read reads the receipt again and takes its low end from that. The record stays, with
+    /// the range of this read, and [`NodeReadFailure::NoEventInLogs`] becomes the kind of the node's last failure.
+    pub(crate) fn note_node_range_without_event(&self, node: &str, key: &PaymentKey, low_end: u64, tip: u64) {
+        self.with_node_scans(|scans| {
+            let record = scans.record(node, key, low_end);
+            record.scan.scanned.clear();
+            record.scan.receipt_block = None;
+            record.low_end = low_end;
+            record.tip = Some(tip);
+            record.last_failure = Some(NodeReadFailure::NoEventInLogs);
+        });
+    }
+
+    /// The records of the payment with the swap id `id`, each with the name of its node. When more than one swap
+    /// contract holds a payment of that id, the records of the one used last are answered.
+    pub(crate) fn node_scans_of(&self, id: &[u8]) -> Vec<(String, NodeScanState)> {
+        self.with_node_scans(|scans| {
+            let newest = scans
+                .payments
+                .iter()
+                .filter(|(key, _)| key.1 == id)
+                .max_by_key(|(_, nodes)| nodes.last_used);
+            let Some((_, nodes)) = newest else {
+                return Vec::new();
+            };
+            nodes
+                .nodes
+                .iter()
+                .map(|(node, record)| {
+                    let scanned = record
+                        .scan
+                        .scanned
+                        .iter()
+                        .filter(|(_, hi)| *hi >= record.low_end)
+                        .map(|(lo, hi)| hi - (*lo).max(record.low_end) + 1)
+                        .sum();
+                    let state = NodeScanState {
+                        low_end: record.low_end,
+                        tip: record.tip,
+                        scanned,
+                        last_failure: record.last_failure,
+                    };
+                    (node.clone(), state)
+                })
+                .collect()
+        })
+    }
+
+    /// The blocks the record of `node` holds for the payment (tests).
+    #[cfg(test)]
+    pub(crate) fn node_scanned_intervals(&self, node: &str, key: &PaymentKey) -> Vec<(u64, u64)> {
+        self.with_node_scans(|scans| {
+            scans
+                .payments
+                .get(key)
+                .and_then(|nodes| nodes.nodes.get(node))
+                .map(|record| record.scan.scanned.clone())
+                .unwrap_or_default()
+        })
+    }
+
+    /// How many payments have a record of a node (tests).
+    #[cfg(test)]
+    pub(crate) fn node_remembered_payments(&self) -> usize { self.with_node_scans(|scans| scans.payments.len()) }
 
     fn with_refusing<R>(&self, f: impl FnOnce(&mut HashMap<String, RefusingNode>) -> R) -> R {
         let mut refusing = self.0.refusing.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
