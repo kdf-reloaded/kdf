@@ -324,6 +324,64 @@ fn t17_8_17_a_node_without_a_receipt_searches_from_the_start_block() {
     }
 }
 
+/// The trusted node A of `fx` shows the payment as refunded, or as claimed, in block 95; no other node shows it.
+fn spend_on_the_trusted_node(fx: &Fixture, refund: bool) -> Option<FoundSwapTxSpend> {
+    if refund {
+        return refunded(&fx.refunded_on(&[A], 95));
+    }
+    // A claim that does not carry the swap's secret does not prove itself: it is taken on the trusted node's answer.
+    let claim = fx.claim(&OTHER_SECRET, 95);
+    fx.spent_on(A, SPENT, &claim);
+    spent(&claim)
+}
+
+/// The search of `fx` returns `expected` on the answer of the trusted node A alone: the node was asked the payment's
+/// receipt once, and its log requests start at the top window and reach down to the start block.
+fn assert_the_trusted_node_searched_from_the_start_block(fx: &Fixture, expected: Option<FoundSwapTxSpend>) {
+    assert_eq!(fx.search(), Ok(expected));
+    assert_eq!(receipt_reads(fx, A), 1);
+    assert_eq!(fx.log_ranges(A), [(9_080, 10_079), (START, 1_079)]);
+    assert!(fx.asked(B).is_empty(), "a node beside the trusted one was asked");
+    fx.assert_failover_unused();
+}
+
+/// T17.8.17 under a trusted node whose receipt read fails, by a request that fails and by an error the node answers:
+/// the node searches from the start block and the event it shows, a refund and likewise a claim, is returned on its
+/// answer alone.
+#[test]
+fn t17_8_17_a_trusted_node_whose_receipt_read_fails_searches_from_the_start_block() {
+    for answers_an_error in [false, true] {
+        for refund in [false, true] {
+            let fx = fixture_at(&[A, B], trusting(TRUSTED_A, &[A, B]), TIP);
+            let expected = spend_on_the_trusted_node(&fx, refund);
+            let host = host_of(A);
+            fx.hook(move |call| {
+                if call.host != host || call.method != "eth_getTransactionReceipt" {
+                    return None;
+                }
+                if answers_an_error {
+                    Some(Reply::Body(error_body(&call.request, -32603, "internal error")))
+                } else {
+                    refused_connection()
+                }
+            });
+            assert_the_trusted_node_searched_from_the_start_block(&fx, expected);
+        }
+    }
+}
+
+/// T17.8.17 under a trusted node that returns no receipt: the node searches from the start block and the event it
+/// shows, a refund and likewise a claim, is returned on its answer alone.
+#[test]
+fn t17_8_17_a_trusted_node_without_a_receipt_searches_from_the_start_block() {
+    for refund in [false, true] {
+        // Node A, like every node of the fixture, returns no receipt of the payment.
+        let fx = fixture_at(&[A, B], trusting(TRUSTED_A, &[A, B]), TIP);
+        let expected = spend_on_the_trusted_node(&fx, refund);
+        assert_the_trusted_node_searched_from_the_start_block(&fx, expected);
+    }
+}
+
 /// A receipt block that a node gave is kept with its record: the next read of that node does not ask the receipt
 /// again and has the same low end.
 #[test]

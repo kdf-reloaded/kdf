@@ -1121,7 +1121,8 @@ below the tip the node showed. A read of another node is not shortened by
 them.
 
 **T17.8.17. No receipt.** A node whose receipt read fails, and a node that
-returns no receipt, search from the start block and return the event.
+returns no receipt, search from the start block and return the event. The
+same holds for a trusted node (`swap_evidence_node`), which decides alone.
 
 **T17.8.18. Logs against the state.** A node whose logs hold no event in the
 whole range fails the read as before; the scanned blocks and the receipt
