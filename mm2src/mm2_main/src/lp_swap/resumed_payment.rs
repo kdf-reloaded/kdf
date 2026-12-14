@@ -16,10 +16,14 @@
 //! no node returns the kept transaction and its nonce is unused, the same transaction is broadcast again within a
 //! bound. A send that every asked node refused is not broadcast again; for it that answer of the read is "not
 //! sent". The wait of a maker payment ends when the read keeps giving that answer after the bound.
+//!
+//! The same wait follows a fee, claim or refund send that ended with such an error (CRD ch.51 §51.6M R142;
+//! `kept_send_follow.rs`): [`ask_after_failed_send`] takes the name of the step for its lines.
 
 use coins::swap_evidence::{is_failed_send_nonce_unused, is_undetermined, undetermined_reason_kind};
 use coins::{FailedBroadcastKind, PaymentRebroadcast, TransactionEnum};
 use common::executor::Timer;
+use common::log::log_crate::Level;
 use common::log::{debug, info, warn};
 use common::now_ms;
 use std::future::Future;
@@ -101,6 +105,10 @@ pub(crate) struct FailedSendWait {
     /// node returns the transaction and its nonce is unused end the wait. `None` for a taker payment, whose wait
     /// runs to the refund deadline.
     pub ends_after_asks: Option<usize>,
+    /// Whether `cap_until` of the wait also bounds its fast phase: no pause runs past `cap_until`, and a wait that
+    /// reaches it ends there. `false` for the two payments, whose fast phase runs its attempts and whose slow phase
+    /// alone ends at the refund deadline; `true` for a fee, a claim and a refund (CRD ch.51 §51.6M R142 item 5).
+    pub cap_ends_fast_phase: bool,
 }
 
 impl FailedSendWait {
@@ -117,56 +125,124 @@ pub(crate) fn send_failure_phrase(kind: Option<FailedBroadcastKind>) -> &'static
     }
 }
 
+/// The step of a swap that a wait after a failed send belongs to, as its lines name it: the role ("maker" or
+/// "taker") and the step ("payment", or "fee", "claim", "refund" for the sends of CRD ch.51 §51.6M).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FailedSendStep<'a> {
+    pub role: &'a str,
+    pub step: &'a str,
+}
+
+impl<'a> FailedSendStep<'a> {
+    /// The payment step of `role`.
+    pub(crate) fn payment(role: &'a str) -> Self { FailedSendStep { role, step: "payment" } }
+}
+
+/// The lines the waits after a failed send wrote at the warning and the information level, for the tests.
+#[cfg(test)]
+pub(crate) static WAIT_LINES: std::sync::Mutex<Vec<(Level, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// The lines of [`WAIT_LINES`] that name the swap `uuid`, in the order they were written.
+#[cfg(test)]
+pub(crate) fn wait_lines_naming(uuid: &Uuid) -> Vec<(Level, String)> {
+    let uuid = uuid.to_string();
+    WAIT_LINES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|(_, line)| line.contains(&uuid))
+        .cloned()
+        .collect()
+}
+
+/// Writes a line of a wait after a failed send at `level` (and keeps it for the tests).
+pub(crate) fn say(level: Level, line: String) {
+    #[cfg(test)]
+    WAIT_LINES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((level, line.clone()));
+    match level {
+        Level::Warn => warn!("{}", line),
+        _ => info!("{}", line),
+    }
+}
+
 /// The WARN line that starts the wait after a failed send. It names the kind of the send failure by its fixed
 /// phrase and takes nothing from the send's error text.
-fn failed_send_start_line(swap_uuid: &Uuid, role: &str, ticker: &str, wait: &FailedSendWait) -> String {
+pub(crate) fn failed_send_start_line(
+    swap_uuid: &Uuid,
+    step: FailedSendStep,
+    ticker: &str,
+    wait: &FailedSendWait,
+) -> String {
     let broadcast_again = if wait.refused_by_every_node() {
         "the signed transaction is not broadcast again"
     } else {
         "the signed transaction is broadcast again within a bound while no node holds it"
     };
     format!(
-        "Swap {} ({} payment, {}): the payment send ended with an error after the transaction was signed; kind of \
-         the send failure: {}; no new payment is signed, {}, and the chain is asked whether the payment exists",
+        "Swap {} ({} {}, {}): the {} send ended with an error after the transaction was signed; kind of \
+         the send failure: {}; no new {} is signed, {}, and the chain is asked whether the {} exists",
         swap_uuid,
-        role,
+        step.role,
+        step.step,
         ticker,
+        step.step,
         send_failure_phrase(wait.kind),
-        broadcast_again
+        step.step,
+        broadcast_again,
+        step.step
     )
 }
 
 /// The INFO line of the first re-broadcast of a swap: the pace and the bound.
-fn rebroadcast_started_line(
+pub(crate) fn rebroadcast_started_line(
     swap_uuid: &Uuid,
-    role: &str,
+    step: FailedSendStep,
     ticker: &str,
     pacing: &ResumedPaymentPacing,
     secs_left: u64,
 ) -> String {
     format!(
-        "Swap {} ({} payment, {}): no node holds the transaction of the failed send; it was broadcast again to every \
+        "Swap {} ({} {}, {}): no node holds the transaction of the failed send; it was broadcast again to every \
          node of the coin, and it is broadcast again at each check while no node holds it (every {} s, later every \
          {} s), for at most {} s more",
-        swap_uuid, role, ticker, pacing.fast_interval_secs, pacing.slow_interval_secs, secs_left
+        swap_uuid, step.role, step.step, ticker, pacing.fast_interval_secs, pacing.slow_interval_secs, secs_left
     )
 }
 
 /// The INFO line of the first check after the re-broadcast bound that finds the transaction held by no node.
-fn rebroadcast_bound_passed_line(swap_uuid: &Uuid, role: &str, ticker: &str) -> String {
+pub(crate) fn rebroadcast_bound_passed_line(swap_uuid: &Uuid, step: FailedSendStep, ticker: &str) -> String {
     format!(
-        "Swap {} ({} payment, {}): no node holds the transaction of the failed send, and the bound for broadcasting \
+        "Swap {} ({} {}, {}): no node holds the transaction of the failed send, and the bound for broadcasting \
          it again has passed; it is not broadcast any more",
-        swap_uuid, role, ticker
+        swap_uuid, step.role, step.step, ticker
     )
 }
 
 /// The INFO line of a re-broadcast that a node took.
-fn rebroadcast_held_line(swap_uuid: &Uuid, role: &str, ticker: &str) -> String {
+pub(crate) fn rebroadcast_held_line(swap_uuid: &Uuid, step: FailedSendStep, ticker: &str) -> String {
     format!(
-        "Swap {} ({} payment, {}): a node took the transaction of the failed send at a re-broadcast; the payment \
+        "Swap {} ({} {}, {}): a node took the transaction of the failed send at a re-broadcast; the {} \
          counts as sent",
-        swap_uuid, role, ticker
+        swap_uuid, step.role, step.step, ticker, step.step
+    )
+}
+
+/// The WARN line of the wait of a payment after a failed send whose fast phase ended undetermined. `kind` is the
+/// kind of the last error of the read ([`shown_error`]); the line takes nothing else from it.
+fn failed_send_slow_phase_line(
+    swap_uuid: &Uuid,
+    role: &str,
+    ticker: &str,
+    pacing: &ResumedPaymentPacing,
+    kind: &str,
+) -> String {
+    format!(
+        "Swap {} ({} payment, {}): whether the payment of the failed send exists stayed undetermined; no new \
+         payment is signed, and the chain is asked every {} s; kind of the last error: {}",
+        swap_uuid, role, ticker, pacing.slow_interval_secs, kind
     )
 }
 
@@ -229,13 +305,18 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<Option<TransactionEnum>, String>>,
 {
-    ask_paced(swap_uuid, role, ticker, question, pacing, cap_until, None, ask).await
+    let step = FailedSendStep::payment(role);
+    ask_paced(swap_uuid, step, ticker, question, pacing, cap_until, None, ask).await
 }
 
 /// Asks the coin's read for a payment whose send ended with an error which kept the signed transaction `kept_tx`,
 /// at the pace of [`ask_already_sent_resumed`], until it is decided or `cap_until` has passed. `read` runs the
 /// coin's read once ([`coins::SwapOps::check_if_my_payment_sent_after_failed_send`]); `rebroadcast` broadcasts
 /// `kept_tx` once more ([`coins::SwapOps::rebroadcast_payment_after_failed_send`]).
+///
+/// `step` names the step in the lines of the wait. For a fee, a claim and a refund (CRD ch.51 §51.6M R142) `read`
+/// and `rebroadcast` are the ops of a kept transaction ([`coins::SwapOps::read_kept_transaction`],
+/// [`coins::SwapOps::rebroadcast_kept_transaction`]), and the texts of the lines of a payment are unchanged.
 ///
 /// When the read answers that no node returns the transaction and its nonce is unused
 /// ([`is_failed_send_nonce_unused`]), and no other answer does this:
@@ -250,7 +331,7 @@ where
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn ask_after_failed_send<R, RFut, B, BFut>(
     swap_uuid: &Uuid,
-    role: &str,
+    step: FailedSendStep<'_>,
     ticker: &str,
     pacing: ResumedPaymentPacing,
     cap_until: u64,
@@ -282,7 +363,7 @@ where
             let now = now_ms() / 1000;
             if now > wait.rebroadcast_until {
                 if !bound_passed_said.swap(true, Ordering::Relaxed) {
-                    info!("{}", rebroadcast_bound_passed_line(swap_uuid, role, ticker));
+                    say(Level::Info, rebroadcast_bound_passed_line(swap_uuid, step, ticker));
                 }
                 return answer;
             }
@@ -292,14 +373,14 @@ where
             };
             if !rebroadcast_made.swap(true, Ordering::Relaxed) {
                 let secs_left = wait.rebroadcast_until - now;
-                info!(
-                    "{}",
-                    rebroadcast_started_line(swap_uuid, role, ticker, &pacing, secs_left)
+                say(
+                    Level::Info,
+                    rebroadcast_started_line(swap_uuid, step, ticker, &pacing, secs_left),
                 );
             }
             match outcome {
                 PaymentRebroadcast::Held => {
-                    info!("{}", rebroadcast_held_line(swap_uuid, role, ticker));
+                    say(Level::Info, rebroadcast_held_line(swap_uuid, step, ticker));
                     Ok(Some(kept_tx.clone()))
                 },
                 PaymentRebroadcast::Refused | PaymentRebroadcast::Open => answer,
@@ -307,7 +388,7 @@ where
         }
     };
     let question = PaymentQuestion::FailedSend;
-    ask_paced(swap_uuid, role, ticker, question, pacing, cap_until, Some(&wait), ask).await
+    ask_paced(swap_uuid, step, ticker, question, pacing, cap_until, Some(&wait), ask).await
 }
 
 /// The asks in a row that count toward the end of the wait of `wait`, after one more ask made at `asked_at`
@@ -332,7 +413,7 @@ fn no_node_took_it(wait: Option<&FailedSendWait>, unheld_asks: usize) -> bool {
 #[allow(clippy::too_many_arguments)]
 async fn ask_paced<F, Fut>(
     swap_uuid: &Uuid,
-    role: &str,
+    step: FailedSendStep<'_>,
     ticker: &str,
     question: PaymentQuestion,
     pacing: ResumedPaymentPacing,
@@ -344,10 +425,13 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<Option<TransactionEnum>, String>>,
 {
+    let FailedSendStep { role, step: step_name } = step;
     let failed_send = question == PaymentQuestion::FailedSend;
     if let Some(wait) = wait {
-        warn!("{}", failed_send_start_line(swap_uuid, role, ticker, wait));
+        say(Level::Warn, failed_send_start_line(swap_uuid, step, ticker, wait));
     }
+    // CRD ch.51 §51.6M R142 item 5: the wait of a fee, a claim or a refund ends at `cap_until` in either phase.
+    let capped = wait.is_some_and(|wait| wait.cap_ends_fast_phase);
     let started_ms = now_ms();
     let mut last_error = String::new();
     // A failed send only: the answer before this one was "not sent".
@@ -356,7 +440,15 @@ where
     let mut unheld_asks = 0;
     for attempt in 1..=pacing.fast_attempts {
         if attempt > 1 {
-            Timer::sleep(pacing.fast_interval_secs).await;
+            let mut pause_secs = pacing.fast_interval_secs;
+            if capped {
+                let now = now_ms() / 1000;
+                if now >= cap_until {
+                    return ResumedPaymentAnswer::UndeterminedAtCap(last_error);
+                }
+                pause_secs = pause_secs.min((cap_until - now) as f64);
+            }
+            Timer::sleep(pause_secs).await;
             let elapsed_secs = now_ms().saturating_sub(started_ms) as f64 / 1000.;
             if elapsed_secs >= pacing.fast_window_secs {
                 break;
@@ -375,8 +467,8 @@ where
             },
             Err(e) => {
                 debug!(
-                    "Swap {} ({} payment, {}): the already-sent check is undetermined (attempt {}): {}",
-                    swap_uuid, role, ticker, attempt, e
+                    "Swap {} ({} {}, {}): the already-sent check is undetermined (attempt {}): {}",
+                    swap_uuid, role, step_name, ticker, attempt, e
                 );
                 if let Some(line) = fast_wait_line(swap_uuid, role, ticker, question, &pacing, attempt) {
                     info!("{}", line);
@@ -391,16 +483,19 @@ where
         }
     }
 
+    if capped && now_ms() / 1000 >= cap_until {
+        return ResumedPaymentAnswer::UndeterminedAtCap(last_error);
+    }
     if failed_send {
-        warn!(
-            "Swap {} ({} payment, {}): whether the payment of the failed send exists stayed undetermined; no new \
-             payment is signed, and the chain is asked every {} s; kind of the last error: {}",
-            swap_uuid,
-            role,
-            ticker,
-            pacing.slow_interval_secs,
-            shown_error(question, &last_error)
-        );
+        // The lines of the wait of a fee, a claim or a refund are those of CRD ch.51 §51.6M R142 item 6; this
+        // line is not one of them.
+        if !capped {
+            let kind = shown_error(question, &last_error);
+            warn!(
+                "{}",
+                failed_send_slow_phase_line(swap_uuid, role, ticker, &pacing, &kind)
+            );
+        }
     } else {
         warn!(
             "Swap {} ({} payment, {}): the already-sent check stayed undetermined; the payment is treated as \
@@ -437,8 +532,8 @@ where
             },
             Err(e) => {
                 debug!(
-                    "Swap {} ({} payment, {}): the already-sent check is still undetermined: {}",
-                    swap_uuid, role, ticker, e
+                    "Swap {} ({} {}, {}): the already-sent check is still undetermined: {}",
+                    swap_uuid, role, step_name, ticker, e
                 );
                 unheld_asks = unheld_asks_in_a_row(wait, unheld_asks, asked_at, &e);
                 if no_node_took_it(wait, unheld_asks) {
@@ -716,8 +811,18 @@ mod tests {
             kind,
             rebroadcast_until: (now_ms() / 1000).saturating_add_signed(bound_in_secs),
             ends_after_asks,
+            cap_ends_fast_phase: false,
         }
     }
+
+    const MAKER_PAYMENT: FailedSendStep = FailedSendStep {
+        role: "maker",
+        step: "payment",
+    };
+    const TAKER_PAYMENT: FailedSendStep = FailedSendStep {
+        role: "taker",
+        step: "payment",
+    };
 
     /// The kind of a send failure is named by a fixed phrase of its own, and a send whose error names no kind has
     /// a phrase too.
@@ -753,7 +858,7 @@ mod tests {
     #[test]
     fn the_line_that_starts_the_wait_names_the_kind_of_the_send_failure() {
         let uuid = Uuid::new_v4();
-        let line = |kind| failed_send_start_line(&uuid, "maker", "ETH", &wait_of(kind, 600, Some(5)));
+        let line = |kind| failed_send_start_line(&uuid, MAKER_PAYMENT, "ETH", &wait_of(kind, 600, Some(5)));
         let expected = |phrase: &str, again: &str| {
             format!(
                 "Swap {uuid} (maker payment, ETH): the payment send ended with an error after the transaction was \
@@ -778,7 +883,7 @@ mod tests {
                 "the signed transaction is not broadcast again"
             )
         );
-        let taker = failed_send_start_line(&uuid, "taker", "RIN", &wait_of(None, 600, None));
+        let taker = failed_send_start_line(&uuid, TAKER_PAYMENT, "RIN", &wait_of(None, 600, None));
         assert!(
             taker.starts_with(&format!("Swap {uuid} (taker payment, RIN): ")),
             "the line does not name the step and the coin it is given"
@@ -791,7 +896,7 @@ mod tests {
     fn the_lines_of_the_rebroadcast_give_the_pace_and_the_bound() {
         let uuid = Uuid::new_v4();
         assert_eq!(
-            rebroadcast_started_line(&uuid, "maker", "ETH", &LINE_PACING, 412),
+            rebroadcast_started_line(&uuid, MAKER_PAYMENT, "ETH", &LINE_PACING, 412),
             format!(
                 "Swap {uuid} (maker payment, ETH): no node holds the transaction of the failed send; it was broadcast \
                  again to every node of the coin, and it is broadcast again at each check while no node holds it \
@@ -799,14 +904,14 @@ mod tests {
             )
         );
         assert_eq!(
-            rebroadcast_bound_passed_line(&uuid, "taker", "RIN"),
+            rebroadcast_bound_passed_line(&uuid, TAKER_PAYMENT, "RIN"),
             format!(
                 "Swap {uuid} (taker payment, RIN): no node holds the transaction of the failed send, and the bound \
                  for broadcasting it again has passed; it is not broadcast any more"
             )
         );
         assert_eq!(
-            rebroadcast_held_line(&uuid, "maker", "ETH"),
+            rebroadcast_held_line(&uuid, MAKER_PAYMENT, "ETH"),
             format!(
                 "Swap {uuid} (maker payment, ETH): a node took the transaction of the failed send at a re-broadcast; \
                  the payment counts as sent"
@@ -896,7 +1001,7 @@ mod tests {
         let cap_until = now_ms() / 1000 + cap_in_secs;
         let answer = common::block_on(ask_after_failed_send(
             &Uuid::new_v4(),
-            "maker",
+            MAKER_PAYMENT,
             "ETH",
             QUICK,
             cap_until,
@@ -1098,5 +1203,49 @@ mod tests {
             "the wait did not ask well above the asks of a maker payment"
         );
         assert_eq!(run.rebroadcasts, 0);
+    }
+
+    /// The WARN line of the slow phase of the wait of a payment after a failed send has the text it had.
+    #[test]
+    fn the_line_of_the_slow_phase_of_a_payment_keeps_its_text() {
+        let uuid = Uuid::new_v4();
+        assert_eq!(
+            failed_send_slow_phase_line(&uuid, "maker", "ETH", &LINE_PACING, "the nodes disagree"),
+            format!(
+                "Swap {uuid} (maker payment, ETH): whether the payment of the failed send exists stayed \
+                 undetermined; no new payment is signed, and the chain is asked every 13 s; kind of the last error: \
+                 the nodes disagree"
+            )
+        );
+    }
+
+    /// CRD ch.51 §51.6M R142 item 5: the wait of a fee, a claim or a refund ends at its cap in the fast phase,
+    /// before the next pause. The wait of a payment runs the attempts of its fast phase as it did, and ends at the
+    /// cap in its slow phase.
+    #[test]
+    fn a_wait_whose_cap_bounds_the_fast_phase_ends_there() {
+        let payment = wait_of(UNANSWERED, 1000, Some(ASKS));
+        let run = run_wait(payment, 0, &[], Read::Undetermined, None);
+        assert_eq!(
+            (run.answer, run.reads),
+            ("undetermined at the cap", QUICK.fast_attempts)
+        );
+
+        let capped = FailedSendWait {
+            cap_ends_fast_phase: true,
+            ..payment
+        };
+        let run = run_wait(capped, 0, &[], Read::Undetermined, None);
+        assert_eq!((run.answer, run.reads), ("undetermined at the cap", 1));
+
+        // An answer that decides the question ends the wait at the cap as anywhere.
+        let run = run_wait(capped, 0, &[Read::Found], Read::Undetermined, None);
+        assert_eq!((run.answer, run.reads), ("found", 1));
+
+        // Ahead of the cap the wait runs both phases.
+        let undetermined = Read::Undetermined;
+        let script = [undetermined, undetermined, undetermined, undetermined, Read::Found];
+        let run = run_wait(capped, 100_000, &script, Read::Fails, None);
+        assert_eq!((run.answer, run.reads), ("found", 5));
     }
 }

@@ -86,6 +86,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   check at the start saves the shorter text from now on; older records keep theirs. A coin that is not active is
   shown at the decimals of the coins configuration, a coin in neither at 24 places. No switch. CRD ch.51 (status
   note of 2026-12-12 under §51.6I) and ch.43 (status note under R43.1C.5).
+- **A taker fee, a claim or a refund on an EVM coin whose broadcast failed is followed before the step fails.** When
+  no node accepted the signed transaction of a taker fee, a claim or a refund of a legacy swap, the step used to
+  fail at once. The swap now keeps the signed transaction and asks the coin's nodes about it every 30 seconds. When
+  a node holds it, or it is mined, the step counts as sent and the swap goes on with it. While no node returns it
+  and its nonce is unused, the same signed bytes go to every node again for 120 seconds; nothing new is signed. A
+  send that every node refused is not sent again. The wait ends after 600 seconds at most, or at the step's own
+  deadline, and the step then fails as before, with the same events. This applies to ETH and ERC20 tokens; TRON
+  coins and the other coin families are not covered. Detail: PR #625; CRD ch.51 §51.6M (R140 to R144); ch.35,
+  status note of 2026-12-13 after R35.1.12.
+- **A taker whose claim of the maker payment could not be sent tries again in the same run.** A failed send of the
+  taker's claim in a running swap used to end the swap, and the claim then needed a restart or
+  `recover_funds_of_swap`. The taker now looks at the chain for a spend or a refund of the maker payment and sends
+  the claim again, with at most three sends inside the deadline of the claim stage, as it already did after a
+  restart. This applies to every coin family. Detail: PR #625; CRD ch.51 §51.6M (R145).
 
 #### Start-up and configuration
 
@@ -299,6 +313,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — new, planning (0.6.0): the EVM
   transaction after a send, the recovery record for the other coin families and one rule for the EVM nonce reads,
   built in parts; part 1 built, in PR #616.
+- [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 2 built: the fee, the claims
+  and the refunds of a legacy swap after a failed send, in PR #625.
 
 ## [0.5.3-beta.1] — 2026-12-12
 
