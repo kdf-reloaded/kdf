@@ -183,10 +183,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   its block range and then answered a smaller one, that smaller range became the window of the whole coin for the
   rest of the session, so one node with a low limit made every node of the coin search in small steps. In the
   reads that ask each node on its own (the swap reads of a legacy swap and `recover_funds_of_swap`), the smaller
-  range is now kept for that node only; the other nodes go on with the coin's `logs_block_range`. The first
-  reduction of a node is logged at WARN with the node and its new range. The read through the node failover is
-  unchanged. This applies to ETH and ERC20 tokens. Detail: PR #631; CRD ch.17, status note of 2026-12-14 after
-  R17.8.2.
+  range is now kept for that node only; the other nodes go on with the window of the coin, which is its
+  `logs_block_range` unless the read through the node failover lowered it. The first reduction of a node is logged
+  at WARN with the node and its new range. The read through the node failover is unchanged. This applies to ETH
+  and ERC20 tokens. Detail: PR #631; CRD ch.17, status note of 2026-12-14 after R17.8.2.
 
 ### Fixed
 
