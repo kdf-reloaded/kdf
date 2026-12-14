@@ -134,6 +134,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   taker fee and a token approval, on a coin whose node list names at least two hosts; TRON coins are not covered.
   The send itself, its result and the swap step do not change, and nothing new is signed. Detail: PR #616; CRD
   ch.35, status note of 2026-12-12 after R35.1.12.
+- **A transaction of a failed send that a node holds is looked for on the other nodes too.** A send that ended
+  with an error started no such look, since no node had accepted the transaction. When the coin later finds that a
+  node holds the kept transaction (a second broadcast that a node takes or already has, or a read that shows it
+  returned by a node and not mined), it now starts the same look for it, once per transaction. The answers of
+  that broadcast and of that read, and the swap steps that use them, do not change. CRD ch.35, status note of
+  2026-12-14 after R35.1.12.
 
 ### Fixed
 
@@ -315,6 +321,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   built in parts; part 1 built, in PR #616.
 - [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 2 built: the fee, the claims
   and the refunds of a legacy swap after a failed send, in PR #625.
+- [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 13 added and built: the look
+  for a kept transaction that a node holds.
 
 ## [0.5.3-beta.1] — 2026-12-12
 

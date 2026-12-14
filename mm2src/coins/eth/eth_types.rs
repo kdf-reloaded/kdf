@@ -505,6 +505,9 @@ pub struct EthCoinImpl {
     /// The token was activated from an inline `protocol` instead of the coins config. Such a custom
     /// token is a wallet-only coin and has no coins-config entry to say so (CRD ch.35 R35.2.7).
     pub(crate) custom_token: bool,
+    /// The kept transactions for which this instance started a look, and the pace of these looks (CRD ch.35, status
+    /// note of 2026-12-14 after R35.1.12, item 2). Session state of the instance; a token has its own.
+    pub(crate) kept_send_looks: super::eth_look_after_send::KeptSendLooks,
 }
 
 // ─── V2 swap types ──────────────────────────────────────────────────────────

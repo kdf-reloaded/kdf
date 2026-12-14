@@ -437,6 +437,7 @@ async fn build_tron_coin(
         swap_gas_fee_policy: Mutex::new(SwapGasFeePolicy::default()),
         erc20_tokens_infos: Default::default(),
         custom_token: false,
+        kept_send_looks: Default::default(),
     };
     Ok(EthCoin(Arc::new(coin)))
 }
@@ -548,6 +549,7 @@ impl EthCoin {
             swap_gas_fee_policy: Mutex::new(self.swap_gas_fee_policy()),
             erc20_tokens_infos: Default::default(),
             custom_token: false,
+            kept_send_looks: Default::default(),
         };
         Ok(EthCoin(Arc::new(token_impl)))
     }

@@ -1,6 +1,6 @@
 //! SwapOps and WatcherOps trait implementations for EthCoin.
 
-use super::eth_swap_evidence::{KeptSend, OwnPaymentState};
+use super::eth_swap_evidence::{KeptSend, KeptTransactionRead, OwnPaymentState};
 use super::*;
 use crate::eth::tron::swap::send as tron_send;
 use crate::eth::tron::TronAddress;
@@ -552,7 +552,9 @@ impl SwapOps for EthCoin {
         if !self.is_own_payment_call(kept_tx, swap_contract_address, &id) {
             return None;
         }
-        Some(assert_send_future(self.rebroadcast_kept_payment(kept_tx)).await)
+        // CRD ch.35, status note of 2026-12-14 after R35.1.12, item 1: a second broadcast that answers that a node
+        // holds the transaction starts the look for it. The answer does not wait for the look (item 4).
+        Some(assert_send_future(self.rebroadcast_kept_send_with_look(kept_tx)).await)
     }
 
     /// An EVM coin has this read for a signed EVM transaction that the coin's own address signed (CRD ch.51 §51.6M
@@ -561,16 +563,27 @@ impl SwapOps for EthCoin {
     ///
     /// The node requests are those of [`SwapOps::check_if_my_payment_sent_after_failed_send`] without the state of
     /// the swap contract: the transaction by its hash, then its receipt, or the signer's transaction count when the
-    /// node does not return the transaction ([`EthCoin::kept_transaction_state`]).
+    /// node does not return the transaction ([`EthCoin::kept_transaction_read`]).
+    ///
+    /// A read that finds the transaction returned by a node and not mined starts the look for it
+    /// ([`EthCoin::start_look_for_kept_send`]; CRD ch.35, status note of 2026-12-14 after R35.1.12, item 1). A read
+    /// that finds it mined starts none, and neither does any other answer. The answer is the one of the read and
+    /// does not wait for the look (item 4).
     fn read_kept_transaction(
         &self,
         kept_tx: &TransactionEnum,
     ) -> Option<Box<dyn Future<Item = crate::KeptTransactionState, Error = String> + Send>> {
         use crate::eth::alloy_compat::assert_send_future;
 
-        let kept = KeptSend::of(self.own_kept_transaction(kept_tx)?);
+        let kept_tx = self.own_kept_transaction(kept_tx)?.clone();
         let selfi = self.clone();
-        let fut = async move { assert_send_future(selfi.kept_transaction_state(kept)).await };
+        let fut = async move {
+            let read = assert_send_future(selfi.kept_transaction_read(KeptSend::of(&kept_tx))).await?;
+            if read == KeptTransactionRead::HeldNotMined {
+                selfi.start_look_for_kept_send(&kept_tx);
+            }
+            Ok(read.state())
+        };
         Some(Box::new(fut.boxed().compat()))
     }
 
@@ -578,11 +591,14 @@ impl SwapOps for EthCoin {
     /// [`SwapOps::read_kept_transaction`] (CRD ch.51 §51.6M R142 item 3; CRD ch.35, status note of 2026-12-13 after
     /// R35.1.12, item 2). The nonce of a transaction a node holds is recorded as that of an accepted broadcast
     /// ([`EthCoin::rebroadcast_kept_payment`]).
+    ///
+    /// A second broadcast that answers that a node holds the transaction starts the look for it
+    /// ([`EthCoin::rebroadcast_kept_send_with_look`]; CRD ch.35, status note of 2026-12-14 after R35.1.12, item 1).
     async fn rebroadcast_kept_transaction(&self, kept_tx: &TransactionEnum) -> Option<crate::PaymentRebroadcast> {
         use crate::eth::alloy_compat::assert_send_future;
 
         let kept_tx = self.own_kept_transaction(kept_tx)?;
-        Some(assert_send_future(self.rebroadcast_kept_payment(kept_tx)).await)
+        Some(assert_send_future(self.rebroadcast_kept_send_with_look(kept_tx)).await)
     }
 
     /// A TRON coin also compares the stored payment hash with the one of the payment this swap would send;

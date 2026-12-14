@@ -26,6 +26,10 @@ The parts are built in this order, each as its own PR into `dev` with its CRD te
    sent again as after a restart, on every coin family. CRD ch.51 §51.6M (R140 to R146). *Built in PR #625.*
 3. **The EVM steps of swap protocol v2 after a failed send.** After the shape of the v2 events and abort
    reasons is set (plan [`swap-v2-state-and-abort-reason-naming`](swap-v2-state-and-abort-reason-naming.md)).
+13. **The look for a kept transaction that a node holds.** A transaction of a failed send that a node holds
+    (part 2) gets the look of part 1, once per transaction: at a second broadcast that a node takes or already
+    has, and at a read that shows it returned by a node and not mined. CRD ch.35, status note of 2026-12-14
+    after R35.1.12.
 
 ### Recovery status, stage 2
 

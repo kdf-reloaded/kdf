@@ -919,6 +919,63 @@ coin signs itself (swap payments, spends, refunds, approvals, `withdraw`) is
 > The reference's behavior on these points was not checked, so nothing here
 > is bound against it.
 
+> **Status note (2026-12-14, Reloaded-original, clean side; maintainer
+> decision of 2026-12-14).** *The look for a kept transaction that a node
+> holds.* One addition to the status notes of 2026-12-12 and 2026-12-13
+> above. No existing sentence is changed.
+>
+> A send that ended with an error starts no look, since no node accepted
+> it. When the coin then finds that a node holds the kept transaction, the
+> transaction can rest with that one node, as after an acceptance at step
+> 2. The coin then starts the look of the status note of 2026-12-12 for it.
+>
+> 1. *When the look starts.* For a kept transaction of the coin's own
+>    address, on a coin that has a look (item 1 of the status note of
+>    2026-12-12), at each of:
+>    - a second broadcast of the kept transaction (item 3 of the status
+>      note of 2026-12-11 and item 2 of the status note of 2026-12-13) that
+>      answers *held*: a node took the transaction, or answered that it
+>      already has it;
+>    - a read of the kept transaction (item 1 of the status note of
+>      2026-12-13) that answers that a node returns it and it is not mined.
+>
+>    A read that answers *mined and succeeded* starts no look, and neither
+>    does any other answer.
+> 2. *Once per transaction.* The coin instance keeps the hashes of the
+>    kept transactions for which it started a look, at most 1,024 of them
+>    with the oldest dropped first, for its session. A transaction whose
+>    hash is kept starts no second look, whichever of the two events of
+>    item 1 comes again. A token keeps its own hashes.
+> 3. *The look* is the one of the status note of 2026-12-12, items 2 to 5,
+>    with the same asks, ends and log lines. Its times count from the
+>    moment the look is started, which stands for the acceptance in those
+>    items and in its lines.
+> 4. *What does not change.* The answer of the second broadcast and of the
+>    read, the record of the nonce, and every step of a swap that uses them
+>    (chapter 51 §51.6M) are as before: none of them waits for the look or
+>    depends on how it ends. A send that a node accepted starts its look at
+>    step 2 as before and is not counted in item 2.
+>
+> Known limit: a coin instance that is not the registered instance of its
+> ticker makes no look (item 2 of the status note of 2026-12-12) and keeps
+> the hash all the same.
+>
+> Local to the node: no wire shape changes and nothing is signed. The
+> reference's behavior on this point was not checked, so nothing here is
+> bound against it.
+>
+> T35.42 *The look for a kept transaction that a node holds.* With scripted
+> nodes of two hosts: a second broadcast of a kept transaction that a node
+> takes starts one look, which asks the nodes for the transaction and sends
+> the same bytes again while nodes of fewer than two hosts return it; a
+> second broadcast that a node answers with "already known" starts it too; a
+> read that shows the transaction returned by a node and not mined starts
+> it; a read that shows it mined, a refused or open second broadcast and an
+> undetermined read start none; a second event for the same transaction
+> starts no second look; the memory keeps at most 1,024 hashes; a coin
+> whose nodes are of one host starts none; the answers of the second
+> broadcast and of the read are the same with and without a look.
+
 A caller-supplied raw transaction submitted through the `send_raw_transaction`
 RPC is **not** a signed-by-the-coin send: it is broadcast through R35.1.8, so a
 JSON-RPC rejection from the first node leads to a submission to the next node,
@@ -3236,3 +3293,10 @@ is decided together with this item.
   checked and nothing is bound against it. It takes no forbidden-class
   input, so chapter 01 R38 is not engaged and no gate pass is required. No
   cleared sentence was edited.
+- *Clean-side addition of 2026-12-14 (forbidden corpus not consulted):* the
+  status note of 2026-12-14 after R35.1.12 (the look for a kept transaction
+  that a node holds) and the test row T35.42 inside it. It records the
+  maintainer's decision of 2026-12-14 and rests on this repository's code.
+  The reference's behavior on this point was not checked and nothing is
+  bound against it. It takes no forbidden-class input, so chapter 01 R38 is
+  not engaged and no gate pass is required. No cleared sentence was edited.
