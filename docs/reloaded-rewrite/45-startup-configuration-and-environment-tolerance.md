@@ -1431,7 +1431,7 @@ crate is deferred until it drops that dependency.
   documents. Its statements about the reference restate the divergence note
   of §45.11 with the two values exchanged; no reference input and no
   forbidden-class input; no sentence of the chapter is changed.
-- *Clean-side addition of 2026-12-14 (PR #NNN):* the status note after
+- *Clean-side addition of 2026-12-14 (PR #623):* the status note after
   R45.6B.2 on lookups through the operating system's name-lookup service
   (bound, one lookup per name, one retry), with the tests T45.32 to T45.36.
   Reloaded-original; it records the maintainer's decision of 2026-12-14; its

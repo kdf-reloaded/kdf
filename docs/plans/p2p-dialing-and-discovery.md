@@ -61,7 +61,7 @@ lookups of R8c item 7 onto the shared resolver, and they become asynchronous wit
   - On 2026-12-13 the maintainer changed the default to the system resolver (PR #617; CRD ch.45,
     status note of that day after R45.6B.2). `"google"` stays as an explicit choice. The cache and
     the last known answer apply only with `"google"` or fixed servers.
-  - On 2026-12-14 the maintainer added pacing for the lookups of the system resolver (PR #NNN; CRD
+  - On 2026-12-14 the maintainer added pacing for the lookups of the system resolver (PR #623; CRD
     ch.45, status note of that day after R45.6B.2): at most 32 at a time, one lookup per name
     asked at the same moment, one retry after a temporary failure. A cache and last known answers
     in the system mode stay out.
