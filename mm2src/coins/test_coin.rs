@@ -1,5 +1,6 @@
 use super::{CoinBalance, HistorySyncState, MarketCoinOps, MmCoin, RawTransactionFut, RawTransactionRequest, SwapOps,
             TradeFee, TransactionEnum, TransactionFut};
+use crate::KeptTransactionState;
 use crate::LegacyClaimant;
 use crate::PaymentRebroadcast;
 use crate::SpendSafeAmountError;
@@ -263,6 +264,17 @@ impl SwapOps for TestCoin {
     ) -> Option<PaymentRebroadcast> {
         None
     }
+
+    // The trait default, listed so a test can mock it.
+    fn read_kept_transaction(
+        &self,
+        kept_tx: &TransactionEnum,
+    ) -> Option<Box<dyn Future<Item = KeptTransactionState, Error = String> + Send>> {
+        None
+    }
+
+    // The trait default, listed so a test can mock it.
+    async fn rebroadcast_kept_transaction(&self, kept_tx: &TransactionEnum) -> Option<PaymentRebroadcast> { None }
 
     async fn search_for_swap_tx_spend_my(
         &self,

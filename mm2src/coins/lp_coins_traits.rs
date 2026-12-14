@@ -254,6 +254,35 @@ pub trait SwapOps {
         None
     }
 
+    /// What became of the signed transaction `kept_tx` of a fee, claim or refund send that ended with an error
+    /// ([`TransactionErr::get_tx`]): a broadcast no node confirmed, which a node may still have taken (CRD ch.51
+    /// §51.6M R141; CRD ch.35, status note of 2026-12-13 after R35.1.12, item 1). The read answers for the
+    /// transaction only; it asks no swap contract for a state.
+    ///
+    /// `None` says that this coin has no such read for `kept_tx`, which is the default: the step then ends as it
+    /// did without the read. A coin that has the read returns it, and the read answers:
+    ///
+    /// - `Ok(state)`: see [`KeptTransactionState`];
+    /// - `Err`: the read cannot decide. The text carries the marker of [`crate::swap_evidence::undetermined`]. The
+    ///   answer that no node returns the transaction and its nonce is unused is the error that
+    ///   [`crate::swap_evidence::is_failed_send_nonce_unused`] recognizes.
+    fn read_kept_transaction(
+        &self,
+        _kept_tx: &TransactionEnum,
+    ) -> Option<Box<dyn Future<Item = KeptTransactionState, Error = String> + Send>> {
+        None
+    }
+
+    /// Broadcasts once more the signed transaction `kept_tx` of a send that ended with an error
+    /// ([`TransactionErr::get_tx`]): the same bytes, to every node of the coin. Nothing is signed (CRD ch.51 §51.6M
+    /// R142 item 3; CRD ch.35, status note of 2026-12-13 after R35.1.12, item 2). The swap machine calls it while
+    /// the read of [`SwapOps::read_kept_transaction`] answers that no node returns the transaction and its nonce is
+    /// unused.
+    ///
+    /// `None` says that this coin has no such op for `kept_tx`, which is the default. A coin has it only for a
+    /// transaction for which it has the read of [`SwapOps::read_kept_transaction`].
+    async fn rebroadcast_kept_transaction(&self, _kept_tx: &TransactionEnum) -> Option<PaymentRebroadcast> { None }
+
     async fn search_for_swap_tx_spend_my(
         &self,
         time_lock: u32,

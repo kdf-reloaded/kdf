@@ -40,7 +40,7 @@ use super::*;
 use crate::eth::abi::Contract;
 use crate::node_url::{host_only, scrub_node_url, UNNAMED_NODE};
 use crate::swap_evidence::{agree, agree_with_tips, node_name, Agreement, Undetermined, UndeterminedReason};
-use crate::{CanRefundHtlc, FindPaymentSpendError, SwapEvidencePolicy};
+use crate::{CanRefundHtlc, FindPaymentSpendError, KeptTransactionState, SwapEvidencePolicy};
 use common::log::{debug, warn};
 use std::future::Future as StdFuture;
 
@@ -1349,6 +1349,17 @@ fn own_payment_undetermined(reason: &str, detail: &str) -> String {
     )
 }
 
+/// The error of a read of a kept transaction that cannot decide (CRD ch.51 §51.6M R141): the marker of
+/// [`crate::swap_evidence::undetermined`] with the fixed `reason`, then `detail` (a transaction hash; never a node's
+/// text).
+fn kept_transaction_undetermined(reason: &str, detail: &str) -> String {
+    format!(
+        "Undetermined what became of the kept transaction: {}{}",
+        crate::swap_evidence::undetermined(reason, &[]),
+        detail
+    )
+}
+
 /// The reads behind the already-sent question of the wallet's own legacy payment (CRD ch.39 §39.11.5A; ch.51, status
 /// note of 2026-11-28 after R29). Every answer that cannot decide is an error with the marker of
 /// [`crate::swap_evidence::undetermined`]; the text of a node's error is logged at DEBUG and is not part of it.
@@ -1550,30 +1561,7 @@ impl EthCoin {
     /// trusted node is silent.
     pub(crate) async fn failed_send_left_no_payment(&self, kept: KeptSend) -> Result<(), String> {
         let transaction = format!(" ({:#x})", kept.hash);
-        let fate = match self.agreed_swap_reads() {
-            None => self.failed_send_fate_by_failover(kept).await?,
-            Some(policy) => {
-                let outcome = if matches!(policy, SwapEvidencePolicy::Insufficient { .. }) {
-                    Self::too_few_nodes()
-                } else {
-                    assert_send_future(self.agree_at_own_tips(
-                        &policy,
-                        true,
-                        move |node: Web3Instance, at: u64| assert_send_future(failed_send_fate_on(node, kept, at)),
-                        |fate: &FailedSendFate| *fate,
-                        |fate| matches!(fate, FailedSendFate::Pending | FailedSendFate::Mined),
-                    ))
-                    .await
-                };
-                match outcome {
-                    Agreement::Agreed { decision, .. } => decision.decision,
-                    Agreement::Undetermined(undetermined) => {
-                        let subject = format!("transaction {:#x}", kept.hash);
-                        return Err(self.report_undetermined("state of the failed send", &subject, &undetermined));
-                    },
-                }
-            },
-        };
+        let fate = self.failed_send_fate(kept, own_payment_undetermined).await?;
         match fate {
             FailedSendFate::MinedFailed => Ok(()),
             FailedSendFate::UnknownNonceUsed => {
@@ -1588,15 +1576,105 @@ impl EthCoin {
         }
     }
 
+    /// The fate of the transaction `kept`, whose send ended with an error, as the nodes of the coin show it. Under
+    /// an agreed policy two nodes, each at its own latest block, or the trusted node alone, must show the same fate;
+    /// a node that returns the transaction while it is not mined and failed is taken alone. Without a policy the
+    /// reads go once through the coin's node failover ([`EthCoin::failed_send_fate_by_failover`]).
+    ///
+    /// # Errors
+    ///
+    /// A read failed, the nodes disagree, too few of them answer, or the trusted node is silent. The text carries
+    /// the marker of [`crate::swap_evidence::undetermined`]; `undetermined` builds the text of a failed read of the
+    /// failover path from the fixed reason and the transaction.
+    async fn failed_send_fate(
+        &self,
+        kept: KeptSend,
+        undetermined: fn(&str, &str) -> String,
+    ) -> Result<FailedSendFate, String> {
+        let Some(policy) = self.agreed_swap_reads() else {
+            return self.failed_send_fate_by_failover(kept, undetermined).await;
+        };
+        let outcome = if matches!(policy, SwapEvidencePolicy::Insufficient { .. }) {
+            Self::too_few_nodes()
+        } else {
+            assert_send_future(self.agree_at_own_tips(
+                &policy,
+                true,
+                move |node: Web3Instance, at: u64| assert_send_future(failed_send_fate_on(node, kept, at)),
+                |fate: &FailedSendFate| *fate,
+                |fate| matches!(fate, FailedSendFate::Pending | FailedSendFate::Mined),
+            ))
+            .await
+        };
+        match outcome {
+            Agreement::Agreed { decision, .. } => Ok(decision.decision),
+            Agreement::Undetermined(undetermined) => {
+                let subject = format!("transaction {:#x}", kept.hash);
+                Err(self.report_undetermined("state of the failed send", &subject, &undetermined))
+            },
+        }
+    }
+
+    /// The signed EVM transaction in `kept_tx` when this coin has the read of a kept transaction for it (CRD ch.51
+    /// §51.6M R140): the coin is not of the TRON family, and its own address signed the transaction.
+    pub(crate) fn own_kept_transaction<'a>(&self, kept_tx: &'a TransactionEnum) -> Option<&'a SignedEthTx> {
+        if self.is_tron_family() {
+            return None;
+        }
+        match kept_tx {
+            TransactionEnum::SignedEthTx(tx) if tx.sender() == self.my_address => Some(tx),
+            _ => None,
+        }
+    }
+
+    /// The read of the kept transaction `kept` of a send that ended with an error (CRD ch.51 §51.6M R141; CRD
+    /// ch.35, status note of 2026-12-13 after R35.1.12, item 1). It answers for the transaction only and asks no
+    /// swap contract for a state:
+    ///
+    /// - [`KeptTransactionState::Held`]: a node returns the transaction and it is not mined, or it is mined and
+    ///   succeeded;
+    /// - [`KeptTransactionState::MinedFailed`]: it is mined and failed;
+    /// - [`KeptTransactionState::Gone`]: no node of the coin returns it and the signer's transaction count is above
+    ///   its nonce. Every node of the coin was asked for the transaction once more before this answer.
+    ///
+    /// The fates are read as [`EthCoin::failed_send_left_no_payment`] reads them ([`EthCoin::failed_send_fate`]).
+    ///
+    /// # Errors
+    ///
+    /// Everything else, with the marker of [`crate::swap_evidence::undetermined`]: no node returns the transaction
+    /// and its nonce is unused (the reason [`crate::swap_evidence::is_failed_send_nonce_unused`] recognizes), the
+    /// nonce reads as used while a node of the coin returns the transaction, a read failed, the nodes disagree, too
+    /// few of them answer, or the trusted node is silent.
+    pub(crate) async fn kept_transaction_state(&self, kept: KeptSend) -> Result<KeptTransactionState, String> {
+        let transaction = format!(" ({:#x})", kept.hash);
+        match self.failed_send_fate(kept, kept_transaction_undetermined).await? {
+            FailedSendFate::Pending | FailedSendFate::Mined => Ok(KeptTransactionState::Held),
+            FailedSendFate::MinedFailed => Ok(KeptTransactionState::MinedFailed),
+            FailedSendFate::UnknownNonceUsed => {
+                if self.any_node_returns(kept.hash).await {
+                    return Err(kept_transaction_undetermined(FAILED_SEND_KNOWN_ELSEWHERE, &transaction));
+                }
+                Ok(KeptTransactionState::Gone)
+            },
+            FailedSendFate::UnknownNonceUnused => {
+                Err(kept_transaction_undetermined(FAILED_SEND_NONCE_UNUSED, &transaction))
+            },
+        }
+    }
+
     /// The fate of the transaction `kept` read once through the coin's node failover; the sender's transaction count
-    /// is read at the latest block.
-    async fn failed_send_fate_by_failover(&self, kept: KeptSend) -> Result<FailedSendFate, String> {
+    /// is read at the latest block. `undetermined` builds the error of a failed read.
+    async fn failed_send_fate_by_failover(
+        &self,
+        kept: KeptSend,
+        undetermined: fn(&str, &str) -> String,
+    ) -> Result<FailedSendFate, String> {
         use alloy::providers::Provider;
 
         let hash = kept.hash;
         let failed = |e: &dyn fmt::Display| {
             debug!("[{}] {} ({:#x}): {}", self.ticker(), FAILED_SEND_READ_FAILED, hash, e);
-            own_payment_undetermined(FAILED_SEND_READ_FAILED, &format!(" ({:#x})", hash))
+            undetermined(FAILED_SEND_READ_FAILED, &format!(" ({:#x})", hash))
         };
         let provider = self.alloy_provider();
         let alloy_hash = alloy::primitives::B256::from_slice(&hash.0);

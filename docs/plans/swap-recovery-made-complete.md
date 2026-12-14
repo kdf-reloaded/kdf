@@ -23,7 +23,7 @@ The parts are built in this order, each as its own PR into `dev` with its CRD te
 2. **The fee, the claims and the refunds of a legacy swap after a failed send.** The five sends that are not
    the swap's payment follow a kept transaction as the payment stages do: the same bytes are sent again within
    a bound, a transaction a node holds counts as sent, and the taker's claim that failed in a running swap is
-   sent again as after a restart, on every coin family.
+   sent again as after a restart, on every coin family. CRD ch.51 §51.6M (R140 to R146).
 3. **The EVM steps of swap protocol v2 after a failed send.** After the shape of the v2 events and abort
    reasons is set (plan [`swap-v2-state-and-abort-reason-naming`](swap-v2-state-and-abort-reason-naming.md)).
 

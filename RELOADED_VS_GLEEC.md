@@ -1025,6 +1025,19 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   transaction a peer validates are the same, so no switch exists. CRD ch.35, status note of 2026-12-12 after
   R35.1.12.
 
+- **The fee, the claims and the refunds of a legacy swap follow a transaction of an EVM coin whose broadcast
+  failed, and a taker whose claim send failed claims again in the same run.** When no asked node accepted the
+  signed transaction of a taker fee, a claim or a refund, KDF Reloaded keeps the transaction, signs no new one and
+  asks the coin's nodes about it. A transaction a node holds counts as sent, and the step goes on with its success
+  event. While no node returns it and its nonce is unused, the same signed bytes go to every node again for 120
+  seconds. The wait ends after 600 seconds at most, or at the step's own deadline, and the step then fails as
+  before; a send that every asked node refused is not sent again. This applies to ETH and ERC20 tokens, not to
+  TRON coins. On every coin family, a taker whose send of the claim of the maker payment fails in a running swap
+  looks at the chain and sends the claim again, with at most three sends, as it already did after a restart. In
+  GLEEC KDF a failed send of that claim in a run ends the swap (CRD ch.51 §51.6L, divergence note, item 5); its
+  behavior after the other failed sends was not checked. No message between the peers and no event type changes,
+  so no switch exists. CRD ch.51 §51.6M (R140 to R146); ch.35, status note of 2026-12-13 after R35.1.12.
+
 - **An EVM node that refuses `eth_getLogs` for a single block is skipped for log reads, and the log window shrinks
   only to a size a node answered.** KDF Reloaded makes the window of its event searches (`logs_block_range`)
   smaller when a node refuses a range as too large, and only once the node answers the smaller range. A node
