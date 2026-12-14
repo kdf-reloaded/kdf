@@ -36,8 +36,9 @@ The developer-facing rule (mandatory for AI assistants, strong recommendation fo
   tokens (CRD ch.51 §51.6J, status note of 2026-12-14): a recovery of a legacy swap on an EVM coin writes its entry
   with the signed transaction before the broadcast and then tells `accepted`, `refused` or `unknown`, and
   `recover_funds_of_swap` with `use_recorded_tx` answers the recorded transaction or broadcasts its bytes again
-  to every node of the coin. TRON coins are not covered. The CRD records no counterpart for GLEEC KDF. This is a
-  Reloaded addition. Detail: PR #630.
+  to every node of the coin, and a recorded transaction that a node then holds gets the look for a kept
+  transaction (CRD ch.35, status note of 2026-12-14 after R35.1.12). TRON coins are not covered. The CRD records
+  no counterpart for GLEEC KDF. This is a Reloaded addition. Detail: PR #630.
 - For a legacy swap, a recovery entry written before the broadcast, a recovery preview, and a repeated recovery that answers the recorded transaction (CRD ch.51 §51.6J): on the UTXO coins of the common swap path and on shielded coins, a recovery writes its entry with the built transaction before the broadcast and then tells `accepted`, `refused` or `unknown`; `my_swap_recovery_status` with `include_recovery_preview` tells what a recovery would do now and sends nothing; `recover_funds_of_swap` with `use_recorded_tx` answers or broadcasts again the transaction already in the record; a claim or refund that the swap's own run could not send gets an entry with `origin` `swap`. Both members are optional, and a request without them is answered as before. This is a Reloaded addition.
 - A record of the recovery attempts of a swap and the read-only method `my_swap_recovery_status` (CRD ch.51 §51.6H): each `recover_funds_of_swap` call leaves an entry (stage, whether a transaction was sent, action, coin, transaction, error text) in a file per swap under `SWAPS/RECOVERY/`, which survives a restart; the method answers from the saved swap and that record without asking a server. The saved swap is not changed and nothing is sent to a peer. This is a Reloaded addition.
 - The transaction of a failed send in the failure events of a legacy swap (CRD ch.51, status notes of 2026-12-14

@@ -3515,6 +3515,23 @@ Writes to the record of one swap do not overlap, whoever makes them.
 > of item 1 is the text of the send's error and can hold what a node
 > answered, as the `error` of an entry does since R101. The reference has
 > no counterpart (§51.6I: R110, R111).
+>
+> *Addition of 2026-12-14 (the look for a second broadcast).* It stands in
+> place of the last sentence of the first case of item 4. A second
+> broadcast of item 4 starts the look for a kept transaction that a node
+> holds (chapter 35, status note of 2026-12-14 after R35.1.12 about that
+> look, items 1 to 4), once per transaction:
+>
+> - when a node takes the recorded transaction, or answers that it already
+>   has it;
+> - when every node refuses it and the read shows that a node returns it
+>   and it is not mined.
+>
+> A read that shows it mined and succeeded starts no look, and neither does
+> any other end of the second broadcast. The answer of the call and the
+> entry are as item 4 states, and the call does not wait for the look.
+> Limits of the look: a coin whose nodes are all of one host has none, and
+> a look ends when the node stops.
 
 ## 51.6K Bound Lock Duration of a Coin Pair and Its Slow-Coin Factors
 
@@ -6493,7 +6510,16 @@ of 2026-12-14 in §51.6J).* With scripted EVM nodes:
    refused before its first stage, answers a recorded transaction that the
    recovery finds as the spend, and broadcasts recorded bytes again;
 6. the recorded bytes of a legacy and of a type-2 transaction are read
-   back as the transaction with the recorded id.
+   back as the transaction with the recorded id;
+7. in place of the clause of item 3 about the look (the addition of
+   2026-12-14 in §51.6J): a second broadcast that a node takes starts one
+   look, which asks the nodes for the transaction and sends the same bytes
+   again while nodes of fewer than two hosts return it; one that a node
+   answers with "already known" starts it too; when every node refuses and
+   a node returns the transaction not mined, the look starts and the
+   answer is found; when it is mined and succeeded, and at every other
+   end, none starts; a second broadcast of the same recorded transaction
+   starts no second look; the answers are those of item 3.
 
 ## 51.13 Deferred Work
 
@@ -7376,4 +7402,7 @@ reference rows alike.
   Reloaded-original; it records the maintainer's order of 2026-12-12 and
   rests on this repository's code and on the cleared text of §51.6J, §51.6M
   and chapter 35 R35.1.12. It takes no forbidden-class input and changes no
-  sentence of the chapter.
+  sentence of the chapter. The addition of 2026-12-14 at the end of that
+  note (the look for a second broadcast) and item 7 of T69 belong to it;
+  they record the maintainer's decision of 2026-12-14 and rest on the
+  status note of 2026-12-14 after chapter 35 R35.1.12 about the look.

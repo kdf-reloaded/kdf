@@ -4750,7 +4750,7 @@ impl EthCoin {
     /// The second broadcast of the recorded bytes `tx_hex` of a legacy claim or refund (CRD ch.51 §51.6J, status
     /// note of 2026-12-14, item 4; R117 item 4). The bytes are read as a signed transaction of this coin's own
     /// address and go to every node of the coin as [`EthCoin::rebroadcast_kept_payment`] sends them: nothing is
-    /// signed, and no look after the send is started.
+    /// signed.
     ///
     /// - A node takes the transaction, or answers that it already has it: [`RecordedRebroadcast::Accepted`]. Its
     ///   nonce is recorded as the nonce of an accepted broadcast (CRD ch.35 R35.1.12A item 1).
@@ -4760,6 +4760,18 @@ impl EthCoin {
     ///   [`RecordedRebroadcast::Refused`] with `known_to_server: false`; a read that cannot decide is
     ///   [`RecordedRebroadcast::Unknown`].
     /// - Any other end of the broadcast: [`RecordedRebroadcast::Unknown`].
+    ///
+    /// The look for a kept transaction that a node holds is started for the recorded transaction, once per
+    /// transaction, as the second broadcast and the read of a kept transaction start it (CRD ch.51 §51.6J, status
+    /// note of 2026-12-14; CRD ch.35, status note of 2026-12-14 after R35.1.12):
+    ///
+    /// - when a node takes the transaction or answers that it already has it
+    ///   ([`EthCoin::rebroadcast_kept_send_with_look`]);
+    /// - when every node refuses it and the read shows that a node returns it and it is not mined
+    ///   ([`EthCoin::start_look_for_kept_send`]).
+    ///
+    /// A read that shows it mined and succeeded starts no look, and neither does any other end. The answers above
+    /// and the record of the nonce are the same with and without the look, and the call does not wait for it.
     ///
     /// Bytes that are not a signed transaction of this coin's own address, and every call of a coin of the TRON
     /// family, answer [`RecordedRebroadcast::Unknown`] and send nothing. Every text of an answer is one of the
@@ -4778,7 +4790,8 @@ impl EthCoin {
         let Some(recorded) = self.own_kept_transaction(&recorded) else {
             return RecordedRebroadcast::Unknown(RECORDED_TX_NOT_OWN.to_owned());
         };
-        match self.rebroadcast_kept_payment(recorded).await {
+        // A broadcast that answers that a node holds the transaction starts the look for it.
+        match self.rebroadcast_kept_send_with_look(recorded).await {
             PaymentRebroadcast::Held => RecordedRebroadcast::Accepted,
             PaymentRebroadcast::Open => {
                 RecordedRebroadcast::Unknown(FailedBroadcastKind::NotEveryNodeAnswered.phrase().to_owned())
@@ -4786,6 +4799,10 @@ impl EthCoin {
             PaymentRebroadcast::Refused => {
                 let text = FailedBroadcastKind::EveryNodeRefused.phrase().to_owned();
                 let read = self.kept_transaction_read(KeptSend::of(recorded)).await;
+                // Only a transaction that a node returns and that is not mined starts the look.
+                if matches!(read, Ok(KeptTransactionRead::HeldNotMined)) {
+                    self.start_look_for_kept_send(recorded);
+                }
                 match read.map(KeptTransactionRead::state) {
                     Ok(KeptTransactionState::Held) => RecordedRebroadcast::Refused {
                         text,

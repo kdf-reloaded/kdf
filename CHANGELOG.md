@@ -134,8 +134,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   nothing is signed. The call answers the recorded transaction when a node takes it or already has it, and when
   every node refuses it while a node returns it or it is mined and succeeded. When every node refuses it and it
   is mined and failed, or no node returns it, the recovery goes on and signs a new transaction. When the outcome
-  is not known, the call answers an error and signs nothing. TRON coins are not covered. Without the member the
-  call works as before. Detail: PR #630; CRD ch.51 §51.6J (status note of 2026-12-14).
+  is not known, the call answers an error and signs nothing. A recorded transaction that a node takes or already
+  has, or that a node returns unmined after every node refused it, gets the look for a kept transaction that a
+  node holds (PR #629), once per transaction; the call does not wait for it. TRON coins are not covered. Without
+  the member the call works as before. Detail: PR #630; CRD ch.51 §51.6J (status note of 2026-12-14 and its
+  addition).
 
 #### Start-up and configuration
 

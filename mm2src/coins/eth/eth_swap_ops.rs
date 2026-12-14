@@ -610,6 +610,11 @@ impl SwapOps for EthCoin {
     /// is signed, and a refusal by every node is followed by the read of the state of the transaction
     /// ([`EthCoin::rebroadcast_recorded`]). `known_to_server` of a refusal is `true` when that read answers that
     /// the transaction is held.
+    ///
+    /// The second broadcast starts the look for a kept transaction that a node holds, once per transaction: when a
+    /// node takes the transaction or answers that it already has it, and when every node refuses it and the read
+    /// shows that a node returns it and it is not mined (CRD ch.51 §51.6J, status note of 2026-12-14; CRD ch.35,
+    /// status note of 2026-12-14 after R35.1.12). The answer does not wait for the look.
     async fn rebroadcast_recorded_spend(&self, tx_hex: &[u8]) -> crate::broadcast_watch::RecordedRebroadcast {
         use crate::eth::alloy_compat::assert_send_future;
 
