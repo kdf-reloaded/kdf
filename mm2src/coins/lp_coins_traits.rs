@@ -60,6 +60,42 @@ pub enum LegacyClaimant {
 pub trait SwapOps {
     fn send_taker_fee(&self, dex_fee: &DexFee, fee_addr: &[u8], uuid: &[u8]) -> TransactionFut;
 
+    /// The taker fee of [`SwapOps::send_taker_fee`], with its bytes saved before they are broadcast (CRD ch.51 R27).
+    /// The coin builds and signs the fee as `send_taker_fee` does, calls `save` with the signed bytes, and broadcasts
+    /// only once `save` has answered `Ok`; when it answers an error, nothing is broadcast and the send ends with an
+    /// error. A coin that signs again within the same send (the UTXO retry at a raised fee rate) calls `save` again
+    /// before that broadcast. After the broadcast the coin does whatever `send_taker_fee` does after it, and the
+    /// answer is the fee transaction as `send_taker_fee` answers it.
+    ///
+    /// The coin keeps the inputs of the fee away from its other sends from their selection until the broadcast has
+    /// been answered, as `send_taker_fee` does, and a refused broadcast frees them as it does there.
+    ///
+    /// `None` says that the coin does not support it, which is the default: the swap then sends its fee through
+    /// `send_taker_fee`, as before.
+    async fn send_taker_fee_saved_first(
+        &self,
+        _dex_fee: &DexFee,
+        _fee_addr: &[u8],
+        _uuid: &[u8],
+        _save: crate::saved_fee::SaveSignedFee,
+    ) -> Option<Result<TransactionEnum, TransactionErr>> {
+        None
+    }
+
+    /// Broadcasts again the taker fee whose bytes `tx_bytes` a fee step saved through
+    /// [`SwapOps::send_taker_fee_saved_first`] (CRD ch.51 R27). Nothing is signed. The coin first asks the chain for
+    /// the transaction by its id; a transaction the chain shows, mined or waiting, counts as sent and is not
+    /// broadcast. Otherwise it broadcasts the bytes; an answer that means "already known" or "already in a block"
+    /// counts as sent, and after any other error the chain is asked once more. Then the coin does what it does after
+    /// the broadcast of a new fee, and answers the fee transaction. An error says that the transaction was not
+    /// sent and can be sent no more in this swap.
+    ///
+    /// `None` says that the coin cannot broadcast a saved fee, which is the default. The swap then ends its fee step
+    /// with a failure: it never signs a second fee.
+    async fn broadcast_saved_taker_fee(&self, _tx_bytes: &[u8]) -> Option<Result<TransactionEnum, TransactionErr>> {
+        None
+    }
+
     fn send_maker_payment(
         &self,
         time_lock: u32,

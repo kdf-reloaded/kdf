@@ -410,6 +410,8 @@ pub(crate) struct Script {
     /// Set as `tip_floor` the moment a broadcast is accepted: the chain mines the transaction.
     pub(crate) tip_after_send: Option<u64>,
     pub(crate) transaction: Option<Result<RawTx, EndpointError>>,
+    /// Set as `transaction` the moment a broadcast is accepted: the endpoint shows the transaction from then on.
+    pub(crate) transaction_after_send: Option<Result<RawTx, EndpointError>>,
     pub(crate) send: Option<Result<Option<String>, EndpointError>>,
     /// How long a broadcast takes to be answered, to widen a race around it.
     pub(crate) send_delay: Option<std::time::Duration>,
@@ -548,6 +550,9 @@ impl LightwalletdTransport for FakeTransport {
             if let Some(script) = self.scripts.lock().get_mut(server) {
                 if let Some(tip) = script.tip_after_send {
                     script.tip_floor = Some(tip);
+                }
+                if let Some(transaction) = script.transaction_after_send.clone() {
+                    script.transaction = Some(transaction);
                 }
             }
         }

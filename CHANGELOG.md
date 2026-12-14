@@ -223,6 +223,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   settles the known limitation of 0.4.0-beta.1 "The log warns repeatedly about peer addresses that cannot be
   reached". Detail: PR #607; CRD ch.28 R27d and the status note of 2026-12-12 after R23.
 
+#### Swaps
+
+- **A taker's fee is signed once per swap.** The taker's fee step built, signed and broadcast the fee in one
+  call and saved its event afterwards, and a fee step that ran again signed a new fee. Now the signed fee is
+  saved in the swap's own record before it is broadcast, and a fee step that runs again broadcasts the saved
+  transaction and signs nothing. This holds for standard UTXO coins, BCH, QTUM and shielded coins in Light mode
+  (ARRR); the other coin families send their fee as before. The swap's events and the RPC answers are unchanged,
+  and the new field of the record is in no RPC answer. A saved fee that the network no longer takes ends the
+  swap at the fee step. Detail: PR #622; CRD ch.51 R27a.
+
+#### Shielded coins
+
+- **A changed sync start of a shielded coin waits while a swap of the coin is unfinished.** When a shielded coin in
+  Light mode (ARRR) is activated with a `sync_params` start that differs from the one its wallet was scanned from,
+  the node replaces the wallet database and scans again from the new start, and the coin is out of use for the
+  length of that scan. While a saved swap with the coin on either side is not finished, the node now keeps the
+  wallet as it is and goes on from its local state, as with `skip_sync_params`. The log says so in one warning with
+  the requested start, the start kept and the number of unfinished swaps, and `first_sync_block` in the activation
+  result reports the request in `requested` and the start kept in `actual`. The new start applies at the first
+  activation that asks for it while no swap of the coin is unfinished; the node does not remember the request.
+  There is no new field and no new error. Detail: PR #621; CRD ch.39 R39.8.0be.
+- **The node's record of its own shielded payments is kept when the wallet database is rebuilt.** A swap that
+  resumes asks the coin whether its payment was already sent, and a shielded coin answers first from the wallet's
+  record of its own sends. That record was part of the wallet database and went with it when the database was
+  replaced: for a changed sync start, after a chain divergence, or for a stale empty checkpoint. After such a
+  rebuild the record could not answer for a payment that was broadcast and not mined yet. The sent transaction is
+  now also kept in the coin's address-record file, which no rebuild replaces, until its expiry height has passed.
+  It is read even when the wallet database itself cannot be read. Detail: PR #621; CRD ch.39 R39.11.26a.
+
 ### Tests
 
 - **The local `geth --dev` test harness no longer fails or hangs when tests run in parallel.** The harness picked

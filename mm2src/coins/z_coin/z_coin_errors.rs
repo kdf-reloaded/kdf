@@ -206,6 +206,26 @@ pub enum SendOutputsErr {
         _0
     )]
     InFlightSpendWaitTimeout(u64),
+    /// The swap could not save the signed taker fee; nothing was broadcast (CRD ch.51 R27).
+    #[display(fmt = "the signed fee transaction was not saved, nothing was broadcast: {}", _0)]
+    SignedFeeNotSaved(String),
+    /// The saved taker fee could not be broadcast and the backend does not show it (CRD ch.51 R27).
+    #[display(
+        fmt = "the saved fee transaction could not be broadcast and is not on the chain: {}",
+        _0
+    )]
+    SavedFeeNotSent(String),
+    /// The saved taker fee is not on the chain and is past its expiry height: no block can take it any more
+    /// (CRD ch.51 R27).
+    #[display(
+        fmt = "the saved fee transaction is not on the chain and expired at height {}, before the next block {}",
+        expiry_height,
+        next_height
+    )]
+    SavedFeeExpired {
+        expiry_height: u32,
+        next_height: u32,
+    },
 }
 
 /// Failure to record a broadcast shielded transaction in the wallet database

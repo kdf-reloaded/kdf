@@ -120,6 +120,7 @@ use crate::coin_balance::{EnableCoinScanPolicy, HDAddressBalanceScanner};
 use crate::hd_wallet::{HDAccountOps, HDAccountsMutex, HDAddress, HDWalletCoinOps, HDWalletOps, InvalidBip44ChainError};
 use crate::hd_wallet_storage::{HDAccountStorageItem, HDWalletCoinStorage, HDWalletStorageError, HDWalletStorageResult};
 use crate::rpc_command::get_my_address::PathToAddress;
+use crate::saved_fee::{broadcast_then_look, SaveSignedFee};
 use crate::utxo::tx_cache::UtxoVerboseCacheShared;
 use crate::utxo::utxo_block_header_storage::BlockHeaderStorageError;
 use crate::TransactionErr;
@@ -2409,11 +2410,24 @@ async fn send_outputs_from_my_address_impl<T>(
 where
     T: UtxoCommonOps + GetUtxoListOps,
 {
+    send_outputs_from_my_address_saving(coin, outputs, None).await
+}
+
+/// [`send_outputs_from_my_address_impl`] whose signed transaction, when `save` is given, is handed to `save` and
+/// broadcast only once it is saved (CRD ch.51 R27): the send of a taker fee.
+pub(crate) async fn send_outputs_from_my_address_saving<T>(
+    coin: T,
+    outputs: Vec<TransactionOutput>,
+    save: Option<SaveSignedFee>,
+) -> Result<UtxoTx, TransactionErr>
+where
+    T: UtxoCommonOps + GetUtxoListOps,
+{
     let sender = try_tx_s!(
         active_utxo_sender_address(coin.as_ref(), "UTXO Swap V2 wallet-funded transaction sender selection").await
     );
     let (unspents, recently_sent_txs) = try_tx_s!(coin.get_unspent_ordered_list(&sender.address).await);
-    generate_and_send_tx_from_sender(
+    generate_and_send_tx_from_sender_saving(
         &coin,
         sender,
         unspents,
@@ -2421,6 +2435,7 @@ where
         FeePolicy::SendExact,
         recently_sent_txs,
         outputs,
+        save,
     )
     .await
 }
@@ -2438,8 +2453,44 @@ async fn generate_and_send_tx_from_sender<T>(
     unspents: Vec<UnspentInfo>,
     required_inputs: Option<Vec<UnspentInfo>>,
     fee_policy: FeePolicy,
+    recently_spent: RecentlySpentOutPointsGuard<'_>,
+    outputs: Vec<TransactionOutput>,
+) -> Result<UtxoTx, TransactionErr>
+where
+    T: UtxoCommonOps,
+{
+    generate_and_send_tx_from_sender_saving(
+        coin,
+        sender,
+        unspents,
+        required_inputs,
+        fee_policy,
+        recently_spent,
+        outputs,
+        None,
+    )
+    .await
+}
+
+/// [`generate_and_send_tx_from_sender`] with an optional `save` (CRD ch.51 R27). When it is given, every signed
+/// transaction is handed to `save` before its broadcast, and a save that fails broadcasts nothing; the broadcast
+/// then counts an "already known" answer as sent and, after any other error, asks the backend once more whether it
+/// shows the transaction. The retry at a raised rate after a refusal for a fee below the node's minimum hands its
+/// own transaction to `save` before its broadcast, so the record holds the bytes about to be broadcast; it spends
+/// the inputs of the refused one, and the two cannot both be mined.
+///
+/// The guard of the recently spent outputs is held from the listing to the entry of the accepted transaction, so no
+/// other send of the coin selects the same inputs meanwhile.
+#[allow(clippy::too_many_arguments)]
+async fn generate_and_send_tx_from_sender_saving<T>(
+    coin: &T,
+    sender: ActiveUtxoAddress,
+    unspents: Vec<UnspentInfo>,
+    required_inputs: Option<Vec<UnspentInfo>>,
+    fee_policy: FeePolicy,
     mut recently_spent: RecentlySpentOutPointsGuard<'_>,
     outputs: Vec<TransactionOutput>,
+    save: Option<SaveSignedFee>,
 ) -> Result<UtxoTx, TransactionErr>
 where
     T: UtxoCommonOps,
@@ -2461,11 +2512,18 @@ where
                 |built| built.map_err(BuildFailure::Failed),
             )
         },
-        |tx| async move {
-            coin.broadcast_tx(&tx)
-                .await
-                .map(|_| ())
-                .map_err(|e| format!("{}:{}] {:?}", file!(), line!(), e))
+        |tx| {
+            let save = save.clone();
+            async move {
+                match save {
+                    Some(save) => save_then_broadcast(coin, &tx, save).await,
+                    None => coin
+                        .broadcast_tx(&tx)
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| format!("{}:{}] {:?}", file!(), line!(), e)),
+                }
+            }
         },
     )
     .await?;
@@ -2473,6 +2531,96 @@ where
     recently_spent.add_spent(spent_unspents, signed.hash(), signed.outputs.clone());
 
     Ok(signed)
+}
+
+/// The text of a signed taker fee that the swap could not save: nothing was broadcast (CRD ch.51 R27).
+pub(crate) const SIGNED_FEE_NOT_SAVED: &str = "the signed fee transaction was not saved, nothing was broadcast";
+
+/// Hands `tx` to `save` and broadcasts it only once it is saved (CRD ch.51 R27), through [`broadcast_then_look`].
+async fn save_then_broadcast<T>(coin: &T, tx: &UtxoTx, save: SaveSignedFee) -> Result<(), String>
+where
+    T: UtxoCommonOps,
+{
+    if let Err(e) = save(tx.tx_hex()).await {
+        return Err(format!("{SIGNED_FEE_NOT_SAVED}: {e}"));
+    }
+    broadcast_then_look(
+        || async {
+            coin.broadcast_tx(tx)
+                .await
+                .map(|_| ())
+                .map_err(|e| format!("{}:{}] {:?}", file!(), line!(), e))
+        },
+        || utxo_tx_shown(coin.as_ref(), tx),
+    )
+    .await
+}
+
+/// Whether the coin's backend shows `tx`, waiting or mined, when asked for it by id (CRD ch.51 R27). A backend that
+/// cannot answer does not show it. A full node without a transaction index finds a waiting transaction only; a
+/// broadcast of a mined one is answered as already in the chain.
+async fn utxo_tx_shown(coin: &UtxoCoinFields, tx: &UtxoTx) -> bool {
+    coin.rpc_client
+        .get_transaction_bytes(&tx.hash().reversed().into())
+        .compat()
+        .await
+        .is_ok()
+}
+
+/// Broadcasts `tx_bytes`, the taker fee a swap saved, again (CRD ch.51 R27): nothing is signed. A transaction the
+/// backend shows counts as sent without a broadcast; otherwise the bytes are broadcast as they are, an "already
+/// known" answer counts as sent, and after any other error the backend is asked once more.
+///
+/// The guard of the recently spent outputs is held over the broadcast, and an accepted broadcast enters the inputs
+/// the listing shows as spent, so no other send of the coin selects them. A listing that fails leaves the entry out:
+/// the backend's own memory pool then keeps the inputs from being spent twice.
+pub(crate) async fn broadcast_saved_utxo_fee<T>(coin: &T, tx_bytes: &[u8]) -> Result<UtxoTx, TransactionErr>
+where
+    T: UtxoCommonOps + GetUtxoListOps,
+{
+    let tx = match try_tx_s!(utxo_common::tx_enum_from_bytes(coin.as_ref(), tx_bytes)) {
+        TransactionEnum::UtxoTx(tx) => tx,
+        _ => return Err(TransactionErr::Plain(ERRL!("the saved fee is not a UTXO transaction"))),
+    };
+    if utxo_tx_shown(coin.as_ref(), &tx).await {
+        return Ok(tx);
+    }
+    let sender =
+        try_tx_s!(active_utxo_sender_address(coin.as_ref(), "UTXO saved taker fee broadcast sender selection").await);
+    let (listed, mut recently_spent) = match coin.get_unspent_ordered_list(&sender.address).await {
+        Ok((listed, guard)) => (listed, guard),
+        Err(e) => {
+            common::log::warn!(
+                "{}: the unspent outputs could not be listed before the saved fee broadcast: {}",
+                coin.as_ref().conf.ticker,
+                e
+            );
+            (Vec::new(), coin.as_ref().recently_spent_outpoints.lock().await)
+        },
+    };
+    try_tx_s!(
+        broadcast_then_look(
+            || async {
+                coin.as_ref()
+                    .rpc_client
+                    .send_raw_transaction(tx_bytes.to_vec().into())
+                    .compat()
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| format!("{:?}", e))
+            },
+            || utxo_tx_shown(coin.as_ref(), &tx),
+        )
+        .await
+    );
+    let spent: Vec<UnspentInfo> = listed
+        .into_iter()
+        .filter(|unspent| tx.inputs.iter().any(|input| input.previous_output == unspent.outpoint))
+        .collect();
+    if !spent.is_empty() {
+        recently_spent.add_spent(spent, tx.hash(), tx.outputs.clone());
+    }
+    Ok(tx)
 }
 
 async fn build_and_sign_from_sender<T>(
