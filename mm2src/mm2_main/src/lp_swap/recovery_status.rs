@@ -10,7 +10,8 @@ use super::recovery_record::{load_attempts, RecoveryEntry};
 use super::swap_v2_common::RecoveryInFlight;
 use super::taker_swap::TakerSwapEvent as LegacyTakerEvent;
 use super::taker_swap_v2::{recoverable_taker_refund, TakerSwapEvent as TakerV2Event};
-use super::{RecoveredSwapAction, SavedSwap, SavedSwapIo, TransactionIdentifier, MAKER_SWAP_V2_TYPE, TAKER_SWAP_V2_TYPE};
+use super::{RecoveredSwapAction, SavedSwap, SavedSwapIo, SwapError, TransactionIdentifier, MAKER_SWAP_V2_TYPE,
+            TAKER_SWAP_V2_TYPE};
 use coins::utxo::utxo_standard::UtxoStandardCoin;
 use common::HttpStatusCode;
 use derive_more::Display;
@@ -89,6 +90,19 @@ pub struct RecordedTransaction {
     pub source: RecordedSource,
 }
 
+/// The transaction of a send-failure event of a legacy swap that holds the member `failed_tx` (CRD ch.51, status note
+/// of 2026-12-14 after R105, item 9).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct FailedSend {
+    /// The type name of the event.
+    pub event: String,
+    /// The ticker of the coin the transaction is of.
+    pub coin: String,
+    pub tx_hash: BytesJson,
+    /// The bytes in full, as the saved record holds them.
+    pub tx_hex: BytesJson,
+}
+
 /// The result of `my_swap_recovery_status` (R105).
 #[derive(Debug, Serialize)]
 pub struct SwapRecoveryStatus {
@@ -103,6 +117,10 @@ pub struct SwapRecoveryStatus {
     pub recorded_by_swap: Vec<RecordedTransaction>,
     pub recovery_running: bool,
     pub(super) attempts: Vec<RecoveryEntry>,
+    /// One item per send-failure event of the saved swap that holds the member `failed_tx`, in the order of the
+    /// events (CRD ch.51, status note of 2026-12-14 after R105, item 9). Always present; empty when the events hold
+    /// no such member and for a swap of version two.
+    pub failed_sends: Vec<FailedSend>,
     /// Only with `include_recovery_preview` (R116).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recovery_preview: Option<RecoveryPreview>,
@@ -162,6 +180,7 @@ pub async fn swap_recovery_status_core(
                 recoverable: recoverable_maker_refund::<UtxoStandardCoin, UtxoStandardCoin>(row.events()).is_some(),
                 refund_not_before: None,
                 recorded_by_swap: maker_v2_recorded(row.events(), maker_coin, taker_coin),
+                failed_sends: Vec::new(),
             })
             .await;
         }
@@ -177,6 +196,7 @@ pub async fn swap_recovery_status_core(
                 recoverable: recoverable_taker_refund::<UtxoStandardCoin, UtxoStandardCoin>(row.events()).is_some(),
                 refund_not_before: None,
                 recorded_by_swap: taker_v2_recorded(row.events(), maker_coin, taker_coin),
+                failed_sends: Vec::new(),
             })
             .await;
         }
@@ -196,6 +216,7 @@ pub async fn swap_recovery_status_core(
         recoverable: swap.is_recoverable(),
         refund_not_before: legacy_refund_not_before(&swap),
         recorded_by_swap: legacy_recorded(&swap, &maker_coin, &taker_coin),
+        failed_sends: legacy_failed_sends(&swap, &maker_coin, &taker_coin),
     };
     let role = match swap {
         SavedSwap::Maker(_) => SwapRole::Maker,
@@ -231,6 +252,7 @@ struct StatusFacts {
     recoverable: bool,
     refund_not_before: Option<u64>,
     recorded_by_swap: Vec<RecordedTransaction>,
+    failed_sends: Vec<FailedSend>,
 }
 
 async fn status(
@@ -251,6 +273,7 @@ async fn status(
         recorded_by_swap: facts.recorded_by_swap,
         recovery_running: RecoveryInFlight::is_running(&uuid),
         attempts,
+        failed_sends: facts.failed_sends,
         recovery_preview: None,
     })
 }
@@ -310,6 +333,57 @@ fn legacy_recorded(swap: &SavedSwap, maker_coin: &str, taker_coin: &str) -> Vec<
                 LegacyTakerEvent::TakerPaymentRefunded(id) => Some(legacy_tx(RefundedMyPayment, taker_coin, id, Swap)),
                 LegacyTakerEvent::TakerPaymentRefundedByWatcher(id) => {
                     Some(legacy_tx(RefundedMyPayment, taker_coin, id, Watcher))
+                },
+                _ => None,
+            })
+            .collect(),
+    }
+}
+
+/// The item of a send-failure event whose error holds the member `failed_tx`; `None` without the member.
+fn failed_send(event: &str, coin: &str, error: &SwapError) -> Option<FailedSend> {
+    let tx = error.failed_tx.as_ref()?;
+    Some(FailedSend {
+        event: event.to_owned(),
+        coin: coin.to_owned(),
+        tx_hash: tx.tx_hash.clone(),
+        tx_hex: tx.tx_hex.clone(),
+    })
+}
+
+/// The transactions of the failed sends that the events of a legacy swap hold, in the order of the events (CRD ch.51,
+/// status note of 2026-12-14 after R105, item 9). A payment and a refund are of the node's own coin, a claim is of
+/// the other side's coin. The saved record is read, which holds the bytes.
+fn legacy_failed_sends(swap: &SavedSwap, maker_coin: &str, taker_coin: &str) -> Vec<FailedSend> {
+    match swap {
+        SavedSwap::Maker(saved) => saved
+            .events
+            .iter()
+            .filter_map(|e| match &e.event {
+                LegacyMakerEvent::MakerPaymentTransactionFailed(error) => {
+                    failed_send("MakerPaymentTransactionFailed", maker_coin, error)
+                },
+                LegacyMakerEvent::TakerPaymentSpendFailed(error) => {
+                    failed_send("TakerPaymentSpendFailed", taker_coin, error)
+                },
+                LegacyMakerEvent::MakerPaymentRefundFailed(error) => {
+                    failed_send("MakerPaymentRefundFailed", maker_coin, error)
+                },
+                _ => None,
+            })
+            .collect(),
+        SavedSwap::Taker(saved) => saved
+            .events
+            .iter()
+            .filter_map(|e| match &e.event {
+                LegacyTakerEvent::TakerPaymentTransactionFailed(error) => {
+                    failed_send("TakerPaymentTransactionFailed", taker_coin, error)
+                },
+                LegacyTakerEvent::MakerPaymentSpendFailed(error) => {
+                    failed_send("MakerPaymentSpendFailed", maker_coin, error)
+                },
+                LegacyTakerEvent::TakerPaymentRefundFailed(error) => {
+                    failed_send("TakerPaymentRefundFailed", taker_coin, error)
                 },
                 _ => None,
             })

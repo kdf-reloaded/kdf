@@ -428,6 +428,19 @@ payment instructions, swap errors, negotiation data, secret material, and
 refund deadlines are dictated by the legacy swap RPC/history surface and are
 not renamed by this chapter.
 
+> **Status note (2026-12-14, Reloaded-original, clean side; maintainer
+> decisions of 2026-12-12).** The swap error payload of six event types
+> (`MakerPaymentTransactionFailed`, `TakerPaymentTransactionFailed`,
+> `TakerPaymentSpendFailed`, `MakerPaymentSpendFailed`,
+> `MakerPaymentRefundFailed`, `TakerPaymentRefundFailed`) can hold one
+> optional member beside `error`: `failed_tx`, an object with `tx_hex` and
+> `tx_hash` in the form of a transaction identifier. The key is absent when
+> the member is not set. A record without the key reads as before, and no
+> existing member is renamed or removed. When the member is set, and what
+> the copies of a record that leave the node carry of it, is stated in
+> [chapter 51](51-legacy-v1-swap-state-machine.md), status note of
+> 2026-12-14 after R50A. No sentence above is changed.
+
 R44.8A.3 The maker-side event parser shall accept these persisted event
 `type` values:
 
@@ -1129,4 +1142,9 @@ T44.9B.5 *Unwritable file.* With a read-only `.migration` file holding the
 - *Clean-side addition of 2026-12-12 (PR #609):* the Reloaded status update
   under R44.9B.9. It is Reloaded-original, rests only on this repository's own
   start-up code and the cleared text of §44.9B, and changes no sentence of the
+  chapter.
+- *Clean-side addition of 2026-12-14:* the status note of 2026-12-14 after
+  R44.8A.2 (the optional member `failed_tx` of the swap error payload of six
+  event types). It is Reloaded-original, rests only on this repository's own
+  code, takes no forbidden-class input, and changes no sentence of the
   chapter.

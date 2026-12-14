@@ -4,7 +4,8 @@
 use super::maker_swap_v2::MakerSwapEvent as MakerV2Event;
 use super::recovery_record::{load_attempts, logged_lines_naming, record_attempt, RecoveryBroadcast, RecoveryEntry,
                              RecoveryOrigin};
-use super::recovery_status::{RecordedSource, RecordedTransaction, SwapRecordVersion, SwapRecoveryStatusError, SwapRole};
+use super::recovery_status::{FailedSend, RecordedSource, RecordedTransaction, SwapRecordVersion,
+                             SwapRecoveryStatusError, SwapRole};
 use super::swap_v2_common::{AbortReason, MakerSwapStorage, RecoveryInFlight, RECOVERY_IN_FLIGHT};
 use super::taker_swap::{TakerSavedEvent, TakerSwapEvent};
 use super::terminal_report_tests::{record, Outcome, Role};
@@ -782,4 +783,181 @@ fn t49_a_record_that_cannot_be_read_refuses_use_recorded_tx() {
 
     assert!(node.recover(&uuid).is_err());
     assert_eq!(SEARCHES.load(Ordering::SeqCst), 1);
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// T68 item 5: the transactions of the failed sends (CRD ch.51, status note of 2026-12-14 after R105, item 9)
+// ---------------------------------------------------------------------------------------------------------
+
+/// The item of `failed_sends` for the event `event` on `coin` whose member is the transaction of the failed send
+/// number `n` of the record builder: 40 bytes `0xf0 + n` and the id of 32 bytes `0xe0 + n`.
+fn failed_send(event: &str, coin: &str, n: u8) -> FailedSend {
+    FailedSend {
+        event: event.to_owned(),
+        coin: coin.to_owned(),
+        tx_hash: BytesJson::from(vec![0xe0 + n; 32]),
+        tx_hex: BytesJson::from(vec![0xf0 + n; 40]),
+    }
+}
+
+/// The item of [`failed_send`] as the answer carries it.
+fn failed_send_json(event: &str, coin: &str, n: u8) -> Json {
+    json!({
+        "event": event,
+        "coin": coin,
+        "tx_hash": format!("e{n}").repeat(32),
+        "tx_hex": format!("f{n}").repeat(40),
+    })
+}
+
+/// T68 item 5, maker and taker: `failed_sends` has one item per send-failure event that holds the member, in the
+/// order of the events, with the type name of the event, the ticker of the coin the transaction is of, the id and the
+/// bytes in full. A payment and a refund are of the node's own coin, a claim is of the other side's coin. The method
+/// changes no file.
+///
+/// No assertion message carries a value or an answer: the messages are fixed texts.
+#[test]
+fn t68_the_status_lists_the_failed_sends_in_event_order_with_the_bytes() {
+    let node = Node::new();
+    // An expected item: the type name of the event, the ticker of the coin and the number of the fixture's member.
+    type Item = (&'static str, &'static str, u8);
+    // RIN is the maker coin and KMD is the taker coin.
+    let cases: [(Role, Outcome, &[Item]); 4] = [
+        (Role::Maker, Outcome::PaymentSendFailure, &[(
+            "MakerPaymentTransactionFailed",
+            "RIN",
+            1,
+        )]),
+        (Role::Maker, Outcome::ClaimAndRefundSendFailure, &[
+            ("TakerPaymentSpendFailed", "KMD", 2),
+            ("MakerPaymentRefundFailed", "RIN", 3),
+        ]),
+        (Role::Taker, Outcome::PaymentSendFailure, &[(
+            "TakerPaymentTransactionFailed",
+            "KMD",
+            1,
+        )]),
+        (Role::Taker, Outcome::ClaimAndRefundSendFailure, &[
+            ("MakerPaymentSpendFailed", "RIN", 2),
+            ("TakerPaymentRefundFailed", "KMD", 3),
+        ]),
+    ];
+    for (role, outcome, items) in cases {
+        let uuid = Uuid::new_v4();
+        block_on(record(uuid, role, "RIN", "KMD", outcome, false).save_to_db(&node.ctx)).unwrap();
+        let files_before = node.files_under_swaps();
+
+        let Ok(status) = node.status(&uuid) else {
+            panic!("the status of a saved swap is answered");
+        };
+        let expected: Vec<FailedSend> = items
+            .iter()
+            .map(|(event, coin, n)| failed_send(event, coin, *n))
+            .collect();
+        assert!(
+            status.failed_sends == expected,
+            "the failed sends are listed in the order of the events with the id and the bytes in full"
+        );
+        assert!(
+            status.version == SwapRecordVersion::Legacy && status.finished && status.attempts.is_empty(),
+            "the other members of the status are those of the saved swap"
+        );
+
+        let Ok(body) = node.legacy_status(json!({ "uuid": uuid })) else {
+            panic!("the legacy form answers the status of a saved swap");
+        };
+        let expected: Vec<Json> = items
+            .iter()
+            .map(|(event, coin, n)| failed_send_json(event, coin, *n))
+            .collect();
+        assert!(
+            body["result"]["failed_sends"] == Json::Array(expected),
+            "the answer carries the failed sends with the four members of an item"
+        );
+        assert!(
+            body["result"]["recorded_by_swap"] == serde_json::to_value(&status.recorded_by_swap).unwrap(),
+            "the claims and refunds of the success events are answered as before"
+        );
+
+        assert!(node.files_under_swaps() == files_before, "the method changes no file");
+    }
+}
+
+/// Unsets the member `failed_tx` of every send-failure event of the record.
+fn without_failed_tx(swap: &mut SavedSwap) {
+    use super::maker_swap::MakerSwapEvent;
+    match swap {
+        SavedSwap::Maker(saved) => {
+            for saved_event in saved.events.iter_mut() {
+                if let MakerSwapEvent::MakerPaymentTransactionFailed(error)
+                | MakerSwapEvent::TakerPaymentSpendFailed(error)
+                | MakerSwapEvent::MakerPaymentRefundFailed(error) = &mut saved_event.event
+                {
+                    error.failed_tx = None;
+                }
+            }
+        },
+        SavedSwap::Taker(saved) => {
+            for saved_event in saved.events.iter_mut() {
+                if let TakerSwapEvent::TakerPaymentTransactionFailed(error)
+                | TakerSwapEvent::MakerPaymentSpendFailed(error)
+                | TakerSwapEvent::TakerPaymentRefundFailed(error) = &mut saved_event.event
+                {
+                    error.failed_tx = None;
+                }
+            }
+        },
+    }
+}
+
+/// T68 item 5: `failed_sends` is present and empty for a record without a send-failure event, for a record whose
+/// send-failure events hold no member, and for a swap of version two.
+#[test]
+fn t68_the_status_answers_an_empty_list_without_a_failed_send() {
+    let node = Node::new();
+    for role in [Role::Maker, Role::Taker] {
+        let mut records = vec![
+            record(Uuid::new_v4(), role, "RIN", "KMD", Outcome::Success, false),
+            record(Uuid::new_v4(), role, "RIN", "KMD", Outcome::PaymentStageFailure, false),
+        ];
+        for outcome in [Outcome::PaymentSendFailure, Outcome::ClaimAndRefundSendFailure] {
+            let mut swap = record(Uuid::new_v4(), role, "RIN", "KMD", outcome, false);
+            without_failed_tx(&mut swap);
+            records.push(swap);
+        }
+        for swap in records {
+            let uuid = *swap.uuid();
+            block_on(swap.save_to_db(&node.ctx)).unwrap();
+            let Ok(status) = node.status(&uuid) else {
+                panic!("the status of a saved swap is answered");
+            };
+            assert!(
+                status.failed_sends.is_empty(),
+                "a record without the member answers no failed send"
+            );
+            let Ok(body) = node.legacy_status(json!({ "uuid": uuid })) else {
+                panic!("the legacy form answers the status of a saved swap");
+            };
+            assert!(
+                body["result"]["failed_sends"] == json!([]),
+                "the list is present and empty"
+            );
+        }
+    }
+
+    let (uuid, _storage) = node.store_v2_maker();
+    let Ok(status) = node.status(&uuid) else {
+        panic!("the status of a swap of version two is answered");
+    };
+    assert!(
+        status.version == SwapRecordVersion::V2 && status.failed_sends.is_empty(),
+        "a swap of version two answers no failed send"
+    );
+    let Ok(body) = node.legacy_status(json!({ "uuid": uuid })) else {
+        panic!("the legacy form answers the status of a swap of version two");
+    };
+    assert!(
+        body["result"]["failed_sends"] == json!([]),
+        "the list of a swap of version two is present and empty"
+    );
 }

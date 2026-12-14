@@ -224,6 +224,14 @@ impl SavedSwap {
     /// `TakerSwapData::hide_secrets`, which the swap-status stream applies as well to the copy of a start event
     /// that it sends.
     ///
+    /// One more member is altered, in every event of the record that carries a swap error (CRD ch.51, the status
+    /// notes of 2026-12-14 after R50A, item 3, and in §51.6I, item 1): the member `failed_tx` keeps the id and holds
+    /// no bytes. The node sets the member in the three send-failure events of the role only; a record that was
+    /// imported can hold the key in another failure event, and the copy holds no bytes there either. The events are
+    /// named in one place per role, `MakerSwapEvent::hide_failed_tx_bytes` and
+    /// `TakerSwapEvent::hide_failed_tx_bytes`, which the swap-status stream applies as well to the copy of an event
+    /// that it sends. Every other member of those events is untouched.
+    ///
     /// The record is modified in place: callers must pass a copy, never the node's own stored record.
     pub fn hide_secrets(&mut self) {
         match self {
@@ -233,12 +241,18 @@ impl SavedSwap {
                         data.hide_secrets();
                     }
                 }
+                for saved in swap.events.iter_mut() {
+                    saved.event.hide_failed_tx_bytes();
+                }
             },
             SavedSwap::Taker(swap) => {
                 if let Some(ref mut event) = swap.events.first_mut() {
                     if let TakerSwapEvent::Started(ref mut data) = event.event {
                         data.hide_secrets();
                     }
+                }
+                for saved in swap.events.iter_mut() {
+                    saved.event.hide_failed_tx_bytes();
                 }
             },
         };

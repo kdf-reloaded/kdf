@@ -2661,6 +2661,23 @@ the text is the one `recover_funds_of_swap` answers for it.
 > a node process did not run, because the node of this local build refuses
 > the netid they use.
 
+> **Status note (2026-12-14, Reloaded-original, clean side; maintainer
+> decisions of 2026-12-12).** The result of `my_swap_recovery_status` gains
+> one member. No sentence above is changed.
+>
+> 9. `failed_sends`: one item for each send-failure event of the saved swap
+>    that holds the member `failed_tx` (the status note of 2026-12-14 after
+>    R50A), in the order of the events. An item has `event` (the type name
+>    of the event), `coin` (the ticker of the coin the transaction is of),
+>    `tx_hash` and `tx_hex`, the bytes in full. The list is always present
+>    and is empty when the events hold no such member. A swap of version two
+>    answers an empty list.
+>
+> The other members of the result are as before. The method reads the saved
+> record itself, which holds the bytes; the copies of the record that leave
+> the node through the other answers do not (§51.6I, status note of
+> 2026-12-14).
+
 ## 51.6I Reference Behavior of Swap Recovery: Status Report, Repeated Recovery, Concurrent Recovery
 
 > **Status (2026-12-06; KDF Spec Reader).** This section is a reference
@@ -2989,6 +3006,33 @@ Tests: `amount_display_tests.rs` and the `display_tests` of
 `check_balance.rs` in `mm2src/mm2_main/src/lp_swap/`; the cut itself in
 `mm2src/mm2_number/src/lib.rs` and, against the conversions to the smallest
 unit, in `mm2src/coins/amount_display_tests.rs`.
+
+*Status note (2026-12-14, clean side; Reloaded-original; maintainer decisions
+of 2026-12-12). The answers and the stream give the id of the transaction of
+a failed send and not its bytes.* It changes no sentence above. It adds to
+items 1, 2 and 4 of the note of 2026-12-07, for the member `failed_tx` of
+the six send-failure events (the status note of 2026-12-14 after R50A).
+
+1. *The answers of item 1.* In the copy that those answers return, the
+   member `failed_tx` of each of the six events keeps `tx_hash`, and its
+   `tx_hex` is empty. The member keeps its place and its type. Every other
+   member of the event is unchanged. A node writes the member in those six
+   events only; a record that was imported can hold the key in another
+   failure event, and the copy holds no bytes there either.
+2. *The swap-status stream.* The stream's copy of a failure event is altered
+   in the same way. So far the stream altered the start event only; it now
+   alters the start event and the failure events. The failure events are
+   written once per role and used for the record and for the stream.
+3. *The saved record is not changed*, as item 3 of that note states; the
+   event that the swap holds and applies has the bytes.
+4. *Import.* The rule of item 4 is unchanged: a redacted copy is recognized
+   by its start event and is not imported. A complete record with the member
+   is imported and read back with it.
+5. *The bytes.* `my_swap_recovery_status` answers them (the status note of
+   2026-12-14 after R105). It is an answer about one swap of the node's own.
+
+No configuration switch selects another form. This chapter records no such
+member for the reference; items 1 to 5 are Reloaded's own rules.
 
 ## 51.6J Bound Record Before a Broadcast, Recovery Preview, and Repeated Recovery
 
@@ -4649,6 +4693,43 @@ same copy is the one stored in the node's own statistics store (item 2). The
 node's own saved swap record, its log and the answers about its own swaps
 (`my_swap_status`, `my_recent_swaps`) are not changed and still name the node.
 
+*Status note (2026-12-14, clean side; Reloaded-original; maintainer decisions
+of 2026-12-12). A send-failure event names the transaction whose send
+failed.* It changes no sentence above. Six events of a legacy swap end a
+send: `MakerPaymentTransactionFailed`, `TakerPaymentTransactionFailed`,
+`TakerPaymentSpendFailed`, `MakerPaymentSpendFailed`,
+`MakerPaymentRefundFailed` and `TakerPaymentRefundFailed`. Their payload is
+the swap error with its text (`error`).
+
+1. *The member.* When one of the six events ends a send whose error kept the
+   signed transaction, its payload has one more member, `failed_tx`, with
+   the id of that transaction (`tx_hash`) and its bytes (`tx_hex`), in the
+   form the success events give a transaction. An event of the six that ends
+   for another reason (a deadline, a refusal before a send, an error that
+   kept no transaction) has no such member, and its JSON has no such key. No
+   other event type is written with the member; the failure event of the
+   taker fee has none. The taker's claim stage sends up to three times in a
+   run (R137, R145): the event that ends the stage after its sends are used
+   up names the transaction that the last failed send kept, when it kept
+   one; an end of the stage at its deadline, or at a maker payment found
+   refunded, has no member.
+2. *The saved record.* The record that the swap saves, applies and reads
+   back holds the member with id and bytes. A record saved before this
+   change has no such member and reads as before.
+3. *The published report.* In the copy of the record that is made for the
+   report, the member keeps `tx_hash`, and its `tx_hex` is empty. The same
+   copy is the one stored in the node's own statistics store (item 2 of
+   R50A). The member is an addition to the report of a Reloaded node: R50A
+   records no such member for the reference.
+4. *The answers and the stream.* The rule for the copies that the RPC
+   answers and the swap-status stream carry is in the status note of
+   2026-12-14 in §51.6I.
+5. *The bytes.* They are answered by `my_swap_recovery_status` (the status
+   note of 2026-12-14 after R105).
+6. *Nothing else changes.* The course of a swap, the order and the texts of
+   its events, the resume maps, the entries of R118 and the messages between
+   the two nodes are as before. No read of the chain is added.
+
 **R50B.** *The transaction-helper topic (2026-10-30, Decision BB; the
 publisher side is parity, the receiver side a Reloaded correction of a
 reference defect -- see the notes below and D6).* Each side publishes the spend and refund transactions it
@@ -6137,6 +6218,29 @@ claim, the maker's refund and the taker's refund, each on a scripted coin:
    goes on to the look, with its phrase in the entry of R118;
 7. a send that is not followed goes on to the look at once.
 
+**T68.** *The transaction of a failed send in the events (the status notes
+of 2026-12-14 after R50A, after R105 and in §51.6I).*
+
+1. an event of each of the six types with the member is saved, loaded and
+   equal; its JSON has `failed_tx` with `tx_hash` and `tx_hex`; the same
+   event without the member has no such key;
+2. a record saved before this change, whose failure event has `error` only,
+   loads, and its event has no member;
+3. at each of the six send sites, on a scripted coin: an error that kept its
+   transaction gives an event with that transaction's id and bytes; an error
+   without one, and an end without a send, give none;
+4. the copy for the RPC answers, the copy for the published report and the
+   stream's copy of an event keep `tx_hash` and hold an empty `tx_hex`, for
+   each of the six events and both roles; every other member is equal, an
+   event without a swap error is unchanged, and the saved record is
+   unchanged; a member in another failure event loses its bytes as well;
+5. `my_swap_recovery_status` lists `failed_sends` in the order of the events
+   with the bytes in full, for a maker's and for a taker's record; the list
+   is empty for a record without such an event and for a swap of version
+   two;
+6. a redacted copy is still not imported; a complete record with the member
+   is imported and read back with it.
+
 ## 51.13 Deferred Work
 
 **D1.** *Migration of the legacy machines onto the chapter-14 runtime.*
@@ -6998,3 +7102,11 @@ reference rows alike.
   bound against it. They take no reference input besides the cleared text
   of §51.6L (item 5 of its divergence note, which R145 names) and no
   forbidden-class input, and change no sentence of the chapter.
+- *Clean-side addition of 2026-12-14:* the status notes of 2026-12-14 after
+  R50A, after R105 and in §51.6I (the transaction of a failed send in six
+  failure events of a legacy swap, what the copies of a record carry of it,
+  and the member `failed_sends` of the recovery status), and the test row
+  T68. Reloaded-original; they record the maintainer's decisions of
+  2026-12-12 and rest on this repository's code. They take no
+  forbidden-class input and no reference input besides the cleared text of
+  R50A and §51.6I that they name, and change no sentence of the chapter.

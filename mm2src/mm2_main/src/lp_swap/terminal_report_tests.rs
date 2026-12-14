@@ -12,7 +12,8 @@ use crate::mm2::database::init_and_migrate_db;
 use crate::mm2::lp_network::P2PContext;
 use crate::mm2::lp_ordermatch::price_service::stub_server::{dead_url, price_document, serve, OK};
 use crate::mm2::lp_swap::maker_swap::{MakerSavedEvent, MakerSwapData, MakerSwapEvent, TakerNegotiationData};
-use crate::mm2::lp_swap::taker_swap::{MakerNegotiationData, TakerSavedEvent, TakerSwapData, TakerSwapEvent};
+use crate::mm2::lp_swap::taker_swap::{MakerNegotiationData, TakerPaymentSpentData, TakerSavedEvent, TakerSwapData,
+                                      TakerSwapEvent};
 use coins::swap_evidence::strip_node_names;
 use common::block_on;
 use crypto::privkey::SerializableSecp256k1Keypair;
@@ -56,6 +57,12 @@ pub(crate) enum Outcome {
     Success,
     NegotiationRefusal,
     PaymentStageFailure,
+    /// The send of the role's own payment failed; the failure event holds the transaction of the send
+    /// ([`failed_send_error`]`(1)`).
+    PaymentSendFailure,
+    /// The send of the role's claim failed and then the send of its refund; each failure event holds the
+    /// transaction of its send ([`failed_send_error`]`(2)` and `(3)`).
+    ClaimAndRefundSendFailure,
 }
 
 pub(super) const ROLES: [Role; 2] = [Role::Maker, Role::Taker];
@@ -65,9 +72,65 @@ const OUTCOMES: [Outcome; 3] = [
     Outcome::PaymentStageFailure,
 ];
 
+/// The outcomes whose records hold the member `failed_tx` (CRD ch.51, status note of 2026-12-14 after R50A): the
+/// records of the two outcomes hold, for each role, its three send-failure events with the member.
+pub(super) const SEND_FAILURE_OUTCOMES: [Outcome; 2] =
+    [Outcome::PaymentSendFailure, Outcome::ClaimAndRefundSendFailure];
+
 fn tx_id() -> TransactionIdentifier { json::from_value(json!({"tx_hex": "0a0b0c", "tx_hash": "0d0e0f"})).unwrap() }
 
 fn swap_error() -> SwapError { SwapError::from("test error") }
+
+/// The transaction of the failed send number `n`: 40 bytes `0xf0 + n` and the id of 32 bytes `0xe0 + n`. Neither
+/// text is found anywhere else in a record of the builder.
+pub(super) fn failed_tx(n: u8) -> TransactionIdentifier {
+    TransactionIdentifier {
+        tx_hex: BytesJson::from(vec![0xf0 + n; 40]),
+        tx_hash: BytesJson::from(vec![0xe0 + n; 32]),
+    }
+}
+
+/// The error of a send-failure event that holds the member [`failed_tx`]`(n)`.
+pub(super) fn failed_send_error(n: u8) -> SwapError {
+    SwapError {
+        failed_tx: Some(failed_tx(n)),
+        ..swap_error()
+    }
+}
+
+/// The type names of the three send-failure events of `role`: the payment, the claim and the refund.
+pub(super) fn send_failure_events(role: Role) -> [&'static str; 3] {
+    match role {
+        Role::Maker => [
+            "MakerPaymentTransactionFailed",
+            "TakerPaymentSpendFailed",
+            "MakerPaymentRefundFailed",
+        ],
+        Role::Taker => [
+            "TakerPaymentTransactionFailed",
+            "MakerPaymentSpendFailed",
+            "TakerPaymentRefundFailed",
+        ],
+    }
+}
+
+/// The members `failed_tx` of the record `swap` (its JSON), in the order of the events: the type name of the event,
+/// the text of `tx_hash` and the text of `tx_hex`.
+pub(super) fn failed_tx_members(swap: &Value) -> Vec<(String, String, String)> {
+    let events = swap["events"].as_array().expect("the record has events");
+    events
+        .iter()
+        .filter_map(|saved| {
+            let member = saved.pointer("/event/data/failed_tx")?;
+            let name = saved.pointer("/event/type")?.as_str()?;
+            Some((
+                name.to_owned(),
+                member["tx_hash"].as_str()?.to_owned(),
+                member["tx_hex"].as_str()?.to_owned(),
+            ))
+        })
+        .collect()
+}
 
 fn maker_started(uuid: Uuid, maker_coin: &str, taker_coin: &str, ephemeral: bool) -> MakerSwapData {
     MakerSwapData {
@@ -179,6 +242,26 @@ fn maker_events(started: MakerSwapData, outcome: Outcome) -> Vec<MakerSavedEvent
             TakerPaymentValidateFailed(swap_error()),
             Finished,
         ],
+        Outcome::PaymentSendFailure => vec![
+            Negotiated(maker_negotiated()),
+            TakerFeeValidated(tx_id()),
+            MakerPaymentTransactionFailed(failed_send_error(1)),
+            Finished,
+        ],
+        Outcome::ClaimAndRefundSendFailure => vec![
+            Negotiated(maker_negotiated()),
+            TakerFeeValidated(tx_id()),
+            MakerPaymentSent(tx_id()),
+            TakerPaymentReceived(tx_id()),
+            TakerPaymentWaitConfirmStarted,
+            TakerPaymentValidatedAndConfirmed,
+            TakerPaymentSpendFailed(failed_send_error(2)),
+            MakerPaymentWaitRefundStarted {
+                wait_until: 1_700_003_700,
+            },
+            MakerPaymentRefundFailed(failed_send_error(3)),
+            Finished,
+        ],
     };
     std::iter::once(Started(started))
         .chain(tail)
@@ -210,6 +293,33 @@ fn taker_events(started: TakerSwapData, outcome: Outcome) -> Vec<TakerSavedEvent
             TakerFeeSent(tx_id()),
             MakerPaymentReceived(tx_id()),
             MakerPaymentValidateFailed(swap_error()),
+            Finished,
+        ],
+        Outcome::PaymentSendFailure => vec![
+            Negotiated(taker_negotiated()),
+            TakerFeeSent(tx_id()),
+            MakerPaymentReceived(tx_id()),
+            MakerPaymentWaitConfirmStarted,
+            MakerPaymentValidatedAndConfirmed,
+            TakerPaymentTransactionFailed(failed_send_error(1)),
+            Finished,
+        ],
+        Outcome::ClaimAndRefundSendFailure => vec![
+            Negotiated(taker_negotiated()),
+            TakerFeeSent(tx_id()),
+            MakerPaymentReceived(tx_id()),
+            MakerPaymentWaitConfirmStarted,
+            MakerPaymentValidatedAndConfirmed,
+            TakerPaymentSent(tx_id()),
+            TakerPaymentSpent(TakerPaymentSpentData {
+                transaction: tx_id(),
+                secret: key32(&"cd".repeat(32)),
+            }),
+            MakerPaymentSpendFailed(failed_send_error(2)),
+            TakerPaymentWaitRefundStarted {
+                wait_until: 1_700_003_700,
+            },
+            TakerPaymentRefundFailed(failed_send_error(3)),
             Finished,
         ],
     };
@@ -499,7 +609,9 @@ pub(super) fn redaction_set(role: Role, ephemeral: bool) -> Vec<&'static str> {
 }
 
 /// The JSON of the redacted record: `stored` with exactly the fields of [`redaction_set`] set to their blank
-/// values, each field in its place.
+/// values, each field in its place, and with the bytes of the member `failed_tx` emptied in every event that holds
+/// the member (CRD ch.51, status notes of 2026-12-14 after R50A and in §51.6I): the id and every other member of
+/// those events are the stored ones.
 pub(super) fn with_redaction_set_blanked(stored: &Value, role: Role, ephemeral: bool) -> Value {
     let mut expected = stored.clone();
     let data = start_event_data(&mut expected);
@@ -510,6 +622,13 @@ pub(super) fn with_redaction_set_blanked(stored: &Value, role: Role, ephemeral: 
             _ => Value::Null,
         };
         data.insert(field.into(), blank);
+    }
+    if let Some(events) = expected.pointer_mut("/events").and_then(Value::as_array_mut) {
+        for saved in events {
+            if let Some(tx_hex) = saved.pointer_mut("/event/data/failed_tx/tx_hex") {
+                *tx_hex = json!("");
+            }
+        }
     }
     expected
 }
@@ -984,6 +1103,118 @@ fn the_local_record_keeps_the_node_name_after_the_report() {
             role
         );
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// T68: the transaction of a failed send in the report
+// ---------------------------------------------------------------------------------------------------------
+
+/// The file of the copy of the swap in the node's own statistics store, as text.
+fn stats_file_text(node: &TestNode, uuid: Uuid, role: Role) -> String {
+    let path = match role {
+        Role::Maker => crate::mm2::lp_swap::maker_swap::stats_maker_swap_file_path(&node.ctx, &uuid),
+        Role::Taker => crate::mm2::lp_swap::taker_swap::stats_taker_swap_file_path(&node.ctx, &uuid),
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        panic!("the statistics store holds the copy of the swap");
+    };
+    text
+}
+
+/// T68 item 4, the published report (CRD ch.51, status note of 2026-12-14 after R50A, item 3): the report of a
+/// record whose send-failure events hold the member `failed_tx` keeps the id of each member and holds no bytes, for
+/// each of the six events and both roles. Its error texts name no node, and every other member is the stored one.
+/// The copy in the node's own statistics store is the same, and the node's own record is unchanged.
+///
+/// No assertion message carries a value or a record: the messages are fixed texts.
+#[test]
+fn t68_the_report_keeps_the_id_and_holds_no_bytes_of_a_failed_send() {
+    let mut seen = Vec::new();
+    for role in ROLES {
+        for outcome in SEND_FAILURE_OUTCOMES {
+            for ephemeral in [false, true] {
+                let mut node = TestNode::new();
+                let uuid = Uuid::new_v4();
+                let mut own = record(uuid, role, "RIN", "KMD", outcome, ephemeral);
+                set_error_texts(&mut own, LABELLED_ERROR);
+                let own_json = json::to_value(&own).unwrap();
+                let stored_members = failed_tx_members(&own_json);
+                assert!(!stored_members.is_empty(), "the stored record holds the member");
+                node.store_own_record(&own);
+
+                node.report(uuid);
+
+                // The expected copy: the stored record with the redaction set blanked, the bytes of the members
+                // emptied and the node names of the error texts replaced.
+                let mut stripped = record(uuid, role, "RIN", "KMD", outcome, ephemeral);
+                set_error_texts(&mut stripped, STRIPPED_ERROR);
+                let expected = with_redaction_set_blanked(&json::to_value(&stripped).unwrap(), role, ephemeral);
+
+                let Ok(report) = String::from_utf8(only_publication(node.published(), uuid)) else {
+                    panic!("the report is UTF-8");
+                };
+                let stats = stats_file_text(&node, uuid, role);
+                for (_, _, tx_hex) in &stored_members {
+                    assert!(
+                        tx_hex.len() == 80 && !report.contains(tx_hex.as_str()),
+                        "the report holds the bytes of a failed send"
+                    );
+                    assert!(
+                        !stats.contains(tx_hex.as_str()),
+                        "the copy in the statistics store holds the bytes of a failed send"
+                    );
+                }
+
+                let Ok(published) = json::from_str::<Value>(&report) else {
+                    panic!("the report is JSON");
+                };
+                assert!(
+                    published["data"] == expected,
+                    "the report is the stored record with the redaction set blanked, no bytes and no node name"
+                );
+                let published_members = failed_tx_members(&published["data"]);
+                assert!(
+                    published_members.len() == stored_members.len(),
+                    "the report holds the member in each event that the stored record holds it in"
+                );
+                for (published, stored) in published_members.iter().zip(&stored_members) {
+                    assert!(
+                        published.0 == stored.0 && published.1 == stored.1 && published.1.len() == 64,
+                        "the report keeps the id of the member in its event"
+                    );
+                    assert!(published.2.is_empty(), "the report holds the bytes of a failed send");
+                    assert!(
+                        send_failure_events(role).contains(&published.0.as_str()),
+                        "an event of another type holds the member"
+                    );
+                    if !ephemeral {
+                        seen.push(published.0.clone());
+                    }
+                }
+
+                // The copy in the statistics store is the record of the report.
+                let Ok(stats) = json::from_str::<Value>(&stats) else {
+                    panic!("the copy in the statistics store is JSON");
+                };
+                assert!(
+                    stats == expected,
+                    "the copy in the statistics store is the record of the report"
+                );
+
+                let Ok(Some(reloaded)) = block_on(SavedSwap::load_my_swap_from_db(&node.ctx, uuid)) else {
+                    panic!("the node holds its own record");
+                };
+                assert!(
+                    json::to_value(&reloaded).unwrap() == own_json,
+                    "the node's own record is unchanged by the report"
+                );
+            }
+        }
+    }
+    seen.sort();
+    let mut six: Vec<&str> = ROLES.into_iter().flat_map(send_failure_events).collect();
+    six.sort();
+    assert!(seen == six, "the reports cover each of the six events once");
 }
 
 /// Every error-carrying event variant of both sides gives its error text to the redaction, and every other

@@ -100,6 +100,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `recover_funds_of_swap`. The taker now looks at the chain for a spend or a refund of the maker payment and sends
   the claim again, with at most three sends inside the deadline of the claim stage, as it already did after a
   restart. This applies to every coin family. Detail: PR #625; CRD ch.51 §51.6M (R145).
+- **A failed send in a legacy swap names its transaction in the swap's events.** Six failure events of a legacy swap
+  (`MakerPaymentTransactionFailed`, `TakerPaymentTransactionFailed`, `TakerPaymentSpendFailed`,
+  `MakerPaymentSpendFailed`, `MakerPaymentRefundFailed`, `TakerPaymentRefundFailed`) gain the optional member
+  `failed_tx` with `tx_hash` and `tx_hex`, set when the send's error kept the signed transaction. The stored swap
+  record holds both. `my_swap_status`, `my_recent_swaps`, `active_swaps` with `include_status`, the swap-status
+  event stream and the published swap report give the id with an empty `tx_hex`. `my_swap_recovery_status` lists
+  id and bytes in the new member `failed_sends`. An event without a kept transaction has no such key, and a
+  record stored by an earlier version reads as before. CRD ch.51, status notes of 2026-12-14 after R50A, after
+  R105 and in §51.6I; ch.44, status note of 2026-12-14 after R44.8A.2.
 
 #### Start-up and configuration
 
@@ -277,6 +286,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   built in parts; part 1 built, in PR #616.
 - [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 2 built: the fee, the claims
   and the refunds of a legacy swap after a failed send, in PR #625.
+- [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 4, legacy swaps, built: the
+  transaction of a failed send in the swap events.
 
 ## [0.5.3-beta.1] — 2026-12-12
 

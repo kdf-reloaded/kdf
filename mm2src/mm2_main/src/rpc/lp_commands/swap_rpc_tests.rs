@@ -645,8 +645,10 @@ fn my_swap_recovery_status_answers_on_both_surfaces() {
         .map(String::as_str)
         .collect();
     members.sort();
+    // `failed_sends` is always present (CRD ch.51, status note of 2026-12-14 after R105).
     assert_eq!(members, vec![
         "attempts",
+        "failed_sends",
         "finished",
         "recorded_by_swap",
         "recoverable",
@@ -658,6 +660,7 @@ fn my_swap_recovery_status_answers_on_both_surfaces() {
     ]);
     assert_eq!(result["uuid"], json!(uuid));
     assert_eq!(result["attempts"], json!([]));
+    assert_eq!(result["failed_sends"], json!([]));
 
     let unknown = Uuid::new_v4();
     let answer = versioned(ctx, SWAP_RECOVERY_STATUS_METHOD, Some(json!({ "uuid": unknown })), 4);
