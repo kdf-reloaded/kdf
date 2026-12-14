@@ -100,6 +100,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `recover_funds_of_swap`. The taker now looks at the chain for a spend or a refund of the maker payment and sends
   the claim again, with at most three sends inside the deadline of the claim stage, as it already did after a
   restart. This applies to every coin family. Detail: PR #625; CRD ch.51 §51.6M (R145).
+- **The recovery record and the repeated recovery cover ETH and ERC20 tokens.** A `recover_funds_of_swap` call for
+  a legacy swap on an EVM coin now writes its entry with the signed transaction and `"broadcast": "sending"`
+  before a node is asked to broadcast it, as it already did on UTXO and shielded coins. When the attempt ends,
+  the entry reads `accepted`, `refused` or `unknown`; `refused` means that every asked node answered an error
+  that refuses the transaction. `"use_recorded_tx": true` is no longer refused for such a coin: where the
+  recovery finds its payment claimed or refunded by a recorded transaction, the call answers that transaction;
+  and where it would sign a new claim or refund, the recorded bytes go to every node of the coin again and
+  nothing is signed. The call answers the recorded transaction when a node takes it or already has it, and when
+  every node refuses it while a node returns it or it is mined and succeeded. When every node refuses it and it
+  is mined and failed, or no node returns it, the recovery goes on and signs a new transaction. When the outcome
+  is not known, the call answers an error and signs nothing. TRON coins are not covered. Without the member the
+  call works as before. CRD ch.51 §51.6J (status note of 2026-12-14).
 
 #### Start-up and configuration
 
@@ -315,6 +327,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   built in parts; part 1 built, in PR #616.
 - [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 2 built: the fee, the claims
   and the refunds of a legacy swap after a failed send, in PR #625.
+- [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 5 built: EVM coins and ERC20
+  tokens in the recovery record.
 
 ## [0.5.3-beta.1] — 2026-12-12
 

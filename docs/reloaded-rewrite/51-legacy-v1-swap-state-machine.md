@@ -3358,6 +3358,80 @@ Writes to the record of one swap do not overlap, whoever makes them.
 >
 > No sentence of R101 to R118 is changed.
 
+> **Status note (2026-12-14, Reloaded-original, clean side; maintainer
+> order of 2026-12-12).** *EVM coins and ERC20 tokens are covered.* The
+> send of a transaction that an EVM coin or an ERC20 token signs (chapter
+> 35 R35.1.12) becomes the third covered send path of R114. It sends the
+> claim and the refund of a legacy swap on such a coin. No sentence of R114
+> to R118 is changed; for the two paths R114 names, every rule holds as it
+> is.
+>
+> 1. *The hand-over (R114).* While a recovery attempt of a legacy swap is
+>    in a stage that sends, the path hands the attempt the signed
+>    transaction after it is signed and before a node is asked to broadcast
+>    it, and then the outcome of the broadcast as one of:
+>    - *accepted*: a node took the transaction;
+>    - *refused*: no node took it, and every asked node answered an error
+>      that refuses the transaction (the kind "every asked node refused the
+>      transaction" of R35.1.12 step 2); the error text of the send is
+>      kept;
+>    - *unknown*: every other end of the broadcast, among them a node that
+>      gave no answer about the transaction, and a node that answered that
+>      it already has the transaction while no node took it.
+>
+>    A send that ends before a transaction is signed hands over nothing.
+>    Outside a recovery attempt the path behaves as before: its result, its
+>    error with the kept transaction, the nonce it records and the look
+>    after an accepted send are not changed.
+> 2. *The entry before the broadcast (R115).* It is written as R115 item 1
+>    says, between the signing and the broadcast, while the send holds its
+>    nonce lock, so another send of an EVM coin of the node waits for that
+>    write. One send signs one transaction, so the member `refused_before`
+>    is written for such a coin by item 4 only.
+> 3. *The repeated recovery (R117).* An EVM coin and an ERC20 token are
+>    covered coins for R117 item 2, and items 1, 3, 5 and 6 hold as stated.
+> 4. *The second broadcast (R117 item 4) on such a coin.* The bytes of the
+>    recorded transaction go to every node of the coin; nothing is signed.
+>    - A node takes it, or a node answers that it already has it: the call
+>      answers that transaction in the shape of a successful recovery, and
+>      the entry is `accepted`. The nonce of the transaction is recorded as
+>      the nonce of an accepted broadcast (R35.1.12A item 1). No look after
+>      the send is started for a second broadcast.
+>    - Every node refuses it: the node reads the state of the recorded
+>      transaction as §51.6M R141 reads a kept transaction. *Held* (a node
+>      returns it, or it is mined and succeeded): the call answers as R117
+>      item 3 and the entry is `found`. *Mined and failed*, *gone* or *not
+>      taken*: the attempt goes on as without the member, the coin signs
+>      and sends, and the entry of the attempt is the one that send gives,
+>      with the refused transaction in its `refused_before` list. A read
+>      that cannot decide: the call answers the error of the last case of
+>      R117 item 4, and the entry is `unknown` with that transaction.
+>    - Any other end of the broadcast: the last case of R117 item 4, as
+>      stated there.
+>    - Recorded bytes that are not a transaction signed by the coin's own
+>      address: nothing is sent, and the call answers the last case of R117
+>      item 4.
+>
+>    The text that a second broadcast gives for a refusal or for an unknown
+>    outcome is one of a fixed set and holds no text of a node.
+> 5. *Not covered.* A TRON coin and its tokens are not covered by this
+>    note; for them R101 holds unchanged and `use_recorded_tx` is refused
+>    as R117 item 2 says. An entry of R118 is written for every coin
+>    family as before.
+> 6. *What a peer or a client sees.* Nothing that is sent to a peer
+>    changes. A client sees, for a swap on such a coin, entries with
+>    `sending`, `refused` and `found`, and a call with `use_recorded_tx`
+>    that is no longer refused for the coin.
+>
+> Known limits: a recorded transaction that a node takes on the second
+> broadcast is answered as `accepted` whatever its fee and its nonce are; a
+> transaction whose fee is below what the chain asks now, or whose nonce
+> is above the next one, can wait unmined, and a later call without the
+> member signs a new transaction. The error text kept with a refused send
+> of item 1 is the text of the send's error and can hold what a node
+> answered, as the `error` of an entry does since R101. The reference has
+> no counterpart (§51.6I: R110, R111).
+
 ## 51.6K Bound Lock Duration of a Coin Pair and Its Slow-Coin Factors
 
 > **Status (2026-12-08; KDF Spec Reader; decision LJV).** This section
@@ -6237,6 +6311,32 @@ claim, the maker's refund and the taker's refund, each on a scripted coin:
    goes on to the look, with its phrase in the entry of R118;
 7. a send that is not followed goes on to the look at once.
 
+**T69.** *EVM coins and ERC20 tokens in the recovery record (the status note
+of 2026-12-14 in §51.6J).* With scripted EVM nodes:
+
+1. inside a recovery attempt, a claim and a refund hand over the signed
+   transaction before a node sees a broadcast, and then the outcome:
+   accepted when a node takes it, refused when every asked node refuses it,
+   unknown when a node gives no answer about it and when a node answers
+   that it already has it while none took it;
+2. a send that ends before signing hands over nothing; outside an attempt
+   the result, the error and its kept transaction are the same as before;
+3. the second broadcast of recorded bytes: taken, and already held by a
+   node, answer accepted and record the nonce; refused by every node with
+   the transaction held answers found; refused by every node with the
+   transaction mined and failed, gone or not taken lets the recovery go on;
+   refused by every node with an undecided read, and a node without an
+   answer, give the unknown outcome; bytes that are not a transaction of
+   the coin's own address give it too and nothing is sent; a second
+   broadcast that a node takes starts no look; nothing is signed;
+4. an EVM coin and an ERC20 token answer that they are covered, a TRON coin
+   answers that it is not;
+5. a repeated recovery with `use_recorded_tx` on an EVM coin is not
+   refused before its first stage, answers a recorded transaction that the
+   recovery finds as the spend, and broadcasts recorded bytes again;
+6. the recorded bytes of a legacy and of a type-2 transaction are read
+   back as the transaction with the recorded id.
+
 ## 51.13 Deferred Work
 
 **D1.** *Migration of the legacy machines onto the chapter-14 runtime.*
@@ -7102,3 +7202,10 @@ reference rows alike.
   bound against it. They take no reference input besides the cleared text
   of §51.6L (item 5 of its divergence note, which R145 names) and no
   forbidden-class input, and change no sentence of the chapter.
+- *Clean-side addition of 2026-12-14:* the status note of 2026-12-14 in
+  §51.6J (EVM coins and ERC20 tokens as covered coins of the recovery
+  record and of the repeated recovery) and the test row T69.
+  Reloaded-original; it records the maintainer's order of 2026-12-12 and
+  rests on this repository's code and on the cleared text of §51.6J, §51.6M
+  and chapter 35 R35.1.12. It takes no forbidden-class input and changes no
+  sentence of the chapter.

@@ -5502,6 +5502,12 @@ mod scripted_node_ports {
     /// not scripted sockets; the module is a child of this one so that the test workflow's cell for this path runs
     /// it.
     mod look_after_send;
+
+    /// CRD ch.51 §51.6J, status note of 2026-12-14 (T69): EVM coins and ERC20 tokens in the recovery record of a
+    /// legacy swap. Its nodes are stub senders as well. The test watcher of the hand-over exists in a native build
+    /// only.
+    #[cfg(not(target_arch = "wasm32"))]
+    mod recovery_record;
 }
 
 /// ch.57 T10 (R57.7A.1, R57.7A.3): an EVM coin's minimum trading volume is exactly one smallest unit,

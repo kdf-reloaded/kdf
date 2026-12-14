@@ -919,6 +919,15 @@ coin signs itself (swap payments, spends, refunds, approvals, `withdraw`) is
 > The reference's behavior on these points was not checked, so nothing here
 > is bound against it.
 
+> **Status note (2026-12-14, Reloaded-original, clean side; maintainer
+> order of 2026-12-12).** Inside a recovery attempt of a legacy swap, the
+> send of this rule hands the attempt the signed transaction before step 2
+> and the outcome of step 2 afterwards, and a recorded transaction of such
+> an attempt can be broadcast again to every node of the coin (chapter 51
+> §51.6J, status note of 2026-12-14). Outside such an attempt nothing
+> changes, and no sentence above is changed. A coin of the TRON family is
+> not covered.
+
 A caller-supplied raw transaction submitted through the `send_raw_transaction`
 RPC is **not** a signed-by-the-coin send: it is broadcast through R35.1.8, so a
 JSON-RPC rejection from the first node leads to a submission to the next node,
@@ -3236,3 +3245,9 @@ is decided together with this item.
   checked and nothing is bound against it. It takes no forbidden-class
   input, so chapter 01 R38 is not engaged and no gate pass is required. No
   cleared sentence was edited.
+- *Clean-side addition of 2026-12-14 (forbidden corpus not consulted):*
+  the status note of 2026-12-14 after R35.1.12 (the hand-over of the send
+  to a recovery attempt). It points at chapter 51 §51.6J, records the
+  maintainer's order of 2026-12-12 and rests on this repository's code. It
+  takes no forbidden-class input, so chapter 01 R38 is not engaged and no
+  gate pass is required. No cleared sentence was edited.
