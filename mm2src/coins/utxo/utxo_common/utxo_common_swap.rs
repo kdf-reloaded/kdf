@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::broadcast_watch::{hand_over_built, hand_over_outcome, is_electrum_refusal, outcome_of};
+use crate::saved_fee::SaveSignedFee;
 use crate::swap_evidence::SwapEvidencePolicy;
 use crate::utxo::min_fee_retry::{raise_to_kept_rate, send_with_min_fee_retry, BuildFailure, BuiltSend, SendRate};
 use crate::utxo::rpc_clients::SpentOutputInfo;
@@ -184,6 +185,43 @@ where
 
     let outputs = try_tx_fus!(generate_taker_fee_tx_outputs(&coin, dex_fee, &fee_address));
     send_outputs_from_my_address(coin, outputs)
+}
+
+/// The taker DEX fee of [`send_taker_fee`], signed once and saved before it is broadcast (CRD ch.51 R27): the signed
+/// transaction is handed to `save`, and broadcast only once the swap has saved it. A save that fails broadcasts
+/// nothing. The standard UTXO coins, BCH and QTUM send their fee through it.
+pub async fn send_taker_fee_saved_first<T>(
+    coin: T,
+    dex_fee: &DexFee,
+    fee_pub_key: &[u8],
+    save: SaveSignedFee,
+) -> Result<TransactionEnum, TransactionErr>
+where
+    T: UtxoCommonOps + GetUtxoListOps,
+{
+    let fee_address = try_tx_s!(address_from_raw_pubkey(
+        fee_pub_key,
+        coin.as_ref().conf.pub_addr_prefix,
+        coin.as_ref().conf.pub_t_addr_prefix,
+        coin.as_ref().conf.checksum_type,
+        coin.as_ref().conf.bech32_hrp.clone(),
+        coin.addr_format().clone(),
+    ));
+    let outputs = try_tx_s!(generate_taker_fee_tx_outputs(&coin, dex_fee, &fee_address));
+    crate::utxo::send_outputs_from_my_address_saving(coin, outputs, Some(save))
+        .await
+        .map(TransactionEnum::from)
+}
+
+/// Broadcasts the taker fee a swap saved, again, and signs nothing (CRD ch.51 R27); see
+/// [`crate::utxo::broadcast_saved_utxo_fee`].
+pub async fn broadcast_saved_taker_fee<T>(coin: &T, tx_bytes: &[u8]) -> Result<TransactionEnum, TransactionErr>
+where
+    T: UtxoCommonOps + GetUtxoListOps,
+{
+    crate::utxo::broadcast_saved_utxo_fee(coin, tx_bytes)
+        .await
+        .map(TransactionEnum::from)
 }
 
 /// Builds the transaction outputs for a taker fee payment.

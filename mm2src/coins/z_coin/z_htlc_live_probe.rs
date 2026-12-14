@@ -169,7 +169,7 @@ fn live_probe_of_the_transparent_index_for_a_funded_htlc() {
         }
         let tip = coin.current_block().compat().await.unwrap();
         println!("tip at start: {tip}");
-        coin.fetch_lightwalletd_compact_blocks_to_height(tip, Some(START_HEIGHT), false, &|_, _| {})
+        coin.fetch_lightwalletd_compact_blocks_to_height(tip, Some(START_HEIGHT), false, 0, &|_, _| {})
             .await
             .unwrap();
         coin.scan_shielded_wallet_db_to_height(tip, |_, _| {}).unwrap();
@@ -263,7 +263,7 @@ fn live_probe_of_the_transparent_index_for_a_funded_htlc() {
 /// one's change is spendable.
 async fn sync_wallet(coin: &ZCoin, from: Option<u64>) {
     let tip = coin.current_block().compat().await.unwrap();
-    coin.fetch_lightwalletd_compact_blocks_to_height(tip, from, false, &|_, _| {})
+    coin.fetch_lightwalletd_compact_blocks_to_height(tip, from, false, 0, &|_, _| {})
         .await
         .unwrap();
     coin.scan_shielded_wallet_db_to_height(tip, |_, _| {}).unwrap();

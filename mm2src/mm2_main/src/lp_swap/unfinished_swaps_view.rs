@@ -239,6 +239,7 @@ mod tests {
                 mm_version: None,
                 success_events: Vec::new(),
                 error_events: Vec::new(),
+                signed_taker_fee: None,
             }
         };
 
@@ -338,6 +339,7 @@ mod tests {
             mm_version: None,
             success_events: Vec::new(),
             error_events: Vec::new(),
+            signed_taker_fee: None,
         };
         assert!(taker_leg(&empty, "ARRR").is_err());
     }

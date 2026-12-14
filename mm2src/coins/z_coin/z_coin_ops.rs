@@ -3,6 +3,8 @@ use super::z_tx_addresses::AddressSide;
 #[cfg(not(target_arch = "wasm32"))]
 use super::z_tx_assembler::TxAssembler;
 use super::*;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::saved_fee::{broadcast_then_look, SaveSignedFee};
 use crate::utxo::TxFee;
 
 /// The fixed fee, in base units, of a transaction of a ZCoin whose entry sets no `txfee`: Pirate's standard
@@ -258,12 +260,19 @@ impl ZCoin {
         self.z_fields.wallet_db_scan_complete.load(AtomicOrdering::Relaxed)
     }
 
+    /// Fetches the compact blocks up to `target_height` from the admitted lightwalletd endpoints.
+    ///
+    /// `unfinished_swaps` is the number of saved, unfinished swaps that have this coin on either side
+    /// ([`crate::z_coin::unfinished_swaps_with_coin`]); while it is not zero, an explicit start that
+    /// would reset the scanned wallet is not applied and the fetch goes on from the local state (CRD
+    /// ch.39 R39.8.0be). A caller with no explicit start, or with `skip_sync_params`, passes `0`.
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn fetch_lightwalletd_compact_blocks_to_height(
         &self,
         target_height: u64,
         requested_start_height: Option<u64>,
         skip_sync_params: bool,
+        unfinished_swaps: usize,
         progress: &(dyn Fn(u64, u64) + Send + Sync),
     ) -> Result<u64, ShieldedFetchError> {
         // Only admitted endpoints: an off-branch endpoint above the wallet's anchor would otherwise
@@ -287,10 +296,21 @@ impl ZCoin {
                 target_height,
                 requested_start_height,
                 skip_sync_params,
+                unfinished_swaps,
                 progress,
             )
             .await
     }
+
+    /// Whether this activation kept the wallet's start instead of applying a changed one, because
+    /// swaps of the coin are unfinished (CRD ch.39 R39.8.0be). The start kept is
+    /// [`Self::shielded_wallet_sync_start_height`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn shielded_start_change_deferred(&self) -> bool { self.z_fields.shielded_history.start_change_deferred() }
+
+    /// WASM has no wallet database to reset, so it never defers a start (CRD ch.39 R39.8.0be).
+    #[cfg(target_arch = "wasm32")]
+    pub fn shielded_start_change_deferred(&self) -> bool { false }
 
     /// The height the shielded scan is anchored at (R39.8.0h), used to report
     /// `first_sync_block` unconditionally even when the caller supplied no
@@ -827,6 +847,21 @@ impl ZCoin {
         z_outputs: Vec<ZOutput>,
         addresses: Vec<(AddressSide, String)>,
     ) -> Result<ZTransaction, MmError<SendOutputsErr>> {
+        self.send_outputs_saving(t_outputs, z_outputs, addresses, None).await
+    }
+
+    /// [`Self::send_outputs`] whose built transaction, when `save` is given, is handed to `save` and broadcast only
+    /// once it is saved (CRD ch.51 R27): the send of a taker fee. A save that fails broadcasts nothing and records
+    /// nothing, so every selected note stays free. The broadcast counts an "already known" answer as sent and, after
+    /// any other error, asks the backend once more whether it shows the transaction.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) async fn send_outputs_saving(
+        &self,
+        t_outputs: Vec<TxOut>,
+        z_outputs: Vec<ZOutput>,
+        addresses: Vec<(AddressSide, String)>,
+        save: Option<SaveSignedFee>,
+    ) -> Result<ZTransaction, MmError<SendOutputsErr>> {
         self.prepare_shielded_build().await.mm_err(SendOutputsErr::from)?;
 
         let pacing = self.z_fields.send_pacing;
@@ -850,16 +885,31 @@ impl ZCoin {
                         let mut tx_bytes = Vec::with_capacity(1024);
                         tx.write(&mut tx_bytes).expect("Write should not fail");
 
-                        self.rpc_client()
-                            .send_raw_transaction(tx_bytes.into())
-                            .compat()
-                            .await
-                            .mm_err(SendOutputsErr::from)?;
+                        match &save {
+                            None => {
+                                self.rpc_client()
+                                    .send_raw_transaction(tx_bytes.into())
+                                    .compat()
+                                    .await
+                                    .mm_err(SendOutputsErr::from)?;
+                            },
+                            Some(save) => {
+                                if let Err(e) = save(tx_bytes.clone()).await {
+                                    return MmError::err(SendOutputsErr::SignedFeeNotSaved(e));
+                                }
+                                self.broadcast_and_look(&tx, tx_bytes)
+                                    .await
+                                    .map_err(|e| MmError::new(SendOutputsErr::SavedFeeNotSent(e)))?;
+                            },
+                        }
 
                         // The addresses of the history row (R39.8.9d3), before the wallet database
                         // record below, so that the unmined row never shows without them. Only
                         // after the backend accepted the transaction, as the record below.
                         self.record_tx_addresses(&tx, &addresses);
+                        // The send kept where no wallet-database rebuild reaches (R39.11.26a), with the
+                        // address record and before the wallet database's own record.
+                        self.keep_own_send(&tx);
                         // Only after the backend accepted it: a refused broadcast must
                         // leave every selected note immediately reusable (R39.8.0ap).
                         self.record_sent_shielded_tx(&tx, additional_data.fee_amount);
@@ -891,6 +941,101 @@ impl ZCoin {
             }
         };
 
+        self.wait_for_own_send(&tx).await?;
+        Ok(tx)
+    }
+
+    /// Broadcasts `tx_bytes`, the bytes of `tx`, through [`broadcast_then_look`]: an "already known" answer counts
+    /// as sent, and after any other error the backend is asked once more whether it shows `tx` (CRD ch.51 R27).
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn broadcast_and_look(&self, tx: &ZTransaction, tx_bytes: Vec<u8>) -> Result<(), String> {
+        broadcast_then_look(
+            || async {
+                self.rpc_client()
+                    .send_raw_transaction(tx_bytes.into())
+                    .compat()
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            },
+            || self.shows_transaction(tx),
+        )
+        .await
+    }
+
+    /// Whether the backend shows `tx`, waiting or mined, when asked for it by id (CRD ch.51 R27). A backend that
+    /// cannot answer does not show it.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn shows_transaction(&self, tx: &ZTransaction) -> bool {
+        let txid_display = H256Json::from(*tx.txid().as_ref()).reversed();
+        self.raw_transaction_with_height(&txid_display).await.is_ok()
+    }
+
+    /// Broadcasts `tx_bytes`, a transaction a swap saved before its first broadcast, again; nothing is built or
+    /// signed (CRD ch.51 R27). Light mode.
+    ///
+    /// Under the section of [`Self::send_outputs`]: a transaction the backend shows is not broadcast; one it does not
+    /// show and that is past its expiry height fails, since no block can take it; otherwise the bytes are broadcast,
+    /// an "already known" answer counts as sent, and after any other error the backend is asked once more. Then the
+    /// three records of an accepted send are written, as `send_outputs` writes them (the addresses of `addresses`,
+    /// the kept send and the wallet database's record, which keeps the spent notes from being selected), each of
+    /// which a second write leaves as it is. Outside the section, the transaction is waited for to be mined.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) async fn broadcast_saved_send(
+        &self,
+        tx_bytes: &[u8],
+        addresses: Vec<(AddressSide, String)>,
+    ) -> Result<ZTransaction, MmError<SendOutputsErr>> {
+        let tx = z_tx_read::read_tx(tx_bytes).map_err(|e| {
+            MmError::new(SendOutputsErr::SavedFeeNotSent(format!(
+                "the saved bytes are not read: {e}"
+            )))
+        })?;
+        {
+            let _lock = self.z_fields.z_unspent_mutex.lock().await;
+            if !self.shows_transaction(&tx).await {
+                let expiry_height = u32::from(tx.expiry_height());
+                if expiry_height != 0 {
+                    match self.builder_target_height().await {
+                        Ok(next_height) if expiry_height < next_height => {
+                            return MmError::err(SendOutputsErr::SavedFeeExpired {
+                                expiry_height,
+                                next_height,
+                            });
+                        },
+                        Ok(_) => {},
+                        // The backend refuses an expired transaction itself.
+                        Err(e) => log::warn!(
+                            "ZCoin {}: the next block height is unknown before the saved fee broadcast: {}",
+                            self.ticker(),
+                            e
+                        ),
+                    }
+                }
+                self.broadcast_and_look(&tx, tx_bytes.to_vec())
+                    .await
+                    .map_err(|e| MmError::new(SendOutputsErr::SavedFeeNotSent(e)))?;
+            }
+            self.record_tx_addresses(&tx, &addresses);
+            self.keep_own_send(&tx);
+            match broadcast_fee_sat(&tx) {
+                Some(fee_sat) => self.record_sent_shielded_tx(&tx, fee_sat),
+                None => log::warn!(
+                    "ZCoin {}: the fee of the saved transaction {:?} cannot be derived from its bytes; it is not \
+                     recorded in the shielded wallet DB, and its notes stay selectable until its block is scanned.",
+                    self.ticker(),
+                    tx.txid()
+                ),
+            }
+        }
+        self.wait_for_own_send(&tx).await?;
+        Ok(tx)
+    }
+
+    /// Waits for `tx`, a send of the coin's own, to reach one confirmation, as [`Self::send_outputs`] does.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn wait_for_own_send(&self, tx: &ZTransaction) -> Result<(), MmError<SendOutputsErr>> {
+        let pacing = self.z_fields.send_pacing;
         self.rpc_client()
             .wait_for_confirmations(
                 H256Json::from(*tx.txid().as_ref()).reversed(),
@@ -904,7 +1049,7 @@ impl ZCoin {
             .compat()
             .await
             .map_to_mm(SendOutputsErr::TxNotMined)?;
-        Ok(tx)
+        Ok(())
     }
 
     /// Keeps the addresses a swap transaction names, each on its side, for the history row of `tx`
@@ -929,6 +1074,35 @@ impl ZCoin {
                     e
                 );
             }
+        }
+    }
+
+    /// Keeps `tx`, a transaction the backend has just accepted, as the node's own send in the file
+    /// of the address record (CRD ch.39 R39.11.26a). No reset, rebuild or rewind of the wallet
+    /// database touches that file, so the already-sent question of a swap still finds the payment
+    /// after one, and after a restart, until it is past its expiry height.
+    ///
+    /// Light mode only, as the wallet database record it backs up. A failure is logged and the
+    /// send goes on: the transaction is on the network by the time this runs.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn keep_own_send(&self, tx: &ZTransaction) {
+        if !self.is_light() {
+            return;
+        }
+        let mut raw = Vec::new();
+        let kept = tx.write(&mut raw).map_err(|e| e.to_string()).and_then(|()| {
+            self.z_fields
+                .shielded_history
+                .keep_own_send(tx.txid().as_ref(), u32::from(tx.expiry_height()), &raw)
+        });
+        if let Err(e) = kept {
+            log::warn!(
+                "ZCoin {}: could not keep sent transaction {:?} outside the shielded wallet DB: {}. \
+                 Only the wallet DB records it.",
+                self.ticker(),
+                tx.txid(),
+                e
+            );
         }
     }
 

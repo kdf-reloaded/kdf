@@ -173,6 +173,7 @@ async fn save_my_taker_swap_event(ctx: &MmArc, swap: &TakerSwap, event: TakerSav
             events: vec![],
             success_events: TAKER_SUCCESS_EVENTS.iter().map(|event| event.to_string()).collect(),
             error_events: TAKER_ERROR_EVENTS.iter().map(|event| event.to_string()).collect(),
+            signed_taker_fee: None,
         }),
         Err(e) => return ERR!("{}", e),
     };
@@ -189,6 +190,66 @@ async fn save_my_taker_swap_event(ctx: &MmArc, swap: &TakerSwap, event: TakerSav
             swap.uuid()
         )
     }
+}
+
+/// Saves `bytes`, the signed taker fee of the swap `uuid`, in the swap's own record before they are broadcast
+/// (CRD ch.51 R27): the record is read and written back whole, with the durable replace of an event (the table write
+/// in the browser build). The swap must have a taker record. The error text never carries the bytes.
+///
+/// The save refuses when the record already holds a different signed fee, unless that fee is one of
+/// `saved_by_this_step`, the bytes the same fee step handed to its save before (the repeat at a raised fee rate
+/// replacing its own first attempt): within one swap a fee that another step saved is never replaced. The same bytes
+/// saved again are a success with nothing written. A refusal leaves the record as it was.
+async fn save_signed_taker_fee(
+    ctx: &MmArc,
+    uuid: Uuid,
+    bytes: Vec<u8>,
+    saved_by_this_step: &[Vec<u8>],
+) -> Result<(), String> {
+    let mut saved = match SavedSwap::load_my_swap_from_db(ctx, uuid).await {
+        Ok(Some(SavedSwap::Taker(saved))) => saved,
+        Ok(Some(SavedSwap::Maker(_))) => return ERR!("the saved record of the swap {} is a maker record", uuid),
+        Ok(None) => return ERR!("the swap {} has no saved record", uuid),
+        Err(e) => return ERR!("{}", e),
+    };
+    match saved.signed_taker_fee.as_ref().map(|held| held.0.as_slice()) {
+        None => {},
+        Some(held) if held == bytes.as_slice() => return Ok(()),
+        Some(held) if saved_by_this_step.iter().any(|mine| mine.as_slice() == held) => {},
+        Some(_) => {
+            return ERR!(
+                "the record of the swap {} already holds a signed fee that this fee step did not save; no other fee \
+                 is saved",
+                uuid
+            )
+        },
+    }
+    saved.signed_taker_fee = Some(bytes.into());
+    try_s!(SavedSwap::Taker(saved).save_to_db(ctx).await);
+    Ok(())
+}
+
+/// The signed taker fee that the record of the swap `uuid` holds (CRD ch.51 R27): `None` when the record holds none
+/// or the swap has no record.
+async fn load_signed_taker_fee(ctx: &MmArc, uuid: Uuid) -> Result<Option<Vec<u8>>, String> {
+    match SavedSwap::load_my_swap_from_db(ctx, uuid).await {
+        Ok(Some(SavedSwap::Taker(saved))) => Ok(saved.signed_taker_fee.map(|bytes| bytes.0)),
+        Ok(Some(SavedSwap::Maker(_))) => ERR!("the saved record of the swap {} is a maker record", uuid),
+        Ok(None) => Ok(None),
+        Err(e) => ERR!("{}", e),
+    }
+}
+
+/// `text` with every occurrence of the hex of `bytes`, a signed fee transaction, replaced by a placeholder: the error
+/// text of a fee step is kept in the record and shown in RPC answers, and a node's error answer may quote the
+/// transaction it was sent (CRD ch.51 R27).
+fn without_signed_fee(text: String, bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return text;
+    }
+    let hex_text = hex::encode(bytes);
+    text.replace(&hex_text, "<signed fee transaction>")
+        .replace(&hex_text.to_uppercase(), "<signed fee transaction>")
 }
 
 #[derive(Debug, Deserialize, PartialEq, Serialize)]
@@ -251,6 +312,12 @@ pub struct TakerSavedSwap {
     pub mm_version: Option<String>,
     pub success_events: Vec<String>,
     pub error_events: Vec<String>,
+    /// The signed taker fee transaction, saved by the fee step before it is broadcast (CRD ch.51 R27). A fee step
+    /// that runs again broadcasts these bytes and signs nothing. Absent in a record whose fee step has not signed
+    /// a fee, in a record written by an older build, and in every copy that an RPC answer or the swap-status report
+    /// carries ([`SavedSwap::hide_secrets`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_taker_fee: Option<BytesJson>,
 }
 
 impl TakerSavedSwap {
@@ -1671,11 +1738,61 @@ impl TakerSwap {
             ]));
         }
 
-        let fee_tx = self
-            .taker_coin
-            .send_taker_fee(&dex_fee, self.net_cfg().dex_fee_addr_raw_pubkey(), self.uuid.as_bytes())
-            .compat()
-            .await;
+        // CRD ch.51 R27: within one swap the taker signs at most one fee transaction. A fee the record already holds is
+        // broadcast again and nothing is signed; otherwise a coin that supports it signs, the swap saves the bytes,
+        // and only then are they broadcast. A coin on the default sends its fee as before.
+        let saved_fee = match load_signed_taker_fee(&self.ctx, self.uuid).await {
+            Ok(saved_fee) => saved_fee,
+            Err(e) => {
+                return Ok((Some(TakerSwapCommand::Finish), vec![
+                    TakerSwapEvent::TakerFeeSendFailed(
+                        ERRL!("the saved record could not be read before the fee step: {}", e).into(),
+                    ),
+                ]));
+            },
+        };
+        let fee_addr = self.net_cfg().dex_fee_addr_raw_pubkey();
+        // Every signed fee handed to the record in this step, so that no error text carries one.
+        let handed_over = Arc::new(PaMutex::new(Vec::<Vec<u8>>::new()));
+        let fee_tx = match saved_fee {
+            Some(bytes) => {
+                handed_over.lock().push(bytes.clone());
+                match self.taker_coin.broadcast_saved_taker_fee(&bytes).await {
+                    Some(sent) => sent,
+                    None => Err(coins::TransactionErr::Plain(format!(
+                        "{} cannot broadcast the saved fee transaction of this swap; no other fee is signed",
+                        self.taker_coin.ticker()
+                    ))),
+                }
+            },
+            None => {
+                let (ctx, uuid, noted) = (self.ctx.clone(), self.uuid, handed_over.clone());
+                let save: coins::saved_fee::SaveSignedFee = Arc::new(move |bytes: Vec<u8>| {
+                    let ctx = ctx.clone();
+                    // The bytes this step handed to its save before these: the only fee the save may replace.
+                    let saved_by_this_step = {
+                        let mut noted = noted.lock();
+                        let before = noted.clone();
+                        noted.push(bytes.clone());
+                        before
+                    };
+                    Box::pin(async move { save_signed_taker_fee(&ctx, uuid, bytes, &saved_by_this_step).await })
+                });
+                match self
+                    .taker_coin
+                    .send_taker_fee_saved_first(&dex_fee, fee_addr, self.uuid.as_bytes(), save)
+                    .await
+                {
+                    Some(sent) => sent,
+                    None => {
+                        self.taker_coin
+                            .send_taker_fee(&dex_fee, fee_addr, self.uuid.as_bytes())
+                            .compat()
+                            .await
+                    },
+                }
+            },
+        };
         let transaction = match fee_tx {
             Ok(t) => t,
             Err(err) => {
@@ -1685,9 +1802,16 @@ impl TakerSwap {
                 match end.await {
                     // R143: the fee a node holds counts as sent.
                     KeptSendEnd::Held(kept) => *kept,
-                    // R144: the step ends as before; the text says how the wait ended.
+                    // R144: the step ends as before. The text carries a placeholder in place of every signed fee
+                    // this step handed to the record (R27a item 2), and it says how the wait ended.
                     KeptSendEnd::NotHeld(wait_end) => {
-                        let text = with_wait_end(ERRL!("{}", err.get_plain_text_format()), wait_end);
+                        let text = handed_over
+                            .lock()
+                            .iter()
+                            .fold(err.get_plain_text_format(), |text, bytes| {
+                                without_signed_fee(text, bytes)
+                            });
+                        let text = with_wait_end(ERRL!("{}", text), wait_end);
                         return Ok((Some(TakerSwapCommand::Finish), vec![
                             TakerSwapEvent::TakerFeeSendFailed(text.into()),
                         ]));
@@ -5288,6 +5412,564 @@ mod taker_swap_tests {
             other => panic!("expected TakerFeeSendFailed, got {other:?}"),
         }
         assert_eq!(FEES.load(Ordering::SeqCst), 0, "no fee was sent");
+    }
+
+    /// CRD ch.51 R27: within one swap the taker signs at most one fee transaction; its bytes are saved by the swap
+    /// before they are broadcast, and a fee step that runs again broadcasts the saved bytes and signs nothing.
+    ///
+    /// The scripted coin keeps a chain of its own on the test thread: each signature gives a new, distinct
+    /// transaction, each broadcast ask is noted, and a transaction it broadcast is on its chain.
+    mod taker_fee_signed_once {
+        use super::*;
+        use crate::mm2::lp_swap::{my_swap_file_path, my_swaps_dir};
+        use std::cell::RefCell;
+
+        #[derive(Default)]
+        struct ScriptedChain {
+            /// How many fee transactions the coin signed.
+            signed: u32,
+            /// The bytes of every broadcast the coin was asked for, in order.
+            broadcast: Vec<Vec<u8>>,
+            /// The bytes of the transactions the chain shows.
+            on_chain: Vec<Vec<u8>>,
+            /// Whether the node refuses every broadcast, with an answer that quotes the transaction.
+            refuses: bool,
+        }
+
+        thread_local! {
+            static CHAIN: RefCell<ScriptedChain> = RefCell::new(ScriptedChain::default());
+        }
+
+        /// The fee transaction of the `n`th signature: distinct for every `n`.
+        fn fee_tx(n: u32) -> coins::TransactionEnum {
+            UtxoTx {
+                lock_time: n,
+                ..UtxoTx::default()
+            }
+            .into()
+        }
+
+        fn sign() -> coins::TransactionEnum {
+            CHAIN.with(|chain| {
+                let mut chain = chain.borrow_mut();
+                chain.signed += 1;
+                fee_tx(chain.signed)
+            })
+        }
+
+        /// One broadcast ask: the transaction is on the chain afterwards unless the node refuses it.
+        fn broadcast(tx: &coins::TransactionEnum) -> Result<(), coins::TransactionErr> {
+            CHAIN.with(|chain| {
+                let mut chain = chain.borrow_mut();
+                chain.broadcast.push(tx.tx_hex());
+                if chain.refuses {
+                    return Err(coins::TransactionErr::Plain(format!(
+                        "the node refused the transaction {}",
+                        hex::encode(tx.tx_hex())
+                    )));
+                }
+                chain.on_chain.push(tx.tx_hex());
+                Ok(())
+            })
+        }
+
+        fn signed() -> u32 { CHAIN.with(|chain| chain.borrow().signed) }
+
+        fn broadcast_asks() -> usize { CHAIN.with(|chain| chain.borrow().broadcast.len()) }
+
+        /// The chain forgets every transaction it shows, and the node refuses every broadcast from now on.
+        fn chain_drops_and_refuses() {
+            CHAIN.with(|chain| {
+                let mut chain = chain.borrow_mut();
+                chain.on_chain.clear();
+                chain.refuses = true;
+            })
+        }
+
+        /// How many distinct fee transactions the coin was asked to broadcast.
+        fn distinct_broadcast() -> usize {
+            CHAIN.with(|chain| {
+                let mut distinct = chain.borrow().broadcast.clone();
+                distinct.sort();
+                distinct.dedup();
+                distinct.len()
+            })
+        }
+
+        /// A coin on the default: its fee send signs and broadcasts in one call, and it keeps no signed fee for
+        /// the swap to save.
+        fn script_default_fee_coin() {
+            CHAIN.with(|chain| *chain.borrow_mut() = ScriptedChain::default());
+            TestCoin::ticker.mock_safe(|_| MockResult::Return("ticker"));
+            TestCoin::swap_contract_address.mock_safe(|_| MockResult::Return(None));
+            TestCoin::min_tx_amount.mock_safe(|_| MockResult::Return("0.00001".parse().unwrap()));
+            TestCoin::send_taker_fee.mock_safe(|_, _, _, _| {
+                let tx = sign();
+                MockResult::Return(Box::new(futures01::future::result(broadcast(&tx).map(|_| tx))))
+            });
+        }
+
+        /// A coin that supports the saved fee: it signs, hands the bytes to the swap, and broadcasts them only once
+        /// the swap saved them; a saved fee is broadcast unless the chain already shows it.
+        fn script_fee_coin() {
+            script_default_fee_coin();
+            TestCoin::send_taker_fee_saved_first.mock_safe(|_, _, _, _, save| {
+                let tx = sign();
+                MockResult::Return(Box::pin(async move {
+                    if let Err(e) = save(tx.tx_hex()).await {
+                        return Some(Err(coins::TransactionErr::Plain(format!(
+                            "the signed fee transaction was not saved, nothing was broadcast: {e}"
+                        ))));
+                    }
+                    Some(broadcast(&tx).map(|_| tx))
+                }))
+            });
+            TestCoin::broadcast_saved_taker_fee.mock_safe(|_, bytes| {
+                // The saved bytes are those of one of the transactions the coin signed.
+                let tx = match (1..=signed()).map(fee_tx).find(|tx| tx.tx_hex() == bytes) {
+                    Some(tx) => tx,
+                    None => {
+                        let err = coins::TransactionErr::Plain("not a transaction this coin signed".into());
+                        return MockResult::Return(Box::pin(futures::future::ready(Some(Err(err)))));
+                    },
+                };
+                let shown = CHAIN.with(|chain| chain.borrow().on_chain.contains(&tx.tx_hex()));
+                let sent = if shown { Ok(tx) } else { broadcast(&tx).map(|_| tx) };
+                MockResult::Return(Box::pin(futures::future::ready(Some(sent))))
+            });
+        }
+
+        /// A node of its own, whose records are kept in a new temporary directory.
+        fn node_with_records() -> MmArc {
+            let dbdir = std::env::temp_dir().join(format!("kdf-taker-fee-{}", Uuid::new_v4()));
+            let ctx = MmCtxBuilder::default()
+                .with_conf(json!({ "netid": 8762, "dbdir": dbdir.to_string_lossy() }))
+                .with_secp256k1_key_pair(key_pair_from_seed(SEED).unwrap())
+                .into_mm_arc();
+            std::fs::create_dir_all(my_swaps_dir(&ctx)).unwrap();
+            ctx
+        }
+
+        /// Saves the record of a swap whose last saved event is `Negotiated`, started now, and returns its uuid.
+        fn save_record_at_negotiated(ctx: &MmArc) -> Uuid {
+            let mut saved: TakerSavedSwap = json::from_str(SAVED_WITH_TAKER_COIN_HTLC_PUB).unwrap();
+            saved.events.truncate(2);
+            if let TakerSwapEvent::Started(ref mut data) = saved.events[0].event {
+                data.started_at = now_ms() / 1000;
+            }
+            let saved = crate::mm2::lp_swap::recorded_by_taker(saved, ctx);
+            let uuid = saved.uuid;
+            block_on(SavedSwap::Taker(saved).save_to_db(ctx)).unwrap();
+            uuid
+        }
+
+        /// One run of the fee step from the swap's saved record, as a kick-start after a restart, or the resume after a
+        /// lost swap lock, runs it. The events it returns are not saved: the run ends before they are.
+        fn run_fee_step_from_record(ctx: &MmArc, uuid: &Uuid) -> (Option<TakerSwapCommand>, Vec<TakerSwapEvent>) {
+            let maker_coin = MmCoinEnum::Test(TestCoin::default());
+            let taker_coin = MmCoinEnum::Test(TestCoin::default());
+            let (swap, command) = block_on(TakerSwap::load_from_db_by_uuid(
+                ctx.clone(),
+                maker_coin,
+                taker_coin,
+                uuid,
+            ))
+            .unwrap();
+            assert!(matches!(command, Some(TakerSwapCommand::SendTakerFee)), "{command:?}");
+            block_on(swap.handle_command(TakerSwapCommand::SendTakerFee)).unwrap()
+        }
+
+        fn fee_sent(events: &[TakerSwapEvent]) -> TransactionIdentifier {
+            match events {
+                [TakerSwapEvent::TakerFeeSent(ident)] => ident.clone(),
+                other => panic!("expected TakerFeeSent, got {other:?}"),
+            }
+        }
+
+        /// The fee is broadcast, the run ends before `TakerFeeSent` is saved, and the swap goes on from its saved
+        /// record: the second run broadcasts the same transaction, so the coin was asked for one fee transaction.
+        #[test]
+        fn a_fee_step_that_runs_again_broadcasts_the_saved_transaction() {
+            let ctx = node_with_records();
+            let uuid = save_record_at_negotiated(&ctx);
+            script_fee_coin();
+
+            let (_, first) = run_fee_step_from_record(&ctx, &uuid);
+            let first = fee_sent(&first);
+            let (command, second) = run_fee_step_from_record(&ctx, &uuid);
+            let second = fee_sent(&second);
+
+            assert_eq!(
+                distinct_broadcast(),
+                1,
+                "distinct fee transactions the coin was asked to broadcast"
+            );
+            assert_eq!(first, second, "the second run reports the transaction of the first");
+            assert!(matches!(command, Some(TakerSwapCommand::WaitForMakerPayment)));
+        }
+
+        fn fee_send_failed(events: &[TakerSwapEvent]) -> String {
+            match events {
+                [TakerSwapEvent::TakerFeeSendFailed(err)] => err.error.clone(),
+                other => panic!("expected TakerFeeSendFailed, got {other:?}"),
+            }
+        }
+
+        fn saved_fee_of(ctx: &MmArc, uuid: Uuid) -> Option<Vec<u8>> {
+            match block_on(SavedSwap::load_my_swap_from_db(ctx, uuid)).unwrap() {
+                Some(SavedSwap::Taker(saved)) => saved.signed_taker_fee.map(|bytes| bytes.0),
+                other => panic!("expected a taker record, got {other:?}"),
+            }
+        }
+
+        /// The signed fee is in the swap's record before the coin is asked to broadcast it.
+        #[test]
+        fn the_signed_fee_is_saved_before_it_is_broadcast() {
+            let ctx = node_with_records();
+            let uuid = save_record_at_negotiated(&ctx);
+            script_fee_coin();
+            let (ctx_seen, uuid_seen) = (ctx.clone(), uuid);
+            TestCoin::send_taker_fee_saved_first.mock_safe(move |_, _, _, _, save| {
+                let tx = sign();
+                let (ctx, uuid) = (ctx_seen.clone(), uuid_seen);
+                MockResult::Return(Box::pin(async move {
+                    if save(tx.tx_hex()).await.is_err() {
+                        return Some(Err(coins::TransactionErr::Plain("not saved".into())));
+                    }
+                    let saved = match SavedSwap::load_my_swap_from_db(&ctx, uuid).await {
+                        Ok(Some(SavedSwap::Taker(saved))) => saved.signed_taker_fee.map(|bytes| bytes.0),
+                        other => panic!("expected a taker record, got {other:?}"),
+                    };
+                    assert_eq!(saved, Some(tx.tx_hex()), "saved before the broadcast");
+                    Some(broadcast(&tx).map(|_| tx))
+                }))
+            });
+
+            let (_, events) = run_fee_step_from_record(&ctx, &uuid);
+            let sent = fee_sent(&events);
+
+            assert_eq!(
+                saved_fee_of(&ctx, uuid),
+                Some(sent.tx_hex.0),
+                "the record keeps the broadcast fee"
+            );
+            assert_eq!(broadcast_asks(), 1);
+        }
+
+        /// A save that fails ends the step as a failed fee send, and nothing is broadcast.
+        #[test]
+        fn a_fee_that_cannot_be_saved_is_not_broadcast() {
+            let ctx = node_with_records();
+            let uuid = save_record_at_negotiated(&ctx);
+            script_fee_coin();
+            let maker_coin = MmCoinEnum::Test(TestCoin::default());
+            let taker_coin = MmCoinEnum::Test(TestCoin::default());
+            let (swap, _) = block_on(TakerSwap::load_from_db_by_uuid(
+                ctx.clone(),
+                maker_coin,
+                taker_coin,
+                &uuid,
+            ))
+            .unwrap();
+            // The record is gone between the load and the fee step: the save cannot be done.
+            std::fs::remove_file(my_swap_file_path(&ctx, &uuid)).unwrap();
+
+            let (command, events) = block_on(swap.handle_command(TakerSwapCommand::SendTakerFee)).unwrap();
+
+            let error = fee_send_failed(&events);
+            assert!(error.contains("not saved"), "{error}");
+            assert_eq!(signed(), 1);
+            assert_eq!(broadcast_asks(), 0, "nothing was broadcast");
+            assert!(matches!(command, Some(TakerSwapCommand::Finish)));
+        }
+
+        /// A fee step that runs again, after a run that saved the fee, signs nothing: it broadcasts the saved bytes.
+        #[test]
+        fn a_fee_step_that_runs_again_signs_nothing() {
+            let ctx = node_with_records();
+            let uuid = save_record_at_negotiated(&ctx);
+            script_fee_coin();
+
+            let (_, first) = run_fee_step_from_record(&ctx, &uuid);
+            fee_sent(&first);
+            let (_, second) = run_fee_step_from_record(&ctx, &uuid);
+            fee_sent(&second);
+            let (_, third) = run_fee_step_from_record(&ctx, &uuid);
+            fee_sent(&third);
+
+            assert_eq!(signed(), 1, "one fee transaction was signed in the swap");
+        }
+
+        /// A saved fee that cannot be broadcast and that the chain does not show ends the step as a failed fee
+        /// send; no replacement is signed, and the error text does not carry the signed transaction.
+        #[test]
+        fn a_saved_fee_that_cannot_be_broadcast_and_is_not_on_chain_fails_the_step() {
+            let ctx = node_with_records();
+            let uuid = save_record_at_negotiated(&ctx);
+            script_fee_coin();
+            let (_, first) = run_fee_step_from_record(&ctx, &uuid);
+            let first = fee_sent(&first);
+            chain_drops_and_refuses();
+
+            let (command, second) = run_fee_step_from_record(&ctx, &uuid);
+
+            let error = fee_send_failed(&second);
+            assert!(error.contains("<signed fee transaction>"), "{error}");
+            assert!(!error.contains(&hex::encode(&first.tx_hex.0)), "{error}");
+            assert_eq!(signed(), 1, "no replacement was signed");
+            assert_eq!(distinct_broadcast(), 1);
+            assert!(matches!(command, Some(TakerSwapCommand::Finish)));
+        }
+
+        /// A coin on the default sends its fee as before, and the record keeps no signed fee.
+        #[test]
+        fn a_coin_on_the_default_sends_its_fee_as_before() {
+            let ctx = node_with_records();
+            let uuid = save_record_at_negotiated(&ctx);
+            script_default_fee_coin();
+
+            let (command, events) = run_fee_step_from_record(&ctx, &uuid);
+
+            fee_sent(&events);
+            assert_eq!((signed(), broadcast_asks()), (1, 1));
+            assert_eq!(saved_fee_of(&ctx, uuid), None);
+            assert!(matches!(command, Some(TakerSwapCommand::WaitForMakerPayment)));
+        }
+
+        /// A record written before the saved fee existed loads unchanged, is written back without the new member,
+        /// and its fee step runs.
+        #[test]
+        fn an_old_record_loads_unchanged_and_its_fee_step_runs() {
+            let old: TakerSavedSwap = json::from_str(SAVED_WITH_TAKER_COIN_HTLC_PUB).unwrap();
+            assert_eq!(old.signed_taker_fee, None);
+            let written = json::to_value(&old).unwrap();
+            assert!(written.get("signed_taker_fee").is_none(), "{written}");
+            let reread: TakerSavedSwap = json::from_value(written).unwrap();
+            assert_eq!(reread, old);
+
+            let ctx = node_with_records();
+            let uuid = save_record_at_negotiated(&ctx);
+            script_fee_coin();
+            let (command, events) = run_fee_step_from_record(&ctx, &uuid);
+            fee_sent(&events);
+            assert!(matches!(command, Some(TakerSwapCommand::WaitForMakerPayment)));
+        }
+
+        /// The saved fee is in no RPC answer: the redacted copy that every answer, the report and the statistics
+        /// copy are made from does not carry it, nor does the `my_swap_status` answer.
+        #[test]
+        fn the_saved_fee_is_in_no_rpc_answer() {
+            let ctx = node_with_records();
+            let uuid = save_record_at_negotiated(&ctx);
+            script_fee_coin();
+            let (_, events) = run_fee_step_from_record(&ctx, &uuid);
+            let sent = fee_sent(&events);
+            let fee_hex = hex::encode(&sent.tx_hex.0);
+            assert_eq!(saved_fee_of(&ctx, uuid), Some(sent.tx_hex.0.clone()));
+
+            match block_on(SavedSwap::load_my_swap_secrets_hidden(&ctx, uuid)).unwrap() {
+                Some(SavedSwap::Taker(hidden)) => assert_eq!(hidden.signed_taker_fee, None),
+                other => panic!("expected a taker record, got {other:?}"),
+            }
+            let answer = block_on(crate::mm2::lp_swap::my_swap_status(
+                ctx.clone(),
+                json!({ "params": { "uuid": uuid } }),
+            ))
+            .unwrap();
+            let body = String::from_utf8(answer.into_body()).unwrap();
+            assert!(!body.contains("signed_taker_fee"), "{body}");
+            assert!(!body.contains(&fee_hex), "{body}");
+        }
+
+        /// Writes `bytes` into the record of the swap as its saved fee, as another fee step of the same swap would.
+        async fn record_gains_signed_fee(ctx: &MmArc, uuid: Uuid, bytes: Vec<u8>) {
+            let mut saved = match SavedSwap::load_my_swap_from_db(ctx, uuid).await {
+                Ok(Some(SavedSwap::Taker(saved))) => saved,
+                other => panic!("expected a taker record, got {other:?}"),
+            };
+            saved.signed_taker_fee = Some(bytes.into());
+            SavedSwap::Taker(saved).save_to_db(ctx).await.unwrap();
+        }
+
+        /// The save refuses when the record already holds a signed fee that this fee step did not save: the record
+        /// gains another fee after the step's first read and before its save. Nothing is broadcast, the step fails,
+        /// and the record keeps the fee it held.
+        #[test]
+        fn the_save_refuses_a_record_holding_a_fee_this_step_did_not_save() {
+            let ctx = node_with_records();
+            let uuid = save_record_at_negotiated(&ctx);
+            script_fee_coin();
+            let other = fee_tx(100).tx_hex();
+            let (ctx_seen, uuid_seen, other_seen) = (ctx.clone(), uuid, other.clone());
+            TestCoin::send_taker_fee_saved_first.mock_safe(move |_, _, _, _, save| {
+                let tx = sign();
+                let (ctx, uuid, other) = (ctx_seen.clone(), uuid_seen, other_seen.clone());
+                MockResult::Return(Box::pin(async move {
+                    record_gains_signed_fee(&ctx, uuid, other).await;
+                    if let Err(e) = save(tx.tx_hex()).await {
+                        return Some(Err(coins::TransactionErr::Plain(format!("not saved: {e}"))));
+                    }
+                    Some(broadcast(&tx).map(|_| tx))
+                }))
+            });
+
+            let (command, events) = run_fee_step_from_record(&ctx, &uuid);
+
+            let error = fee_send_failed(&events);
+            assert!(error.contains("not saved"), "{error}");
+            assert!(!error.contains(&hex::encode(&other)), "{error}");
+            assert!(!error.contains(&hex::encode(fee_tx(1).tx_hex())), "{error}");
+            assert_eq!(broadcast_asks(), 0, "nothing was broadcast");
+            assert_eq!(
+                saved_fee_of(&ctx, uuid),
+                Some(other),
+                "the record keeps the fee it held"
+            );
+            assert!(matches!(command, Some(TakerSwapCommand::Finish)));
+        }
+
+        /// The repeat inside one send (the retry at a raised fee rate) replaces the fee this same step saved: the
+        /// record holds the second bytes.
+        #[test]
+        fn the_repeat_inside_one_send_replaces_the_fee_this_step_saved() {
+            let ctx = node_with_records();
+            let uuid = save_record_at_negotiated(&ctx);
+            script_fee_coin();
+            TestCoin::send_taker_fee_saved_first.mock_safe(|_, _, _, _, save| {
+                let (first, second) = (sign(), sign());
+                MockResult::Return(Box::pin(async move {
+                    for tx in [&first, &second] {
+                        if let Err(e) = save(tx.tx_hex()).await {
+                            return Some(Err(coins::TransactionErr::Plain(format!("not saved: {e}"))));
+                        }
+                    }
+                    Some(broadcast(&second).map(|_| second))
+                }))
+            });
+
+            let (_, events) = run_fee_step_from_record(&ctx, &uuid);
+
+            let sent = fee_sent(&events);
+            assert_eq!(sent.tx_hex.0, fee_tx(2).tx_hex());
+            assert_eq!(
+                saved_fee_of(&ctx, uuid),
+                Some(fee_tx(2).tx_hex()),
+                "the record holds the second bytes"
+            );
+        }
+
+        /// The same bytes saved twice succeed: the record holds them once.
+        #[test]
+        fn the_same_fee_saved_twice_succeeds() {
+            let ctx = node_with_records();
+            let uuid = save_record_at_negotiated(&ctx);
+            script_fee_coin();
+            TestCoin::send_taker_fee_saved_first.mock_safe(|_, _, _, _, save| {
+                let tx = sign();
+                MockResult::Return(Box::pin(async move {
+                    for _ in 0..2 {
+                        if let Err(e) = save(tx.tx_hex()).await {
+                            return Some(Err(coins::TransactionErr::Plain(format!("not saved: {e}"))));
+                        }
+                    }
+                    Some(broadcast(&tx).map(|_| tx))
+                }))
+            });
+
+            let (_, events) = run_fee_step_from_record(&ctx, &uuid);
+
+            let sent = fee_sent(&events);
+            assert_eq!(saved_fee_of(&ctx, uuid), Some(sent.tx_hex.0));
+            assert_eq!(broadcast_asks(), 1);
+        }
+
+        /// The placeholder replaces the signed fee in an error text, in either case of its hex.
+        #[test]
+        fn an_error_text_never_carries_the_signed_fee() {
+            let bytes = [0xab, 0xcd, 0x01];
+            let text = "lower abcd01, upper ABCD01, other abcd02".to_owned();
+            assert_eq!(
+                without_signed_fee(text, &bytes),
+                "lower <signed fee transaction>, upper <signed fee transaction>, other abcd02"
+            );
+            assert_eq!(without_signed_fee("abc".to_owned(), &[]), "abc");
+        }
+
+        /// R27a item 2 with §51.6M R144: a fee send that ended with an error which kept the transaction is followed
+        /// on a coin with the read. When no node holds the transaction, the stored text carries the placeholder in
+        /// place of the fee the step handed to its save, and it ends with the phrase of how the wait ended.
+        #[test]
+        fn a_followed_fee_send_that_is_not_held_stores_the_placeholder_and_the_phrase_of_the_wait() {
+            use crate::mm2::lp_swap::kept_send_follow::scripted as followed;
+            use crate::mm2::lp_swap::kept_send_follow::NO_NODE_HELD_IT;
+
+            let ctx = node_with_records();
+            let uuid = save_record_at_negotiated(&ctx);
+            script_fee_coin();
+            chain_drops_and_refuses();
+            // The coin signs and the swap saves; the broadcast ends with an error that keeps the transaction, and
+            // whose text quotes it.
+            TestCoin::send_taker_fee_saved_first.mock_safe(|_, _, _, _, save| {
+                let tx = sign();
+                MockResult::Return(Box::pin(async move {
+                    if let Err(e) = save(tx.tx_hex()).await {
+                        return Some(Err(coins::TransactionErr::Plain(format!("not saved: {e}"))));
+                    }
+                    let text = match broadcast(&tx) {
+                        Err(refusal) => refusal.get_plain_text_format(),
+                        Ok(()) => panic!("the scripted node took a broadcast it refuses"),
+                    };
+                    Some(Err(coins::TransactionErr::TxRecoverable(tx, text)))
+                }))
+            });
+            // The coin has the read: no node returns the transaction, and the bound for broadcasting it again has
+            // passed.
+            let script = followed::Coin {
+                then: followed::Read::NotTaken,
+                ..followed::COIN
+            };
+            followed::coin_answers(script, &fee_tx(1));
+            let (swap, _) = block_on(TakerSwap::load_from_db_by_uuid(
+                ctx.clone(),
+                MmCoinEnum::Test(TestCoin::default()),
+                MmCoinEnum::Test(TestCoin::default()),
+                &uuid,
+            ))
+            .unwrap();
+
+            let follow = followed::PAST_THE_REBROADCAST_BOUND;
+            let (command, events) = block_on(swap.send_taker_fee_following(follow)).unwrap();
+
+            let error = fee_send_failed(&events);
+            let fee_hex = hex::encode(fee_tx(1).tx_hex());
+            assert!(
+                error.contains("the node refused the transaction <signed fee transaction>"),
+                "the stored text does not carry the send's error with the placeholder"
+            );
+            assert!(
+                !error.contains(&fee_hex) && !error.contains(&fee_hex.to_uppercase()),
+                "the stored text carries the signed fee"
+            );
+            assert!(
+                error.ends_with(&format!("; {}", NO_NODE_HELD_IT)),
+                "the stored text does not end with the phrase of how the wait ended"
+            );
+            assert!(
+                followed::lines(&uuid).iter().all(|(_, line)| !line.contains(&fee_hex)),
+                "a line of the wait carries the signed fee"
+            );
+            assert_eq!(
+                saved_fee_of(&ctx, uuid),
+                Some(fee_tx(1).tx_hex()),
+                "the record keeps the fee it saved"
+            );
+            assert_eq!((signed(), broadcast_asks()), (1, 1));
+            assert_eq!((followed::reads(), followed::broadcasts()), (2, 0));
+            assert!(
+                matches!(command, Some(TakerSwapCommand::Finish)),
+                "a failed fee send does not finish the swap"
+            );
+        }
     }
 
     /// T39.11.s (CRD ch.39 R39.11.28): a taker whose own payment coin cannot be watched is refused at start with
