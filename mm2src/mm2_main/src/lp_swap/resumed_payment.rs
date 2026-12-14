@@ -299,7 +299,12 @@ fn fast_wait_line(
     Some(format!(
         "Swap {} ({} payment, {}): the already-sent check is undetermined; nothing is sent while the swap waits and \
          asks again every {} s, at most {} attempts in all within {} s",
-        swap_uuid, role, ticker, pacing.fast_interval_secs, pacing.fast_attempts, pacing.fast_window_secs
+        id_for_log(swap_uuid),
+        role,
+        ticker,
+        pacing.fast_interval_secs,
+        pacing.fast_attempts,
+        pacing.fast_window_secs
     ))
 }
 
@@ -485,7 +490,12 @@ where
             Err(e) => {
                 debug!(
                     "Swap {} ({} {}, {}): the already-sent check is undetermined (attempt {}): {}",
-                    swap_uuid, role, step_name, ticker, attempt, e
+                    id_for_log(swap_uuid),
+                    role,
+                    step_name,
+                    ticker,
+                    attempt,
+                    e
                 );
                 if let Some(line) = fast_wait_line(swap_uuid, role, ticker, question, &pacing, attempt) {
                     info!("{}", line);
@@ -517,7 +527,7 @@ where
         warn!(
             "Swap {} ({} payment, {}): the already-sent check stayed undetermined; the payment is treated as \
              possibly sent, nothing is sent, and the check is repeated every {} s until the refund deadline: {}",
-            swap_uuid,
+            id_for_log(swap_uuid),
             role,
             ticker,
             pacing.slow_interval_secs,
@@ -550,7 +560,11 @@ where
             Err(e) => {
                 debug!(
                     "Swap {} ({} {}, {}): the already-sent check is still undetermined: {}",
-                    swap_uuid, role, step_name, ticker, e
+                    id_for_log(swap_uuid),
+                    role,
+                    step_name,
+                    ticker,
+                    e
                 );
                 unheld_asks = unheld_asks_in_a_row(wait, unheld_asks, asked_at, &e);
                 if no_node_took_it(wait, unheld_asks) {

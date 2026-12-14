@@ -38,7 +38,7 @@ use coins::{CanRefundHtlc, ClaimGasStep, DexFee, FeeApproxStage, FoundSwapTxSpen
             PaymentInstructions, TradeFee, TradePreimageValue, TransactionEnum, TransactionErr, TransactionFut,
             ValidateFeeArgs, ValidatePaymentInput};
 use common::custom_futures::FutureTimerExt;
-use common::log::{debug, error, info, warn};
+use common::log::{debug, error, id_for_log, info, warn};
 use common::mm_number::{BigDecimal, MmNumber};
 use common::{bits256, executor::Timer, now_ms};
 use crypto::privkey::SerializableSecp256k1Keypair;
@@ -1984,7 +1984,8 @@ impl MakerSwap {
                         let ticker = self.taker_coin.ticker();
                         debug!(
                             "Swap {}: the confirmation check of the taker payment spend failed: {}",
-                            self.uuid, reason
+                            id_for_log(&self.uuid),
+                            reason
                         );
                         if now_secs() >= self.wait_refund_until() {
                             return Ok((Some(MakerSwapCommand::Finish), vec![
