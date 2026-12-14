@@ -1035,6 +1035,17 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   request changes its form and no peer sees it, so no switch exists. CRD ch.17, status note of 2026-12-11 after
   R17.8.2.
 
+- **The spend search of an EVM node that is asked on its own scans from both ends and remembers what it
+  scanned.** Under the agreed chain reads (CRD ch.51 R100), KDF Reloaded asks each node for the payment's state
+  first and reads that node's event logs only for a payment the contract shows as claimed or refunded. That log
+  search takes its windows in turn from the node's tip and from the payment, keeps per node the blocks answered
+  without the event for the session, and goes on from the swap's start block when the node does not return the
+  payment's receipt. The error of `recover_funds_of_swap` at its time limit then says how far each node got.
+  These are Reloaded additions to a Reloaded read. GLEEC KDF's search walks the event logs upward from the swap's
+  start block (CRD ch.51 R87); whether it keeps anything between two searches was not checked. No request changes
+  its form and no peer sees it, so no switch exists. CRD ch.17, status note of 2026-12-13 after R17.8.3a; ch.39,
+  status note of 2026-12-13 after R39.5.5.
+
 ### Removed / disabled in KDF Reloaded
 
 - iOS build target removed from the alpha release matrix.

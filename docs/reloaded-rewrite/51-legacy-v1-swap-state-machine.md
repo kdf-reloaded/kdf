@@ -2365,6 +2365,11 @@ changes no sentence above.
    node answered, each node named by host and port only. The swap step
    recognizes it by one marker in that text, wherever the text is wrapped.
 
+*Pointer (2026-12-13, clean side).* How the spend read of an EVM coin
+searches the logs of a node that is asked on its own, and what it keeps
+between two reads, is stated in [chapter 17](17-swap-v2-evm-path.md), status
+note of 2026-12-13 after R17.8.3a. It changes no sentence above.
+
 *Status note (2026-11-24, clean side; Reloaded-original; maintainer decision of
 2026-11-24). A coin listed with one host.* It changes no sentence above.
 

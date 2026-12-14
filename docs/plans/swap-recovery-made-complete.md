@@ -48,6 +48,14 @@ The parts are built in this order, each as its own PR into `dev` with its CRD te
     of a send is held per chain and address. The wait for the pending nonce after an accepted send gets a
     bound and a pause after a failed read (CRD ch.35 D35.9). Built after part 5.
 
+### EVM: the search for a claim or a refund
+
+11. **The log search of a node asked on its own.** For a payment the swap contract shows as claimed or refunded,
+    each node's search takes its windows in turn from the tip and from the payment, keeps the blocks it has
+    scanned for the session, and goes on without the payment's receipt. The error of the recovery's time limit
+    says how far each node got. CRD ch.17, status note of 2026-12-13 after R17.8.3a; ch.39, status note of
+    2026-12-13 after R39.5.5. Added by the maintainer's order of 2026-12-13.
+
 ## Non-goals
 
 - No automatic retry of a failed recovery: that is the decision of plan

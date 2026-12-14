@@ -5590,6 +5590,41 @@ mod taker_swap_tests {
         assert!(!err.contains("may already have been broadcast"), "{err}");
     }
 
+    /// CRD ch.51 R100 item 9, taker side: a recovery that ends on an undetermined spend read says how to fix it
+    /// once. The text of an EVM coin names the fix itself and is answered as the coin wrote it; a text without a
+    /// fix of the coin gets the fix of the swap layer.
+    #[test]
+    fn test_recover_funds_taker_swap_undetermined_spend_read_names_the_fix_once() {
+        fn recovery_error(search_error: String) -> String {
+            let (taker_swap, _, _) = taker_swap_with_saved_htlc_key();
+            TestCoin::tx_enum_from_bytes.mock_safe(|_, _| MockResult::Return(Ok(eth_tx_for_test().into())));
+            TestCoin::search_for_swap_tx_spend_my.mock_safe(move |_, _, _, _, _, _, _, _| {
+                MockResult::Return(Box::pin(futures::future::ready(Err(search_error.clone()))))
+            });
+            block_on(taker_swap.recover_funds_within(std::time::Duration::from_secs(600))).unwrap_err()
+        }
+
+        let undetermined = coins::swap_evidence::undetermined("fewer than two nodes answered", &["a.example:8545"]);
+        let of_an_evm_coin = format!(
+            "[ETH] the spend state of payment 0a0b is undetermined and the step waits: {undetermined}. To fix it, \
+             add a node on another host to the coin's node list or set swap_evidence_node"
+        );
+        let err = recovery_error(of_an_evm_coin.clone());
+        let from_the_coin = err.find("[ETH]").expect("the error carries the text of the coin");
+        assert_eq!(err[from_the_coin..], of_an_evm_coin);
+        assert_eq!(err.matches("swap_evidence_node").count(), 1);
+
+        let err = recovery_error(undetermined.clone());
+        let from_the_coin = err.find(&undetermined).expect("the error carries the text of the coin");
+        assert_eq!(
+            err[from_the_coin..],
+            format!(
+                "{undetermined}; to fix it, add a server on a second host to the coin's node list or set \
+                 `swap_evidence_node`"
+            )
+        );
+    }
+
     /// R39.5.5 (T39.5.5 bullet 2), taker side: a refund that stalls names the refund stage and says the
     /// transaction may already have been broadcast.
     #[test]

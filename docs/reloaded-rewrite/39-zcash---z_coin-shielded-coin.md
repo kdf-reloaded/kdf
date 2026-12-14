@@ -400,6 +400,30 @@ keeps its shape (R39.5.4).
 > key match had a total bound or progress output, so there was no way to
 > tell which stage was waiting.
 
+> **Status note (2026-12-13, Reloaded-original, clean side; maintainer
+> decision of 2026-12-13).** One addition to the error of the bound. No
+> existing sentence is changed. If the stage was the search for a spend of
+> a payment on an EVM coin, and that search was reading the logs of nodes
+> asked on their own ([chapter 17](17-swap-v2-evm-path.md), status note of
+> 2026-12-13 after R17.8.3a), the error also says:
+>
+> - the low end of the search, and how many blocks lie between it and the
+>   tip;
+> - for each node the search has asked, named by host and port only: how
+>   many of those blocks it has scanned, and the kind of its last failure
+>   when it has one, one of the fixed kinds of that note;
+> - that the coin's nodes have to serve event logs back to the low end.
+>
+> The addition carries no text of a node, no URL and no credential. For
+> every other coin and stage the error is as before. A test with a short
+> bound shall show the addition for an EVM search, and that the error of a
+> shielded coin is unchanged.
+>
+> An error of the recovery that ends on a read undetermined under chapter
+> 51 R100 names the fix of that rule (a node on a second host, or
+> `swap_evidence_node`) once. Where the coin's own text of the undetermined
+> read already names it, the recovery adds no second one.
+
 T39.5.5 *Bounded recovery.* With a deliberately short bound, tests shall show
 that:
 
@@ -9872,4 +9896,9 @@ entries in its list cannot be told apart. Passing the position to the fallback c
   repository's code, on the published SQLite documentation of locking and of the
   busy handler, and on the published `rusqlite` and `zcash_client_sqlite` crates;
   no forbidden-class input, so it needs no Dirty Gate pass. No cleared sentence
+  is edited.
+- *Reloaded-original addition (2026-12-13) -- the status note of that date
+  after R39.5.5.* What the error of the recovery's bound adds for the spend
+  search of an EVM coin. It rests on this repository's code; no
+  forbidden-class input, so it needs no Dirty Gate pass. No cleared sentence
   is edited.

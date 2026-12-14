@@ -624,6 +624,18 @@ impl SwapOps for EthCoin {
             .await
     }
 
+    /// The progress of the log search of the nodes asked on their own (CRD ch.39, status note of 2026-12-13 after
+    /// R39.5.5). The lock time and the secret hash give the swap id of the payment, which the records are kept by.
+    fn spend_search_progress(
+        &self,
+        time_lock: u32,
+        _first_pub: &[u8],
+        _second_pub: &[u8],
+        secret_hash: &[u8],
+    ) -> Option<String> {
+        self.agreed_spend_scan_progress(&self.etomic_swap_id(time_lock, secret_hash))
+    }
+
     fn extract_secret(&self, secret_hash: &[u8], spend_tx: &[u8]) -> Result<Vec<u8>, String> {
         if self.is_tron_family() {
             return tron_watch::extract_secret(secret_hash, spend_tx).map_err(|e| e.to_string());

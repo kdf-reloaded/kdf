@@ -202,10 +202,16 @@ impl WaitLog {
     }
 }
 
-/// `err` with the fix appended when it is an undetermined read, unchanged otherwise. It is for the error a
+/// The words by which the fix that a coin wrote into the text of its undetermined read is recognized. Every coin
+/// family that writes one names the `swap_evidence_node` field in it; a Sia coin whose trusted node did not
+/// answer names the check of its walletd node instead.
+const COIN_FIX_MARKS: [&str; 2] = ["swap_evidence_node", "check that walletd is reachable"];
+
+/// `err` with the fix appended when it is an undetermined read that names no fix yet, unchanged otherwise: an
+/// undetermined text in which the coin already says how to fix it carries that one fix. It is for the error a
 /// recovery returns to the RPC caller, not for a log line.
 pub(crate) fn with_fix_hint(err: String) -> String {
-    if is_undetermined(&err) {
+    if is_undetermined(&err) && !COIN_FIX_MARKS.iter().any(|mark| err.contains(mark)) {
         format!("{err}; to fix it, {FIX_HINT}")
     } else {
         err
@@ -353,6 +359,48 @@ mod tests {
             "{text}"
         );
         assert_eq!(with_fix_hint("plain".to_owned()), "plain");
+    }
+
+    /// An undetermined text without a fix of the coin gets the fix of the swap layer, once.
+    #[test]
+    fn an_undetermined_error_without_a_fix_of_the_coin_gets_the_fix_once() {
+        let reason = undetermined_reason();
+        let with_fix = format!(
+            "{reason}; to fix it, add a server on a second host to the coin's node list or set `swap_evidence_node`"
+        );
+        assert_eq!(with_fix_hint(reason), with_fix);
+        assert_eq!(with_fix_hint(with_fix.clone()), with_fix);
+    }
+
+    /// An undetermined text in which the coin already says how to fix it is left as it is: the error carries one
+    /// fix. The texts are the endings the coin families write after the marker and the reason.
+    #[test]
+    fn an_undetermined_error_with_a_fix_of_the_coin_is_left_as_it_is() {
+        let fixes_of_coins = [
+            // An EVM coin.
+            ". To fix it, add a node on another host to the coin's node list or set swap_evidence_node",
+            // A TRON coin, its two endings.
+            ": the node named by swap_evidence_node did not answer; check that node, or remove swap_evidence_node to \
+             use two nodes on distinct hosts",
+            ": two TRON nodes on distinct hosts must agree; add a node on another host to the coin's node list or \
+             set swap_evidence_node to the node to trust",
+            // A QRC20 coin.
+            " [QRC: the spend state of the payment waits; to fix it, add an Electrum server on another host that \
+             serves the contract reads to the server list, or set swap_evidence_node]",
+            // A shielded coin.
+            "; add a lightwalletd server on another host to light_wallet_d_servers, or set swap_evidence_node to one \
+             of the listed servers",
+            // A Sia coin, its two endings.
+            "; SC has one walletd node (node.example); set swap_evidence_node to the walletd server_url to trust it",
+            "; the node is node.example; it must answer for the swap to go on, check that walletd is reachable",
+        ];
+        for fix in fixes_of_coins {
+            let wrapped = format!(
+                "maker_swap:1] Error {}{fix} when trying to find taker payment spend",
+                undetermined_reason()
+            );
+            assert_eq!(with_fix_hint(wrapped.clone()), wrapped);
+        }
     }
 
     #[test]
