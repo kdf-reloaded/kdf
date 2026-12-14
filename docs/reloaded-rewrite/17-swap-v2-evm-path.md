@@ -615,6 +615,60 @@ search of the fund recovery.
   the reorganization margin of R17.8.3. The next call scans those blocks
   again.
 
+> **Status note (2026-12-13, Reloaded-original, clean side; maintainer
+> decision of 2026-12-13).** R17.8.3a was written for a search that goes
+> through the node failover. Since the agreed reads of chapter 51 §51.6G
+> (R100), the search of an EVM coin asks nodes on their own: each node
+> first answers the payment's state from the swap contract, and only for a
+> payment the contract shows as claimed or refunded does the search read
+> that node's logs, for the one event the state names. That log search
+> started at the node's tip on every call, went downward only, and kept no
+> record of the blocks it had scanned. A payment far behind the tip could
+> therefore not be searched within a caller's budget, and a repeated call
+> got no further. For the log search of a node asked on its own, the items
+> below hold. No existing sentence is changed, and the search through the
+> node failover is as R17.8.3a states it.
+>
+> 1. *The scanned blocks are kept per node.* For each node and each
+>    payment, the blocks that node answered without the event are kept as
+>    R17.8.3a keeps them: as a few block intervals, for the rest of the
+>    coin's session, within the same bounds, and never a block closer than
+>    12 below the tip that node showed. A token shares the record with its
+>    platform. A read of the node scans only the blocks its record does not
+>    hold, so a read that its caller cut short loses no progress. The
+>    record belongs to the event the state named; when the state names the
+>    other event, the record starts anew.
+> 2. *Both ends in turn.* The read scans the blocks not yet scanned between
+>    the low end and the node's tip in windows of at most `W`: first the
+>    newest window of the highest unscanned run, then the oldest window of
+>    the lowest unscanned run, and so on in turn. An event near the tip and
+>    an event near the payment are both found within the first few
+>    windows, however many blocks lie between the two.
+> 3. *The low end without a receipt.* The low end is the higher of the
+>    search's start block and 12 blocks below the block of the payment's
+>    receipt. When the node returns no receipt, or its receipt read fails,
+>    the low end is the search's start block, and the read goes on. A
+>    receipt block that a node gave is kept with that node's record.
+> 4. *The end of a read.* The read ends with the event; or with a failed
+>    request, the blocks answered before it staying in the record; or when
+>    no unscanned block is left. In the last case the logs contradict the
+>    state: the read fails as before, and the scanned blocks and the
+>    receipt block of the node's record of that payment are dropped, so the
+>    next read asks for the receipt and scans the range again.
+> 5. *What a failed read leaves.* With the record, the node's last failure
+>    for that payment is kept as one of a fixed set of kinds: the node's
+>    latest block was not read, the payment's state was not read, a log
+>    request failed, the transaction of the event was not read, the node's
+>    logs hold no event of the payment. A read that ends without a failure
+>    clears it. The kind holds no text of the node. The bound of the fund
+>    recovery reports it
+>    ([chapter 39](39-zcash---z_coin-shielded-coin.md), status note of
+>    2026-12-13 after R39.5.5).
+>
+> No request changes its form and no peer sees any of this, so no switch
+> exists. Whether the reference has such a search of single nodes was not
+> checked; chapter 51 R87 records its search through the logs.
+
 **R17.8.4. Compatibility.** No switch. R17.8.1–R17.8.3 correct a defect: a V1
 spend wait that queried from the swap's start block to the tip in one request
 was refused by nodes that limit `eth_getLogs` ranges on chains with fast
@@ -1047,6 +1101,36 @@ within its budget and claims the maker payment.
 **T17.8.7. The contract state.** With the contract reporting the payment as
 spent while the logs keep failing, one WARN line is logged for the wait.
 
+The rows below test the status note of 2026-12-13 after R17.8.3a, over
+scripted nodes that are asked on their own.
+
+**T17.8.14. An old payment.** The contract reports the payment as claimed,
+the claim event lies a few blocks above the payment, and the tip is more
+than fifty windows above it. The read returns the claim after at most four
+log requests of a node. The same holds for a refunded payment and its event.
+
+**T17.8.15. Both ends in turn.** With the event in the middle of the range,
+the windows asked alternate between the top and the bottom of the unscanned
+blocks; no block is asked twice and none is left out. An event in the
+newest window is found by the first log request.
+
+**T17.8.16. Progress per node.** A read that ends early, by a failed request
+or by its caller's budget, leaves the windows it was answered recorded. The
+next read of that node asks none of them again, except the newest 12 blocks
+below the tip the node showed. A read of another node is not shortened by
+them.
+
+**T17.8.17. No receipt.** A node whose receipt read fails, and a node that
+returns no receipt, search from the start block and return the event. The
+same holds for a trusted node (`swap_evidence_node`), which decides alone.
+
+**T17.8.18. Logs against the state.** A node whose logs hold no event in the
+whole range fails the read as before; the scanned blocks and the receipt
+block of its record are dropped, the next read asks for the receipt and the
+range again, and the node is reported with that kind of failure. A receipt
+that then names a lower block moves the low end down. When the state names
+the other event, the record starts anew.
+
 ---
 
 ## 17.13 Out of scope / known limitations
@@ -1218,5 +1302,13 @@ The chapter relies on one baseline-state claim:
   range. Written by a session that never read the forbidden corpus, from this
   repository's own code and from the answers of public nodes of BNB Smart Chain
   to `eth_getLogs` requests of several sizes. The reference's behavior on this
+  point was not checked. It takes no forbidden-class input, so chapter 01 R38
+  is not engaged and no gate pass is required. No cleared sentence was edited.
+- *Clean-side addition (2026-12-13, PR #624) -- the status note of
+  2026-12-13 after R17.8.3a and T17.8.14–T17.8.18.* Reloaded-original. It
+  records the maintainer's decision of 2026-12-13 on the log search of a
+  node that is
+  asked on its own. Written by a session that never read the forbidden
+  corpus, from this repository's own code. The reference's behavior on this
   point was not checked. It takes no forbidden-class input, so chapter 01 R38
   is not engaged and no gate pass is required. No cleared sentence was edited.

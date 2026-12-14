@@ -166,6 +166,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   server whose connections keep ending early is also left out of the regular 5-minute checks for a growing time.
   Nothing needs to be done. Detail: PR #601; CRD ch.38 (status note of 2026-12-12 before R38.6.4g).
 
+#### EVM coins and ERC20 tokens
+
+- **The search for the claim or the refund of an EVM payment no longer depends on how far the payment lies behind
+  the chain tip.** For a payment that the swap contract shows as claimed or refunded, `recover_funds_of_swap` and
+  the looks of a running swap read the event logs of each node from the tip downward and kept nothing between two
+  searches, so the number of requests grew with the distance to the tip, and a call that ended at its time limit
+  started again at the tip. Each node's search now takes its windows in turn from the tip and from the payment, so
+  a claim or a refund near the payment is found within the first requests. The blocks a node has answered are
+  remembered for the session, so a repeated call goes on where the last one stopped. A node whose read of the
+  payment's receipt fails searches from the swap's start block instead of giving no answer. When
+  `recover_funds_of_swap` still ends at its 10-minute limit in this search, its error says how far each node got
+  and that the coin's nodes have to serve event logs back to the payment. This applies to ETH and ERC20 tokens.
+  An error of `recover_funds_of_swap` that ended on an undetermined read named the fix twice, once in the coin's
+  words and once in the swap's; it now names it once, on every coin family. Detail: PR #624; CRD ch.17, status
+  note of 2026-12-13 after R17.8.3a; ch.39, status note of 2026-12-13 after R39.5.5.
+
 ### Fixed
 
 #### RPC interface
@@ -322,6 +338,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — new, planning (0.6.0): the EVM
   transaction after a send, the recovery record for the other coin families and one rule for the EVM nonce reads,
   built in parts; part 1 built, in PR #616.
+- [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 11 added and built: the log
+  search of an EVM node asked on its own, in PR #624.
 - [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 2 built: the fee, the claims
   and the refunds of a legacy swap after a failed send, in PR #625.
 
