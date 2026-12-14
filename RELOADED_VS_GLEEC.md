@@ -1029,7 +1029,8 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   no look. When KDF Reloaded later finds that a node holds the kept transaction, at a second broadcast that a node
   takes or already has, or at a read that shows it returned by a node and not mined, it starts the look above for
   that transaction, once per transaction. This is a Reloaded addition; GLEEC KDF's behavior on this point was not
-  checked. Nothing a peer sees changes, so no switch exists. CRD ch.35, status note of 2026-12-14 after R35.1.12.
+  checked. Nothing a peer sees changes, so no switch exists. Detail: PR #629; CRD ch.35, status note of
+  2026-12-14 after R35.1.12.
 
 - **The fee, the claims and the refunds of a legacy swap follow a transaction of an EVM coin whose broadcast
   failed, and a taker whose claim send failed claims again in the same run.** When no asked node accepted the

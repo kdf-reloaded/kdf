@@ -29,7 +29,7 @@ The parts are built in this order, each as its own PR into `dev` with its CRD te
 13. **The look for a kept transaction that a node holds.** A transaction of a failed send that a node holds
     (part 2) gets the look of part 1, once per transaction: at a second broadcast that a node takes or already
     has, and at a read that shows it returned by a node and not mined. CRD ch.35, status note of 2026-12-14
-    after R35.1.12.
+    after R35.1.12. *Built in PR #629.*
 
 ### Recovery status, stage 2
 
