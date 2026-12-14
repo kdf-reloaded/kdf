@@ -21,6 +21,10 @@ use crate::eth::eth_look_after_send::*;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrd};
 use std::time::Duration;
 
+/// CRD ch.35, status note of 2026-12-14 after R35.1.12: the look for a kept transaction that a node holds. It uses
+/// the scripted nodes of this module.
+mod kept_send;
+
 const A: &str = "http://a.example:8545";
 /// A second node of the host of [`A`].
 const A2: &str = "http://a.example:9545";
@@ -72,6 +76,8 @@ enum Takes {
     /// A JSON-RPC error that says nothing about the transaction: the node limits the requests it serves. A
     /// broadcast to such nodes ends only when every node has answered, so each node gets one request per broadcast.
     Limits,
+    /// A JSON-RPC error that says that the node already has the transaction.
+    AlreadyHas,
 }
 
 /// One node: its URL, what it answers to each ask in turn (the last entry repeats), and what it answers to a sent
@@ -169,6 +175,7 @@ fn answer(call: &Call, shows: &[Shows], takes: Takes, asks: &AtomicUsize, known:
                 },
                 Takes::Refuses => Reply::Body(error_body(&call.request, -32000, "nonce too low")),
                 Takes::Limits => Reply::Body(error_body(&call.request, -32005, "limit exceeded")),
+                Takes::AlreadyHas => Reply::Body(error_body(&call.request, -32000, "already known")),
             }
         },
         "eth_getTransactionByHash" => {
