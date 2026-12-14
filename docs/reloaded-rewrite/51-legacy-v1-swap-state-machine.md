@@ -2744,6 +2744,41 @@ the text is the one `recover_funds_of_swap` answers for it.
 >    `tx_hash` and `tx_hex`, the bytes in full. The list is always present
 >    and is empty when the events hold no such member. A swap of version two
 >    answers an empty list.
+> 10. *The bytes of a claim are answered on request (maintainer decision of
+>    2026-12-14).* The request takes the optional boolean member
+>    `include_claim_bytes`. When it is absent or false, an item of
+>    `failed_sends` whose event is a claim (`TakerPaymentSpendFailed` in a
+>    maker's record, `MakerPaymentSpendFailed` in a taker's record) has
+>    `tx_hash` and an empty `tx_hex`. When it is true, the item has the
+>    bytes in full. An item of a payment or of a refund has the bytes in
+>    every case. Where this item differs from item 9, this item holds.
+> 11. *The same member governs the claims of `attempts` and of
+>    `recorded_by_swap` (maintainer decision of 2026-12-14).* A claim is an
+>    entry or an item whose `action` is `SpentOtherPayment`. An entry of
+>    `attempts` without an `action` that holds a transaction is answered
+>    as a claim, since the record does not say what the transaction is.
+>    When `include_claim_bytes` is absent or false:
+>    - an entry of `attempts` that is a claim has `tx_hash` as recorded and,
+>      when the recorded entry has `tx_hex`, an empty `tx_hex`;
+>    - each item of that entry's `refused_before` has `tx_hash` and `error`
+>      as recorded and an empty `tx_hex`;
+>    - an item of `recorded_by_swap` that is a claim has an empty `tx_hex`,
+>      whoever sent it. Its `tx_hash` is present or absent as before; for a
+>      swap of version two it is absent, so the item then names the action,
+>      the coin and the source only.
+>
+>    When the member is true, each of them answers as it did before this
+>    item. An entry or an item of another action answers as before in both
+>    cases, and an entry without a transaction has no bytes to answer. The
+>    rule is of the answer alone: the record file (R101, R118) holds the
+>    bytes as before, and the preview (R116) and the repeated recovery
+>    (R117) read the record and not the answer. Where this item differs
+>    from R101, from item 6 of R105 or from R118, this item holds for the
+>    answer of this method. It changes an answer released with 0.5.2: a
+>    client that read the bytes of a claim from `attempts` or from
+>    `recorded_by_swap` sets the member.
+>
+> Items 10 and 11 state all that the member changes.
 >
 > The other members of the result are as before. The method reads the saved
 > record itself, which holds the bytes; the copies of the record that leave
@@ -6339,7 +6374,21 @@ of 2026-12-14 after R50A, after R105 and in §51.6I).*
    is empty for a record without such an event and for a swap of version
    two;
 6. a redacted copy is still not imported; a complete record with the member
-   is imported and read back with it.
+   is imported and read back with it;
+7. without `include_claim_bytes`, and with it false, the item of a claim in
+   `failed_sends` has its id and an empty `tx_hex`, for a maker's and for a
+   taker's record, while the items of a payment and of a refund have their
+   bytes; with it true every item has its bytes; the member is read on both
+   surfaces of the method;
+8. without `include_claim_bytes`, a claim entry of `attempts` has its id and
+   an empty `tx_hex`, and so has each item of its `refused_before`; a claim
+   item of `recorded_by_swap` has an empty `tx_hex`, for a maker's and for
+   a taker's legacy record, sent by the swap or by a watcher, and for a
+   record of version two; an entry without an action that holds a
+   transaction answers as a claim entry does; a refund entry, a refund
+   item and an entry without a transaction answer as before; with the
+   member true every one of them has its bytes; the record file is the
+   same, byte for byte, before and after a call.
 
 ## 51.13 Deferred Work
 
@@ -7209,8 +7258,9 @@ reference rows alike.
 - *Clean-side addition of 2026-12-14 (PR #627):* the status notes of 2026-12-14
   after R50A, after R105 and in §51.6I (the transaction of a failed send in six
   failure events of a legacy swap, what the copies of a record carry of it,
-  and the member `failed_sends` of the recovery status), and the test row
-  T68. Reloaded-original; they record the maintainer's decisions of
-  2026-12-12 and rest on this repository's code. They take no
+  the member `failed_sends` of the recovery status and its request member
+  `include_claim_bytes`), and the test row T68. Reloaded-original; they
+  record the maintainer's decisions of 2026-12-12 and of 2026-12-14 and
+  rest on this repository's code. They take no
   forbidden-class input and no reference input besides the cleared text of
   R50A and §51.6I that they name, and change no sentence of the chapter.

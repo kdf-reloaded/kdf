@@ -37,11 +37,17 @@ pub struct SwapRecoveryStatusRequest {
     pub options: SwapRecoveryStatusOptions,
 }
 
-/// The optional members of the request (CRD ch.51 R116).
+/// The optional members of the request (CRD ch.51 R116; status note of 2026-12-14 after R105, item 10).
 #[derive(Default, Deserialize)]
 pub struct SwapRecoveryStatusOptions {
     #[serde(default)]
     pub include_recovery_preview: bool,
+    /// The bytes of a claim are answered on request (CRD ch.51, status note of 2026-12-14 after R105, items 10 and
+    /// 11): with `true`, the item of a claim in `failed_sends` and in `recorded_by_swap` and a claim entry of
+    /// `attempts` have their bytes in full; without it, their `tx_hex` is empty. An entry of `attempts` without an
+    /// action is answered like a claim entry.
+    #[serde(default)]
+    pub include_claim_bytes: bool,
 }
 
 /// What the recovery preview found (CRD ch.51 R116 item 1).
@@ -99,7 +105,8 @@ pub struct FailedSend {
     /// The ticker of the coin the transaction is of.
     pub coin: String,
     pub tx_hash: BytesJson,
-    /// The bytes in full, as the saved record holds them.
+    /// The bytes in full, as the saved record holds them. In the item of a claim they are empty unless the request
+    /// sets `include_claim_bytes` (CRD ch.51, status note of 2026-12-14 after R105, item 10).
     pub tx_hex: BytesJson,
 }
 
@@ -114,12 +121,15 @@ pub struct SwapRecoveryStatus {
     /// For a legacy swap only: the lock time of the node's own payment plus 3700 seconds, in seconds since the epoch.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refund_not_before: Option<u64>,
+    /// A claim item has its bytes on request only (CRD ch.51, status note of 2026-12-14 after R105, item 11).
     pub recorded_by_swap: Vec<RecordedTransaction>,
     pub recovery_running: bool,
+    /// The entries of the recovery record. A claim entry, and an entry without an action, has its bytes and those of
+    /// its replaced transactions on request only (CRD ch.51, status note of 2026-12-14 after R105, item 11).
     pub(super) attempts: Vec<RecoveryEntry>,
     /// One item per send-failure event of the saved swap that holds the member `failed_tx`, in the order of the
     /// events (CRD ch.51, status note of 2026-12-14 after R105, item 9). Always present; empty when the events hold
-    /// no such member and for a swap of version two.
+    /// no such member and for a swap of version two. The item of a claim has its bytes on request only (item 10).
     pub failed_sends: Vec<FailedSend>,
     /// Only with `include_recovery_preview` (R116).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -156,8 +166,65 @@ fn internal(e: impl ToString) -> MmError<SwapRecoveryStatusError> {
     MmError::new(SwapRecoveryStatusError::InternalError(e.to_string()))
 }
 
+/// The form of hidden bytes in the answer: an empty `tx_hex` (CRD ch.51, status note of 2026-12-14 after R105, items 10
+/// and 11).
+fn hidden_bytes() -> BytesJson { BytesJson::default() }
+
+impl SwapRecoveryStatus {
+    /// The bytes of a claim are answered on request (CRD ch.51, status note of 2026-12-14 after R105, item 11). A
+    /// claim is an item of `recorded_by_swap` whose action is `SpentOtherPayment`, and an entry of `attempts` whose
+    /// action is `SpentOtherPayment`. An entry of `attempts` without an action is treated as a claim: the record
+    /// then does not say what its transaction is. In the answer's own copy:
+    /// * such an entry of `attempts` keeps `tx_hash`; its `tx_hex`, when the entry has the member, is emptied; every
+    ///   item of its `refused_before` keeps `tx_hash` and `error` and has `tx_hex` emptied;
+    /// * a claim item of `recorded_by_swap` has `tx_hex` emptied, of a legacy swap and of a swap of version two, sent
+    ///   by the swap or by a watcher.
+    ///
+    /// An entry or an item of another action is not changed. An entry without an action and without a transaction
+    /// has no member to empty. The claim items of `failed_sends` are built without their bytes (item 10).
+    fn hide_claim_bytes(&mut self) {
+        let claims = self
+            .attempts
+            .iter_mut()
+            .filter(|entry| matches!(entry.action, None | Some(RecoveredSwapAction::SpentOtherPayment)));
+        for entry in claims {
+            if let Some(tx_hex) = entry.tx_hex.as_mut() {
+                *tx_hex = hidden_bytes();
+            }
+            for replaced in entry.refused_before.iter_mut() {
+                replaced.tx_hex = hidden_bytes();
+            }
+        }
+        let claims = self
+            .recorded_by_swap
+            .iter_mut()
+            .filter(|item| item.action == RecoveredSwapAction::SpentOtherPayment);
+        for item in claims {
+            item.tx_hex = hidden_bytes();
+        }
+    }
+}
+
 /// The typed core of `my_swap_recovery_status`: reads the saved swap and the recovery record of `req.uuid`.
+///
+/// The bytes of a claim are answered on request (CRD ch.51, status note of 2026-12-14 after R105, items 10 and 11):
+/// without `include_claim_bytes` they are emptied in the answer as its last step, after every other member is built.
+/// The answer is a copy of its own: the saved swap, the recovery record and what the recovery reads are not changed.
 pub async fn swap_recovery_status_core(
+    ctx: MmArc,
+    req: SwapRecoveryStatusRequest,
+) -> Result<SwapRecoveryStatus, MmError<SwapRecoveryStatusError>> {
+    let include_claim_bytes = req.options.include_claim_bytes;
+    let mut answer = status_of_request(ctx, req).await?;
+    if !include_claim_bytes {
+        answer.hide_claim_bytes();
+    }
+    Ok(answer)
+}
+
+/// The status of the swap of `req.uuid` as the saved swap and the recovery record hold it. The claim items of
+/// `failed_sends` follow `include_claim_bytes`; `attempts` and `recorded_by_swap` are as stored.
+async fn status_of_request(
     ctx: MmArc,
     req: SwapRecoveryStatusRequest,
 ) -> Result<SwapRecoveryStatus, MmError<SwapRecoveryStatusError>> {
@@ -216,7 +283,7 @@ pub async fn swap_recovery_status_core(
         recoverable: swap.is_recoverable(),
         refund_not_before: legacy_refund_not_before(&swap),
         recorded_by_swap: legacy_recorded(&swap, &maker_coin, &taker_coin),
-        failed_sends: legacy_failed_sends(&swap, &maker_coin, &taker_coin),
+        failed_sends: legacy_failed_sends(&swap, &maker_coin, &taker_coin, req.options.include_claim_bytes),
     };
     let role = match swap {
         SavedSwap::Maker(_) => SwapRole::Maker,
@@ -340,34 +407,47 @@ fn legacy_recorded(swap: &SavedSwap, maker_coin: &str, taker_coin: &str) -> Vec<
     }
 }
 
-/// The item of a send-failure event whose error holds the member `failed_tx`; `None` without the member.
-fn failed_send(event: &str, coin: &str, error: &SwapError) -> Option<FailedSend> {
+/// The item of a send-failure event whose error holds the member `failed_tx`; `None` without the member. With
+/// `with_bytes` the item has the bytes of the saved record, without it `tx_hex` is empty.
+fn failed_send(event: &str, coin: &str, error: &SwapError, with_bytes: bool) -> Option<FailedSend> {
     let tx = error.failed_tx.as_ref()?;
     Some(FailedSend {
         event: event.to_owned(),
         coin: coin.to_owned(),
         tx_hash: tx.tx_hash.clone(),
-        tx_hex: tx.tx_hex.clone(),
+        tx_hex: match with_bytes {
+            true => tx.tx_hex.clone(),
+            false => hidden_bytes(),
+        },
     })
 }
 
 /// The transactions of the failed sends that the events of a legacy swap hold, in the order of the events (CRD ch.51,
 /// status note of 2026-12-14 after R105, item 9). A payment and a refund are of the node's own coin, a claim is of
 /// the other side's coin. The saved record is read, which holds the bytes.
-fn legacy_failed_sends(swap: &SavedSwap, maker_coin: &str, taker_coin: &str) -> Vec<FailedSend> {
+///
+/// The bytes of a claim are answered on request (CRD ch.51, status note of 2026-12-14 after R105, item 10): the item
+/// of a claim (`TakerPaymentSpendFailed` of a maker, `MakerPaymentSpendFailed` of a taker) has its id and an empty
+/// `tx_hex` unless `include_claim_bytes` is set. The item of a payment or of a refund has the bytes in every case.
+fn legacy_failed_sends(
+    swap: &SavedSwap,
+    maker_coin: &str,
+    taker_coin: &str,
+    include_claim_bytes: bool,
+) -> Vec<FailedSend> {
     match swap {
         SavedSwap::Maker(saved) => saved
             .events
             .iter()
             .filter_map(|e| match &e.event {
                 LegacyMakerEvent::MakerPaymentTransactionFailed(error) => {
-                    failed_send("MakerPaymentTransactionFailed", maker_coin, error)
+                    failed_send("MakerPaymentTransactionFailed", maker_coin, error, true)
                 },
                 LegacyMakerEvent::TakerPaymentSpendFailed(error) => {
-                    failed_send("TakerPaymentSpendFailed", taker_coin, error)
+                    failed_send("TakerPaymentSpendFailed", taker_coin, error, include_claim_bytes)
                 },
                 LegacyMakerEvent::MakerPaymentRefundFailed(error) => {
-                    failed_send("MakerPaymentRefundFailed", maker_coin, error)
+                    failed_send("MakerPaymentRefundFailed", maker_coin, error, true)
                 },
                 _ => None,
             })
@@ -377,13 +457,13 @@ fn legacy_failed_sends(swap: &SavedSwap, maker_coin: &str, taker_coin: &str) -> 
             .iter()
             .filter_map(|e| match &e.event {
                 LegacyTakerEvent::TakerPaymentTransactionFailed(error) => {
-                    failed_send("TakerPaymentTransactionFailed", taker_coin, error)
+                    failed_send("TakerPaymentTransactionFailed", taker_coin, error, true)
                 },
                 LegacyTakerEvent::MakerPaymentSpendFailed(error) => {
-                    failed_send("MakerPaymentSpendFailed", maker_coin, error)
+                    failed_send("MakerPaymentSpendFailed", maker_coin, error, include_claim_bytes)
                 },
                 LegacyTakerEvent::TakerPaymentRefundFailed(error) => {
-                    failed_send("TakerPaymentRefundFailed", taker_coin, error)
+                    failed_send("TakerPaymentRefundFailed", taker_coin, error, true)
                 },
                 _ => None,
             })

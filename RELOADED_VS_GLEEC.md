@@ -38,7 +38,9 @@ The developer-facing rule (mandatory for AI assistants, strong recommendation fo
   after R50A, after R105 and in §51.6I): six send-failure events gain the optional member `failed_tx` with the id
   and the bytes of the transaction whose send failed. The stored record holds both; the answers about a node's own
   swaps, the swap-status event stream and the published swap report give the id with an empty `tx_hex`;
-  `my_swap_recovery_status` lists id and bytes in `failed_sends`. The CRD records no such member for GLEEC KDF.
+  `my_swap_recovery_status` lists them in `failed_sends`, with the bytes of a payment or a refund, and with the
+  bytes of a claim when the request sets `include_claim_bytes`. The same request member decides whether the claims
+  in `attempts` and `recorded_by_swap` of that answer have their bytes. The CRD records no such member for GLEEC KDF.
   This is a Reloaded addition.
 - A readiness check before a swap starts (CRD ch.51 §51.6G, status note of 2026-11-26): a maker answers a taker's request only while both coins' swap reads can be agreed, and pauses the announcement of its orders with a coin that cannot; a taker refuses `buy`/`sell` and stops before the taker fee in that case. This is a Reloaded addition.
 - The `setprice` answer says when the new order starts paused (`paused`, `paused_reason`), and `my_orders` and `order_status` show `paused` for an own maker order that is paused now (CRD ch.51 §51.6G, status note of 2026-11-28). These are added members, present only for a paused order. This is a Reloaded addition.

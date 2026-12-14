@@ -3,7 +3,7 @@
 
 use super::maker_swap_v2::MakerSwapEvent as MakerV2Event;
 use super::recovery_record::{load_attempts, logged_lines_naming, record_attempt, RecoveryBroadcast, RecoveryEntry,
-                             RecoveryOrigin};
+                             RecoveryOrigin, RefusedTx};
 use super::recovery_status::{FailedSend, RecordedSource, RecordedTransaction, SwapRecordVersion,
                              SwapRecoveryStatusError, SwapRole};
 use super::swap_v2_common::{AbortReason, MakerSwapStorage, RecoveryInFlight, RECOVERY_IN_FLIGHT};
@@ -204,7 +204,9 @@ fn entry(started_at: u64, broadcast: RecoveryBroadcast, error: Option<&str>) -> 
 }
 
 /// T46, legacy maker: every member of R105, `refund_not_before` the own payment's lock time plus 3700, the claim of
-/// the saved events with its source, and the entries of the record in order. The method changes no file.
+/// the saved events with its source, and the entries of the record in order. The method changes no file. The request
+/// has no `include_claim_bytes`, so the claim has its id and an empty `tx_hex` (CRD ch.51, status note of 2026-12-14
+/// after R105, item 11).
 #[test]
 fn the_status_of_a_legacy_maker_swap() {
     let node = Node::new();
@@ -236,7 +238,7 @@ fn the_status_of_a_legacy_maker_swap() {
         action: RecoveredSwapAction::SpentOtherPayment,
         coin: "KMD".to_owned(),
         tx_hash: Some(BytesJson::from(vec![0x0d, 0x0e, 0x0f])),
-        tx_hex: BytesJson::from(vec![0x0a, 0x0b, 0x0c]),
+        tx_hex: BytesJson::default(),
         source: RecordedSource::Swap,
     }]);
     assert!(!status.recovery_running);
@@ -252,7 +254,7 @@ fn the_status_of_a_legacy_maker_swap() {
     };
     assert_eq!(
         body["result"]["recorded_by_swap"],
-        json!([{ "action": "SpentOtherPayment", "coin": "KMD", "tx_hash": "0d0e0f", "tx_hex": "0a0b0c", "source": "swap" }])
+        json!([{ "action": "SpentOtherPayment", "coin": "KMD", "tx_hash": "0d0e0f", "tx_hex": "", "source": "swap" }])
     );
     assert_eq!(body["result"]["role"], "maker");
     assert_eq!(body["result"]["version"], "legacy");
@@ -268,8 +270,9 @@ fn the_status_of_a_legacy_maker_swap() {
     assert_eq!(node.files_under_swaps(), files_before);
 }
 
-/// T46, legacy taker: a claim of the node's own run and one of a watcher, each with its source; no record gives an
-/// empty list of attempts.
+/// T46, legacy taker: a claim of the node's own run and a refund of a watcher, each with its source; no record gives
+/// an empty list of attempts. The request has no `include_claim_bytes`, so the claim has its id and an empty `tx_hex`
+/// and the refund has its bytes (CRD ch.51, status note of 2026-12-14 after R105, item 11).
 #[test]
 fn the_status_of_a_legacy_taker_swap_names_a_watcher_transaction() {
     let node = Node::new();
@@ -292,7 +295,7 @@ fn the_status_of_a_legacy_taker_swap_names_a_watcher_transaction() {
             action: RecoveredSwapAction::SpentOtherPayment,
             coin: "RIN".to_owned(),
             tx_hash: Some(BytesJson::from(vec![0x0d, 0x0e, 0x0f])),
-            tx_hex: BytesJson::from(vec![0x0a, 0x0b, 0x0c]),
+            tx_hex: BytesJson::default(),
             source: RecordedSource::Swap,
         },
         RecordedTransaction {
@@ -474,6 +477,25 @@ impl Node {
                 uuid: *uuid,
                 options: recovery_status::SwapRecoveryStatusOptions {
                     include_recovery_preview: true,
+                    ..Default::default()
+                },
+            },
+        ))
+    }
+
+    /// The status of a request whose member `include_claim_bytes` is `include_claim_bytes`.
+    fn status_with_claim_bytes(
+        &self,
+        uuid: &Uuid,
+        include_claim_bytes: bool,
+    ) -> Result<recovery_status::SwapRecoveryStatus, MmError<SwapRecoveryStatusError>> {
+        block_on(swap_recovery_status_core(
+            self.ctx.clone(),
+            recovery_status::SwapRecoveryStatusRequest {
+                uuid: *uuid,
+                options: recovery_status::SwapRecoveryStatusOptions {
+                    include_claim_bytes,
+                    ..Default::default()
                 },
             },
         ))
@@ -813,7 +835,9 @@ fn failed_send_json(event: &str, coin: &str, n: u8) -> Json {
 /// T68 item 5, maker and taker: `failed_sends` has one item per send-failure event that holds the member, in the
 /// order of the events, with the type name of the event, the ticker of the coin the transaction is of, the id and the
 /// bytes in full. A payment and a refund are of the node's own coin, a claim is of the other side's coin. The method
-/// changes no file.
+/// changes no file. The request sets `include_claim_bytes`, so that the item of a claim has its bytes too (CRD ch.51,
+/// status note of 2026-12-14 after R105, item 10); the request without the member is checked in
+/// [`t68_the_bytes_of_a_claim_are_answered_on_request`].
 ///
 /// No assertion message carries a value or an answer: the messages are fixed texts.
 #[test]
@@ -847,7 +871,7 @@ fn t68_the_status_lists_the_failed_sends_in_event_order_with_the_bytes() {
         block_on(record(uuid, role, "RIN", "KMD", outcome, false).save_to_db(&node.ctx)).unwrap();
         let files_before = node.files_under_swaps();
 
-        let Ok(status) = node.status(&uuid) else {
+        let Ok(status) = node.status_with_claim_bytes(&uuid, true) else {
             panic!("the status of a saved swap is answered");
         };
         let expected: Vec<FailedSend> = items
@@ -863,7 +887,7 @@ fn t68_the_status_lists_the_failed_sends_in_event_order_with_the_bytes() {
             "the other members of the status are those of the saved swap"
         );
 
-        let Ok(body) = node.legacy_status(json!({ "uuid": uuid })) else {
+        let Ok(body) = node.legacy_status(json!({ "uuid": uuid, "include_claim_bytes": true })) else {
             panic!("the legacy form answers the status of a saved swap");
         };
         let expected: Vec<Json> = items
@@ -880,6 +904,137 @@ fn t68_the_status_lists_the_failed_sends_in_event_order_with_the_bytes() {
         );
 
         assert!(node.files_under_swaps() == files_before, "the method changes no file");
+    }
+}
+
+/// T68 item 7 (CRD ch.51, status note of 2026-12-14 after R105, item 10), maker and taker: the bytes of a claim are
+/// answered on request. Without `include_claim_bytes`, and with it false, the item of a claim has its id and an empty
+/// `tx_hex`, while the items of a payment and of a refund have their bytes; with it true every item has its bytes.
+/// The event, the coin and the order of the items, and every other member of the result, are the same for each form
+/// of the request. A swap of version two answers the empty list with the member. The method changes no file.
+///
+/// No assertion message carries a value or an answer: the messages are fixed texts.
+#[test]
+fn t68_the_bytes_of_a_claim_are_answered_on_request() {
+    let node = Node::new();
+    // An expected item: the type name of the event, the ticker of the coin, the number of the fixture's member and
+    // whether the event is a claim.
+    type Item = (&'static str, &'static str, u8, bool);
+    // RIN is the maker coin and KMD is the taker coin.
+    let cases: [(Role, Outcome, &[Item]); 4] = [
+        (Role::Maker, Outcome::PaymentSendFailure, &[(
+            "MakerPaymentTransactionFailed",
+            "RIN",
+            1,
+            false,
+        )]),
+        (Role::Maker, Outcome::ClaimAndRefundSendFailure, &[
+            ("TakerPaymentSpendFailed", "KMD", 2, true),
+            ("MakerPaymentRefundFailed", "RIN", 3, false),
+        ]),
+        (Role::Taker, Outcome::PaymentSendFailure, &[(
+            "TakerPaymentTransactionFailed",
+            "KMD",
+            1,
+            false,
+        )]),
+        (Role::Taker, Outcome::ClaimAndRefundSendFailure, &[
+            ("MakerPaymentSpendFailed", "RIN", 2, true),
+            ("TakerPaymentRefundFailed", "KMD", 3, false),
+        ]),
+    ];
+    let mut claims_checked = 0;
+    for (role, outcome, items) in cases {
+        let uuid = Uuid::new_v4();
+        block_on(record(uuid, role, "RIN", "KMD", outcome, false).save_to_db(&node.ctx)).unwrap();
+        let files_before = node.files_under_swaps();
+        let mut other_members: Option<Json> = None;
+
+        // The request without the member, with it false and with it true.
+        for member in [None, Some(false), Some(true)] {
+            let with_claim_bytes = member == Some(true);
+            let Ok(status) = node.status_with_claim_bytes(&uuid, with_claim_bytes) else {
+                panic!("the status of a saved swap is answered");
+            };
+            assert!(
+                status.failed_sends.len() == items.len(),
+                "the list has one item per send-failure event with the member"
+            );
+            for (item, (event, coin, n, is_claim)) in status.failed_sends.iter().zip(items) {
+                let stored = failed_send(event, coin, *n);
+                assert!(
+                    item.event == stored.event && item.coin == stored.coin && item.tx_hash == stored.tx_hash,
+                    "an item keeps its event, its coin and its id"
+                );
+                if !*is_claim {
+                    assert!(
+                        item.tx_hex == stored.tx_hex,
+                        "the item of a payment or of a refund does not have its bytes"
+                    );
+                } else if with_claim_bytes {
+                    assert!(
+                        item.tx_hex == stored.tx_hex,
+                        "the item of a claim does not have its bytes on request"
+                    );
+                    claims_checked += 1;
+                } else {
+                    assert!(
+                        item.tx_hex.0.is_empty(),
+                        "the item of a claim has its bytes without the request for them"
+                    );
+                    claims_checked += 1;
+                }
+            }
+
+            let mut params = json!({ "uuid": uuid });
+            if let Some(member) = member {
+                params["include_claim_bytes"] = json!(member);
+            }
+            let Ok(mut body) = node.legacy_status(params) else {
+                panic!("the legacy form answers the status of a saved swap");
+            };
+            assert!(
+                body["result"]["failed_sends"] == serde_json::to_value(&status.failed_sends).unwrap(),
+                "the legacy form answers the items of the typed form"
+            );
+            let Some(result) = body["result"].as_object_mut() else {
+                panic!("the result is an object");
+            };
+            assert!(
+                result.remove("failed_sends").is_some(),
+                "the list is present in every form of the request"
+            );
+            let others = Json::Object(result.clone());
+            match &other_members {
+                Some(first) => assert!(
+                    *first == others,
+                    "the member of the request changes another member of the result"
+                ),
+                None => other_members = Some(others),
+            }
+        }
+
+        assert!(node.files_under_swaps() == files_before, "the method changes no file");
+    }
+    // The claim of a maker and the claim of a taker, each in the three forms of the request.
+    assert!(claims_checked == 6, "the claim items of both roles were checked");
+
+    let (uuid, _storage) = node.store_v2_maker();
+    for member in [false, true] {
+        let Ok(status) = node.status_with_claim_bytes(&uuid, member) else {
+            panic!("the status of a swap of version two is answered");
+        };
+        assert!(
+            status.version == SwapRecordVersion::V2 && status.failed_sends.is_empty(),
+            "a swap of version two answers no failed send"
+        );
+        let Ok(body) = node.legacy_status(json!({ "uuid": uuid, "include_claim_bytes": member })) else {
+            panic!("the legacy form answers the status of a swap of version two");
+        };
+        assert!(
+            body["result"]["failed_sends"] == json!([]),
+            "the list of a swap of version two is present and empty"
+        );
     }
 }
 
@@ -959,5 +1114,467 @@ fn t68_the_status_answers_an_empty_list_without_a_failed_send() {
     assert!(
         body["result"]["failed_sends"] == json!([]),
         "the list of a swap of version two is present and empty"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// T68: the bytes of a claim in `attempts` and in `recorded_by_swap` (CRD ch.51, status note of 2026-12-14 after R105,
+// item 11)
+// ---------------------------------------------------------------------------------------------------------
+
+/// An entry of the record with a transaction of `action` on `coin`: the id is 32 bytes `n` and the transaction is 40
+/// bytes `n + 1`. Each byte `r` of `replaced` gives one replaced transaction with the id of 32 bytes `r` and 40 bytes
+/// `r + 1`.
+fn entry_with_tx(started_at: u64, action: RecoveredSwapAction, coin: &str, n: u8, replaced: &[u8]) -> RecoveryEntry {
+    let mut entry = entry(started_at, RecoveryBroadcast::Unknown, Some("the send failed"));
+    entry.stage = Some(match action {
+        RecoveredSwapAction::SpentOtherPayment => RecoveryStage::SpendOtherPayment,
+        RecoveredSwapAction::RefundedMyPayment => RecoveryStage::RefundMyPayment,
+    });
+    entry.action = Some(action);
+    entry.coin = Some(coin.to_owned());
+    entry.tx_hash = Some(BytesJson::from(vec![n; 32]));
+    entry.tx_hex = Some(BytesJson::from(vec![n + 1; 40]));
+    entry.refused_before = replaced
+        .iter()
+        .map(|r| RefusedTx {
+            tx_hash: BytesJson::from(vec![*r; 32]),
+            tx_hex: BytesJson::from(vec![*r + 1; 40]),
+            error: "the broadcast was refused".to_owned(),
+        })
+        .collect();
+    entry
+}
+
+/// The request of the legacy form for `uuid`: without `include_claim_bytes` for `None`, with it otherwise.
+fn params_with_claim_bytes(uuid: &Uuid, member: Option<bool>) -> Json {
+    let mut params = json!({ "uuid": uuid });
+    if let Some(member) = member {
+        params["include_claim_bytes"] = json!(member);
+    }
+    params
+}
+
+/// T68, `attempts` (CRD ch.51, status note of 2026-12-14 after R105, item 11): without `include_claim_bytes`, and
+/// with it false, a claim entry keeps its id, has an empty `tx_hex`, and each of its replaced transactions keeps its
+/// id and its error and has an empty `tx_hex`; with it true the entry is answered as stored. An entry without an
+/// action is answered like a claim entry: one with `tx_hex` and a replaced transaction, and one with replaced
+/// transactions only, which gets no `tx_hex`. A refund entry and an entry without a transaction are answered as
+/// stored in every case, and an entry without the member `tx_hex` gets none. The record file, the saved swap and
+/// what `load_attempts` reads are the same after the calls.
+///
+/// No assertion message carries a value or an answer: the messages are fixed texts.
+#[test]
+fn t68_the_claim_entries_of_attempts_have_their_bytes_on_request() {
+    let node = Node::new();
+    let uuid = node.save_legacy(Role::Maker);
+    let claim = entry_with_tx(10, RecoveredSwapAction::SpentOtherPayment, "KMD", 0xc1, &[0xc3, 0xc5]);
+    let refund = entry_with_tx(20, RecoveredSwapAction::RefundedMyPayment, "RIN", 0xd1, &[0xd3]);
+    let without_tx = entry(30, RecoveryBroadcast::None, Some("Too early to refund"));
+    let mut claim_without_bytes = entry_with_tx(40, RecoveredSwapAction::SpentOtherPayment, "KMD", 0xc7, &[]);
+    claim_without_bytes.tx_hex = None;
+    // Two entries without an action: one with its transaction and a replaced one, one with replaced ones only.
+    let mut unnamed = entry_with_tx(50, RecoveredSwapAction::RefundedMyPayment, "RIN", 0xe1, &[0xe3]);
+    unnamed.action = None;
+    unnamed.stage = None;
+    let mut unnamed_replaced_only =
+        entry_with_tx(60, RecoveredSwapAction::RefundedMyPayment, "RIN", 0xe5, &[0xe7, 0xe9]);
+    unnamed_replaced_only.action = None;
+    unnamed_replaced_only.stage = None;
+    unnamed_replaced_only.tx_hash = None;
+    unnamed_replaced_only.tx_hex = None;
+    let stored = vec![
+        claim.clone(),
+        refund.clone(),
+        without_tx.clone(),
+        claim_without_bytes.clone(),
+        unnamed.clone(),
+        unnamed_replaced_only.clone(),
+    ];
+    for entry in &stored {
+        block_on(record_attempt(&node.ctx, &uuid, entry.clone()));
+    }
+    assert!(
+        node.entries(&uuid) == stored,
+        "the record holds the six entries as they were written"
+    );
+    let record_before = std::fs::read(node.record_path(&uuid)).unwrap();
+    let saved_before = node.saved_bytes(&uuid);
+    let files_before = node.files_under_swaps();
+
+    // The entries as an answer without the request for the bytes carries them.
+    let mut hidden_claim = claim.clone();
+    hidden_claim.tx_hex = Some(BytesJson::default());
+    for replaced in hidden_claim.refused_before.iter_mut() {
+        replaced.tx_hex = BytesJson::default();
+    }
+    let mut hidden_unnamed = unnamed.clone();
+    hidden_unnamed.tx_hex = Some(BytesJson::default());
+    for replaced in hidden_unnamed.refused_before.iter_mut() {
+        replaced.tx_hex = BytesJson::default();
+    }
+    let mut hidden_unnamed_replaced_only = unnamed_replaced_only.clone();
+    for replaced in hidden_unnamed_replaced_only.refused_before.iter_mut() {
+        replaced.tx_hex = BytesJson::default();
+    }
+    let hidden = vec![
+        hidden_claim,
+        refund.clone(),
+        without_tx.clone(),
+        claim_without_bytes.clone(),
+        hidden_unnamed,
+        hidden_unnamed_replaced_only,
+    ];
+    let claim_bytes = ["c2".repeat(40), "c4".repeat(40), "c6".repeat(40)];
+    let refund_bytes = ["d2".repeat(40), "d4".repeat(40)];
+    let unnamed_bytes = ["e2".repeat(40), "e4".repeat(40), "e8".repeat(40), "ea".repeat(40)];
+
+    for member in [None, Some(false), Some(true)] {
+        let with_claim_bytes = member == Some(true);
+        let expected = if with_claim_bytes { &stored } else { &hidden };
+        let Ok(status) = node.status_with_claim_bytes(&uuid, with_claim_bytes) else {
+            panic!("the status of a saved swap is answered");
+        };
+        let answered = &status.attempts;
+        assert!(answered.len() == 6, "the answer holds every entry of the record");
+        assert!(
+            answered[0].tx_hash == claim.tx_hash,
+            "a claim entry does not keep its id"
+        );
+        if with_claim_bytes {
+            assert!(
+                answered[0].tx_hex == claim.tx_hex,
+                "a claim entry does not have its bytes on request"
+            );
+            assert!(
+                answered[0].refused_before == claim.refused_before,
+                "the replaced transactions of a claim entry are not answered as stored on request"
+            );
+        } else {
+            assert!(
+                answered[0].tx_hex == Some(BytesJson::default()),
+                "a claim entry has its bytes without the request for them"
+            );
+            assert!(
+                answered[0].refused_before.len() == claim.refused_before.len(),
+                "a claim entry does not keep its replaced transactions"
+            );
+            for (replaced, stored) in answered[0].refused_before.iter().zip(&claim.refused_before) {
+                assert!(
+                    replaced.tx_hash == stored.tx_hash && replaced.error == stored.error,
+                    "a replaced transaction of a claim entry does not keep its id and its error"
+                );
+                assert!(
+                    replaced.tx_hex.0.is_empty(),
+                    "a replaced transaction of a claim entry has its bytes without the request for them"
+                );
+            }
+        }
+        assert!(answered[1] == refund, "a refund entry is not answered as stored");
+        assert!(
+            answered[2] == without_tx,
+            "an entry without a transaction is not answered as stored"
+        );
+        assert!(
+            answered[3] == claim_without_bytes,
+            "a claim entry without the member tx_hex is not answered as stored"
+        );
+        assert!(
+            answered[4].tx_hash == unnamed.tx_hash && answered[5].tx_hash == unnamed_replaced_only.tx_hash,
+            "an entry without an action does not keep its id as stored"
+        );
+        assert!(
+            answered[5].tx_hex.is_none(),
+            "an entry without an action and without the member tx_hex got one"
+        );
+        if with_claim_bytes {
+            assert!(
+                answered[4] == unnamed && answered[5] == unnamed_replaced_only,
+                "an entry without an action is not answered as stored on request"
+            );
+        } else {
+            assert!(
+                answered[4].tx_hex == Some(BytesJson::default()),
+                "an entry without an action has its bytes without the request for them"
+            );
+            for (answered, stored) in [(&answered[4], &unnamed), (&answered[5], &unnamed_replaced_only)] {
+                assert!(
+                    answered.refused_before.len() == stored.refused_before.len(),
+                    "an entry without an action does not keep its replaced transactions"
+                );
+                for (replaced, stored) in answered.refused_before.iter().zip(&stored.refused_before) {
+                    assert!(
+                        replaced.tx_hash == stored.tx_hash && replaced.error == stored.error,
+                        "a replaced transaction of an entry without an action does not keep its id and its error"
+                    );
+                    assert!(
+                        replaced.tx_hex.0.is_empty(),
+                        "a replaced transaction of an entry without an action has its bytes without the request"
+                    );
+                }
+            }
+        }
+        assert!(
+            answered == expected,
+            "another member of an entry differs from the stored one"
+        );
+
+        let Ok(body) = node.legacy_status(params_with_claim_bytes(&uuid, member)) else {
+            panic!("the legacy form answers the status of a saved swap");
+        };
+        let attempts = &body["result"]["attempts"];
+        assert!(
+            *attempts == serde_json::to_value(expected).unwrap(),
+            "the legacy form answers the entries of the typed form"
+        );
+        assert!(
+            attempts[2].get("tx_hex").is_none()
+                && attempts[3].get("tx_hex").is_none()
+                && attempts[5].get("tx_hex").is_none(),
+            "an entry without the member tx_hex got one"
+        );
+        if !with_claim_bytes {
+            assert!(
+                attempts[0]["tx_hex"] == ""
+                    && attempts[0]["refused_before"][0]["tx_hex"] == ""
+                    && attempts[0]["refused_before"][1]["tx_hex"] == "",
+                "the hidden bytes of a claim entry are not an empty tx_hex"
+            );
+            assert!(
+                attempts[4]["tx_hex"] == ""
+                    && attempts[4]["refused_before"][0]["tx_hex"] == ""
+                    && attempts[5]["refused_before"][0]["tx_hex"] == ""
+                    && attempts[5]["refused_before"][1]["tx_hex"] == "",
+                "the hidden bytes of an entry without an action are not an empty tx_hex"
+            );
+        }
+        let text = body.to_string();
+        for bytes in &unnamed_bytes {
+            assert!(
+                text.contains(bytes.as_str()) == with_claim_bytes,
+                "the bytes of an entry without an action are not in the answer exactly on request"
+            );
+        }
+        for bytes in &claim_bytes {
+            assert!(
+                text.contains(bytes.as_str()) == with_claim_bytes,
+                "the bytes of a claim entry are not in the answer exactly on request"
+            );
+        }
+        for bytes in &refund_bytes {
+            assert!(
+                text.contains(bytes.as_str()),
+                "the bytes of a refund entry are not in the answer"
+            );
+        }
+    }
+
+    assert!(
+        std::fs::read(node.record_path(&uuid)).unwrap() == record_before,
+        "the record file is not byte for byte the one before the calls"
+    );
+    assert!(
+        node.saved_bytes(&uuid) == saved_before && node.files_under_swaps() == files_before,
+        "the method changes a file"
+    );
+    assert!(
+        node.entries(&uuid) == stored,
+        "the record is not read as stored after the calls"
+    );
+}
+
+/// An item of `recorded_by_swap` of a legacy swap.
+fn recorded(
+    action: RecoveredSwapAction,
+    coin: &str,
+    tx_hash: &[u8],
+    tx_hex: &[u8],
+    source: RecordedSource,
+) -> RecordedTransaction {
+    RecordedTransaction {
+        action,
+        coin: coin.to_owned(),
+        tx_hash: Some(BytesJson::from(tx_hash.to_vec())),
+        tx_hex: BytesJson::from(tx_hex.to_vec()),
+        source,
+    }
+}
+
+/// `items` as an answer without the request for the bytes carries them: the claim items have an empty `tx_hex`.
+fn with_claim_bytes_hidden(items: &[RecordedTransaction]) -> Vec<RecordedTransaction> {
+    items
+        .iter()
+        .cloned()
+        .map(|mut item| {
+            if item.action == RecoveredSwapAction::SpentOtherPayment {
+                item.tx_hex = BytesJson::default();
+            }
+            item
+        })
+        .collect()
+}
+
+/// Checks `recorded_by_swap` of the swap `uuid`, whose saved events hold `stored`, in the three forms of the request:
+/// without `include_claim_bytes`, and with it false, a claim item keeps every member but the bytes and has an empty
+/// `tx_hex`; with it true every item is the stored one. An item of another action is the stored one in every case.
+fn check_recorded_by_swap(node: &Node, uuid: &Uuid, stored: &[RecordedTransaction]) {
+    let hidden = with_claim_bytes_hidden(stored);
+    for member in [None, Some(false), Some(true)] {
+        let with_claim_bytes = member == Some(true);
+        let expected = if with_claim_bytes { stored } else { &hidden[..] };
+        let Ok(status) = node.status_with_claim_bytes(uuid, with_claim_bytes) else {
+            panic!("the status of a saved swap is answered");
+        };
+        let answered = &status.recorded_by_swap;
+        assert!(
+            answered.len() == stored.len(),
+            "the answer holds every claim and refund of the saved events"
+        );
+        for (item, stored) in answered.iter().zip(stored) {
+            assert!(
+                item.action == stored.action
+                    && item.coin == stored.coin
+                    && item.tx_hash == stored.tx_hash
+                    && item.source == stored.source,
+                "an item does not keep its action, its coin, its id and its source"
+            );
+            if stored.action != RecoveredSwapAction::SpentOtherPayment {
+                assert!(item.tx_hex == stored.tx_hex, "a refund item does not have its bytes");
+            } else if with_claim_bytes {
+                assert!(
+                    item.tx_hex == stored.tx_hex,
+                    "a claim item does not have its bytes on request"
+                );
+            } else {
+                assert!(
+                    item.tx_hex.0.is_empty(),
+                    "a claim item has its bytes without the request for them"
+                );
+            }
+        }
+
+        let Ok(body) = node.legacy_status(params_with_claim_bytes(uuid, member)) else {
+            panic!("the legacy form answers the status of a saved swap");
+        };
+        assert!(
+            body["result"]["recorded_by_swap"] == serde_json::to_value(expected).unwrap(),
+            "the legacy form answers the items of the typed form"
+        );
+    }
+}
+
+/// T68, `recorded_by_swap` (CRD ch.51, status note of 2026-12-14 after R105, item 11): a claim item of a legacy maker
+/// record and of a legacy taker record, sent by the swap and sent by a watcher, has its id and an empty `tx_hex`
+/// without `include_claim_bytes` and its bytes with it; a refund item has its bytes in every case. A claim item of a
+/// swap of version two follows the same rule and has no `tx_hash`, as before. The saved swaps are the same files
+/// after the calls.
+///
+/// No assertion message carries a value or an answer: the messages are fixed texts.
+#[test]
+fn t68_the_claim_items_of_recorded_by_swap_have_their_bytes_on_request() {
+    use super::maker_swap::{MakerSavedEvent, MakerSwapEvent};
+    use super::swap_v2_common::StoredMakerNegotiationData;
+    use RecordedSource::{Swap, Watcher};
+    use RecoveredSwapAction::{RefundedMyPayment, SpentOtherPayment};
+    let node = Node::new();
+
+    // A maker record: the claim of the swap's own run, which the builder gives, and a refund.
+    let maker = Uuid::new_v4();
+    let mut swap = record(maker, Role::Maker, "RIN", "KMD", Outcome::Success, false);
+    if let SavedSwap::Maker(saved) = &mut swap {
+        let at = saved.events.len() - 1;
+        saved.events.insert(at, MakerSavedEvent {
+            timestamp: 1_700_000_500_000,
+            event: MakerSwapEvent::MakerPaymentRefunded(tx_id("b1b2", "b3b4")),
+        });
+    }
+    block_on(swap.save_to_db(&node.ctx)).unwrap();
+    let maker_file = node.saved_bytes(&maker);
+    check_recorded_by_swap(&node, &maker, &[
+        recorded(SpentOtherPayment, "KMD", &[0x0d, 0x0e, 0x0f], &[0x0a, 0x0b, 0x0c], Swap),
+        recorded(RefundedMyPayment, "RIN", &[0xb3, 0xb4], &[0xb1, 0xb2], Swap),
+    ]);
+    assert!(
+        node.saved_bytes(&maker) == maker_file,
+        "the method changes the saved swap"
+    );
+
+    // A taker record: the claim of the swap's own run, which the builder gives, a claim of a watcher and a refund.
+    let taker = Uuid::new_v4();
+    let mut swap = record(taker, Role::Taker, "RIN", "KMD", Outcome::Success, false);
+    if let SavedSwap::Taker(saved) = &mut swap {
+        let at = saved.events.len() - 1;
+        saved.events.insert(at, TakerSavedEvent {
+            timestamp: 1_700_000_500_000,
+            event: TakerSwapEvent::MakerPaymentSpentByWatcher(tx_id("a1a2", "a3a4")),
+        });
+        saved.events.insert(at + 1, TakerSavedEvent {
+            timestamp: 1_700_000_501_000,
+            event: TakerSwapEvent::TakerPaymentRefunded(tx_id("b5b6", "b7b8")),
+        });
+    }
+    block_on(swap.save_to_db(&node.ctx)).unwrap();
+    let taker_file = node.saved_bytes(&taker);
+    check_recorded_by_swap(&node, &taker, &[
+        recorded(SpentOtherPayment, "RIN", &[0x0d, 0x0e, 0x0f], &[0x0a, 0x0b, 0x0c], Swap),
+        recorded(SpentOtherPayment, "RIN", &[0xa3, 0xa4], &[0xa1, 0xa2], Watcher),
+        recorded(RefundedMyPayment, "KMD", &[0xb7, 0xb8], &[0xb5, 0xb6], Swap),
+    ]);
+    assert!(
+        node.saved_bytes(&taker) == taker_file,
+        "the method changes the saved swap"
+    );
+
+    // A maker swap of version two: its claim and its refund, each without `tx_hash`.
+    let (uuid, mut storage) = node.store_v2_maker();
+    block_on(storage.store_event(uuid, MakerV2Event::TakerPaymentSpent {
+        maker_coin_start_block: 1,
+        taker_coin_start_block: 2,
+        maker_payment: BytesJson::from(vec![0x01]),
+        taker_payment: BytesJson::from(vec![0x02]),
+        taker_payment_spend: BytesJson::from(vec![0xe1, 0xe2]),
+        negotiation_data: StoredMakerNegotiationData {
+            taker_secret_hash: BytesJson::from(vec![0x03; 20]),
+            taker_coin_htlc_pub: BytesJson::from(vec![0x02; 33]),
+            maker_coin_htlc_pub: BytesJson::from(vec![0x03; 33]),
+            taker_coin_swap_contract: None,
+            maker_coin_swap_contract: None,
+            taker_payment_locktime: 1_700_003_600,
+            taker_funding_locktime: 1_700_007_200,
+        },
+    }))
+    .unwrap();
+    block_on(storage.store_event(uuid, MakerV2Event::MakerPaymentRefunded {
+        maker_payment: BytesJson::from(vec![0x01]),
+        maker_payment_refund: BytesJson::from(vec![0xe3, 0xe4]),
+        reason: AbortReason::FailedToSendTx("test".to_owned()),
+    }))
+    .unwrap();
+    let claim = RecordedTransaction {
+        action: SpentOtherPayment,
+        coin: "MARTY".to_owned(),
+        tx_hash: None,
+        tx_hex: BytesJson::from(vec![0xe1, 0xe2]),
+        source: Swap,
+    };
+    let refund = RecordedTransaction {
+        action: RefundedMyPayment,
+        coin: "DOC".to_owned(),
+        tx_hash: None,
+        tx_hex: BytesJson::from(vec![0xe3, 0xe4]),
+        source: Swap,
+    };
+    check_recorded_by_swap(&node, &uuid, &[claim, refund]);
+    let Ok(body) = node.legacy_status(json!({ "uuid": uuid })) else {
+        panic!("the legacy form answers the status of a swap of version two");
+    };
+    assert!(
+        body["result"]["version"] == "v2"
+            && body["result"]["recorded_by_swap"]
+                == json!([
+                    { "action": "SpentOtherPayment", "coin": "MARTY", "tx_hex": "", "source": "swap" },
+                    { "action": "RefundedMyPayment", "coin": "DOC", "tx_hex": "e3e4", "source": "swap" },
+                ]),
+        "the claim item of a swap of version two is not answered without its bytes and without tx_hash"
     );
 }
