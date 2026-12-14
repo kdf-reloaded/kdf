@@ -285,9 +285,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   the connection end. A maker-refund recovery test gave an attempt 50 ms in all, which the write of the recovery
   record to stable storage used up on a busy disk before the broadcast began. The test now gives it 5 seconds, and
   it also checks that the time bound ended the attempt in the refund step. With eight copies side by side on two
-  cores, the readiness test failed in 12 of 56 runs before and in none of 408 after; the recovery test failed in 1
-  of 304 runs before, its module in 40 of 56 runs next to a build, and neither in 408 and 168 runs after. No
-  production code changes.
+  cores, the readiness test failed in 12 of 56 runs before and in none of 408 after. The recovery test failed in 1
+  of 304 runs before, and its module in 40 of 56 runs next to a build; after, the test passed all 408 runs and
+  the module all 168. No production code changes.
 
 ### Plans touched
 
