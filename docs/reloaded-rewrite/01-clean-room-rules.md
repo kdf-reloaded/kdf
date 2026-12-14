@@ -110,6 +110,26 @@ covers traffic shapes, message frequencies, response codes, error
 arms, and any other fact that any external observer could collect
 without privileged access.
 
+**Status note (2026-12-14) to R6: black-box runs of published release
+binaries.** Running a publicly released binary of another
+implementation on the project's own machines, against public networks
+or a private test network, and recording what it does from the
+outside, is behavioural observation under R6 and inter-operability
+evidence under R4. Bounds:
+
+1. Only externally observable facts are recorded: whether an RPC call
+   succeeds or answers an error, which orders and swaps complete
+   between implementations, transactions as they appear on chain, and
+   fees as paid.
+2. No disassembly, decompilation, string or symbol extraction,
+   debugger inspection, or reading of the binary's own log or debug
+   output.
+3. Each observation note passes the Dirty Gate before a clean session
+   reads it. It names no commit, branch or build identifier of the
+   other implementation and quotes no error text.
+4. Such notes show how two implementations work together; they do not
+   describe the other implementation's internals.
+
 **R7.** *Independent work.* Designs and code produced without
 reference to forbidden inputs (R8–R10) are permitted.
 
@@ -1266,3 +1286,9 @@ licenses).
   records as the unbound part. Because no forbidden-class input was
   taken, R38 required no clearance for this revision and the footer
   accordingly records no scope attestation (T1).
+- *Addition of 2026-12-14:* the status note of that date after R6, on
+  black-box runs of published release binaries. It records the
+  maintainer's decision of that date. No existing line of the chapter
+  is changed, and the seven permitted-input classes stand. No
+  forbidden-class input was taken, so R38 required no clearance for
+  it.
