@@ -1027,6 +1027,118 @@ coin's send makes the send of a token of the same chain and address wait. A
 record of the same address on another chain does not. The polls of step 3
 never wait under item 2.
 
+> **Status note (2026-12-14, Reloaded-original, clean side; maintainer
+> decisions of 2026-12-12).** *One rule for every nonce read.* Four
+> additions to steps 1 and 3 of R35.1.12 and to R35.1.12A. No sentence above
+> is edited. Where an item below differs from "the highest nonce wins" of
+> step 1, from item 4 or from the "not covered" list of R35.1.12A, or from
+> the unbounded wait of step 3, the item below holds for Reloaded. Step 2
+> is unchanged. None of it is visible to a peer.
+>
+> 1. *The nonce the nodes agree on (step 1).* A node whose answer stands
+>    alone above the others no longer decides the nonce. Of the answers of
+>    one round:
+>    - when a record of R35.1.12A item 1 exists for the chain and the
+>      address, an answer that is not above the recorded nonce does not
+>      count. When no answer counts, the round is stale and items 2 and 3
+>      of R35.1.12A hold as written. At the bound of item 3 the answers
+>      that equal the recorded nonce count, and when there is none, every
+>      answer counts; the line of item 3 names the nonce the read goes on
+>      with;
+>    - of the answers that count, when nodes of two or more hosts report one
+>      same value, the highest value that nodes of two or more hosts report
+>      is the nonce, and every node that reports a value above it is left
+>      out of this read. Hosts are told apart as chapter 51 R100 item 7
+>      tells them apart;
+>    - when no two hosts report one same value, the highest answer that
+>      counts is the nonce, as in step 1. Two answers that differ, and
+>      answers that all differ, therefore give the highest one as before.
+>
+>    The set of nodes for step 2 is the nodes that reported the nonce. A
+>    node left out by the second case is named in one warn line per read:
+>    `[<ticker>] <host> (node <i> of <n>) reports pending nonce <h> for addr
+>    <address>, above nonce <v> that nodes of <k> hosts report; it is left
+>    out of this read`. The node is asked again at the next read.
+> 2. *Every read of a nonce.* The read of item 1, with the wait on a stale
+>    round of R35.1.12A items 2 and 3, is the nonce read of every
+>    transaction the coin signs: the send of steps 1 to 3, `withdraw`, the
+>    NFT withdraw and the raw-transaction signer. Those three keep their
+>    limit of 30 seconds for each making of step 1, and a step 1 that
+>    reaches it fails as before. The wait on a stale round is not cut by
+>    that limit: it runs to its own bound (R35.1.12A item 3), where the
+>    record is deleted and the read goes on, so such a read can take 30
+>    seconds longer than a step 1 alone. The record and the lock of item 3
+>    are those of the address whose nonce is read. A transaction that is
+>    built and returned without a broadcast writes no record. A raw
+>    transaction that goes through the coin's raw submission, as one of
+>    `send_raw_transaction` does, that a node accepts and that the coin's
+>    own address signed, writes the record with its nonce, as an accepted
+>    broadcast of step 2 does; a raw transaction that cannot be read or
+>    that another address signed writes none, and its submission is
+>    unchanged in every case.
+> 3. *The lock per chain and address.* The lock that orders the signing
+>    sites of item 2 is one per pair of chain and sending address, the pair
+>    of the record (R35.1.12A item 1): a platform coin and its tokens share
+>    it, coins of different chains and different addresses of one chain do
+>    not. The raw-transaction signer, which held no lock, holds it for its
+>    read and its signing. No path holds two such locks. The "known cost"
+>    of R35.1.12A is thereby that of one chain and address.
+> 4. *The wait of step 3 has a bound.* The polls of step 3 end when a node
+>    reports a pending nonce above the nonce of the transaction, by the
+>    highest answer as before. They also end 30 seconds after the
+>    acceptance, where a poll that is under way is finished first, and
+>    when the node is stopping. After a read in which no
+>    node answered, the next poll is made after one second, as after any
+>    other poll. At the bound the send returns the transaction as accepted,
+>    as it does when the wait ends by the nonce, and one warn line is
+>    written: `[<ticker>] no node reports a pending nonce above <n> for
+>    addr <address> 30 s after transaction <hash> was accepted; going on`.
+>    No swap step gets a new failure. The record of R35.1.12A item 1, which
+>    is written at the acceptance, makes the next read wait on a stale
+>    round. This resolves D35.9: the bound, no new failure, and the lock of
+>    item 3 as the scope of the lock held while waiting.
+>
+> Known limits. The record is in memory only: after a restart, and for a
+> transaction that another program sent from the same address, a pending
+> transaction that one node alone knows is outvoted by item 1 when nodes of
+> two hosts report the lower value, and the new transaction then takes the
+> nonce of the pending one. The look after an accepted send (the status
+> note of 2026-12-12) makes that state rare for the node's own sends. A
+> coin whose nodes are of one host never takes the second case of item 1.
+> The record is written for the coin's own address only: a `withdraw` from
+> another address of the wallet takes the agreed nonce under the lock of
+> that address, and no record guards it.
+> The reference takes the highest answer in every case and has no bound on
+> the wait (both rows, as recorded in R35.1.12); nothing else of the
+> reference was checked for this note.
+>
+> T35.43 *The agreed nonce.* Answers 5, 5 and 7 of three hosts give 5, the
+> node that reported 7 is not in the set of step 2 and is named in the warn
+> line; 5, 7 and 7 give 7; 5 and 7 of two hosts give 7; 5, 6 and 7 give 7;
+> two nodes of one host with 5 and one node of another host with 7 give 7;
+> 5, 5, 6, 6 and 7 give 6. With a record of 5: answers 5, 5 and 6 give 6;
+> answers 5, 6, 6 and 9 give 6 with the node of 9 left out; answers 5 and
+> 5 are a stale round, and after the bound of R35.1.12A item 3 they give 5;
+> answers 4, 4 and 5 are a stale round and give 5 after the bound, sent to
+> the node of 5; answers 4, 4 and 3 are a stale round and give 4 after it.
+> T35.44 *Every site.* `withdraw`, the NFT withdraw and the raw-transaction
+> signer take the agreed nonce and wait on a stale round; a stale round
+> there ends at the bound of R35.1.12A item 3 with the record deleted and
+> not with the site's time-out, and a step 1 without an answer still fails
+> at the site's limit; none of them writes the record; a raw transaction of
+> the coin's own address that a node accepts through the coin's raw
+> submission writes it, one of another address and one that cannot be read
+> do not, and the answer of the submission is the same in each case.
+> T35.45 *The lock.* Two sends of different chains do not wait for each
+> other, nor do two addresses of one chain; a platform coin and its token
+> on one address do; a send and a `withdraw` of one chain and address do,
+> and so do a send and the raw-transaction signer.
+> T35.46 *The bound of the wait.* On a test clock, nodes that never report
+> a higher pending nonce: the send returns its transaction 30 seconds after
+> the acceptance with the warn line; a round without an answer is followed
+> by a pause of one second; a stopping node ends the wait; the next send
+> waits on the stale round of the record. T35.39 to T35.41 hold unchanged.
+
 R35.1.13 **Token-metadata reads (informative; Reloaded choice).** In both
 reference rows the reads of an ERC-20 contract's `symbol` and `decimals`
 (`get_token_info`, and the on-chain decimals read of R35.1.2 phase 5) do not
@@ -2898,6 +3010,10 @@ waiting. Any bound is a Reloaded divergence, not peer-visible. Nothing is
 implemented; the evaluation belongs to the swap and transaction-path hardening
 plan (`docs/plans/swap-transaction-path-hardening.md`).
 
+*Resolved 2026-12-14 (maintainer decisions of 2026-12-12):* the status note of
+2026-12-14 after T35.41, item 4: a bound of 30 seconds, no new failure for a
+swap step, and the lock per chain and address as the scope of the lock.
+
 **D35.10** *(Resolved 2026-10-28, maintainer decision.)* *Node URLs in the
 redacted RPC wire dump.* R35.1.17 leaves the RPC wire dump to its own switch.
 In its default, redacted mode the dump redacted members whose key names a
@@ -3252,3 +3368,10 @@ is decided together with this item.
   maintainer's order of 2026-12-12 and rests on this repository's code. It
   takes no forbidden-class input, so chapter 01 R38 is not engaged and no
   gate pass is required. No cleared sentence was edited.
+- *Clean-side addition of 2026-12-14 (forbidden corpus not consulted):*
+  the status note of 2026-12-14 after T35.41 (one rule for every nonce
+  read) with the test rows T35.43 to T35.46, and the dated line under
+  D35.9. It records the maintainer's decisions of 2026-12-12 and rests on
+  this repository's code and on the cleared text of R35.1.12 and R35.1.12A.
+  It takes no forbidden-class input, so chapter 01 R38 is not engaged and
+  no gate pass is required. No cleared sentence was edited.

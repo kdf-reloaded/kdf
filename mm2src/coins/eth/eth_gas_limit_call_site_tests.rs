@@ -364,7 +364,7 @@ fn t5_max_native_withdrawal_deducts_eth_send_coins() {
     const GAS_PRICE: u64 = 3;
     EthCoin::get_gas_price.mock_safe(|_| MockResult::Return(Box::new(futures01::future::ok(U256::from(GAS_PRICE)))));
     evm_withdraw_balance.mock_safe(|_, _| MockResult::Return(Box::new(futures01::future::ok(U256::from(BALANCE)))));
-    get_addr_nonce.mock_safe(|_, _| MockResult::Return(Box::new(futures01::future::ok(0.into()))));
+    EthCoin::nonce_for_build.mock_safe(|_, _, _, _| MockResult::Return(Box::new(futures01::future::ok(0.into()))));
     // The estimate is asked about the balance less `eth_send_coins * gas_price`, the standard transfer fee.
     thread_local! { static ESTIMATED_VALUE: RefCell<Option<U256>> = const { RefCell::new(None) }; }
     EthCoinImpl::estimate_gas.mock_safe(|_, req| {

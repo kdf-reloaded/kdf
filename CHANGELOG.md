@@ -146,6 +146,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   taker fee and a token approval, on a coin whose node list names at least two hosts; TRON coins are not covered.
   The send itself, its result and the swap step do not change, and nothing new is signed. Detail: PR #616; CRD
   ch.35, status note of 2026-12-12 after R35.1.12.
+- **One rule decides the nonce of every EVM transaction the node signs.** Four changes to how the node reads and
+  guards the next nonce of an address:
+  - *The nonce the chain nodes agree on.* The node took the highest pending nonce that any chain node reported.
+    One chain node with a too high answer could so make it sign a transaction that leaves a gap in the address's
+    sequence and is never mined. When chain nodes of two or more hosts report the same value, the node now takes
+    the highest such value and leaves out every chain node that reports more. The log names each one: "<host>
+    (node <i> of <n>) reports pending nonce <h> for addr <address>, above nonce <v> that nodes of <k> hosts report;
+    it is left out of this read". When no two hosts report the same value, the highest answer is taken as before.
+  - *`withdraw`, the NFT withdraw and the raw-transaction signer are covered.* They read the nonce the same way
+    as a send does. That includes the wait of up to 30 seconds while the chain nodes do not yet report the
+    transaction the node had accepted last, so such a call can take 30 seconds longer than before. A transaction
+    that is only built does not count as accepted. A raw transaction of the coin's own address that a chain node
+    accepts through `send_raw_transaction` does.
+  - *Sends of different chains no longer wait for each other.* The lock that orders the signing is held for one
+    chain and address. Before, it was one lock for all EVM coins of the node.
+  - *The wait after an accepted send has an end.* After a chain node accepted a transaction, the node waited
+    without a limit until a chain node reported a higher pending nonce. It now waits 30 seconds at most, pauses
+    one second after a read that no chain node answered, and stops waiting when the node shuts down. At the 30
+    seconds it logs "no node reports a pending nonce above <n> for addr <address> 30 s after transaction <hash>
+    was accepted; going on" and reports the transaction as sent, as it does when the wait ends by the nonce.
+
+  Known limit: the node remembers its last accepted transaction in memory only. After a restart, or when another
+  program sends from the same address, a pending transaction that one chain node alone knows is not counted when
+  chain nodes of two hosts report the lower value. Nothing needs to be done. Detail: CRD ch.35, status note of
+  2026-12-14 after T35.41.
 
 ### Fixed
 
@@ -338,6 +363,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   and the refunds of a legacy swap after a failed send, in PR #625.
 - [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 5 built: EVM coins and ERC20
   tokens in the recovery record, in PR #630.
+- [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 10 built: one rule for every
+  EVM nonce read.
 
 ## [0.5.3-beta.1] — 2026-12-12
 

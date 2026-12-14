@@ -2170,7 +2170,7 @@ fn test_withdraw_impl_manual_fee() {
         let balance = wei_from_big_decimal(&1000000000.into(), 18).unwrap();
         MockResult::Return(Box::new(futures01::future::ok(balance)))
     });
-    get_addr_nonce.mock_safe(|_, _| MockResult::Return(Box::new(futures01::future::ok(0.into()))));
+    EthCoin::nonce_for_build.mock_safe(|_, _, _, _| MockResult::Return(Box::new(futures01::future::ok(0.into()))));
 
     let withdraw_req = WithdrawRequest {
         memo: None,
@@ -2215,7 +2215,7 @@ fn test_withdraw_impl_fee_details() {
         let balance = wei_from_big_decimal(&1000000000.into(), 18).unwrap();
         MockResult::Return(Box::new(futures01::future::ok(balance)))
     });
-    get_addr_nonce.mock_safe(|_, _| MockResult::Return(Box::new(futures01::future::ok(0.into()))));
+    EthCoin::nonce_for_build.mock_safe(|_, _, _, _| MockResult::Return(Box::new(futures01::future::ok(0.into()))));
 
     let withdraw_req = WithdrawRequest {
         memo: None,
@@ -2423,7 +2423,7 @@ fn direct_withdraw_evm_explicit_hd_from_signs_with_selected_sender() {
         let balance = wei_from_big_decimal(&1000000000.into(), 18).unwrap();
         MockResult::Return(Box::new(futures01::future::ok(balance)))
     });
-    get_addr_nonce.mock_safe(move |addr, _| {
+    EthCoin::nonce_for_build.mock_safe(move |_, _, addr, _| {
         assert_eq!(addr, selected_addr);
         MockResult::Return(Box::new(futures01::future::ok(0.into())))
     });
@@ -4480,7 +4480,7 @@ mod scripted_node_ports {
     /// The original sent five transactions at once to a public dev node and only checked that every
     /// send succeeded and the nonce lookup was logged, which cannot detect a nonce collision on its
     /// own. The scripted node here behaves like a real one in the one respect that matters: its
-    /// next nonce moves only when a transaction is actually broadcast. Without `NONCE_LOCK` the five
+    /// next nonce moves only when a transaction is actually broadcast. Without the nonce lock the five
     /// concurrent sends would all read nonce 0; the assertion is that the nodes saw 0..5 exactly once.
     #[test]
     fn test_nonce_lock() {
