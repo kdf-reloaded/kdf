@@ -3230,8 +3230,9 @@ is decided together with this item.
 - *Clean-side addition of 2026-12-13 (PR #625; forbidden corpus not
   consulted):* the status note of 2026-12-13 after R35.1.12 (the read of a
   kept transaction, and the second broadcast for every transaction that
-  has that read). It records the maintainer's decisions of 2026-12-12 and rests on this
-  repository's code. The reference's behavior on these points was not
+  has that read). It records the maintainer's decisions of 2026-12-12 and
+  rests on this repository's code. The reference's behavior on these points
+  was not
   checked and nothing is bound against it. It takes no forbidden-class
   input, so chapter 01 R38 is not engaged and no gate pass is required. No
   cleared sentence was edited.
