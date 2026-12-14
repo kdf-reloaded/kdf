@@ -93,13 +93,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   and its nonce is unused, the same signed bytes go to every node again for 120 seconds; nothing new is signed. A
   send that every node refused is not sent again. The wait ends after 600 seconds at most, or at the step's own
   deadline, and the step then fails as before, with the same events. This applies to ETH and ERC20 tokens; TRON
-  coins and the other coin families are not covered. CRD ch.51 §51.6M (R140 to R144); ch.35, status note of
-  2026-12-13 after R35.1.12.
+  coins and the other coin families are not covered. Detail: PR #625; CRD ch.51 §51.6M (R140 to R144); ch.35,
+  status note of 2026-12-13 after R35.1.12.
 - **A taker whose claim of the maker payment could not be sent tries again in the same run.** A failed send of the
   taker's claim in a running swap used to end the swap, and the claim then needed a restart or
   `recover_funds_of_swap`. The taker now looks at the chain for a spend or a refund of the maker payment and sends
   the claim again, with at most three sends inside the deadline of the claim stage, as it already did after a
-  restart. This applies to every coin family. CRD ch.51 §51.6M (R145).
+  restart. This applies to every coin family. Detail: PR #625; CRD ch.51 §51.6M (R145).
 
 #### Start-up and configuration
 
@@ -276,7 +276,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   transaction after a send, the recovery record for the other coin families and one rule for the EVM nonce reads,
   built in parts; part 1 built, in PR #616.
 - [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 2 built: the fee, the claims
-  and the refunds of a legacy swap after a failed send.
+  and the refunds of a legacy swap after a failed send, in PR #625.
 
 ## [0.5.3-beta.1] — 2026-12-12
 

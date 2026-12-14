@@ -1036,7 +1036,8 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   looks at the chain and sends the claim again, with at most three sends, as it already did after a restart. In
   GLEEC KDF a failed send of that claim in a run ends the swap (CRD ch.51 §51.6L, divergence note, item 5); its
   behavior after the other failed sends was not checked. No message between the peers and no event type changes,
-  so no switch exists. CRD ch.51 §51.6M (R140 to R146); ch.35, status note of 2026-12-13 after R35.1.12.
+  so no switch exists. Detail: PR #625; CRD ch.51 §51.6M (R140 to R146); ch.35, status note of 2026-12-13 after
+  R35.1.12.
 
 - **An EVM node that refuses `eth_getLogs` for a single block is skipped for log reads, and the log window shrinks
   only to a size a node answered.** KDF Reloaded makes the window of its event searches (`logs_block_range`)

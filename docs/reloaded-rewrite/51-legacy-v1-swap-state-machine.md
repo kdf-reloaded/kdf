@@ -6987,8 +6987,9 @@ reference rows alike.
   their coins). Reloaded-original; it edits no sentence of the chapter and
   takes no reference input. No forbidden-class input; it needs no Dirty Gate
   pass.
-- *Clean-side addition of 2026-12-13:* §51.6M (R140 to R146: the follow-up
-  of a fee, claim or refund send that ended with an error, and the taker's
+- *Clean-side addition of 2026-12-13 (PR #625):* §51.6M (R140 to R146: the
+  follow-up of a fee, claim or refund send that ended with an error, and the
+  taker's
   claim sent again in a run), the test rows T63 to T66, and the status
   notes of 2026-12-13 after R18, R27, R31, R137 and T60 that point at
   them. Reloaded-original; they record the maintainer's decisions of
