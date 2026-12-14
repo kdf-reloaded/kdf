@@ -623,7 +623,8 @@ fn legacy_shaped_body_with_an_mmrpc_key_answers_invalid_request_for_both_methods
 
 /// CRD ch.51 R105, T46: the method on both surfaces, under the one name it has. A saved legacy swap gives the result
 /// with every member; a uuid without a saved swap is the typed refusal `NoSwapWithUuid` (HTTP 400) on the versioned
-/// surface and, on the legacy surface, the text that `recover_funds_of_swap` answers for it.
+/// surface and, on the legacy surface, the text that `recover_funds_of_swap` answers for it. T68 item 7: the request
+/// member `include_claim_bytes` is read on both surfaces.
 #[test]
 fn my_swap_recovery_status_answers_on_both_surfaces() {
     use crate::mm2::lp_swap::{SavedSwapIo, SWAP_RECOVERY_STATUS_METHOD};
@@ -645,8 +646,10 @@ fn my_swap_recovery_status_answers_on_both_surfaces() {
         .map(String::as_str)
         .collect();
     members.sort();
+    // `failed_sends` is always present (CRD ch.51, status note of 2026-12-14 after R105).
     assert_eq!(members, vec![
         "attempts",
+        "failed_sends",
         "finished",
         "recorded_by_swap",
         "recoverable",
@@ -658,6 +661,7 @@ fn my_swap_recovery_status_answers_on_both_surfaces() {
     ]);
     assert_eq!(result["uuid"], json!(uuid));
     assert_eq!(result["attempts"], json!([]));
+    assert_eq!(result["failed_sends"], json!([]));
 
     let unknown = Uuid::new_v4();
     let answer = versioned(ctx, SWAP_RECOVERY_STATUS_METHOD, Some(json!({ "uuid": unknown })), 4);
@@ -677,4 +681,97 @@ fn my_swap_recovery_status_answers_on_both_surfaces() {
         "swap_rpc",
     );
     assert_eq!(recover_text, text);
+
+    // CRD ch.51 T68 item 7 (status note of 2026-12-14 after R105, item 10): the member `include_claim_bytes` is read
+    // on both surfaces. The record holds a failed claim and a failed refund, in this order.
+    let failed = Uuid::new_v4();
+    block_on(
+        record(
+            failed,
+            Role::Maker,
+            "RIN",
+            "KMD",
+            Outcome::ClaimAndRefundSendFailure,
+            false,
+        )
+        .save_to_db(ctx),
+    )
+    .unwrap();
+    // Item 11 of the same note: the recovery record of the swap holds one claim entry, written here as the file of
+    // the record.
+    let attempt_bytes = "c2".repeat(40);
+    let record_file = ctx
+        .dbdir()
+        .join("SWAPS")
+        .join("RECOVERY")
+        .join(format!("{failed}.json"));
+    let record_text = json!({
+        "uuid": failed,
+        "attempts": [{
+            "started_at": 10,
+            "ended_at": 11,
+            "broadcast": "unknown",
+            "action": "SpentOtherPayment",
+            "coin": "KMD",
+            "tx_hash": "c1".repeat(32),
+            "tx_hex": attempt_bytes.as_str(),
+            "error": "the send failed",
+            "repeats": 1,
+        }],
+    })
+    .to_string();
+    std::fs::create_dir_all(record_file.parent().expect("the record file has a directory")).unwrap();
+    std::fs::write(&record_file, &record_text).unwrap();
+
+    let claim_bytes = "f2".repeat(40);
+    let refund_bytes = "f3".repeat(40);
+    let cases = [
+        (None, "", ""),
+        (Some(false), "", ""),
+        (Some(true), claim_bytes.as_str(), attempt_bytes.as_str()),
+    ];
+    for (member, expected_claim_bytes, expected_attempt_bytes) in cases {
+        let mut params = json!({ "uuid": failed });
+        if let Some(member) = member {
+            params["include_claim_bytes"] = json!(member);
+        }
+        let versioned_status =
+            versioned_result(versioned(ctx, SWAP_RECOVERY_STATUS_METHOD, Some(params.clone()), 5), 5);
+        let legacy_body = legacy_success(ctx, SWAP_RECOVERY_STATUS_METHOD, json!({ "params": params }));
+        let legacy_body: Json = json::from_str(&legacy_body).unwrap_or_else(|_| panic!("the answer is JSON"));
+        for status in [&versioned_status, &legacy_body["result"]] {
+            let attempts = &status["attempts"];
+            assert!(
+                attempts.as_array().map(Vec::len) == Some(1)
+                    && attempts[0]["action"] == "SpentOtherPayment"
+                    && attempts[0]["tx_hash"] == "c1".repeat(32),
+                "the claim entry of the record keeps its action and its id"
+            );
+            assert!(
+                attempts[0]["tx_hex"] == expected_attempt_bytes,
+                "the bytes of the claim entry follow the member of the request"
+            );
+            let sends = &status["failed_sends"];
+            assert!(
+                sends.as_array().map(Vec::len) == Some(2),
+                "the list has the claim item and the refund item"
+            );
+            assert!(
+                sends[0]["event"] == "TakerPaymentSpendFailed" && sends[0]["tx_hash"] == "e2".repeat(32),
+                "the claim item keeps its event and its id"
+            );
+            assert!(
+                sends[0]["tx_hex"] == expected_claim_bytes,
+                "the bytes of the claim item follow the member of the request"
+            );
+            assert!(
+                sends[1]["event"] == "MakerPaymentRefundFailed" && sends[1]["tx_hex"] == refund_bytes,
+                "the refund item has its bytes in every case"
+            );
+        }
+    }
+    assert!(
+        std::fs::read_to_string(&record_file).unwrap_or_default() == record_text,
+        "the file of the recovery record is not the one written before the calls"
+    );
 }
