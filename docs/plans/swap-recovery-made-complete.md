@@ -53,7 +53,7 @@ The parts are built in this order, each as its own PR into `dev` with its CRD te
     the agreement of the nodes; a node whose answer stands alone is logged and left out of that read. The lock
     of a send is held per chain and address. The wait for the pending nonce after an accepted send gets a
     bound and a pause after a failed read (CRD ch.35 D35.9). Built after part 5. CRD ch.35, status note of
-    2026-12-14 after T35.41. *Built.*
+    2026-12-14 after T35.41. *Built in PR #633.*
 
 ### EVM: the search for a claim or a refund
 

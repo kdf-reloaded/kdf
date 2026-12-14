@@ -210,8 +210,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
   Known limit: the node remembers its last accepted transaction in memory only. After a restart, or when another
   program sends from the same address, a pending transaction that one chain node alone knows is not counted when
-  chain nodes of two hosts report the lower value. Nothing needs to be done. Detail: CRD ch.35, status note of
-  2026-12-14 after T35.41.
+  chain nodes of two hosts report the lower value. Nothing needs to be done. Detail: PR #633; CRD ch.35, status
+  note of 2026-12-14 after T35.41.
 
 ### Fixed
 
@@ -429,7 +429,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 5 built: EVM coins and ERC20
   tokens in the recovery record, in PR #630.
 - [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 10 built: one rule for every
-  EVM nonce read.
+  EVM nonce read, in PR #633.
 
 ## [0.5.3-beta.1] — 2026-12-12
 

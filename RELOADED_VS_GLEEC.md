@@ -1071,8 +1071,8 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   an answer that does not yet show the last accepted transaction (CRD ch.35 R35.1.12A). The lock that orders the
   signing is held per chain and address. The wait after an accepted send ends 30 seconds after the acceptance at
   the latest, with a WARN line, and the transaction is reported as sent. These are Reloaded additions; nothing
-  else of GLEEC KDF was checked for them. A peer sees none of it, so no switch exists. CRD ch.35, status note of
-  2026-12-14 after T35.41.
+  else of GLEEC KDF was checked for them. A peer sees none of it, so no switch exists. Detail: PR #633; CRD ch.35,
+  status note of 2026-12-14 after T35.41.
 
 - **An EVM node that refuses `eth_getLogs` for a single block is skipped for log reads, and the log window shrinks
   only to a size a node answered.** KDF Reloaded makes the window of its event searches (`logs_block_range`)
