@@ -61,6 +61,10 @@ lookups of R8c item 7 onto the shared resolver, and they become asynchronous wit
   - On 2026-12-13 the maintainer changed the default to the system resolver (PR #617; CRD ch.45,
     status note of that day after R45.6B.2). `"google"` stays as an explicit choice. The cache and
     the last known answer apply only with `"google"` or fixed servers.
+  - On 2026-12-14 the maintainer added pacing for the lookups of the system resolver (PR #NNN; CRD
+    ch.45, status note of that day after R45.6B.2): at most 32 at a time, one lookup per name
+    asked at the same moment, one retry after a temporary failure. A cache and last known answers
+    in the system mode stay out.
   - The library is the maintained successor of the old one. The old one leaves the build in
     batch 1.
   - On 2026-11-03 the maintainer chose that successor's message crate (0.26), with our own
