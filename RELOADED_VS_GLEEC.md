@@ -1065,7 +1065,7 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   window of the coin (`logs_block_range`) and the windows of the coin's other nodes stay as they are. The window
   of the coin is narrowed by the read through the node failover only. This is a Reloaded addition to a Reloaded
   read; GLEEC KDF's behavior on this point was not checked. No request changes its form and no peer sees it, so no
-  switch exists. CRD ch.17, status note of 2026-12-14 after R17.8.2.
+  switch exists. Detail: PR #631; CRD ch.17, status note of 2026-12-14 after R17.8.2.
 
 ### Removed / disabled in KDF Reloaded
 

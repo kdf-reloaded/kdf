@@ -140,7 +140,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   reads that ask each node on its own (the swap reads of a legacy swap and `recover_funds_of_swap`), the smaller
   range is now kept for that node only; the other nodes go on with the coin's `logs_block_range`. The first
   reduction of a node is logged at WARN with the node and its new range. The read through the node failover is
-  unchanged. This applies to ETH and ERC20 tokens. CRD ch.17, status note of 2026-12-14 after R17.8.2.
+  unchanged. This applies to ETH and ERC20 tokens. Detail: PR #631; CRD ch.17, status note of 2026-12-14 after
+  R17.8.2.
 
 ### Fixed
 
@@ -341,7 +342,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 2 built: the fee, the claims
   and the refunds of a legacy swap after a failed send, in PR #625.
 - [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 12 added and built: a log
-  window per EVM node.
+  window per EVM node, in PR #631.
 
 ## [0.5.3-beta.1] — 2026-12-12
 

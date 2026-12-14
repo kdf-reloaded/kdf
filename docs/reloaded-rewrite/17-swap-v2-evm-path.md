@@ -1367,8 +1367,8 @@ The chapter relies on one baseline-state claim:
   corpus, from this repository's own code. The reference's behavior on this
   point was not checked. It takes no forbidden-class input, so chapter 01 R38
   is not engaged and no gate pass is required. No cleared sentence was edited.
-- *Clean-side addition (2026-12-14) -- the status note of 2026-12-14 after
-  R17.8.2 and T17.8.19.* Reloaded-original. It records the maintainer's
+- *Clean-side addition (2026-12-14, PR #631) -- the status note of
+  2026-12-14 after R17.8.2 and T17.8.19.* Reloaded-original. It records the maintainer's
   decision of 2026-12-14 on the window of a node that is asked on its own.
   Written by a session that never read the forbidden corpus, from this
   repository's own code. The reference's behavior on this point was not
