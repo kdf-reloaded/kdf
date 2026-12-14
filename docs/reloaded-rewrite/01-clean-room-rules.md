@@ -110,12 +110,12 @@ covers traffic shapes, message frequencies, response codes, error
 arms, and any other fact that any external observer could collect
 without privileged access.
 
-**Status note (2026-12-14) to R6: black-box runs of published release
-binaries.** Running a publicly released binary of another
-implementation on the project's own machines, against public networks
-or a private test network, and recording what it does from the
-outside, is behavioural observation under R6 and inter-operability
-evidence under R4. Bounds:
+**Status note (2026-12-14) to R6: black-box runs of published
+binaries.** Running a publicly released or publicly downloadable
+binary of another implementation (a release or a development build) on
+the project's own machines, against public networks or a private test
+network, and recording what it does from the outside, is behavioural
+observation under R6 and inter-operability evidence under R4. Bounds:
 
 1. Only externally observable facts are recorded: whether an RPC call
    succeeds or answers an error, which orders and swaps complete
@@ -129,6 +129,9 @@ evidence under R4. Bounds:
    other implementation and quotes no error text.
 4. Such notes show how two implementations work together; they do not
    describe the other implementation's internals.
+
+This note applies to observations recorded from 2026-12-14; passages
+recorded earlier stay as they were recorded.
 
 **R7.** *Independent work.* Designs and code produced without
 reference to forbidden inputs (R8–R10) are permitted.
