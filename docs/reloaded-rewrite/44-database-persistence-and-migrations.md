@@ -1143,8 +1143,8 @@ T44.9B.5 *Unwritable file.* With a read-only `.migration` file holding the
   under R44.9B.9. It is Reloaded-original, rests only on this repository's own
   start-up code and the cleared text of §44.9B, and changes no sentence of the
   chapter.
-- *Clean-side addition of 2026-12-14:* the status note of 2026-12-14 after
-  R44.8A.2 (the optional member `failed_tx` of the swap error payload of six
-  event types). It is Reloaded-original, rests only on this repository's own
+- *Clean-side addition of 2026-12-14 (PR #627):* the status note of 2026-12-14
+  after R44.8A.2 (the optional member `failed_tx` of the swap error payload of
+  six event types). It is Reloaded-original, rests only on this repository's own
   code, takes no forbidden-class input, and changes no sentence of the
   chapter.

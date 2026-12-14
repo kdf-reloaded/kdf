@@ -7206,8 +7206,8 @@ reference rows alike.
   bound against it. They take no reference input besides the cleared text
   of §51.6L (item 5 of its divergence note, which R145 names) and no
   forbidden-class input, and change no sentence of the chapter.
-- *Clean-side addition of 2026-12-14:* the status notes of 2026-12-14 after
-  R50A, after R105 and in §51.6I (the transaction of a failed send in six
+- *Clean-side addition of 2026-12-14 (PR #627):* the status notes of 2026-12-14
+  after R50A, after R105 and in §51.6I (the transaction of a failed send in six
   failure events of a legacy swap, what the copies of a record carry of it,
   and the member `failed_sends` of the recovery status), and the test row
   T68. Reloaded-original; they record the maintainer's decisions of
