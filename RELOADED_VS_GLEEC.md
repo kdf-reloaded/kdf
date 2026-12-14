@@ -1043,8 +1043,8 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   payment's receipt. The error of `recover_funds_of_swap` at its time limit then says how far each node got.
   These are Reloaded additions to a Reloaded read. GLEEC KDF's search walks the event logs upward from the swap's
   start block (CRD ch.51 R87); whether it keeps anything between two searches was not checked. No request changes
-  its form and no peer sees it, so no switch exists. CRD ch.17, status note of 2026-12-13 after R17.8.3a; ch.39,
-  status note of 2026-12-13 after R39.5.5.
+  its form and no peer sees it, so no switch exists. Detail: PR #624; CRD ch.17, status note of 2026-12-13 after
+  R17.8.3a; ch.39, status note of 2026-12-13 after R39.5.5.
 
 ### Removed / disabled in KDF Reloaded
 

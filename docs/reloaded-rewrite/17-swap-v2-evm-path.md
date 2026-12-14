@@ -1302,9 +1302,10 @@ The chapter relies on one baseline-state claim:
   to `eth_getLogs` requests of several sizes. The reference's behavior on this
   point was not checked. It takes no forbidden-class input, so chapter 01 R38
   is not engaged and no gate pass is required. No cleared sentence was edited.
-- *Clean-side addition (2026-12-13) -- the status note of 2026-12-13 after
-  R17.8.3a and T17.8.14–T17.8.18.* Reloaded-original. It records the
-  maintainer's decision of 2026-12-13 on the log search of a node that is
+- *Clean-side addition (2026-12-13, PR #624) -- the status note of
+  2026-12-13 after R17.8.3a and T17.8.14–T17.8.18.* Reloaded-original. It
+  records the maintainer's decision of 2026-12-13 on the log search of a
+  node that is
   asked on its own. Written by a session that never read the forbidden
   corpus, from this repository's own code. The reference's behavior on this
   point was not checked. It takes no forbidden-class input, so chapter 01 R38

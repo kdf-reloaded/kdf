@@ -54,7 +54,7 @@ The parts are built in this order, each as its own PR into `dev` with its CRD te
     each node's search takes its windows in turn from the tip and from the payment, keeps the blocks it has
     scanned for the session, and goes on without the payment's receipt. The error of the recovery's time limit
     says how far each node got. CRD ch.17, status note of 2026-12-13 after R17.8.3a; ch.39, status note of
-    2026-12-13 after R39.5.5. Added by the maintainer's order of 2026-12-13.
+    2026-12-13 after R39.5.5. Added by the maintainer's order of 2026-12-13. *Built in PR #624.*
 
 ## Non-goals
 

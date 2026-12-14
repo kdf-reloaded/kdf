@@ -9897,8 +9897,8 @@ entries in its list cannot be told apart. Passing the position to the fallback c
   busy handler, and on the published `rusqlite` and `zcash_client_sqlite` crates;
   no forbidden-class input, so it needs no Dirty Gate pass. No cleared sentence
   is edited.
-- *Reloaded-original addition (2026-12-13) -- the status note of that date
-  after R39.5.5.* What the error of the recovery's bound adds for the spend
-  search of an EVM coin. It rests on this repository's code; no
+- *Reloaded-original addition (2026-12-13, PR #624) -- the status note of
+  that date after R39.5.5.* What the error of the recovery's bound adds for
+  the spend search of an EVM coin. It rests on this repository's code; no
   forbidden-class input, so it needs no Dirty Gate pass. No cleared sentence
   is edited.

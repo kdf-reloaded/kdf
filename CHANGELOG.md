@@ -158,8 +158,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `recover_funds_of_swap` still ends at its 10-minute limit in this search, its error says how far each node got
   and that the coin's nodes have to serve event logs back to the payment. This applies to ETH and ERC20 tokens.
   An error of `recover_funds_of_swap` that ended on an undetermined read named the fix twice, once in the coin's
-  words and once in the swap's; it now names it once, on every coin family. CRD ch.17, status note of 2026-12-13
-  after R17.8.3a; ch.39, status note of 2026-12-13 after R39.5.5.
+  words and once in the swap's; it now names it once, on every coin family. Detail: PR #624; CRD ch.17, status
+  note of 2026-12-13 after R17.8.3a; ch.39, status note of 2026-12-13 after R39.5.5.
 
 ### Fixed
 
@@ -278,7 +278,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   transaction after a send, the recovery record for the other coin families and one rule for the EVM nonce reads,
   built in parts; part 1 built, in PR #616.
 - [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 11 added and built: the log
-  search of an EVM node asked on its own.
+  search of an EVM node asked on its own, in PR #624.
 
 ## [0.5.3-beta.1] — 2026-12-12
 
