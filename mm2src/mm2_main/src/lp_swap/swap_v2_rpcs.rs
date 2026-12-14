@@ -26,6 +26,7 @@
 //! - A legacy record (`MakerV1`, `TakerV1`) is answered redacted, on every handler (CRD ch.51 §51.6I (status note
 //!   of 2026-12-07)).
 
+use super::display_amounts::{display_decimals, display_truncated};
 use super::maker_swap::MakerSavedSwap;
 use super::maker_swap_v2::MakerSwapEvent;
 use super::my_swaps_storage::{MySwapsError, MySwapsOps, MySwapsStorage};
@@ -172,6 +173,21 @@ impl<T> MySwapForRpc<T> {
     pub(super) fn my_coin(&self) -> &str { &self.my_coin }
 
     pub(super) fn other_coin(&self) -> &str { &self.other_coin }
+
+    /// The `decimal` members of the four volumes at the decimals of their coins, for the answer only: the maker
+    /// volume in the maker coin, the taker volume, the premium and the dex fee in the taker coin. The `rational`
+    /// and `fraction` members stay as they are. `maker_decimals` and `taker_decimals` are those of the maker coin
+    /// and the taker coin of the swap (the row names its own coin first, so the taker row flips them).
+    fn round_for_display(&mut self, maker_decimals: u8, taker_decimals: u8) {
+        for (volume, decimals) in [
+            (&mut self.maker_volume, maker_decimals),
+            (&mut self.taker_volume, taker_decimals),
+            (&mut self.premium, taker_decimals),
+            (&mut self.dex_fee, taker_decimals),
+        ] {
+            volume.decimal = display_truncated(&volume.decimal, decimals);
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -407,18 +423,30 @@ async fn fetch_swap_data(ctx: &MmArc, uuid: Uuid, swap_type: u8) -> MmResult<Opt
             let saved = SavedSwap::load_my_swap_secrets_hidden(ctx, uuid)
                 .await
                 .mm_err(Into::into)?;
-            Ok(saved.map(|swap| match swap {
+            // Every caller of this function is an RPC answer (`my_swap_status`, `my_recent_swaps`, `active_swaps`
+            // of the versioned form): the amounts are shown at the coins' decimals.
+            let Some(mut swap) = saved else { return Ok(None) };
+            swap.round_for_display(ctx).await;
+            Ok(Some(match swap {
                 SavedSwap::Maker(m) => SwapRpcData::MakerV1(m),
                 SavedSwap::Taker(t) => SwapRpcData::TakerV1(t),
             }))
         },
         MAKER_SWAP_V2_TYPE => {
             let row = get_maker_swap_data_for_rpc(ctx, &uuid).await.mm_err(Into::into)?;
-            Ok(row.map(SwapRpcData::MakerV2))
+            let Some(mut row) = row else { return Ok(None) };
+            let maker_decimals = display_decimals(ctx, row.my_coin()).await;
+            let taker_decimals = display_decimals(ctx, row.other_coin()).await;
+            row.round_for_display(maker_decimals, taker_decimals);
+            Ok(Some(SwapRpcData::MakerV2(row)))
         },
         TAKER_SWAP_V2_TYPE => {
             let row = get_taker_swap_data_for_rpc(ctx, &uuid).await.mm_err(Into::into)?;
-            Ok(row.map(SwapRpcData::TakerV2))
+            let Some(mut row) = row else { return Ok(None) };
+            let maker_decimals = display_decimals(ctx, row.other_coin()).await;
+            let taker_decimals = display_decimals(ctx, row.my_coin()).await;
+            row.round_for_display(maker_decimals, taker_decimals);
+            Ok(Some(SwapRpcData::TakerV2(row)))
         },
         unknown => MmError::err(FetchSwapErr::UnsupportedSwapType(unknown)),
     }

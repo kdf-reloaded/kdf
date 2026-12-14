@@ -1,16 +1,19 @@
 use super::check_balance::{check_my_coin_balance_for_swap, CheckBalanceError, CheckBalanceResult,
                            TakerFeeAdditionalInfo};
+use super::display_amounts::DisplayDecimals;
 use super::evidence_wait::{clock_secs, non_final_retry_text, refund_cap_text, refund_gate_cap_text,
                            retry_while_undetermined, undetermined_refund_deadline, with_fix_hint, Read, WaitLog,
                            FIX_HINT};
+use super::kept_send_follow::{followed_send, wait_if_followed, with_wait_end, FollowedStep, KeptSendEnd,
+                              KeptSendPacing, KEPT_SEND_PACING};
 use super::legacy_claim_wait::{claim_stage_deadline, classify_claim_look, send_legacy_claim,
                                taker_claim_not_confirmed_text, wait_for_own_claim, ClaimLook, ClaimWait,
                                ClaimWaitPacing, OwnClaim, CLAIM_WAIT_PACING, MAX_CLAIM_ATTEMPTS};
 use super::pubkey_banning::ban_pubkey_on_failed_swap;
 use super::recovery_record::record_run_send_failure;
 use super::resumed_payment::{ask_after_failed_send, ask_already_sent_resumed, failed_send_undetermined_at_cap_text,
-                             not_sent_after_bound_text, undetermined_at_cap_text, FailedSendWait, PaymentQuestion,
-                             ResumedPaymentAnswer, ResumedPaymentPacing, RESUMED_PAYMENT_PACING};
+                             not_sent_after_bound_text, undetermined_at_cap_text, FailedSendStep, FailedSendWait,
+                             PaymentQuestion, ResumedPaymentAnswer, ResumedPaymentPacing, RESUMED_PAYMENT_PACING};
 use super::stale_tip_watch::{sleep_observing_tip, StaleTipWatch};
 use super::swap_lock::{hand_over_if_lost, run_while_lock_held, LockOutcome, SwapLock, SwapLockOps};
 use super::trade_preimage::{TradePreimageRequest, TradePreimageRpcError, TradePreimageRpcResult};
@@ -86,6 +89,21 @@ enum RefundChainLook {
     Undetermined(String),
 }
 
+/// The pause before the search for the maker's spend of the taker payment starts again, when it ended with an error
+/// before the taker payment locktime while the wait for the payment's own confirmations still runs (CRD ch.51 R30's
+/// poll interval).
+const SPEND_SEARCH_RESTART_SECS: f64 = 10.;
+
+/// The level of the line that says the search for the spend of the taker payment starts again: `info` the first
+/// time in a run of the stage, `debug` at every later restart of the same run. `restarted` is the run's own flag.
+fn spend_search_restart_log_level(restarted: &mut bool) -> Level {
+    if std::mem::replace(restarted, true) {
+        Level::Debug
+    } else {
+        Level::Info
+    }
+}
+
 const REFUND_PACING: RefundPacing = RefundPacing {
     non_final_retry_secs: NON_FINAL_REFUND_RETRY_SECS,
     max_wait_step_secs: 300.,
@@ -155,6 +173,7 @@ async fn save_my_taker_swap_event(ctx: &MmArc, swap: &TakerSwap, event: TakerSav
             events: vec![],
             success_events: TAKER_SUCCESS_EVENTS.iter().map(|event| event.to_string()).collect(),
             error_events: TAKER_ERROR_EVENTS.iter().map(|event| event.to_string()).collect(),
+            signed_taker_fee: None,
         }),
         Err(e) => return ERR!("{}", e),
     };
@@ -171,6 +190,66 @@ async fn save_my_taker_swap_event(ctx: &MmArc, swap: &TakerSwap, event: TakerSav
             swap.uuid()
         )
     }
+}
+
+/// Saves `bytes`, the signed taker fee of the swap `uuid`, in the swap's own record before they are broadcast
+/// (CRD ch.51 R27): the record is read and written back whole, with the durable replace of an event (the table write
+/// in the browser build). The swap must have a taker record. The error text never carries the bytes.
+///
+/// The save refuses when the record already holds a different signed fee, unless that fee is one of
+/// `saved_by_this_step`, the bytes the same fee step handed to its save before (the repeat at a raised fee rate
+/// replacing its own first attempt): within one swap a fee that another step saved is never replaced. The same bytes
+/// saved again are a success with nothing written. A refusal leaves the record as it was.
+async fn save_signed_taker_fee(
+    ctx: &MmArc,
+    uuid: Uuid,
+    bytes: Vec<u8>,
+    saved_by_this_step: &[Vec<u8>],
+) -> Result<(), String> {
+    let mut saved = match SavedSwap::load_my_swap_from_db(ctx, uuid).await {
+        Ok(Some(SavedSwap::Taker(saved))) => saved,
+        Ok(Some(SavedSwap::Maker(_))) => return ERR!("the saved record of the swap {} is a maker record", uuid),
+        Ok(None) => return ERR!("the swap {} has no saved record", uuid),
+        Err(e) => return ERR!("{}", e),
+    };
+    match saved.signed_taker_fee.as_ref().map(|held| held.0.as_slice()) {
+        None => {},
+        Some(held) if held == bytes.as_slice() => return Ok(()),
+        Some(held) if saved_by_this_step.iter().any(|mine| mine.as_slice() == held) => {},
+        Some(_) => {
+            return ERR!(
+                "the record of the swap {} already holds a signed fee that this fee step did not save; no other fee \
+                 is saved",
+                uuid
+            )
+        },
+    }
+    saved.signed_taker_fee = Some(bytes.into());
+    try_s!(SavedSwap::Taker(saved).save_to_db(ctx).await);
+    Ok(())
+}
+
+/// The signed taker fee that the record of the swap `uuid` holds (CRD ch.51 R27): `None` when the record holds none
+/// or the swap has no record.
+async fn load_signed_taker_fee(ctx: &MmArc, uuid: Uuid) -> Result<Option<Vec<u8>>, String> {
+    match SavedSwap::load_my_swap_from_db(ctx, uuid).await {
+        Ok(Some(SavedSwap::Taker(saved))) => Ok(saved.signed_taker_fee.map(|bytes| bytes.0)),
+        Ok(Some(SavedSwap::Maker(_))) => ERR!("the saved record of the swap {} is a maker record", uuid),
+        Ok(None) => Ok(None),
+        Err(e) => ERR!("{}", e),
+    }
+}
+
+/// `text` with every occurrence of the hex of `bytes`, a signed fee transaction, replaced by a placeholder: the error
+/// text of a fee step is kept in the record and shown in RPC answers, and a node's error answer may quote the
+/// transaction it was sent (CRD ch.51 R27).
+fn without_signed_fee(text: String, bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return text;
+    }
+    let hex_text = hex::encode(bytes);
+    text.replace(&hex_text, "<signed fee transaction>")
+        .replace(&hex_text.to_uppercase(), "<signed fee transaction>")
 }
 
 #[derive(Debug, Deserialize, PartialEq, Serialize)]
@@ -233,6 +312,12 @@ pub struct TakerSavedSwap {
     pub mm_version: Option<String>,
     pub success_events: Vec<String>,
     pub error_events: Vec<String>,
+    /// The signed taker fee transaction, saved by the fee step before it is broadcast (CRD ch.51 R27). A fee step
+    /// that runs again broadcasts these bytes and signs nothing. Absent in a record whose fee step has not signed
+    /// a fee, in a record written by an older build, and in every copy that an RPC answer or the swap-status report
+    /// carries ([`SavedSwap::hide_secrets`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_taker_fee: Option<BytesJson>,
 }
 
 impl TakerSavedSwap {
@@ -471,11 +556,22 @@ pub async fn run_taker_swap(swap: RunTakerSwapInput, ctx: MmArc) {
                     status.status(&[&"swap", &("uuid", uuid.as_str())], &event.status_str());
                     // Notify the swap-status streamer of the new V1 taker event
                     // (mirrors the V2 emission in taker_swap_v2.rs).
+                    // The stream's own copy shows the amounts of the start event at the coins' decimals; the
+                    // event that the swap saved above and applies below is not changed.
+                    let stream_event = match event.display_tickers() {
+                        tickers if tickers.is_empty() => event.clone(),
+                        tickers => {
+                            let mut shown = event.clone();
+                            let decimals = DisplayDecimals::resolve(&ctx, tickers.iter().map(String::as_str)).await;
+                            shown.round_for_display(&decimals);
+                            shown
+                        },
+                    };
                     ctx.event_stream_manager
                         .send_fn(&mm2_event_stream::StreamerId::SwapStatus, || {
                             super::swap_events::SwapStatusEvent::TakerV1 {
                                 uuid: running_swap.uuid,
-                                event: event.clone(),
+                                event: stream_event.clone(),
                             }
                         })
                         .ok();
@@ -564,6 +660,40 @@ pub struct TakerSwapData {
 }
 
 impl TakerSwapData {
+    /// The tickers whose decimals [`TakerSwapData::round_for_display`] needs.
+    pub(crate) fn display_tickers(&self) -> Vec<String> {
+        let mut tickers = vec![self.maker_coin.clone(), self.taker_coin.clone()];
+        for fee in [
+            &self.fee_to_send_taker_fee,
+            &self.taker_payment_trade_fee,
+            &self.maker_payment_spend_trade_fee,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            tickers.push(fee.coin().to_owned());
+        }
+        tickers
+    }
+
+    /// The amounts and the fee descriptors at the decimals of their coins, for a shown copy only: the maker amount
+    /// in the maker coin, the taker amount in the taker coin, each fee in its own coin. The copy that is saved,
+    /// published to the peers or stored in the statistics is never passed here.
+    pub(crate) fn round_for_display(&mut self, decimals: &DisplayDecimals) {
+        self.maker_amount = decimals.truncated(&self.maker_coin, &self.maker_amount);
+        self.taker_amount = decimals.truncated(&self.taker_coin, &self.taker_amount);
+        for fee in [
+            &mut self.fee_to_send_taker_fee,
+            &mut self.taker_payment_trade_fee,
+            &mut self.maker_payment_spend_trade_fee,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            fee.round_for_display(decimals);
+        }
+    }
+
     /// Blanks the redaction set of a taker's start event (CRD ch.51 R50A item 3): the maker's public key is zeroed;
     /// when the swap signed its peer-to-peer traffic with a per-swap key, the node's own persistent public key is
     /// zeroed; the per-swap peer-to-peer key and the two per-swap HTLC private keys are emptied. No other field is
@@ -714,22 +844,39 @@ pub enum TakerSwapEvent {
 }
 
 impl TakerSwapEvent {
+    /// The tickers whose decimals [`TakerSwapEvent::round_for_display`] needs: those of the start event, none for
+    /// any other event.
+    pub(crate) fn display_tickers(&self) -> Vec<String> {
+        match self {
+            TakerSwapEvent::Started(data) => data.display_tickers(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The amounts of the start event at the decimals of their coins. Used on the copy that the swap-status stream
+    /// sends; the event that the swap applies and saves is not passed here.
+    pub(crate) fn round_for_display(&mut self, decimals: &DisplayDecimals) {
+        if let TakerSwapEvent::Started(data) = self {
+            data.round_for_display(decimals);
+        }
+    }
+
     /// The error text of a failure event, or `None` for an event that carries none. The match lists every variant
     /// with no wildcard arm, so a variant added later does not compile until it is handled here.
     pub(crate) fn error_text_mut(&mut self) -> Option<&mut String> {
         match self {
-            TakerSwapEvent::StartFailed(SwapError { error })
-            | TakerSwapEvent::NegotiateFailed(SwapError { error })
-            | TakerSwapEvent::TakerFeeSendFailed(SwapError { error })
-            | TakerSwapEvent::MakerPaymentValidateFailed(SwapError { error })
-            | TakerSwapEvent::MakerPaymentWaitConfirmFailed(SwapError { error })
-            | TakerSwapEvent::TakerPaymentTransactionFailed(SwapError { error })
-            | TakerSwapEvent::TakerPaymentDataSendFailed(SwapError { error })
-            | TakerSwapEvent::TakerPaymentWaitConfirmFailed(SwapError { error })
-            | TakerSwapEvent::TakerPaymentWaitForSpendFailed(SwapError { error })
-            | TakerSwapEvent::MakerPaymentSpendConfirmFailed(SwapError { error })
-            | TakerSwapEvent::MakerPaymentSpendFailed(SwapError { error })
-            | TakerSwapEvent::TakerPaymentRefundFailed(SwapError { error }) => Some(error),
+            TakerSwapEvent::StartFailed(SwapError { error, .. })
+            | TakerSwapEvent::NegotiateFailed(SwapError { error, .. })
+            | TakerSwapEvent::TakerFeeSendFailed(SwapError { error, .. })
+            | TakerSwapEvent::MakerPaymentValidateFailed(SwapError { error, .. })
+            | TakerSwapEvent::MakerPaymentWaitConfirmFailed(SwapError { error, .. })
+            | TakerSwapEvent::TakerPaymentTransactionFailed(SwapError { error, .. })
+            | TakerSwapEvent::TakerPaymentDataSendFailed(SwapError { error, .. })
+            | TakerSwapEvent::TakerPaymentWaitConfirmFailed(SwapError { error, .. })
+            | TakerSwapEvent::TakerPaymentWaitForSpendFailed(SwapError { error, .. })
+            | TakerSwapEvent::MakerPaymentSpendConfirmFailed(SwapError { error, .. })
+            | TakerSwapEvent::MakerPaymentSpendFailed(SwapError { error, .. })
+            | TakerSwapEvent::TakerPaymentRefundFailed(SwapError { error, .. }) => Some(error),
             TakerSwapEvent::Started(_)
             | TakerSwapEvent::Negotiated(_)
             | TakerSwapEvent::TakerFeeSent(_)
@@ -749,6 +896,52 @@ impl TakerSwapEvent {
             | TakerSwapEvent::TakerPaymentRefundFinished
             | TakerSwapEvent::TakerPaymentRefundedByWatcher(_)
             | TakerSwapEvent::Finished => None,
+        }
+    }
+
+    /// The events of a taker that carry a swap error, named in this one place: in a redacted copy the member
+    /// `failed_tx` of each of them keeps the id and holds no bytes (CRD ch.51, the status notes of 2026-12-14 after
+    /// R105 and in §51.6I, item 1; CRD ch.44, the status note of 2026-12-14 after R44.8A.2). The node sets the member
+    /// in the three send-failure events of the role only: the payment, the claim of the maker payment and the refund
+    /// (CRD ch.51, status note of 2026-12-14 after R50A, item 1). A record that was imported can hold the key in
+    /// another failure event, and a redacted copy holds no bytes there either.
+    ///
+    /// Used on the copy of a record that `SavedSwap::hide_secrets` redacts and on the copy that the swap-status
+    /// stream sends; the event that the swap applies and saves is not passed here. The match lists every variant with
+    /// no wildcard arm, so a variant added later does not compile until it is handled here.
+    pub(super) fn hide_failed_tx_bytes(&mut self) {
+        match self {
+            TakerSwapEvent::StartFailed(error)
+            | TakerSwapEvent::NegotiateFailed(error)
+            | TakerSwapEvent::TakerFeeSendFailed(error)
+            | TakerSwapEvent::MakerPaymentValidateFailed(error)
+            | TakerSwapEvent::MakerPaymentWaitConfirmFailed(error)
+            | TakerSwapEvent::TakerPaymentTransactionFailed(error)
+            | TakerSwapEvent::TakerPaymentDataSendFailed(error)
+            | TakerSwapEvent::TakerPaymentWaitConfirmFailed(error)
+            | TakerSwapEvent::TakerPaymentWaitForSpendFailed(error)
+            | TakerSwapEvent::MakerPaymentSpendConfirmFailed(error)
+            | TakerSwapEvent::MakerPaymentSpendFailed(error)
+            | TakerSwapEvent::TakerPaymentRefundFailed(error) => error.hide_failed_tx_bytes(),
+            TakerSwapEvent::Started(_)
+            | TakerSwapEvent::Negotiated(_)
+            | TakerSwapEvent::TakerFeeSent(_)
+            | TakerSwapEvent::TakerPaymentInstructionsReceived(_)
+            | TakerSwapEvent::MakerPaymentReceived(_)
+            | TakerSwapEvent::MakerPaymentWaitConfirmStarted
+            | TakerSwapEvent::MakerPaymentValidatedAndConfirmed
+            | TakerSwapEvent::TakerPaymentSent(_)
+            | TakerSwapEvent::WatcherMessageSent
+            | TakerSwapEvent::TakerPaymentSpent(_)
+            | TakerSwapEvent::MakerPaymentSpent(_)
+            | TakerSwapEvent::MakerPaymentSpendConfirmed
+            | TakerSwapEvent::MakerPaymentSpentByWatcher(_)
+            | TakerSwapEvent::TakerPaymentWaitRefundStarted { .. }
+            | TakerSwapEvent::TakerPaymentRefundStarted
+            | TakerSwapEvent::TakerPaymentRefunded(_)
+            | TakerSwapEvent::TakerPaymentRefundFinished
+            | TakerSwapEvent::TakerPaymentRefundedByWatcher(_)
+            | TakerSwapEvent::Finished => (),
         }
     }
 }
@@ -1538,6 +1731,20 @@ impl TakerSwap {
     }
 
     async fn send_taker_fee(&self) -> Result<(Option<TakerSwapCommand>, Vec<TakerSwapEvent>), String> {
+        self.send_taker_fee_following(KEPT_SEND_PACING).await
+    }
+
+    /// [`TakerSwap::send_taker_fee`] with the waits of the follow-up of a failed send given, so a test can shorten
+    /// them (CRD ch.51 §51.6M R140 to R144).
+    ///
+    /// A fee send that ended with an error which kept the signed transaction is followed on a coin that has the
+    /// read of a kept transaction: the wait of R142 runs not past the fee send deadline of R22. A transaction a
+    /// node holds is recorded as `TakerFeeSent` and the swap goes on (R143); otherwise the step ends with
+    /// `TakerFeeSendFailed` as before (R144).
+    async fn send_taker_fee_following(
+        &self,
+        follow: KeptSendPacing,
+    ) -> Result<(Option<TakerSwapCommand>, Vec<TakerSwapEvent>), String> {
         let timeout = self.r().data.started_at + self.r().data.lock_duration / 3;
         let now = now_ms() / 1000;
         if now > timeout {
@@ -1577,17 +1784,85 @@ impl TakerSwap {
             ]));
         }
 
-        let fee_tx = self
-            .taker_coin
-            .send_taker_fee(&dex_fee, self.net_cfg().dex_fee_addr_raw_pubkey(), self.uuid.as_bytes())
-            .compat()
-            .await;
+        // CRD ch.51 R27: within one swap the taker signs at most one fee transaction. A fee the record already holds is
+        // broadcast again and nothing is signed; otherwise a coin that supports it signs, the swap saves the bytes,
+        // and only then are they broadcast. A coin on the default sends its fee as before.
+        let saved_fee = match load_signed_taker_fee(&self.ctx, self.uuid).await {
+            Ok(saved_fee) => saved_fee,
+            Err(e) => {
+                return Ok((Some(TakerSwapCommand::Finish), vec![
+                    TakerSwapEvent::TakerFeeSendFailed(
+                        ERRL!("the saved record could not be read before the fee step: {}", e).into(),
+                    ),
+                ]));
+            },
+        };
+        let fee_addr = self.net_cfg().dex_fee_addr_raw_pubkey();
+        // Every signed fee handed to the record in this step, so that no error text carries one.
+        let handed_over = Arc::new(PaMutex::new(Vec::<Vec<u8>>::new()));
+        let fee_tx = match saved_fee {
+            Some(bytes) => {
+                handed_over.lock().push(bytes.clone());
+                match self.taker_coin.broadcast_saved_taker_fee(&bytes).await {
+                    Some(sent) => sent,
+                    None => Err(coins::TransactionErr::Plain(format!(
+                        "{} cannot broadcast the saved fee transaction of this swap; no other fee is signed",
+                        self.taker_coin.ticker()
+                    ))),
+                }
+            },
+            None => {
+                let (ctx, uuid, noted) = (self.ctx.clone(), self.uuid, handed_over.clone());
+                let save: coins::saved_fee::SaveSignedFee = Arc::new(move |bytes: Vec<u8>| {
+                    let ctx = ctx.clone();
+                    // The bytes this step handed to its save before these: the only fee the save may replace.
+                    let saved_by_this_step = {
+                        let mut noted = noted.lock();
+                        let before = noted.clone();
+                        noted.push(bytes.clone());
+                        before
+                    };
+                    Box::pin(async move { save_signed_taker_fee(&ctx, uuid, bytes, &saved_by_this_step).await })
+                });
+                match self
+                    .taker_coin
+                    .send_taker_fee_saved_first(&dex_fee, fee_addr, self.uuid.as_bytes(), save)
+                    .await
+                {
+                    Some(sent) => sent,
+                    None => {
+                        self.taker_coin
+                            .send_taker_fee(&dex_fee, fee_addr, self.uuid.as_bytes())
+                            .compat()
+                            .await
+                    },
+                }
+            },
+        };
         let transaction = match fee_tx {
             Ok(t) => t,
             Err(err) => {
-                return Ok((Some(TakerSwapCommand::Finish), vec![
-                    TakerSwapEvent::TakerFeeSendFailed(ERRL!("{}", err.get_plain_text_format()).into()),
-                ]));
+                // CRD ch.51 §51.6M R140, R142: a send that kept its transaction is followed on a coin with the read.
+                let followed = followed_send(&self.taker_coin, &err);
+                let end = wait_if_followed(followed, &self.uuid, "taker", FollowedStep::Fee, Some(timeout), follow);
+                match end.await {
+                    // R143: the fee a node holds counts as sent.
+                    KeptSendEnd::Held(kept) => *kept,
+                    // R144: the step ends as before. The text carries a placeholder in place of every signed fee
+                    // this step handed to the record (R27a item 2), and it says how the wait ended.
+                    KeptSendEnd::NotHeld(wait_end) => {
+                        let text = handed_over
+                            .lock()
+                            .iter()
+                            .fold(err.get_plain_text_format(), |text, bytes| {
+                                without_signed_fee(text, bytes)
+                            });
+                        let text = with_wait_end(ERRL!("{}", text), wait_end);
+                        return Ok((Some(TakerSwapCommand::Finish), vec![
+                            TakerSwapEvent::TakerFeeSendFailed(text.into()),
+                        ]));
+                    },
+                }
             },
         };
 
@@ -1787,10 +2062,11 @@ impl TakerSwap {
             // maker payment is already on chain, and the taker payment decides whether this swap goes on. It ends
             // with the payment found, with "not sent" twice in a row, or at the refund deadline.
             ends_after_asks: None,
+            cap_ends_fast_phase: false,
         };
         let answer = ask_after_failed_send(
             &self.uuid,
-            "taker",
+            FailedSendStep::payment("taker"),
             ticker,
             pacing,
             cap_until,
@@ -1913,8 +2189,13 @@ impl TakerSwap {
                         Err(err) => match self.taker_payment_after_failed_send(&err, pacing).await {
                             Ok(found) => found,
                             Err(text) => {
+                                // CRD ch.51, status note of 2026-12-14 after R50A: the event that ends the wait
+                                // after a failed send holds the transaction that the error of the send kept.
                                 return Ok((Some(TakerSwapCommand::Finish), vec![
-                                    TakerSwapEvent::TakerPaymentTransactionFailed(ERRL!("{}", text).into()),
+                                    TakerSwapEvent::TakerPaymentTransactionFailed(SwapError::of_failed_send(
+                                        ERRL!("{}", text),
+                                        err.get_tx().as_ref(),
+                                    )),
                                 ]));
                             },
                         },
@@ -2069,6 +2350,19 @@ impl TakerSwap {
     }
 
     async fn wait_for_taker_payment_spend(&self) -> Result<(Option<TakerSwapCommand>, Vec<TakerSwapEvent>), String> {
+        self.wait_for_taker_payment_spend_paced(SPEND_SEARCH_RESTART_SECS).await
+    }
+
+    /// `STAGE-AWAIT-TAKER-PAYMENT-SPEND` (CRD ch.51 R30). The wait for the taker payment's own confirmations runs
+    /// beside R30's search for the maker's spend of that payment (0.6.0 parity item A-1c, option 2). A spend found
+    /// ends the wait at once. The end of the wait, a failed one included, leaves the search running alone until
+    /// the taker payment locktime, so a failed wait no longer leads into the refund chain. A search that ends with
+    /// an error before the locktime starts again after `restart_secs`, whether the wait still runs or has ended;
+    /// at or after the locktime R30's exit applies.
+    async fn wait_for_taker_payment_spend_paced(
+        &self,
+        restart_secs: f64,
+    ) -> Result<(Option<TakerSwapCommand>, Vec<TakerSwapEvent>), String> {
         let tx_hex = self.r().taker_payment.as_ref().unwrap().tx_hex.0.clone();
         let msg = SwapMsg::TakerPayment(tx_hex.clone());
         let send_abort_handle = broadcast_swap_message_every(
@@ -2083,36 +2377,97 @@ impl TakerSwap {
         // Broadcast watcher data if both coins support watchers
         let _watcher_abort_handle = self.maybe_broadcast_watcher_data(&tx_hex).await;
 
-        let wait_duration = (self.r().data.lock_duration * 4) / 5;
-        let wait_taker_payment = self.r().data.started_at + wait_duration;
-        let wait_f = self
-            .taker_coin
-            .wait_for_confirmations(
-                &self.r().taker_payment.clone().unwrap().tx_hex,
-                self.r().data.taker_payment_confirmations,
-                self.r().data.taker_payment_requires_nota.unwrap_or(false),
-                wait_taker_payment,
-                WAIT_CONFIRM_INTERVAL,
+        let (confirmations, requires_nota, confirm_until, taker_payment_lock, from_block, swap_contract_address) = {
+            let r = self.r();
+            (
+                r.data.taker_payment_confirmations,
+                r.data.taker_payment_requires_nota.unwrap_or(false),
+                r.data.started_at + (r.data.lock_duration * 4) / 5,
+                r.data.taker_payment_lock,
+                r.data.taker_coin_start_block,
+                r.data.taker_coin_swap_contract_address.clone(),
             )
-            .compat();
-        if let Err(err) = wait_f.await {
-            return Ok((Some(TakerSwapCommand::RefundTakerPayment), vec![
-                TakerSwapEvent::TakerPaymentWaitConfirmFailed(
-                    ERRL!("!taker_coin.wait_for_confirmations: {}", err).into(),
-                ),
-                TakerSwapEvent::TakerPaymentWaitRefundStarted {
-                    wait_until: self.wait_refund_until(),
-                },
-            ]));
-        }
-
-        let f = self.taker_coin.wait_for_tx_spend(
-            &self.r().taker_payment.clone().unwrap().tx_hex,
-            self.r().data.taker_payment_lock,
-            self.r().data.taker_coin_start_block,
-            &self.r().data.taker_coin_swap_contract_address,
+        };
+        let ticker = self.taker_coin.ticker().to_owned();
+        let note_wait_end = |end: Result<(), String>| {
+            if let Err(e) = end {
+                // The coin's error text can carry a node's request; it goes to the debug log only.
+                debug!("Swap {}: {} taker payment confirmation wait: {}", self.uuid, ticker, e);
+                warn!(
+                    "Swap {}: the {} taker payment was not seen confirmed; the search for its spend goes on until the lock time {}",
+                    self.uuid, ticker, taker_payment_lock
+                );
+            }
+        };
+        let new_search = || {
+            self.taker_coin
+                .wait_for_tx_spend(&tx_hex, taker_payment_lock, from_block, &swap_contract_address)
+                .compat()
+        };
+        let mut confirm_wait = Some(
+            self.taker_coin
+                .wait_for_confirmations(
+                    &tx_hex,
+                    confirmations,
+                    requires_nota,
+                    confirm_until,
+                    WAIT_CONFIRM_INTERVAL,
+                )
+                .compat(),
         );
-        let tx = match f.compat().await {
+        let mut spend_search = new_search();
+        let mut restarted = false;
+        let found = loop {
+            // The search's end, and the confirmation wait when it still runs.
+            let (search_end, running_wait) = match confirm_wait.take() {
+                Some(wait) => match futures::future::select(wait, spend_search).await {
+                    futures::future::Either::Left((wait_end, running_search)) => {
+                        note_wait_end(wait_end);
+                        spend_search = running_search;
+                        continue;
+                    },
+                    futures::future::Either::Right((search_end, running_wait)) => (search_end, Some(running_wait)),
+                },
+                None => (spend_search.await, None),
+            };
+            let e = match search_end {
+                Ok(tx) => break Ok(tx),
+                Err(e) => e,
+            };
+            // R30: the search goes on until the taker payment locktime, whether the wait still runs or not.
+            if now_ms() / 1000 >= taker_payment_lock {
+                break Err(e);
+            }
+            debug!(
+                "Swap {}: {} taker payment spend search: {}",
+                self.uuid,
+                ticker,
+                e.get_plain_text_format()
+            );
+            common::log::log_crate::log!(
+                spend_search_restart_log_level(&mut restarted),
+                "Swap {}: the search for the spend of the {} taker payment ended before the lock time; it starts again in {} s",
+                self.uuid,
+                ticker,
+                restart_secs
+            );
+            let pause = Box::pin(Timer::sleep(restart_secs));
+            confirm_wait = match running_wait {
+                Some(wait) => match futures::future::select(wait, pause).await {
+                    futures::future::Either::Left((wait_end, _)) => {
+                        note_wait_end(wait_end);
+                        None
+                    },
+                    futures::future::Either::Right((_, running_wait)) => Some(running_wait),
+                },
+                None => {
+                    pause.await;
+                    None
+                },
+            };
+            spend_search = new_search();
+        };
+        let tx = match found {
             Ok(t) => t,
             Err(err) => {
                 return Ok((Some(TakerSwapCommand::RefundTakerPayment), vec![
@@ -2149,6 +2504,25 @@ impl TakerSwap {
     }
 
     async fn spend_maker_payment(&self) -> Result<(Option<TakerSwapCommand>, Vec<TakerSwapEvent>), String> {
+        self.spend_maker_payment_following(CLAIM_WAIT_PACING, KEPT_SEND_PACING)
+            .await
+    }
+
+    /// [`TakerSwap::spend_maker_payment`] with the waits of the claim stage and of the follow-up of a failed send
+    /// given, so a test can shorten them.
+    ///
+    /// CRD ch.51 §51.6M R145: a send of the claim that ends with an error does not finish the swap. It is the first
+    /// of the at most [`MAX_CLAIM_ATTEMPTS`] sends of R137 within the stage deadline of R129, which counts from the
+    /// entry of this stage: no event is written, the entry of R118 is added when the error kept the transaction,
+    /// and the looks and sends of R137 follow ([`TakerSwap::claim_sends_after_failed_send`], entered with one send
+    /// counted).
+    async fn spend_maker_payment_following(
+        &self,
+        pacing: ClaimWaitPacing,
+        follow: KeptSendPacing,
+    ) -> Result<(Option<TakerSwapCommand>, Vec<TakerSwapEvent>), String> {
+        let entered_at = (pacing.now_secs)();
+        let deadline = claim_stage_deadline(self.maker_payment_lock.load(Ordering::Relaxed), entered_at);
         let spend_fut = self.maker_coin.send_taker_spends_maker_payment(
             &self.r().maker_payment.clone().unwrap().tx_hex,
             self.maker_payment_lock.load(Ordering::Relaxed) as u32,
@@ -2157,43 +2531,37 @@ impl TakerSwap {
             self.r().my_maker_coin_htlc_keypair.private().secret.as_slice(),
             &self.r().data.maker_coin_swap_contract_address,
         );
-        let transaction = match spend_fut.compat().await {
-            Ok(t) => t,
+        match spend_fut.compat().await {
+            Ok(transaction) => Ok(self.claim_sent(transaction, true)),
             Err(err) => {
-                if let Some(tx) = err.get_tx() {
-                    broadcast_p2p_tx_msg(
-                        &self.ctx,
-                        tx_helper_topic(self.maker_coin.ticker()),
-                        &tx,
-                        &self.p2p_privkey,
-                        &self.node_key_pair,
-                    );
-                };
-
-                let text = ERRL!("{}", err.get_plain_text_format());
-                // CRD ch.51 R118: a claim the run could not send is recorded with the transaction the error kept.
-                record_run_send_failure(
-                    &self.ctx,
-                    &self.uuid,
-                    RecoveredSwapAction::SpentOtherPayment,
-                    self.maker_coin.ticker(),
-                    err.get_tx(),
-                    &text,
-                )
-                .await;
-                return Ok((Some(TakerSwapCommand::Finish), vec![
-                    TakerSwapEvent::MakerPaymentSpendFailed(text.into()),
-                ]));
+                // R145: the first send of the run failed; its count goes into the sends of R137.
+                let first_send = 1;
+                if let Some(held) = self.claim_send_failed(&err, first_send, deadline, pacing, follow).await {
+                    return Ok(self.claim_sent(held, false));
+                }
+                self.claim_sends_after_failed_send(pacing, follow, deadline, first_send, err.get_tx())
+                    .await
             },
-        };
+        }
+    }
 
-        broadcast_p2p_tx_msg(
-            &self.ctx,
-            tx_helper_topic(self.maker_coin.ticker()),
-            &transaction,
-            &self.p2p_privkey,
-            &self.node_key_pair,
-        );
+    /// The end of the claim stage with the claim `transaction`: `MakerPaymentSpent`, and the confirm stage next
+    /// (CRD ch.51 §51.6L R128). `announce` sends the transaction-helper message; it is `false` for a kept
+    /// transaction a node holds (§51.6M R143), whose message was sent at the send's error.
+    fn claim_sent(
+        &self,
+        transaction: coins::TransactionEnum,
+        announce: bool,
+    ) -> (Option<TakerSwapCommand>, Vec<TakerSwapEvent>) {
+        if announce {
+            broadcast_p2p_tx_msg(
+                &self.ctx,
+                tx_helper_topic(self.maker_coin.ticker()),
+                &transaction,
+                &self.p2p_privkey,
+                &self.node_key_pair,
+            );
+        }
 
         let tx_hash = transaction.tx_hash();
         log!({"Maker payment spend tx {:02x}", tx_hash });
@@ -2203,9 +2571,76 @@ impl TakerSwap {
         };
 
         // CRD ch.51 §51.6L R128: the claim's confirmation is read next.
-        Ok((Some(TakerSwapCommand::ConfirmMakerPaymentSpend), vec![
+        (Some(TakerSwapCommand::ConfirmMakerPaymentSpend), vec![
             TakerSwapEvent::MakerPaymentSpent(tx_ident),
-        ]))
+        ])
+    }
+
+    /// What follows a send of the taker's claim that ended with the error `err`, the `attempt`-th send of the run
+    /// (CRD ch.51 §51.6L R137 item 2, §51.6M R145): the transaction-helper message for a kept transaction, the
+    /// warning that counts the attempt, then, on a coin that has the read of a kept transaction, the wait of R142
+    /// not past the stage deadline `deadline` (on the clock of `pacing`).
+    ///
+    /// Returns the kept transaction when a node holds it: it ends the stage as the claim (R143), and no entry of
+    /// R118 is added. Otherwise the entry of R118 is added when the error kept the transaction, the wait before
+    /// the next look of R137 item 1 passes, and `None` is returned.
+    async fn claim_send_failed(
+        &self,
+        err: &coins::TransactionErr,
+        attempt: u32,
+        deadline: u64,
+        pacing: ClaimWaitPacing,
+        follow: KeptSendPacing,
+    ) -> Option<coins::TransactionEnum> {
+        let ticker = self.maker_coin.ticker();
+        let followed = followed_send(&self.maker_coin, err);
+        if let Some(tx) = err.get_tx() {
+            broadcast_p2p_tx_msg(
+                &self.ctx,
+                tx_helper_topic(ticker),
+                &tx,
+                &self.p2p_privkey,
+                &self.node_key_pair,
+            );
+        }
+        (pacing.report)(
+            Level::Warn,
+            format!(
+                "Swap {}: sending the claim of the {} maker payment failed, attempt {} of {}",
+                self.uuid, ticker, attempt, MAX_CLAIM_ATTEMPTS
+            ),
+        );
+        let text = ERRL!("{}", err.get_plain_text_format());
+        (pacing.report)(
+            Level::Debug,
+            format!("Swap {}: the claim send failed: {}", self.uuid, text),
+        );
+        // The wait runs on the wall clock; the stage deadline is on the clock of `pacing`.
+        let wait_deadline = now_ms() / 1000 + deadline.saturating_sub((pacing.now_secs)());
+        let end = wait_if_followed(
+            followed,
+            &self.uuid,
+            "taker",
+            FollowedStep::Claim,
+            Some(wait_deadline),
+            follow,
+        );
+        let text = match end.await {
+            KeptSendEnd::Held(kept) => return Some(*kept),
+            KeptSendEnd::NotHeld(wait_end) => with_wait_end(text, wait_end),
+        };
+        // R137 item 2: a failed send that kept its transaction gets the entry of R118.
+        record_run_send_failure(
+            &self.ctx,
+            &self.uuid,
+            RecoveredSwapAction::SpentOtherPayment,
+            ticker,
+            err.get_tx(),
+            &text,
+        )
+        .await;
+        Timer::sleep(pacing.read_retry_secs).await;
+        None
     }
 
     async fn refund_taker_payment(&self) -> Result<(Option<TakerSwapCommand>, Vec<TakerSwapEvent>), String> {
@@ -2271,14 +2706,40 @@ impl TakerSwap {
         &self,
         pacing: ClaimWaitPacing,
     ) -> Result<(Option<TakerSwapCommand>, Vec<TakerSwapEvent>), String> {
-        let ticker = self.maker_coin.ticker();
         let entered_at = (pacing.now_secs)();
         let deadline = claim_stage_deadline(self.maker_payment_lock.load(Ordering::Relaxed), entered_at);
-        let mut attempts = 0u32;
+        self.claim_sends_after_failed_send(pacing, KEPT_SEND_PACING, deadline, 0, None)
+            .await
+    }
+
+    /// The looks and sends of CRD ch.51 §51.6L R137 until the stage deadline `deadline` (on the clock of
+    /// `pacing`): a look at the maker payment before each send, and at most [`MAX_CLAIM_ATTEMPTS`] sends in the
+    /// run. `sends_made` is the number of sends the run has made before: none for a swap resumed at this stage,
+    /// one after a first send that failed in the run (§51.6M R145). `kept_by_first_send` is the transaction that
+    /// the error of that first send kept, `None` when there was no such send or its error kept none.
+    ///
+    /// A send that ended with an error and kept its transaction is followed on a coin that has the read of a kept
+    /// transaction, before the next look ([`TakerSwap::claim_send_failed`]).
+    ///
+    /// CRD ch.51, status note of 2026-12-14 after R50A: `MakerPaymentSpendFailed` that ends the stage after its send
+    /// attempts are used up holds the transaction that the last failed send kept, when it kept one. The event of
+    /// the stage's deadline and the event of a maker payment found refunded hold no transaction.
+    async fn claim_sends_after_failed_send(
+        &self,
+        pacing: ClaimWaitPacing,
+        follow: KeptSendPacing,
+        deadline: u64,
+        sends_made: u32,
+        kept_by_first_send: Option<coins::TransactionEnum>,
+    ) -> Result<(Option<TakerSwapCommand>, Vec<TakerSwapEvent>), String> {
+        let ticker = self.maker_coin.ticker();
+        let mut attempts = sends_made;
+        let mut kept_by_last_send = kept_by_first_send;
         let mut last_undetermined = false;
         loop {
             if attempts >= MAX_CLAIM_ATTEMPTS || (pacing.now_secs)() >= deadline {
-                let case = if attempts >= MAX_CLAIM_ATTEMPTS {
+                let attempts_used_up = attempts >= MAX_CLAIM_ATTEMPTS;
+                let case = if attempts_used_up {
                     format!("the {attempts} send attempts of this run failed")
                 } else {
                     "the stage deadline passed".to_owned()
@@ -2288,13 +2749,17 @@ impl TakerSwap {
                 } else {
                     String::new()
                 };
+                let text = format!(
+                    "The claim of the {ticker} maker payment could not be sent: {case}; recover_funds_of_swap can \
+                     send it{fix}"
+                );
+                let failed_tx = if attempts_used_up {
+                    kept_by_last_send.as_ref()
+                } else {
+                    None
+                };
                 return Ok((Some(TakerSwapCommand::Finish), vec![
-                    TakerSwapEvent::MakerPaymentSpendFailed(
-                        format!(
-                            "The claim of the {ticker} maker payment could not be sent: {case}; recover_funds_of_swap can send it{fix}"
-                        )
-                        .into(),
-                    ),
+                    TakerSwapEvent::MakerPaymentSpendFailed(SwapError::of_failed_send(text, failed_tx)),
                 ]));
             }
             match self.look_at_claimed_payment(pacing.look_bound_secs).await {
@@ -2340,56 +2805,15 @@ impl TakerSwap {
                     last_undetermined = false;
                     attempts += 1;
                     match self.send_claim(None).compat().await {
-                        Ok(transaction) => {
-                            broadcast_p2p_tx_msg(
-                                &self.ctx,
-                                tx_helper_topic(ticker),
-                                &transaction,
-                                &self.p2p_privkey,
-                                &self.node_key_pair,
-                            );
-                            let tx_hash = transaction.tx_hash();
-                            log!({"Maker payment spend tx {:02x}", tx_hash });
-                            return Ok((Some(TakerSwapCommand::ConfirmMakerPaymentSpend), vec![
-                                TakerSwapEvent::MakerPaymentSpent(TransactionIdentifier {
-                                    tx_hex: transaction.tx_hex().into(),
-                                    tx_hash,
-                                }),
-                            ]));
-                        },
+                        Ok(transaction) => return Ok(self.claim_sent(transaction, true)),
                         Err(err) => {
-                            if let Some(tx) = err.get_tx() {
-                                broadcast_p2p_tx_msg(
-                                    &self.ctx,
-                                    tx_helper_topic(ticker),
-                                    &tx,
-                                    &self.p2p_privkey,
-                                    &self.node_key_pair,
-                                );
+                            // R137 item 2, R145: the failed send is followed where the coin has the read; a
+                            // transaction a node holds is the claim (R143).
+                            let held = self.claim_send_failed(&err, attempts, deadline, pacing, follow);
+                            if let Some(held) = held.await {
+                                return Ok(self.claim_sent(held, false));
                             }
-                            (pacing.report)(
-                                Level::Warn,
-                                format!(
-                                    "Swap {}: sending the claim of the {} maker payment failed, attempt {} of {}",
-                                    self.uuid, ticker, attempts, MAX_CLAIM_ATTEMPTS
-                                ),
-                            );
-                            let text = ERRL!("{}", err.get_plain_text_format());
-                            (pacing.report)(
-                                Level::Debug,
-                                format!("Swap {}: the claim send failed: {}", self.uuid, text),
-                            );
-                            // R137 item 2: a failed send that kept its transaction gets the entry of R118.
-                            record_run_send_failure(
-                                &self.ctx,
-                                &self.uuid,
-                                RecoveredSwapAction::SpentOtherPayment,
-                                ticker,
-                                err.get_tx(),
-                                &text,
-                            )
-                            .await;
-                            Timer::sleep(pacing.read_retry_secs).await;
+                            kept_by_last_send = err.get_tx();
                         },
                     }
                 },
@@ -2402,6 +2826,21 @@ impl TakerSwap {
     async fn refund_taker_payment_paced(
         &self,
         pacing: RefundPacing,
+    ) -> Result<(Option<TakerSwapCommand>, Vec<TakerSwapEvent>), String> {
+        self.refund_taker_payment_following(pacing, KEPT_SEND_PACING).await
+    }
+
+    /// [`TakerSwap::refund_taker_payment_paced`] with the waits of the follow-up of a failed send given, so a test
+    /// can shorten them (CRD ch.51 §51.6M R140 to R144).
+    ///
+    /// A refund send that ended with an error which kept the signed transaction is followed on a coin that has the
+    /// read of a kept transaction: the transaction-helper message is sent at the error, then the wait of R142 runs.
+    /// A transaction a node holds is recorded as `TakerPaymentRefunded` (R143). Otherwise the look of R31a item 3
+    /// follows the wait, and the step ends with the entry of R118 and `TakerPaymentRefundFailed` as before (R144).
+    async fn refund_taker_payment_following(
+        &self,
+        pacing: RefundPacing,
+        follow: KeptSendPacing,
     ) -> Result<(Option<TakerSwapCommand>, Vec<TakerSwapEvent>), String> {
         let non_final_retry_secs = pacing.non_final_retry_secs;
         // CRD ch.51 §51.6G R100 item 9: one WARN per refund step for what could not be determined.
@@ -2422,7 +2861,8 @@ impl TakerSwap {
         let locktime = self.r().data.taker_payment_lock;
         // CRD ch.51 R79-R81: the refund wait reads the tip height of the paying coin between its sleeps.
         let mut stale_tip_watch = StaleTipWatch::new();
-        let transaction = loop {
+        // The refund, and whether its transaction-helper message is still to be sent.
+        let (transaction, announce) = loop {
             loop {
                 match self.taker_coin.can_refund_htlc(locktime).compat().await {
                     Ok(CanRefundHtlc::CanRefundNow) => {
@@ -2493,7 +2933,7 @@ impl TakerSwap {
             );
 
             match refund_fut.compat().await {
-                Ok(t) => break t,
+                Ok(t) => break (t, true),
                 Err(err) => {
                     let rejection = err.get_plain_text_format();
                     // R39.5.13: a refund the node rejected as non-final goes back to the gate until the
@@ -2516,8 +2956,32 @@ impl TakerSwap {
                         continue;
                     }
 
+                    // CRD ch.51 §51.6M R140, R142, R144: a send that kept its transaction is followed on a coin
+                    // with the read. Its transaction-helper message is sent at the send's error, before the wait.
+                    let followed = followed_send(&self.taker_coin, &err);
+                    let helper_message_sent = followed.is_some();
+                    let mut wait_end = None;
+                    if let Some(followed) = followed {
+                        if let Some(tx) = err.get_tx() {
+                            broadcast_p2p_tx_msg(
+                                &self.ctx,
+                                tx_helper_topic(self.taker_coin.ticker()),
+                                &tx,
+                                &self.p2p_privkey,
+                                &self.node_key_pair,
+                            );
+                        }
+                        let end = followed.wait(&self.uuid, "taker", FollowedStep::Refund, None, follow);
+                        match end.await {
+                            // R143: the refund a node holds counts as sent.
+                            KeptSendEnd::Held(kept) => break (*kept, false),
+                            KeptSendEnd::NotHeld(end) => wait_end = end,
+                        }
+                    }
+
                     // R31a item 3: before the rejection ends the swap, the chain is asked once more; a maker
-                    // that spent the payment is the usual cause.
+                    // that spent the payment is the usual cause. After a followed send the look comes after the
+                    // wait (§51.6M R144).
                     if let Some(outcome) = self
                         .settled_refund_look(pacing, &mut wait_log, &mut first_could_act)
                         .await
@@ -2525,17 +2989,19 @@ impl TakerSwap {
                         return Ok(outcome);
                     }
 
-                    if let Some(tx) = err.get_tx() {
-                        broadcast_p2p_tx_msg(
-                            &self.ctx,
-                            tx_helper_topic(self.taker_coin.ticker()),
-                            &tx,
-                            &self.p2p_privkey,
-                            &self.node_key_pair,
-                        );
+                    if !helper_message_sent {
+                        if let Some(tx) = err.get_tx() {
+                            broadcast_p2p_tx_msg(
+                                &self.ctx,
+                                tx_helper_topic(self.taker_coin.ticker()),
+                                &tx,
+                                &self.p2p_privkey,
+                                &self.node_key_pair,
+                            );
+                        }
                     }
 
-                    let text = ERRL!("{:?}", rejection);
+                    let text = with_wait_end(ERRL!("{:?}", rejection), wait_end);
                     // CRD ch.51 R118: a refund the run could not send is recorded with the transaction the error kept.
                     record_run_send_failure(
                         &self.ctx,
@@ -2546,20 +3012,26 @@ impl TakerSwap {
                         &text,
                     )
                     .await;
+                    // CRD ch.51, status note of 2026-12-14 after R105: the event holds that transaction too.
                     return Ok((Some(TakerSwapCommand::Finish), vec![
-                        TakerSwapEvent::TakerPaymentRefundFailed(text.into()),
+                        TakerSwapEvent::TakerPaymentRefundFailed(SwapError::of_failed_send(
+                            text,
+                            err.get_tx().as_ref(),
+                        )),
                     ]));
                 },
             }
         };
 
-        broadcast_p2p_tx_msg(
-            &self.ctx,
-            tx_helper_topic(self.taker_coin.ticker()),
-            &transaction,
-            &self.p2p_privkey,
-            &self.node_key_pair,
-        );
+        if announce {
+            broadcast_p2p_tx_msg(
+                &self.ctx,
+                tx_helper_topic(self.taker_coin.ticker()),
+                &transaction,
+                &self.p2p_privkey,
+                &self.node_key_pair,
+            );
+        }
 
         let tx_hash = transaction.tx_hash();
         log!({"Taker refund tx hash {:02x}", tx_hash });
@@ -3613,9 +4085,15 @@ pub async fn taker_swap_trade_preimage(
         .with_match_by(MatchBy::Any)
         .with_conf_settings(conf_settings)
         .with_sender_pubkey(H256Json::from(our_public_id.bytes));
-    let _ = order_builder
-        .build()
-        .map_to_mm(|e| TradePreimageRpcError::from_taker_order_build_error(e, &req.base, &req.rel))?;
+    let _ = order_builder.build().map_to_mm(|e| {
+        TradePreimageRpcError::from_taker_order_build_error(
+            e,
+            &req.base,
+            &req.rel,
+            base_coin.decimals(),
+            rel_coin.decimals(),
+        )
+    })?;
 
     let (base_coin_fee, rel_coin_fee) = match action {
         TakerAction::Sell => (my_coin_trade_fee, other_coin_trade_fee),
@@ -3708,9 +4186,10 @@ async fn max_taker_vol_v2_impl(
         Err(e) => return MmError::err(TradingRpcError::Internal(e.to_string())),
     };
 
+    // The answer shows the volume at the coin's decimals; `amount_fraction` and `amount_rat` stay exact.
     Ok(TradingVolumeResponse {
         coin: coin.ticker().to_owned(),
-        amount: max_vol.into(),
+        amount: DetailedAmount::from(max_vol).with_decimal_truncated(coin.decimals()),
     })
 }
 
@@ -3722,9 +4201,10 @@ pub async fn min_trading_vol_v2(
         .await
         .map_to_mm(TradingRpcError::Internal)?
         .or_mm_err(|| TradingRpcError::NoSuchCoin { coin: req.coin.clone() })?;
+    // A minimum is a requirement: its decimal member is rounded up at the coin's decimals.
     Ok(TradingVolumeResponse {
         coin: req.coin,
-        amount: coin.min_trading_vol().into(),
+        amount: DetailedAmount::from(coin.min_trading_vol()).with_decimal_rounded_up(coin.decimals()),
     })
 }
 
@@ -3826,8 +4306,9 @@ pub async fn calc_max_taker_vol(
             max_dex_fee.to_fraction(),
             max_fee_to_send_taker_fee.amount.to_fraction()
         );
-        max_taker_vol_from_available(net_cfg, min_max_possible, my_coin, other_coin, &min_tx_amount)
-            .mm_err(|e| CheckBalanceError::from_max_taker_vol_error(e, my_coin.to_owned(), locked.to_decimal()))?
+        max_taker_vol_from_available(net_cfg, min_max_possible, my_coin, other_coin, &min_tx_amount).mm_err(|e| {
+            CheckBalanceError::from_max_taker_vol_error(e, my_coin.to_owned(), coin.decimals(), locked.to_decimal())
+        })?
     } else {
         // first case
         debug!(
@@ -3835,8 +4316,9 @@ pub async fn calc_max_taker_vol(
             balance.to_fraction(),
             locked.to_fraction()
         );
-        max_taker_vol_from_available(net_cfg, max_possible, my_coin, other_coin, &min_tx_amount)
-            .mm_err(|e| CheckBalanceError::from_max_taker_vol_error(e, my_coin.to_owned(), locked.to_decimal()))?
+        max_taker_vol_from_available(net_cfg, max_possible, my_coin, other_coin, &min_tx_amount).mm_err(|e| {
+            CheckBalanceError::from_max_taker_vol_error(e, my_coin.to_owned(), coin.decimals(), locked.to_decimal())
+        })?
     };
     // do not check if `max_vol < min_tx_amount`, because it is checked within `max_taker_vol_from_available` already
     Ok(max_vol)
@@ -4615,6 +5097,90 @@ mod taker_swap_tests {
         assert_taker_payment_failed_with_the_send_error(&result);
     }
 
+    // ---- CRD ch.51 T68 item 3: the transaction of the failed send in the payment-failed event ----
+
+    /// The member `failed_tx` of the single payment-failed event of a step that finished the swap.
+    fn taker_payment_failed_tx(
+        result: &(Option<TakerSwapCommand>, Vec<TakerSwapEvent>),
+    ) -> Option<TransactionIdentifier> {
+        assert!(matches!(result.0, Some(TakerSwapCommand::Finish)));
+        match &result.1[..] {
+            [TakerSwapEvent::TakerPaymentTransactionFailed(err)] => err.failed_tx.clone(),
+            _ => panic!("the step did not end with the payment-failed event only"),
+        }
+    }
+
+    /// T68 item 3, the taker payment (CRD ch.51, status note of 2026-12-14 after R50A, item 1): a payment send whose
+    /// error kept the signed transaction, and whose wait ends without the payment, ends with
+    /// `TakerPaymentTransactionFailed` that holds the id and the bytes of that transaction, on a coin with the read
+    /// and on a coin without it. An error without a transaction, and a step that ends before a send, give an event
+    /// without the member.
+    #[test]
+    fn t68_the_taker_payment_failed_event_holds_the_transaction_the_send_error_kept() {
+        let kept = coins::TransactionEnum::from(eth_tx_for_test());
+        let kept = TransactionIdentifier {
+            tx_hex: kept.tx_hex().into(),
+            tx_hash: kept.tx_hash(),
+        };
+        assert!(
+            !kept.tx_hex.0.is_empty() && !kept.tx_hash.0.is_empty(),
+            "the kept transaction has bytes and an id"
+        );
+
+        // The read answers "not sent" twice: the step ends with the send's error.
+        let script = [Some(false), Some(false)];
+        let (sends, _, result) = run_taker_payment_step_with_failed_send(true, true, &script, 100_000);
+        assert_eq!(sends, 1);
+        assert!(
+            taker_payment_failed_tx(&result).as_ref() == Some(&kept),
+            "the payment-failed event does not hold the id and the bytes of the kept transaction"
+        );
+        let event_json = json::to_value(&result.1[0]).unwrap();
+        assert!(
+            event_json["data"]["failed_tx"] == json::to_value(&kept).unwrap()
+                && event_json["data"]["failed_tx"]["tx_hex"].is_string()
+                && event_json["data"]["failed_tx"]["tx_hash"].is_string(),
+            "the JSON of the payment-failed event does not hold the member with both fields"
+        );
+
+        // A coin without the read: the step ends at once, and the error of the send kept the transaction.
+        let (sends, _, result) = run_taker_payment_step_with_failed_send(true, false, &[Some(true)], 100_000);
+        assert_eq!(sends, 1);
+        assert!(
+            taker_payment_failed_tx(&result).as_ref() == Some(&kept),
+            "the payment-failed event of a coin without the read does not hold the kept transaction"
+        );
+
+        // An error that kept no transaction.
+        let (sends, _, result) = run_taker_payment_step_with_failed_send(false, true, &[Some(true)], 100_000);
+        assert_eq!(sends, 1);
+        assert!(
+            taker_payment_failed_tx(&result).is_none(),
+            "the payment-failed event of an error without a transaction holds the member"
+        );
+        let event_json = json::to_value(&result.1[0]).unwrap();
+        assert!(
+            event_json["data"].get("failed_tx").is_none(),
+            "the JSON of the payment-failed event without the member has the key"
+        );
+
+        // The send deadline of the saved swap has passed: the step ends before a send.
+        SENDS.with(|c| c.set(0));
+        let swap = taker_swap_for_payment_stage();
+        swap.started_in_this_process.store(true, Ordering::Relaxed);
+        TestCoin::htlc_key_is_random_per_swap.mock_safe(|_| MockResult::Return(true));
+        TestCoin::send_taker_payment.mock_safe(|_, _, _, _, _, _, _| {
+            SENDS.with(|c| c.set(c.get() + 1));
+            MockResult::Return(Box::new(futures01::future::ok(eth_tx_for_test().into())))
+        });
+        let result = block_on(swap.send_taker_payment()).unwrap();
+        assert_eq!(SENDS.with(|c| c.get()), 0);
+        assert!(
+            taker_payment_failed_tx(&result).is_none(),
+            "the payment-failed event of a step that sent nothing holds the member"
+        );
+    }
+
     /// The same, taker: the read stays undetermined until the refund deadline: the step fails, the text names the
     /// manual recovery and the kind of the last error only, and nothing is sent again.
     #[test]
@@ -4998,6 +5564,564 @@ mod taker_swap_tests {
             other => panic!("expected TakerFeeSendFailed, got {other:?}"),
         }
         assert_eq!(FEES.load(Ordering::SeqCst), 0, "no fee was sent");
+    }
+
+    /// CRD ch.51 R27: within one swap the taker signs at most one fee transaction; its bytes are saved by the swap
+    /// before they are broadcast, and a fee step that runs again broadcasts the saved bytes and signs nothing.
+    ///
+    /// The scripted coin keeps a chain of its own on the test thread: each signature gives a new, distinct
+    /// transaction, each broadcast ask is noted, and a transaction it broadcast is on its chain.
+    mod taker_fee_signed_once {
+        use super::*;
+        use crate::mm2::lp_swap::{my_swap_file_path, my_swaps_dir};
+        use std::cell::RefCell;
+
+        #[derive(Default)]
+        struct ScriptedChain {
+            /// How many fee transactions the coin signed.
+            signed: u32,
+            /// The bytes of every broadcast the coin was asked for, in order.
+            broadcast: Vec<Vec<u8>>,
+            /// The bytes of the transactions the chain shows.
+            on_chain: Vec<Vec<u8>>,
+            /// Whether the node refuses every broadcast, with an answer that quotes the transaction.
+            refuses: bool,
+        }
+
+        thread_local! {
+            static CHAIN: RefCell<ScriptedChain> = RefCell::new(ScriptedChain::default());
+        }
+
+        /// The fee transaction of the `n`th signature: distinct for every `n`.
+        fn fee_tx(n: u32) -> coins::TransactionEnum {
+            UtxoTx {
+                lock_time: n,
+                ..UtxoTx::default()
+            }
+            .into()
+        }
+
+        fn sign() -> coins::TransactionEnum {
+            CHAIN.with(|chain| {
+                let mut chain = chain.borrow_mut();
+                chain.signed += 1;
+                fee_tx(chain.signed)
+            })
+        }
+
+        /// One broadcast ask: the transaction is on the chain afterwards unless the node refuses it.
+        fn broadcast(tx: &coins::TransactionEnum) -> Result<(), coins::TransactionErr> {
+            CHAIN.with(|chain| {
+                let mut chain = chain.borrow_mut();
+                chain.broadcast.push(tx.tx_hex());
+                if chain.refuses {
+                    return Err(coins::TransactionErr::Plain(format!(
+                        "the node refused the transaction {}",
+                        hex::encode(tx.tx_hex())
+                    )));
+                }
+                chain.on_chain.push(tx.tx_hex());
+                Ok(())
+            })
+        }
+
+        fn signed() -> u32 { CHAIN.with(|chain| chain.borrow().signed) }
+
+        fn broadcast_asks() -> usize { CHAIN.with(|chain| chain.borrow().broadcast.len()) }
+
+        /// The chain forgets every transaction it shows, and the node refuses every broadcast from now on.
+        fn chain_drops_and_refuses() {
+            CHAIN.with(|chain| {
+                let mut chain = chain.borrow_mut();
+                chain.on_chain.clear();
+                chain.refuses = true;
+            })
+        }
+
+        /// How many distinct fee transactions the coin was asked to broadcast.
+        fn distinct_broadcast() -> usize {
+            CHAIN.with(|chain| {
+                let mut distinct = chain.borrow().broadcast.clone();
+                distinct.sort();
+                distinct.dedup();
+                distinct.len()
+            })
+        }
+
+        /// A coin on the default: its fee send signs and broadcasts in one call, and it keeps no signed fee for
+        /// the swap to save.
+        fn script_default_fee_coin() {
+            CHAIN.with(|chain| *chain.borrow_mut() = ScriptedChain::default());
+            TestCoin::ticker.mock_safe(|_| MockResult::Return("ticker"));
+            TestCoin::swap_contract_address.mock_safe(|_| MockResult::Return(None));
+            TestCoin::min_tx_amount.mock_safe(|_| MockResult::Return("0.00001".parse().unwrap()));
+            TestCoin::send_taker_fee.mock_safe(|_, _, _, _| {
+                let tx = sign();
+                MockResult::Return(Box::new(futures01::future::result(broadcast(&tx).map(|_| tx))))
+            });
+        }
+
+        /// A coin that supports the saved fee: it signs, hands the bytes to the swap, and broadcasts them only once
+        /// the swap saved them; a saved fee is broadcast unless the chain already shows it.
+        fn script_fee_coin() {
+            script_default_fee_coin();
+            TestCoin::send_taker_fee_saved_first.mock_safe(|_, _, _, _, save| {
+                let tx = sign();
+                MockResult::Return(Box::pin(async move {
+                    if let Err(e) = save(tx.tx_hex()).await {
+                        return Some(Err(coins::TransactionErr::Plain(format!(
+                            "the signed fee transaction was not saved, nothing was broadcast: {e}"
+                        ))));
+                    }
+                    Some(broadcast(&tx).map(|_| tx))
+                }))
+            });
+            TestCoin::broadcast_saved_taker_fee.mock_safe(|_, bytes| {
+                // The saved bytes are those of one of the transactions the coin signed.
+                let tx = match (1..=signed()).map(fee_tx).find(|tx| tx.tx_hex() == bytes) {
+                    Some(tx) => tx,
+                    None => {
+                        let err = coins::TransactionErr::Plain("not a transaction this coin signed".into());
+                        return MockResult::Return(Box::pin(futures::future::ready(Some(Err(err)))));
+                    },
+                };
+                let shown = CHAIN.with(|chain| chain.borrow().on_chain.contains(&tx.tx_hex()));
+                let sent = if shown { Ok(tx) } else { broadcast(&tx).map(|_| tx) };
+                MockResult::Return(Box::pin(futures::future::ready(Some(sent))))
+            });
+        }
+
+        /// A node of its own, whose records are kept in a new temporary directory.
+        fn node_with_records() -> MmArc {
+            let dbdir = std::env::temp_dir().join(format!("kdf-taker-fee-{}", Uuid::new_v4()));
+            let ctx = MmCtxBuilder::default()
+                .with_conf(json!({ "netid": 8762, "dbdir": dbdir.to_string_lossy() }))
+                .with_secp256k1_key_pair(key_pair_from_seed(SEED).unwrap())
+                .into_mm_arc();
+            std::fs::create_dir_all(my_swaps_dir(&ctx)).unwrap();
+            ctx
+        }
+
+        /// Saves the record of a swap whose last saved event is `Negotiated`, started now, and returns its uuid.
+        fn save_record_at_negotiated(ctx: &MmArc) -> Uuid {
+            let mut saved: TakerSavedSwap = json::from_str(SAVED_WITH_TAKER_COIN_HTLC_PUB).unwrap();
+            saved.events.truncate(2);
+            if let TakerSwapEvent::Started(ref mut data) = saved.events[0].event {
+                data.started_at = now_ms() / 1000;
+            }
+            let saved = crate::mm2::lp_swap::recorded_by_taker(saved, ctx);
+            let uuid = saved.uuid;
+            block_on(SavedSwap::Taker(saved).save_to_db(ctx)).unwrap();
+            uuid
+        }
+
+        /// One run of the fee step from the swap's saved record, as a kick-start after a restart, or the resume after a
+        /// lost swap lock, runs it. The events it returns are not saved: the run ends before they are.
+        fn run_fee_step_from_record(ctx: &MmArc, uuid: &Uuid) -> (Option<TakerSwapCommand>, Vec<TakerSwapEvent>) {
+            let maker_coin = MmCoinEnum::Test(TestCoin::default());
+            let taker_coin = MmCoinEnum::Test(TestCoin::default());
+            let (swap, command) = block_on(TakerSwap::load_from_db_by_uuid(
+                ctx.clone(),
+                maker_coin,
+                taker_coin,
+                uuid,
+            ))
+            .unwrap();
+            assert!(matches!(command, Some(TakerSwapCommand::SendTakerFee)), "{command:?}");
+            block_on(swap.handle_command(TakerSwapCommand::SendTakerFee)).unwrap()
+        }
+
+        fn fee_sent(events: &[TakerSwapEvent]) -> TransactionIdentifier {
+            match events {
+                [TakerSwapEvent::TakerFeeSent(ident)] => ident.clone(),
+                other => panic!("expected TakerFeeSent, got {other:?}"),
+            }
+        }
+
+        /// The fee is broadcast, the run ends before `TakerFeeSent` is saved, and the swap goes on from its saved
+        /// record: the second run broadcasts the same transaction, so the coin was asked for one fee transaction.
+        #[test]
+        fn a_fee_step_that_runs_again_broadcasts_the_saved_transaction() {
+            let ctx = node_with_records();
+            let uuid = save_record_at_negotiated(&ctx);
+            script_fee_coin();
+
+            let (_, first) = run_fee_step_from_record(&ctx, &uuid);
+            let first = fee_sent(&first);
+            let (command, second) = run_fee_step_from_record(&ctx, &uuid);
+            let second = fee_sent(&second);
+
+            assert_eq!(
+                distinct_broadcast(),
+                1,
+                "distinct fee transactions the coin was asked to broadcast"
+            );
+            assert_eq!(first, second, "the second run reports the transaction of the first");
+            assert!(matches!(command, Some(TakerSwapCommand::WaitForMakerPayment)));
+        }
+
+        fn fee_send_failed(events: &[TakerSwapEvent]) -> String {
+            match events {
+                [TakerSwapEvent::TakerFeeSendFailed(err)] => err.error.clone(),
+                other => panic!("expected TakerFeeSendFailed, got {other:?}"),
+            }
+        }
+
+        fn saved_fee_of(ctx: &MmArc, uuid: Uuid) -> Option<Vec<u8>> {
+            match block_on(SavedSwap::load_my_swap_from_db(ctx, uuid)).unwrap() {
+                Some(SavedSwap::Taker(saved)) => saved.signed_taker_fee.map(|bytes| bytes.0),
+                other => panic!("expected a taker record, got {other:?}"),
+            }
+        }
+
+        /// The signed fee is in the swap's record before the coin is asked to broadcast it.
+        #[test]
+        fn the_signed_fee_is_saved_before_it_is_broadcast() {
+            let ctx = node_with_records();
+            let uuid = save_record_at_negotiated(&ctx);
+            script_fee_coin();
+            let (ctx_seen, uuid_seen) = (ctx.clone(), uuid);
+            TestCoin::send_taker_fee_saved_first.mock_safe(move |_, _, _, _, save| {
+                let tx = sign();
+                let (ctx, uuid) = (ctx_seen.clone(), uuid_seen);
+                MockResult::Return(Box::pin(async move {
+                    if save(tx.tx_hex()).await.is_err() {
+                        return Some(Err(coins::TransactionErr::Plain("not saved".into())));
+                    }
+                    let saved = match SavedSwap::load_my_swap_from_db(&ctx, uuid).await {
+                        Ok(Some(SavedSwap::Taker(saved))) => saved.signed_taker_fee.map(|bytes| bytes.0),
+                        other => panic!("expected a taker record, got {other:?}"),
+                    };
+                    assert_eq!(saved, Some(tx.tx_hex()), "saved before the broadcast");
+                    Some(broadcast(&tx).map(|_| tx))
+                }))
+            });
+
+            let (_, events) = run_fee_step_from_record(&ctx, &uuid);
+            let sent = fee_sent(&events);
+
+            assert_eq!(
+                saved_fee_of(&ctx, uuid),
+                Some(sent.tx_hex.0),
+                "the record keeps the broadcast fee"
+            );
+            assert_eq!(broadcast_asks(), 1);
+        }
+
+        /// A save that fails ends the step as a failed fee send, and nothing is broadcast.
+        #[test]
+        fn a_fee_that_cannot_be_saved_is_not_broadcast() {
+            let ctx = node_with_records();
+            let uuid = save_record_at_negotiated(&ctx);
+            script_fee_coin();
+            let maker_coin = MmCoinEnum::Test(TestCoin::default());
+            let taker_coin = MmCoinEnum::Test(TestCoin::default());
+            let (swap, _) = block_on(TakerSwap::load_from_db_by_uuid(
+                ctx.clone(),
+                maker_coin,
+                taker_coin,
+                &uuid,
+            ))
+            .unwrap();
+            // The record is gone between the load and the fee step: the save cannot be done.
+            std::fs::remove_file(my_swap_file_path(&ctx, &uuid)).unwrap();
+
+            let (command, events) = block_on(swap.handle_command(TakerSwapCommand::SendTakerFee)).unwrap();
+
+            let error = fee_send_failed(&events);
+            assert!(error.contains("not saved"), "{error}");
+            assert_eq!(signed(), 1);
+            assert_eq!(broadcast_asks(), 0, "nothing was broadcast");
+            assert!(matches!(command, Some(TakerSwapCommand::Finish)));
+        }
+
+        /// A fee step that runs again, after a run that saved the fee, signs nothing: it broadcasts the saved bytes.
+        #[test]
+        fn a_fee_step_that_runs_again_signs_nothing() {
+            let ctx = node_with_records();
+            let uuid = save_record_at_negotiated(&ctx);
+            script_fee_coin();
+
+            let (_, first) = run_fee_step_from_record(&ctx, &uuid);
+            fee_sent(&first);
+            let (_, second) = run_fee_step_from_record(&ctx, &uuid);
+            fee_sent(&second);
+            let (_, third) = run_fee_step_from_record(&ctx, &uuid);
+            fee_sent(&third);
+
+            assert_eq!(signed(), 1, "one fee transaction was signed in the swap");
+        }
+
+        /// A saved fee that cannot be broadcast and that the chain does not show ends the step as a failed fee
+        /// send; no replacement is signed, and the error text does not carry the signed transaction.
+        #[test]
+        fn a_saved_fee_that_cannot_be_broadcast_and_is_not_on_chain_fails_the_step() {
+            let ctx = node_with_records();
+            let uuid = save_record_at_negotiated(&ctx);
+            script_fee_coin();
+            let (_, first) = run_fee_step_from_record(&ctx, &uuid);
+            let first = fee_sent(&first);
+            chain_drops_and_refuses();
+
+            let (command, second) = run_fee_step_from_record(&ctx, &uuid);
+
+            let error = fee_send_failed(&second);
+            assert!(error.contains("<signed fee transaction>"), "{error}");
+            assert!(!error.contains(&hex::encode(&first.tx_hex.0)), "{error}");
+            assert_eq!(signed(), 1, "no replacement was signed");
+            assert_eq!(distinct_broadcast(), 1);
+            assert!(matches!(command, Some(TakerSwapCommand::Finish)));
+        }
+
+        /// A coin on the default sends its fee as before, and the record keeps no signed fee.
+        #[test]
+        fn a_coin_on_the_default_sends_its_fee_as_before() {
+            let ctx = node_with_records();
+            let uuid = save_record_at_negotiated(&ctx);
+            script_default_fee_coin();
+
+            let (command, events) = run_fee_step_from_record(&ctx, &uuid);
+
+            fee_sent(&events);
+            assert_eq!((signed(), broadcast_asks()), (1, 1));
+            assert_eq!(saved_fee_of(&ctx, uuid), None);
+            assert!(matches!(command, Some(TakerSwapCommand::WaitForMakerPayment)));
+        }
+
+        /// A record written before the saved fee existed loads unchanged, is written back without the new member,
+        /// and its fee step runs.
+        #[test]
+        fn an_old_record_loads_unchanged_and_its_fee_step_runs() {
+            let old: TakerSavedSwap = json::from_str(SAVED_WITH_TAKER_COIN_HTLC_PUB).unwrap();
+            assert_eq!(old.signed_taker_fee, None);
+            let written = json::to_value(&old).unwrap();
+            assert!(written.get("signed_taker_fee").is_none(), "{written}");
+            let reread: TakerSavedSwap = json::from_value(written).unwrap();
+            assert_eq!(reread, old);
+
+            let ctx = node_with_records();
+            let uuid = save_record_at_negotiated(&ctx);
+            script_fee_coin();
+            let (command, events) = run_fee_step_from_record(&ctx, &uuid);
+            fee_sent(&events);
+            assert!(matches!(command, Some(TakerSwapCommand::WaitForMakerPayment)));
+        }
+
+        /// The saved fee is in no RPC answer: the redacted copy that every answer, the report and the statistics
+        /// copy are made from does not carry it, nor does the `my_swap_status` answer.
+        #[test]
+        fn the_saved_fee_is_in_no_rpc_answer() {
+            let ctx = node_with_records();
+            let uuid = save_record_at_negotiated(&ctx);
+            script_fee_coin();
+            let (_, events) = run_fee_step_from_record(&ctx, &uuid);
+            let sent = fee_sent(&events);
+            let fee_hex = hex::encode(&sent.tx_hex.0);
+            assert_eq!(saved_fee_of(&ctx, uuid), Some(sent.tx_hex.0.clone()));
+
+            match block_on(SavedSwap::load_my_swap_secrets_hidden(&ctx, uuid)).unwrap() {
+                Some(SavedSwap::Taker(hidden)) => assert_eq!(hidden.signed_taker_fee, None),
+                other => panic!("expected a taker record, got {other:?}"),
+            }
+            let answer = block_on(crate::mm2::lp_swap::my_swap_status(
+                ctx.clone(),
+                json!({ "params": { "uuid": uuid } }),
+            ))
+            .unwrap();
+            let body = String::from_utf8(answer.into_body()).unwrap();
+            assert!(!body.contains("signed_taker_fee"), "{body}");
+            assert!(!body.contains(&fee_hex), "{body}");
+        }
+
+        /// Writes `bytes` into the record of the swap as its saved fee, as another fee step of the same swap would.
+        async fn record_gains_signed_fee(ctx: &MmArc, uuid: Uuid, bytes: Vec<u8>) {
+            let mut saved = match SavedSwap::load_my_swap_from_db(ctx, uuid).await {
+                Ok(Some(SavedSwap::Taker(saved))) => saved,
+                other => panic!("expected a taker record, got {other:?}"),
+            };
+            saved.signed_taker_fee = Some(bytes.into());
+            SavedSwap::Taker(saved).save_to_db(ctx).await.unwrap();
+        }
+
+        /// The save refuses when the record already holds a signed fee that this fee step did not save: the record
+        /// gains another fee after the step's first read and before its save. Nothing is broadcast, the step fails,
+        /// and the record keeps the fee it held.
+        #[test]
+        fn the_save_refuses_a_record_holding_a_fee_this_step_did_not_save() {
+            let ctx = node_with_records();
+            let uuid = save_record_at_negotiated(&ctx);
+            script_fee_coin();
+            let other = fee_tx(100).tx_hex();
+            let (ctx_seen, uuid_seen, other_seen) = (ctx.clone(), uuid, other.clone());
+            TestCoin::send_taker_fee_saved_first.mock_safe(move |_, _, _, _, save| {
+                let tx = sign();
+                let (ctx, uuid, other) = (ctx_seen.clone(), uuid_seen, other_seen.clone());
+                MockResult::Return(Box::pin(async move {
+                    record_gains_signed_fee(&ctx, uuid, other).await;
+                    if let Err(e) = save(tx.tx_hex()).await {
+                        return Some(Err(coins::TransactionErr::Plain(format!("not saved: {e}"))));
+                    }
+                    Some(broadcast(&tx).map(|_| tx))
+                }))
+            });
+
+            let (command, events) = run_fee_step_from_record(&ctx, &uuid);
+
+            let error = fee_send_failed(&events);
+            assert!(error.contains("not saved"), "{error}");
+            assert!(!error.contains(&hex::encode(&other)), "{error}");
+            assert!(!error.contains(&hex::encode(fee_tx(1).tx_hex())), "{error}");
+            assert_eq!(broadcast_asks(), 0, "nothing was broadcast");
+            assert_eq!(
+                saved_fee_of(&ctx, uuid),
+                Some(other),
+                "the record keeps the fee it held"
+            );
+            assert!(matches!(command, Some(TakerSwapCommand::Finish)));
+        }
+
+        /// The repeat inside one send (the retry at a raised fee rate) replaces the fee this same step saved: the
+        /// record holds the second bytes.
+        #[test]
+        fn the_repeat_inside_one_send_replaces_the_fee_this_step_saved() {
+            let ctx = node_with_records();
+            let uuid = save_record_at_negotiated(&ctx);
+            script_fee_coin();
+            TestCoin::send_taker_fee_saved_first.mock_safe(|_, _, _, _, save| {
+                let (first, second) = (sign(), sign());
+                MockResult::Return(Box::pin(async move {
+                    for tx in [&first, &second] {
+                        if let Err(e) = save(tx.tx_hex()).await {
+                            return Some(Err(coins::TransactionErr::Plain(format!("not saved: {e}"))));
+                        }
+                    }
+                    Some(broadcast(&second).map(|_| second))
+                }))
+            });
+
+            let (_, events) = run_fee_step_from_record(&ctx, &uuid);
+
+            let sent = fee_sent(&events);
+            assert_eq!(sent.tx_hex.0, fee_tx(2).tx_hex());
+            assert_eq!(
+                saved_fee_of(&ctx, uuid),
+                Some(fee_tx(2).tx_hex()),
+                "the record holds the second bytes"
+            );
+        }
+
+        /// The same bytes saved twice succeed: the record holds them once.
+        #[test]
+        fn the_same_fee_saved_twice_succeeds() {
+            let ctx = node_with_records();
+            let uuid = save_record_at_negotiated(&ctx);
+            script_fee_coin();
+            TestCoin::send_taker_fee_saved_first.mock_safe(|_, _, _, _, save| {
+                let tx = sign();
+                MockResult::Return(Box::pin(async move {
+                    for _ in 0..2 {
+                        if let Err(e) = save(tx.tx_hex()).await {
+                            return Some(Err(coins::TransactionErr::Plain(format!("not saved: {e}"))));
+                        }
+                    }
+                    Some(broadcast(&tx).map(|_| tx))
+                }))
+            });
+
+            let (_, events) = run_fee_step_from_record(&ctx, &uuid);
+
+            let sent = fee_sent(&events);
+            assert_eq!(saved_fee_of(&ctx, uuid), Some(sent.tx_hex.0));
+            assert_eq!(broadcast_asks(), 1);
+        }
+
+        /// The placeholder replaces the signed fee in an error text, in either case of its hex.
+        #[test]
+        fn an_error_text_never_carries_the_signed_fee() {
+            let bytes = [0xab, 0xcd, 0x01];
+            let text = "lower abcd01, upper ABCD01, other abcd02".to_owned();
+            assert_eq!(
+                without_signed_fee(text, &bytes),
+                "lower <signed fee transaction>, upper <signed fee transaction>, other abcd02"
+            );
+            assert_eq!(without_signed_fee("abc".to_owned(), &[]), "abc");
+        }
+
+        /// R27a item 2 with §51.6M R144: a fee send that ended with an error which kept the transaction is followed
+        /// on a coin with the read. When no node holds the transaction, the stored text carries the placeholder in
+        /// place of the fee the step handed to its save, and it ends with the phrase of how the wait ended.
+        #[test]
+        fn a_followed_fee_send_that_is_not_held_stores_the_placeholder_and_the_phrase_of_the_wait() {
+            use crate::mm2::lp_swap::kept_send_follow::scripted as followed;
+            use crate::mm2::lp_swap::kept_send_follow::NO_NODE_HELD_IT;
+
+            let ctx = node_with_records();
+            let uuid = save_record_at_negotiated(&ctx);
+            script_fee_coin();
+            chain_drops_and_refuses();
+            // The coin signs and the swap saves; the broadcast ends with an error that keeps the transaction, and
+            // whose text quotes it.
+            TestCoin::send_taker_fee_saved_first.mock_safe(|_, _, _, _, save| {
+                let tx = sign();
+                MockResult::Return(Box::pin(async move {
+                    if let Err(e) = save(tx.tx_hex()).await {
+                        return Some(Err(coins::TransactionErr::Plain(format!("not saved: {e}"))));
+                    }
+                    let text = match broadcast(&tx) {
+                        Err(refusal) => refusal.get_plain_text_format(),
+                        Ok(()) => panic!("the scripted node took a broadcast it refuses"),
+                    };
+                    Some(Err(coins::TransactionErr::TxRecoverable(tx, text)))
+                }))
+            });
+            // The coin has the read: no node returns the transaction, and the bound for broadcasting it again has
+            // passed.
+            let script = followed::Coin {
+                then: followed::Read::NotTaken,
+                ..followed::COIN
+            };
+            followed::coin_answers(script, &fee_tx(1));
+            let (swap, _) = block_on(TakerSwap::load_from_db_by_uuid(
+                ctx.clone(),
+                MmCoinEnum::Test(TestCoin::default()),
+                MmCoinEnum::Test(TestCoin::default()),
+                &uuid,
+            ))
+            .unwrap();
+
+            let follow = followed::PAST_THE_REBROADCAST_BOUND;
+            let (command, events) = block_on(swap.send_taker_fee_following(follow)).unwrap();
+
+            let error = fee_send_failed(&events);
+            let fee_hex = hex::encode(fee_tx(1).tx_hex());
+            assert!(
+                error.contains("the node refused the transaction <signed fee transaction>"),
+                "the stored text does not carry the send's error with the placeholder"
+            );
+            assert!(
+                !error.contains(&fee_hex) && !error.contains(&fee_hex.to_uppercase()),
+                "the stored text carries the signed fee"
+            );
+            assert!(
+                error.ends_with(&format!("; {}", NO_NODE_HELD_IT)),
+                "the stored text does not end with the phrase of how the wait ended"
+            );
+            assert!(
+                followed::lines(&uuid).iter().all(|(_, line)| !line.contains(&fee_hex)),
+                "a line of the wait carries the signed fee"
+            );
+            assert_eq!(
+                saved_fee_of(&ctx, uuid),
+                Some(fee_tx(1).tx_hex()),
+                "the record keeps the fee it saved"
+            );
+            assert_eq!((signed(), broadcast_asks()), (1, 1));
+            assert_eq!((followed::reads(), followed::broadcasts()), (2, 0));
+            assert!(
+                matches!(command, Some(TakerSwapCommand::Finish)),
+                "a failed fee send does not finish the swap"
+            );
+        }
     }
 
     /// T39.11.s (CRD ch.39 R39.11.28): a taker whose own payment coin cannot be watched is refused at start with
@@ -5426,6 +6550,41 @@ mod taker_swap_tests {
             "{err}"
         );
         assert!(!err.contains("may already have been broadcast"), "{err}");
+    }
+
+    /// CRD ch.51 R100 item 9, taker side: a recovery that ends on an undetermined spend read says how to fix it
+    /// once. The text of an EVM coin names the fix itself and is answered as the coin wrote it; a text without a
+    /// fix of the coin gets the fix of the swap layer.
+    #[test]
+    fn test_recover_funds_taker_swap_undetermined_spend_read_names_the_fix_once() {
+        fn recovery_error(search_error: String) -> String {
+            let (taker_swap, _, _) = taker_swap_with_saved_htlc_key();
+            TestCoin::tx_enum_from_bytes.mock_safe(|_, _| MockResult::Return(Ok(eth_tx_for_test().into())));
+            TestCoin::search_for_swap_tx_spend_my.mock_safe(move |_, _, _, _, _, _, _, _| {
+                MockResult::Return(Box::pin(futures::future::ready(Err(search_error.clone()))))
+            });
+            block_on(taker_swap.recover_funds_within(std::time::Duration::from_secs(600))).unwrap_err()
+        }
+
+        let undetermined = coins::swap_evidence::undetermined("fewer than two nodes answered", &["a.example:8545"]);
+        let of_an_evm_coin = format!(
+            "[ETH] the spend state of payment 0a0b is undetermined and the step waits: {undetermined}. To fix it, \
+             add a node on another host to the coin's node list or set swap_evidence_node"
+        );
+        let err = recovery_error(of_an_evm_coin.clone());
+        let from_the_coin = err.find("[ETH]").expect("the error carries the text of the coin");
+        assert_eq!(err[from_the_coin..], of_an_evm_coin);
+        assert_eq!(err.matches("swap_evidence_node").count(), 1);
+
+        let err = recovery_error(undetermined.clone());
+        let from_the_coin = err.find(&undetermined).expect("the error carries the text of the coin");
+        assert_eq!(
+            err[from_the_coin..],
+            format!(
+                "{undetermined}; to fix it, add a server on a second host to the coin's node list or set \
+                 `swap_evidence_node`"
+            )
+        );
     }
 
     /// R39.5.5 (T39.5.5 bullet 2), taker side: a refund that stalls names the refund stage and says the
@@ -7938,6 +9097,353 @@ mod taker_swap_tests {
         assert_eq!(SENDS.load(Ordering::SeqCst), 0);
     }
 
+    /// CRD ch.51 §51.6M, taker side: the taker fee send and the taker's refund send that ended with an error which
+    /// kept the signed transaction, with the stub coin, a scripted read and broadcast of the kept transaction and
+    /// the shortened pace. The taker's claim is in `ch51_claim_confirm`.
+    mod kept_sends {
+        use super::recovery_stage_two::{entries_of, with_a_record_of_its_own};
+        use super::*;
+        use crate::mm2::lp_swap::kept_send_follow::scripted::{self, coin_answers, kept_tx, Coin, Read, Step, StepRun,
+                                                              COIN, QUICK};
+        use coins::TransactionErr;
+        use std::cell::RefCell;
+
+        thread_local! {
+            /// The error the scripted send of the step ends with.
+            static SEND_ERROR: RefCell<Option<TransactionErr>> = const { RefCell::new(None) };
+            /// The number of reads of the kept transaction the coin had given at each look at the taker payment.
+            static READS_AT_LOOKS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+        }
+
+        fn failing_send() -> coins::TransactionFut {
+            let err = SEND_ERROR
+                .with(|e| e.borrow().clone())
+                .expect("the error of the scripted send is set");
+            Box::new(futures01::future::err(err))
+        }
+
+        /// The fee step of a taker swap inside its fee send deadline whose fee send ends with `err`.
+        fn run_fee(script: Coin, err: TransactionErr, follow: KeptSendPacing) -> StepRun {
+            let mut swap = taker_swap_with_coins("MAKERFEE", "TAKERFEE");
+            let dbdir = with_a_record_of_its_own(&mut swap);
+            {
+                let mut data = swap.w();
+                data.data.started_at = now_ms() / 1000;
+                data.data.lock_duration = 7800;
+            }
+            TestCoin::swap_evidence_ready.mock_safe(|_| MockResult::Return(Box::pin(async { Ok(()) })));
+            TestCoin::min_tx_amount.mock_safe(|_| MockResult::Return(BigDecimal::from(0)));
+            TestCoin::should_burn_dex_fee.mock_safe(|_| MockResult::Return(false));
+            SEND_ERROR.with(|e| *e.borrow_mut() = Some(err));
+            TestCoin::send_taker_fee.mock_safe(|_, _, _, _| MockResult::Return(failing_send()));
+            coin_answers(script, &kept_tx());
+
+            let (next, events) = block_on(swap.send_taker_fee_following(follow)).unwrap();
+            let (sent, stored) = match events.as_slice() {
+                [TakerSwapEvent::TakerFeeSent(fee)] => {
+                    assert!(
+                        matches!(next, Some(TakerSwapCommand::WaitForMakerPayment)),
+                        "a fee that counts as sent is not followed by the wait for the maker payment"
+                    );
+                    (Some(fee.tx_hash.0.clone()), None)
+                },
+                [TakerSwapEvent::TakerFeeSendFailed(err)] => {
+                    assert!(
+                        matches!(next, Some(TakerSwapCommand::Finish)),
+                        "a failed fee send does not finish the swap"
+                    );
+                    (None, Some(err.error.clone()))
+                },
+                _ => panic!("the fee step ended with other events than its success or its failure"),
+            };
+            let entries = entries_of(&swap).len();
+            std::fs::remove_dir_all(dbdir).ok();
+            StepRun {
+                uuid: swap.uuid,
+                ticker: "TAKERFEE".to_owned(),
+                sent,
+                stored,
+                entries,
+            }
+        }
+
+        const FEE: Step = Step {
+            run: run_fee,
+            role: "taker",
+            step: FollowedStep::Fee,
+            records: false,
+        };
+
+        /// R143, taker fee: a fee transaction a node holds at the first ask is recorded as `TakerFeeSent`, and the
+        /// swap waits for the maker payment.
+        #[test]
+        fn a_taker_fee_held_at_the_first_ask_counts_as_sent() { scripted::check_held_at_the_first_ask(&FEE); }
+
+        /// R142 item 3, taker fee: a broadcast of the same bytes that a node takes gives the same end.
+        #[test]
+        fn a_taker_fee_not_taken_and_then_taken_at_a_broadcast_counts_as_sent() {
+            scripted::check_not_taken_then_a_broadcast_a_node_takes(&FEE);
+        }
+
+        /// R142 item 3, taker fee: a send every node refused is not broadcast again and fails after two asks.
+        #[test]
+        fn a_taker_fee_every_node_refused_is_not_broadcast_again() { scripted::check_a_send_every_node_refused(&FEE); }
+
+        /// R142 item 3, R144, taker fee: past the bound two asks end the wait; the text names that end.
+        #[test]
+        fn a_taker_fee_not_taken_past_the_bound_fails_with_its_phrase() {
+            scripted::check_not_taken_past_the_rebroadcast_bound(&FEE);
+        }
+
+        /// R142 item 5, R144, taker fee: a wait that reaches its bound fails with the phrase of the bound.
+        #[test]
+        fn a_taker_fee_undetermined_to_the_bound_fails_with_the_phrase_of_the_bound() {
+            scripted::check_undetermined_to_the_bound(&FEE);
+        }
+
+        /// R141, taker fee: a fee transaction that is mined and failed is gone.
+        #[test]
+        fn a_taker_fee_mined_and_failed_is_gone() { scripted::check_mined_and_failed(&FEE); }
+
+        /// R140, taker fee: a send error without a transaction, and a coin without the read, fail at once.
+        #[test]
+        fn a_taker_fee_send_that_is_not_followed_fails_at_once() { scripted::check_a_send_that_is_not_followed(&FEE); }
+
+        /// The refund step of a taker swap past its lock time whose refund send ends with `err`. Every look at
+        /// the taker payment finds nothing and notes how many reads of the kept transaction came before it.
+        fn refund_step_with(
+            script: Coin,
+            err: TransactionErr,
+            follow: KeptSendPacing,
+        ) -> (
+            TakerSwap,
+            std::path::PathBuf,
+            (Option<TakerSwapCommand>, Vec<TakerSwapEvent>),
+        ) {
+            mock_gate_open_counting(Box::leak(Box::new(std::sync::atomic::AtomicUsize::new(0))));
+            SEND_ERROR.with(|e| *e.borrow_mut() = Some(err));
+            TestCoin::send_taker_refunds_payment.mock_safe(|_, _, _, _, _, _, _| MockResult::Return(failing_send()));
+            let (mut swap, _) = taker_swap_ready_to_refund(100);
+            let dbdir = with_a_record_of_its_own(&mut swap);
+            READS_AT_LOOKS.with(|looks| looks.borrow_mut().clear());
+            TestCoin::search_for_swap_tx_spend_my.mock_safe(|_, _, _, _, _, _, _, _| {
+                READS_AT_LOOKS.with(|looks| looks.borrow_mut().push(scripted::reads()));
+                MockResult::Return(Box::pin(futures::future::ready(Ok(None))))
+            });
+            coin_answers(script, &kept_tx());
+            let result = block_on(swap.refund_taker_payment_following(fast_pacing(), follow)).unwrap();
+            (swap, dbdir, result)
+        }
+
+        fn run_refund(script: Coin, err: TransactionErr, follow: KeptSendPacing) -> StepRun {
+            let (swap, dbdir, (next, events)) = refund_step_with(script, err, follow);
+            assert!(
+                matches!(next, Some(TakerSwapCommand::Finish)),
+                "the refund step is not followed by the finish"
+            );
+            let (sent, stored) = match events.as_slice() {
+                [TakerSwapEvent::TakerPaymentRefunded(refund)] => (Some(refund.tx_hash.0.clone()), None),
+                [TakerSwapEvent::TakerPaymentRefundFailed(err)] => (None, Some(err.error.clone())),
+                _ => panic!("the refund step ended with other events than its success or its failure"),
+            };
+            let entries = entries_of(&swap).len();
+            std::fs::remove_dir_all(dbdir).ok();
+            StepRun {
+                uuid: swap.uuid,
+                ticker: swap.taker_coin.ticker().to_owned(),
+                sent,
+                stored,
+                entries,
+            }
+        }
+
+        const REFUND: Step = Step {
+            run: run_refund,
+            role: "taker",
+            step: FollowedStep::Refund,
+            records: true,
+        };
+
+        /// R143, taker's refund: a refund a node holds at the first ask is recorded as `TakerPaymentRefunded`.
+        #[test]
+        fn a_taker_refund_held_at_the_first_ask_counts_as_sent() { scripted::check_held_at_the_first_ask(&REFUND); }
+
+        /// R142 item 3, taker's refund: a broadcast of the same bytes that a node takes gives the same end.
+        #[test]
+        fn a_taker_refund_not_taken_and_then_taken_at_a_broadcast_counts_as_sent() {
+            scripted::check_not_taken_then_a_broadcast_a_node_takes(&REFUND);
+        }
+
+        /// R142 item 3, taker's refund: a send every node refused is not broadcast again and fails after two asks.
+        #[test]
+        fn a_taker_refund_every_node_refused_is_not_broadcast_again() {
+            scripted::check_a_send_every_node_refused(&REFUND);
+        }
+
+        /// R142 item 3, R144, taker's refund: past the bound two asks end the wait; the text names that end.
+        #[test]
+        fn a_taker_refund_not_taken_past_the_bound_fails_with_its_phrase() {
+            scripted::check_not_taken_past_the_rebroadcast_bound(&REFUND);
+        }
+
+        /// R142 item 5, R144, taker's refund: a wait that reaches its bound fails with the phrase of the bound.
+        #[test]
+        fn a_taker_refund_undetermined_to_the_bound_fails_with_the_phrase_of_the_bound() {
+            scripted::check_undetermined_to_the_bound(&REFUND);
+        }
+
+        /// R141, taker's refund: a refund that is mined and failed is gone.
+        #[test]
+        fn a_taker_refund_mined_and_failed_is_gone() { scripted::check_mined_and_failed(&REFUND); }
+
+        /// R140, taker's refund: a send error without a transaction, and a coin without the read, end as before.
+        #[test]
+        fn a_taker_refund_send_that_is_not_followed_fails_at_once() {
+            scripted::check_a_send_that_is_not_followed(&REFUND);
+        }
+
+        // ---- CRD ch.51 T68 item 3: the transaction of the failed send in the refund-failed event ----
+
+        /// The member `failed_tx` of the refund-failed event that ends the refund step with `events`.
+        fn failed_refund_tx(events: &[TakerSwapEvent]) -> Option<TransactionIdentifier> {
+            match events {
+                [TakerSwapEvent::TakerPaymentRefundFailed(error)] => error.failed_tx.clone(),
+                _ => panic!("the refund step did not end with its failure event"),
+            }
+        }
+
+        /// T68 item 3, taker's refund (CRD ch.51, status note of 2026-12-14 after R50A, item 1): a refund send whose
+        /// error kept its transaction ends with `TakerPaymentRefundFailed` that holds the id and the bytes of that
+        /// transaction, on a coin with the read and on a coin without it; an error without a transaction, and a
+        /// step that ends at the cap of an undetermined refund gate without a send, give an event without the
+        /// member.
+        #[test]
+        fn t68_the_refund_failed_event_of_a_taker_holds_the_transaction_the_send_error_kept() {
+            let kept = kept_tx();
+            let kept_ident = TransactionIdentifier {
+                tx_hex: kept.tx_hex().into(),
+                tx_hash: kept.tx_hash(),
+            };
+            assert!(
+                !kept_ident.tx_hex.0.is_empty() && !kept_ident.tx_hash.0.is_empty(),
+                "the kept transaction has bytes and an id"
+            );
+            let gone = Coin {
+                reads: &[Read::Gone, Read::Gone],
+                ..COIN
+            };
+            let no_read = Coin {
+                has_read: false,
+                ..COIN
+            };
+            for coin in [gone, no_read] {
+                let err = scripted::send_error_keeping(&kept, None);
+                let (_swap, dbdir, (_, events)) = refund_step_with(coin, err, QUICK);
+                std::fs::remove_dir_all(dbdir).ok();
+                assert!(
+                    failed_refund_tx(&events).as_ref() == Some(&kept_ident),
+                    "the refund-failed event does not hold the id and the bytes of the kept transaction"
+                );
+            }
+
+            let without_tx = TransactionErr::Plain(scripted::SEND_ERROR.to_owned());
+            let (_swap, dbdir, (_, events)) = refund_step_with(gone, without_tx, QUICK);
+            std::fs::remove_dir_all(dbdir).ok();
+            assert!(
+                failed_refund_tx(&events).is_none(),
+                "the refund-failed event of an error without a transaction holds the member"
+            );
+
+            // The refund gate stays undetermined to its cap, on the clock of the test: nothing is sent.
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static SENDS: AtomicUsize = AtomicUsize::new(0);
+            let (swap, _published) = taker_swap_ready_to_refund(100);
+            start_test_clock();
+            TestCoin::can_refund_htlc.mock_safe(|_, _| {
+                advance_test_clock(UNDETERMINED_ANSWER_SECS);
+                MockResult::Return(Box::new(futures01::future::err(undetermined_read())))
+            });
+            mock_refund_rejected_then_accepted(0, NON_FINAL_TEXT, &SENDS);
+            let (_, events) = block_on(swap.refund_taker_payment_paced(cap_pacing())).unwrap();
+            assert!(
+                SENDS.load(Ordering::SeqCst) == 0 && failed_refund_tx(&events).is_none(),
+                "the refund-failed event of a step that sent nothing holds the member"
+            );
+        }
+
+        /// R144, taker's refund: the look of R31a item 3 runs after the wait and before the failure event. The
+        /// looks before the send saw no read of the kept transaction; the look after the send saw both.
+        #[test]
+        fn the_look_of_the_taker_refund_runs_after_the_wait() {
+            let script = Coin {
+                reads: &[Read::Gone, Read::Gone],
+                ..COIN
+            };
+            let err = scripted::send_error_keeping(&kept_tx(), None);
+            let (_swap, dbdir, (_, events)) = refund_step_with(script, err, QUICK);
+            std::fs::remove_dir_all(dbdir).ok();
+            assert!(
+                matches!(events.as_slice(), [TakerSwapEvent::TakerPaymentRefundFailed(_)]),
+                "the refund step did not end with its failure event"
+            );
+            assert_eq!(scripted::reads(), 2);
+            let reads_at_looks = READS_AT_LOOKS.with(|looks| looks.borrow().clone());
+            let (after_the_wait, before_the_send) = reads_at_looks.split_last().expect("the chain was looked at");
+            assert_eq!(*after_the_wait, 2, "the last look did not come after the wait");
+            assert!(
+                !before_the_send.is_empty() && before_the_send.iter().all(|reads| *reads == 0),
+                "a look before the send came after a read of the kept transaction"
+            );
+        }
+
+        /// R144, R143, taker's refund: the transaction-helper message of a followed send is sent once, at the
+        /// send's error: a refund a node holds is not announced a second time.
+        #[test]
+        fn the_helper_message_of_a_followed_taker_refund_is_sent_once() {
+            mock_gate_open_counting(Box::leak(Box::new(std::sync::atomic::AtomicUsize::new(0))));
+            let err = scripted::send_error_keeping(&kept_tx(), None);
+            SEND_ERROR.with(|e| *e.borrow_mut() = Some(err));
+            TestCoin::send_taker_refunds_payment.mock_safe(|_, _, _, _, _, _, _| MockResult::Return(failing_send()));
+            // A swap with a record of its own, and what it publishes on the P2P layer.
+            let swap_and_published = || {
+                let (mut swap, _) = taker_swap_ready_to_refund(100);
+                let dbdir = with_a_record_of_its_own(&mut swap);
+                let (tx, rx) = futures::channel::mpsc::channel(10);
+                crate::mm2::lp_network::P2PContext::new(tx).store_to_mm_arc(&swap.ctx);
+                (swap, dbdir, rx)
+            };
+
+            let (swap, dbdir, mut published) = swap_and_published();
+            let script = Coin {
+                reads: &[Read::Held],
+                ..COIN
+            };
+            coin_answers(script, &kept_tx());
+            let (_, events) = block_on(swap.refund_taker_payment_following(fast_pacing(), QUICK)).unwrap();
+            std::fs::remove_dir_all(dbdir).ok();
+            assert!(
+                matches!(events.as_slice(), [TakerSwapEvent::TakerPaymentRefunded(_)]),
+                "the refund a node holds was not recorded as the refund"
+            );
+            assert_eq!(published_count(&mut published), 1);
+
+            // Not held: the message of the failed send is still sent once.
+            let script = Coin {
+                reads: &[Read::Gone, Read::Gone],
+                ..COIN
+            };
+            let (swap, dbdir, mut published) = swap_and_published();
+            coin_answers(script, &kept_tx());
+            let (_, events) = block_on(swap.refund_taker_payment_following(fast_pacing(), QUICK)).unwrap();
+            std::fs::remove_dir_all(dbdir).ok();
+            assert!(
+                matches!(events.as_slice(), [TakerSwapEvent::TakerPaymentRefundFailed(_)]),
+                "the refund step did not end with its failure event"
+            );
+            assert_eq!(published_count(&mut published), 1);
+        }
+    }
+
     /// CRD ch.51 §51.6J, taker side with the stub coin: the entry before a broadcast (T47), the recovery preview (T48),
     /// the repeated recovery (T49) and the run's own entry (T50).
     mod recovery_stage_two {
@@ -7951,7 +9457,7 @@ mod taker_swap_tests {
 
         /// Moves `swap` to a node of its own whose records are kept in a new temporary directory, under a uuid of its
         /// own. Returns the directory.
-        fn with_a_record_of_its_own(swap: &mut TakerSwap) -> std::path::PathBuf {
+        pub(super) fn with_a_record_of_its_own(swap: &mut TakerSwap) -> std::path::PathBuf {
             let dbdir = std::env::temp_dir().join(format!("kdf-recovery-record-{}", Uuid::new_v4()));
             swap.ctx = MmCtxBuilder::default()
                 .with_conf(json!({ "netid": 8762, "dbdir": dbdir.to_string_lossy() }))
@@ -7964,7 +9470,7 @@ mod taker_swap_tests {
             dbdir
         }
 
-        fn entries_of(swap: &TakerSwap) -> Vec<RecoveryEntry> {
+        pub(super) fn entries_of(swap: &TakerSwap) -> Vec<RecoveryEntry> {
             block_on(load_attempts(&swap.ctx, &swap.uuid)).unwrap()
         }
 
@@ -8104,27 +9610,37 @@ mod taker_swap_tests {
             )))
         }
 
-        /// T50, taker claim and refund: a step that ends with its failure event after an error that kept the
-        /// transaction adds one entry with `origin` `swap`, `unknown`, the action, the coin, the hash, the hex and the
-        /// text of the event; an error without a transaction adds none.
+        /// T50, taker claim and refund: a send of the run that ended with an error which kept the transaction adds one
+        /// entry with `origin` `swap`, `unknown`, the action, the coin, the hash, the hex and a text; an error without
+        /// a transaction adds none. The text is that of the failure event of the refund step. A failed send of the
+        /// claim writes no event (§51.6M R145): its entry carries the send's error, and the run sends the claim again.
         #[test]
         fn t50_taker_run_failure_with_a_kept_transaction_is_recorded() {
-            TestCoin::send_taker_spends_maker_payment
-                .mock_safe(|_, _, _, _, _, _, _| MockResult::Return(kept_tx_error()));
+            use crate::mm2::lp_swap::legacy_claim_wait::scripted as chain;
+
+            chain::start_clock();
+            chain::script(chain::Chain {
+                sends: [chain::kept(eth_tx())].into(),
+                ..Default::default()
+            });
             let mut swap = taker_swap_before_its_claim();
             let dbdir = with_a_record_of_its_own(&mut swap);
-            let (_, events) = block_on(swap.spend_maker_payment()).unwrap();
-            let text = match events.as_slice() {
-                [TakerSwapEvent::MakerPaymentSpendFailed(err)] => err.error.clone(),
-                other => panic!("{other:?}"),
-            };
+            let (_, events) = block_on(swap.spend_maker_payment_following(chain::pacing(), KEPT_SEND_PACING)).unwrap();
+            assert!(
+                matches!(events.as_slice(), [TakerSwapEvent::MakerPaymentSpent(_)]),
+                "the second send of the run did not end the stage with the claim"
+            );
             let entries = entries_of(&swap);
             assert_eq!(entries.len(), 1);
             assert_eq!(entries[0].origin, RecoveryOrigin::Swap);
             assert_eq!(entries[0].broadcast, RecoveryBroadcast::Unknown);
             assert_eq!(entries[0].stage, Some(RecoveryStage::SpendOtherPayment));
             assert_carries(&entries[0], RecoveredSwapAction::SpentOtherPayment);
-            assert_eq!(entries[0].error.as_deref(), Some(text.as_str()));
+            let text = entries[0].error.as_deref().expect("the entry carries the send's error");
+            assert!(
+                text.ends_with("the node did not answer"),
+                "the entry does not carry the send's error"
+            );
             std::fs::remove_dir_all(dbdir).ok();
 
             mock_gate_open_counting(Box::leak(Box::new(AtomicUsize::new(0))));
@@ -8149,14 +9665,14 @@ mod taker_swap_tests {
             std::fs::remove_dir_all(dbdir).ok();
 
             // Without a kept transaction: no entry.
-            TestCoin::send_taker_spends_maker_payment.mock_safe(|_, _, _, _, _, _, _| {
-                MockResult::Return(Box::new(futures01::future::err(TransactionErr::Plain(
-                    "the node refused".to_owned(),
-                ))))
+            chain::start_clock();
+            chain::script(chain::Chain {
+                sends: [Err(TransactionErr::Plain("the node refused".to_owned()))].into(),
+                ..Default::default()
             });
             let mut swap = taker_swap_before_its_claim();
             let dbdir = with_a_record_of_its_own(&mut swap);
-            block_on(swap.spend_maker_payment()).unwrap();
+            block_on(swap.spend_maker_payment_following(chain::pacing(), KEPT_SEND_PACING)).unwrap();
             assert!(entries_of(&swap).is_empty());
             std::fs::remove_dir_all(dbdir).ok();
         }
@@ -8165,6 +9681,7 @@ mod taker_swap_tests {
     /// clock.
     mod ch51_claim_confirm {
         use super::*;
+        use crate::mm2::lp_swap::kept_send_follow::scripted as followed;
         use crate::mm2::lp_swap::legacy_claim_wait::scripted::{clock, failed, hash_of, ident, kept, lines_at, ops,
                                                                pacing, pending, script, start_clock, tx, unsure,
                                                                with_chain, Chain, Look, SECRET};
@@ -9003,19 +10520,448 @@ mod taker_swap_tests {
             assert_eq!(REFUND_CHAIN.load(Ordering::SeqCst), 0);
         }
 
-        /// T60 item 7: a claim send that fails in a run, not after a resume, still ends at the finish.
+        // ---- CRD ch.51 §51.6M: the taker's claim send that fails in a run (R145), and its follow-up (R140 to R144)
+
+        /// The text of R137 item 4 after three failed sends.
+        const THREE_SENDS_FAILED: &str = "The claim of the ticker maker payment could not be sent: the 3 send \
+                                          attempts of this run failed; recover_funds_of_swap can send it";
+
+        /// A send error that kept no transaction.
+        fn no_tx_error() -> coins::TransactionErr { coins::TransactionErr::Plain("the node refused".to_owned()) }
+
+        /// The claim stage of a run with the scripted clock and without sleeps; `follow` paces the wait of R142.
+        fn claim_in_a_run(swap: &TakerSwap, follow: KeptSendPacing) -> (Option<TakerSwapCommand>, Vec<TakerSwapEvent>) {
+            block_on(swap.spend_maker_payment_following(pacing(), follow)).unwrap()
+        }
+
+        fn attempt_line(swap: &TakerSwap, attempt: u32) -> String {
+            format!(
+                "Swap {}: sending the claim of the ticker maker payment failed, attempt {} of 3",
+                swap.uuid, attempt
+            )
+        }
+
+        /// R145 (replaces T60 item 7): a claim send that fails in a run does not finish the swap. It is the first
+        /// of the three sends of R137: no event is written for it, the entry of R118 is added when the error kept
+        /// the transaction, and the look of R137 item 1 and the next send follow. On a coin without the read of
+        /// R141 nothing is asked about the kept transaction.
         #[test]
-        fn t60_7_a_failed_claim_send_in_a_run_ends_at_the_finish() {
-            let swap = taker_swap_with_the_secret(0);
+        fn t60_7_a_failed_claim_send_in_a_run_is_the_first_send_of_the_run() {
+            start_clock();
+            let mut swap = taker_swap_with_the_secret(clock());
+            let dbdir = with_a_record_of_its_own(&mut swap);
             script(Chain {
-                sends: [Err(coins::TransactionErr::Plain("the node refused".to_owned()))].into(),
+                sends: [kept(tx(2)), Ok(tx(3))].into(),
                 ..Default::default()
             });
-            let (next, events) = block_on(swap.spend_maker_payment()).unwrap();
-            assert!(matches!(next, Some(TakerSwapCommand::Finish)));
-            assert!(matches!(events.as_slice(), [TakerSwapEvent::MakerPaymentSpendFailed(
-                _
-            )]));
+            let (next, events) = claim_in_a_run(&swap, followed::QUICK);
+            assert!(
+                matches!(next, Some(TakerSwapCommand::ConfirmMakerPaymentSpend)),
+                "the run did not go on to the confirm stage"
+            );
+            // The one event of the stage is the claim of the second send.
+            assert_eq!(events, [TakerSwapEvent::MakerPaymentSpent(ident(&tx(3)))]);
+            assert_eq!(ops(), ["send None", "look", "send None"]);
+            let entries = block_on(load_attempts(&swap.ctx, &swap.uuid)).unwrap();
+            std::fs::remove_dir_all(dbdir).ok();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].origin, RecoveryOrigin::Swap);
+            assert_eq!(entries[0].action, Some(RecoveredSwapAction::SpentOtherPayment));
+            assert_eq!(entries[0].tx_hash, Some(tx(2).tx_hash()));
+            let text = entries[0].error.as_deref().expect("the entry carries the send's error");
+            assert!(
+                text.ends_with("the node did not answer"),
+                "the entry does not carry the send's error alone"
+            );
+            assert_eq!(lines_at(Level::Warn), [attempt_line(&swap, 1)]);
+            assert!(
+                followed::lines(&swap.uuid).is_empty(),
+                "a coin without the read wrote a line of a wait"
+            );
+            // The look follows the failed send after the wait between the reads of the claim stages.
+            assert_eq!(CLAIM_WAIT_PACING.read_retry_secs, 15.);
+
+            // An error that kept no transaction: the same, without an entry.
+            start_clock();
+            let mut swap = taker_swap_with_the_secret(clock());
+            let dbdir = with_a_record_of_its_own(&mut swap);
+            script(Chain {
+                sends: [Err(no_tx_error()), Ok(tx(3))].into(),
+                ..Default::default()
+            });
+            let (_, events) = claim_in_a_run(&swap, followed::QUICK);
+            assert_eq!(events, [TakerSwapEvent::MakerPaymentSpent(ident(&tx(3)))]);
+            assert_eq!(ops(), ["send None", "look", "send None"]);
+            let entries = block_on(load_attempts(&swap.ctx, &swap.uuid)).unwrap();
+            std::fs::remove_dir_all(dbdir).ok();
+            assert!(entries.is_empty(), "a send that kept no transaction added an entry");
+        }
+
+        /// R145: the run makes at most three sends of the claim, the first one included, and ends as R137 item 4
+        /// states: one event, after the third send, and no refund chain.
+        #[test]
+        fn r145_three_failed_sends_of_a_run_end_as_the_resumed_stage_ends() {
+            static REFUND_CHAIN: AtomicUsize = AtomicUsize::new(0);
+            start_clock();
+            let mut swap = taker_swap_with_the_secret(clock());
+            let dbdir = with_a_record_of_its_own(&mut swap);
+            mock_refund_chain(&REFUND_CHAIN);
+            script(Chain {
+                sends: [kept(tx(2)), kept(tx(3)), kept(tx(4))].into(),
+                ..Default::default()
+            });
+            let (next, events) = claim_in_a_run(&swap, followed::QUICK);
+            assert!(
+                matches!(next, Some(TakerSwapCommand::Finish)),
+                "the run did not end at the finish"
+            );
+            assert_eq!(spend_failed_text(&events), THREE_SENDS_FAILED);
+            assert_eq!(ops(), ["send None", "look", "send None", "look", "send None"]);
+            let entries = block_on(load_attempts(&swap.ctx, &swap.uuid)).unwrap();
+            std::fs::remove_dir_all(dbdir).ok();
+            assert_eq!(entries.len(), 3);
+            assert!(
+                entries.iter().all(|e| e.origin == RecoveryOrigin::Swap),
+                "an entry of a failed send of the run has another origin"
+            );
+            assert_eq!(lines_at(Level::Warn), [
+                attempt_line(&swap, 1),
+                attempt_line(&swap, 2),
+                attempt_line(&swap, 3)
+            ]);
+            assert_eq!(REFUND_CHAIN.load(Ordering::SeqCst), 0);
+        }
+
+        /// R145: the look after the failed first send can end the stage. A spend with the swap's secret is
+        /// recorded as the claim and nothing more is sent; a look that is not answered until the stage deadline
+        /// ends the stage with the text of the deadline.
+        #[test]
+        fn r145_the_look_after_a_failed_first_send_can_end_the_stage() {
+            start_clock();
+            let mut swap = taker_swap_with_the_secret(clock());
+            let dbdir = with_a_record_of_its_own(&mut swap);
+            script(Chain {
+                sends: [kept(tx(2))].into(),
+                looks: [Look::Spent(tx(5))].into(),
+                ..Default::default()
+            });
+            let (next, events) = claim_in_a_run(&swap, followed::QUICK);
+            std::fs::remove_dir_all(dbdir).ok();
+            assert!(
+                matches!(next, Some(TakerSwapCommand::ConfirmMakerPaymentSpend)),
+                "the run did not go on to the confirm stage"
+            );
+            assert_eq!(events, [TakerSwapEvent::MakerPaymentSpent(ident(&tx(5)))]);
+            assert_eq!(ops(), ["send None", "look"]);
+
+            start_clock();
+            let mut swap = taker_swap_with_the_secret(clock());
+            let dbdir = with_a_record_of_its_own(&mut swap);
+            script(Chain {
+                sends: [kept(tx(2))].into(),
+                looks: [Look::Unanswered].into(),
+                look_secs: 4_000,
+                ..Default::default()
+            });
+            let (next, events) = claim_in_a_run(&swap, followed::QUICK);
+            std::fs::remove_dir_all(dbdir).ok();
+            assert!(
+                matches!(next, Some(TakerSwapCommand::Finish)),
+                "the run did not end at the finish"
+            );
+            assert!(
+                spend_failed_text(&events).starts_with(
+                    "The claim of the ticker maker payment could not be sent: the stage deadline passed; \
+                     recover_funds_of_swap can send it; to read the maker payment's state, "
+                ),
+                "the stage did not end with the text of the deadline"
+            );
+            assert_eq!(ops(), ["send None", "look"]);
+        }
+
+        // ---- CRD ch.51 T68 item 3: the transaction of the failed send in the claim-failed event ----
+
+        /// The member `failed_tx` of the claim-failed event that ends the claim stage with `events`.
+        fn spend_failed_tx(events: &[TakerSwapEvent]) -> Option<TransactionIdentifier> {
+            match events {
+                [TakerSwapEvent::MakerPaymentSpendFailed(err)] => err.failed_tx.clone(),
+                _ => panic!("the claim stage did not end with its failure event"),
+            }
+        }
+
+        /// The claim stage with the scripted `sends` and nothing found by its looks: in a run when `in_a_run`, else
+        /// as a swap resumed at the stage. Returns the events of the stage.
+        fn claim_stage_with_sends(
+            sends: [Result<TransactionEnum, coins::TransactionErr>; 3],
+            in_a_run: bool,
+        ) -> Vec<TakerSwapEvent> {
+            start_clock();
+            let mut swap = taker_swap_with_the_secret(clock());
+            let dbdir = with_a_record_of_its_own(&mut swap);
+            script(Chain {
+                sends: sends.into(),
+                ..Default::default()
+            });
+            let (next, events) = if in_a_run {
+                claim_in_a_run(&swap, followed::QUICK)
+            } else {
+                claim_again(&swap)
+            };
+            std::fs::remove_dir_all(dbdir).ok();
+            assert!(
+                matches!(next, Some(TakerSwapCommand::Finish)),
+                "the stage did not end at the finish"
+            );
+            assert!(
+                spend_failed_text(&events) == THREE_SENDS_FAILED,
+                "the stage did not end with the text of its used-up send attempts"
+            );
+            events
+        }
+
+        /// T68 item 3, taker's claim (CRD ch.51, status note of 2026-12-14 after R50A, item 1): the
+        /// `MakerPaymentSpendFailed` that ends the stage after its three send attempts holds the id and the bytes of
+        /// the transaction that the last failed send kept, in a run and in a resumed stage; when the last failed
+        /// send kept none, the event holds no member.
+        #[test]
+        fn t68_the_claim_failed_event_of_a_taker_holds_the_transaction_the_last_failed_send_kept() {
+            assert!(
+                !ident(&tx(4)).tx_hex.0.is_empty() && ident(&tx(4)) != ident(&tx(2)) && ident(&tx(4)) != ident(&tx(3)),
+                "the kept transactions of the script differ and have bytes"
+            );
+            for in_a_run in [true, false] {
+                let events = claim_stage_with_sends([kept(tx(2)), kept(tx(3)), kept(tx(4))], in_a_run);
+                assert!(
+                    spend_failed_tx(&events) == Some(ident(&tx(4))),
+                    "the claim-failed event does not hold the transaction the last failed send kept"
+                );
+
+                let events = claim_stage_with_sends([Err(no_tx_error()), Err(no_tx_error()), kept(tx(4))], in_a_run);
+                assert!(
+                    spend_failed_tx(&events) == Some(ident(&tx(4))),
+                    "the claim-failed event does not hold the transaction the last failed send kept"
+                );
+
+                let events = claim_stage_with_sends([kept(tx(2)), kept(tx(3)), Err(no_tx_error())], in_a_run);
+                assert!(
+                    spend_failed_tx(&events).is_none(),
+                    "the claim-failed event holds a transaction although the last failed send kept none"
+                );
+
+                let events =
+                    claim_stage_with_sends([Err(no_tx_error()), Err(no_tx_error()), Err(no_tx_error())], in_a_run);
+                assert!(
+                    spend_failed_tx(&events).is_none(),
+                    "the claim-failed event of errors without a transaction holds the member"
+                );
+            }
+        }
+
+        /// T68 item 3, taker's claim: a stage that ends for another reason than its used-up send attempts gives an
+        /// event without the member: the stage deadline, also after a failed send that kept its transaction, and a
+        /// maker payment found refunded, with nothing sent.
+        #[test]
+        fn t68_the_claim_failed_event_of_a_deadline_or_a_found_refund_holds_no_transaction() {
+            start_clock();
+            let mut swap = taker_swap_with_the_secret(clock());
+            let dbdir = with_a_record_of_its_own(&mut swap);
+            script(Chain {
+                sends: [kept(tx(2))].into(),
+                looks: [Look::Unanswered].into(),
+                look_secs: 4_000,
+                ..Default::default()
+            });
+            let (_, events) = claim_in_a_run(&swap, followed::QUICK);
+            std::fs::remove_dir_all(dbdir).ok();
+            assert!(
+                spend_failed_text(&events).contains("the stage deadline passed") && spend_failed_tx(&events).is_none(),
+                "the claim-failed event of the stage deadline holds the member"
+            );
+
+            start_clock();
+            let swap = taker_swap_with_the_secret(clock());
+            script(Chain {
+                looks: [Look::Unanswered].into(),
+                look_secs: 4_000,
+                ..Default::default()
+            });
+            let (_, events) = claim_again(&swap);
+            assert!(
+                sent_steps().is_empty()
+                    && spend_failed_text(&events).contains("the stage deadline passed")
+                    && spend_failed_tx(&events).is_none(),
+                "the claim-failed event of a stage that sent nothing holds the member"
+            );
+
+            start_clock();
+            let swap = taker_swap_with_the_secret(clock());
+            script(Chain {
+                looks: [Look::Refunded(tx(4))].into(),
+                ..Default::default()
+            });
+            let (_, events) = claim_again(&swap);
+            assert!(
+                sent_steps().is_empty()
+                    && spend_failed_text(&events).contains("the maker payment cannot be claimed")
+                    && spend_failed_tx(&events).is_none(),
+                "the claim-failed event of a found refund holds the member"
+            );
+        }
+
+        /// The claim stage of a run whose first claim send ends with `err`, on a coin that answers about the kept
+        /// transaction as `coin` says; the later sends of the run end with an error that kept no transaction.
+        fn run_claim(coin: followed::Coin, err: coins::TransactionErr, follow: KeptSendPacing) -> followed::StepRun {
+            start_clock();
+            let mut swap = taker_swap_with_the_secret(clock());
+            let dbdir = with_a_record_of_its_own(&mut swap);
+            script(Chain {
+                sends: [Err(err), Err(no_tx_error()), Err(no_tx_error())].into(),
+                ..Default::default()
+            });
+            followed::coin_answers(coin, &followed::kept_tx());
+            let (next, events) = claim_in_a_run(&swap, follow);
+            let entries = block_on(load_attempts(&swap.ctx, &swap.uuid)).unwrap();
+            std::fs::remove_dir_all(dbdir).ok();
+            let sent = match events.as_slice() {
+                [TakerSwapEvent::MakerPaymentSpent(claim)] => {
+                    assert!(
+                        matches!(next, Some(TakerSwapCommand::ConfirmMakerPaymentSpend)),
+                        "a claim that counts as sent is not followed by the confirm stage"
+                    );
+                    assert_eq!(ops(), ["send None"]);
+                    Some(claim.tx_hash.0.clone())
+                },
+                [TakerSwapEvent::MakerPaymentSpendFailed(err)] => {
+                    assert!(
+                        matches!(next, Some(TakerSwapCommand::Finish)),
+                        "the failed sends of the run did not end at the finish"
+                    );
+                    // R145: the text of the event is that of R137 item 4; the wait changes no word of it.
+                    assert_eq!(err.error, THREE_SENDS_FAILED);
+                    assert_eq!(ops(), ["send None", "look", "send None", "look", "send None"]);
+                    None
+                },
+                _ => panic!("the claim stage ended with other events than its claim or its failure"),
+            };
+            followed::StepRun {
+                uuid: swap.uuid,
+                ticker: swap.maker_coin.ticker().to_owned(),
+                sent,
+                // R145: a failed send of the claim writes no event; its text is in its entry of R118.
+                stored: entries.first().and_then(|entry| entry.error.clone()),
+                entries: entries.len(),
+            }
+        }
+
+        const CLAIM: followed::Step = followed::Step {
+            run: run_claim,
+            role: "taker",
+            step: FollowedStep::Claim,
+            records: true,
+        };
+
+        /// R143, taker's claim: a claim a node holds at the first ask is recorded as `MakerPaymentSpent`, and the
+        /// confirm stage follows; nothing more is sent.
+        #[test]
+        fn a_taker_claim_held_at_the_first_ask_counts_as_sent() { followed::check_held_at_the_first_ask(&CLAIM); }
+
+        /// R142 item 3, taker's claim: a broadcast of the same bytes that a node takes gives the same end.
+        #[test]
+        fn a_taker_claim_not_taken_and_then_taken_at_a_broadcast_counts_as_sent() {
+            followed::check_not_taken_then_a_broadcast_a_node_takes(&CLAIM);
+        }
+
+        /// R142 item 3, R145, taker's claim: a send every node refused is not broadcast again; after two asks the
+        /// entry of R118 is added and the looks and sends of R137 follow.
+        #[test]
+        fn a_taker_claim_every_node_refused_is_not_broadcast_again() {
+            followed::check_a_send_every_node_refused(&CLAIM);
+        }
+
+        /// R142 item 3, R144, taker's claim: past the bound two asks end the wait; the entry names that end.
+        #[test]
+        fn a_taker_claim_not_taken_past_the_bound_goes_on_with_its_phrase_in_the_entry() {
+            followed::check_not_taken_past_the_rebroadcast_bound(&CLAIM);
+        }
+
+        /// R142 item 5, R144, taker's claim: a wait that reaches its bound goes on with the phrase of the bound
+        /// in the entry.
+        #[test]
+        fn a_taker_claim_undetermined_to_the_bound_goes_on_with_the_phrase_of_the_bound() {
+            followed::check_undetermined_to_the_bound(&CLAIM);
+        }
+
+        /// R141 item 1, taker's claim: a claim that is mined and failed is held; the confirm stage owns it.
+        #[test]
+        fn a_taker_claim_mined_and_failed_is_held() { followed::check_mined_and_failed(&CLAIM); }
+
+        /// R140, R145, taker's claim: a send error without a transaction, and a coin without the read, are not
+        /// followed; the looks and sends of R137 come at once.
+        #[test]
+        fn a_taker_claim_send_that_is_not_followed_goes_on_at_once() {
+            followed::check_a_send_that_is_not_followed(&CLAIM);
+        }
+
+        /// R145: a later send of the run that kept its transaction is followed as the first one is; a transaction
+        /// a node holds ends the stage as the claim, without an entry of R118.
+        #[test]
+        fn r145_a_later_send_of_the_run_that_kept_its_transaction_is_followed() {
+            start_clock();
+            let mut swap = taker_swap_with_the_secret(clock());
+            let dbdir = with_a_record_of_its_own(&mut swap);
+            let kept_tx = followed::kept_tx();
+            script(Chain {
+                sends: [Err(no_tx_error()), Err(followed::send_error_keeping(&kept_tx, None))].into(),
+                ..Default::default()
+            });
+            let coin = followed::Coin {
+                reads: &[followed::Read::Held],
+                ..followed::COIN
+            };
+            followed::coin_answers(coin, &kept_tx);
+            let (next, events) = claim_in_a_run(&swap, followed::QUICK);
+            let entries = block_on(load_attempts(&swap.ctx, &swap.uuid)).unwrap();
+            std::fs::remove_dir_all(dbdir).ok();
+            assert!(
+                matches!(next, Some(TakerSwapCommand::ConfirmMakerPaymentSpend)),
+                "the run did not go on to the confirm stage"
+            );
+            assert_eq!(events, [TakerSwapEvent::MakerPaymentSpent(ident(&kept_tx))]);
+            assert_eq!(ops(), ["send None", "look", "send None"]);
+            assert_eq!(followed::reads(), 1);
+            assert!(entries.is_empty(), "a claim a node holds added an entry of R118");
+            assert_eq!(lines_at(Level::Warn), [attempt_line(&swap, 1), attempt_line(&swap, 2)]);
+        }
+
+        /// R142 item 5, taker's claim: the wait does not go past the stage deadline of R129. At the deadline the
+        /// first ask ends it, with the phrase of the bound in the entry, although the bound of the wait lies
+        /// ahead.
+        #[test]
+        fn r145_the_wait_of_a_claim_ends_at_the_stage_deadline() {
+            start_clock();
+            let mut swap = taker_swap_with_the_secret(clock());
+            let dbdir = with_a_record_of_its_own(&mut swap);
+            script(Chain::default());
+            let kept_tx = followed::kept_tx();
+            let coin = followed::Coin {
+                then: followed::Read::Undetermined,
+                ..followed::COIN
+            };
+            followed::coin_answers(coin, &kept_tx);
+            let err = followed::send_error_keeping(&kept_tx, None);
+            // The stage deadline is the moment of the scripted clock.
+            let held = block_on(swap.claim_send_failed(&err, 1, clock(), pacing(), followed::QUICK));
+            let entries = block_on(load_attempts(&swap.ctx, &swap.uuid)).unwrap();
+            std::fs::remove_dir_all(dbdir).ok();
+            assert!(held.is_none(), "a transaction whose state was not read counts as held");
+            assert_eq!((followed::reads(), followed::broadcasts()), (1, 0));
+            assert_eq!(entries.len(), 1);
+            let text = entries[0].error.as_deref().expect("the entry carries the send's error");
+            assert!(
+                text.ends_with("; the state of the signed transaction could not be read within the bound of the wait"),
+                "the entry does not end with the phrase of the bound"
+            );
+            followed::assert_no_node_text(&swap.uuid, &[text]);
         }
 
         /// T61 items 1 to 5, taker: on a coin whose claim is a UTXO-based transaction an unconfirmed claim is
@@ -9097,6 +11043,432 @@ mod taker_swap_tests {
             assert_eq!(ops(), ["read", "read", "read"]);
         }
     }
+
+    /// `STAGE-AWAIT-TAKER-PAYMENT-SPEND` (CRD ch.51 R30; 0.6.0 parity item A-1c, option 2): the wait for the
+    /// taker payment's own confirmations runs beside the search for the maker's spend of it.
+    mod await_spend_beside_the_confirmation_wait {
+        use super::*;
+        use futures::TryFutureExt;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        type ConfirmFut = Box<dyn futures01::Future<Item = (), Error = String> + Send>;
+
+        /// A taker swap at the stage: its payment is sent, its lock time is `lock_in_secs` from now, and the
+        /// coin's extraction answers [`MAKER_SECRET`], whose hash is the swap's secret hash.
+        fn taker_swap_awaiting_the_spend(
+            lock_in_secs: i64,
+        ) -> (
+            TakerSwap,
+            futures::channel::mpsc::Receiver<mm2_p2p::atomicdex_behaviour::AdexBehaviourCmd>,
+        ) {
+            let (taker_swap, _, _) = taker_swap_with_saved_htlc_key();
+            {
+                let mut w = taker_swap.w();
+                let now = now_ms() / 1000;
+                w.taker_payment = Some(TransactionIdentifier {
+                    tx_hex: vec![1u8].into(),
+                    tx_hash: vec![2u8].into(),
+                });
+                w.data.started_at = now;
+                w.data.lock_duration = 7800;
+                w.data.taker_payment_lock = now.saturating_add_signed(lock_in_secs);
+                w.secret_hash = crypto::secret_hash_algo::SecretHashAlgo::DHASH160
+                    .hash_secret(&MAKER_SECRET)
+                    .into();
+            }
+            // The taker payment message is published on the P2P layer while the stage runs.
+            let (tx, rx) = futures::channel::mpsc::channel(100);
+            crate::mm2::lp_network::P2PContext::new(tx).store_to_mm_arc(&taker_swap.ctx);
+            TestCoin::extract_secret.mock_safe(|_, _, _| MockResult::Return(Ok(MAKER_SECRET.to_vec())));
+            (taker_swap, rx)
+        }
+
+        fn failed_confirmation_wait() -> ConfirmFut {
+            Box::new(futures01::future::err("the server did not answer".to_owned()))
+        }
+
+        /// A confirmation wait that never ends by itself; `dropped` is set when the stage drops it.
+        fn endless_confirmation_wait(dropped: &'static AtomicBool) -> ConfirmFut {
+            struct OnDrop(&'static AtomicBool);
+            impl Drop for OnDrop {
+                fn drop(&mut self) { self.0.store(true, Ordering::SeqCst); }
+            }
+            let guard = OnDrop(dropped);
+            Box::new(
+                async move {
+                    let _guard = guard;
+                    futures::future::pending::<()>().await;
+                    Ok::<(), String>(())
+                }
+                .boxed()
+                .compat(),
+            )
+        }
+
+        /// A search that finds the maker's spend after `delay_secs`.
+        fn spend_found_after(delay_secs: f64) -> coins::TransactionFut {
+            Box::new(
+                async move {
+                    Timer::sleep(delay_secs).await;
+                    Ok(eth_tx_for_test().into())
+                }
+                .boxed()
+                .compat(),
+            )
+        }
+
+        fn search_timed_out() -> coins::TransactionFut {
+            Box::new(futures01::future::err(coins::TransactionErr::Plain(
+                "Waited too long for the payment to be spent".to_owned(),
+            )))
+        }
+
+        fn has_wait_confirm_failed(events: &[TakerSwapEvent]) -> bool {
+            events
+                .iter()
+                .any(|e| matches!(e, TakerSwapEvent::TakerPaymentWaitConfirmFailed(_)))
+        }
+
+        /// The confirmation read of the own payment fails and the maker's claim is found: the swap goes on to the
+        /// claim of the maker payment and records no `TakerPaymentWaitConfirmFailed`.
+        #[test]
+        fn a_failed_confirmation_wait_does_not_stop_a_claim_that_is_found() {
+            static SEARCHES: AtomicUsize = AtomicUsize::new(0);
+            let (taker_swap, _published) = taker_swap_awaiting_the_spend(3600);
+            TestCoin::wait_for_confirmations
+                .mock_safe(|_, _, _, _, _, _| MockResult::Return(failed_confirmation_wait()));
+            TestCoin::wait_for_tx_spend.mock_safe(|_, _, _, _, _| {
+                SEARCHES.fetch_add(1, Ordering::SeqCst);
+                MockResult::Return(spend_found_after(0.05))
+            });
+            TestCoin::send_taker_spends_maker_payment.mock_safe(|_, _, _, _, _, _, _| {
+                MockResult::Return(Box::new(futures01::future::ok(eth_tx_for_test().into())))
+            });
+
+            let (next, events) = block_on(taker_swap.wait_for_taker_payment_spend_paced(0.01)).unwrap();
+
+            assert!(!has_wait_confirm_failed(&events), "{events:?}");
+            assert_goes_on_to_spend_the_maker_payment(next, &events, &taker_swap);
+            assert_eq!(SEARCHES.load(Ordering::SeqCst), 1, "the running search is kept");
+
+            let (next, events) = block_on(taker_swap.spend_maker_payment()).unwrap();
+            assert!(
+                matches!(next, Some(TakerSwapCommand::ConfirmMakerPaymentSpend)),
+                "{next:?}"
+            );
+            assert!(
+                matches!(events.as_slice(), [TakerSwapEvent::MakerPaymentSpent(_)]),
+                "{events:?}"
+            );
+        }
+
+        /// A claim found while the confirmation wait still runs cuts the wait short.
+        #[test]
+        fn a_claim_found_while_the_confirmation_wait_runs_cuts_it_short() {
+            static WAIT_DROPPED: AtomicBool = AtomicBool::new(false);
+            let (taker_swap, _published) = taker_swap_awaiting_the_spend(3600);
+            TestCoin::wait_for_confirmations
+                .mock_safe(|_, _, _, _, _, _| MockResult::Return(endless_confirmation_wait(&WAIT_DROPPED)));
+            TestCoin::wait_for_tx_spend.mock_safe(|_, _, _, _, _| MockResult::Return(spend_found_after(0.)));
+
+            let (next, events) = block_on(taker_swap.wait_for_taker_payment_spend_paced(0.01)).unwrap();
+
+            assert_goes_on_to_spend_the_maker_payment(next, &events, &taker_swap);
+            assert!(WAIT_DROPPED.load(Ordering::SeqCst), "the confirmation wait is dropped");
+        }
+
+        /// The confirmation wait fails and no claim is found until the lock time: R30's timeout leads into the
+        /// refund chain, without `TakerPaymentWaitConfirmFailed`.
+        #[test]
+        fn a_failed_confirmation_wait_without_a_claim_ends_at_r30s_timeout() {
+            let (taker_swap, _published) = taker_swap_awaiting_the_spend(-1);
+            TestCoin::wait_for_confirmations
+                .mock_safe(|_, _, _, _, _, _| MockResult::Return(failed_confirmation_wait()));
+            TestCoin::wait_for_tx_spend.mock_safe(|_, _, _, _, _| MockResult::Return(search_timed_out()));
+
+            let (next, events) = block_on(taker_swap.wait_for_taker_payment_spend_paced(0.01)).unwrap();
+
+            assert!(matches!(next, Some(TakerSwapCommand::RefundTakerPayment)), "{next:?}");
+            let wait_until = taker_swap.r().data.taker_payment_lock + 3700;
+            assert!(
+                matches!(events.as_slice(), [
+                    TakerSwapEvent::TakerPaymentWaitForSpendFailed(_),
+                    TakerSwapEvent::TakerPaymentWaitRefundStarted { wait_until: w },
+                ] if *w == wait_until),
+                "{events:?}"
+            );
+        }
+
+        /// A search that ends with an error before the lock time while the confirmation wait runs starts again,
+        /// and the claim it then finds is taken.
+        #[test]
+        fn a_search_that_fails_before_the_lock_time_during_the_wait_starts_again() {
+            static SEARCHES: AtomicUsize = AtomicUsize::new(0);
+            static WAIT_DROPPED: AtomicBool = AtomicBool::new(false);
+            let (taker_swap, _published) = taker_swap_awaiting_the_spend(3600);
+            TestCoin::wait_for_confirmations
+                .mock_safe(|_, _, _, _, _, _| MockResult::Return(endless_confirmation_wait(&WAIT_DROPPED)));
+            TestCoin::wait_for_tx_spend.mock_safe(|_, _, _, _, _| {
+                let answer = if SEARCHES.fetch_add(1, Ordering::SeqCst) == 0 {
+                    search_timed_out()
+                } else {
+                    spend_found_after(0.)
+                };
+                MockResult::Return(answer)
+            });
+
+            let (next, events) = block_on(taker_swap.wait_for_taker_payment_spend_paced(0.01)).unwrap();
+
+            assert_goes_on_to_spend_the_maker_payment(next, &events, &taker_swap);
+            assert_eq!(SEARCHES.load(Ordering::SeqCst), 2);
+        }
+
+        fn ended_confirmation_wait(confirmed: bool) -> ConfirmFut {
+            if confirmed {
+                Box::new(futures01::future::ok(()))
+            } else {
+                failed_confirmation_wait()
+            }
+        }
+
+        /// A search that ends with an error after `delay_secs`, as one that could not read the chain.
+        fn search_failed_after(delay_secs: f64) -> coins::TransactionFut {
+            Box::new(
+                async move {
+                    Timer::sleep(delay_secs).await;
+                    Err(coins::TransactionErr::Plain("the server did not answer".to_owned()))
+                }
+                .boxed()
+                .compat(),
+            )
+        }
+
+        /// Once the confirmation wait has ended, with or without the confirmations, a search that ends with an
+        /// error before the lock time starts again, and the claim the next search finds is taken.
+        #[test]
+        fn after_the_wait_ends_a_search_that_fails_before_the_lock_time_starts_again() {
+            static SEARCHES: AtomicUsize = AtomicUsize::new(0);
+            for confirmed in [true, false] {
+                SEARCHES.store(0, Ordering::SeqCst);
+                let (taker_swap, _published) = taker_swap_awaiting_the_spend(3600);
+                TestCoin::wait_for_confirmations
+                    .mock_safe(move |_, _, _, _, _, _| MockResult::Return(ended_confirmation_wait(confirmed)));
+                TestCoin::wait_for_tx_spend.mock_safe(|_, _, _, _, _| {
+                    let answer = if SEARCHES.fetch_add(1, Ordering::SeqCst) == 0 {
+                        // Ends after the wait has ended.
+                        search_failed_after(0.05)
+                    } else {
+                        spend_found_after(0.)
+                    };
+                    MockResult::Return(answer)
+                });
+                TestCoin::send_taker_spends_maker_payment.mock_safe(|_, _, _, _, _, _, _| {
+                    MockResult::Return(Box::new(futures01::future::ok(eth_tx_for_test().into())))
+                });
+
+                let (next, events) = block_on(taker_swap.wait_for_taker_payment_spend_paced(0.01)).unwrap();
+
+                assert!(!has_wait_confirm_failed(&events), "{confirmed}: {events:?}");
+                assert_goes_on_to_spend_the_maker_payment(next, &events, &taker_swap);
+                assert_eq!(SEARCHES.load(Ordering::SeqCst), 2, "{confirmed}");
+                let (next, events) = block_on(taker_swap.spend_maker_payment()).unwrap();
+                assert!(
+                    matches!(next, Some(TakerSwapCommand::ConfirmMakerPaymentSpend)),
+                    "{confirmed}: {next:?}"
+                );
+                assert!(
+                    matches!(events.as_slice(), [TakerSwapEvent::MakerPaymentSpent(_)]),
+                    "{confirmed}: {events:?}"
+                );
+            }
+        }
+
+        /// Once the confirmation wait has ended, a search that keeps ending with an error is started again until
+        /// the lock time, and then R30's exit leads into the refund chain.
+        #[test]
+        fn after_the_wait_ends_a_search_that_keeps_failing_takes_r30s_exit_at_the_lock_time() {
+            static SEARCHES: AtomicUsize = AtomicUsize::new(0);
+            for confirmed in [true, false] {
+                SEARCHES.store(0, Ordering::SeqCst);
+                let (taker_swap, _published) = taker_swap_awaiting_the_spend(1);
+                TestCoin::wait_for_confirmations
+                    .mock_safe(move |_, _, _, _, _, _| MockResult::Return(ended_confirmation_wait(confirmed)));
+                TestCoin::wait_for_tx_spend.mock_safe(|_, _, _, _, _| {
+                    SEARCHES.fetch_add(1, Ordering::SeqCst);
+                    MockResult::Return(search_failed_after(0.05))
+                });
+
+                let (next, events) = block_on(taker_swap.wait_for_taker_payment_spend_paced(0.01)).unwrap();
+
+                assert!(
+                    matches!(next, Some(TakerSwapCommand::RefundTakerPayment)),
+                    "{confirmed}: {next:?}"
+                );
+                let wait_until = taker_swap.r().data.taker_payment_lock + 3700;
+                assert!(
+                    matches!(events.as_slice(), [
+                        TakerSwapEvent::TakerPaymentWaitForSpendFailed(_),
+                        TakerSwapEvent::TakerPaymentWaitRefundStarted { wait_until: w },
+                    ] if *w == wait_until),
+                    "{confirmed}: {events:?}"
+                );
+                assert!(now_ms() / 1000 >= taker_swap.r().data.taker_payment_lock, "{confirmed}");
+                assert!(
+                    SEARCHES.load(Ordering::SeqCst) >= 2,
+                    "{confirmed}: the search was started again"
+                );
+            }
+        }
+
+        /// The restart line of a run of the stage is written at the information level once, then at the debug
+        /// level.
+        #[test]
+        fn the_first_restart_is_logged_at_info_and_later_ones_at_debug() {
+            let mut restarted = false;
+            let levels: Vec<Level> = (0..3).map(|_| spend_search_restart_log_level(&mut restarted)).collect();
+            assert_eq!(levels, [Level::Info, Level::Debug, Level::Debug]);
+            // A new run of the stage starts with its own flag.
+            assert_eq!(spend_search_restart_log_level(&mut false), Level::Info);
+        }
+
+        /// The confirmation wait succeeds and the claim comes later: the swap goes on as before.
+        #[test]
+        fn a_confirmed_payment_and_a_later_claim_go_on_as_before() {
+            static SEARCHES: AtomicUsize = AtomicUsize::new(0);
+            let (taker_swap, _published) = taker_swap_awaiting_the_spend(3600);
+            TestCoin::wait_for_confirmations
+                .mock_safe(|_, _, _, _, _, _| MockResult::Return(Box::new(futures01::future::ok(()))));
+            TestCoin::wait_for_tx_spend.mock_safe(|_, _, _, _, _| {
+                SEARCHES.fetch_add(1, Ordering::SeqCst);
+                MockResult::Return(spend_found_after(0.05))
+            });
+
+            let (next, events) = block_on(taker_swap.wait_for_taker_payment_spend_paced(0.01)).unwrap();
+
+            assert_goes_on_to_spend_the_maker_payment(next, &events, &taker_swap);
+            assert_eq!(SEARCHES.load(Ordering::SeqCst), 1);
+        }
+
+        /// The confirmation wait succeeds and no claim is found until the lock time: R30's timeout, as before.
+        #[test]
+        fn a_confirmed_payment_without_a_claim_ends_at_r30s_timeout() {
+            let (taker_swap, _published) = taker_swap_awaiting_the_spend(-1);
+            TestCoin::wait_for_confirmations
+                .mock_safe(|_, _, _, _, _, _| MockResult::Return(Box::new(futures01::future::ok(()))));
+            TestCoin::wait_for_tx_spend.mock_safe(|_, _, _, _, _| {
+                MockResult::Return(Box::new(
+                    async {
+                        Timer::sleep(0.05).await;
+                        Err(coins::TransactionErr::Plain("Waited too long".to_owned()))
+                    }
+                    .boxed()
+                    .compat(),
+                ))
+            });
+
+            let (next, events) = block_on(taker_swap.wait_for_taker_payment_spend_paced(0.01)).unwrap();
+
+            assert!(matches!(next, Some(TakerSwapCommand::RefundTakerPayment)), "{next:?}");
+            assert!(
+                matches!(events.as_slice(), [
+                    TakerSwapEvent::TakerPaymentWaitForSpendFailed(_),
+                    TakerSwapEvent::TakerPaymentWaitRefundStarted { .. },
+                ]),
+                "{events:?}"
+            );
+        }
+
+        /// A spend whose secret cannot be extracted ends the swap as R30 states, also while the wait runs.
+        #[test]
+        fn a_spend_without_the_secret_finishes_as_r30_states() {
+            static WAIT_DROPPED: AtomicBool = AtomicBool::new(false);
+            let (taker_swap, _published) = taker_swap_awaiting_the_spend(3600);
+            TestCoin::wait_for_confirmations
+                .mock_safe(|_, _, _, _, _, _| MockResult::Return(endless_confirmation_wait(&WAIT_DROPPED)));
+            TestCoin::wait_for_tx_spend.mock_safe(|_, _, _, _, _| MockResult::Return(spend_found_after(0.)));
+            TestCoin::extract_secret.mock_safe(|_, _, _| MockResult::Return(Ok(vec![0x45; 32])));
+
+            let (next, events) = block_on(taker_swap.wait_for_taker_payment_spend_paced(0.01)).unwrap();
+
+            assert!(matches!(next, Some(TakerSwapCommand::Finish)), "{next:?}");
+            assert!(
+                matches!(events.as_slice(), [TakerSwapEvent::TakerPaymentWaitForSpendFailed(_)]),
+                "{events:?}"
+            );
+        }
+
+        /// A record an older version wrote with `TakerPaymentWaitConfirmFailed` still reads, resumes in the
+        /// refund chain (CRD ch.51 R32), and the refund chain runs as before.
+        #[test]
+        fn a_stored_wait_confirm_failed_still_resumes_in_the_refund_chain() {
+            let mut saved: TakerSavedSwap = json::from_str(SAVED_WITH_TAKER_COIN_HTLC_PUB).unwrap();
+            saved.events.truncate(6);
+            let ident = TransactionIdentifier {
+                tx_hex: vec![1u8].into(),
+                tx_hash: vec![2u8].into(),
+            };
+            saved.events.extend(
+                [
+                    TakerSwapEvent::TakerPaymentSent(ident),
+                    TakerSwapEvent::TakerPaymentWaitConfirmFailed("the server did not answer".into()),
+                    TakerSwapEvent::TakerPaymentWaitRefundStarted { wait_until: 0 },
+                ]
+                .map(|event| TakerSavedEvent { timestamp: 0, event }),
+            );
+            let saved: TakerSavedSwap = json::from_str(&json::to_string(&saved).unwrap()).unwrap();
+            assert!(matches!(
+                saved.events[7].event,
+                TakerSwapEvent::TakerPaymentWaitConfirmFailed(_)
+            ));
+            // Each of the two last events resumes in the refund chain.
+            for at in [7, 8] {
+                assert!(
+                    matches!(
+                        saved.events[at].get_command(),
+                        Some(TakerSwapCommand::RefundTakerPayment)
+                    ),
+                    "{at}"
+                );
+            }
+
+            let key_pair = key_pair_from_seed(SEED).unwrap();
+            let ctx = test_ctx_with_netid(key_pair);
+            TestCoin::ticker.mock_safe(|_| MockResult::Return("ticker"));
+            TestCoin::swap_contract_address.mock_safe(|_| MockResult::Return(None));
+            let (loaded, command) = TakerSwap::load_from_saved(
+                ctx.clone(),
+                MmCoinEnum::Test(TestCoin::default()),
+                MmCoinEnum::Test(TestCoin::default()),
+                crate::mm2::lp_swap::recorded_by_taker(saved, &ctx),
+            )
+            .unwrap();
+            assert!(
+                matches!(command, Some(TakerSwapCommand::RefundTakerPayment)),
+                "{command:?}"
+            );
+            assert!(loaded.refund_hand_over().is_none(), "no spend is recorded");
+
+            // The refund chain itself, on a swap in the same state.
+            static SENDS: AtomicUsize = AtomicUsize::new(0);
+            let (taker_swap, _published) = taker_swap_ready_to_refund(100);
+            taker_swap.apply_event(TakerSwapEvent::TakerPaymentWaitConfirmFailed(
+                "the server did not answer".into(),
+            ));
+            taker_swap.apply_event(TakerSwapEvent::TakerPaymentWaitRefundStarted { wait_until: 0 });
+            assert!(taker_swap.refund_hand_over().is_none());
+            TestCoin::can_refund_htlc
+                .mock_safe(|_, _| MockResult::Return(Box::new(futures01::future::ok(CanRefundHtlc::CanRefundNow))));
+            mock_refund_rejected_then_accepted(0, NON_FINAL_TEXT, &SENDS);
+
+            let (_, events) = block_on(taker_swap.refund_taker_payment_paced(fast_pacing())).unwrap();
+
+            assert!(
+                matches!(events.as_slice(), [TakerSwapEvent::TakerPaymentRefunded(_)]),
+                "{events:?}"
+            );
+            assert_eq!(SENDS.load(Ordering::SeqCst), 1);
+        }
+    }
 }
 
 /// ch.57 T11 (preview and version-2 parts) and T12 (R57.7A.3, R57.7A.4). `TestCoin::min_trading_vol` is mocked
@@ -9154,7 +11526,7 @@ mod ch57_min_trading_vol_tests {
             Err(e) => e,
             Ok(_) => panic!("maker build must be refused"),
         };
-        match TradePreimageRpcError::from_maker_order_build_error(maker_err, "WBTC8", "REL") {
+        match TradePreimageRpcError::from_maker_order_build_error(maker_err, "WBTC8", "REL", 8, 8) {
             TradePreimageRpcError::VolumeTooLow { coin, threshold, .. } => {
                 assert_eq!(coin, "WBTC8");
                 assert_eq!(MmNumber::from(threshold), one_smallest_unit_8());
@@ -9172,7 +11544,7 @@ mod ch57_min_trading_vol_tests {
             Err(e) => e,
             Ok(_) => panic!("taker build must be refused"),
         };
-        match TradePreimageRpcError::from_taker_order_build_error(taker_err, "WBTC8", "REL") {
+        match TradePreimageRpcError::from_taker_order_build_error(taker_err, "WBTC8", "REL", 8, 8) {
             TradePreimageRpcError::VolumeTooLow { coin, threshold, .. } => {
                 assert_eq!(coin, "WBTC8");
                 assert_eq!(MmNumber::from(threshold), one_smallest_unit_8());

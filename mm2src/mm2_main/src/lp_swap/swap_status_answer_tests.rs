@@ -8,9 +8,14 @@
 //! * the record in the answer is the stored record with exactly the redaction set blanked, each field in its place;
 //! * the record loaded again from the node's storage is the stored one, and its file has the same bytes.
 //!
+//! The table of the cases holds records whose send-failure events hold the member `failed_tx` (CRD ch.51 test row
+//! T68 item 4; the status notes of 2026-12-14 after R50A and in §51.6I): in the answer, the member of each of the
+//! six events keeps the id and holds no bytes, and every other member of the event is the stored one.
+//!
 //! No assertion message carries a value, a record or an answer body: the messages are fixed texts.
 
-use super::terminal_report_tests::{record, redaction_set, with_redaction_set_blanked, Outcome, Role, TestNode, ROLES};
+use super::terminal_report_tests::{failed_tx_members, record, redaction_set, send_failure_events,
+                                   with_redaction_set_blanked, Outcome, Role, TestNode, ROLES};
 use super::*;
 use crate::mm2::lp_swap::maker_swap::MakerSwapEvent;
 use crate::mm2::lp_swap::swap_v2_rpcs::{self, MySwapStatusError};
@@ -46,11 +51,17 @@ pub(super) fn stored_record(uuid: Uuid, role: Role, outcome: Outcome, ephemeral:
     swap
 }
 
-/// Cuts the record to the events of a swap that still runs.
-fn keep_running_events(swap: &mut SavedSwap) {
+/// Cuts the record to the events of a swap that still runs: the first [`RUNNING_EVENTS`] events, or, for the record
+/// whose claim send and refund send failed, every event before the last one, so that the running swap holds its
+/// send-failure events.
+fn keep_running_events(swap: &mut SavedSwap, outcome: Outcome) {
+    let kept = |events: usize| match outcome {
+        Outcome::ClaimAndRefundSendFailure => events.saturating_sub(1),
+        _ => RUNNING_EVENTS,
+    };
     match swap {
-        SavedSwap::Maker(maker) => maker.events.truncate(RUNNING_EVENTS),
-        SavedSwap::Taker(taker) => taker.events.truncate(RUNNING_EVENTS),
+        SavedSwap::Maker(maker) => maker.events.truncate(kept(maker.events.len())),
+        SavedSwap::Taker(taker) => taker.events.truncate(kept(taker.events.len())),
     }
 }
 
@@ -86,8 +97,13 @@ impl Case {
         let uuid = Uuid::new_v4();
         let mut stored = stored_record(uuid, role, outcome, ephemeral);
         if running {
-            keep_running_events(&mut stored);
+            keep_running_events(&mut stored, outcome);
         }
+        Case::from_record(node, uuid, role, ephemeral, stored)
+    }
+
+    /// A node that holds `stored`, a record of `role` with the uuid `uuid`.
+    pub(super) fn from_record(node: TestNode, uuid: Uuid, role: Role, ephemeral: bool, stored: SavedSwap) -> Case {
         node.store_own_record(&stored);
         let info = stored.get_my_info().expect("the record starts with its start event");
         block_on(insert_new_swap_to_db(
@@ -165,13 +181,38 @@ impl Case {
         values
     }
 
-    /// The whole text of the answer holds no stored value of the redaction set.
+    /// The bytes of the member `failed_tx` of each send-failure event of the stored record, as the text that a
+    /// serialized answer would carry them in. Each one is found exactly once in the stored record.
+    pub(super) fn stored_bytes_of_the_failed_sends(&self) -> Vec<String> {
+        let stored_text = self.stored_json.to_string();
+        let mut bytes = Vec::new();
+        for (name, _, tx_hex) in failed_tx_members(&self.stored_json) {
+            assert!(
+                send_failure_events(self.role).contains(&name.as_str()),
+                "the member is in a send-failure event of the role"
+            );
+            assert!(
+                tx_hex.len() == 80 && stored_text.matches(tx_hex.as_str()).count() == 1,
+                "the bytes of a failed send are found once in the stored record"
+            );
+            bytes.push(tx_hex);
+        }
+        bytes
+    }
+
+    /// The whole text of the answer holds no stored value of the redaction set and no bytes of a failed send.
     fn assert_answer_text_is_redacted(&self, body: &str) {
         let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
         let values = self.stored_values_of_the_redaction_set();
         assert!(values.len() >= 3, "the redaction set has at least three stored values");
         for value in values {
             assert!(!compact.contains(value.as_str()), "the answer carries a redacted field");
+        }
+        for bytes in self.stored_bytes_of_the_failed_sends() {
+            assert!(
+                !compact.contains(bytes.as_str()),
+                "the answer carries the bytes of a failed send"
+            );
         }
     }
 
@@ -212,15 +253,28 @@ impl Case {
     }
 }
 
-/// Runs `check` on a node for every role, with and without the per-swap peer-to-peer key. A finished record is
-/// checked for a successful swap and for a swap that failed at the payment stage; with `running`, the record is that
-/// of a swap in progress and the swap is in the running-swap registry while `check` runs.
-fn for_each_case(running: bool, check: impl Fn(&Case)) {
-    let outcomes: &[Outcome] = if running {
-        &[Outcome::Success]
+/// The outcomes of the records of the table: see [`for_each_case`].
+fn outcomes_of_the_table(running: bool) -> &'static [Outcome] {
+    if running {
+        &[Outcome::Success, Outcome::ClaimAndRefundSendFailure]
     } else {
-        &[Outcome::Success, Outcome::PaymentStageFailure]
-    };
+        &[
+            Outcome::Success,
+            Outcome::PaymentStageFailure,
+            Outcome::PaymentSendFailure,
+            Outcome::ClaimAndRefundSendFailure,
+        ]
+    }
+}
+
+/// Runs `check` on a node for every role, with and without the per-swap peer-to-peer key. A finished record is
+/// checked for a successful swap, for a swap that failed at the payment stage, for a swap whose payment send failed
+/// and for a swap whose claim send and refund send failed; the last two hold the member `failed_tx` in the three
+/// send-failure events of the role. With `running`, the record is that of a swap in progress (a successful course,
+/// and a course whose claim send and refund send failed) and the swap is in the running-swap registry while `check`
+/// runs.
+fn for_each_case(running: bool, check: impl Fn(&Case)) {
+    let outcomes = outcomes_of_the_table(running);
     for role in ROLES {
         for ephemeral in [true, false] {
             for outcome in outcomes {
@@ -233,6 +287,54 @@ fn for_each_case(running: bool, check: impl Fn(&Case)) {
                 case.assert_stored_record_is_unchanged();
             }
         }
+    }
+}
+
+/// T68 item 4, the table of the answers: the finished records of the table hold each of the six send-failure events
+/// with the member, and the running records hold the claim and the refund events of each role with it. In the
+/// record that an answer is compared with, the member of each such event keeps the id of the stored record and
+/// holds no bytes.
+#[test]
+fn the_table_of_the_answers_holds_each_send_failure_event_with_the_member() {
+    for running in [false, true] {
+        let mut seen = Vec::new();
+        for role in ROLES {
+            for outcome in outcomes_of_the_table(running) {
+                let case = Case::new(role, *outcome, false, running);
+                let stored = failed_tx_members(&case.stored_json);
+                let redacted = failed_tx_members(&case.redacted_json());
+                assert!(
+                    stored.len() == redacted.len() && case.stored_bytes_of_the_failed_sends().len() == stored.len(),
+                    "the record of an answer holds the member in each event that the stored record holds it in"
+                );
+                for (stored, redacted) in stored.iter().zip(&redacted) {
+                    assert!(
+                        stored.0 == redacted.0 && stored.1 == redacted.1 && stored.1.len() == 64,
+                        "the record of an answer keeps the id of the member in its event"
+                    );
+                    assert!(
+                        stored.2.len() == 80 && redacted.2.is_empty(),
+                        "the record of an answer holds no bytes of a failed send"
+                    );
+                    seen.push(stored.0.clone());
+                }
+            }
+        }
+        seen.sort();
+        let mut expected: Vec<&str> = ROLES
+            .into_iter()
+            .flat_map(|role| {
+                let names = send_failure_events(role);
+                // A running record of the table holds the claim and the refund events.
+                let first = if running { 1 } else { 0 };
+                names[first..].to_vec()
+            })
+            .collect();
+        expected.sort();
+        assert!(
+            seen == expected,
+            "the table holds each send-failure event with the member"
+        );
     }
 }
 

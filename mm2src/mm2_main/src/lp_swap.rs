@@ -94,6 +94,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 #[path = "lp_swap/check_balance.rs"] mod check_balance;
 #[path = "lp_swap/dex_fee.rs"] mod dex_fee;
+#[path = "lp_swap/display_amounts.rs"]
+pub(crate) mod display_amounts;
 pub(crate) use recovery_bound::{recover_within, HtlcDetectionParams, RecoveryStage, RecoveryStages,
                                 RECOVER_FUNDS_TOTAL_BOUND};
 pub(crate) use refund_retry::{retried_refund_rejection, NON_FINAL_REFUND_RETRY_SECS};
@@ -102,6 +104,7 @@ pub(crate) use refund_retry::{retried_refund_rejection, NON_FINAL_REFUND_RETRY_S
 pub use dex_fee::{compute_dex_fee, compute_dex_fee_with_taker_pubkey, dex_fee_amount, dex_fee_amount_from_taker_coin};
 pub(crate) use dex_fee::{compute_dex_fee_v2_with_taker_pubkey_from_coin, dex_fee_rate, dex_fee_threshold};
 #[path = "lp_swap/evidence_wait.rs"] mod evidence_wait;
+#[path = "lp_swap/kept_send_follow.rs"] mod kept_send_follow;
 #[path = "lp_swap/legacy_claim_wait.rs"] mod legacy_claim_wait;
 #[path = "lp_swap/maker_swap.rs"] mod maker_swap;
 #[path = "lp_swap/maker_swap_v2.rs"] pub mod maker_swap_v2;
@@ -109,6 +112,9 @@ pub(crate) use dex_fee::{compute_dex_fee_v2_with_taker_pubkey_from_coin, dex_fee
 #[path = "lp_swap/my_swaps_storage.rs"] mod my_swaps_storage;
 #[path = "lp_swap/pubkey_banning.rs"] mod pubkey_banning;
 #[path = "lp_swap/recovery_bound.rs"] mod recovery_bound;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "lp_swap/recovery_bound_tests.rs"]
+mod recovery_bound_tests;
 #[path = "lp_swap/recovery_record.rs"] mod recovery_record;
 #[path = "lp_swap/recovery_status.rs"] mod recovery_status;
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -697,12 +703,16 @@ pub async fn get_locked_amount_rpc(
     ctx: MmArc,
     req: GetLockedAmountReq,
 ) -> Result<GetLockedAmountResp, MmError<GetLockedAmountRpcError>> {
-    lp_coinfind_or_err(&ctx, &req.coin).await.mm_err(Into::into)?;
+    let coin = lp_coinfind_or_err(&ctx, &req.coin).await.mm_err(Into::into)?;
     let locked_amount = get_locked_amount(&ctx, &req.coin);
+
+    // The answer shows the amount at the coin's decimals; `rational` and `fraction` stay exact.
+    let mut locked_amount = MmNumberMultiRepr::from(locked_amount);
+    locked_amount.decimal = display_amounts::display_truncated(&locked_amount.decimal, coin.decimals());
 
     Ok(GetLockedAmountResp {
         coin: req.coin,
-        locked_amount: locked_amount.into(),
+        locked_amount,
     })
 }
 
@@ -1525,7 +1535,7 @@ struct SwapNegotiationData {
     persistent_pubkey: H264,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct TransactionIdentifier {
     /// Raw bytes of signed transaction in hexadecimal string, this should be sent as is to send_raw_transaction RPC to broadcast the transaction
     tx_hex: BytesJson,

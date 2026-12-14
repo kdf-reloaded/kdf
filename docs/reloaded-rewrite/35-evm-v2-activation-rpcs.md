@@ -815,6 +815,167 @@ coin signs itself (swap payments, spends, refunds, approvals, `withdraw`) is
 > behavior on these three points was not checked, so nothing here is bound
 > against it.
 
+> **Status note (2026-12-12, Reloaded-original, clean side; maintainer
+> decision of 2026-12-12).** One addition after step 2: the look after an
+> accepted send. No existing sentence is changed. Steps 1 to 3, the result
+> of the send, its errors and its timing stay as written.
+>
+> Step 2 ends at the first acceptance, so the transaction can rest with one
+> node. After a broadcast of step 2 that a node accepted, the coin asks
+> whether its nodes return the transaction and sends the same signed bytes
+> again while too few of them do.
+>
+> 1. *Which sends.* Every send that goes through steps 1 to 3 (swap sends of
+>    both protocol versions, the taker fee, a token approval), on a coin
+>    whose node list holds nodes of at least two distinct hosts and that is
+>    not of the TRON family. Hosts are told apart as chapter 51 R100 item 7
+>    tells them apart. A coin with one node, or with nodes of one host, has
+>    no look and makes no request for one. A caller-supplied raw
+>    transaction has no look.
+> 2. *Beside the send.* The look is a task of the coin instance, started at
+>    the acceptance. The send does not wait for it. The look holds no nonce
+>    lock and changes neither the record of accepted nonces (R35.1.12A item
+>    1) nor anything the send returns. It is work of the instance that is
+>    registered under the coin's ticker: a send of an instance that is not
+>    registered has no look. The look ends when that instance is removed,
+>    and it makes no further request once the node is stopping. A look that
+>    ended leaves nothing with the instance.
+> 3. *An ask.* Every node of the coin is asked at the same time, each on
+>    its own, for the transaction by its hash. The ask counts the hosts
+>    whose nodes return it.
+>    - A node returns it with a block: the look ends.
+>    - Nodes of two or more hosts return it: the look ends.
+>    - Otherwise, also when a read failed: the same signed bytes are
+>      broadcast again to every node of the coin, as item 3 of the status
+>      note of 2026-12-11 above sends them (nothing is signed, step 1 is
+>      not repeated). When every node refuses the bytes, the look ends.
+>      Otherwise it goes on to the next ask, if there is one.
+> 4. *Pace and bound.* Three asks: 15, 45 and 105 seconds after the
+>    acceptance. After the third ask and its broadcast the look ends.
+> 5. *Lines.* They name the coin and the transaction hash and no node:
+>    - at **info**, once per look, at its first broadcast: `[<ticker>]
+>      transaction <hash>: nodes of <k> of <h> hosts return it <secs> s
+>      after a node accepted it; it is broadcast again to every node`;
+>    - at **warn**, once, when the look ends after the third ask without
+>      two hosts and without a block: `[<ticker>] transaction <hash>: nodes
+>      of <k> of <h> hosts return it <secs> s after a node accepted it; it
+>      was broadcast again <m> times and is not followed further here`. A
+>      look that ends because every node refused the bytes, at the third
+>      ask too, has no such line;
+>    - at **debug**: each ask and every other end of a look. The per-node
+>      lines of the broadcast inside a look are written at debug.
+>
+>    `<secs>` is the measured time of the ask since the acceptance, in
+>    whole seconds. The line a directed read writes for a node's own
+>    failure (R35.1.15) is not a line of the look and is written as for any
+>    other directed read.
+>
+> The look writes no swap event and stores nothing; no wire shape changes.
+> What a swap does with its transaction afterwards is the swap's own rule
+> (chapter 51). The reference's behavior on this point was not checked, so
+> nothing here is bound against it.
+
+> **Status note (2026-12-13, Reloaded-original, clean side; maintainer
+> decisions of 2026-12-12).** Two additions for a transaction whose send
+> ended with an error that kept the signed bytes: a read of that
+> transaction, and the second broadcast of item 3 of the status note of
+> 2026-12-11 above for more than the payment call. A swap uses both for
+> its fee, its claims and its refunds (chapter 51 §51.6M). No existing
+> sentence is changed. A coin of the TRON family has neither.
+>
+> 1. *The read of a kept transaction.* The coin has this read for a signed
+>    transaction that the coin's own address signed. It answers one of:
+>    - *a node returns it, and it is not mined*: a node returns the
+>      transaction by its hash and has no receipt of it;
+>    - *mined and succeeded*, or *mined and failed*, by the status of its
+>      receipt;
+>    - *its nonce is used*: no node returns the transaction and the
+>      signer's transaction count is above the transaction's nonce. Every
+>      node of the coin is then asked for the transaction once more, each
+>      on its own; when one returns it, the answer is undetermined
+>      instead;
+>    - *not taken*: no node returns the transaction and the signer's
+>      transaction count is not above its nonce, so it can still be mined;
+>    - *undetermined*: a read failed, or the nodes do not agree.
+>
+>    The node requests are those of the payment's read after a failed send
+>    (chapter 51, status note of 2026-11-28 after R29): the transaction by
+>    its hash, then its receipt, or the signer's transaction count when the
+>    node does not return the transaction. Where the coin has agreed swap
+>    reads (chapter 51 R100), each node is read at its own latest block and
+>    two hosts must give the same answer; an answer in which a node returns
+>    the transaction, not mined or mined and succeeded, is taken from one
+>    node. Elsewhere the
+>    requests go once through the node failover. Unlike the payment's read,
+>    this read does not ask the swap contract for a state: it answers for
+>    the transaction only.
+> 2. *The second broadcast.* Item 3 of the status note of 2026-12-11 above
+>    holds for every transaction that has the read of item 1, with the same
+>    three answers and the same record of the nonce on *held*. The last
+>    sentence of that item stays true for the wait it names, the one after
+>    a failed send of a swap's payment.
+>
+> Both are local to the node: no wire shape changes and nothing is signed.
+> The reference's behavior on these points was not checked, so nothing here
+> is bound against it.
+
+> **Status note (2026-12-14, Reloaded-original, clean side; maintainer
+> decision of 2026-12-14).** *The look for a kept transaction that a node
+> holds.* One addition to the status notes of 2026-12-12 and 2026-12-13
+> above. No existing sentence is changed.
+>
+> A send that ended with an error starts no look, since no node accepted
+> it. When the coin then finds that a node holds the kept transaction, the
+> transaction can rest with that one node, as after an acceptance at step
+> 2. The coin then starts the look of the status note of 2026-12-12 for it.
+>
+> 1. *When the look starts.* For a kept transaction of the coin's own
+>    address, on a coin that has a look (item 1 of the status note of
+>    2026-12-12), at each of:
+>    - a second broadcast of the kept transaction (item 3 of the status
+>      note of 2026-12-11 and item 2 of the status note of 2026-12-13) that
+>      answers *held*: a node took the transaction, or answered that it
+>      already has it;
+>    - a read of the kept transaction (item 1 of the status note of
+>      2026-12-13) that answers that a node returns it and it is not mined.
+>
+>    A read that answers *mined and succeeded* starts no look, and neither
+>    does any other answer.
+> 2. *Once per transaction.* The coin instance keeps the hashes of the
+>    kept transactions for which it started a look, at most 1,024 of them
+>    with the oldest dropped first, for its session. A transaction whose
+>    hash is kept starts no second look, whichever of the two events of
+>    item 1 comes again. A token keeps its own hashes.
+> 3. *The look* is the one of the status note of 2026-12-12, items 2 to 5,
+>    with the same asks, ends and log lines. Its times count from the
+>    moment the look is started, which stands for the acceptance in those
+>    items and in its lines.
+> 4. *What does not change.* The answer of the second broadcast and of the
+>    read, the record of the nonce, and every step of a swap that uses them
+>    (chapter 51 §51.6M) are as before: none of them waits for the look or
+>    depends on how it ends. A send that a node accepted starts its look at
+>    step 2 as before and is not counted in item 2.
+>
+> Known limit: a coin instance that is not the registered instance of its
+> ticker makes no look (item 2 of the status note of 2026-12-12) and keeps
+> the hash all the same.
+>
+> Local to the node: no wire shape changes and nothing is signed. The
+> reference's behavior on this point was not checked, so nothing here is
+> bound against it.
+>
+> T35.42 *The look for a kept transaction that a node holds.* With scripted
+> nodes of two hosts: a second broadcast of a kept transaction that a node
+> takes starts one look, which asks the nodes for the transaction and sends
+> the same bytes again while nodes of fewer than two hosts return it; a
+> second broadcast that a node answers with "already known" starts it too; a
+> read that shows the transaction returned by a node and not mined starts
+> it; a read that shows it mined, a refused or open second broadcast and an
+> undetermined read start none; a second event for the same transaction
+> starts no second look; the memory keeps at most 1,024 hashes; a coin
+> whose nodes are of one host starts none; the answers of the second
+> broadcast and of the read are the same with and without a look.
+
 A caller-supplied raw transaction submitted through the `send_raw_transaction`
 RPC is **not** a signed-by-the-coin send: it is broadcast through R35.1.8, so a
 JSON-RPC rejection from the first node leads to a submission to the next node,
@@ -3116,3 +3277,27 @@ is decided together with this item.
   points was not checked and nothing is bound against it. They take no
   forbidden-class input, so chapter 01 R38 is not engaged and no gate pass
   is required. No cleared sentence was edited.
+- *Clean-side addition of 2026-12-12 (PR #616, forbidden corpus not
+  consulted):* the status note of 2026-12-12 after R35.1.12 (the look after
+  an accepted send). It records the maintainer's decision of 2026-12-12 and
+  rests on this repository's code. The reference's behavior on this point
+  was not checked and nothing is bound against it. It takes no
+  forbidden-class input, so chapter 01 R38 is not engaged and no gate pass
+  is required. No cleared sentence was edited.
+- *Clean-side addition of 2026-12-13 (PR #625; forbidden corpus not
+  consulted):* the status note of 2026-12-13 after R35.1.12 (the read of a
+  kept transaction, and the second broadcast for every transaction that
+  has that read). It records the maintainer's decisions of 2026-12-12 and
+  rests on this repository's code. The reference's behavior on these points
+  was not
+  checked and nothing is bound against it. It takes no forbidden-class
+  input, so chapter 01 R38 is not engaged and no gate pass is required. No
+  cleared sentence was edited.
+- *Clean-side addition of 2026-12-14 (PR #629; forbidden corpus not
+  consulted):* the status note of 2026-12-14 after R35.1.12 (the look for a
+  kept transaction
+  that a node holds) and the test row T35.42 inside it. It records the
+  maintainer's decision of 2026-12-14 and rests on this repository's code.
+  The reference's behavior on this point was not checked and nothing is
+  bound against it. It takes no forbidden-class input, so chapter 01 R38 is
+  not engaged and no gate pass is required. No cleared sentence was edited.

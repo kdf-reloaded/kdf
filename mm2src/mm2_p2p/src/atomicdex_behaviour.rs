@@ -1,6 +1,6 @@
 use crate::{adex_ping::AdexPing,
             peers_exchange::{strip_p2p_suffix, PeerAddresses, PeersExchange},
-            redial_guard::{LocalClose, RedialGuardConfig, RedialGuards},
+            redial_guard::{LocalClose, RedialGuardConfig, RedialGuards, UnreachableHoldoff},
             request_response::{build_request_response_behaviour, LocalFailure, PeerRequest, PeerResponse,
                                RequestResponseBehaviour, RequestResponseBehaviourEvent, RequestResponseSender},
             runtime::{SwarmRuntimeOps, SWARM_RUNTIME},
@@ -10,7 +10,7 @@ use futures::{channel::{mpsc::{channel, Receiver, Sender},
                         oneshot},
               future::{abortable, join_all, poll_fn, AbortHandle},
               Future, SinkExt, StreamExt};
-use libp2p::core::transport::Boxed as BoxedTransport;
+use libp2p::core::transport::{timeout::TransportTimeoutError, Boxed as BoxedTransport};
 use libp2p::floodsub::{Floodsub, FloodsubEvent, Topic as FloodsubTopic};
 use libp2p::gossipsub::{Behaviour as Gossipsub, ConfigBuilder as GossipsubConfigBuilder, Event as GossipsubEvent,
                         IdentTopic as Topic, Message as GossipsubMessage, MessageAuthenticity, MessageId, TopicHash,
@@ -828,9 +828,13 @@ fn maintain_connection_to_relays(
         let dialable_peers: Vec<(PeerId, Vec<Multiaddr>)> = known_peers
             .into_iter()
             .filter_map(|(peer, addresses)| {
-                let dialable = guards.dialable_peer_addresses(addresses, now, |addr| {
-                    swarm.behaviour().gossipsub.is_connected_to_addr(addr)
-                });
+                let holdoff = swarm.behaviour().peers_exchange.holdoff();
+                let dialable = guards.dialable_peer_addresses(
+                    addresses,
+                    now,
+                    |addr| swarm.behaviour().gossipsub.is_connected_to_addr(addr),
+                    |addr| holdoff.is_held_off(addr, now),
+                );
                 (!dialable.is_empty()).then_some((peer, dialable))
             })
             .collect();
@@ -1057,6 +1061,150 @@ impl<K: Hash + Eq> ConnectionFailureLog<K> {
         }
         level
     }
+}
+
+/// The cause of a failed dial of one address, in the terms of the log line (CRD ch.28 R27).
+#[derive(Debug, Eq, PartialEq)]
+enum DialFailureCause {
+    /// The TCP connection was refused.
+    Refused,
+    /// The dial ended on the 20 s bound of the transport upgrade.
+    NoAnswer,
+    /// A timed-out I/O operation of the operating system.
+    TimedOut,
+    /// Any other failure: the text of the transport library.
+    Other(String),
+}
+
+impl std::fmt::Display for DialFailureCause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DialFailureCause::Refused => f.write_str("connection refused"),
+            DialFailureCause::NoAnswer => write!(f, "no answer within {} s", TRANSPORT_UPGRADE_TIMEOUT.as_secs()),
+            DialFailureCause::TimedOut => f.write_str("timed out"),
+            DialFailureCause::Other(text) => f.write_str(text),
+        }
+    }
+}
+
+/// The bound on connection setup and protocol upgrade of an outgoing dial.
+const TRANSPORT_UPGRADE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// The inner error of the transport library's timeout layer with its type erased, so that the upgrade timeout can be
+/// recognized by its concrete type (`TransportTimeoutError<ErasedTransportError>`) in the chain of a dial error. It
+/// prints and chains as the error it holds.
+#[derive(Debug)]
+struct ErasedTransportError(Box<dyn std::error::Error + Send + Sync>);
+
+impl std::fmt::Display for ErasedTransportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { self.0.fmt(f) }
+}
+
+impl std::error::Error for ErasedTransportError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> { Some(self.0.as_ref()) }
+}
+
+fn erase_timeout_error<E>(error: TransportTimeoutError<E>) -> TransportTimeoutError<ErasedTransportError>
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    match error {
+        TransportTimeoutError::Timeout => TransportTimeoutError::Timeout,
+        TransportTimeoutError::TimerError(e) => TransportTimeoutError::TimerError(e),
+        TransportTimeoutError::Other(e) => TransportTimeoutError::Other(ErasedTransportError(Box::new(e))),
+    }
+}
+
+/// The cause of the failed dial that `error` is. Walks the error and its sources: an `io::Error` is looked at for its
+/// kind and then followed into the error it wraps (`io::Error::source` skips that one).
+fn dial_failure_cause(error: &(dyn std::error::Error + 'static)) -> DialFailureCause {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(error) = current {
+        if let Some(timeout) = error.downcast_ref::<TransportTimeoutError<ErasedTransportError>>() {
+            if matches!(timeout, TransportTimeoutError::Timeout) {
+                return DialFailureCause::NoAnswer;
+            }
+        }
+        if let Some(io_error) = error.downcast_ref::<std::io::Error>() {
+            match io_error.kind() {
+                std::io::ErrorKind::ConnectionRefused => return DialFailureCause::Refused,
+                std::io::ErrorKind::TimedOut => return DialFailureCause::TimedOut,
+                _ => {},
+            }
+            current = match io_error.get_ref() {
+                Some(inner) => Some(inner as &(dyn std::error::Error + 'static)),
+                None => None,
+            };
+            continue;
+        }
+        current = error.source();
+    }
+    DialFailureCause::Other(error.to_string())
+}
+
+/// The addresses of a failed outgoing dial that count toward the hold-off of CRD ch.28 R27d item 1: those of a
+/// transport error whose cause is "connection refused", "no answer within 20 s" or "timed out", except the ones that
+/// `is_exempt` names (item 5). Other causes and other dial errors count nothing.
+fn counting_failure_addresses(error: &DialError, mut is_exempt: impl FnMut(&Multiaddr) -> bool) -> Vec<Multiaddr> {
+    let DialError::Transport(failures) = error else {
+        return Vec::new();
+    };
+    failures
+        .iter()
+        .filter(|(address, failure)| {
+            matches!(
+                dial_failure_cause(failure),
+                DialFailureCause::Refused | DialFailureCause::NoAnswer | DialFailureCause::TimedOut
+            ) && !is_exempt(address)
+        })
+        .map(|(address, _)| address.clone())
+        .collect()
+}
+
+/// Records the counting failures of one dial in the hold-off record and logs each hold-off that starts (R27d items 2
+/// and 7).
+fn record_counting_failures(holdoff: &mut UnreachableHoldoff, addresses: &[Multiaddr], now: Instant) {
+    for address in addresses {
+        if let Some(length) = holdoff.record_failure(address, now) {
+            debug!(
+                "P2P address {} is not dialed for {} min: its dials keep failing",
+                strip_p2p_suffix(address),
+                length.as_secs() / 60
+            );
+        }
+    }
+}
+
+/// The address that an established connection was dialed through: the connection clears the hold-off of that address
+/// (R27d item 3). An inbound connection names none.
+fn dialed_address(endpoint: &ConnectedPoint) -> Option<&Multiaddr> {
+    match endpoint {
+        ConnectedPoint::Dialer { address, .. } => Some(address),
+        ConnectedPoint::Listener { .. } => None,
+    }
+}
+
+/// The text of an outgoing dial failure for the log: for a transport error each failed address, named without a
+/// trailing `/p2p/<peer id>`, with its cause, joined by "; "; the error's own text otherwise.
+fn outgoing_failure_text(error: &DialError) -> String {
+    match error {
+        DialError::Transport(failures) if !failures.is_empty() => failures
+            .iter()
+            .map(|(address, failure)| format!("{}: {}", strip_p2p_suffix(address), dial_failure_cause(failure)))
+            .collect::<Vec<_>>()
+            .join("; "),
+        other => other.to_string(),
+    }
+}
+
+/// The log line of an outgoing dial failure; the count of failures since the last warning, when there is one,
+/// ends the line once.
+fn outgoing_failure_line(peer_id: Option<PeerId>, failure: &str, suppressed: Option<u32>) -> String {
+    let mut line = format!("P2P outgoing connection failed for peer {:?}: {}", peer_id, failure);
+    if let Some(n) = suppressed {
+        line.push_str(&format!(" (failures since the last warning: {})", n));
+    }
+    line
 }
 
 /// What an outgoing connection failure is keyed by.
@@ -1361,21 +1509,11 @@ fn log_swarm_event<TBehaviourOutEvent, THandlerErr>(
         },
         SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => {
             let (level, suppressed) = failure_logs.outgoing_level(*peer_id, error, Instant::now());
-            match suppressed {
-                Some(n) => log::log!(
-                    level,
-                    "P2P outgoing connection failed for peer {:?}: {} (failures since the last warning: {})",
-                    peer_id,
-                    error,
-                    n
-                ),
-                None => log::log!(
-                    level,
-                    "P2P outgoing connection failed for peer {:?}: {}",
-                    peer_id,
-                    error
-                ),
-            }
+            log::log!(
+                level,
+                "{}",
+                outgoing_failure_line(*peer_id, &outgoing_failure_text(error), suppressed)
+            );
         },
         SwarmEvent::NewListenAddr { listener_id, address } => {
             info!("P2P listener {:?} is listening on {}", listener_id, address);
@@ -1651,6 +1789,9 @@ fn start_gossipsub(
     let mut announce_interval = Interval::new_at(Instant::now() + ANNOUNCE_INITIAL_DELAY, ANNOUNCE_INTERVAL);
     let mut listening = false;
     let mut failure_logs = ConnectionFailureLogs::default();
+    // The configured bootstrap addresses, compared without a trailing `/p2p/<peer id>`: never held off (CRD ch.28 R27d
+    // item 5).
+    let bootstrap_bare: std::collections::HashSet<Multiaddr> = bootstrap.iter().map(strip_p2p_suffix).collect();
     let polling_fut = poll_fn(move |cx: &mut Context| {
         loop {
             match cmd_rx.poll_next_unpin(cx) {
@@ -1661,6 +1802,10 @@ fn start_gossipsub(
         }
 
         loop {
+            // The peer-list request of the peers-exchange behaviour is aimed at a connected relay (CRD ch.28 R27d
+            // item 4), so it is given the relays that are connected now.
+            let relays = swarm.behaviour().gossipsub.connected_relays();
+            swarm.behaviour_mut().peers_exchange.set_connected_relays(relays);
             match swarm.poll_next_unpin(cx) {
                 Poll::Ready(Some(event)) => {
                     // The gossipsub behaviour already dropped the peer from its relay state (CRD ch.28 R27b).
@@ -1686,6 +1831,14 @@ fn start_gossipsub(
                             guards
                                 .early
                                 .connection_established(*connection_id, *peer_id, Instant::now());
+                            // A connection dialed through an address clears its hold-off (CRD ch.28 R27d item 3).
+                            if let Some(address) = dialed_address(endpoint) {
+                                swarm
+                                    .behaviour_mut()
+                                    .peers_exchange
+                                    .holdoff_mut()
+                                    .record_success(address);
+                            }
                         },
                         // How a dialed connection ended decides whether its address may be dialed again early (CRD
                         // ch.28 R27a item 1a). The ping safeguard recorded its close in the ping behaviour and the
@@ -1717,9 +1870,30 @@ fn start_gossipsub(
                                 );
                             }
                         },
-                        SwarmEvent::OutgoingConnectionError { connection_id, .. } => {
+                        SwarmEvent::OutgoingConnectionError {
+                            connection_id,
+                            peer_id,
+                            error,
+                        } => {
                             guards.seeds.dial_failed(*connection_id);
                             guards.early.dial_ended(*connection_id);
+                            // The addresses of a configured bootstrap address and of the peer it reached are never
+                            // held off (CRD ch.28 R27d item 5).
+                            let is_exempt = |address: &Multiaddr| {
+                                let behaviour = swarm.behaviour_mut();
+                                bootstrap_bare.contains(&strip_p2p_suffix(address))
+                                    || peer_id.is_some_and(|peer| guards.seeds.is_seed_peer(&peer))
+                                    || guards.seeds.seed_peers().any(|seed| {
+                                        behaviour.peers_exchange.has_stored_address(seed, address)
+                                            || address.iter().last().is_some_and(|last| last == Protocol::P2p(*seed))
+                                    })
+                            };
+                            let counted = counting_failure_addresses(error, is_exempt);
+                            record_counting_failures(
+                                swarm.behaviour_mut().peers_exchange.holdoff_mut(),
+                                &counted,
+                                Instant::now(),
+                            );
                         },
                         _ => {},
                     }
@@ -1863,7 +2037,8 @@ where
         .upgrade(libp2p::core::upgrade::Version::V1)
         .authenticate(noise_config)
         .multiplex(libp2p::yamux::Config::default())
-        .timeout(Duration::from_secs(20))
+        .timeout(TRANSPORT_UPGRADE_TIMEOUT)
+        .map_err(erase_timeout_error)
         .map(|(peer, muxer), _| (peer, libp2p::core::muxing::StreamMuxerBox::new(muxer)))
         .boxed())
 }
@@ -2047,13 +2222,108 @@ mod application_tests {
     }
 }
 
+/// CRD ch.28 R27d items 1, 3 and 5: which dial results feed the hold-off record.
+#[cfg(test)]
+mod holdoff_feeding_tests {
+    use super::{counting_failure_addresses, dialed_address, record_counting_failures, ErasedTransportError};
+    use crate::redial_guard::{UnreachableHoldoff, HOLDOFF_FIRST};
+    use libp2p::core::transport::{timeout::TransportTimeoutError, TransportError};
+    use libp2p::core::{ConnectedPoint, Endpoint, Multiaddr};
+    use libp2p::swarm::DialError;
+    use std::io::{Error, ErrorKind};
+    use wasm_timer::Instant;
+
+    fn address(n: u8) -> Multiaddr { format!("/ip4/203.0.113.{}/tcp/42845", n).parse().unwrap() }
+
+    fn failure(kind: ErrorKind) -> TransportError<Error> { TransportError::Other(Error::from(kind)) }
+
+    fn no_answer() -> TransportError<Error> {
+        TransportError::Other(Error::other(TransportTimeoutError::<ErasedTransportError>::Timeout))
+    }
+
+    #[test]
+    fn refused_no_answer_and_timed_out_count_and_other_causes_do_not() {
+        let error = DialError::Transport(vec![
+            (address(1), failure(ErrorKind::ConnectionRefused)),
+            (address(2), no_answer()),
+            (address(3), failure(ErrorKind::TimedOut)),
+            (address(4), failure(ErrorKind::ConnectionReset)),
+        ]);
+        assert_eq!(counting_failure_addresses(&error, |_| false), vec![
+            address(1),
+            address(2),
+            address(3)
+        ]);
+        assert!(counting_failure_addresses(&DialError::Aborted, |_| false).is_empty());
+        assert!(counting_failure_addresses(&DialError::NoAddresses, |_| false).is_empty());
+    }
+
+    #[test]
+    fn a_failure_with_another_cause_neither_counts_nor_resets() {
+        let start = Instant::now();
+        let mut record = UnreachableHoldoff::default();
+        let refused = DialError::Transport(vec![(address(1), failure(ErrorKind::ConnectionRefused))]);
+        let other = DialError::Transport(vec![(address(1), failure(ErrorKind::ConnectionReset))]);
+        record_counting_failures(&mut record, &counting_failure_addresses(&refused, |_| false), start);
+        record_counting_failures(&mut record, &counting_failure_addresses(&other, |_| false), start);
+        assert!(!record.is_held_off(&address(1), start));
+        record_counting_failures(&mut record, &counting_failure_addresses(&refused, |_| false), start);
+        assert!(record.is_held_off(&address(1), start));
+        assert!(!record.is_held_off(&address(1), start + HOLDOFF_FIRST));
+    }
+
+    #[test]
+    fn an_exempt_address_is_never_recorded() {
+        let start = Instant::now();
+        let mut record = UnreachableHoldoff::default();
+        let error = DialError::Transport(vec![
+            (address(1), failure(ErrorKind::ConnectionRefused)),
+            (address(2), failure(ErrorKind::ConnectionRefused)),
+        ]);
+        for _ in 0..3 {
+            let counted = counting_failure_addresses(&error, |a| *a == address(1));
+            assert_eq!(counted, vec![address(2)]);
+            record_counting_failures(&mut record, &counted, start);
+        }
+        assert!(!record.is_held_off(&address(1), start));
+        assert!(record.is_held_off(&address(2), start));
+    }
+
+    #[test]
+    fn a_dialed_connection_clears_and_a_listener_connection_does_not() {
+        let start = Instant::now();
+        let mut record = UnreachableHoldoff::default();
+        let error = DialError::Transport(vec![(address(1), failure(ErrorKind::TimedOut))]);
+        let counted = counting_failure_addresses(&error, |_| false);
+        record_counting_failures(&mut record, &counted, start);
+        record_counting_failures(&mut record, &counted, start);
+        assert!(record.is_held_off(&address(1), start));
+
+        let listener = ConnectedPoint::Listener {
+            local_addr: address(9),
+            send_back_addr: address(1),
+        };
+        assert_eq!(dialed_address(&listener), None);
+        let dialer = ConnectedPoint::Dialer {
+            address: address(1),
+            role_override: Endpoint::Dialer,
+        };
+        let dialed = dialed_address(&dialer).expect("a dialer endpoint names the dialed address");
+        record.record_success(dialed);
+        assert!(!record.is_held_off(&address(1), start));
+    }
+}
+
 #[cfg(test)]
 mod connection_failure_log_tests {
-    use super::{connection_closed_log, dial_failure_keys, ConnectionClosedLog, ConnectionFailureLog,
-                ConnectionFailureLogs, DialFailureBackoff, DialFailureKey, CONNECTION_FAILURE_LOG_INTERVAL,
-                MAX_CONNECTION_FAILURE_LOG_KEYS};
-    use libp2p::core::transport::TransportError;
-    use libp2p::core::{ConnectedPoint, Endpoint, Multiaddr};
+    #[cfg(not(target_arch = "wasm32"))]
+    use super::build_dns_ws_transport;
+    use super::{connection_closed_log, dial_failure_cause, dial_failure_keys, outgoing_failure_line,
+                outgoing_failure_text, ConnectionClosedLog, ConnectionFailureLog, ConnectionFailureLogs,
+                DialFailureBackoff, DialFailureCause, DialFailureKey, ErasedTransportError,
+                CONNECTION_FAILURE_LOG_INTERVAL, MAX_CONNECTION_FAILURE_LOG_KEYS};
+    use libp2p::core::transport::{timeout::TransportTimeoutError, TransportError};
+    use libp2p::core::{ConnectedPoint, Endpoint, Multiaddr, Transport};
     use libp2p::swarm::{ConnectionError, DialError, ListenError};
     use libp2p::PeerId;
     use log::Level;
@@ -2247,6 +2517,104 @@ mod connection_failure_log_tests {
             endpoint,
         };
         assert_eq!(dial_failure_keys(Some(peer), &wrong), dial_failure_keys(None, &bare));
+    }
+
+    fn timeout_error() -> TransportError<std::io::Error> {
+        // The shape the node's transport gives a dial that ends on the upgrade bound: the boxed transport wraps the
+        // timeout layer's error in an `io::Error`.
+        TransportError::Other(std::io::Error::other(
+            TransportTimeoutError::<ErasedTransportError>::Timeout,
+        ))
+    }
+
+    /// A dial of a closed local port through the node's own transport stack is "connection refused".
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn dial_failure_cause_of_a_refused_dial_is_connection_refused() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let keypair = libp2p::identity::Keypair::generate_ed25519();
+        let mut transport = build_dns_ws_transport(&keypair, None).unwrap();
+        let address: Multiaddr = format!("/ip4/127.0.0.1/tcp/{}", port).parse().unwrap();
+        let failure = transport.dial(address.clone()).unwrap().await.err().unwrap();
+        let failure = TransportError::Other(failure);
+        assert_eq!(dial_failure_cause(&failure), DialFailureCause::Refused);
+
+        let error = DialError::Transport(vec![(address, failure)]);
+        assert_eq!(
+            outgoing_failure_text(&error),
+            format!("/ip4/127.0.0.1/tcp/{}: connection refused", port)
+        );
+    }
+
+    #[test]
+    fn dial_failure_cause_of_the_upgrade_bound_is_no_answer() {
+        assert_eq!(dial_failure_cause(&timeout_error()), DialFailureCause::NoAnswer);
+        assert_eq!(DialFailureCause::NoAnswer.to_string(), "no answer within 20 s");
+    }
+
+    #[test]
+    fn dial_failure_cause_of_a_timed_out_io_operation_is_timed_out() {
+        let io_timeout = TransportError::Other(std::io::Error::new(std::io::ErrorKind::TimedOut, "os timeout"));
+        assert_eq!(dial_failure_cause(&io_timeout), DialFailureCause::TimedOut);
+        assert_eq!(DialFailureCause::TimedOut.to_string(), "timed out");
+    }
+
+    #[test]
+    fn dial_failure_cause_of_another_failure_is_the_library_text() {
+        let unsupported: TransportError<std::io::Error> =
+            TransportError::MultiaddrNotSupported("/memory/1".parse().unwrap());
+        assert_eq!(
+            dial_failure_cause(&unsupported),
+            DialFailureCause::Other(unsupported.to_string())
+        );
+        let reset = TransportError::Other(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset"));
+        assert_eq!(dial_failure_cause(&reset), DialFailureCause::Other(reset.to_string()));
+        // A timer error of the timeout layer is not the bound being reached.
+        let timer = TransportError::Other(std::io::Error::other(
+            TransportTimeoutError::<ErasedTransportError>::TimerError(std::io::Error::other("timer")),
+        ));
+        assert!(matches!(dial_failure_cause(&timer), DialFailureCause::Other(_)));
+    }
+
+    /// The failed addresses of one dial are joined into one text, each named without a trailing `/p2p/<peer id>`
+    /// with its cause; other dial errors keep the library's text.
+    #[test]
+    fn outgoing_failure_text_names_each_address_and_cause() {
+        let peer = PeerId::random();
+        let refused = TransportError::Other(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+        let error = DialError::Transport(vec![
+            (
+                format!("/ip4/203.0.113.7/tcp/42845/p2p/{}", peer).parse().unwrap(),
+                refused,
+            ),
+            ("/ip4/203.0.113.9/tcp/42845".parse().unwrap(), timeout_error()),
+        ]);
+        assert_eq!(
+            outgoing_failure_text(&error),
+            "/ip4/203.0.113.7/tcp/42845: connection refused; /ip4/203.0.113.9/tcp/42845: no answer within 20 s"
+        );
+        assert_eq!(
+            outgoing_failure_text(&DialError::Aborted),
+            DialError::Aborted.to_string()
+        );
+    }
+
+    #[test]
+    fn outgoing_failure_line_carries_the_count_once() {
+        let peer = PeerId::random();
+        let text = "a: connection refused; b: no answer within 20 s";
+        let plain = outgoing_failure_line(Some(peer), text, None);
+        assert_eq!(
+            plain,
+            format!("P2P outgoing connection failed for peer {:?}: {}", Some(peer), text)
+        );
+        let counted = outgoing_failure_line(Some(peer), text, Some(7));
+        assert_eq!(counted, format!("{} (failures since the last warning: 7)", plain));
+        assert_eq!(counted.matches("failures since the last warning").count(), 1);
     }
 
     /// An incoming transport negotiation failure is logged at INFO once per source IP per hour; other incoming

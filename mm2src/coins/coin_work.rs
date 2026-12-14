@@ -68,6 +68,17 @@ impl CoinWork {
         }
     }
 
+    /// Releases the handle of a registered task that has ended, so that tasks that come and go (one per send, say)
+    /// leave nothing in the list. `handle` is the handle that was registered, or a clone of it. It is aborted, which
+    /// does nothing to a task that has ended, and every aborted handle is dropped from the list: an aborted handle
+    /// has nothing left to end. The handles of the other tasks stay.
+    pub fn release(&self, handle: &AbortHandle) {
+        handle.abort();
+        if let WorkState::Open(handles) = &mut *self.state() {
+            handles.retain(|kept| !kept.is_aborted());
+        }
+    }
+
     /// Aborts every registered task and refuses later ones: they are aborted when they register.
     pub fn abort_all(&self) {
         let mut state = self.state();
@@ -239,6 +250,40 @@ mod tests {
         work.add(handle);
         assert!(common::block_on(fut).is_err());
         assert_eq!(work.len(), 0);
+    }
+
+    #[test]
+    fn release_drops_the_handle_of_an_ended_task_and_keeps_the_others() {
+        let work = CoinWork::new();
+        let (running, running_handle) = abortable(futures::future::pending::<()>());
+        work.add(running_handle);
+        for _ in 0..100 {
+            let (ended, ended_handle) = abortable(async { 7u8 });
+            work.add(ended_handle.clone());
+            assert_eq!(common::block_on(ended), Ok(7));
+            work.release(&ended_handle);
+        }
+        assert_eq!(work.len(), 1);
+        assert!(!work.is_ended());
+        // The task that was not released is still ended with the instance.
+        work.abort_all();
+        assert!(common::block_on(running).is_err());
+    }
+
+    #[test]
+    fn release_after_abort_all_changes_nothing() {
+        let work = CoinWork::new();
+        let (fut, handle) = abortable(futures::future::pending::<()>());
+        work.add(handle.clone());
+        work.abort_all();
+        work.release(&handle);
+        assert!(work.is_ended());
+        assert_eq!(work.len(), 0);
+        assert!(common::block_on(fut).is_err());
+        // A handle added after the work ended is still aborted at once.
+        let (late, late_handle) = abortable(futures::future::pending::<()>());
+        work.add(late_handle);
+        assert!(common::block_on(late).is_err());
     }
 
     #[test]

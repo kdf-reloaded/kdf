@@ -60,6 +60,42 @@ pub enum LegacyClaimant {
 pub trait SwapOps {
     fn send_taker_fee(&self, dex_fee: &DexFee, fee_addr: &[u8], uuid: &[u8]) -> TransactionFut;
 
+    /// The taker fee of [`SwapOps::send_taker_fee`], with its bytes saved before they are broadcast (CRD ch.51 R27).
+    /// The coin builds and signs the fee as `send_taker_fee` does, calls `save` with the signed bytes, and broadcasts
+    /// only once `save` has answered `Ok`; when it answers an error, nothing is broadcast and the send ends with an
+    /// error. A coin that signs again within the same send (the UTXO retry at a raised fee rate) calls `save` again
+    /// before that broadcast. After the broadcast the coin does whatever `send_taker_fee` does after it, and the
+    /// answer is the fee transaction as `send_taker_fee` answers it.
+    ///
+    /// The coin keeps the inputs of the fee away from its other sends from their selection until the broadcast has
+    /// been answered, as `send_taker_fee` does, and a refused broadcast frees them as it does there.
+    ///
+    /// `None` says that the coin does not support it, which is the default: the swap then sends its fee through
+    /// `send_taker_fee`, as before.
+    async fn send_taker_fee_saved_first(
+        &self,
+        _dex_fee: &DexFee,
+        _fee_addr: &[u8],
+        _uuid: &[u8],
+        _save: crate::saved_fee::SaveSignedFee,
+    ) -> Option<Result<TransactionEnum, TransactionErr>> {
+        None
+    }
+
+    /// Broadcasts again the taker fee whose bytes `tx_bytes` a fee step saved through
+    /// [`SwapOps::send_taker_fee_saved_first`] (CRD ch.51 R27). Nothing is signed. The coin first asks the chain for
+    /// the transaction by its id; a transaction the chain shows, mined or waiting, counts as sent and is not
+    /// broadcast. Otherwise it broadcasts the bytes; an answer that means "already known" or "already in a block"
+    /// counts as sent, and after any other error the chain is asked once more. Then the coin does what it does after
+    /// the broadcast of a new fee, and answers the fee transaction. An error says that the transaction was not
+    /// sent and can be sent no more in this swap.
+    ///
+    /// `None` says that the coin cannot broadcast a saved fee, which is the default. The swap then ends its fee step
+    /// with a failure: it never signs a second fee.
+    async fn broadcast_saved_taker_fee(&self, _tx_bytes: &[u8]) -> Option<Result<TransactionEnum, TransactionErr>> {
+        None
+    }
+
     fn send_maker_payment(
         &self,
         time_lock: u32,
@@ -254,6 +290,35 @@ pub trait SwapOps {
         None
     }
 
+    /// What became of the signed transaction `kept_tx` of a fee, claim or refund send that ended with an error
+    /// ([`TransactionErr::get_tx`]): a broadcast no node confirmed, which a node may still have taken (CRD ch.51
+    /// §51.6M R141; CRD ch.35, status note of 2026-12-13 after R35.1.12, item 1). The read answers for the
+    /// transaction only; it asks no swap contract for a state.
+    ///
+    /// `None` says that this coin has no such read for `kept_tx`, which is the default: the step then ends as it
+    /// did without the read. A coin that has the read returns it, and the read answers:
+    ///
+    /// - `Ok(state)`: see [`KeptTransactionState`];
+    /// - `Err`: the read cannot decide. The text carries the marker of [`crate::swap_evidence::undetermined`]. The
+    ///   answer that no node returns the transaction and its nonce is unused is the error that
+    ///   [`crate::swap_evidence::is_failed_send_nonce_unused`] recognizes.
+    fn read_kept_transaction(
+        &self,
+        _kept_tx: &TransactionEnum,
+    ) -> Option<Box<dyn Future<Item = KeptTransactionState, Error = String> + Send>> {
+        None
+    }
+
+    /// Broadcasts once more the signed transaction `kept_tx` of a send that ended with an error
+    /// ([`TransactionErr::get_tx`]): the same bytes, to every node of the coin. Nothing is signed (CRD ch.51 §51.6M
+    /// R142 item 3; CRD ch.35, status note of 2026-12-13 after R35.1.12, item 2). The swap machine calls it while
+    /// the read of [`SwapOps::read_kept_transaction`] answers that no node returns the transaction and its nonce is
+    /// unused.
+    ///
+    /// `None` says that this coin has no such op for `kept_tx`, which is the default. A coin has it only for a
+    /// transaction for which it has the read of [`SwapOps::read_kept_transaction`].
+    async fn rebroadcast_kept_transaction(&self, _kept_tx: &TransactionEnum) -> Option<PaymentRebroadcast> { None }
+
     async fn search_for_swap_tx_spend_my(
         &self,
         time_lock: u32,
@@ -319,6 +384,23 @@ pub trait SwapOps {
     ///
     /// The default is `None`: only a coin that detects HTLCs over a remote index has anything to report.
     fn htlc_detection_progress(
+        &self,
+        _time_lock: u32,
+        _first_pub: &[u8],
+        _second_pub: &[u8],
+        _secret_hash: &[u8],
+    ) -> Option<String> {
+        None
+    }
+
+    /// What the coin's search for the spend of the payment with these parameters has done so far, for the error of
+    /// the recovery bound when its stage is the search for a spend (CRD ch.39 R39.5.5, status note of 2026-12-13).
+    /// The parameters are those of the search call: `first_pub` is the refund key, `second_pub` the spend key.
+    /// The text names a node by host and port only and holds no text of a node.
+    ///
+    /// The default is `None`: only a coin whose spend search keeps its progress between two calls has anything to
+    /// report.
+    fn spend_search_progress(
         &self,
         _time_lock: u32,
         _first_pub: &[u8],

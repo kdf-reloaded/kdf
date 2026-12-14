@@ -6,6 +6,7 @@ use crate::mm2::database::stats_swaps::FiatPriceSnapshot;
 use crate::mm2::lp_ordermatch::price_service::{fetch_combined, pair_usd_prices, PriceServiceContext, PriceSource,
                                                PriceTable};
 use crate::mm2::rpc::legacy_adapter::legacy_result;
+use std::fmt;
 
 /// The tickers of the maker coin and the taker coin of `swap`.
 #[cfg(not(target_arch = "wasm32"))]
@@ -157,6 +158,15 @@ pub struct SavedTradeFee {
     paid_from_trading_vol: bool,
 }
 
+impl SavedTradeFee {
+    pub(crate) fn coin(&self) -> &str { &self.coin }
+
+    /// The fee amount at the decimals of the fee coin, for a shown copy only (see [`super::display_amounts`]).
+    pub(crate) fn round_for_display(&mut self, decimals: &display_amounts::DisplayDecimals) {
+        self.amount = decimals.truncated(&self.coin, &self.amount);
+    }
+}
+
 impl From<SavedTradeFee> for TradeFee {
     fn from(orig: SavedTradeFee) -> Self {
         // used to calculate locked amount so paid_from_trading_vol doesn't matter here
@@ -178,17 +188,68 @@ impl From<TradeFee> for SavedTradeFee {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+/// The payload of a failure event of a legacy swap: the text of the error and, in a send-failure event, the
+/// transaction whose send failed.
+///
+/// CRD ch.51, the status notes of 2026-12-14 after R50A, after R105 and in §51.6I; CRD ch.44, the status note of
+/// 2026-12-14 after R44.8A.2. `failed_tx` is set in the six send-failure events (`MakerPaymentTransactionFailed`,
+/// `TakerPaymentSpendFailed`, `MakerPaymentRefundFailed` of a maker; `TakerPaymentTransactionFailed`,
+/// `MakerPaymentSpendFailed`, `TakerPaymentRefundFailed` of a taker) when the event ends a send whose error kept the
+/// signed transaction. The stored record holds the id and the bytes. A redacted copy keeps the id and holds no bytes.
+/// The member is absent from the JSON when it is not set, and an event stored without it reads with the member unset.
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
 pub struct SwapError {
     pub(crate) error: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) failed_tx: Option<TransactionIdentifier>,
+}
+
+impl SwapError {
+    /// The error of a send-failure event: the text, and the id and the bytes of the transaction that the error of the
+    /// send kept (`TransactionErr::get_tx`), when it kept one.
+    pub(crate) fn of_failed_send(error: String, kept_tx: Option<&TransactionEnum>) -> Self {
+        SwapError {
+            error,
+            failed_tx: kept_tx.map(|tx| TransactionIdentifier {
+                tx_hex: tx.tx_hex().into(),
+                tx_hash: tx.tx_hash(),
+            }),
+        }
+    }
+
+    /// A redacted copy keeps the id and holds no bytes.
+    pub(super) fn hide_failed_tx_bytes(&mut self) {
+        if let Some(tx) = self.failed_tx.as_mut() {
+            tx.tx_hex = BytesJson::default();
+        }
+    }
+}
+
+/// The text is the one the type had before `failed_tx`: `SwapError { error: ".." }` when the member is not set. With
+/// the member it names the id and the number of the bytes.
+impl fmt::Debug for SwapError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut text = f.debug_struct("SwapError");
+        text.field("error", &self.error);
+        if let Some(tx) = self.failed_tx.as_ref() {
+            text.field("failed_tx_hash", &format_args!("{:02x}", tx.tx_hash));
+            text.field("failed_tx_hex_len", &tx.tx_hex.0.len());
+        }
+        text.finish()
+    }
 }
 
 impl From<String> for SwapError {
-    fn from(error: String) -> Self { SwapError { error } }
+    fn from(error: String) -> Self { SwapError { error, failed_tx: None } }
 }
 
 impl From<&str> for SwapError {
-    fn from(e: &str) -> Self { SwapError { error: e.to_owned() } }
+    fn from(e: &str) -> Self {
+        SwapError {
+            error: e.to_owned(),
+            failed_tx: None,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -213,11 +274,13 @@ impl<'a> From<&'a SavedSwap> for MySwapStatusResponse<'a> {
 /// [`SavedSwap::load_my_swap_secrets_hidden`] (CRD ch.51 §51.6I (status note of 2026-12-07)).
 pub async fn my_swap_status(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>, String> {
     let uuid: Uuid = try_s!(json::from_value(req["params"]["uuid"].clone()));
-    let status = match SavedSwap::load_my_swap_secrets_hidden(&ctx, uuid).await {
+    let mut status = match SavedSwap::load_my_swap_secrets_hidden(&ctx, uuid).await {
         Ok(Some(status)) => status,
         Ok(None) => return Err("swap data is not found".to_owned()),
         Err(e) => return ERR!("{}", e),
     };
+    // The answer shows the amounts at the coins' decimals; the loaded copy is the answer's own.
+    status.round_for_display(&ctx).await;
 
     let res_js = json!({ "result": MySwapStatusResponse::from(&status) });
     let res = try_s!(json::to_vec(&res_js));
@@ -259,6 +322,9 @@ pub(crate) struct SwapStatus {
 
 /// Loads the node's own record of the swap and redacts it for the terminal report (CRD ch.51 R50A items 2-3).
 /// The stored record is not changed: only the loaded copy is redacted (secrets hidden, no node named in an error text).
+/// In the copy, the member `failed_tx` of every event that carries a swap error keeps the id and holds no bytes (CRD
+/// ch.51, status note of 2026-12-14 after R50A, item 3); the same copy is the one stored in the node's own statistics
+/// store.
 async fn load_redacted_my_swap(ctx: &MmArc, uuid: Uuid) -> Result<SavedSwap, String> {
     let mut status = match try_s!(SavedSwap::load_my_swap_secrets_hidden(ctx, uuid).await) {
         Some(status) => status,
@@ -407,8 +473,11 @@ fn recent_swap_or_log(uuid: &Uuid, loaded: SavedSwapResult<Option<SavedSwap>>) -
     }
 }
 
+fn swap_status_json(swap: &SavedSwap) -> Json { json::to_value(MySwapStatusResponse::from(swap)).unwrap() }
+
+#[cfg(test)]
 fn recent_swap_status_json(uuid: &Uuid, loaded: SavedSwapResult<Option<SavedSwap>>) -> Option<Json> {
-    recent_swap_or_log(uuid, loaded).map(|swap| json::to_value(MySwapStatusResponse::from(&swap)).unwrap())
+    recent_swap_or_log(uuid, loaded).map(|swap| swap_status_json(&swap))
 }
 
 /// The typed list of recent swaps, used inside the node (the simple market maker). Its records are the redacted
@@ -457,8 +526,11 @@ pub async fn my_recent_swaps_rpc(ctx: MmArc, req: Json) -> Result<Response<Vec<u
     let mut swaps = Vec::with_capacity(db_result.uuids_and_types.len());
     for (uuid, _swap_type) in db_result.uuids_and_types.iter() {
         let loaded = SavedSwap::load_my_swap_secrets_hidden(&ctx, *uuid).await;
-        if let Some(swap_json) = recent_swap_status_json(uuid, loaded) {
-            swaps.push(swap_json);
+        if let Some(mut swap) = recent_swap_or_log(uuid, loaded) {
+            // The answer shows the amounts at the coins' decimals. The typed `my_recent_swaps` above is not cut:
+            // the market maker computes prices from its amounts.
+            swap.round_for_display(&ctx).await;
+            swaps.push(swap_status_json(&swap));
         }
     }
 
@@ -1001,7 +1073,7 @@ pub async fn active_swaps_rpc(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>
     let statuses = if req.include_status {
         let mut map = HashMap::new();
         for uuid in uuids.iter() {
-            let status = match SavedSwap::load_my_swap_secrets_hidden(&ctx, *uuid).await {
+            let mut status = match SavedSwap::load_my_swap_secrets_hidden(&ctx, *uuid).await {
                 Ok(Some(status)) => status,
                 Ok(None) => continue,
                 Err(e) => {
@@ -1009,6 +1081,7 @@ pub async fn active_swaps_rpc(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>
                     continue;
                 },
             };
+            status.round_for_display(&ctx).await;
             map.insert(*uuid, status);
         }
         Some(map)
@@ -1552,6 +1625,14 @@ mod swap_status_answer_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "redacted_copy_tests.rs"]
 mod redacted_copy_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "failed_send_event_tests.rs"]
+mod failed_send_event_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "amount_display_tests.rs"]
+mod amount_display_tests;
 
 /// The reference prices recorded at swap completion (CRD ch.62 R62.5.1, R62.7): the saved answers of both default
 /// price services, the combination of the sources and the refusals. The services are loopback servers that answer

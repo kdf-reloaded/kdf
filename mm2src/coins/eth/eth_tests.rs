@@ -134,6 +134,7 @@ pub(super) fn eth_coin_for_test_with_providers(
         swap_gas_fee_policy: Mutex::new(SwapGasFeePolicy::default()),
         erc20_tokens_infos: Default::default(),
         custom_token: false,
+        kept_send_looks: Default::default(),
         chain_id: None,
         logs_block_range: DEFAULT_LOGS_BLOCK_RANGE,
         logs_window: Default::default(),
@@ -234,6 +235,7 @@ fn eth_hd_coin_for_test(coin_type: EthCoinType) -> (MmArc, EthCoin, Address) {
         swap_gas_fee_policy: Mutex::new(SwapGasFeePolicy::default()),
         erc20_tokens_infos: Default::default(),
         custom_token: false,
+        kept_send_looks: Default::default(),
         chain_id: None,
         logs_block_range: DEFAULT_LOGS_BLOCK_RANGE,
         logs_window: Default::default(),
@@ -424,6 +426,7 @@ fn test_wait_for_payment_spend_timeout() {
         swap_gas_fee_policy: Mutex::new(SwapGasFeePolicy::default()),
         erc20_tokens_infos: Default::default(),
         custom_token: false,
+        kept_send_looks: Default::default(),
         chain_id: None,
         logs_block_range: DEFAULT_LOGS_BLOCK_RANGE,
         logs_window: Default::default(),
@@ -610,6 +613,7 @@ mod search_for_swap_tx_spend_scripted {
             swap_gas_fee_policy: Mutex::new(SwapGasFeePolicy::default()),
             erc20_tokens_infos: Default::default(),
             custom_token: false,
+            kept_send_looks: Default::default(),
             chain_id: None,
             logs_block_range,
             logs_window: Default::default(),
@@ -3137,6 +3141,7 @@ fn test_message_hash() {
         swap_gas_fee_policy: Mutex::new(SwapGasFeePolicy::default()),
         erc20_tokens_infos: Default::default(),
         custom_token: false,
+        kept_send_looks: Default::default(),
         chain_id: None,
         logs_block_range: DEFAULT_LOGS_BLOCK_RANGE,
         logs_window: Default::default(),
@@ -3196,6 +3201,7 @@ fn test_sign_verify_message() {
         swap_gas_fee_policy: Mutex::new(SwapGasFeePolicy::default()),
         erc20_tokens_infos: Default::default(),
         custom_token: false,
+        kept_send_looks: Default::default(),
         chain_id: None,
         logs_block_range: DEFAULT_LOGS_BLOCK_RANGE,
         logs_window: Default::default(),
@@ -3402,6 +3408,7 @@ pub(super) fn trezor_eth_coin_for_test(coin_type: EthCoinType) -> (MmArc, EthCoi
         swap_gas_fee_policy: Mutex::new(SwapGasFeePolicy::default()),
         erc20_tokens_infos: Default::default(),
         custom_token: false,
+        kept_send_looks: Default::default(),
         chain_id: Some(1),
         logs_block_range: DEFAULT_LOGS_BLOCK_RANGE,
         logs_window: Default::default(),
@@ -4046,6 +4053,7 @@ mod swap_send_path_wire_form {
             swap_gas_fee_policy: Mutex::new(policy),
             erc20_tokens_infos: Default::default(),
             custom_token: false,
+            kept_send_looks: Default::default(),
             chain_id: Some(POLYGON_CHAIN_ID),
             logs_block_range: DEFAULT_LOGS_BLOCK_RANGE,
             logs_window: Default::default(),
@@ -5497,6 +5505,11 @@ mod scripted_node_ports {
             );
         }
     }
+
+    /// CRD ch.35 R35.1.12, status note of 2026-12-12: the look after an accepted send. Its nodes are stub senders,
+    /// not scripted sockets; the module is a child of this one so that the test workflow's cell for this path runs
+    /// it.
+    mod look_after_send;
 }
 
 /// ch.57 T10 (R57.7A.1, R57.7A.3): an EVM coin's minimum trading volume is exactly one smallest unit,

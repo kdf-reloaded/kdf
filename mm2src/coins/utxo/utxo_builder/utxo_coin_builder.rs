@@ -116,13 +116,15 @@ pub enum UtxoCoinBuildError {
     /// A `swap_evidence_node` outside the coin's node list (CRD ch.51 R100 item 2).
     #[display(fmt = "{}", _0)]
     SwapEvidenceNodeNotInList(SwapEvidenceNodeNotInList),
-    #[display(
-        fmt = "No usable Electrum servers for {}: none are configured, or every configured server was rejected as \
-               unusable by this build (native builds cannot use 'ws'/'wss' servers).",
-        ticker
-    )]
+    /// No listed Electrum server can be used: the list is empty, or every listed server was removed before any
+    /// connection. The text names the coin and each refused server with its reason (CRD ch.38 status note of
+    /// 2026-12-12 after R38.6.4k-R, item (b)).
+    #[display(fmt = "{}", "no_usable_electrum_servers_text(ticker, refused)")]
     NoUsableElectrumServers {
         ticker: String,
+        /// The refused servers in the listed order, each named as CRD ch.38 R38.6.9a says, with its reason. Empty when
+        /// no server is listed.
+        refused: Vec<(String, String)>,
     },
     /// A Light-mode shielded coin needs at least one lightwalletd endpoint (CRD ch.39 R39.11.5).
     #[display(
@@ -164,6 +166,24 @@ pub enum UtxoCoinBuildError {
     CoinDoesntSupportTrezor,
     #[display(fmt = "Internal error: {}", _0)]
     Internal(String),
+}
+
+/// The text of [`UtxoCoinBuildError::NoUsableElectrumServers`]: the empty list, or every listed server refused, as
+/// `<server>: <reason>` joined by `; ` with the count in parentheses (CRD ch.38 status note of 2026-12-12 after
+/// R38.6.4k-R, item (b)).
+fn no_usable_electrum_servers_text(ticker: &str, refused: &[(String, String)]) -> String {
+    if refused.is_empty() {
+        return format!("No usable Electrum servers for {ticker}: none are listed.");
+    }
+    let servers: Vec<String> = refused
+        .iter()
+        .map(|(server, reason)| format!("{server}: {reason}"))
+        .collect();
+    format!(
+        "No usable Electrum servers for {ticker}: every listed server was refused ({}): {}",
+        refused.len(),
+        servers.join("; ")
+    )
 }
 
 impl From<UtxoConfError> for UtxoCoinBuildError {
@@ -571,6 +591,7 @@ pub(crate) async fn build_electrum_client(
     if servers.is_empty() {
         return MmError::err(UtxoCoinBuildError::NoUsableElectrumServers {
             ticker: ticker.to_owned(),
+            refused: Vec::new(),
         });
     }
 
@@ -593,7 +614,9 @@ pub(crate) async fn build_electrum_client(
         block_interval: electrum_block_interval(coin_conf),
         tip_checks: electrum_tip_checks(ctx),
     });
-    for (server, e) in client.add_servers(&servers) {
+    // The refused servers come in the listed order (CRD ch.38 status note of 2026-12-12 after R38.6.4k-R, item (b)).
+    let refused = client.add_servers(&servers);
+    for (server, e) in &refused {
         // A server is named as `host:port` or by a placeholder, never by its configured string (CRD ch.38
         // R38.6.9a).
         log!("Error " (e) " using " (server) ". Address won't be used");
@@ -603,6 +626,7 @@ pub(crate) async fn build_electrum_client(
     if client.count_connections().await == 0 {
         return MmError::err(UtxoCoinBuildError::NoUsableElectrumServers {
             ticker: ticker.to_owned(),
+            refused,
         });
     }
 

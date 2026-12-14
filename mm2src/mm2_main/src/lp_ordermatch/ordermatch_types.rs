@@ -520,8 +520,15 @@ pub(crate) async fn check_pre_trade_spend_safety(
             if volume < safe_amount {
                 return Err(SpendSafetyError::VolumeTooLow {
                     coin: coin.ticker().to_owned(),
-                    volume: volume.to_decimal(),
-                    threshold: safe_amount.to_decimal(),
+                    // The safe amount is a minimum (rounded up), the volume is truncated, at the coin's decimals.
+                    volume: crate::mm2::lp_swap::display_amounts::display_truncated(
+                        &volume.to_decimal(),
+                        coin.decimals(),
+                    ),
+                    threshold: crate::mm2::lp_swap::display_amounts::display_rounded_up(
+                        &safe_amount.to_decimal(),
+                        coin.decimals(),
+                    ),
                 });
             }
         }

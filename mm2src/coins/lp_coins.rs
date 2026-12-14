@@ -234,6 +234,7 @@ pub mod hd_wallet_storage;
 pub(crate) mod history_absence;
 #[cfg(not(target_arch = "wasm32"))] pub mod lightning;
 // R39.6.1: z_coin is available on WASM (with IndexedDB storage backend).
+#[cfg(test)] mod amount_display_tests;
 #[cfg(test)] mod coin_work_removal_tests;
 pub(crate) mod endpoint_suspension;
 #[cfg(test)] mod lp_coins_dependents_tests;
@@ -246,6 +247,7 @@ pub mod rpc_command;
 #[doc(hidden)]
 #[cfg(test)]
 mod rpc_response_tests;
+pub mod saved_fee;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod sql_tx_history_storage;
 #[doc(hidden)]

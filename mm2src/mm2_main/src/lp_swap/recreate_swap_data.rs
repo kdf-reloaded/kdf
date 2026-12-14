@@ -199,9 +199,7 @@ fn convert_taker_to_maker_events(
         }
 
         // This is used only if an error occurs.
-        let swap_error = SwapError {
-            error: format!("Origin Taker error event: {:?}", event),
-        };
+        let swap_error = SwapError::from(format!("Origin Taker error event: {:?}", event));
         match event {
             // Even if we considered Taker fee as invalid, then we shouldn't have sent Maker payment.
             TakerSwapEvent::TakerFeeSent(tx_ident) => taker_fee_ident = Some(tx_ident),
@@ -295,6 +293,7 @@ async fn recreate_taker_swap(ctx: MmArc, maker_swap: MakerSavedSwap) -> Recreate
         mm_version: Some(ctx.mm_version.clone()),
         success_events: TAKER_SUCCESS_EVENTS.iter().map(|event| event.to_string()).collect(),
         error_events: TAKER_ERROR_EVENTS.iter().map(|event| event.to_string()).collect(),
+        signed_taker_fee: None,
     };
 
     let mut event_it = maker_swap.events.into_iter();
@@ -417,9 +416,7 @@ fn convert_maker_to_taker_events(
         }
 
         // This is used only if an error occurs.
-        let swap_error = SwapError {
-            error: format!("Origin Maker error event: {:?}", event),
-        };
+        let swap_error = SwapError::from(format!("Origin Maker error event: {:?}", event));
         match event {
             MakerSwapEvent::TakerFeeValidated(tx_ident) => push_event!(TakerSwapEvent::TakerFeeSent(tx_ident)),
             MakerSwapEvent::TakerFeeValidateFailed(_) => {

@@ -1,5 +1,6 @@
 use super::{CoinBalance, HistorySyncState, MarketCoinOps, MmCoin, RawTransactionFut, RawTransactionRequest, SwapOps,
             TradeFee, TransactionEnum, TransactionFut};
+use crate::KeptTransactionState;
 use crate::LegacyClaimant;
 use crate::PaymentRebroadcast;
 use crate::SpendSafeAmountError;
@@ -100,6 +101,23 @@ impl MarketCoinOps for TestCoin {
 #[allow(forgetting_references, forgetting_copy_types, invalid_reference_casting)]
 impl SwapOps for TestCoin {
     fn send_taker_fee(&self, _dex_fee: &DexFee, _fee_addr: &[u8], _uuid: &[u8]) -> TransactionFut { unimplemented!() }
+
+    async fn send_taker_fee_saved_first(
+        &self,
+        _dex_fee: &DexFee,
+        _fee_addr: &[u8],
+        _uuid: &[u8],
+        _save: crate::saved_fee::SaveSignedFee,
+    ) -> Option<Result<TransactionEnum, crate::TransactionErr>> {
+        None
+    }
+
+    async fn broadcast_saved_taker_fee(
+        &self,
+        _tx_bytes: &[u8],
+    ) -> Option<Result<TransactionEnum, crate::TransactionErr>> {
+        None
+    }
 
     fn send_maker_payment(
         &self,
@@ -264,6 +282,17 @@ impl SwapOps for TestCoin {
         None
     }
 
+    // The trait default, listed so a test can mock it.
+    fn read_kept_transaction(
+        &self,
+        kept_tx: &TransactionEnum,
+    ) -> Option<Box<dyn Future<Item = KeptTransactionState, Error = String> + Send>> {
+        None
+    }
+
+    // The trait default, listed so a test can mock it.
+    async fn rebroadcast_kept_transaction(&self, kept_tx: &TransactionEnum) -> Option<PaymentRebroadcast> { None }
+
     async fn search_for_swap_tx_spend_my(
         &self,
         time_lock: u32,
@@ -313,6 +342,16 @@ impl SwapOps for TestCoin {
     }
 
     fn htlc_detection_progress(
+        &self,
+        _time_lock: u32,
+        _first_pub: &[u8],
+        _second_pub: &[u8],
+        _secret_hash: &[u8],
+    ) -> Option<String> {
+        None
+    }
+
+    fn spend_search_progress(
         &self,
         _time_lock: u32,
         _first_pub: &[u8],
@@ -413,7 +452,9 @@ impl MmCoin for TestCoin {
 
     fn withdraw(&self, req: WithdrawRequest) -> WithdrawFut { unimplemented!() }
 
-    fn decimals(&self) -> u8 { unimplemented!() }
+    // The refusals of the swap and order code show amounts at the coin's decimals; a test that does not mock
+    // `decimals` gets more places than any figure of those tests has, so that their shown figures are the exact ones.
+    fn decimals(&self) -> u8 { 64 }
 
     fn convert_to_address(&self, from: &str, to_address_format: Json) -> Result<String, String> { unimplemented!() }
 
