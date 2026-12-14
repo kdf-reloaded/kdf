@@ -86,6 +86,27 @@ One Electrum server of the taker coin made to stop following the chain, or to re
 during a taker's confirmation wait, with a healthy second server: the wait ends on the healthy server
 once it has the confirmations, and an INFO line names the change.
 
+### 4. The wait leaves a server that is not maintained, and the agreed check runs during the wait (added 2026-12-14, PR #NNN)
+
+A field report of 2026-12-14: a maker's wait for its own payment ran to its deadline on a server the pool
+had released a few minutes after the wait started. Step 1 did not apply, because a server that is not
+maintained has no out-of-date state. Three changes, in ch.38 (status notes of 2026-12-14 under R38.6.4o
+item 6 and before R38.6.4g):
+
+- After every poll that does not end the wait, a wait whose server is not a maintained connection
+  continues on the first up-to-date maintained one, under the rules of step 1 (the server taken no longer
+  counts as failed, the server left is not marked as failed, one INFO line with the reason `not kept
+  connected`). This holds with `electrum_tip_checks` `false` as well.
+- The agreed check of ch.51 R100, asked so far when the polled server showed the confirmations or the
+  wait ended without them, is also asked every 5 minutes during the wait, and an agreed "confirmed" ends
+  the wait at once. It is left out while two or more maintained connections report a height and are up to
+  date. Cost: at most two requests per 5 minutes.
+- The release of a connection that did not fail no longer suspends its server for 20 s. A server that is
+  probed or polled without being maintained was suspended again by each release and was passed over by
+  the regular maintenance passes that fell inside those 20 s.
+
+Tests: T38.6.4o.30, T38.6.4o.31 and T38.6.4.17.
+
 ## Deliberately not in this plan
 
 - The maker's waits and the other searches for a swap spend (`recover_funds_of_swap`, the taker's wait
@@ -99,3 +120,6 @@ once it has the confirmations, and an INFO line names the change.
 
 - 2026-11-21, maintainer: fix both the confirmation wait (step 1) and the R31a look (step 2), in one PR
   with the CRD notes and tests.
+- 2026-12-14, maintainer: step 4, in one PR. The wait leaves a server that is no longer maintained, the
+  agreed check is asked from time to time during the wait with few extra requests, and the cause of the
+  late return of two working servers is found and fixed.

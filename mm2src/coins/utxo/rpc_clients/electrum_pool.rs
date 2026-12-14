@@ -119,6 +119,9 @@ pub struct ElectrumPoolTimings {
     pub keeps_failing_warn_gap: Duration,
     /// The longest time between two such lines.
     pub keeps_failing_warn_cap: Duration,
+    /// How often a confirmation wait also asks the agreed check of CRD ch.51 R100 while it runs, the first time when
+    /// the wait has run this long (R38.6.4o item 6, status note of 2026-12-14, case (iv)).
+    pub wait_agreed_check: Duration,
 }
 
 /// The first hold of a server that refused a request for its resource limit, and the length of every hold that starts
@@ -168,6 +171,10 @@ const INTERNAL_ERROR_REASON: &str = "answered internal error";
 /// The default of [`ElectrumPoolTimings::out_of_date_warn_delay`], in seconds.
 const OUT_OF_DATE_WARN_DELAY_SECS: f64 = 5.0;
 
+/// The default of [`ElectrumPoolTimings::wait_agreed_check`]: the agreed check is asked every 5 minutes during a
+/// confirmation wait (CRD ch.38 R38.6.4o item 6, status note of 2026-12-14, case (iv)).
+pub(crate) const WAIT_AGREED_CHECK_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
 impl Default for ElectrumPoolTimings {
     fn default() -> Self {
         ElectrumPoolTimings {
@@ -201,6 +208,7 @@ impl Default for ElectrumPoolTimings {
             settled_after: Duration::from_secs(30),
             keeps_failing_warn_gap: Duration::from_secs(300),
             keeps_failing_warn_cap: Duration::from_secs(3600),
+            wait_agreed_check: WAIT_AGREED_CHECK_INTERVAL,
         }
     }
 }
@@ -511,6 +519,19 @@ pub(super) fn qualifying_listing_tip(disagreement: bool, up_to_date: Option<bool
         Some(true) => tip,
         _ => None,
     }
+}
+
+/// The server a confirmation wait continues on when it leaves a server that is not a maintained connection (CRD ch.38
+/// R38.6.4o item 6, status note of 2026-12-14, case (iii)), over `maintained`, the maintained connections in priority
+/// order, each with whether it is up to date (item 4): the first up-to-date one that is not in `failed`, else the
+/// first up-to-date one. `None` when none is up to date: the wait then stays on its server.
+pub(super) fn first_up_to_date_wait_server(maintained: &[(String, bool)], failed: &[String]) -> Option<String> {
+    let mut up_to_date = maintained.iter().filter(|(_, up_to_date)| *up_to_date);
+    up_to_date
+        .clone()
+        .find(|(addr, _)| !failed.contains(addr))
+        .or_else(|| up_to_date.next())
+        .map(|(addr, _)| addr.clone())
 }
 
 /// Whether `request` is a read-only query: a single request whose method is on [`READ_ONLY_METHODS`], or a
@@ -934,15 +955,20 @@ impl FailureRow {
     }
 }
 
-/// How a connection of the server's own ended (CRD ch.38, status note of 2026-12-12 before R38.6.4g, item (a)).
+/// How a connection of the server's own ended (CRD ch.38, status note of 2026-12-12 before R38.6.4g, item (a), and
+/// status note of 2026-12-14 before R38.6.4g).
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum SessionEnd {
     /// The server or the network ended it, the idle cutoff struck, or the client closed it because a request over it
-    /// failed or was refused: a further failure of the row.
+    /// failed or was refused: a further failure of the row, which suspends.
     Failed,
-    /// The client closed a connection that did not fail: a release or a demotion. The count of failures starts over,
-    /// and the end is the first failure of a new row.
+    /// The client released a connection that did not fail (R38.6.4f item 2, R38.6.4g, R38.6.4k-R item 3, an answered
+    /// measurement of R38.6.4l). The count of failures starts over and the end is the first failure of a new row, so
+    /// its retry gap runs; the server is not suspended (status note of 2026-12-14, item (a)).
     Released,
+    /// The client demoted the server (R38.6.4c items 2 and 5) and closed its connection: as a release, but the server
+    /// is suspended for the first suspension (status note of 2026-12-14, item (b)).
+    Demoted,
 }
 
 struct SlotState {
@@ -966,6 +992,10 @@ struct SlotState {
     /// connection may have joined the maintained set already (R38.6.4k-R item 3); it then sends no header request
     /// of its own, and when it is displaced it stays open until its measurement has ended.
     probing: bool,
+    /// The server was demoted while the activation probe measured over its connection, which therefore stayed open:
+    /// the probe's release of that connection ends it as a demotion, which suspends (CRD ch.38, status note of
+    /// 2026-12-14 before R38.6.4g, item (b)).
+    demoted_open: bool,
     /// The header request over the server's connection has ended, answered or not (the activation waits for it, R38.6.4o
     /// item 12).
     header_resolved: bool,
@@ -978,12 +1008,15 @@ struct SlotState {
 impl SlotState {
     /// One failure of the server at `now` (CRD ch.38, status note of 2026-12-12 before R38.6.4g, item (a)); with
     /// `fresh_row` the count starts over first, so that this failure is the first of a new row. The suspension follows
-    /// the count, as before (R38.6.4d item 1 with the cap `cap`, item (b)). Returns the length of the suspension in
-    /// seconds and, when a WARN line saying that the server keeps failing is due, the count.
+    /// the count, as before (R38.6.4d item 1 with the cap `cap`, item (b)), unless `suspends` is false: the release of
+    /// a connection that did not fail is counted and its retry gap runs, but the server is not suspended (status note
+    /// of 2026-12-14 before R38.6.4g, item (a)). Returns the length of the suspension in seconds (0 without one) and,
+    /// when a WARN line saying that the server keeps failing is due, the count.
     fn count_failure(
         &mut self,
         now: f64,
         fresh_row: bool,
+        suspends: bool,
         cap: Duration,
         timings: &ElectrumPoolTimings,
     ) -> (f64, Option<u32>) {
@@ -991,7 +1024,11 @@ impl SlotState {
             self.suspension.on_success();
             self.failure_row.start_over();
         }
-        let secs = self.suspension.on_failure(now, timings.suspension_base, cap);
+        let mut secs = self.suspension.on_failure(now, timings.suspension_base, cap);
+        if !suspends {
+            self.suspension.lift();
+            secs = 0.;
+        }
         let count = self.suspension.failures();
         let warn = self.failure_row.on_failure(
             now,
@@ -1058,6 +1095,7 @@ impl ServerSlot {
                 cert_refusals_warned: CertRefusalsWarned::default(),
                 quality: ServerQuality::default(),
                 probing: false,
+                demoted_open: false,
                 header_resolved: false,
                 contract_history: ContractHistoryState::default(),
                 last_answer: None,
@@ -2220,7 +2258,7 @@ impl PoolShared {
         let now = now_float();
         // Counted before the slot's state is locked: the count locks the state of every slot.
         let cap = self.suspension_cap_at(now);
-        let (secs, warn) = slot.state().count_failure(now, false, cap, &self.timings);
+        let (secs, warn) = slot.state().count_failure(now, false, true, cap, &self.timings);
         debug!(
             "{}: Electrum server {} could not be connected ({}), suspended for {:.0} s",
             self.ticker, slot.label, error, secs
@@ -2254,7 +2292,8 @@ impl PoolShared {
     ///
     /// The end is a failure in a row (status note of 2026-12-12 before R38.6.4g, item (a)). The row starts over first,
     /// so that the end is the first failure of a new one, when the client closed a connection that did not fail
-    /// ([`SessionEnd::Released`]) or when the connection had been open for `settled_after`.
+    /// ([`SessionEnd::Released`], [`SessionEnd::Demoted`]) or when the connection had been open for `settled_after`.
+    /// A release does not suspend the server; a demotion and a failure do (status note of 2026-12-14 before R38.6.4g).
     fn session_ended(&self, id: usize, session_id: u64, end: SessionEnd) {
         let Some(slot) = self.slot_by_id(id) else { return };
         let now = now_float();
@@ -2273,8 +2312,10 @@ impl PoolShared {
             let was_maintained = state.maintained;
             state.session = None;
             state.maintained = false;
-            let fresh_row = end == SessionEnd::Released || age >= self.timings.settled_after.as_secs_f64();
-            let (_, warn) = state.count_failure(now, fresh_row, cap, &self.timings);
+            state.demoted_open = false;
+            let fresh_row = end != SessionEnd::Failed || age >= self.timings.settled_after.as_secs_f64();
+            let suspends = end != SessionEnd::Released;
+            let (_, warn) = state.count_failure(now, fresh_row, suspends, cap, &self.timings);
             (was_maintained, age, warn)
         };
         if let Some(count) = warn {
@@ -2295,9 +2336,10 @@ impl PoolShared {
         self.signal_measure();
     }
 
-    /// Closes the connection of a server, which demotes and suspends it: after a failed request (R38.6.4f item 1) with
-    /// `end` [`SessionEnd::Failed`], or as a release or demotion with [`SessionEnd::Released`]. A connection that had
-    /// ended already when the client came to release it did not end by the release: its end is a failure.
+    /// Closes the connection of a server, which takes it out of the maintained set: after a failed request (R38.6.4f
+    /// item 1) with `end` [`SessionEnd::Failed`], as a release with [`SessionEnd::Released`] or as a demotion with
+    /// [`SessionEnd::Demoted`]. A connection that had ended already when the client came to release it did not end by
+    /// the release: its end is a failure.
     ///
     /// The end is booked with the cause given here before the session is told to close. Once closed, the session's task
     /// reports the end itself, as a failure; booked first, the end takes the session out of the slot, so that report
@@ -2324,17 +2366,25 @@ impl PoolShared {
     pub(super) fn release_opened_for_test(&self, opened: &OpenedByCall) { self.release_opened(opened); }
 
     /// Closes the connection with the id `session_id` of `slot` unless the server is maintained: a release, which starts
-    /// the count of failures in a row over (status note of 2026-12-12 before R38.6.4g, item (a)).
+    /// the count of failures in a row over (status note of 2026-12-12 before R38.6.4g, item (a)) and does not suspend
+    /// the server (status note of 2026-12-14 before R38.6.4g, item (a)). The connection of a server demoted while the
+    /// activation probe measured over it ends as the demotion it is, which suspends (item (b)).
     fn release_one(&self, slot: &Arc<ServerSlot>, session_id: u64) {
-        let session = {
-            let state = slot.state();
+        let (session, end) = {
+            let mut state = slot.state();
             if state.maintained {
                 return;
             }
-            state.session.clone().filter(|session| session.id() == session_id)
+            let session = state.session.clone().filter(|session| session.id() == session_id);
+            let end = if session.is_some() && std::mem::take(&mut state.demoted_open) {
+                SessionEnd::Demoted
+            } else {
+                SessionEnd::Released
+            };
+            (session, end)
         };
         if let Some(session) = session {
-            self.close_slot_session(slot, &session, SessionEnd::Released);
+            self.close_slot_session(slot, &session, end);
         }
     }
 
@@ -2361,6 +2411,7 @@ impl PoolShared {
                 joined = true;
             }
             state.maintained = true;
+            state.demoted_open = false;
         }
         if joined {
             // The height it carries already is a report of a maintained connection from now on.
@@ -2377,12 +2428,14 @@ impl PoolShared {
                 let (demoted, measuring) = {
                     let mut state = lowest.state();
                     state.maintained = false;
+                    // The probe's release of the connection left open ends it as this demotion.
+                    state.demoted_open = state.probing && state.session.is_some();
                     (state.session.clone(), state.probing)
                 };
                 // The demoted server is no longer pinged nor asked; its connection is closed at once, unless the
                 // activation probe is still measuring over it: the probe releases it when the answer is in.
                 if let (Some(session), false) = (demoted, measuring) {
-                    self.close_slot_session(lowest, &session, SessionEnd::Released);
+                    self.close_slot_session(lowest, &session, SessionEnd::Demoted);
                 }
             }
         }
@@ -3887,13 +3940,14 @@ impl PoolShared {
         }
     }
 
-    /// Releases a measuring connection: closed, and the server suspended (R38.6.4d item 1; the suspension doubles
-    /// only while three usable servers are free of a hold, see [`Self::suspension_cap_at`]). The release of a
-    /// connection whose measurement was answered starts the count of failures in a row over and is the first failure of
-    /// a new row. A connection that had ended already, or over which the measuring request failed or got no usable
-    /// answer (`answered` false), is a further failure instead, unless it had been open for `settled_after` (status
-    /// note of 2026-12-12 before R38.6.4g, item (a)). When the row starts over below the floor, the maintenance loop is
-    /// woken, so that the next pass is timed by the new row's first gap (item (d)).
+    /// Releases a measuring connection. The release of a connection whose measurement was answered starts the count of
+    /// failures in a row over and is the first failure of a new row; the server is not suspended (status note of
+    /// 2026-12-14 before R38.6.4g, item (a)). A connection that had ended already, or over which the measuring request
+    /// failed or got no usable answer (`answered` false), is a further failure instead, unless it had been open for
+    /// `settled_after` (status note of 2026-12-12 before R38.6.4g, item (a)), and suspends the server (R38.6.4d item 1;
+    /// the suspension doubles only while three usable servers are free of a hold, see [`Self::suspension_cap_at`]).
+    /// When the row starts over below the floor, the maintenance loop is woken, so that the next pass is timed by the
+    /// new row's first gap (item (d)).
     ///
     /// The measuring connection is not the slot's, so the end its task reports finds no session of the slot and counts
     /// nothing: this release is the only place its end is counted. It is booked before the connection is closed, as in
@@ -3904,13 +3958,14 @@ impl PoolShared {
         let age = session.age(now);
         // Counted before the slot's state is locked: the count locks the state of every slot.
         let cap = self.suspension_cap_at(now);
-        let fresh_row = (!ended_already && answered) || age >= self.timings.settled_after.as_secs_f64();
+        let released = !ended_already && answered;
+        let fresh_row = released || age >= self.timings.settled_after.as_secs_f64();
         let counted = {
             let mut state = slot.state();
             if state.session.is_some() {
                 None
             } else {
-                Some(state.count_failure(now, fresh_row, cap, &self.timings).1)
+                Some(state.count_failure(now, fresh_row, !released, cap, &self.timings).1)
             }
         };
         session.close();
@@ -4080,7 +4135,8 @@ impl PoolShared {
         }
     }
 
-    /// Takes `slot` out of the maintained set and closes its connection (R38.6.4c item 5).
+    /// Takes `slot` out of the maintained set and closes its connection (R38.6.4c item 5): a demotion, which suspends
+    /// the server (status note of 2026-12-14 before R38.6.4g, item (b)).
     fn demote(&self, slot: &Arc<ServerSlot>) {
         let session = {
             let mut state = slot.state();
@@ -4091,7 +4147,7 @@ impl PoolShared {
             state.session.clone()
         };
         if let Some(session) = session {
-            self.close_slot_session(slot, &session, SessionEnd::Released);
+            self.close_slot_session(slot, &session, SessionEnd::Demoted);
         }
     }
 
@@ -4242,6 +4298,47 @@ impl PoolShared {
             .or_else(|| maintained.iter().find(up_to_date))
             .map(|(slot, _)| slot.addr.clone())
     }
+
+    /// R38.6.4o item 6, status note of 2026-12-14, case (iii): the server a wait that polls `addr` continues on when
+    /// `addr` is not a maintained connection (the pool released or demoted it, its connection was lost, or it never
+    /// was one). The choice is the first up-to-date maintained connection (item 4) in priority order that is not in
+    /// `failed` (the servers that failed during this wait), else the first up-to-date one in `failed`. `None` when
+    /// `addr` is maintained or no maintained connection is up to date. With the tip checks off no connection is out of
+    /// date (item 11), so the choice is the first maintained connection not in `failed`. `addr` is not marked as
+    /// failed; the caller takes the chosen server off `failed`.
+    pub(super) fn wait_server_after_not_maintained(&self, addr: &str, failed: &[String]) -> Option<String> {
+        if self.slot_by_addr(addr).map_or(false, |slot| slot.is_maintained()) {
+            return None;
+        }
+        let maintained: Vec<(String, bool)> = self
+            .refresh_out_of_date()
+            .into_iter()
+            .map(|(slot, state)| (slot.addr.clone(), state.is_none()))
+            .collect();
+        first_up_to_date_wait_server(&maintained, failed)
+    }
+
+    /// Whether two or more maintained connections report a height and are up to date (R38.6.4o item 4) at this
+    /// moment: the agreed check during a confirmation wait is then left out (item 6, status note of 2026-12-14, case
+    /// (iv)). Always `false` with the tip checks off (item 11), so the check is asked each time. Nothing is logged or
+    /// changed.
+    pub(super) fn two_up_to_date_with_height(&self) -> bool {
+        if !self.tip_checks {
+            return false;
+        }
+        let maintained = self.maintained_slots();
+        let states = self.judge_out_of_date(&maintained, now_float());
+        maintained
+            .iter()
+            .zip(&states)
+            .filter(|(slot, state)| state.is_none() && Self::tip_height(slot).is_some())
+            .count()
+            >= 2
+    }
+
+    /// The interval of the agreed check during a confirmation wait (R38.6.4o item 6, status note of 2026-12-14, case
+    /// (iv)).
+    pub(super) fn wait_agreed_check_interval(&self) -> Duration { self.timings.wait_agreed_check }
 
     /// Logs one change of server of a confirmation wait (R38.6.4o item 6, status note of 2026-11-21): both servers
     /// named `host:port` (R38.6.9a) and the reason.
@@ -5047,6 +5144,17 @@ mod budget_tests {
         assert!(!row.on_failure(14_000., 1, gap, cap));
         assert!(!row.on_failure(14_001., 2, gap, cap));
         assert!(row.on_failure(14_002., 3, gap, cap));
+    }
+
+    /// T38.6.4o.31: in production the agreed check during a confirmation wait is asked every 5 minutes (CRD ch.38
+    /// R38.6.4o item 6, status note of 2026-12-14, case (iv)).
+    #[test]
+    fn t38_6_4o_31_the_agreed_check_interval_is_five_minutes() {
+        assert_eq!(WAIT_AGREED_CHECK_INTERVAL, Duration::from_secs(300));
+        assert_eq!(
+            ElectrumPoolTimings::default().wait_agreed_check,
+            WAIT_AGREED_CHECK_INTERVAL
+        );
     }
 
     /// A huge number of failures does not overflow the doubling.

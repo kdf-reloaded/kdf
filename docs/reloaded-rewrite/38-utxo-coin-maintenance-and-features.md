@@ -2240,6 +2240,51 @@ R38.6.4f **Routing of ordinary requests.**
 > the second arm of the default-side rule of `docs/COMPAT_SWITCHES.md`
 > Reloaded's variant is the default and there is no switch.
 
+> **Status note (2026-12-14, clean side; Reloaded-original; maintainer
+> decision of 2026-12-14; amends R38.6.4d item 1 and item (a) of the status
+> note of 2026-12-12 above; no switch).** The release of a connection that
+> did not fail suspended its server for 20 s (R38.6.4d item 1, item (a)
+> above), and a maintenance pass does not consider a suspended server while
+> the floor is met (R38.6.4d item 2). A server that is not maintained is
+> connected and released by every request addressed to it: by the readiness
+> check before a swap, which asks a server at most once per 60 s, and by a
+> confirmation wait that polls it (R38.6.4o item 6). Each release suspended
+> it again. In a field report a server that had refused connections answered
+> such a request once per minute for 19 minutes before a pass connected it.
+> Counted back from that pass by the 5-minute cadence, the three passes
+> before it each fell 11 to 13 s after a release, inside the suspension. A
+> server that is asked more often than once per 20 s was suspended without
+> end. A re-measure round leaves a suspended server out as well (R38.6.4l
+> items 2 and 7).
+>
+> (a) *A release does not suspend.* When the client releases a connection
+> that did not fail, the server is not suspended. This holds for a
+> connection opened for one request (R38.6.4f item 2, R38.6.4g), for the
+> readiness check, for the activation probe (R38.6.4k-R item 3), and for a
+> measurement that was answered (R38.6.4l). The release still starts the
+> count of failures over and is the first failure of the new row, so the
+> retry gap of 1 s after it holds (item (c) above). After that gap a
+> maintenance pass and a re-measure round consider the server as they
+> consider any server that is not suspended, and the `electrum_servers`
+> request shows no suspension for it.
+>
+> (b) *Not changed.* A demotion (R38.6.4c items 2 and 5) suspends for 20 s,
+> as before; this holds also for a server demoted while the activation probe
+> still measures over its connection, which the probe closes afterwards
+> (R38.6.4k-R item 3). A connection that the server or the network ended,
+> one that the client closed because a request over it failed, and a
+> measuring connection
+> whose request was not answered are failures of the row and suspend as
+> before. The rule by which a pass joins or passes over a candidate
+> (R38.6.4c item 2), the cadence of the passes and the retry gaps are as
+> they were.
+>
+> **Reloaded divergence (informative).** R38.6.4d item 1 stands above as it
+> was bound: there the release suspends as well. Reloaded departs from it as
+> this note says. No peer observes how a node connects its own servers, so
+> by the second arm of the default-side rule of `docs/COMPAT_SWITCHES.md`
+> Reloaded's variant is the default and there is no switch.
+
 R38.6.4g **Directed requests.** A request addressed to one named server --
 header retrieval from a chosen server, the per-server block-count survey, and
 the version negotiation itself -- uses that server's connection, opening it
@@ -3129,6 +3174,62 @@ holds under every value of `electrum_server_order` unless it says otherwise.
    by a field report in which a taker payment had its confirmations 88 minutes
    before the wait's deadline, and the wait still timed out on the server it
    had chosen.
+
+   *Status note (2026-12-14, clean side; Reloaded-original; maintainer
+   decision of 2026-12-14; adds two cases to the status note of 2026-11-21
+   above; no switch).* In a field report a maker's wait for its own payment
+   ran to its deadline. It had started on the coin's only maintained
+   connection, a server that no longer followed the chain. Minutes later two
+   other servers joined the maintained set and the pool released the first
+   one. The wait went on polling the released server, which a directed
+   request connects and releases each time, and case (i) never applied: a
+   server that is not maintained has no state of item 4. The payment had its
+   confirmation on the other servers long before the deadline.
+
+   (iii) *A server that is not maintained.* After every poll that does not
+   end the wait, when the polled server is not a maintained connection (the
+   pool released or demoted it, its connection was lost, or it never was
+   one) and a maintained connection is up to date (item 4), the wait
+   continues on the first up-to-date maintained connection in priority order
+   that has not failed during this wait, or, when there is none, on the first
+   up-to-date one that has. What case (i) says of the change holds here as
+   well: a server taken although it failed during this wait no longer counts
+   as failed and is polled only after the usual pause, the server left is not
+   counted as failed, and one INFO line names both servers and the reason,
+   `not kept connected`. While no
+   maintained connection is up to date the wait stays on its server. Case
+   (iii) adds no request. It applies with `electrum_tip_checks` `false` as
+   well: no connection is out of date then (item 11), so the wait continues
+   on the first maintained connection that has not failed during this wait.
+
+   (iv) *The agreed check during the wait.* Whether a transaction has its
+   confirmations is decided by the servers that agree under chapter 51 R100.
+   That check was asked in two moments only: when the polled server showed
+   the confirmations, and when the wait ended without them. It is now also
+   asked during the wait, first when the wait has run for 5 minutes and then
+   every 5 minutes. When the check answers that the confirmations are there,
+   the wait ends as confirmed at once, and one INFO line says that the wait
+   for that transaction ended by the agreed check during the wait. Every
+   other outcome (not confirmed, undetermined, a failed request) changes
+   nothing, and the check logs nothing above DEBUG for it: the wait goes on,
+   and the two moments above are as they were. The lines the pool writes
+   about a connection are as they were. The
+   check during the wait is left out at a moment when two or more maintained
+   connections report a height and are up to date (item 4): the wait is then
+   on a server that another one vouches for, or cases (i) and (iii) move it
+   to one after its next poll. With `electrum_tip_checks` `false` no
+   connection is judged, and the check is asked each time. One check asks
+   what R100 asks, one transaction request to each server of one pair, so a
+   wait costs at most two more requests per 5 minutes, and none while two
+   up-to-date connections are maintained. The polls of the wait keep their
+   pace while a check runs. A coin whose confirmation read is not agreed
+   under R100 has no such check, as before. This case covers a polled server
+   that stopped following the chain while it is the coin's only maintained
+   connection: it has no other connection to be compared with, so item 4
+   never finds it out of date. As R100 says, the check decides only when its
+   pair agrees. A pair that includes the server that stopped following the
+   chain, while that server still answers, therefore decides nothing, and
+   the wait then ends as it did before.
 7. *Headers at the same height (amends R38.6.4l item 4).* Two servers that
    answer different header bytes for the same height, in a measurement round
    or in their header notifications, are not judged by the majority: the
@@ -3708,6 +3809,31 @@ one-second repeat, the connection of a suspended server below the floor and
 the pass after a failure below the floor are kept and assert the amended
 rule.
 
+T38.6.4.17 *A release does not suspend (added 2026-12-14; status note of
+2026-12-14 before R38.6.4g).* Against stub servers, with shortened timings
+that scale alike:
+- (a) A server that is not maintained is connected for one request and
+  released: it is not suspended afterwards, its count of failures in a row is
+  1 and its retry gap the first one, and the `electrum_servers` request shows
+  no suspension for it.
+- (b) With the floor met by another server and room under the ceiling, a
+  maintenance pass that runs after that gap and less than the first
+  suspension after the release connects the server, and it joins the
+  maintained set.
+- (c) The same while the server is connected and released again and again,
+  more often than the first suspension is long: the next regular pass that
+  runs outside a retry gap connects it.
+- (d) The same for the release of a readiness probe and for the release of a
+  measuring connection whose request was answered. A re-measure round that
+  starts after the gap measures the server.
+- (e) A demotion suspends for the first suspension, as before. A connection
+  that the server drops, a failed establishment and a measuring connection
+  whose request was not answered suspend as before.
+
+Clause (e) of T38.6.4.16 holds as amended: after a release the count and the
+gap are the first ones and no suspension follows; after a demotion the
+suspension is the first one.
+
 T38.6.4j.1 *Sliding retry window.* With an empty maintained set, `max_connected`
 2 and three servers in the visiting order dead (never accepts), refusing (fails
 at once) and good, the good server shall be asked as soon as the refusing one
@@ -4127,6 +4253,45 @@ the status note of 2026-12-02 after item 9, naming its own height, its lag
 and the agreed tip; a stub that stays more than *T* above them, with the
 *ahead* line.
 
+T38.6.4o.30 *The wait leaves a server that is not maintained (added
+2026-12-14).* With stubs *A* and *B*, *A* answering 0 confirmations and *B*
+answering 3: a wait that started on *A*, the only maintained connection,
+shall continue on *B* after the first poll that follows the moment at which
+*B* is maintained and *A* is not, and shall end on *B*'s answer, with one
+INFO line naming *A*, *B* and the reason `not kept connected`. No request
+shall be added. While no connection is maintained, or none of the maintained
+ones is up to date, the wait shall stay on *A*; the second of these may be
+shown on the choice alone, because item 4 leaves one of several maintained
+connections up to date. When *B* failed earlier in
+this wait and is the only up-to-date maintained connection, the wait shall
+take *B* and no longer count it as failed. With `electrum_tip_checks` `false`
+the wait shall move to *B* as well (item 6, status note of 2026-12-14, case
+(iii)).
+
+T38.6.4o.31 *The agreed check during the wait (added 2026-12-14).* With the
+interval of the check shortened and the two-server policy of chapter 51 R100
+in force:
+- (a) *A* is the only maintained connection and answers 0 confirmations; two
+  servers that are not maintained answer 3. The wait shall end as confirmed
+  at the first check during the wait, long before its deadline, each
+  server of the pair shall have received one transaction request for that
+  check, and one INFO line shall say that the wait ended by the agreed check
+  during the wait.
+- (b) With two maintained connections that report a height and are up to
+  date, no check shall be asked during the wait: a server the wait does not
+  poll shall receive no transaction request before the wait ends.
+- (c) A check whose pair disagrees, one that is undetermined and one whose
+  requests fail shall leave the wait running and write no line above DEBUG.
+  The wait shall then end as it ended before: on its own server's answer
+  followed by the agreed check, or at its deadline.
+- (d) While a server of the pair does not answer the check's request, the
+  polls of the wait shall keep their pace.
+- (e) With `electrum_tip_checks` `false` the check shall be asked at every
+  interval, also with two maintained connections.
+- (f) A coin whose confirmation read is not agreed under R100 shall send no
+  request beyond the polls of the wait (item 6, status note of 2026-12-14,
+  case (iv)).
+
 D38.6.4l.1 *(Resolved 2026-10-28, maintainer decision.)* *When `mixed`
 becomes the default.* The plan intends `mixed` as the default and left the
 moment to the maintainer: with the implementation, or after a field run on a
@@ -4284,6 +4449,15 @@ server at a time and still trusts that server's answer alone, but it no
 longer stays with a server that is out of date or that answers errors three
 times in a row (status note of 2026-11-21 under item 6). Corroboration
 remains open.
+
+*Status note (2026-12-14, maintainer decision).* Where chapter 51 R100
+applies to the coin, the decision "confirmed" of the wait is by now taken
+from the servers that agree there (chapter 51, status note of 2026-11-27
+before §51.6H, records it for a UTXO coin). The wait still polls one server
+at a time. It no longer stays with a server that
+is not maintained while an up-to-date maintained one exists, and the agreed
+check is also asked every 5 minutes during the wait (status note of
+2026-12-14 under item 6).
 
 D38.6.4o.4 *(Decided 2026-11-09, maintainer.)* *Header request on joining under
 every order.* Yes: without heights no connection can be judged under the
@@ -7650,3 +7824,12 @@ R38.8.6 **Tests (two-direction, observable).**
   broadcast). Reloaded-original; this repository's code and ch.51 R27a; no
   reference input and no forbidden-class input; no sentence of the chapter is
   changed.
+- *Clean-side addition of 2026-12-14 (PR #NNN):* the status note of that date
+  under R38.6.4o item 6 (a confirmation wait leaves a server that is not
+  maintained, and the agreed check is asked during the wait), the note of the
+  same date under D38.6.4o.3, the status note of that date before R38.6.4g (a
+  release does not suspend), and the tests T38.6.4.17, T38.6.4o.30 and
+  T38.6.4o.31. Reloaded-original; they record the maintainer's decision of
+  2026-12-14; their inputs are a field report with the log of a Reloaded
+  node and this repository's code; no reference input and no
+  forbidden-class input; no sentence of the chapter is changed.

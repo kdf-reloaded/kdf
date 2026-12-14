@@ -291,8 +291,27 @@ pub fn wait_for_confirmations(
         return single_server_wait;
     };
     let policy = policy.clone();
+    let ticker = coin.conf.ticker.clone();
     let fut = async move {
-        if let Err(single) = single_server_wait.compat().await {
+        // While the one-server wait runs, the agreed check is also asked at its interval (CRD ch.38 R38.6.4o item 6,
+        // status note of 2026-12-14, case (iv)). Both run side by side, so the polls of the wait keep their pace
+        // while a check is in flight; only an agreed "confirmed" ends the wait early.
+        let polled = {
+            let checks =
+                agreed_checks_during_wait(&ticker, &policy, &servers, &txid, confirmations as u32, requires_nota);
+            match futures::future::select(single_server_wait.compat(), Box::pin(checks)).await {
+                futures::future::Either::Left((polled, _)) => polled,
+                futures::future::Either::Right(((), _)) => {
+                    // The one line of an end by the check (case (iv), T38.6.4o.31 (a)); it names no server.
+                    info!(
+                        "{}: the wait for the confirmations of {:?} ended by the agreed check during the wait",
+                        ticker, txid
+                    );
+                    return Ok(());
+                },
+            }
+        };
+        if let Err(single) = polled {
             // The polled server did not show the confirmations by the end of its wait, or failed: the servers are
             // asked once, and the call ends as they say. "Not confirmed" is said only on their agreement, and a read
             // that is not determined is answered with its marker, never as the polled server's timeout.
@@ -324,6 +343,47 @@ pub fn wait_for_confirmations(
         }
     };
     Box::new(fut.boxed().compat())
+}
+
+/// The agreed check of CRD ch.51 R100 asked while a confirmation wait runs (CRD ch.38 R38.6.4o item 6, status note of
+/// 2026-12-14, case (iv)): first when the wait has run for the client's interval, then once per interval; a check that
+/// takes longer than an interval is not repeated for the moments it ran past. A check is left out at a moment when two
+/// or more maintained connections report a height and are up to date ([`ElectrumClient::agreed_check_vouched`]).
+/// Returns only when the servers agree that the transaction has `required` confirmations. Every other outcome (not
+/// confirmed, undetermined, a failed request) is logged at DEBUG only and the next check follows.
+async fn agreed_checks_during_wait(
+    ticker: &str,
+    policy: &SwapEvidencePolicy,
+    servers: &EvidenceNodes,
+    txid: &H256Json,
+    required: u32,
+    requires_nota: bool,
+) {
+    let interval = servers.client.wait_agreed_check_interval().as_secs_f64();
+    let started = common::now_float();
+    loop {
+        let now = common::now_float();
+        let next = started + (((now - started) / interval).floor() + 1.) * interval;
+        Timer::sleep(next - now).await;
+        if servers.client.agreed_check_vouched() {
+            debug!(
+                "{}: the agreed check during the wait for {:?} is left out: two up-to-date maintained connections",
+                ticker, txid
+            );
+            continue;
+        }
+        match agreed_confirmed(policy, servers, txid, required, requires_nota).await {
+            Ok(true) => return,
+            Ok(false) => debug!(
+                "{}: the agreed check during the wait: the servers agree that {:?} is not confirmed {} times",
+                ticker, txid, required
+            ),
+            Err(e) => debug!(
+                "{}: the agreed check during the wait for {:?} decided nothing: {}",
+                ticker, txid, e
+            ),
+        }
+    }
 }
 
 pub fn wait_for_output_spend(
