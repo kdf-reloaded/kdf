@@ -39,7 +39,8 @@ The parts are built in this order, each as its own PR into `dev` with its CRD te
    them in full. The v2 counterpart follows part 3. CRD ch.51, status notes of 2026-12-14 after R50A, after R105
    and in §51.6I; ch.44, status note of 2026-12-14 after R44.8A.2. *Built for legacy swaps in PR #627.*
 5. **EVM and ERC20 in the recovery record.** The recovery entry before the broadcast, its outcome and the
-   repeated recovery with the recorded transaction, as §51.6J has them for UTXO coins.
+   repeated recovery with the recorded transaction, as §51.6J has them for UTXO coins. CRD ch.51 §51.6J, status
+   note of 2026-12-14. *Built in PR #630.*
 6. **QRC20 and SLP.**
 7. **Tendermint and Sia**, each with its own statement of what a refused broadcast is.
 8. **The recovery preview for swap protocol v2.**

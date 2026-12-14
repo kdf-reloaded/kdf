@@ -601,6 +601,26 @@ impl SwapOps for EthCoin {
         Some(assert_send_future(self.rebroadcast_kept_send_with_look(kept_tx)).await)
     }
 
+    /// CRD ch.51 §51.6J, status note of 2026-12-14, items 3 and 5: the legacy claim and refund of an EVM coin and of
+    /// an ERC20 token are sent by a covered send path (`sign_and_send_transaction_priced_impl`). Those of a coin of
+    /// the TRON family are sent by another path, which hands nothing over.
+    fn legacy_htlc_spend_is_covered(&self) -> bool { !self.is_tron_family() }
+
+    /// CRD ch.51 §51.6J, status note of 2026-12-14, item 4: the recorded bytes go to every node of the coin, nothing
+    /// is signed, and a refusal by every node is followed by the read of the state of the transaction
+    /// ([`EthCoin::rebroadcast_recorded`]). `known_to_server` of a refusal is `true` when that read answers that
+    /// the transaction is held.
+    ///
+    /// The second broadcast starts the look for a kept transaction that a node holds, once per transaction: when a
+    /// node takes the transaction or answers that it already has it, and when every node refuses it and the read
+    /// shows that a node returns it and it is not mined (CRD ch.51 §51.6J, status note of 2026-12-14; CRD ch.35,
+    /// status note of 2026-12-14 after R35.1.12). The answer does not wait for the look.
+    async fn rebroadcast_recorded_spend(&self, tx_hex: &[u8]) -> crate::broadcast_watch::RecordedRebroadcast {
+        use crate::eth::alloy_compat::assert_send_future;
+
+        assert_send_future(self.rebroadcast_recorded(tx_hex)).await
+    }
+
     /// A TRON coin also compares the stored payment hash with the one of the payment this swap would send;
     /// another hash is a typed error (CRD ch.21 R21.11C.13). An EVM coin
     /// answers as [`SwapOps::check_if_my_payment_sent`] does.

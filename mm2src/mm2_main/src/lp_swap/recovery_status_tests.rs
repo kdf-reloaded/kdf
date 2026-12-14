@@ -807,6 +807,120 @@ fn t49_a_record_that_cannot_be_read_refuses_use_recorded_tx() {
     assert_eq!(SEARCHES.load(Ordering::SeqCst), 1);
 }
 
+/// CRD ch.51 T69 item 5 (§51.6J, status note of 2026-12-14, item 3): a recorded transaction on a coin that answers that
+/// its legacy claim and refund are covered, as an EVM coin and an ERC20 token answer, does not refuse `use_recorded_tx`
+/// before the first stage. The recorded transaction is a signed EVM transaction, read back as an EVM coin reads it. A
+/// refund that the recovery finds with the recorded id is answered and the entry is `found`; when the recovery reaches
+/// its own refund, the recorded bytes are broadcast again, nothing is built, and the entry is `accepted`. Every outcome
+/// of the second broadcast is shown with the same kind of transaction by
+/// `t49_maker_recorded_refund_is_broadcast_again` and its taker counterpart.
+#[test]
+fn t69_a_recorded_evm_transaction_on_a_covered_coin_is_found_and_broadcast_again_through_the_call() {
+    use coins::broadcast_watch::RecordedRebroadcast;
+    use coins::eth::signed_eth_tx_from_bytes;
+    use coins::{FoundSwapTxSpend, MarketCoinOps, MmCoin, SwapOps, TestCoin, TransactionEnum, TransactionErr};
+    use mocktopus::mocking::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static SEARCHES: AtomicUsize = AtomicUsize::new(0);
+    static REBROADCASTS: AtomicUsize = AtomicUsize::new(0);
+    static BUILDS: AtomicUsize = AtomicUsize::new(0);
+    /// The bytes of a signed legacy EVM transaction.
+    const EVM_TX: &str = "f8690284ee6b280082520894d8997941dd1346e9231118d5685d866294f59e5b865af3107a4000801ca0743d\
+                          2b7c9fad65805d882179062012261be328d7628ae12ee08eff8d7657d993a07eecbd051f49d35279416778faa4\
+                          664962726d516ce65e18755c9b9406a9c2fd";
+    fn evm_tx() -> TransactionEnum { signed_eth_tx_from_bytes(&hex::decode(EVM_TX).unwrap()).unwrap().into() }
+
+    let node = Node::with_coins();
+    TestCoin::swap_contract_address.mock_safe(|_| MockResult::Return(None));
+    TestCoin::legacy_htlc_spend_is_covered.mock_safe(|_| MockResult::Return(true));
+    TestCoin::tx_enum_from_bytes
+        .mock_safe(|_, bytes| MockResult::Return(signed_eth_tx_from_bytes(bytes).map(TransactionEnum::from)));
+    TestCoin::send_maker_refunds_payment.mock_safe(|_, _, _, _, _, _, _| {
+        BUILDS.fetch_add(1, Ordering::SeqCst);
+        MockResult::Return(Box::new(futures01::future::err(TransactionErr::Plain(
+            "not asked".to_owned(),
+        ))))
+    });
+    TestCoin::rebroadcast_recorded_spend.mock_safe(|_, bytes| {
+        REBROADCASTS.fetch_add(1, Ordering::SeqCst);
+        let answer = if bytes == evm_tx().tx_hex() {
+            RecordedRebroadcast::Accepted
+        } else {
+            RecordedRebroadcast::Unknown("other bytes than the recorded ones".to_owned())
+        };
+        MockResult::Return(Box::pin(futures::future::ready(answer)))
+    });
+    // A maker swap before its refund whose record holds a refund that was sent and whose outcome is not known.
+    let with_a_recorded_refund = || {
+        let uuid = node.save_maker_before_its_refund(1_700_000_000);
+        let mut sent = entry(10, RecoveryBroadcast::Unknown, Some("the refund failed"));
+        sent.stage = Some(RecoveryStage::RefundMyPayment);
+        sent.action = Some(RecoveredSwapAction::RefundedMyPayment);
+        sent.coin = Some("RIN".to_owned());
+        sent.tx_hash = Some(evm_tx().tx_hash());
+        sent.tx_hex = Some(BytesJson::from(evm_tx().tx_hex()));
+        block_on(record_attempt(&node.ctx, &uuid, sent));
+        uuid
+    };
+    let recover_with_the_record = |uuid: &Uuid| -> serde_json::Value {
+        let answer = block_on(recover_funds_of_swap(
+            node.ctx.clone(),
+            json!({ "params": { "uuid": uuid, "use_recorded_tx": true } }),
+        ));
+        let Ok(answer) = answer else {
+            panic!("use_recorded_tx did not answer the recorded transaction of a covered coin");
+        };
+        serde_json::from_slice(answer.body()).unwrap()
+    };
+    let the_recorded_refund = json!({
+        "result": {
+            "action": "RefundedMyPayment",
+            "coin": "RIN",
+            "tx_hash": evm_tx().tx_hash(),
+            "tx_hex": BytesJson::from(evm_tx().tx_hex()),
+        }
+    });
+
+    // The recovery finds its payment refunded by the recorded transaction.
+    TestCoin::search_for_swap_tx_spend_my.mock_safe(|_, _, _, _, _, _, _, _| {
+        SEARCHES.fetch_add(1, Ordering::SeqCst);
+        MockResult::Return(Box::pin(futures::future::ready(Ok(Some(FoundSwapTxSpend::Refunded(
+            evm_tx(),
+        ))))))
+    });
+    let uuid = with_a_recorded_refund();
+    assert_eq!(recover_with_the_record(&uuid), the_recorded_refund);
+    assert_eq!(
+        SEARCHES.load(Ordering::SeqCst),
+        1,
+        "the attempt did not reach its first stage"
+    );
+    let entries = node.entries(&uuid);
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[1].broadcast, RecoveryBroadcast::Found);
+    assert_eq!(entries[1].tx_hash, Some(evm_tx().tx_hash()));
+    assert_eq!(REBROADCASTS.load(Ordering::SeqCst), 0);
+
+    // The payment is not spent: the recovery reaches its refund and broadcasts the recorded bytes again.
+    TestCoin::search_for_swap_tx_spend_my.mock_safe(|_, _, _, _, _, _, _, _| {
+        SEARCHES.fetch_add(1, Ordering::SeqCst);
+        MockResult::Return(Box::pin(futures::future::ready(Ok(None))))
+    });
+    let uuid = with_a_recorded_refund();
+    assert_eq!(recover_with_the_record(&uuid), the_recorded_refund);
+    assert_eq!(SEARCHES.load(Ordering::SeqCst), 2);
+    assert_eq!(REBROADCASTS.load(Ordering::SeqCst), 1);
+    let entries = node.entries(&uuid);
+    assert_eq!(entries.len(), 2);
+    assert_eq!(
+        (entries[1].stage, entries[1].broadcast),
+        (Some(RecoveryStage::SendRecordedAgain), RecoveryBroadcast::Accepted)
+    );
+    assert_eq!(entries[1].tx_hash, Some(evm_tx().tx_hash()));
+    assert_eq!(entries[1].tx_hex, Some(BytesJson::from(evm_tx().tx_hex())));
+    assert_eq!(BUILDS.load(Ordering::SeqCst), 0, "a transaction was built");
+}
+
 // ---------------------------------------------------------------------------------------------------------
 // T68 item 5: the transactions of the failed sends (CRD ch.51, status note of 2026-12-14 after R105, item 9)
 // ---------------------------------------------------------------------------------------------------------

@@ -124,6 +124,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `refused_before`, and in `recorded_by_swap`. Without it a claim is answered with its id and an empty `tx_hex`.
   For `attempts` and `recorded_by_swap` this changes a released answer: see the breaking changes above. Detail:
   PR #627; CRD ch.51, status note of 2026-12-14 after R105 (items 10 and 11); ch.43, addition of 2026-12-14.
+- **The recovery record and the repeated recovery cover ETH and ERC20 tokens.** A `recover_funds_of_swap` call for
+  a legacy swap on an EVM coin now writes its entry with the signed transaction and `"broadcast": "sending"`
+  before a node is asked to broadcast it, as it already did on UTXO and shielded coins. When the attempt ends,
+  the entry reads `accepted`, `refused` or `unknown`; `refused` means that every asked node answered an error
+  that refuses the transaction. `"use_recorded_tx": true` is no longer refused for such a coin: where the
+  recovery finds its payment claimed or refunded by a recorded transaction, the call answers that transaction;
+  and where it would sign a new claim or refund, the recorded bytes go to every node of the coin again and
+  nothing is signed. The call answers the recorded transaction when a node takes it or already has it, and when
+  every node refuses it while a node returns it or it is mined and succeeded. When every node refuses it and it
+  is mined and failed, or no node returns it, the recovery goes on and signs a new transaction. When the outcome
+  is not known, the call answers an error and signs nothing. A recorded transaction that a node takes or already
+  has, or that a node returns unmined after every node refused it, gets the look for a kept transaction that a
+  node holds (PR #629), once per transaction; the call does not wait for it. TRON coins are not covered. Without
+  the member the call works as before. Detail: PR #630; CRD ch.51 §51.6J (status note of 2026-12-14 and its
+  addition).
 
 #### Start-up and configuration
 
@@ -168,10 +183,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   its block range and then answered a smaller one, that smaller range became the window of the whole coin for the
   rest of the session, so one node with a low limit made every node of the coin search in small steps. In the
   reads that ask each node on its own (the swap reads of a legacy swap and `recover_funds_of_swap`), the smaller
-  range is now kept for that node only; the other nodes go on with the coin's `logs_block_range`. The first
-  reduction of a node is logged at WARN with the node and its new range. The read through the node failover is
-  unchanged. This applies to ETH and ERC20 tokens. Detail: PR #631; CRD ch.17, status note of 2026-12-14 after
-  R17.8.2.
+  range is now kept for that node only; the other nodes go on with the window of the coin, which is its
+  `logs_block_range` unless the read through the node failover lowered it. The first reduction of a node is logged
+  at WARN with the node and its new range. The read through the node failover is unchanged. This applies to ETH
+  and ERC20 tokens. Detail: PR #631; CRD ch.17, status note of 2026-12-14 after R17.8.2.
 
 ### Fixed
 
@@ -386,6 +401,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   for a kept transaction that a node holds, in PR #629.
 - [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 12 added and built: a log
   window per EVM node, in PR #631.
+- [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 5 built: EVM coins and ERC20
+  tokens in the recovery record, in PR #630.
 
 ## [0.5.3-beta.1] — 2026-12-12
 
