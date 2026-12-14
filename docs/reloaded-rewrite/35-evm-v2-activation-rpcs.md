@@ -875,6 +875,50 @@ coin signs itself (swap payments, spends, refunds, approvals, `withdraw`) is
 > (chapter 51). The reference's behavior on this point was not checked, so
 > nothing here is bound against it.
 
+> **Status note (2026-12-13, Reloaded-original, clean side; maintainer
+> decisions of 2026-12-12).** Two additions for a transaction whose send
+> ended with an error that kept the signed bytes: a read of that
+> transaction, and the second broadcast of item 3 of the status note of
+> 2026-12-11 above for more than the payment call. A swap uses both for
+> its fee, its claims and its refunds (chapter 51 §51.6M). No existing
+> sentence is changed. A coin of the TRON family has neither.
+>
+> 1. *The read of a kept transaction.* The coin has this read for a signed
+>    transaction that the coin's own address signed. It answers one of:
+>    - *a node returns it, and it is not mined*: a node returns the
+>      transaction by its hash and has no receipt of it;
+>    - *mined and succeeded*, or *mined and failed*, by the status of its
+>      receipt;
+>    - *its nonce is used*: no node returns the transaction and the
+>      signer's transaction count is above the transaction's nonce. Every
+>      node of the coin is then asked for the transaction once more, each
+>      on its own; when one returns it, the answer is undetermined
+>      instead;
+>    - *not taken*: no node returns the transaction and the signer's
+>      transaction count is not above its nonce, so it can still be mined;
+>    - *undetermined*: a read failed, or the nodes do not agree.
+>
+>    The node requests are those of the payment's read after a failed send
+>    (chapter 51, status note of 2026-11-28 after R29): the transaction by
+>    its hash, then its receipt, or the signer's transaction count when the
+>    node does not return the transaction. Where the coin has agreed swap
+>    reads (chapter 51 R100), each node is read at its own latest block and
+>    two hosts must give the same answer; an answer in which a node returns
+>    the transaction, not mined or mined and succeeded, is taken from one
+>    node. Elsewhere the
+>    requests go once through the node failover. Unlike the payment's read,
+>    this read does not ask the swap contract for a state: it answers for
+>    the transaction only.
+> 2. *The second broadcast.* Item 3 of the status note of 2026-12-11 above
+>    holds for every transaction that has the read of item 1, with the same
+>    three answers and the same record of the nonce on *held*. The last
+>    sentence of that item stays true for the wait it names, the one after
+>    a failed send of a swap's payment.
+>
+> Both are local to the node: no wire shape changes and nothing is signed.
+> The reference's behavior on these points was not checked, so nothing here
+> is bound against it.
+
 A caller-supplied raw transaction submitted through the `send_raw_transaction`
 RPC is **not** a signed-by-the-coin send: it is broadcast through R35.1.8, so a
 JSON-RPC rejection from the first node leads to a submission to the next node,
@@ -3183,3 +3227,12 @@ is decided together with this item.
   was not checked and nothing is bound against it. It takes no
   forbidden-class input, so chapter 01 R38 is not engaged and no gate pass
   is required. No cleared sentence was edited.
+- *Clean-side addition of 2026-12-13 (PR #625; forbidden corpus not
+  consulted):* the status note of 2026-12-13 after R35.1.12 (the read of a
+  kept transaction, and the second broadcast for every transaction that
+  has that read). It records the maintainer's decisions of 2026-12-12 and
+  rests on this repository's code. The reference's behavior on these points
+  was not
+  checked and nothing is bound against it. It takes no forbidden-class
+  input, so chapter 01 R38 is not engaged and no gate pass is required. No
+  cleared sentence was edited.
