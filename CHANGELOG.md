@@ -111,7 +111,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   every node refuses it while a node returns it or it is mined and succeeded. When every node refuses it and it
   is mined and failed, or no node returns it, the recovery goes on and signs a new transaction. When the outcome
   is not known, the call answers an error and signs nothing. TRON coins are not covered. Without the member the
-  call works as before. CRD ch.51 §51.6J (status note of 2026-12-14).
+  call works as before. Detail: PR #630; CRD ch.51 §51.6J (status note of 2026-12-14).
 
 #### Start-up and configuration
 
@@ -337,7 +337,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 2 built: the fee, the claims
   and the refunds of a legacy swap after a failed send, in PR #625.
 - [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 5 built: EVM coins and ERC20
-  tokens in the recovery record.
+  tokens in the recovery record, in PR #630.
 
 ## [0.5.3-beta.1] — 2026-12-12
 

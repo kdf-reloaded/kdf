@@ -3245,8 +3245,9 @@ is decided together with this item.
   checked and nothing is bound against it. It takes no forbidden-class
   input, so chapter 01 R38 is not engaged and no gate pass is required. No
   cleared sentence was edited.
-- *Clean-side addition of 2026-12-14 (forbidden corpus not consulted):*
-  the status note of 2026-12-14 after R35.1.12 (the hand-over of the send
+- *Clean-side addition of 2026-12-14 (PR #630; forbidden corpus not
+  consulted):* the status note of 2026-12-14 after R35.1.12 (the hand-over
+  of the send
   to a recovery attempt). It points at chapter 51 §51.6J, records the
   maintainer's order of 2026-12-12 and rests on this repository's code. It
   takes no forbidden-class input, so chapter 01 R38 is not engaged and no

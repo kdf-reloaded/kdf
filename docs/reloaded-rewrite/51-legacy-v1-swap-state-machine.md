@@ -7202,7 +7202,8 @@ reference rows alike.
   bound against it. They take no reference input besides the cleared text
   of §51.6L (item 5 of its divergence note, which R145 names) and no
   forbidden-class input, and change no sentence of the chapter.
-- *Clean-side addition of 2026-12-14:* the status note of 2026-12-14 in
+- *Clean-side addition of 2026-12-14 (PR #630):* the status note of
+  2026-12-14 in
   §51.6J (EVM coins and ERC20 tokens as covered coins of the recovery
   record and of the repeated recovery) and the test row T69.
   Reloaded-original; it records the maintainer's order of 2026-12-12 and
