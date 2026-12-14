@@ -573,6 +573,47 @@ shrinking would hide that.
 > so no switch exists. Whether the reference handles such a node was not
 > checked. Detail: PR #594.
 
+> **Status note (2026-12-14, Reloaded-original, clean side; maintainer
+> decision of 2026-12-14).** By the note of 2026-12-11, a smaller range that
+> one node answered became `W` of the whole coin, so one node with a low
+> limit made every node of the coin search in small windows. A node that is
+> asked on its own now has a window of its own. Where this note differs
+> from the note of 2026-12-11, this note holds. No existing sentence is
+> changed.
+>
+> 1. *The window of a node.* For the reads that ask one node on its own,
+>    the block count of an answered smaller request (items 1 and 6 of the
+>    note of 2026-12-11) becomes the window of that node when it is below
+>    the window the node has. It does not change `W`. A node without a
+>    window of its own asks at most `W`.
+> 2. *Its bounds and its life.* The window of a node is never above `W`,
+>    never below 1 and never grows. It is kept in the coin's window state
+>    for the coin session, per node; a token shares it with its platform.
+> 3. *The next size.* Item 6 of the note of 2026-12-11 holds with the
+>    window of the node in the place of `W`: the node's next size is used
+>    while it is below the node's window, and an answered request that
+>    covered at least the next size makes its block count the window of the
+>    node.
+> 4. *`W` of the coin.* The failover path reduces `W` as R17.8.2 and item 1
+>    of the note of 2026-12-11 state. A reduced `W` is the upper bound of
+>    every node's window from then on.
+> 5. *The search of a node's record* (the status note of 2026-12-13 after
+>    R17.8.3a) cuts its windows by the window of the node it asks. The
+>    blocks a node has scanned, the low end and the progress text are as
+>    that note states them.
+> 6. *Log lines.* In the form of [chapter 35](35-evm-v2-activation-rpcs.md)
+>    R35.1.16: one WARN line when a node's window is reduced for the first
+>    time in the coin session, with the new window; a later reduction of
+>    the same node is logged at INFO. The lines of R17.8.2 about `W` are
+>    written for a change of `W` only.
+> 7. *Kept as it was.* What counts as a refusal of the size, the skip of a
+>    node that refuses a single block, the time bound of a read, the
+>    failover path and the form of every request.
+>
+> A log line is not peer-visible and no request to a node changes its form,
+> so no switch exists. The reference's behavior on this point was not
+> checked.
+
 **R17.8.3. The wait for a payment's spend.** While a node waits for one of its
 own V1 payments to be spent, it searches forward from a cursor.
 - The cursor starts at the block of the payment's receipt when that is known,
@@ -1203,6 +1244,20 @@ range again, and the node is reported with that kind of failure. A receipt
 that then names a lower block moves the low end down. When the state names
 the other event, the record starts anew.
 
+**T17.8.19. A window per node.** Two scripted nodes are asked on their own;
+one answers every range, the other refuses a range above 1,000 blocks and
+names that limit (the status note of 2026-12-14 after R17.8.2):
+- after a read of each, the first node still asks windows of `W` blocks and
+  the second asks 1,000; `W` is unchanged;
+- the window of a node only becomes smaller, and a later refusal that names
+  a lower limit lowers it again;
+- a `W` that the failover path reduced below a node's window is the bound
+  of that node's next read;
+- a token asks with the window its platform's node has;
+- the search of a node's record cuts its windows by that node's window;
+- the first reduction of a node writes one WARN line and a later one an
+  INFO line.
+
 ---
 
 ## 17.13 Out of scope / known limitations
@@ -1416,3 +1471,11 @@ The chapter relies on one baseline-state claim:
   - *Measure.* 0.02 on the chapter 01 R35 discretionary-expression basis.
     The only matching token is the public coins-file field name, which is
     dictated.
+- *Clean-side addition (2026-12-14, PR #631) -- the status note of
+  2026-12-14 after R17.8.2 and T17.8.19.* Reloaded-original. It records the
+  maintainer's decision of 2026-12-14 on the window of a node that is asked
+  on its own.
+  Written by a session that never read the forbidden corpus, from this
+  repository's own code. The reference's behavior on this point was not
+  checked. It takes no forbidden-class input, so chapter 01 R38 is not
+  engaged and no gate pass is required. No cleared sentence was edited.
