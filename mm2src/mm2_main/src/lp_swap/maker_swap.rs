@@ -8383,9 +8383,13 @@ mod maker_swap_tests {
                 let sends = vec![(eth_tx(), outcome.clone())];
                 TestCoin::send_maker_refunds_payment
                     .mock_safe(move |_, _, _, _, _, _, _| MockResult::Return(handing_over(sends.clone())));
+                // The broadcast that never ends is ended by the total bound. Before the stub reaches it, the bound also
+                // covers the write of the entry `sending`, which is forced to stable storage: a bound of a few
+                // milliseconds is used up by that write on a busy disk, and the attempt then ends before the stub
+                // broadcasts. The bound is far above the time of that write; the test waits for it in full.
                 let bound = match outcome {
                     Some(_) => RECOVER_FUNDS_TOTAL_BOUND,
-                    None => std::time::Duration::from_millis(50),
+                    None => std::time::Duration::from_secs(5),
                 };
                 let (answer, entries) = attempt(&swap, Vec::new(), bound);
 
@@ -8407,6 +8411,12 @@ mod maker_swap_tests {
                 assert_eq!(entry.error, answer.as_ref().err().cloned());
                 if let Some(BroadcastOutcome::Refused(text)) = &outcome {
                     assert!(answer.as_ref().unwrap_err().contains(text.as_str()));
+                }
+                if outcome.is_none() {
+                    // The total bound ended the attempt, in the stage of the refund.
+                    let text = answer.as_ref().unwrap_err();
+                    assert!(text.contains("did not finish within 5 s"), "{text}");
+                    assert!(text.contains("refunding this node's payment"), "{text}");
                 }
                 assert_eq!(logged_lines_naming(&swap.uuid), vec![
                     sending.recorded_line(&swap.uuid),
