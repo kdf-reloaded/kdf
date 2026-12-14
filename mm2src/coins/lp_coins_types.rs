@@ -197,6 +197,20 @@ pub enum PaymentRebroadcast {
     Open,
 }
 
+/// What the read of a kept transaction answers when it can decide ([`SwapOps::read_kept_transaction`]; CRD ch.35,
+/// status note of 2026-12-13 after R35.1.12, item 1; CRD ch.51 §51.6M R141).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum KeptTransactionState {
+    /// A node of the coin returns the transaction and it is not mined, or it is mined and succeeded.
+    Held,
+    /// The transaction is mined and failed. The swap machine reads this by its step: held for a claim, gone for a
+    /// fee and for a refund (CRD ch.51 R141).
+    MinedFailed,
+    /// No node of the coin returns the transaction and another transaction has used its nonce: it can never be
+    /// mined.
+    Gone,
+}
+
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 pub enum TransactionErr {

@@ -555,6 +555,36 @@ impl SwapOps for EthCoin {
         Some(assert_send_future(self.rebroadcast_kept_payment(kept_tx)).await)
     }
 
+    /// An EVM coin has this read for a signed EVM transaction that the coin's own address signed (CRD ch.51 §51.6M
+    /// R140, R141; CRD ch.35, status note of 2026-12-13 after R35.1.12, item 1). A TRON coin, a transaction of
+    /// another family and a transaction another address signed have none.
+    ///
+    /// The node requests are those of [`SwapOps::check_if_my_payment_sent_after_failed_send`] without the state of
+    /// the swap contract: the transaction by its hash, then its receipt, or the signer's transaction count when the
+    /// node does not return the transaction ([`EthCoin::kept_transaction_state`]).
+    fn read_kept_transaction(
+        &self,
+        kept_tx: &TransactionEnum,
+    ) -> Option<Box<dyn Future<Item = crate::KeptTransactionState, Error = String> + Send>> {
+        use crate::eth::alloy_compat::assert_send_future;
+
+        let kept = KeptSend::of(self.own_kept_transaction(kept_tx)?);
+        let selfi = self.clone();
+        let fut = async move { assert_send_future(selfi.kept_transaction_state(kept)).await };
+        Some(Box::new(fut.boxed().compat()))
+    }
+
+    /// An EVM coin has this op for the transaction for which it has the read of
+    /// [`SwapOps::read_kept_transaction`] (CRD ch.51 §51.6M R142 item 3; CRD ch.35, status note of 2026-12-13 after
+    /// R35.1.12, item 2). The nonce of a transaction a node holds is recorded as that of an accepted broadcast
+    /// ([`EthCoin::rebroadcast_kept_payment`]).
+    async fn rebroadcast_kept_transaction(&self, kept_tx: &TransactionEnum) -> Option<crate::PaymentRebroadcast> {
+        use crate::eth::alloy_compat::assert_send_future;
+
+        let kept_tx = self.own_kept_transaction(kept_tx)?;
+        Some(assert_send_future(self.rebroadcast_kept_payment(kept_tx)).await)
+    }
+
     /// A TRON coin also compares the stored payment hash with the one of the payment this swap would send;
     /// another hash is a typed error (CRD ch.21 R21.11C.13). An EVM coin
     /// answers as [`SwapOps::check_if_my_payment_sent`] does.
