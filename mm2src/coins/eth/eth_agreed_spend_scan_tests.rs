@@ -342,10 +342,10 @@ fn a_receipt_block_is_read_once_per_node() {
 }
 
 /// T17.8.18: a node whose logs hold no event in the whole range fails the read with the text it had before; every
-/// block was asked once; the scanned blocks of the record are cleared, and the next read asks the range again. The
-/// record stays: the receipt block the node gave is not read again, and the progress text lists the node.
+/// block was asked once; the scanned blocks and the receipt block of the record are cleared, so the next read reads
+/// the receipt once more and asks the range again. The record stays: the progress text lists the node.
 #[test]
-fn t17_8_18_logs_without_the_event_fail_the_read_and_clear_the_scanned_blocks() {
+fn t17_8_18_logs_without_the_event_fail_the_read_and_clear_the_scanned_blocks_and_the_receipt_block() {
     let fx = fixture_at(&[A, B], trusting(TRUSTED_A, &[A, B]), TIP);
     // The contract shows the payment as claimed; the logs of the node hold no claim. The receipt of the payment
     // is in block 90, so the low end stays the start block.
@@ -380,7 +380,55 @@ fn t17_8_18_logs_without_the_event_fail_the_read_and_clear_the_scanned_blocks() 
     fx.forget_requests();
     assert!(fx.search().is_err());
     assert_eq!(fx.log_ranges(A), ranges);
-    assert_eq!(receipt_reads(&fx, A), 0);
+    assert_eq!(receipt_reads(&fx, A), 1);
+}
+
+/// After a read that scanned its whole range without the event, the low end is taken from the receipt the node
+/// gives to the next read: a receipt that now names a lower block lowers it, and an event below the earlier low
+/// end is returned.
+#[test]
+fn a_lower_receipt_block_after_a_pass_without_the_event_lowers_the_low_end() {
+    let fx = fixture_at(&[A, B], trusting(TRUSTED_A, &[A, B]), TIP);
+    // The node gives the payment's receipt in block 5,000 and shows the payment as refunded; its logs hold no
+    // refund from 12 blocks below the receipt upwards.
+    fx.set(A, |node| {
+        node.receipt = Some((5_000, true));
+        node.states.push((95, REFUNDED));
+    });
+    let err = fx.search().unwrap_err();
+    assert!(
+        err.contains(
+            "the swap contract reports the payment as refunded at block 10079, but no SenderRefunded log of it is in \
+             blocks 4988 to 10079"
+        ),
+        "the read did not fail with the text of a state without its log"
+    );
+    assert_covers_once(&fx.log_ranges(A), 4_988, TIP);
+    assert_eq!(receipt_reads(&fx, A), 1);
+    assert_eq!(
+        progress(&fx).as_deref(),
+        Some(
+            "the event logs of blocks 4988 to 10079 are searched, 5092 blocks; a.example:8545: 0 blocks scanned \
+             (last failure: its logs hold no event of the payment); the coin's nodes have to serve event logs back \
+             to block 4988"
+        )
+    );
+
+    // The node now gives the receipt in block 3,000, and its logs hold the refund in block 3,050, below the
+    // earlier low end.
+    fx.forget_requests();
+    fx.set(A, |node| node.receipt = Some((3_000, true)));
+    let refund = fx.refunded_on(&[A], 3_050);
+    assert_eq!(fx.search(), Ok(refunded(&refund)));
+    assert_eq!(receipt_reads(&fx, A), 1);
+    assert_eq!(fx.log_ranges(A), [(9_080, 10_079), (2_988, 3_987)]);
+    assert_eq!(
+        progress(&fx).as_deref(),
+        Some(
+            "the event logs of blocks 2988 to 10079 are searched, 7092 blocks; a.example:8545: 988 blocks scanned; \
+             the coin's nodes have to serve event logs back to block 2988"
+        )
+    );
 }
 
 /// T17.8.18: the record belongs to the event the state named; when the state names the other event, the blocks

@@ -652,9 +652,9 @@ search of the fund recovery.
 > 4. *The end of a read.* The read ends with the event; or with a failed
 >    request, the blocks answered before it staying in the record; or when
 >    no unscanned block is left. In the last case the logs contradict the
->    state: the read fails as before, and the scanned blocks of the node's
->    record of that payment are dropped, so the next read scans the range
->    again. The receipt block stays.
+>    state: the read fails as before, and the scanned blocks and the
+>    receipt block of the node's record of that payment are dropped, so the
+>    next read asks for the receipt and scans the range again.
 > 5. *What a failed read leaves.* With the record, the node's last failure
 >    for that payment is kept as one of a fixed set of kinds: the node's
 >    latest block was not read, the payment's state was not read, a log
@@ -1124,10 +1124,11 @@ them.
 returns no receipt, search from the start block and return the event.
 
 **T17.8.18. Logs against the state.** A node whose logs hold no event in the
-whole range fails the read as before; the scanned blocks of its record are
-dropped, the next read asks the range again, and the node is reported with
-that kind of failure. When the state names the other event, the record
-starts anew.
+whole range fails the read as before; the scanned blocks and the receipt
+block of its record are dropped, the next read asks for the receipt and the
+range again, and the node is reported with that kind of failure. A receipt
+that then names a lower block moves the low end down. When the state names
+the other event, the record starts anew.
 
 ---
 

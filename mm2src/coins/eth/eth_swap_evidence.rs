@@ -601,15 +601,17 @@ impl<D: fmt::Debug> fmt::Debug for AtHeight<D> {
 ///   afresh for every window, and is recorded after it was answered without the event.
 /// - The low end is the higher of `search_from_block` and 12 blocks below the block of the payment's receipt, as a
 ///   reorganization can move the payment. When the node returns no receipt, or its receipt read fails, the low end
-///   is `search_from_block`. A receipt block the node gave is kept with its record and not read again.
+///   is `search_from_block`. A receipt block the node gave is kept with its record and not read again, until a
+///   read scans its whole range without the event.
 /// - The kind of a failed request, and a whole range scanned without the event, is kept with the record as the
 ///   node's last failure, and a read that ends without a failure clears it.
 ///
 /// # Errors
 ///
 /// A request failed; what the node answered before stays recorded. Or the logs hold no event in the whole range
-/// while the state names one; the scanned blocks of the node's record are then cleared, so the next read scans the
-/// range again, and the record keeps the receipt block, the range and that outcome as the kind of its last failure.
+/// while the state names one; the scanned blocks and the receipt block of the node's record are then cleared, so
+/// the next read reads the receipt again and scans the range again, and the record keeps the range of this read and
+/// that outcome as the kind of its last failure.
 async fn spend_read_on(
     coin: EthCoin,
     node: Web3Instance,
@@ -697,7 +699,8 @@ async fn spend_read_on(
     };
     let Some(log) = found else {
         // The logs contradict the state. A node that lagged behind its own tip can have answered a window as empty,
-        // so the scanned blocks are cleared and the next read scans the range again; the record stays.
+        // so the scanned blocks and the receipt block are cleared and the next read reads the receipt and scans
+        // the range again; the record stays.
         scans.note_node_range_without_event(&name, &key, floor, upto);
         return Err(format!(
             "the swap contract reports the payment as {} at block {upto}, but no {event} log of it is in blocks \

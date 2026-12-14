@@ -62,9 +62,10 @@
 //! - The record of a node asked on its own is kept under the same rules: `SCANNED_INTERVALS_CAP` intervals per
 //!   node and payment, `SCANNED_PAYMENTS_CAP` payments with the least recently used first out, and never a block
 //!   closer than `REORG_MARGIN_BLOCKS` below the tip that node showed. It belongs to one of the two events; a read
-//!   for the other event clears its scanned blocks. A read that scanned its whole range without the event clears
-//!   the scanned blocks too, so the next read scans the range again; the record stays, with the receipt block, the
-//!   range and that outcome as the kind of the node's last failure.
+//!   for the other event clears its scanned blocks and keeps the receipt block. A read that scanned its whole range
+//!   without the event clears the scanned blocks and the receipt block, so the next read reads the receipt again
+//!   and scans the range again; the record stays, with the range of that read and that outcome as the kind of the
+//!   node's last failure.
 //! - The log lines name a node by host only: the all-failed error of the transport already carries the host-only
 //!   label of the node whose answer it renders (CRD ch.35 R35.1.14), and the lines about a skipped node are built
 //!   by the transport in its form of ticker, host and list position (R35.1.16).
@@ -619,12 +620,15 @@ impl LogsWindow {
 
     /// A log search of `node` scanned its whole range, `low_end` to `tip`, without the event of the payment. The
     /// scanned blocks of the record are cleared: a node that lagged behind its own tip can have answered a window
-    /// as empty, so the next read scans the range again. The record stays, with the block of the payment's receipt
-    /// and the range, and [`NodeReadFailure::NoEventInLogs`] becomes the kind of the node's last failure.
+    /// as empty, so the next read scans the range again. The block of the payment's receipt is cleared with them:
+    /// a receipt block the node gave can be wrong, and the payment can have moved further down than the margin
+    /// below it, so the next read reads the receipt again and takes its low end from that. The record stays, with
+    /// the range of this read, and [`NodeReadFailure::NoEventInLogs`] becomes the kind of the node's last failure.
     pub(crate) fn note_node_range_without_event(&self, node: &str, key: &PaymentKey, low_end: u64, tip: u64) {
         self.with_node_scans(|scans| {
             let record = scans.record(node, key, low_end);
             record.scan.scanned.clear();
+            record.scan.receipt_block = None;
             record.low_end = low_end;
             record.tip = Some(tip);
             record.last_failure = Some(NodeReadFailure::NoEventInLogs);
