@@ -7,6 +7,7 @@
 
 use super::ZCoin;
 use crate::broadcast_watch::{hand_over_built, hand_over_outcome, is_electrum_refusal, outcome_of};
+use crate::saved_fee::SaveSignedFee;
 use crate::utxo::rpc_clients::{UtxoRpcClientEnum, UtxoRpcClientOps, UtxoRpcError};
 use crate::utxo::utxo_common::payment_script;
 use crate::utxo::{sat_from_big_decimal, UtxoAddressFormat};
@@ -105,23 +106,47 @@ pub async fn z_send_dex_fee(
     amount: BigDecimal,
     uuid: &[u8],
 ) -> Result<ZTransaction, MmError<SendOutputsErr>> {
+    let dex_fee_out = dex_fee_output(coin, amount, uuid)?;
+    let tx = coin
+        .send_outputs(vec![], vec![dex_fee_out], dex_fee_addresses(coin))
+        .await?;
+
+    Ok(tx)
+}
+
+/// [`z_send_dex_fee`], signed once and saved before it is broadcast (CRD ch.51 R27): the built transaction is
+/// handed to `save` and broadcast only once the swap has saved it. A save that fails broadcasts nothing.
+pub async fn z_send_dex_fee_saved_first(
+    coin: &ZCoin,
+    amount: BigDecimal,
+    uuid: &[u8],
+    save: SaveSignedFee,
+) -> Result<ZTransaction, MmError<SendOutputsErr>> {
+    let dex_fee_out = dex_fee_output(coin, amount, uuid)?;
+    coin.send_outputs_saving(vec![], vec![dex_fee_out], dex_fee_addresses(coin), Some(save))
+        .await
+}
+
+/// Broadcasts the DEX fee a swap saved, again, and signs nothing (CRD ch.51 R27); see
+/// [`ZCoin::broadcast_saved_send`].
+pub async fn z_broadcast_saved_dex_fee(coin: &ZCoin, tx_bytes: &[u8]) -> Result<ZTransaction, MmError<SendOutputsErr>> {
+    coin.broadcast_saved_send(tx_bytes, dex_fee_addresses(coin)).await
+}
+
+/// The shielded output of a DEX fee of `amount`, whose memo is the swap's `uuid`.
+fn dex_fee_output(coin: &ZCoin, amount: BigDecimal, uuid: &[u8]) -> Result<ZOutput, MmError<SendOutputsErr>> {
     let dex_fee_amount = sat_from_big_decimal(&amount, coin.utxo_arc.decimals).mm_err(Into::into)?;
-    let dex_fee_out = ZOutput {
+    Ok(ZOutput {
         to_addr: coin.z_fields.dex_fee_addr.clone(),
         amount: Amount::from_u64(dex_fee_amount).map_err(|_| NumConversError::new("Invalid ZCash amount".into()))?,
         viewing_key: Some(DEX_FEE_OVK),
         memo: Some(MemoBytes::from_bytes(uuid).expect("uuid length < 512")),
-    };
+    })
+}
 
-    // The fee address, in the Sapling form with the coin's prefix (R39.8.9d3 (b)).
-    let tx = coin
-        .send_outputs(vec![], vec![dex_fee_out], vec![(
-            AddressSide::To,
-            dex_fee_address_string(coin),
-        )])
-        .await?;
-
-    Ok(tx)
+/// The address a DEX fee names: the fee address, in the Sapling form with the coin's prefix (R39.8.9d3 (b)).
+fn dex_fee_addresses(coin: &ZCoin) -> Vec<(AddressSide, String)> {
+    vec![(AddressSide::To, dex_fee_address_string(coin))]
 }
 
 #[derive(Debug, Display)]

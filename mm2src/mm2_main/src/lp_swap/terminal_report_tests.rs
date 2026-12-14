@@ -371,6 +371,7 @@ pub(crate) fn record(
             mm_version: Some("test-version".into()),
             success_events,
             error_events,
+            signed_taker_fee: None,
         }),
     }
 }

@@ -16246,3 +16246,7 @@ mod swap_spend_by_consumed_input_tests {
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "min_fee_retry_tests.rs"]
 mod min_fee_retry_tests;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "saved_fee_tests.rs"]
+mod saved_fee_tests;

@@ -266,6 +266,8 @@ What an integrator observes:
   R39.11.28, decided and implemented 2026-10-28):
   - "Already sent" is answered first from the wallet's own record of the payments it
     broadcast.
+  - That record is kept when the wallet database is rebuilt, until the payment's expiry
+    height has passed (R39.11.26a, 2026-12-13).
   - A swap started fresh, with no earlier payment, does not ask "already sent" at all.
   - A taker paying with ARRR is refused at the start of the swap, before its fee is sent,
     when no `lightwalletd` endpoint and no Electrum server can watch its payment for the
@@ -334,6 +336,11 @@ actually used, which is the quickest way to confirm which window applied. A star
 differs from the wallet's current scan state rewinds and rescans, so correcting a wallet
 that already activated with the default window is done by activating again with
 `sync_params`.
+
+While a swap with the coin on either side is unfinished, a start that differs from the
+wallet's scan state is not applied: the wallet keeps its state, the log carries one
+warning, and `first_sync_block.actual` shows the start that was kept. Activate with the new
+start again once the swap has finished (CRD ch.39 R39.8.0be).
 
 ### `netid`
 

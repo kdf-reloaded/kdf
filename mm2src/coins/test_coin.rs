@@ -102,6 +102,23 @@ impl MarketCoinOps for TestCoin {
 impl SwapOps for TestCoin {
     fn send_taker_fee(&self, _dex_fee: &DexFee, _fee_addr: &[u8], _uuid: &[u8]) -> TransactionFut { unimplemented!() }
 
+    async fn send_taker_fee_saved_first(
+        &self,
+        _dex_fee: &DexFee,
+        _fee_addr: &[u8],
+        _uuid: &[u8],
+        _save: crate::saved_fee::SaveSignedFee,
+    ) -> Option<Result<TransactionEnum, crate::TransactionErr>> {
+        None
+    }
+
+    async fn broadcast_saved_taker_fee(
+        &self,
+        _tx_bytes: &[u8],
+    ) -> Option<Result<TransactionEnum, crate::TransactionErr>> {
+        None
+    }
+
     fn send_maker_payment(
         &self,
         time_lock: u32,

@@ -123,6 +123,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - the resolver the computer uses (your router's, your provider's or your VPN's) learns the names, and Google
     Public DNS does not.
 
+  Lookups through the computer's resolver are paced (PR #623). At most 32 run at a time and the rest wait their
+  turn. Lookups of the same name at the same moment are made once. When the resolver reports a temporary failure,
+  the node asks once more after a second. Without this, a node that enabled many coins at once sent hundreds of
+  lookups in one burst. On a test network most of a burst of 360 came back as `Temporary failure in name
+  resolution`, and a coin whose servers all failed that way could not be enabled. Detail: CRD ch.45 (status note of
+  2026-12-14 after R45.6B.2).
+
   The line the node logs at start says which resolver is used. Detail: PR #617; CRD ch.45 R45.6B.2 (status note of
   2026-12-13); [Network configuration](docs/NETWORK_CONFIG.md#dns-resolver).
 
@@ -230,6 +237,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   settles the known limitation of 0.4.0-beta.1 "The log warns repeatedly about peer addresses that cannot be
   reached". Detail: PR #607; CRD ch.28 R27d and the status note of 2026-12-12 after R23.
 
+#### Swaps
+
+- **A taker's fee is signed once per swap.** The taker's fee step built, signed and broadcast the fee in one
+  call and saved its event afterwards, and a fee step that ran again signed a new fee. Now the signed fee is
+  saved in the swap's own record before it is broadcast, and a fee step that runs again broadcasts the saved
+  transaction and signs nothing. This holds for standard UTXO coins, BCH, QTUM and shielded coins in Light mode
+  (ARRR); the other coin families send their fee as before. The swap's events and the RPC answers are unchanged,
+  and the new field of the record is in no RPC answer. A saved fee that the network no longer takes ends the
+  swap at the fee step. Detail: PR #622; CRD ch.51 R27a.
+
+#### Shielded coins
+
+- **A changed sync start of a shielded coin waits while a swap of the coin is unfinished.** When a shielded coin in
+  Light mode (ARRR) is activated with a `sync_params` start that differs from the one its wallet was scanned from,
+  the node replaces the wallet database and scans again from the new start, and the coin is out of use for the
+  length of that scan. While a saved swap with the coin on either side is not finished, the node now keeps the
+  wallet as it is and goes on from its local state, as with `skip_sync_params`. The log says so in one warning with
+  the requested start, the start kept and the number of unfinished swaps, and `first_sync_block` in the activation
+  result reports the request in `requested` and the start kept in `actual`. The new start applies at the first
+  activation that asks for it while no swap of the coin is unfinished; the node does not remember the request.
+  There is no new field and no new error. Detail: PR #621; CRD ch.39 R39.8.0be.
+- **The node's record of its own shielded payments is kept when the wallet database is rebuilt.** A swap that
+  resumes asks the coin whether its payment was already sent, and a shielded coin answers first from the wallet's
+  record of its own sends. That record was part of the wallet database and went with it when the database was
+  replaced: for a changed sync start, after a chain divergence, or for a stale empty checkpoint. After such a
+  rebuild the record could not answer for a payment that was broadcast and not mined yet. The sent transaction is
+  now also kept in the coin's address-record file, which no rebuild replaces, until its expiry height has passed.
+  It is read even when the wallet database itself cannot be read. Detail: PR #621; CRD ch.39 R39.11.26a.
+
 ### Tests
 
 - **The local `geth --dev` test harness no longer fails or hangs when tests run in parallel.** The harness picked
@@ -281,6 +317,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-3a built, in PR #602.
 - [`p2p-dialing-and-discovery`](docs/plans/p2p-dialing-and-discovery.md) — item P5: the default resolver is
   the system resolver, in PR #617.
+- [`p2p-dialing-and-discovery`](docs/plans/p2p-dialing-and-discovery.md) — item P5: lookups through the system
+  resolver are bounded, shared per name and retried once, in PR #623.
 - [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — new, planning (0.6.0): the EVM
   transaction after a send, the recovery record for the other coin families and one rule for the EVM nonce reads,
   built in parts; part 1 built, in PR #616.
