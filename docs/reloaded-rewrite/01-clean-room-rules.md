@@ -1290,8 +1290,7 @@ licenses).
   taken, R38 required no clearance for this revision and the footer
   accordingly records no scope attestation (T1).
 - *Addition of 2026-12-14:* the status note of that date after R6, on
-  black-box runs of published release binaries. It records the
-  maintainer's decision of that date. No existing line of the chapter
-  is changed, and the seven permitted-input classes stand. No
-  forbidden-class input was taken, so R38 required no clearance for
-  it.
+  black-box runs of published binaries. It records the maintainer's
+  decision of that date. No existing line of the chapter is changed,
+  and the seven permitted-input classes stand. No forbidden-class
+  input was taken, so R38 required no clearance for it.
