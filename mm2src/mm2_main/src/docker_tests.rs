@@ -122,7 +122,7 @@ mod docker_tests {
     use chain::{OutPoint, TransactionOutput};
     use coins::eth::{eth_coin_from_conf_and_request, EthCoin};
     use coins::utxo::bch::{bch_coin_from_conf_and_params, BchActivationRequest, BchCoin};
-    use coins::utxo::rpc_clients::{UnspentInfo, UtxoRpcClientEnum};
+    use coins::utxo::rpc_clients::{UnspentConfirmation, UnspentInfo, UtxoRpcClientEnum};
     use coins::utxo::slp::SlpToken;
     use coins::utxo::slp::{slp_genesis_output, SlpOutput};
     use coins::utxo::utxo_common::{send_outputs_from_my_address, tx_size_in_v_bytes, UtxoTxBuilder};
@@ -612,6 +612,7 @@ mod docker_tests {
                     },
                     value: tx.outputs[2].value,
                     height: None,
+                    confirmation: UnspentConfirmation::NotKnown,
                 });
                 sent_tx.push(tx);
             }
@@ -636,6 +637,8 @@ mod docker_tests {
             },
             value: last_tx.outputs[2].value,
             height: None,
+            // The recently-spent record supplies it: the change of a transaction this node broadcast.
+            confirmation: UnspentConfirmation::Unconfirmed,
         };
         assert_eq!(vec![expected_unspent], unspents);
     }

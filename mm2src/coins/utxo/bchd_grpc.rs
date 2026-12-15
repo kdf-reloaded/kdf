@@ -501,7 +501,7 @@ pub async fn check_slp_transaction(
 #[cfg(test)]
 mod bchd_grpc_tests {
     use super::*;
-    use crate::utxo::rpc_clients::UnspentInfo;
+    use crate::utxo::rpc_clients::{UnspentConfirmation, UnspentInfo};
     use common::block_on;
 
     #[test]
@@ -518,6 +518,7 @@ mod bchd_grpc_tests {
                     },
                     value: 0,
                     height: None,
+                    confirmation: UnspentConfirmation::NotKnown,
                 },
                 slp_amount: 1000,
             },
@@ -529,6 +530,7 @@ mod bchd_grpc_tests {
                     },
                     value: 0,
                     height: None,
+                    confirmation: UnspentConfirmation::NotKnown,
                 },
                 slp_amount: 8999,
             },
@@ -553,6 +555,7 @@ mod bchd_grpc_tests {
                     },
                     value: 0,
                     height: None,
+                    confirmation: UnspentConfirmation::NotKnown,
                 },
                 slp_amount: 1000,
             },
@@ -564,6 +567,7 @@ mod bchd_grpc_tests {
                     },
                     value: 0,
                     height: None,
+                    confirmation: UnspentConfirmation::NotKnown,
                 },
                 slp_amount: 8999,
             },
@@ -575,6 +579,7 @@ mod bchd_grpc_tests {
                     },
                     value: 0,
                     height: None,
+                    confirmation: UnspentConfirmation::NotKnown,
                 },
                 slp_amount: 8999,
             },
@@ -601,6 +606,7 @@ mod bchd_grpc_tests {
                 },
                 value: 0,
                 height: None,
+                confirmation: UnspentConfirmation::NotKnown,
             },
             slp_amount: 999,
         };
@@ -613,6 +619,7 @@ mod bchd_grpc_tests {
                 },
                 value: 0,
                 height: None,
+                confirmation: UnspentConfirmation::NotKnown,
             },
             slp_amount: 8999,
         }];
@@ -647,6 +654,7 @@ mod bchd_grpc_tests {
                     },
                     value: 0,
                     height: None,
+                    confirmation: UnspentConfirmation::NotKnown,
                 },
                 slp_amount: 1000,
             },
@@ -658,6 +666,7 @@ mod bchd_grpc_tests {
                     },
                     value: 0,
                     height: None,
+                    confirmation: UnspentConfirmation::NotKnown,
                 },
                 slp_amount: 8999,
             },
@@ -720,7 +729,7 @@ mod wasm_tests {
 #[cfg(test)]
 mod r100_validity_tests {
     use super::*;
-    use crate::utxo::rpc_clients::UnspentInfo;
+    use crate::utxo::rpc_clients::{UnspentConfirmation, UnspentInfo};
     use common::block_on;
     use std::collections::HashMap;
 
@@ -737,6 +746,7 @@ mod r100_validity_tests {
                 },
                 value: 0,
                 height: None,
+                confirmation: UnspentConfirmation::NotKnown,
             },
             slp_amount: 1000,
         }

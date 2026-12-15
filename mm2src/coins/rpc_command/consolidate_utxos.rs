@@ -118,6 +118,10 @@ pub async fn consolidate_utxos_rpc(
                 memo: None,
             };
 
+            // The merge takes its inputs in spending order (confirmed first); the answer lists them by ascending
+            // value, as it always has.
+            let mut spent_utxos = spent_utxos;
+            spent_utxos.sort_by_key(|spent| spent.value);
             Ok(ConsolidateUtxoResponse {
                 tx,
                 consolidated_utxos: spent_utxos

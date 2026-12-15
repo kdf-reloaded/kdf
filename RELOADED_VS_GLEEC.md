@@ -1089,6 +1089,14 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   read; GLEEC KDF's behavior on this point was not checked. No request changes its form and no peer sees it, so no
   switch exists. Detail: PR #631; CRD ch.17, status note of 2026-12-14 after R17.8.2.
 
+- **A UTXO coin spends confirmed outputs first.** KDF Reloaded offers a send's inputs in this order: confirmed
+  outputs, then outputs whose state the server does not tell, then unconfirmed ones, each group by ascending value.
+  An unconfirmed output is spent only when the confirmed ones do not cover the amount and the fee. KDF Reloaded used
+  to order the inputs by value only, as its baseline did. The CRD names a canonical input order for GLEEC KDF (ch.38
+  R38.5B.4) but records no preference for confirmed outputs. The answers of `fetch_utxos` and `consolidate_utxos`
+  stay in value order. A peer sees only which outputs a payment spends, which it does not check, so no switch
+  exists. CRD ch.38, status note of 2026-12-15 after R38.5B.4.
+
 ### Removed / disabled in KDF Reloaded
 
 - iOS build target removed from the alpha release matrix.

@@ -36,8 +36,9 @@ use crate::endpoint_suspension::{Suspension, SUSPENSION_BASE, SUSPENSION_CAP};
 use crate::node_url::lightwalletd_endpoint_label;
 use crate::swap_evidence::{agree, agree_with_tips, node_name, Agreement, SwapEvidencePolicy, Undetermined,
                            UndeterminedReason};
-use crate::utxo::rpc_clients::{BlockHashOrHeight, EstimateFeeMethod, EstimateFeeMode, SpentOutputInfo, UnspentInfo,
-                               UnspentMap, UtxoRpcClientOps, UtxoRpcError, UtxoRpcFut, UtxoRpcResult};
+use crate::utxo::rpc_clients::{BlockHashOrHeight, EstimateFeeMethod, EstimateFeeMode, SpentOutputInfo,
+                               UnspentConfirmation, UnspentInfo, UnspentMap, UtxoRpcClientOps, UtxoRpcError,
+                               UtxoRpcFut, UtxoRpcResult};
 use async_trait::async_trait;
 use bigdecimal::BigDecimal;
 use chain::{OutPoint, Transaction as UtxoTx};
@@ -2759,6 +2760,13 @@ impl UtxoRpcClientOps for LightwalletdClient {
                         },
                         value: sat_from_zat(utxo.value_zat, "output value")?,
                         height: (utxo.height > 0).then_some(utxo.height),
+                        // The address index lists outputs with the height of their block; a height of 0 is not
+                        // defined as the mempool by the service, so it says nothing.
+                        confirmation: if utxo.height > 0 {
+                            UnspentConfirmation::Confirmed
+                        } else {
+                            UnspentConfirmation::NotKnown
+                        },
                     })
                 })
                 .collect::<UtxoRpcResult<Vec<_>>>()

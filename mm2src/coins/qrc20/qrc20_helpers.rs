@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::utxo::min_fee_retry::{send_with_min_fee_retry, BuildFailure, BuiltSend, SendRate};
+use crate::utxo::rpc_clients::UnspentConfirmation;
 
 pub(crate) struct Qrc20CoinBuilder<'a> {
     ctx: &'a MmArc,
@@ -239,7 +240,8 @@ impl Qrc20Coin {
         Ok((generated, recently_spent))
     }
 
-    /// The unspents of the coin's address in ascending order and the guard of the shared recently-spent record.
+    /// The unspents of the coin's address in spending order (confirmed first, then not known, then unconfirmed;
+    /// ascending by value in each group) and the guard of the shared recently-spent record.
     async fn qrc20_unspents(
         &self,
     ) -> Result<(Vec<UnspentInfo>, RecentlySpentOutPointsGuard<'_>), MmError<Qrc20GenTxError>> {
@@ -275,6 +277,8 @@ impl Qrc20Coin {
                 outpoint: input.previous_output,
                 value: input.amount,
                 height: None,
+                // Only the outpoint and the value of a spent input are kept by the record.
+                confirmation: UnspentConfirmation::NotKnown,
             })
             .collect();
 

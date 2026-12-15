@@ -1,4 +1,5 @@
 use super::*;
+use crate::utxo::rpc_clients::UnspentConfirmation;
 
 impl SlpToken {
     /// The readiness check of [`MmCoin::swap_evidence_ready`] for `mode`: the BCH platform's servers under the
@@ -183,6 +184,8 @@ impl SlpToken {
                 },
                 value: 0,
                 height: None,
+                // An output of the transaction being checked, not one of a listing.
+                confirmation: UnspentConfirmation::NotKnown,
             },
             slp_amount: slp_satoshis,
         };
@@ -274,6 +277,8 @@ impl SlpToken {
                 },
                 value: tx.outputs[1].value,
                 height: None,
+                // An output of the transaction being checked, not one of a listing.
+                confirmation: UnspentConfirmation::NotKnown,
             },
             slp_amount,
         };
@@ -329,6 +334,8 @@ impl SlpToken {
                 },
                 value: tx.outputs[1].value,
                 height: None,
+                // An output of the transaction being checked, not one of a listing.
+                confirmation: UnspentConfirmation::NotKnown,
             },
             slp_amount,
         };

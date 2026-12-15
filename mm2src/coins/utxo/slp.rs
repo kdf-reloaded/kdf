@@ -1142,7 +1142,7 @@ mod slp_tests {
         bch_inputs: &[u64],
         from: Option<crate::WithdrawFrom>,
     ) -> Result<SlpFeeWithdraw, MmError<WithdrawError>> {
-        use crate::utxo::rpc_clients::UnspentInfo;
+        use crate::utxo::rpc_clients::{UnspentConfirmation, UnspentInfo};
         use crate::utxo::VerboseTransactionFrom;
         use chain::TransactionInput;
         use mocktopus::mocking::*;
@@ -1206,6 +1206,7 @@ mod slp_tests {
                 outpoint: *outpoint,
                 value: *value,
                 height: Some(1),
+                confirmation: UnspentConfirmation::Confirmed,
             })
             .collect();
         unspents.extend(bch_inputs.iter().enumerate().map(|(i, value)| UnspentInfo {
@@ -1216,6 +1217,7 @@ mod slp_tests {
             },
             value: *value,
             height: Some(1),
+            confirmation: UnspentConfirmation::Confirmed,
         }));
         BchCoin::get_all_unspent_ordered_list.mock_safe(move |coin, _| {
             let cache = block_on(coin.as_ref().recently_spent_outpoints.lock());

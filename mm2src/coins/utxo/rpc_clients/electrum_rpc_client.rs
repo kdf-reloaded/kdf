@@ -2012,6 +2012,7 @@ impl ElectrumClient {
                             },
                             value: unspent.value,
                             height: unspent.height,
+                            confirmation: UnspentConfirmation::from_electrum_height(unspent.height),
                         })
                         .collect()
                 }),
@@ -2068,6 +2069,7 @@ fn unspents_to_infos(unspents: &[ElectrumUnspent]) -> Vec<UnspentInfo> {
             },
             value: unspent.value,
             height: unspent.height,
+            confirmation: UnspentConfirmation::from_electrum_height(unspent.height),
         })
         .collect()
 }
@@ -2092,6 +2094,7 @@ impl UtxoRpcClientOps for ElectrumClient {
                             },
                             value: unspent.value,
                             height: unspent.height,
+                            confirmation: UnspentConfirmation::from_electrum_height(unspent.height),
                         })
                         .collect()
                 }),

@@ -401,6 +401,41 @@ impl UtxoRpcClientEnum {
     }
 }
 
+/// Whether an unspent output is in a block, as far as the source that named it can tell.
+///
+/// The variants are declared in the order in which the unspent listing offers outputs for spending: confirmed
+/// outputs first, then those whose state is not known, then unconfirmed ones (CRD ch.38 R38.5B.4 step 3).
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum UnspentConfirmation {
+    /// The output's transaction is in a block.
+    Confirmed,
+    /// The source does not say whether the output's transaction is in a block.
+    NotKnown,
+    /// The output's transaction is not in a block yet.
+    Unconfirmed,
+}
+
+impl UnspentConfirmation {
+    /// The state an Electrum `listunspent` height gives: a positive height is a block, `0` is the mempool, and a
+    /// missing height says nothing.
+    pub fn from_electrum_height(height: Option<u64>) -> Self {
+        match height {
+            Some(0) => UnspentConfirmation::Unconfirmed,
+            Some(_) => UnspentConfirmation::Confirmed,
+            None => UnspentConfirmation::NotKnown,
+        }
+    }
+
+    /// The state a native daemon's `confirmations` count gives.
+    pub fn from_confirmations(confirmations: u64) -> Self {
+        if confirmations > 0 {
+            UnspentConfirmation::Confirmed
+        } else {
+            UnspentConfirmation::Unconfirmed
+        }
+    }
+}
+
 /// Generic unspent info required to build transactions, we need this separate type because native
 /// and Electrum provide different list_unspent format.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -410,6 +445,10 @@ pub struct UnspentInfo {
     /// The block height transaction mined in.
     /// Note None if the transaction is not mined yet.
     pub height: Option<u64>,
+    /// Whether the output is confirmed, as the source of this entry tells. It is part of the equality, so two
+    /// entries for one outpoint that differ in it are both kept until the listing removes the duplicates, which
+    /// keeps the better confirmed one.
+    pub confirmation: UnspentConfirmation,
 }
 
 impl From<ElectrumUnspent> for UnspentInfo {
@@ -421,6 +460,7 @@ impl From<ElectrumUnspent> for UnspentInfo {
             },
             value: electrum.value,
             height: electrum.height,
+            confirmation: UnspentConfirmation::from_electrum_height(electrum.height),
         }
     }
 }
