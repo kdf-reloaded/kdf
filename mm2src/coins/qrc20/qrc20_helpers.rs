@@ -48,6 +48,9 @@ impl<'a> UtxoCoinBuilderCommonOps for Qrc20CoinBuilder<'a> {
 
     fn shared_electrum_platform(&self) -> Option<&str> { Some(self.platform.as_str()) }
 
+    /// A token's sends are QTUM transactions: the chain is the platform's, and so is its limit.
+    fn chain_limit_conf(&self) -> Option<Json> { Some(crate::coin_conf(self.ctx, &self.platform)) }
+
     async fn decimals(&self, rpc_client: &UtxoRpcClientEnum) -> UtxoCoinBuildResult<u8> {
         if let Some(d) = self.conf()["decimals"].as_u64() {
             return Ok(d as u8);
@@ -406,6 +409,12 @@ impl GetUtxoListOps for Qrc20Coin {
 impl UtxoCommonOps for Qrc20Coin {
     async fn get_htlc_spend_fee(&self, tx_size: u64) -> UtxoRpcResult<u64> {
         utxo_common::get_htlc_spend_fee(self, tx_size).await
+    }
+
+    /// The tokens of one platform share one ledger. Whether QTUM shares it too depends on the address QTUM is
+    /// activated on, which the token does not know: QTUM's own start-up entries are entered by QTUM's checks.
+    fn chain_ledger_scope(&self) -> crate::utxo::chain_room::LedgerScope {
+        crate::utxo::chain_room::LedgerScope::token(&self.utxo.conf.ticker, &self.platform, false)
     }
 
     fn addresses_from_script(&self, script: &Script) -> Result<Vec<UtxoAddress>, String> {

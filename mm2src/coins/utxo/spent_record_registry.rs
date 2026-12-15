@@ -9,7 +9,7 @@
 //! instance, the build lock of the Electrum client registry or a map of either registry are held. The map here is a
 //! plain mutex, touched only when an instance is built, and never held across an await.
 
-use super::chain_room::ChainPlaces;
+use super::chain_room::{ChainPlaces, PendingChainPlaces};
 use super::RecentlySpentOutPoints;
 use futures::lock::Mutex as AsyncMutex;
 use keys::bytes::Bytes;
@@ -55,8 +55,14 @@ impl SpentRecordRegistry {
         record
     }
 
-    /// The live ledger of reserved chain places of the key, or a new one. The entries nobody holds are dropped.
-    pub(crate) fn chain_places(&self, platform: &str, script: Bytes) -> Arc<ChainPlaces> {
+    /// The live ledger of reserved chain places of the key, or a new one that takes the start-up entries of
+    /// `pending`. The entries nobody holds are dropped.
+    pub(crate) fn chain_places(
+        &self,
+        platform: &str,
+        script: Bytes,
+        pending: &Arc<PendingChainPlaces>,
+    ) -> Arc<ChainPlaces> {
         let key = SpentRecordKey {
             platform: platform.to_owned(),
             script,
@@ -70,7 +76,7 @@ impl SpentRecordRegistry {
         {
             return ledger;
         }
-        let ledger = Arc::new(ChainPlaces::default());
+        let ledger = Arc::new(ChainPlaces::with_pending(pending.clone()));
         ledgers.push((key, Arc::downgrade(&ledger)));
         ledger
     }
@@ -134,11 +140,15 @@ mod tests {
     #[test]
     fn one_ledger_of_chain_places_per_platform_and_script() {
         let registry = SpentRecordRegistry::default();
-        let qtum = registry.chain_places("QTUM", script(1));
-        let token = registry.chain_places("QTUM", script(1));
+        let pending = Arc::new(PendingChainPlaces::default());
+        let qtum = registry.chain_places("QTUM", script(1), &pending);
+        let token = registry.chain_places("QTUM", script(1), &pending);
         assert!(Arc::ptr_eq(&qtum, &token));
-        assert!(!Arc::ptr_eq(&qtum, &registry.chain_places("QTUM", script(2))));
-        assert!(!Arc::ptr_eq(&qtum, &registry.chain_places("tQTUM", script(1))));
+        assert!(!Arc::ptr_eq(&qtum, &registry.chain_places("QTUM", script(2), &pending)));
+        assert!(!Arc::ptr_eq(
+            &qtum,
+            &registry.chain_places("tQTUM", script(1), &pending)
+        ));
         qtum.reserve([7; 16], "QTUM", 2);
         assert_eq!(
             token.reserved(),

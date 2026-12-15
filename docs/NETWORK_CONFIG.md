@@ -460,7 +460,9 @@ The limit is 25 for every UTXO coin. The coin's entry in the coins file can set 
 |---|---|---|
 | `unconfirmed_chain_limit` | whole number, at least 0; `0` turns the check off | `25` |
 
-An invalid value stops the coin's activation with an error naming the key. This is a Reloaded addition. Some nodes
+A QRC20 token uses the value of QTUM's entry and an SLP token the value of its BCH platform's entry, since they
+share that chain. An invalid value stops the coin's activation with an error naming the key. This is a Reloaded
+addition. Some nodes
 have no such limit, for example the Komodo daemon and Bitcoin Cash Node; for their coins the default still applies
 until their entries set the key. Read more: CRD ch.51, status note of 2026-12-15 before §51.7.
 

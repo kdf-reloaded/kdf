@@ -13,9 +13,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - **UTXO coins whose nodes have no unconfirmed-chain limit now stop at the same limit as the others.** Every UTXO
   coin now starts no swap and sends no withdraw when the wallet's chain of unconfirmed transactions has no room (see
-  "Changed" below). The limit is 25 for every coin, so BCH, its SLP tokens and the Komodo family stop new swaps and
-  withdraws at 23 unconfirmed transactions of the wallet's own, two places being kept free, although the Komodo
-  daemon and Bitcoin Cash Node have no such limit.
+  "Changed" below). The limit is 25 for every coin and two places are kept free, so also for BCH, its SLP tokens and
+  the Komodo family, whose nodes (the Komodo daemon, Bitcoin Cash Node) have no such limit, a withdraw is refused
+  once 23 of the wallet's transactions are waiting for a block, a new maker swap likewise, and a new taker swap once
+  22 are, when no other swap of the coin is running.
   - *What to do:* set `unconfirmed_chain_limit` in the coin's entry of the coins file to a higher value, or to `0` to
     turn the check off, for a coin whose nodes allow longer chains. Detail: PR #636.
 - **A withdraw is refused when it would take a place a running swap needs.** A UTXO withdraw counts the places that
@@ -279,8 +280,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   Without room, `buy` and `sell` are refused with the text above, a maker declines a request without an answer, and
   a taker swap ends before its fee. A withdraw is checked the same way and reserves nothing. The chain is measured
   through the daemon's ancestor counts, or through Electrum's mempool list of the address; when it cannot be
-  measured, only the node's own sends count. Among unconfirmed outputs, those with the shortest chain are spent
-  first. The limit is 25; `unconfirmed_chain_limit` in a coin's entry sets another one, and `0` turns the check off.
+  measured, only the node's own sends since its start count. Among unconfirmed outputs, those with the shortest chain are spent
+  first. The limit is 25; `unconfirmed_chain_limit` in a coin's entry sets another one, and `0` turns the check off;
+  a QRC20 or SLP token uses the value of its platform's entry. After a restart, the places of unfinished swaps count
+  from the start, before the swaps resume.
   ZHTLC and coins that are not UTXO coins are not checked. Detail: CRD ch.51, status note of 2026-12-15 before
   §51.7; PR #636; [Network configuration](docs/NETWORK_CONFIG.md#unconfirmed-chain-limit).
 

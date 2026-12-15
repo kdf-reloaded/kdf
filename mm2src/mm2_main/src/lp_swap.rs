@@ -400,9 +400,6 @@ struct SwapsContext {
     /// The coins through which each swap reserved places in the chains of unconfirmed transactions
     /// (`chain_places`), so that the swap's end releases them all.
     chain_place_holders: Mutex<HashMap<Uuid, Vec<MmCoinEnum>>>,
-    /// The places of the swaps found unfinished at start-up that have not resumed yet, by coin ticker
-    /// (`chain_places::note_unfinished_swap`).
-    pending_chain_places: Mutex<HashMap<String, Vec<(Uuid, u32)>>>,
     /// Deduplication map for taker swap watchers. Key = taker_fee_hash, value = expiry timestamp.
     /// Prevents multiple watchers from running for the same swap simultaneously.
     pub taker_swap_watchers: PaMutex<WatcherEntryMap>,
@@ -440,7 +437,6 @@ impl SwapsContext {
                 active_swaps_v2: Mutex::new(Vec::new()),
                 locked_amounts_v2: Mutex::new(HashMap::new()),
                 chain_place_holders: Mutex::new(HashMap::new()),
-                pending_chain_places: Mutex::new(HashMap::new()),
                 taker_swap_watchers: PaMutex::new(HashMap::new()),
                 #[cfg(target_arch = "wasm32")]
                 swap_db: ConstructibleDb::new(ctx),

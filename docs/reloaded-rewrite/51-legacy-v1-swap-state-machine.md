@@ -2587,7 +2587,8 @@ wallet's chain of unconfirmed transactions has no room for it.
 
 1. *Rule.* A coin has room when A + U + N is at most L - 2. L is the coin's
    limit: 25, or the value of `unconfirmed_chain_limit` in the coin's entry of
-   the coins file, where `0` means no limit and no check. A is the number of
+   the coins file, where `0` means no limit and no check; a QRC20 or SLP token
+   takes the value of its platform's entry, whose chain it shares. A is the number of
    unconfirmed transactions behind the outputs the send would spend: none when
    confirmed outputs cover the amount together with what running swaps still
    have to pay from the coin. U is the number of places reserved by running
@@ -2598,10 +2599,13 @@ wallet's chain of unconfirmed transactions has no room for it.
    that are not UTXO coins are not checked.
 2. *Measurement.* With the operator's own daemon, A comes from the daemon's
    ancestor count of each unconfirmed output. With Electrum, it comes from the
-   address's mempool list and the transactions in it; a parent that is not a
-   transaction of the address is not known. The node's own sends that the
+   address's mempool list and the transactions in it. Every unconfirmed
+   transaction that pays the address is on that list, so a listed transaction
+   that spends an output of another listed one is this wallet's own send, and
+   its parents that are not listed are confirmed. A listed transaction none of
+   whose parents is listed is not known. The node's own sends that the
    server does not list yet are counted too. When A cannot be measured, only
-   the node's own sends count and the swap may start. Answers are kept until a
+   the node's own sends since its start count and the swap may start. Answers are kept until a
    new block or an own send. Among unconfirmed outputs, the listing offers
    those with the fewest known ancestors first.
 3. *Places.* A swap reserves N places in the same step as the check, so two
@@ -2609,8 +2613,9 @@ wallet's chain of unconfirmed transactions has no room for it.
    reserves when it answers a request, and gives the places back when the
    match is dropped or the swap does not start. The taker reserves right before
    its fee. A place is given back when its send is accepted, and all places
-   when the swap ends. After a restart, unfinished swaps take their places
-   back before a new swap is judged and are never refused. A swap of version
+   when the swap ends. After a restart, the places of unfinished swaps are
+   counted by every check and every withdraw of their coin from the start,
+   before the swaps resume; the swaps are never refused. A swap of version
    two reserves its places at its start without a check and gives them back at
    its end.
 4. *Where.* The check runs where the readiness check of the status note of

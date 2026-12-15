@@ -250,9 +250,10 @@ where
             .cloned()
             .collect();
         let sender_address = self.sender_address();
+        let scope = coin.chain_ledger_scope();
         match held_guard.as_mut() {
             Some(guard) => {
-                crate::utxo::chain_room::withdraw_chain_room(coin.as_ref(), &ticker, guard, &sender_address, &spends)
+                crate::utxo::chain_room::withdraw_chain_room(coin.as_ref(), &scope, guard, &sender_address, &spends)
                     .await
                     .map_to_mm(WithdrawError::from)?
             },
@@ -260,7 +261,7 @@ where
                 let mut guard = coin.as_ref().recently_spent_outpoints.lock().await;
                 crate::utxo::chain_room::withdraw_chain_room(
                     coin.as_ref(),
-                    &ticker,
+                    &scope,
                     &mut guard,
                     &sender_address,
                     &spends,

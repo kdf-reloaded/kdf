@@ -332,6 +332,9 @@ pub struct UtxoConfBuilder<'a> {
     /// when the key is absent.
     min_fee_retry_node_switch: Option<bool>,
     unrecognised_enum_policy: UnrecognisedEnumPolicy,
+    /// The coin entry whose `unconfirmed_chain_limit` the coin takes, when it is not the coin's own: a QRC20 token's
+    /// sends are transactions of its platform's chain, so it takes the platform's limit.
+    chain_limit_conf: Option<Json>,
 }
 
 impl<'a> UtxoConfBuilder<'a> {
@@ -346,7 +349,15 @@ impl<'a> UtxoConfBuilder<'a> {
                 .collect(),
             min_fee_retry_node_switch: None,
             unrecognised_enum_policy: UnrecognisedEnumPolicy::default(),
+            chain_limit_conf: None,
         }
+    }
+
+    /// Takes `unconfirmed_chain_limit` from the coin entry `conf` (the platform's) instead of the coin's own entry;
+    /// `None` keeps the coin's own. A platform without an entry (JSON `null`) gives the default.
+    pub fn with_chain_limit_conf(mut self, conf: Option<Json>) -> Self {
+        self.chain_limit_conf = conf;
+        self
     }
 
     /// Sets the node-level `header_layout_fallback_families` policy (see [`header_layout_fallback_families`]).
@@ -453,8 +464,10 @@ impl<'a> UtxoConfBuilder<'a> {
             self.refuse_kerrigan_spv(enable_spv_proof)?;
         }
         let protocol_header_reader = self.protocol_header_reader();
-        let unconfirmed_chain_limit = crate::utxo::chain_room::unconfirmed_chain_limit_from_conf(self.conf)
-            .map_to_mm(|found| UtxoConfError::InvalidUnconfirmedChainLimit { found })?;
+        let unconfirmed_chain_limit = crate::utxo::chain_room::unconfirmed_chain_limit_from_conf(
+            self.chain_limit_conf.as_ref().unwrap_or(self.conf),
+        )
+        .map_to_mm(|found| UtxoConfError::InvalidUnconfirmedChainLimit { found })?;
 
         let conf = UtxoCoinConf {
             ticker: self.ticker.to_owned(),
@@ -894,6 +907,30 @@ mod tests {
             let err = build("RIN", json!({"coin": "RIN", "unconfirmed_chain_limit": bad.clone()})).unwrap_err();
             assert!(err.to_string().contains("unconfirmed_chain_limit"), "{bad}: {err}");
         }
+    }
+
+    /// A coin built with its platform's entry for the limit (a QRC20 token) takes the platform's limit, whatever its
+    /// own entry says, and the default when the platform has no entry or no key.
+    #[test]
+    fn a_coin_with_a_platform_entry_for_the_limit_takes_the_platforms_limit() {
+        let token = json!({"coin": "QRC", "unconfirmed_chain_limit": 40, "protocol": {"type": "QRC20"}});
+        let with_platform = |platform: Option<Json>| {
+            UtxoConfBuilder::new(&token, &params(), "QRC")
+                .with_chain_limit_conf(platform)
+                .build()
+        };
+        assert_eq!(with_platform(None).unwrap().unconfirmed_chain_limit, 40);
+        let qtum = json!({"coin": "QTUM", "unconfirmed_chain_limit": 10});
+        assert_eq!(with_platform(Some(qtum)).unwrap().unconfirmed_chain_limit, 10);
+        assert_eq!(
+            with_platform(Some(json!({"coin": "QTUM"})))
+                .unwrap()
+                .unconfirmed_chain_limit,
+            25
+        );
+        assert_eq!(with_platform(Some(Json::Null)).unwrap().unconfirmed_chain_limit, 25);
+        let bad = json!({"coin": "QTUM", "unconfirmed_chain_limit": "x"});
+        assert!(with_platform(Some(bad)).is_err());
     }
 
     fn rxd_conf() -> Json { json!({"coin": "RXD", "fork_id": "0x40", "signature_version": "fork_id_rxd"}) }

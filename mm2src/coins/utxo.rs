@@ -1191,6 +1191,12 @@ pub trait UtxoCommonOps:
         let pubkey = Public::Compressed(H264::from(extended_pubkey.public_key().serialize()));
         self.address_from_pubkey(&pubkey)
     }
+
+    /// The coins whose places this coin's ledger of chain places holds (`chain_room::LedgerScope`): a coin of its
+    /// own unless the coin says otherwise.
+    fn chain_ledger_scope(&self) -> chain_room::LedgerScope {
+        chain_room::LedgerScope::coin(&self.as_ref().conf.ticker)
+    }
 }
 
 #[async_trait]

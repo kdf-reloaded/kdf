@@ -160,6 +160,7 @@ fn a_refused_check_reserves_nothing() {
     let ledger = ChainPlaces::default();
     ledger.reserve(SWAP_B, "RIN", 22);
     let refused = ledger.judge_and_reserve(
+        &LedgerScope::coin("RIN"),
         |reserved| chain_room_verdict("RIN", 25, 0, reserved, 2),
         Some((SWAP_A, "RIN", 2)),
     );
@@ -168,6 +169,7 @@ fn a_refused_check_reserves_nothing() {
     assert_eq!(ledger.reserved(), 22);
     ledger
         .judge_and_reserve(
+            &LedgerScope::coin("RIN"),
             |reserved| chain_room_verdict("RIN", 25, 0, reserved, 1),
             Some((SWAP_A, "RIN", 1)),
         )
@@ -187,6 +189,7 @@ fn concurrent_checks_never_reserve_past_the_limit() {
                 key[0] = i;
                 ledger
                     .judge_and_reserve(
+                        &LedgerScope::coin("RIN"),
                         |reserved| chain_room_verdict("RIN", 25, 1, reserved, 2),
                         Some((key, "RIN", 2)),
                     )
@@ -270,10 +273,17 @@ fn a_send_measures_only_the_unconfirmed_outputs_it_takes() {
 // The Electrum ancestry rule.
 
 #[test]
-fn server_ancestry_follows_parents_of_the_address_and_stops_at_a_foreign_one() {
-    let mempool: HashMap<H256, i64> = [(txid(1), 0), (txid(2), -1), (txid(3), -1), (txid(4), -1), (txid(5), -1)]
-        .into_iter()
-        .collect();
+fn server_ancestry_follows_listed_parents_and_counts_unlisted_parents_of_an_own_send_as_confirmed() {
+    let mempool: HashMap<H256, i64> = [
+        (txid(1), 0),
+        (txid(2), -1),
+        (txid(3), -1),
+        (txid(4), -1),
+        (txid(5), -1),
+        (txid(8), -1),
+    ]
+    .into_iter()
+    .collect();
     let spends = |parents: &[u8]| -> Vec<OutPoint> {
         parents
             .iter()
@@ -283,10 +293,12 @@ fn server_ancestry_follows_parents_of_the_address_and_stops_at_a_foreign_one() {
             })
             .collect()
     };
-    // 2 spends 1; 3 spends 2 and 1 (a diamond); 4 spends 9, which the list does not hold; 5 is not read.
+    // 2 spends 1; 3 spends 2 and 9, which the list does not hold (a confirmed output beside an unconfirmed one);
+    // 8 spends 3 and 1 (a diamond); 4 spends only 9 (a payment from someone else); 5 is not read.
     let raw: HashMap<H256, Vec<OutPoint>> = [
         (txid(2), spends(&[1])),
-        (txid(3), spends(&[2, 1])),
+        (txid(3), spends(&[2, 9])),
+        (txid(8), spends(&[3, 1])),
         (txid(4), spends(&[9])),
     ]
     .into_iter()
@@ -295,18 +307,29 @@ fn server_ancestry_follows_parents_of_the_address_and_stops_at_a_foreign_one() {
     let set = |ids: &[u8]| Ancestry::Set(ids.iter().map(|i| txid(*i)).collect());
     assert_eq!(server_ancestry(&txid(1), &mempool, &raw, &mut memo, 0), set(&[1]));
     assert_eq!(server_ancestry(&txid(2), &mempool, &raw, &mut memo, 0), set(&[1, 2]));
-    assert_eq!(server_ancestry(&txid(3), &mempool, &raw, &mut memo, 0), set(&[1, 2, 3]));
+    assert_eq!(
+        server_ancestry(&txid(3), &mempool, &raw, &mut memo, 0),
+        set(&[1, 2, 3]),
+        "an own send: its unlisted parent 9 is confirmed and adds nothing"
+    );
+    assert_eq!(
+        server_ancestry(&txid(8), &mempool, &raw, &mut memo, 0),
+        set(&[1, 2, 3, 8])
+    );
     assert_eq!(
         server_ancestry(&txid(4), &mempool, &raw, &mut memo, 0),
-        Ancestry::Unknown
+        Ancestry::Unknown,
+        "no listed parent: a payment from someone else stays unknown"
     );
     assert_eq!(
         server_ancestry(&txid(5), &mempool, &raw, &mut memo, 0),
-        Ancestry::Unknown
+        Ancestry::Unknown,
+        "not read"
     );
     assert_eq!(
         server_ancestry(&txid(6), &mempool, &raw, &mut memo, 0),
-        Ancestry::Unknown
+        Ancestry::Unknown,
+        "not listed"
     );
 }
 
@@ -604,6 +627,31 @@ fn electrum_a_foreign_parent_or_a_failed_list_counts_only_the_own_record() {
 }
 
 #[test]
+fn electrum_measures_an_own_send_that_also_spends_a_confirmed_output_with_an_empty_record() {
+    let fields = electrum_fields();
+    mock_electrum_block(100);
+    // After a restart the record is empty. 3 spends the listed 2 and the confirmed 9; 2 spends 1.
+    mock_electrum_mempool(vec![(1, 0), (2, -1), (3, -1)]);
+    let raw_calls = mock_electrum_raw(|seed| match seed {
+        2 => vec![1],
+        3 => vec![2, 9],
+        _ => panic!("only listed transactions of height -1 are read"),
+    });
+    let address = address_of(&fields);
+    let measured = block_on(measure_ancestors(&fields, &mut record(), &address, &[unspent(
+        3,
+        0,
+        10,
+        UnspentConfirmation::Unconfirmed,
+    )]));
+    assert_eq!(measured, Measured {
+        ancestors: 3,
+        source: MeasureSource::Backend,
+    });
+    assert_eq!(raw_calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
 fn electrum_adds_the_own_sends_the_server_does_not_list_yet() {
     let fields = electrum_fields();
     mock_electrum_block(100);
@@ -632,12 +680,14 @@ fn electrum_adds_the_own_sends_the_server_does_not_list_yet() {
 
 /// A coin whose listing answers `unspents`. The listing locks the record with the runtime's `block_on`, so the swap
 /// checks below run on a plain executor.
-fn coin_listing(unspents: Vec<UnspentInfo>) -> UtxoStandardCoin {
+fn coin_listing(unspents: Vec<UnspentInfo>) -> UtxoStandardCoin { coin_listing_from(native_fields(), unspents) }
+
+fn coin_listing_from(fields: UtxoCoinFields, unspents: Vec<UnspentInfo>) -> UtxoStandardCoin {
     UtxoStandardCoin::get_unspent_ordered_list.mock_safe(move |coin, _| {
         let cache = block_on(coin.as_ref().recently_spent_outpoints.lock());
         MockResult::Return(Box::pin(futures::future::ok((unspents.clone(), cache))))
     });
-    utxo_coin_from_fields(native_fields())
+    utxo_coin_from_fields(fields)
 }
 
 fn request(places: u32, amount: &str, reserve_for: Option<SwapKey>) -> ChainRoomRequest {
@@ -657,17 +707,36 @@ fn swap_check_reserves_in_the_step_of_the_check_and_refuses_past_the_limit() {
     let ticker = coin.ticker().to_owned();
     coin.as_ref().chain_places.reserve([9; 16], &ticker, 20);
 
-    futures::executor::block_on(swap_chain_room(&coin, &ticker, &request(2, "0.5", Some(SWAP_A)))).unwrap();
+    futures::executor::block_on(swap_chain_room(
+        &coin,
+        &LedgerScope::coin(&ticker),
+        &request(2, "0.5", Some(SWAP_A)),
+    ))
+    .unwrap();
     assert_eq!(coin.as_ref().chain_places.reserved(), 22);
     // A check without a reservation reserves nothing.
-    futures::executor::block_on(swap_chain_room(&coin, &ticker, &request(1, "0.5", None))).unwrap();
+    futures::executor::block_on(swap_chain_room(
+        &coin,
+        &LedgerScope::coin(&ticker),
+        &request(1, "0.5", None),
+    ))
+    .unwrap();
     assert_eq!(coin.as_ref().chain_places.reserved(), 22);
-    let refusal =
-        futures::executor::block_on(swap_chain_room(&coin, &ticker, &request(2, "0.5", Some(SWAP_B)))).unwrap_err();
+    let refusal = futures::executor::block_on(swap_chain_room(
+        &coin,
+        &LedgerScope::coin(&ticker),
+        &request(2, "0.5", Some(SWAP_B)),
+    ))
+    .unwrap_err();
     assert_eq!((refusal.count, refusal.limit), (24, 23));
     assert!(!coin.as_ref().chain_places.holds(&SWAP_B, &ticker));
     // A swap that holds its places is not judged again.
-    futures::executor::block_on(swap_chain_room(&coin, &ticker, &request(2, "0.5", Some(SWAP_A)))).unwrap();
+    futures::executor::block_on(swap_chain_room(
+        &coin,
+        &LedgerScope::coin(&ticker),
+        &request(2, "0.5", Some(SWAP_A)),
+    ))
+    .unwrap();
     assert_eq!(coin.as_ref().chain_places.reserved(), 22);
 }
 
@@ -681,11 +750,17 @@ fn swap_check_counts_the_unconfirmed_outputs_the_amount_and_the_locked_amounts_t
     mock_native_entries(|seed| if seed == 2 { Ok(Some(22)) } else { Ok(Some(1)) });
     let ticker = coin.ticker().to_owned();
     // The confirmed output covers 0.5: allowed whatever the chain of the other.
-    futures::executor::block_on(swap_chain_room(&coin, &ticker, &request(2, "0.5", None))).unwrap();
+    futures::executor::block_on(swap_chain_room(
+        &coin,
+        &LedgerScope::coin(&ticker),
+        &request(2, "0.5", None),
+    ))
+    .unwrap();
     // With the locked amounts of running swaps the unconfirmed output is taken too: 22 + 2 > 23.
     let mut locked = request(2, "0.5", None);
     locked.locked = "0.6".parse().unwrap();
-    let refusal = futures::executor::block_on(swap_chain_room(&coin, &ticker, &locked)).unwrap_err();
+    let refusal =
+        futures::executor::block_on(swap_chain_room(&coin, &LedgerScope::coin(&ticker), &locked)).unwrap_err();
     assert_eq!((refusal.count, refusal.limit), (24, 23));
 }
 
@@ -697,7 +772,12 @@ fn a_limit_of_zero_checks_and_reserves_nothing() {
     let coin = utxo_coin_from_fields(fields);
     let ticker = coin.ticker().to_owned();
     coin.as_ref().chain_places.reserve([9; 16], &ticker, 500);
-    futures::executor::block_on(swap_chain_room(&coin, &ticker, &request(2, "1", Some(SWAP_A)))).unwrap();
+    futures::executor::block_on(swap_chain_room(
+        &coin,
+        &LedgerScope::coin(&ticker),
+        &request(2, "1", Some(SWAP_A)),
+    ))
+    .unwrap();
     assert!(!coin.as_ref().chain_places.holds(&SWAP_A, &ticker));
     reserve_chain_places(coin.as_ref(), &ticker, SWAP_B, 2);
     assert!(!coin.as_ref().chain_places.holds(&SWAP_B, &ticker));
@@ -785,4 +865,136 @@ fn only_the_daemon_code_minus_5_means_not_in_the_mempool() {
         json!({"code": -8, "message": "x"}),
     ));
     assert!(!is_not_in_mempool_error(&other_code));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The places of the swaps found unfinished at start-up.
+
+fn pending_entry(uuid: SwapKey, ticker: &str, chain: &str) -> PendingPlaces {
+    PendingPlaces {
+        uuid,
+        ticker: ticker.to_owned(),
+        chain: chain.to_owned(),
+        places: 1,
+    }
+}
+
+#[test]
+fn a_ledger_takes_the_start_up_entries_of_the_coins_that_use_it() {
+    let rin = LedgerScope::coin("RIN");
+    assert!(rin.takes(&pending_entry(SWAP_A, "RIN", "RIN")));
+    assert!(!rin.takes(&pending_entry(SWAP_A, "KMD", "KMD")));
+
+    // BCH and its SLP tokens: one ledger, whichever coin checks.
+    let bch = LedgerScope::platform("BCH", true);
+    let usdf = LedgerScope::token("USDF", "BCH", true);
+    for scope in [&bch, &usdf] {
+        assert!(scope.takes(&pending_entry(SWAP_A, "BCH", "BCH")), "{scope:?}");
+        assert!(scope.takes(&pending_entry(SWAP_A, "USDF", "BCH")), "{scope:?}");
+        assert!(scope.takes(&pending_entry(SWAP_A, "SPICE", "BCH")), "{scope:?}");
+        assert!(!scope.takes(&pending_entry(SWAP_A, "tBCH", "tBCH")), "{scope:?}");
+    }
+
+    // QTUM on the tokens' address takes their entries; QTUM on an HD address does not; a token takes the entries
+    // of every token of its platform but not QTUM's own.
+    assert!(LedgerScope::platform("QTUM", true).takes(&pending_entry(SWAP_A, "QRC", "QTUM")));
+    assert!(!LedgerScope::platform("QTUM", false).takes(&pending_entry(SWAP_A, "QRC", "QTUM")));
+    let qrc = LedgerScope::token("QRC", "QTUM", false);
+    assert!(qrc.takes(&pending_entry(SWAP_A, "QRC", "QTUM")));
+    assert!(qrc.takes(&pending_entry(SWAP_A, "QC", "QTUM")));
+    assert!(!qrc.takes(&pending_entry(SWAP_A, "QTUM", "QTUM")));
+}
+
+#[test]
+fn start_up_entries_are_taken_once_and_forgotten_by_swap() {
+    let pending = PendingChainPlaces::default();
+    pending.note(SWAP_A, "RIN", "RIN", 2);
+    pending.note(SWAP_A, "RIN", "RIN", 5);
+    pending.note(SWAP_A, "KMD", "KMD", 1);
+    pending.note(SWAP_B, "RIN", "RIN", 0);
+    assert_eq!(
+        pending.of("RIN"),
+        vec![(SWAP_A, 2)],
+        "one entry per swap and coin; no empty one"
+    );
+    let ledger = ChainPlaces::with_pending(Arc::new(pending));
+    assert_eq!(ledger.reserved_with_pending(&LedgerScope::coin("RIN")), 2);
+    let pending = ledger.pending.clone().unwrap();
+    assert!(pending.of("RIN").is_empty());
+    assert_eq!(pending.of("KMD"), vec![(SWAP_A, 1)]);
+    pending.forget(&SWAP_A);
+    assert!(pending.of("KMD").is_empty());
+}
+
+/// A coin whose ledger takes the start-up entries of `pending`.
+fn coin_with_pending(pending: &Arc<PendingChainPlaces>, unspents: Vec<UnspentInfo>) -> UtxoStandardCoin {
+    let mut fields = native_fields();
+    fields.chain_places = Arc::new(ChainPlaces::with_pending(pending.clone()));
+    coin_listing_from(fields, unspents)
+}
+
+/// A swap found unfinished at start-up keeps its places against a withdraw made before it resumes: the withdraw
+/// enters them first, is refused at the boundary and allowed one below it.
+#[test]
+fn a_withdraw_before_an_unfinished_swap_resumes_counts_its_places() {
+    let pending = Arc::new(PendingChainPlaces::default());
+    let coin = coin_with_pending(&pending, vec![unspent(
+        1,
+        0,
+        1_000_000_000,
+        UnspentConfirmation::Confirmed,
+    )]);
+    mock_native_entries(|_| panic!("nothing is asked"));
+    let ticker = coin.ticker().to_owned();
+
+    pending.note(SWAP_A, &ticker, &ticker, 23);
+    let error = coin
+        .withdraw(withdraw_request(&ticker))
+        .wait()
+        .unwrap_err()
+        .into_inner();
+    let expected = format!(
+        "{ticker}: too many of this wallet's transactions are waiting for a block (24 of 23); wait for the next \
+         block and try again"
+    );
+    match error {
+        WithdrawError::UnconfirmedChainFull(text) => assert_eq!(text, expected),
+        other => panic!("expected UnconfirmedChainFull, got {other:?}"),
+    }
+    assert!(
+        coin.as_ref().chain_places.holds(&SWAP_A, &ticker),
+        "entered into the ledger"
+    );
+    assert!(pending.of(&ticker).is_empty());
+
+    // The swap resumed and ended; another unfinished swap keeps one place fewer.
+    coin.as_ref().chain_places.release_all(&SWAP_A, &ticker);
+    pending.note(SWAP_B, &ticker, &ticker, 22);
+    coin.withdraw(withdraw_request(&ticker)).wait().unwrap();
+    assert_eq!(coin.as_ref().chain_places.reserved(), 22);
+}
+
+/// A swap check enters the start-up entries before it judges, and a resuming swap's entries forgotten before any
+/// check are never entered.
+#[test]
+fn a_swap_check_counts_the_places_of_unfinished_swaps() {
+    let pending = Arc::new(PendingChainPlaces::default());
+    let coin = coin_with_pending(&pending, vec![unspent(
+        1,
+        0,
+        100_000_000,
+        UnspentConfirmation::Confirmed,
+    )]);
+    mock_native_entries(|_| panic!("nothing is asked"));
+    let ticker = coin.ticker().to_owned();
+    let scope = LedgerScope::coin(&ticker);
+    pending.note(SWAP_A, &ticker, &ticker, 22);
+    pending.note([3; 16], &ticker, &ticker, 1);
+    pending.forget(&[3; 16]);
+    let refusal =
+        futures::executor::block_on(swap_chain_room(&coin, &scope, &request(2, "0.5", Some(SWAP_B)))).unwrap_err();
+    assert_eq!((refusal.count, refusal.limit), (24, 23));
+    assert_eq!(coin.as_ref().chain_places.reserved(), 22);
+    futures::executor::block_on(swap_chain_room(&coin, &scope, &request(1, "0.5", Some(SWAP_B)))).unwrap();
+    assert_eq!(coin.as_ref().chain_places.reserved(), 23);
 }

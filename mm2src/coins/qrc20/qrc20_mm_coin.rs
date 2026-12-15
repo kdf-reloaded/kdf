@@ -27,7 +27,7 @@ impl MmCoin for Qrc20Coin {
             locked: 0.into(),
             ..request
         };
-        crate::utxo::chain_room::swap_chain_room(self, self.ticker(), &request).await
+        crate::utxo::chain_room::swap_chain_room(self, &self.chain_ledger_scope(), &request).await
     }
 
     fn reserve_chain_places(&self, uuid: crate::SwapKey, places: u32) {
@@ -288,9 +288,15 @@ pub(crate) async fn qrc20_withdraw(coin: Qrc20Coin, req: WithdrawRequest) -> Wit
         })
         .collect();
     let sender = coin.utxo.derivation_method.iguana_or_err().mm_err(Into::into)?.clone();
-    crate::utxo::chain_room::withdraw_chain_room(&coin.utxo, coin.ticker(), &mut recently_spent, &sender, &spends)
-        .await
-        .map_to_mm(WithdrawError::from)?;
+    crate::utxo::chain_room::withdraw_chain_room(
+        &coin.utxo,
+        &coin.chain_ledger_scope(),
+        &mut recently_spent,
+        &sender,
+        &spends,
+    )
+    .await
+    .map_to_mm(WithdrawError::from)?;
     let tx_bytes = serialize(&signed);
     recently_spent.note_pending_withdraw(&tx_bytes, spent, signed.hash(), signed.outputs.clone());
     drop(recently_spent);

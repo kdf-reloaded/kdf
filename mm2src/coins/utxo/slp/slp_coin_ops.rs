@@ -37,7 +37,9 @@ impl MmCoin for SlpToken {
             locked: 0.into(),
             ..request
         };
-        crate::utxo::chain_room::swap_chain_room(&self.platform_coin, self.ticker(), &request).await
+        // SLP tokens always use the BCH platform's address, so the platform and its tokens share the ledger.
+        let scope = crate::utxo::chain_room::LedgerScope::token(self.ticker(), self.platform_ticker(), true);
+        crate::utxo::chain_room::swap_chain_room(&self.platform_coin, &scope, &request).await
     }
 
     fn reserve_chain_places(&self, uuid: crate::SwapKey, places: u32) {
@@ -175,7 +177,8 @@ impl MmCoin for SlpToken {
             {
                 let platform = coin.platform_coin.as_ref();
                 let mut guard = platform.recently_spent_outpoints.lock().await;
-                crate::utxo::chain_room::withdraw_chain_room(platform, coin.ticker(), &mut guard, my_address, &spends)
+                let scope = crate::utxo::chain_room::LedgerScope::token(coin.ticker(), coin.platform_ticker(), true);
+                crate::utxo::chain_room::withdraw_chain_room(platform, &scope, &mut guard, my_address, &spends)
                     .await
                     .map_to_mm(WithdrawError::from)?;
             }

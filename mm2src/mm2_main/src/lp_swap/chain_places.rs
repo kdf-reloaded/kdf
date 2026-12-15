@@ -4,15 +4,16 @@
 //! 2026-12-15, Reloaded-original; the coin side is `coins::utxo::chain_room`). A swap reserves the sends it will make
 //! from each coin when it commits: the taker right before its fee, the maker when it answers a taker's request. A
 //! place is released when its send is accepted, and every place of a swap at the swap's end, whatever the end, or
-//! when a maker's match is dropped. After a restart the unfinished swaps take their places back before any new swap
-//! is judged, and are never refused.
+//! when a maker's match is dropped. After a restart the unfinished swaps note their places in the coins' context
+//! (`coins::note_unfinished_swap_places`); every swap check and withdraw check of a coin enters them first, and
+//! they are never refused.
 //!
 //! # Public exports
 //!
 //! - [`SwapPlaces`], [`taker_places`], [`maker_places`] — the sends of a swap on each coin.
 //! - [`check_swap_room`] — the check, with or without the reservation.
 //! - [`retake_swap_places`], [`release_swap_places`], [`SwapPlacesGuard`] — a running swap's places.
-//! - [`note_unfinished_swap`] — the places of a swap found unfinished at start-up, taken when its coins are judged.
+//! - [`note_unfinished_swap`] — the places of a swap found unfinished at start-up, entered at a coin's next check.
 //!
 //! # Invariants
 //!
@@ -20,7 +21,8 @@
 //! - The places a swap holds are never checked again: a swap that resumes is never refused.
 
 use super::{get_locked_amount_by_other_swaps, SwapsContext};
-use coins::{coin_conf, ChainRoomRefusal, ChainRoomRequest, MmCoinEnum};
+use coins::{coin_conf, forget_unfinished_swap_places, note_unfinished_swap_places, ChainRoomRefusal, ChainRoomRequest,
+            MmCoinEnum};
 use common::log::{error, id_for_log};
 use common::mm_number::BigDecimal;
 use mm2_core::mm_ctx::MmArc;
@@ -83,19 +85,10 @@ fn holds(swap_ctx: &SwapsContext, uuid: &Uuid, coin: &MmCoinEnum) -> bool {
         .is_some_and(|coins| coins.iter().any(|held| held.ticker() == coin.ticker()))
 }
 
-/// Takes, for `coin`, the places of the swaps found unfinished at start-up that have not resumed yet, without a check.
-fn take_pending_places(swap_ctx: &SwapsContext, coin: &MmCoinEnum) {
-    let pending = super::lock_ignoring_poison(&swap_ctx.pending_chain_places).remove(coin.ticker());
-    for (uuid, places) in pending.into_iter().flatten() {
-        coin.reserve_chain_places(*uuid.as_bytes(), places);
-        note_holder(swap_ctx, uuid, coin);
-    }
-}
-
 /// The check of the room of a swap on its coins `legs` (a coin with no place is not checked). With `reserve_for`,
 /// the places are reserved in the step of each coin's check, and a refusal on one coin releases what this check
-/// reserved on the other. A coin through which the swap holds places already is not checked again. Before a coin is
-/// judged, the swaps found unfinished at start-up take their places on it back.
+/// reserved on the other. A coin through which the swap holds places already is not checked again. The coin's check
+/// enters the places of the swaps found unfinished at start-up first.
 ///
 /// # Errors
 ///
@@ -114,7 +107,6 @@ pub(crate) async fn check_swap_room(
     };
     let mut reserved_now: Vec<&MmCoinEnum> = Vec::new();
     for leg in legs.iter().filter(|leg| leg.places > 0) {
-        take_pending_places(&swap_ctx, leg.coin);
         if let Some(uuid) = &reserve_for {
             if holds(&swap_ctx, uuid, leg.coin) {
                 continue;
@@ -164,7 +156,7 @@ pub(crate) fn retake_swap_places(
     let Ok(swap_ctx) = SwapsContext::from_ctx(ctx) else {
         return;
     };
-    forget_pending(&swap_ctx, &uuid);
+    forget_unfinished_swap_places(ctx, uuid.as_bytes());
     for (coin, places) in [(maker_coin, places.maker_coin), (taker_coin, places.taker_coin)] {
         coin.release_chain_places(uuid.as_bytes());
         if places > 0 {
@@ -176,26 +168,15 @@ pub(crate) fn retake_swap_places(
 
 /// Drops the start-up entries of the swap `uuid`: a version-two swap whose state machine started takes its places
 /// itself.
-pub(crate) fn forget_unfinished_swap(ctx: &MmArc, uuid: &Uuid) {
-    if let Ok(swap_ctx) = SwapsContext::from_ctx(ctx) {
-        forget_pending(&swap_ctx, uuid);
-    }
-}
-
-/// Drops the start-up entries of the swap `uuid`.
-fn forget_pending(swap_ctx: &SwapsContext, uuid: &Uuid) {
-    for entries in super::lock_ignoring_poison(&swap_ctx.pending_chain_places).values_mut() {
-        entries.retain(|(pending, _)| pending != uuid);
-    }
-}
+pub(crate) fn forget_unfinished_swap(ctx: &MmArc, uuid: &Uuid) { forget_unfinished_swap_places(ctx, uuid.as_bytes()) }
 
 /// Releases every place of the swap `uuid` on every coin it reserved through, and its start-up entries: the swap
 /// ended, or the maker's match that reserved them was dropped.
 pub(crate) fn release_swap_places(ctx: &MmArc, uuid: &Uuid) {
+    forget_unfinished_swap_places(ctx, uuid.as_bytes());
     let Ok(swap_ctx) = SwapsContext::from_ctx(ctx) else {
         return;
     };
-    forget_pending(&swap_ctx, uuid);
     let coins = super::lock_ignoring_poison(&swap_ctx.chain_place_holders).remove(uuid);
     for coin in coins.into_iter().flatten() {
         coin.release_chain_places(uuid.as_bytes());
@@ -226,24 +207,18 @@ impl Drop for SwapPlacesGuard {
     fn drop(&mut self) { release_swap_places(&self.ctx, &self.uuid) }
 }
 
-/// Notes the places of a swap found unfinished at start-up, all the sends of its role: they are taken on a coin
-/// before the coin's first check (the swap is not running yet then), and replaced by what the swap still needs when
-/// it resumes.
+/// Notes the places of a swap found unfinished at start-up, all the sends of its role, in the coins' context: every
+/// swap check and withdraw check of a coin whose chain they are in enters them first (the swap is not running yet
+/// then), and they are replaced by what the swap still needs when it resumes.
 pub(crate) fn note_unfinished_swap(ctx: &MmArc, uuid: Uuid, maker_coin: &str, taker_coin: &str, is_maker: bool) {
-    let Ok(swap_ctx) = SwapsContext::from_ctx(ctx) else {
-        return;
-    };
     let (maker_qrc20, taker_qrc20) = (is_qrc20_ticker(ctx, maker_coin), is_qrc20_ticker(ctx, taker_coin));
     let places = if is_maker {
         maker_places(maker_qrc20, taker_qrc20)
     } else {
         taker_places(true, maker_qrc20, taker_qrc20)
     };
-    let mut pending = super::lock_ignoring_poison(&swap_ctx.pending_chain_places);
     for (ticker, places) in [(maker_coin, places.maker_coin), (taker_coin, places.taker_coin)] {
-        if places > 0 {
-            pending.entry(ticker.to_owned()).or_default().push((uuid, places));
-        }
+        note_unfinished_swap_places(ctx, *uuid.as_bytes(), ticker, places);
     }
     common::log::debug!(
         "Swap {} keeps its places in the chains of unconfirmed transactions until it resumes",

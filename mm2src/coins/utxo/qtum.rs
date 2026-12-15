@@ -390,6 +390,17 @@ impl UtxoCommonOps for QtumCoin {
         utxo_common::get_htlc_spend_fee(self, tx_size).await
     }
 
+    /// QTUM's QRC20 tokens send from the address of the node's own key pair, so they share QTUM's ledger when QTUM
+    /// is activated with that key pair (not on an address of an HD account).
+    fn chain_ledger_scope(&self) -> crate::utxo::chain_room::LedgerScope {
+        let fields = self.as_ref();
+        let tokens_share = matches!(
+            (&fields.derivation_method, &fields.priv_key_policy),
+            (crate::DerivationMethod::Iguana(_), crate::PrivKeyPolicy::KeyPair(_))
+        );
+        crate::utxo::chain_room::LedgerScope::platform(&self.as_ref().conf.ticker, tokens_share)
+    }
+
     fn addresses_from_script(&self, script: &Script) -> Result<Vec<Address>, String> {
         utxo_common::addresses_from_script(self, script)
     }
@@ -895,7 +906,7 @@ impl MmCoin for QtumCoin {
 
     /// The room of the wallet's chain of unconfirmed transactions (`crate::utxo::chain_room`).
     async fn unconfirmed_chain_room(&self, request: crate::ChainRoomRequest) -> Result<(), crate::ChainRoomRefusal> {
-        crate::utxo::chain_room::swap_chain_room(self, self.ticker(), &request).await
+        crate::utxo::chain_room::swap_chain_room(self, &self.chain_ledger_scope(), &request).await
     }
 
     fn reserve_chain_places(&self, uuid: crate::SwapKey, places: u32) {

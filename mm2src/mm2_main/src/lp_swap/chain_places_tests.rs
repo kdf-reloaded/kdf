@@ -159,59 +159,54 @@ fn a_refusal_on_one_coin_releases_what_the_check_reserved_on_the_other() {
     assert_eq!(asked(&ledger), vec!["T", "M"]);
 }
 
+/// The start-up entries of `ticker` that no coin check has entered yet.
+fn pending(ctx: &MmArc, ticker: &str) -> Vec<(coins::SwapKey, u32)> { coins::unfinished_swap_places(ctx, ticker) }
+
 #[test]
-fn unfinished_swaps_take_their_places_before_a_coin_is_judged() {
+fn unfinished_swaps_note_their_places_in_the_coins_context_until_they_resume() {
     let ctx = ctx();
     let ledger = mock_ledger(&[]);
     let (maker, taker) = (coin("M"), coin("T"));
     let unfinished = Uuid::new_v4();
     note_unfinished_swap(&ctx, unfinished, "M", "T", false);
-    assert!(
-        ledger.lock().unwrap().places.is_empty(),
-        "nothing is taken before a coin is judged"
-    );
-
-    // A new swap judged on T: the unfinished swap's places come first, without a check.
-    let new = Uuid::new_v4();
-    block_on(check_swap_room(&ctx, Some(new), &[leg(&taker, 2)])).unwrap();
     assert_eq!(
-        places_of(&ledger, "T", &unfinished),
-        Some(2),
+        pending(&ctx, "T"),
+        vec![(*unfinished.as_bytes(), 2)],
         "all the sends of a taker"
     );
-    assert_eq!(
-        places_of(&ledger, "M", &unfinished),
-        None,
-        "the maker coin was not judged"
+    assert!(
+        pending(&ctx, "M").is_empty(),
+        "a taker sends nothing from the maker coin"
+    );
+    assert!(
+        ledger.lock().unwrap().places.is_empty(),
+        "a coin's own check enters them, not the swap layer"
     );
 
-    // The swap resumes: what it still needs replaces what it held, and its other start-up entries are dropped.
+    // The swap resumes: its entries are dropped, and what it still needs is reserved.
     retake_swap_places(&ctx, unfinished, &maker, &taker, SwapPlaces {
         maker_coin: 0,
         taker_coin: 1,
     });
+    assert!(pending(&ctx, "T").is_empty());
     assert_eq!(places_of(&ledger, "T", &unfinished), Some(1));
-    block_on(check_swap_room(&ctx, None, &[leg(&maker, 1)])).unwrap();
-    assert_eq!(places_of(&ledger, "M", &unfinished), None);
 
     release_swap_places(&ctx, &unfinished);
     assert_eq!(places_of(&ledger, "T", &unfinished), None);
-    assert_eq!(places_of(&ledger, "T", &new), Some(2));
 }
 
 #[test]
 fn a_maker_found_unfinished_keeps_its_payment_and_its_qrc20_places() {
     let ctx = ctx();
-    let ledger = mock_ledger(&[]);
-    let (qrc, rin) = (coin("QRC"), coin("RIN"));
+    let _ledger = mock_ledger(&[]);
     let unfinished = Uuid::new_v4();
     // A maker of RIN for QRC: its payment on RIN, a place on QTUM for the QRC20 side.
     note_unfinished_swap(&ctx, unfinished, "RIN", "QRC", true);
-    block_on(check_swap_room(&ctx, None, &[leg(&rin, 1), leg(&qrc, 1)])).unwrap();
-    assert_eq!(places_of(&ledger, "RIN", &unfinished), Some(1));
-    assert_eq!(places_of(&ledger, "QRC", &unfinished), Some(1));
+    assert_eq!(pending(&ctx, "RIN"), vec![(*unfinished.as_bytes(), 1)]);
+    assert_eq!(pending(&ctx, "QRC"), vec![(*unfinished.as_bytes(), 1)]);
     release_swap_places(&ctx, &unfinished);
-    assert!(ledger.lock().unwrap().places.is_empty());
+    assert!(pending(&ctx, "RIN").is_empty());
+    assert!(pending(&ctx, "QRC").is_empty());
 }
 
 #[test]
@@ -226,17 +221,15 @@ fn a_swap_whose_run_never_took_the_lock_drops_its_places() {
     drop_places_of_unrun_swap(&ctx, &new, true);
     assert_eq!(places_of(&ledger, "T", &new), None);
 
-    // A swap resumed from its record: its start-up entries are dropped, nothing is taken for it.
+    // A swap resumed from its record: its start-up entries are dropped.
     let resumed = Uuid::new_v4();
     note_unfinished_swap(&ctx, resumed, "M", "T", false);
     drop_places_of_unrun_swap(&ctx, &resumed, false);
-    block_on(check_swap_room(&ctx, None, &[leg(&taker, 1)])).unwrap();
-    assert_eq!(places_of(&ledger, "T", &resumed), None);
+    assert!(pending(&ctx, "T").is_empty());
 
     // A version-two swap whose state machine started takes its places itself.
     let v2 = Uuid::new_v4();
     note_unfinished_swap(&ctx, v2, "M", "T", true);
     forget_unfinished_swap(&ctx, &v2);
-    block_on(check_swap_room(&ctx, None, &[leg(&coin("M"), 1)])).unwrap();
-    assert_eq!(places_of(&ledger, "M", &v2), None);
+    assert!(pending(&ctx, "M").is_empty());
 }

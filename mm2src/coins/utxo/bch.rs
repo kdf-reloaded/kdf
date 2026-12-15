@@ -522,6 +522,11 @@ impl UtxoCommonOps for BchCoin {
         utxo_common::get_htlc_spend_fee(self, tx_size).await
     }
 
+    /// The SLP tokens of BCH send from BCH's own address and keep their places in BCH's ledger.
+    fn chain_ledger_scope(&self) -> crate::utxo::chain_room::LedgerScope {
+        crate::utxo::chain_room::LedgerScope::platform(&self.as_ref().conf.ticker, true)
+    }
+
     fn addresses_from_script(&self, script: &Script) -> Result<Vec<Address>, String> {
         utxo_common::addresses_from_script(self, script)
     }
@@ -1050,7 +1055,7 @@ impl MmCoin for BchCoin {
 
     /// The room of the wallet's chain of unconfirmed transactions (`crate::utxo::chain_room`).
     async fn unconfirmed_chain_room(&self, request: crate::ChainRoomRequest) -> Result<(), crate::ChainRoomRefusal> {
-        crate::utxo::chain_room::swap_chain_room(self, self.ticker(), &request).await
+        crate::utxo::chain_room::swap_chain_room(self, &self.chain_ledger_scope(), &request).await
     }
 
     fn reserve_chain_places(&self, uuid: crate::SwapKey, places: u32) {

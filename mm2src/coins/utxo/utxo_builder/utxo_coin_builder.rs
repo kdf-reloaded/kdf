@@ -249,6 +249,7 @@ pub trait UtxoFieldsWithIguanaPrivKeyBuilder: UtxoCoinBuilderCommonOps {
             .with_header_layout_fallback_families(header_layout_fallback_families(self.ctx()).mm_err(Into::into)?)
             .with_min_fee_retry_node_switch(min_fee_retry_node_switch(self.ctx()))
             .with_unrecognised_enum_policy(unrecognised_enum_policy(self.ctx()))
+            .with_chain_limit_conf(self.chain_limit_conf())
             .build()
             .mm_err(Into::into)?;
 
@@ -359,6 +360,7 @@ pub trait UtxoFieldsWithGlobalHDBuilder: UtxoCoinBuilderCommonOps + UtxoFieldsWi
             .with_header_layout_fallback_families(header_layout_fallback_families(self.ctx()).mm_err(Into::into)?)
             .with_min_fee_retry_node_switch(min_fee_retry_node_switch(self.ctx()))
             .with_unrecognised_enum_policy(unrecognised_enum_policy(self.ctx()))
+            .with_chain_limit_conf(self.chain_limit_conf())
             .build()
             .mm_err(Into::into)?;
 
@@ -464,6 +466,7 @@ pub trait UtxoFieldsWithHardwareWalletBuilder: UtxoCoinBuilderCommonOps {
             .with_header_layout_fallback_families(header_layout_fallback_families(self.ctx()).mm_err(Into::into)?)
             .with_min_fee_retry_node_switch(min_fee_retry_node_switch(self.ctx()))
             .with_unrecognised_enum_policy(unrecognised_enum_policy(self.ctx()))
+            .with_chain_limit_conf(self.chain_limit_conf())
             .build()
             .mm_err(Into::into)?;
 
@@ -887,6 +890,10 @@ pub trait UtxoCoinBuilderCommonOps {
     /// own.
     fn shared_electrum_platform(&self) -> Option<&str> { None }
 
+    /// The coin entry whose `unconfirmed_chain_limit` the coin takes when it is not the coin's own (see
+    /// `UtxoConfBuilder::with_chain_limit_conf`): `None` for a coin with a chain of its own.
+    fn chain_limit_conf(&self) -> Option<Json> { None }
+
     /// The swap-evidence policy of the coin being built (CRD ch.51 R100): over the Electrum server list, or
     /// [`SwapEvidencePolicy::OwnDaemon`] for the native mode. A `swap_evidence_node` outside the list is refused;
     /// in the native mode only the daemon's own address is accepted, and it is redundant.
@@ -940,15 +947,18 @@ pub trait UtxoCoinBuilderCommonOps {
         &self,
         my_script_pubkey: Bytes,
     ) -> UtxoCoinBuildResult<(Arc<AsyncMutex<RecentlySpentOutPoints>>, bool, Arc<ChainPlaces>)> {
+        let coins_ctx = CoinsContext::from_ctx(self.ctx()).map_to_mm(UtxoCoinBuildError::Internal)?;
         let Some(platform) = self.shared_electrum_platform() else {
             return Ok((
                 Arc::new(AsyncMutex::new(RecentlySpentOutPoints::new(my_script_pubkey))),
                 false,
-                Arc::new(ChainPlaces::default()),
+                Arc::new(ChainPlaces::with_pending(coins_ctx.pending_chain_places.clone())),
             ));
         };
-        let coins_ctx = CoinsContext::from_ctx(self.ctx()).map_to_mm(UtxoCoinBuildError::Internal)?;
-        let chain_places = coins_ctx.spent_records.chain_places(platform, my_script_pubkey.clone());
+        let chain_places =
+            coins_ctx
+                .spent_records
+                .chain_places(platform, my_script_pubkey.clone(), &coins_ctx.pending_chain_places);
         Ok((
             coins_ctx.spent_records.get_or_insert(platform, my_script_pubkey),
             true,
