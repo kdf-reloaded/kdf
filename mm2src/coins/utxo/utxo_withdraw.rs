@@ -1,4 +1,5 @@
 use crate::rpc_command::init_withdraw::{WithdrawAwaitingStatus, WithdrawInProgressStatus, WithdrawTaskHandle};
+use crate::utxo::rpc_clients::UnspentInfo;
 use crate::utxo::utxo_common::{big_decimal_from_sat, UtxoTxBuilder};
 use crate::utxo::{output_script, sat_from_big_decimal, ActualTxFee, Address, FeePolicy, GetUtxoListOps, PrivKeyPolicy,
                   UtxoAddressFormat, UtxoCoinFields, UtxoCommonOps, UtxoFeeDetails, UtxoTx, UTXO_LOCK};
@@ -235,6 +236,39 @@ where
             .build()
             .await
             .mm_err(|gen_tx_error| WithdrawError::from_generate_tx_error(gen_tx_error, ticker.clone(), decimals))?;
+
+        // The wallet's chain of unconfirmed transactions must have room for this one, beside the places running swaps
+        // have reserved (`crate::utxo::chain_room`). It is judged on the inputs the builder took, before signing.
+        let spends: Vec<UnspentInfo> = candidate_unspents
+            .iter()
+            .filter(|unspent| {
+                unsigned
+                    .inputs
+                    .iter()
+                    .any(|input| input.previous_output == unspent.outpoint)
+            })
+            .cloned()
+            .collect();
+        let sender_address = self.sender_address();
+        match held_guard.as_mut() {
+            Some(guard) => {
+                crate::utxo::chain_room::withdraw_chain_room(coin.as_ref(), &ticker, guard, &sender_address, &spends)
+                    .await
+                    .map_to_mm(WithdrawError::from)?
+            },
+            None => {
+                let mut guard = coin.as_ref().recently_spent_outpoints.lock().await;
+                crate::utxo::chain_room::withdraw_chain_room(
+                    coin.as_ref(),
+                    &ticker,
+                    &mut guard,
+                    &sender_address,
+                    &spends,
+                )
+                .await
+                .map_to_mm(WithdrawError::from)?
+            },
+        }
 
         // Sign the `unsigned` transaction.
         let signed = self.sign_tx(unsigned, &p2pk_outpoints).await?;

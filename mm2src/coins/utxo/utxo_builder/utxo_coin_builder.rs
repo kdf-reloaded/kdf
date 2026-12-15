@@ -2,6 +2,7 @@ use crate::hd_wallet::{HDAccountsMap, HDAccountsMutex};
 use crate::hd_wallet_storage::{HDWalletCoinStorage, HDWalletStorageError, HDWalletStorageKeyPolicy};
 use crate::rpc_command::get_my_address::PathToAddress;
 use crate::swap_evidence::{swap_evidence_policy_from, SwapEvidenceNodeNotInList, SwapEvidencePolicy};
+use crate::utxo::chain_room::ChainPlaces;
 use crate::utxo::header_layout_fallback::HeaderReadPolicy;
 use crate::utxo::rpc_clients::electrum_client_registry::ClientKey;
 use crate::utxo::rpc_clients::electrum_pool::{electrum_block_interval, electrum_listed_order_for_spends,
@@ -283,7 +284,8 @@ pub trait UtxoFieldsWithIguanaPrivKeyBuilder: UtxoCoinBuilderCommonOps {
         let check_utxo_maturity = self.check_utxo_maturity();
         let tx_cache = self.tx_cache();
         let block_headers_storage = self.block_headers_storage(HeaderReadPolicy::for_conf(&conf))?;
-        let (recently_spent_outpoints, spent_record_is_shared) = self.recently_spent_record(my_script_pubkey)?;
+        let (recently_spent_outpoints, spent_record_is_shared, chain_places) =
+            self.recently_spent_record(my_script_pubkey)?;
 
         let coin = UtxoCoinFields {
             conf,
@@ -299,6 +301,7 @@ pub trait UtxoFieldsWithIguanaPrivKeyBuilder: UtxoCoinBuilderCommonOps {
             block_headers_storage,
             recently_spent_outpoints,
             spent_record_is_shared,
+            chain_places,
             tx_fee,
             tx_hash_algo,
             check_utxo_maturity,
@@ -426,7 +429,8 @@ pub trait UtxoFieldsWithGlobalHDBuilder: UtxoCoinBuilderCommonOps + UtxoFieldsWi
         let check_utxo_maturity = self.check_utxo_maturity();
         let tx_cache = self.tx_cache();
         let block_headers_storage = self.block_headers_storage(HeaderReadPolicy::for_conf(&conf))?;
-        let (recently_spent_outpoints, spent_record_is_shared) = self.recently_spent_record(my_script_pubkey)?;
+        let (recently_spent_outpoints, spent_record_is_shared, chain_places) =
+            self.recently_spent_record(my_script_pubkey)?;
 
         let coin = UtxoCoinFields {
             conf,
@@ -442,6 +446,7 @@ pub trait UtxoFieldsWithGlobalHDBuilder: UtxoCoinBuilderCommonOps + UtxoFieldsWi
             block_headers_storage,
             recently_spent_outpoints,
             spent_record_is_shared,
+            chain_places,
             tx_fee,
             tx_hash_algo,
             check_utxo_maturity,
@@ -504,7 +509,8 @@ pub trait UtxoFieldsWithHardwareWalletBuilder: UtxoCoinBuilderCommonOps {
         let check_utxo_maturity = self.check_utxo_maturity();
         let tx_cache = self.tx_cache();
         let block_headers_storage = self.block_headers_storage(HeaderReadPolicy::for_conf(&conf))?;
-        let (recently_spent_outpoints, spent_record_is_shared) = self.recently_spent_record(my_script_pubkey)?;
+        let (recently_spent_outpoints, spent_record_is_shared, chain_places) =
+            self.recently_spent_record(my_script_pubkey)?;
 
         let coin = UtxoCoinFields {
             conf,
@@ -520,6 +526,7 @@ pub trait UtxoFieldsWithHardwareWalletBuilder: UtxoCoinBuilderCommonOps {
             tx_cache,
             recently_spent_outpoints,
             spent_record_is_shared,
+            chain_places,
             tx_fee,
             tx_hash_algo,
             check_utxo_maturity,
@@ -923,7 +930,8 @@ pub trait UtxoCoinBuilderCommonOps {
         }
     }
 
-    /// The recently-spent record of the instance being built, and whether it is the shared record of the QTUM family.
+    /// The recently-spent record of the instance being built, whether it is the shared record of the QTUM family, and
+    /// the ledger of the places reserved in the chain of unconfirmed transactions, shared the same way.
     ///
     /// An instance of the QTUM family takes the live record of its platform and `my_script_pubkey` from the registry
     /// of the node's context, or starts it (CRD ch.38 D38.6.4Q.4 status note, items 1 and 2); every other coin gets a
@@ -931,15 +939,21 @@ pub trait UtxoCoinBuilderCommonOps {
     fn recently_spent_record(
         &self,
         my_script_pubkey: Bytes,
-    ) -> UtxoCoinBuildResult<(Arc<AsyncMutex<RecentlySpentOutPoints>>, bool)> {
+    ) -> UtxoCoinBuildResult<(Arc<AsyncMutex<RecentlySpentOutPoints>>, bool, Arc<ChainPlaces>)> {
         let Some(platform) = self.shared_electrum_platform() else {
             return Ok((
                 Arc::new(AsyncMutex::new(RecentlySpentOutPoints::new(my_script_pubkey))),
                 false,
+                Arc::new(ChainPlaces::default()),
             ));
         };
         let coins_ctx = CoinsContext::from_ctx(self.ctx()).map_to_mm(UtxoCoinBuildError::Internal)?;
-        Ok((coins_ctx.spent_records.get_or_insert(platform, my_script_pubkey), true))
+        let chain_places = coins_ctx.spent_records.chain_places(platform, my_script_pubkey.clone());
+        Ok((
+            coins_ctx.spent_records.get_or_insert(platform, my_script_pubkey),
+            true,
+            chain_places,
+        ))
     }
 
     async fn electrum_client(

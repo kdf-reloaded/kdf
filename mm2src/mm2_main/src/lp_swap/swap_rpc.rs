@@ -607,6 +607,14 @@ pub async fn swap_kick_starts(ctx: MmArc) -> Result<HashSet<String>, String> {
         info!("Kick starting the swap {}", swap.uuid());
         coins.insert(maker_coin_ticker.clone());
         coins.insert(taker_coin_ticker.clone());
+        // The swap keeps its places in the chains of unconfirmed transactions before any new swap is judged.
+        super::chain_places::note_unfinished_swap(
+            &ctx,
+            *swap.uuid(),
+            &maker_coin_ticker,
+            &taker_coin_ticker,
+            matches!(swap, SavedSwap::Maker(_)),
+        );
 
         let ctx = ctx.clone();
 
@@ -650,6 +658,7 @@ pub async fn swap_kick_starts(ctx: MmArc) -> Result<HashSet<String>, String> {
             }
             coins.insert(repr.maker_coin.clone());
             coins.insert(repr.taker_coin.clone());
+            super::chain_places::note_unfinished_swap(&ctx, uuid, &repr.maker_coin, &repr.taker_coin, true);
             let ctx2 = ctx.clone();
             let maker_storage2 = maker_storage.clone();
             std::thread::spawn(move || {
@@ -686,6 +695,7 @@ pub async fn swap_kick_starts(ctx: MmArc) -> Result<HashSet<String>, String> {
             }
             coins.insert(repr.maker_coin.clone());
             coins.insert(repr.taker_coin.clone());
+            super::chain_places::note_unfinished_swap(&ctx, uuid, &repr.maker_coin, &repr.taker_coin, false);
             let ctx2 = ctx.clone();
             let taker_storage2 = taker_storage.clone();
             std::thread::spawn(move || {

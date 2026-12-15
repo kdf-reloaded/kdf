@@ -28,6 +28,36 @@ impl MmCoin for SlpToken {
             .await
     }
 
+    /// The room of the wallet's chain of unconfirmed transactions (`crate::utxo::chain_room`): the chain and the
+    /// limit are the BCH platform's. The token amount is not paid from the platform's outputs, so only the outputs a
+    /// send of the token spends at least are measured.
+    async fn unconfirmed_chain_room(&self, request: crate::ChainRoomRequest) -> Result<(), crate::ChainRoomRefusal> {
+        let request = crate::ChainRoomRequest {
+            amount: 0.into(),
+            locked: 0.into(),
+            ..request
+        };
+        crate::utxo::chain_room::swap_chain_room(&self.platform_coin, self.ticker(), &request).await
+    }
+
+    fn reserve_chain_places(&self, uuid: crate::SwapKey, places: u32) {
+        crate::utxo::chain_room::reserve_chain_places(self.platform_coin.as_ref(), self.ticker(), uuid, places)
+    }
+
+    fn release_chain_place(&self, uuid: &crate::SwapKey) {
+        self.platform_coin
+            .as_ref()
+            .chain_places
+            .release_one(uuid, self.ticker())
+    }
+
+    fn release_chain_places(&self, uuid: &crate::SwapKey) {
+        self.platform_coin
+            .as_ref()
+            .chain_places
+            .release_all(uuid, self.ticker())
+    }
+
     fn get_raw_transaction(&self, req: RawTransactionRequest) -> RawTransactionFut {
         Box::new(
             utxo_common::get_raw_transaction(self.platform_coin.as_ref(), req)
@@ -96,6 +126,13 @@ impl MmCoin for SlpToken {
                 .generate_slp_tx_preimage(vec![slp_output])
                 .await
                 .mm_err(Into::into)?;
+            // Kept for the check of the chain of unconfirmed transactions below.
+            let candidate_inputs: Vec<UnspentInfo> = slp_preimage
+                .slp_inputs
+                .iter()
+                .map(|slp| slp.bch_unspent.clone())
+                .chain(slp_preimage.available_bch_inputs.iter().cloned())
+                .collect();
             let mut tx_builder = UtxoTxBuilder::new(&coin.platform_coin)
                 .add_required_inputs(slp_preimage.slp_inputs.into_iter().map(|slp| slp.bch_unspent))
                 .add_available_inputs(slp_preimage.available_bch_inputs)
@@ -123,6 +160,25 @@ impl MmCoin for SlpToken {
             let (unsigned, tx_data) = tx_builder.build().await.mm_err(|gen_tx_error| {
                 WithdrawError::from_generate_tx_error(gen_tx_error, coin.platform_ticker().into(), platform_decimals)
             })?;
+
+            // The platform's chain of unconfirmed transactions must have room for this one, beside the places running
+            // swaps have reserved (`crate::utxo::chain_room`); judged on the inputs the builder took, before signing.
+            let spends: Vec<UnspentInfo> = candidate_inputs
+                .into_iter()
+                .filter(|unspent| {
+                    unsigned
+                        .inputs
+                        .iter()
+                        .any(|input| input.previous_output == unspent.outpoint)
+                })
+                .collect();
+            {
+                let platform = coin.platform_coin.as_ref();
+                let mut guard = platform.recently_spent_outpoints.lock().await;
+                crate::utxo::chain_room::withdraw_chain_room(platform, coin.ticker(), &mut guard, my_address, &spends)
+                    .await
+                    .map_to_mm(WithdrawError::from)?;
+            }
 
             let prev_script = ScriptBuilder::build_p2pkh(&my_address.hash);
             let signed = sign_tx(

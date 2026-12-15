@@ -226,18 +226,19 @@ impl Qrc20Coin {
 
     /// Generate Qtum UTXO transaction with contract calls.
     ///
-    /// Returns the guard of the shared recently-spent record that the listing took. The caller holds it for as long
-    /// as the transaction is not yet entered: through the broadcast and the entry for a send, through the pending
-    /// entry for a withdraw.
+    /// Returns the listed unspents the transaction was built from, and the guard of the shared recently-spent record
+    /// that the listing took. The caller holds it for as long as the transaction is not yet entered: through the
+    /// broadcast and the entry for a send, through the pending entry for a withdraw.
     pub(crate) async fn generate_qrc20_transaction(
         &self,
         contract_outputs: Vec<ContractCallOutput>,
-    ) -> Result<(GenerateQrc20TxResult, RecentlySpentOutPointsGuard<'_>), MmError<Qrc20GenTxError>> {
+    ) -> Result<(GenerateQrc20TxResult, Vec<UnspentInfo>, RecentlySpentOutPointsGuard<'_>), MmError<Qrc20GenTxError>>
+    {
         let (unspents, recently_spent) = self.qrc20_unspents().await?;
         let (generated, _) = self
-            .build_qrc20_transaction(unspents, contract_outputs, SendRate::First { kept_rate: None })
+            .build_qrc20_transaction(unspents.clone(), contract_outputs, SendRate::First { kept_rate: None })
             .await?;
-        Ok((generated, recently_spent))
+        Ok((generated, unspents, recently_spent))
     }
 
     /// The unspents of the coin's address in spending order (confirmed first, then not known, then unconfirmed;

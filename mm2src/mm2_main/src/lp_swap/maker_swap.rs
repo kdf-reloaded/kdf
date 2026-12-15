@@ -2199,6 +2199,34 @@ impl MakerSwap {
         Ok((swap, command))
     }
 
+    /// The places a swap resumed at `command` still needs in the chains of unconfirmed transactions: the payment
+    /// it has not sent yet, and the QTUM places of its QRC20 coins until it finishes.
+    fn remaining_chain_places(&self, command: &MakerSwapCommand) -> super::chain_places::SwapPlaces {
+        use MakerSwapCommand::*;
+        if matches!(command, Finish) {
+            return super::chain_places::SwapPlaces::default();
+        }
+        let before_payment = matches!(command, Start | Negotiate | WaitForTakerFee | SendPayment);
+        let payment = before_payment && self.r().maker_payment.is_none();
+        super::chain_places::SwapPlaces {
+            maker_coin: u32::from(payment) + u32::from(super::chain_places::is_qrc20(&self.maker_coin)),
+            taker_coin: u32::from(super::chain_places::is_qrc20(&self.taker_coin)),
+        }
+    }
+
+    /// Takes back, without a check, the places the swap resumed at `command` still needs.
+    fn retake_chain_places(&self, command: &MakerSwapCommand) {
+        let places = self.remaining_chain_places(command);
+        super::chain_places::retake_swap_places(&self.ctx, self.uuid, &self.maker_coin, &self.taker_coin, places);
+    }
+
+    /// Releases the place of the payment from the maker coin once the swap recorded it as sent.
+    fn release_chain_place_of(&self, event: &MakerSwapEvent) {
+        if matches!(event, MakerSwapEvent::MakerPaymentSent(_)) {
+            self.maker_coin.release_chain_place(self.uuid.as_bytes());
+        }
+    }
+
     /// Records, for a swap the kick-start is about to resume at `command`, whether that is the payment step
     /// (CRD ch.39 §39.11.5A).
     fn note_kick_start_command(&self, command: &MakerSwapCommand) {
@@ -3387,6 +3415,7 @@ impl RunMakerSwapInput {
 /// Every produced event is saved to local DB. Swap status is broadcasted to P2P network after completion.
 pub async fn run_maker_swap(swap: RunMakerSwapInput, ctx: MmArc) {
     let uuid = swap.uuid().to_owned();
+    let is_new = matches!(swap, RunMakerSwapInput::StartNew(_));
     let mut attempts = 0;
     let swap_lock = loop {
         match SwapLock::lock(&ctx, uuid, 40.).await {
@@ -3397,6 +3426,7 @@ pub async fn run_maker_swap(swap: RunMakerSwapInput, ctx: MmArc) {
                         "Swap {} file lock is acquired by another process/thread, aborting",
                         uuid
                     );
+                    super::chain_places::drop_places_of_unrun_swap(&ctx, &uuid, is_new);
                     return;
                 } else {
                     attempts += 1;
@@ -3405,10 +3435,13 @@ pub async fn run_maker_swap(swap: RunMakerSwapInput, ctx: MmArc) {
             },
             Err(e) => {
                 error!("Swap {} file lock error: {}", uuid, e);
+                super::chain_places::drop_places_of_unrun_swap(&ctx, &uuid, is_new);
                 return;
             },
         };
     };
+    // Every place the swap holds in the chains of unconfirmed transactions is released when this run ends.
+    let places_guard = super::chain_places::SwapPlacesGuard::new(&ctx, uuid);
 
     let (swap, mut command) = match swap {
         RunMakerSwapInput::StartNew(swap) => {
@@ -3433,6 +3466,7 @@ pub async fn run_maker_swap(swap: RunMakerSwapInput, ctx: MmArc) {
                     }
                     log!("Swap " (uuid) " kick started.");
                     swap.note_kick_start_command(&c);
+                    swap.retake_chain_places(&c);
                     (swap, c)
                 },
                 None => {
@@ -3517,6 +3551,7 @@ pub async fn run_maker_swap(swap: RunMakerSwapInput, ctx: MmArc) {
                             }
                         })
                         .ok();
+                    running_swap.release_chain_place_of(&event);
                     running_swap.apply_event(event);
                 }
                 match res.0 {
@@ -3550,6 +3585,7 @@ pub async fn run_maker_swap(swap: RunMakerSwapInput, ctx: MmArc) {
     // lock the swap goes to the ordinary kick-start, which takes the lock by ch.51 R5 and resumes it from its saved
     // record if the lock is free (R6, R7).
     drop(_registry_guard);
+    drop(places_guard);
     let (maker_coin, taker_coin) = (swap_for_log.maker_coin.clone(), swap_for_log.taker_coin.clone());
     hand_over_if_lost(outcome, lock_uuid, |uuid| {
         super::swap_rpc::hand_over_maker_swap_to_kick_start(swap_for_log.ctx.clone(), uuid, maker_coin, taker_coin)
@@ -9725,6 +9761,49 @@ mod maker_swap_tests {
             assert_eq!(entries[0].action, Some(RecoveredSwapAction::SpentOtherPayment));
             assert_eq!(entries[0].stage, Some(RecoveryStage::SpendOtherPayment));
             std::fs::remove_dir_all(dbdir).ok();
+        }
+    }
+
+    /// The places of the maker's sends in the chain of unconfirmed transactions (maintainer decisions of 2026-12-14
+    /// and 2026-12-15).
+    mod chain_places {
+        use super::*;
+        use crate::mm2::lp_swap::chain_places::SwapPlaces;
+
+        /// A swap resumed from its record takes back the place of its payment until it sends it.
+        #[test]
+        fn a_resumed_swap_needs_the_place_of_its_payment_until_it_is_sent() {
+            let swap = maker_swap_for_payment_stage();
+            let places = |command| swap.remaining_chain_places(&command);
+            let maker = |n| SwapPlaces {
+                maker_coin: n,
+                taker_coin: 0,
+            };
+            assert_eq!(places(MakerSwapCommand::Start), maker(1));
+            assert_eq!(places(MakerSwapCommand::SendPayment), maker(1));
+            assert_eq!(places(MakerSwapCommand::WaitForTakerPayment), maker(0));
+            assert_eq!(places(MakerSwapCommand::RefundMakerPayment), maker(0));
+            assert_eq!(places(MakerSwapCommand::Finish), maker(0));
+        }
+
+        /// The place of the payment is released when the swap records the payment as sent, and only then.
+        #[test]
+        fn the_recorded_payment_releases_one_place() {
+            let swap = maker_swap_for_payment_stage();
+            let released = std::sync::Arc::new(AtomicUsize::new(0));
+            let counter = released.clone();
+            TestCoin::release_chain_place.mock_safe(move |_, _| {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                MockResult::Return(())
+            });
+            let ident = TransactionIdentifier {
+                tx_hex: vec![1, 2, 3].into(),
+                tx_hash: vec![4, 5, 6].into(),
+            };
+            swap.release_chain_place_of(&MakerSwapEvent::TakerPaymentReceived(ident.clone()));
+            assert_eq!(released.load(std::sync::atomic::Ordering::SeqCst), 0);
+            swap.release_chain_place_of(&MakerSwapEvent::MakerPaymentSent(ident));
+            assert_eq!(released.load(std::sync::atomic::Ordering::SeqCst), 1);
         }
     }
 }

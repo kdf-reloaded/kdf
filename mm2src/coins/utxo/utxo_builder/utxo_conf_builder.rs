@@ -227,6 +227,16 @@ pub enum UtxoConfError {
         /// The key or keys that asked for header verification, quoted and joined with " and ".
         keys: String,
     },
+    /// The coin's `unconfirmed_chain_limit` is not a non-negative integer that fits 32 bits.
+    #[display(
+        fmt = "Invalid '{}' {}: expected a non-negative integer (0 for no limit), or omit the key for the default {}",
+        "crate::utxo::chain_room::UNCONFIRMED_CHAIN_LIMIT_KEY",
+        found,
+        "crate::utxo::chain_room::DEFAULT_UNCONFIRMED_CHAIN_LIMIT"
+    )]
+    InvalidUnconfirmedChainLimit {
+        found: String,
+    },
 }
 
 /// The `MM2.json` key of the node switch that names the coin families whose header reads may fall back
@@ -443,6 +453,8 @@ impl<'a> UtxoConfBuilder<'a> {
             self.refuse_kerrigan_spv(enable_spv_proof)?;
         }
         let protocol_header_reader = self.protocol_header_reader();
+        let unconfirmed_chain_limit = crate::utxo::chain_room::unconfirmed_chain_limit_from_conf(self.conf)
+            .map_to_mm(|found| UtxoConfError::InvalidUnconfirmedChainLimit { found })?;
 
         let conf = UtxoCoinConf {
             ticker: self.ticker.to_owned(),
@@ -485,6 +497,7 @@ impl<'a> UtxoConfBuilder<'a> {
             header_layout_fallback_logged: Arc::new(AtomicBool::new(false)),
             header_time_only_logged: Arc::new(AtomicBool::new(false)),
             min_fee_retry: MinFeeRetry::new(min_fee_retry_enabled(self.conf, self.min_fee_retry_node_switch)),
+            unconfirmed_chain_limit,
         };
         Ok((conf, warnings))
     }
@@ -840,6 +853,46 @@ mod tests {
         for bad in [json!(601), json!(-1), json!("5"), json!(1.5), json!(null)] {
             let err = build("RIN", json!({"coin": "RIN", "fee_estimate_cache_secs": bad.clone()})).unwrap_err();
             assert!(err.to_string().contains("fee_estimate_cache_secs"), "{bad}: {err}");
+        }
+    }
+
+    /// The limit of unconfirmed transactions in one chain is 25 for every UTXO coin entry that does not set
+    /// `unconfirmed_chain_limit` (a standard coin, an overwintered one, a BCH-style one, QTUM), the value of the key
+    /// when it sets one, and `0` turns the check off. Any other value fails the build naming the key.
+    #[test]
+    fn unconfirmed_chain_limit_is_25_unless_the_coin_sets_it() {
+        use crate::utxo::chain_room::DEFAULT_UNCONFIRMED_CHAIN_LIMIT;
+        assert_eq!(DEFAULT_UNCONFIRMED_CHAIN_LIMIT, 25);
+        let entries = [
+            ("RIN", json!({"coin": "RIN", "protocol": {"type": "UTXO"}})),
+            (
+                "ZEC",
+                json!({"coin": "ZEC", "overwintered": 1, "txversion": 4, "protocol": {"type": "UTXO"}}),
+            ),
+            (
+                "BCH",
+                json!({"coin": "BCH", "fork_id": "0x40", "protocol": {"type": "BCH", "protocol_data": {"slp_prefix": "slptest"}}}),
+            ),
+            ("QTUM", json!({"coin": "QTUM", "protocol": {"type": "QTUM"}})),
+            ("NULL", json!({"coin": "NULL", "unconfirmed_chain_limit": null})),
+        ];
+        for (ticker, conf) in entries {
+            assert_eq!(build(ticker, conf).unwrap().unconfirmed_chain_limit, 25, "{ticker}");
+        }
+        for limit in [0u32, 1, 50, 101] {
+            let conf = json!({"coin": "RIN", "unconfirmed_chain_limit": limit});
+            assert_eq!(build("RIN", conf).unwrap().unconfirmed_chain_limit, limit);
+        }
+        for bad in [
+            json!(-1),
+            json!("25"),
+            json!(2.5),
+            json!(4_294_967_296u64),
+            json!(true),
+            json!([25]),
+        ] {
+            let err = build("RIN", json!({"coin": "RIN", "unconfirmed_chain_limit": bad.clone()})).unwrap_err();
+            assert!(err.to_string().contains("unconfirmed_chain_limit"), "{bad}: {err}");
         }
     }
 

@@ -2578,6 +2578,50 @@ whose silent host the node names in a host line (item 5 of the status note of
 no host itself. Its `error_type`, the reason text of a paused order and the log
 lines are unchanged.
 
+*Status note (2026-12-15, clean side; Reloaded-original; maintainer decisions
+of 2026-12-14 and 2026-12-15). Room in the chain of unconfirmed transactions.*
+It changes no sentence above and adds no condition to R100. Nodes derived from
+Bitcoin Core refuse a transaction with too many unconfirmed ancestors in their
+mempool. A UTXO coin therefore starts no swap, and sends no withdraw, when the
+wallet's chain of unconfirmed transactions has no room for it.
+
+1. *Rule.* A coin has room when A + U + N is at most L - 2. L is the coin's
+   limit: 25, or the value of `unconfirmed_chain_limit` in the coin's entry of
+   the coins file, where `0` means no limit and no check. A is the number of
+   unconfirmed transactions behind the outputs the send would spend: none when
+   confirmed outputs cover the amount together with what running swaps still
+   have to pay from the coin. U is the number of places reserved by running
+   swaps of the coin. N is what this swap sends from the coin: a taker 2 (its
+   fee and its payment; 1 without a fee), a maker 1, and a swap with a QRC20
+   token 1 more on QTUM for each side. A withdraw counts N = 1 and reserves
+   nothing, so it never takes a place a running swap holds. ZHTLC and coins
+   that are not UTXO coins are not checked.
+2. *Measurement.* With the operator's own daemon, A comes from the daemon's
+   ancestor count of each unconfirmed output. With Electrum, it comes from the
+   address's mempool list and the transactions in it; a parent that is not a
+   transaction of the address is not known. The node's own sends that the
+   server does not list yet are counted too. When A cannot be measured, only
+   the node's own sends count and the swap may start. Answers are kept until a
+   new block or an own send. Among unconfirmed outputs, the listing offers
+   those with the fewest known ancestors first.
+3. *Places.* A swap reserves N places in the same step as the check, so two
+   swaps judged at the same moment cannot both take the last place. The maker
+   reserves when it answers a request, and gives the places back when the
+   match is dropped or the swap does not start. The taker reserves right before
+   its fee. A place is given back when its send is accepted, and all places
+   when the swap ends. After a restart, unfinished swaps take their places
+   back before a new swap is judged and are never refused. A swap of version
+   two reserves its places at its start without a check and gives them back at
+   its end.
+4. *Where.* The check runs where the readiness check of the status note of
+   2026-11-26 runs. A maker declines a request without room without an
+   answer. A taker's `buy` or `sell` is refused with the text "<ticker>: too
+   many of this wallet's transactions are waiting for a block (<n> of
+   <limit>); wait for the next block and try again", where n is A + U + N and
+   limit is L - 2. A taker swap without room ends before its fee is sent. A
+   withdraw without room is refused with the same text. The maker's orders are
+   not paused by this check.
+
 > **Status note (2026-11-27, Reloaded-original, clean side; maintainer
 > decision of 2026-11-27).** The confirmation wait of an EVM coin under
 > the agreed-reads policy is agreed by two nodes for every caller. The
@@ -7406,3 +7450,8 @@ reference rows alike.
   note (the look for a second broadcast) and item 7 of T69 belong to it;
   they record the maintainer's decision of 2026-12-14 and rest on the
   status note of 2026-12-14 after chapter 35 R35.1.12 about the look.
+- *Clean-side addition of 2026-12-15:* the status note before §51.7 on the
+  room in the chain of unconfirmed transactions. Reloaded-original; it
+  records the maintainer's decisions of 2026-12-14 and 2026-12-15, rests on
+  this repository's code and on the public mempool rules of Bitcoin Core,
+  takes no forbidden-class input and changes no sentence of the chapter.
