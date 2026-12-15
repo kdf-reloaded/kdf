@@ -463,11 +463,11 @@ fn recent_swap_or_log(uuid: &Uuid, loaded: SavedSwapResult<Option<SavedSwap>>) -
     match loaded {
         Ok(Some(swap)) => Some(swap),
         Ok(None) => {
-            error!("No such swap with the uuid '{}'", uuid);
+            error!("No such swap with the uuid '{}'", id_for_log(uuid));
             None
         },
         Err(e) => {
-            error!("Error loading a swap with the uuid '{}': {}", uuid, e);
+            error!("Error loading a swap with the uuid '{}': {}", id_for_log(uuid), e);
             None
         },
     }
@@ -636,11 +636,11 @@ pub async fn swap_kick_starts(ctx: MmArc) -> Result<HashSet<String>, String> {
         let maker_storage = MakerSwapStorage::new(ctx.clone());
         let unfinished_maker = try_s!(maker_storage.get_unfinished().await);
         for uuid in unfinished_maker {
-            info!("Trying to kickstart maker V2 swap {}", uuid);
+            info!("Trying to kickstart maker V2 swap {}", id_for_log(&uuid));
             let repr = match maker_storage.get_repr(uuid).await {
                 Ok(r) => r,
                 Err(e) => {
-                    error!("Error {} getting DB repr of maker swap {}", e, uuid);
+                    error!("Error {} getting DB repr of maker swap {}", e, id_for_log(&uuid));
                     continue;
                 },
             };
@@ -672,11 +672,11 @@ pub async fn swap_kick_starts(ctx: MmArc) -> Result<HashSet<String>, String> {
         let taker_storage = TakerSwapStorage::new(ctx.clone());
         let unfinished_taker = try_s!(taker_storage.get_unfinished().await);
         for uuid in unfinished_taker {
-            info!("Trying to kickstart taker V2 swap {}", uuid);
+            info!("Trying to kickstart taker V2 swap {}", id_for_log(&uuid));
             let repr = match taker_storage.get_repr(uuid).await {
                 Ok(r) => r,
                 Err(e) => {
-                    error!("Error {} getting DB repr of taker swap {}", e, uuid);
+                    error!("Error {} getting DB repr of taker swap {}", e, id_for_log(&uuid));
                     continue;
                 },
             };
@@ -784,7 +784,7 @@ async fn kickstart_thread_handler(ctx: MmArc, swap: SavedSwap, maker_coin_ticker
             Ok(None) => {
                 info!(
                     "Can't kickstart the swap {} until the coin {} is activated",
-                    swap.uuid(),
+                    id_for_log(swap.uuid()),
                     taker_coin_ticker
                 );
                 Timer::sleep(5.).await;
@@ -802,7 +802,7 @@ async fn kickstart_thread_handler(ctx: MmArc, swap: SavedSwap, maker_coin_ticker
             Ok(None) => {
                 info!(
                     "Can't kickstart the swap {} until the coin {} is activated",
-                    swap.uuid(),
+                    id_for_log(swap.uuid()),
                     maker_coin_ticker
                 );
                 Timer::sleep(5.).await;

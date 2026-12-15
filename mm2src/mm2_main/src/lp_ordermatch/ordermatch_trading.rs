@@ -1,6 +1,7 @@
 use super::*;
 use crate::mm2::rpc::legacy_adapter::{legacy_bare, legacy_bare_body, legacy_error, legacy_error_body, legacy_result};
 use coins::request_fee_scope::with_request_fee_scope;
+use common::log::id_for_log;
 
 #[cfg(feature = "ibc-routing-for-swaps")]
 fn tendermint_chain_id_from_conf(conf: &Json, platform_conf: Option<&Json>) -> Option<String> {
@@ -2054,7 +2055,7 @@ pub(crate) async fn process_maker_connected(ctx: MmArc, from_pubkey: H256Json, c
         None => {
             log::warn!(
                 "Our node doesn't have the match with uuid {}",
-                connected.maker_order_uuid
+                id_for_log(&connected.maker_order_uuid)
             );
             return;
         },
@@ -2240,7 +2241,7 @@ pub(crate) async fn process_taker_connect(ctx: MmArc, sender_pubkey: H256Json, c
         None => {
             log::warn!(
                 "Our node doesn't have the match with uuid {}",
-                connect_msg.taker_order_uuid
+                id_for_log(&connect_msg.taker_order_uuid)
             );
             return;
         },
@@ -4292,7 +4293,7 @@ pub async fn orders_kick_start(ctx: &MmArc) -> Result<HashSet<String>, String> {
                 if let Err(e) = storage.delete_active_maker_order(order.uuid).await {
                     log::warn!(
                         "Deleting the stale active record of maker order {} failed: {}",
-                        order.uuid,
+                        id_for_log(&order.uuid),
                         e
                     );
                 }

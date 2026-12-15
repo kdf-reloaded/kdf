@@ -7,7 +7,7 @@
 
 use coins::swap_evidence::is_undetermined;
 use common::executor::Timer;
-use common::log::{debug, warn};
+use common::log::{debug, id_for_log, warn};
 use common::now_ms;
 use std::fmt::Display;
 use std::future::Future;
@@ -197,7 +197,13 @@ impl WaitLog {
         } else {
             debug!("Swap {}: {}", swap_uuid, text);
         }
-        debug!("Swap {}: {} on {}: {}", swap_uuid, read.waiting_on(), ticker, reason);
+        debug!(
+            "Swap {}: {} on {}: {}",
+            id_for_log(swap_uuid),
+            read.waiting_on(),
+            ticker,
+            reason
+        );
         first
     }
 }

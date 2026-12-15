@@ -24,7 +24,7 @@ use coins::swap_evidence::{is_failed_send_nonce_unused, is_undetermined, undeter
 use coins::{FailedBroadcastKind, PaymentRebroadcast, TransactionEnum};
 use common::executor::Timer;
 use common::log::log_crate::Level;
-use common::log::{debug, info, warn};
+use common::log::{debug, id_for_log, info, warn};
 use common::now_ms;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -184,7 +184,7 @@ pub(crate) fn failed_send_start_line(
     format!(
         "Swap {} ({} {}, {}): the {} send ended with an error after the transaction was signed; kind of \
          the send failure: {}; no new {} is signed, {}, and the chain is asked whether the {} exists",
-        swap_uuid,
+        id_for_log(swap_uuid),
         step.role,
         step.step,
         ticker,
@@ -208,7 +208,13 @@ pub(crate) fn rebroadcast_started_line(
         "Swap {} ({} {}, {}): no node holds the transaction of the failed send; it was broadcast again to every \
          node of the coin, and it is broadcast again at each check while no node holds it (every {} s, later every \
          {} s), for at most {} s more",
-        swap_uuid, step.role, step.step, ticker, pacing.fast_interval_secs, pacing.slow_interval_secs, secs_left
+        id_for_log(swap_uuid),
+        step.role,
+        step.step,
+        ticker,
+        pacing.fast_interval_secs,
+        pacing.slow_interval_secs,
+        secs_left
     )
 }
 
@@ -217,7 +223,10 @@ pub(crate) fn rebroadcast_bound_passed_line(swap_uuid: &Uuid, step: FailedSendSt
     format!(
         "Swap {} ({} {}, {}): no node holds the transaction of the failed send, and the bound for broadcasting \
          it again has passed; it is not broadcast any more",
-        swap_uuid, step.role, step.step, ticker
+        id_for_log(swap_uuid),
+        step.role,
+        step.step,
+        ticker
     )
 }
 
@@ -226,7 +235,11 @@ pub(crate) fn rebroadcast_held_line(swap_uuid: &Uuid, step: FailedSendStep, tick
     format!(
         "Swap {} ({} {}, {}): a node took the transaction of the failed send at a re-broadcast; the {} \
          counts as sent",
-        swap_uuid, step.role, step.step, ticker, step.step
+        id_for_log(swap_uuid),
+        step.role,
+        step.step,
+        ticker,
+        step.step
     )
 }
 
@@ -242,7 +255,11 @@ fn failed_send_slow_phase_line(
     format!(
         "Swap {} ({} payment, {}): whether the payment of the failed send exists stayed undetermined; no new \
          payment is signed, and the chain is asked every {} s; kind of the last error: {}",
-        swap_uuid, role, ticker, pacing.slow_interval_secs, kind
+        id_for_log(swap_uuid),
+        role,
+        ticker,
+        pacing.slow_interval_secs,
+        kind
     )
 }
 
@@ -282,7 +299,12 @@ fn fast_wait_line(
     Some(format!(
         "Swap {} ({} payment, {}): the already-sent check is undetermined; nothing is sent while the swap waits and \
          asks again every {} s, at most {} attempts in all within {} s",
-        swap_uuid, role, ticker, pacing.fast_interval_secs, pacing.fast_attempts, pacing.fast_window_secs
+        id_for_log(swap_uuid),
+        role,
+        ticker,
+        pacing.fast_interval_secs,
+        pacing.fast_attempts,
+        pacing.fast_window_secs
     ))
 }
 
@@ -468,7 +490,12 @@ where
             Err(e) => {
                 debug!(
                     "Swap {} ({} {}, {}): the already-sent check is undetermined (attempt {}): {}",
-                    swap_uuid, role, step_name, ticker, attempt, e
+                    id_for_log(swap_uuid),
+                    role,
+                    step_name,
+                    ticker,
+                    attempt,
+                    e
                 );
                 if let Some(line) = fast_wait_line(swap_uuid, role, ticker, question, &pacing, attempt) {
                     info!("{}", line);
@@ -500,7 +527,7 @@ where
         warn!(
             "Swap {} ({} payment, {}): the already-sent check stayed undetermined; the payment is treated as \
              possibly sent, nothing is sent, and the check is repeated every {} s until the refund deadline: {}",
-            swap_uuid,
+            id_for_log(swap_uuid),
             role,
             ticker,
             pacing.slow_interval_secs,
@@ -533,7 +560,11 @@ where
             Err(e) => {
                 debug!(
                     "Swap {} ({} {}, {}): the already-sent check is still undetermined: {}",
-                    swap_uuid, role, step_name, ticker, e
+                    id_for_log(swap_uuid),
+                    role,
+                    step_name,
+                    ticker,
+                    e
                 );
                 unheld_asks = unheld_asks_in_a_row(wait, unheld_asks, asked_at, &e);
                 if no_node_took_it(wait, unheld_asks) {

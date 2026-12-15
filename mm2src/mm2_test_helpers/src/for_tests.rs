@@ -1191,7 +1191,12 @@ pub async fn check_my_swap_status_amounts(
         }))
         .await
         .unwrap();
-    assert!(response.0.is_success(), "!status of {}: {}", uuid, response.1);
+    assert!(
+        response.0.is_success(),
+        "!status of {}: {}",
+        log::id_for_log(&uuid),
+        response.1
+    );
     let status_response: Json = json::from_str(&response.1).unwrap();
 
     let events_array = status_response["result"]["events"].as_array().unwrap();
