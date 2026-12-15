@@ -1629,7 +1629,6 @@ pub(crate) async fn sign_and_send_transaction_paced_impl(
         };
     }
     let addr = coin.my_address;
-    let web3s = &coin.web3_instances;
     let coins_ctx = try_tx_s!(CoinsContext::from_ctx(&ctx));
     let chain = coin.nonce_chain();
     // CRD ch.35, status note of 2026-12-14 after T35.41, item 3: the lock of the chain and the sending address.
@@ -1649,14 +1648,15 @@ pub(crate) async fn sign_and_send_transaction_paced_impl(
     // CRD ch.35, status note of 2026-12-14 after T35.41, items 1, 2 and 5, and R35.1.12A items 1 to 4: the nonce is
     // the one the nodes agree on, step 1 is asked again while no answer counts against the nonce of the last
     // accepted broadcast of the chain and address, at the bound of that wait the nodes are asked for the recorded
-    // transaction, and an accepted broadcast is recorded. Whose answer counts alone follows the policy of the coin
-    // for swap evidence, as the coin holds it since its activation.
+    // transaction, and an accepted broadcast is recorded. Which nodes are read, and how their answers are counted,
+    // follows the policy of the coin for swap evidence, as the coin holds it since its activation: under a trusted
+    // node the read asks the trusted entries alone, and the transaction goes to them alone.
     let records = &coins_ctx.evm_accepted_nonces;
     let stale_guard = coin.guards_stale_nonce();
-    let (ticker, trusted) = (coin.ticker(), coin.nonce_trusted_node());
-    let step_one = || pending_nonce_answers(addr, web3s, NONCE_ROUND_INTERVAL_S);
+    let readers = coin.nonce_readers();
+    let step_one = || pending_nonce_answers(addr, &readers.nodes, NONCE_ROUND_INTERVAL_S);
     let read = super::eth_stale_nonce::agreed_pending_nonce;
-    let pending = try_tx_s!(read(records, stale_guard, ticker, &chain, addr, web3s, &trusted, step_one).await);
+    let pending = try_tx_s!(read(records, stale_guard, coin.ticker(), &chain, addr, &readers, step_one).await);
     let nonce = pending.nonce;
     // CRD R35.6.6 / R35.6A.17: the stored policy decides both the pricing and the serialized form.
     let policy = coin.swap_gas_fee_policy();

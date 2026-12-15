@@ -1110,16 +1110,24 @@ never wait under item 2.
 >      plus one, which a send right after an accepted one needs, or when
 >      nodes of two or more hosts report that same value. One host alone
 >      thus moves the nonce to the next one and not past it, whatever the
->      other hosts report. Whose answer counts alone follows the policy
->      of the coin for swap evidence (chapter 51 R100), as it was fixed
->      at activation, and never the hosts that answer. With a trusted
->      node (`swap_evidence_node`, or a list of one host under
->      `swap_evidence_allow_single_host`) every answer of that node above
->      the recorded nonce counts. With every other policy two hosts are
->      needed as said; with a list of two hosts both must report the
->      value. Among the answers that count the trusted node has no
->      further weight: a value that nodes of two hosts report is taken
->      before a higher answer that the trusted node alone reports. When
+>      other hosts report. Which nodes are read follows the policy of the
+>      coin for swap evidence (chapter 51 R100), as it was fixed at
+>      activation, and never the hosts that answer. With a trusted node
+>      (`swap_evidence_node`, or a list of one host under
+>      `swap_evidence_allow_single_host`) the read is made over the
+>      trusted entries only: the entries of the list with the host and
+>      port of the trusted node, whatever their scheme. The other nodes
+>      of the coin are no part of the read, with and without a record:
+>      not of step 1, not of the question of item 5 and not of the set
+>      of step 2, also when the trusted node is silent or behind. Each
+>      trusted entry is a voice of its own, and the rules of this item
+>      hold among them with entries in place of hosts; the only answer of
+>      a round counts alone, so one trusted node decides. When no trusted
+>      entry answers step 1, the read fails as a step 1 without an answer
+>      does, nothing is signed and a record is kept: `[<ticker>] no
+>      trusted node answered the nonce request for addr <address>; no
+>      nonce is taken`. With every other policy two hosts are needed as
+>      said; with a list of two hosts both must report the value. When
 >      no answer
 >      counts, the round is stale and items 2 and 3 of R35.1.12A hold as
 >      written. A stale round in which no answer is at or below the
@@ -1200,8 +1208,9 @@ never wait under item 2.
 >    item 4 ends the wait of step 3, a read can reach that bound while the
 >    transaction is alive and the nodes only lag; its nonce, taken again,
 >    would then be a used one. So at the bound, before a nonce is taken,
->    every node of the coin is asked for the recorded transaction, each
->    within the bound of one node:
+>    every node of the read (item 1: the nodes of the coin, or its
+>    trusted entries) is asked for the recorded transaction, each within
+>    the bound of one node:
 >    - a node returns it, pending or in a block: the read goes on with the
 >      recorded nonce plus one, and the record is kept. The set of nodes
 >      for step 2 is the nodes that returned the transaction. One warn
@@ -1222,12 +1231,12 @@ never wait under item 2.
 >      <r> of the last accepted transaction, and no two hosts report one
 >      same value; no nonce is taken`. The coin needs a second host that
 >      answers, or a trusted node, as its swaps do. That holds under
->      every policy: with a trusted node the round is one in which that
->      node is silent, and the answers of the other nodes do not decide
->      there, as a swap does not decide without its trusted node;
+>      every policy; under a trusted node it is a round of trusted
+>      entries that differ;
 >    - no node returns it, and enough nodes answered that they do not
 >      have it: every node that answered the round of step 1, or nodes
->      of two hosts, or the trusted node of the coin. Item 3 of R35.1.12A
+>      of two hosts, or, under a trusted node, one trusted entry. Item 3
+>      of R35.1.12A
 >      then holds as written, with the decision of item 1 at the bound;
 >    - otherwise, when no node answered the question or too few did: the
 >      read ends with an error, nothing is signed and the record is kept:
@@ -1284,7 +1293,16 @@ never wait under item 2.
 > A coin listed with one host has a trusted node under
 > `swap_evidence_allow_single_host` and takes its answer at once. With
 > flaky nodes a read can end with the error of too few answers where it
-> went on before.
+> went on before. Under a trusted node every signing of the coin fails
+> while no trusted entry answers the nonce request, also when other
+> nodes of the list work, and a new transaction goes to the trusted
+> entries only; before, such a coin read and sent through every node. It
+> then needs its trusted node back, another node named by
+> `swap_evidence_node`, or no such field and two hosts that answer. In a
+> list of one host with several ports only the entries with the host and
+> port of the first one are trusted. A trusted node that did not pass the
+> probe of the activation is not among the nodes of the coin, which then
+> signs nothing until it is enabled again with that node answering.
 > The reference takes the highest answer in every case and has no bound on
 > the wait (both rows, as recorded in R35.1.12); nothing else of the
 > reference was checked for this note.
@@ -1309,10 +1327,15 @@ never wait under item 2.
 > host do not; answers 7 and 9 of two hosts, and an answer of 9 from the
 > one host of a longer list that answers, are a stale round whose first
 > line is the one of a round with no answer at or below the record. With
-> a trusted node: its answer of 9 gives 9 at once; an answer of 9 from
-> another node alone does not count; a coin listed with one host under
-> the single-host switch takes the 9 of its node at once, and with the
-> switch off it does not.
+> a trusted node among three hosts: its answer of 9 beside 6 and 6 of
+> the others gives 9 at once, sent to it alone; its answer of 5 beside 6
+> and 6 is a stale round; when it does not answer step 1 the read fails
+> with the text of item 1, with and without a record, and so it does
+> when the trusted node is not among the nodes of the coin. Two trusted
+> entries: 9 and 9 give 9; 9 and silence give 9; 6 and 9 give 6 with the
+> entry of 9 left out; 7 and 9 are a stale round; without a record 5 and
+> 7 give 7. A coin listed with one host under the single-host switch
+> takes the 9 of its node at once, and with the switch off it does not.
 > T35.44 *Every site.* `withdraw`, the NFT withdraw and the raw-transaction
 > signer take the agreed nonce and wait on a stale round; a stale round
 > there ends at the bound of R35.1.12A item 3 with the record deleted and
@@ -1352,13 +1375,17 @@ never wait under item 2.
 > the one host that answers): when a node returns the transaction, the
 > read ends with the error of that case, nothing is signed, the record is
 > kept, and a second read does the same; when the nodes do not have it,
-> the record is deleted and 9 is taken. Under a trusted node that is
-> silent in such a round, a node that returns the transaction ends the
-> read with the same error. "Not found"
+> the record is deleted and 9 is taken. Under a trusted node whose
+> answer of 5 stays to the bound: the transaction returned by it gives 6,
+> sent to it; "not found" from it gives 5 with the record deleted; no
+> answer from it ends the read with the error of too few answers, also
+> when other nodes return the transaction. Two trusted entries with 7
+> and 9 that stay so, one of which returns the transaction, end the read
+> with the error of that case. "Not found"
 > from one node while another node that answered the round fails the
 > question ends the read with the error of too few answers, with the
 > record kept; "not found" from every node that answered the round, from
-> nodes of two hosts, or from the trusted node gives the nonce of item 1
+> nodes of two hosts, or from a trusted entry gives the nonce of item 1
 > at the bound with the record deleted. A record
 > written by the raw submission holds the hash of the raw transaction,
 > and the build-only sites take the same nonce at the bound.

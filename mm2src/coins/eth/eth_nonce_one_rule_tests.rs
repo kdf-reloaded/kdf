@@ -1,6 +1,8 @@
 //! CRD ch.35, status note of 2026-12-14 after T35.41, one rule for every nonce read: T35.43 to T35.47. Nodes are
-//! stubs and the waits run on a stepped clock; nothing here touches a network. The only real wait is the limit of
-//! [`SHORT_LIMIT_S`] against nodes that never answer, where the other branch cannot complete.
+//! stubs and the waits run on a stepped clock; nothing here touches a network. The real waits are the limit of
+//! [`SHORT_LIMIT_S`] against nodes that never answer, where the other branch cannot complete, and the rounds of a
+//! step 1 that no node of the read answers, in the two sends of a coin whose trusted node is silent. Nothing is
+//! asserted on a time of either.
 
 use super::eth_stale_nonce::*;
 use super::eth_stale_nonce_tests::tx_count;
@@ -327,10 +329,10 @@ fn with_policy(mut coin: EthCoin, policy: crate::SwapEvidencePolicy) -> EthCoin 
 /// The policy of a coin whose request names `node` as its trusted node (`swap_evidence_node`).
 fn trusting(node: &str) -> crate::SwapEvidencePolicy { crate::SwapEvidencePolicy::Trusted { node: node.to_owned() } }
 
-/// The policy of a coin whose list names the one node `url`, as an activation fixes it with the single-host switch
-/// `allow`: a trusted node with the switch on, and "too few nodes" with it off.
-fn single_host_policy(url: &str, allow: bool) -> crate::SwapEvidencePolicy {
-    let configured = vec![url.to_owned()];
+/// The policy of a coin whose list names the nodes `urls` of one host, as an activation fixes it with the
+/// single-host switch `allow`: a trusted node with the switch on, and "too few nodes" with it off.
+fn single_host_policy(urls: &[&str], allow: bool) -> crate::SwapEvidencePolicy {
+    let configured: Vec<String> = urls.iter().map(|url| (*url).to_owned()).collect();
     let strict = crate::swap_evidence::swap_evidence_policy_from("ETH", None, &configured).unwrap();
     crate::swap_evidence::relax_single_host(strict, None, &configured, allow).0
 }
@@ -489,9 +491,20 @@ fn too_few_answers_text(hash: H256, addr: Address) -> String {
     )
 }
 
+/// The error text of a read over trusted entries of which none answered step 1.
+fn no_trusted_answer_text(addr: Address) -> String {
+    format!("[ETH] no trusted node answered the nonce request for addr {addr:?}; no nonce is taken")
+}
+
 /// Whether `result` is an error whose text holds `text`.
 fn ends_with_error<T>(result: &Result<T, TransactionErr>, text: &str) -> bool {
     matches!(result, Err(TransactionErr::Plain(error)) if error.contains(text))
+}
+
+/// How many pending-nonce requests each node of `nodes` received, in the order of the nodes.
+fn nonce_requests_of(nodes: &Nodes) -> Vec<usize> {
+    let requests = nodes.nonce_requests.iter();
+    requests.map(|count| count.load(AtomicOrdering::SeqCst)).collect()
 }
 
 // ─── T35.43: the agreed nonce ───────────────────────────────────────────────
@@ -499,37 +512,22 @@ fn ends_with_error<T>(result: &Result<T, TransactionErr>, text: &str) -> bool {
 /// The host a row gives a node: an empty one is a node without a host.
 fn host_of(host: &str) -> Option<String> { (!host.is_empty()).then(|| host.to_owned()) }
 
-/// The answers of one round: the host of each node and its answer. No node is the trusted node.
+/// The answers of one round: the host of each node and its answer.
 fn round(answers: &[(&str, u64)]) -> Vec<RoundAnswer> {
     let answer = |(host, nonce): &(&str, u64)| RoundAnswer {
         host: host_of(host),
         nonce: tx_count(*nonce),
-        trusted: false,
     };
     answers.iter().map(answer).collect()
 }
 
-/// `answers` with the answer at `position` as the one of the trusted node of the coin.
-fn trusted_at(position: usize, mut answers: Vec<RoundAnswer>) -> Vec<RoundAnswer> {
-    answers[position].trusted = true;
-    answers
-}
-
-/// What each node of a list answered about the recorded transaction: the host of the node and its answer. No node
-/// is the trusted node.
+/// What each node of a list answered about the recorded transaction: the host of the node and its answer.
 fn tx_round(answers: &[(&str, RecordedTxAnswer)]) -> Vec<NodeTxAnswer> {
     let answer = |(host, answer): &(&str, RecordedTxAnswer)| NodeTxAnswer {
         host: host_of(host),
-        trusted: false,
         answer: *answer,
     };
     answers.iter().map(answer).collect()
-}
-
-/// `answers` with the node at `place` as the trusted node of the coin.
-fn tx_trusted_at(place: usize, mut answers: Vec<NodeTxAnswer>) -> Vec<NodeTxAnswer> {
-    answers[place].trusted = true;
-    answers
 }
 
 fn agreed(expected: u64, reported_by: &[usize], left_out: &[usize], hosts: usize) -> Option<NonceDecision> {
@@ -727,67 +725,6 @@ fn t35_43_the_rows_of_the_rule_on_the_decision() {
             }),
         ),
         (
-            "record 5: the 9 of the trusted node counts alone",
-            trusted_at(0, round(&[("a", 9)])),
-            record_5,
-            agreed(9, &[0], &[], 1),
-        ),
-        (
-            "record 5: the 9 of the trusted node counts beside a node that lags",
-            trusted_at(1, round(&[("a", 5), ("b", 9)])),
-            record_5,
-            agreed(9, &[1], &[], 1),
-        ),
-        (
-            "record 5: the 9 of another node does not count beside the trusted node that lags",
-            trusted_at(0, round(&[("a", 5), ("b", 9)])),
-            record_5,
-            Some(NonceDecision::Stale {
-                highest: tx_count(5),
-                recorded: tx_count(5),
-            }),
-        ),
-        (
-            "record 5: the 5 of the trusted node does not count, as no answer at or below the record does",
-            trusted_at(0, round(&[("a", 5)])),
-            record_5,
-            Some(NonceDecision::Stale {
-                highest: tx_count(5),
-                recorded: tx_count(5),
-            }),
-        ),
-        (
-            "record 5: beside the trusted node that lags, the next nonce of one host counts as under every policy",
-            trusted_at(0, round(&[("a", 5), ("b", 6)])),
-            record_5,
-            agreed(6, &[1], &[], 1),
-        ),
-        (
-            "record 5: beside the trusted node that lags, a value of two hosts counts as under every policy",
-            trusted_at(0, round(&[("a", 5), ("b", 9), ("c", 9)])),
-            record_5,
-            agreed(9, &[1, 2], &[], 2),
-        ),
-        (
-            "record 5: the 7 of the trusted node is the highest answer that counts beside a 6 and a 9",
-            trusted_at(0, round(&[("a", 7), ("b", 6), ("c", 9)])),
-            record_5,
-            agreed(7, &[0], &[2], 1),
-        ),
-        (
-            // Of the answers that count, a value that two hosts report is taken before a higher one of one node.
-            "record 5: two hosts with 6 are taken before the 9 of the trusted node",
-            trusted_at(0, round(&[("a", 9), ("b", 6), ("c", 6)])),
-            record_5,
-            agreed(6, &[1, 2], &[0], 2),
-        ),
-        (
-            "without a record the trusted node is a node like any other",
-            trusted_at(2, round(&[("a", 5), ("b", 5), ("c", 7)])),
-            no_record,
-            agreed(5, &[0, 1], &[2], 2),
-        ),
-        (
             "record 5: two nodes of one host with 7 and 9 are such a round, named by its highest answer",
             round(&[("a", 7), ("a", 9)]),
             record_5,
@@ -870,8 +807,200 @@ fn t35_43_the_rows_of_the_rule_on_the_decision() {
         ("no answer and a record", round(&[]), record_5, None),
     ];
     for (name, answers, record, decision) in rows {
-        assert_eq!((name, decide_nonce(&answers, record)), (name, decision));
+        assert_eq!(
+            (name, decide_nonce(&answers, Counting::Hosts, record)),
+            (name, decision)
+        );
     }
+}
+
+#[test]
+fn t35_43_the_rows_of_the_rule_among_trusted_entries() {
+    let no_record = None;
+    let record_5 = Some(tx_count(5));
+    let stale = |highest: u64| {
+        Some(NonceDecision::Stale {
+            highest: tx_count(highest),
+            recorded: tx_count(5),
+        })
+    };
+    let stale_ahead = |highest: u64| {
+        Some(NonceDecision::StaleAhead {
+            highest: tx_count(highest),
+            recorded: tx_count(5),
+        })
+    };
+    // Each row: its name, the answers of a round of trusted entries, the record, and the decision. Two entries of
+    // one host are two voices; the number of hosts is counted for the line of a node that is left out only.
+    let rows = [
+        (
+            "record 5: the 9 of the one entry counts alone",
+            round(&[("a", 9)]),
+            record_5,
+            agreed(9, &[0], &[], 1),
+        ),
+        (
+            "record 5: the 5 of the one entry does not count, as no answer at or below the record does",
+            round(&[("a", 5)]),
+            record_5,
+            stale(5),
+        ),
+        (
+            "record 5: the 4 of the one entry is a stale round",
+            round(&[("a", 4)]),
+            record_5,
+            stale(4),
+        ),
+        (
+            "record 5: 9 and 9 of two entries of one host",
+            round(&[("a", 9), ("a", 9)]),
+            record_5,
+            agreed(9, &[0, 1], &[], 1),
+        ),
+        (
+            "record 5: 6 and 9 give 6, and the entry of 9 is left out",
+            round(&[("a", 6), ("a", 9)]),
+            record_5,
+            agreed(6, &[0], &[1], 1),
+        ),
+        (
+            "record 5: 7 and 9 count for nothing, with no answer at or below the record",
+            round(&[("a", 7), ("a", 9)]),
+            record_5,
+            stale_ahead(9),
+        ),
+        (
+            "record 5: 5 and 9 are a stale round, since the 9 is not the only answer",
+            round(&[("a", 5), ("a", 9)]),
+            record_5,
+            stale(5),
+        ),
+        (
+            "record 5: 5 and 6 give 6",
+            round(&[("a", 5), ("a", 6)]),
+            record_5,
+            agreed(6, &[1], &[], 1),
+        ),
+        (
+            "record 5: 6, 6 and 9 of three entries give 6, and the entry of 9 is left out",
+            round(&[("a", 6), ("a", 6), ("a", 9)]),
+            record_5,
+            agreed(6, &[0, 1], &[2], 1),
+        ),
+        (
+            "record 5: 9, 9 and 6 of three entries give 9",
+            round(&[("a", 9), ("a", 9), ("a", 6)]),
+            record_5,
+            agreed(9, &[0, 1], &[], 1),
+        ),
+        (
+            "record 5: 9 and 9 of two entries of two hosts, as under the own daemon",
+            round(&[("a", 9), ("b", 9)]),
+            record_5,
+            agreed(9, &[0, 1], &[], 2),
+        ),
+        (
+            "record 5: 7 and 9 of two entries of two hosts count for nothing",
+            round(&[("a", 7), ("b", 9)]),
+            record_5,
+            stale_ahead(9),
+        ),
+        (
+            "record 5: 9 and 9 of two entries without a host are two voices",
+            round(&[("", 9), ("", 9)]),
+            record_5,
+            agreed(9, &[0, 1], &[], 0),
+        ),
+        (
+            "without a record 5 and 7 give 7",
+            round(&[("a", 5), ("a", 7)]),
+            no_record,
+            agreed(7, &[1], &[], 1),
+        ),
+        (
+            "without a record 5, 5 and 7 of three entries of one host give 5, and the entry of 7 is left out",
+            round(&[("a", 5), ("a", 5), ("a", 7)]),
+            no_record,
+            agreed(5, &[0, 1], &[2], 1),
+        ),
+        (
+            "without a record the one entry gives its answer",
+            round(&[("a", 5)]),
+            no_record,
+            agreed(5, &[0], &[], 1),
+        ),
+        ("no answer", round(&[]), no_record, None),
+        ("no answer and a record", round(&[]), record_5, None),
+    ];
+    for (name, answers, record, decision) in rows {
+        assert_eq!(
+            (name, decide_nonce(&answers, Counting::TrustedEntries, record)),
+            (name, decision)
+        );
+    }
+
+    // The same answers counted by host, as a coin without trusted entries counts them: one host alone is not
+    // believed about a nonce more than one above the record, and two nodes of one host are one voice.
+    let by_host = [
+        (
+            "record 5: 9 of the one host",
+            round(&[("a", 9)]),
+            record_5,
+            stale_ahead(9),
+        ),
+        (
+            "record 5: 9 and 9 of two nodes of one host",
+            round(&[("a", 9), ("a", 9)]),
+            record_5,
+            stale_ahead(9),
+        ),
+        (
+            "without a record 5, 5 and 7 of three nodes of one host",
+            round(&[("a", 5), ("a", 5), ("a", 7)]),
+            no_record,
+            agreed(7, &[2], &[], 1),
+        ),
+    ];
+    for (name, answers, record, decision) in by_host {
+        assert_eq!(
+            (name, decide_nonce(&answers, Counting::Hosts, record)),
+            (name, decision)
+        );
+    }
+
+    // At the bound of a stale round whose transaction is taken as dropped, to a record of 5.
+    let at_the_bound_rows = [
+        (
+            "7 and 9: no answer equals the record, the highest answer",
+            round(&[("a", 7), ("a", 9)]),
+            at_the_bound(9, &[1], &[], 1),
+        ),
+        ("5 of the one entry", round(&[("a", 5)]), at_the_bound(5, &[0], &[], 1)),
+        (
+            "5 and 9: the entry of the recorded nonce, and the entry of 9 is left out",
+            round(&[("a", 5), ("a", 9)]),
+            at_the_bound(5, &[0], &[1], 1),
+        ),
+        (
+            "3, 3 and 4 of three entries of one host: two entries agree on 3, and the entry of 4 is left out",
+            round(&[("a", 3), ("a", 3), ("a", 4)]),
+            at_the_bound(3, &[0, 1], &[2], 1),
+        ),
+    ];
+    for (name, answers, decision) in at_the_bound_rows {
+        assert_eq!(
+            (
+                name,
+                decide_nonce_at_the_bound(&answers, Counting::TrustedEntries, tx_count(5))
+            ),
+            (name, decision)
+        );
+    }
+    // Counted by host, three nodes of one host with 3, 3 and 4 give the highest answer.
+    assert_eq!(
+        decide_nonce_at_the_bound(&round(&[("a", 3), ("a", 3), ("a", 4)]), Counting::Hosts, tx_count(5)),
+        at_the_bound(4, &[2], &[], 1)
+    );
 }
 
 fn at_the_bound(expected: u64, reported_by: &[usize], left_out: &[usize], hosts: usize) -> Option<AgreedNonce> {
@@ -947,7 +1076,7 @@ fn t35_43_the_rows_of_the_rule_on_the_decision_at_the_bound() {
     ];
     for (name, answers, decision) in rows {
         assert_eq!(
-            (name, decide_nonce_at_the_bound(&answers, tx_count(5))),
+            (name, decide_nonce_at_the_bound(&answers, Counting::Hosts, tx_count(5))),
             (name, decision)
         );
     }
@@ -1054,27 +1183,6 @@ fn t35_47_the_rows_of_the_rule_on_the_recorded_transaction_at_the_bound() {
             too_few(),
         ),
         (
-            "two nodes with 5, the trusted node does not have it and the other does not answer",
-            round(&[("a", 5), ("b", 5)]),
-            vec![0, 1],
-            tx_trusted_at(0, tx_round(&[("a", NotHeld), ("b", NoAnswer)])),
-            dropped(5, &[0, 1], &[], 2),
-        ),
-        (
-            "two nodes with 5, the trusted node does not answer and the other does not have it: too few",
-            round(&[("a", 5), ("b", 5)]),
-            vec![0, 1],
-            tx_trusted_at(0, tx_round(&[("a", NoAnswer), ("b", NotHeld)])),
-            too_few(),
-        ),
-        (
-            "the trusted node is silent in the round and does not have it, the nodes of the round do not answer",
-            round(&[("b", 5), ("c", 5)]),
-            vec![1, 2],
-            tx_trusted_at(0, tx_round(&[("a", NotHeld), ("b", NoAnswer), ("c", NoAnswer)])),
-            dropped(5, &[0, 1], &[], 2),
-        ),
-        (
             "no node answers",
             all_5(),
             vec![0, 1, 2],
@@ -1166,20 +1274,6 @@ fn t35_47_the_rows_of_the_rule_on_the_recorded_transaction_at_the_bound() {
             ahead_of_the_record(9),
         ),
         (
-            "the trusted node is silent in the round, another node answers 9 and returns it: no nonce is taken",
-            round(&[("b", 9)]),
-            vec![1],
-            tx_trusted_at(0, tx_round(&[("a", NoAnswer), ("b", Returned)])),
-            ahead_of_the_record(9),
-        ),
-        (
-            "the trusted node is silent in the round and returns it, another node answers 9: no nonce is taken",
-            round(&[("b", 9)]),
-            vec![1],
-            tx_trusted_at(0, tx_round(&[("a", Returned), ("b", NotHeld)])),
-            ahead_of_the_record(9),
-        ),
-        (
             "a round that holds no answer, and a node returns it: the nonce after the record",
             round(&[]),
             vec![],
@@ -1202,11 +1296,112 @@ fn t35_47_the_rows_of_the_rule_on_the_recorded_transaction_at_the_bound() {
         ),
     ];
     for (name, answers, places, tx_answers, decision) in rows {
-        assert_eq!(
-            (name, decide_at_the_bound(&answers, &places, tx_count(5), &tx_answers)),
-            (name, decision)
-        );
+        let decided = decide_at_the_bound(&answers, &places, Counting::Hosts, tx_count(5), &tx_answers);
+        assert_eq!((name, decided), (name, decision));
     }
+}
+
+#[test]
+fn t35_47_the_rows_of_the_rule_on_the_recorded_transaction_among_trusted_entries() {
+    use RecordedTxAnswer::{NoAnswer, NotHeld, Returned};
+
+    let too_few = || Some(BoundDecision::TooFewAnswers);
+    // Each row: its name, the answers of a round of trusted entries that is stale to a record of 5, the place of the
+    // entry of each answer among the trusted entries, what each trusted entry answered about the recorded
+    // transaction, and the decision. No other node of the coin is part of a row.
+    let rows = [
+        (
+            "the one entry answers 5 and returns the transaction",
+            round(&[("a", 5)]),
+            vec![0],
+            tx_round(&[("a", Returned)]),
+            next(&[0], &[]),
+        ),
+        (
+            "the one entry answers 5 and does not have it",
+            round(&[("a", 5)]),
+            vec![0],
+            tx_round(&[("a", NotHeld)]),
+            dropped(5, &[0], &[], 1),
+        ),
+        (
+            "the one entry answers 5 and does not answer the question: too few",
+            round(&[("a", 5)]),
+            vec![0],
+            tx_round(&[("a", NoAnswer)]),
+            too_few(),
+        ),
+        (
+            "two entries with 5, one does not have it and the other does not answer: one entry is enough",
+            round(&[("a", 5), ("a", 5)]),
+            vec![0, 1],
+            tx_round(&[("a", NotHeld), ("a", NoAnswer)]),
+            dropped(5, &[0, 1], &[], 1),
+        ),
+        (
+            "an entry that is silent in the round does not have it, the entry of the round does not answer",
+            round(&[("a", 5)]),
+            vec![0],
+            tx_round(&[("a", NoAnswer), ("a", NotHeld)]),
+            dropped(5, &[0], &[], 1),
+        ),
+        (
+            "two entries with 5, neither answers the question: too few",
+            round(&[("a", 5), ("a", 5)]),
+            vec![0, 1],
+            tx_round(&[("a", NoAnswer), ("a", NoAnswer)]),
+            too_few(),
+        ),
+        (
+            "two entries with 5, one returns it and the other does not have it",
+            round(&[("a", 5), ("a", 5)]),
+            vec![0, 1],
+            tx_round(&[("a", NotHeld), ("a", Returned)]),
+            next(&[1], &[]),
+        ),
+        (
+            "5 and 9, the entry of 5 returns it: the entry of 9 is left out",
+            round(&[("a", 5), ("a", 9)]),
+            vec![0, 1],
+            tx_round(&[("a", Returned), ("a", NotHeld)]),
+            next(&[0], &[1]),
+        ),
+        (
+            "7 and 9, an entry returns it: no nonce is taken, and the error names the highest answer",
+            round(&[("a", 7), ("a", 9)]),
+            vec![0, 1],
+            tx_round(&[("a", Returned), ("a", NotHeld)]),
+            ahead_of_the_record(9),
+        ),
+        (
+            "7 and 9, one entry does not have it and the other does not answer: the highest answer",
+            round(&[("a", 7), ("a", 9)]),
+            vec![0, 1],
+            tx_round(&[("a", NotHeld), ("a", NoAnswer)]),
+            dropped(9, &[1], &[], 1),
+        ),
+        (
+            "7 and 9, neither answers the question: too few",
+            round(&[("a", 7), ("a", 9)]),
+            vec![0, 1],
+            tx_round(&[("a", NoAnswer), ("a", NoAnswer)]),
+            too_few(),
+        ),
+    ];
+    for (name, answers, places, tx_answers, decision) in rows {
+        let counting = Counting::TrustedEntries;
+        let decided = decide_at_the_bound(&answers, &places, counting, tx_count(5), &tx_answers);
+        assert_eq!((name, decided), (name, decision));
+    }
+
+    // Counted by host, as a coin without trusted entries counts: "not found" from one node of two of one host is
+    // not enough while the other node of the round does not answer.
+    let answers = round(&[("a", 5), ("a", 5)]);
+    let tx_answers = tx_round(&[("a", NotHeld), ("a", NoAnswer)]);
+    assert_eq!(
+        decide_at_the_bound(&answers, &[0, 1], Counting::Hosts, tx_count(5), &tx_answers),
+        too_few()
+    );
 }
 
 /// One row of the rule through a send: the nodes, the record, and what the send does.
@@ -1716,7 +1911,7 @@ fn t35_43_the_rows_of_the_bound_of_a_stale_round_through_a_send() {
 }
 
 /// One row of the policy through a send, with a record of 5: the nodes, the policy of the coin for swap evidence,
-/// and what the send does.
+/// the nodes the read is made over, and what the send does.
 struct PolicyRow {
     name: &'static str,
     nodes: Vec<Spec>,
@@ -1728,19 +1923,29 @@ struct PolicyRow {
     /// The first line of the stale round, when the round is stale: its answer, and whether no answer is at or
     /// below the record. A round that is not stale gives the nonce at once.
     stale: Option<(u64, bool)>,
+    /// The places of the nodes the read is made over. No other node is asked for a nonce or for the recorded
+    /// transaction, and none gets the transaction.
+    read: Vec<usize>,
 }
 
 #[test]
-fn t35_43_whose_answer_counts_alone_follows_the_policy_of_the_coin() {
+fn t35_43_the_nodes_of_the_read_follow_the_policy_of_the_coin() {
     let capturing = install_log_capture();
+    let two_ports = ["http://n1.test:8545", "http://n1.test:8546"];
     let rows = vec![
         PolicyRow {
-            name: "the 9 of the trusted node gives 9 at once, sent to it",
-            nodes: vec![node("http://n1.test", &[9]), node("http://n2.test", &[5])],
+            // Counted with the others, two voices with 6 would give 6: the other nodes are no part of the read.
+            name: "a trusted node among three hosts: its 9 beside 6 and 6 of the others gives 9 at once, sent to it",
+            nodes: vec![
+                node("http://n1.test", &[9]),
+                node("http://n2.test", &[6]),
+                node("http://n3.test", &[6]),
+            ],
             policy: trusting("http://n1.test"),
             expected: 9,
             set: vec!["n1.test"],
             stale: None,
+            read: vec![0],
         },
         PolicyRow {
             // The trusted node is named as a request names it: the host and the port, without the scheme.
@@ -1750,47 +1955,59 @@ fn t35_43_whose_answer_counts_alone_follows_the_policy_of_the_coin() {
             expected: 9,
             set: vec!["n2.test"],
             stale: None,
+            read: vec![1],
         },
         PolicyRow {
-            name: "9 from another node alone does not count beside the trusted node that lags",
-            nodes: vec![node("http://n1.test", &[5]), node("http://n2.test", &[9])],
+            // The next nonce of two other hosts does not count: the round of the trusted node alone is stale, and
+            // at its bound the trusted node does not have the recorded transaction.
+            name: "a trusted node among three hosts: its 5 beside 6 and 6 of the others is a stale round",
+            nodes: vec![
+                node("http://n1.test", &[5]),
+                node("http://n2.test", &[6]),
+                node("http://n3.test", &[6]),
+            ],
             policy: trusting("http://n1.test"),
             expected: 5,
             set: vec!["n1.test"],
             stale: Some((5, false)),
-        },
-        PolicyRow {
-            name: "9 from another node alone does not count while the trusted node is silent",
-            nodes: vec![node("http://n2.test", &[9]), silent("http://n1.test")],
-            policy: trusting("http://n1.test"),
-            expected: 9,
-            set: vec!["n2.test"],
-            stale: Some((9, true)),
-        },
-        PolicyRow {
-            // A trusted node that is not among the nodes of the coin never answers; no other node stands in for it.
-            name: "9 from the one node of a coin whose trusted node is not among its nodes does not count",
-            nodes: vec![node("http://n2.test", &[9])],
-            policy: trusting("http://n1.test"),
-            expected: 9,
-            set: vec!["n2.test"],
-            stale: Some((9, true)),
+            read: vec![0],
         },
         PolicyRow {
             name: "a coin listed with one host under the single-host switch takes the 9 of its node at once",
             nodes: vec![node("http://n1.test", &[9])],
-            policy: single_host_policy("http://n1.test", true),
+            policy: single_host_policy(&["http://n1.test"], true),
             expected: 9,
             set: vec!["n1.test"],
             stale: None,
+            read: vec![0],
         },
         PolicyRow {
-            name: "the same list with the switch off has a stale round",
+            // The trusted node of such a list is its first entry: the entry of the other port is not trusted.
+            name: "one host with two ports under the switch: the 9 of the first entry at once, sent to it alone",
+            nodes: vec![node(two_ports[0], &[9]), node(two_ports[1], &[6])],
+            policy: single_host_policy(&two_ports, true),
+            expected: 9,
+            set: vec!["n1.test"],
+            stale: None,
+            read: vec![0],
+        },
+        PolicyRow {
+            name: "one host with two ports under the switch: the 9 of the second entry does not count",
+            nodes: vec![node(two_ports[0], &[5]), node(two_ports[1], &[9])],
+            policy: single_host_policy(&two_ports, true),
+            expected: 5,
+            set: vec!["n1.test"],
+            stale: Some((5, false)),
+            read: vec![0],
+        },
+        PolicyRow {
+            name: "the list of one host with the switch off has a stale round",
             nodes: vec![node("http://n1.test", &[9])],
-            policy: single_host_policy("http://n1.test", false),
+            policy: single_host_policy(&["http://n1.test"], false),
             expected: 9,
             set: vec!["n1.test"],
             stale: Some((9, true)),
+            read: vec![0],
         },
         PolicyRow {
             // Nothing is judged by the hosts that answer: one host that answers of a list of two is not trusted.
@@ -1802,11 +2019,23 @@ fn t35_43_whose_answer_counts_alone_follows_the_policy_of_the_coin() {
             expected: 9,
             set: vec!["n1.test"],
             stale: Some((9, true)),
+            read: vec![0, 1],
+        },
+        PolicyRow {
+            // The same nodes as in the row above: every entry is trusted, and the only answer counts alone.
+            name: "under the own daemon every entry of the list is a trusted entry",
+            nodes: vec![node("http://n1.test", &[9]), silent("http://n2.test")],
+            policy: crate::SwapEvidencePolicy::OwnDaemon,
+            expected: 9,
+            set: vec!["n1.test"],
+            stale: None,
+            read: vec![0, 1],
         },
     ];
-    // The policies of the two rows of one listed host, as an activation fixes them.
-    assert_eq!(single_host_policy("http://n1.test", true).kind(), "trusted node");
-    assert_eq!(single_host_policy("http://n1.test", false).kind(), "too few nodes");
+    // The policies of the rows of one listed host, as an activation fixes them.
+    assert_eq!(single_host_policy(&["http://n1.test"], true).kind(), "trusted node");
+    assert_eq!(single_host_policy(&["http://n1.test"], false).kind(), "too few nodes");
+    assert_eq!(single_host_policy(&two_ports, true), trusting(two_ports[0]));
     for row in rows {
         let name = row.name;
         let nodes = Nodes::new(row.nodes);
@@ -1822,14 +2051,18 @@ fn t35_43_whose_answer_counts_alone_follows_the_policy_of_the_coin() {
         assert_eq!((name, failed), (name, true));
         let set: Vec<(String, u64)> = row.set.iter().map(|host| ((*host).to_owned(), row.expected)).collect();
         assert_eq!((name, nodes.take_sent()), (name, set));
-        // A stale round waits to its bound, where no node has the recorded transaction; a round that is not stale
-        // does not wait and asks no node for that transaction.
-        let (pauses, asked) = match row.stale {
-            Some(_) => (30, true),
-            None => (0, false),
+        // A stale round waits to its bound, where every node of the read is asked for the recorded transaction,
+        // which none of them has; a round that is not stale does not wait and asks no node for that transaction.
+        let (pauses, rounds, tx_asked) = match row.stale {
+            Some(_) => (30, 31, row.read.len()),
+            None => (0, 1, 0),
         };
         assert_eq!((name, clock.pauses()), (name, pauses));
-        assert_eq!((name, !nodes.take_tx_asked().is_empty()), (name, asked));
+        assert_eq!((name, nodes.take_tx_asked().len()), (name, tx_asked));
+        // Each node of the read is asked for the nonce in every round, and no other node is asked at all.
+        let asked_of_each = |place: usize| if row.read.contains(&place) { rounds } else { 0 };
+        let asked: Vec<usize> = (0..nodes.instances.len()).map(asked_of_each).collect();
+        assert_eq!((name, nonce_requests_of(&nodes)), (name, asked));
         if capturing {
             let (mut stale, mut stale_ahead) = (vec![], vec![]);
             match row.stale {
@@ -1839,6 +2072,256 @@ fn t35_43_whose_answer_counts_alone_follows_the_policy_of_the_coin() {
             }
             assert_eq!((name, lines_with(STALE).split_off(before.0)), (name, stale));
             assert_eq!((name, lines_with(STALE_AHEAD).split_off(before.1)), (name, stale_ahead));
+        }
+    }
+}
+
+/// A send of a coin whose trusted node answers no round of step 1, while the two other hosts answer the next nonce:
+/// with the record `count`, or without a record. The send waits the rounds of step 1 in real time, about five
+/// seconds; nothing is asserted on that time.
+fn send_fails_while_the_trusted_node_is_silent(count: Option<u64>) {
+    let nodes = Nodes::new(vec![
+        silent("http://n1.test"),
+        node("http://n2.test", &[6]),
+        node("http://n3.test", &[6]),
+    ]);
+    let (ctx, coin) = eth_over(&nodes);
+    let coin = with_policy(coin, trusting("http://n1.test"));
+    let (coins_ctx, clock) = stepped(&ctx);
+    if let Some(count) = count {
+        record(&coins_ctx, &coin, tx_count(count));
+    }
+
+    let sent = send(&ctx, &coin);
+    assert!(
+        ends_with_error(&sent, &no_trusted_answer_text(coin.my_address)),
+        "the send did not end with the error of a read that no trusted node answered"
+    );
+    // Nothing is signed: no node gets a transaction, and none is submitted.
+    assert_eq!(nodes.take_sent(), vec![], "a node got a transaction");
+    assert!(
+        nodes.submitted.lock().unwrap().is_empty(),
+        "a transaction was submitted"
+    );
+    // The trusted node was asked in each of the six rounds of step 1; the other nodes were not asked at all.
+    assert_eq!(nonce_requests_of(&nodes), vec![6, 0, 0]);
+    assert_eq!(nodes.take_tx_asked(), vec![]);
+    assert_eq!(clock.pauses(), 0);
+    // The record is kept as it was.
+    assert_eq!(recorded(&coins_ctx, &coin), count.map(tx_count));
+}
+
+#[test]
+fn t35_43_a_send_fails_while_the_trusted_node_is_silent_and_the_record_is_kept() {
+    send_fails_while_the_trusted_node_is_silent(Some(5));
+}
+
+#[test]
+fn t35_43_a_send_fails_while_the_trusted_node_is_silent_without_a_record() {
+    send_fails_while_the_trusted_node_is_silent(None);
+}
+
+#[test]
+fn t35_43_a_trusted_node_that_is_not_among_the_nodes_fails_the_read_and_no_node_is_asked() {
+    mock_withdraw_balance();
+    for count in [Some(5), None] {
+        // The trusted node did not pass the activation probe: the coin has no trusted entry, and no other node
+        // stands in for it. Both nodes of the coin would answer one same value.
+        let nodes = Nodes::new(vec![node("http://n2.test", &[9]), node("http://n3.test", &[9])]);
+        let (ctx, coin) = eth_over(&nodes);
+        let coin = with_policy(coin, trusting("http://n1.test"));
+        let (coins_ctx, clock) = stepped(&ctx);
+        if let Some(count) = count {
+            record(&coins_ctx, &coin, tx_count(count));
+        }
+        let text = no_trusted_answer_text(coin.my_address);
+
+        let sent = send(&ctx, &coin);
+        assert_eq!((count, ends_with_error(&sent, &text)), (count, true));
+        for site in SITES {
+            let failed_with_the_text = match built_nonce(site, &ctx, &coin, BUILD_NONCE_STEP_LIMIT_S) {
+                Err(error) => error.ends_with(&text),
+                Ok(_) => false,
+            };
+            assert_eq!((count, site, failed_with_the_text), (count, site, true));
+        }
+        // No node is asked for a nonce or for a transaction, and none gets a transaction.
+        assert_eq!((count, nodes.asked()), (count, vec![]));
+        assert_eq!((count, nodes.take_tx_asked()), (count, vec![]));
+        assert_eq!((count, nodes.take_sent()), (count, vec![]));
+        assert_eq!((count, clock.pauses()), (count, 0));
+        assert_eq!((count, recorded(&coins_ctx, &coin)), (count, count.map(tx_count)));
+    }
+}
+
+/// What a send of a coin with two trusted entries does.
+#[derive(Clone, Copy)]
+enum EntriesEnd {
+    /// The read takes this nonce, after this many pauses of the wait on a stale round.
+    Takes(u64, usize),
+    /// The round stays above the record to the bound, where an entry returns the recorded transaction: the error
+    /// of that round, nothing is signed, and the record is kept.
+    AheadError,
+}
+
+/// One row of a coin with two trusted entries through a send: the answers of the two entries and of a node of
+/// another host, which is no part of the read, the record, what each node answers about the recorded transaction,
+/// and what the send does.
+struct EntriesRow {
+    name: &'static str,
+    /// The two trusted entries, then the node of another host.
+    nodes: [Spec; 3],
+    record: Option<u64>,
+    shows: [Shows; 3],
+    ends: EntriesEnd,
+    /// How many trusted entries get the transaction.
+    sent_to: usize,
+    /// The first line of a stale round with no answer at or below the record, with its highest answer.
+    stale_ahead: Option<u64>,
+    /// The entry that is left out: the node as its line names it, its position and its answer.
+    left_out: Option<(&'static str, usize, u64)>,
+}
+
+#[test]
+fn t35_43_two_trusted_entries_are_two_voices_and_no_other_node_is_read() {
+    let capturing = install_log_capture();
+    // Two entries of one host and port that differ in the scheme: both are trusted entries of the trusted node
+    // `n1.test:443`. The node of the other host answers a value that would change each decision if it counted.
+    let entries = |first: Spec, second: Spec, other: u64| [first, second, node("http://n2.test", &[other])];
+    let first = |answer: u64| node("http://n1.test:443", &[answer]);
+    let second = |answer: u64| node("https://n1.test", &[answer]);
+    let rows = vec![
+        EntriesRow {
+            name: "record 5: 9 and 9 give 9 at once",
+            nodes: entries(first(9), second(9), 6),
+            record: Some(5),
+            shows: [Shows::Nothing; 3],
+            ends: EntriesEnd::Takes(9, 0),
+            sent_to: 2,
+            stale_ahead: None,
+            left_out: None,
+        },
+        EntriesRow {
+            // The only answer of the round counts alone; a 6 of the other node would be taken before it.
+            name: "record 5: 9 and silence give 9 at once",
+            nodes: entries(first(9), silent("https://n1.test"), 6),
+            record: Some(5),
+            shows: [Shows::Nothing; 3],
+            ends: EntriesEnd::Takes(9, 0),
+            sent_to: 1,
+            stale_ahead: None,
+            left_out: None,
+        },
+        EntriesRow {
+            // A 9 of the other node would make 9 the value of two voices.
+            name: "record 5: 6 and 9 give 6, and the entry of 9 is left out",
+            nodes: entries(first(6), second(9), 9),
+            record: Some(5),
+            shows: [Shows::Nothing; 3],
+            ends: EntriesEnd::Takes(6, 0),
+            sent_to: 1,
+            stale_ahead: None,
+            left_out: Some(("https://n1.test", 2, 9)),
+        },
+        EntriesRow {
+            // A 7 of the other node would make 7 the value of two voices.
+            name: "record 5: 7 and 9 stay so to the bound, and an entry returns the transaction",
+            nodes: entries(first(7), second(9), 7),
+            record: Some(5),
+            shows: [Shows::Pending, Shows::Nothing, Shows::Nothing],
+            ends: EntriesEnd::AheadError,
+            sent_to: 0,
+            stale_ahead: Some(9),
+            left_out: None,
+        },
+        EntriesRow {
+            // The other node returns the transaction; it is not asked, and one "not found" of an entry is enough.
+            name: "record 5: 7 and 9 stay so to the bound, and no entry has the transaction",
+            nodes: entries(first(7), second(9), 7),
+            record: Some(5),
+            shows: [Shows::Nothing, Shows::Fails, Shows::Pending],
+            ends: EntriesEnd::Takes(9, 30),
+            sent_to: 1,
+            stale_ahead: Some(9),
+            left_out: None,
+        },
+        EntriesRow {
+            // A 5 of the other node would make 5 the value of two voices.
+            name: "without a record 5 and 7 give 7",
+            nodes: entries(first(5), second(7), 5),
+            record: None,
+            shows: [Shows::Nothing; 3],
+            ends: EntriesEnd::Takes(7, 0),
+            sent_to: 1,
+            stale_ahead: None,
+            left_out: None,
+        },
+    ];
+    for row in rows {
+        let name = row.name;
+        let nodes = Nodes::new(row.nodes.into());
+        nodes.show(&row.shows);
+        // Every node of the set refuses the transaction: each of them is seen to receive it, and the send writes no
+        // record of its own.
+        nodes.accepting.store(false, AtomicOrdering::SeqCst);
+        let (ctx, coin) = eth_over(&nodes);
+        let coin = with_policy(coin, trusting("n1.test:443"));
+        let (coins_ctx, clock) = stepped(&ctx);
+        let addr = coin.my_address;
+        let kept = row.record.map(|count| {
+            let hash = record_known_tx(&nodes, &coins_ctx, &coin, tx_count(count));
+            (tx_count(count), hash)
+        });
+        let before = (
+            lines_with(STALE).len(),
+            lines_with(STALE_AHEAD).len(),
+            lines_with(LEFT_OUT).len(),
+        );
+
+        let sent = send(&ctx, &coin);
+        let (expected, pauses) = match row.ends {
+            EntriesEnd::Takes(nonce, pauses) => (Some(nonce), pauses),
+            EntriesEnd::AheadError => (None, 30),
+        };
+        // A read that takes a nonce ends with the refusal of the nodes; the other one names its error.
+        let ended_as_the_row_says = match expected {
+            Some(_) => sent.is_err(),
+            None => ends_with_error(&sent, &ahead_bound_text(9, addr, 5)),
+        };
+        assert_eq!((name, ended_as_the_row_says), (name, true));
+        // The transaction goes to trusted entries only: both are of the host `n1.test`.
+        let set = vec![("n1.test".to_owned(), expected.unwrap_or_default()); row.sent_to];
+        assert_eq!((name, nodes.take_sent()), (name, set));
+        assert_eq!((name, clock.pauses()), (name, pauses));
+        // The node of the other host is asked for no nonce and for no transaction.
+        assert_eq!((name, nonce_requests_of(&nodes)[2]), (name, 0));
+        let tx_asked: Vec<String> = nodes.take_tx_asked().into_iter().map(|(host, _)| host).collect();
+        let entries_asked = if pauses == 30 { 2 } else { 0 };
+        assert_eq!((name, tx_asked), (name, vec!["n1.test".to_owned(); entries_asked]));
+        // The record is deleted only by the read that takes the transaction as dropped.
+        let record = match row.ends {
+            EntriesEnd::Takes(_, 30) => None,
+            EntriesEnd::Takes(..) | EntriesEnd::AheadError => kept,
+        };
+        assert_eq!((name, recorded_tx(&coins_ctx, &coin)), (name, record));
+        if capturing {
+            let stale_ahead: Vec<String> = row
+                .stale_ahead
+                .iter()
+                .map(|reported| stale_ahead_line(*reported, addr, 5))
+                .collect();
+            assert_eq!((name, lines_with(STALE_AHEAD).split_off(before.1)), (name, stale_ahead));
+            assert_eq!((name, lines_with(STALE).split_off(before.0)), (name, vec![]));
+            // The entry that is left out is named with its place in the list of the coin, which holds three nodes;
+            // the nonce that is taken was reported by one entry, of one host.
+            let left_out: Vec<String> = row
+                .left_out
+                .iter()
+                .map(|(node, position, reported)| {
+                    left_out_line(node, *position, 3, *reported, addr, expected.unwrap_or_default(), 1)
+                })
+                .collect();
+            assert_eq!((name, lines_with(LEFT_OUT).split_off(before.2)), (name, left_out));
         }
     }
 }
@@ -2113,32 +2596,77 @@ fn t35_44_each_site_waits_on_a_stale_round() {
 }
 
 #[test]
-fn t35_44_each_site_reads_with_the_trusted_node_of_the_coin() {
+fn t35_44_each_site_reads_the_trusted_entries_of_the_coin_alone() {
     mock_withdraw_balance();
     for site in SITES {
-        // The second node answers 9 to a record of 5, alone. As the trusted node of the coin its answer counts.
-        let nodes = Nodes::new(vec![node("http://n1.test", &[5]), node("http://n2.test", &[9])]);
+        // The third node answers 9 to a record of 5. As the trusted node of the coin it is the one node of the
+        // read: its answer counts alone, and the two hosts with 6 are not asked.
+        let three_hosts = || {
+            vec![
+                node("http://n1.test", &[6]),
+                node("http://n2.test", &[6]),
+                node("http://n3.test", &[9]),
+            ]
+        };
+        let nodes = Nodes::new(three_hosts());
         let (ctx, coin) = eth_over(&nodes);
-        let coin = with_policy(coin, trusting("http://n2.test"));
+        let coin = with_policy(coin, trusting("http://n3.test"));
         let (coins_ctx, clock) = stepped(&ctx);
         record(&coins_ctx, &coin, tx_count(5));
 
         let nonce = built_nonce(site, &ctx, &coin, BUILD_NONCE_STEP_LIMIT_S);
         assert_eq!((site, nonce), (site, Ok(9)));
         assert_eq!((site, clock.pauses()), (site, 0));
-        assert_eq!((site, nodes.nonce_requests()), (site, 1));
+        assert_eq!((site, nonce_requests_of(&nodes)), (site, vec![0, 0, 1]));
 
-        // Under the policy of the test build no node is trusted: the same answers are a stale round, and the site
-        // waits on it.
-        let nodes = Nodes::new(vec![node("http://n1.test", &[5]), node("http://n2.test", &[9, 6])]);
+        // Under the policy of the test build the coin has no trusted entry: every node is read, and the same
+        // answers give the 6 of two hosts.
+        let nodes = Nodes::new(three_hosts());
         let (ctx, coin) = eth_over(&nodes);
         let (coins_ctx, clock) = stepped(&ctx);
         record(&coins_ctx, &coin, tx_count(5));
 
         let nonce = built_nonce(site, &ctx, &coin, BUILD_NONCE_STEP_LIMIT_S);
         assert_eq!((site, nonce), (site, Ok(6)));
-        assert_eq!((site, clock.pauses()), (site, 1));
-        assert_eq!((site, nodes.nonce_requests()), (site, 2));
+        assert_eq!((site, clock.pauses()), (site, 0));
+        assert_eq!((site, nonce_requests_of(&nodes)), (site, vec![1, 1, 1]));
+    }
+}
+
+#[test]
+fn t35_44_a_site_whose_trusted_node_does_not_answer_fails_at_its_limit() {
+    mock_withdraw_balance();
+    for site in SITES {
+        for count in [Some(5), None] {
+            // The trusted node never answers, so only the limit of the site can end the making of step 1: no
+            // margin of real time. The other nodes would answer the next nonce; they are not asked.
+            let nodes = Nodes::new(vec![
+                hanging("http://n1.test"),
+                node("http://n2.test", &[6]),
+                node("http://n3.test", &[6]),
+            ]);
+            let (ctx, coin) = eth_over(&nodes);
+            let coin = with_policy(coin, trusting("http://n1.test"));
+            let (coins_ctx, clock) = stepped(&ctx);
+            if let Some(count) = count {
+                record(&coins_ctx, &coin, tx_count(count));
+            }
+
+            let text = no_trusted_answer_text(coin.my_address);
+            let failed_with_the_text = match built_nonce(site, &ctx, &coin, SHORT_LIMIT_S) {
+                Err(error) => error.ends_with(&text),
+                Ok(_) => false,
+            };
+            assert_eq!((site, count, failed_with_the_text), (site, count, true));
+            assert_eq!((site, count, clock.pauses()), (site, count, 0));
+            assert_eq!((site, count, nonce_requests_of(&nodes)), (site, count, vec![1, 0, 0]));
+            assert_eq!((site, count, nodes.take_tx_asked()), (site, count, vec![]));
+            // The record is kept as it was.
+            assert_eq!(
+                (site, count, recorded(&coins_ctx, &coin)),
+                (site, count, count.map(tx_count))
+            );
+        }
     }
 }
 
@@ -2682,7 +3210,8 @@ struct TxRow {
     reported: u64,
     /// Whether no answer is at or below the record: the first line is then the one of such a round.
     ahead: bool,
-    /// The trusted node of the coin, as a request names it; without one the coin has the policy of its test build.
+    /// The trusted node of the coin, as a request names it: the first of three nodes of three hosts, and the only
+    /// trusted entry. Without one the coin has the policy of its test build, and every node is read.
     trusted: Option<&'static str>,
     ends: Ends,
     /// The hosts of the nodes of the broadcast; none when the read ends with an error.
@@ -2795,23 +3324,48 @@ fn t35_47_the_rows_of_the_recorded_transaction_at_the_bound_through_a_send() {
             left_out: vec![],
         },
         TxRow {
-            name: "two nodes with 5: the trusted node answers that it does not have it, the request of the other fails",
-            nodes: vec![node("http://n1.test", &[5]), node("http://n2.test", &[5])],
-            shows: vec![Shows::Nothing, Shows::Fails],
+            // The other hosts answer the next nonce and are no part of the read: the round of the trusted node
+            // alone is stale, and its returned transaction gives the nonce after the record, sent to it alone.
+            name: "a trusted node with 5 beside 6 and 6 of the others returns the transaction",
+            nodes: three_hosts([5, 6, 6]),
+            shows: vec![Shows::Pending, Shows::Nothing, Shows::Nothing],
+            reported: 5,
+            ahead: false,
+            trusted: Some("http://n1.test"),
+            ends: Ends::Next,
+            set: vec!["n1.test"],
+            left_out: vec![],
+        },
+        TxRow {
+            // The other nodes return the transaction; they are not asked for it.
+            name: "a trusted node with 5 beside 6 and 6 of the others answers that it does not have the transaction",
+            nodes: three_hosts([5, 6, 6]),
+            shows: vec![Shows::Nothing, Shows::Pending, Shows::Pending],
             reported: 5,
             ahead: false,
             trusted: Some("http://n1.test"),
             ends: Ends::Dropped(5),
-            set: vec!["n1.test", "n2.test"],
+            set: vec!["n1.test"],
             left_out: vec![],
         },
         TxRow {
-            name: "two nodes with 5: the request of the trusted node fails, the other answers that it does not have it",
-            nodes: vec![node("http://n1.test", &[5]), node("http://n2.test", &[5])],
-            shows: vec![Shows::Nothing, Shows::Fails],
+            name: "the request of a trusted node with 5 fails, and the other nodes return the transaction",
+            nodes: three_hosts([5, 6, 6]),
+            shows: vec![Shows::Fails, Shows::Pending, Shows::Mined],
             reported: 5,
             ahead: false,
-            trusted: Some("http://n2.test"),
+            trusted: Some("http://n1.test"),
+            ends: Ends::TooFewError,
+            set: vec![],
+            left_out: vec![],
+        },
+        TxRow {
+            name: "the request of a trusted node with 5 fails, and the other nodes answer that they do not have it",
+            nodes: three_hosts([5, 6, 6]),
+            shows: vec![Shows::Fails, Shows::Nothing, Shows::Nothing],
+            reported: 5,
+            ahead: false,
+            trusted: Some("http://n1.test"),
             ends: Ends::TooFewError,
             set: vec![],
             left_out: vec![],
@@ -2939,18 +3493,6 @@ fn t35_47_the_rows_of_the_recorded_transaction_at_the_bound_through_a_send() {
             set: vec!["n2.test"],
             left_out: vec![],
         },
-        TxRow {
-            // The answers of the other nodes do not decide in a round in which the trusted node is silent.
-            name: "the trusted node is silent in the round, another node answers 9 and returns it",
-            nodes: vec![node("http://n2.test", &[9]), silent("http://n1.test")],
-            shows: vec![Shows::Mined, Shows::Fails],
-            reported: 9,
-            ahead: true,
-            trusted: Some("http://n1.test"),
-            ends: Ends::AheadError,
-            set: vec![],
-            left_out: vec![],
-        },
     ];
     for row in rows {
         let name = row.name;
@@ -2997,9 +3539,17 @@ fn t35_47_the_rows_of_the_recorded_transaction_at_the_bound_through_a_send() {
         assert_eq!((name, nodes.take_sent()), (name, set));
         assert_eq!((name, clock.pauses()), (name, 30));
         assert_eq!((name, nodes.nonce_requests()), (name, 31));
-        // Every node was asked for the recorded transaction, once.
-        let asked_for: Vec<H256> = nodes.take_tx_asked().into_iter().map(|(_, hash)| hash).collect();
-        assert_eq!((name, asked_for), (name, vec![hash; node_count]));
+        // Every node of the read was asked for the recorded transaction, once. Under a trusted node, which a row
+        // names as its first node, the read is that node alone: no other node was asked for a nonce or for the
+        // transaction.
+        let tx_asked = nodes.take_tx_asked();
+        if row.trusted.is_some() {
+            assert_eq!((name, tx_asked), (name, vec![("n1.test".to_owned(), hash)]));
+            assert_eq!((name, &nonce_requests_of(&nodes)[1..]), (name, &[0, 0][..]));
+        } else {
+            let asked_for: Vec<H256> = tx_asked.into_iter().map(|(_, hash)| hash).collect();
+            assert_eq!((name, asked_for), (name, vec![hash; node_count]));
+        }
         // The record is deleted only when the transaction is taken as dropped; it is kept with its nonce and hash.
         let record = (!matches!(row.ends, Ends::Dropped(_))).then_some((tx_count(5), hash));
         assert_eq!((name, recorded_tx(&coins_ctx, &coin)), (name, record));

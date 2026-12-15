@@ -197,8 +197,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     it is left out of this read". When no two hosts report the same value, the highest answer is taken as before.
     Once a transaction of the node was accepted, one host alone can move the nonce to the next one only: a
     higher answer that no second host reports is read again for up to 30 seconds. A coin with a trusted chain
-    node (`swap_evidence_node`, or one listed host under `swap_evidence_allow_single_host`) takes that node's
-    answer alone, as its swaps do.
+    node (`swap_evidence_node`, or one listed host under `swap_evidence_allow_single_host`) reads the nonce from
+    that node only, as its swaps read their evidence: the other chain nodes of the coin are not asked for the
+    nonce and do not get the new transaction from the send.
   - *`withdraw`, the NFT withdraw and the raw-transaction signer are covered.* They read the nonce the same way
     as a send does. That includes the wait of up to 30 seconds while the chain nodes do not yet report the
     transaction the node had accepted last, so such a call can take 30 seconds longer than before. A transaction
@@ -236,6 +237,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     name the one you trust with `swap_evidence_node`, as swaps of the coin already need. A restart of the node
     clears the state too. A coin listed with one host is not affected while `swap_evidence_allow_single_host`
     is on, which is the default.
+  - A coin with a trusted chain node signs nothing while that node does not answer the nonce request, also when
+    other chain nodes of its list work: a send and a `withdraw` end with "no trusted node answered the nonce
+    request for addr <address>; no nonce is taken". Before, such a coin read the nonce from every chain node.
+    What to do: bring the trusted node back, name another one with `swap_evidence_node`, or remove the field and
+    list chain nodes of two hosts. A coin listed with one host depends on that host as before; when it lists
+    several ports of the host, only the first one is read.
   - A `withdraw` that starts while a send of the same coin and address still waits after its acceptance waits
     for that send first and then on its own read: with chain nodes that lag it can take about a minute.
 

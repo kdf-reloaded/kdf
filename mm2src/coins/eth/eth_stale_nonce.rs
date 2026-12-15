@@ -8,8 +8,9 @@
 //! - [`decide_at_the_bound`]: what a read does at the bound of a stale round, from what the nodes answered about
 //!   the recorded transaction (item 5), and [`decide_nonce_at_the_bound`]: the nonce it goes on with when that
 //!   transaction is taken as dropped (item 1, first case). Both are as pure as the decision above.
-//! - [`TrustedNode`]: the node whose answer counts alone, from the policy of the coin for swap evidence (item 1,
-//!   first case; CRD ch.51 R100).
+//! - [`NonceReaders`]: the nodes a read is made over and the way their answers are counted ([`Counting`]), from
+//!   the policy of the coin for swap evidence (item 1, first case; CRD ch.51 R100): the nodes of the coin, counted
+//!   by host, or the trusted entries alone, each a voice of its own.
 //! - [`agreed_pending_nonce`]: the nonce read of every transaction a coin signs: step 1, the decision, the wait on
 //!   a stale round and the request for the recorded transaction at its bound.
 //! - `EthCoin::nonce_for_build`: that read for a transaction that is built and returned without a broadcast
@@ -18,8 +19,9 @@
 //!   submission, when its sender is the coin's own address or an address that has a lock of [`NonceLocks`] (item 2).
 //! - [`NonceLocks`]: the lock per chain and sending address that orders the signing sites (item 3).
 //! - [`left_out_nonce_text`], [`stale_nonce_ahead_text`], [`nonce_wait_bound_text`], [`recorded_tx_returned_text`],
-//!   [`left_out_after_recorded_text`]: the warn lines of items 1, 4 and 5, and [`stale_nonce_ahead_bound_text`],
-//!   [`recorded_tx_too_few_answers_text`]: the error texts of item 5.
+//!   [`left_out_after_recorded_text`]: the warn lines of items 1, 4 and 5, [`stale_nonce_ahead_bound_text`],
+//!   [`recorded_tx_too_few_answers_text`]: the error texts of item 5, and [`no_trusted_node_answered_text`]: the
+//!   error text of item 1 for a read over trusted entries of which none answers.
 
 use super::*;
 use crate::swap_evidence::{node_host, node_name};
@@ -32,9 +34,10 @@ const STALE_NONCE_PAUSE_S: f64 = 1.;
 /// How long a stale step 1 is asked again, counted from its first stale answer (R35.1.12A items 2 and 3).
 const STALE_NONCE_BOUND_S: f64 = 30.;
 
-/// The number of distinct hosts whose nodes must report one same value for that value to be the nonce the nodes
-/// agree on (CRD ch.35, status note of 2026-12-14 after T35.41, item 1).
-const AGREEING_HOSTS: usize = 2;
+/// The number of voices that must report one same value for that value to be the nonce the nodes agree on (CRD
+/// ch.35, status note of 2026-12-14 after T35.41, item 1). A voice is a distinct host, or a trusted entry in a
+/// read that is made over the trusted entries ([`Counting`]).
+const AGREEING_VOICES: usize = 2;
 
 /// The limit of one making of step 1 at a site that builds a transaction and returns it without a broadcast:
 /// `withdraw`, the NFT withdraw and the raw-transaction signer (CRD ch.35, status note of 2026-12-14 after T35.41,
@@ -277,29 +280,68 @@ pub(crate) fn nonce_wait_bound_text(ticker: &str, nonce: U256, addr: Address, ha
     )
 }
 
-/// The node whose answer above a recorded nonce counts alone in the nonce read of a coin (CRD ch.35, status note of
-/// 2026-12-14 after T35.41, item 1, first case): the trusted node of the coin's policy for swap evidence (CRD ch.51
-/// R100), as the coin holds that policy since its activation. Every other policy gives none, and two hosts are then
-/// needed for a value that is more than one above the record. Nothing is judged by the hosts that answer a round.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct TrustedNode(Option<String>);
+/// The error text of a read over the trusted entries of a coin of which none answered step 1, or of which the coin
+/// has none (CRD ch.35, status note of 2026-12-14 after T35.41, item 1, first case). It carries no node and no URL.
+pub(crate) fn no_trusted_node_answered_text(ticker: &str, addr: Address) -> String {
+    format!("[{ticker}] no trusted node answered the nonce request for addr {addr:?}; no nonce is taken")
+}
 
-impl TrustedNode {
-    /// The trusted node of `policy`, kept by the name the swap-evidence reads find it by among the nodes of the
-    /// coin ([`node_name`]). A policy other than a trusted node gives none.
-    pub(crate) fn of(policy: &SwapEvidencePolicy) -> TrustedNode {
+/// How the answers of a round are counted, which follows from the nodes the round was made over ([`NonceReaders`];
+/// CRD ch.35, status note of 2026-12-14 after T35.41, item 1, first case). It is no policy: a decision reads only
+/// what a voice is and whether the only answer of a round counts alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Counting {
+    /// The round was made over the nodes of the coin. A voice is a distinct host; a node without a host is no
+    /// voice. An answer that is more than one above a record needs two voices.
+    Hosts,
+    /// The round was made over the trusted entries of the coin. Each answer is a voice of its own, whatever its
+    /// host, and the only answer of a round counts alone above a record.
+    TrustedEntries,
+}
+
+/// The nodes a nonce read of a coin is made over, and the way their answers are counted (CRD ch.35, status note of
+/// 2026-12-14 after T35.41, item 1, first case). Both follow the coin's policy for swap evidence (CRD ch.51 R100)
+/// as the coin holds it since its activation; nothing is judged by the hosts that answer a round.
+///
+/// The read does everything over `nodes`: the rounds of step 1, the question for the recorded transaction at the
+/// bound of a stale round, and the set of nodes of step 2. A node of the coin that is not among them is not asked
+/// by the read, and gets no transaction from it.
+pub(crate) struct NonceReaders {
+    /// The nodes of the read, in the order of the node list of the coin.
+    pub(crate) nodes: Vec<Web3Instance>,
+    pub(crate) counting: Counting,
+}
+
+impl NonceReaders {
+    /// The nodes of the read of a coin that answers `policy` and whose node list is `web3s`.
+    ///
+    /// - A trusted node: the trusted entries alone, which are the entries of `web3s` with the node name of the
+    ///   trusted node, as the swap-evidence reads find it ([`node_name`]: host and port, so two schemes of one host
+    ///   and port are two trusted entries, and another port of that host is none). An entry whose URL names no
+    ///   host is never one of them. There may be none: the trusted node did not pass the activation probe.
+    /// - The operator's own daemon: every entry of `web3s`, as trusted entries.
+    /// - Every other policy: the nodes of the coin, counted by host.
+    pub(crate) fn of(policy: &SwapEvidencePolicy, web3s: &[Web3Instance]) -> NonceReaders {
         match policy {
-            SwapEvidencePolicy::Trusted { node } if node_host(node).is_some() => TrustedNode(Some(node_name(node))),
-            _ => TrustedNode(None),
-        }
-    }
-
-    /// Whether `node` is the trusted node. A node whose URL names no host is never it. A trusted node that is not
-    /// among the nodes of the coin is none of them: it never answers, and no other node stands in for it.
-    fn is(&self, node: &Web3Instance) -> bool {
-        match &self.0 {
-            Some(name) => node_host(&node.url).is_some() && node.node_name() == *name,
-            None => false,
+            SwapEvidencePolicy::Trusted { node } => {
+                let trusted = node_host(node).map(|_| node_name(node));
+                let is_trusted =
+                    |entry: &&Web3Instance| node_host(&entry.url).is_some() && Some(entry.node_name()) == trusted;
+                NonceReaders {
+                    nodes: web3s.iter().filter(is_trusted).cloned().collect(),
+                    counting: Counting::TrustedEntries,
+                }
+            },
+            SwapEvidencePolicy::OwnDaemon => NonceReaders {
+                nodes: web3s.to_vec(),
+                counting: Counting::TrustedEntries,
+            },
+            SwapEvidencePolicy::TwoNodes { .. }
+            | SwapEvidencePolicy::Insufficient { .. }
+            | SwapEvidencePolicy::NotAdopted => NonceReaders {
+                nodes: web3s.to_vec(),
+                counting: Counting::Hosts,
+            },
         }
     }
 }
@@ -311,8 +353,6 @@ pub(crate) struct RoundAnswer {
     pub(crate) host: Option<String>,
     /// The pending nonce the node reported.
     pub(crate) nonce: U256,
-    /// Whether the node is the trusted node of the coin ([`TrustedNode`]).
-    pub(crate) trusted: bool,
 }
 
 /// What the answers of one round of step 1 give (CRD ch.35, status note of 2026-12-14 after T35.41, item 1).
@@ -322,8 +362,7 @@ pub(crate) enum NonceDecision {
     /// or below it. `highest` is the highest answer that is not above the recorded nonce.
     Stale { highest: U256, recorded: U256 },
     /// No answer counts against the nonce `recorded`, and no answer is at or below it: every answer is more than
-    /// one above it, no two hosts report one same value, and none comes from the trusted node. `highest` is the
-    /// highest answer of the round.
+    /// one above it, and no two voices report one same value. `highest` is the highest answer of the round.
     StaleAhead { highest: U256, recorded: U256 },
     /// The nonce of the read.
     Agreed(AgreedNonce),
@@ -343,36 +382,45 @@ pub(crate) struct AgreedNonce {
 }
 
 /// The nonce the nodes agree on (CRD ch.35, status note of 2026-12-14 after T35.41, item 1), from the answers of
-/// one round of step 1 and the nonce `recorded` for the chain and the address, if any.
+/// one round of step 1, the way they are counted and the nonce `recorded` for the chain and the address, if any.
+/// A voice is a distinct host, or each answer in a round of trusted entries ([`Counting`]).
 ///
 /// - With a record, an answer that is not above the recorded nonce does not count. An answer above it counts when
-///   it is the recorded nonce plus one, or when nodes of two or more distinct hosts report that same value, or when
-///   it comes from the trusted node of the coin. One host alone thus moves the nonce to the next one and not past
-///   it, whatever the other hosts report. When no answer counts, the round is stale: [`NonceDecision::Stale`] when
-///   an answer is at or below the recorded nonce, and [`NonceDecision::StaleAhead`] when none is.
+///   it is the recorded nonce plus one, or when two or more voices report that same value, or, in a round of
+///   trusted entries, when it is the only answer of the round. One voice among others thus moves the nonce to the
+///   next one and not past it, whatever the others report. When no answer counts, the round is stale:
+///   [`NonceDecision::Stale`] when an answer is at or below the recorded nonce, and [`NonceDecision::StaleAhead`]
+///   when none is.
 /// - Without a record every answer counts, whoever gave it.
-/// - Of the answers that count: when nodes of two or more distinct hosts report one same value, the highest such
-///   value is the nonce, and every node with an answer above it is left out.
+/// - Of the answers that count: when two or more voices report one same value, the highest such value is the
+///   nonce, and every node with an answer above it is left out.
 /// - Otherwise the highest answer that counts is the nonce, and every node with an answer above it, which does not
 ///   count, is left out.
 ///
 /// A node without a host counts for no host; its answer is an answer like any other. `None` when the round holds
 /// no answer.
-pub(crate) fn decide_nonce(answers: &[RoundAnswer], recorded: Option<U256>) -> Option<NonceDecision> {
+pub(crate) fn decide_nonce(
+    answers: &[RoundAnswer],
+    counting: Counting,
+    recorded: Option<U256>,
+) -> Option<NonceDecision> {
     let highest = answers.iter().map(|answer| answer.nonce).max()?;
+    // One trusted entry that answers decides alone; a second entry that is silent is no answer of the round.
+    let the_only_answer_counts = counting == Counting::TrustedEntries && answers.len() == 1;
+    let voices = |value: U256| voices_reporting(answers, counting, value);
     let counts = |answer: &RoundAnswer| match recorded {
         None => true,
         Some(recorded) => {
             let next = recorded.saturating_add(U256::one());
-            let on_its_own = answer.nonce == next || answer.trusted;
-            answer.nonce > recorded && (on_its_own || hosts_reporting(answers, answer.nonce) >= AGREEING_HOSTS)
+            let on_its_own = answer.nonce == next || the_only_answer_counts;
+            answer.nonce > recorded && (on_its_own || voices(answer.nonce) >= AGREEING_VOICES)
         },
     };
-    let counting = answers
+    let counting_answers = answers
         .iter()
         .filter(|answer| counts(answer))
         .map(|answer| answer.nonce);
-    let Some(highest_counting) = counting.clone().max() else {
+    let Some(highest_counting) = counting_answers.clone().max() else {
         // Without a record every answer counts, so a round that holds an answer is stale only against a record.
         let recorded = recorded?;
         let not_above = answers
@@ -385,10 +433,8 @@ pub(crate) fn decide_nonce(answers: &[RoundAnswer], recorded: Option<U256>) -> O
             None => NonceDecision::StaleAhead { highest, recorded },
         });
     };
-    let agreed_on = counting
-        .filter(|nonce| hosts_reporting(answers, *nonce) >= AGREEING_HOSTS)
-        .max();
-    // Without a value that two hosts report, the highest answer that counts is the nonce.
+    let agreed_on = counting_answers.filter(|nonce| voices(*nonce) >= AGREEING_VOICES).max();
+    // Without a value that two voices report, the highest answer that counts is the nonce.
     let nonce = match agreed_on {
         Some(value) => value,
         None => highest_counting,
@@ -409,10 +455,14 @@ pub(crate) fn decide_nonce(answers: &[RoundAnswer], recorded: Option<U256>) -> O
 ///   nodes of the read. A node that reports more is left out; an answer below the recorded nonce comes from a node
 ///   that is further behind, which is not named.
 /// - When no answer equals `recorded`, every answer counts, and the decision is the one of [`decide_nonce`] without
-///   a record.
+///   a record, with the same way of counting.
 ///
 /// `None` when the round holds no answer.
-pub(crate) fn decide_nonce_at_the_bound(answers: &[RoundAnswer], recorded: U256) -> Option<AgreedNonce> {
+pub(crate) fn decide_nonce_at_the_bound(
+    answers: &[RoundAnswer],
+    counting: Counting,
+    recorded: U256,
+) -> Option<AgreedNonce> {
     let reported_by = positions_of(answers, |answer| answer == recorded);
     if !reported_by.is_empty() {
         return Some(AgreedNonce {
@@ -422,7 +472,7 @@ pub(crate) fn decide_nonce_at_the_bound(answers: &[RoundAnswer], recorded: U256)
             hosts: hosts_reporting(answers, recorded),
         });
     }
-    match decide_nonce(answers, None)? {
+    match decide_nonce(answers, counting, None)? {
         NonceDecision::Agreed(agreed) => Some(agreed),
         // Without a record no round is stale.
         NonceDecision::Stale { .. } | NonceDecision::StaleAhead { .. } => None,
@@ -441,14 +491,12 @@ pub(crate) enum RecordedTxAnswer {
     NoAnswer,
 }
 
-/// What one node of the coin answered about the recorded transaction, and what the decision at the bound knows of
+/// What one node of the read answered about the recorded transaction, and what the decision at the bound knows of
 /// that node.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NodeTxAnswer {
     /// The host of the node, if the URL of the node names one.
     pub(crate) host: Option<String>,
-    /// Whether the node is the trusted node of the coin ([`TrustedNode`]).
-    pub(crate) trusted: bool,
     pub(crate) answer: RecordedTxAnswer,
 }
 
@@ -474,7 +522,7 @@ pub(crate) enum BoundDecision {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct NextNonce {
     pub(crate) nonce: U256,
-    /// The places in the node list of the coin of the nodes that returned the recorded transaction: the nodes of
+    /// The places in the node list of the read of the nodes that returned the recorded transaction: the nodes of
     /// step 2; never empty.
     pub(crate) nodes: Vec<usize>,
     /// The positions of the answers above `nonce` whose nodes did not return the recorded transaction: the nodes
@@ -484,8 +532,9 @@ pub(crate) struct NextNonce {
 
 /// What a read does at the bound of a stale round (CRD ch.35, status note of 2026-12-14 after T35.41, item 5),
 /// without a node and without a clock. `answers` are the answers of the round, which is stale to `recorded`, and
-/// `places[i]` is the place of the node of `answers[i]` in the node list of the coin. `tx_answers` holds what each
-/// node of that list answered about the recorded transaction, in the order of the list.
+/// `places[i]` is the place of the node of `answers[i]` in the node list of the read ([`NonceReaders`]).
+/// `tx_answers` holds what each node of that list answered about the recorded transaction, in the order of the
+/// list, and `counting` is the way the answers of the round are counted.
 ///
 /// - A node returned the transaction, and an answer of the round is at or below `recorded`: the nonce is
 ///   `recorded` plus one, which no node reported; the transaction that a node returns stands for it. The nodes of
@@ -495,8 +544,9 @@ pub(crate) struct NextNonce {
 ///   [`BoundDecision::AheadOfTheRecord`]. The recorded nonce plus one would be below what every node reports, and
 ///   the highest answer is not taken while the recorded transaction is alive.
 /// - No node returned it, and enough nodes answered that they do not have it: [`decide_nonce_at_the_bound`]. Enough
-///   are every node whose answer is in the round, or nodes of two or more distinct hosts, or the trusted node of
-///   the coin. A node whose request failed may hold the transaction, so its silence is not counted as "not found".
+///   are every node whose answer is in the round, or nodes of two or more distinct hosts; in a read over trusted
+///   entries one entry is enough. A node whose request failed may hold the transaction, so its silence is not
+///   counted as "not found".
 /// - Otherwise, when no node answered the question or too few did: [`BoundDecision::TooFewAnswers`].
 ///
 /// `None` when the transaction is taken as dropped and the round holds no answer. A round without an answer is
@@ -505,6 +555,7 @@ pub(crate) struct NextNonce {
 pub(crate) fn decide_at_the_bound(
     answers: &[RoundAnswer],
     places: &[usize],
+    counting: Counting,
     recorded: U256,
     tx_answers: &[NodeTxAnswer],
 ) -> Option<BoundDecision> {
@@ -522,11 +573,14 @@ pub(crate) fn decide_at_the_bound(
                 .iter()
                 .all(|place| answer_of(*place) == Some(RecordedTxAnswer::NotHeld));
         let hosts: HashSet<&str> = not_held().filter_map(|node| node.host.as_deref()).collect();
-        let enough = every_node_of_the_round || hosts.len() >= AGREEING_HOSTS || not_held().any(|node| node.trusted);
+        let enough = match counting {
+            Counting::Hosts => every_node_of_the_round || hosts.len() >= AGREEING_VOICES,
+            Counting::TrustedEntries => not_held().next().is_some(),
+        };
         if !enough {
             return Some(BoundDecision::TooFewAnswers);
         }
-        return decide_nonce_at_the_bound(answers, recorded).map(BoundDecision::Dropped);
+        return decide_nonce_at_the_bound(answers, counting, recorded).map(BoundDecision::Dropped);
     }
     let highest = answers.iter().map(|answer| answer.nonce).max();
     if let Some(highest) = highest.filter(|_| answers.iter().all(|answer| answer.nonce > recorded)) {
@@ -543,8 +597,8 @@ pub(crate) fn decide_at_the_bound(
 
 /// Asks every node of `web3s` for the transaction `hash`, at the same time, each on its own and within the bound of
 /// one node ([`Web3Instance::transaction_by_hash`]). The answers are in the order of `web3s`, each with the host of
-/// its node and whether the node is `trusted`.
-async fn recorded_tx_answers(web3s: &[Web3Instance], hash: H256, trusted: &TrustedNode) -> Vec<NodeTxAnswer> {
+/// its node.
+async fn recorded_tx_answers(web3s: &[Web3Instance], hash: H256) -> Vec<NodeTxAnswer> {
     let asking = web3s.iter().map(|node| {
         let node = node.clone();
         // The request of a node is not `Send` in the browser build, where one thread runs everything.
@@ -553,7 +607,6 @@ async fn recorded_tx_answers(web3s: &[Web3Instance], hash: H256, trusted: &Trust
     let answers = join_all(asking).await;
     let answers = web3s.iter().zip(answers).map(|(node, answer)| NodeTxAnswer {
         host: node_host(&node.url),
-        trusted: trusted.is(node),
         answer: match answer {
             Ok(Some(_)) => RecordedTxAnswer::Returned,
             Ok(None) => RecordedTxAnswer::NotHeld,
@@ -591,6 +644,15 @@ fn hosts_reporting(answers: &[RoundAnswer], value: U256) -> usize {
     hosts.len()
 }
 
+/// The number of voices that reported `value` in `answers`: the distinct hosts whose nodes reported it, or, in a
+/// round of trusted entries, the answers that equal it.
+fn voices_reporting(answers: &[RoundAnswer], counting: Counting, value: U256) -> usize {
+    match counting {
+        Counting::Hosts => hosts_reporting(answers, value),
+        Counting::TrustedEntries => answers.iter().filter(|answer| answer.nonce == value).count(),
+    }
+}
+
 /// The positions of the answers that `keep` holds for.
 fn positions_of(answers: &[RoundAnswer], keep: impl Fn(U256) -> bool) -> Vec<usize> {
     let kept = answers.iter().enumerate().filter(|(_, answer)| keep(answer.nonce));
@@ -598,13 +660,18 @@ fn positions_of(answers: &[RoundAnswer], keep: impl Fn(U256) -> bool) -> Vec<usi
 }
 
 /// The nonce read of every transaction a coin signs (CRD ch.35, status note of 2026-12-14 after T35.41, items 1,
-/// 2 and 5): step 1 of R35.1.12, made by `ask` over `web3s`, the nodes of the coin, the decision of
-/// [`decide_nonce`] over its answers, and the wait on a stale round of R35.1.12A items 2 and 3.
+/// 2 and 5): step 1 of R35.1.12, made by `ask` over the nodes of `readers`, the decision of [`decide_nonce`] over
+/// its answers, and the wait on a stale round of R35.1.12A items 2 and 3.
+///
+/// `readers` are the nodes of the read and the way their answers are counted ([`NonceReaders`]): the nodes of the
+/// coin, or its trusted entries alone. `ask` must make its rounds over those nodes and no other. In a read over
+/// trusted entries a step 1 without an answer fails the read with [`no_trusted_node_answered_text`] in place of
+/// the text of `ask`, and a coin without a trusted entry fails so before `ask` is made.
 ///
 /// While a record of `chain` and `addr` exists and no answer counts against it, `ask` is made again after a pause,
 /// up to [`STALE_NONCE_BOUND_S`] from the first stale round. The first stale round writes one warn line:
 /// [`stale_nonce_text`], or [`stale_nonce_ahead_text`] when no answer of that round is at or below the recorded
-/// nonce. At the bound every node of `web3s` is asked for the recorded transaction, and the read does what
+/// nonce. At the bound every node of the read is asked for the recorded transaction, and the read does what
 /// [`decide_at_the_bound`] gives:
 ///
 /// - a node returns the transaction, and an answer of the round is at or below the recorded nonce: the read goes
@@ -617,37 +684,44 @@ fn positions_of(answers: &[RoundAnswer], keep: impl Fn(U256) -> bool) -> Vec<usi
 /// - otherwise: the read fails with [`recorded_tx_too_few_answers_text`], and the record is kept.
 ///
 /// A coin that is not `guarded` reads no record, so its rounds are never stale. A failing `ask` fails the read at
-/// once. `trusted` is the node whose answer above the record counts alone, and whose "not found" is enough at the
-/// bound ([`TrustedNode`]).
+/// once.
 ///
 /// The answer is the nonce and the set of nodes of step 2: the nodes that reported the nonce, or the nodes that
 /// returned the recorded transaction. Each node that is left out gets one warn line ([`left_out_nonce_text`], or
 /// [`left_out_after_recorded_text`] in a read that goes on with the nonce after the recorded one). The read writes
 /// no record.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn agreed_pending_nonce<F, Fut>(
     records: &AcceptedNonces,
     guarded: bool,
     ticker: &str,
     chain: &NonceChain,
     addr: Address,
-    web3s: &[Web3Instance],
-    trusted: &TrustedNode,
+    readers: &NonceReaders,
     mut ask: F,
 ) -> Result<PendingNonce, String>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<Vec<NodeNonce>, String>>,
 {
+    let (web3s, counting) = (readers.nodes.as_slice(), readers.counting);
+    let over_trusted_entries = counting == Counting::TrustedEntries;
+    // A coin whose trusted node is not among its nodes has no node to ask, and no other node stands in for it.
+    if over_trusted_entries && web3s.is_empty() {
+        return ERR!("{}", no_trusted_node_answered_text(ticker, addr));
+    }
     let mut first_stale_at: Option<f64> = None;
     loop {
-        let answers = ask().await?;
+        let answers = match ask().await {
+            Ok(answers) => answers,
+            // No trusted entry answered step 1, after its rounds or at the limit of the site.
+            Err(_) if over_trusted_entries => return ERR!("{}", no_trusted_node_answered_text(ticker, addr)),
+            Err(e) => return Err(e),
+        };
         let of_hosts: Vec<RoundAnswer> = answers
             .iter()
             .map(|answer| RoundAnswer {
                 host: node_host(&answer.node.url),
                 nonce: answer.nonce,
-                trusted: trusted.is(&answer.node),
             })
             .collect();
         let recorded = if guarded {
@@ -655,7 +729,7 @@ where
         } else {
             None
         };
-        let mut decision = decide_nonce(&of_hosts, recorded.map(|accepted| accepted.nonce));
+        let mut decision = decide_nonce(&of_hosts, counting, recorded.map(|accepted| accepted.nonce));
         let mut after_the_bound = false;
         // A round is stale only against a record. `ahead` says that no answer is at or below the recorded nonce.
         let stale = match (&decision, recorded) {
@@ -668,10 +742,10 @@ where
             match first_stale_at {
                 Some(since) if now - since >= STALE_NONCE_BOUND_S => {
                     // CRD ch.35, status note of 2026-12-14 after T35.41, item 5: before a nonce is taken, every
-                    // node of the coin is asked for the recorded transaction.
-                    let tx_answers = recorded_tx_answers(web3s, accepted.hash, trusted).await;
+                    // node of the read is asked for the recorded transaction.
+                    let tx_answers = recorded_tx_answers(web3s, accepted.hash).await;
                     let places: Vec<usize> = answers.iter().map(|answer| answer.place).collect();
-                    match decide_at_the_bound(&of_hosts, &places, accepted.nonce, &tx_answers) {
+                    match decide_at_the_bound(&of_hosts, &places, counting, accepted.nonce, &tx_answers) {
                         Some(BoundDecision::Next(next)) => {
                             let (hash, nonce) = (accepted.hash, accepted.nonce);
                             let line = recorded_tx_returned_text(ticker, highest, addr, hash, nonce, next.nonce);
@@ -720,6 +794,9 @@ where
             }
         }
         let Some(NonceDecision::Agreed(agreed)) = decision else {
+            if over_trusted_entries {
+                return ERR!("{}", no_trusted_node_answered_text(ticker, addr));
+            }
             return ERR!("No node answered the nonce request for addr {:?}", addr);
         };
         if after_the_bound {
@@ -746,10 +823,11 @@ impl EthCoin {
     /// NFT withdraw and the raw-transaction signer (CRD ch.35, status note of 2026-12-14 after T35.41, item 2).
     ///
     /// It is the read of [`agreed_pending_nonce`], keyed by the chain of the coin and by `addr`, the address whose
-    /// nonce is read, over the record of `coins_ctx`. Each making of step 1 is bounded by `step_limit_s` seconds
-    /// ([`BUILD_NONCE_STEP_LIMIT_S`]; a test gives a shorter one) and fails the read with a fixed text when it
-    /// reaches the bound. The wait on a stale round is not cut by that limit: it runs to its own bound, where the
-    /// nodes are asked for the recorded transaction as in every read (item 5). The read writes no record.
+    /// nonce is read, over the record of `coins_ctx` and over the nodes of [`Self::nonce_readers`]. Each making of
+    /// step 1 is bounded by `step_limit_s` seconds ([`BUILD_NONCE_STEP_LIMIT_S`]; a test gives a shorter one) and
+    /// fails the read with a fixed text when it reaches the bound. The wait on a stale round is not cut by that
+    /// limit: it runs to its own bound, where the nodes are asked for the recorded transaction as in every read
+    /// (item 5). The read writes no record.
     pub(crate) fn nonce_for_build(
         &self,
         coins_ctx: Arc<CoinsContext>,
@@ -759,7 +837,8 @@ impl EthCoin {
         let coin = self.clone();
         let fut = async move {
             let chain = coin.nonce_chain();
-            let web3s = &coin.web3_instances;
+            let readers = coin.nonce_readers();
+            let web3s = &readers.nodes;
             let step_one = || async move {
                 let step = Box::pin(pending_nonce_answers(addr, web3s, NONCE_ROUND_INTERVAL_S));
                 match select(step, Timer::sleep(step_limit_s)).await {
@@ -769,8 +848,7 @@ impl EthCoin {
             };
             let records = &coins_ctx.evm_accepted_nonces;
             let guarded = coin.guards_stale_nonce();
-            let (ticker, trusted) = (coin.ticker(), coin.nonce_trusted_node());
-            let read = agreed_pending_nonce(records, guarded, ticker, &chain, addr, web3s, &trusted, step_one);
+            let read = agreed_pending_nonce(records, guarded, coin.ticker(), &chain, addr, &readers, step_one);
             Ok(read.await?.nonce)
         };
         Box::new(fut.boxed().compat())
@@ -778,10 +856,13 @@ impl EthCoin {
 }
 
 impl EthCoin {
-    /// The node whose answer counts alone in the nonce reads of this coin ([`TrustedNode`]): the trusted node of
-    /// the policy for swap evidence that the coin answers with since its activation. A token answers with the
-    /// policy of its platform coin, which it was made from.
-    pub(crate) fn nonce_trusted_node(&self) -> TrustedNode { TrustedNode::of(&self.swap_evidence_policy()) }
+    /// The nodes the nonce reads of this coin are made over, and the way their answers are counted
+    /// ([`NonceReaders`]): by the policy for swap evidence that the coin answers with since its activation, over
+    /// the node list of the coin. A token answers with the policy and the node list of its platform coin, which it
+    /// was made from. Every site that reads a nonce to sign with takes its nodes from here.
+    pub(crate) fn nonce_readers(&self) -> NonceReaders {
+        NonceReaders::of(&self.swap_evidence_policy(), &self.web3_instances)
+    }
 
     /// Records the nonce and the hash of the raw transaction `raw`, which a node has just accepted through the raw
     /// submission of this coin, as those of an accepted broadcast of its sender on the chain of this coin (CRD

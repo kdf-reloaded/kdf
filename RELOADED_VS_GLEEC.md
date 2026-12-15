@@ -1071,7 +1071,8 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   KDF Reloaded, when nodes of two or more hosts report the same value, the highest such value is the nonce, and a
   node that reports more is named in a WARN line and left out of that read; when no two hosts agree, the highest
   answer is taken, except that after an accepted transaction of the node one host alone moves the nonce to
-  the next one only, unless it is the coin's trusted node for swap evidence. `withdraw`, the NFT withdraw and
+  the next one only. A coin with a trusted node for swap evidence reads the nonce from that node only and fails
+  the read while it does not answer. `withdraw`, the NFT withdraw and
   the raw-transaction signer use that read too, with the wait on an answer that does not yet show the last
   accepted transaction (CRD ch.35 R35.1.12A). The lock that orders the
   signing is held per chain and address. The wait after an accepted send ends 30 seconds after the acceptance,
