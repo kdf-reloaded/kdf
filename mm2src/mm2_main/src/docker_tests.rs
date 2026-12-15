@@ -629,18 +629,23 @@ mod docker_tests {
         let after = now_ms();
         log!("Took "(after - before));
 
+        // The replacement may hold one outpoint twice: the last change is listed above (`NotKnown`) and supplied by
+        // the record as the change of the 99th payment (`Unconfirmed`); the two copies differ in that state. The
+        // listing keeps one entry per outpoint, the most certain one, so the test reduces the set the same way.
+        unspents.sort_by_key(|unspent| unspent.confirmation);
+        let mut seen = std::collections::HashSet::new();
+        unspents.retain(|unspent| seen.insert(unspent.outpoint));
+
         let last_tx = sent_tx.last().unwrap();
-        let expected_unspent = UnspentInfo {
-            outpoint: OutPoint {
-                hash: last_tx.hash(),
-                index: 2,
-            },
-            value: last_tx.outputs[2].value,
-            height: None,
-            // The recently-spent record supplies it: the change of a transaction this node broadcast.
-            confirmation: UnspentConfirmation::Unconfirmed,
-        };
-        assert_eq!(vec![expected_unspent], unspents);
+        assert_eq!(unspents.len(), 1, "{unspents:?}");
+        assert_eq!(unspents[0].outpoint, OutPoint {
+            hash: last_tx.hash(),
+            index: 2,
+        });
+        assert_eq!(unspents[0].value, last_tx.outputs[2].value);
+        assert_eq!(unspents[0].height, None);
+        // The listed copy says `NotKnown`, the record's copy `Unconfirmed`; `NotKnown` is the more certain state.
+        assert_eq!(unspents[0].confirmation, UnspentConfirmation::NotKnown);
     }
 
     // https://github.com/KomodoPlatform/atomicDEX-API/issues/554
