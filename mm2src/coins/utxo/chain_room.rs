@@ -11,7 +11,8 @@
 //! - `A`, the unconfirmed ancestors the send would get from the outputs it spends: `0` when confirmed outputs cover
 //!   the amount; otherwise asked from the backend ([`measure_ancestors`]). When the backend cannot tell, only what the
 //!   node's own spent-output record shows is counted.
-//! - `U`, the places running swaps of the coin have reserved ([`ChainPlaces`]).
+//! - `U`, the places running swaps of the coin have reserved ([`ChainPlaces`]), and those of the swaps found
+//!   unfinished at start-up ([`PendingChainPlaces`]).
 //! - `N`, the sends the swap will make from the coin (`1` for a withdraw).
 //!
 //! # Public exports
@@ -159,23 +160,31 @@ impl ChainPlaces {
         self.places.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Moves into `ledger` the entries of [`PendingChainPlaces`] that `scope` takes. A swap that holds places through
-    /// the entry's coin already keeps them.
-    fn take_pending(&self, ledger: &mut HashMap<(SwapKey, String), u32>, scope: &LedgerScope) {
+    /// `U` for a check of `scope`: moves into `ledger` the entries of [`PendingChainPlaces`] that `scope` takes, and
+    /// sums the places of `ledger` and of the entries that `scope` only counts, which stay pending. An entry whose
+    /// swap holds places through the entry's coin already adds nothing.
+    fn enter_pending(&self, ledger: &mut HashMap<(SwapKey, String), u32>, scope: &LedgerScope) -> u64 {
+        let mut only_counted = 0u64;
         if let Some(pending) = &self.pending {
-            for entry in pending.take(scope) {
+            let (taken, counted) = pending.take(scope);
+            for entry in taken {
                 if entry.places > 0 {
                     ledger.entry((entry.uuid, entry.ticker)).or_insert(entry.places);
                 }
             }
+            only_counted = counted
+                .into_iter()
+                .filter(|entry| !ledger.contains_key(&(entry.uuid, entry.ticker.clone())))
+                .map(|entry| u64::from(entry.places))
+                .sum();
         }
+        ledger.values().map(|places| u64::from(*places)).sum::<u64>() + only_counted
     }
 
-    /// `U` after the places of the swaps found unfinished at start-up that `scope` takes are entered.
+    /// `U` with the places of the swaps found unfinished at start-up that `scope` takes or counts.
     pub(crate) fn reserved_with_pending(&self, scope: &LedgerScope) -> u64 {
         let mut ledger = self.lock();
-        self.take_pending(&mut ledger, scope);
-        ledger.values().map(|places| u64::from(*places)).sum()
+        self.enter_pending(&mut ledger, scope)
     }
 
     /// `U`: the places reserved now.
@@ -208,8 +217,9 @@ impl ChainPlaces {
     /// Releases every place of the swap `uuid` through the coin `ticker`.
     pub fn release_all(&self, uuid: &SwapKey, ticker: &str) { self.lock().remove(&(*uuid, ticker.to_owned())); }
 
-    /// Enters the places of the swaps found unfinished at start-up that `scope` takes, judges `U` with `judge` and,
-    /// when it allows, reserves `reserve` (swap, coin, places), all in one step under the ledger's lock.
+    /// Enters the places of the swaps found unfinished at start-up that `scope` takes, judges `U`, which includes the
+    /// ones that `scope` only counts, with `judge` and, when it allows, reserves `reserve` (swap, coin, places), all in
+    /// one step under the ledger's lock.
     pub(crate) fn judge_and_reserve(
         &self,
         scope: &LedgerScope,
@@ -217,8 +227,7 @@ impl ChainPlaces {
         reserve: Option<(SwapKey, &str, u32)>,
     ) -> Result<(), ChainRoomRefusal> {
         let mut ledger = self.lock();
-        self.take_pending(&mut ledger, scope);
-        let reserved = ledger.values().map(|places| u64::from(*places)).sum();
+        let reserved = self.enter_pending(&mut ledger, scope);
         judge(reserved)?;
         if let Some((uuid, ticker, places)) = reserve {
             if places > 0 {
@@ -230,14 +239,16 @@ impl ChainPlaces {
 }
 
 /// The coins whose places one ledger of [`ChainPlaces`] holds, as a check through the coin [`Self::ticker`] sees them:
-/// which entries of [`PendingChainPlaces`] the check takes into the ledger.
+/// which entries of [`PendingChainPlaces`] the check takes into the ledger, and which it counts and leaves pending.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LedgerScope {
     /// The coin the check is made through; a refusal names it.
     pub ticker: String,
     /// The platform whose outputs the coin's sends spend: the coin itself, or a token's platform.
     pub chain: String,
-    /// Whether the platform coin [`Self::chain`] itself uses this ledger.
+    /// Whether the platform coin [`Self::chain`] itself is known to use this ledger. When it is not, the platform
+    /// coin's own start-up entries are counted and left pending: the platform coin's own check takes them into its
+    /// ledger, which may be this one or another.
     pub platform_shares: bool,
     /// Whether the tokens of [`Self::chain`] use this ledger.
     pub tokens_share: bool,
@@ -259,7 +270,7 @@ impl LedgerScope {
     }
 
     /// A token of `platform`; every token of the platform uses the same ledger, and `platform_shares` tells whether
-    /// the platform coin does too.
+    /// the platform coin is known to use it too.
     pub fn token(ticker: &str, platform: &str, platform_shares: bool) -> LedgerScope {
         LedgerScope {
             ticker: ticker.to_owned(),
@@ -283,6 +294,12 @@ impl LedgerScope {
             self.tokens_share
         }
     }
+
+    /// Whether a check counts the start-up entry `entry` and leaves it pending: an entry of the platform coin itself,
+    /// when the platform coin is not known to use this ledger.
+    fn only_counts(&self, entry: &PendingPlaces) -> bool {
+        !self.platform_shares && entry.chain == self.chain && entry.ticker == self.chain
+    }
 }
 
 /// The places a swap found unfinished at start-up keeps through the coin `ticker` until it resumes.
@@ -298,8 +315,9 @@ struct PendingPlaces {
 /// The places of the swaps found unfinished at start-up that have not resumed yet, by coin. They are kept in the
 /// node's coins context (`CoinsContext::pending_chain_places`), not in a coin, because the coin may not be active
 /// yet. Every swap check and every withdraw check of a coin first moves the entries its ledger holds into the ledger
-/// ([`ChainPlaces::judge_and_reserve`], [`ChainPlaces::reserved_with_pending`]), without a check of their own; a
-/// swap that resumes drops its entries and takes what it still needs.
+/// ([`ChainPlaces::judge_and_reserve`], [`ChainPlaces::reserved_with_pending`]), without a check of their own. A check
+/// of a QRC20 token counts QTUM's own entries too, but leaves them here. A swap that resumes drops its entries and
+/// takes what it still needs.
 #[derive(Debug, Default)]
 pub struct PendingChainPlaces {
     entries: Mutex<Vec<PendingPlaces>>,
@@ -336,14 +354,19 @@ impl PendingChainPlaces {
             .collect()
     }
 
-    /// Removes and returns the entries that `scope` takes.
-    fn take(&self, scope: &LedgerScope) -> Vec<PendingPlaces> {
+    /// Removes and returns the entries that `scope` takes, and returns a copy of those it only counts.
+    fn take(&self, scope: &LedgerScope) -> (Vec<PendingPlaces>, Vec<PendingPlaces>) {
         let mut entries = self.lock();
         let (taken, kept) = std::mem::take(&mut *entries)
             .into_iter()
             .partition(|entry| scope.takes(entry));
         *entries = kept;
-        taken
+        let counted = entries
+            .iter()
+            .filter(|entry| scope.only_counts(entry))
+            .cloned()
+            .collect();
+        (taken, counted)
     }
 }
 
@@ -361,7 +384,8 @@ fn chain_of(ctx: &MmArc, ticker: &str) -> String {
 }
 
 /// Notes the places a swap found unfinished at start-up keeps through the coin `ticker` until it resumes: every
-/// check of a coin whose ledger holds them enters them first (see [`PendingChainPlaces`]).
+/// check of a coin whose ledger holds them enters them first, and a check of a QRC20 token counts those of QTUM (see
+/// [`PendingChainPlaces`]).
 pub fn note_unfinished_swap_places(ctx: &MmArc, uuid: SwapKey, ticker: &str, places: u32) {
     match CoinsContext::from_ctx(ctx) {
         Ok(coins_ctx) => coins_ctx
@@ -371,7 +395,7 @@ pub fn note_unfinished_swap_places(ctx: &MmArc, uuid: SwapKey, ticker: &str, pla
     }
 }
 
-/// Drops the start-up entries of the swap `uuid` that no check has entered yet: the swap resumed, or will never run.
+/// Drops the start-up entries of the swap `uuid` that no check has entered yet: the swap resumed, or its run ended.
 pub fn forget_unfinished_swap_places(ctx: &MmArc, uuid: &SwapKey) {
     if let Ok(coins_ctx) = CoinsContext::from_ctx(ctx) {
         coins_ctx.pending_chain_places.forget(uuid);
@@ -836,9 +860,9 @@ fn server_ancestry(
 
 /// The check of a swap of the coin `scope.ticker`, whose sends spend the outputs of `coin` (the coin itself, or the
 /// platform of an SLP token): `A` for the outputs a send of the swap's amount together with the locked amounts would
-/// spend, `U` from the ledger (with the places of the swaps found unfinished at start-up that `scope` takes) and `N`
-/// from the request. When it allows and `request.reserve_for` is given, the places are reserved in the same step. A
-/// swap that holds places through the coin already passes without a check, and a coin with the limit `0` is not
+/// spend, `U` from the ledger (with the places of the swaps found unfinished at start-up that `scope` takes or counts)
+/// and `N` from the request. When it allows and `request.reserve_for` is given, the places are reserved in the same
+/// step. A swap that holds places through the coin already passes without a check, and a coin with the limit `0` is not
 /// checked.
 ///
 /// # Errors
@@ -904,8 +928,8 @@ where
 
 /// The check of a withdraw of the coin `scope.ticker` whose transaction spends `inputs` of `fields` (the coin
 /// itself, or the platform of an SLP token) from `address`: `A` for those inputs, `U` the places of running swaps and
-/// of the swaps found unfinished at start-up that `scope` takes (they are entered into the ledger first), and `N` 1.
-/// Nothing is reserved. `record` is the recently-spent record of `fields`, whose guard the caller holds.
+/// of the swaps found unfinished at start-up that `scope` takes (they are entered into the ledger first) or counts, and
+/// `N` 1. Nothing is reserved. `record` is the recently-spent record of `fields`, whose guard the caller holds.
 ///
 /// # Errors
 ///

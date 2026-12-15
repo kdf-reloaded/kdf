@@ -2615,7 +2615,12 @@ wallet's chain of unconfirmed transactions has no room for it.
    its fee. A place is given back when its send is accepted, and all places
    when the swap ends. After a restart, the places of unfinished swaps are
    counted by every check and every withdraw of their coin from the start,
-   before the swaps resume; the swaps are never refused. A swap of version
+   before the swaps resume; the swaps are never refused. An unfinished swap
+   counts all the sends of its role until it resumes, also when some of them
+   were made before the restart. When its other coin is not enabled, it does
+   not resume, and its places stay counted until that coin is enabled or the
+   node stops. A check of a QRC20 token counts the places that unfinished
+   swaps keep on QTUM, also when QTUM uses another address. A swap of version
    two reserves its places at its start without a check and gives them back at
    its end.
 4. *Where.* The check runs where the readiness check of the status note of

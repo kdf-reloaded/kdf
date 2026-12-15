@@ -14,10 +14,14 @@
 //! - [`check_swap_room`] — the check, with or without the reservation.
 //! - [`retake_swap_places`], [`release_swap_places`], [`SwapPlacesGuard`] — a running swap's places.
 //! - [`note_unfinished_swap`] — the places of a swap found unfinished at start-up, entered at a coin's next check.
+//! - [`hold_places_of_resumed_swap`], [`drop_places_of_unrun_swap`] — the places of a swap resumed from its record,
+//!   from the start of its run, and when the swap's lock was not obtained.
 //!
 //! # Invariants
 //!
-//! - The coins a swap reserved through are noted, so its end releases every one of them.
+//! - The coins a swap reserved through are noted, so its end releases every one of them. Both coins of a swap resumed
+//!   from its record are noted when its run starts, because a coin's check may have entered the swap's start-up places
+//!   into the coin's ledger before.
 //! - The places a swap holds are never checked again: a swap that resumes is never refused.
 
 use super::{get_locked_amount_by_other_swaps, SwapsContext};
@@ -69,7 +73,7 @@ pub(crate) struct SwapLeg<'a> {
     pub(crate) amount: BigDecimal,
 }
 
-/// Notes that the swap `uuid` reserved places through `coin`.
+/// Notes that the run of the swap `uuid` releases its places through `coin` when it ends.
 fn note_holder(swap_ctx: &SwapsContext, uuid: Uuid, coin: &MmCoinEnum) {
     let mut holders = super::lock_ignoring_poison(&swap_ctx.chain_place_holders);
     let coins = holders.entry(uuid).or_default();
@@ -78,7 +82,7 @@ fn note_holder(swap_ctx: &SwapsContext, uuid: Uuid, coin: &MmCoinEnum) {
     }
 }
 
-/// Whether the swap `uuid` holds places through `coin`.
+/// Whether the swap `uuid` is noted with `coin`: it reserved places through it, or was resumed with it.
 fn holds(swap_ctx: &SwapsContext, uuid: &Uuid, coin: &MmCoinEnum) -> bool {
     super::lock_ignoring_poison(&swap_ctx.chain_place_holders)
         .get(uuid)
@@ -160,8 +164,8 @@ pub(crate) fn retake_swap_places(
     for (coin, places) in [(maker_coin, places.maker_coin), (taker_coin, places.taker_coin)] {
         coin.release_chain_places(uuid.as_bytes());
         if places > 0 {
-            coin.reserve_chain_places(*uuid.as_bytes(), places);
             note_holder(&swap_ctx, uuid, coin);
+            coin.reserve_chain_places(*uuid.as_bytes(), places);
         }
     }
 }
@@ -183,13 +187,45 @@ pub(crate) fn release_swap_places(ctx: &MmArc, uuid: &Uuid) {
     }
 }
 
-/// The places of a swap whose run could not take the swap's lock: a new swap releases what its match reserved; a
-/// swap resumed from its record drops its start-up entries, since the run that holds the lock takes its places.
-pub(crate) fn drop_places_of_unrun_swap(ctx: &MmArc, uuid: &Uuid, is_new: bool) {
-    if is_new {
+/// Notes that a run of the swap `uuid`, resumed from its record, holds the places of both its coins: those a coin's
+/// check entered from the swap's start-up entries, and those the swap takes later. From then on
+/// [`release_swap_places`] (a [`SwapPlacesGuard`]) releases them all, also when the run ends before the swap takes its
+/// places back. Returns `false` when another run in this process holds them already.
+pub(crate) fn hold_places_of_resumed_swap(
+    ctx: &MmArc,
+    uuid: Uuid,
+    maker_coin: &MmCoinEnum,
+    taker_coin: &MmCoinEnum,
+) -> bool {
+    let Ok(swap_ctx) = SwapsContext::from_ctx(ctx) else {
+        return false;
+    };
+    let mut holders = super::lock_ignoring_poison(&swap_ctx.chain_place_holders);
+    if holders.contains_key(&uuid) {
+        return false;
+    }
+    holders.insert(uuid, vec![maker_coin.clone(), taker_coin.clone()]);
+    true
+}
+
+/// The places of a swap whose run could not take the swap's lock. A new swap (`resumed_coins` is `None`) releases what
+/// its match reserved. A swap resumed from its record with `resumed_coins`, the maker and the taker coin, drops its
+/// start-up entries and releases those that a check entered into the coins' ledgers, unless another run in this
+/// process holds the swap's places: that run releases them when it ends.
+pub(crate) fn drop_places_of_unrun_swap(ctx: &MmArc, uuid: &Uuid, resumed_coins: Option<&(MmCoinEnum, MmCoinEnum)>) {
+    let Some((maker_coin, taker_coin)) = resumed_coins else {
         release_swap_places(ctx, uuid);
-    } else {
-        forget_unfinished_swap(ctx, uuid);
+        return;
+    };
+    forget_unfinished_swap(ctx, uuid);
+    let Ok(swap_ctx) = SwapsContext::from_ctx(ctx) else {
+        return;
+    };
+    // Kept locked until the release, so that no run starts to hold the places in between.
+    let holders = super::lock_ignoring_poison(&swap_ctx.chain_place_holders);
+    if !holders.contains_key(uuid) {
+        maker_coin.release_chain_places(uuid.as_bytes());
+        taker_coin.release_chain_places(uuid.as_bytes());
     }
 }
 
@@ -228,4 +264,4 @@ pub(crate) fn note_unfinished_swap(ctx: &MmArc, uuid: Uuid, maker_coin: &str, ta
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "chain_places_tests.rs"]
-mod chain_places_tests;
+pub(crate) mod chain_places_tests;
