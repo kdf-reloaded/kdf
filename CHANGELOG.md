@@ -187,7 +187,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `logs_block_range` unless the read through the node failover lowered it. The first reduction of a node is logged
   at WARN with the node and its new range. The read through the node failover is unchanged. This applies to ETH
   and ERC20 tokens. Detail: PR #631; CRD ch.17, status note of 2026-12-14 after R17.8.2.
-- **One rule decides the nonce of every EVM transaction the node signs.** Four changes to how the node reads and
+- **One rule decides the nonce of every EVM transaction the node signs.** Five changes to how the node reads and
   guards the next nonce of an address:
   - *The nonce the chain nodes agree on.* The node took the highest pending nonce that any chain node reported.
     One chain node with a too high answer could so make it sign a transaction that leaves a gap in the address's
@@ -195,23 +195,37 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     the highest such value and leaves out every chain node that reports more. The log names each one: "<host>
     (node <i> of <n>) reports pending nonce <h> for addr <address>, above nonce <v> that nodes of <k> hosts report;
     it is left out of this read". When no two hosts report the same value, the highest answer is taken as before.
+    Right after a transaction of the node was accepted, one host alone can move the nonce to the next one only:
+    a higher answer that no second host reports is read again for up to 30 seconds.
   - *`withdraw`, the NFT withdraw and the raw-transaction signer are covered.* They read the nonce the same way
     as a send does. That includes the wait of up to 30 seconds while the chain nodes do not yet report the
     transaction the node had accepted last, so such a call can take 30 seconds longer than before. A transaction
-    that is only built does not count as accepted. A raw transaction of the coin's own address that a chain node
-    accepts through `send_raw_transaction` does.
+    that is only built does not count as accepted. A raw transaction that a chain node accepts through
+    `send_raw_transaction` does, when its sender is the coin's own address or another address of the wallet that
+    the node built a transaction for since it started.
   - *Sends of different chains no longer wait for each other.* The lock that orders the signing is held for one
     chain and address. Before, it was one lock for all EVM coins of the node.
   - *The wait after an accepted send has an end.* After a chain node accepted a transaction, the node waited
-    without a limit until a chain node reported a higher pending nonce. It now waits 30 seconds at most, pauses
-    one second after a read that no chain node answered, and stops waiting when the node shuts down. At the 30
-    seconds it logs "no node reports a pending nonce above <n> for addr <address> 30 s after transaction <hash>
-    was accepted; going on" and reports the transaction as sent, as it does when the wait ends by the nonce.
+    without a limit until a chain node reported a higher pending nonce. The wait now ends 30 seconds after the
+    acceptance, where a read that is under way is finished first. It pauses one second after a read that no
+    chain node answered and stops when the node shuts down. At the end of the 30 seconds it logs "no node reports
+    a pending nonce above <n> for addr <address> 30 s after transaction <hash> was accepted; going on" and
+    reports the transaction as sent, as it does when the wait ends by the nonce.
+  - *A nonce is not taken again while its transaction is alive.* When the chain nodes still did not count the
+    node's last accepted transaction after 30 seconds, the node took that transaction as dropped and gave its
+    nonce to the next one. It now first asks every chain node for that transaction. When one returns it, pending
+    or mined, the next transaction takes the following nonce; when none has it, the nonce is taken again as
+    before; when no chain node answers the question, the send ends with an error and nothing is signed.
 
   Known limit: the node remembers its last accepted transaction in memory only. After a restart, or when another
-  program sends from the same address, a pending transaction that one chain node alone knows is not counted when
-  chain nodes of two hosts report the lower value. Nothing needs to be done. Detail: PR #633; CRD ch.35, status
-  note of 2026-12-14 after T35.41.
+  program sends from the same address, a transaction that one chain node alone knows, pending or just mined, is
+  not counted when chain nodes of two hosts report the lower value. The new transaction then takes the nonce of
+  that transaction, and only one of the two can be mined. Once the node has sent from an address, one host alone
+  is also not believed about a nonce more than one above the node's last one. When another program moved the
+  nonce further and only one host of several shows it, the node takes a lower nonce after the 30 seconds, and
+  that transaction is refused or cannot be mined until a second host reports the higher value. A coin whose
+  chain nodes are all of one host waits those 30 seconds and then takes the answer of its node. Detail: PR #633;
+  CRD ch.35, status note of 2026-12-14 after T35.41.
 
 ### Fixed
 

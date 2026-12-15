@@ -52,6 +52,9 @@ impl Nodes {
                         Reply::Body(error_body(&call.request, -32000, "nonce too low"))
                     }
                 },
+                // At the bound of a stale round the nodes are asked for the recorded transaction (CRD ch.35, status
+                // note of 2026-12-14 after T35.41, item 5): these nodes answer that they do not have it.
+                "eth_getTransactionByHash" => Reply::Body(result_body(&call.request, "null")),
                 other => panic!("the stub node does not serve `{other}`"),
             });
             instances.push(Web3Instance {
@@ -313,7 +316,9 @@ fn t35_41_a_record_of_another_chain_does_not_bind() {
     let (coins_ctx, clock) = stepped(&ctx);
     let other = NonceChain::Id(137);
     assert_ne!(coin.nonce_chain(), other);
-    coins_ctx.evm_accepted_nonces.record(&other, coin.my_address, 9.into());
+    coins_ctx
+        .evm_accepted_nonces
+        .record(&other, coin.my_address, 9.into(), H256::repeat_byte(9));
     let before = stale_lines().len();
 
     send(&ctx, &coin).unwrap();
@@ -343,7 +348,7 @@ fn t35_41_the_polls_of_step_three_never_wait() {
     let (coins_ctx, clock) = stepped(&ctx);
     coins_ctx
         .evm_accepted_nonces
-        .record(&coin.nonce_chain(), coin.my_address, 9.into());
+        .record(&coin.nonce_chain(), coin.my_address, 9.into(), H256::repeat_byte(9));
     let before = stale_lines().len();
 
     let nonce = get_addr_nonce(coin.my_address, nodes.instances.clone()).wait().unwrap();

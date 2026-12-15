@@ -1067,12 +1067,15 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   every second, with no upper bound, until a node reports a higher nonce (CRD ch.35 R35.1.12 steps 1 and 3). In
   KDF Reloaded, when nodes of two or more hosts report the same value, the highest such value is the nonce, and a
   node that reports more is named in a WARN line and left out of that read; when no two hosts agree, the highest
-  answer is taken. `withdraw`, the NFT withdraw and the raw-transaction signer use that read too, with the wait on
+  answer is taken, except that right after an accepted transaction of the node one host alone moves the nonce to
+  the next one only. `withdraw`, the NFT withdraw and the raw-transaction signer use that read too, with the wait on
   an answer that does not yet show the last accepted transaction (CRD ch.35 R35.1.12A). The lock that orders the
-  signing is held per chain and address. The wait after an accepted send ends 30 seconds after the acceptance at
-  the latest, with a WARN line, and the transaction is reported as sent. These are Reloaded additions; nothing
-  else of GLEEC KDF was checked for them. A peer sees none of it, so no switch exists. Detail: PR #633; CRD ch.35,
-  status note of 2026-12-14 after T35.41.
+  signing is held per chain and address. The wait after an accepted send ends 30 seconds after the acceptance,
+  where a read that is under way is finished first, with a WARN line, and the transaction is reported as sent.
+  Before a nonce is taken again because the nodes do not count the last accepted transaction, every node is
+  asked for that transaction, and when one returns it the next nonce is taken. These are Reloaded additions;
+  nothing else of GLEEC KDF was checked for them. A peer sees none of it, so no switch exists. Detail: PR #633;
+  CRD ch.35, status note of 2026-12-14 after T35.41.
 
 - **An EVM node that refuses `eth_getLogs` for a single block is skipped for log reads, and the log window shrinks
   only to a size a node answered.** KDF Reloaded makes the window of its event searches (`logs_block_range`)

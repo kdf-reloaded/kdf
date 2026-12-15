@@ -124,7 +124,8 @@ impl MarketCoinOps for EthCoin {
                 .map_err(|e| selfi.broadcast_error_text(e.to_string()))?;
             let hash = *pending.tx_hash();
             // CRD ch.35, status note of 2026-12-14 after T35.41, item 2: an accepted transaction of the coin's own
-            // address is recorded as an accepted broadcast; the answer does not depend on it.
+            // address, or of an address whose nonce this node has read, is recorded as an accepted broadcast of its
+            // sender; the answer does not depend on it.
             selfi.record_accepted_raw_tx(&bytes);
             Ok(format!("{:02x}", hash))
         };
@@ -148,7 +149,8 @@ impl MarketCoinOps for EthCoin {
                 .map_err(|e| selfi.broadcast_error_text(e.to_string()))?;
             let hash = *pending.tx_hash();
             // CRD ch.35, status note of 2026-12-14 after T35.41, item 2: an accepted transaction of the coin's own
-            // address is recorded as an accepted broadcast; the answer does not depend on it.
+            // address, or of an address whose nonce this node has read, is recorded as an accepted broadcast of its
+            // sender; the answer does not depend on it.
             selfi.record_accepted_raw_tx(&bytes);
             Ok(format!("{:02x}", hash))
         };
