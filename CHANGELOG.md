@@ -418,7 +418,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   kept its signed transaction, and in a version-two swap a failed maker payment or taker funding, after which a
   payment may be out. The exception there is an error that says nothing was signed because the node is stopping.
   An EVM send that waits for another send of the same address when the node is stopping now ends with such an
-  error and signs nothing; before, it went on and signed. Nothing needs to be done. Detail: PR #<n>; CRD ch.51
+  error and signs nothing; before, it went on and signed. Nothing needs to be done. Detail: PR #637; CRD ch.51
   (status note of 2026-12-15 after R58B), ch.52 (after R9), ch.35 (after T35.41).
 
 #### Shielded coins
