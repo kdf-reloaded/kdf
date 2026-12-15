@@ -17,12 +17,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   withdraws at 23 unconfirmed transactions of the wallet's own, two places being kept free, although the Komodo
   daemon and Bitcoin Cash Node have no such limit.
   - *What to do:* set `unconfirmed_chain_limit` in the coin's entry of the coins file to a higher value, or to `0` to
-    turn the check off, for a coin whose nodes allow longer chains.
+    turn the check off, for a coin whose nodes allow longer chains. Detail: PR #636.
 - **A withdraw is refused when it would take a place a running swap needs.** A UTXO withdraw counts the places that
   running swaps of the coin have reserved for their own sends, and is refused with "<ticker>: too many of this
   wallet's transactions are waiting for a block (<n> of <limit>); wait for the next block and try again" when it
   would leave them no room. This also applies to `withdraw` with `max`.
-  - *What to do:* wait for the next block, or until the running swaps have sent their payments.
+  - *What to do:* wait for the next block, or until the running swaps have sent their payments. Detail: PR #636.
 - **`my_swap_recovery_status` gives the bytes of a claim transaction only on request.** Since 0.5.2 the answer held
   `tx_hex` of every transaction in `attempts` and in `recorded_by_swap`. From this release an entry or an item of a
   claim (`"action": "SpentOtherPayment"`) has its `tx_hash` and an empty `tx_hex`, and so has each item of the
@@ -282,7 +282,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   measured, only the node's own sends count. Among unconfirmed outputs, those with the shortest chain are spent
   first. The limit is 25; `unconfirmed_chain_limit` in a coin's entry sets another one, and `0` turns the check off.
   ZHTLC and coins that are not UTXO coins are not checked. Detail: CRD ch.51, status note of 2026-12-15 before
-  §51.7; [Network configuration](docs/NETWORK_CONFIG.md#unconfirmed-chain-limit).
+  §51.7; PR #636; [Network configuration](docs/NETWORK_CONFIG.md#unconfirmed-chain-limit).
 
 #### Code scanning
 

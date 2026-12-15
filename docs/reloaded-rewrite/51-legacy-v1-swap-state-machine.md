@@ -7450,8 +7450,8 @@ reference rows alike.
   note (the look for a second broadcast) and item 7 of T69 belong to it;
   they record the maintainer's decision of 2026-12-14 and rest on the
   status note of 2026-12-14 after chapter 35 R35.1.12 about the look.
-- *Clean-side addition of 2026-12-15:* the status note before §51.7 on the
-  room in the chain of unconfirmed transactions. Reloaded-original; it
+- *Clean-side addition of 2026-12-15 (PR #636):* the status note before §51.7
+  on the room in the chain of unconfirmed transactions. Reloaded-original; it
   records the maintainer's decisions of 2026-12-14 and 2026-12-15, rests on
   this repository's code and on the public mempool rules of Bitcoin Core,
   takes no forbidden-class input and changes no sentence of the chapter.
