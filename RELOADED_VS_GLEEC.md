@@ -1098,7 +1098,7 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   to order the inputs by value only, as its baseline did. The CRD names a canonical input order for GLEEC KDF (ch.38
   R38.5B.4) but records no preference for confirmed outputs. The answers of `fetch_utxos` and `consolidate_utxos`
   stay in value order. A peer sees only which outputs a payment spends, which it does not check, so no switch
-  exists. CRD ch.38, status note of 2026-12-15 after R38.5B.4.
+  exists. Detail: PR #635; CRD ch.38, status note of 2026-12-15 after R38.5B.4.
 
 ### Removed / disabled in KDF Reloaded
 
