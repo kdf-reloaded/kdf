@@ -5121,6 +5121,39 @@ finished swap — a difference only for a reused identifier, which
 version-4 random identifiers make negligible. This is a
 Reloaded-original divergence from both rows, documented here as such.
 
+> **Status note (2026-12-15, Reloaded-original, clean side; maintainer
+> decision of 2026-12-15).** *A step that fails while the node is
+> stopping.* Three rules for the run loop of R4. No existing sentence is
+> changed.
+>
+> 1. *A failure is not saved.* When a stage ends while the node is
+>    stopping, an event of a failure that the stage returns is not saved.
+>    A failure event is an event whose type name ends in `Failed`; the
+>    refund events of R19 and R32 are not failure events. The events that
+>    the stage returned before the failure are saved as always. The event
+>    that is not saved has no other effect: no ban or penalty of the
+>    counterparty, no status line, no stream event, no published report,
+>    no change of the swap's state. The run loop then exits. At the next
+>    start the swap resumes from its record (R6, R7), at the stage that
+>    failed. A payment stage resumed there first asks whether its
+>    payment is already on chain, as it does after any stop.
+> 2. *The exception.* A failure event of a send that holds the kept
+>    signed transaction (the `failed_tx` member, T68) is saved as before,
+>    because the follow of that transaction needs it.
+> 3. *No next stage.* When a stage ends while the node is stopping, the
+>    run loop saves what items 1 and 2 let it save and exits instead of
+>    starting the next stage. The swap is not marked finished and no
+>    report of R48 is made. A stage after which the swap has no next
+>    stage, and whose events are all saved, ends the run as before,
+>    with its report.
+>
+> The stop signal of a running swap is unchanged. A swap whose loop has
+> not yet observed it still ends at its next stage end by item 3.
+> Chapter 52 has the same rules for version-two swaps (its status note of
+> 2026-12-15 after R9), and chapter 35 the EVM send that ends because the
+> node is stopping (its status note of 2026-12-15 after T35.41). The
+> reference was not checked for this note. Test row T70.
+
 ## 51.9 Bound Wire Field and Type Expectations
 
 **R59.** *Three negotiation-data shapes, untagged.* The negotiation
@@ -6521,6 +6554,23 @@ of 2026-12-14 in §51.6J).* With scripted EVM nodes:
    end, none starts; a second broadcast of the same recorded transaction
    starts no second look; the answers are those of item 3.
 
+**T70.** *A stage that fails while the node is stopping (the status note
+of 2026-12-15 after R58B).* For a maker and for a taker:
+
+1. a failure event without a kept transaction, returned while the node is
+   stopping, is not saved, causes no ban, penalty, status line or stream
+   event, and the run loop exits; the record resumes at that stage;
+2. the same event while the node is not stopping is saved as before;
+3. a send failure with a kept transaction, returned while the node is
+   stopping, is saved and the run loop exits;
+4. a success event followed by a failure in one return, while the node is
+   stopping, saves the success event only;
+5. a success event returned while the node is stopping is saved and the
+   run loop exits without starting the next stage;
+6. a success event after which the swap has no next stage, returned
+   while the node is stopping, is saved and the report is made;
+7. every failure event type of both roles is covered.
+
 ## 51.13 Deferred Work
 
 **D1.** *Migration of the legacy machines onto the chapter-14 runtime.*
@@ -7406,3 +7456,9 @@ reference rows alike.
   note (the look for a second broadcast) and item 7 of T69 belong to it;
   they record the maintainer's decision of 2026-12-14 and rest on the
   status note of 2026-12-14 after chapter 35 R35.1.12 about the look.
+- *Clean-side addition of 2026-12-15:* the status note of 2026-12-15
+  after R58B (a stage that fails while the node is stopping) and the test
+  row T70. Reloaded-original; it records the maintainer's decisions of
+  2026-12-15 and rests on this repository's code and on the cleared text
+  of R4, R6, R7, R19 and R32. It takes no forbidden-class input and
+  changes no sentence of the chapter.

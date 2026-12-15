@@ -1632,18 +1632,22 @@ pub(crate) async fn sign_and_send_transaction_paced_impl(
     let coins_ctx = try_tx_s!(CoinsContext::from_ctx(&ctx));
     let chain = coin.nonce_chain();
     // CRD ch.35, status note of 2026-12-14 after T35.41, item 3: the lock of the chain and the sending address.
-    let _nonce_lock = coins_ctx
-        .evm_nonce_locks
-        .lock(&chain, addr, |start, now| {
-            if ctx.is_stopping() {
-                return ERR!("MM is stopping, aborting sign_and_send_transaction_impl in NONCE_LOCK");
-            }
-            if start < now {
-                status.status(tags!(), "Waiting for NONCE_LOCK…")
-            }
-            Ok(0.5)
-        })
-        .await;
+    // A wait that ends because the node is stopping ends the send: no nonce is read, nothing is signed or broadcast,
+    // and the error carries the marker that says so ([`crate::swap_evidence::SEND_STOPPED_BEFORE_SIGNING`]).
+    let _nonce_lock = try_tx_s!(
+        coins_ctx
+            .evm_nonce_locks
+            .lock(&chain, addr, |start, now| {
+                if ctx.is_stopping() {
+                    return Err(crate::swap_evidence::send_stopped_before_signing_text(coin.ticker()));
+                }
+                if start < now {
+                    status.status(tags!(), "Waiting for NONCE_LOCK…")
+                }
+                Ok(0.5)
+            })
+            .await
+    );
     status.status(tags!(), "get_addr_nonce…");
     // CRD ch.35, status note of 2026-12-14 after T35.41, items 1, 2 and 5, and R35.1.12A items 1 to 4: the nonce is
     // the one the nodes agree on, step 1 is asked again while no answer counts against the nonce of the last

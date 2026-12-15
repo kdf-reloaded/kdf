@@ -718,6 +718,30 @@ pub enum SwapStateMachineError {
     ReentrancyLock(String),
     #[display(fmt = "Recreate error: {}", _0)]
     Recreate(String),
+    /// The run ended because the node is stopping, and the event of the transition `event` was not saved. The swap
+    /// resumes at its last saved step at the next start. Not an error of the swap: the handler logs it as the stop
+    /// it is ([`SwapStateMachineError::is_node_stop`]).
+    #[display(
+        fmt = "the node is stopping, the event {} is not saved, the swap resumes at this step at the next start",
+        event
+    )]
+    StopEventNotSaved { event: &'static str },
+    /// The run ended because the node is stopping: the event of the last transition is saved, and the next state
+    /// does not run. The swap resumes from its saved record at the next start.
+    #[display(fmt = "the node is stopping, the swap stops before its next step")]
+    StopBeforeNextStep,
+}
+
+impl SwapStateMachineError {
+    /// Whether the error is the end of a run by the stop of the node, not a failure.
+    pub fn is_node_stop(&self) -> bool {
+        match self {
+            SwapStateMachineError::StopEventNotSaved { .. } | SwapStateMachineError::StopBeforeNextStep => true,
+            SwapStateMachineError::Storage(_)
+            | SwapStateMachineError::ReentrancyLock(_)
+            | SwapStateMachineError::Recreate(_) => false,
+        }
+    }
 }
 
 /// Errors when recreating a state machine from stored events.
@@ -1495,7 +1519,7 @@ pub(super) async fn swap_kickstart_coins<T: GetSwapCoins>(
 /// Generic V2 swap kickstart: recreates the state machine from stored events
 /// and resumes execution from the last persisted state.
 pub(super) async fn swap_kickstart_handler<
-    T: StorableStateMachine<RecreateCtx = SwapRecreateCtx<MakerCoin, TakerCoin>>,
+    T: StorableStateMachine<RecreateCtx = SwapRecreateCtx<MakerCoin, TakerCoin>, Error = MmError<SwapStateMachineError>>,
     MakerCoin: MmCoin + MakerCoinSwapOpsV2,
     TakerCoin: MmCoin + TakerCoinSwapOpsV2,
 >(
@@ -1506,7 +1530,6 @@ pub(super) async fn swap_kickstart_handler<
     taker_coin: TakerCoin,
 ) where
     <T::Storage as StateMachineStorage>::MachineId: Copy + std::fmt::Display,
-    T::Error: std::fmt::Display,
     T::RecreateError: std::fmt::Display,
 {
     let recreate_context = SwapRecreateCtx { maker_coin, taker_coin };
@@ -1520,7 +1543,12 @@ pub(super) async fn swap_kickstart_handler<
     };
 
     if let Err(e) = state_machine.kickstart(state).await {
-        error!("Error {} on trying to run the swap {}", e, uuid);
+        // The end of a run by the stop of the node is not an error of the swap.
+        if e.get_inner().is_node_stop() {
+            info!("swap {}: {}", uuid, e.get_inner());
+        } else {
+            error!("Error {} on trying to run the swap {}", e, uuid);
+        }
     }
 }
 

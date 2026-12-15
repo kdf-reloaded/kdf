@@ -543,7 +543,14 @@ pub async fn run_taker_swap(swap: RunTakerSwapInput, ctx: MmArc) {
             loop {
                 let res = running_swap.handle_command(command).await.expect("!handle_command");
                 events = res.1;
-                for event in events {
+                // Before any effect of an event: while the node is stopping a failure of the step is not saved, and
+                // the run does not start its next step (the decision is free of I/O: `swap_step_stop`).
+                let decision = TakerSwapEvent::decide_batch(&events, res.0.is_some(), ctx.is_stopping());
+                let unsaved_name = events
+                    .get(decision.keep)
+                    .and_then(TakerSwapEvent::failure)
+                    .map(|(name, _)| name);
+                for event in events.into_iter().take(decision.keep) {
                     let to_save = TakerSavedEvent {
                         timestamp: now_ms(),
                         event: event.clone(),
@@ -576,6 +583,19 @@ pub async fn run_taker_swap(swap: RunTakerSwapInput, ctx: MmArc) {
                         })
                         .ok();
                     running_swap.apply_event(event);
+                }
+                match decision.end {
+                    super::swap_step_stop::RunEnd::Continues => (),
+                    super::swap_step_stop::RunEnd::UnsavedFailure => {
+                        if let Some(name) = unsaved_name {
+                            log!((super::swap_step_stop::unsaved_event_line(&running_swap.uuid, name)));
+                        }
+                        break;
+                    },
+                    super::swap_step_stop::RunEnd::BeforeNextStep => {
+                        log!((super::swap_step_stop::stops_before_next_step_line(&running_swap.uuid)));
+                        break;
+                    },
                 }
                 match res.0 {
                     Some(c) => {
@@ -943,6 +963,65 @@ impl TakerSwapEvent {
             | TakerSwapEvent::TakerPaymentRefundedByWatcher(_)
             | TakerSwapEvent::Finished => (),
         }
+    }
+
+    /// The name and the error of an event that is a failure of a step: the twelve variants whose name ends in
+    /// `Failed`. `TakerPaymentWaitRefundStarted`, `TakerPaymentRefunded` and the like are not failures, even where
+    /// `is_error` counts them. The match lists every variant with no wildcard arm, so a variant added later does not
+    /// compile until it is decided here.
+    pub(super) fn failure(&self) -> Option<(&'static str, &SwapError)> {
+        match self {
+            TakerSwapEvent::StartFailed(error) => Some(("StartFailed", error)),
+            TakerSwapEvent::NegotiateFailed(error) => Some(("NegotiateFailed", error)),
+            TakerSwapEvent::TakerFeeSendFailed(error) => Some(("TakerFeeSendFailed", error)),
+            TakerSwapEvent::MakerPaymentValidateFailed(error) => Some(("MakerPaymentValidateFailed", error)),
+            TakerSwapEvent::MakerPaymentWaitConfirmFailed(error) => Some(("MakerPaymentWaitConfirmFailed", error)),
+            TakerSwapEvent::TakerPaymentTransactionFailed(error) => Some(("TakerPaymentTransactionFailed", error)),
+            TakerSwapEvent::TakerPaymentDataSendFailed(error) => Some(("TakerPaymentDataSendFailed", error)),
+            TakerSwapEvent::TakerPaymentWaitConfirmFailed(error) => Some(("TakerPaymentWaitConfirmFailed", error)),
+            TakerSwapEvent::TakerPaymentWaitForSpendFailed(error) => Some(("TakerPaymentWaitForSpendFailed", error)),
+            TakerSwapEvent::MakerPaymentSpendConfirmFailed(error) => Some(("MakerPaymentSpendConfirmFailed", error)),
+            TakerSwapEvent::MakerPaymentSpendFailed(error) => Some(("MakerPaymentSpendFailed", error)),
+            TakerSwapEvent::TakerPaymentRefundFailed(error) => Some(("TakerPaymentRefundFailed", error)),
+            TakerSwapEvent::Started(_)
+            | TakerSwapEvent::Negotiated(_)
+            | TakerSwapEvent::TakerFeeSent(_)
+            | TakerSwapEvent::TakerPaymentInstructionsReceived(_)
+            | TakerSwapEvent::MakerPaymentReceived(_)
+            | TakerSwapEvent::MakerPaymentWaitConfirmStarted
+            | TakerSwapEvent::MakerPaymentValidatedAndConfirmed
+            | TakerSwapEvent::TakerPaymentSent(_)
+            | TakerSwapEvent::WatcherMessageSent
+            | TakerSwapEvent::TakerPaymentSpent(_)
+            | TakerSwapEvent::MakerPaymentSpent(_)
+            | TakerSwapEvent::MakerPaymentSpendConfirmed
+            | TakerSwapEvent::MakerPaymentSpentByWatcher(_)
+            | TakerSwapEvent::TakerPaymentWaitRefundStarted { .. }
+            | TakerSwapEvent::TakerPaymentRefundStarted
+            | TakerSwapEvent::TakerPaymentRefunded(_)
+            | TakerSwapEvent::TakerPaymentRefundFinished
+            | TakerSwapEvent::TakerPaymentRefundedByWatcher(_)
+            | TakerSwapEvent::Finished => None,
+        }
+    }
+
+    /// Whether the event is not saved while the node is stopping: a failure that carries no kept transaction.
+    pub(super) fn is_unsaved_while_stopping(&self) -> bool {
+        self.failure().is_some_and(|(_, error)| error.failed_tx.is_none())
+    }
+
+    /// The decision of the run for the batch `events` of a step, when the stop flag is `stopping`.
+    pub(super) fn decide_batch(
+        events: &[TakerSwapEvent],
+        has_next_step: bool,
+        stopping: bool,
+    ) -> super::swap_step_stop::BatchDecision {
+        super::swap_step_stop::decide_batch(
+            events,
+            has_next_step,
+            stopping,
+            TakerSwapEvent::is_unsaved_while_stopping,
+        )
     }
 }
 

@@ -50,6 +50,7 @@ use uuid::Uuid;
 use super::display_amounts::{display_rounded_up, display_truncated};
 use super::evidence_wait::{recovery_unanswered_text, Read};
 use super::swap_lock::SwapLock;
+use super::swap_step_stop::{answer_for_transition, V2Transition, WalletSendFailure};
 use super::swap_v2_common::*;
 use super::swap_v2_pb::*;
 use super::SwapConfirmationsSettings;
@@ -240,6 +241,38 @@ pub struct TakerSwapStateMachine<MakerCoin: MmCoin + MakerCoinSwapOpsV2, TakerCo
     /// `Negotiated`, which also re-creates this reservation on resume (R63),
     /// does not itself carry it.
     pub taker_payment_fee_reservable: MmNumber,
+    /// What the failed taker funding send says about its error, from the send to the transition into `Aborted` that
+    /// follows it. The hook before a transition reads it, and it is never persisted (it is not part of any event).
+    wallet_send_failure: Option<WalletSendFailure>,
+}
+
+impl TakerSwapEvent {
+    /// The name of the event and how its transition counts for the stop of the node: a failure is a transition into
+    /// `Aborted`, `TakerFundingRefundRequired` or `TakerPaymentRefundRequired`. The match lists every variant with
+    /// no wildcard arm, so a variant added later does not compile until it is decided here.
+    pub(super) fn stop_class(&self) -> (&'static str, V2Transition) {
+        match self {
+            TakerSwapEvent::Initialized { .. } => ("Initialized", V2Transition::Success),
+            TakerSwapEvent::Negotiated { .. } => ("Negotiated", V2Transition::Success),
+            TakerSwapEvent::TakerFundingSent { .. } => ("TakerFundingSent", V2Transition::Success),
+            TakerSwapEvent::TakerFundingRefundRequired { .. } => ("TakerFundingRefundRequired", V2Transition::Failure),
+            TakerSwapEvent::MakerPaymentAndFundingSpendPreimgReceived { .. } => {
+                ("MakerPaymentAndFundingSpendPreimgReceived", V2Transition::Success)
+            },
+            TakerSwapEvent::MakerPaymentConfirmed { .. } => ("MakerPaymentConfirmed", V2Transition::Success),
+            TakerSwapEvent::TakerPaymentSent { .. } => ("TakerPaymentSent", V2Transition::Success),
+            TakerSwapEvent::TakerPaymentSentPreimageSendingSkipped { .. } => {
+                ("TakerPaymentSentPreimageSendingSkipped", V2Transition::Success)
+            },
+            TakerSwapEvent::TakerPaymentRefundRequired { .. } => ("TakerPaymentRefundRequired", V2Transition::Failure),
+            TakerSwapEvent::TakerPaymentSpent { .. } => ("TakerPaymentSpent", V2Transition::Success),
+            TakerSwapEvent::MakerPaymentSpent { .. } => ("MakerPaymentSpent", V2Transition::Success),
+            TakerSwapEvent::TakerFundingRefunded { .. } => ("TakerFundingRefunded", V2Transition::SuccessFinal),
+            TakerSwapEvent::TakerPaymentRefunded { .. } => ("TakerPaymentRefunded", V2Transition::SuccessFinal),
+            TakerSwapEvent::Aborted { .. } => ("Aborted", V2Transition::Failure),
+            TakerSwapEvent::Completed => ("Completed", V2Transition::SuccessFinal),
+        }
+    }
 }
 
 impl<MakerCoin, TakerCoin> TakerSwapStateMachine<MakerCoin, TakerCoin>
@@ -1168,6 +1201,7 @@ where
             swap_version: repr.swap_version,
             maker_payment_spend_headroom,
             taker_payment_fee_reservable,
+            wallet_send_failure: None,
         };
 
         Ok((RestoredMachine::new(machine), current_state))
@@ -1229,6 +1263,15 @@ where
         // Every entry, not just the two the swap trades in: an ERC20 leg files
         // its spend headroom under the platform coin (ch.52 R59).
         super::release_all_v2_locked_amounts(&self.ctx, &self.uuid);
+    }
+
+    fn before_store(&mut self, event: &TakerSwapEvent) -> TransitionAnswer<Self::Error> {
+        // Asked before `on_event`, so that a transition that is not stored changes nothing of the machine.
+        answer_for_transition(
+            event.stop_class(),
+            self.wallet_send_failure.take(),
+            self.ctx.is_stopping(),
+        )
     }
 
     fn on_event(&mut self, event: &TakerSwapEvent) {
@@ -1814,6 +1857,8 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for N
         let funding_tx = match sm.taker_coin.send_taker_funding(funding_args).await {
             Ok(tx) => tx,
             Err(e) => {
+                // The decision of the stop reads the error value of the send, before it is formatted below.
+                sm.wallet_send_failure = Some(WalletSendFailure::of_error_text(&e.get_plain_text_format()));
                 let reason = AbortReason::FailedToSendPayment(format!("Failed to send taker funding: {:?}", e));
                 return Self::change_state(Aborted::new(reason), sm).await;
             },

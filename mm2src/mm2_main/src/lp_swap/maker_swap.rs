@@ -2912,6 +2912,61 @@ impl MakerSwapEvent {
             | MakerSwapEvent::Finished => (),
         }
     }
+
+    /// The name and the error of an event that is a failure of a step: the eleven variants whose name ends in
+    /// `Failed`. `MakerPaymentWaitRefundStarted`, `MakerPaymentRefunded` and the like are not failures, even where
+    /// `is_error` counts them. The match lists every variant with no wildcard arm, so a variant added later does not
+    /// compile until it is decided here.
+    pub(super) fn failure(&self) -> Option<(&'static str, &SwapError)> {
+        match self {
+            MakerSwapEvent::StartFailed(error) => Some(("StartFailed", error)),
+            MakerSwapEvent::NegotiateFailed(error) => Some(("NegotiateFailed", error)),
+            MakerSwapEvent::TakerFeeValidateFailed(error) => Some(("TakerFeeValidateFailed", error)),
+            MakerSwapEvent::MakerPaymentTransactionFailed(error) => Some(("MakerPaymentTransactionFailed", error)),
+            MakerSwapEvent::MakerPaymentDataSendFailed(error) => Some(("MakerPaymentDataSendFailed", error)),
+            MakerSwapEvent::MakerPaymentWaitConfirmFailed(error) => Some(("MakerPaymentWaitConfirmFailed", error)),
+            MakerSwapEvent::TakerPaymentValidateFailed(error) => Some(("TakerPaymentValidateFailed", error)),
+            MakerSwapEvent::TakerPaymentWaitConfirmFailed(error) => Some(("TakerPaymentWaitConfirmFailed", error)),
+            MakerSwapEvent::TakerPaymentSpendFailed(error) => Some(("TakerPaymentSpendFailed", error)),
+            MakerSwapEvent::TakerPaymentSpendConfirmFailed(error) => Some(("TakerPaymentSpendConfirmFailed", error)),
+            MakerSwapEvent::MakerPaymentRefundFailed(error) => Some(("MakerPaymentRefundFailed", error)),
+            MakerSwapEvent::Started(_)
+            | MakerSwapEvent::Negotiated(_)
+            | MakerSwapEvent::MakerPaymentInstructionsReceived(_)
+            | MakerSwapEvent::TakerFeeValidated(_)
+            | MakerSwapEvent::MakerPaymentSent(_)
+            | MakerSwapEvent::TakerPaymentReceived(_)
+            | MakerSwapEvent::TakerPaymentWaitConfirmStarted
+            | MakerSwapEvent::TakerPaymentValidatedAndConfirmed
+            | MakerSwapEvent::TakerPaymentSpent(_)
+            | MakerSwapEvent::TakerPaymentSpendConfirmStarted
+            | MakerSwapEvent::TakerPaymentSpendConfirmed
+            | MakerSwapEvent::MakerPaymentWaitRefundStarted { .. }
+            | MakerSwapEvent::MakerPaymentRefundStarted
+            | MakerSwapEvent::MakerPaymentRefunded(_)
+            | MakerSwapEvent::MakerPaymentRefundFinished
+            | MakerSwapEvent::Finished => None,
+        }
+    }
+
+    /// Whether the event is not saved while the node is stopping: a failure that carries no kept transaction.
+    pub(super) fn is_unsaved_while_stopping(&self) -> bool {
+        self.failure().is_some_and(|(_, error)| error.failed_tx.is_none())
+    }
+
+    /// The decision of the run for the batch `events` of a step, when the stop flag is `stopping`.
+    pub(super) fn decide_batch(
+        events: &[MakerSwapEvent],
+        has_next_step: bool,
+        stopping: bool,
+    ) -> super::swap_step_stop::BatchDecision {
+        super::swap_step_stop::decide_batch(
+            events,
+            has_next_step,
+            stopping,
+            MakerSwapEvent::is_unsaved_while_stopping,
+        )
+    }
 }
 
 #[derive(Deserialize)]
@@ -3471,7 +3526,14 @@ pub async fn run_maker_swap(swap: RunMakerSwapInput, ctx: MmArc) {
             loop {
                 let res = running_swap.handle_command(command).await.expect("!handle_command");
                 events = res.1;
-                for event in events {
+                // Before any effect of an event: while the node is stopping a failure of the step is not saved, and
+                // the run does not start its next step (the decision is free of I/O: `swap_step_stop`).
+                let decision = MakerSwapEvent::decide_batch(&events, res.0.is_some(), ctx.is_stopping());
+                let unsaved_name = events
+                    .get(decision.keep)
+                    .and_then(MakerSwapEvent::failure)
+                    .map(|(name, _)| name);
+                for event in events.into_iter().take(decision.keep) {
                     let to_save = MakerSavedEvent {
                         timestamp: now_ms(),
                         event: event.clone(),
@@ -3518,6 +3580,19 @@ pub async fn run_maker_swap(swap: RunMakerSwapInput, ctx: MmArc) {
                         })
                         .ok();
                     running_swap.apply_event(event);
+                }
+                match decision.end {
+                    super::swap_step_stop::RunEnd::Continues => (),
+                    super::swap_step_stop::RunEnd::UnsavedFailure => {
+                        if let Some(name) = unsaved_name {
+                            log!((super::swap_step_stop::unsaved_event_line(&running_swap.uuid, name)));
+                        }
+                        break;
+                    },
+                    super::swap_step_stop::RunEnd::BeforeNextStep => {
+                        log!((super::swap_step_stop::stops_before_next_step_line(&running_swap.uuid)));
+                        break;
+                    },
                 }
                 match res.0 {
                     Some(c) => {

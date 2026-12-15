@@ -1390,6 +1390,30 @@ never wait under item 2.
 > written by the raw submission holds the hash of the raw transaction,
 > and the build-only sites take the same nonce at the bound.
 
+> **Status note (2026-12-15, Reloaded-original, clean side; maintainer
+> decision of 2026-12-15).** *A send that waits for the lock while the
+> node is stopping.* One addition to item 3 of the status note of
+> 2026-12-14 above. No sentence above is changed.
+>
+> A send that waits for the lock of item 3 when the node is stopping ends
+> with an error that names the coin and the stop. It reads no nonce,
+> signs nothing, broadcasts nothing, writes no record and keeps no
+> transaction. `withdraw` and the raw-transaction signer already end so.
+> The error of the send carries a fixed marker that says nothing was
+> signed because the node is stopping; a version-two swap uses it to tell
+> such a failure of its payment send from one after which a payment may
+> be out (chapter 52, the status note of 2026-12-15 after R9). A legacy
+> swap does not save the failure of such a send while the node is
+> stopping, since it holds no kept transaction (chapter 51, the status
+> note of 2026-12-15 after R58B). The reference was not checked for this
+> note.
+>
+> T35.48 *The lock when the node is stopping.* A send that waits for the
+> lock of its chain and address while another holder has it, on a node
+> that is stopping, ends with the error of the stop and its marker; no
+> node is asked for a nonce, no node gets a transaction, and no record is
+> written.
+
 R35.1.13 **Token-metadata reads (informative; Reloaded choice).** In both
 reference rows the reads of an ERC-20 contract's `symbol` and `decimals`
 (`get_token_info`, and the on-chain decimals read of R35.1.2 phase 5) do not
@@ -3638,4 +3662,11 @@ is decided together with this item.
   this repository's code and on the cleared text of R35.1.12 and R35.1.12A
   and of chapter 51 R100.
   It takes no forbidden-class input, so chapter 01 R38 is not engaged and
+  no gate pass is required. No cleared sentence was edited.
+- *Clean-side addition of 2026-12-15 (forbidden corpus not consulted):*
+  the status note of 2026-12-15 after T35.41 (a send that waits for the
+  lock while the node is stopping) with the test row T35.48. It records
+  the maintainer's decisions of 2026-12-15 and rests on this
+  repository's code and on the status note of 2026-12-14 before it. It
+  takes no forbidden-class input, so chapter 01 R38 is not engaged and
   no gate pass is required. No cleared sentence was edited.

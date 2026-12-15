@@ -409,6 +409,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   (ARRR); the other coin families send their fee as before. The swap's events and the RPC answers are unchanged,
   and the new field of the record is in no RPC answer. A saved fee that the network no longer takes ends the
   swap at the fee step. Detail: PR #622; CRD ch.51 R27a.
+- **A swap step that fails while the node is stopping no longer ends the swap.** A step that was running when
+  the node was asked to stop could fail because of the stop, and the swap saved that failure as if it were real:
+  a payment step ended the swap, a claim turned to the refund path, a refund was left for
+  `recover_funds_of_swap`. Now, while the node is stopping, the failure of a step is not saved, the swap starts
+  no further step, and at the next start it continues at that step. A payment step then first looks whether its
+  payment is already on chain. Two failures are still saved, because the swap needs them: a failed send that
+  kept its signed transaction, and in a version-two swap a failed maker payment or taker funding, after which a
+  payment may be out. The exception there is an error that says nothing was signed because the node is stopping.
+  An EVM send that waits for another send of the same address when the node is stopping now ends with such an
+  error and signs nothing; before, it went on and signed. Nothing needs to be done. Detail: PR #<n>; CRD ch.51
+  (status note of 2026-12-15 after R58B), ch.52 (after R9), ch.35 (after T35.41).
 
 #### Shielded coins
 
