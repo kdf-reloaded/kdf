@@ -107,8 +107,8 @@ use utxo_signer::{refuse_sighash_suffix_for_hardware_wallet, refuse_transaction_
                   TxProvider, TxProviderError, UtxoSignTxError, UtxoSignTxResult};
 
 use self::rpc_clients::{electrum_script_hash, ElectrumClient, ElectrumOwner, ElectrumRpcRequest, EstimateFeeMethod,
-                        EstimateFeeMode, NativeClient, UnspentInfo, UnspentMap, UtxoRpcClientEnum, UtxoRpcError,
-                        UtxoRpcFut, UtxoRpcResult};
+                        EstimateFeeMode, NativeClient, UnspentConfirmation, UnspentInfo, UnspentMap,
+                        UtxoRpcClientEnum, UtxoRpcError, UtxoRpcFut, UtxoRpcResult};
 use super::{big_decimal_from_sat_unsigned, BalanceError, BalanceFut, BalanceResult, CoinBalance, CoinsContext,
             DerivationMethod, FeeApproxStage, FoundSwapTxSpend, HistorySyncState, KmdRewardsDetails, MarketCoinOps,
             MmCoin, NumConversError, NumConversResult, PrivKeyActivationPolicy, PrivKeyNotAllowed, PrivKeyPolicy,
@@ -438,6 +438,9 @@ impl From<CachedUnspentInfo> for UnspentInfo {
             outpoint: cached.outpoint,
             value: cached.value,
             height: None,
+            // An output the record supplies belongs to a transaction this node broadcast and the backend has not
+            // listed yet; a listed copy of the same outpoint that the backend calls confirmed is kept instead.
+            confirmation: UnspentConfirmation::Unconfirmed,
         }
     }
 }
@@ -1181,7 +1184,8 @@ pub trait UtxoCommonOps:
 #[async_trait]
 #[cfg_attr(test, mockable)]
 pub trait GetUtxoListOps {
-    /// Returns available unspents in ascending order
+    /// Returns available unspents in spending order ([`UnspentConfirmation`] order, ascending by value inside each
+    /// state)
     /// + `RecentlySpentOutPoints` MutexGuard for further interaction (e.g. to add new transaction to it).
     /// The function uses either [`GetUtxoListOps::get_all_unspent_ordered_list`] or [`GetUtxoListOps::get_mature_unspent_ordered_list`]
     /// depending on the coin configuration.
@@ -1190,7 +1194,8 @@ pub trait GetUtxoListOps {
         address: &Address,
     ) -> UtxoRpcResult<(Vec<UnspentInfo>, RecentlySpentOutPointsGuard<'_>)>;
 
-    /// Returns available unspents in ascending order
+    /// Returns available unspents in spending order ([`UnspentConfirmation`] order, ascending by value inside each
+    /// state)
     /// + `RecentlySpentOutPoints` MutexGuard for further interaction (e.g. to add new transaction to it).
     ///
     /// # Important
@@ -1202,7 +1207,8 @@ pub trait GetUtxoListOps {
         address: &Address,
     ) -> UtxoRpcResult<(Vec<UnspentInfo>, RecentlySpentOutPointsGuard<'_>)>;
 
-    /// Returns available mature and immature unspents in ascending order
+    /// Returns available mature and immature unspents in spending order ([`UnspentConfirmation`] order, ascending by
+    /// value inside each state)
     /// + `RecentlySpentOutPoints` MutexGuard for further interaction (e.g. to add new transaction to it).
     ///
     /// # Important
@@ -1218,7 +1224,8 @@ pub trait GetUtxoListOps {
 #[async_trait]
 #[cfg_attr(test, mockable)]
 pub trait GetUtxoMapOps {
-    /// Returns available unspents in ascending order for every given `addresses`
+    /// Returns available unspents in spending order ([`UnspentConfirmation`] order, ascending by value inside each
+    /// state) for every given `addresses`
     /// + `RecentlySpentOutPoints` MutexGuard for further interaction (e.g. to add new transaction to it).
     /// The function uses either [`GetUtxoMapOps::get_all_unspent_ordered_map`] or [`GetUtxoMapOps::get_mature_unspent_ordered_map`]
     /// depending on the coin configuration.
@@ -1227,7 +1234,8 @@ pub trait GetUtxoMapOps {
         addresses: Vec<Address>,
     ) -> UtxoRpcResult<(UnspentMap, RecentlySpentOutPointsGuard<'_>)>;
 
-    /// Returns available unspents in ascending order for every given `addresses`
+    /// Returns available unspents in spending order ([`UnspentConfirmation`] order, ascending by value inside each
+    /// state) for every given `addresses`
     /// + `RecentlySpentOutPoints` MutexGuard for further interaction (e.g. to add new transaction to it).
     ///
     /// # Important
@@ -1239,7 +1247,8 @@ pub trait GetUtxoMapOps {
         addresses: Vec<Address>,
     ) -> UtxoRpcResult<(UnspentMap, RecentlySpentOutPointsGuard<'_>)>;
 
-    /// Returns available mature and immature unspents in ascending order for every given `addresses`
+    /// Returns available mature and immature unspents in spending order ([`UnspentConfirmation`] order, ascending by
+    /// value inside each state) for every given `addresses`
     /// + `RecentlySpentOutPoints` MutexGuard for further interaction (e.g. to add new transaction to it).
     ///
     /// # Important
@@ -2652,6 +2661,8 @@ where
             outpoint: input.previous_output,
             value: input.amount,
             height: None,
+            // Only the outpoint and the value of a spent input are kept by the record.
+            confirmation: UnspentConfirmation::NotKnown,
         })
         .collect();
 
@@ -2714,6 +2725,8 @@ where
             outpoint: input.previous_output,
             value: input.amount,
             height: None,
+            // Only the outpoint and the value of a spent input are kept by the record.
+            confirmation: UnspentConfirmation::NotKnown,
         })
         .collect();
 

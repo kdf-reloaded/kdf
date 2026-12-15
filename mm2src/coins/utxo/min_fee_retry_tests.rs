@@ -88,6 +88,8 @@ fn change_of(coin: &UtxoStandardCoin, tx: &UtxoTx) -> UnspentInfo {
         },
         value: output.value,
         height: None,
+        // The recently-spent record supplies it: the change of a transaction this node broadcast.
+        confirmation: UnspentConfirmation::Unconfirmed,
     }
 }
 

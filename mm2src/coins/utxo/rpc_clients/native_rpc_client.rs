@@ -428,6 +428,7 @@ impl UtxoRpcClientOps for NativeClient {
                             },
                             value: sat_from_big_decimal(&unspent.amount.to_decimal(), decimals).mm_err(Into::into)?,
                             height: None,
+                            confirmation: UnspentConfirmation::from_confirmations(unspent.confirmations),
                         })
                     })
                     .collect();
@@ -466,6 +467,7 @@ impl UtxoRpcClientOps for NativeClient {
                             },
                             value: sat_from_big_decimal(&unspent.amount.to_decimal(), decimals).mm_err(Into::into)?,
                             height: None,
+                            confirmation: UnspentConfirmation::from_confirmations(unspent.confirmations),
                         };
                         Ok((orig_address, unspent_info))
                     })

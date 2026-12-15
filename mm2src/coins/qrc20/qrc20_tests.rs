@@ -1,6 +1,6 @@
 use super::*;
 use crate::utxo::rpc_clients::electrum_stub_server::{StubBehavior, StubServer};
-use crate::utxo::rpc_clients::UnspentInfo;
+use crate::utxo::rpc_clients::{UnspentConfirmation, UnspentInfo};
 use crate::utxo::utxo_tests::tqtum_test_servers;
 use crate::CanRefundHtlc;
 use crate::TxFeeDetails;
@@ -115,6 +115,7 @@ fn test_withdraw_impl_fee_details() {
             },
             value: 1000000000,
             height: Default::default(),
+            confirmation: UnspentConfirmation::NotKnown,
         }];
         MockResult::Return(Box::pin(futures::future::ok((unspents, cache))))
     });

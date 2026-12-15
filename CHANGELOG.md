@@ -248,6 +248,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
   Detail: PR #633; CRD ch.35, status note of 2026-12-14 after T35.41.
 
+#### UTXO coins and Electrum
+
+- **UTXO coins spend confirmed outputs first.** The inputs of a send were chosen by value only, smallest first, so a
+  send could spend unconfirmed change while confirmed outputs would have covered it. Each send then added one more
+  link to a chain of unconfirmed transactions, and nodes derived from Bitcoin Core refuse a transaction once that
+  chain gets too long (`too-long-mempool-chain`). Now confirmed outputs come first, then outputs whose state the
+  server does not tell, then unconfirmed ones, each group smallest first; unconfirmed outputs are spent only when the
+  confirmed ones do not cover the amount and the fee. This applies to swap payments, the taker fee, withdraws, fee
+  estimates, QRC20 and QTUM delegation sends, Lightning channel opens and UTXO merges; a withdraw with `max` still
+  spends everything. The answers of `fetch_utxos` and the `consolidated_utxos` list of `consolidate_utxos` stay in
+  value order. Detail: PR #635; CRD ch.38, status note of 2026-12-15 after R38.5B.4.
+
 #### Code scanning
 
 - **Log lines that name a swap or order UUID no longer raise a cleartext-logging alert.** The UUIDs are public

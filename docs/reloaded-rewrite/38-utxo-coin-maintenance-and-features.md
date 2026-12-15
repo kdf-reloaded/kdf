@@ -1245,6 +1245,27 @@ spread over the servers whose error answer is final (R38.6.4f item 1), so a
 server that had not yet seen the fresh transaction could fail the next spend
 from the same address. Every other listed output keeps the check as before.
 
+*Status note (2026-12-15, clean side; Reloaded-original; maintainer
+decision).* In this tree the canonical input order of step 3 puts confirmed
+outputs first, then outputs whose state the source does not tell, then
+unconfirmed ones; inside each group the order is by ascending value, as
+before. Each listed output carries that state: an Electrum height above zero
+is confirmed, zero is unconfirmed, a missing height is not known; the native
+daemon's `confirmations` count is confirmed above zero and unconfirmed at
+zero; an output that step 2 added from the record is unconfirmed; a
+lightwalletd height above zero is confirmed, anything else not known. Of an
+outpoint listed more than once, the copy with the best state is kept. The
+transaction builder still takes inputs in listing order until the outputs and
+the fee are covered, so a spend uses an unconfirmed output only when the
+confirmed ones do not cover it. Nodes derived from Bitcoin Core refuse a
+transaction with too many unconfirmed ancestors; spending confirmed outputs
+first keeps a run of spends from growing that chain while confirmed funds
+remain. Answers that were reported in value order keep it: the answer of
+`fetch_utxos` and the `consolidated_utxos` list of `consolidate_utxos` are
+sorted by ascending value. The UTXO merge takes the
+first outputs of the listing, so with more outputs than one merge takes, it
+merges confirmed outputs first. The chain length itself is not measured here.
+
 R38.5B.5 **Serialization of own-address spends.** (Reference-bound at both
 rows; also the baseline's behaviour.) Two locks order concurrent spends from
 the coin's address. The listing of R38.5B.4 returns the record's lock to its
