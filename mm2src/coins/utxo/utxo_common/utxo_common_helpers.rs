@@ -276,23 +276,60 @@ pub fn wait_for_confirmations(
     let mut tx: UtxoTx = try_fus!(read_utxo_tx(tx).map_err(|e| ERRL!("{:?}", e)));
     tx.tx_hash_algo = coin.tx_hash_algo;
     let txid: H256Json = tx.hash().reversed().into();
-    let single_server_wait = coin.rpc_client.wait_for_confirmations(
-        txid,
-        tx.expiry_height,
-        confirmations as u32,
-        requires_nota,
-        wait_until,
-        check_every,
-    );
     // CRD ch.51 R100: the wait polls one server; its final decision "confirmations at least required" is taken
     // from two servers that agree. A decision that is not confirmed or not determined is asked again every
     // `check_every` seconds until `wait_until`.
     let Some(servers) = evidence_nodes(coin, policy) else {
-        return single_server_wait;
+        return coin.rpc_client.wait_for_confirmations(
+            txid,
+            tx.expiry_height,
+            confirmations as u32,
+            requires_nota,
+            wait_until,
+            check_every,
+        );
     };
     let policy = policy.clone();
+    let ticker = coin.conf.ticker.clone();
+    let expiry_height = tx.expiry_height;
     let fut = async move {
-        if let Err(single) = single_server_wait.compat().await {
+        // While the one-server wait runs, the agreed check is also asked at its interval (CRD ch.38 R38.6.4o item 6,
+        // status note of 2026-12-14, case (iv)). Both run side by side, so the polls of the wait keep their pace
+        // while a check is in flight; only an agreed "confirmed" ends the wait early. The wait tells the check which
+        // server it polls, so that the check can leave that server out.
+        let polled_now = crate::utxo::rpc_clients::WaitPolledServer::default();
+        let polled = {
+            let single_server_wait = servers.client.wait_for_confirmations_telling_the_server(
+                txid,
+                expiry_height,
+                confirmations as u32,
+                requires_nota,
+                wait_until,
+                check_every,
+                &polled_now,
+            );
+            let checks = agreed_checks_during_wait(
+                &ticker,
+                &policy,
+                &servers,
+                &polled_now,
+                &txid,
+                confirmations as u32,
+                requires_nota,
+            );
+            match futures::future::select(Box::pin(single_server_wait), Box::pin(checks)).await {
+                futures::future::Either::Left((polled, _)) => polled,
+                futures::future::Either::Right(((), _)) => {
+                    // The one line of an end by the check (case (iv), T38.6.4o.31 (a)); it names no server.
+                    info!(
+                        "{}: the wait for the confirmations of {:?} ended by the agreed check during the wait",
+                        ticker, txid
+                    );
+                    return Ok(());
+                },
+            }
+        };
+        if let Err(single) = polled {
             // The polled server did not show the confirmations by the end of its wait, or failed: the servers are
             // asked once, and the call ends as they say. "Not confirmed" is said only on their agreement, and a read
             // that is not determined is answered with its marker, never as the polled server's timeout.
@@ -324,6 +361,79 @@ pub fn wait_for_confirmations(
         }
     };
     Box::new(fut.boxed().compat())
+}
+
+/// The agreed check of CRD ch.51 R100 asked while a confirmation wait runs (CRD ch.38 R38.6.4o item 6, status note of
+/// 2026-12-14, case (iv)): first when the wait has run for the client's interval, then once per interval; a check that
+/// takes longer than an interval is not repeated for the moments it ran past. A check is left out at a moment when two
+/// or more maintained connections report a height and are up to date ([`ElectrumClient::agreed_check_vouched`]).
+/// Under the two-server policy a check leaves out the server the wait polls at that moment (`polled_now`) and the
+/// other servers on its host, when at least two other hosts are left ([`servers_beside_the_polled_one`]).
+/// Returns only when the servers agree that the transaction has `required` confirmations. Every other outcome (not
+/// confirmed, undetermined, a failed request) is logged at DEBUG only and the next check follows.
+async fn agreed_checks_during_wait(
+    ticker: &str,
+    policy: &SwapEvidencePolicy,
+    servers: &EvidenceNodes,
+    polled_now: &crate::utxo::rpc_clients::WaitPolledServer,
+    txid: &H256Json,
+    required: u32,
+    requires_nota: bool,
+) {
+    let interval = servers.client.wait_agreed_check_interval().as_secs_f64();
+    let started = common::now_float();
+    loop {
+        let now = common::now_float();
+        let next = started + (((now - started) / interval).floor() + 1.) * interval;
+        Timer::sleep(next - now).await;
+        if servers.client.agreed_check_vouched() {
+            debug!(
+                "{}: the agreed check during the wait for {:?} is left out: two up-to-date maintained connections",
+                ticker, txid
+            );
+            continue;
+        }
+        let beside = match policy {
+            SwapEvidencePolicy::TwoNodes { .. } => polled_now
+                .get()
+                .and_then(|polled| servers_beside_the_polled_one(&servers.nodes, &polled)),
+            _ => None,
+        };
+        let asked = beside.map(|nodes| EvidenceNodes {
+            client: servers.client.clone(),
+            nodes,
+            tip_gap: servers.tip_gap,
+        });
+        match agreed_confirmed(policy, asked.as_ref().unwrap_or(servers), txid, required, requires_nota).await {
+            Ok(true) => return,
+            Ok(false) => debug!(
+                "{}: the agreed check during the wait: the servers agree that {:?} is not confirmed {} times",
+                ticker, txid, required
+            ),
+            Err(e) => debug!(
+                "{}: the agreed check during the wait for {:?} decided nothing: {}",
+                ticker, txid, e
+            ),
+        }
+    }
+}
+
+/// The servers of `nodes` that are not on the host of `polled`, in their order, when they are on at least two hosts;
+/// `None` otherwise, and the check asks all of `nodes` as R100 says (CRD ch.38 R38.6.4o item 6, status note of
+/// 2026-12-14, case (iv)). Hosts are told apart as R100 tells them apart (a node is a distinct host name).
+pub(crate) fn servers_beside_the_polled_one(nodes: &[String], polled: &str) -> Option<Vec<String>> {
+    let host_of = |addr: &str| {
+        let name = crate::swap_evidence::node_name(addr);
+        crate::swap_evidence::node_host(&name).unwrap_or_else(|| name.to_ascii_lowercase())
+    };
+    let polled_host = host_of(polled);
+    let beside: Vec<String> = nodes
+        .iter()
+        .filter(|node| host_of(node) != polled_host)
+        .cloned()
+        .collect();
+    let hosts: std::collections::HashSet<String> = beside.iter().map(|node| host_of(node)).collect();
+    (hosts.len() >= 2).then_some(beside)
 }
 
 pub fn wait_for_output_spend(

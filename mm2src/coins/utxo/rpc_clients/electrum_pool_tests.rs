@@ -56,6 +56,9 @@ fn test_timings() -> ElectrumPoolTimings {
         settled_after: ms(600),
         keeps_failing_warn_gap: ms(6_000),
         keeps_failing_warn_cap: ms(72_000),
+        // Only the tests of the agreed check during a confirmation wait shorten it; a wait of the other tests never
+        // runs this long.
+        wait_agreed_check: ms(300_000),
     }
 }
 
@@ -497,11 +500,20 @@ fn t38_6_4_4_a_directed_request_connects_a_suspended_server() {
         client.pool.run_pass().await;
         assert_eq!(maintained(&client), vec![0]);
 
-        // Server B joined and left once (a directed request), so it is suspended now.
+        // Server B joined and left once (a directed request). The release does not suspend it (CRD ch.38, status
+        // note of 2026-12-14 before R38.6.4g); a failed attempt does.
         let request = rpc("blockchain.block.header", vec![json!(5)]);
         client.pool.route_directed(request.clone(), &b.addr()).await.unwrap();
         wait_until("server B released", || !snap(&client, 1).connected).await;
+        assert!(snap(&client, 1).suspended_until.is_none());
+        b.set_behavior(StubBehavior::Down).await;
+        client
+            .pool
+            .route_directed(request.clone(), &b.addr())
+            .await
+            .unwrap_err();
         assert!(snap(&client, 1).suspended_until.is_some());
+        b.set_behavior(StubBehavior::Answer).await;
 
         // Suspension governs maintenance only: the directed request connects it anyway.
         let (addr, _) = client.pool.route_directed(request, &b.addr()).await.unwrap();
@@ -791,11 +803,12 @@ fn t38_6_4_7_when_every_maintained_server_fails_the_pool_answers_and_the_extra_c
         a.set_behavior(StubBehavior::BlackHoleRequests).await;
         b.set_behavior(StubBehavior::BlackHoleRequests).await;
         assert_eq!(ask(&client, "blockchain.block.header").await.unwrap(), c.addr());
-        // C was connected for the request and released afterwards; it never joined the set.
+        // C was connected for the request and released afterwards; it never joined the set. The release does not
+        // suspend it (CRD ch.38, status note of 2026-12-14 before R38.6.4g).
         assert_eq!(c.accepted(), 1);
         wait_until("server C to be released", || !snap(&client, 2).connected).await;
         let state = snap(&client, 2);
-        assert!(!state.maintained && state.suspended_until.is_some());
+        assert!(!state.maintained && state.suspended_until.is_none() && state.suspension_level == 1);
         // The failed servers left the set, which never exceeded the ceiling.
         assert!(maintained(&client).len() <= client.pool.ceiling());
         assert_eq!(maintained(&client), Vec::<usize>::new());
@@ -1041,14 +1054,16 @@ fn the_wallet_maintainers_case_dead_servers_first_and_a_live_one_last() {
 }
 
 /// Waits until the activation probe has ended: every server of the pool is either maintained, or has no
-/// connection and is suspended or removed.
+/// connection and has ended its attempt: it is removed, or it has a failure in a row (a failed attempt, a demotion or
+/// a release, which no longer suspends: CRD ch.38, status note of 2026-12-14 before R38.6.4g).
 async fn wait_for_probe_end(client: &ElectrumClientImpl) {
     // A connection joins the set as it is made, so "every server maintained or released" no longer tells the end.
     wait_until("the probe to end", || client.pool.probe_ended()).await;
     wait_until("the probe to end", || {
-        client.pool_snapshot().iter().all(|server| {
-            server.maintained || (!server.connected && (server.removed || server.suspended_until.is_some()))
-        })
+        client
+            .pool_snapshot()
+            .iter()
+            .all(|server| server.maintained || (!server.connected && (server.removed || server.suspension_level > 0)))
     })
     .await;
 }
@@ -1370,10 +1385,14 @@ fn a_connection_made_after_the_call_ended_is_released() {
         assert!(matches!(abandoned, futures::future::Either::Right(_)));
         client.pool.release_opened_for_test(&opened);
 
+        // The release starts B's row with its first failure and does not suspend it (CRD ch.38, status note of
+        // 2026-12-14 before R38.6.4g).
         wait_until("the late connection to be released", || {
-            b.accepted() >= 1 && !snap(&client, 1).connected && snap(&client, 1).suspended_until.is_some()
+            let state = snap(&client, 1);
+            b.accepted() >= 1 && !state.connected && state.suspension_level == 1
         })
         .await;
+        assert!(snap(&client, 1).suspended_until.is_none());
         assert!(!snap(&client, 1).maintained);
     });
 }
@@ -3445,7 +3464,8 @@ fn lenient() -> ElectrumPoolTimings {
         establishment: ms(5_000),
         request: ms(6_000),
         call_budget: ms(15_000),
-        // A server released early in a slow probe stays suspended until the probe ends.
+        // The first suspension after a failure or a demotion. A release does not suspend; the retry gap of 1 s holds
+        // after it (status note of 2026-12-14 before R38.6.4g, item (a)).
         suspension_base: ms(2_000),
         suspension_cap: ms(8_000),
         latency_floor: ms(10_000),
@@ -3600,14 +3620,14 @@ fn t38_6_4l_6_the_measured_rank_takes_effect_when_the_probe_ends() {
         assert!(started.elapsed() >= ms(800), "the probe ended before the last answer");
         let measured_rank = vec![servers[2].addr(), servers[1].addr(), servers[0].addr()];
         assert_eq!(rank_of(&client), measured_rank);
-        // The probe kept the highest-ranked server of the uniform draw (s0); the measured rank reaches the
-        // set through the next pass, once the suspension of the released servers has lapsed.
+        // The probe kept the highest-ranked server of the uniform draw (s0); the measured rank reaches the set through
+        // the next pass, once the retry gaps of the servers the probe released (s1 and s2) have lapsed. The pool starts
+        // only then: a pass that runs while only one of them is free of its gap joins that one first, and the
+        // better-ranked one displaces it afterwards, which is by the rules but is not what this test counts.
         assert_eq!(snap_of(&client, &servers[0]).maintained, true);
+        wait_until_free(&client, &servers[1]).await;
+        wait_until_free(&client, &servers[2]).await;
         client.start_pool(false);
-        wait_until("the suspension of the best server to lapse", || {
-            snap_of(&client, &servers[2]).suspended_until.is_none()
-        })
-        .await;
         client.pool.trigger();
         wait_until("the best server displaces the first", || maintained(&client) == vec![0]).await;
         assert_eq!(snap(&client, 0).addr, servers[2].addr());
@@ -5492,6 +5512,736 @@ fn t38_6_4o_24_the_wait_leaves_a_server_that_answers_errors() {
         assert!(result.unwrap_err().contains("Waited too long"));
         assert!(a.requests(TX_GET) >= 4, "{}", a.requests(TX_GET));
         assert_eq!(b.requests(TX_GET), 0);
+    });
+}
+
+// ---- CRD ch.38 R38.6.4o item 6, status note of 2026-12-14: cases (iii) and (iv) --------------------------------
+
+/// The reason a confirmation wait gives when it leaves a server that is not a maintained connection (case (iii)).
+const NOT_KEPT_CONNECTED: &str = "not kept connected";
+
+/// The lines of the pool of `ticker` that say a confirmation wait moved from one server to another, in order.
+fn wait_moves(ticker: &str) -> Vec<String> {
+    info_lines(ticker)
+        .into_iter()
+        .filter(|line| line.contains("moves from"))
+        .collect()
+}
+
+/// Waits until neither the suspension nor the retry gap of `server` runs, so that a pass considers it.
+async fn wait_until_free(client: &ElectrumClientImpl, server: &StubServer) {
+    wait_until("the server to be free of its suspension and its gap", || {
+        let state = snap_of(client, server);
+        state.suspended_until.is_none() && state.retry_gap_until.is_none()
+    })
+    .await;
+}
+
+/// T38.6.4o.30, first part: a wait that started on A, the only maintained connection, continues on B after the first
+/// poll that follows the moment at which B is maintained and A is not (here: B joins and A, the lowest-ranked member
+/// above the ceiling, is demoted), and ends on B's answer, with one INFO line naming A, B and the reason. No request
+/// is added: B receives the one request that ends the wait, and A no further one. With the tip checks off the wait
+/// moves as well.
+#[test]
+fn t38_6_4o_30_the_wait_leaves_a_server_that_is_not_maintained() {
+    use futures::future::{select, Either};
+    let capturing = crate::eth::alloy_compat::transport::test_support::install_log_capture();
+    block_on(async {
+        const H: u64 = 1_000;
+        for (tip_checks, ticker) in [(true, "WAIT30"), (false, "WAIT30B")] {
+            // B is listed first and outranks A. It is down while the first pass runs, so A is the only maintained
+            // connection when the wait starts.
+            let (b, a) = (stub_at(5, H).await, stub_at(5, H).await);
+            a.set_result(TX_GET, verbose_tx(0));
+            b.set_result(TX_GET, verbose_tx(3));
+            b.set_behavior(StubBehavior::Down).await;
+            let client = checked_pool(
+                &[&b, &a],
+                PoolSetup {
+                    max_connected: Some(1),
+                    tip_checks,
+                    ..PoolSetup::new(ticker)
+                },
+                quiet_timings(),
+                script_draw(&[], 0.5),
+            );
+            client.pool.run_pass().await;
+            assert_eq!(maintained(&client), vec![1], "tip checks {tip_checks}");
+            let electrum = ElectrumClient(client.clone());
+            let mut wait = Box::pin(wait_for_one_confirmation_for(&electrum, 8));
+            let mut observer = Box::pin(async {
+                wait_until("the wait to poll A", || a.requests(TX_GET) >= 1).await;
+                b.set_behavior(StubBehavior::Answer).await;
+                wait_until_free(&client, &b).await;
+                client.pool.run_pass().await;
+                assert_eq!(maintained(&client), vec![0], "tip checks {tip_checks}");
+            });
+            match select(wait.as_mut(), observer.as_mut()).await {
+                Either::Left((result, _)) => panic!("tip checks {tip_checks}: the wait ended early: {result:?}"),
+                Either::Right(_) => (),
+            }
+            let polls_of_a = a.requests(TX_GET);
+            assert_eq!(b.requests(TX_GET), 0, "tip checks {tip_checks}");
+            wait.await.unwrap();
+            assert_eq!(b.requests(TX_GET), 1, "tip checks {tip_checks}");
+            assert!(
+                a.requests(TX_GET) <= polls_of_a + 1,
+                "tip checks {tip_checks}: A was polled {} times, {polls_of_a} before B joined",
+                a.requests(TX_GET)
+            );
+            if capturing {
+                let moves = wait_moves(ticker);
+                assert_eq!(moves.len(), 1, "{moves:?}");
+                let line = &moves[0];
+                assert!(line.find(&a.addr()).unwrap() < line.find(&b.addr()).unwrap(), "{line}");
+                assert!(line.ends_with(&format!(": {NOT_KEPT_CONNECTED}")), "{line}");
+            }
+        }
+    });
+}
+
+/// T38.6.4o.30, second part: while no connection is maintained the wait stays on its server, A, whose connection a
+/// directed request opens and releases at each poll; B, which answers 3 confirmations, is never asked.
+#[test]
+fn t38_6_4o_30_without_a_maintained_connection_the_wait_stays() {
+    use futures::future::{select, Either};
+    block_on(async {
+        const H: u64 = 1_000;
+        let (a, b) = (stub_at(5, H).await, stub_at(5, H).await);
+        a.set_result(TX_GET, verbose_tx(0));
+        b.set_result(TX_GET, verbose_tx(3));
+        let client = checked_pool(
+            &[&a, &b],
+            PoolSetup::new("WAIT30C"),
+            quiet_timings(),
+            script_draw(&[], 0.5),
+        );
+        let electrum = ElectrumClient(client.clone());
+        let mut wait = Box::pin(wait_for_one_confirmation_for(&electrum, 30));
+        match select(wait.as_mut(), Box::pin(Timer::sleep(2.5))).await {
+            Either::Left((result, _)) => panic!("the wait ended on {result:?} while A answers 0 confirmations"),
+            Either::Right(_) => (),
+        }
+        assert!(a.requests(TX_GET) >= 2, "{}", a.requests(TX_GET));
+        assert!(maintained(&client).is_empty());
+        assert_eq!(b.requests(TX_GET), 0);
+    });
+}
+
+/// T38.6.4o.30, third part: B, the first server, fails during the wait, which moves to A, a server that is not
+/// maintained. When B is maintained again and is the only up-to-date maintained connection, the wait takes B after its
+/// next poll of A, although B failed earlier in this wait, and ends on B's answer.
+#[test]
+fn t38_6_4o_30_the_wait_takes_a_maintained_server_that_failed_earlier() {
+    use futures::future::{select, Either};
+    let capturing = crate::eth::alloy_compat::transport::test_support::install_log_capture();
+    block_on(async {
+        const H: u64 = 1_000;
+        let ticker = "WAIT30D";
+        let (b, a) = (stub_at(5, H).await, stub_at(5, H).await);
+        a.set_result(TX_GET, verbose_tx(0));
+        b.set_result(TX_GET, verbose_tx(0));
+        let client = checked_pool(
+            &[&b, &a],
+            PoolSetup {
+                max_connected: Some(1),
+                ..PoolSetup::new(ticker)
+            },
+            quiet_timings(),
+            script_draw(&[], 0.5),
+        );
+        join_with_heights(&client, &[&b]).await;
+        assert_eq!(maintained(&client), vec![0]);
+        let electrum = ElectrumClient(client.clone());
+        let mut wait = Box::pin(wait_for_one_confirmation_for(&electrum, 10));
+        let mut observer = Box::pin(async {
+            wait_until("the wait to poll B", || b.requests(TX_GET) >= 1).await;
+            b.set_behavior(StubBehavior::Down).await;
+            wait_until("the wait to poll A", || a.requests(TX_GET) >= 1).await;
+            b.set_result(TX_GET, verbose_tx(3));
+            b.set_behavior(StubBehavior::Answer).await;
+            wait_until_free(&client, &b).await;
+            client.pool.run_pass().await;
+            assert_eq!(maintained(&client), vec![0]);
+        });
+        match select(wait.as_mut(), observer.as_mut()).await {
+            Either::Left((result, _)) => panic!("the wait ended early: {result:?}"),
+            Either::Right(_) => (),
+        }
+        wait.await.unwrap();
+        if capturing {
+            let moves = wait_moves(ticker);
+            assert_eq!(moves.len(), 2, "{moves:?}");
+            assert!(moves[0].ends_with(": request failed"), "{}", moves[0]);
+            assert!(
+                moves[1].find(&a.addr()).unwrap() < moves[1].find(&b.addr()).unwrap(),
+                "{}",
+                moves[1]
+            );
+            assert!(moves[1].ends_with(&format!(": {NOT_KEPT_CONNECTED}")), "{}", moves[1]);
+        }
+    });
+}
+
+/// A stub on the loopback address `host` at the tip `tip`: the agreed reads of CRD ch.51 R100 count hosts, so the
+/// servers of a pair must be on different addresses.
+async fn stub_on(host: &str, tip: u64) -> StubServer {
+    let server = StubServer::start_on(host, StubBehavior::Answer).await;
+    server.set_reply_delay(HEADERS, ms(5));
+    server.set_tip(tip);
+    server
+}
+
+/// A transaction of one input and one output, serialized: the confirmation wait reads its id from it.
+fn waited_tx() -> Vec<u8> {
+    let mut tx = UtxoTx::default();
+    tx.version = 1;
+    tx.inputs.push(chain::TransactionInput {
+        previous_output: OutPoint {
+            hash: Default::default(),
+            index: 0,
+        },
+        script_sig: vec![1, 2, 3].into(),
+        sequence: 0,
+        script_witness: vec![],
+    });
+    tx.outputs.push(chain::TransactionOutput {
+        value: 100_000,
+        script_pubkey: vec![0xaa; 23].into(),
+    });
+    serialize(&tx).take()
+}
+
+/// The two-server policy of CRD ch.51 R100 over the loopback hosts of these tests.
+fn two_node_policy() -> crate::swap_evidence::SwapEvidencePolicy {
+    crate::swap_evidence::SwapEvidencePolicy::TwoNodes {
+        hosts: ["127.0.0.1", "127.0.0.2", "127.0.0.3"]
+            .iter()
+            .map(|host| (*host).to_owned())
+            .collect(),
+    }
+}
+
+/// The wait of a coin over `client` for one confirmation of [`waited_tx`], with its decision taken under `policy` (CRD
+/// ch.51 R100); it polls every second and gives up `secs` seconds from now.
+async fn agreed_wait(
+    client: &Arc<ElectrumClientImpl>,
+    policy: &crate::swap_evidence::SwapEvidencePolicy,
+    secs: u64,
+) -> Result<(), String> {
+    agreed_wait_of(None, client, policy, secs).await
+}
+
+/// [`agreed_wait`] of a coin named `ticker` (the test coin's name when `None`), so that the lines the wait writes under
+/// the coin's name can be told apart from those of other tests.
+async fn agreed_wait_of(
+    ticker: Option<&str>,
+    client: &Arc<ElectrumClientImpl>,
+    policy: &crate::swap_evidence::SwapEvidencePolicy,
+    secs: u64,
+) -> Result<(), String> {
+    let mut fields = crate::utxo::utxo_tests::utxo_coin_fields_for_test(
+        UtxoRpcClientEnum::Electrum(ElectrumClient(client.clone())),
+        None,
+        false,
+    );
+    if let Some(ticker) = ticker {
+        fields.conf.ticker = ticker.to_owned();
+    }
+    let wait_until = now_ms() / 1000 + secs;
+    crate::utxo::utxo_common::wait_for_confirmations(&fields, &waited_tx(), 1, false, wait_until, 1, policy)
+        .compat()
+        .await
+}
+
+/// The timings of the tests of the agreed check during a confirmation wait: the check is asked every 300 ms.
+fn check_timings() -> ElectrumPoolTimings {
+    ElectrumPoolTimings {
+        wait_agreed_check: ms(300),
+        ..quiet_timings()
+    }
+}
+
+/// A pool over B, C and A, listed in this order, in which A is the only maintained connection: B and C are down while
+/// the first pass runs and answer again after it. A answers 0 confirmations, B and C answer `pair_answers`.
+async fn only_a_maintained(
+    ticker: &'static str,
+    tip_checks: bool,
+    timings: ElectrumPoolTimings,
+    pair_answers: u32,
+) -> ([StubServer; 3], Arc<ElectrumClientImpl>) {
+    const H: u64 = 1_000;
+    let (b, c, a) = (
+        stub_on("127.0.0.2", H).await,
+        stub_on("127.0.0.3", H).await,
+        stub_on("127.0.0.1", H).await,
+    );
+    a.set_result(TX_GET, verbose_tx(0));
+    for server in [&b, &c] {
+        server.set_result(TX_GET, verbose_tx(pair_answers));
+        server.set_behavior(StubBehavior::Down).await;
+    }
+    let client = checked_pool(
+        &[&b, &c, &a],
+        PoolSetup {
+            max_connected: Some(1),
+            tip_checks,
+            ..PoolSetup::new(ticker)
+        },
+        timings,
+        script_draw(&[], 0.5),
+    );
+    if tip_checks {
+        join_with_heights(&client, &[&a]).await;
+    } else {
+        client.pool.run_pass().await;
+    }
+    assert_eq!(maintained(&client), vec![2]);
+    for server in [&b, &c] {
+        server.set_behavior(StubBehavior::Answer).await;
+    }
+    ([b, c, a], client)
+}
+
+/// T38.6.4o.31 (a): A is the only maintained connection and answers 0 confirmations; B and C, not maintained, answer 3
+/// and are the pair of the agreed check (they come first in the pool's order). The wait ends as confirmed at the first
+/// check during the wait, long before its deadline, and B and C each received one transaction request. One INFO line
+/// of the coin says that the wait ended by the agreed check during the wait.
+#[test]
+fn t38_6_4o_31_a_the_agreed_check_during_the_wait_ends_it() {
+    let capturing = crate::eth::alloy_compat::transport::test_support::install_log_capture();
+    block_on(async {
+        let timings = check_timings();
+        let interval = timings.wait_agreed_check.as_secs_f64();
+        let ([b, c, a], client) = only_a_maintained("AGREE31A", true, timings, 3).await;
+        let started = Instant::now();
+        agreed_wait_of(Some("AGREE31A"), &client, &two_node_policy(), 6)
+            .await
+            .unwrap();
+        if capturing {
+            assert_eq!(
+                ended_by_the_check_lines("AGREE31A").len(),
+                1,
+                "{:?}",
+                info_lines("AGREE31A")
+            );
+        }
+        let took = started.elapsed().as_secs_f64();
+        assert!(
+            took >= interval - EARLY && took < interval + 0.9,
+            "the wait ended after {took:.3} s; the check is asked after {interval} s"
+        );
+        assert_eq!(b.requests(TX_GET), 1);
+        assert_eq!(c.requests(TX_GET), 1);
+        assert_eq!(a.requests(TX_GET), 1, "the wait polled A once before the check");
+    });
+}
+
+/// The INFO lines of the coin `ticker` that say its wait ended by the agreed check during the wait (T38.6.4o.31 (a)).
+fn ended_by_the_check_lines(ticker: &str) -> Vec<String> {
+    info_lines(ticker)
+        .into_iter()
+        .filter(|line| line.ends_with("ended by the agreed check during the wait"))
+        .collect()
+}
+
+/// T38.6.4o.30, the choice of case (iii) over the maintained connections and their states: while none is up to date
+/// the wait stays on its server; otherwise it takes the first up-to-date one that has not failed during the wait, and
+/// when every up-to-date one has, the first up-to-date one. With two or more heights item 4 always leaves one
+/// maintained connection up to date, so the first case is shown on the choice itself.
+#[test]
+fn t38_6_4o_30_the_choice_of_a_maintained_connection() {
+    use super::electrum_pool::first_up_to_date_wait_server;
+    let list = |entries: &[(&str, bool)]| -> Vec<(String, bool)> {
+        entries
+            .iter()
+            .map(|(addr, fresh)| ((*addr).to_owned(), *fresh))
+            .collect()
+    };
+    let failed = |addrs: &[&str]| -> Vec<String> { addrs.iter().map(|addr| (*addr).to_owned()).collect() };
+    assert_eq!(first_up_to_date_wait_server(&[], &[]), None);
+    assert_eq!(
+        first_up_to_date_wait_server(&list(&[("b", false), ("c", false)]), &[]),
+        None
+    );
+    assert_eq!(
+        first_up_to_date_wait_server(&list(&[("b", false), ("c", true)]), &[]),
+        Some("c".to_owned())
+    );
+    assert_eq!(
+        first_up_to_date_wait_server(&list(&[("b", true), ("c", true)]), &failed(&["b"])),
+        Some("c".to_owned())
+    );
+    assert_eq!(
+        first_up_to_date_wait_server(&list(&[("b", true), ("c", true)]), &failed(&["b", "c"])),
+        Some("b".to_owned())
+    );
+    assert_eq!(
+        first_up_to_date_wait_server(&list(&[("b", false), ("c", true)]), &failed(&["c"])),
+        Some("c".to_owned())
+    );
+}
+
+/// The lines above DEBUG that name `server`, from every thread.
+fn loud_lines_naming(server: &StubServer) -> Vec<String> {
+    use crate::eth::alloy_compat::transport::test_support::captured_log_lines;
+    let addr = server.addr();
+    captured_log_lines()
+        .into_iter()
+        .filter(|line| !line.starts_with("DEBUG ") && !line.starts_with("TRACE ") && line.contains(&addr))
+        .collect()
+}
+
+/// A pool over A, B and C, listed in this order and all three maintained. Only A reports a height: B and C answer the
+/// header request with nothing a height can be read from, so fewer than two maintained connections report a height
+/// and the agreed check during a wait is asked. The pair of the check is A and B. A answers 0 confirmations.
+async fn three_maintained_one_height(
+    ticker: &'static str,
+    timings: ElectrumPoolTimings,
+) -> ([StubServer; 3], Arc<ElectrumClientImpl>) {
+    let a = stub_on("127.0.0.1", 1_000).await;
+    let (b, c) = (
+        StubServer::start_on("127.0.0.2", StubBehavior::Answer).await,
+        StubServer::start_on("127.0.0.3", StubBehavior::Answer).await,
+    );
+    a.set_result(TX_GET, verbose_tx(0));
+    let client = checked_pool(
+        &[&a, &b, &c],
+        PoolSetup {
+            max_connected: Some(3),
+            ..PoolSetup::new(ticker)
+        },
+        timings,
+        script_draw(&[], 0.5),
+    );
+    join_with_heights(&client, &[&a]).await;
+    assert_eq!(maintained(&client), vec![0, 1, 2]);
+    wait_until("B and C to have answered their header request", || {
+        b.requests(HEADERS) >= 1 && c.requests(HEADERS) >= 1
+    })
+    .await;
+    assert!(snap_of(&client, &b).height.is_none() && snap_of(&client, &c).height.is_none());
+    ([a, b, c], client)
+}
+
+/// T38.6.4o.31 (b): with two maintained connections that report a height and are up to date, no check is asked during
+/// the wait: D, the second server of the pair, and B, a server that is not maintained, receive no transaction request
+/// while the wait polls A over several intervals of the check. When A then shows the confirmations, the wait ends on
+/// its own server's answer, and no line says that it ended by the agreed check during the wait.
+#[test]
+fn t38_6_4o_31_b_no_check_while_two_up_to_date_connections_are_maintained() {
+    use futures::future::{select, Either};
+    let capturing = crate::eth::alloy_compat::transport::test_support::install_log_capture();
+    block_on(async {
+        const H: u64 = 1_000;
+        let (a, d, b) = (
+            stub_on("127.0.0.1", H).await,
+            stub_on("127.0.0.4", H).await,
+            stub_on("127.0.0.2", H).await,
+        );
+        a.set_result(TX_GET, verbose_tx(0));
+        d.set_result(TX_GET, verbose_tx(3));
+        b.set_result(TX_GET, verbose_tx(3));
+        b.set_behavior(StubBehavior::Down).await;
+        let timings = check_timings();
+        let interval = timings.wait_agreed_check.as_secs_f64();
+        let client = checked_pool(
+            &[&a, &d, &b],
+            PoolSetup {
+                max_connected: Some(2),
+                ..PoolSetup::new("AGREE31B")
+            },
+            timings,
+            script_draw(&[], 0.5),
+        );
+        join_with_heights(&client, &[&a, &d]).await;
+        assert_eq!(maintained(&client), vec![0, 1]);
+        b.set_behavior(StubBehavior::Answer).await;
+        let policy = two_node_policy();
+        let mut wait = Box::pin(agreed_wait_of(Some("AGREE31B"), &client, &policy, 30));
+        match select(wait.as_mut(), Box::pin(Timer::sleep(5. * interval))).await {
+            Either::Left((result, _)) => panic!("the wait ended on {result:?} while A answers 0 confirmations"),
+            Either::Right(_) => (),
+        }
+        assert!(a.requests(TX_GET) >= 1);
+        assert_eq!(d.requests(TX_GET), 0, "a check was asked");
+        assert_eq!(b.requests(TX_GET), 0, "a check was asked");
+        a.set_result(TX_GET, verbose_tx(3));
+        wait.await.unwrap();
+        if capturing {
+            assert_eq!(ended_by_the_check_lines("AGREE31B"), Vec::<String>::new());
+        }
+    });
+}
+
+/// T38.6.4o.31 (c): a check whose pair disagrees and a check whose requests fail leave the wait running and write no
+/// line above DEBUG. The wait then ends as it ended before: on its own server's answer followed by the agreed check,
+/// or at its deadline with the marker of an undetermined read.
+#[test]
+fn t38_6_4o_31_c_a_check_that_decides_nothing_changes_nothing() {
+    use futures::future::{select, Either};
+    let capturing = crate::eth::alloy_compat::transport::test_support::install_log_capture();
+    block_on(async {
+        let timings = check_timings();
+        let interval = timings.wait_agreed_check.as_secs_f64();
+        let policy = two_node_policy();
+
+        // A is polled, so the pair of the check during the wait is B and C. The pair disagrees (B 3, C 0): the wait
+        // goes on; when A shows the confirmations the agreed check after it (A and B) ends the wait.
+        let ([a, b, c], client) = three_maintained_one_height("AGREE31C", timings.clone()).await;
+        b.set_result(TX_GET, verbose_tx(3));
+        c.set_result(TX_GET, verbose_tx(0));
+        let (loud_b, loud_c) = (loud_lines_naming(&b), loud_lines_naming(&c));
+        let mut wait = Box::pin(agreed_wait_of(Some("AGREE31C"), &client, &policy, 30));
+        match select(wait.as_mut(), Box::pin(Timer::sleep(4.5 * interval))).await {
+            Either::Left((result, _)) => panic!("the wait ended on {result:?} while the pair disagrees"),
+            Either::Right(_) => (),
+        }
+        assert!(b.requests(TX_GET) >= 3, "{}", b.requests(TX_GET));
+        assert!(c.requests(TX_GET) >= 3, "{}", c.requests(TX_GET));
+        if capturing {
+            assert_eq!(loud_lines_naming(&b), loud_b);
+            assert_eq!(loud_lines_naming(&c), loud_c);
+        }
+        a.set_result(TX_GET, verbose_tx(3));
+        wait.await.unwrap();
+        if capturing {
+            // The wait ended on its own server's answer, not by the check during the wait.
+            assert_eq!(ended_by_the_check_lines("AGREE31C"), Vec::<String>::new());
+        }
+
+        // The requests of the check fail (B and C answer errors, so only A answers): undetermined at every check; the
+        // wait runs to its deadline and ends with the marker, as before.
+        let ([_a, b, c], client) = three_maintained_one_height("AGREE31D", timings).await;
+        b.set_error(TX_GET, "boom");
+        c.set_error(TX_GET, "boom");
+        let (loud_b, loud_c) = (loud_lines_naming(&b), loud_lines_naming(&c));
+        let started = Instant::now();
+        let error = agreed_wait_of(Some("AGREE31D"), &client, &policy, 2).await.unwrap_err();
+        assert!(started.elapsed().as_secs_f64() >= 1.5, "{:?}", started.elapsed());
+        assert!(crate::swap_evidence::is_undetermined(&error), "{error}");
+        assert!(b.requests(TX_GET) >= 3, "{}", b.requests(TX_GET));
+        if capturing {
+            assert_eq!(loud_lines_naming(&b), loud_b);
+            assert_eq!(loud_lines_naming(&c), loud_c);
+            // A wait that ends at its deadline writes no line of an end by the check.
+            assert_eq!(ended_by_the_check_lines("AGREE31D"), Vec::<String>::new());
+        }
+    });
+}
+
+/// T38.6.4o.31 (d): while B, a server of the pair, does not answer the check's request, the polls of the wait keep
+/// their pace (one per second) and none of them fails.
+#[test]
+fn t38_6_4o_31_d_the_polls_keep_their_pace_while_a_check_hangs() {
+    use futures::future::{select, Either};
+    let capturing = crate::eth::alloy_compat::transport::test_support::install_log_capture();
+    block_on(async {
+        let timings = ElectrumPoolTimings {
+            request: ms(4_500),
+            call_budget: ms(15_000),
+            ..check_timings()
+        };
+        // A is polled, so the pair of the check is B and C.
+        let ([a, b, c], client) = three_maintained_one_height("AGREE31E", timings).await;
+        b.hold_replies(TX_GET, true);
+        let policy = two_node_policy();
+        let mut wait = Box::pin(agreed_wait(&client, &policy, 30));
+        match select(wait.as_mut(), Box::pin(Timer::sleep(3.6))).await {
+            Either::Left((result, _)) => panic!("the wait ended on {result:?}"),
+            Either::Right(_) => (),
+        }
+        assert_eq!(b.requests(TX_GET), 1, "one check is in flight");
+        assert_eq!(c.requests(TX_GET), 1, "the check asked C as well");
+        // The polls at 0, 1, 2 and 3 s.
+        assert!(a.requests(TX_GET) >= 4, "{}", a.requests(TX_GET));
+        if capturing {
+            assert!(wait_moves("AGREE31E").is_empty(), "{:?}", wait_moves("AGREE31E"));
+        }
+        b.hold_replies(TX_GET, false);
+    });
+}
+
+/// T38.6.4o.31 (e): with the tip checks off the check is asked at every interval, also with two maintained connections.
+#[test]
+fn t38_6_4o_31_e_with_the_checks_off_the_check_is_asked_every_interval() {
+    use futures::future::{select, Either};
+    block_on(async {
+        const H: u64 = 1_000;
+        let (a, b) = (stub_on("127.0.0.1", H).await, stub_on("127.0.0.2", H).await);
+        a.set_result(TX_GET, verbose_tx(0));
+        b.set_result(TX_GET, verbose_tx(3));
+        let timings = check_timings();
+        let interval = timings.wait_agreed_check.as_secs_f64();
+        let client = checked_pool(
+            &[&a, &b],
+            PoolSetup {
+                max_connected: Some(2),
+                tip_checks: false,
+                ..PoolSetup::new("AGREE31F")
+            },
+            timings,
+            script_draw(&[], 0.5),
+        );
+        client.pool.run_pass().await;
+        assert_eq!(maintained(&client), vec![0, 1]);
+        let policy = two_node_policy();
+        let mut wait = Box::pin(agreed_wait(&client, &policy, 30));
+        match select(wait.as_mut(), Box::pin(Timer::sleep(5.5 * interval))).await {
+            Either::Left((result, _)) => panic!("the wait ended on {result:?} while the pair disagrees"),
+            Either::Right(_) => (),
+        }
+        assert!(b.requests(TX_GET) >= 4, "{}", b.requests(TX_GET));
+    });
+}
+
+/// T38.6.4o.31 (f): a coin whose confirmation read is not agreed under R100 sends no request beyond the polls of the
+/// wait: B and C are neither connected nor asked.
+#[test]
+fn t38_6_4o_31_f_a_coin_without_an_agreed_read_asks_no_check() {
+    block_on(async {
+        let ([b, c, a], client) = only_a_maintained("AGREE31G", true, check_timings(), 3).await;
+        let accepted = (b.accepted(), c.accepted());
+        let error = agreed_wait(&client, &crate::swap_evidence::SwapEvidencePolicy::NotAdopted, 2)
+            .await
+            .unwrap_err();
+        assert!(error.contains("Waited too long"), "{error}");
+        assert!(a.requests(TX_GET) >= 2);
+        assert_eq!((b.accepted(), c.accepted()), accepted);
+        assert_eq!(b.requests(TX_GET) + c.requests(TX_GET), 0);
+    });
+}
+
+/// A pool over A on 127.0.0.1, then one server on each of `hosts`, in this order, in which A is the only maintained
+/// connection: the others are down while the first pass runs and answer again after it. A answers 0 confirmations.
+async fn a_first_and_the_only_maintained(
+    ticker: &'static str,
+    hosts: &[&str],
+    timings: ElectrumPoolTimings,
+) -> (StubServer, Vec<StubServer>, Arc<ElectrumClientImpl>) {
+    const H: u64 = 1_000;
+    let a = stub_on("127.0.0.1", H).await;
+    a.set_result(TX_GET, verbose_tx(0));
+    let mut others = Vec::new();
+    for host in hosts {
+        let other = stub_on(host, H).await;
+        other.set_behavior(StubBehavior::Down).await;
+        others.push(other);
+    }
+    let mut listed = vec![&a];
+    listed.extend(others.iter());
+    let client = checked_pool(
+        &listed,
+        PoolSetup {
+            max_connected: Some(1),
+            ..PoolSetup::new(ticker)
+        },
+        timings,
+        script_draw(&[], 0.5),
+    );
+    join_with_heights(&client, &[&a]).await;
+    assert_eq!(maintained(&client), vec![0]);
+    for other in &others {
+        other.set_behavior(StubBehavior::Answer).await;
+    }
+    (a, others, client)
+}
+
+/// T38.6.4o.31 (g), the servers the check during the wait may ask: without the polled server's host when at least two
+/// other hosts are left, hosts counted as R100 counts them (two ports of one host are one host); otherwise all.
+#[test]
+fn t38_6_4o_31_g_the_servers_beside_the_polled_one() {
+    use crate::utxo::utxo_common::servers_beside_the_polled_one;
+    let list = |nodes: &[&str]| -> Vec<String> { nodes.iter().map(|node| (*node).to_owned()).collect() };
+    let nodes = list(&["a.test:1", "a.test:2", "B.test:1", "c.test:1"]);
+    assert_eq!(
+        servers_beside_the_polled_one(&nodes, "a.test:1"),
+        Some(list(&["B.test:1", "c.test:1"]))
+    );
+    assert_eq!(
+        servers_beside_the_polled_one(&nodes, "b.test:1"),
+        Some(list(&["a.test:1", "a.test:2", "c.test:1"]))
+    );
+    // One other host, on two ports: fewer than two other hosts.
+    let nodes = list(&["a.test:1", "b.test:1", "b.test:2"]);
+    assert_eq!(servers_beside_the_polled_one(&nodes, "a.test:1"), None);
+    assert_eq!(servers_beside_the_polled_one(&list(&["a.test:1"]), "a.test:1"), None);
+    // A polled server that is not in the list leaves nothing out.
+    assert_eq!(
+        servers_beside_the_polled_one(&list(&["a.test:1", "b.test:1"]), "x.test:1"),
+        Some(list(&["a.test:1", "b.test:1"]))
+    );
+}
+
+/// T38.6.4o.31 (g): A, first in priority order, is the only maintained connection, is polled by the wait and answers 0
+/// confirmations. With B and C on two other hosts answering 3, the check during the wait asks B and C, not A, and ends
+/// the wait. With A and B only, the check asks both and decides nothing. With C failing, the check asks B and C only
+/// (A is not asked in C's place) and decides nothing, and the check at the deadline asks the pair of R100, A and B: its
+/// undetermined read names A.
+#[test]
+fn t38_6_4o_31_g_the_check_during_the_wait_leaves_the_polled_server_out() {
+    use futures::future::{select, Either};
+    block_on(async {
+        let timings = check_timings();
+        let interval = timings.wait_agreed_check.as_secs_f64();
+        let policy = two_node_policy();
+
+        // Two other hosts that answer 3: the first check asks them and ends the wait.
+        let (a, others, client) =
+            a_first_and_the_only_maintained("AGREE31H", &["127.0.0.2", "127.0.0.3"], timings.clone()).await;
+        let (b, c) = (&others[0], &others[1]);
+        b.set_result(TX_GET, verbose_tx(3));
+        c.set_result(TX_GET, verbose_tx(3));
+        let started = Instant::now();
+        agreed_wait(&client, &policy, 6).await.unwrap();
+        let took = started.elapsed().as_secs_f64();
+        assert!(
+            took >= interval - EARLY && took < interval + 0.9,
+            "the wait ended after {took:.3} s; the check is asked after {interval} s"
+        );
+        assert_eq!((b.requests(TX_GET), c.requests(TX_GET)), (1, 1));
+        assert_eq!(a.requests(TX_GET), 1, "A received the first poll only");
+
+        // One other host: the check asks A and B as R100 says, and the pair disagrees.
+        let (a, others, client) = a_first_and_the_only_maintained("AGREE31I", &["127.0.0.2"], timings.clone()).await;
+        let b = &others[0];
+        b.set_result(TX_GET, verbose_tx(3));
+        let mut wait = Box::pin(agreed_wait(&client, &policy, 30));
+        match select(wait.as_mut(), Box::pin(Timer::sleep(4.5 * interval))).await {
+            Either::Left((result, _)) => panic!("the wait ended on {result:?} while the pair disagrees"),
+            Either::Right(_) => (),
+        }
+        let asked = b.requests(TX_GET);
+        assert!(asked >= 3, "{asked}");
+        // The polls at 0 and 1 s are two; the checks asked A as well.
+        assert!(a.requests(TX_GET) >= asked, "A {} B {asked}", a.requests(TX_GET));
+        drop(wait);
+
+        // Two other hosts, C failing: undetermined during the wait without asking A; at the deadline A and B.
+        let (a, others, client) =
+            a_first_and_the_only_maintained("AGREE31J", &["127.0.0.2", "127.0.0.3"], timings).await;
+        let (b, c) = (&others[0], &others[1]);
+        b.set_result(TX_GET, verbose_tx(3));
+        c.set_error(TX_GET, "boom");
+        let mut wait = Box::pin(agreed_wait(&client, &policy, 2));
+        match select(wait.as_mut(), Box::pin(Timer::sleep(4.5 * interval))).await {
+            Either::Left((result, _)) => panic!("the wait ended on {result:?} during the window"),
+            Either::Right(_) => (),
+        }
+        assert!(
+            b.requests(TX_GET) >= 3 && c.requests(TX_GET) >= 3,
+            "{} {}",
+            b.requests(TX_GET),
+            c.requests(TX_GET)
+        );
+        assert!(
+            a.requests(TX_GET) <= 2,
+            "only the polls at 0 and 1 s: {}",
+            a.requests(TX_GET)
+        );
+        let error = wait.await.unwrap_err();
+        assert!(crate::swap_evidence::is_undetermined(&error), "{error}");
+        assert!(error.contains(&a.addr()), "the check at the deadline asked A: {error}");
     });
 }
 
@@ -8612,8 +9362,8 @@ fn the_suspension_does_not_double_while_another_server_is_on_hold() {
 /// connection attempt to the same server failed during the round: what it has left right after the round, in seconds.
 /// The pool has `servers` servers, all free of a hold. The failed attempt is the first failure; the release of the
 /// measuring connection, which did not fail, starts the row over and is the first failure of a new row (CRD ch.38,
-/// status note of 2026-12-12 before R38.6.4g, item (a)), so it gives the base length whether the suspension can double
-/// or not.
+/// status note of 2026-12-12 before R38.6.4g, item (a)), and it does not suspend the server, whether a suspension
+/// could double or not (status note of 2026-12-14 before R38.6.4g, item (a)): 0 is left.
 async fn suspension_of_a_released_measuring_connection(servers: usize) -> f64 {
     // The header answer of the measured server is held back until the test has made the attempt fail: it must not
     // arrive before that, however fast or slow the host is, and the request bound is wide so that the wait is not cut.
@@ -8663,20 +9413,18 @@ async fn suspension_of_a_released_measuring_connection(servers: usize) -> f64 {
 }
 
 /// The release of a measuring connection follows the same rule as any other release (CRD ch.38, status note of
-/// 2026-12-12 before R38.6.4g, item (a)): it starts the row over, so its suspension has the base length in a pool of two
-/// servers and also with three servers free of a hold, after a failed attempt during the round.
+/// 2026-12-12 before R38.6.4g, item (a), and status note of 2026-12-14 before R38.6.4g, item (a)): it starts the row
+/// over and does not suspend the server, in a pool of two servers and also with three servers free of a hold, after a
+/// failed attempt during the round, whose suspension it ends.
 #[test]
 fn the_release_of_a_measuring_connection_follows_the_same_rule() {
     block_on(async {
         let left = suspension_of_a_released_measuring_connection(2).await;
-        assert!(
-            is_suspension_of(left, 1.),
-            "the suspension has the base length in a pool of two servers"
-        );
+        assert_eq!(left, 0., "no suspension after the release in a pool of two servers");
         let left = suspension_of_a_released_measuring_connection(3).await;
-        assert!(
-            is_suspension_of(left, 1.),
-            "the release starts the row over: the base length with three servers free of a hold too"
+        assert_eq!(
+            left, 0.,
+            "the release starts the row over and does not suspend, with three servers free of a hold too"
         );
     });
 }
@@ -8684,7 +9432,8 @@ fn the_release_of_a_measuring_connection_follows_the_same_rule() {
 /// A measuring connection over which the measuring request failed or got no answer is a further failure when it is
 /// released, not the start of a new row (CRD ch.38, status note of 2026-12-12 before R38.6.4g, item (a)): each such round
 /// raises the count, and with three servers free of a hold the suspension doubles. A measurement that is answered
-/// starts the row over again, as [`the_release_of_a_measuring_connection_follows_the_same_rule`] asserts too.
+/// starts the row over again and does not suspend (status note of 2026-12-14 before R38.6.4g, item (a)), as
+/// [`the_release_of_a_measuring_connection_follows_the_same_rule`] asserts too.
 #[test]
 fn a_measuring_connection_whose_measurement_failed_is_a_further_failure() {
     block_on(async {
@@ -8747,8 +9496,10 @@ fn a_measuring_connection_whose_measurement_failed_is_a_further_failure() {
             state.suspension_level, 1,
             "the answered measurement started the row over: {state:?}"
         );
-        let left = seconds_until(state.suspended_until);
-        assert!(left <= base && left > base - 0.3, "suspended for {left:.3} s");
+        assert_eq!(
+            state.suspended_until, None,
+            "the answered measurement does not suspend: {state:?}"
+        );
     });
 }
 
@@ -9017,9 +9768,10 @@ fn t38_6_4_16_d_a_drop_after_thirty_seconds_starts_the_row_over() {
     });
 }
 
-/// T38.6.4.16 (e), first part: a release and a demotion start the count over. The suspension that follows is the first
-/// one, and so is the gap, although the server had failed three times in a row before; three free servers would let a
-/// further failure double the suspension.
+/// T38.6.4.16 (e), first part, as amended by T38.6.4.17: a release and a demotion start the count over, although the
+/// server had failed three times in a row before; three free servers would let a further failure double the
+/// suspension. After a release the count and the gap are the first ones and no suspension follows (status note of
+/// 2026-12-14 before R38.6.4g); after a demotion the suspension is the first one.
 #[test]
 fn t38_6_4_16_e_a_release_and_a_demotion_start_the_row_over() {
     block_on(async {
@@ -9054,8 +9806,10 @@ fn t38_6_4_16_e_a_release_and_a_demotion_start_the_row_over() {
         let state = snap(&client, 1);
         assert!(!state.connected, "{state:?}");
         assert_eq!(state.suspension_level, 1, "{state:?}");
-        let left = seconds_until(state.suspended_until);
-        assert!(left > 0. && left <= base, "suspension after the release: {left}");
+        assert_eq!(
+            state.suspended_until, None,
+            "no suspension after the release: {state:?}"
+        );
         assert!(
             state
                 .retry_gap_until
@@ -9476,4 +10230,495 @@ fn t38_6_4_16_h_attempts_from_the_third_on_are_quiet_with_one_warn_and_one_info_
         server.kill_connections();
         wait_until("the dropped line at INFO", || lines_at("INFO", &dropped).len() >= 3).await;
     });
+}
+
+// ---- CRD ch.38 T38.6.4.17: a release does not suspend (status note of 2026-12-14 before R38.6.4g) ------------------
+
+/// A pool over A and B with the floor at one and room for both, in which A is the only maintained connection: B is down
+/// while the first pass runs and answers again after it. The suspension and the gap of that failure still run.
+async fn a_maintained_b_out(timings: ElectrumPoolTimings) -> (StubServer, StubServer, Arc<ElectrumClientImpl>) {
+    let (a, b) = (
+        StubServer::start(StubBehavior::Answer).await,
+        StubServer::start(StubBehavior::Answer).await,
+    );
+    b.set_result(READ, json!("00"));
+    b.set_behavior(StubBehavior::Down).await;
+    let client = pool_client(&[&a, &b], 1, Some(2), timings);
+    client.pool.run_pass().await;
+    assert_eq!(maintained(&client), vec![0]);
+    b.set_behavior(StubBehavior::Answer).await;
+    (a, b, client)
+}
+
+/// T38.6.4.17 (b): with the floor met by A and room under the ceiling, B is connected for one request and released. A
+/// maintenance pass that runs after the retry gap of the release, and before the first suspension would have lapsed,
+/// connects B, and B joins the maintained set.
+#[test]
+fn t38_6_4_17_b_a_pass_after_the_gap_connects_a_released_server() {
+    block_on(async {
+        let timings = test_timings();
+        let base = timings.suspension_base.as_secs_f64();
+        let (_a, b, client) = a_maintained_b_out(timings).await;
+        wait_until_free(&client, &b).await;
+        client
+            .pool
+            .route_directed(rpc(READ, vec![json!(5)]), &b.addr())
+            .await
+            .unwrap();
+        let released = now_float();
+        assert!(!snap(&client, 1).connected, "the connection of B was released");
+        wait_until("the gap of B to lapse", || snap(&client, 1).retry_gap_until.is_none()).await;
+        assert!(
+            now_float() - released < base,
+            "the pass runs within the first suspension after the release"
+        );
+        client.pool.run_pass().await;
+        assert_eq!(maintained(&client), vec![0, 1]);
+    });
+}
+
+/// T38.6.4.17 (c): the same while B is connected for requests and released again and again, more often than the first
+/// suspension is long, with the maintenance loop running at a short regular cadence: the next regular pass that runs
+/// outside a retry gap connects B.
+#[test]
+fn t38_6_4_17_c_a_server_released_again_and_again_is_connected_by_a_regular_pass() {
+    block_on(async {
+        let timings = ElectrumPoolTimings {
+            maintenance_interval: ms(150),
+            ..test_timings()
+        };
+        let base = timings.suspension_base.as_secs_f64();
+        // The first pass of the loop finds B suspended by its failure and passes over it, the floor being met.
+        let (_a, b, client) = a_maintained_b_out(timings).await;
+        start(&client);
+        let every = base / 3.;
+        let started = Instant::now();
+        while !snap(&client, 1).maintained {
+            assert!(
+                started.elapsed() < Duration::from_secs(4),
+                "B was not connected by a pass after {} requests",
+                b.requests(READ)
+            );
+            client
+                .pool
+                .route_directed(rpc(READ, vec![json!(5)]), &b.addr())
+                .await
+                .unwrap();
+            Timer::sleep(every).await;
+        }
+        assert_eq!(maintained(&client), vec![0, 1]);
+    });
+}
+
+/// T38.6.4.17 (a): a server that is not maintained is connected for one request and released. It is not suspended
+/// afterwards, its count of failures in a row is 1 and its retry gap the first one, and the `electrum_servers` request
+/// shows no suspension for it.
+#[test]
+fn t38_6_4_17_a_a_release_does_not_suspend() {
+    block_on(async {
+        // A first gap long enough to be seen running.
+        let timings = ElectrumPoolTimings {
+            retry_gap_base: ms(400),
+            retry_gap_cap: ms(24_000),
+            ..test_timings()
+        };
+        let unit = timings.retry_gap_base.as_secs_f64();
+        let (_a, b, client) = a_maintained_b_out(timings).await;
+        wait_until_free(&client, &b).await;
+        client
+            .pool
+            .route_directed(rpc(READ, vec![json!(5)]), &b.addr())
+            .await
+            .unwrap();
+        let state = snap(&client, 1);
+        assert!(!state.connected && !state.maintained, "{state:?}");
+        assert_eq!(state.suspended_until, None, "{state:?}");
+        assert_eq!(state.suspension_level, 1, "{state:?}");
+        let gap = state.retry_gap_until.expect("the first gap runs") - state.failed_at;
+        assert!((gap - unit).abs() < 1e-6, "the gap is {gap:.3} s: {state:?}");
+        let view = view_of(&client, &b);
+        assert!(!view.suspended, "{view:?}");
+    });
+}
+
+/// T38.6.4.17 (d): the same for the release of a readiness probe, after which a pass connects the server, and for the
+/// release of a measuring connection whose request was answered, after which a re-measure round that starts after the
+/// gap, inside the first suspension, measures the server again.
+#[test]
+fn t38_6_4_17_d_a_readiness_probe_and_an_answered_measurement_do_not_suspend() {
+    block_on(async {
+        // The readiness probe.
+        let timings = test_timings();
+        let base = timings.suspension_base.as_secs_f64();
+        let (_a, b, client) = a_maintained_b_out(timings.clone()).await;
+        wait_until_free(&client, &b).await;
+        assert!(client.pool.probe_server(&b.addr(), ms(2_000)).await);
+        let state = snap(&client, 1);
+        assert!(!state.connected, "{state:?}");
+        assert_eq!((state.suspended_until, state.suspension_level), (None, 1), "{state:?}");
+        wait_until("the gap of B to lapse", || snap(&client, 1).retry_gap_until.is_none()).await;
+        client.pool.run_pass().await;
+        assert_eq!(maintained(&client), vec![0, 1]);
+
+        // The measuring connection of a re-measure round.
+        let servers = [stub_at(0, 100).await, stub_at(0, 100).await];
+        let client = measured_pool(
+            &[&servers[0], &servers[1]],
+            Some(1),
+            ServerOrder::Measured,
+            timings,
+            None,
+            script_draw(&identity(2), 0.5),
+        );
+        client.pool.run_pass().await;
+        assert_eq!(maintained(&client), vec![0]);
+        let measured = &servers[1];
+        let headers = measured.requests(HEADERS);
+        client.pool.run_remeasure_round().await;
+        assert_eq!(measured.requests(HEADERS), headers + 1);
+        let state = snap_of(&client, measured);
+        assert!(!state.connected, "{state:?}");
+        assert_eq!((state.suspended_until, state.suspension_level), (None, 1), "{state:?}");
+        let released = now_float();
+        wait_until("the gap to lapse", || {
+            snap_of(&client, measured).retry_gap_until.is_none()
+        })
+        .await;
+        assert!(
+            now_float() - released < base,
+            "the round starts inside the first suspension"
+        );
+        client.pool.run_remeasure_round().await;
+        assert_eq!(
+            measured.requests(HEADERS),
+            headers + 2,
+            "the second round measured the server"
+        );
+    });
+}
+
+/// T38.6.4.17 (e): a demotion suspends for the first suspension, as before, also when the activation probe was still
+/// measuring over the demoted connection and releases it afterwards. A connection that the server drops, a failed
+/// establishment and a measuring connection whose request was not answered suspend as before.
+#[test]
+fn t38_6_4_17_e_a_demotion_and_the_failures_still_suspend() {
+    block_on(async {
+        let timings = test_timings();
+        let base = timings.suspension_base.as_secs_f64();
+        let suspended_for_base = |client: &ElectrumClientImpl, server: &StubServer, what: &str| {
+            let state = snap_of(client, server);
+            let left = seconds_until(state.suspended_until);
+            assert!(
+                !state.connected && left > 0. && left <= base,
+                "{what}: suspended for {left:.3} s: {state:?}"
+            );
+        };
+
+        // A demotion: B, listed first, joins once it answers, and A, the lowest-ranked member above the ceiling, is
+        // demoted.
+        let (b, a) = (
+            StubServer::start(StubBehavior::Down).await,
+            StubServer::start(StubBehavior::Answer).await,
+        );
+        let client = pool_client(&[&b, &a], 1, Some(1), timings.clone());
+        client.pool.run_pass().await;
+        assert_eq!(maintained(&client), vec![1]);
+        b.set_behavior(StubBehavior::Answer).await;
+        wait_until_free(&client, &b).await;
+        client.pool.run_pass().await;
+        assert_eq!(maintained(&client), vec![0]);
+        suspended_for_base(&client, &a, "the demotion");
+        assert_eq!(snap_of(&client, &a).suspension_level, 1);
+
+        // A demotion while the activation probe measures over the connection: B connects first and joins, A connects
+        // later, outranks it and joins; B is demoted while its header request is still in flight, and the probe
+        // releases B's connection when the answer is in.
+        let (a, b) = (stub_at(0, 100).await, stub_at(250, 100).await);
+        a.set_accept_delay(ms(100));
+        let client = measured_pool(
+            &[&a, &b],
+            Some(1),
+            ServerOrder::Measured,
+            ElectrumPoolTimings {
+                establishment: ms(2_000),
+                request: ms(2_000),
+                call_budget: ms(10_000),
+                suspension_base: ms(2_000),
+                suspension_cap: ms(8_000),
+                ..timings.clone()
+            },
+            None,
+            script_draw(&identity(2), 0.5),
+        );
+        client.activation_probe().await.unwrap();
+        wait_for_probe_end(&client).await;
+        assert_eq!(maintained(&client), vec![0]);
+        let state = snap_of(&client, &b);
+        assert!(
+            !state.connected && state.suspended_until.is_some(),
+            "the demotion suspends: {state:?}"
+        );
+
+        // A connection that the server drops.
+        let (a, b) = (
+            StubServer::start(StubBehavior::Answer).await,
+            StubServer::start(StubBehavior::Answer).await,
+        );
+        let client = pool_client(&[&a, &b], 2, Some(2), timings.clone());
+        client.pool.run_pass().await;
+        assert_eq!(maintained(&client), vec![0, 1]);
+        b.kill_connections();
+        wait_until("B to be dropped", || !snap_of(&client, &b).maintained).await;
+        suspended_for_base(&client, &b, "the dropped connection");
+
+        // A failed establishment.
+        let down = StubServer::start(StubBehavior::Down).await;
+        let client = pool_client(&[&a, &down], 1, Some(1), timings.clone());
+        client
+            .pool
+            .route_directed(rpc(READ, vec![]), &down.addr())
+            .await
+            .unwrap_err();
+        suspended_for_base(&client, &down, "the failed establishment");
+
+        // A measuring connection whose request was not answered.
+        let (first, erring) = (
+            stub_at(0, 100).await,
+            StubServer::start(StubBehavior::JsonRpcError).await,
+        );
+        let client = measured_pool(
+            &[&first, &erring],
+            Some(1),
+            ServerOrder::Measured,
+            timings,
+            None,
+            script_draw(&identity(2), 0.5),
+        );
+        client.pool.run_pass().await;
+        assert_eq!(maintained(&client), vec![0]);
+        client.pool.run_remeasure_round().await;
+        assert_eq!(erring.requests(HEADERS), 1);
+        suspended_for_base(&client, &erring, "the unanswered measurement");
+    });
+}
+
+/// T38.6.4.17 (f): a request addressed to B, a server that is not maintained, is dropped by its caller after B accepted
+/// the connection and received the request, before the answer. The connection that request opened is released then,
+/// not left to the idle cutoff, B is not suspended, its count of failures in a row is 1, and B never joins the
+/// maintained set (R38.6.4g).
+#[test]
+fn t38_6_4_17_f_a_dropped_directed_request_releases_its_connection() {
+    use futures::future::{select, Either};
+    block_on(async {
+        // A request bound far beyond the steps of the test, so that the request ends only by its drop.
+        let timings = ElectrumPoolTimings {
+            request: ms(10_000),
+            ..test_timings()
+        };
+        let idle_cutoff = timings.idle_cutoff.as_secs_f64();
+        let (_a, b, client) = a_maintained_b_out(timings).await;
+        wait_until_free(&client, &b).await;
+        b.hold_replies(READ, true);
+        let accepted = b.accepted();
+        let joined = std::sync::atomic::AtomicBool::new(false);
+        let to_b = b.addr();
+        let mut request = Box::pin(client.pool.route_directed(rpc(READ, vec![json!(5)]), &to_b));
+        let received = Box::pin(wait_until("B to accept the connection and receive the request", || {
+            joined.fetch_or(snap(&client, 1).maintained, AtomicOrdering::SeqCst);
+            b.accepted() > accepted && b.requests(READ) >= 1
+        }));
+        match select(request.as_mut(), received).await {
+            Either::Left((result, _)) => panic!("the request ended on {result:?} while B holds its answer"),
+            Either::Right(_) => (),
+        }
+        drop(request);
+        let dropped = Instant::now();
+        while snap(&client, 1).connected {
+            joined.fetch_or(snap(&client, 1).maintained, AtomicOrdering::SeqCst);
+            assert!(
+                dropped.elapsed() < Duration::from_secs(2),
+                "the connection of B is still open {:?} after the drop (idle cutoff {idle_cutoff} s)",
+                dropped.elapsed()
+            );
+            Timer::sleep(0.01).await;
+        }
+        let state = snap(&client, 1);
+        assert!(!state.maintained && !joined.load(AtomicOrdering::SeqCst), "{state:?}");
+        assert_eq!(state.suspended_until, None, "{state:?}");
+        assert_eq!(state.suspension_level, 1, "{state:?}");
+        b.hold_replies(READ, false);
+    });
+}
+
+/// The method of the second request of T38.6.4.17 (g), held and answered apart from the first one's.
+const SECOND: &str = "blockchain.estimatefee";
+
+/// T38.6.4.17 (g) in one order: two requests addressed to B, a server that is not maintained, the second sent while the
+/// first, which opened the connection, waits for its answer. The answer of the opener is written first when
+/// `opener_first`, else the answer of the second request. B accepts one connection; when the first answer arrives the
+/// connection stays open and the other request is answered over it; it is released after that, as one release: B is
+/// not suspended and its count of failures in a row is 1 (status note of 2026-12-14 before R38.6.4g, item (c)).
+async fn two_requests_over_one_connection(opener_first: bool) {
+    use futures::future::{select, Either};
+    let timings = ElectrumPoolTimings {
+        request: ms(10_000),
+        ..test_timings()
+    };
+    let (_a, b, client) = a_maintained_b_out(timings).await;
+    wait_until_free(&client, &b).await;
+    b.set_result(SECOND, json!(0.0001));
+    b.hold_replies(READ, true);
+    b.hold_replies(SECOND, true);
+    let accepted = b.accepted();
+    let to_b = b.addr();
+    let mut opener = Box::pin(client.pool.route_directed(rpc(READ, vec![json!(5)]), &to_b));
+    match select(
+        opener.as_mut(),
+        Box::pin(wait_until("B to receive the first request", || b.requests(READ) >= 1)),
+    )
+    .await
+    {
+        Either::Left((result, _)) => panic!("the first request ended on {result:?} while B holds its answer"),
+        Either::Right(_) => (),
+    }
+    let mut second = Box::pin(client.pool.route_directed(rpc(SECOND, vec![]), &to_b));
+    match select(
+        select(opener.as_mut(), second.as_mut()),
+        Box::pin(wait_until("B to receive the second request", || {
+            b.requests(SECOND) >= 1
+        })),
+    )
+    .await
+    {
+        Either::Left(_) => panic!("a request ended while B holds both answers"),
+        Either::Right(_) => (),
+    }
+    assert_eq!(b.accepted(), accepted + 1, "both requests go over one connection");
+    let (first, mut later, later_method) = if opener_first {
+        b.hold_replies(READ, false);
+        (opener, second, SECOND)
+    } else {
+        b.hold_replies(SECOND, false);
+        (second, opener, READ)
+    };
+    match select(first, later.as_mut()).await {
+        Either::Left((result, _)) => {
+            result.unwrap();
+        },
+        Either::Right((result, _)) => panic!("the request answered later ended first on {result:?}"),
+    }
+    // The connection stays open for the request still waiting, which is answered over it.
+    match select(later.as_mut(), Box::pin(Timer::sleep(0.2))).await {
+        Either::Left((result, _)) => panic!("the held request ended on {result:?}"),
+        Either::Right(_) => (),
+    }
+    let state = snap(&client, 1);
+    assert!(state.connected && !state.maintained, "{state:?}");
+    b.hold_replies(later_method, false);
+    later.await.unwrap();
+    wait_until("the connection of B to be released", || !snap(&client, 1).connected).await;
+    assert_eq!(b.accepted(), accepted + 1);
+    let state = snap(&client, 1);
+    assert!(!state.maintained, "{state:?}");
+    assert_eq!(state.suspended_until, None, "{state:?}");
+    assert_eq!(state.suspension_level, 1, "one release: {state:?}");
+}
+
+/// T38.6.4.17 (g): the request that opened the connection is answered first.
+#[test]
+fn t38_6_4_17_g_the_last_request_releases_the_connection_opener_answered_first() {
+    block_on(two_requests_over_one_connection(true));
+}
+
+/// T38.6.4.17 (g), the mirrored order: the second request is answered first; the connection stays open for the opener.
+#[test]
+fn t38_6_4_17_g_the_last_request_releases_the_connection_second_answered_first() {
+    block_on(two_requests_over_one_connection(false));
+}
+
+/// T38.6.4.17 (h) for one side: the two requests of (g) addressed to B, a server that is not maintained, the second
+/// sent while the first, which opened the connection, waits for its answer; then one of them is dropped by its caller
+/// before its answer (the opener when `drop_opener`, else the second request). B accepts one connection; after the
+/// drop the connection stays open and the other request is answered over it; when both have ended the connection is
+/// released, without the idle cutoff, as one release: B is not suspended and its count of failures in a row is 1
+/// (status note of 2026-12-14 before R38.6.4g, item (c)).
+async fn two_requests_one_dropped(drop_opener: bool) {
+    use futures::future::{select, Either};
+    let timings = ElectrumPoolTimings {
+        request: ms(10_000),
+        ..test_timings()
+    };
+    let idle_cutoff = timings.idle_cutoff.as_secs_f64();
+    let (_a, b, client) = a_maintained_b_out(timings).await;
+    wait_until_free(&client, &b).await;
+    b.set_result(SECOND, json!(0.0001));
+    b.hold_replies(READ, true);
+    b.hold_replies(SECOND, true);
+    let accepted = b.accepted();
+    let to_b = b.addr();
+    let mut opener = Box::pin(client.pool.route_directed(rpc(READ, vec![json!(5)]), &to_b));
+    match select(
+        opener.as_mut(),
+        Box::pin(wait_until("B to receive the first request", || b.requests(READ) >= 1)),
+    )
+    .await
+    {
+        Either::Left((result, _)) => panic!("the first request ended on {result:?} while B holds its answer"),
+        Either::Right(_) => (),
+    }
+    let mut second = Box::pin(client.pool.route_directed(rpc(SECOND, vec![]), &to_b));
+    match select(
+        select(opener.as_mut(), second.as_mut()),
+        Box::pin(wait_until("B to receive the second request", || {
+            b.requests(SECOND) >= 1
+        })),
+    )
+    .await
+    {
+        Either::Left(_) => panic!("a request ended while B holds both answers"),
+        Either::Right(_) => (),
+    }
+    assert_eq!(b.accepted(), accepted + 1, "both requests go over one connection");
+    let (mut kept, kept_method) = if drop_opener {
+        drop(opener);
+        (second, SECOND)
+    } else {
+        drop(second);
+        (opener, READ)
+    };
+    // The connection stays open for the request that was not dropped, which is answered over it.
+    match select(kept.as_mut(), Box::pin(Timer::sleep(0.2))).await {
+        Either::Left((result, _)) => panic!("the held request ended on {result:?}"),
+        Either::Right(_) => (),
+    }
+    let state = snap(&client, 1);
+    assert!(state.connected && !state.maintained, "{state:?}");
+    b.hold_replies(kept_method, false);
+    kept.await.unwrap();
+    let ended = Instant::now();
+    while snap(&client, 1).connected {
+        assert!(
+            ended.elapsed() < Duration::from_secs(2),
+            "the connection of B is still open {:?} after both requests ended (idle cutoff {idle_cutoff} s)",
+            ended.elapsed()
+        );
+        Timer::sleep(0.01).await;
+    }
+    assert_eq!(b.accepted(), accepted + 1);
+    let state = snap(&client, 1);
+    assert!(!state.maintained, "{state:?}");
+    assert_eq!(state.suspended_until, None, "{state:?}");
+    assert_eq!(state.suspension_level, 1, "one release: {state:?}");
+    b.hold_replies(READ, false);
+    b.hold_replies(SECOND, false);
+}
+
+/// T38.6.4.17 (h): the request that opened the connection is dropped before its answer.
+#[test]
+fn t38_6_4_17_h_the_other_request_is_answered_when_the_opener_is_dropped() { block_on(two_requests_one_dropped(true)); }
+
+/// T38.6.4.17 (h): the second request is dropped before its answer; the connection stays open for the opener.
+#[test]
+fn t38_6_4_17_h_the_opener_is_answered_when_the_other_request_is_dropped() {
+    block_on(two_requests_one_dropped(false));
 }

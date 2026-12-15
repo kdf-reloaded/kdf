@@ -279,6 +279,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   reconnected at once. The server stays one of the coin's servers. Where a coin has three or more servers, a
   server whose connections keep ending early is also left out of the regular 5-minute checks for a growing time.
   Nothing needs to be done. Detail: PR #601; CRD ch.38 (status note of 2026-12-12 before R38.6.4g).
+- **A swap no longer waits for confirmations on an Electrum server the node has stopped using.** A swap step that
+  waits for a transaction's confirmations asks one Electrum server of the coin. When the node dropped that server
+  from its connected servers during the wait, in favor of better ones, the wait still asked the dropped server
+  until its own deadline. In a reported swap a maker waited 52 minutes for a payment of its own that had been
+  confirmed long before. Three things change:
+  - The wait moves to a connected, up-to-date server as soon as its own server is no longer one of the connected
+    ones. One line in the log names both servers: `... the wait for the confirmations of ... moves from Electrum
+    server ... to ...: not kept connected`.
+  - Every 5 minutes during the wait, the node also asks two servers whether the transaction is confirmed, and the
+    wait ends as soon as they agree that it is, with one line in the log: `... the wait for the confirmations of
+    ... ended by the agreed check during the wait`. Until now they were asked only at the end of the wait. This
+    helps a coin whose only connected server has stopped following the chain: the server the wait asks is left out
+    of the two when the coin lists at least two other hosts. The question is skipped while the coin has two
+    connected servers that are up to date, so most waits send nothing more; the others usually send two more
+    requests per 5 minutes.
+  - A server that works again is connected sooner. Each short connection to a server that is not one of the
+    connected ones (a check before a swap, a question during a wait) set that server aside for 20 seconds
+    afterwards, and the regular 5-minute check skipped a server that was set aside. A server asked once per minute
+    could be skipped several times in a row, and a server asked more often than every 20 seconds was skipped
+    without end. Such a short connection no longer sets the server aside.
+
+  Nothing needs to be done. Detail: PR #634; CRD ch.38 R38.6.4o item 6 (status note of 2026-12-14) and the status
+  note of 2026-12-14 before R38.6.4g.
 
 #### EVM coins and ERC20 tokens
 
@@ -464,6 +487,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   window per EVM node, in PR #631.
 - [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 5 built: EVM coins and ERC20
   tokens in the recovery record, in PR #630.
+- [`swap-confirmation-wait-failover`](docs/plans/swap-confirmation-wait-failover.md) — step 4 added and built: the
+  wait leaves a server that is not kept connected and asks two servers every 5 minutes, in PR #634.
 - [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 10 built: one rule for every
   EVM nonce read, in PR #633.
 
