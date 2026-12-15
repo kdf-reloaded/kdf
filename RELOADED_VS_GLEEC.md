@@ -308,7 +308,8 @@ The developer-facing rule (mandatory for AI assistants, strong recommendation fo
   that sends no new block for three block times or ten minutes while another does, is tried after
   the others for reads and broadcasts, and logged once per change of state; a confirmation wait
   polls one up-to-date server and moves on only when a request to it fails, when it falls out of
-  date, or when it answers the transaction request with an error three times in a row. The read-only
+  date, when it answers the transaction request with an error three times in a row, or when the node
+  no longer keeps it connected while it keeps an up-to-date one. The read-only
   request `electrum_servers` shows the servers' state. GLEEC KDF ranks by the list position and has
   none of this, so a lagging server keeps answering there. No peer observes it. To get GLEEC KDF's
   routing, set `electrum_tip_checks` to `false` (see the settings list below). Servers that disagree
@@ -792,9 +793,11 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   its failures in a row and every 60 seconds after that, counts a connection as working once it has been open for
   30 seconds, and from the third failure on logs one warning in place of the lines of each attempt. The rule the
   CRD binds for GLEEC KDF repeats the attempt on every server after about one second for as long as the coin has
-  too few connected servers. Requests still try every server at once. Only how often a node connects its own
-  servers, and its log, change, so there is no switch. Row in [`docs/GLEEC_COMPATIBILITY.md`](docs/GLEEC_COMPATIBILITY.md); CRD ch.38 (status note of
-  2026-12-12 before R38.6.4g).
+  too few connected servers. Requests still try every server at once. A connection that KDF Reloaded opens for
+  one request and closes again does not set its server aside; under the rule the CRD binds for GLEEC KDF the
+  server is then left out of the regular checks for 20 seconds. Only how often a node connects its own
+  servers, and its log, change, so there is no switch. Row in [`docs/GLEEC_COMPATIBILITY.md`](docs/GLEEC_COMPATIBILITY.md); CRD ch.38 (status notes of
+  2026-12-12 and 2026-12-14 before R38.6.4g).
 - **A shielded coin's `lightwalletd` endpoints are named and suspended on failure.** The endpoint that
   rejected a broadcast is named (host-only) in the error and the log; an endpoint that fails at
   transport level is suspended for 20 s, doubling up to 12 hours, and endpoints that are not
