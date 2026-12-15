@@ -3620,16 +3620,11 @@ fn t38_6_4l_6_the_measured_rank_takes_effect_when_the_probe_ends() {
         assert!(started.elapsed() >= ms(800), "the probe ended before the last answer");
         let measured_rank = vec![servers[2].addr(), servers[1].addr(), servers[0].addr()];
         assert_eq!(rank_of(&client), measured_rank);
-        // The probe kept the highest-ranked server of the uniform draw (s0); the measured rank reaches the
-        // set through the next pass, once the suspension of the released servers has lapsed.
+        // The probe kept the highest-ranked server of the uniform draw (s0); the measured rank reaches the set through
+        // the next pass, once the retry gaps of the servers the probe released (s1 and s2) have lapsed. The pool starts
+        // only then: a pass that runs while only one of them is free of its gap joins that one first, and the
+        // better-ranked one displaces it afterwards, which is by the rules but is not what this test counts.
         assert_eq!(snap_of(&client, &servers[0]).maintained, true);
-        wait_until("the suspension of the best server to lapse", || {
-            snap_of(&client, &servers[2]).suspended_until.is_none()
-        })
-        .await;
-        // The pool starts only when s1 and s2, released by the probe, are both free of their retry gaps: a pass that
-        // runs while only one of them is free joins that one first, and the better-ranked one displaces it afterwards,
-        // which is by the rules but is not what this test counts.
         wait_until_free(&client, &servers[1]).await;
         wait_until_free(&client, &servers[2]).await;
         client.start_pool(false);

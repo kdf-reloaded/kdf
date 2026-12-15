@@ -2292,7 +2292,13 @@ R38.6.4f **Routing of ordinary requests.**
 > connection, also for a call that tries the servers in turn (R38.6.4f
 > item 2) and for the activation probe. One narrow moment is left: a request
 > that picks the connection up at the very moment the last request releases
-> it can still fail as a request over a connection that ended.
+> it can still fail as a request over a connection that ended. A connection
+> that joins the maintained set is no longer one that its requests release
+> (R38.6.4g). When it is demoted afterwards while the activation probe still
+> measures over it (item (b)), the first request that used it before it
+> joined and ends then closes it, as that demotion, and the probe's
+> measurement over it ends there; before this item only the request that
+> opened the connection could do so.
 >
 > **Reloaded divergence (informative).** R38.6.4d item 1 stands above as it
 > was bound: there the release suspends as well. Reloaded departs from it as
