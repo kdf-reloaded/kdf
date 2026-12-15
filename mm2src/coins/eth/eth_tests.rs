@@ -149,6 +149,26 @@ pub(super) fn eth_coin_for_test_with_providers(
 }
 
 fn eth_hd_coin_for_test(coin_type: EthCoinType) -> (MmArc, EthCoin, Address) {
+    let web3 = crate::eth::alloy_compat::build_provider(
+        crate::node_url::listed_nodes("TEST", vec!["http://dummy.dummy".into()]),
+        vec![],
+    )
+    .unwrap();
+    let web3_instances = vec![Web3Instance {
+        url: String::new(),
+        web3: web3.clone(),
+        is_parity: true,
+    }];
+    eth_hd_coin_for_test_with_providers(coin_type, web3, web3_instances)
+}
+
+/// The HD coin of the tests above over ready-made providers, as [`eth_coin_for_test_with_providers`] takes them. The
+/// coin's own address is address 0 of account 0 of the wallet; the address in the answer is address 1 of it.
+pub(super) fn eth_hd_coin_for_test_with_providers(
+    coin_type: EthCoinType,
+    web3: crate::eth::alloy_compat::KdfProvider,
+    web3_instances: Vec<Web3Instance>,
+) -> (MmArc, EthCoin, Address) {
     const TEST_MNEMONIC: &str =
         "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 
@@ -197,11 +217,6 @@ fn eth_hd_coin_for_test(coin_type: EthCoinType) -> (MmArc, EthCoin, Address) {
         .unwrap()
         .address();
 
-    let web3 = crate::eth::alloy_compat::build_provider(
-        crate::node_url::listed_nodes("TEST", vec!["http://dummy.dummy".into()]),
-        vec![],
-    )
-    .unwrap();
     let ticker = match coin_type {
         EthCoinType::Eth => "ETH".to_string(),
         EthCoinType::Erc20 { .. } => "JST".to_string(),
@@ -221,11 +236,7 @@ fn eth_hd_coin_for_test(coin_type: EthCoinType) -> (MmArc, EthCoin, Address) {
         swap_contract_address: Address::from_slice(&hex::decode("7Bc1bBDD6A0a722fC9bffC49c921B685ECB84b94").unwrap()),
         fallback_swap_contract: None,
         ticker,
-        web3_instances: vec![Web3Instance {
-            url: String::new(),
-            web3: web3.clone(),
-            is_parity: true,
-        }],
+        web3_instances,
         web3,
         ctx: ctx.weak(),
         required_confirmations: 1.into(),
@@ -2174,7 +2185,7 @@ fn test_withdraw_impl_manual_fee() {
         let balance = wei_from_big_decimal(&1000000000.into(), 18).unwrap();
         MockResult::Return(Box::new(futures01::future::ok(balance)))
     });
-    get_addr_nonce.mock_safe(|_, _| MockResult::Return(Box::new(futures01::future::ok(0.into()))));
+    EthCoin::nonce_for_build.mock_safe(|_, _, _, _| MockResult::Return(Box::new(futures01::future::ok(0.into()))));
 
     let withdraw_req = WithdrawRequest {
         memo: None,
@@ -2219,7 +2230,7 @@ fn test_withdraw_impl_fee_details() {
         let balance = wei_from_big_decimal(&1000000000.into(), 18).unwrap();
         MockResult::Return(Box::new(futures01::future::ok(balance)))
     });
-    get_addr_nonce.mock_safe(|_, _| MockResult::Return(Box::new(futures01::future::ok(0.into()))));
+    EthCoin::nonce_for_build.mock_safe(|_, _, _, _| MockResult::Return(Box::new(futures01::future::ok(0.into()))));
 
     let withdraw_req = WithdrawRequest {
         memo: None,
@@ -2427,7 +2438,7 @@ fn direct_withdraw_evm_explicit_hd_from_signs_with_selected_sender() {
         let balance = wei_from_big_decimal(&1000000000.into(), 18).unwrap();
         MockResult::Return(Box::new(futures01::future::ok(balance)))
     });
-    get_addr_nonce.mock_safe(move |addr, _| {
+    EthCoin::nonce_for_build.mock_safe(move |_, _, addr, _| {
         assert_eq!(addr, selected_addr);
         MockResult::Return(Box::new(futures01::future::ok(0.into())))
     });
@@ -4488,7 +4499,7 @@ mod scripted_node_ports {
     /// The original sent five transactions at once to a public dev node and only checked that every
     /// send succeeded and the nonce lookup was logged, which cannot detect a nonce collision on its
     /// own. The scripted node here behaves like a real one in the one respect that matters: its
-    /// next nonce moves only when a transaction is actually broadcast. Without `NONCE_LOCK` the five
+    /// next nonce moves only when a transaction is actually broadcast. Without the nonce lock the five
     /// concurrent sends would all read nonce 0; the assertion is that the nodes saw 0..5 exactly once.
     #[test]
     fn test_nonce_lock() {

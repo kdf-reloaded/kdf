@@ -1064,6 +1064,25 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   so no switch exists. Detail: PR #625; CRD ch.51 §51.6M (R140 to R146); ch.35, status note of 2026-12-13 after
   R35.1.12.
 
+- **The nonce of an EVM transaction is the one the nodes agree on, every signing site reads it the same way, and
+  the wait after an accepted send has an end.** Both projects ask every node of the coin for the pending nonce of
+  the sending address; GLEEC KDF takes the highest answer, and after a node accepted the transaction it asks again
+  every second, with no upper bound, until a node reports a higher nonce (CRD ch.35 R35.1.12 steps 1 and 3). In
+  KDF Reloaded, when nodes of two or more hosts report the same value, the highest such value is the nonce, and a
+  node that reports more is named in a WARN line and left out of that read; when no two hosts agree, the highest
+  answer is taken, except that after an accepted transaction of the node one host alone moves the nonce to
+  the next one only. A coin with a trusted node for swap evidence reads the nonce from that node only and fails
+  the read while it does not answer. `withdraw`, the NFT withdraw and
+  the raw-transaction signer use that read too, with the wait on an answer that does not yet show the last
+  accepted transaction (CRD ch.35 R35.1.12A). The lock that orders the
+  signing is held per chain and address. The wait after an accepted send ends 30 seconds after the acceptance,
+  where a read that is under way is finished first, with a WARN line, and the transaction is reported as sent.
+  Before a nonce is taken again because the nodes do not count the last accepted transaction, every node is
+  asked for that transaction: when one returns it the next nonce is taken, and when too few answer the send ends
+  with an error and signs nothing. These are Reloaded additions;
+  nothing else of GLEEC KDF was checked for them. A peer sees none of it, so no switch exists. Detail: PR #633;
+  CRD ch.35, status note of 2026-12-14 after T35.41.
+
 - **An EVM node that refuses `eth_getLogs` for a single block is skipped for log reads, and the log window shrinks
   only to a size a node answered.** KDF Reloaded makes the window of its event searches (`logs_block_range`)
   smaller when a node refuses a range as too large, and only once the node answers the smaller range. A node

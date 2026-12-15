@@ -30,7 +30,6 @@
 
 pub(crate) use async_trait::async_trait;
 pub(crate) use bigdecimal::BigDecimal;
-pub(crate) use common::custom_futures::TimedAsyncMutex;
 pub(crate) use common::executor::Timer;
 pub(crate) use common::log::error;
 pub(crate) use common::{now_ms, small_rng};
@@ -122,7 +121,7 @@ pub use eth_gas_limit::*;
 pub use eth_impl::*;
 pub(crate) use eth_logs_window::{LogsWindow, PaymentKey, SPEND_WAIT_POLL_S};
 pub use eth_mm_coin::EthTxFeeDetails;
-pub(crate) use eth_stale_nonce::AcceptedNonces;
+pub(crate) use eth_stale_nonce::{AcceptedNonces, NonceLockGuard, NonceLocks, BUILD_NONCE_STEP_LIMIT_S};
 pub use eth_types::*;
 pub(crate) use secret_hash_value::{check_payment_secret_hash_arg, contract_secret_hash};
 // EVM Trezor activation entrypoints (native, non-iOS).
@@ -152,6 +151,9 @@ pub(crate) use abi::{AbiError, Contract, Function, Token};
 #[cfg(test)] mod abi_golden_tests;
 #[cfg(test)] mod eth_failover_tests;
 #[cfg(test)] mod eth_gas_limit_call_site_tests;
+// The nonce rule tests reach the NFT withdraw, which is native only.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod eth_nonce_one_rule_tests;
 #[cfg(test)] mod eth_secret_hash_tests;
 #[cfg(test)] mod eth_stale_nonce_tests;
 #[cfg(test)] mod eth_swap_evidence_tests;
