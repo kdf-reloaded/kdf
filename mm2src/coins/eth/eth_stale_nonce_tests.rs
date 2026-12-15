@@ -11,6 +11,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize};
 const DIRECT_BOUND_S: f64 = 30.;
 const TX_HASH: &str = "0x1111111111111111111111111111111111111111111111111111111111111111";
 
+/// The transaction count `n` of an account, as a node reports it and a transaction carries it. The values of the
+/// tests are counts of a stub account. The tests of the one rule for every nonce read use it too.
+pub(super) fn tx_count(n: u64) -> U256 { U256::from(n) }
+
 /// What every stub node received: the host and the nonce of each `eth_sendRawTransaction`.
 type Sent = Arc<Mutex<Vec<(String, u64)>>>;
 
@@ -318,7 +322,7 @@ fn t35_41_a_record_of_another_chain_does_not_bind() {
     assert_ne!(coin.nonce_chain(), other);
     coins_ctx
         .evm_accepted_nonces
-        .record(&other, coin.my_address, 9.into(), H256::repeat_byte(9));
+        .record(&other, coin.my_address, tx_count(9), H256::repeat_byte(9));
     let before = stale_lines().len();
 
     send(&ctx, &coin).unwrap();
@@ -348,7 +352,7 @@ fn t35_41_the_polls_of_step_three_never_wait() {
     let (coins_ctx, clock) = stepped(&ctx);
     coins_ctx
         .evm_accepted_nonces
-        .record(&coin.nonce_chain(), coin.my_address, 9.into(), H256::repeat_byte(9));
+        .record(&coin.nonce_chain(), coin.my_address, tx_count(9), H256::repeat_byte(9));
     let before = stale_lines().len();
 
     let nonce = get_addr_nonce(coin.my_address, nodes.instances.clone()).wait().unwrap();

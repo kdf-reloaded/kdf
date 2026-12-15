@@ -195,8 +195,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     the highest such value and leaves out every chain node that reports more. The log names each one: "<host>
     (node <i> of <n>) reports pending nonce <h> for addr <address>, above nonce <v> that nodes of <k> hosts report;
     it is left out of this read". When no two hosts report the same value, the highest answer is taken as before.
-    Right after a transaction of the node was accepted, one host alone can move the nonce to the next one only:
-    a higher answer that no second host reports is read again for up to 30 seconds.
+    Once a transaction of the node was accepted, one host alone can move the nonce to the next one only: a
+    higher answer that no second host reports is read again for up to 30 seconds. A coin with a trusted chain
+    node (`swap_evidence_node`, or one listed host under `swap_evidence_allow_single_host`) takes that node's
+    answer alone, as its swaps do.
   - *`withdraw`, the NFT withdraw and the raw-transaction signer are covered.* They read the nonce the same way
     as a send does. That includes the wait of up to 30 seconds while the chain nodes do not yet report the
     transaction the node had accepted last, so such a call can take 30 seconds longer than before. A transaction
@@ -213,19 +215,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     reports the transaction as sent, as it does when the wait ends by the nonce.
   - *A nonce is not taken again while its transaction is alive.* When the chain nodes still did not count the
     node's last accepted transaction after 30 seconds, the node took that transaction as dropped and gave its
-    nonce to the next one. It now first asks every chain node for that transaction. When one returns it, pending
-    or mined, the next transaction takes the following nonce; when none has it, the nonce is taken again as
-    before; when no chain node answers the question, the send ends with an error and nothing is signed.
+    nonce to the next one. It now first asks every chain node for that transaction, which can add the time limit
+    of one chain node to the 30 seconds. When one returns it, pending or mined, the next transaction takes the
+    following nonce. When enough chain nodes answer that they do not have it (every one that answered the nonce
+    request, nodes of two hosts, or the trusted node), the nonce is taken again as before. Otherwise the send
+    ends with "too few nodes answered the request for transaction <hash>, the last accepted transaction of addr
+    <address>; no nonce is taken" and nothing is signed.
 
-  Known limit: the node remembers its last accepted transaction in memory only. After a restart, or when another
-  program sends from the same address, a transaction that one chain node alone knows, pending or just mined, is
-  not counted when chain nodes of two hosts report the lower value. The new transaction then takes the nonce of
-  that transaction, and only one of the two can be mined. Once the node has sent from an address, one host alone
-  is also not believed about a nonce more than one above the node's last one. When another program moved the
-  nonce further and only one host of several shows it, the node takes a lower nonce after the 30 seconds, and
-  that transaction is refused or cannot be mined until a second host reports the higher value. A coin whose
-  chain nodes are all of one host waits those 30 seconds and then takes the answer of its node. Detail: PR #633;
-  CRD ch.35, status note of 2026-12-14 after T35.41.
+  Known limits:
+  - The node remembers its last accepted transaction in memory only. After a restart, or when another program
+    sends from the same address, a transaction that one chain node alone knows, pending or just mined, is not
+    counted when chain nodes of two hosts report the lower value. The new transaction then takes the nonce of
+    that transaction, and only one of the two can be mined.
+  - Once the node has sent from an address, one host alone is not believed about a nonce more than one above the
+    node's last one, unless it is the coin's trusted node. When another program moved the nonce further and no
+    two hosts report the same value, the send waits the 30 seconds. Then it either takes a lower nonce, which is
+    refused or cannot be mined, or ends with "the nodes still report pending nonce <h> … and no two hosts report
+    one same value; no nonce is taken". This hits a coin whose list holds chain nodes that do not answer, so
+    that one host alone answers. What to do: give the coin a second chain node of another host that answers, or
+    name the one you trust with `swap_evidence_node`, as swaps of the coin already need. A restart of the node
+    clears the state too. A coin listed with one host is not affected while `swap_evidence_allow_single_host`
+    is on, which is the default.
+  - A `withdraw` that starts while a send of the same coin and address still waits after its acceptance waits
+    for that send first and then on its own read: with chain nodes that lag it can take about a minute.
+
+  Detail: PR #633; CRD ch.35, status note of 2026-12-14 after T35.41.
 
 #### Code scanning
 

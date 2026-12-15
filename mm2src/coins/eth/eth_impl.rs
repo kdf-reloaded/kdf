@@ -1649,16 +1649,14 @@ pub(crate) async fn sign_and_send_transaction_paced_impl(
     // CRD ch.35, status note of 2026-12-14 after T35.41, items 1, 2 and 5, and R35.1.12A items 1 to 4: the nonce is
     // the one the nodes agree on, step 1 is asked again while no answer counts against the nonce of the last
     // accepted broadcast of the chain and address, at the bound of that wait the nodes are asked for the recorded
-    // transaction, and an accepted broadcast is recorded.
+    // transaction, and an accepted broadcast is recorded. Whose answer counts alone follows the policy of the coin
+    // for swap evidence, as the coin holds it since its activation.
     let records = &coins_ctx.evm_accepted_nonces;
     let stale_guard = coin.guards_stale_nonce();
-    let ticker = coin.ticker();
-    let pending = try_tx_s!(
-        super::eth_stale_nonce::agreed_pending_nonce(records, stale_guard, ticker, &chain, addr, web3s, || {
-            pending_nonce_answers(addr, web3s, NONCE_ROUND_INTERVAL_S)
-        })
-        .await
-    );
+    let (ticker, trusted) = (coin.ticker(), coin.nonce_trusted_node());
+    let step_one = || pending_nonce_answers(addr, web3s, NONCE_ROUND_INTERVAL_S);
+    let read = super::eth_stale_nonce::agreed_pending_nonce;
+    let pending = try_tx_s!(read(records, stale_guard, ticker, &chain, addr, web3s, &trusted, step_one).await);
     let nonce = pending.nonce;
     // CRD R35.6.6 / R35.6A.17: the stored policy decides both the pricing and the serialized form.
     let policy = coin.swap_gas_fee_policy();

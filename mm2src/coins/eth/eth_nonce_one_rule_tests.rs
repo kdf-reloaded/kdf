@@ -3,6 +3,7 @@
 //! [`SHORT_LIMIT_S`] against nodes that never answer, where the other branch cannot complete.
 
 use super::eth_stale_nonce::*;
+use super::eth_stale_nonce_tests::tx_count;
 use super::eth_tests::{eth_coin_for_test_with_providers, eth_hd_coin_for_test_with_providers};
 use super::*;
 use crate::eth::alloy_compat::provider::provider_from_transport;
@@ -26,9 +27,10 @@ const SHORT_LIMIT_S: f64 = 0.05;
 const POLLS: usize = 4;
 
 const LEFT_OUT: &str = "; it is left out of this read";
-const STALE: &str = "] the nodes report pending nonce ";
-/// The start of the first line of a stale round in which no answer is at or below the record.
-const STALE_AHEAD: &str = "] nodes of fewer than two hosts report ";
+/// The end of the first line of a stale round with an answer at or below the record.
+const STALE: &str = " of the last accepted transaction; asking again";
+/// The end of the first line of a stale round in which no answer is at or below the record.
+const STALE_AHEAD: &str = ", and no two hosts report one same value; asking again";
 /// The start of both lines of the bound of a stale round: the one of a record that is deleted and the one of a
 /// recorded transaction that a node returns.
 const STALE_BOUND: &str = "] the nodes still report ";
@@ -42,6 +44,8 @@ type Sent = Arc<Mutex<Vec<(String, u64)>>>;
 enum Ans {
     N(u64),
     Hang,
+    /// The request fails.
+    Fail,
 }
 
 /// What a stub node answers when it is asked for a transaction (`eth_getTransactionByHash`).
@@ -112,6 +116,15 @@ fn hanging(url: &'static str) -> Spec {
         url,
         names_host: true,
         script: vec![Ans::Hang],
+    }
+}
+
+/// A node whose pending-nonce request fails every time: a node that is silent in every round.
+fn silent(url: &'static str) -> Spec {
+    Spec {
+        url,
+        names_host: true,
+        script: vec![Ans::Fail],
     }
 }
 
@@ -187,6 +200,7 @@ impl Nodes {
                     match script[i.min(script.len() - 1)] {
                         Ans::N(nonce) => Reply::Body(result_body(&call.request, &format!(r#""{nonce:#x}""#))),
                         Ans::Hang => Reply::Hang,
+                        Ans::Fail => Reply::Fail("HTTP 502 Bad Gateway".to_owned()),
                     }
                 },
                 "eth_sendRawTransaction" => {
@@ -302,6 +316,25 @@ fn coin_over(coin_type: EthCoinType, nodes: &Nodes) -> (MmArc, EthCoin) {
 
 fn eth_over(nodes: &Nodes) -> (MmArc, EthCoin) { coin_over(EthCoinType::Eth, nodes) }
 
+/// The coin with `policy` as its policy for swap evidence, as an activation fixes it, before the coin is shared.
+fn with_policy(mut coin: EthCoin, policy: crate::SwapEvidencePolicy) -> EthCoin {
+    Arc::get_mut(&mut coin.0)
+        .expect("the coin is not shared yet")
+        .swap_evidence = policy;
+    coin
+}
+
+/// The policy of a coin whose request names `node` as its trusted node (`swap_evidence_node`).
+fn trusting(node: &str) -> crate::SwapEvidencePolicy { crate::SwapEvidencePolicy::Trusted { node: node.to_owned() } }
+
+/// The policy of a coin whose list names the one node `url`, as an activation fixes it with the single-host switch
+/// `allow`: a trusted node with the switch on, and "too few nodes" with it off.
+fn single_host_policy(url: &str, allow: bool) -> crate::SwapEvidencePolicy {
+    let configured = vec![url.to_owned()];
+    let strict = crate::swap_evidence::swap_evidence_policy_from("ETH", None, &configured).unwrap();
+    crate::swap_evidence::relax_single_host(strict, None, &configured, allow).0
+}
+
 /// The coin `ETH` of an HD wallet over `nodes`, with the failover provider of [`main_provider`], and another address
 /// of the wallet than the coin's own: address 1 of account 0, which [`withdraw_request_from_another_address`] names.
 fn hd_eth_over(nodes: &Nodes) -> (MmArc, EthCoin, Address) {
@@ -327,24 +360,20 @@ fn recorded_of(coins_ctx: &CoinsContext, coin: &EthCoin, addr: Address) -> Optio
     coins_ctx.evm_accepted_nonces.recorded(&coin.nonce_chain(), addr)
 }
 
-/// The transaction count `n` of an account, as a node reports it and a transaction carries it. The values of the
-/// tests are counts of a stub account.
-fn tx_count(n: u64) -> U256 { U256::from(n) }
-
 /// Records `count` for the coin's own address as the nonce of a transaction that no node knows.
-fn record(coins_ctx: &CoinsContext, coin: &EthCoin, count: u64) {
+fn record(coins_ctx: &CoinsContext, coin: &EthCoin, count: U256) {
     let (chain, addr) = (coin.nonce_chain(), coin.my_address);
     let records = &coins_ctx.evm_accepted_nonces;
-    records.record(&chain, addr, tx_count(count), H256::from_low_u64_be(count));
+    records.record(&chain, addr, count, H256::from_low_u64_be(count.as_u64()));
 }
 
 /// Records a transaction of nonce `count` that the coin's own address signed and that the nodes know. Its hash.
-fn record_known_tx(nodes: &Nodes, coins_ctx: &CoinsContext, coin: &EthCoin, count: u64) -> H256 {
+fn record_known_tx(nodes: &Nodes, coins_ctx: &CoinsContext, coin: &EthCoin, count: U256) -> H256 {
     let tx = signed_tx_of(&own_key(coin), count);
     let hash = tx.tx_hash();
     nodes.known.lock().unwrap().insert(hash, tx);
     let (chain, addr) = (coin.nonce_chain(), coin.my_address);
-    coins_ctx.evm_accepted_nonces.record(&chain, addr, count.into(), hash);
+    coins_ctx.evm_accepted_nonces.record(&chain, addr, count, hash);
     hash
 }
 
@@ -410,8 +439,16 @@ fn stale_line(reported: u64, addr: Address, recorded: u64) -> String {
 /// answer.
 fn stale_ahead_line(reported: u64, addr: Address, recorded: u64) -> String {
     format!(
-        "WARN [ETH] nodes of fewer than two hosts report pending nonce {reported} for addr {addr:?}, more than one \
-         above nonce {recorded} of the last accepted transaction; asking again"
+        "WARN [ETH] the nodes report pending nonce {reported} for addr {addr:?}, more than one above nonce \
+         {recorded} of the last accepted transaction, and no two hosts report one same value; asking again"
+    )
+}
+
+/// The error text of a read that ends at the bound of such a round while a node returns the recorded transaction.
+fn ahead_bound_text(reported: u64, addr: Address, recorded: u64) -> String {
+    format!(
+        "[ETH] the nodes still report pending nonce {reported} for addr {addr:?} after 30 s, more than one above \
+         nonce {recorded} of the last accepted transaction, and no two hosts report one same value; no nonce is taken"
     )
 }
 
@@ -444,22 +481,55 @@ fn returned_line(reported: u64, addr: Address, hash: H256, recorded: u64, next: 
     )
 }
 
-/// The error text of a read whose nodes did not answer the request for the recorded transaction `hash`.
-fn unanswered_text(hash: H256, addr: Address) -> String {
+/// The error text of a read in which too few nodes answered the request for the recorded transaction `hash`.
+fn too_few_answers_text(hash: H256, addr: Address) -> String {
     format!(
-        "[ETH] no node answered the request for transaction {hash:#x}, the last accepted transaction of addr \
+        "[ETH] too few nodes answered the request for transaction {hash:#x}, the last accepted transaction of addr \
          {addr:?}; no nonce is taken"
     )
 }
 
+/// Whether `result` is an error whose text holds `text`.
+fn ends_with_error<T>(result: &Result<T, TransactionErr>, text: &str) -> bool {
+    matches!(result, Err(TransactionErr::Plain(error)) if error.contains(text))
+}
+
 // ─── T35.43: the agreed nonce ───────────────────────────────────────────────
 
-/// The answers of one round: the host of each node (an empty one is a node without a host) and its answer.
-fn round(answers: &[(&str, u64)]) -> Vec<(Option<String>, U256)> {
+/// The host a row gives a node: an empty one is a node without a host.
+fn host_of(host: &str) -> Option<String> { (!host.is_empty()).then(|| host.to_owned()) }
+
+/// The answers of one round: the host of each node and its answer. No node is the trusted node.
+fn round(answers: &[(&str, u64)]) -> Vec<RoundAnswer> {
+    let answer = |(host, nonce): &(&str, u64)| RoundAnswer {
+        host: host_of(host),
+        nonce: tx_count(*nonce),
+        trusted: false,
+    };
+    answers.iter().map(answer).collect()
+}
+
+/// `answers` with the answer at `position` as the one of the trusted node of the coin.
+fn trusted_at(position: usize, mut answers: Vec<RoundAnswer>) -> Vec<RoundAnswer> {
+    answers[position].trusted = true;
     answers
-        .iter()
-        .map(|(host, answer)| ((!host.is_empty()).then(|| (*host).to_owned()), tx_count(*answer)))
-        .collect()
+}
+
+/// What each node of a list answered about the recorded transaction: the host of the node and its answer. No node
+/// is the trusted node.
+fn tx_round(answers: &[(&str, RecordedTxAnswer)]) -> Vec<NodeTxAnswer> {
+    let answer = |(host, answer): &(&str, RecordedTxAnswer)| NodeTxAnswer {
+        host: host_of(host),
+        trusted: false,
+        answer: *answer,
+    };
+    answers.iter().map(answer).collect()
+}
+
+/// `answers` with the node at `place` as the trusted node of the coin.
+fn tx_trusted_at(place: usize, mut answers: Vec<NodeTxAnswer>) -> Vec<NodeTxAnswer> {
+    answers[place].trusted = true;
+    answers
 }
 
 fn agreed(expected: u64, reported_by: &[usize], left_out: &[usize], hosts: usize) -> Option<NonceDecision> {
@@ -595,16 +665,27 @@ fn t35_43_the_rows_of_the_rule_on_the_decision() {
             agreed(6, &[0, 1], &[2], 2),
         ),
         (
-            "record 5: 5, 7 and 9 of three hosts",
+            // Two hosts are above the record, and neither answer counts: no two hosts report one same value.
+            "record 5: 5, 7 and 9 of three hosts are a stale round",
             round(&[("a", 5), ("b", 7), ("c", 9)]),
             record_5,
-            agreed(9, &[2], &[], 1),
+            Some(NonceDecision::Stale {
+                highest: tx_count(5),
+                recorded: tx_count(5),
+            }),
         ),
         (
-            "record 5: 6 and 9 of two hosts",
+            // The usual shape right after a send: one host shows the next nonce, one is far ahead, one lags.
+            "record 5: 6, 9 and 5 of three hosts give 6, and the node of 9 is left out",
             round(&[("a", 6), ("b", 9), ("c", 5)]),
             record_5,
-            agreed(9, &[1], &[], 1),
+            agreed(6, &[0], &[1], 1),
+        ),
+        (
+            "record 5: 6 and 7 of two hosts give 6, and the node of 7 is left out",
+            round(&[("a", 6), ("b", 7)]),
+            record_5,
+            agreed(6, &[0], &[1], 1),
         ),
         (
             "record 5: 9 and 9 of two hosts",
@@ -613,13 +694,98 @@ fn t35_43_the_rows_of_the_rule_on_the_decision() {
             agreed(9, &[0, 1], &[], 2),
         ),
         (
-            "record 5: a coin of one host that answers 9 has a stale round with no answer at or below the record",
+            "record 5: 9 and 9 of two hosts alone",
+            round(&[("a", 9), ("b", 9)]),
+            record_5,
+            agreed(9, &[0, 1], &[], 2),
+        ),
+        (
+            "record 5: 9 and 9 from two nodes of one host are a stale round",
+            round(&[("a", 9), ("a", 9)]),
+            record_5,
+            Some(NonceDecision::StaleAhead {
+                highest: tx_count(9),
+                recorded: tx_count(5),
+            }),
+        ),
+        (
+            "record 5: 7 and 9 of two hosts are a stale round with no answer at or below the record",
+            round(&[("a", 7), ("b", 9)]),
+            record_5,
+            Some(NonceDecision::StaleAhead {
+                highest: tx_count(9),
+                recorded: tx_count(5),
+            }),
+        ),
+        (
+            "record 5: 9 from the one host that answers is a stale round with no answer at or below the record",
             round(&[("a", 9)]),
             record_5,
             Some(NonceDecision::StaleAhead {
-                highest: 9.into(),
-                recorded: 5.into(),
+                highest: tx_count(9),
+                recorded: tx_count(5),
             }),
+        ),
+        (
+            "record 5: the 9 of the trusted node counts alone",
+            trusted_at(0, round(&[("a", 9)])),
+            record_5,
+            agreed(9, &[0], &[], 1),
+        ),
+        (
+            "record 5: the 9 of the trusted node counts beside a node that lags",
+            trusted_at(1, round(&[("a", 5), ("b", 9)])),
+            record_5,
+            agreed(9, &[1], &[], 1),
+        ),
+        (
+            "record 5: the 9 of another node does not count beside the trusted node that lags",
+            trusted_at(0, round(&[("a", 5), ("b", 9)])),
+            record_5,
+            Some(NonceDecision::Stale {
+                highest: tx_count(5),
+                recorded: tx_count(5),
+            }),
+        ),
+        (
+            "record 5: the 5 of the trusted node does not count, as no answer at or below the record does",
+            trusted_at(0, round(&[("a", 5)])),
+            record_5,
+            Some(NonceDecision::Stale {
+                highest: tx_count(5),
+                recorded: tx_count(5),
+            }),
+        ),
+        (
+            "record 5: beside the trusted node that lags, the next nonce of one host counts as under every policy",
+            trusted_at(0, round(&[("a", 5), ("b", 6)])),
+            record_5,
+            agreed(6, &[1], &[], 1),
+        ),
+        (
+            "record 5: beside the trusted node that lags, a value of two hosts counts as under every policy",
+            trusted_at(0, round(&[("a", 5), ("b", 9), ("c", 9)])),
+            record_5,
+            agreed(9, &[1, 2], &[], 2),
+        ),
+        (
+            "record 5: the 7 of the trusted node is the highest answer that counts beside a 6 and a 9",
+            trusted_at(0, round(&[("a", 7), ("b", 6), ("c", 9)])),
+            record_5,
+            agreed(7, &[0], &[2], 1),
+        ),
+        (
+            // Of the answers that count, a value that two hosts report is taken before a higher one of one node.
+            "record 5: two hosts with 6 are taken before the 9 of the trusted node",
+            trusted_at(0, round(&[("a", 9), ("b", 6), ("c", 6)])),
+            record_5,
+            agreed(6, &[1, 2], &[0], 2),
+        ),
+        (
+            "without a record the trusted node is a node like any other",
+            trusted_at(2, round(&[("a", 5), ("b", 5), ("c", 7)])),
+            no_record,
+            agreed(5, &[0, 1], &[2], 2),
         ),
         (
             "record 5: two nodes of one host with 7 and 9 are such a round, named by its highest answer",
@@ -800,9 +966,11 @@ fn dropped(expected: u64, reported_by: &[usize], left_out: &[usize], hosts: usiz
 }
 
 /// The decision of a round with no answer at or below the record whose recorded transaction a node returned: the
-/// highest answer, with no node left out.
-fn ahead(expected: u64, reported_by: &[usize], hosts: usize) -> Option<BoundDecision> {
-    at_the_bound(expected, reported_by, &[], hosts).map(BoundDecision::Ahead)
+/// error that names the highest answer.
+fn ahead_of_the_record(highest: u64) -> Option<BoundDecision> {
+    Some(BoundDecision::AheadOfTheRecord {
+        highest: tx_count(highest),
+    })
 }
 
 #[test]
@@ -811,6 +979,7 @@ fn t35_47_the_rows_of_the_rule_on_the_recorded_transaction_at_the_bound() {
 
     let all_5 = || round(&[("a", 5), ("b", 5), ("c", 5)]);
     let with_9 = || round(&[("a", 5), ("b", 5), ("c", 9)]);
+    let too_few = || Some(BoundDecision::TooFewAnswers);
     // Each row: its name, the answers of a round that is stale to a record of 5, the place of the node of each
     // answer in the node list, what each node of the list answered about the recorded transaction, and the decision.
     let rows = [
@@ -818,119 +987,217 @@ fn t35_47_the_rows_of_the_rule_on_the_recorded_transaction_at_the_bound() {
             "every node returns the transaction",
             all_5(),
             vec![0, 1, 2],
-            vec![Returned, Returned, Returned],
+            tx_round(&[("a", Returned), ("b", Returned), ("c", Returned)]),
             next(&[0, 1, 2], &[]),
         ),
         (
             "one node of three returns it",
             all_5(),
             vec![0, 1, 2],
-            vec![NotHeld, Returned, NoAnswer],
+            tx_round(&[("a", NotHeld), ("b", Returned), ("c", NoAnswer)]),
             next(&[1], &[]),
         ),
         (
             "every node answers that it does not have it",
             all_5(),
             vec![0, 1, 2],
-            vec![NotHeld, NotHeld, NotHeld],
+            tx_round(&[("a", NotHeld), ("b", NotHeld), ("c", NotHeld)]),
             dropped(5, &[0, 1, 2], &[], 3),
         ),
         (
-            "one node answers that it does not have it and the others do not answer",
+            "one node of three answers that it does not have it and the others do not answer: too few",
             all_5(),
             vec![0, 1, 2],
-            vec![NoAnswer, NotHeld, NoAnswer],
+            tx_round(&[("a", NoAnswer), ("b", NotHeld), ("c", NoAnswer)]),
+            too_few(),
+        ),
+        (
+            "5 and 5 of two hosts, one answers that it does not have it and the other does not answer: too few",
+            round(&[("a", 5), ("b", 5)]),
+            vec![0, 1],
+            tx_round(&[("a", NotHeld), ("b", NoAnswer)]),
+            too_few(),
+        ),
+        (
+            "5, 5 and 5 of three hosts, two answer that they do not have it: nodes of two hosts",
+            all_5(),
+            vec![0, 1, 2],
+            tx_round(&[("a", NotHeld), ("b", NotHeld), ("c", NoAnswer)]),
             dropped(5, &[0, 1, 2], &[], 3),
+        ),
+        (
+            "two nodes of one host answer that they do not have it and another host does not answer: too few",
+            round(&[("a", 5), ("a", 5), ("b", 5)]),
+            vec![0, 1, 2],
+            tx_round(&[("a", NotHeld), ("a", NotHeld), ("b", NoAnswer)]),
+            too_few(),
+        ),
+        (
+            "two nodes without a host answer that they do not have it and a host does not answer: too few",
+            round(&[("", 5), ("", 5), ("b", 5)]),
+            vec![0, 1, 2],
+            tx_round(&[("", NotHeld), ("", NotHeld), ("b", NoAnswer)]),
+            too_few(),
+        ),
+        (
+            "one host of two answers the round and does not have it, the other is silent: every node of the round",
+            round(&[("a", 5)]),
+            vec![0],
+            tx_round(&[("a", NotHeld), ("b", NoAnswer)]),
+            dropped(5, &[0], &[], 1),
+        ),
+        (
+            "the node that answered the round does not answer, a node outside the round does not have it: too few",
+            round(&[("a", 5)]),
+            vec![0],
+            tx_round(&[("a", NoAnswer), ("b", NotHeld)]),
+            too_few(),
+        ),
+        (
+            "two nodes with 5, the trusted node does not have it and the other does not answer",
+            round(&[("a", 5), ("b", 5)]),
+            vec![0, 1],
+            tx_trusted_at(0, tx_round(&[("a", NotHeld), ("b", NoAnswer)])),
+            dropped(5, &[0, 1], &[], 2),
+        ),
+        (
+            "two nodes with 5, the trusted node does not answer and the other does not have it: too few",
+            round(&[("a", 5), ("b", 5)]),
+            vec![0, 1],
+            tx_trusted_at(0, tx_round(&[("a", NoAnswer), ("b", NotHeld)])),
+            too_few(),
+        ),
+        (
+            "the trusted node is silent in the round and does not have it, the nodes of the round do not answer",
+            round(&[("b", 5), ("c", 5)]),
+            vec![1, 2],
+            tx_trusted_at(0, tx_round(&[("a", NotHeld), ("b", NoAnswer), ("c", NoAnswer)])),
+            dropped(5, &[0, 1], &[], 2),
         ),
         (
             "no node answers",
             all_5(),
             vec![0, 1, 2],
-            vec![NoAnswer, NoAnswer, NoAnswer],
-            Some(BoundDecision::NoAnswer),
+            tx_round(&[("a", NoAnswer), ("b", NoAnswer), ("c", NoAnswer)]),
+            too_few(),
         ),
         (
             "5, 5 and 9, a node of 5 returns it: the node of 9 is left out",
             with_9(),
             vec![0, 1, 2],
-            vec![Returned, NotHeld, NotHeld],
+            tx_round(&[("a", Returned), ("b", NotHeld), ("c", NotHeld)]),
             next(&[0], &[2]),
         ),
         (
             "5, 5 and 9, none has it: the node of 9 is left out",
             with_9(),
             vec![0, 1, 2],
-            vec![NotHeld, NotHeld, NotHeld],
+            tx_round(&[("a", NotHeld), ("b", NotHeld), ("c", NotHeld)]),
             dropped(5, &[0, 1], &[2], 2),
         ),
         (
             "5, 5 and 9, the node of 9 returns it: it is a node of step 2",
             with_9(),
             vec![0, 1, 2],
-            vec![NotHeld, NotHeld, Returned],
+            tx_round(&[("a", NotHeld), ("b", NotHeld), ("c", Returned)]),
             next(&[2], &[]),
         ),
         (
             "a node that did not answer the round returns it",
             round(&[("a", 5), ("c", 9)]),
             vec![0, 2],
-            vec![NotHeld, Returned, NotHeld],
+            tx_round(&[("a", NotHeld), ("b", Returned), ("c", NotHeld)]),
             next(&[1], &[1]),
         ),
         (
             "the node of 9 returns it in a round that one node did not answer",
             round(&[("a", 5), ("c", 9)]),
             vec![0, 2],
-            vec![NotHeld, NoAnswer, Returned],
+            tx_round(&[("a", NotHeld), ("b", NoAnswer), ("c", Returned)]),
             next(&[2], &[]),
         ),
         (
-            "a coin of one host that answers 9 and returns it: the highest answer, not the nonce after the record",
+            "9 from the one host that answers, which returns it: no nonce is taken",
             round(&[("a", 9)]),
             vec![0],
-            vec![Returned],
-            ahead(9, &[0], 1),
+            tx_round(&[("a", Returned)]),
+            ahead_of_the_record(9),
         ),
         (
-            "a coin of one host that answers 9 and does not have it",
+            "9 from the one host that answers, which does not have it: every node of the round",
             round(&[("a", 9)]),
             vec![0],
-            vec![NotHeld],
+            tx_round(&[("a", NotHeld)]),
             dropped(9, &[0], &[], 1),
         ),
         (
-            "a coin of one host that answers 9 and does not answer",
+            "9 from the one host that answers, which does not answer: too few",
             round(&[("a", 9)]),
             vec![0],
-            vec![NoAnswer],
-            Some(BoundDecision::NoAnswer),
+            tx_round(&[("a", NoAnswer)]),
+            too_few(),
         ),
         (
-            "one host with 7 and 9, the node of 7 returns it: the node of the highest answer is the node of step 2",
+            "7 and 9 of two hosts, a node returns it: no nonce is taken, and the error names the highest answer",
+            round(&[("a", 7), ("b", 9)]),
+            vec![0, 1],
+            tx_round(&[("a", Returned), ("b", NotHeld)]),
+            ahead_of_the_record(9),
+        ),
+        (
+            "7 and 9 of two hosts, none has it: the highest answer",
+            round(&[("a", 7), ("b", 9)]),
+            vec![0, 1],
+            tx_round(&[("a", NotHeld), ("b", NotHeld)]),
+            dropped(9, &[1], &[], 1),
+        ),
+        (
+            "one host with 7 and 9, the node of 7 returns it: no nonce is taken",
             round(&[("a", 7), ("a", 9)]),
             vec![0, 1],
-            vec![Returned, NotHeld],
-            ahead(9, &[1], 1),
+            tx_round(&[("a", Returned), ("a", NotHeld)]),
+            ahead_of_the_record(9),
         ),
         (
             "no answer at or below the record, and a node that did not answer the round returns it",
-            round(&[("a", 9)]),
+            round(&[("b", 9)]),
             vec![1],
-            vec![Returned, NotHeld],
-            ahead(9, &[0], 1),
+            tx_round(&[("a", Returned), ("b", NotHeld)]),
+            ahead_of_the_record(9),
+        ),
+        (
+            "the trusted node is silent in the round, another node answers 9 and returns it: no nonce is taken",
+            round(&[("b", 9)]),
+            vec![1],
+            tx_trusted_at(0, tx_round(&[("a", NoAnswer), ("b", Returned)])),
+            ahead_of_the_record(9),
+        ),
+        (
+            "the trusted node is silent in the round and returns it, another node answers 9: no nonce is taken",
+            round(&[("b", 9)]),
+            vec![1],
+            tx_trusted_at(0, tx_round(&[("a", Returned), ("b", NotHeld)])),
+            ahead_of_the_record(9),
         ),
         (
             "a round that holds no answer, and a node returns it: the nonce after the record",
             round(&[]),
             vec![],
-            vec![Returned],
+            tx_round(&[("a", Returned)]),
             next(&[0], &[]),
         ),
         (
-            "none has it and the round holds no answer",
+            "one node does not have it and the round holds no answer: too few",
             round(&[]),
             vec![],
-            vec![NotHeld],
+            tx_round(&[("a", NotHeld)]),
+            too_few(),
+        ),
+        (
+            "nodes of two hosts do not have it and the round holds no answer",
+            round(&[]),
+            vec![],
+            tx_round(&[("a", NotHeld), ("b", NotHeld)]),
             None,
         ),
     ];
@@ -1100,17 +1367,53 @@ fn t35_43_the_rows_of_the_rule_through_a_send() {
             pauses: 0,
         },
         SendRow {
-            name: "record 5: 5, 7 and 9 of three hosts",
+            // Two hosts are above the record and no two hosts report one same value: a stale round. At its bound
+            // no node has the recorded transaction, and the node of the recorded nonce is the node of the read.
+            name: "record 5: 5, 7 and 9 of three hosts are a stale round and give 5 after the bound",
             nodes: vec![
                 node("http://n1.test", &[5]),
                 node("http://n2.test", &[7]),
                 node("http://n3.test", &[9]),
             ],
             record: Some(5),
-            expected: 9,
-            set: vec!["n3.test"],
-            left_out: vec![],
+            expected: 5,
+            set: vec!["n1.test"],
+            left_out: vec![("http://n2.test", 2, 7), ("http://n3.test", 3, 9)],
             hosts: 1,
+            pauses: 30,
+        },
+        SendRow {
+            name: "record 5: 6, 9 and 5 of three hosts give 6 at once",
+            nodes: vec![
+                node("http://n1.test", &[6]),
+                node("http://n2.test", &[9]),
+                node("http://n3.test", &[5]),
+            ],
+            record: Some(5),
+            expected: 6,
+            set: vec!["n1.test"],
+            left_out: vec![("http://n2.test", 2, 9)],
+            hosts: 1,
+            pauses: 0,
+        },
+        SendRow {
+            name: "record 5: 6 and 7 of two hosts give 6",
+            nodes: vec![node("http://n1.test", &[6]), node("http://n2.test", &[7])],
+            record: Some(5),
+            expected: 6,
+            set: vec!["n1.test"],
+            left_out: vec![("http://n2.test", 2, 7)],
+            hosts: 1,
+            pauses: 0,
+        },
+        SendRow {
+            name: "record 5: 9 and 9 of two hosts give 9 at once",
+            nodes: vec![node("http://n1.test", &[9]), node("http://n2.test", &[9])],
+            record: Some(5),
+            expected: 9,
+            set: vec!["n1.test", "n2.test"],
+            left_out: vec![],
+            hosts: 2,
             pauses: 0,
         },
         SendRow {
@@ -1181,7 +1484,7 @@ fn t35_43_the_rows_of_the_rule_through_a_send() {
         let (ctx, coin) = eth_over(&nodes);
         let (coins_ctx, clock) = stepped(&ctx);
         if let Some(count) = row.record {
-            record(&coins_ctx, &coin, count);
+            record(&coins_ctx, &coin, tx_count(count));
         }
         let before = lines_with(LEFT_OUT).len();
 
@@ -1306,6 +1609,52 @@ fn t35_43_the_rows_of_the_bound_of_a_stale_round_through_a_send() {
             set: vec!["n1.test"],
             left_out: vec![],
         },
+        BoundRow {
+            name: "9 from the one host of a list of three hosts that answers",
+            nodes: vec![
+                node("http://n1.test", &[9]),
+                silent("http://n2.test"),
+                silent("http://n3.test"),
+            ],
+            highest: 9,
+            ahead: true,
+            expected: 9,
+            set: vec!["n1.test"],
+            left_out: vec![],
+        },
+        BoundRow {
+            // Two hosts are above the record, and they do not report one same value.
+            name: "7 and 9 of two hosts",
+            nodes: vec![node("http://n1.test", &[7]), node("http://n2.test", &[9])],
+            highest: 9,
+            ahead: true,
+            expected: 9,
+            set: vec!["n2.test"],
+            left_out: vec![],
+        },
+        BoundRow {
+            // The two nodes of one host differ in the scheme and the port only: their value is that of one host.
+            name: "9 and 9 from two nodes of one host",
+            nodes: vec![node("http://n1.test:8545", &[9]), node("https://n1.test", &[9])],
+            highest: 9,
+            ahead: true,
+            expected: 9,
+            set: vec!["n1.test", "n1.test"],
+            left_out: vec![],
+        },
+        BoundRow {
+            name: "5, 7 and 9 of three hosts",
+            nodes: vec![
+                node("http://n1.test", &[5]),
+                node("http://n2.test", &[7]),
+                node("http://n3.test", &[9]),
+            ],
+            highest: 5,
+            ahead: false,
+            expected: 5,
+            set: vec!["n1.test"],
+            left_out: vec![("http://n2.test", 2, 7, 1), ("http://n3.test", 3, 9, 1)],
+        },
     ];
     for row in rows {
         let name = row.name;
@@ -1316,7 +1665,7 @@ fn t35_43_the_rows_of_the_bound_of_a_stale_round_through_a_send() {
         nodes.accepting.store(false, AtomicOrdering::SeqCst);
         let (ctx, coin) = eth_over(&nodes);
         let (coins_ctx, clock) = stepped(&ctx);
-        record(&coins_ctx, &coin, 5);
+        record(&coins_ctx, &coin, tx_count(5));
         let before = (
             lines_with(STALE).len(),
             lines_with(STALE_BOUND).len(),
@@ -1362,6 +1711,134 @@ fn t35_43_the_rows_of_the_bound_of_a_stale_round_through_a_send() {
                 })
                 .collect();
             assert_eq!((name, lines_with(LEFT_OUT).split_off(before.2)), (name, left_out));
+        }
+    }
+}
+
+/// One row of the policy through a send, with a record of 5: the nodes, the policy of the coin for swap evidence,
+/// and what the send does.
+struct PolicyRow {
+    name: &'static str,
+    nodes: Vec<Spec>,
+    policy: crate::SwapEvidencePolicy,
+    /// The nonce the transaction is signed with.
+    expected: u64,
+    /// The hosts of the nodes of the broadcast.
+    set: Vec<&'static str>,
+    /// The first line of the stale round, when the round is stale: its answer, and whether no answer is at or
+    /// below the record. A round that is not stale gives the nonce at once.
+    stale: Option<(u64, bool)>,
+}
+
+#[test]
+fn t35_43_whose_answer_counts_alone_follows_the_policy_of_the_coin() {
+    let capturing = install_log_capture();
+    let rows = vec![
+        PolicyRow {
+            name: "the 9 of the trusted node gives 9 at once, sent to it",
+            nodes: vec![node("http://n1.test", &[9]), node("http://n2.test", &[5])],
+            policy: trusting("http://n1.test"),
+            expected: 9,
+            set: vec!["n1.test"],
+            stale: None,
+        },
+        PolicyRow {
+            // The trusted node is named as a request names it: the host and the port, without the scheme.
+            name: "the trusted node is found by its host and port",
+            nodes: vec![node("http://n1.test", &[5]), node("https://n2.test:8545", &[9])],
+            policy: trusting("n2.test:8545"),
+            expected: 9,
+            set: vec!["n2.test"],
+            stale: None,
+        },
+        PolicyRow {
+            name: "9 from another node alone does not count beside the trusted node that lags",
+            nodes: vec![node("http://n1.test", &[5]), node("http://n2.test", &[9])],
+            policy: trusting("http://n1.test"),
+            expected: 5,
+            set: vec!["n1.test"],
+            stale: Some((5, false)),
+        },
+        PolicyRow {
+            name: "9 from another node alone does not count while the trusted node is silent",
+            nodes: vec![node("http://n2.test", &[9]), silent("http://n1.test")],
+            policy: trusting("http://n1.test"),
+            expected: 9,
+            set: vec!["n2.test"],
+            stale: Some((9, true)),
+        },
+        PolicyRow {
+            // A trusted node that is not among the nodes of the coin never answers; no other node stands in for it.
+            name: "9 from the one node of a coin whose trusted node is not among its nodes does not count",
+            nodes: vec![node("http://n2.test", &[9])],
+            policy: trusting("http://n1.test"),
+            expected: 9,
+            set: vec!["n2.test"],
+            stale: Some((9, true)),
+        },
+        PolicyRow {
+            name: "a coin listed with one host under the single-host switch takes the 9 of its node at once",
+            nodes: vec![node("http://n1.test", &[9])],
+            policy: single_host_policy("http://n1.test", true),
+            expected: 9,
+            set: vec!["n1.test"],
+            stale: None,
+        },
+        PolicyRow {
+            name: "the same list with the switch off has a stale round",
+            nodes: vec![node("http://n1.test", &[9])],
+            policy: single_host_policy("http://n1.test", false),
+            expected: 9,
+            set: vec!["n1.test"],
+            stale: Some((9, true)),
+        },
+        PolicyRow {
+            // Nothing is judged by the hosts that answer: one host that answers of a list of two is not trusted.
+            name: "the policy of two nodes needs two hosts, whichever of them answer",
+            nodes: vec![node("http://n1.test", &[9]), silent("http://n2.test")],
+            policy: crate::SwapEvidencePolicy::TwoNodes {
+                hosts: vec!["n1.test".to_owned(), "n2.test".to_owned()],
+            },
+            expected: 9,
+            set: vec!["n1.test"],
+            stale: Some((9, true)),
+        },
+    ];
+    // The policies of the two rows of one listed host, as an activation fixes them.
+    assert_eq!(single_host_policy("http://n1.test", true).kind(), "trusted node");
+    assert_eq!(single_host_policy("http://n1.test", false).kind(), "too few nodes");
+    for row in rows {
+        let name = row.name;
+        let nodes = Nodes::new(row.nodes);
+        // Every node of the set refuses the transaction, so each of them is seen to receive it.
+        nodes.accepting.store(false, AtomicOrdering::SeqCst);
+        let (ctx, coin) = eth_over(&nodes);
+        let coin = with_policy(coin, row.policy);
+        let (coins_ctx, clock) = stepped(&ctx);
+        record(&coins_ctx, &coin, tx_count(5));
+        let before = (lines_with(STALE).len(), lines_with(STALE_AHEAD).len());
+
+        let failed = send(&ctx, &coin).is_err();
+        assert_eq!((name, failed), (name, true));
+        let set: Vec<(String, u64)> = row.set.iter().map(|host| ((*host).to_owned(), row.expected)).collect();
+        assert_eq!((name, nodes.take_sent()), (name, set));
+        // A stale round waits to its bound, where no node has the recorded transaction; a round that is not stale
+        // does not wait and asks no node for that transaction.
+        let (pauses, asked) = match row.stale {
+            Some(_) => (30, true),
+            None => (0, false),
+        };
+        assert_eq!((name, clock.pauses()), (name, pauses));
+        assert_eq!((name, !nodes.take_tx_asked().is_empty()), (name, asked));
+        if capturing {
+            let (mut stale, mut stale_ahead) = (vec![], vec![]);
+            match row.stale {
+                Some((reported, true)) => stale_ahead.push(stale_ahead_line(reported, coin.my_address, 5)),
+                Some((reported, false)) => stale.push(stale_line(reported, coin.my_address, 5)),
+                None => (),
+            }
+            assert_eq!((name, lines_with(STALE).split_off(before.0)), (name, stale));
+            assert_eq!((name, lines_with(STALE_AHEAD).split_off(before.1)), (name, stale_ahead));
         }
     }
 }
@@ -1619,7 +2096,7 @@ fn t35_44_each_site_waits_on_a_stale_round() {
         let nodes = Nodes::new(vec![node("http://n1.test", &[7, 8]), node("http://n2.test", &[7, 8])]);
         let (ctx, coin) = eth_over(&nodes);
         let (coins_ctx, clock) = stepped(&ctx);
-        record(&coins_ctx, &coin, 7);
+        record(&coins_ctx, &coin, tx_count(7));
         let before = lines_with(STALE).len();
 
         let nonce = built_nonce(site, &ctx, &coin, BUILD_NONCE_STEP_LIMIT_S);
@@ -1636,6 +2113,36 @@ fn t35_44_each_site_waits_on_a_stale_round() {
 }
 
 #[test]
+fn t35_44_each_site_reads_with_the_trusted_node_of_the_coin() {
+    mock_withdraw_balance();
+    for site in SITES {
+        // The second node answers 9 to a record of 5, alone. As the trusted node of the coin its answer counts.
+        let nodes = Nodes::new(vec![node("http://n1.test", &[5]), node("http://n2.test", &[9])]);
+        let (ctx, coin) = eth_over(&nodes);
+        let coin = with_policy(coin, trusting("http://n2.test"));
+        let (coins_ctx, clock) = stepped(&ctx);
+        record(&coins_ctx, &coin, tx_count(5));
+
+        let nonce = built_nonce(site, &ctx, &coin, BUILD_NONCE_STEP_LIMIT_S);
+        assert_eq!((site, nonce), (site, Ok(9)));
+        assert_eq!((site, clock.pauses()), (site, 0));
+        assert_eq!((site, nodes.nonce_requests()), (site, 1));
+
+        // Under the policy of the test build no node is trusted: the same answers are a stale round, and the site
+        // waits on it.
+        let nodes = Nodes::new(vec![node("http://n1.test", &[5]), node("http://n2.test", &[9, 6])]);
+        let (ctx, coin) = eth_over(&nodes);
+        let (coins_ctx, clock) = stepped(&ctx);
+        record(&coins_ctx, &coin, tx_count(5));
+
+        let nonce = built_nonce(site, &ctx, &coin, BUILD_NONCE_STEP_LIMIT_S);
+        assert_eq!((site, nonce), (site, Ok(6)));
+        assert_eq!((site, clock.pauses()), (site, 1));
+        assert_eq!((site, nodes.nonce_requests()), (site, 2));
+    }
+}
+
+#[test]
 fn t35_44_a_stale_round_of_a_site_ends_at_its_bound_with_the_record_deleted() {
     let capturing = install_log_capture();
     mock_withdraw_balance();
@@ -1643,7 +2150,7 @@ fn t35_44_a_stale_round_of_a_site_ends_at_its_bound_with_the_record_deleted() {
         let nodes = Nodes::new(vec![node("http://n1.test", &[7]), node("http://n2.test", &[7])]);
         let (ctx, coin) = eth_over(&nodes);
         let (coins_ctx, clock) = stepped(&ctx);
-        record(&coins_ctx, &coin, 7);
+        record(&coins_ctx, &coin, tx_count(7));
         let before = (lines_with(STALE).len(), lines_with(STALE_BOUND).len());
 
         // The stale round runs for 30 s of the stepped clock, past the limit of one making of step 1, and ends at
@@ -1680,9 +2187,9 @@ fn t35_44_a_step_one_without_an_answer_fails_at_the_limit_of_the_site() {
 }
 
 /// A transaction of nonce `nonce` that `key` signed.
-fn signed_tx_of(key: &KeyPair, nonce: u64) -> SignedEthTx {
+fn signed_tx_of(key: &KeyPair, nonce: U256) -> SignedEthTx {
     let tx = UnSignedEthTx {
-        nonce: tx_count(nonce),
+        nonce,
         value: 1.into(),
         action: Action::Call(Address::from_slice(&[0xef; 20])),
         data: vec![],
@@ -1693,7 +2200,7 @@ fn signed_tx_of(key: &KeyPair, nonce: u64) -> SignedEthTx {
 }
 
 /// A transaction of nonce 11 that `key` signed, as bytes.
-fn raw_tx_of(key: &KeyPair) -> Vec<u8> { rlp::encode(&signed_tx_of(key, 11)).to_vec() }
+fn raw_tx_of(key: &KeyPair) -> Vec<u8> { rlp::encode(&signed_tx_of(key, tx_count(11))).to_vec() }
 
 fn own_key(coin: &EthCoin) -> KeyPair {
     match &coin.signer {
@@ -2149,22 +2656,36 @@ fn t35_46_a_stopping_node_ends_the_wait() {
 
 // ─── T35.47: the recorded transaction at the bound of a stale round ─────────
 
+/// What a read does at the bound of a stale round to a record of 5.
+#[derive(Clone, Copy)]
+enum Ends {
+    /// A node returns the recorded transaction: the read goes on with 6, and the record is kept.
+    Next,
+    /// Enough nodes answer that they do not have it: the record is deleted, and the read goes on with this nonce.
+    Dropped(u64),
+    /// A node returns the recorded transaction and no answer is at or below the record: the error of that round,
+    /// nothing is signed, and the record is kept.
+    AheadError,
+    /// Too few nodes answer the request for the recorded transaction: the error of that, nothing is signed, and
+    /// the record is kept.
+    TooFewError,
+}
+
 /// One row of the recorded transaction at the bound through a send, with a record of 5 whose transaction the nodes
 /// know: the nodes, what each of them answers about that transaction, and what the send does.
 struct TxRow {
     name: &'static str,
     nodes: Vec<Spec>,
     shows: Vec<Shows>,
-    /// The answer that the lines of the stale round name.
+    /// The answer that the lines of the stale round name: the highest answer not above the record, or the highest
+    /// answer of a round with no answer at or below the record.
     reported: u64,
-    /// Whether no answer is at or below the record: the first line is then the one of such a round, and the read
-    /// goes on with the highest answer.
+    /// Whether no answer is at or below the record: the first line is then the one of such a round.
     ahead: bool,
-    /// Whether a node returns the transaction: the record is kept. Otherwise the record is deleted.
-    returned: bool,
-    /// The nonce the send goes on with at the bound.
-    expected: u64,
-    /// The hosts of the nodes of the broadcast.
+    /// The trusted node of the coin, as a request names it; without one the coin has the policy of its test build.
+    trusted: Option<&'static str>,
+    ends: Ends,
+    /// The hosts of the nodes of the broadcast; none when the read ends with an error.
     set: Vec<&'static str>,
     /// The nodes that are left out: the node as its line names it, its position, its answer and the number of
     /// hosts that report the nonce. The line of a read that goes on with the nonce after the recorded one names no
@@ -2189,8 +2710,8 @@ fn t35_47_the_rows_of_the_recorded_transaction_at_the_bound_through_a_send() {
             shows: vec![Shows::Pending; 3],
             reported: 5,
             ahead: false,
-            returned: true,
-            expected: 6,
+            trusted: None,
+            ends: Ends::Next,
             set: vec!["n1.test", "n2.test", "n3.test"],
             left_out: vec![],
         },
@@ -2200,8 +2721,8 @@ fn t35_47_the_rows_of_the_recorded_transaction_at_the_bound_through_a_send() {
             shows: vec![Shows::Mined; 3],
             reported: 5,
             ahead: false,
-            returned: true,
-            expected: 6,
+            trusted: None,
+            ends: Ends::Next,
             set: vec!["n1.test", "n2.test", "n3.test"],
             left_out: vec![],
         },
@@ -2211,8 +2732,8 @@ fn t35_47_the_rows_of_the_recorded_transaction_at_the_bound_through_a_send() {
             shows: vec![Shows::Nothing, Shows::Pending, Shows::Fails],
             reported: 5,
             ahead: false,
-            returned: true,
-            expected: 6,
+            trusted: None,
+            ends: Ends::Next,
             set: vec!["n2.test"],
             left_out: vec![],
         },
@@ -2222,20 +2743,77 @@ fn t35_47_the_rows_of_the_recorded_transaction_at_the_bound_through_a_send() {
             shows: vec![Shows::Nothing; 3],
             reported: 5,
             ahead: false,
-            returned: false,
-            expected: 5,
+            trusted: None,
+            ends: Ends::Dropped(5),
             set: vec!["n1.test", "n2.test", "n3.test"],
             left_out: vec![],
         },
         TxRow {
-            name: "one node answers that it does not have it and the others do not answer",
+            // A node whose request failed may hold the transaction: one "not found" of three does not drop it.
+            name: "one node of three answers that it does not have it and the others do not answer",
             nodes: three_hosts([5, 5, 5]),
             shows: vec![Shows::Fails, Shows::Nothing, Shows::Fails],
             reported: 5,
             ahead: false,
-            returned: false,
-            expected: 5,
+            trusted: None,
+            ends: Ends::TooFewError,
+            set: vec![],
+            left_out: vec![],
+        },
+        TxRow {
+            name: "5 and 5 of two hosts: one answers that it does not have it, the request of the other fails",
+            nodes: vec![node("http://n1.test", &[5]), node("http://n2.test", &[5])],
+            shows: vec![Shows::Nothing, Shows::Fails],
+            reported: 5,
+            ahead: false,
+            trusted: None,
+            ends: Ends::TooFewError,
+            set: vec![],
+            left_out: vec![],
+        },
+        TxRow {
+            name: "5, 5 and 5 of three hosts: two answer that they do not have it, the request of the third fails",
+            nodes: three_hosts([5, 5, 5]),
+            shows: vec![Shows::Nothing, Shows::Nothing, Shows::Fails],
+            reported: 5,
+            ahead: false,
+            trusted: None,
+            ends: Ends::Dropped(5),
             set: vec!["n1.test", "n2.test", "n3.test"],
+            left_out: vec![],
+        },
+        TxRow {
+            // Every node that answered the round answers that it does not have the transaction.
+            name: "one host of two answers the round with 5 and does not have it, both requests of the other fail",
+            nodes: vec![node("http://n1.test", &[5]), silent("http://n2.test")],
+            shows: vec![Shows::Nothing, Shows::Fails],
+            reported: 5,
+            ahead: false,
+            trusted: None,
+            ends: Ends::Dropped(5),
+            set: vec!["n1.test"],
+            left_out: vec![],
+        },
+        TxRow {
+            name: "two nodes with 5: the trusted node answers that it does not have it, the request of the other fails",
+            nodes: vec![node("http://n1.test", &[5]), node("http://n2.test", &[5])],
+            shows: vec![Shows::Nothing, Shows::Fails],
+            reported: 5,
+            ahead: false,
+            trusted: Some("http://n1.test"),
+            ends: Ends::Dropped(5),
+            set: vec!["n1.test", "n2.test"],
+            left_out: vec![],
+        },
+        TxRow {
+            name: "two nodes with 5: the request of the trusted node fails, the other answers that it does not have it",
+            nodes: vec![node("http://n1.test", &[5]), node("http://n2.test", &[5])],
+            shows: vec![Shows::Nothing, Shows::Fails],
+            reported: 5,
+            ahead: false,
+            trusted: Some("http://n2.test"),
+            ends: Ends::TooFewError,
+            set: vec![],
             left_out: vec![],
         },
         TxRow {
@@ -2245,8 +2823,8 @@ fn t35_47_the_rows_of_the_recorded_transaction_at_the_bound_through_a_send() {
             shows: vec![Shows::Pending, Shows::Pending, Shows::Nothing],
             reported: 5,
             ahead: false,
-            returned: true,
-            expected: 6,
+            trusted: None,
+            ends: Ends::Next,
             set: vec!["n1.test", "n2.test"],
             left_out: vec![("http://n3.test", 3, 9, None)],
         },
@@ -2257,8 +2835,8 @@ fn t35_47_the_rows_of_the_recorded_transaction_at_the_bound_through_a_send() {
             shows: vec![Shows::Pending, Shows::Pending, Shows::Mined],
             reported: 5,
             ahead: false,
-            returned: true,
-            expected: 6,
+            trusted: None,
+            ends: Ends::Next,
             set: vec!["n1.test", "n2.test", "n3.test"],
             left_out: vec![],
         },
@@ -2268,8 +2846,8 @@ fn t35_47_the_rows_of_the_recorded_transaction_at_the_bound_through_a_send() {
             shows: vec![Shows::Nothing; 3],
             reported: 5,
             ahead: false,
-            returned: false,
-            expected: 5,
+            trusted: None,
+            ends: Ends::Dropped(5),
             set: vec!["n1.test", "n2.test"],
             left_out: vec![("http://n3.test", 3, 9, Some(2))],
         },
@@ -2279,22 +2857,22 @@ fn t35_47_the_rows_of_the_recorded_transaction_at_the_bound_through_a_send() {
             shows: vec![Shows::Nothing, Shows::Nothing, Shows::Mined],
             reported: 5,
             ahead: false,
-            returned: true,
-            expected: 6,
+            trusted: None,
+            ends: Ends::Next,
             set: vec!["n3.test"],
             left_out: vec![],
         },
         TxRow {
             // No answer is at or below the record: the nonce after the recorded one would be below what the node
-            // reports, so the read takes the answer, and the record is kept.
+            // reports, and the answer of one host is not taken while the recorded transaction is alive.
             name: "a coin of one host that answers 9 and returns it",
             nodes: vec![node("http://n1.test", &[9])],
             shows: vec![Shows::Mined],
             reported: 9,
             ahead: true,
-            returned: true,
-            expected: 9,
-            set: vec!["n1.test"],
+            trusted: None,
+            ends: Ends::AheadError,
+            set: vec![],
             left_out: vec![],
         },
         TxRow {
@@ -2303,9 +2881,74 @@ fn t35_47_the_rows_of_the_recorded_transaction_at_the_bound_through_a_send() {
             shows: vec![Shows::Nothing],
             reported: 9,
             ahead: true,
-            returned: false,
-            expected: 9,
+            trusted: None,
+            ends: Ends::Dropped(9),
             set: vec!["n1.test"],
+            left_out: vec![],
+        },
+        TxRow {
+            name: "9 from the one host of three that answers, which returns it",
+            nodes: vec![
+                node("http://n1.test", &[9]),
+                silent("http://n2.test"),
+                silent("http://n3.test"),
+            ],
+            shows: vec![Shows::Pending, Shows::Nothing, Shows::Fails],
+            reported: 9,
+            ahead: true,
+            trusted: None,
+            ends: Ends::AheadError,
+            set: vec![],
+            left_out: vec![],
+        },
+        TxRow {
+            // Every node that answered the round answers that it does not have the transaction.
+            name: "9 from the one host of three that answers, which does not have it",
+            nodes: vec![
+                node("http://n1.test", &[9]),
+                silent("http://n2.test"),
+                silent("http://n3.test"),
+            ],
+            shows: vec![Shows::Nothing, Shows::Fails, Shows::Fails],
+            reported: 9,
+            ahead: true,
+            trusted: None,
+            ends: Ends::Dropped(9),
+            set: vec!["n1.test"],
+            left_out: vec![],
+        },
+        TxRow {
+            name: "7 and 9 of two hosts, and a node returns it",
+            nodes: vec![node("http://n1.test", &[7]), node("http://n2.test", &[9])],
+            shows: vec![Shows::Pending, Shows::Nothing],
+            reported: 9,
+            ahead: true,
+            trusted: None,
+            ends: Ends::AheadError,
+            set: vec![],
+            left_out: vec![],
+        },
+        TxRow {
+            name: "7 and 9 of two hosts, and none has it",
+            nodes: vec![node("http://n1.test", &[7]), node("http://n2.test", &[9])],
+            shows: vec![Shows::Nothing, Shows::Nothing],
+            reported: 9,
+            ahead: true,
+            trusted: None,
+            ends: Ends::Dropped(9),
+            set: vec!["n2.test"],
+            left_out: vec![],
+        },
+        TxRow {
+            // The answers of the other nodes do not decide in a round in which the trusted node is silent.
+            name: "the trusted node is silent in the round, another node answers 9 and returns it",
+            nodes: vec![node("http://n2.test", &[9]), silent("http://n1.test")],
+            shows: vec![Shows::Mined, Shows::Fails],
+            reported: 9,
+            ahead: true,
+            trusted: Some("http://n1.test"),
+            ends: Ends::AheadError,
+            set: vec![],
             left_out: vec![],
         },
     ];
@@ -2318,8 +2961,13 @@ fn t35_47_the_rows_of_the_recorded_transaction_at_the_bound_through_a_send() {
         // record of its own.
         nodes.accepting.store(false, AtomicOrdering::SeqCst);
         let (ctx, coin) = eth_over(&nodes);
+        let coin = match row.trusted {
+            Some(node) => with_policy(coin, trusting(node)),
+            None => coin,
+        };
         let (coins_ctx, clock) = stepped(&ctx);
-        let hash = record_known_tx(&nodes, &coins_ctx, &coin, 5);
+        let addr = coin.my_address;
+        let hash = record_known_tx(&nodes, &coins_ctx, &coin, tx_count(5));
         let before = (
             lines_with(STALE).len(),
             lines_with(STALE_BOUND).len(),
@@ -2327,19 +2975,35 @@ fn t35_47_the_rows_of_the_recorded_transaction_at_the_bound_through_a_send() {
             lines_with(STALE_AHEAD).len(),
         );
 
-        let failed = send(&ctx, &coin).is_err();
-        assert_eq!((name, failed), (name, true));
-        let set: Vec<(String, u64)> = row.set.iter().map(|host| ((*host).to_owned(), row.expected)).collect();
+        // The nonce the read goes on with, or the whole text of the error it ends with.
+        let (expected, error) = match row.ends {
+            Ends::Next => (Some(6), None),
+            Ends::Dropped(nonce) => (Some(nonce), None),
+            Ends::AheadError => (None, Some(ahead_bound_text(row.reported, addr, 5))),
+            Ends::TooFewError => (None, Some(too_few_answers_text(hash, addr))),
+        };
+        let sent = send(&ctx, &coin);
+        // A read that goes on ends with the refusal of the nodes; a read that ends with an error names it.
+        let ended_as_the_row_says = match &error {
+            Some(text) => ends_with_error(&sent, text),
+            None => sent.is_err(),
+        };
+        assert_eq!((name, ended_as_the_row_says), (name, true));
+        let set: Vec<(String, u64)> = match expected {
+            Some(nonce) => row.set.iter().map(|host| ((*host).to_owned(), nonce)).collect(),
+            None => vec![],
+        };
+        assert_eq!((name, row.set.is_empty()), (name, expected.is_none()));
         assert_eq!((name, nodes.take_sent()), (name, set));
         assert_eq!((name, clock.pauses()), (name, 30));
         assert_eq!((name, nodes.nonce_requests()), (name, 31));
         // Every node was asked for the recorded transaction, once.
         let asked_for: Vec<H256> = nodes.take_tx_asked().into_iter().map(|(_, hash)| hash).collect();
         assert_eq!((name, asked_for), (name, vec![hash; node_count]));
-        let record = row.returned.then_some((tx_count(5), hash));
+        // The record is deleted only when the transaction is taken as dropped; it is kept with its nonce and hash.
+        let record = (!matches!(row.ends, Ends::Dropped(_))).then_some((tx_count(5), hash));
         assert_eq!((name, recorded_tx(&coins_ctx, &coin)), (name, record));
         if capturing {
-            let addr = coin.my_address;
             // One first line, of the kind of the round; the line of the other kind is not written.
             let (mut stale, mut stale_ahead) = (vec![], vec![]);
             if row.ahead {
@@ -2350,19 +3014,21 @@ fn t35_47_the_rows_of_the_recorded_transaction_at_the_bound_through_a_send() {
             assert_eq!((name, lines_with(STALE).split_off(before.0)), (name, stale));
             assert_eq!((name, lines_with(STALE_AHEAD).split_off(before.3)), (name, stale_ahead));
             // The line of the returned transaction belongs to the read that goes on with the nonce after the
-            // recorded one; every other read writes the line of the bound with the nonce it takes.
-            let bound = if row.returned && !row.ahead {
-                returned_line(row.reported, addr, hash, 5, row.expected)
-            } else {
-                stale_bound_line(row.expected, addr)
+            // recorded one, the line of the bound to the read that takes the transaction as dropped; a read that
+            // ends with an error writes neither.
+            let bound = match row.ends {
+                Ends::Next => vec![returned_line(row.reported, addr, hash, 5, 6)],
+                Ends::Dropped(nonce) => vec![stale_bound_line(nonce, addr)],
+                Ends::AheadError | Ends::TooFewError => vec![],
             };
-            assert_eq!((name, lines_with(STALE_BOUND).split_off(before.1)), (name, vec![bound]));
+            assert_eq!((name, lines_with(STALE_BOUND).split_off(before.1)), (name, bound));
+            let taken = expected.unwrap_or_default();
             let left_out: Vec<String> = row
                 .left_out
                 .iter()
                 .map(|(node, position, reported, hosts)| match hosts {
-                    Some(hosts) => left_out_line(node, *position, node_count, *reported, addr, row.expected, *hosts),
-                    None => left_out_after_recorded_line(node, *position, node_count, *reported, addr, row.expected),
+                    Some(hosts) => left_out_line(node, *position, node_count, *reported, addr, taken, *hosts),
+                    None => left_out_after_recorded_line(node, *position, node_count, *reported, addr, taken),
                 })
                 .collect();
             assert_eq!((name, lines_with(LEFT_OUT).split_off(before.2)), (name, left_out));
@@ -2371,86 +3037,92 @@ fn t35_47_the_rows_of_the_recorded_transaction_at_the_bound_through_a_send() {
 }
 
 #[test]
-fn t35_47_a_coin_of_one_host_that_answers_above_the_record_takes_that_answer_at_the_bound() {
+fn t35_47_a_round_above_the_record_whose_transaction_a_node_returns_takes_no_nonce_read_after_read() {
     let capturing = install_log_capture();
-    // The node goes on answering 9 to a record of 5, and refuses every transaction, so no send writes a record.
-    let nodes = Nodes::new(vec![node("http://n1.test", &[9])]);
-    nodes.accepting.store(false, AtomicOrdering::SeqCst);
-    let (ctx, coin) = eth_over(&nodes);
-    let (coins_ctx, clock) = stepped(&ctx);
-    let addr = coin.my_address;
-    let hash = record_known_tx(&nodes, &coins_ctx, &coin, 5);
-    let before = (
-        lines_with(STALE).len(),
-        lines_with(STALE_BOUND).len(),
-        lines_with(LEFT_OUT).len(),
-        lines_with(STALE_AHEAD).len(),
-    );
-
-    // The node does not answer the request for the recorded transaction: the error of the read, and the record is
-    // kept.
-    nodes.show(&[Shows::Fails]);
-    let unanswered = send(&ctx, &coin);
-    let text = unanswered_text(hash, addr);
-    let names_the_transaction = matches!(&unanswered, Err(TransactionErr::Plain(error)) if error.contains(&text));
-    assert!(names_the_transaction, "the send did not end with the error of the read");
-    assert_eq!(nodes.take_sent(), vec![], "a node got a transaction");
-    assert_eq!(clock.pauses(), 30);
-    assert_eq!(nodes.take_tx_asked(), vec![("n1.test".to_owned(), hash)]);
-    assert_eq!(recorded_tx(&coins_ctx, &coin), Some((5.into(), hash)));
-
-    // The node returns it: the nonce is the answer, the transaction goes to that node, and the record is kept, with
-    // the same nonce and the same hash.
-    nodes.show(&[Shows::Mined]);
-    assert!(send(&ctx, &coin).is_err(), "the node refuses every transaction");
-    assert_eq!(nodes.take_sent(), vec![("n1.test".to_owned(), 9)]);
-    assert_eq!(clock.pauses(), 60);
-    assert_eq!(nodes.take_tx_asked(), vec![("n1.test".to_owned(), hash)]);
-    assert_eq!(recorded_tx(&coins_ctx, &coin), Some((5.into(), hash)));
-
-    // The record is kept, so the next read is stale again: it takes 9 again, after a wait of its own.
-    assert!(send(&ctx, &coin).is_err(), "the node refuses every transaction");
-    assert_eq!(nodes.take_sent(), vec![("n1.test".to_owned(), 9)]);
-    assert_eq!(clock.pauses(), 90);
-    assert_eq!(nodes.take_tx_asked(), vec![("n1.test".to_owned(), hash)]);
-    assert_eq!(recorded_tx(&coins_ctx, &coin), Some((5.into(), hash)));
-
-    // The node answers that it does not have it: the nonce is the answer, and the record is deleted.
-    nodes.show(&[Shows::Nothing]);
-    assert!(send(&ctx, &coin).is_err(), "the node refuses every transaction");
-    assert_eq!(nodes.take_sent(), vec![("n1.test".to_owned(), 9)]);
-    assert_eq!(clock.pauses(), 120);
-    assert_eq!(nodes.take_tx_asked(), vec![("n1.test".to_owned(), hash)]);
-    assert_eq!(recorded_tx(&coins_ctx, &coin), None);
-
-    // Without a record the answer of the node is the nonce at once.
-    assert!(send(&ctx, &coin).is_err(), "the node refuses every transaction");
-    assert_eq!(nodes.take_sent(), vec![("n1.test".to_owned(), 9)]);
-    assert_eq!(clock.pauses(), 120);
-    assert_eq!(nodes.take_tx_asked(), vec![]);
-    if capturing {
-        // Each of the four stale reads wrote its first line once, and each of the three that took a nonce the line of
-        // the bound with that nonce. No line of a round with an answer at or below the record, and no node left out.
-        assert_eq!(lines_with(STALE_AHEAD).split_off(before.3), vec![
-            stale_ahead_line(
-                9, addr, 5
-            );
-            4
-        ]);
-        assert!(
-            lines_with(STALE).split_off(before.0).is_empty(),
-            "a line of the other kind of stale round was written"
+    // The rounds that stay above a record of 5 to the bound: 7 and 9 of two hosts, and 9 from the one host of a
+    // list of two that answers. The nodes refuse every transaction, so no send writes a record. Each round: its
+    // name, its nodes, and the node of 9, which is the node of a read that takes the highest answer.
+    let rounds = [
+        (
+            "7 and 9 of two hosts",
+            vec![node("http://n1.test", &[7]), node("http://n2.test", &[9])],
+            "n2.test",
+        ),
+        (
+            "9 from the one host that answers",
+            vec![node("http://n1.test", &[9]), silent("http://n2.test")],
+            "n1.test",
+        ),
+    ];
+    for (name, specs, node_of_9) in rounds {
+        let nodes = Nodes::new(specs);
+        nodes.accepting.store(false, AtomicOrdering::SeqCst);
+        let (ctx, coin) = eth_over(&nodes);
+        let (coins_ctx, clock) = stepped(&ctx);
+        let addr = coin.my_address;
+        let hash = record_known_tx(&nodes, &coins_ctx, &coin, tx_count(5));
+        let kept = Some((tx_count(5), hash));
+        let before = (
+            lines_with(STALE).len(),
+            lines_with(STALE_BOUND).len(),
+            lines_with(LEFT_OUT).len(),
+            lines_with(STALE_AHEAD).len(),
         );
-        assert_eq!(lines_with(STALE_BOUND).split_off(before.1), vec![
-            stale_bound_line(
-                9, addr
-            );
-            3
-        ]);
-        assert!(
-            lines_with(LEFT_OUT).split_off(before.2).is_empty(),
-            "a node was left out"
-        );
+
+        // The first node returns the recorded transaction: the error of the round, nothing is signed, and the
+        // record is kept with the same nonce and the same hash.
+        nodes.show(&[Shows::Mined, Shows::Nothing]);
+        let text = ahead_bound_text(9, addr, 5);
+        let first = send(&ctx, &coin);
+        assert_eq!((name, ends_with_error(&first, &text)), (name, true));
+        assert_eq!((name, nodes.take_sent()), (name, vec![]));
+        assert_eq!((name, nodes.submitted.lock().unwrap().is_empty()), (name, true));
+        assert_eq!((name, clock.pauses()), (name, 30));
+        assert_eq!((name, nodes.take_tx_asked().len()), (name, 2));
+        assert_eq!((name, recorded_tx(&coins_ctx, &coin)), (name, kept));
+
+        // The record is kept, so the next read is stale again, and does the same after a wait of its own.
+        let second = send(&ctx, &coin);
+        assert_eq!((name, ends_with_error(&second, &text)), (name, true));
+        assert_eq!((name, nodes.take_sent()), (name, vec![]));
+        assert_eq!((name, clock.pauses()), (name, 60));
+        assert_eq!((name, nodes.take_tx_asked().len()), (name, 2));
+        assert_eq!((name, recorded_tx(&coins_ctx, &coin)), (name, kept));
+
+        // No node answers the request for the transaction: the error of too few answers, and the record is kept.
+        nodes.show(&[Shows::Fails, Shows::Fails]);
+        let third = send(&ctx, &coin);
+        let too_few = too_few_answers_text(hash, addr);
+        assert_eq!((name, ends_with_error(&third, &too_few)), (name, true));
+        assert_eq!((name, nodes.take_sent()), (name, vec![]));
+        assert_eq!((name, clock.pauses()), (name, 90));
+        assert_eq!((name, recorded_tx(&coins_ctx, &coin)), (name, kept));
+
+        // Every node that answered the round answers that it does not have it: the record is deleted, and the
+        // highest answer is taken.
+        nodes.show(&[Shows::Nothing, Shows::Nothing]);
+        nodes.take_tx_asked();
+        assert_eq!((name, send(&ctx, &coin).is_err()), (name, true));
+        assert_eq!((name, nodes.take_sent()), (name, vec![(node_of_9.to_owned(), 9)]));
+        assert_eq!((name, clock.pauses()), (name, 120));
+        assert_eq!((name, nodes.take_tx_asked().len()), (name, 2));
+        assert_eq!((name, recorded_tx(&coins_ctx, &coin)), (name, None));
+
+        // Without a record the highest answer is the nonce at once.
+        assert_eq!((name, send(&ctx, &coin).is_err()), (name, true));
+        assert_eq!((name, nodes.take_sent()), (name, vec![(node_of_9.to_owned(), 9)]));
+        assert_eq!((name, clock.pauses()), (name, 120));
+        assert_eq!((name, nodes.take_tx_asked().len()), (name, 0));
+        if capturing {
+            // Each of the four stale reads wrote its first line once; only the read that took a nonce wrote the
+            // line of the bound. No line of a round with an answer at or below the record, and no node left out.
+            let first_lines = vec![stale_ahead_line(9, addr, 5); 4];
+            assert_eq!((name, lines_with(STALE_AHEAD).split_off(before.3)), (name, first_lines));
+            assert_eq!((name, lines_with(STALE).split_off(before.0)), (name, vec![]));
+            let bound = vec![stale_bound_line(9, addr)];
+            assert_eq!((name, lines_with(STALE_BOUND).split_off(before.1)), (name, bound));
+            assert_eq!((name, lines_with(LEFT_OUT).split_off(before.2)), (name, vec![]));
+        }
     }
 }
 
@@ -2466,14 +3138,16 @@ fn t35_47_nodes_that_do_not_answer_end_the_read_with_an_error_and_the_record_is_
     nodes.accepting.store(false, AtomicOrdering::SeqCst);
     let (ctx, coin) = eth_over(&nodes);
     let (coins_ctx, clock) = stepped(&ctx);
-    let hash = record_known_tx(&nodes, &coins_ctx, &coin, 5);
+    let hash = record_known_tx(&nodes, &coins_ctx, &coin, tx_count(5));
     let before = lines_with(STALE_BOUND).len();
 
-    // No node answers the request for the recorded transaction: the send ends with the error of the read.
+    // No node answers the request for the recorded transaction: the send ends with the error of too few answers.
     let unanswered = send(&ctx, &coin);
-    let text = unanswered_text(hash, coin.my_address);
-    let names_the_transaction = matches!(&unanswered, Err(TransactionErr::Plain(error)) if error.contains(&text));
-    assert!(names_the_transaction, "the send did not end with the error of the read");
+    let text = too_few_answers_text(hash, coin.my_address);
+    assert!(
+        ends_with_error(&unanswered, &text),
+        "the send did not end with the error of the read"
+    );
     assert_eq!(nodes.take_sent(), vec![], "a node got a transaction");
     assert!(
         nodes.submitted.lock().unwrap().is_empty(),
@@ -2511,7 +3185,7 @@ fn t35_47_two_sends_in_a_row_to_nodes_that_stay_stale_take_the_nonce_after_the_o
     let (ctx, coin) = eth_over(&nodes);
     let (coins_ctx, clock) = stepped(&ctx);
     let addr = coin.my_address;
-    let hash = record_known_tx(&nodes, &coins_ctx, &coin, 5);
+    let hash = record_known_tx(&nodes, &coins_ctx, &coin, tx_count(5));
     let before = lines_with(STALE_BOUND).len();
     // Whether a node got a transaction, and every transaction a node got has the count `nonce`. A broadcast ends
     // with the first node that accepts it, so not every node of the set is seen to receive it.
@@ -2561,7 +3235,7 @@ fn t35_47_a_record_of_the_raw_submission_holds_its_hash_and_each_site_asks_for_i
         let before = lines_with(STALE_BOUND).len();
 
         // The raw submission records the hash of the raw transaction, which is not the text the node answered.
-        let tx = signed_tx_of(&own_key(&coin), 5);
+        let tx = signed_tx_of(&own_key(&coin), tx_count(5));
         let hash = tx.tx_hash();
         assert_ne!(format!("{hash:#x}"), TX_HASH);
         assert_eq!((site, submit(&coin, &rlp::encode(&tx), true)), (site, taken()));
@@ -2571,7 +3245,7 @@ fn t35_47_a_record_of_the_raw_submission_holds_its_hash_and_each_site_asks_for_i
         // No node answers the request for it: the site fails with the error of the read, and the record is kept.
         nodes.show(&[Shows::Fails; 3]);
         let unanswered = built_nonce(site, &ctx, &coin, BUILD_NONCE_STEP_LIMIT_S);
-        let names_the_transaction = unanswered.is_err_and(|text| text.contains(&unanswered_text(hash, addr)));
+        let names_the_transaction = unanswered.is_err_and(|text| text.contains(&too_few_answers_text(hash, addr)));
         assert_eq!((site, names_the_transaction), (site, true));
         assert_eq!((site, clock.pauses()), (site, 30));
         assert_eq!((site, recorded_tx(&coins_ctx, &coin)), (site, record));
@@ -2605,7 +3279,7 @@ fn t35_47_the_second_broadcast_of_a_kept_payment_records_its_hash() {
     let nodes = Nodes::new(vec![node("http://n1.test", &[5])]);
     let (ctx, coin) = eth_over(&nodes);
     let coins_ctx = CoinsContext::from_ctx(&ctx).unwrap();
-    let kept = signed_tx_of(&own_key(&coin), 5);
+    let kept = signed_tx_of(&own_key(&coin), tx_count(5));
 
     let answer = block_on(coin.rebroadcast_kept_payment(&kept));
     assert!(
