@@ -34,7 +34,7 @@ use super::taker_swap::TakerSavedSwap;
 use super::taker_swap_v2::TakerSwapEvent;
 use super::{active_swaps, active_swaps_using_coin, MySwapsFilter, SavedSwap, SavedSwapError, LEGACY_SWAP_TYPE,
             MAKER_SWAP_V2_TYPE, TAKER_SWAP_V2_TYPE};
-use common::log::{error, warn};
+use common::log::{error, id_for_log, warn};
 use common::mm_number::{BigDecimal, MmNumber, MmNumberMultiRepr};
 use common::{calc_total_pages, HttpStatusCode, PagingOptions};
 use derive_more::Display;
@@ -583,8 +583,8 @@ pub(crate) async fn my_recent_swaps_rpc(
     for (uuid, swap_type) in db_result.uuids_and_types.iter() {
         match fetch_swap_data(&ctx, *uuid, *swap_type).await {
             Ok(Some(data)) => swaps.push(data),
-            Ok(None) => warn!("Swap {} data doesn't exist in DB", uuid),
-            Err(e) => error!("Error {} while trying to get swap {} data", e, uuid),
+            Ok(None) => warn!("Swap {} data doesn't exist in DB", id_for_log(uuid)),
+            Err(e) => error!("Error {} while trying to get swap {} data", e, id_for_log(uuid)),
         }
     }
 
@@ -652,8 +652,8 @@ pub(crate) async fn active_swaps_rpc(
                 Ok(Some(data)) => {
                     acc.insert(*uuid, data);
                 },
-                Ok(None) => warn!("Swap {} data doesn't exist in DB", uuid),
-                Err(e) => error!("Error {} while trying to get swap {} data", e, uuid),
+                Ok(None) => warn!("Swap {} data doesn't exist in DB", id_for_log(uuid)),
+                Err(e) => error!("Error {} while trying to get swap {} data", e, id_for_log(uuid)),
             }
         }
         acc

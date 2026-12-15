@@ -1122,6 +1122,33 @@ pub fn format_record(record: &Record) -> String {
     )
 }
 
+/// Returns the text to log for a swap or order UUID.
+///
+/// Swap and order UUIDs are public identifiers: they name the P2P topic of a swap and appear in RPC
+/// responses. The `rust/cleartext-logging` CodeQL query still treats any value whose name contains
+/// "uid" as sensitive, so this function exists for the CodeQL model pack under
+/// `.github/codeql/extensions/kdf-reloaded-log-ids/` to mark its return value as safe for logging.
+/// That pack names this function by its path, `common::log::id_for_log`: moving or renaming it
+/// needs the same change in the pack. The function's own name must not contain "uid" either, or a
+/// call to it becomes a CodeQL source itself.
+///
+/// A secret must never go through this function.
+pub fn id_for_log(id: &uuid::Uuid) -> String { id.to_string() }
+
+#[cfg(test)]
+mod id_for_log_tests {
+    use super::id_for_log;
+    use uuid::Uuid;
+
+    #[test]
+    fn id_for_log_is_hyphenated_form() {
+        let text = "67e55044-10b1-426f-9247-bb680e5fe0c8";
+        let id = Uuid::parse_str(text).unwrap();
+        assert_eq!(id_for_log(&id), text);
+        assert_eq!(id_for_log(&id), id.to_hyphenated().to_string());
+    }
+}
+
 #[doc(hidden)]
 pub mod tests {
     use super::LogState;

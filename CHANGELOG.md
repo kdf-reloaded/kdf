@@ -188,6 +188,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   at WARN with the node and its new range. The read through the node failover is unchanged. This applies to ETH
   and ERC20 tokens. Detail: PR #631; CRD ch.17, status note of 2026-12-14 after R17.8.2.
 
+#### Code scanning
+
+- **Log lines that name a swap or order UUID no longer raise a cleartext-logging alert.** The UUIDs are public
+  identifiers, but CodeQL's `rust/cleartext-logging` query treats any name containing "uid" as sensitive, so about
+  130 alerts were raised and would otherwise have to be dismissed by hand. These log lines now pass the UUID through
+  one helper, `common::log::id_for_log`, and a model pack under `.github/codeql/extensions/` marks that helper as
+  safe for logging. The query stays on for everything else. The log text does not change. Detail: PR #612.
+
 ### Fixed
 
 #### UTXO coins and Electrum

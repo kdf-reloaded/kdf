@@ -1,4 +1,5 @@
 use super::*;
+use common::log::id_for_log;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 impl From<(new_protocol::MakerOrderCreated, String)> for OrderbookItem {
@@ -635,7 +636,7 @@ pub(crate) fn process_maker_order_updated(
             None => {
                 log::warn!(
                     "Couldn't find an order {}, ignoring, it will be synced upon pubkey keep alive",
-                    uuid
+                    id_for_log(&uuid)
                 );
                 return false;
             },
@@ -2205,7 +2206,7 @@ impl TrieStore {
             };
             let order_bytes = order.trie_state_bytes();
             if let Err(e) = pair_trie.insert(uuid.as_bytes(), &order_bytes) {
-                log::error!("Error {:?} on insertion to trie. Key {}", e, uuid);
+                log::error!("Error {:?} on insertion to trie. Key {}", e, id_for_log(&uuid));
                 return;
             };
         }
@@ -2687,7 +2688,7 @@ impl Orderbook {
         {
             log::debug!(
                 "Ignoring a late copy of order {}: it was cancelled less than {} s ago",
-                order.uuid,
+                id_for_log(&order.uuid),
                 self.recently_cancelled.ttl().as_secs()
             );
             return Vec::new();
