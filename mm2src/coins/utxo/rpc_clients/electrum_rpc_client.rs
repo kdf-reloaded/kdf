@@ -1024,6 +1024,23 @@ const WAIT_ERROR_ANSWERS_LIMIT: u32 = 3;
 /// R38.6.4o item 6, status note of 2026-12-14, case (iii)).
 const WAIT_NOT_KEPT_CONNECTED: &str = "not kept connected";
 
+/// The server a confirmation wait polls at the moment, shared with the agreed check that runs beside the wait, which
+/// leaves that server out under the two-server policy (CRD ch.38 R38.6.4o item 6, status note of 2026-12-14, case
+/// (iv)). `None` while the wait has no server.
+#[derive(Clone, Default)]
+pub(crate) struct WaitPolledServer(Arc<StdMutex<Option<String>>>);
+
+impl WaitPolledServer {
+    fn set(&self, server: &Option<String>) {
+        *self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = server.clone();
+    }
+
+    /// The server polled at this moment.
+    pub(crate) fn get(&self) -> Option<String> {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+    }
+}
+
 /// Read-only requests addressed to one named server (CRD ch.38 R38.6.4g): the request opens the server's
 /// connection if it is closed and releases it afterwards when the server is not maintained, and it is
 /// answered by that server or fails naming it. Used where the answer of a particular server is the
@@ -1224,8 +1241,34 @@ impl ElectrumClient {
         wait_until: u64,
         check_every: u64,
     ) -> Result<(), String> {
+        self.wait_for_confirmations_telling_the_server(
+            tx_hash,
+            expiry_height,
+            confirmations,
+            requires_notarization,
+            wait_until,
+            check_every,
+            &WaitPolledServer::default(),
+        )
+        .await
+    }
+
+    /// [`Self::wait_for_confirmations_on_one_server`] that keeps `polled` set to the server it polls at the moment,
+    /// for the agreed check that runs beside it (CRD ch.38 R38.6.4o item 6, status note of 2026-12-14, case (iv)).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn wait_for_confirmations_telling_the_server(
+        &self,
+        tx_hash: H256Json,
+        expiry_height: u32,
+        confirmations: u32,
+        requires_notarization: bool,
+        wait_until: u64,
+        check_every: u64,
+        polled_now: &WaitPolledServer,
+    ) -> Result<(), String> {
         let mut failed: Vec<String> = Vec::new();
         let mut server = self.pool.choose_wait_server(&failed);
+        polled_now.set(&server);
         // The error answers of the polled server to the transaction request, in a row.
         let mut error_answers = 0u32;
         let tx_text = format!("{:?}", tx_hash);
@@ -1247,6 +1290,7 @@ impl ElectrumClient {
                 error!("No Electrum server to poll for the transaction {:?}, retrying", tx_hash);
                 Timer::sleep(check_every as f64).await;
                 server = self.pool.choose_wait_server(&failed);
+                polled_now.set(&server);
                 if let Some(next) = &server {
                     self.pool
                         .log_wait_server_change(&tx_text, None, next, "no server before");
@@ -1289,6 +1333,7 @@ impl ElectrumClient {
                             failed.push(addr.clone());
                         }
                         server = self.pool.choose_wait_server(&failed);
+                        polled_now.set(&server);
                         if let Some(next) = server.as_ref().filter(|next| **next != addr) {
                             self.pool.log_wait_server_change(&tx_text, Some(&addr), next, reason);
                         }
@@ -1314,6 +1359,7 @@ impl ElectrumClient {
                                 if e.error.is_transport() {
                                     failed.push(addr.clone());
                                     server = self.pool.choose_wait_server(&failed);
+                                    polled_now.set(&server);
                                     error_answers = 0;
                                     if let Some(next) = server.as_ref().filter(|next| **next != addr) {
                                         self.pool
@@ -1350,6 +1396,7 @@ impl ElectrumClient {
                 let was_failed = failed.contains(&next);
                 failed.retain(|failed_addr| *failed_addr != next);
                 server = Some(next);
+                polled_now.set(&server);
                 error_answers = 0;
                 if was_failed {
                     // Back on a server that failed: keep the pace of the polls.

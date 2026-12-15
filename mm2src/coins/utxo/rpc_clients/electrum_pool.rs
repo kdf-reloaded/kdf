@@ -996,6 +996,10 @@ struct SlotState {
     /// the probe's release of that connection ends it as a demotion, which suspends (CRD ch.38, status note of
     /// 2026-12-14 before R38.6.4g, item (b)).
     demoted_open: bool,
+    /// The connection with this id was opened for a request to a server that is not maintained, and this many calls use
+    /// it: the opener and the calls that found it open since. The last of them releases it (status note of 2026-12-14
+    /// before R38.6.4g, item (c)). Cleared when the connection ends or joins the maintained set.
+    call_owners: Option<(u64, usize)>,
     /// The header request over the server's connection has ended, answered or not (the activation waits for it, R38.6.4o
     /// item 12).
     header_resolved: bool,
@@ -1096,6 +1100,7 @@ impl ServerSlot {
                 quality: ServerQuality::default(),
                 probing: false,
                 demoted_open: false,
+                call_owners: None,
                 header_resolved: false,
                 contract_history: ContractHistoryState::default(),
                 last_answer: None,
@@ -2163,6 +2168,7 @@ impl PoolShared {
         opened: Option<&OpenedByCall>,
     ) -> Result<(Arc<Session>, bool), String> {
         if let Some(session) = slot.live_session() {
+            self.join_call_owners(slot, &session, opened);
             return Ok((session, false));
         }
         let (result_tx, result_rx) = futures::channel::oneshot::channel();
@@ -2187,6 +2193,7 @@ impl PoolShared {
             return Err(format!("the server was removed from the pool: {}", reason));
         }
         if let Some(session) = slot.live_session() {
+            self.join_call_owners(slot, &session, opened);
             return Ok((session, false));
         }
         match self.establish(slot).await {
@@ -2200,19 +2207,16 @@ impl PoolShared {
                     state.header_resolved = false;
                     state.cert_refusals_warned.clear();
                     state.suspension.lift();
+                    // A connection opened for a call is owned by it (status note of 2026-12-14 before R38.6.4g,
+                    // item (c)).
+                    state.call_owners = opened.map(|_| (session.id(), 1));
                 }
                 if session.is_closed() {
                     self.session_ended(slot.id, session.id(), SessionEnd::Failed);
                     return Err("the connection ended right after it was established".to_owned());
                 }
                 if let Some(opened) = opened {
-                    let mut opened = opened.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if opened.finished {
-                        drop(opened);
-                        self.release_one(slot, session.id());
-                    } else {
-                        opened.sessions.push((slot.clone(), session.id()));
-                    }
+                    self.register_opened(slot, session.id(), opened);
                 }
                 Ok((session, true))
             },
@@ -2313,6 +2317,7 @@ impl PoolShared {
             state.session = None;
             state.maintained = false;
             state.demoted_open = false;
+            state.call_owners = None;
             let fresh_row = end != SessionEnd::Failed || age >= self.timings.settled_after.as_secs_f64();
             let suspends = end != SessionEnd::Released;
             let (_, warn) = state.count_failure(now, fresh_row, suspends, cap, &self.timings);
@@ -2369,22 +2374,69 @@ impl PoolShared {
     /// the count of failures in a row over (status note of 2026-12-12 before R38.6.4g, item (a)) and does not suspend
     /// the server (status note of 2026-12-14 before R38.6.4g, item (a)). The connection of a server demoted while the
     /// activation probe measured over it ends as the demotion it is, which suspends (item (b)).
+    ///
+    /// A connection opened for a call and used by further calls since is released by the last of them: an earlier
+    /// call's release only counts it off (status note of 2026-12-14 before R38.6.4g, item (c)). A release that names
+    /// a connection that has ended changes nothing.
     fn release_one(&self, slot: &Arc<ServerSlot>, session_id: u64) {
         let (session, end) = {
             let mut state = slot.state();
             if state.maintained {
                 return;
             }
-            let session = state.session.clone().filter(|session| session.id() == session_id);
-            let end = if session.is_some() && std::mem::take(&mut state.demoted_open) {
+            let Some(session) = state.session.clone().filter(|session| session.id() == session_id) else {
+                return;
+            };
+            if let Some((owned, count)) = state.call_owners.as_mut() {
+                if *owned == session_id && *count > 1 {
+                    *count -= 1;
+                    return;
+                }
+            }
+            state.call_owners = None;
+            let end = if std::mem::take(&mut state.demoted_open) {
                 SessionEnd::Demoted
             } else {
                 SessionEnd::Released
             };
             (session, end)
         };
-        if let Some(session) = session {
-            self.close_slot_session(slot, &session, end);
+        self.close_slot_session(slot, &session, end);
+    }
+
+    /// Registers the connection `session_id` of `slot` as one the call of `opened` uses and releases; a call that has
+    /// ended already releases it at once. The slot's state is not locked here.
+    fn register_opened(&self, slot: &Arc<ServerSlot>, session_id: u64, opened: &OpenedByCall) {
+        let finished = {
+            let mut opened = opened.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !opened.finished {
+                opened.sessions.push((slot.clone(), session_id));
+            }
+            opened.finished
+        };
+        if finished {
+            self.release_one(slot, session_id);
+        }
+    }
+
+    /// A call that finds the connection of `slot` open uses it. When that connection was opened for a call and calls
+    /// still own it, this call becomes one of its owners and releases it in turn; any other open connection it only
+    /// uses (status note of 2026-12-14 before R38.6.4g, item (c)).
+    fn join_call_owners(&self, slot: &Arc<ServerSlot>, session: &Session, opened: Option<&OpenedByCall>) {
+        let Some(opened) = opened else { return };
+        let joined = {
+            let mut state = slot.state();
+            let maintained = state.maintained;
+            match state.call_owners.as_mut() {
+                Some((owned, count)) if *owned == session.id() && !maintained => {
+                    *count += 1;
+                    true
+                },
+                _ => false,
+            }
+        };
+        if joined {
+            self.register_opened(slot, session.id(), opened);
         }
     }
 
@@ -2412,6 +2464,8 @@ impl PoolShared {
             }
             state.maintained = true;
             state.demoted_open = false;
+            // A maintained connection is not released by the calls that used it (R38.6.4g).
+            state.call_owners = None;
         }
         if joined {
             // The height it carries already is a report of a maintained connection from now on.
@@ -3056,7 +3110,10 @@ impl PoolShared {
         }
 
         let mut first_tx = Some(first_tx);
-        let opened = OpenedByCall::default();
+        // The release runs also when the probe is dropped before it ends: a connection a step found open counts the
+        // probe as one of its owners (status note of 2026-12-14 before R38.6.4g, item (c)).
+        let release_guard = ReleaseOpenedOnDrop::new(&self);
+        let opened = release_guard.opened.clone();
         let mut failures = Failures::default();
         let budget = self.timings.call_budget;
         let measuring = self.measuring();
@@ -3151,7 +3208,7 @@ impl PoolShared {
         }
         drop(steps);
         // A connection that is established after this point is released at once.
-        self.release_opened(&opened);
+        drop(release_guard);
         if let Some(mode) = measuring {
             // The measured rank takes effect when the probe ends (R38.6.4l item 5, D38.6.4l.2).
             self.rank_activation_round(mode, measurements);
@@ -4513,10 +4570,14 @@ impl PoolShared {
         }
 
         let deadline = now_float() + budget.as_secs_f64();
-        let opened = OpenedByCall::default();
+        // The release runs also when the call is dropped before it returns: a connection the call found open counts
+        // it as one of its owners (status note of 2026-12-14 before R38.6.4g, item (c)).
+        let opened = ReleaseOpenedOnDrop::new(self);
         let mut failures = Failures::default();
-        let result = self.route_inner(&request, deadline, &opened, &mut failures).await;
-        self.release_opened(&opened);
+        let result = self
+            .route_inner(&request, deadline, &opened.opened, &mut failures)
+            .await;
+        drop(opened);
         match result {
             Some(answer) => Ok(answer),
             None => {
@@ -4805,7 +4866,9 @@ impl PoolShared {
 
     /// Routes a request addressed to one named server (R38.6.4g). The version negotiation request never
     /// opens a connection; any other request opens the connection if it is closed and releases it
-    /// afterwards when the server is not maintained.
+    /// afterwards when the server is not maintained. The release runs also when the caller drops the request before
+    /// it returns (a confirmation wait drops the side of it that did not end the wait, CRD ch.38 R38.6.4o item 6,
+    /// status note of 2026-12-14, case (iv)), and then covers a connection established later (T38.6.4.17 (f)).
     pub(super) async fn route_directed(
         self: &Arc<Self>,
         request: JsonRpcRequestEnum,
@@ -4830,13 +4893,13 @@ impl PoolShared {
                 .map(|response| (JsonRpcRemoteAddr(slot.label.clone()), response))
                 .map_err(failure);
         }
-        let opened = OpenedByCall::default();
+        let opened = ReleaseOpenedOnDrop::new(self);
         let result = async {
-            let (session, _) = self.ensure_connected(&slot, Some(&opened)).await?;
+            let (session, _) = self.ensure_connected(&slot, Some(&opened.opened)).await?;
             self.request_on(&slot, &session, &request, self.timings.request).await
         }
         .await;
-        self.release_opened(&opened);
+        drop(opened);
         result
             .map(|response| (JsonRpcRemoteAddr(slot.label.clone()), response))
             .map_err(failure)

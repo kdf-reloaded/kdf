@@ -229,9 +229,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Every 5 minutes during the wait, the node also asks two servers whether the transaction is confirmed, and the
     wait ends as soon as they agree that it is, with one line in the log: `... the wait for the confirmations of
     ... ended by the agreed check during the wait`. Until now they were asked only at the end of the wait. This
-    helps a coin whose only connected server has stopped following the chain, as long as that server is not one of
-    the two that are asked. The question is skipped while the coin has two connected servers that are up to date,
-    so most waits send nothing more; the others send two more requests per 5 minutes.
+    helps a coin whose only connected server has stopped following the chain: the server the wait asks is left out
+    of the two when the coin lists at least two other hosts. The question is skipped while the coin has two
+    connected servers that are up to date, so most waits send nothing more; the others usually send two more
+    requests per 5 minutes.
   - A server that works again is connected sooner. Each short connection to a server that is not one of the
     connected ones (a check before a swap, a question during a wait) set that server aside for 20 seconds
     afterwards, and the regular 5-minute check skipped a server that was set aside. A server asked once per minute

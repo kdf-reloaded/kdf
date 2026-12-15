@@ -100,7 +100,8 @@ item 6 and before R38.6.4g):
 - The agreed check of ch.51 R100, asked so far when the polled server showed the confirmations or the
   wait ended without them, is also asked every 5 minutes during the wait, and an agreed "confirmed" ends
   the wait at once. It is left out while two or more maintained connections report a height and are up to
-  date. Cost: at most two requests per 5 minutes.
+  date. The polled server is left out of the pair when the coin has at least two other hosts. Cost: two
+  requests per 5 minutes when both servers of the pair answer.
 - The release of a connection that did not fail no longer suspends its server for 20 s. A server that is
   probed or polled without being maintained was suspended again by each release and was passed over by
   the regular maintenance passes that fell inside those 20 s.

@@ -2279,6 +2279,21 @@ R38.6.4f **Routing of ordinary requests.**
 > (R38.6.4c item 2), the cadence of the passes and the retry gaps are as
 > they were.
 >
+> (c) *A connection opened for a request is released by its last request.*
+> While a connection that a request opened to a server that is not
+> maintained is open, another request addressed to that server uses it, as
+> before. The connection is now released when the last of these requests
+> has ended, not when the request that opened it ends, so the release of one
+> request no longer fails another request that is still waiting for its
+> answer over the same connection. It is one release, counted once (item
+> (a)). A request that fails over the connection closes it, as before
+> (R38.6.4f item 1). A request that its caller drops before the answer
+> counts as ended (R38.6.4g); this holds for every call that opens such a
+> connection, also for a call that tries the servers in turn (R38.6.4f
+> item 2) and for the activation probe. One narrow moment is left: a request
+> that picks the connection up at the very moment the last request releases
+> it can still fail as a request over a connection that ended.
+>
 > **Reloaded divergence (informative).** R38.6.4d item 1 stands above as it
 > was bound: there the release suspends as well. Reloaded departs from it as
 > this note says. No peer observes how a node connects its own servers, so
@@ -3218,18 +3233,36 @@ holds under every value of `electrum_server_order` unless it says otherwise.
    connections report a height and are up to date (item 4): the wait is then
    on a server that another one vouches for, or cases (i) and (iii) move it
    to one after its next poll. With `electrum_tip_checks` `false` no
-   connection is judged, and the check is asked each time. One check asks
-   what R100 asks, one transaction request to each server of one pair, so a
-   wait costs at most two more requests per 5 minutes, and none while two
-   up-to-date connections are maintained. The polls of the wait keep their
-   pace while a check runs. A coin whose confirmation read is not agreed
-   under R100 has no such check, as before. This case covers a polled server
-   that stopped following the chain while it is the coin's only maintained
-   connection: it has no other connection to be compared with, so item 4
-   never finds it out of date. As R100 says, the check decides only when its
-   pair agrees. A pair that includes the server that stopped following the
-   chain, while that server still answers, therefore decides nothing, and
-   the wait then ends as it did before.
+   connection is judged, and the check is asked each time. Under the
+   two-server policy of R100 the check during the wait does not ask the
+   server the wait polls at that moment, nor another server on that server's
+   host, when the wait's servers include at least two other hosts: its pair
+   is then taken from those, in priority order, as R100 takes a pair. With
+   fewer than two other hosts it asks as R100 says. The two moments above
+   keep R100's choice of the pair (maintainer decision of 2026-12-14). One
+   check asks one transaction request to each server of one pair, so a
+   wait whose pair answers costs two more requests per 5 minutes, and none
+   while two up-to-date connections are maintained; a server that does not
+   answer is replaced by the next one, as R100 says, and adds a request. The
+   polls of the wait keep their pace while a check runs. When the wait ends,
+   a check that is still running is dropped, and when a check ends the wait,
+   a poll that is still running is dropped; a connection that such a request
+   opened is released as R38.6.4g says. A coin whose confirmation read is
+   not agreed under R100 has no such check, as before. This case covers a
+   polled server that stopped following the chain while it is the coin's
+   only maintained connection: it has no other connection to be compared
+   with, so item 4 never finds it out of date. As R100 says, the check
+   decides only when its pair agrees. Where the polled server cannot be left
+   out, on a coin with fewer than two other hosts, a pair that includes the
+   server that stopped following the chain, while that server still answers,
+   decides nothing, and the wait then ends as it did before. Two more limits
+   follow from item 4. When every maintained connection stops following the
+   chain at the same height, they count as up to date and the check is left
+   out. A maintained connection that is alone has nothing to be compared
+   with and counts as up to date, so case (iii) can move a wait to a server
+   that stopped following the chain, when that server is the only maintained
+   one; the check during the wait then asks two other hosts, where the coin
+   has them.
 7. *Headers at the same height (amends R38.6.4l item 4).* Two servers that
    answer different header bytes for the same height, in a measurement round
    or in their header notifications, are not judged by the majority: the
@@ -3829,6 +3862,20 @@ that scale alike:
 - (e) A demotion suspends for the first suspension, as before. A connection
   that the server drops, a failed establishment and a measuring connection
   whose request was not answered suspend as before.
+- (f) A request addressed to a server that is not maintained and dropped by
+  its caller before the answer: the connection it opened is released then,
+  not left to the idle cutoff, and the server is not suspended (R38.6.4g).
+- (g) Two requests addressed to a server that is not maintained, the second
+  sent while the first waits for its answer: the server accepts one
+  connection; when the request that opened it is answered first, the
+  connection stays open, the other request is answered over it, and the
+  connection is released after that, as one release (item (c) of the status
+  note).
+- (h) The same two requests when one of them is dropped by its caller before
+  its answer: the other request is still answered over the connection, and
+  the connection is released when both have ended, as one release. This
+  holds whichever of the two is dropped, the one that opened the connection
+  or the other.
 
 Clause (e) of T38.6.4.16 holds as amended: after a release the count and the
 gap are the first ones and no suspension follows; after a demotion the
@@ -4291,6 +4338,12 @@ in force:
 - (f) A coin whose confirmation read is not agreed under R100 shall send no
   request beyond the polls of the wait (item 6, status note of 2026-12-14,
   case (iv)).
+- (g) *A*, first in priority order, is the only maintained connection, is
+  polled by the wait and answers 0 confirmations; *B* and *C*, on two other
+  hosts, answer 3. The check during the wait shall ask *B* and *C* and not
+  *A*, and shall end the wait. With *A* and *B* only, the check shall ask
+  both and decide nothing. The check at the deadline shall ask the pair of
+  R100, which includes *A*.
 
 D38.6.4l.1 *(Resolved 2026-10-28, maintainer decision.)* *When `mixed`
 becomes the default.* The plan intends `mixed` as the default and left the
