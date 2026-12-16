@@ -17,7 +17,7 @@ impl SwapOps for ZCoin {
         Box::new(fut.boxed().compat())
     }
 
-    /// Light mode only (CRD ch.51 R27): a native-mode coin answers `None` and sends its fee as before.
+    /// In both modes (CRD ch.51 R27a); see [`ZCoin::send_outputs_saving`].
     async fn send_taker_fee_saved_first(
         &self,
         dex_fee: &DexFee,
@@ -25,9 +25,6 @@ impl SwapOps for ZCoin {
         uuid: &[u8],
         save: crate::saved_fee::SaveSignedFee,
     ) -> Option<Result<TransactionEnum, TransactionErr>> {
-        if !self.is_light() {
-            return None;
-        }
         let amount = dex_fee.total_spend_amount().to_decimal();
         Some(
             z_send_dex_fee_saved_first(self, amount, uuid, save)
@@ -37,11 +34,8 @@ impl SwapOps for ZCoin {
         )
     }
 
-    /// Light mode only (CRD ch.51 R27).
+    /// In both modes (CRD ch.51 R27a); see [`ZCoin::broadcast_saved_send`].
     async fn broadcast_saved_taker_fee(&self, tx_bytes: &[u8]) -> Option<Result<TransactionEnum, TransactionErr>> {
-        if !self.is_light() {
-            return None;
-        }
         Some(
             z_broadcast_saved_dex_fee(self, tx_bytes)
                 .await

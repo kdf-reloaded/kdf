@@ -972,14 +972,15 @@ impl ZCoin {
     }
 
     /// Broadcasts `tx_bytes`, a transaction a swap saved before its first broadcast, again; nothing is built or
-    /// signed (CRD ch.51 R27). Light mode.
+    /// signed (CRD ch.51 R27).
     ///
     /// Under the section of [`Self::send_outputs`]: a transaction the backend shows is not broadcast; one it does not
     /// show and that is past its expiry height fails, since no block can take it; otherwise the bytes are broadcast,
     /// an "already known" answer counts as sent, and after any other error the backend is asked once more. Then the
-    /// three records of an accepted send are written, as `send_outputs` writes them (the addresses of `addresses`,
-    /// the kept send and the wallet database's record, which keeps the spent notes from being selected), each of
-    /// which a second write leaves as it is. Outside the section, the transaction is waited for to be mined.
+    /// records of an accepted send are written, as `send_outputs` writes them: the addresses of `addresses`, and in
+    /// Light mode the kept send and the wallet database's record, which keeps the spent notes from being selected.
+    /// A second write leaves each of them as it is. In Native mode the full node lists no note that a transaction in
+    /// its memory pool spends. Outside the section, the transaction is waited for to be mined.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) async fn broadcast_saved_send(
         &self,

@@ -639,6 +639,9 @@ backend refused for its fee (item 4).
 >    longer by one write of the record. There is no repeat at a raised fee
 >    rate. An error text carries the placeholder of item 2 also in place of
 >    the JSON.
+> 5. *A shielded coin in native mode.* The rule holds as in Light mode
+>    (chapter 39, the status note of 2026-12-16 after R39.8.0ap). No swap
+>    can use it while chapter 39 R39.11.1a refuses that mode.
 
 **R28.** *Await and validate maker payment.* `STAGE-AWAIT-MAKER-PAYMENT`
 MUST repeatedly broadcast the taker fee message (R45) and wait for the
@@ -6653,6 +6656,11 @@ for:
 >   input that waited in the mempool at the signature gets its proof once it
 >   is mined. No error text quotes the transaction. The plain send makes the
 >   same requests as before.
+> - *A shielded coin in native mode.* The save runs inside the serialized
+>   section of the sends. A broadcast of saved bytes goes through the full
+>   node, lists no note, signs nothing and does not open the wallet
+>   database. A saved fee past its expiry height fails without a broadcast,
+>   unless the node shows it.
 > - *The swap.* A run that ended after the save and before `TakerFeeSent`
 >   resumes with the saved fee and signs nothing.
 
