@@ -2134,6 +2134,10 @@ impl ElectrumClient {
 // block of their own so that a test can mock them.
 #[cfg_attr(test, mockable)]
 impl ElectrumClient {
+    /// The distinct heights of the chain tip that the maintained connections have reported, ascending; empty when none
+    /// has reported one. The servers push them, so this sends no request.
+    pub(crate) fn reported_tips(&self) -> Vec<u64> { self.pool.reported_tips() }
+
     /// https://electrumx.readthedocs.io/en/latest/protocol-methods.html#blockchain-scripthash-get-mempool
     /// The waiting transactions of every given script hash, in one request message, in the order requested.
     pub fn scripthash_get_mempool_batch(&self, hashes: Vec<String>) -> RpcRes<Vec<Vec<ElectrumMempoolEntry>>> {

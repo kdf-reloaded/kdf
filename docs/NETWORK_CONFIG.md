@@ -452,7 +452,15 @@ chain, itself included (`too-long-mempool-chain`). So that a swap does not stop 
 and sends no withdraw, when the wallet's chain of unconfirmed transactions has no room for it. Two places are kept free
 for other sends, and the places that running swaps will still need are counted. When no room is left, `buy`, `sell`
 and `withdraw` answer "<ticker>: too many of this wallet's transactions are waiting for a block (<n> of <limit>); wait
-for the next block and try again", and a maker declines a request without an answer.
+for the next block and try again", and a maker declines a request without an answer. When none of the maker's orders of
+a pair can be served, all of them are hidden until one can be, and `my_orders` gives the reason in `paused_reason`.
+
+Two effects can show exactly at the limit:
+
+- For a swap of QTUM with a QRC20 token, or of two QRC20 tokens, an order can stay visible, or a `buy` or `sell` can be
+  accepted, although one place is missing. The swap then ends before the taker fee is sent.
+- A request that the maker has accepted holds its place until the swap starts or the request times out (30 seconds).
+  Until the next order refresh after that, the orders of the pair can be hidden.
 
 The limit is 25 for every UTXO coin. The coin's entry in the coins file can set another one:
 

@@ -2632,6 +2632,68 @@ wallet's chain of unconfirmed transactions has no room for it.
    withdraw without room is refused with the same text. The maker's orders are
    not paused by this check.
 
+*Status note (2026-12-15, a second one; clean side; Reloaded-original;
+maintainer decisions of 2026-12-14 and 2026-12-15). A maker's orders are paused
+when none of them has room.* It adds no condition to R100. It replaces the last
+sentence of item 4 of the status note above: the orders are now paused as
+follows. It also adds one member to the answers that the status note of
+2026-11-28 describes.
+
+1. *Room of an order.* An own maker order has room when the check of the status
+   note above would allow a swap of its minimum volume now. Nothing is
+   reserved for this.
+2. *Pause.* The unit is the order-book pair, which holds both directions and
+   the tickers that share an order-book ticker. When at least one own order of
+   the pair was judged and none has room, the pair is paused as under the
+   status note of 2026-11-26: its keep-alives are not sent and its orders are
+   not announced, so peers drop them. They stay saved, and nothing is
+   cancelled. As long as one order has room, every order of the pair stays
+   announced, and a request that its own amount leaves without room is
+   declined as before.
+3. *Resume.* When an order of the pair has room again, every order of the pair
+   is announced again in full. A pair that is also paused for swap evidence
+   stays paused until neither cause is left.
+4. *When it is judged.* The orders are judged in the keep-alive loop, each coin
+   once for all its orders, and only after a change: a new block, an own send,
+   a change of the reserved places or of the locked amounts, or a change of the
+   own orders or their minimum volumes. When the outputs cannot be listed, only
+   the reserved places are counted, so a paused pair can be resumed, with the
+   log line of item 7, before its room is known; the next pass judges it
+   again. A judgement that takes longer than 10 seconds is dropped. An order
+   that was judged before with the same minimum volume then keeps its last
+   judgement until the next pass. An order without one, a new order or one
+   whose minimum volume changed, does not count until it is judged, so a
+   paused pair can be announced until the next pass.
+5. *New orders.* `setprice` judges the new order before it answers. When its
+   pair then has no order with room, the order starts paused. When another
+   order of the pair has room, the new order is announced, also when it has no
+   room itself. An order that is about to be replaced does not count. A taker
+   order that becomes a maker order starts paused when its pair is paused, and
+   is judged at the next pass.
+6. *Answers.* `my_orders` and `order_status` carry `paused` with the value
+   `true` and `paused_reason` for an own maker order whose pair is paused for
+   either cause, and for one that has no room itself while its pair is
+   announced. `paused_reason` is the not-ready text of the order's coins, the
+   refusal text of item 4 of the status note above, or both, the not-ready
+   text first, joined by "; ". The answer to `setprice` carries the same two
+   members in the same cases. Both are absent when the order is not paused.
+   They give the last judgement, and reading them sends no request.
+7. *Log.* One line when a pair is paused by this check, "<base>/<rel>: no order
+   has room (<refusal text>); its orders are paused", and one when it is
+   resumed, "<base>/<rel>: an order has room again; its orders are resumed".
+   The warning of the status note of 2026-11-28 for a new order that starts
+   paused now says "not announced until the cause is gone" in place of "not
+   announced until its coins are ready", since either cause can hold it back.
+8. *Known limits.* A check that reserves nothing judges each coin of a swap on
+   its own. When both coins use the places of one chain (QTUM and a QRC20
+   token, or two QRC20 tokens), it can therefore allow one swap too many
+   exactly at the limit: an order stays announced, or a `buy` or `sell` is
+   accepted. The check that reserves, before the maker's answer and before the
+   taker's fee, counts both coins, so the swap ends there and no fee is sent.
+   A request that the maker has accepted holds its places until the match is
+   connected or times out, so at the limit a pair can be paused for that time
+   and until the next pass.
+
 > **Status note (2026-11-27, Reloaded-original, clean side; maintainer
 > decision of 2026-11-27).** The confirmation wait of an EVM coin under
 > the agreed-reads policy is agreed by two nodes for every caller. The
@@ -7487,6 +7549,12 @@ reference rows alike.
   records the maintainer's decisions of 2026-12-14 and 2026-12-15, rests on
   this repository's code and on the public mempool rules of Bitcoin Core,
   takes no forbidden-class input and changes no sentence of the chapter.
+- *Clean-side addition of 2026-12-15 (PR #640):* the second status note of that
+  date before §51.7, on the pause of a maker's orders without room and on the
+  `paused_reason` member of `my_orders` and `order_status`. Reloaded-original;
+  it records the maintainer's decisions of 2026-12-14 and 2026-12-15, rests on
+  this repository's code, takes no forbidden-class input and changes no
+  sentence of the chapter besides the one of the status note it names.
 - *Clean-side addition of 2026-12-16 (PR #639):* the status note of that date
   in §51.6I (`import_swaps` does not replace the record of a running swap).
   Reloaded-original; it records the maintainer's decision of 2026-12-15 and
