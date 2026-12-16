@@ -9,7 +9,8 @@ use mm2_metrics::{MetricType, MetricsJson};
 use mm2_test_helpers::for_tests::{check_my_swap_status, check_recent_swaps, check_stats_swap_status,
                                   enable_native as enable_native_impl, enable_qrc20, find_metrics_in_json,
                                   from_env_file, mm_spat, sign_message, verify_message, wait_till_history_has_records,
-                                  LocalStart, MarketMakerIt, RaiiDump, MAKER_ERROR_EVENTS, MAKER_SUCCESS_EVENTS,
+                                  LocalStart, MarketMakerIt, RaiiDump, MAKER_COMPLETED_SWAP_EVENTS,
+                                  MAKER_ERROR_EVENTS, MAKER_SUCCESS_EVENTS, TAKER_COMPLETED_SWAP_EVENTS,
                                   TAKER_ERROR_EVENTS, TAKER_SUCCESS_EVENTS};
 use serde_json::{self as json, Value as Json};
 use std::collections::HashMap;
@@ -1021,6 +1022,7 @@ async fn trade_base_rel_electrum(
             uuid,
             &TAKER_SUCCESS_EVENTS,
             &TAKER_ERROR_EVENTS,
+            &TAKER_COMPLETED_SWAP_EVENTS,
             BigDecimal::try_from(volume).unwrap(),
             BigDecimal::try_from(volume).unwrap(),
         )
@@ -1032,6 +1034,7 @@ async fn trade_base_rel_electrum(
             uuid,
             &MAKER_SUCCESS_EVENTS,
             &MAKER_ERROR_EVENTS,
+            &MAKER_COMPLETED_SWAP_EVENTS,
             BigDecimal::try_from(volume).unwrap(),
             BigDecimal::try_from(volume).unwrap(),
         )
@@ -1044,10 +1047,22 @@ async fn trade_base_rel_electrum(
     #[cfg(all(not(target_arch = "wasm32"), not(feature = "zhtlc-native-tests")))]
     for uuid in uuids.iter() {
         log!("Checking alice status..");
-        check_stats_swap_status(&mm_alice, uuid, &MAKER_SUCCESS_EVENTS, &TAKER_SUCCESS_EVENTS).await;
+        check_stats_swap_status(
+            &mm_alice,
+            uuid,
+            &MAKER_COMPLETED_SWAP_EVENTS,
+            &TAKER_COMPLETED_SWAP_EVENTS,
+        )
+        .await;
 
         log!("Checking bob status..");
-        check_stats_swap_status(&mm_bob, uuid, &MAKER_SUCCESS_EVENTS, &TAKER_SUCCESS_EVENTS).await;
+        check_stats_swap_status(
+            &mm_bob,
+            uuid,
+            &MAKER_COMPLETED_SWAP_EVENTS,
+            &TAKER_COMPLETED_SWAP_EVENTS,
+        )
+        .await;
     }
 
     log!("Checking alice recent swaps..");

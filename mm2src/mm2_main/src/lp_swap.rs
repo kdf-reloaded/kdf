@@ -1742,6 +1742,17 @@ mod persisted_event_vocabulary_tests {
             "MAKER_ERROR_EVENTS is a persisted compatibility surface (CRD ch.44 R44.8A); changing it must be deliberate"
         );
     }
+
+    /// The test helpers hold a copy of the lists for the integration tests, which CI does not all run.
+    #[test]
+    fn test_helpers_use_the_pinned_vocabulary() {
+        use mm2_test_helpers::for_tests;
+
+        assert_eq!(for_tests::TAKER_SUCCESS_EVENTS, TAKER_SUCCESS_EVENTS);
+        assert_eq!(for_tests::TAKER_ERROR_EVENTS, TAKER_ERROR_EVENTS);
+        assert_eq!(for_tests::MAKER_SUCCESS_EVENTS, MAKER_SUCCESS_EVENTS);
+        assert_eq!(for_tests::MAKER_ERROR_EVENTS, MAKER_ERROR_EVENTS);
+    }
 }
 
 #[cfg(test)]
