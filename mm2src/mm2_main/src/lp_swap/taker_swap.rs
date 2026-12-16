@@ -6094,6 +6094,38 @@ mod taker_swap_tests {
             assert_eq!(signed(), 1, "one fee transaction was signed in the swap");
         }
 
+        /// A run cut before `TakerFeeSent` is saved leaves the fee in the record and `Negotiated` as the last saved
+        /// event; the step that resumes from that record signs nothing and reports the same transaction.
+        #[test]
+        fn a_run_cut_before_the_fee_event_resumes_with_the_saved_fee() {
+            let ctx = node_with_records();
+            let uuid = save_record_at_negotiated(&ctx);
+            script_fee_coin();
+
+            let (_, first) = run_fee_step_from_record(&ctx, &uuid);
+            let first = fee_sent(&first);
+
+            assert_eq!(
+                saved_fee_of(&ctx, uuid),
+                Some(first.tx_hex.0.clone()),
+                "the record holds the fee"
+            );
+            match block_on(SavedSwap::load_my_swap_from_db(&ctx, uuid)).unwrap() {
+                Some(SavedSwap::Taker(saved)) => {
+                    let last = saved.events.last().expect("the record has events");
+                    assert!(matches!(last.event, TakerSwapEvent::Negotiated(_)), "the run was cut");
+                },
+                _ => panic!("expected a taker record"),
+            }
+            assert_eq!(signed(), 1);
+
+            let (_, resumed) = run_fee_step_from_record(&ctx, &uuid);
+            let resumed = fee_sent(&resumed);
+
+            assert_eq!(signed(), 1, "the resumed step signed nothing");
+            assert_eq!(resumed, first, "the resumed step reports the same transaction");
+        }
+
         /// A saved fee that cannot be broadcast and that the chain does not show ends the step as a failed fee
         /// send; no replacement is signed, and the error text does not carry the signed transaction.
         #[test]

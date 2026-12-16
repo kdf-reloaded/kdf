@@ -442,6 +442,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   (ARRR); the other coin families send their fee as before. The swap's events and the RPC answers are unchanged,
   and the new field of the record is in no RPC answer. A saved fee that the network no longer takes ends the
   swap at the fee step. Detail: PR #622; CRD ch.51 R27a.
+- **The taker fee of more coins is saved before it is broadcast.** A taker swap that was cut off after its fee was
+  sent could sign and pay a second fee after a restart. For QRC20 tokens the fee is now saved in the swap's own
+  record before it is broadcast, and a fee step that runs again sends the saved transaction and signs nothing, as for
+  the coins of PR #622. Nothing needs to be done. Detail: PR #637; CRD ch.51 (status note of 2026-12-16 after R27a).
 - **A swap step that fails while the node is stopping no longer ends the swap.** A step that was running when
   the node was asked to stop could fail because of the stop, and the swap saved that failure as if it were real:
   a payment step ended the swap, a claim turned to the refund path, a refund was left for

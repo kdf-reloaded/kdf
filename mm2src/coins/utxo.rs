@@ -2522,6 +2522,7 @@ async fn generate_and_send_tx_from_sender_saving<T>(
 where
     T: UtxoCommonOps,
 {
+    let save_given = save.is_some();
     let (signed, spent_unspents) = send_with_min_fee_retry(
         coin.as_ref(),
         true,
@@ -2553,7 +2554,8 @@ where
             }
         },
     )
-    .await?;
+    .await
+    .map_err(|err| plain_if_not_saved(err, save_given))?;
 
     recently_spent.add_spent(spent_unspents, signed.hash(), signed.outputs.clone());
 
@@ -2563,8 +2565,21 @@ where
 /// The text of a signed taker fee that the swap could not save: nothing was broadcast (CRD ch.51 R27).
 pub(crate) const SIGNED_FEE_NOT_SAVED: &str = "the signed fee transaction was not saved, nothing was broadcast";
 
+/// The error of a send that was given a save (`save_given`), as the caller reports it (CRD ch.51 R27a). The retry
+/// module keeps the transaction of a failed broadcast in its error; a save that failed broadcast nothing, so an error
+/// whose text holds [`SIGNED_FEE_NOT_SAVED`] becomes a plain error with the same text and carries no transaction.
+/// Every other error, and every error of a send without a save, stays as it is.
+pub(crate) fn plain_if_not_saved(err: TransactionErr, save_given: bool) -> TransactionErr {
+    match err {
+        TransactionErr::TxRecoverable(_, text) if save_given && text.contains(SIGNED_FEE_NOT_SAVED) => {
+            TransactionErr::Plain(text)
+        },
+        other => other,
+    }
+}
+
 /// Hands `tx` to `save` and broadcasts it only once it is saved (CRD ch.51 R27), through [`broadcast_then_look`].
-async fn save_then_broadcast<T>(coin: &T, tx: &UtxoTx, save: SaveSignedFee) -> Result<(), String>
+pub(crate) async fn save_then_broadcast<T>(coin: &T, tx: &UtxoTx, save: SaveSignedFee) -> Result<(), String>
 where
     T: UtxoCommonOps,
 {

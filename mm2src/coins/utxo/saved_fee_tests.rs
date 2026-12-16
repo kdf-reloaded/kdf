@@ -136,10 +136,49 @@ fn a_fee_that_is_not_saved_is_not_broadcast() {
     ))
     .unwrap_err();
 
-    let text = err.get_plain_text_format();
+    let text = match err {
+        TransactionErr::Plain(text) => text,
+        _ => panic!("a fee that was not saved answers a plain error"),
+    };
     assert!(text.contains(SIGNED_FEE_NOT_SAVED), "{text}");
     assert_eq!(log.lock().unwrap().saved.len(), 1);
     assert_eq!(server.requests(BROADCAST), 0, "nothing was broadcast");
+    assert_eq!(listed_outpoints(&coin), vec![listed_outpoint()]);
+}
+
+/// The retry at a raised rate whose save fails: the first version was refused, the second is not broadcast, and the
+/// error is a plain one that carries no transaction.
+#[test]
+fn a_retry_that_is_not_saved_is_not_broadcast() {
+    let (coin, server) = coin_over_stub();
+    server.set_error_times(BROADCAST, DASH_REFUSAL, 1);
+    let calls = Arc::new(StdMutex::new(0usize));
+    let counted = calls.clone();
+    let save: SaveSignedFee = Arc::new(move |_bytes: Vec<u8>| {
+        let mut calls = counted.lock().unwrap();
+        *calls += 1;
+        let answer = if *calls == 1 {
+            Ok(())
+        } else {
+            Err("the record could not be written".to_owned())
+        };
+        Box::pin(futures::future::ready(answer))
+    });
+
+    let err = block_on(send_outputs_from_my_address_saving(
+        coin.clone(),
+        fee_outputs(),
+        Some(save),
+    ))
+    .unwrap_err();
+
+    let text = match err {
+        TransactionErr::Plain(text) => text,
+        _ => panic!("a retry that was not saved answers a plain error"),
+    };
+    assert!(text.contains(SIGNED_FEE_NOT_SAVED), "{text}");
+    assert_eq!(*calls.lock().unwrap(), 2);
+    assert_eq!(server.requests(BROADCAST), 1, "only the first version was broadcast");
     assert_eq!(listed_outpoints(&coin), vec![listed_outpoint()]);
 }
 

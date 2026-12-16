@@ -597,6 +597,18 @@ backend refused for its fee (item 4).
 > - *Imported records.* `import_swaps` takes a taker record as it is given,
 >   the field of item 2 included. Kept as built.
 
+> **Status note (2026-12-16, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-15).** *More families of R27a.* The rule holds for
+> the families below too, in addition to those of item 6. No existing
+> sentence is changed.
+>
+> 1. *A failed save.* In every family the error of a fee that could not be
+>    saved holds no transaction, because that transaction was not broadcast.
+> 2. *QRC20.* The fee is a transfer of the token in a QTUM transaction. It
+>    is saved and broadcast as the fee of a UTXO coin is, the repeat at a
+>    raised fee rate included (item 4), and its inputs are held by the
+>    guard that every QRC20 send of the coin takes (item 5).
+
 **R28.** *Await and validate maker payment.* `STAGE-AWAIT-MAKER-PAYMENT`
 MUST repeatedly broadcast the taker fee message (R45) and wait for the
 maker payment message within the maker-payment budget (R46). Failure to
@@ -6513,6 +6525,24 @@ for:
    bytes; the second save of one send replaces the first; a save of the
    same bytes succeeds.
 
+> **Status note (2026-12-16, Reloaded-original).** *T63 for the families of
+> the status note of 2026-12-16 after R27a.*
+>
+> - *Every family.* The save comes before any broadcast; a save that fails
+>   broadcasts nothing, leaves the inputs free and answers an error without
+>   a transaction; saved bytes that the backend shows are not broadcast;
+>   saved bytes that it does not show are broadcast once, as they are; bytes
+>   that are not a transaction are refused, and the error does not quote
+>   them; a failed broadcast whose transaction the backend then shows counts
+>   as sent.
+> - *A UTXO coin.* A repeat whose save fails is not broadcast, and the error
+>   holds no transaction.
+> - *QRC20.* The repeat at a raised fee rate is saved before its broadcast
+>   and spends the inputs of the refused transaction; saved bytes whose
+>   input is spent end the send with an error, and nothing is signed.
+> - *The swap.* A run that ended after the save and before `TakerFeeSent`
+>   resumes with the saved fee and signs nothing.
+
 **T64.** *The read of a kept transaction (R141).* With scripted EVM nodes
 and a kept claim transaction:
 
@@ -7577,3 +7607,8 @@ reference rows alike.
   Reloaded-original; it records the maintainer's decision of 2026-12-15 and
   rests on this repository's code. It takes no reference input and no
   forbidden-class input and changes no sentence of the chapter.
+- *Clean-side addition of 2026-12-16 (PR #637):* the status notes of that date
+  after R27a (more coin families save the taker fee before its broadcast)
+  and after T63. Reloaded-original; they record the maintainer's decisions of
+  2026-12-15 and rest on this repository's code. They take no reference input
+  and no forbidden-class input and change no sentence of the chapter.
