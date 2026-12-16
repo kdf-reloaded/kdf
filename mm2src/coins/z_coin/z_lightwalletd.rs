@@ -63,14 +63,15 @@ use std::error::Error as StdError;
 use std::fmt;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tonic::Code;
 use zcash_primitives::transaction::Transaction as ZTransaction;
 use zcash_protocol::consensus::{BlockHeight, BranchId, NetworkType, NetworkUpgrade, Parameters};
 
-/// How long an admission decision is trusted before the endpoints are probed again (R39.11.7a(g)).
+/// How long an admission decision is trusted at most before the endpoints are probed again (R39.11.7a(g)). It ends
+/// earlier when every admitted endpoint has failed ([`LightwalletdBackend::fresh_admission`]).
 ///
 /// An endpoint can be upgraded, and a previously admitted one can fork away, so admission is never
 /// cached for the coin's lifetime. Re-evaluation can only ever *narrow* a wallet's binding (see
@@ -1593,6 +1594,9 @@ pub(crate) struct LightwalletdBackend {
     /// admission leaves it out, and when it last gave a result. Held in memory for the life of this backend: a new
     /// activation starts with no endpoint suspended.
     health: Arc<NodeHealthBook>,
+    /// Per endpoint of [`Self::servers`], whether its latest exchange failed at transport level. This is not its
+    /// suspension: an endpoint can answer while a `slow_down` suspension runs, and then it has not failed.
+    latest_failed: Arc<[AtomicBool]>,
     clock: Clock,
     /// [`ACTIVATION_EVALUATION_GAP`], which a test shortens.
     activation_gap: Duration,
@@ -1611,6 +1615,8 @@ pub(crate) struct LightwalletdBackend {
 #[derive(Clone)]
 struct EndpointRecord {
     health: Arc<NodeHealthBook>,
+    /// [`LightwalletdBackend::latest_failed`].
+    latest_failed: Arc<[AtomicBool]>,
     clock: Clock,
     node: usize,
     server: String,
@@ -1621,8 +1627,11 @@ struct EndpointRecord {
 impl EndpointRecord {
     /// An exchange with the endpoint that began at `began` has ended. A transport-level failure suspends the endpoint
     /// (R39.11.31(a), (b)), any answer ends a suspension that is not `slow_down` (CRD ch.64 R64.6 item 1), and a result
-    /// counts as heard from for the readiness check before a swap.
+    /// counts as heard from for the readiness check before a swap. Whether the latest exchange failed is kept for the
+    /// admission ([`LightwalletdBackend::fresh_admission`]).
     fn exchange_ended(&self, began: f64, result: Result<(), &EndpointError>) {
+        let failed = result.err().and_then(EndpointError::transport_reason).is_some();
+        self.latest_failed[self.node].store(failed, AtomicOrdering::SeqCst);
         let now = (self.clock)();
         let error = match result {
             Ok(()) => return self.health.served(self.node, now),
@@ -1721,6 +1730,7 @@ impl LightwalletdBackend {
         }
         LightwalletdBackend {
             health: Arc::new(NodeHealthBook::new(servers.len(), NodeHoldSettings::default())),
+            latest_failed: servers.iter().map(|_| AtomicBool::new(false)).collect(),
             transport,
             servers,
             labels,
@@ -2140,6 +2150,7 @@ impl LightwalletdBackend {
         let node = self.node(server)?;
         Some(EndpointRecord {
             health: self.health.clone(),
+            latest_failed: self.latest_failed.clone(),
             clock: self.clock.clone(),
             node,
             server: server.to_owned(),
@@ -2270,17 +2281,32 @@ impl LightwalletdBackend {
         *self.cached.lock() = None;
     }
 
-    /// The cached admitted endpoints (configured spelling), in configured order.
+    /// The cached admitted endpoints (configured spelling), in configured order. `None` when the admission is due: none is
+    /// cached, the cached one is [`ADMISSION_REEVALUATION_INTERVAL`] old, or it is due early (status note of 2026-12-15
+    /// after R39.11.31, item (g)).
     fn fresh_admission(&self) -> Option<Vec<String>> {
         self.cached
             .lock()
             .as_ref()
-            .filter(|cached| cached.at.elapsed() < ADMISSION_REEVALUATION_INTERVAL)
+            .filter(|cached| cached.at.elapsed() < ADMISSION_REEVALUATION_INTERVAL && !self.due_early(&cached.outcome))
             .map(|cached| self.to_servers(&cached.outcome.admitted))
     }
 
-    /// The endpoints of the last admission (configured spelling, configured order), also when it is older than
-    /// [`ADMISSION_REEVALUATION_INTERVAL`]; empty when none has run yet. Never starts an admission round.
+    /// Whether the admission is evaluated again before its time: the latest exchange with every admitted endpoint failed
+    /// at transport level, and an endpoint that was unreachable during the admission may be back.
+    fn due_early(&self, outcome: &AdmissionOutcome) -> bool {
+        !outcome.admitted.is_empty()
+            && !outcome.unreachable.is_empty()
+            && self
+                .labels
+                .iter()
+                .zip(self.latest_failed.iter())
+                .filter(|(label, _)| outcome.admitted.contains(label))
+                .all(|(_, failed)| failed.load(AtomicOrdering::SeqCst))
+    }
+
+    /// The endpoints of the last admission (configured spelling, configured order), also when a new one is due; empty when
+    /// none has run yet. Never starts an admission round.
     fn last_admitted(&self) -> Vec<String> {
         self.cached
             .lock()
@@ -2298,8 +2324,9 @@ impl LightwalletdBackend {
             .collect()
     }
 
-    /// The endpoints that may be used, in configured order. Re-evaluated every
-    /// [`ADMISSION_REEVALUATION_INTERVAL`], never cached for the coin's lifetime.
+    /// The endpoints that may be used, in configured order. Re-evaluated every [`ADMISSION_REEVALUATION_INTERVAL`], and
+    /// earlier when every one of them has failed and another one was unreachable ([`Self::fresh_admission`]); never cached
+    /// for the coin's lifetime.
     ///
     /// The probe asks every configured endpoint, suspended or not (R39.11.31(e)), so that a suspension never
     /// changes the branch vote, the consensus height or the failure reported.
@@ -2380,6 +2407,13 @@ impl LightwalletdBackend {
         let _evaluating = self.evaluating.lock().await;
         if let Some(admitted) = self.fresh_admission() {
             return Ok(admitted);
+        }
+        let early =
+            matches!(&*self.cached.lock(), Some(cached) if cached.at.elapsed() < ADMISSION_REEVALUATION_INTERVAL);
+        if early {
+            common::log::info!(
+                "lightwalletd admission: every admitted endpoint failed, the endpoints are checked again early"
+            );
         }
 
         // Admission works on the endpoints' names, which are unique within the list (R39.11.29).
