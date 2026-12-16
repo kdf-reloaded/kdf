@@ -259,6 +259,39 @@ changes no sentence above.
    missing: the reconciliation neither announces it again nor cancels it, and the
    balance checks of the announced orders stay responsible for it.
 
+*Second status note (2026-12-16, clean side; Reloaded-original; maintainer
+decision of 2026-12-16). Nothing acts on an own order that has been removed, and
+a cancellation finds an order that is being converted.* It changes no sentence
+above. A path that found an order in the container and then waited for its lock
+can get the lock of an order that is gone.
+
+1. *A cancellation during a conversion.* `cancel_all_orders` in its three forms
+   (the form by coin also serves `disable_coin`) locks the taker orders before it
+   copies the maker orders. `cancel_order` looks among the maker orders, then
+   among the taker orders, and after two misses releases the taker orders and
+   looks among the maker orders once more. The conversion holds the taker orders
+   until the order is among the maker orders, so no order escapes both looks. The
+   lock order stays: the taker orders first, then the lock of a maker order.
+2. *The negotiation paths.* A taker's request and a taker's connect message check
+   right after taking the order's lock that the order is still in the container.
+   A request goes on with the next own order that can match; nothing is reserved
+   and nothing is sent for the removed one. A connect ends there and starts no
+   swap. This matters for an order that `setprice` replaces (`cancel_previous`)
+   or the balance handler removes, since neither of them refuses an order with an
+   open match.
+3. *The balance handler* makes the same check before it resizes or cancels, so it
+   announces no volume for a removed order.
+4. *A pause during the reconciliation.* The reconciliation of chapter 60 R60.4.6
+   item 5 looks at the pauses of the pair and of its two coins again under the
+   order's lock, both before it applies its balance read and before it cancels. A
+   paused order is neither announced, resized nor cancelled.
+5. *An order that expires while it is being removed.* A removal takes out an
+   order that is still stored in the container also when its own timeout has
+   ended meanwhile. It then treats the order like any other it removes: the same
+   announcement, the deletion of the record, and its own reason in the history
+   instead of the expiry's. The expiry step does not see the order again. An order
+   that the expiry step has taken out first is left to that step.
+
 **R7c.** *Restore guard (Reloaded; clean-room original; Decision BK item 2,
 bound 2026-11-03 as Decision 29).* A stored active record that outlives its
 order's removal MUST NOT bring the order back at the next start
@@ -596,3 +629,5 @@ auto-expiry reason (R13) is purely additive.
   of R7b:* written by a context that never read the forbidden corpus, from the
   maintainer's decision of 2026-12-16 and from this repository's own code. It is
   Reloaded-original and states no reference behavior.
+- *Clean-side addition (2026-12-16), the second status note of that date after
+  the as-built note of R7b:* on the same terms as the entry above.
