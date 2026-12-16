@@ -301,14 +301,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **An Electrum server that rejects the protocol version is tried again.** Such a server used to be dropped until
   the coin was enabled again, also when it was only being restarted or updated. It is now set aside like any other
   failing server and asked again after its hold. Until it accepts the version, no request uses it, and
-  `electrum_servers` no longer shows it as `removed`. Detail: PR #NNN; CRD ch.38, status note of 2026-12-15 before
+  `electrum_servers` no longer shows it as `removed`. Detail: PR #643; CRD ch.38, status note of 2026-12-15 before
   R38.6.4g, item (d).
 - **Enabling a UTXO coin gives its Electrum servers up to three tries.** When no server of the list can be
   connected, the node asks them again after 2 seconds, and once more after that, before the activation fails. The
   error still names every server with its last failure. With no server reachable the failure can take up to about
-  34 seconds. Detail: PR #NNN; CRD ch.38, the same note, item (f).
+  34 seconds. Detail: PR #643; CRD ch.38, the same note, item (f).
 - **`electrum_servers` says why a server is set aside.** Each server has the new field `hold_reason`, for example
-  `timeout`, `slow_down` or `wrong_kind`, and `null` for a server that is not set aside. Detail: PR #NNN; CRD ch.38,
+  `timeout`, `slow_down` or `wrong_kind`, and `null` for a server that is not set aside. Detail: PR #643; CRD ch.38,
   the same note, item (g).
 
 #### Electrum and lightwalletd servers
@@ -318,17 +318,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   doubles up to one hour, so a server is used again sooner after a long outage, and only while at least three servers
   of the coin are free; with one or two servers it is always 20 seconds. Failures at the same moment count once. A
   server that asks the node to slow down is left alone for at least 5 minutes. A setting can change both lengths, see
-  the next entry. Detail: PR #NNN; CRD ch.64; ch.38 and ch.39, status notes of 2026-12-15.
+  the next entry. Detail: PR #643; CRD ch.64; ch.38 and ch.39, status notes of 2026-12-15.
 - **Two new settings for these times, checked at start-up.** The optional `MM2.json` keys `node_hold_start_s` (the
   first time, default 20) and `node_hold_cap_s` (the longest time, default 3600) are whole numbers of seconds above
   0, the first not above the second. Any other value stops the node at start with an error that names the key.
-  Detail: PR #NNN; CRD ch.64 R64.5; [Network Configuration](docs/NETWORK_CONFIG.md#when-a-coins-server-fails).
+  Detail: PR #643; CRD ch.64 R64.5; [Network Configuration](docs/NETWORK_CONFIG.md#when-a-coins-server-fails).
 - **A `lightwalletd` connection that breaks during a call counts as a failure of the endpoint.** Most such breaks
   were taken for an answer, so the endpoint stayed first in the order. Any answer of an endpoint now ends its time
   aside, also one that reports an error about the request; a request to slow down is the exception. Detail:
-  PR #NNN; CRD ch.39, status note of 2026-12-15 after R39.11.31, items (b) and (c).
+  PR #643; CRD ch.39, status note of 2026-12-15 after R39.11.31, items (b) and (c).
 - **Enabling a shielded coin asks its `lightwalletd` endpoints again when none answers.** The node tries up to three
-  times, 2 seconds apart, before the activation fails with the same error as before. Detail: PR #NNN; CRD ch.39,
+  times, 2 seconds apart, before the activation fails with the same error as before. Detail: PR #643; CRD ch.39,
   the same note, item (e).
 
 #### Code scanning
