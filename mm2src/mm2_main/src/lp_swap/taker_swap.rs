@@ -11294,7 +11294,7 @@ mod taker_swap_tests {
     mod await_spend_beside_the_confirmation_wait {
         use super::*;
         use futures::TryFutureExt;
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
         type ConfirmFut = Box<dyn futures01::Future<Item = (), Error = String> + Send>;
 
@@ -11530,20 +11530,41 @@ mod taker_swap_tests {
 
         /// Once the confirmation wait has ended, a search that keeps ending with an error is started again until
         /// the lock time, and then R30's exit leads into the refund chain.
+        ///
+        /// The stage reads the lock time once, when it starts, and compares it with the system clock, so the test
+        /// cannot let the lock time come after a given number of searches. A run says something only when its first
+        /// search failed before the lock time. That search fails at once, and the test notes when: on a host so slow
+        /// that less than a second was left then, the run is repeated with a lock time twice as far away.
         #[test]
         fn after_the_wait_ends_a_search_that_keeps_failing_takes_r30s_exit_at_the_lock_time() {
             static SEARCHES: AtomicUsize = AtomicUsize::new(0);
+            static FIRST_FAILED_AT_MS: AtomicU64 = AtomicU64::new(0);
             for confirmed in [true, false] {
-                SEARCHES.store(0, Ordering::SeqCst);
-                let (taker_swap, _published) = taker_swap_awaiting_the_spend(1);
-                TestCoin::wait_for_confirmations
-                    .mock_safe(move |_, _, _, _, _, _| MockResult::Return(ended_confirmation_wait(confirmed)));
-                TestCoin::wait_for_tx_spend.mock_safe(|_, _, _, _, _| {
-                    SEARCHES.fetch_add(1, Ordering::SeqCst);
-                    MockResult::Return(search_failed_after(0.05))
-                });
+                let mut lock_in_secs = 2;
+                let (taker_swap, next, events) = loop {
+                    SEARCHES.store(0, Ordering::SeqCst);
+                    let (taker_swap, _published) = taker_swap_awaiting_the_spend(lock_in_secs);
+                    TestCoin::wait_for_confirmations
+                        .mock_safe(move |_, _, _, _, _, _| MockResult::Return(ended_confirmation_wait(confirmed)));
+                    TestCoin::wait_for_tx_spend.mock_safe(|_, _, _, _, _| {
+                        let answer = if SEARCHES.fetch_add(1, Ordering::SeqCst) == 0 {
+                            FIRST_FAILED_AT_MS.store(now_ms(), Ordering::SeqCst);
+                            search_timed_out()
+                        } else {
+                            search_failed_after(0.05)
+                        };
+                        MockResult::Return(answer)
+                    });
 
-                let (next, events) = block_on(taker_swap.wait_for_taker_payment_spend_paced(0.01)).unwrap();
+                    let (next, events) = block_on(taker_swap.wait_for_taker_payment_spend_paced(0.01)).unwrap();
+
+                    let lock_ms = taker_swap.r().data.taker_payment_lock * 1000;
+                    if FIRST_FAILED_AT_MS.load(Ordering::SeqCst) + 1000 <= lock_ms {
+                        break (taker_swap, next, events);
+                    }
+                    lock_in_secs *= 2;
+                    assert!(lock_in_secs <= 64, "{confirmed}: the host is too slow for this test");
+                };
 
                 assert!(
                     matches!(next, Some(TakerSwapCommand::RefundTakerPayment)),
