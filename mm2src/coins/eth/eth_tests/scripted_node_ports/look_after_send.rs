@@ -104,15 +104,11 @@ impl Nodes {
             let (transport, sender) = stub_transport_of_nodes(vec![node], NODE_BOUND_S, vec![], move |call| {
                 answer(call, &shows, takes, &asks, &known)
             });
-            instances.push(Web3Instance {
-                url: url.to_owned(),
-                web3: provider_from_transport(transport),
-                is_parity: false,
-            });
+            instances.push((url.to_owned(), provider_from_transport(transport)));
             senders.push(sender);
         }
         Nodes {
-            instances,
+            instances: Web3Instance::list_for_test(instances),
             senders,
             known,
         }
@@ -321,12 +317,13 @@ fn comes(met: impl Fn() -> bool) -> bool {
     met()
 }
 
-/// The lines captured so far at `level` that name the coin `ticker`.
+/// The lines captured so far at `level` that name the coin `ticker`, without those of the holds of its
+/// nodes.
 fn lines_at(level: &str, ticker: &str) -> Vec<String> {
     let mark = format!("{level} [{ticker}] ");
     captured_log_lines()
         .into_iter()
-        .filter(|line| line.starts_with(&mark))
+        .filter(|line| line.starts_with(&mark) && !is_hold_line(line))
         .collect()
 }
 

@@ -334,11 +334,7 @@ impl Fixture {
             let (transport, sender) = stub_transport_of_nodes(vec![node], NODE_BOUND_S, vec![], move |call| {
                 node_answer(call, takes, returns, &asks, &node_world)
             });
-            instances.push(Web3Instance {
-                url: url.to_owned(),
-                web3: provider_from_transport(transport),
-                is_parity: false,
-            });
+            instances.push((url.to_owned(), provider_from_transport(transport)));
             nodes.push(sender);
         }
         let main_world = world.clone();
@@ -346,7 +342,7 @@ impl Fixture {
         let (ctx, mut coin) = eth_coin_for_test_with_providers(
             coin_type,
             main_provider,
-            instances,
+            Web3Instance::list_for_test(instances),
             None,
             mm2_net_config::SUPPORTED_NETIDS[0],
             18,

@@ -128,6 +128,26 @@ fn every_node_answering_502_or_refusing_connections_is_transport_string_502() {
     assert!(block_on(lp_coinfind(&ctx, PLATFORM)).unwrap().is_none());
 }
 
+/// T35.53: the error of an enable that no node answered names every node by host and port with its reason, and nothing
+/// else of its URL.
+#[test]
+fn t35_53_a_failed_enable_names_every_node_and_its_reason() {
+    let ctx = iguana_ctx();
+    let gateway = bad_gateway_node();
+    let gateway_name = gateway.url.trim_start_matches("http://").to_owned();
+    let node_urls = [
+        format!("{}/v3/KEY?token=X", gateway.url),
+        format!("{}/v3/KEY", refusing_url()),
+    ];
+    let wire = failure(&ctx, request(&node_urls, json!({})));
+    assert_eq!(wire.0["error_type"], "Transport");
+    assert_eq!(wire.1, StatusCode::BAD_GATEWAY);
+    // The nodes are in the order of the request, whatever order was drawn.
+    let text =
+        format!("Failed to get client version for all nodes: {gateway_name} (server_error), 127.0.0.1:1 (unreachable)");
+    assert!(wire.0["error_data"] == text.as_str(), "another text");
+}
+
 #[test]
 fn the_decimals_read_failing_after_a_successful_probe_is_transport_string_502() {
     let ctx = iguana_ctx();

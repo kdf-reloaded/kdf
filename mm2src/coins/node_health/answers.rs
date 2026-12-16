@@ -54,30 +54,56 @@ pub fn classify_http(
             retry_after.and_then(|value| named_secs(value, now)),
         ));
     }
+    if let Some(errors) = deciding_errors(status, retry_after, body) {
+        return failure_of_errors(&errors, to);
+    }
     match status {
-        500 => match json_rpc_errors(body) {
-            Some(errors) if !errors.is_empty() => failure_of_errors(&errors, to),
-            _ => Some(NodeFailure::new(FailureReason::ServerError)),
-        },
-        408 | 501.. => Some(NodeFailure::new(FailureReason::ServerError)),
+        408 | 500.. => Some(NodeFailure::new(FailureReason::ServerError)),
         401 | 403 => Some(NodeFailure::new(FailureReason::Refused)),
         404 => Some(NodeFailure::new(FailureReason::NotFound)),
-        400..=499 => match json_rpc_errors(body) {
-            Some(errors) => failure_of_errors(&errors, to),
-            None if to == AnswerTo::Check => Some(NodeFailure::new(FailureReason::WrongKind)),
-            None => None,
-        },
+        400..=499 if to == AnswerTo::Check => Some(NodeFailure::new(FailureReason::WrongKind)),
+        400..=499 => None,
         // A redirect or an informational status is no answer the client can read.
         _ => Some(undecodable_answer(to)),
     }
 }
 
-/// The failure that the errors (code and message) of one JSON-RPC answer stand for together, or `None`: `slow_down` when
-/// one of them does.
-fn failure_of_errors(errors: &[(i64, String)], to: AnswerTo) -> Option<NodeFailure> {
+/// The JSON-RPC errors by which an HTTP answer with a failure status is judged in place of its status (R64.3 item 2):
+/// those in the body of a 4xx that R64.3 does not name, none when every answer in it is a result, and those in the body
+/// of a 500, at least one. `None` when the status decides, as it does whenever there is a `Retry-After`.
+fn deciding_errors(status: u16, retry_after: Option<&str>, body: &[u8]) -> Option<Vec<JsonRpcError>> {
+    let reads_body = match status {
+        401 | 403 | 404 | 408 | 429 => false,
+        400..=500 => retry_after.is_none(),
+        _ => false,
+    };
+    if !reads_body {
+        return None;
+    }
+    json_rpc_errors(body).filter(|errors| status != 500 || !errors.is_empty())
+}
+
+/// The JSON-RPC error that is the answer of a node which sent it with a failure status, or `None` when the status is
+/// the answer. The conditions are those of [`classify_http`], so a caller that hands the error on and the record
+/// never judge one answer in two ways. The first error of a batch.
+pub fn json_rpc_error_of_http(status: u16, retry_after: Option<&str>, body: &[u8]) -> Option<JsonRpcError> {
+    deciding_errors(status, retry_after, body)?.into_iter().next()
+}
+
+/// An error object of a JSON-RPC answer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JsonRpcError {
+    pub code: i64,
+    /// The message of the node; empty when the object has none.
+    pub message: String,
+    pub data: Option<Json>,
+}
+
+/// The failure that the errors of one JSON-RPC answer stand for together, or `None`: `slow_down` when one of them does.
+fn failure_of_errors(errors: &[JsonRpcError], to: AnswerTo) -> Option<NodeFailure> {
     let mut failures: Vec<NodeFailure> = errors
         .iter()
-        .filter_map(|(code, message)| classify_json_rpc(*code, message, to))
+        .filter_map(|error| classify_json_rpc(error.code, &error.message, to))
         .collect();
     let slow_down = failures.iter().position(|f| f.reason == FailureReason::SlowDown);
     (!failures.is_empty()).then(|| failures.swap_remove(slow_down.unwrap_or(0)))
@@ -116,9 +142,9 @@ fn named_secs(value: &str, now: f64) -> Option<f64> {
     Some((date.as_secs_f64() - now).max(0.))
 }
 
-/// The errors (code and message) in `body` when it is a JSON-RPC answer, single or batch; empty when every answer in it
+/// The errors in `body` when it is a JSON-RPC answer, single or batch; empty when every answer in it
 /// is a result. `None` when it is none.
-fn json_rpc_errors(body: &[u8]) -> Option<Vec<(i64, String)>> {
+fn json_rpc_errors(body: &[u8]) -> Option<Vec<JsonRpcError>> {
     let body: Json = serde_json::from_slice(&body[..body.len().min(FAILURE_BODY_BOUND)]).ok()?;
     let answers = match &body {
         Json::Array(answers) if !answers.is_empty() => answers.as_slice(),
@@ -128,7 +154,11 @@ fn json_rpc_errors(body: &[u8]) -> Option<Vec<(i64, String)>> {
     for answer in answers {
         let error = &answer["error"];
         if let Some(code) = error["code"].as_i64() {
-            errors.push((code, error["message"].as_str().unwrap_or("").to_owned()));
+            errors.push(JsonRpcError {
+                code,
+                message: error["message"].as_str().unwrap_or("").to_owned(),
+                data: error.get("data").filter(|data| !data.is_null()).cloned(),
+            });
         } else if answer.get("result").is_none() {
             return None;
         }
