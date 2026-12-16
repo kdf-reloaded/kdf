@@ -490,10 +490,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   it can be cancelled, but it cannot be matched. The node tries again every 60 seconds, with one warning per attempt,
   until the order has become a maker order. Until now such an order was announced, and lost at the next start. A saved
   order that cannot be deleted is remembered and deleted later, so that it does not bring a finished order back.
-  Detail: CRD ch.12, status note of 2026-12-16 after R7c.
+  Detail: PR #646; CRD ch.12, status note of 2026-12-16 after R7c.
 - **`my_orders` and `order_status` no longer miss an order that is just becoming a maker order.** Called at that moment,
-  `my_orders` left the order out and `order_status` answered that it does not exist. Detail: CRD ch.12, status note of
-  2026-12-16 after R7c.
+  `my_orders` left the order out and `order_status` answered that it does not exist. Detail: PR #646; CRD ch.12,
+  status note of 2026-12-16 after R7c.
 
 #### Swaps
 
