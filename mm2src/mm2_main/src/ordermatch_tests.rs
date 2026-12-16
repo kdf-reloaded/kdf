@@ -8001,10 +8001,13 @@ mod tendermint_saved_orders {
     }
 
     impl Restart {
-        fn new(coins_conf: Json) -> Restart {
+        fn new(coins_conf: Json) -> Restart { Restart::with_conf(json::json!({ "coins": coins_conf })) }
+
+        fn with_conf(mut conf: Json) -> Restart {
             let dbdir = std::env::temp_dir().join(format!("kdf-untradable-saved-orders-{}", Uuid::new_v4()));
+            conf["dbdir"] = json::json!(dbdir.to_str().unwrap());
             let ctx = MmCtxBuilder::new()
-                .with_conf(json::json!({ "coins": coins_conf, "dbdir": dbdir.to_str().unwrap() }))
+                .with_conf(conf)
                 .with_secp256k1_key_pair(key_pair_from_seed("untradable saved orders").unwrap())
                 .into_mm_arc();
             std::fs::create_dir_all(my_maker_orders_dir(&ctx)).unwrap();
@@ -8857,6 +8860,607 @@ mod tendermint_saved_orders {
                  answer"
             );
         }
+
+        /// The pause of a pair none of whose orders has room in the wallet's chain of unconfirmed transactions
+        /// (maintainer decisions of 2026-12-14 and 2026-12-15).
+        mod chain_room_pause {
+            use super::*;
+            use coins::{ChainRoomAsk, ChainRoomJudgement, ChainRoomRefusal, ChainRoomState};
+
+            const PAUSED_BASE_REL: &str = "BASE/REL: no order has room (BASE: too many of this wallet's transactions \
+                                           are waiting for a block (24 of 23); wait for the next block and try again); \
+                                           its orders are paused";
+            const RESUMED_BASE_REL: &str = "BASE/REL: an order has room again; its orders are resumed";
+
+            /// What the mocked chains answer, and what they were asked.
+            #[derive(Default)]
+            struct Chains {
+                /// The coins without room: the largest amount that still has some, and the count of the refusal.
+                full: HashMap<String, (BigDecimal, u64)>,
+                /// The coins whose outputs cannot be listed.
+                failing: HashSet<String>,
+                /// The coins whose servers do not answer the judgement.
+                silent: HashSet<String>,
+                block: u64,
+                /// The judgements of several amounts, each with its amounts: one listing and one measurement.
+                judged: Vec<(String, Vec<BigDecimal>)>,
+                /// The checks of one swap.
+                single: Vec<String>,
+            }
+
+            impl Chains {
+                fn refusal(&self, ticker: &str, amount: &BigDecimal) -> Result<(), ChainRoomRefusal> {
+                    match self.full.get(ticker) {
+                        Some((room, count)) if amount > room => Err(ChainRoomRefusal {
+                            ticker: ticker.to_owned(),
+                            count: *count,
+                            limit: 23,
+                        }),
+                        _ => Ok(()),
+                    }
+                }
+            }
+
+            type SharedChains = Arc<Mutex<Chains>>;
+
+            fn mock_chains() -> SharedChains {
+                let chains: SharedChains = Default::default();
+                let shared = chains.clone();
+                TestCoin::unconfirmed_chain_rooms.mock_safe(move |coin, asks: Vec<ChainRoomAsk>, _| {
+                    let ticker = coins::MarketCoinOps::ticker(coin).to_owned();
+                    let mut chains = shared.lock().unwrap();
+                    let amounts = asks.iter().map(|ask| ask.amount.clone()).collect();
+                    chains.judged.push((ticker.clone(), amounts));
+                    if chains.silent.contains(&ticker) {
+                        return MockResult::Return(Box::pin(futures::future::pending()));
+                    }
+                    let failing = chains.failing.contains(&ticker);
+                    let judgement = ChainRoomJudgement {
+                        answers: asks
+                            .iter()
+                            .map(|ask| match failing {
+                                true => Ok(()),
+                                false => chains.refusal(&ticker, &ask.amount),
+                            })
+                            .collect(),
+                        state: (!failing).then(|| ChainRoomState {
+                            height: Some(chains.block),
+                            ..Default::default()
+                        }),
+                    };
+                    MockResult::Return(Box::pin(async move { judgement }))
+                });
+                let shared = chains.clone();
+                TestCoin::unconfirmed_chain_changed.mock_safe(move |_, last| {
+                    let changed = last.height != Some(shared.lock().unwrap().block);
+                    MockResult::Return(Box::pin(async move { changed }))
+                });
+                let shared = chains.clone();
+                TestCoin::unconfirmed_chain_room.mock_safe(move |coin, request| {
+                    let ticker = coins::MarketCoinOps::ticker(coin).to_owned();
+                    let mut chains = shared.lock().unwrap();
+                    let answer = chains.refusal(&ticker, &request.amount);
+                    chains.single.push(ticker);
+                    MockResult::Return(Box::pin(async move { answer }))
+                });
+                chains
+            }
+
+            /// From the next block on the coin has room for swaps of up to `room`.
+            fn fill(chains: &SharedChains, ticker: &str, room: i32, count: u64) {
+                let mut chains = chains.lock().unwrap();
+                chains.full.insert(ticker.to_owned(), (room.into(), count));
+                chains.block += 1;
+            }
+
+            /// The next block empties every chain.
+            fn empty_all(chains: &SharedChains) {
+                let mut chains = chains.lock().unwrap();
+                chains.full.clear();
+                chains.block += 1;
+            }
+
+            fn refusal_text(ticker: &str, count: u64) -> String {
+                ChainRoomRefusal {
+                    ticker: ticker.to_owned(),
+                    count,
+                    limit: 23,
+                }
+                .to_string()
+            }
+
+            fn own(node: &mut Restart, orders: &[&MakerOrder]) {
+                for order in orders {
+                    add_maker(node, order);
+                    maker_order_created_p2p_notify(node.ctx.clone(), order, vec![], vec![]);
+                }
+                node.octx().wait_trie_ops_flushed();
+                node.published();
+            }
+
+            /// One pass of the keep-alive loop: the pairs with a keep-alive and the orders announced.
+            fn pass(node: &mut Restart) -> (Vec<String>, HashSet<Uuid>) {
+                let octx = node.octx();
+                let pubkey = pubkey(node);
+                block_on(broadcast_keep_alives_for_own_pubkeys(&node.ctx, &octx, &pubkey));
+                octx.wait_trie_ops_flushed();
+                let published = node.published();
+                let uuids = announced(&published);
+                let distinct: HashSet<Uuid> = uuids.iter().copied().collect();
+                assert_eq!(uuids.len(), distinct.len(), "each order is announced once");
+                (keep_alive_pairs(&published), distinct)
+            }
+
+            fn chain_lines(node: &Restart) -> Vec<String> { node.octx().chain_pause.lock().lines() }
+
+            fn with_min(order: MakerOrder, min: i32) -> MakerOrder {
+                MakerOrder {
+                    min_base_vol: min.into(),
+                    ..order
+                }
+            }
+
+            /// The order in the answer of `my_orders`, which is the same in `order_status`.
+            fn shown(node: &Restart, uuid: &Uuid) -> Json {
+                let listed = block_on(my_orders_core(node.ctx.clone(), MyOrdersRequest {})).unwrap();
+                let listed = json::to_value(&listed).unwrap()["maker_orders"][uuid.to_string()].clone();
+                let status = block_on(order_status_core(
+                    node.ctx.clone(),
+                    json::from_value(json::json!({ "uuid": uuid })).unwrap(),
+                ))
+                .unwrap();
+                let status = json::to_value(&status).unwrap()["order"].clone();
+                assert!(listed.is_object());
+                for member in ["paused", "paused_reason"] {
+                    assert_eq!(listed.get(member), status.get(member), "{member}");
+                }
+                listed
+            }
+
+            fn assert_paused(answer: &Json, reason: &str) {
+                assert_eq!(answer["paused"], json::json!(true));
+                assert_eq!(answer["paused_reason"], json::json!(reason));
+            }
+
+            fn assert_not_paused(answer: &Json) {
+                assert!(answer.get("paused").is_none() && answer.get("paused_reason").is_none());
+            }
+
+            /// Orders of both directions and of an alias ticker are one pair: it stays announced while one of them has
+            /// room and is paused when none has, with one INFO line; a pair of other coins is untouched and nothing is
+            /// cancelled. After a block its orders are announced again in full, once.
+            #[test]
+            fn a_pair_without_room_for_any_order_is_paused_until_one_has_room() {
+                let mut node = Restart::new(json::json!([
+                    { "coin": "BASE" }, { "coin": "REL" }, { "coin": "OTHER" },
+                    { "coin": "BASE-segwit", "orderbook_ticker": "BASE" }
+                ]));
+                node.activate(&["BASE", "REL", "OTHER", "BASE-segwit"]);
+                let _ready = mock_readiness(&[]);
+                let chains = mock_chains();
+                let plain = announceable("BASE", "REL");
+                let reverse = announceable("REL", "BASE");
+                let alias = MakerOrder {
+                    base_orderbook_ticker: Some("BASE".to_owned()),
+                    ..announceable("BASE-segwit", "REL")
+                };
+                let other = announceable("OTHER", "REL");
+                own(&mut node, &[&plain, &reverse, &alias, &other]);
+                let both = vec!["BASE:REL".to_owned(), "OTHER:REL".to_owned()];
+
+                assert_eq!(pass(&mut node), (both.clone(), HashSet::new()));
+                fill(&chains, "BASE", 0, 24);
+                assert_eq!(pass(&mut node).0, both, "the reverse and the alias order have room");
+                fill(&chains, "BASE-segwit", 0, 26);
+                assert_eq!(pass(&mut node).0, both, "the reverse order has room");
+                // The order OTHER/REL pays with OTHER, so REL's full chain does not concern it.
+                fill(&chains, "REL", 0, 25);
+                for _ in 0..2 {
+                    assert_eq!(pass(&mut node), (vec!["OTHER:REL".to_owned()], HashSet::new()));
+                }
+                assert_eq!(chain_lines(&node), vec![PAUSED_BASE_REL.to_owned()]);
+
+                // Another count of the same state is no change.
+                fill(&chains, "BASE", 0, 25);
+                assert_eq!(pass(&mut node).0, vec!["OTHER:REL".to_owned()]);
+                assert_eq!(chain_lines(&node).len(), 1);
+                assert_paused(&shown(&node, &plain.uuid), &refusal_text("BASE", 25));
+                assert_paused(&shown(&node, &alias.uuid), &refusal_text("BASE-segwit", 26));
+                assert_not_paused(&shown(&node, &other.uuid));
+                assert_eq!(node.maker_uuids().len(), 4, "no order is cancelled");
+
+                empty_all(&chains);
+                let resumed = HashSet::from([plain.uuid, reverse.uuid, alias.uuid]);
+                assert_eq!(pass(&mut node).1, resumed);
+                assert_eq!(pass(&mut node), (both, HashSet::new()));
+                assert_eq!(chain_lines(&node), vec![
+                    PAUSED_BASE_REL.to_owned(),
+                    RESUMED_BASE_REL.to_owned()
+                ]);
+                assert_not_paused(&shown(&node, &plain.uuid));
+                assert!(pause_lines(&node).is_empty(), "the evidence pause has no part in it");
+            }
+
+            /// A large order without room does not hide a small one that has room; only the large one is shown as
+            /// paused. The minimum volume counts, not the maximum.
+            #[test]
+            fn a_large_order_without_room_does_not_hide_a_small_one() {
+                let mut node = Restart::new(conf_with_a_wallet_only_test_coin());
+                node.activate(&TEST_COINS);
+                let _ready = mock_readiness(&[]);
+                let chains = mock_chains();
+                let large = with_min(announceable("BASE", "REL"), 5);
+                let small = with_min(announceable("BASE", "REL"), 1);
+                own(&mut node, &[&large, &small]);
+                fill(&chains, "BASE", 1, 24);
+
+                assert_eq!(pass(&mut node), (vec!["BASE:REL".to_owned()], HashSet::new()));
+                assert!(chain_lines(&node).is_empty());
+                assert_paused(&shown(&node, &large.uuid), &refusal_text("BASE", 24));
+                assert_not_paused(&shown(&node, &small.uuid));
+
+                // The small one goes: the pair has no order with room any more.
+                node.octx().maker_orders_ctx.lock().remove_order(&small.uuid);
+                assert!(pass(&mut node).0.is_empty());
+                assert_eq!(chain_lines(&node), vec![PAUSED_BASE_REL.to_owned()]);
+            }
+
+            /// Both pauses of one pair: it stays paused until both end, whichever ends first, and the reasons are
+            /// joined, the evidence first.
+            #[test]
+            fn a_pair_paused_for_both_causes_waits_for_both() {
+                let mut node = Restart::new(conf_with_a_wallet_only_test_coin());
+                node.activate(&TEST_COINS);
+                let unready = mock_readiness(&["REL"]);
+                let chains = mock_chains();
+                let order = announceable("BASE", "REL");
+                own(&mut node, &[&order]);
+                fill(&chains, "BASE", 0, 24);
+                let not_ready = not_ready_text("REL", NotReadyKind::TooFewHostsAnswering);
+                let no_room = refusal_text("BASE", 24);
+                let none = (Vec::new(), HashSet::new());
+
+                assert_eq!(pass(&mut node), none);
+                assert_paused(&shown(&node, &order.uuid), &format!("{not_ready}; {no_room}"));
+
+                unready.lock().unwrap().clear();
+                assert_eq!(pass(&mut node), none, "no room yet");
+                assert_paused(&shown(&node, &order.uuid), &no_room);
+
+                unready.lock().unwrap().insert("REL".to_owned());
+                assert_eq!(pass(&mut node), none);
+                empty_all(&chains);
+                assert_eq!(pass(&mut node), none, "REL is not ready yet");
+                assert_paused(&shown(&node, &order.uuid), &not_ready);
+
+                unready.lock().unwrap().clear();
+                assert_eq!(pass(&mut node).1, HashSet::from([order.uuid]));
+                assert_eq!(pass(&mut node), (vec!["BASE:REL".to_owned()], HashSet::new()));
+                assert_not_paused(&shown(&node, &order.uuid));
+            }
+
+            /// An idle maker asks nothing: a coin is judged once for all its orders, and again only after a change of
+            /// its chain, of its locked amounts or of its orders and their minimum volumes.
+            #[test]
+            fn a_coin_is_judged_once_for_its_orders_and_again_only_after_a_change() {
+                let mut node = Restart::new(conf_with_a_wallet_only_test_coin());
+                node.activate(&TEST_COINS);
+                let _ready = mock_readiness(&[]);
+                let chains = mock_chains();
+                let locked = Arc::new(Mutex::new(BigDecimal::from(0)));
+                let shared = locked.clone();
+                locked_of.mock_safe(move |_, ticker| {
+                    MockResult::Return(match ticker {
+                        "BASE" => shared.lock().unwrap().clone(),
+                        _ => 0.into(),
+                    })
+                });
+                let judged_by = |node: &mut Restart| {
+                    chains.lock().unwrap().judged.clear();
+                    pass(node);
+                    let mut judged = chains.lock().unwrap().judged.clone();
+                    judged.sort();
+                    judged
+                };
+                let of = |ticker: &str, amounts: &[i32]| {
+                    let amounts: Vec<BigDecimal> = amounts.iter().map(|amount| (*amount).into()).collect();
+                    (ticker.to_owned(), amounts)
+                };
+                let first = with_min(announceable("BASE", "REL"), 1);
+                let second = with_min(announceable("BASE", "OTHER"), 2);
+                let same = with_min(announceable("BASE", "REL"), 2);
+                let reverse = with_min(announceable("REL", "BASE"), 3);
+                own(&mut node, &[&first, &second, &same, &reverse]);
+
+                assert_eq!(judged_by(&mut node), vec![of("BASE", &[1, 2]), of("REL", &[3])]);
+                assert_eq!(judged_by(&mut node), vec![], "nothing changed");
+
+                chains.lock().unwrap().block += 1;
+                assert_eq!(judged_by(&mut node), vec![of("BASE", &[1, 2]), of("REL", &[3])]);
+                assert_eq!(judged_by(&mut node), vec![]);
+
+                *locked.lock().unwrap() = 4.into();
+                assert_eq!(judged_by(&mut node), vec![of("BASE", &[1, 2])]);
+                assert_eq!(judged_by(&mut node), vec![]);
+
+                // A new minimum volume of one order.
+                let mutex = node.octx().maker_orders_ctx.lock().get_order(&first.uuid).unwrap();
+                block_on(mutex.lock()).min_base_vol = 5.into();
+                assert_eq!(judged_by(&mut node), vec![of("BASE", &[2, 5])]);
+                assert_eq!(judged_by(&mut node), vec![]);
+
+                // An order less, and one more.
+                node.octx().maker_orders_ctx.lock().remove_order(&first.uuid);
+                assert_eq!(judged_by(&mut node), vec![of("BASE", &[2])]);
+                add_maker(&node, &with_min(announceable("REL", "OTHER"), 7));
+                assert_eq!(judged_by(&mut node), vec![of("REL", &[3, 7])]);
+                assert_eq!(judged_by(&mut node), vec![]);
+                assert!(chains.lock().unwrap().single.is_empty(), "no order is checked alone");
+            }
+
+            /// Outputs that cannot be listed pause nothing, and the coin is judged again at every pass until they can.
+            #[test]
+            fn a_failed_listing_pauses_nothing_and_is_made_again() {
+                let mut node = Restart::new(conf_with_a_wallet_only_test_coin());
+                node.activate(&TEST_COINS);
+                let _ready = mock_readiness(&[]);
+                let chains = mock_chains();
+                let order = announceable("BASE", "REL");
+                own(&mut node, &[&order]);
+                fill(&chains, "BASE", 0, 24);
+                chains.lock().unwrap().failing.insert("BASE".to_owned());
+                for passes in 1..3 {
+                    assert_eq!(pass(&mut node), (vec!["BASE:REL".to_owned()], HashSet::new()));
+                    assert_eq!(chains.lock().unwrap().judged.len(), passes);
+                }
+                assert_not_paused(&shown(&node, &order.uuid));
+                chains.lock().unwrap().failing.clear();
+                assert!(pass(&mut node).0.is_empty());
+            }
+
+            /// A coin whose servers do not answer does not hold up the keep-alives: it keeps its last judgement, an
+            /// order that was never judged pauses nothing, and the other coins are judged.
+            #[test]
+            fn a_judgement_that_takes_too_long_keeps_the_last_one() {
+                let mut node = Restart::new(conf_with_a_wallet_only_test_coin());
+                node.activate(&TEST_COINS);
+                let _ready = mock_readiness(&[]);
+                let chains = mock_chains();
+                let full = announceable("BASE", "REL");
+                let new = announceable("OTHER", "REL");
+                own(&mut node, &[&full, &new]);
+                chains.lock().unwrap().silent.insert("OTHER".to_owned());
+                fill(&chains, "BASE", 0, 24);
+                fill(&chains, "OTHER", 0, 24);
+                assert_eq!(pass(&mut node).0, vec!["OTHER:REL".to_owned()]);
+                assert_not_paused(&shown(&node, &new.uuid));
+
+                chains.lock().unwrap().silent.insert("BASE".to_owned());
+                empty_all(&chains);
+                assert_eq!(
+                    pass(&mut node).0,
+                    vec!["OTHER:REL".to_owned()],
+                    "BASE keeps its judgement"
+                );
+                chains.lock().unwrap().silent.clear();
+                assert_eq!(pass(&mut node).1, HashSet::from([full.uuid]));
+            }
+
+            /// Orders of coins that are not active and orders of a pair that cannot trade are not judged.
+            #[test]
+            fn an_order_that_cannot_be_served_is_not_judged() {
+                let mut node = Restart::new(conf_with_a_wallet_only_test_coin());
+                node.activate(&["BASE", "REL", "WONLY"]);
+                let _ready = mock_readiness(&[]);
+                let chains = mock_chains();
+                for order in [&announceable("BASE", "OTHER"), &announceable("BASE", "WONLY")] {
+                    add_maker(&node, order);
+                }
+                fill(&chains, "BASE", 0, 24);
+                pass(&mut node);
+                assert!(chains.lock().unwrap().judged.is_empty());
+                assert!(chain_lines(&node).is_empty());
+            }
+
+            /// The maintenance pass, which announces own orders that are absent from the order book, leaves the orders
+            /// of a paused pair to the keep-alive loop.
+            #[test]
+            fn the_maintenance_pass_does_not_announce_an_order_of_a_paused_pair() {
+                let _reads = mock_balance("20");
+                let mut node = Restart::new(conf_with_a_wallet_only_test_coin());
+                node.activate(&TEST_COINS);
+                let _ready = mock_readiness(&[]);
+                let chains = mock_chains();
+                let full = announceable("BASE", "REL");
+                let roomy = announceable("OTHER", "REL");
+                for order in [&full, &roomy] {
+                    add_maker(&node, order);
+                }
+                fill(&chains, "BASE", 0, 24);
+                pass(&mut node);
+                let octx = node.octx();
+                block_on(reconcile_missing_own_maker_orders(&node.ctx, &octx));
+                assert_eq!(announced(&node.published()), vec![roomy.uuid]);
+
+                empty_all(&chains);
+                assert_eq!(pass(&mut node).1, HashSet::from([full.uuid]));
+            }
+
+            fn mock_wallet() {
+                mock_balance("20");
+                TestCoin::get_receiver_trade_fee.mock_safe(|coin, _stage| {
+                    let fee = coins::TradeFee {
+                        coin: coins::MarketCoinOps::ticker(coin).to_owned(),
+                        amount: 0.into(),
+                        paid_from_trading_vol: false,
+                    };
+                    MockResult::Return(Box::new(futures01::future::ok(fee)))
+                });
+            }
+
+            fn setprice(node: &Restart, cancel_previous: bool, min_volume: i32) -> Json {
+                let request = json::from_value(json::json!({
+                    "base": "BASE", "rel": "REL", "price": 1, "volume": 10, "min_volume": min_volume,
+                    "cancel_previous": cancel_previous, "save_in_history": false
+                }))
+                .unwrap();
+                json::to_value(block_on(set_price_core(node.ctx.clone(), request)).unwrap()).unwrap()
+            }
+
+            fn uuid_of(answer: &Json) -> Uuid { answer["uuid"].as_str().unwrap().parse().unwrap() }
+
+            /// `setprice` judges the new order: without room in its whole pair it is saved and starts paused, with the
+            /// WARN line; without room beside an order that has some it is announced, and the answer still says that it
+            /// is paused. The answer and `my_orders` say the same.
+            #[test]
+            fn setprice_judges_the_new_order() {
+                mock_wallet();
+                let mut node = Restart::new(conf_with_a_wallet_only_test_coin());
+                node.activate(&TEST_COINS);
+                let _ready = mock_readiness(&[]);
+                let chains = mock_chains();
+                fill(&chains, "BASE", 1, 24);
+                let no_room = refusal_text("BASE", 24);
+
+                let first = setprice(&node, false, 5);
+                assert_paused(&first, &no_room);
+                assert_eq!(shown(&node, &uuid_of(&first))["paused_reason"], first["paused_reason"]);
+                assert!(announced(&node.published()).is_empty(), "not announced");
+                assert_eq!(node.stored_maker_uuids(), HashSet::from([uuid_of(&first)]), "saved");
+                assert_eq!(chain_lines(&node), vec![PAUSED_BASE_REL.to_owned()]);
+                let warns = node.octx().evidence_pause.lock().new_order_lines();
+                assert_eq!(warns, vec![format!(
+                    "BASE/REL: new maker order {} is saved but paused, not announced until its coins are ready \
+                     ({no_room})",
+                    uuid_of(&first)
+                )]);
+                assert_eq!(pass(&mut node), (Vec::new(), HashSet::new()));
+
+                // An order with room ends the pause of the pair: it is announced at once, the first one by the next
+                // pass.
+                let small = setprice(&node, false, 1);
+                assert_not_paused(&small);
+                assert_not_paused(&shown(&node, &uuid_of(&small)));
+                assert_eq!(announced(&node.published()), vec![uuid_of(&small)]);
+                assert_eq!(chain_lines(&node).last().unwrap(), RESUMED_BASE_REL);
+                assert!(pass(&mut node).1.contains(&uuid_of(&first)));
+
+                // Without room beside it: announced, and shown as paused.
+                let large = setprice(&node, false, 6);
+                assert_paused(&large, &no_room);
+                assert_eq!(announced(&node.published()), vec![uuid_of(&large)]);
+                assert_eq!(shown(&node, &uuid_of(&large))["paused_reason"], large["paused_reason"]);
+                assert_eq!(
+                    node.octx().evidence_pause.lock().new_order_lines().len(),
+                    1,
+                    "no WARN line"
+                );
+                assert_eq!(chain_lines(&node).len(), 2);
+                assert_eq!(
+                    chains.lock().unwrap().single,
+                    vec!["BASE"; 3],
+                    "one check per new order"
+                );
+            }
+
+            /// The orders a `setprice` replaces do not count as orders with room, in both orders of its steps.
+            #[test]
+            fn setprice_does_not_count_the_orders_it_replaces() {
+                for replace_after_checks in [false, true] {
+                    mock_wallet();
+                    let mut node = Restart::with_conf(json::json!({
+                        "coins": conf_with_a_wallet_only_test_coin(),
+                        "setprice_replace_after_checks": replace_after_checks
+                    }));
+                    node.activate(&TEST_COINS);
+                    let _ready = mock_readiness(&[]);
+                    let chains = mock_chains();
+                    fill(&chains, "BASE", 1, 24);
+                    let small = setprice(&node, true, 1);
+                    assert_not_paused(&small);
+                    node.octx().wait_trie_ops_flushed();
+                    assert_eq!(pass(&mut node).0, vec!["BASE:REL".to_owned()]);
+
+                    let large = setprice(&node, true, 5);
+                    assert_paused(&large, &refusal_text("BASE", 24));
+                    assert_eq!(node.maker_uuids(), HashSet::from([uuid_of(&large)]));
+                    assert!(announced(&node.published()).is_empty(), "{replace_after_checks}");
+                    assert_eq!(chain_lines(&node), vec![PAUSED_BASE_REL.to_owned()]);
+                }
+            }
+
+            /// A taker order that becomes a maker order runs under the lock of the taker orders, so it asks nothing: on
+            /// a paused pair it starts paused, with the reason of the pair, and the next pass judges it.
+            #[test]
+            fn a_converted_taker_order_of_a_paused_pair_starts_paused_without_a_request() {
+                let mut node = Restart::new(conf_with_a_wallet_only_test_coin());
+                node.activate(&TEST_COINS);
+                let _ready = mock_readiness(&[]);
+                let chains = mock_chains();
+                delete_my_taker_order.mock_safe(|_, _, _| MockResult::Return(Box::new(futures01::future::ok(()))));
+                let full = announceable("BASE", "REL");
+                own(&mut node, &[&full]);
+                // The minimum volume of a converted order is 0 here.
+                fill(&chains, "BASE", -1, 24);
+                pass(&mut node);
+                let judged = chains.lock().unwrap().judged.len();
+
+                let timed_out = |base: &str, rel: &str| {
+                    let mut order = taker(base, rel);
+                    order.request.action = TakerAction::Sell;
+                    order.request.conf_settings = Some(OrderConfirmationsSettings::default());
+                    order.created_at = now_ms() - 60_000;
+                    order
+                };
+                let paused = timed_out("BASE", "REL");
+                let plain = timed_out("BASE", "OTHER");
+                add_taker(&node, &paused);
+                add_taker(&node, &plain);
+                let octx = node.octx();
+                block_on(handle_timed_out_taker_orders(node.ctx.clone(), &octx));
+
+                assert_eq!(announced(&node.published()), vec![plain.request.uuid]);
+                assert_eq!(chains.lock().unwrap().judged.len(), judged);
+                assert!(chains.lock().unwrap().single.is_empty());
+                assert_paused(&shown(&node, &paused.request.uuid), &refusal_text("BASE", 24));
+                assert_not_paused(&shown(&node, &plain.request.uuid));
+
+                pass(&mut node);
+                assert_eq!(chains.lock().unwrap().judged.len(), judged + 1);
+                assert_paused(&shown(&node, &plain.request.uuid), &refusal_text("BASE", 24));
+            }
+
+            /// `paused_reason` of the evidence pause: the not-ready texts of the order's coins, base first, and for an
+            /// order whose pair is paused through an alias ticker's order the text of the pair.
+            #[test]
+            fn my_orders_names_the_coin_that_is_not_ready() {
+                let mut node = Restart::new(json::json!([
+                    { "coin": "BASE" }, { "coin": "REL" }, { "coin": "OTHER" },
+                    { "coin": "BASE-segwit", "orderbook_ticker": "BASE" }
+                ]));
+                node.activate(&["BASE", "REL", "OTHER", "BASE-segwit"]);
+                let unready = mock_readiness(&["BASE-segwit"]);
+                let _chains = mock_chains();
+                let plain = announceable("BASE", "REL");
+                let alias = MakerOrder {
+                    base_orderbook_ticker: Some("BASE".to_owned()),
+                    ..announceable("BASE-segwit", "REL")
+                };
+                let other = announceable("BASE", "OTHER");
+                own(&mut node, &[&plain, &alias, &other]);
+                pass(&mut node);
+                let text = |ticker| not_ready_text(ticker, NotReadyKind::TooFewHostsAnswering);
+                assert_paused(&shown(&node, &alias.uuid), &text("BASE-segwit"));
+                assert_paused(&shown(&node, &plain.uuid), &text("BASE-segwit"));
+                assert_not_paused(&shown(&node, &other.uuid));
+
+                unready.lock().unwrap().insert("REL".to_owned());
+                pass(&mut node);
+                let both = format!("{}; {}", text("BASE-segwit"), text("REL"));
+                assert_paused(&shown(&node, &alias.uuid), &both);
+                assert_paused(&shown(&node, &plain.uuid), &text("REL"));
+            }
+        }
     }
 
     /// Never announced, the check on the active coins: the periodic maintenance runs the check of order creation
@@ -9433,6 +10037,7 @@ fn ordermatch_ctx_without_worker() -> (Arc<OrdermatchContext>, mpsc::UnboundedRe
         untradable_orders: Default::default(),
         saved_floor_pending: Default::default(),
         evidence_pause: Default::default(),
+        chain_pause: Default::default(),
         orderbook_tickers: Default::default(),
         original_tickers: Default::default(),
     };
@@ -12762,8 +13367,8 @@ mod t60_7_maker_balance_watch_tests {
 
     /// The answer of `setprice` says when the new order starts paused (maintainer decision LHM (c)): `paused` and
     /// `paused_reason` (the not-ready texts, base first, joined by "; ") in the legacy and the mmrpc 2.0 forms, and
-    /// neither member for an order that does not start paused. `my_orders` and `order_status` show `paused` for an
-    /// own order that is paused now. No member names a host.
+    /// neither member for an order that does not start paused. `my_orders` and `order_status` show the same two
+    /// members for an own order that is paused now. No member names a host.
     #[test]
     fn setprice_answer_says_when_the_order_starts_paused() {
         use coins::swap_evidence::{not_ready_text, NotReadyKind};
@@ -12853,18 +13458,20 @@ mod t60_7_maker_balance_watch_tests {
         no_host(&paused_answer);
         let paused_uuid = paused_answer["uuid"].as_str().unwrap().to_owned();
 
-        // `my_orders` and `order_status`: `paused` for the paused pair only when it is paused now.
+        // `my_orders` and `order_status`: the same two members for the paused pair, only when it is paused now.
         assert!(ordermatch_ctx.evidence_pause.lock().is_pair_paused("BASE:REL"));
         let listed = block_on(my_orders_core(ctx.clone(), MyOrdersRequest {})).unwrap();
         let listed = json::to_value(&listed).unwrap();
         assert_eq!(listed["maker_orders"][&paused_uuid]["paused"], json!(true));
-        assert!(listed["maker_orders"][&paused_uuid].get("paused_reason").is_none());
+        assert_eq!(listed["maker_orders"][&paused_uuid]["paused_reason"], json!(both));
         let status = block_on(order_status_core(
             ctx.clone(),
             json::from_value(json!({ "uuid": paused_uuid })).unwrap(),
         ))
         .unwrap();
-        assert_eq!(json::to_value(&status).unwrap()["order"]["paused"], json!(true));
+        let status = json::to_value(&status).unwrap();
+        assert_eq!(status["order"]["paused"], json!(true));
+        assert_eq!(status["order"]["paused_reason"], json!(both));
         // One WARN line per new paused order (REL-paused x2, both-paused x2, none for the ready ones), no host.
         let warns = ordermatch_ctx.evidence_pause.lock().new_order_lines();
         assert_eq!(warns.len(), 4, "once per new paused order: {warns:?}");

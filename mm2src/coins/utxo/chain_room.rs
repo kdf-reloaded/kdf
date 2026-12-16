@@ -19,6 +19,7 @@
 //! - [`ChainRoomRequest`], [`ChainRoomRefusal`] — the request of a swap's check and its refusal.
 //! - [`ChainPlaces`] — the per-coin ledger of the places reserved by running swaps, keyed by swap UUID.
 //! - [`chain_room_verdict`] — the rule.
+//! - [`judge`] — the rule for several swaps at once, for the pause of a maker's orders.
 //!
 //! # Invariants
 //!
@@ -45,6 +46,8 @@ use serde_json::Value as Json;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+#[path = "chain_room_judge.rs"] pub mod judge;
 
 /// The key of a swap in the ledger of places: the 16 bytes of the swap's UUID.
 pub type SwapKey = [u8; 16];
@@ -570,22 +573,45 @@ pub(crate) async fn measure_ancestors(
             source: MeasureSource::AllConfirmed,
         };
     }
+    let height = date_answers(coin, record).await;
+    let measured = count_ancestors(coin, record, address, &pending, true).await;
+    if height.is_none() {
+        // Answers that no block height dates are not kept.
+        record.chain.answers.clear();
+    }
+    measured
+}
+
+/// Asks the block height, which it returns, and drops the kept answers of the backend that were given at another height
+/// or before an own send.
+async fn date_answers(coin: &UtxoCoinFields, record: &mut RecentlySpentOutPoints) -> Option<u64> {
     let height = coin.rpc_client.get_block_count().compat().await.ok();
     let tag = height.map(|height| (height, record.chain.own_sends));
     if tag.is_none() || tag != record.chain.answers_tag {
         record.chain.answers.clear();
         record.chain.answers_tag = tag;
     }
+    height
+}
+
+/// `A` for the unconfirmed outputs `pending`, from the kept answers and, with `ask`, from the backend where they are
+/// missing (see [`measure_ancestors`]).
+async fn count_ancestors(
+    coin: &UtxoCoinFields,
+    record: &mut RecentlySpentOutPoints,
+    address: &Address,
+    pending: &[&UnspentInfo],
+    ask: bool,
+) -> Measured {
     let known = match &coin.rpc_client {
-        UtxoRpcClientEnum::Native(native) => native_ancestors(native, record, &pending).await,
-        UtxoRpcClientEnum::Electrum(electrum) => electrum_ancestors(coin, electrum, record, address, &pending).await,
+        // A daemon's error is kept as an answer, so nothing is missing once it was asked.
+        UtxoRpcClientEnum::Native(native) => native_ancestors(native, record, pending).await,
+        UtxoRpcClientEnum::Electrum(electrum) => {
+            electrum_ancestors(coin, electrum, record, address, pending, ask).await
+        },
         #[cfg(not(target_arch = "wasm32"))]
         UtxoRpcClientEnum::LightWalletD(_) => None,
     };
-    if tag.is_none() {
-        // Answers that no block height dates are not kept.
-        record.chain.answers.clear();
-    }
     match known {
         Some(ancestors) => Measured {
             ancestors,
@@ -658,13 +684,15 @@ async fn native_ancestors(
     }
 }
 
-/// `A` from the Electrum server's mempool lists of the address, `None` when the server cannot tell.
+/// `A` from the Electrum server's mempool lists of the address, `None` when the server cannot tell, or when an answer
+/// is missing and `ask` is not set.
 async fn electrum_ancestors(
     coin: &UtxoCoinFields,
     electrum: &ElectrumClient,
     record: &mut RecentlySpentOutPoints,
     address: &Address,
     pending: &[&UnspentInfo],
+    ask: bool,
 ) -> Option<u64> {
     // The transactions whose ancestry is asked: those of the spent outputs the server lists, and for an output the
     // record supplied, the transactions of the chain's listed roots that are not confirmed.
@@ -690,6 +718,9 @@ async fn electrum_ancestors(
         .copied()
         .collect();
     if !missing.is_empty() {
+        if !ask {
+            return None;
+        }
         let mut hashes = vec![hex::encode(electrum_script_hash(&super::output_script(
             address,
             ScriptType::P2PKH,

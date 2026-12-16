@@ -1009,6 +1009,22 @@ pub trait MmCoin: SwapOps + WatcherOps + MarketCoinOps + fmt::Debug + Send + Syn
     /// The refusal that names the coin, `A + U + N` and `L - M`.
     async fn unconfirmed_chain_room(&self, _request: ChainRoomRequest) -> Result<(), ChainRoomRefusal> { Ok(()) }
 
+    /// [`MmCoin::unconfirmed_chain_room`] for each of `asks` at once, without a reservation: the outputs are listed and
+    /// measured once for all of them. `locked` is what the running swaps still have to pay from this coin. The default,
+    /// for a coin whose node keeps no such limit, is room for all.
+    async fn unconfirmed_chain_rooms(
+        &self,
+        asks: Vec<crate::ChainRoomAsk>,
+        _locked: BigDecimal,
+    ) -> crate::ChainRoomJudgement {
+        crate::ChainRoomJudgement::room_for_all(asks.len())
+    }
+
+    /// Whether a judgement of [`MmCoin::unconfirmed_chain_rooms`] made in the state `last` has to be made again: there
+    /// is a new block, an own send, or a change of the coin's reserved places since. It sends a request only where the
+    /// backend does not report new blocks by itself and a new block could change the judgement.
+    async fn unconfirmed_chain_changed(&self, _last: crate::ChainRoomState) -> bool { false }
+
     /// Reserves `places` in this coin's chain for the swap `uuid` without a check: a swap taking its places back after
     /// a restart, or a version-two swap at its start. The default keeps no ledger.
     fn reserve_chain_places(&self, _uuid: crate::SwapKey, _places: u32) {}
