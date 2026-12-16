@@ -575,6 +575,10 @@ impl BalanceUpdateOrdermatchHandler {
                 if order.base != coin.ticker() {
                     continue;
                 }
+                // The order may have been removed while this waited for its lock: then nothing is said about it.
+                if !ordermatch_ctx.maker_orders_ctx.lock().contains_key(&order.uuid) {
+                    continue;
+                }
                 // CRD ch.60 R60.6.5: an order whose pair cannot trade, by the startup's mark or by the check on its
                 // active coins, is neither resized nor cancelled here, so nothing about it is published.
                 if ordermatch_ctx
@@ -1383,6 +1387,18 @@ fn release_freed_heap() {
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 fn release_freed_heap() {}
 
+/// Whether an own order of the coins `base` and `rel` in the order-book pair `alb_pair` is paused, for either cause: its
+/// pair is paused, or one of its coins is, which the next keep-alive pass turns into a pause of the pair. The locks of
+/// the two pauses are taken one after the other and released at once; call it without the lock of the own maker orders,
+/// which is taken after that of the chain pause elsewhere.
+fn own_order_is_paused(ordermatch_ctx: &OrdermatchContext, alb_pair: &str, base: &str, rel: &str) -> bool {
+    if pair_is_paused(ordermatch_ctx, alb_pair) {
+        return true;
+    }
+    let pause = ordermatch_ctx.evidence_pause.lock();
+    pause.is_paused(base) || pause.is_paused(rel)
+}
+
 /// The maintenance step for the own maker orders that are absent from the local orderbook (CRD ch.60 R60.4.6
 /// item 5, ch.59 R59.6.7): reconcile each with a fresh balance read, then re-announce it or cancel it.
 ///
@@ -1441,14 +1457,8 @@ pub(crate) async fn reconcile_missing_own_maker_orders(ctx: &MmArc, ordermatch_c
         }
         // A paused order is announced by the keep-alive loop once its coins are ready and an order of its pair has room
         // (maintainer decisions of 2026-11-25/26 under CRD ch.51 R100 and of 2026-12-15).
-        if pair_is_paused(ordermatch_ctx, &alb_pair) {
+        if own_order_is_paused(ordermatch_ctx, &alb_pair, base.ticker(), rel.ticker()) {
             continue;
-        }
-        {
-            let pause = ordermatch_ctx.evidence_pause.lock();
-            if pause.is_paused(base.ticker()) || pause.is_paused(rel.ticker()) {
-                continue;
-            }
         }
         if !max_vols.contains_key(&base_ticker) {
             let max_vol = match base.my_spendable_balance().compat().await {
@@ -1467,6 +1477,16 @@ pub(crate) async fn reconcile_missing_own_maker_orders(ctx: &MmArc, ordermatch_c
 
     // Apply under the order's lock, to an order that is still there.
     for (uuid, order_mutex, base_ticker, base, rel) in reads {
+        let mut order = order_mutex.lock().await;
+        // The end of a pause may have announced the order during the reads: then it is not missing any more, and the
+        // balance watch is responsible for its volume.
+        if ordermatch_ctx.orderbook.lock().order_set.contains_key(&uuid) {
+            continue;
+        }
+        // A pause may have started during the reads: then the order is left as it is.
+        if own_order_is_paused(ordermatch_ctx, &order_pair(&order), &order.base, &order.rel) {
+            continue;
+        }
         let max_vol = match max_vols.get(&base_ticker) {
             Some(Ok(max_vol)) => max_vol.clone(),
             Some(Err(e)) => {
@@ -1477,7 +1497,6 @@ pub(crate) async fn reconcile_missing_own_maker_orders(ctx: &MmArc, ordermatch_c
             None => continue,
         };
 
-        let mut order = order_mutex.lock().await;
         let maker_orders = ordermatch_ctx.maker_orders_ctx.lock();
         // The order may have been cancelled or filled since it was read: then it is left alone and not announced.
         if !maker_orders.contains_key(&uuid) {
@@ -1502,6 +1521,15 @@ pub(crate) async fn reconcile_missing_own_maker_orders(ctx: &MmArc, ordermatch_c
         if let Some(order_mutex) = maybe_order_mutex {
             let cancelled = {
                 let order = order_mutex.lock().await;
+                // An order that was announced since it was read is not missing any more: it stays, and the balance
+                // checks of the announced orders are responsible for it.
+                if ordermatch_ctx.orderbook.lock().order_set.contains_key(&uuid) {
+                    continue;
+                }
+                // A paused order is never cancelled here, also when its pause started after the decision above.
+                if own_order_is_paused(ordermatch_ctx, &order_pair(&order), &order.base, &order.rel) {
+                    continue;
+                }
                 // This checks that the order hasn't been removed by another process
                 RemovedMakerOrder::take_out(ordermatch_ctx, &order)
             };
@@ -1616,13 +1644,16 @@ pub(crate) async fn handle_timed_out_taker_orders_with(
             .compat()
             .await
             .ok();
-        {
-            let order_arc = Arc::new(AsyncMutex::new(maker_order.clone()));
-            ordermatch_ctx
-                .maker_orders_ctx
-                .lock()
-                .add_order(&maker_order, order_arc);
-        }
+        // The lock of the order is held from before it is among the own orders until it is announced or left unannounced.
+        // Every cancellation takes it, so a cancellation on another thread deletes the file after it is written here, and
+        // is announced after the order. The lock is new, so taking it does not wait. No task waits for the taker orders,
+        // which are locked here, while it holds the lock of a maker order.
+        let order_arc = Arc::new(AsyncMutex::new(maker_order));
+        let maker_order = order_arc.lock().await;
+        ordermatch_ctx
+            .maker_orders_ctx
+            .lock()
+            .add_order(&maker_order, order_arc.clone());
         // CRD ch.60 R60.4.6 item 4: the watch of the base coin starts unseeded, no balance is read here.
         start_maker_balance_watch(&ctx, ordermatch_ctx, &maker_order.base, None);
 
@@ -2173,6 +2204,11 @@ pub(crate) async fn process_taker_request(ctx: MmArc, from_pubkey: H256Json, tak
 
     for (uuid, order) in filtered {
         let mut order = order.lock().await;
+        // The order may have been removed while this waited for its lock: it is not answered for, and no place is
+        // reserved, which neither its deletion nor the match timeout would release any more.
+        if !ordermatch_ctx.maker_orders_ctx.lock().contains_key(uuid) {
+            continue;
+        }
         if let OrderMatchResult::Matched((base_amount, rel_amount)) = order.match_with_request(&taker_request) {
             let (base_coin, rel_coin) = match find_pair(&ctx, &order.base, &order.rel).await {
                 Ok(Some(c)) => c,
@@ -2314,6 +2350,15 @@ pub(crate) async fn process_taker_connect(ctx: MmArc, sender_pubkey: H256Json, c
         }
     };
     let mut my_order = order_mutex.lock().await;
+    // The order may have been removed, or replaced by `setprice`, while this waited for its lock: it starts no swap.
+    if !ordermatch_ctx.maker_orders_ctx.lock().contains_key(&my_order.uuid) {
+        log::debug!(
+            "Ignoring the connect of taker order {}: maker order {} has been removed",
+            id_for_log(&connect_msg.taker_order_uuid),
+            id_for_log(&my_order.uuid)
+        );
+        return;
+    }
     // CRD ch.60 R60.6.5: a maker order whose pair cannot trade, by the startup's mark or by the check on its active
     // coins, starts no swap, whatever match it holds.
     if ordermatch_ctx
@@ -4139,26 +4184,8 @@ pub async fn cancel_order(ctx: MmArc, req: CancelOrderReq) -> Result<CancelOrder
         Ok(x) => x,
         Err(_) => return MmError::err(CancelOrderError::CannotRetrieveOrderMatchContext),
     };
-    let maybe_order_mutex = ordermatch_ctx.maker_orders_ctx.lock().get_order(&req.uuid);
-    if let Some(order_mutex) = maybe_order_mutex {
-        let cancelled = {
-            let order = order_mutex.lock().await;
-            if !order.is_cancellable() {
-                return MmError::err(CancelOrderError::OrderBeingMatched { uuid: req.uuid });
-            }
-            // This checks that the order hasn't been removed by another process
-            let cancelled = RemovedMakerOrder::take_out(&ordermatch_ctx, &order);
-            if cancelled.is_some() {
-                maker_order_cancelled_p2p_notify(ctx.clone(), &order);
-            }
-            cancelled
-        };
-        if let Some(cancelled) = cancelled {
-            cancelled.delete(&ctx, MakerOrderCancellationReason::Cancelled).await;
-        }
-        return Ok(CancelOrderResponse {
-            result: "success".to_string(),
-        });
+    if let Some(answer) = cancel_own_maker_order(&ctx, &ordermatch_ctx, req.uuid).await {
+        return answer;
     }
 
     let mut taker_orders = ordermatch_ctx.my_taker_orders.lock().await;
@@ -4176,10 +4203,44 @@ pub async fn cancel_order(ctx: MmArc, req: CancelOrderReq) -> Result<CancelOrder
                 result: "success".to_string(),
             });
         },
-        // error is returned
         Entry::Vacant(_) => (),
     }
-    MmError::err(CancelOrderError::UUIDNotFound { uuid: req.uuid })
+    drop(taker_orders);
+
+    // The order may have been converted from taker to maker between the two looks above: the conversion holds the taker
+    // orders until the order is among the maker orders.
+    match cancel_own_maker_order(&ctx, &ordermatch_ctx, req.uuid).await {
+        Some(answer) => answer,
+        None => MmError::err(CancelOrderError::UUIDNotFound { uuid: req.uuid }),
+    }
+}
+
+/// The part of [`cancel_order`] for the own maker orders: the answer of the request, or `None` if the order `uuid` is
+/// not among them.
+async fn cancel_own_maker_order(
+    ctx: &MmArc,
+    ordermatch_ctx: &OrdermatchContext,
+    uuid: Uuid,
+) -> Option<Result<CancelOrderResponse, MmError<CancelOrderError>>> {
+    let order_mutex = ordermatch_ctx.maker_orders_ctx.lock().get_order(&uuid)?;
+    let cancelled = {
+        let order = order_mutex.lock().await;
+        if !order.is_cancellable() {
+            return Some(MmError::err(CancelOrderError::OrderBeingMatched { uuid }));
+        }
+        // This checks that the order hasn't been removed by another process
+        let cancelled = RemovedMakerOrder::take_out(ordermatch_ctx, &order);
+        if cancelled.is_some() {
+            maker_order_cancelled_p2p_notify(ctx.clone(), &order);
+        }
+        cancelled
+    };
+    if let Some(cancelled) = cancelled {
+        cancelled.delete(ctx, MakerOrderCancellationReason::Cancelled).await;
+    }
+    Some(Ok(CancelOrderResponse {
+        result: "success".to_string(),
+    }))
 }
 
 /// The typed core of `cancel_order` for the versioned surface: [`cancel_order`] with the success reduced to its content,
@@ -4484,8 +4545,10 @@ pub async fn cancel_orders_by(ctx: &MmArc, cancel_by: CancelBy) -> Result<(Vec<U
     let mut currently_matching = vec![];
 
     let ordermatch_ctx = try_s!(OrdermatchContext::from_ctx(ctx));
-    let maker_orders = ordermatch_ctx.maker_orders_ctx.lock().clone_orders();
+    // The taker orders are locked before the maker orders are copied: an order that is being converted from taker to
+    // maker, which is done with the taker orders locked, is in one of the two.
     let mut taker_orders = ordermatch_ctx.my_taker_orders.lock().await;
+    let maker_orders = ordermatch_ctx.maker_orders_ctx.lock().clone_orders();
 
     // `$order` is the locked order. A cancelled order leaves the container, and its cancellation is announced,
     // while its lock is held; the deletion from storage runs after the loop with no order lock held (CRD ch.12

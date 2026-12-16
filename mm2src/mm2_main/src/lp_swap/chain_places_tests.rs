@@ -1,6 +1,7 @@
 //! Tests of the places swaps take in the wallet's chains of unconfirmed transactions: the places by role, the check
 //! and its reservation, the release, and the places of the swaps found unfinished at start-up. The helpers for the
-//! places a check entered before a swap resumed ([`coins_with_entered_places`]) also serve the tests of the swap runs.
+//! places a check entered before a swap resumed ([`coins_with_entered_places`]) also serve the tests of the swap runs,
+//! and the ledger of places ([`mock_ledger`], [`places_of`]) those of the order matching.
 
 use super::*;
 use coins::{MmCoin, TestCoin};
@@ -13,19 +14,19 @@ use std::sync::{Arc, Mutex};
 
 /// A ledger of places shared by every test coin, by coin ticker and swap, and the coins without room.
 #[derive(Default)]
-struct Ledger {
+pub(crate) struct Ledger {
     places: HashMap<(String, coins::SwapKey), u32>,
     full: Vec<String>,
     asked: Vec<String>,
 }
 
-type Shared = Arc<Mutex<Ledger>>;
+pub(crate) type Shared = Arc<Mutex<Ledger>>;
 
 fn ticker_of(coin: &TestCoin) -> String { coins::MarketCoinOps::ticker(coin).to_owned() }
 
 /// Mocks the test coins' checks, reservations and releases on one ledger: a coin in `full` refuses, any other
 /// reserves under the request's swap.
-fn mock_ledger(full: &[&str]) -> Shared {
+pub(crate) fn mock_ledger(full: &[&str]) -> Shared {
     let ledger: Shared = Arc::new(Mutex::new(Ledger {
         full: full.iter().map(|t| (*t).to_owned()).collect(),
         ..Default::default()
@@ -67,7 +68,7 @@ fn mock_ledger(full: &[&str]) -> Shared {
     ledger
 }
 
-fn places_of(ledger: &Shared, ticker: &str, uuid: &Uuid) -> Option<u32> {
+pub(crate) fn places_of(ledger: &Shared, ticker: &str, uuid: &Uuid) -> Option<u32> {
     ledger
         .lock()
         .unwrap()
