@@ -429,6 +429,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 #### Swaps
 
+- **`import_swaps` no longer replaces the record of a running swap.** The call stored every record it was given,
+  also one for a swap that was running on the node, and so replaced the record that swap works with. Such a record
+  is now listed in `skipped` with the text "the swap is running on this node; its record is not replaced", and the
+  other records of the call are imported as before. A swap that still waits for its coins after a start does not
+  count as running yet, so do not import a record for it. Detail: PR #639; CRD ch.51 §51.6I (status note of
+  2026-12-16).
 - **A taker's fee is signed once per swap.** The taker's fee step built, signed and broadcast the fee in one
   call and saved its event afterwards, and a fee step that ran again signed a new fee. Now the signed fee is
   saved in the swap's own record before it is broadcast, and a fee step that runs again broadcasts the saved

@@ -1011,6 +1011,9 @@ pub struct ImportSwapsResponse {
 const REDACTED_COPY_IS_NOT_IMPORTED: &str =
     "the record is a redacted copy; only a complete swap record can be imported";
 
+/// The text that `import_swaps` answers in `skipped` for a record whose swap runs in this node.
+const RUNNING_SWAP_IS_NOT_REPLACED: &str = "the swap is running on this node; its record is not replaced";
+
 /// The typed core of `import_swaps`: stores each record and lists the new swap in the swap index. A record that cannot
 /// be stored is answered in `skipped`, never as a failure of the call.
 ///
@@ -1018,6 +1021,13 @@ const REDACTED_COPY_IS_NOT_IMPORTED: &str =
 /// is written, and its uuid is answered in `skipped` with the text [`REDACTED_COPY_IS_NOT_IMPORTED`]. The other
 /// records of the call are imported as before (CRD ch.51 §51.6I (status note of 2026-12-07)). The legacy form and the
 /// versioned form of the method both run this function.
+///
+/// A record whose swap runs in this node ([`active_swaps`], legacy and version two) is not imported either: its uuid is
+/// answered in `skipped` with the text [`RUNNING_SWAP_IS_NOT_REPLACED`], or with the error if the list of the running
+/// swaps cannot be read. This check has two limits:
+/// * the check and the save are not one step: the record of a swap that starts in between can still be replaced;
+/// * an unfinished swap that still waits for its coins or for its swap lock is not in the registry of the running
+///   swaps, so its record can still be replaced.
 pub async fn import_swaps_core(
     ctx: MmArc,
     req: ImportSwapsRequest,
@@ -1028,6 +1038,17 @@ pub async fn import_swaps_core(
         if swap.is_redacted_copy() {
             skipped.insert(swap.uuid().to_owned(), REDACTED_COPY_IS_NOT_IMPORTED.to_owned());
             continue;
+        }
+        match active_swaps(&ctx) {
+            Ok(running) if running.iter().any(|(uuid, _)| uuid == swap.uuid()) => {
+                skipped.insert(swap.uuid().to_owned(), RUNNING_SWAP_IS_NOT_REPLACED.to_owned());
+                continue;
+            },
+            Ok(_) => (),
+            Err(e) => {
+                skipped.insert(swap.uuid().to_owned(), ERRL!("{}", e));
+                continue;
+            },
         }
         match swap.save_to_db(&ctx).await {
             Ok(_) => {

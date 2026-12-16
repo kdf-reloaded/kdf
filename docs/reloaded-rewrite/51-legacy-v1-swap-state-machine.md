@@ -3200,6 +3200,28 @@ the six send-failure events (the status note of 2026-12-14 after R50A).
 No configuration switch selects another form. This chapter records no such
 member for the reference; items 1 to 5 are Reloaded's own rules.
 
+*Status note (2026-12-16, clean side; Reloaded-original; maintainer's decision
+of 2026-12-15). `import_swaps` does not replace the record of a running swap.*
+It changes no sentence above and adds to item 4 of the note of 2026-12-07.
+
+1. *The rule.* A record whose swap runs in this node, legacy or version two,
+   is not stored: its uuid is listed in `skipped` with a fixed text, the saved
+   record and the swap index are not written, and the other records of the
+   call are imported as before. When the node cannot read its list of running
+   swaps, the record is listed in `skipped` with that error. The check follows
+   the one for a redacted copy. Both request forms answer the same.
+2. *Why.* A running swap saves its events in its record. An import in between
+   replaced that record.
+3. *Two limits.* The check and the save are not one step: the record of a swap
+   that starts in between can still be replaced. An unfinished swap that waits
+   for its coins or for its swap lock after a start is not in the list of
+   running swaps, so its record can still be replaced.
+
+No configuration switch selects the earlier behavior. This chapter records no
+reference behavior for such an import. Test:
+`import_swaps_does_not_replace_the_record_of_a_running_swap_on_both_surfaces`
+in `mm2src/mm2_main/src/rpc/lp_commands/swap_rpc_tests.rs`.
+
 ## 51.6J Bound Record Before a Broadcast, Recovery Preview, and Repeated Recovery
 
 > **Scope and provenance (2026-12-07).** Reloaded-original, clean side;
@@ -7465,3 +7487,8 @@ reference rows alike.
   records the maintainer's decisions of 2026-12-14 and 2026-12-15, rests on
   this repository's code and on the public mempool rules of Bitcoin Core,
   takes no forbidden-class input and changes no sentence of the chapter.
+- *Clean-side addition of 2026-12-16 (PR #639):* the status note of that date
+  in §51.6I (`import_swaps` does not replace the record of a running swap).
+  Reloaded-original; it records the maintainer's decision of 2026-12-15 and
+  rests on this repository's code. It takes no reference input and no
+  forbidden-class input and changes no sentence of the chapter.
