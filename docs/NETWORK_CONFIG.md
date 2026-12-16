@@ -414,7 +414,8 @@ top-level `MM2.json` boolean `electrum_tip_checks` set to `false` turns them off
 
 ### When a Coin's Server Fails
 
-This applies to Electrum servers and to the `lightwalletd` endpoints of a shielded coin.
+This applies to Electrum servers, to the `lightwalletd` endpoints of a shielded coin and to the nodes of an EVM coin.
+It does not apply to the nodes of TRON, Solana, Tendermint and Sia coins.
 
 When a server does not answer, drops the connection or answers with a failure, the node sets it aside for a
 while and uses the coin's other servers first. The server comes back by itself. No failure removes it for good,
@@ -428,6 +429,8 @@ so you need not enable the coin again.
   server that asked the node to slow down and one that rejected the protocol version: these are asked again only
   when their time is over.
 - *When you enable a coin* and no server answers, the node tries up to three times before it reports the error.
+- *An EVM node that was down when you enabled the coin* stays in the coin's list and is used once it answers. Before
+  an EVM node is used again, it has to pass a short check. The tokens of a coin use the same record of its nodes.
 
 Two optional top-level `MM2.json` keys change the lengths, for all coins:
 
@@ -454,7 +457,7 @@ The request `electrum_servers` shows for each Electrum server of a coin whether 
 > **Compatibility:** a KDF Reloaded addition. Nothing changes for other nodes. See
 > [GLEEC compatibility](GLEEC_COMPATIBILITY.md).
 
-Read more: CRD chapter 64, with chapter 38 (Electrum) and chapter 39 (`lightwalletd`).
+Read more: CRD chapter 64, with chapter 35 (EVM), chapter 38 (Electrum) and chapter 39 (`lightwalletd`).
 
 ### Swap evidence from one host
 
