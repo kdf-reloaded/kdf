@@ -3754,6 +3754,11 @@ Writes to the record of one swap do not overlap, whoever makes them.
 >   the text "The recorded transaction <hash> on <coin> was not broadcast
 >   again, and its outcome is not known: <reason>", and the entry is
 >   `unknown` with that transaction.
+>
+> The third line of R117 item 6 also stands for a transaction that was not
+> broadcast, so in its place the node logs, for every coin: "Swap <uuid>:
+> the recorded transaction <hash> on <coin> cannot be used: <text>; going
+> on with the recovery".
 
 ## 51.6K Bound Lock Duration of a Coin Pair and Its Slow-Coin Factors
 
@@ -4860,7 +4865,10 @@ without the read of R141, R145 excepted.
 >    gives one warning that another transaction of the address has the
 >    nonce. The same holds for the wait of the two payments (the status
 >    note of 2026-12-11 after R29). A fee and a payment keep the ends of
->    their waits.
+>    their waits. The bounds of a wait and the deadline of the step are
+>    checked before the coin is asked to broadcast; with the wait for the
+>    lock and the read of the nonce, 30 s each at most, the broadcast can
+>    come that much later.
 > 2. *A claim or a refund keeps its time.* The end of R142 item 3 for K
 >    that no node takes needs one second broadcast that was really made.
 >    Until then K can still be broadcast after the 120 s, and the wait goes

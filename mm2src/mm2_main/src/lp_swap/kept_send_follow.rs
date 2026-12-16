@@ -178,7 +178,9 @@ pub(crate) fn followed_send<'a>(coin: &'a MmCoinEnum, err: &TransactionErr) -> O
 
 impl FollowedSend<'_> {
     /// The wait of R142 for the step `step` of `role` ("maker" or "taker"). `deadline` is the step's own deadline
-    /// in seconds since the epoch, where the step has one: neither a broadcast nor the wait goes past it.
+    /// in seconds since the epoch, where the step has one: after it no broadcast is asked for, and the wait ends. The
+    /// time is checked before the coin is asked to broadcast. An EVM coin then waits for its nonce lock and reads the
+    /// nonce, up to 30 seconds each, so its broadcast, and with it the end of the wait, can come a little later.
     ///
     /// - The read answers held, or a broadcast of the same bytes is taken by a node: [`KeptSendEnd::Held`].
     /// - The read answers gone twice in a row: [`KeptSendEnd::NotHeld`] without a phrase. For a send that every

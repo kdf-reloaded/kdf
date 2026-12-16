@@ -1545,7 +1545,8 @@ impl MakerSwap {
                 ClaimLook::Undetermined(reason) => {
                     debug!(
                         "Swap {}: the look at the taker payment before a new claim is undetermined: {}",
-                        self.uuid, reason
+                        id_for_log(&self.uuid),
+                        reason
                     );
                     Timer::sleep(claim.look_retry_secs).await;
                 },
@@ -1653,7 +1654,7 @@ impl MakerSwap {
                         info!(
                             "Swap {}: another transaction used the nonce of the claim of the taker payment; the claim \
                              is sent once more ({})",
-                            self.uuid,
+                            id_for_log(&self.uuid),
                             self.taker_coin.ticker()
                         );
                         sent_again_for = Some(kept);
@@ -2177,7 +2178,7 @@ impl MakerSwap {
                         info!(
                             "Swap {}: another transaction used the nonce of the refund of the maker payment; the \
                              refund is sent once more after the same checks ({})",
-                            self.uuid,
+                            id_for_log(&self.uuid),
                             self.maker_coin.ticker()
                         );
                         sent_again_for = Some(kept);
@@ -9133,10 +9134,13 @@ mod maker_swap_tests {
                 SENDS.fetch_add(1, Ordering::SeqCst);
                 MockResult::Return(handing_over(vec![(utxo_tx(), Some(BroadcastOutcome::Accepted))]))
             });
-            let refused = |known_to_server| RecordedRebroadcast::Refused {
-                text: "txn-already-known".to_owned(),
+            let refused = |text: &str, known_to_server| RecordedRebroadcast::Refused {
+                text: text.to_owned(),
                 known_to_server,
             };
+            // What an EVM coin answers when it broadcast nothing, because another transaction has the nonce.
+            let nonce_taken = "another transaction of the address has the nonce of the recorded transaction, \
+                which was not sent again";
             for (answer, broadcast, stage, builds) in [
                 (
                     RecordedRebroadcast::Accepted,
@@ -9145,13 +9149,19 @@ mod maker_swap_tests {
                     0,
                 ),
                 (
-                    refused(true),
+                    refused("txn-already-known", true),
                     RecoveryBroadcast::Found,
                     RecoveryStage::SendRecordedAgain,
                     0,
                 ),
                 (
-                    refused(false),
+                    refused("txn-already-known", false),
+                    RecoveryBroadcast::Accepted,
+                    RecoveryStage::RefundMyPayment,
+                    1,
+                ),
+                (
+                    refused(nonce_taken, false),
                     RecoveryBroadcast::Accepted,
                     RecoveryStage::RefundMyPayment,
                     1,
@@ -9192,14 +9202,6 @@ mod maker_swap_tests {
                 let built = builds == 1;
                 let answered_tx = if built { utxo_tx() } else { eth_tx() };
                 assert_carries(&entries[0], RecoveredSwapAction::RefundedMyPayment, &answered_tx);
-                if built {
-                    // R117 item 4: the refused transaction is in the `refused_before` list of the send that followed.
-                    assert_eq!(entries[0].refused_before, vec![RefusedTx {
-                        tx_hash: eth_tx().tx_hash(),
-                        tx_hex: BytesJson::from(eth_tx().tx_hex()),
-                        error: "txn-already-known".to_owned(),
-                    }]);
-                }
                 let lines = logged_lines_naming(&swap.uuid);
                 assert!(lines.contains(&format!(
                     "Swap {}: broadcasting the recorded transaction {:02x} on ticker again",
@@ -9234,14 +9236,27 @@ mod maker_swap_tests {
                         );
                     },
                     RecordedRebroadcast::Refused {
-                        known_to_server: false, ..
+                        text,
+                        known_to_server: false,
                     } => {
                         assert_eq!(result.map(|r| r.transaction), Ok(utxo_tx()));
-                        assert!(lines.contains(&format!(
-                            "Swap {}: the recorded transaction {:02x} on ticker was refused on the second broadcast: txn-already-known; going on with the recovery",
-                            swap.uuid,
-                            eth_tx().tx_hash()
-                        )));
+                        assert!(
+                            lines.contains(&format!(
+                                "Swap {}: the recorded transaction {:02x} on ticker cannot be used: {}; going on with \
+                                 the recovery",
+                                swap.uuid,
+                                eth_tx().tx_hash(),
+                                text
+                            )),
+                            "no line says why the recorded transaction cannot be used"
+                        );
+                        // R117 item 4: the refused transaction is in the `refused_before` list of the send that
+                        // followed.
+                        assert_eq!(entries[0].refused_before, vec![RefusedTx {
+                            tx_hash: eth_tx().tx_hash(),
+                            tx_hex: BytesJson::from(eth_tx().tx_hex()),
+                            error: text,
+                        }]);
                     },
                     _ => assert_eq!(
                         result,

@@ -298,11 +298,11 @@ fn a_failed_nonce_read_stops_a_payment_and_not_a_claim() {
 /// the run asks for none.
 #[test]
 fn a_silent_trusted_node_is_a_failed_nonce_read() {
-    let silent_trusted = || {
+    let silent_node = || {
         Guarded::with(answering(&[None, Some(N), Some(N)]), trusting("http://n1.test")).with_a_read_no_node_answers()
     };
     for kind in KINDS {
-        let fx = silent_trusted();
+        let fx = silent_node();
         let (answer, sent) = match kind {
             Fee | Payment => (PaymentRebroadcast::NotMade, hosts(&[])),
             ClaimOrRefund => (PaymentRebroadcast::Refused, hosts(&[1, 2, 3])),
@@ -311,7 +311,7 @@ fn a_silent_trusted_node_is_a_failed_nonce_read() {
         assert_eq!((kind, fx.sent_to()), (kind, sent));
     }
 
-    let fx = silent_trusted();
+    let fx = silent_node();
     fx.nodes.show(&[Shows::Fails, Shows::Nothing, Shows::Nothing]);
     let Err(undecided) = block_on(fx.coin.kept_transaction_read(KeptSend::of(&fx.kept))) else {
         panic!("a read without an answer of the trusted node decides");

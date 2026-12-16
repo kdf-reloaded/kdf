@@ -9,7 +9,7 @@ use super::{RecoveredSwap, RecoveredSwapAction};
 use coins::broadcast_watch::{hand_over_built, hand_over_outcome, BroadcastOutcome, RecordedRebroadcast};
 use coins::{MmCoinEnum, TransactionEnum};
 use common::custom_futures::FutureTimerExt;
-use common::log::info;
+use common::log::{id_for_log, info};
 use parking_lot::Mutex;
 use rpc::v1::types::Bytes as BytesJson;
 use std::future::Future;
@@ -298,8 +298,11 @@ impl RecoveryStages {
             },
             RecordedRebroadcast::Refused { text, .. } => {
                 log_info(format!(
-                    "Swap {}: the recorded transaction {:02x} on {} was refused on the second broadcast: {}; going on with the recovery",
-                    uuid, recorded.tx_hash, recorded.coin, text
+                    "Swap {}: the recorded transaction {:02x} on {} cannot be used: {}; going on with the recovery",
+                    id_for_log(uuid),
+                    recorded.tx_hash,
+                    recorded.coin,
+                    text
                 ));
                 if let Some(stage) = own_stage {
                     self.enter(stage, coin, Some(payment_tx), None);

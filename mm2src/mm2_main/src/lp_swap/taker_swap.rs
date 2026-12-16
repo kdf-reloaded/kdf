@@ -40,7 +40,7 @@ use coins::{is_tron_ticker_without_swaps, lp_coinfind, CanRefundHtlc, ClaimGasSt
 use common::custom_futures::FutureTimerExt;
 use common::executor::Timer;
 use common::log::log_crate::Level;
-use common::log::{debug, error, info, warn};
+use common::log::{debug, error, id_for_log, info, warn};
 use common::mm_number::{BigDecimal, MmNumber};
 use common::{bits256, now_ms, HttpStatusCode};
 use crypto::privkey::SerializableSecp256k1Keypair;
@@ -3205,7 +3205,7 @@ impl TakerSwap {
                         info!(
                             "Swap {}: another transaction used the nonce of the refund of the taker payment; the \
                              refund is sent once more after the same checks ({})",
-                            self.uuid,
+                            id_for_log(&self.uuid),
                             self.taker_coin.ticker()
                         );
                         sent_again_for = Some(kept);
