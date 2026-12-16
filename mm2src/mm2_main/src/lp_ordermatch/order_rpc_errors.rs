@@ -724,6 +724,11 @@ pub enum TakerOrderError {
     /// and the kind only.
     #[display(fmt = "{}", _0)]
     SwapEvidenceNotReady(String),
+    /// The wallet's chain of unconfirmed transactions on a coin of the pair has no room for the swap's sends
+    /// (maintainer decisions of 2026-12-14 and 2026-12-15, `coins::utxo::chain_room`). The payload is the text, which
+    /// names the coin, the count and the limit.
+    #[display(fmt = "{}", _0)]
+    UnconfirmedChainFull(String),
     /// The computer's clock is off by more than the limit (CRD ch.45 R45.6C.8). The payload is the refusal text as the
     /// clock check renders it.
     #[display(fmt = "{}", _0)]
@@ -936,6 +941,8 @@ impl HttpStatusCode for TakerOrderError {
             TakerOrderError::ClockOutOfRange(_) => StatusCode::SERVICE_UNAVAILABLE,
             // The coin's nodes do not answer now: not a fault of the request, and it ends once they answer.
             TakerOrderError::SwapEvidenceNotReady(_) => StatusCode::SERVICE_UNAVAILABLE,
+            // The chain clears with the next block: not a fault of the request.
+            TakerOrderError::UnconfirmedChainFull(_) => StatusCode::SERVICE_UNAVAILABLE,
             // Like `Transport`: a node's verdict on a fee the daemon chose, not a fault of the request.
             TakerOrderError::Transport(_)
             | TakerOrderError::FeeCapBelowBaseFee(_)

@@ -445,6 +445,32 @@ answers again. Three top-level `MM2.json` keys tune this; absent or `null` means
 
 An invalid value stops the start with an error naming the key. This is a Reloaded addition.
 
+### Unconfirmed chain limit
+
+Nodes derived from Bitcoin Core refuse a transaction that would have more than 25 unconfirmed transactions in its
+chain, itself included (`too-long-mempool-chain`). So that a swap does not stop halfway, a UTXO coin starts no swap,
+and sends no withdraw, when the wallet's chain of unconfirmed transactions has no room for it. Two places are kept free
+for other sends, and the places that running swaps will still need are counted. When no room is left, `buy`, `sell`
+and `withdraw` answer "<ticker>: too many of this wallet's transactions are waiting for a block (<n> of <limit>); wait
+for the next block and try again", and a maker declines a request without an answer.
+
+The limit is 25 for every UTXO coin. The coin's entry in the coins file can set another one:
+
+| Key (coin entry) | Value | Default |
+|---|---|---|
+| `unconfirmed_chain_limit` | whole number, at least 0; `0` turns the check off | `25` |
+
+A QRC20 token uses the value of QTUM's entry and an SLP token the value of its BCH platform's entry, since they
+share that chain. An invalid value stops the coin's activation with an error naming the key. This is a Reloaded
+addition. Some nodes have no such limit, for example the Komodo daemon and Bitcoin Cash Node; for their coins the
+default still applies until their entries set the key.
+
+After a restart, a swap that was not finished keeps its places until it resumes, and it resumes only when both of its
+coins are enabled. While one of them is not enabled, the other coin has less room for new swaps and withdraws, even when
+the swap has already sent its payment. To free the places, enable the missing coin, or set the limit to `0`.
+
+Read more: CRD ch.51, status note of 2026-12-15 before §51.7.
+
 ### Electrum Servers over TLS
 
 An Electrum server entry with `"protocol": "SSL"` is reached over TLS. The entry sits in the

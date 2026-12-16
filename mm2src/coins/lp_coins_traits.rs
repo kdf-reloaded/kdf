@@ -999,6 +999,26 @@ pub trait MmCoin: SwapOps + WatcherOps + MarketCoinOps + fmt::Debug + Send + Syn
     /// check, for a family without such retries.
     async fn swap_evidence_ready_for_pause(&self) -> Result<(), String> { self.swap_evidence_ready().await }
 
+    /// Whether the wallet's chain of unconfirmed transactions on this coin has room for a swap (maintainer decisions
+    /// of 2026-12-14 and 2026-12-15, see [`crate::utxo::chain_room`]); when it has and `request.reserve_for` names the
+    /// swap, its places are reserved in the same step. A swap that holds places already passes without a check. The
+    /// default, for a coin whose node keeps no such limit, is room.
+    ///
+    /// # Errors
+    ///
+    /// The refusal that names the coin, `A + U + N` and `L - M`.
+    async fn unconfirmed_chain_room(&self, _request: ChainRoomRequest) -> Result<(), ChainRoomRefusal> { Ok(()) }
+
+    /// Reserves `places` in this coin's chain for the swap `uuid` without a check: a swap taking its places back after
+    /// a restart, or a version-two swap at its start. The default keeps no ledger.
+    fn reserve_chain_places(&self, _uuid: crate::SwapKey, _places: u32) {}
+
+    /// Releases one place of the swap `uuid` in this coin's chain: its send was accepted by the server.
+    fn release_chain_place(&self, _uuid: &crate::SwapKey) {}
+
+    /// Releases every place of the swap `uuid` in this coin's chain: the swap ended, or its match was dropped.
+    fn release_chain_places(&self, _uuid: &crate::SwapKey) {}
+
     fn get_raw_transaction(&self, req: RawTransactionRequest) -> RawTransactionFut;
 
     /// Maximum number of digits after decimal point used to denominate integer coin units (satoshis, wei, etc.)

@@ -11,6 +11,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Breaking changes and upgrade notes
 
+- **UTXO coins whose nodes have no unconfirmed-chain limit now stop at the same limit as the others.** Every UTXO
+  coin now starts no swap and sends no withdraw when the wallet's chain of unconfirmed transactions has no room (see
+  "Changed" below). The limit is 25 for every coin and two places are kept free, so also for BCH, its SLP tokens and
+  the Komodo family, whose nodes (the Komodo daemon, Bitcoin Cash Node) have no such limit, a withdraw is refused
+  once 23 of the wallet's transactions are waiting for a block, a new maker swap likewise, and a new taker swap once
+  22 are, when no other swap of the coin is running.
+  - *What to do:* set `unconfirmed_chain_limit` in the coin's entry of the coins file to a higher value, or to `0` to
+    turn the check off, for a coin whose nodes allow longer chains. Detail: PR #636.
+- **A withdraw is refused when it would take a place a running swap needs.** A UTXO withdraw counts the places that
+  running swaps of the coin have reserved for their own sends, and is refused with "<ticker>: too many of this
+  wallet's transactions are waiting for a block (<n> of <limit>); wait for the next block and try again" when it
+  would leave them no room. This also applies to `withdraw` with `max`.
+  - *What to do:* wait for the next block, or until the running swaps have sent their payments. Detail: PR #636.
 - **`my_swap_recovery_status` gives the bytes of a claim transaction only on request.** Since 0.5.2 the answer held
   `tx_hex` of every transaction in `attempts` and in `recorded_by_swap`. From this release an entry or an item of a
   claim (`"action": "SpentOtherPayment"`) has its `tx_hash` and an empty `tx_hex`, and so has each item of the
@@ -259,6 +272,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   estimates, QRC20 and QTUM delegation sends, Lightning channel opens and UTXO merges; a withdraw with `max` still
   spends everything. The answers of `fetch_utxos` and the `consolidated_utxos` list of `consolidate_utxos` stay in
   value order. Detail: PR #635; CRD ch.38, status note of 2026-12-15 after R38.5B.4.
+- **A UTXO swap starts only when the wallet's chain of unconfirmed transactions has room for it.** Nodes derived
+  from Bitcoin Core refuse a transaction with more than 25 unconfirmed transactions in its chain. A swap could start,
+  the taker could pay its fee, and then a payment was refused and the swap ended, with the fee lost. Now a coin
+  counts the unconfirmed transactions behind the outputs a send would spend, the places running swaps have reserved,
+  and the sends of the new swap (a taker 2, a maker 1, one more on QTUM for a QRC20 swap), and keeps two places free.
+  Without room, `buy` and `sell` are refused with the text above, a maker declines a request without an answer, and
+  a taker swap ends before its fee. A withdraw is checked the same way and reserves nothing. The chain is measured
+  through the daemon's ancestor counts, or through Electrum's mempool list of the address; when it cannot be
+  measured, only the node's own sends since its start count. Among unconfirmed outputs, those with the shortest chain are spent
+  first. The limit is 25; `unconfirmed_chain_limit` in a coin's entry sets another one, and `0` turns the check off;
+  a QRC20 or SLP token uses the value of its platform's entry. After a restart, the places of unfinished swaps count
+  from the start, before the swaps resume.
+  ZHTLC and coins that are not UTXO coins are not checked. Detail: CRD ch.51, status note of 2026-12-15 before
+  §51.7; PR #636; [Network configuration](docs/NETWORK_CONFIG.md#unconfirmed-chain-limit).
 
 #### Code scanning
 
