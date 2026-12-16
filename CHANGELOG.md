@@ -291,13 +291,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   that nobody answered. Now all own orders of a pair are paused when none of them has room for its minimum volume.
   They are announced again by the next order refresh once one of them has room, for example after a new block. While
   at least one has room, all stay visible, and a request that is too large is declined as before. Paused orders stay
-  saved, and nothing is cancelled. Detail: CRD ch.51, second status note of 2026-12-15 before §51.7; PR #TBD.
+  saved, and nothing is cancelled. Detail: CRD ch.51, second status note of 2026-12-15 before §51.7; PR #640.
 - **`my_orders` and `order_status` say why an order is paused.** An own maker order with `"paused": true` now also has
   `"paused_reason"`: the text of the coin that cannot give the agreed chain reads, the text that too many of the
   wallet's transactions are waiting for a block, or both. An order that has no room itself is shown as paused even
   while another order keeps its pair visible; the `setprice` answer says the same for a new order. When an order is
   not paused, both members are left out, as before. Detail: CRD ch.51, second status note of 2026-12-15 before §51.7;
-  PR #TBD.
+  PR #640.
 
 #### Code scanning
 

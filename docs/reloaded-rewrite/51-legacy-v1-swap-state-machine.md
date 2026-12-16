@@ -7519,7 +7519,7 @@ reference rows alike.
   records the maintainer's decisions of 2026-12-14 and 2026-12-15, rests on
   this repository's code and on the public mempool rules of Bitcoin Core,
   takes no forbidden-class input and changes no sentence of the chapter.
-- *Clean-side addition of 2026-12-15 (PR #TBD):* the second status note of that
+- *Clean-side addition of 2026-12-15 (PR #640):* the second status note of that
   date before §51.7, on the pause of a maker's orders without room and on the
   `paused_reason` member of `my_orders` and `order_status`. Reloaded-original;
   it records the maintainer's decisions of 2026-12-14 and 2026-12-15, rests on
