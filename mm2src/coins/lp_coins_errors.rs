@@ -615,6 +615,10 @@ pub enum WithdrawError {
     /// The Electrum servers of the coin disagree about the chain (CRD ch.38 R38.6.4o item 12); the text is the error.
     #[display(fmt = "{}", _0)]
     ChainDisagreement(String),
+    /// The wallet's chain of unconfirmed transactions on the coin has no room for the withdraw
+    /// (`crate::utxo::chain_room`); the text is the error. It clears with the next block.
+    #[display(fmt = "{}", _0)]
+    UnconfirmedChainFull(String),
     /// CRD ch.63 §63.9.2, D63.3 (c): a gasless withdraw is short at the sender's GasFree custody address, the
     /// account the provider debits. On the wire it is the shared `NotSufficientBalance` with its shared
     /// `error_data` (`coin`, `available`, `required`, the custody account's figures in token units); only the
@@ -755,6 +759,7 @@ impl HttpStatusCode for WithdrawError {
             | WithdrawError::NotSufficientPlatformBalanceForFee { .. }
             | WithdrawError::BalanceLockedByUnconfirmedTransaction { .. }
             | WithdrawError::ChainDisagreement(_)
+            | WithdrawError::UnconfirmedChainFull(_)
             | WithdrawError::ZeroBalanceToWithdrawMax
             | WithdrawError::AmountTooLow { .. }
             | WithdrawError::InvalidAddress(_)
@@ -779,6 +784,9 @@ impl HttpStatusCode for WithdrawError {
             | WithdrawError::InternalError(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
+}
+impl From<crate::ChainRoomRefusal> for WithdrawError {
+    fn from(refusal: crate::ChainRoomRefusal) -> Self { WithdrawError::UnconfirmedChainFull(refusal.to_string()) }
 }
 impl From<NumConversError> for WithdrawError {
     fn from(e: NumConversError) -> Self { WithdrawError::InternalError(e.to_string()) }

@@ -1216,6 +1216,11 @@ where
     }
 
     fn init_additional_context(&mut self) {
+        // The places of the taker funding and taker payment in the chain of unconfirmed transactions, without a
+        // check of their own: the check at order matching covers the swap (`super::chain_places`). Released in
+        // `clean_up_context`.
+        super::chain_places::forget_unfinished_swap(&self.ctx, &self.uuid);
+        self.taker_coin.reserve_chain_places(*self.uuid.as_bytes(), 2);
         let swap_info = ActiveSwapV2Info {
             uuid: self.uuid,
             maker_coin: self.maker_coin.ticker().into(),
@@ -1263,6 +1268,9 @@ where
         // Every entry, not just the two the swap trades in: an ERC20 leg files
         // its spend headroom under the platform coin (ch.52 R59).
         super::release_all_v2_locked_amounts(&self.ctx, &self.uuid);
+        // Every place of the swap in the chains of unconfirmed transactions.
+        self.taker_coin.release_chain_places(self.uuid.as_bytes());
+        super::chain_places::release_swap_places(&self.ctx, &self.uuid);
     }
 
     fn before_store(&mut self, event: &TakerSwapEvent) -> TransitionAnswer<Self::Error> {
