@@ -8704,8 +8704,8 @@ less and less often, and a server that answers is back at once.
 > (d) *Admission is this family's check.* An endpoint that is not admitted is
 > left out (R64.2): no operation asks it. The cause of the mark is "not checked
 > yet", whatever the verdict was. Admission keeps its own verdict, its
-> texts and its rhythm of 300 s, and an excluded endpoint is not on hold for
-> being excluded. It asks every configured endpoint, also one on a `slow_down`
+> texts and its rhythm of 300 s (item (g) names the one case in which it comes
+> earlier), and an excluded endpoint is not on hold for being excluded. It asks every configured endpoint, also one on a `slow_down`
 > hold, for the reason D39.11.k gives.
 >
 > (e) *Activation.* When no endpoint answered the admission at activation at
@@ -8727,6 +8727,27 @@ less and less often, and a server that answers is back at once.
 > preferred endpoint would come back to its place only with the next admission.
 > The readiness check never starts an admission and does not probe an endpoint
 > that is not admitted; this departs from R64.6 item 3.
+>
+> (g) *An early admission (decision of 2026-12-16).* The next use of the
+> endpoints evaluates the admission again before its 300 s are over when both
+> of these hold: the latest exchange with every admitted endpoint failed at
+> transport level (item (b)), and the last admission found at least one
+> configured endpoint unreachable. Without this, an endpoint that was down
+> during one admission stays unused for up to 300 s although every admitted
+> one has failed since. The rule binds every operation that asks the admitted
+> endpoints: the block download of an activation and of a later pass, the
+> mempool poll, HTLC detection and the agreed reads of chapter 51 R100. Any
+> answer of an admitted endpoint, a service-level one included, means that it
+> did not fail, also while it is on a `slow_down` hold. An endpoint excluded
+> for its verdict (R39.11.7a(a) to (d), (h), (j)) is not unreachable and gives
+> no reason for an early admission. The early admission is an ordinary one: it
+> asks every configured endpoint, and the vote, the binding of R39.11.7a(e) and
+> the rule of R39.11.7a(g) that no evaluation widens it are unchanged, so a
+> wallet without scanned blocks still needs two endpoints that agree. Uses that
+> find the admission due at the same time share one successful evaluation. 300 s
+> stays the longest age of an admission. An ordinary call that failed on every
+> admitted endpoint still makes the next use evaluate the admission, whatever
+> was left out (status update under R39.11.3).
 
 > **Status (2026-10-28).** Implemented. The lightwalletd backend names every
 > endpoint host-only; `BroadcastRejected` carries the endpoint and is logged
@@ -9003,7 +9024,16 @@ R39.11.31, with an injected clock:
 - an activation whose only endpoint fails twice at transport level and then
   answers succeeds with three evaluations; with an endpoint that always fails
   it ends with `LightwalletdUnreachable` after three; with an endpoint that
-  answers and is excluded it ends after one.
+  answers and is excluded it ends after one;
+- item (g): an endpoint that was unreachable during the admission and is back
+  serves the next attempt of a block download, and the next agreed HTLC read,
+  after every admitted endpoint has failed, with no time passing on the clock
+  of the admission. No early evaluation happens when an admitted endpoint's
+  latest exchange was answered (also by a service-level answer, also during a
+  `slow_down` hold), when no endpoint was unreachable, or when the only
+  endpoints left out were excluded for their verdict. Two uses at the same time
+  give one evaluation. An endpoint that is back on another branch stays
+  excluded.
 
 The first clause of T39.11.v (the cap) and T39.11.v's clause on service-level
 answers assert the amended rule from 2026-12-15 on.
@@ -10078,6 +10108,7 @@ entries in its list cannot be told apart. Passing the position to the fallback c
   is edited.
 - *Reloaded-original addition (2026-12-15) -- the status note of that date
   after R39.11.31, with T39.11.w.* The endpoints follow chapter 64. It records
-  the maintainer's decisions of 2026-12-15 and this repository's code; no
+  the maintainer's decisions of 2026-12-15 and, for item (g), of 2026-12-16,
+  and this repository's code; no
   forbidden-class input, so it needs no Dirty Gate pass. No cleared sentence is
   edited.

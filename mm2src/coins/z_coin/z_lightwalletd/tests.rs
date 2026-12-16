@@ -688,7 +688,7 @@ pub(crate) async fn closing_stub(stage: ClosesAfter) -> (String, tokio::task::Jo
     (url, stub)
 }
 
-fn backend_over(transport: &Arc<FakeTransport>, servers: &[&str]) -> LightwalletdBackend {
+pub(crate) fn backend_over(transport: &Arc<FakeTransport>, servers: &[&str]) -> LightwalletdBackend {
     LightwalletdBackend::new(
         transport.clone(),
         servers.iter().map(|s| (*s).to_owned()).collect(),
@@ -697,7 +697,7 @@ fn backend_over(transport: &Arc<FakeTransport>, servers: &[&str]) -> Lightwallet
     )
 }
 
-fn healthy(tips: &[u64]) -> Script {
+pub(crate) fn healthy(tips: &[u64]) -> Script {
     Script {
         info: Some(Ok(info(IRONWOOD_BRANCH, ARRR_TIP))),
         tips: tips.iter().map(|t| Ok(*t)).collect(),
@@ -1210,7 +1210,7 @@ async fn a_confirmed_transaction_satisfies_the_wait_without_any_server_side_deco
 /// scripted `fresh` ones; `tx` (when given) is the transaction the service returns.
 const HIGHEST_SEEN: u64 = 110;
 
-struct BoundBranch;
+pub(crate) struct BoundBranch;
 impl WalletBranchStore for BoundBranch {
     fn state(&self) -> Result<WalletBranchState, String> { Ok(scanned_wallet(IRONWOOD_BRANCH)) }
 
@@ -2653,7 +2653,9 @@ mod naming_and_suspension {
 // ---------------------------------------------------------------------------------------------
 
 mod node_holds {
+    use super::htlc_index::{p2sh_script_pubkey, DetectionLog, HtlcIndexError, SentOutcome};
     use super::*;
+    use crate::eth::alloy_compat::transport::test_support::{captured_log_lines_of_this_thread, install_log_capture};
     use crate::node_health::HoldReason;
     use crate::swap_evidence::SwapEvidencePolicy;
 
@@ -3130,6 +3132,259 @@ mod node_holds {
             assert!(backend.admitted_at_activation().await.is_err());
             assert_eq!(transport.called("a", "info"), evaluations, "{secs} s for each");
         }
+    }
+
+    // ---- item (g) of the note: an early admission ----------------------------------------------
+
+    /// From now on every read of `server` fails at transport level.
+    fn go_down(transport: &FakeTransport, server: &str) {
+        transport.serve(server, Script {
+            info: Some(Err(connection_failure())),
+            address_error: Some(connection_failure()),
+            ..Script::default()
+        });
+    }
+
+    /// From now on `server` is healthy.
+    fn come_up(transport: &FakeTransport, server: &str) {
+        transport.serve(server, Script {
+            tip_floor: Some(ARRR_TIP),
+            ..healthy(&[])
+        });
+    }
+
+    /// [`clocked`] after its first admission, which found the last one of `servers` unreachable and admitted the others.
+    async fn admitted_without_the_last(servers: &[&str]) -> (Arc<FakeTransport>, LightwalletdBackend, Arc<Mutex<f64>>) {
+        let (transport, backend, now) = clocked(servers);
+        let (last, others) = servers.split_last().unwrap();
+        go_down(&transport, last);
+        assert_eq!(backend.admitted().await.unwrap(), others);
+        (transport, backend, now)
+    }
+
+    /// The next tip read of `server` fails with `failure`.
+    async fn fail_a_read(
+        transport: &FakeTransport,
+        backend: &LightwalletdBackend,
+        server: &str,
+        failure: EndpointError,
+    ) {
+        fail_next_tip(transport, server, failure);
+        assert!(backend.server_tip(server).await.is_err());
+    }
+
+    /// T39.11.w (g): two admitted endpoints go down. One of them and one that was unreachable during the admission come
+    /// back, and the next agreed read asks both.
+    #[tokio::test]
+    async fn an_agreed_read_uses_an_endpoint_that_came_back() {
+        let (transport, backend, _now) = admitted_without_the_last(&["a", "b", "back"]).await;
+        let backend = backend.with_swap_evidence(SwapEvidencePolicy::TwoNodes {
+            hosts: vec!["a".into(), "b".into()],
+        });
+        let script = p2sh_script_pubkey(&[7; 20]);
+        let log = DetectionLog {
+            coin: "ARRR",
+            polling: false,
+        };
+        let sent = || backend.detect_funding(&script, ARRR_TIP - 10, &log);
+        assert_eq!(sent().await.unwrap(), SentOutcome::NotSent);
+
+        go_down(&transport, "a");
+        go_down(&transport, "b");
+        let undetermined = sent().await.unwrap_err();
+        assert!(
+            matches!(undetermined, HtlcIndexError::SwapEvidence(_)),
+            "{undetermined:?}"
+        );
+        assert_eq!(transport.called("back", "info"), 1);
+
+        come_up(&transport, "b");
+        come_up(&transport, "back");
+        assert_eq!(sent().await.unwrap(), SentOutcome::NotSent);
+        assert_eq!(transport.called("back", "info"), 2);
+        assert_eq!(transport.called("back", "tip"), 1);
+    }
+
+    /// T39.11.w (g): while the endpoint that was left out stays down, each failed attempt gives one evaluation.
+    #[tokio::test]
+    async fn failed_attempts_give_one_evaluation_each() {
+        let (transport, backend, _now) = admitted_without_the_last(&["a", "down"]).await;
+        // `a` passes every admission and fails every attempt.
+        edit(&transport, "a", |script| script.tip_floor = None);
+        for attempt in 1..=4 {
+            for _ in 0..2 {
+                assert_eq!(backend.admitted_ordered().await, Ok(vec!["a".to_owned()]));
+            }
+            assert_eq!(transport.called("down", "info"), attempt);
+            assert!(backend.server_tip("a").await.is_err());
+        }
+        // Now `a` fails the admission as well.
+        go_down(&transport, "a");
+        for attempt in 5..=8 {
+            assert!(matches!(
+                backend.admitted_ordered().await,
+                Err(LightwalletdError::AllUnreachable(_))
+            ));
+            assert_eq!(transport.called("down", "info"), attempt);
+        }
+    }
+
+    /// T39.11.w (g): an admitted endpoint whose latest exchange was answered keeps the admission, whatever the answer was
+    /// and whether the endpoint is suspended. Once the latest exchange of every one failed, the admission is evaluated.
+    #[tokio::test]
+    async fn an_answer_of_an_admitted_endpoint_keeps_the_admission() {
+        let exhausted = || status_error(tonic::Status::resource_exhausted("slow down"));
+        for answer in ["no failure", "a result", "a service-level answer", "a result on hold"] {
+            let (transport, backend, _now) = admitted_without_the_last(&["a", "b", "down"]).await;
+            fail_a_read(&transport, &backend, "a", exhausted()).await;
+            match answer {
+                "no failure" => (),
+                "a result" => {
+                    fail_a_read(&transport, &backend, "b", connection_failure()).await;
+                    assert_eq!(backend.server_tip("b").await, Ok(ARRR_TIP));
+                },
+                "a service-level answer" => {
+                    fail_a_read(&transport, &backend, "b", connection_failure()).await;
+                    let undecodable = EndpointError::Service("undecodable".to_owned());
+                    fail_a_read(&transport, &backend, "b", undecodable).await;
+                },
+                _ => {
+                    fail_a_read(&transport, &backend, "b", exhausted()).await;
+                    assert_eq!(backend.server_tip("b").await, Ok(ARRR_TIP));
+                    assert!(backend.is_suspended("a") && backend.is_suspended("b"));
+                },
+            }
+            for _ in 0..2 {
+                assert_eq!(backend.admitted().await.unwrap(), ["a", "b"]);
+            }
+            assert_eq!(transport.called("down", "info"), 1, "{answer}");
+
+            fail_a_read(&transport, &backend, "b", connection_failure()).await;
+            assert_eq!(backend.admitted().await.unwrap(), ["a", "b"]);
+            assert_eq!(transport.called("down", "info"), 2, "after {answer}");
+        }
+    }
+
+    /// T39.11.w (g): with no endpoint left out, or only one that was excluded for its verdict, the failure of every
+    /// admitted endpoint does not end the admission early.
+    #[tokio::test]
+    async fn without_an_unreachable_endpoint_the_admission_stays() {
+        for (third, admitted) in [(healthy(&[]), vec!["a", "b", "c"]), (stale_fork(), vec!["a", "b"])] {
+            let (transport, backend, _now) = clocked(&["a", "b", "c"]);
+            transport.serve("c", third);
+            assert_eq!(backend.admitted().await.unwrap(), admitted);
+            for server in &admitted {
+                fail_a_read(&transport, &backend, server, connection_failure()).await;
+            }
+            assert_eq!(backend.admitted().await.unwrap(), admitted);
+            assert_eq!(transport.called("a", "info"), 1, "{admitted:?}");
+        }
+    }
+
+    /// T39.11.w (g): two uses at the same time give one evaluation, and one line in the log that names no endpoint.
+    #[tokio::test]
+    async fn two_uses_at_the_same_time_share_an_early_evaluation() {
+        let capturing = install_log_capture();
+        let servers = ["https://early-a.example:9067", "https://early-back.example:9067"];
+        let (transport, backend, _now) = admitted_without_the_last(&servers).await;
+        let early_lines = || -> Vec<String> {
+            let lines = captured_log_lines_of_this_thread().into_iter();
+            lines.filter(|line| line.contains("checked again early")).collect()
+        };
+        fail_a_read(&transport, &backend, servers[0], connection_failure()).await;
+        come_up(&transport, servers[1]);
+        for server in servers {
+            edit(&transport, server, |script| {
+                script.info_delay = Some(Duration::from_millis(50))
+            });
+        }
+        assert!(early_lines().is_empty());
+
+        let (first, second) = tokio::join!(backend.admitted(), backend.admitted());
+        assert_eq!(first.unwrap(), servers);
+        assert_eq!(second.unwrap(), servers);
+        for server in servers {
+            assert_eq!(transport.called(server, "info"), 2);
+        }
+        if capturing {
+            let lines = early_lines();
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(
+                lines[0].starts_with("INFO ") && !lines[0].contains("example"),
+                "{lines:?}"
+            );
+        }
+    }
+
+    /// T39.11.w (g): an endpoint that is back on another branch than the wallet's stays excluded, and then gives no reason
+    /// for another evaluation.
+    #[tokio::test]
+    async fn an_endpoint_that_is_back_on_another_branch_stays_excluded() {
+        let (transport, backend, _now) = admitted_without_the_last(&["a", "fork"]).await;
+        fail_a_read(&transport, &backend, "a", connection_failure()).await;
+        transport.serve("fork", stale_fork());
+        for _ in 0..2 {
+            assert_eq!(backend.admitted().await.unwrap(), ["a"]);
+            assert_eq!(transport.called("fork", "info"), 2);
+            let excluded = backend.cached.lock().as_ref().unwrap().outcome.excluded.clone();
+            assert!(
+                matches!(&excluded[..], [(server, ExclusionReason::OutsideWalletBranch { .. })] if server == "https://fork"),
+                "{excluded:?}"
+            );
+            fail_a_read(&transport, &backend, "a", connection_failure()).await;
+        }
+
+        // The same with `a` down for the admission as well: no endpoint is left.
+        let (transport, backend, _now) = admitted_without_the_last(&["a", "fork"]).await;
+        go_down(&transport, "a");
+        assert!(backend.server_tip("a").await.is_err());
+        transport.serve("fork", stale_fork());
+        assert!(matches!(
+            backend.admitted().await,
+            Err(LightwalletdError::AllExcluded(_))
+        ));
+        assert_eq!(transport.called("fork", "tip"), 0);
+    }
+
+    /// T39.11.w (g): a wallet without scanned blocks still needs two endpoints that agree. One that is back alone is
+    /// refused, with the identifiers observed.
+    #[tokio::test]
+    async fn an_early_admission_needs_two_endpoints_for_a_wallet_without_scanned_blocks() {
+        struct Unscanned;
+        impl WalletBranchStore for Unscanned {
+            fn state(&self) -> Result<WalletBranchState, String> { Ok(fresh_wallet()) }
+
+            fn record(&self, _: u32) -> Result<(), String> { Ok(()) }
+        }
+
+        let (transport, backend, _now) = clocked(&["a", "b", "back"]);
+        backend.bind_wallet(Arc::new(Unscanned));
+        go_down(&transport, "back");
+        assert_eq!(backend.admitted().await.unwrap(), ["a", "b"]);
+        for server in ["a", "b"] {
+            go_down(&transport, server);
+            assert!(backend.server_tip(server).await.is_err());
+        }
+        come_up(&transport, "back");
+        match backend.admitted().await {
+            Err(LightwalletdError::NoBranchMajority(observed)) => {
+                assert!(observed.contains("37a5165b x1"), "{observed}")
+            },
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(transport.called("back", "tip"), 0);
+    }
+
+    /// T39.11.w (g): 300 s stays the longest age of an admission when nothing failed.
+    #[tokio::test]
+    async fn an_admission_without_a_failure_ends_after_300_s() {
+        let (transport, backend, _now) = admitted_without_the_last(&["a", "down"]).await;
+        backend.age_admission(Duration::from_secs(290));
+        assert_eq!(backend.admitted().await.unwrap(), ["a"]);
+        assert_eq!(transport.called("a", "info"), 1);
+        backend.age_admission(Duration::from_secs(10));
+        assert_eq!(backend.admitted().await.unwrap(), ["a"]);
+        assert_eq!(transport.called("a", "info"), 2);
     }
 }
 

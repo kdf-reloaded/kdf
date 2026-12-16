@@ -10005,7 +10005,8 @@ mod v6_transaction_parsing_tests {
 mod endpoint_report_tests {
     use super::tests::{test_db_dir, test_extfvk, test_params_with_zip212};
     use super::*;
-    use crate::z_coin::z_lightwalletd::tests::{closing_stub, ClosesAfter};
+    use crate::z_coin::z_lightwalletd::tests::{backend_over, closing_stub, healthy, BoundBranch, ClosesAfter,
+                                               FakeTransport, Script};
 
     /// What the walks reported: the endpoint, when the exchange began, and why it failed. Each reading of its clock is
     /// one second later.
@@ -10128,6 +10129,114 @@ mod endpoint_report_tests {
             }
             stub.abort();
         }
+    }
+
+    /// A server that answers the requests of each connection in their order, every one with the next message of `answers`,
+    /// and its URL.
+    async fn serving_stub(answers: Vec<Vec<u8>>) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const DATA: u8 = 0;
+        const HEADERS: u8 = 1;
+        const SETTINGS: u8 = 4;
+        const END_STREAM: u8 = 1;
+        const END_HEADERS: u8 = 4;
+        /// `:status 200`, `content-type: application/grpc`.
+        const HEAD: &[u8] = b"\x88\x5f\x10application/grpc";
+        /// `grpc-status: 0`.
+        const TRAILERS: &[u8] = b"\x00\x0bgrpc-status\x010";
+        fn frame(kind: u8, flags: u8, stream: [u8; 4], payload: &[u8]) -> Vec<u8> {
+            let len = (payload.len() as u32).to_be_bytes();
+            [&len[1..], &[kind, flags], &stream, payload].concat()
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let stub = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut answers = answers.iter();
+                let _ = stream.write_all(&frame(SETTINGS, 0, [0; 4], &[])).await;
+                let mut preface = [0; 24];
+                let _ = stream.read_exact(&mut preface).await;
+                let mut head = [0; 9];
+                while stream.read_exact(&mut head).await.is_ok() {
+                    let [len @ .., kind, flags, s0, s1, s2, s3] = head;
+                    let mut payload = vec![0; u32::from_be_bytes([0, len[0], len[1], len[2]]) as usize];
+                    let _ = stream.read_exact(&mut payload).await;
+                    if kind != DATA || flags & END_STREAM == 0 {
+                        continue;
+                    }
+                    let Some(answer) = answers.next() else { break };
+                    let id = [s0, s1, s2, s3];
+                    let message = [&[0], &(answer.len() as u32).to_be_bytes()[..], answer].concat();
+                    let frames = [
+                        frame(HEADERS, END_HEADERS, id, HEAD),
+                        frame(DATA, 0, id, &message),
+                        frame(HEADERS, END_HEADERS | END_STREAM, id, TRAILERS),
+                    ];
+                    let _ = stream.write_all(&frames.concat()).await;
+                }
+            }
+        });
+        (url, stub)
+    }
+
+    /// T39.11.w (g): the admission admits one endpoint and finds the other one unreachable. Then the first goes down and
+    /// the second comes back: the attempt that runs meanwhile fails, and the next one is served by the second, although no
+    /// time has passed for the admission.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_next_attempt_of_a_download_uses_an_endpoint_that_came_back() {
+        let free = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let first = format!("http://{}", free.local_addr().unwrap());
+        drop(free);
+        // The download of one block, the first one of Sapling: the tree state below it, then the block.
+        let target = 2;
+        let tree_state = z_coin_grpc::TreeState {
+            height: target - 1,
+            hash: hex::encode([1; 32]),
+            ..Default::default()
+        };
+        let block = z_coin_grpc::CompactBlock {
+            height: target,
+            hash: vec![2; 32],
+            prev_hash: vec![1; 32],
+            ..Default::default()
+        };
+        let (back, stub) = serving_stub(vec![tree_state.encode_to_vec(), block.encode_to_vec()]).await;
+
+        let transport = Arc::new(FakeTransport::default());
+        transport.serve(&first, healthy(&[]));
+        let backend = backend_over(&transport, &[&first, &back]).with_clock(Arc::new(|| 1_000.));
+        backend.bind_wallet(Arc::new(BoundBranch));
+        let history = history();
+        let attempt = || async {
+            let servers = backend.admitted_ordered().await.unwrap();
+            let fetched = history
+                .fetch_compact_blocks_from_lightwalletd(
+                    "ARRR",
+                    &test_params_with_zip212(),
+                    &servers,
+                    &backend,
+                    target,
+                    None,
+                    false,
+                    0,
+                    &|_, _| {},
+                )
+                .await;
+            (servers, fetched)
+        };
+
+        let (servers, fetched) = attempt().await;
+        assert_eq!(servers, [first.clone()]);
+        assert!(matches!(fetched, Err(ShieldedFetchError::BeforeSync(_))), "{fetched:?}");
+
+        transport.serve(&first, Script::default());
+        transport.serve(&back, healthy(&[]));
+        let (servers, fetched) = attempt().await;
+        assert_eq!(servers, [back]);
+        assert!(matches!(fetched, Ok(height) if height == target), "{fetched:?}");
+        stub.abort();
     }
 }
 

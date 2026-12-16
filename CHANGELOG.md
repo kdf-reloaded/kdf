@@ -330,6 +330,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Enabling a shielded coin asks its `lightwalletd` endpoints again when none answers.** The node tries up to three
   times, 2 seconds apart, before the activation fails with the same error as before. Detail: PR #643; CRD ch.39,
   the same note, item (e).
+- **A `lightwalletd` endpoint that was down is used as soon as the others fail.** The node checks the endpoints of a
+  shielded coin every 5 minutes and uses only those that passed. An endpoint that did not answer that check stayed
+  unused until the next one, also when every endpoint in use had failed meanwhile. The check is now repeated at the
+  next attempt in that case. Detail: PR #643; CRD ch.39, the same note, item (g).
 
 #### EVM nodes
 
