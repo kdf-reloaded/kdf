@@ -6541,12 +6541,16 @@ protocol has no request for that minimum; the refusal names it.
 >    payment's address when it sends the payment.
 > 4. *Texts (item 10).* One WARN line for each retry. The "names no minimum"
 >    clause is used when no step is left to try. A send that ends after a
->    retry was refused has the "refused again" clause with the last rate. A
->    check that fails before the first retry adds no clause.
+>    retry was refused has the "refused again" clause with the last rate,
+>    except when step 2 cannot be made: it then has the "dust amount" or the
+>    "could not be built again" clause. A check that fails before the first
+>    retry adds no clause.
 > 5. *A named rate that does not fit 64 bits* is above the limit.
 > 6. *The taker fee.* The note of 2026-12-13 holds for both steps: each
 >    version is saved before its broadcast, and each spends the first input of
 >    all the earlier ones, so no two of them can both be mined.
+> 7. *A hardware wallet (item 6)* asks for the signature once per version. With
+>    both steps that is up to three times, each with the fee of that version.
 >
 > Of the tests below, this replaces the last clause of T38.6.6o.1, and in
 > T38.6.6o.2 and T38.6.6o.3 the cases without a named minimum. T38.6.6o.7 and
