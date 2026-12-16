@@ -109,6 +109,8 @@ mod docker_tests {
     #[rustfmt::skip]
     mod qrc20_tests;
     #[rustfmt::skip]
+    mod regtest_bchd;
+    #[rustfmt::skip]
     mod slp_tests;
     #[rustfmt::skip]
     mod solana_tests;

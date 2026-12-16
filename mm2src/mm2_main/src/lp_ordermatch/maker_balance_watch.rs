@@ -134,6 +134,7 @@ impl MakerOrdersContext {
 /// Starts the watch of `ticker` and its task if a maker order with that base coin exists and no watch runs
 /// for it. Call it after adding an own maker order to the store. `seed` is the balance the creation read,
 /// `None` for restored and converted orders.
+#[cfg_attr(test, mockable)]
 pub(crate) fn start_maker_balance_watch(
     ctx: &MmArc,
     ordermatch_ctx: &OrdermatchContext,

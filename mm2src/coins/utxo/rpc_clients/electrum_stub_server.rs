@@ -106,11 +106,22 @@ struct StubState {
     reply_delays: Mutex<HashMap<String, Duration>>,
     /// The methods whose answers are held back until the hold is lifted (see [`StubServer::hold_replies`]).
     held_replies: Mutex<std::collections::HashSet<String>>,
+    /// The methods whose next answer is held back, with what releases it (see [`StubServer::hold_next_reply`]).
+    next_reply_gates: Mutex<HashMap<String, oneshot::Receiver<()>>>,
     /// The open connections, with whether each has been answered a `blockchain.headers.subscribe`.
     live: Mutex<Vec<(futures_mpsc::UnboundedSender<Control>, Arc<AtomicBool>)>>,
     listener_stop: Mutex<Option<oneshot::Sender<()>>>,
     /// Resolves when the accept loop that was last started has dropped its listener (see [`StubServer::serve`]).
     listener_closed: Mutex<Option<oneshot::Receiver<()>>>,
+}
+
+/// The answer held back by [`StubServer::hold_next_reply`]. It is written when this is released or dropped.
+#[must_use]
+pub struct HeldReply(oneshot::Sender<()>);
+
+impl HeldReply {
+    /// Lets the stub write the answer.
+    pub fn release(self) { let _ = self.0.send(()); }
 }
 
 pub struct StubServer {
@@ -190,6 +201,7 @@ impl StubServer {
             default_block_header: Mutex::new(None),
             reply_delays: Mutex::new(HashMap::new()),
             held_replies: Mutex::new(std::collections::HashSet::new()),
+            next_reply_gates: Mutex::new(HashMap::new()),
             live: Mutex::new(Vec::new()),
             listener_stop: Mutex::new(None),
             listener_closed: Mutex::new(None),
@@ -470,6 +482,19 @@ impl StubServer {
         }
     }
 
+    /// Holds back the answer to the next request of `method`, and to that one only, until the returned value is
+    /// released: the request is received and counted and its answer is decided at once; the requests of `method` that
+    /// follow are answered as usual.
+    pub fn hold_next_reply(&self, method: &str) -> HeldReply {
+        let (release, gate) = oneshot::channel();
+        self.state
+            .next_reply_gates
+            .lock()
+            .unwrap()
+            .insert(method.to_owned(), gate);
+        HeldReply(release)
+    }
+
     /// Sets the chain tip `blockchain.headers.subscribe` answers and pushes it as a header notification over
     /// every connection that has asked for headers.
     pub fn set_tip(&self, height: u64) {
@@ -633,7 +658,6 @@ fn take_scripted_error(state: &StubState, method: &str) -> Option<String> {
 /// subscription.
 fn answer(state: &StubState, behavior: StubBehavior, request: &Json, subscribed: &AtomicBool) -> Option<Json> {
     let method = request["method"].as_str().unwrap_or_default().to_owned();
-    *state.requests.lock().unwrap().entry(method.clone()).or_default() += 1;
     state
         .last_requests
         .lock()
@@ -818,9 +842,6 @@ async fn serve_connection(
             },
             single => answer(&state, behavior, single, &subscribed),
         };
-        let Some(response) = response else { continue };
-        let drop_after =
-            behavior == StubBehavior::AnswerThenDrop && methods.iter().any(|method| method != "server.version");
         let delay = {
             let delays = state.reply_delays.lock().unwrap();
             methods
@@ -834,12 +855,28 @@ async fn serve_connection(
             let held = state.held_replies.lock().unwrap();
             methods.iter().any(|method| held.contains(method))
         };
+        let gate = {
+            let mut gates = state.next_reply_gates.lock().unwrap();
+            methods.iter().find_map(|method| gates.remove(method))
+        };
+        // Counted last: once a test sees the request counted, its answer, delay and hold are decided, and what the test
+        // sets from then on is for later requests.
+        for method in &methods {
+            *state.requests.lock().unwrap().entry(method.clone()).or_default() += 1;
+        }
+        let Some(response) = response else { continue };
+        let drop_after =
+            behavior == StubBehavior::AnswerThenDrop && methods.iter().any(|method| method != "server.version");
         match delay {
-            delay if !delay.is_zero() || held => {
+            delay if !delay.is_zero() || held || gate.is_some() => {
                 let (write, state) = (write.clone(), state.clone());
                 let methods = methods.clone();
                 spawn(async move {
                     tokio::time::sleep(delay).await;
+                    if let Some(gate) = gate {
+                        // Released or dropped: the answer is written in both cases.
+                        let _ = gate.await;
+                    }
                     // A held answer waits until the hold is lifted.
                     while methods
                         .iter()
@@ -994,6 +1031,43 @@ mod tests {
             assert_eq!(
                 (answer["id"].clone(), answer["result"].clone()),
                 (json!(1), json!("held"))
+            );
+        });
+    }
+
+    #[test]
+    fn only_the_next_reply_is_held_until_it_is_released() {
+        block_on(async {
+            let server = StubServer::start(StubBehavior::Answer).await;
+            server.set_error_times("m", "first", 1);
+            server.set_result("m", json!("later"));
+            let held = server.hold_next_reply("m");
+            let stream = TcpStream::connect(server.addr()).await.expect("connect to the stub");
+            let (read, mut write) = tokio::io::split(stream);
+            let mut lines = BufReader::new(read).lines();
+            for id in [1, 2] {
+                write
+                    .write_all(format!("{}\n", call(id, "m", json!([]))).as_bytes())
+                    .await
+                    .expect("write a request");
+            }
+            // The second request is answered while the first one waits.
+            let line = lines.next_line().await.expect("read an answer").expect("an answer");
+            let answer: Json = serde_json::from_str(&line).expect("an answer is JSON");
+            assert_eq!(
+                (answer["id"].clone(), answer["result"].clone()),
+                (json!(2), json!("later"))
+            );
+            assert_eq!(server.requests("m"), 2);
+            let waited = tokio::time::timeout(Duration::from_millis(150), lines.next_line()).await;
+            assert!(waited.is_err(), "the held answer was written");
+
+            held.release();
+            let line = lines.next_line().await.expect("read an answer").expect("an answer");
+            let answer: Json = serde_json::from_str(&line).expect("an answer is JSON");
+            assert_eq!(
+                (answer["id"].clone(), answer["error"]["message"].clone()),
+                (json!(1), json!("first"))
             );
         });
     }

@@ -1467,6 +1467,12 @@ pub(crate) async fn reconcile_missing_own_maker_orders(ctx: &MmArc, ordermatch_c
 
     // Apply under the order's lock, to an order that is still there.
     for (uuid, order_mutex, base_ticker, base, rel) in reads {
+        let mut order = order_mutex.lock().await;
+        // The end of a pause may have announced the order during the reads: then it is not missing any more, and the
+        // balance watch is responsible for its volume.
+        if ordermatch_ctx.orderbook.lock().order_set.contains_key(&uuid) {
+            continue;
+        }
         let max_vol = match max_vols.get(&base_ticker) {
             Some(Ok(max_vol)) => max_vol.clone(),
             Some(Err(e)) => {
@@ -1477,7 +1483,6 @@ pub(crate) async fn reconcile_missing_own_maker_orders(ctx: &MmArc, ordermatch_c
             None => continue,
         };
 
-        let mut order = order_mutex.lock().await;
         let maker_orders = ordermatch_ctx.maker_orders_ctx.lock();
         // The order may have been cancelled or filled since it was read: then it is left alone and not announced.
         if !maker_orders.contains_key(&uuid) {
@@ -1502,6 +1507,11 @@ pub(crate) async fn reconcile_missing_own_maker_orders(ctx: &MmArc, ordermatch_c
         if let Some(order_mutex) = maybe_order_mutex {
             let cancelled = {
                 let order = order_mutex.lock().await;
+                // An order that was announced since it was read is not missing any more: it stays, and the balance
+                // checks of the announced orders are responsible for it.
+                if ordermatch_ctx.orderbook.lock().order_set.contains_key(&uuid) {
+                    continue;
+                }
                 // This checks that the order hasn't been removed by another process
                 RemovedMakerOrder::take_out(ordermatch_ctx, &order)
             };
@@ -1616,13 +1626,16 @@ pub(crate) async fn handle_timed_out_taker_orders_with(
             .compat()
             .await
             .ok();
-        {
-            let order_arc = Arc::new(AsyncMutex::new(maker_order.clone()));
-            ordermatch_ctx
-                .maker_orders_ctx
-                .lock()
-                .add_order(&maker_order, order_arc);
-        }
+        // The lock of the order is held from before it is among the own orders until it is announced or left unannounced.
+        // Every cancellation takes it, so a cancellation on another thread deletes the file after it is written here, and
+        // is announced after the order. The lock is new, so taking it does not wait. No task waits for the taker orders,
+        // which are locked here, while it holds the lock of a maker order.
+        let order_arc = Arc::new(AsyncMutex::new(maker_order));
+        let maker_order = order_arc.lock().await;
+        ordermatch_ctx
+            .maker_orders_ctx
+            .lock()
+            .add_order(&maker_order, order_arc.clone());
         // CRD ch.60 R60.4.6 item 4: the watch of the base coin starts unseeded, no balance is read here.
         start_maker_balance_watch(&ctx, ordermatch_ctx, &maker_order.base, None);
 

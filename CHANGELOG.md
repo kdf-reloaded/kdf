@@ -449,6 +449,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   settles the known limitation of 0.4.0-beta.1 "The log warns repeatedly about peer addresses that cannot be
   reached". Detail: PR #607; CRD ch.28 R27d and the status note of 2026-12-12 after R23.
 
+#### Orders
+
+- **An order that is cancelled while the node creates it from a taker order stays cancelled.** A taker order that
+  finds no match in time becomes a maker order. An order cancelled at that moment could be announced to other nodes
+  after its cancellation, so they went on showing an order that no longer existed. Its saved record could also be
+  written again, and an order placed with `save_in_history: false` then came back at the next start. Now the
+  cancellation waits until the order is saved and announced, and then removes it everywhere. Detail: PR #642; CRD ch.12,
+  status note of 2026-12-16 after R7b.
+- **An order is no longer cancelled by mistake when its pause ends.** While the node announced a paused order again,
+  the periodic check for orders missing from the order book could take it for a missing one. It then announced the order
+  a second time, or cancelled it when the balance could not be read at that moment. Detail: PR #642; CRD ch.12,
+  status note of 2026-12-16 after R7b.
+
 #### Swaps
 
 - **`import_swaps` no longer replaces the record of a running swap.** The call stored every record it was given,
@@ -548,6 +561,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   switched off now keeps its port without a moment in which another test could be given it. With two copies of the
   module side by side on two cores, 51 of 220 runs failed before and 0 of 60 after. Five tests of the dial gap
   still measure wall-clock time and can fail on a host loaded that heavily. No production code changes.
+- **Three more tests no longer depend on how fast the host is.** The test that a search for a spend asks every
+  Electrum server relied on the server with the spend not being the fastest; that server now answers only after the
+  two others were asked. A QRC20 subscription test gave a repeated placement 5 seconds; the test server now holds its
+  answer back until the placement has happened, and two related tests do the same. A taker test had a lock time one
+  second away; it now repeats its run with a later lock time when the host was too slow for the run to say anything.
+  With many copies side by side, the search test failed in 6 of 400 runs before and the taker test in 75 of 400; the
+  QRC20 test, with its process stopped for 6 seconds at a time, failed in 7 of 400. After, none of 400 runs of each
+  failed. No production code changes. Detail: PR #644.
+- **CI no longer needs packages.microsoft.com to install protoc.** The hosted runner image lists that server as a
+  package source, and when it refused, `apt-get update` failed and the job stopped. Every "Install protoc" step now
+  runs `scripts/install-protoc.sh`, which removes that source first. protoc comes from the Ubuntu archive, as before.
+  Detail: PR #644.
 - **Two more tests no longer fail on a loaded host.** A swap-evidence readiness test closed a test server's
   connection and started the check before the client had seen that connection end. The check then failed at once
   over the dead connection and never waited for the silent server. The test now waits until the client has seen
@@ -557,6 +582,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   cores, the readiness test failed in 12 of 56 runs before and in none of 408 after. The recovery test failed in 1
   of 304 runs before, and its module in 40 of 56 runs next to a build; after, the test passed all 408 runs and
   the module all 168. No production code changes.
+- **Seven QRC20 and SLP docker tests work again, and CI runs them now.** No CI job ran them before, so they had
+  fallen behind the node. The `docker-tests` job now runs every QRC20 and SLP docker test that is not ignored.
+  Four QTUM tests started their node with a coin entry without `dust`, which made the smallest trade of an order too
+  small to be accepted; they now use the value of the public coins file. A QRC20 swap test compared the swap status
+  with an old list of event names, and a unit test now keeps that list equal to the node's. The two swap tests of an
+  SLP token named no bchd node, which such a swap needs; they now start a small one that validates the tokens against
+  the test chain. The node itself is unchanged. Detail: PR #641.
 
 ### Plans touched
 
