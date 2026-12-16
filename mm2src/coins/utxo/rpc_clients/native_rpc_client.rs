@@ -71,6 +71,37 @@ impl ListTransactionsItem {
     pub fn is_conflicting(&self) -> bool { self.confirmations < 0 || !self.walletconflicts.is_empty() }
 }
 
+/// The part of the `getmempoolentry` answer the room check of the wallet's chain of unconfirmed transactions reads
+/// (`crate::utxo::chain_room`).
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct NativeMempoolEntry {
+    /// The number of the transaction's unconfirmed ancestors in the node's mempool, the transaction itself included.
+    /// `None` for a daemon that does not report it.
+    #[serde(default)]
+    pub ancestorcount: Option<u64>,
+}
+
+/// Whether `error`, the error of a `getmempoolentry` request, is the daemon's answer that the transaction is not in
+/// its mempool (JSON-RPC error code -5): a transaction this node sent that the daemon no longer holds was mined.
+pub(crate) fn is_not_in_mempool_error(error: &JsonRpcError) -> bool {
+    const NOT_FOUND_CODE: i64 = -5;
+    match &error.error {
+        JsonRpcErrorType::Response(_, answer) => answer["code"].as_i64() == Some(NOT_FOUND_CODE),
+        // A daemon that answers the error with an HTTP error status reaches the client as the text of
+        // `failed_answer_text`, which names the daemon's error code.
+        JsonRpcErrorType::Transport(text) => {
+            let marker = format!("daemon error code {NOT_FOUND_CODE}");
+            text.match_indices(&marker).any(|(at, _)| {
+                !text[at + marker.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(|next| next.is_ascii_digit())
+            })
+        },
+        _ => false,
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct ReceivedByAddressItem {
     #[serde(default)]
@@ -731,6 +762,11 @@ impl NativeClientImpl {
 
     /// https://developer.bitcoin.org/reference/rpc/getblockcount.html
     pub fn get_block_count(&self) -> RpcRes<u64> { rpc_func!(self, "getblockcount") }
+
+    /// https://developer.bitcoin.org/reference/rpc/getmempoolentry.html
+    pub fn get_mempool_entry(&self, txid: &H256Json) -> RpcRes<NativeMempoolEntry> {
+        rpc_func!(self, "getmempoolentry", txid)
+    }
 
     /// https://developer.bitcoin.org/reference/rpc/getrawtransaction.html
     /// Always returns verbose transaction

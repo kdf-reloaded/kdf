@@ -1,4 +1,5 @@
 use super::*;
+use crate::mm2::lp_swap::chain_places::{check_swap_room, maker_places, release_swap_places, taker_places, SwapLeg};
 use crate::mm2::rpc::legacy_adapter::{legacy_bare, legacy_bare_body, legacy_error, legacy_error_body, legacy_result};
 use coins::request_fee_scope::with_request_fee_scope;
 use common::log::id_for_log;
@@ -872,14 +873,18 @@ pub(crate) fn taker_lock_duration_tickers(order: &TakerOrder) -> (&str, &str) {
 /// The maker side of a matched order: finds the coins and starts the swap, unless a rule refuses it.
 pub(crate) async fn maker_swap_start(ctx: MmArc, maker_match: MakerMatch, maker_order: MakerOrder) {
     // aka "maker_loop"
+    // A swap not started releases the places its match reserved in the chains of unconfirmed transactions; a
+    // started swap releases them when its run ends.
     let taker_coin = match lp_coinfind(&ctx, &maker_order.rel).await {
         Ok(Some(c)) => c,
         Ok(None) => {
             log::error!("Coin {} is not found/enabled", maker_order.rel);
+            release_swap_places(&ctx, &maker_match.request.uuid);
             return;
         },
         Err(e) => {
             log::error!("!lp_coinfind({}): {}", maker_order.rel, e);
+            release_swap_places(&ctx, &maker_match.request.uuid);
             return;
         },
     };
@@ -888,16 +893,19 @@ pub(crate) async fn maker_swap_start(ctx: MmArc, maker_match: MakerMatch, maker_
         Ok(Some(c)) => c,
         Ok(None) => {
             log::error!("Coin {} is not found/enabled", maker_order.base);
+            release_swap_places(&ctx, &maker_match.request.uuid);
             return;
         },
         Err(e) => {
             log::error!("!lp_coinfind({}): {}", maker_order.base, e);
+            release_swap_places(&ctx, &maker_match.request.uuid);
             return;
         },
     };
     // CRD ch.05 R37: the swap is not started for a pair whose swap key is not the key it pays from.
     if let Some(mismatch) = swap_key_mismatch(&ctx, &maker_coin, &taker_coin) {
         log::warn!("Swap {} not started: {}", maker_match.request.uuid, mismatch);
+        release_swap_places(&ctx, &maker_match.request.uuid);
         return;
     }
     // CRD ch.38 R38.6.4o item 12: no new swap while a coin's Electrum servers disagree about the chain; and CRD ch.51
@@ -907,12 +915,14 @@ pub(crate) async fn maker_swap_start(ctx: MmArc, maker_match: MakerMatch, maker_
         chain_disagreement(&maker_coin, &taker_coin).or_else(|| swap_evidence_admission(&maker_coin, &taker_coin))
     {
         log::error!("Swap {} not started: {}", maker_match.request.uuid, error);
+        release_swap_places(&ctx, &maker_match.request.uuid);
         return;
     }
     // CRD ch.45 R45.6C.8: no new swap while the computer's clock is off by more than the limit. Nothing has
     // moved yet.
     if let Some(error) = crate::mm2::lp_clock_check::clock_refusal(&ctx) {
         log::warn!("Swap {} not started: {}", maker_match.request.uuid, error);
+        release_swap_places(&ctx, &maker_match.request.uuid);
         return;
     }
     let alice = bits256::from(maker_match.request.sender_pubkey.0);
@@ -1872,9 +1882,20 @@ pub(crate) async fn handle_timed_out_maker_matches(ctx: MmArc, ordermatch_ctx: &
         let published = {
             let mut order = order.lock().await;
             let old_len = order.matches.len();
-            order.matches.retain(|_, order_match| {
-                order_match.last_updated + ORDER_MATCH_TIMEOUT * 1000 > now || order_match.connected.is_some()
+            let mut dropped = Vec::new();
+            order.matches.retain(|match_uuid, order_match| {
+                let kept =
+                    order_match.last_updated + ORDER_MATCH_TIMEOUT * 1000 > now || order_match.connected.is_some();
+                if !kept {
+                    dropped.push(*match_uuid);
+                }
+                kept
             });
+            // A dropped match started no swap: the places its answer reserved in the chains of unconfirmed
+            // transactions are released.
+            for match_uuid in &dropped {
+                release_swap_places(&ctx, match_uuid);
+            }
             if old_len != order.matches.len() {
                 PublishedState::publish(ordermatch_ctx, &order, false)
             } else {
@@ -2083,6 +2104,33 @@ pub(crate) fn swap_key_cancel_line(uuid: &Uuid, mismatch: &SwapKeyMismatch) -> S
     format!("Maker order {uuid} cancelled: {mismatch}")
 }
 
+/// The room of the maker's sends of a swap answering the request `uuid`, from the maker coin `base_coin` (its
+/// payment of `base_amount`) and, for a QRC20 coin, on QTUM; the places are reserved under the request's uuid, which
+/// is the swap's uuid.
+async fn maker_answer_room(
+    ctx: &MmArc,
+    uuid: &Uuid,
+    base_coin: &MmCoinEnum,
+    rel_coin: &MmCoinEnum,
+    base_amount: &MmNumber,
+) -> Result<(), coins::ChainRoomRefusal> {
+    use crate::mm2::lp_swap::chain_places::is_qrc20;
+    let places = maker_places(is_qrc20(base_coin), is_qrc20(rel_coin));
+    let legs = [
+        SwapLeg {
+            coin: base_coin,
+            places: places.maker_coin,
+            amount: base_amount.to_decimal(),
+        },
+        SwapLeg {
+            coin: rel_coin,
+            places: places.taker_coin,
+            amount: 0.into(),
+        },
+    ];
+    check_swap_room(ctx, Some(*uuid), &legs).await
+}
+
 pub(crate) async fn process_taker_request(ctx: MmArc, from_pubkey: H256Json, taker_request: TakerRequest) {
     let our_public_id: H256Json = ctx.public_id().unwrap().bytes.into();
     if our_public_id == from_pubkey {
@@ -2161,7 +2209,23 @@ pub(crate) async fn process_taker_request(ctx: MmArc, from_pubkey: H256Json, tak
                             );
                             false
                         },
-                        None => true,
+                        // A wallet whose chain of unconfirmed transactions has no room for the maker's sends starts
+                        // no swap: the request is declined without an answer. The places are reserved in the step
+                        // of the check (maintainer decisions of 2026-12-14 and 2026-12-15).
+                        None => match maker_answer_room(&ctx, &taker_request.uuid, &base_coin, &rel_coin, &base_amount)
+                            .await
+                        {
+                            Err(refusal) => {
+                                log::debug!(
+                                    "Declined request {} for maker order {}: {}",
+                                    id_for_log(&taker_request.uuid),
+                                    id_for_log(uuid),
+                                    refusal
+                                );
+                                false
+                            },
+                            Ok(()) => true,
+                        },
                     },
                 }
             };
@@ -2680,6 +2744,37 @@ async fn taker_order_impl(
     place_taker_order(ctx, &base_coin, &rel_coin, req, action).await
 }
 
+/// The room of the taker's sends of a swap of the order `req`, without a reservation: the fee and the payment from
+/// the coin that pays (the rel coin for `buy`, the base coin for `sell`), and a QTUM place for a QRC20 coin. The
+/// order is judged as a swap with a fee, which a swap without one never exceeds.
+async fn taker_order_room(
+    ctx: &MmArc,
+    base_coin: &MmCoinEnum,
+    rel_coin: &MmCoinEnum,
+    req: &TakerOrderReq,
+    action: &TakerAction,
+) -> Result<(), coins::ChainRoomRefusal> {
+    use crate::mm2::lp_swap::chain_places::is_qrc20;
+    let (my_coin, other_coin, my_amount) = match action {
+        TakerAction::Buy => (rel_coin, base_coin, &req.volume * &req.price),
+        TakerAction::Sell => (base_coin, rel_coin, req.volume.clone()),
+    };
+    let places = taker_places(true, is_qrc20(other_coin), is_qrc20(my_coin));
+    let legs = [
+        SwapLeg {
+            coin: my_coin,
+            places: places.taker_coin,
+            amount: my_amount.to_decimal(),
+        },
+        SwapLeg {
+            coin: other_coin,
+            places: places.maker_coin,
+            amount: 0.into(),
+        },
+    ];
+    check_swap_room(ctx, None, &legs).await
+}
+
 /// The lowest price a taker order accepts, 0.00000001.
 fn min_taker_order_price() -> MmNumber { MmNumber::from(BigRational::new(1.into(), 100_000_000.into())) }
 
@@ -2712,6 +2807,12 @@ async fn place_taker_order(
     // decision of 2026-11-25/26 under CRD ch.51 R100).
     if let Some(not_ready) = pair_not_ready(base_coin, rel_coin).await {
         return MmError::err(TakerOrderError::SwapEvidenceNotReady(taker_refusal_text(&not_ready)));
+    }
+    // A wallet whose chain of unconfirmed transactions has no room for the taker's sends starts no swap: the request
+    // is not sent. Nothing is reserved here; the swap reserves its places right before its fee (maintainer
+    // decisions of 2026-12-14 and 2026-12-15).
+    if let Err(refusal) = taker_order_room(ctx, base_coin, rel_coin, &req, &action).await {
+        return MmError::err(TakerOrderError::UnconfirmedChainFull(refusal.to_string()));
     }
     // CRD ch.45 R45.6C.8: no new order while the computer's clock is off by more than the limit, before any
     // balance check.

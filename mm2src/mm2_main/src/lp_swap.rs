@@ -92,6 +92,7 @@ use uuid::Uuid;
 #[cfg(feature = "custom-swap-locktime")]
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[path = "lp_swap/chain_places.rs"] pub(crate) mod chain_places;
 #[path = "lp_swap/check_balance.rs"] mod check_balance;
 #[path = "lp_swap/dex_fee.rs"] mod dex_fee;
 #[path = "lp_swap/display_amounts.rs"]
@@ -396,6 +397,9 @@ struct SwapsContext {
     active_swaps_v2: Mutex<Vec<ActiveSwapV2Info>>,
     /// V2 swap locked amounts, keyed by coin ticker.
     locked_amounts_v2: Mutex<HashMap<String, Vec<LockedAmountV2Info>>>,
+    /// The coins through which each swap reserved places in the chains of unconfirmed transactions
+    /// (`chain_places`), so that the swap's end releases them all.
+    chain_place_holders: Mutex<HashMap<Uuid, Vec<MmCoinEnum>>>,
     /// Deduplication map for taker swap watchers. Key = taker_fee_hash, value = expiry timestamp.
     /// Prevents multiple watchers from running for the same swap simultaneously.
     pub taker_swap_watchers: PaMutex<WatcherEntryMap>,
@@ -432,6 +436,7 @@ impl SwapsContext {
                 swap_v2_msgs: Mutex::new(HashMap::new()),
                 active_swaps_v2: Mutex::new(Vec::new()),
                 locked_amounts_v2: Mutex::new(HashMap::new()),
+                chain_place_holders: Mutex::new(HashMap::new()),
                 taker_swap_watchers: PaMutex::new(HashMap::new()),
                 #[cfg(target_arch = "wasm32")]
                 swap_db: ConstructibleDb::new(ctx),

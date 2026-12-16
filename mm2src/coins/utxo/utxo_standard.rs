@@ -658,6 +658,21 @@ impl MmCoin for UtxoStandardCoin {
         .await
     }
 
+    /// The room of the wallet's chain of unconfirmed transactions (`crate::utxo::chain_room`).
+    async fn unconfirmed_chain_room(&self, request: crate::ChainRoomRequest) -> Result<(), crate::ChainRoomRefusal> {
+        crate::utxo::chain_room::swap_chain_room(self, &self.chain_ledger_scope(), &request).await
+    }
+
+    fn reserve_chain_places(&self, uuid: crate::SwapKey, places: u32) {
+        crate::utxo::chain_room::reserve_chain_places(&self.utxo_arc, self.ticker(), uuid, places)
+    }
+
+    fn release_chain_place(&self, uuid: &crate::SwapKey) { self.utxo_arc.chain_places.release_one(uuid, self.ticker()) }
+
+    fn release_chain_places(&self, uuid: &crate::SwapKey) {
+        self.utxo_arc.chain_places.release_all(uuid, self.ticker())
+    }
+
     fn get_raw_transaction(&self, req: RawTransactionRequest) -> RawTransactionFut {
         Box::new(utxo_common::get_raw_transaction(&self.utxo_arc, req).boxed().compat())
     }

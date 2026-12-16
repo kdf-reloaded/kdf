@@ -272,6 +272,10 @@ pub struct CoinsContext {
     /// The recently-spent records that QTUM and its QRC20 tokens share, by weak reference (CRD ch.38 D38.6.4Q.4
     /// status note).
     pub(crate) spent_records: SpentRecordRegistry,
+    /// The places in the chains of unconfirmed transactions that the swaps found unfinished at start-up keep until
+    /// they resume, by coin; every UTXO coin's ledger of places takes its entries at its next check
+    /// (`utxo::chain_room::PendingChainPlaces`).
+    pub(crate) pending_chain_places: Arc<crate::utxo::chain_room::PendingChainPlaces>,
     pub(crate) balance_update_handlers: AsyncMutex<Vec<Box<dyn BalanceTradeFeeUpdatedHandler + Send + Sync>>>,
     /// The swap layer's reader of the saved swaps that are not finished, registered at start; a shielded
     /// coin's activation checks the key against it (CRD ch.39 R39.8.0bd).
@@ -397,6 +401,7 @@ impl CoinsContext {
                 activation_locks: ActivationLocks::default(),
                 electrum_clients: ElectrumClientRegistry::default(),
                 spent_records: SpentRecordRegistry::default(),
+                pending_chain_places: Default::default(),
                 balance_update_handlers: AsyncMutex::new(vec![]),
                 unfinished_swaps_view: parking_lot::Mutex::new(None),
                 withdraw_task_manager: WithdrawTaskManager::new_shared(),
