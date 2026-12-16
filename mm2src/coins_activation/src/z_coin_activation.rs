@@ -805,7 +805,7 @@ impl InitStandaloneCoinActivationOps for ZCoin {
         // excluded set are different failures and neither reports a placeholder tip.
         #[cfg(not(target_arch = "wasm32"))]
         if coin.is_light() {
-            coin.admitted_lightwalletd_servers()
+            coin.admitted_lightwalletd_servers_at_activation()
                 .await
                 .map_to_mm(|e| ZcoinInitError::from_lightwalletd(&ticker, e))?;
         }

@@ -32,7 +32,8 @@ use super::z_coin_wallet_db::{dedupe_lightwalletd_endpoints, scrub_lightwalletd_
 use super::z_rpc::z_coin_grpc;
 use super::ZcoinConsensusParams;
 use crate::big_decimal_from_sat_unsigned;
-use crate::endpoint_suspension::{Suspension, SUSPENSION_BASE, SUSPENSION_CAP};
+use crate::node_health::{FailureOutcome, FailureReason, LeftOutCause, NodeFailure, NodeHealthBook, NodeHoldSettings,
+                         NodeState};
 use crate::node_url::lightwalletd_endpoint_label;
 use crate::swap_evidence::{agree, agree_with_tips, node_name, Agreement, SwapEvidencePolicy, Undetermined,
                            UndeterminedReason};
@@ -58,6 +59,7 @@ use rpc::v1::types::{Bytes as BytesJson, Transaction as RpcTransaction, H256 as 
 use serialization::{serialize, CoinVariant};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::error::Error as StdError;
 use std::fmt;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
@@ -114,6 +116,17 @@ pub(crate) const CHAIN_TIME_MAX_TIP_GAP_BLOCKS: u64 = 2;
 pub(crate) const UNDETERMINED_LOGGED_MAX: usize = 32;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How often an activation evaluates the admission at most while no endpoint answers (status note of 2026-12-15 after
+/// R39.11.31, item (e)).
+const ACTIVATION_EVALUATIONS: usize = 3;
+
+/// The time between the end of such an evaluation and the next one.
+const ACTIVATION_EVALUATION_GAP: Duration = Duration::from_secs(2);
+
+/// No evaluation of an activation begins later than this after the first one began.
+const ACTIVATION_LAST_EVALUATION: Duration = Duration::from_secs(14);
+
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 // ---------------------------------------------------------------------------------------------
@@ -204,8 +217,9 @@ fn lightwalletd_json_rpc_error(method: &str, message: String) -> JsonRpcError {
 /// How one endpoint failed one call.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum EndpointError {
-    /// Could not reach the endpoint, or it timed out.
-    Transport(String),
+    /// The attempt failed at transport level (R39.11.31(a)), for this reason of CRD ch.64 R64.3: the endpoint could not
+    /// be reached, it timed out, or the attempt ended with one of the statuses of [`transport_reason`].
+    Transport(FailureReason, String),
     /// The endpoint answered with an error status.
     Service(String),
     /// The endpoint explicitly answered "not found".
@@ -217,10 +231,20 @@ pub(crate) enum EndpointError {
     NoAddressIndex(String),
 }
 
+impl EndpointError {
+    /// Why the attempt failed at transport level; `None` for an answer of the endpoint (R39.11.31(h)).
+    fn transport_reason(&self) -> Option<FailureReason> {
+        match self {
+            EndpointError::Transport(reason, _) => Some(*reason),
+            _ => None,
+        }
+    }
+}
+
 impl fmt::Display for EndpointError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            EndpointError::Transport(m) | EndpointError::Service(m) | EndpointError::NotFound(m) => f.write_str(m),
+            EndpointError::Transport(_, m) | EndpointError::Service(m) | EndpointError::NotFound(m) => f.write_str(m),
             EndpointError::Rejected { code, message } => write!(f, "rejected ({}): {}", code, message),
             EndpointError::NoAddressIndex(m) => write!(f, "the server's node keeps no address index: {}", m),
         }
@@ -864,8 +888,9 @@ pub(crate) struct WindowRead {
 pub(crate) struct WindowError {
     /// The node could not serve a transaction in the window (R39.11.4b): bisectable.
     pub serve_failure: bool,
-    /// The attempt failed at transport level (R39.11.31(a)): the endpoint is suspended.
-    pub transport: bool,
+    /// Why the attempt failed at transport level (R39.11.31(a)), which suspends the endpoint; `None` when the endpoint
+    /// answered.
+    pub transport: Option<FailureReason>,
     pub message: String,
 }
 
@@ -876,8 +901,18 @@ impl From<&EndpointError> for WindowError {
     fn from(error: &EndpointError) -> Self {
         WindowError {
             serve_failure: matches!(error, EndpointError::Service(_) | EndpointError::NotFound(_)),
-            transport: matches!(error, EndpointError::Transport(_)),
+            transport: error.transport_reason(),
             message: error.to_string(),
+        }
+    }
+}
+
+impl From<&WindowError> for EndpointError {
+    /// The failure of the window's request as the endpoint's record takes it: at transport level, or an answer.
+    fn from(error: &WindowError) -> Self {
+        match error.transport {
+            Some(reason) => EndpointError::Transport(reason, error.message.clone()),
+            None => EndpointError::Service(error.message.clone()),
         }
     }
 }
@@ -921,13 +956,40 @@ fn mined_height(raw: u64) -> Option<u64> {
     }
 }
 
-/// The gRPC status codes that count as a transport-level failure of the attempt: the endpoint is suspended
-/// after one (R39.11.31(a)).
-pub(crate) fn is_transport_code(code: Code) -> bool {
-    matches!(
-        code,
-        Code::Unavailable | Code::DeadlineExceeded | Code::Cancelled | Code::Aborted | Code::ResourceExhausted
-    )
+/// The reason of a gRPC status that counts as a transport-level failure of the attempt, after which the endpoint is
+/// suspended (R39.11.31(a); the reasons: status note of 2026-12-15 after it, item (b)). `None` for every other status.
+///
+/// A status with a source was made by the client, not sent by the endpoint: it stands for a connection that broke or for
+/// the client's own time bound, and the code alone does not tell them apart.
+fn transport_reason(status: &tonic::Status) -> Option<FailureReason> {
+    let mut causes = std::iter::successors(StdError::source(status), |cause| (*cause).source());
+    match status.code() {
+        Code::Unavailable => Some(FailureReason::Unreachable),
+        Code::DeadlineExceeded => Some(FailureReason::Timeout),
+        Code::Cancelled => Some(
+            causes
+                .find_map(|cause| {
+                    if cause.is::<tonic::TimeoutExpired>() {
+                        return Some(FailureReason::Timeout);
+                    }
+                    let closed = cause.downcast_ref::<hyper::Error>()?.is_canceled();
+                    closed.then_some(FailureReason::Unreachable)
+                })
+                .unwrap_or(FailureReason::ServerError),
+        ),
+        Code::Aborted => Some(FailureReason::ServerError),
+        Code::ResourceExhausted => Some(FailureReason::SlowDown),
+        Code::Unknown if causes.next().is_some() => Some(FailureReason::Unreachable),
+        _ => None,
+    }
+}
+
+/// The failure of an attempt that ended with the error `status`, described by `text`.
+pub(crate) fn status_failure(status: &tonic::Status, text: String) -> EndpointError {
+    match transport_reason(status) {
+        Some(reason) => EndpointError::Transport(reason, text),
+        None => EndpointError::Service(text),
+    }
 }
 
 fn status_error(status: tonic::Status) -> EndpointError {
@@ -935,32 +997,31 @@ fn status_error(status: tonic::Status) -> EndpointError {
     if mentions_no_address_index(status.message()) {
         return EndpointError::NoAddressIndex(message);
     }
-    if is_transport_code(status.code()) {
-        return EndpointError::Transport(message);
-    }
     match status.code() {
         Code::NotFound => EndpointError::NotFound(message),
-        _ => EndpointError::Service(message),
+        _ => status_failure(&status, message),
     }
 }
 
 /// What the callers that walk the endpoints themselves (the compact-block download, the mempool poll) tell the
-/// backend about each endpoint, so that the suspension of R39.11.31 sees every attempt.
+/// backend about each exchange with an endpoint, so that the suspension of R39.11.31 sees every attempt.
 pub(crate) trait EndpointHealth: Send + Sync {
     /// The name a text uses for `server` (R39.11.29).
     fn name(&self, server: &str) -> String;
-    /// An attempt on `server` failed at transport level (R39.11.31(a)).
-    fn transport_failed(&self, server: &str, failure: &str);
-    /// `server` answered (R39.11.31(b)).
-    fn answered(&self, server: &str);
+    /// The time an exchange begins, for [`Self::exchange_ended`].
+    fn now(&self) -> f64;
+    /// An exchange with `server` that began at `began` gave a result, or ended as the error says.
+    fn exchange_ended(&self, server: &str, began: f64, result: Result<(), &EndpointError>);
 }
 
 impl EndpointHealth for LightwalletdBackend {
     fn name(&self, server: &str) -> String { LightwalletdBackend::name(self, server) }
 
-    fn transport_failed(&self, server: &str, failure: &str) { self.suspend_on_failure(server, failure) }
+    fn now(&self) -> f64 { LightwalletdBackend::now(self) }
 
-    fn answered(&self, server: &str) { self.reset_suspension(server) }
+    fn exchange_ended(&self, server: &str, began: f64, result: Result<(), &EndpointError>) {
+        LightwalletdBackend::exchange_ended(self, server, began, result)
+    }
 }
 
 type GrpcClient = super::z_coin_wallet_db::LightwalletdClient;
@@ -983,7 +1044,7 @@ impl GrpcTransport {
         // `connect_lightwalletd` already scrubs the endpoint's URL out of its error text.
         let client = ZCoinShieldedHistory::connect_lightwalletd(server)
             .await
-            .map_err(EndpointError::Transport)?;
+            .map_err(|e| EndpointError::Transport(FailureReason::Unreachable, e))?;
         self.clients.lock().insert(server.to_owned(), client.clone());
         Ok(client)
     }
@@ -993,7 +1054,7 @@ impl GrpcTransport {
         server: &str,
         result: Result<T, EndpointError>,
     ) -> Result<T, EndpointError> {
-        if matches!(result, Err(EndpointError::Transport(_))) {
+        if matches!(result, Err(EndpointError::Transport(..))) {
             self.clients.lock().remove(server);
         }
         result
@@ -1005,7 +1066,7 @@ impl GrpcTransport {
     ) -> Result<T, EndpointError> {
         tokio::time::timeout(CALL_TIMEOUT, fut)
             .await
-            .map_err(|_| EndpointError::Transport(format!("{} timed out", what)))?
+            .map_err(|_| EndpointError::Transport(FailureReason::Timeout, format!("{} timed out", what)))?
             .map(tonic::Response::into_inner)
             .map_err(status_error)
     }
@@ -1114,7 +1175,7 @@ impl LightwalletdTransport for GrpcTransport {
                 txs: Vec::new(),
                 error: Some(WindowError {
                     serve_failure: false,
-                    transport: false,
+                    transport: None,
                     message: format!("refusing the history range {}..={}", start, end),
                 }),
             };
@@ -1124,11 +1185,7 @@ impl LightwalletdTransport for GrpcTransport {
             Err(e) => {
                 return WindowRead {
                     txs: Vec::new(),
-                    error: Some(WindowError {
-                        serve_failure: false,
-                        transport: matches!(e, EndpointError::Transport(_)),
-                        message: e.to_string(),
-                    }),
+                    error: Some(WindowError::from(&e)),
                 }
             },
         };
@@ -1167,7 +1224,7 @@ impl LightwalletdTransport for GrpcTransport {
                         txs,
                         error: Some(WindowError {
                             serve_failure: false,
-                            transport: true,
+                            transport: Some(FailureReason::Timeout),
                             message: "GetTaddressTxids stream timed out".to_owned(),
                         }),
                     };
@@ -1531,10 +1588,13 @@ pub(crate) struct LightwalletdBackend {
     no_address_index: Mutex<HashMap<String, String>>,
     /// What the HTLC detection in flight for a redeem-script hash read last (R39.5.5).
     detection_progress: Mutex<HashMap<[u8; 20], String>>,
-    /// The suspension of each endpoint that failed at transport level (R39.11.31). Held in memory for the life
-    /// of this backend: a new activation starts with none, and re-evaluating admission clears none.
-    suspensions: Mutex<HashMap<String, Suspension>>,
+    /// The health of each endpoint of [`Self::servers`], by its position (R39.11.31, CRD ch.64): its suspension, whether
+    /// admission leaves it out, and when it last gave a result. Held in memory for the life of this backend: a new
+    /// activation starts with no endpoint suspended.
+    health: Arc<NodeHealthBook>,
     clock: Clock,
+    /// [`ACTIVATION_EVALUATION_GAP`], which a test shortens.
+    activation_gap: Duration,
     /// How the swap-evidence reads are judged (CRD ch.51 R100): the coin's stored policy once its family has
     /// adopted R100, else [`SwapEvidencePolicy::NotAdopted`], which keeps today's reads.
     swap_evidence: SwapEvidencePolicy,
@@ -1543,9 +1603,84 @@ pub(crate) struct LightwalletdBackend {
     /// For each swap step whose read was last undetermined, the text that was logged, so a step that stays
     /// undetermined is logged once (R100 item 9).
     undetermined_logged: Mutex<Vec<(String, String)>>,
-    /// When each endpoint last gave a successful answer (seconds since the epoch); the readiness check before a swap
-    /// starts reads it (maintainer decision of 2026-11-25/26 under CRD ch.51 R100).
-    last_answers: Mutex<HashMap<String, f64>>,
+}
+
+/// One endpoint of a backend, for the reports about its exchanges. It holds what it needs, so a readiness probe, which
+/// can outlive the check that started it, reports through it as well.
+#[derive(Clone)]
+struct EndpointRecord {
+    health: Arc<NodeHealthBook>,
+    clock: Clock,
+    node: usize,
+    server: String,
+    /// The host-only name (R39.11.29).
+    name: String,
+}
+
+impl EndpointRecord {
+    /// An exchange with the endpoint that began at `began` has ended. A transport-level failure suspends the endpoint
+    /// (R39.11.31(a), (b)), any answer ends a suspension that is not `slow_down` (CRD ch.64 R64.6 item 1), and a result
+    /// counts as heard from for the readiness check before a swap.
+    fn exchange_ended(&self, began: f64, result: Result<(), &EndpointError>) {
+        let now = (self.clock)();
+        let error = match result {
+            Ok(()) => return self.health.served(self.node, now),
+            Err(error) => error,
+        };
+        let Some(reason) = error.transport_reason() else {
+            return self.health.responded(self.node, now);
+        };
+        let secs = match self.health.failed(self.node, began, now, NodeFailure::new(reason)) {
+            FailureOutcome::NewHold { secs, .. } => secs,
+            FailureOutcome::SameFailure { lengthened: Some(secs) } => secs,
+            FailureOutcome::SameFailure { lengthened: None } => return,
+        };
+        common::log::debug!(
+            "lightwalletd endpoint {} suspended for {:.0} s after a transport-level failure ({}): {}",
+            self.name,
+            secs,
+            reason.name(),
+            scrub_lightwalletd_text(&error.to_string(), &self.server)
+        );
+    }
+}
+
+/// The exchange of one readiness probe. The readiness check ends an attempt at its bound by dropping it, so an exchange
+/// that is dropped before it ended is reported as one that timed out.
+struct ProbeExchange {
+    endpoint: Option<EndpointRecord>,
+    began: f64,
+}
+
+impl ProbeExchange {
+    fn ended(&mut self, result: Result<(), &EndpointError>) {
+        if let Some(endpoint) = self.endpoint.take() {
+            endpoint.exchange_ended(self.began, result);
+        }
+    }
+}
+
+impl Drop for ProbeExchange {
+    fn drop(&mut self) {
+        let timed_out = EndpointError::Transport(FailureReason::Timeout, "GetLatestBlock timed out".to_owned());
+        self.ended(Err(&timed_out));
+    }
+}
+
+/// An admission evaluation that admitted no endpoint.
+struct AdmissionFailure {
+    error: LightwalletdError,
+    /// No endpoint answered at all: every read failed at transport level.
+    no_answer: bool,
+}
+
+impl From<LightwalletdError> for AdmissionFailure {
+    fn from(error: LightwalletdError) -> Self {
+        AdmissionFailure {
+            error,
+            no_answer: false,
+        }
+    }
 }
 
 impl fmt::Debug for LightwalletdBackend {
@@ -1584,6 +1719,7 @@ impl LightwalletdBackend {
             labels.push(label);
         }
         LightwalletdBackend {
+            health: Arc::new(NodeHealthBook::new(servers.len(), NodeHoldSettings::default())),
             transport,
             servers,
             labels,
@@ -1597,13 +1733,19 @@ impl LightwalletdBackend {
             endpoint_budget: HTLC_DETECTION_ENDPOINT_BUDGET,
             no_address_index: Mutex::new(HashMap::new()),
             detection_progress: Mutex::new(HashMap::new()),
-            suspensions: Mutex::new(HashMap::new()),
             clock: Arc::new(common::now_float),
+            activation_gap: ACTIVATION_EVALUATION_GAP,
             swap_evidence: SwapEvidencePolicy::NotAdopted,
             ticker: String::new(),
             undetermined_logged: Mutex::new(Vec::new()),
-            last_answers: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Sets the lengths of the suspensions (CRD ch.64 R64.5). The record of the endpoints starts anew, so it is called
+    /// while the backend is built.
+    pub(crate) fn with_node_holds(mut self, settings: NodeHoldSettings) -> Self {
+        self.health = Arc::new(NodeHealthBook::new(self.servers.len(), settings));
+        self
     }
 
     /// Sets how the swap-evidence reads are judged (CRD ch.51 R100). The coin passes its policy as
@@ -1779,29 +1921,17 @@ impl LightwalletdBackend {
 
     /// `server`'s own chain tip, for a read that must come from that endpoint alone.
     pub(crate) async fn server_tip(&self, server: &str) -> Result<u64, String> {
-        match self.transport.latest_block(server).await {
-            Ok(height) => {
-                self.reset_suspension(server);
-                Ok(height)
-            },
-            Err(e) => {
-                let text = self.scrub(&e.to_string(), server);
-                if matches!(e, EndpointError::Transport(_)) {
-                    self.suspend_on_failure(server, &text);
-                }
-                Err(format!("its tip could not be read: {}", text))
-            },
-        }
+        let began = self.now();
+        let result = self.transport.latest_block(server).await;
+        self.exchange_ended(server, began, result.as_ref().map(|_| ()));
+        result.map_err(|e| format!("its tip could not be read: {}", self.scrub(&e.to_string(), server)))
     }
 
     /// `server`'s own `GetTransaction` of `txid`, for a read that must come from that endpoint alone.
     async fn server_transaction(&self, server: &str, txid: [u8; 32]) -> Result<RawTx, EndpointError> {
+        let began = self.now();
         let result = self.transport.transaction(server, txid).await;
-        match &result {
-            Ok(_) => self.reset_suspension(server),
-            Err(EndpointError::Transport(text)) => self.suspend_on_failure(server, &self.scrub(text, server)),
-            Err(_) => {},
-        }
+        self.exchange_ended(server, began, result.as_ref().map(|_| ()));
         result
     }
 
@@ -1965,19 +2095,13 @@ impl LightwalletdBackend {
         let first = tip.saturating_sub(count - 1).max(1);
         let mut times = Vec::with_capacity(count as usize);
         for height in first..=tip {
-            match self.transport.block_time(server, height).await {
-                Ok(time) => {
-                    self.reset_suspension(server);
-                    times.push(time);
-                },
-                Err(e) => {
-                    let text = self.scrub(&e.to_string(), server);
-                    if matches!(e, EndpointError::Transport(_)) {
-                        self.suspend_on_failure(server, &text);
-                    }
-                    return Err(format!("GetBlock of height {} failed: {}", height, text));
-                },
-            }
+            let began = self.now();
+            let result = self.transport.block_time(server, height).await;
+            self.exchange_ended(server, began, result.as_ref().map(|_| ()));
+            times.push(result.map_err(|e| {
+                let text = self.scrub(&e.to_string(), server);
+                format!("GetBlock of height {} failed: {}", height, text)
+            })?);
         }
         median(times.as_mut_slice())
             .map(|mtp| (mtp, tip))
@@ -2007,39 +2131,33 @@ impl LightwalletdBackend {
 
     fn now(&self) -> f64 { (self.clock)() }
 
+    /// The position of `server` in [`Self::servers`], which is its number in the record of the endpoints' health.
+    fn node(&self, server: &str) -> Option<usize> { self.servers.iter().position(|s| s == server) }
+
+    /// `server` as its exchanges are reported; `None` for a server this backend was not built with.
+    fn endpoint(&self, server: &str) -> Option<EndpointRecord> {
+        let node = self.node(server)?;
+        Some(EndpointRecord {
+            health: self.health.clone(),
+            clock: self.clock.clone(),
+            node,
+            server: server.to_owned(),
+            name: self.labels[node].clone(),
+        })
+    }
+
+    /// An exchange with `server` that began at `began` gave a result, or ended as the error says: what suspends the
+    /// endpoint and what ends its suspension ([`EndpointRecord::exchange_ended`]).
+    pub(crate) fn exchange_ended(&self, server: &str, began: f64, result: Result<(), &EndpointError>) {
+        if let Some(endpoint) = self.endpoint(server) {
+            endpoint.exchange_ended(began, result);
+        }
+    }
+
     /// Whether `server` is suspended right now.
     pub(crate) fn is_suspended(&self, server: &str) -> bool {
-        let now = self.now();
-        self.suspensions
-            .lock()
-            .get(server)
-            .map_or(false, |suspension| suspension.is_suspended(now))
-    }
-
-    /// Suspends `server` after a transport-level failure (R39.11.31(a), (b)): 20 s the first time, doubling with
-    /// each further failure before its next answer, up to 12 hours.
-    pub(crate) fn suspend_on_failure(&self, server: &str, failure: &str) {
-        let secs = self
-            .suspensions
-            .lock()
-            .entry(server.to_owned())
-            .or_default()
-            .on_failure(self.now(), SUSPENSION_BASE, SUSPENSION_CAP);
-        common::log::debug!(
-            "lightwalletd endpoint {} suspended for {:.0} s after a transport-level failure: {}",
-            self.name(server),
-            secs,
-            self.scrub(failure, server)
-        );
-    }
-
-    /// A successful answer of any method resets `server` (R39.11.31(b)), and is the endpoint's last answer for the
-    /// readiness check before a swap starts.
-    pub(crate) fn reset_suspension(&self, server: &str) {
-        if let Some(suspension) = self.suspensions.lock().get_mut(server) {
-            suspension.on_success();
-        }
-        self.last_answers.lock().insert(server.to_owned(), common::now_float());
+        let health = self.node(server).and_then(|node| self.health.health(node, self.now()));
+        health.map_or(false, |health| health.state == NodeState::OnHold)
     }
 
     /// The readiness check before a swap starts (maintainer decision of 2026-11-25/26 under CRD ch.51 R100) of the
@@ -2049,7 +2167,8 @@ impl LightwalletdBackend {
     /// endpoint is admitted, or no admission has run yet, none answers. An endpoint counts as answering when it answered within
     /// [`crate::swap_evidence::READY_WINDOW_SECS`]; otherwise, and only while the answering hosts are not enough, it
     /// is asked for its latest block, bounded by the probe timeout, in a series of attempts, at most once per
-    /// window per host (`mode`: who asks, [`crate::swap_evidence::ReadyMode`]).
+    /// window per host (`mode`: who asks, [`crate::swap_evidence::ReadyMode`]). What a probe found is reported like any
+    /// other exchange (status note of 2026-12-15 after R39.11.31, item (c)).
     ///
     /// # Errors
     ///
@@ -2070,15 +2189,15 @@ impl LightwalletdBackend {
             // admission. No admission yet admits no endpoint, so no endpoint answers for the check.
             _ => self.last_admitted(),
         };
-        let now = common::now_float();
+        let now = self.now();
         let scope = format!("zhtlc:{ticker}");
         evidence_ready(
             ticker,
             policy,
             &admitted,
             |server| node_name(server),
-            |server| match self.last_answers.lock().get(server) {
-                Some(at) if now - at < READY_WINDOW_SECS => HostReadiness::Answering,
+            |server| match self.node(server) {
+                Some(node) if self.health.heard_within(node, now, READY_WINDOW_SECS) => HostReadiness::Answering,
                 _ => HostReadiness::Unknown,
             },
             shared_readiness_probes(),
@@ -2090,12 +2209,17 @@ impl LightwalletdBackend {
             |server| {
                 let transport = self.transport.clone();
                 let server = server.clone();
+                let endpoint = self.endpoint(&server);
                 move |_bound| {
                     let transport = transport.clone();
                     let server = server.clone();
+                    let endpoint = endpoint.clone();
                     async move {
-                        let answered = transport.latest_block(&server).await.is_ok();
-                        answered
+                        let began = endpoint.as_ref().map_or(0., |endpoint| (endpoint.clock)());
+                        let mut exchange = ProbeExchange { endpoint, began };
+                        let result = transport.latest_block(&server).await;
+                        exchange.ended(result.as_ref().map(|_| ()));
+                        result.is_ok()
                     }
                 }
             },
@@ -2113,13 +2237,25 @@ impl LightwalletdBackend {
 
     /// Forgets every endpoint's last answer, as if none had answered within the readiness window.
     #[cfg(test)]
-    pub(crate) fn forget_readiness_answers(&self) { self.last_answers.lock().clear(); }
+    pub(crate) fn forget_readiness_answers(&self) {
+        let before_the_window = self.now() - crate::swap_evidence::READY_WINDOW_SECS;
+        for node in 0..self.servers.len() {
+            self.health.served(node, before_the_window);
+        }
+    }
 
     /// `endpoints` with the suspended ones moved behind the others: the unsuspended ones first, in configured
     /// order, then the suspended ones, in configured order (R39.11.31(c), (d)).
     pub(crate) fn unsuspended_first(&self, endpoints: Vec<String>) -> Vec<String> {
         let (suspended, ready): (Vec<String>, Vec<String>) = endpoints.into_iter().partition(|s| self.is_suspended(s));
         ready.into_iter().chain(suspended).collect()
+    }
+
+    /// Replaces the time between the evaluations of an activation.
+    #[cfg(test)]
+    pub(crate) fn with_activation_gap(mut self, gap: Duration) -> Self {
+        self.activation_gap = gap;
+        self
     }
 
     #[cfg(test)]
@@ -2167,6 +2303,76 @@ impl LightwalletdBackend {
     /// The probe asks every configured endpoint, suspended or not (R39.11.31(e)), so that a suspension never
     /// changes the branch vote, the consensus height or the failure reported.
     pub(crate) async fn admitted(&self) -> Result<Vec<String>, LightwalletdError> {
+        self.evaluated_admission(None).await.map_err(|failure| failure.error)
+    }
+
+    /// [`Self::admitted_ordered`] for the activation of the coin (status note of 2026-12-15 after R39.11.31, item (e)).
+    /// While no endpoint answers at all, the admission is evaluated again [`ACTIVATION_EVALUATION_GAP`] after it ended:
+    /// at most [`ACTIVATION_EVALUATIONS`] times, and never later than [`ACTIVATION_LAST_EVALUATION`] after the first one
+    /// began. The failures of one endpoint in all of them are one failure (CRD ch.64 R64.8 item 4).
+    pub(crate) async fn admitted_at_activation(&self) -> Result<Vec<String>, LightwalletdError> {
+        let began = self.now();
+        let mut evaluations = 1;
+        loop {
+            let failure = match self.evaluated_admission(Some(began)).await {
+                Ok(admitted) => return Ok(self.unsuspended_first(admitted)),
+                Err(failure) => failure,
+            };
+            let next_after = self.now() + self.activation_gap.as_secs_f64() - began;
+            if !failure.no_answer
+                || evaluations >= ACTIVATION_EVALUATIONS
+                || next_after > ACTIVATION_LAST_EVALUATION.as_secs_f64()
+            {
+                return Err(failure.error);
+            }
+            common::log::info!("lightwalletd admission: no endpoint answered, the endpoints are asked again");
+            tokio::time::sleep(self.activation_gap).await;
+            evaluations += 1;
+        }
+    }
+
+    /// One read of `server` for the admission, within [`PROBE_TIMEOUT`], reported like any other exchange
+    /// (R39.11.31(e)). `wait_began` is when the wait began that counts as one exchange (CRD ch.64 R64.8 item 4).
+    async fn probe_read<T>(
+        &self,
+        server: &str,
+        wait_began: Option<f64>,
+        op: &'static str,
+        read: impl std::future::Future<Output = Result<T, EndpointError>>,
+    ) -> Result<T, EndpointError> {
+        let began = wait_began.unwrap_or_else(|| self.now());
+        let result = tokio::time::timeout(PROBE_TIMEOUT, read).await.unwrap_or_else(|_| {
+            let text = format!("{} timed out", op);
+            Err(EndpointError::Transport(FailureReason::Timeout, text))
+        });
+        self.exchange_ended(server, began, result.as_ref().map(|_| ()));
+        result
+    }
+
+    /// Admission is this family's check of its endpoints (status note of 2026-12-15 after R39.11.31, item (d)): an
+    /// admitted endpoint passed it, every other one is left out as not checked yet, whatever the verdict was. Being
+    /// excluded suspends no endpoint.
+    ///
+    /// An admitted endpoint that was not left out has nothing to pass: its answered reads have ended its suspension
+    /// already, and a failure that another call reported since then, while the evaluation waited for a slower endpoint,
+    /// stands.
+    fn note_admission(&self, admitted: &[String]) {
+        let now = self.now();
+        for (node, label) in self.labels.iter().enumerate() {
+            if !admitted.contains(label) {
+                self.health.leave_out(node, LeftOutCause::NotChecked);
+            } else if self
+                .health
+                .health(node, now)
+                .map_or(false, |health| health.left_out.is_some())
+            {
+                self.health.check_passed(node, now);
+            }
+        }
+    }
+
+    /// The admission [`Self::admitted`] describes: the cached one while it is fresh, a new evaluation otherwise.
+    async fn evaluated_admission(&self, wait_began: Option<f64>) -> Result<Vec<String>, AdmissionFailure> {
         if let Some(admitted) = self.fresh_admission() {
             return Ok(admitted);
         }
@@ -2176,38 +2382,36 @@ impl LightwalletdBackend {
         }
 
         // Admission works on the endpoints' names, which are unique within the list (R39.11.29).
-        let probes = join_all(
+        let reads = join_all(
             self.servers
                 .iter()
-                .cloned()
                 .zip(self.labels.iter().cloned())
-                .map(|(server, label)| {
-                    let transport = self.transport.clone();
-                    async move {
-                        let probe = match tokio::time::timeout(PROBE_TIMEOUT, transport.light_info(&server)).await {
-                            Ok(Ok(info)) => {
-                                self.reset_suspension(&server);
-                                let cache_height =
-                                    match tokio::time::timeout(PROBE_TIMEOUT, transport.cache_height(&server)).await {
-                                        Ok(result) => result.map_err(|e| self.probe_failure(&server, e)),
-                                        Err(_) => {
-                                            self.suspend_on_failure(&server, "GetLatestBlock timed out");
-                                            Err("GetLatestBlock timed out".to_owned())
-                                        },
-                                    };
-                                Ok(AdmissionProbe { info, cache_height })
-                            },
-                            Ok(Err(e)) => Err(self.probe_failure(&server, e)),
-                            Err(_) => {
-                                self.suspend_on_failure(&server, "GetLightdInfo timed out");
-                                Err("GetLightdInfo timed out".to_owned())
-                            },
-                        };
-                        (label, probe)
-                    }
+                .map(|(server, label)| async move {
+                    let info = self
+                        .probe_read(server, wait_began, "GetLightdInfo", self.transport.light_info(server))
+                        .await;
+                    let probe = match info {
+                        Ok(info) => {
+                            let cache_height = self
+                                .probe_read(
+                                    server,
+                                    wait_began,
+                                    "GetLatestBlock",
+                                    self.transport.cache_height(server),
+                                )
+                                .await
+                                .map_err(|e| self.scrub(&e.to_string(), server));
+                            Ok(AdmissionProbe { info, cache_height })
+                        },
+                        Err(e) => Err(e),
+                    };
+                    let no_answer = matches!(probe, Err(EndpointError::Transport(..)));
+                    let probe = probe.map_err(|e| self.scrub(&e.to_string(), server));
+                    ((label, probe), no_answer)
                 }),
         )
         .await;
+        let (probes, unanswered): (Vec<_>, Vec<bool>) = reads.into_iter().unzip();
 
         let store = self.wallet.lock().clone();
         let wallet_state = match &store {
@@ -2242,6 +2446,7 @@ impl LightwalletdBackend {
                         common::log::warn!("could not record consensus branch {:08x}: {}", branch, e);
                     }
                 }
+                self.note_admission(&outcome.admitted);
                 let admitted = self.to_servers(&outcome.admitted);
                 *self.cached.lock() = Some(CachedAdmission {
                     at: Instant::now(),
@@ -2251,20 +2456,14 @@ impl LightwalletdBackend {
             },
             Err(e) => {
                 common::log::error!("lightwalletd admission failed, no endpoint is usable: {}", e);
+                self.note_admission(&[]);
                 *self.cached.lock() = None;
-                Err(e)
+                Err(AdmissionFailure {
+                    no_answer: !unanswered.is_empty() && unanswered.into_iter().all(|no_answer| no_answer),
+                    error: e,
+                })
             },
         }
-    }
-
-    /// What one failed admission read of `server` becomes: a text free of the endpoint's URL, and a suspension
-    /// when the failure is at transport level (R39.11.31(e)).
-    fn probe_failure(&self, server: &str, error: EndpointError) -> String {
-        let text = self.scrub(&error.to_string(), server);
-        if matches!(error, EndpointError::Transport(_)) {
-            self.suspend_on_failure(server, &text);
-        }
-        text
     }
 
     /// The admitted endpoints in the order an operation tries them: those that are not suspended in configured
@@ -2319,20 +2518,17 @@ impl LightwalletdBackend {
         let mut errors = Vec::new();
         let mut explicitly_missing = false;
         for server in admitted {
-            match call(self.transport.clone(), server.clone()).await {
-                Ok(value) => {
-                    self.reset_suspension(&server);
-                    return Ok(value);
-                },
+            let began = self.now();
+            let result = call(self.transport.clone(), server.clone()).await;
+            self.exchange_ended(&server, began, result.as_ref().map(|_| ()));
+            match result {
+                Ok(value) => return Ok(value),
                 Err(EndpointError::Rejected { code, message }) => {
                     return Err(self.rejected(&server, txid, code, message));
                 },
                 Err(e) => {
                     explicitly_missing |= matches!(e, EndpointError::NotFound(_));
                     let text = self.scrub(&e.to_string(), &server);
-                    if matches!(e, EndpointError::Transport(_)) {
-                        self.suspend_on_failure(&server, &text);
-                    }
                     common::log::debug!("lightwalletd {} on {} failed: {}", op, self.name(&server), text);
                     errors.push(format!("{}: {}", self.name(&server), text));
                 },
@@ -2554,6 +2750,7 @@ impl LightwalletdClient {
         addressing: HtlcAddressing,
         swap_evidence: SwapEvidencePolicy,
         ticker: &str,
+        node_holds: NodeHoldSettings,
     ) -> Self {
         LightwalletdClient(Arc::new(
             LightwalletdBackend::new(
@@ -2562,6 +2759,7 @@ impl LightwalletdClient {
                 AdmissionPolicy::from_params(params).with_ironwood_activation_time(ironwood_activation_time),
                 addressing,
             )
+            .with_node_holds(node_holds)
             .with_swap_evidence(swap_evidence)
             .with_ticker(ticker),
         ))

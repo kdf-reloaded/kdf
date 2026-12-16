@@ -1,7 +1,8 @@
-use super::z_lightwalletd::{is_transport_code, EndpointHealth};
+use super::z_lightwalletd::{status_failure, EndpointError, EndpointHealth};
 use super::z_rpc::z_coin_grpc;
 use super::z_tx_addresses::{AddressSide, TxAddressStore, TxAddresses};
 use super::{CheckPointBlockInfo, ShieldedFetchError, ZCoinBuildError, ZcoinConsensusParams, ZcoinDecryptionParams};
+use crate::node_health::FailureReason;
 use crate::node_url::{host_only, lightwalletd_endpoint_url, scrub_node_url, scrub_urls_in_text, UNNAMED_NODE};
 use crate::utxo::utxo_common::big_decimal_from_sat_unsigned;
 use crate::z_coin::os_rng;
@@ -111,19 +112,33 @@ trait TreeStateSource {
     async fn tree_state(&mut self, height: u64) -> Result<z_coin_grpc::TreeState, String>;
 }
 
-impl TreeStateSource for LightwalletdClient {
+/// The tree states of one lightwalletd endpoint. Each query is reported like every other exchange (CRD ch.39
+/// R39.11.31(a)).
+struct EndpointTreeStates<'a> {
+    client: &'a mut LightwalletdClient,
+    health: &'a dyn EndpointHealth,
+    server: &'a str,
+}
+
+impl TreeStateSource for EndpointTreeStates<'_> {
     async fn tree_state(&mut self, height: u64) -> Result<z_coin_grpc::TreeState, String> {
         let request = z_coin_grpc::BlockId {
             height,
             hash: Vec::new(),
         };
-        Ok(
-            tokio::time::timeout(LIGHTWALLETD_REQUEST_TIMEOUT, self.get_tree_state(request))
-                .await
-                .map_err(|_| format!("GetTreeState timed out at height {}", height))?
-                .map_err(|e| lightwalletd_error_with_sources(&e))?
-                .into_inner(),
-        )
+        let began = self.health.now();
+        let result = match tokio::time::timeout(LIGHTWALLETD_REQUEST_TIMEOUT, self.client.get_tree_state(request)).await
+        {
+            Ok(Ok(response)) => Ok(response.into_inner()),
+            Ok(Err(e)) => Err(status_failure(&e, lightwalletd_error_with_sources(&e))),
+            Err(_) => Err(EndpointError::Transport(
+                FailureReason::Timeout,
+                format!("GetTreeState timed out at height {}", height),
+            )),
+        };
+        self.health
+            .exchange_ended(self.server, began, result.as_ref().map(|_| ()));
+        result.map_err(|e| e.to_string())
     }
 }
 
@@ -616,8 +631,6 @@ impl ZCoinShieldedHistory {
         let mut sync_started = false;
         for server in servers {
             let name = health.name(server);
-            // Set when the attempt failed at transport level, which suspends the endpoint (CRD ch.39 R39.11.31).
-            let transport_failed = AtomicBool::new(false);
             let level = self.endpoint_log_level(server, pass_level);
             match self
                 .fetch_compact_blocks_from_server(
@@ -627,13 +640,13 @@ impl ZCoinShieldedHistory {
                     fetch_plan,
                     target_height,
                     progress,
-                    &transport_failed,
+                    health,
                     level,
                 )
                 .await
             {
                 Ok(fetched_height) => {
-                    health.answered(server);
+                    health.exchange_ended(server, health.now(), Ok(()));
                     *self.last_fetch_server.lock() = Some(server.clone());
                     return Ok(fetched_height);
                 },
@@ -646,9 +659,6 @@ impl ZCoinShieldedHistory {
                             ShieldedFetchError::DuringSync(scrub_lightwalletd_text(&text, server))
                         },
                     };
-                    if transport_failed.load(AtomicOrdering::Relaxed) {
-                        health.transport_failed(server, &e.to_string());
-                    }
                     log::warn!("ZCoin lightwalletd server {} failed: {}", name, e);
                     sync_started |= matches!(e, ShieldedFetchError::DuringSync(_));
                     errors.push(format!("{}: {}", name, e));
@@ -856,7 +866,7 @@ impl ZCoinShieldedHistory {
         fetch_plan: LightwalletdFetchPlan,
         target_height: u64,
         progress: &(dyn Fn(u64, u64) + Send + Sync),
-        transport_failed: &AtomicBool,
+        health: &dyn EndpointHealth,
         level: log::log_crate::Level,
     ) -> Result<u64, ShieldedFetchError> {
         let started = Instant::now();
@@ -871,11 +881,14 @@ impl ZCoinShieldedHistory {
 
         // Connecting, the local resets and the initial chain-state query below happen before any block
         // is downloaded: a failure there means the sync could not start (CRD ch.39 R39.10.14).
+        let began = health.now();
         let mut client = match Self::connect_lightwalletd(server).await {
             Ok(client) => client,
             Err(e) => {
-                transport_failed.store(true, AtomicOrdering::Relaxed);
-                return Err(ShieldedFetchError::BeforeSync(e));
+                // A transport-level failure suspends the endpoint (CRD ch.39 R39.11.31).
+                let failure = EndpointError::Transport(FailureReason::Unreachable, e);
+                health.exchange_ended(server, began, Err(&failure));
+                return Err(ShieldedFetchError::BeforeSync(failure.to_string()));
             },
         };
 
@@ -898,8 +911,13 @@ impl ZCoinShieldedHistory {
         // start from where the wallet actually ends up rather than from the plan's
         // height -- resuming above it would leave the rewound blocks unscanned.
         let start_height = if start_height > 0 {
+            let mut tree_states = EndpointTreeStates {
+                client: &mut client,
+                health,
+                server,
+            };
             let anchor = self
-                .ensure_lightwalletd_chain_state(&mut client, consensus_params.clone(), start_height - 1, level)
+                .ensure_lightwalletd_chain_state(&mut tree_states, consensus_params.clone(), start_height - 1, level)
                 .await
                 .map_err(ShieldedFetchError::BeforeSync)?;
             if anchor + 1 != start_height {
@@ -923,10 +941,12 @@ impl ZCoinShieldedHistory {
             .ok_or_else(|| ShieldedFetchError::DuringSync("Compact block height overflow".to_owned()))?;
         while batch_start <= target_height {
             let batch_end = std::cmp::min(target_height, batch_start + LIGHTWALLETD_BLOCK_BATCH_SIZE - 1);
-            fetched_height = self
-                .fetch_compact_block_batch_from_server(&mut client, batch_start, batch_end, transport_failed)
-                .await
-                .map_err(ShieldedFetchError::DuringSync)?;
+            let began = health.now();
+            let batch = self
+                .fetch_compact_block_batch_from_server(&mut client, batch_start, batch_end)
+                .await;
+            health.exchange_ended(server, began, batch.as_ref().map(|_| ()));
+            fetched_height = batch.map_err(|e| ShieldedFetchError::DuringSync(e.to_string()))?;
             if fetched_height < batch_end {
                 return Err(ShieldedFetchError::DuringSync(format!(
                     "lightwalletd returned compact blocks through {}, below requested batch end {}",
@@ -1430,13 +1450,16 @@ impl ZCoinShieldedHistory {
         Ok(CheckpointOutcome::Accepted)
     }
 
+    /// # Errors
+    ///
+    /// [`EndpointError::Transport`] when the exchange failed at transport level, [`EndpointError::Service`] when the
+    /// endpoint answered and its answer, or storing it, ends the fetch.
     async fn fetch_compact_block_batch_from_server(
         &self,
         client: &mut LightwalletdClient,
         start_height: u64,
         target_height: u64,
-        transport_failed: &AtomicBool,
-    ) -> Result<u64, String> {
+    ) -> Result<u64, EndpointError> {
         let started = Instant::now();
         log::debug!(
             "ZCoin lightwalletd requesting compact block batch {}..={}",
@@ -1456,16 +1479,15 @@ impl ZCoinShieldedHistory {
         let response = tokio::time::timeout(LIGHTWALLETD_REQUEST_TIMEOUT, client.get_block_range(request))
             .await
             .map_err(|_| {
-                transport_failed.store(true, AtomicOrdering::Relaxed);
-                format!(
-                    "GetBlockRange timed out for compact block batch {}..{}",
-                    start_height, target_height
+                EndpointError::Transport(
+                    FailureReason::Timeout,
+                    format!(
+                        "GetBlockRange timed out for compact block batch {}..{}",
+                        start_height, target_height
+                    ),
                 )
             })?
-            .map_err(|e| {
-                transport_failed.store(is_transport_code(e.code()), AtomicOrdering::Relaxed);
-                lightwalletd_error_with_sources(&e)
-            })?
+            .map_err(|e| status_failure(&e, lightwalletd_error_with_sources(&e)))?
             .into_inner();
         let mut stream = response;
 
@@ -1475,45 +1497,44 @@ impl ZCoinShieldedHistory {
             let Some(block) = tokio::time::timeout(LIGHTWALLETD_REQUEST_TIMEOUT, stream.next())
                 .await
                 .map_err(|_| {
-                    transport_failed.store(true, AtomicOrdering::Relaxed);
-                    format!(
-                        "lightwalletd compact block stream timed out for batch {}..{}",
-                        start_height, target_height
+                    EndpointError::Transport(
+                        FailureReason::Timeout,
+                        format!(
+                            "lightwalletd compact block stream timed out for batch {}..{}",
+                            start_height, target_height
+                        ),
                     )
                 })?
             else {
                 break;
             };
-            let block = block.map_err(|e| {
-                transport_failed.store(is_transport_code(e.code()), AtomicOrdering::Relaxed);
-                lightwalletd_error_with_sources(&e)
-            })?;
+            let block = block.map_err(|e| status_failure(&e, lightwalletd_error_with_sources(&e)))?;
             if block.height != expected_height {
-                return Err(format!(
+                return Err(EndpointError::Service(format!(
                     "lightwalletd returned compact block height {}, expected {} in batch {}..{}",
                     block.height, expected_height, start_height, target_height
-                ));
+                )));
             }
             if block.height > target_height {
-                return Err(format!(
+                return Err(EndpointError::Service(format!(
                     "lightwalletd returned compact block height {} beyond requested batch end {}",
                     block.height, target_height
-                ));
+                )));
             }
-            blocks.push(convert_compact_block(block)?);
+            blocks.push(convert_compact_block(block).map_err(EndpointError::Service)?);
             expected_height = expected_height
                 .checked_add(1)
-                .ok_or_else(|| "Compact block height overflow".to_owned())?;
+                .ok_or_else(|| EndpointError::Service("Compact block height overflow".to_owned()))?;
         }
 
         let last_height = expected_height.saturating_sub(1);
         if last_height < target_height {
-            Err(format!(
+            Err(EndpointError::Service(format!(
                 "lightwalletd returned compact blocks through {}, below requested {}",
                 last_height, target_height
-            ))
+            )))
         } else {
-            self.insert_compact_blocks(&blocks)?;
+            self.insert_compact_blocks(&blocks).map_err(EndpointError::Service)?;
             log::debug!(
                 "ZCoin lightwalletd fetched compact block batch {}..={} in {:?}",
                 start_height,
@@ -4072,7 +4093,7 @@ pub(crate) mod tests {
         db_dir
     }
 
-    fn test_extfvk(seed: u8) -> ExtendedFullViewingKey {
+    pub(crate) fn test_extfvk(seed: u8) -> ExtendedFullViewingKey {
         let extsk = ExtendedSpendingKey::master(&[seed; 32]).expect("a valid master key");
         #[allow(deprecated)]
         extsk.to_extended_full_viewing_key()
@@ -9684,23 +9705,24 @@ impl ZCoinShieldedHistory {
 
         for server in servers {
             let name = health.name(server);
+            let began = health.now();
             let mut client = match Self::connect_lightwalletd(server).await {
                 Ok(client) => client,
                 Err(e) => {
-                    health.transport_failed(server, &e);
+                    let failure = EndpointError::Transport(FailureReason::Unreachable, e.clone());
+                    health.exchange_ended(server, began, Err(&failure));
                     log::debug!("ZCoin mempool poll: {name} unreachable: {e}");
                     continue;
                 },
             };
+            let began = health.now();
             let stream = match client.get_mempool_tx(z_coin_grpc::Exclude { txid: Vec::new() }).await {
                 Ok(resp) => {
-                    health.answered(server);
+                    health.exchange_ended(server, began, Ok(()));
                     resp.into_inner()
                 },
                 Err(e) => {
-                    if is_transport_code(e.code()) {
-                        health.transport_failed(server, &scrub_lightwalletd_text(&e.to_string(), server));
-                    }
+                    health.exchange_ended(server, began, Err(&status_failure(&e, e.to_string())));
                     log::debug!(
                         "ZCoin mempool poll: {name} rejected GetMempoolTx: {}",
                         scrub_lightwalletd_text(&e.to_string(), server)
@@ -9715,6 +9737,7 @@ impl ZCoinShieldedHistory {
                 let tx = match tx {
                     Ok(tx) => tx,
                     Err(e) => {
+                        health.exchange_ended(server, began, Err(&status_failure(&e, e.to_string())));
                         log::debug!(
                             "ZCoin mempool poll: stream from {name} ended early: {}",
                             scrub_lightwalletd_text(&e.to_string(), server)
@@ -9973,6 +9996,138 @@ mod v6_transaction_parsing_tests {
             assert_eq!(out, raw, "height {height} round trip");
         }
         assert_eq!((v4, v6), (1, 18));
+    }
+}
+
+/// CRD ch.39 R39.11.31(a), (c) and the status note of 2026-12-15 after it: the walks that ask the endpoints themselves
+/// report every exchange.
+#[cfg(test)]
+mod endpoint_report_tests {
+    use super::tests::{test_db_dir, test_extfvk, test_params_with_zip212};
+    use super::*;
+    use crate::z_coin::z_lightwalletd::tests::{closing_stub, ClosesAfter};
+
+    /// What the walks reported: the endpoint, when the exchange began, and why it failed. Each reading of its clock is
+    /// one second later.
+    #[derive(Default)]
+    struct Recorder {
+        clock: Mutex<f64>,
+        reports: Mutex<Vec<(String, f64, Option<EndpointError>)>>,
+    }
+
+    impl EndpointHealth for Recorder {
+        fn name(&self, server: &str) -> String { server.to_owned() }
+
+        fn now(&self) -> f64 {
+            let mut clock = self.clock.lock();
+            *clock += 1.;
+            *clock
+        }
+
+        fn exchange_ended(&self, server: &str, began: f64, result: Result<(), &EndpointError>) {
+            self.reports
+                .lock()
+                .push((server.to_owned(), began, result.err().cloned()));
+        }
+    }
+
+    fn history() -> ZCoinShieldedHistory {
+        let db_dir = test_db_dir("endpoint-report-test");
+        ZCoinShieldedHistory::open_or_create("ARRR", db_dir, test_params_with_zip212(), &test_extfvk(9), None).unwrap()
+    }
+
+    /// Checks that `reports` are failures of `servers`, one each and in their order, of a connection that was not made or
+    /// broke, and returns when the exchanges began.
+    fn unreachable(reports: &Recorder, servers: &[&str]) -> Vec<f64> {
+        let reports = std::mem::take(&mut *reports.reports.lock());
+        let asked: Vec<&str> = reports.iter().map(|(server, ..)| server.as_str()).collect();
+        assert_eq!(asked, servers);
+        for (_, _, failure) in &reports {
+            assert!(
+                matches!(failure, Some(EndpointError::Transport(FailureReason::Unreachable, _))),
+                "{failure:?}"
+            );
+        }
+        reports.into_iter().map(|(_, began, _)| began).collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_download_and_the_mempool_poll_report_every_exchange() {
+        let history = history();
+        let reports = Recorder::default();
+        let free = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let refused = format!("http://{}", free.local_addr().unwrap());
+        drop(free);
+        let (broken, stub) = closing_stub(ClosesAfter::TheRequest).await;
+        let servers = [refused.clone(), broken.clone()];
+
+        assert!(history.fetch_pending_receipts(&servers, &reports, 100).await.is_empty());
+        // Each exchange has its own beginning: the connect of the first endpoint, the request to the second.
+        assert_eq!(unreachable(&reports, &[&refused, &broken]), [1., 3.]);
+
+        let fetched = history
+            .fetch_compact_blocks_from_lightwalletd(
+                "ARRR",
+                &test_params_with_zip212(),
+                &servers,
+                &reports,
+                100,
+                None,
+                false,
+                0,
+                &|_, _| {},
+            )
+            .await;
+        assert!(matches!(fetched, Err(ShieldedFetchError::BeforeSync(_))), "{fetched:?}");
+        // The connect of the first endpoint, the tree-state query to the second.
+        unreachable(&reports, &[&refused, &broken]);
+
+        let mut client = ZCoinShieldedHistory::connect_lightwalletd(&broken).await.unwrap();
+        let batch = history.fetch_compact_block_batch_from_server(&mut client, 2, 3).await;
+        assert!(
+            matches!(batch, Err(EndpointError::Transport(FailureReason::Unreachable, _))),
+            "{batch:?}"
+        );
+        stub.abort();
+    }
+
+    /// A mempool stream that breaks after it began is a second report, with the beginning of its request; a message that
+    /// cannot be decoded is an answer, and a stream that ends needs no second report.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_mempool_stream_that_breaks_is_reported() {
+        let history = history();
+        for stage in [
+            ClosesAfter::TheAnswerBegan,
+            ClosesAfter::AnUnreadableMessage,
+            ClosesAfter::AnEmptyAnswer,
+        ] {
+            let (url, stub) = closing_stub(stage).await;
+            let reports = Recorder::default();
+            assert!(history.fetch_pending_receipts(&[url], &reports, 100).await.is_empty());
+            let reports = reports.reports.into_inner();
+            assert!(
+                reports.iter().all(|(_, began, _)| *began == 2.),
+                "{stage:?}: {reports:?}"
+            );
+            let failures: Vec<_> = reports.into_iter().map(|(.., failure)| failure).collect();
+            match stage {
+                ClosesAfter::TheAnswerBegan => assert!(
+                    matches!(failures[..], [
+                        None,
+                        Some(EndpointError::Transport(FailureReason::Unreachable, _))
+                    ]),
+                    "{failures:?}"
+                ),
+                ClosesAfter::AnUnreadableMessage => {
+                    assert!(
+                        matches!(failures[..], [None, Some(EndpointError::Service(_))]),
+                        "{failures:?}"
+                    )
+                },
+                _ => assert!(matches!(failures[..], [None]), "{stage:?}: {failures:?}"),
+            }
+            stub.abort();
+        }
     }
 }
 

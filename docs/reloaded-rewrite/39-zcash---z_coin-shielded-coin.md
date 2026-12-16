@@ -8688,7 +8688,12 @@ less and less often, and a server that answers is back at once.
 > and `DEADLINE_EXCEEDED` are `timeout`; `CANCELLED` and `ABORTED` are
 > `server_error`; `RESOURCE_EXHAUSTED` is `slow_down`, so with the default
 > settings it gives at least 300 s. A suspended endpoint of any reason is still
-> asked when no other endpoint has answered (R39.11.31(d)).
+> asked when no other endpoint has answered (R39.11.31(d)). A connection that
+> breaks during a call counts as such also when the client library reports the
+> break with another status code, for example `UNKNOWN`: a status that the
+> client made itself is no answer of the endpoint. A history read that breaks
+> this way ends, and its window is not bisected (R39.11.4b(c) is about a
+> failure that the server reports).
 >
 > (c) *What ends a suspension.* R64.6 item 1: any answer, so a service-level
 > answer (R39.11.31(h)) now ends a suspension that is not `slow_down`. It still
@@ -8713,6 +8718,15 @@ less and less often, and a server that answers is back at once.
 > `LightwalletdUnreachable` as before. An admission in which an endpoint
 > answered is not repeated, whatever its verdict. An operation after the
 > activation does not wait in this way.
+>
+> (f) *What stays, against chapter 64.* The order of attempts is the one of
+> R39.11.31(c) and (d): every endpoint that is not suspended in the configured
+> order, also one whose suspension has just ended, and then the suspended ones
+> in the configured order. This departs from R64.1 item 1 and R64.6 item 2. The
+> check of this family is the admission with its own rhythm, so without this a
+> preferred endpoint would come back to its place only with the next admission.
+> The readiness check never starts an admission and does not probe an endpoint
+> that is not admitted; this departs from R64.6 item 3.
 
 > **Status (2026-10-28).** Implemented. The lightwalletd backend names every
 > endpoint host-only; `BroadcastRejected` carries the endpoint and is logged

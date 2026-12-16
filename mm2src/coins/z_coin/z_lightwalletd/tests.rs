@@ -401,6 +401,8 @@ fn status_error_classifies_the_no_address_index_message_apart_from_a_service_err
 #[derive(Default)]
 pub(crate) struct Script {
     pub(crate) info: Option<Result<ServerInfo, EndpointError>>,
+    /// What the first reads of `GetLightdInfo` fail with, one each, before `info` answers.
+    pub(crate) info_failures: VecDeque<EndpointError>,
     /// What `GetLatestBlock` answers to admission; follows the info height when unset.
     pub(crate) cache: Option<Result<u64, EndpointError>>,
     pub(crate) tips: VecDeque<Result<u64, EndpointError>>,
@@ -429,10 +431,17 @@ pub(crate) struct Script {
     pub(crate) block_time_offset: u32,
     /// `GetLightdInfo` never answers, as an endpoint that holds the request.
     pub(crate) info_hold: bool,
+    /// How long `GetLightdInfo` takes to be answered.
+    pub(crate) info_delay: Option<std::time::Duration>,
+    /// `GetLatestBlock` never answers an operation or a readiness probe.
+    pub(crate) tip_hold: bool,
 }
 
 /// Called with the bytes of every broadcast, before the scripted answer is returned.
 pub(crate) type SendObserver = Arc<dyn Fn(&[u8]) + Send + Sync>;
+
+/// Called on every `GetLightdInfo`, before the scripted answer is returned.
+pub(crate) type InfoObserver = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Default)]
 pub(crate) struct FakeTransport {
@@ -443,6 +452,7 @@ pub(crate) struct FakeTransport {
     /// The bytes handed to `send_transaction`, accepted or not, in call order.
     pub(crate) sent: Mutex<Vec<Vec<u8>>>,
     pub(crate) on_send: Mutex<Option<SendObserver>>,
+    pub(crate) on_info: Mutex<Option<InfoObserver>>,
 }
 
 impl fmt::Debug for FakeTransport {
@@ -462,7 +472,7 @@ impl FakeTransport {
             .count()
     }
 
-    fn unscripted() -> EndpointError { EndpointError::Transport("not scripted".to_owned()) }
+    fn unscripted() -> EndpointError { EndpointError::Transport(FailureReason::Unreachable, "not scripted".to_owned()) }
 }
 
 #[async_trait]
@@ -471,6 +481,22 @@ impl LightwalletdTransport for FakeTransport {
         self.record(server, "info");
         if self.scripts.lock().get(server).is_some_and(|s| s.info_hold) {
             std::future::pending::<()>().await;
+        }
+        let delay = self.scripts.lock().get(server).and_then(|s| s.info_delay);
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+        let observer = self.on_info.lock().clone();
+        if let Some(observer) = observer {
+            observer();
+        }
+        if let Some(failure) = self
+            .scripts
+            .lock()
+            .get_mut(server)
+            .and_then(|s| s.info_failures.pop_front())
+        {
+            return Err(failure);
         }
         self.scripts
             .lock()
@@ -494,6 +520,9 @@ impl LightwalletdTransport for FakeTransport {
 
     async fn latest_block(&self, server: &str) -> Result<u64, EndpointError> {
         self.record(server, "tip");
+        if self.scripts.lock().get(server).is_some_and(|s| s.tip_hold) {
+            std::future::pending::<()>().await;
+        }
         self.scripts
             .lock()
             .get_mut(server)
@@ -604,6 +633,54 @@ impl LightwalletdTransport for FakeTransport {
             None => Ok(Vec::new()),
         }
     }
+}
+
+/// How far a stub that speaks HTTP/2 by hand serves each connection before it closes it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ClosesAfter {
+    TheConnect,
+    TheRequest,
+    /// The head of a successful answer, without a message and without its end.
+    TheAnswerBegan,
+    /// That head and a message that cannot be decoded.
+    AnUnreadableMessage,
+    /// A complete successful answer without a message.
+    AnEmptyAnswer,
+}
+
+/// A stub that closes every connection after `stage`, and its URL.
+pub(crate) async fn closing_stub(stage: ClosesAfter) -> (String, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const SETTINGS: [u8; 9] = [0, 0, 0, 4, 0, 0, 0, 0, 0];
+    /// `HEADERS` of stream 1: `:status 200`, `content-type: application/grpc`.
+    const HEAD: &[u8] = b"\x00\x00\x13\x01\x04\x00\x00\x00\x01\x88\x5f\x10application/grpc";
+    /// `DATA` of stream 1: a message of one byte that is no protobuf field.
+    const UNREADABLE: &[u8] = b"\x00\x00\x06\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x01\xff";
+    /// The last `HEADERS` of stream 1: `grpc-status: 0`.
+    const END: &[u8] = b"\x00\x00\x0f\x01\x05\x00\x00\x00\x01\x00\x0bgrpc-status\x010";
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let stub = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            if matches!(stage, ClosesAfter::TheConnect) {
+                continue;
+            }
+            let _ = stream.write_all(&SETTINGS).await;
+            // The request has arrived once a pause follows the bytes read.
+            let mut buffer = [0; 4096];
+            while let Ok(Ok(1..)) = tokio::time::timeout(Duration::from_millis(200), stream.read(&mut buffer)).await {}
+            let answer: &[&[u8]] = match stage {
+                ClosesAfter::TheConnect | ClosesAfter::TheRequest => continue,
+                ClosesAfter::TheAnswerBegan => &[HEAD],
+                ClosesAfter::AnUnreadableMessage => &[HEAD, UNREADABLE],
+                ClosesAfter::AnEmptyAnswer => &[HEAD, END],
+            };
+            let _ = stream.write_all(&answer.concat()).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    (url, stub)
 }
 
 fn backend_over(transport: &Arc<FakeTransport>, servers: &[&str]) -> LightwalletdBackend {
@@ -754,7 +831,10 @@ async fn a_transport_failure_on_broadcast_does_move_on_to_the_next_endpoint() {
     }
     let transport = Arc::new(FakeTransport::default());
     let mut first = healthy(&[]);
-    first.send = Some(Err(EndpointError::Transport("reset".to_owned())));
+    first.send = Some(Err(EndpointError::Transport(
+        FailureReason::Unreachable,
+        "reset".to_owned(),
+    )));
     let mut second = healthy(&[]);
     second.send = Some(Ok(None));
     transport.serve("first", first);
@@ -835,7 +915,10 @@ async fn t51_t47_the_typed_send_tells_a_refusal_and_answers_as_the_plain_send() 
     for (send, refused) in [
         (Ok(None), false),
         (Err(rejected), true),
-        (Err(EndpointError::Transport("reset".to_owned())), false),
+        (
+            Err(EndpointError::Transport(FailureReason::Unreachable, "reset".to_owned())),
+            false,
+        ),
         (Err(EndpointError::NotFound("gone".to_owned())), false),
     ] {
         let bytes = BytesJson::from(WITHDRAW.bytes());
@@ -897,7 +980,10 @@ async fn t51_t49_a_refused_second_broadcast_asks_the_server_for_the_transaction(
         }
     ));
 
-    let (client, transport) = client_answering(Err(EndpointError::Transport("reset".to_owned())), None);
+    let (client, transport) = client_answering(
+        Err(EndpointError::Transport(FailureReason::Unreachable, "reset".to_owned())),
+        None,
+    );
     assert!(matches!(
         client.rebroadcast_recorded(WITHDRAW.bytes()).await,
         RecordedRebroadcast::Unknown(_)
@@ -1366,7 +1452,7 @@ fn tx_at(height: u64, tag: u8) -> RawTx {
 fn serve_failure() -> WindowError {
     WindowError {
         serve_failure: true,
-        transport: false,
+        transport: None,
         message: "No information available about transaction".to_owned(),
     }
 }
@@ -1533,7 +1619,7 @@ async fn a_transport_failure_ends_the_read_without_claiming_a_clean_answer() {
             txs: vec![tx_at(3, 1)],
             error: Some(WindowError {
                 serve_failure: false,
-                transport: true,
+                transport: Some(FailureReason::Unreachable),
                 message: "connection reset".to_owned(),
             }),
         })
@@ -1567,7 +1653,7 @@ fn refusing_every_request(calls: Arc<Mutex<usize>>) -> impl FnMut(u64, u64) -> f
             txs: Vec::new(),
             error: Some(WindowError {
                 serve_failure: true,
-                transport: false,
+                transport: None,
                 message: "Internal error: the node could not serve a transaction".to_owned(),
             }),
         })
@@ -1624,7 +1710,7 @@ async fn four_unservable_heights_in_a_window_are_tolerated_and_a_fifth_is_not() 
                 txs: Vec::new(),
                 error: failing.then(|| WindowError {
                     serve_failure: true,
-                    transport: false,
+                    transport: None,
                     message: "no such mempool or blockchain transaction".to_owned(),
                 }),
             })
@@ -2223,7 +2309,9 @@ mod naming_and_suspension {
         fn record(&self, _: u32) -> Result<(), String> { Ok(()) }
     }
 
-    fn transport_failure() -> EndpointError { EndpointError::Transport("connection reset".to_owned()) }
+    fn transport_failure() -> EndpointError {
+        EndpointError::Transport(FailureReason::Unreachable, "connection reset".to_owned())
+    }
 
     /// A backend whose clock the test moves, over endpoints `a`, `b` and `c` that are all healthy.
     fn clocked(transport: &Arc<FakeTransport>, servers: &[&str]) -> (LightwalletdBackend, Arc<Mutex<f64>>) {
@@ -2299,7 +2387,7 @@ mod naming_and_suspension {
         }
         fail_next_tip(&transport, "a");
         backend.fresh_tip().await.unwrap();
-        *now.lock() += 12.0 * 3600.0 - 1.0;
+        *now.lock() += 3600.0 - 1.0;
         assert!(backend.is_suspended("a"));
         *now.lock() += 1.0;
         assert!(!backend.is_suspended("a"));
@@ -2357,7 +2445,7 @@ mod naming_and_suspension {
         backend.bind_wallet(Arc::new(NoBinding));
 
         // `a` and `b` are on one branch, `c` on another: without `a`'s vote there is no strict majority.
-        backend.suspend_on_failure("a", "connection reset");
+        backend.exchange_ended("a", backend.now(), Err(&transport_failure()));
         assert!(backend.is_suspended("a"));
         let probes_before = transport.called("a", "info");
         let admitted = backend.admitted().await.unwrap();
@@ -2427,7 +2515,7 @@ mod naming_and_suspension {
             "https://a.naming.example:1",
             "https://b.naming.example:2",
         ]);
-        backend.suspend_on_failure("https://a.naming.example:1", "earlier failure");
+        backend.exchange_ended("https://a.naming.example:1", backend.now(), Err(&transport_failure()));
 
         let err = backend.admitted().await.unwrap_err();
         assert!(matches!(err, LightwalletdError::AllUnreachable(_)), "{err:?}");
@@ -2490,7 +2578,10 @@ mod naming_and_suspension {
         let fork = "https://fork.naming.example:9067/path?key=SECRET";
         let transport = Arc::new(FakeTransport::default());
         let mut failing_script = Script::default();
-        failing_script.info = Some(Err(EndpointError::Transport(format!("connect to {failing} refused"))));
+        failing_script.info = Some(Err(EndpointError::Transport(
+            FailureReason::Unreachable,
+            format!("connect to {failing} refused"),
+        )));
         transport.serve(failing, failing_script);
         transport.serve(healthy_a, healthy(&[]));
         transport.serve(healthy_b, healthy(&[]));
@@ -2518,10 +2609,13 @@ mod naming_and_suspension {
                 .get_mut(server)
                 .unwrap()
                 .tips
-                .push_back(Err(EndpointError::Transport(format!(
-                    "error sending request for url ({}) failed",
-                    crate::node_url::lightwalletd_endpoint_url(server)
-                ))));
+                .push_back(Err(EndpointError::Transport(
+                    FailureReason::Unreachable,
+                    format!(
+                        "error sending request for url ({}) failed",
+                        crate::node_url::lightwalletd_endpoint_url(server)
+                    ),
+                )));
         }
         texts.push(backend.fresh_tip().await.unwrap_err().to_string());
         texts.push(backend.scrub(&format!("dns error for {failing}"), failing));
@@ -2545,6 +2639,471 @@ mod naming_and_suspension {
                     assert!(!line.contains(secret), "a credential part reaches a log line");
                 }
             }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// CRD ch.64 and the status note of 2026-12-15 after R39.11.31 (T39.11.w)
+// ---------------------------------------------------------------------------------------------
+
+mod node_holds {
+    use super::*;
+    use crate::node_health::HoldReason;
+    use crate::swap_evidence::SwapEvidencePolicy;
+
+    struct Bound;
+    impl WalletBranchStore for Bound {
+        fn state(&self) -> Result<WalletBranchState, String> { Ok(scanned_wallet(IRONWOOD_BRANCH)) }
+
+        fn record(&self, _: u32) -> Result<(), String> { Ok(()) }
+    }
+
+    fn connection_failure() -> EndpointError { status_error(tonic::Status::unavailable("connection reset")) }
+
+    /// A backend over `servers`, all healthy at the same height, and the clock its suspensions are measured by.
+    fn clocked(servers: &[&str]) -> (Arc<FakeTransport>, LightwalletdBackend, Arc<Mutex<f64>>) {
+        let transport = Arc::new(FakeTransport::default());
+        for server in servers {
+            transport.serve(server, Script {
+                tip_floor: Some(ARRR_TIP),
+                ..healthy(&[])
+            });
+        }
+        let now = Arc::new(Mutex::new(1_000.0));
+        let clock = now.clone();
+        let backend = backend_over(&transport, servers).with_clock(Arc::new(move || *clock.lock()));
+        backend.bind_wallet(Arc::new(Bound));
+        (transport, backend, now)
+    }
+
+    fn edit(transport: &FakeTransport, server: &str, change: impl FnOnce(&mut Script)) {
+        change(transport.scripts.lock().get_mut(server).unwrap());
+    }
+
+    fn fail_next_tip(transport: &FakeTransport, server: &str, failure: EndpointError) {
+        edit(transport, server, |script| script.tips.push_back(Err(failure)));
+    }
+
+    /// Moves the clock to the end of the suspension of `server` and checks that it ends `secs` from now.
+    fn assert_suspended_for(backend: &LightwalletdBackend, now: &Mutex<f64>, server: &str, secs: f64) {
+        *now.lock() += secs - 1.0;
+        assert!(backend.is_suspended(server), "shorter than {secs} s");
+        *now.lock() += 1.0;
+        assert!(!backend.is_suspended(server), "longer than {secs} s");
+    }
+
+    /// T39.11.w (a): with three endpoints free the suspensions of one double up to one hour.
+    #[tokio::test]
+    async fn with_three_free_endpoints_the_suspensions_double_up_to_one_hour() {
+        let (transport, backend, now) = clocked(&["a", "b", "c"]);
+        for secs in [20., 40., 80., 160., 320., 640., 1_280., 2_560., 3_600., 3_600.] {
+            fail_next_tip(&transport, "a", connection_failure());
+            assert_eq!(backend.fresh_tip().await.unwrap().read, ARRR_TIP);
+            assert_suspended_for(&backend, &now, "a", secs);
+        }
+    }
+
+    /// T39.11.w (a): with two endpoints a suspension never doubles.
+    #[tokio::test]
+    async fn with_two_endpoints_every_suspension_lasts_20_s() {
+        let (transport, backend, now) = clocked(&["a", "b"]);
+        for _ in 0..4 {
+            fail_next_tip(&transport, "a", connection_failure());
+            assert_eq!(backend.fresh_tip().await.unwrap().read, ARRR_TIP);
+            assert_suspended_for(&backend, &now, "a", 20.);
+        }
+    }
+
+    /// T39.11.w (b), (c): `RESOURCE_EXHAUSTED` suspends for 300 s and no answer ends that earlier, also not a passed
+    /// admission; with every endpoint suspended the operation still asks it.
+    #[tokio::test]
+    async fn resource_exhausted_suspends_for_300_s_and_an_answer_does_not_end_it() {
+        let (transport, backend, now) = clocked(&["a", "b", "c"]);
+        let exhausted = || status_error(tonic::Status::resource_exhausted("slow down"));
+        fail_next_tip(&transport, "a", exhausted());
+        backend.fresh_tip().await.unwrap();
+
+        *now.lock() += 100.;
+        assert_eq!(backend.server_tip("a").await, Ok(ARRR_TIP));
+        assert!(backend.is_suspended("a"), "an answer does not end it");
+        backend.age_admission(ADMISSION_REEVALUATION_INTERVAL);
+        assert_eq!(backend.admitted().await.unwrap().len(), 3);
+        assert_eq!(transport.called("a", "info"), 2, "admission asks it all the same");
+        assert!(backend.is_suspended("a"), "a passed admission does not end it");
+
+        for server in ["b", "c"] {
+            edit(&transport, server, |script| script.tip_floor = None);
+        }
+        let asked = transport.called("a", "tip");
+        assert_eq!(backend.fresh_tip().await.unwrap().read, ARRR_TIP);
+        assert_eq!(transport.called("a", "tip"), asked + 1);
+
+        assert_suspended_for(&backend, &now, "a", 200.);
+        assert_eq!(backend.server_tip("a").await, Ok(ARRR_TIP));
+        // The answer after its end started the row over.
+        fail_next_tip(&transport, "a", connection_failure());
+        assert!(backend.server_tip("a").await.is_err());
+        assert_suspended_for(&backend, &now, "a", 20.);
+    }
+
+    /// T39.11.w (c): a service-level answer of any kind ends the suspension after a timeout and starts none.
+    #[tokio::test]
+    async fn a_service_level_answer_ends_a_suspension_and_starts_none() {
+        let (transport, backend, now) = clocked(&["a"]);
+        edit(&transport, "a", |script| {
+            script.transaction = Some(Err(EndpointError::NotFound("unknown txid".to_owned())));
+            script.send = Some(Err(EndpointError::Rejected {
+                code: -26,
+                message: "rejected".to_owned(),
+            }));
+            script.balance = Some(Err(EndpointError::NoAddressIndex(NO_ADDRESS_INDEX_MESSAGE.to_owned())));
+        });
+        for answer in ["not found", "rejected", "no address index", "undecodable"] {
+            for suspended in [false, true] {
+                // The admission runs first, so that only the answer below can end the suspension.
+                backend.admitted().await.unwrap();
+                *now.lock() += 1.;
+                let admissions = transport.called("a", "info");
+                if suspended {
+                    fail_next_tip(
+                        &transport,
+                        "a",
+                        status_error(tonic::Status::deadline_exceeded("too late")),
+                    );
+                    assert!(backend.server_tip("a").await.is_err());
+                }
+                assert_eq!(backend.is_suspended("a"), suspended, "before {answer}");
+                let failed = match answer {
+                    "not found" => backend.transaction([1; 32]).await.is_err(),
+                    "rejected" => backend.send_transaction(vec![1, 2, 3]).await.is_err(),
+                    "no address index" => backend.taddr_balance(Vec::new()).await.is_err(),
+                    _ => {
+                        fail_next_tip(&transport, "a", EndpointError::Service("undecodable".to_owned()));
+                        backend.fresh_tip().await.is_err()
+                    },
+                };
+                assert!(failed);
+                assert_eq!(transport.called("a", "info"), admissions);
+                assert!(!backend.is_suspended("a"), "after {answer}");
+            }
+        }
+    }
+
+    /// T39.11.w (a): two calls that run at the same time and both fail give one suspension of 20 s.
+    #[tokio::test]
+    async fn calls_that_fail_at_the_same_time_are_one_failure() {
+        let (transport, backend, now) = clocked(&["a", "b", "c"]);
+        edit(&transport, "a", |script| {
+            script.send = Some(Err(connection_failure()));
+            script.send_delay = Some(Duration::from_millis(100));
+        });
+        edit(&transport, "b", |script| script.send = Some(Ok(None)));
+        backend.admitted().await.unwrap();
+
+        let later = async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            *now.lock() += 5.;
+        };
+        let (first, second, ()) = tokio::join!(
+            backend.send_transaction(vec![1]),
+            backend.send_transaction(vec![2]),
+            later
+        );
+        assert!(first.is_ok() && second.is_ok());
+        assert_eq!(transport.called("a", "send"), 2);
+        assert_suspended_for(&backend, &now, "a", 20.);
+
+        // A call that begins after the suspension began takes the next place.
+        assert!(backend.send_transaction(vec![3]).await.is_ok());
+        assert_suspended_for(&backend, &now, "a", 40.);
+    }
+
+    /// The two settings of CRD ch.64 R64.5 set the lengths.
+    #[tokio::test]
+    async fn the_settings_set_the_lengths_of_the_suspensions() {
+        let (transport, backend, now) = clocked(&["a", "b", "c"]);
+        let conf = json!({ "node_hold_start_s": 5, "node_hold_cap_s": 12 });
+        let backend = backend.with_node_holds(NodeHoldSettings::from_conf(&conf).unwrap());
+        for secs in [5., 10., 12., 12.] {
+            fail_next_tip(&transport, "a", connection_failure());
+            backend.fresh_tip().await.unwrap();
+            assert_suspended_for(&backend, &now, "a", secs);
+        }
+    }
+
+    /// Item (b) of the note: the reason of each failure of R39.11.31(a); every other status code is an answer.
+    #[tokio::test]
+    async fn every_transport_level_failure_has_its_reason() {
+        let (transport, backend, now) = clocked(&["a"]);
+        backend.admitted().await.unwrap();
+        for (code, reason) in [
+            (Code::Unavailable, FailureReason::Unreachable),
+            (Code::DeadlineExceeded, FailureReason::Timeout),
+            (Code::Cancelled, FailureReason::ServerError),
+            (Code::Aborted, FailureReason::ServerError),
+            (Code::ResourceExhausted, FailureReason::SlowDown),
+        ] {
+            fail_next_tip(&transport, "a", status_error(tonic::Status::new(code, "")));
+            assert!(backend.server_tip("a").await.is_err());
+            let health = backend.health.health(0, *now.lock()).unwrap();
+            assert_eq!(health.reason, Some(HoldReason::Failure(reason)), "{code:?}");
+            *now.lock() += 300.;
+            assert_eq!(backend.server_tip("a").await, Ok(ARRR_TIP));
+        }
+        for code in [
+            Code::Unknown,
+            Code::InvalidArgument,
+            Code::NotFound,
+            Code::PermissionDenied,
+            Code::FailedPrecondition,
+            Code::OutOfRange,
+            Code::Unimplemented,
+            Code::Internal,
+            Code::DataLoss,
+            Code::Unauthenticated,
+        ] {
+            fail_next_tip(&transport, "a", status_error(tonic::Status::new(code, "")));
+            assert!(backend.server_tip("a").await.is_err());
+            let health = backend.health.health(0, *now.lock()).unwrap();
+            assert_eq!(health.state, NodeState::Active, "{code:?}");
+        }
+    }
+
+    /// R39.11.31(a), item (b) of the note, over the real transport: a connection that is refused and one that breaks,
+    /// at any stage of a call, are `unreachable`, and never an answer.
+    #[tokio::test]
+    async fn a_refused_and_a_broken_connection_are_unreachable() {
+        let transport = GrpcTransport::default();
+        let free = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let refused = format!("http://{}", free.local_addr().unwrap());
+        drop(free);
+        let failure = transport.light_info(&refused).await.unwrap_err();
+        assert_eq!(
+            failure.transport_reason(),
+            Some(FailureReason::Unreachable),
+            "{failure:?}"
+        );
+
+        for stage in [
+            ClosesAfter::TheConnect,
+            ClosesAfter::TheRequest,
+            ClosesAfter::TheAnswerBegan,
+        ] {
+            let (url, stub) = closing_stub(stage).await;
+            let failure = transport.light_info(&url).await.unwrap_err();
+            assert_eq!(
+                failure.transport_reason(),
+                Some(FailureReason::Unreachable),
+                "{stage:?}: {failure:?}"
+            );
+            let read = transport.taddr_txids(&url, "t1", 1, 2).await;
+            let error = read.error.expect("the stream broke");
+            assert_eq!(
+                error.transport,
+                Some(FailureReason::Unreachable),
+                "{stage:?}: {error:?}"
+            );
+            assert!(!error.serve_failure);
+            stub.abort();
+        }
+    }
+
+    /// Item (d) of the note: an endpoint that admission does not admit is left out as not checked yet and is not
+    /// suspended; a later admission that admits it takes the mark back.
+    #[tokio::test]
+    async fn an_endpoint_that_is_not_admitted_is_left_out_and_not_suspended() {
+        let (transport, backend, now) = clocked(&["a", "fork", "down"]);
+        transport.serve("fork", stale_fork());
+        transport.serve("down", Script {
+            info: Some(Err(connection_failure())),
+            ..Script::default()
+        });
+        let left_out = || -> Vec<Option<LeftOutCause>> {
+            let health = backend.health.snapshot(*now.lock());
+            health.into_iter().map(|health| health.left_out).collect()
+        };
+        let not_checked = Some(LeftOutCause::NotChecked);
+        assert_eq!(left_out(), [not_checked; 3], "before the first admission");
+
+        assert_eq!(backend.admitted().await, Ok(vec!["a".to_owned()]));
+        assert_eq!(left_out(), [None, not_checked, not_checked]);
+        assert!(!backend.is_suspended("fork"), "being excluded suspends nothing");
+        assert!(backend.is_suspended("down"));
+
+        // The fork follows the chain again, `a` leaves it.
+        transport.serve("fork", healthy(&[]));
+        transport.serve("a", stale_fork());
+        backend.age_admission(ADMISSION_REEVALUATION_INTERVAL);
+        assert_eq!(backend.admitted().await, Ok(vec!["fork".to_owned()]));
+        assert_eq!(left_out(), [not_checked, None, not_checked]);
+
+        // An admission without any endpoint leaves every one out.
+        transport.serve("fork", stale_fork());
+        backend.age_admission(ADMISSION_REEVALUATION_INTERVAL);
+        assert!(matches!(
+            backend.admitted().await,
+            Err(LightwalletdError::AllExcluded(_))
+        ));
+        assert_eq!(left_out(), [not_checked; 3]);
+    }
+
+    /// Item (d) of the note: an evaluation ends with its slowest endpoint. A failure that another call reports meanwhile on
+    /// an admitted endpoint, after its reads were answered, keeps its suspension and its place in the row.
+    #[tokio::test]
+    async fn a_failure_during_an_evaluation_outlives_it() {
+        let (transport, backend, now) = clocked(&["a", "b", "slow"]);
+        assert_eq!(backend.admitted().await.unwrap().len(), 3);
+        *now.lock() += 1.;
+        backend.age_admission(ADMISSION_REEVALUATION_INTERVAL);
+        edit(&transport, "slow", |script| {
+            script.info_delay = Some(Duration::from_millis(400))
+        });
+        fail_next_tip(&transport, "a", connection_failure());
+
+        let other_call = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(transport.called("a", "cache"), 2, "the reads of `a` are over");
+            *now.lock() += 1.;
+            assert!(backend.server_tip("a").await.is_err());
+            assert!(backend.is_suspended("a"));
+        };
+        let (admitted, ()) = tokio::join!(backend.admitted(), other_call);
+        assert_eq!(admitted.unwrap().len(), 3);
+        assert!(backend.is_suspended("a"), "the evaluation ended the suspension");
+        assert_eq!(backend.health.health(0, *now.lock()).unwrap().row, 1);
+    }
+
+    /// Item (c) of the note: a readiness probe that fails, or that is not answered within its bound, suspends the
+    /// endpoint; one that is answered ends the suspension. A service-level answer does not count as heard from.
+    #[tokio::test]
+    async fn a_readiness_probe_reports_what_it_found() {
+        use crate::swap_evidence::{ReadyMode, READY_WINDOW_SECS};
+
+        let (a, b, c) = (
+            "https://hold-lwd-a.example:9067",
+            "https://hold-lwd-b.example:9067",
+            "https://hold-lwd-c.example:9067",
+        );
+        let (transport, backend, now) = clocked(&[a, b, c]);
+        backend.admitted().await.unwrap();
+        *now.lock() += READY_WINDOW_SECS;
+
+        // `a` is suspended, and `b` answers with an error: neither counts as heard from.
+        fail_next_tip(&transport, a, connection_failure());
+        fail_next_tip(&transport, b, EndpointError::Service("undecodable".to_owned()));
+        for server in [a, b] {
+            assert!(backend.server_tip(server).await.is_err());
+        }
+        assert!(backend.is_suspended(a));
+        for node in 0..3 {
+            assert!(!backend.health.heard_within(node, *now.lock(), READY_WINDOW_SECS));
+        }
+
+        // The probes: `a` answers, `b` fails, `c` holds the request.
+        *now.lock() += 1.;
+        edit(&transport, b, |script| script.tip_floor = None);
+        edit(&transport, c, |script| script.tip_hold = true);
+        let two_nodes = SwapEvidencePolicy::TwoNodes {
+            hosts: vec!["a".into(), "b".into()],
+        };
+        let ready = backend
+            .swap_evidence_ready("ARRRHLD", &two_nodes, ReadyMode::Strict)
+            .await;
+        assert!(ready.is_err());
+        assert!(!backend.is_suspended(a), "the answered probe ended the suspension");
+        assert!(backend.is_suspended(b), "the failed probe suspends");
+        assert!(backend.is_suspended(c), "the probe without an answer suspends");
+        let reason = |node| backend.health.health(node, *now.lock()).unwrap().reason;
+        assert_eq!(reason(1), Some(HoldReason::Failure(FailureReason::Unreachable)));
+        assert_eq!(reason(2), Some(HoldReason::Failure(FailureReason::Timeout)));
+    }
+
+    /// T39.11.w (e): an activation whose only endpoint fails twice at transport level and then answers succeeds with
+    /// three evaluations, 2 s apart.
+    #[tokio::test]
+    async fn an_activation_evaluates_the_admission_again_until_an_endpoint_answers() {
+        let (transport, backend, _now) = clocked(&["a"]);
+        edit(&transport, "a", |script| {
+            script.info_failures = VecDeque::from([connection_failure(), connection_failure()]);
+        });
+        let began = Instant::now();
+        assert_eq!(backend.admitted_at_activation().await, Ok(vec!["a".to_owned()]));
+        assert_eq!(transport.called("a", "info"), 3);
+        assert!(began.elapsed() >= Duration::from_secs(4), "{:?}", began.elapsed());
+        assert!(!backend.is_suspended("a"));
+    }
+
+    /// T39.11.w (e): an endpoint that never answers ends the activation after three evaluations, and its failures in all
+    /// of them are one failure. An operation after that does not wait.
+    #[tokio::test]
+    async fn an_activation_without_any_answer_ends_after_three_evaluations() {
+        let (transport, backend, now) = clocked(&["a", "b", "c"]);
+        let backend = backend.with_activation_gap(Duration::from_millis(5));
+        for server in ["a", "b", "c"] {
+            edit(&transport, server, |script| {
+                script.info = Some(Err(connection_failure()))
+            });
+        }
+        // Each evaluation takes a second of the clock.
+        let clock = now.clone();
+        *transport.on_info.lock() = Some(Arc::new(move || *clock.lock() += 1. / 3.));
+        assert!(matches!(
+            backend.admitted_at_activation().await,
+            Err(LightwalletdError::AllUnreachable(_))
+        ));
+        for (node, server) in ["a", "b", "c"].into_iter().enumerate() {
+            assert_eq!(transport.called(server, "info"), 3);
+            assert_eq!(backend.health.health(node, *now.lock()).unwrap().row, 1, "{server}");
+        }
+
+        *transport.on_info.lock() = None;
+        assert!(backend.admitted_ordered().await.is_err());
+        assert_eq!(transport.called("a", "info"), 4, "one evaluation");
+    }
+
+    /// T39.11.w (e): an admission in which an endpoint answered is not repeated, whatever its verdict: the endpoint is
+    /// excluded, or its answer is a service-level one.
+    #[tokio::test]
+    async fn an_activation_does_not_repeat_an_admission_an_endpoint_answered() {
+        for answer in [stale_fork(), Script {
+            info: Some(Err(EndpointError::Service("unimplemented".to_owned()))),
+            ..Script::default()
+        }] {
+            let (transport, backend, _now) = clocked(&["a", "down"]);
+            transport.serve("a", answer);
+            edit(&transport, "down", |script| {
+                script.info = Some(Err(connection_failure()))
+            });
+            let backend = backend.with_activation_gap(Duration::from_millis(5));
+            assert!(backend.admitted_at_activation().await.is_err());
+            assert_eq!(transport.called("a", "info"), 1);
+            assert_eq!(transport.called("down", "info"), 1);
+        }
+    }
+
+    /// Item (e) of the note: an evaluation keeps the bounds it had, so an endpoint that takes 6 s to answer passes the
+    /// first one.
+    #[tokio::test]
+    async fn a_slow_endpoint_passes_the_first_evaluation_of_an_activation() {
+        let (transport, backend, _now) = clocked(&["a"]);
+        edit(&transport, "a", |script| {
+            script.info_delay = Some(Duration::from_secs(6))
+        });
+        assert_eq!(backend.admitted_at_activation().await, Ok(vec!["a".to_owned()]));
+        assert_eq!(transport.called("a", "info"), 1);
+    }
+
+    /// Item (e) of the note: no evaluation begins later than 14 s after the first one began.
+    #[tokio::test]
+    async fn an_activation_begins_no_evaluation_after_14_s() {
+        for (secs, evaluations) in [(6.9, 3), (7.1, 2), (13.9, 2), (14.1, 1)] {
+            let (transport, backend, now) = clocked(&["a"]);
+            let backend = backend.with_activation_gap(Duration::from_millis(5));
+            edit(&transport, "a", |script| script.info = Some(Err(connection_failure())));
+            *transport.on_info.lock() = Some(Arc::new(move || *now.lock() += secs));
+            assert!(backend.admitted_at_activation().await.is_err());
+            assert_eq!(transport.called("a", "info"), evaluations, "{secs} s for each");
         }
     }
 }
@@ -2885,7 +3444,7 @@ async fn swap_evidence_readiness_of_the_endpoints() {
     backend.forget_readiness_answers();
 
     // `a` answered a read just now; `b` and `c` fail their probe: one host answering is too few.
-    backend.reset_suspension(a);
+    backend.exchange_ended(a, backend.now(), Ok(()));
     let error = backend
         .swap_evidence_ready("ARRRRDY", &two_nodes, crate::swap_evidence::ReadyMode::Strict)
         .await
@@ -2911,7 +3470,7 @@ async fn swap_evidence_readiness_of_the_endpoints() {
     assert_eq!(transport.called(b, "tip"), 1);
 
     // Two endpoints that answered: ready, nothing sent.
-    backend.reset_suspension(b);
+    backend.exchange_ended(b, backend.now(), Ok(()));
     assert_eq!(
         backend
             .swap_evidence_ready("ARRRRDY", &two_nodes, crate::swap_evidence::ReadyMode::Strict)

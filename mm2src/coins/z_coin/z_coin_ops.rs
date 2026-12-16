@@ -116,6 +116,17 @@ impl ZCoin {
         client.backend().admitted_ordered().await
     }
 
+    /// [`Self::admitted_lightwalletd_servers`] for the activation of the coin: while no endpoint answers at all, the
+    /// admission is evaluated again for a short bounded time (status note of 2026-12-15 after R39.11.31, item (e)).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn admitted_lightwalletd_servers_at_activation(&self) -> Result<Vec<String>, LightwalletdError> {
+        let client = self.lightwalletd().ok_or(LightwalletdError::Unsupported {
+            op: "admission",
+            reason: "the coin is not in Light mode",
+        })?;
+        client.backend().admitted_at_activation().await
+    }
+
     /// The endpoints excluded by the latest admission decision, each with its reason (R39.11.7a(f)).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn excluded_lightwalletd_endpoints(&self) -> Vec<(String, String)> {
