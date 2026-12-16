@@ -3,12 +3,11 @@ use crate::saved_fee::SaveSignedFee;
 use crate::utxo::rpc_clients::UnspentConfirmation;
 use crate::utxo::{broadcast_listed_saved_fee, generate_and_send_tx_inner, saved_fee_from_bytes, utxo_tx_shown};
 
-/// `text` with the bytes of a signed taker fee replaced by a placeholder: the refusal of the SLP check quotes the
-/// transaction as a list of numbers, and a node may quote its hex (CRD ch.51 R27a item 2).
+/// `text` with the hex of a signed taker fee replaced by a placeholder: the error of a failed broadcast holds the
+/// request with the hex, and the answer of a node may quote it (CRD ch.51 R27a item 2).
 fn without_tx_bytes(text: String, tx_bytes: &[u8]) -> String {
     const PLACEHOLDER: &str = "<signed fee transaction>";
-    text.replace(&format!("{:?}", tx_bytes), PLACEHOLDER)
-        .replace(&hex::encode(tx_bytes), PLACEHOLDER)
+    text.replace(&hex::encode(tx_bytes), PLACEHOLDER)
 }
 
 impl SlpToken {

@@ -265,6 +265,9 @@ fn change_of(fee_tx: &UtxoTx) -> Vec<OutPoint> {
 /// restart.
 fn fee_signed_elsewhere() -> Vec<u8> { fixture().send_fee(false).unwrap().tx_hex() }
 
+/// The text of a refusal by the SLP check of the scripted bchd node.
+fn refusal_text() -> String { format!("The transaction is not valid with reason {REFUSAL_REASON}") }
+
 fn plain_text(err: TransactionErr) -> String {
     match err {
         TransactionErr::Plain(text) => text,
@@ -324,7 +327,7 @@ fn a_fee_that_is_not_saved_is_not_broadcast() {
     assert_eq!(f.offered(), funding(), "no spent output was entered");
 }
 
-/// A new fee that the SLP check refuses is neither saved nor broadcast, and the error does not quote it.
+/// A new fee that the SLP check refuses is neither saved nor broadcast, and the error names the reason.
 #[test]
 fn a_new_fee_the_slp_check_refuses_is_not_saved() {
     let f = fixture_with_check(true);
@@ -332,16 +335,15 @@ fn a_new_fee_the_slp_check_refuses_is_not_saved() {
     let text = plain_text(f.send_fee(false).unwrap_err());
 
     assert!(text.contains(SIGNED_FEE_NOT_SAVED));
-    assert!(text.contains(&format!(
-        "Transaction {PLACEHOLDER} is not valid with reason {REFUSAL_REASON}"
-    )));
+    assert!(text.contains(&refusal_text()));
     assert_eq!(f.steps.checks(), 1);
     assert!(f.saved().is_empty(), "a refused fee was saved");
     assert_eq!(f.server.requests(BROADCAST), 0, "nothing was broadcast");
     assert_eq!(f.offered(), funding(), "no spent output was entered");
 }
 
-/// The plain send keeps its answer to a refusal of the SLP check: an error that holds the transaction.
+/// The plain send keeps its answer to a refusal of the SLP check: an error that holds the transaction. Its text does
+/// not quote the transaction.
 #[test]
 fn the_plain_send_still_answers_the_transaction_the_slp_check_refuses() {
     let f = fixture_with_check(true);
@@ -349,7 +351,10 @@ fn the_plain_send_still_answers_the_transaction_the_slp_check_refuses() {
     let err = block_on(f.token.send_taker_fee(&fee(), fee_addr(), &[]).compat()).unwrap_err();
 
     match err {
-        TransactionErr::TxRecoverable(_, text) => assert!(text.contains(REFUSAL_REASON)),
+        TransactionErr::TxRecoverable(tx, text) => {
+            assert!(text.contains(REFUSAL_REASON));
+            assert_no_bytes(&text, &tx.tx_hex());
+        },
         _ => panic!("expected an error that holds the transaction"),
     }
     assert_eq!(f.steps.checks(), 1);
@@ -464,11 +469,26 @@ fn a_saved_fee_the_slp_check_refuses_is_not_broadcast() {
 
     let text = plain_text(f.broadcast_saved(&saved).unwrap_err());
 
-    assert!(text.contains(&format!(
-        "Transaction {PLACEHOLDER} is not valid with reason {REFUSAL_REASON}"
-    )));
+    assert!(text.contains(&refusal_text()));
     assert_no_bytes(&text, &saved);
     assert_eq!(f.steps.checks(), 1);
     assert_eq!(f.server.requests(BROADCAST), 0, "nothing was broadcast");
+    assert_eq!(f.offered(), funding());
+}
+
+/// A saved fee that the server refuses with an answer that quotes the hex: the error carries the placeholder in its
+/// place, and the inputs stay offered.
+#[test]
+fn a_refused_broadcast_of_a_saved_fee_does_not_quote_its_hex() {
+    let saved = fee_signed_elsewhere();
+    let f = fixture();
+    let refusal = |quoted: &str| format!("the transaction {quoted} was rejected by network rules");
+    f.server.set_error(BROADCAST, &refusal(&hex::encode(&saved)));
+
+    let text = plain_text(f.broadcast_saved(&saved).unwrap_err());
+
+    assert!(text.contains(&refusal(PLACEHOLDER)));
+    assert_no_bytes(&text, &saved);
+    assert_eq!(f.broadcast_bytes(), vec![saved]);
     assert_eq!(f.offered(), funding());
 }
