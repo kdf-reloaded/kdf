@@ -1,7 +1,7 @@
 // qrc20_helpers — Constructor, builder, internal methods, and UTXO trait implementations.
 
 use super::*;
-use crate::utxo::min_fee_retry::{send_with_min_fee_retry, BuildFailure, BuiltSend, SendRate};
+use crate::utxo::min_fee_retry::{send_with_min_fee_retry, BuildFailure, BuiltSend, InputCheck, SendRate};
 use crate::utxo::rpc_clients::UnspentConfirmation;
 
 pub(crate) struct Qrc20CoinBuilder<'a> {
@@ -181,7 +181,7 @@ impl Qrc20Coin {
     /// broadcast and the entry (CRD ch.38 D38.6.4Q.4 status note, items 3 and 4). A broadcast the backend refused
     /// enters nothing. The process-wide `UTXO_LOCK` is not taken.
     ///
-    /// A broadcast the backend refuses for a fee below the node's minimum is repeated once with the
+    /// A broadcast the backend refuses for a fee below the node's minimum is repeated with the
     /// per-kilobyte part of the fee at a raised rate; the gas part is unchanged (CRD ch.38 R38.6.6o). The unspents
     /// and the guard of the first attempt are used again.
     pub async fn send_contract_calls(
@@ -192,9 +192,18 @@ impl Qrc20Coin {
             .qrc20_unspents()
             .await
             .map_err(|e| TransactionErr::Plain(ERRL!("{}", e)))?;
+        let my_address = self
+            .utxo
+            .derivation_method
+            .iguana_or_err()
+            .map_err(|e| TransactionErr::Plain(ERRL!("{}", e)))?;
         let (signed, spent) = send_with_min_fee_retry(
             &self.utxo,
             true,
+            InputCheck::Wallet {
+                address: my_address,
+                recently_spent: &recently_spent,
+            },
             |rate| {
                 let (unspents, outputs) = (unspents.clone(), outputs.clone());
                 async move {
