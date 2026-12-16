@@ -447,6 +447,16 @@ impl RunTakerSwapInput {
             RunTakerSwapInput::KickStart { swap_uuid, .. } => swap_uuid,
         }
     }
+
+    /// The maker and the taker coin of a swap resumed from its record, `None` for a new swap.
+    fn resumed_coins(&self) -> Option<(MmCoinEnum, MmCoinEnum)> {
+        match self {
+            RunTakerSwapInput::StartNew(_) => None,
+            RunTakerSwapInput::KickStart {
+                maker_coin, taker_coin, ..
+            } => Some((maker_coin.clone(), taker_coin.clone())),
+        }
+    }
 }
 
 /// Penalises `maker` when `event` is one of the outcomes of CRD ch.59 R59.5.2, naming the swap and the
@@ -463,6 +473,7 @@ pub(crate) fn penalise_maker_if_due(ctx: &MmArc, maker: chain::hash::H256, uuid:
 /// Every produced event is saved to local DB. Swap status is broadcast to P2P network after completion.
 pub async fn run_taker_swap(swap: RunTakerSwapInput, ctx: MmArc) {
     let uuid = swap.uuid().to_owned();
+    let resumed_coins = swap.resumed_coins();
     let mut attempts = 0;
     let swap_lock = loop {
         match SwapLock::lock(&ctx, uuid, 40.).await {
@@ -473,6 +484,7 @@ pub async fn run_taker_swap(swap: RunTakerSwapInput, ctx: MmArc) {
                         "Swap {} file lock is acquired by another process/thread, aborting",
                         uuid
                     );
+                    super::chain_places::drop_places_of_unrun_swap(&ctx, &uuid, resumed_coins.as_ref());
                     return;
                 } else {
                     attempts += 1;
@@ -481,10 +493,17 @@ pub async fn run_taker_swap(swap: RunTakerSwapInput, ctx: MmArc) {
             },
             Err(e) => {
                 error!("Swap {} file lock error: {}", uuid, e);
+                super::chain_places::drop_places_of_unrun_swap(&ctx, &uuid, resumed_coins.as_ref());
                 return;
             },
         }
     };
+    // Every place the swap holds in the chains of unconfirmed transactions is released when this run ends, those that
+    // a coin's check entered for a resumed swap included.
+    let places_guard = super::chain_places::SwapPlacesGuard::new(&ctx, uuid);
+    if let Some((maker_coin, taker_coin)) = &resumed_coins {
+        super::chain_places::hold_places_of_resumed_swap(&ctx, uuid, maker_coin, taker_coin);
+    }
 
     let (swap, mut command) = match swap {
         RunTakerSwapInput::StartNew(swap) => {
@@ -509,6 +528,7 @@ pub async fn run_taker_swap(swap: RunTakerSwapInput, ctx: MmArc) {
                     }
                     log!("Swap " (uuid) " kick started.");
                     swap.note_kick_start_command(&c);
+                    swap.retake_chain_places(&c);
                     (swap, c)
                 },
                 None => {
@@ -575,6 +595,7 @@ pub async fn run_taker_swap(swap: RunTakerSwapInput, ctx: MmArc) {
                             }
                         })
                         .ok();
+                    running_swap.release_chain_place_of(&event);
                     running_swap.apply_event(event);
                 }
                 match res.0 {
@@ -608,6 +629,7 @@ pub async fn run_taker_swap(swap: RunTakerSwapInput, ctx: MmArc) {
     // lock the swap goes to the ordinary kick-start, which takes the lock by ch.51 R5 and resumes it from its saved
     // record if the lock is free (R6, R7).
     drop(_registry_guard);
+    drop(places_guard);
     let (maker_coin, taker_coin) = (swap_for_log.maker_coin.clone(), swap_for_log.taker_coin.clone());
     hand_over_if_lost(outcome, lock_uuid, |uuid| {
         super::swap_rpc::hand_over_taker_swap_to_kick_start(swap_for_log.ctx.clone(), uuid, maker_coin, taker_coin)
@@ -1775,6 +1797,33 @@ impl TakerSwap {
         // CRD ch.51 R14 / ch.08 R15C / ch.16 R7 (issue #11): a `NoFee`
         // descriptor (the taker's taker-coin swap public key equals the
         // active network's burn/waiver key) sends no on-chain transaction.
+        // The room of the wallet's chains of unconfirmed transactions for the sends of the swap: the swap stops
+        // before any fee is sent when a coin has none; otherwise the places are reserved in the same step
+        // (maintainer decisions of 2026-12-14 and 2026-12-15).
+        let with_fee = !matches!(dex_fee, DexFee::NoFee);
+        let places = super::chain_places::taker_places(
+            with_fee,
+            super::chain_places::is_qrc20(&self.maker_coin),
+            super::chain_places::is_qrc20(&self.taker_coin),
+        );
+        let legs = [
+            super::chain_places::SwapLeg {
+                coin: &self.taker_coin,
+                places: places.taker_coin,
+                amount: (&self.taker_amount + &dex_fee.total_spend_amount()).to_decimal(),
+            },
+            super::chain_places::SwapLeg {
+                coin: &self.maker_coin,
+                places: places.maker_coin,
+                amount: 0.into(),
+            },
+        ];
+        if let Err(refusal) = super::chain_places::check_swap_room(&self.ctx, Some(self.uuid), &legs).await {
+            return Ok((Some(TakerSwapCommand::Finish), vec![
+                TakerSwapEvent::TakerFeeSendFailed(ERRL!("{}", refusal).into()),
+            ]));
+        }
+
         if matches!(dex_fee, DexFee::NoFee) {
             return Ok((Some(TakerSwapCommand::WaitForMakerPayment), vec![
                 TakerSwapEvent::TakerFeeSent(TransactionIdentifier {
@@ -3317,6 +3366,62 @@ impl TakerSwap {
         };
         let (derived, saved) = recovery_key_pairs(&self.taker_coin, &swap_unique_input, held_pair, &saved_privkey)?;
         already_sent_check_pubkey(&self.taker_coin, &derived, &saved, saved_pubkey)
+    }
+
+    /// Whether the taker sends a fee transaction in this swap: no fee transaction is sent when the fee descriptor
+    /// is `NoFee`.
+    fn sends_dex_fee(&self) -> bool {
+        let my_taker_coin_htlc_pub = self.r().my_taker_coin_htlc_pub.to_vec();
+        let maker_coin = self.r().data.maker_coin.clone();
+        !matches!(
+            compute_dex_fee_with_taker_pubkey(
+                self.net_cfg(),
+                &self.taker_coin,
+                &maker_coin,
+                &self.taker_amount,
+                &my_taker_coin_htlc_pub,
+            ),
+            DexFee::NoFee
+        )
+    }
+
+    /// The places a swap resumed at `command` still needs in the chains of unconfirmed transactions: the fee and
+    /// the payment it has not sent yet, and the QTUM places of its QRC20 coins until it finishes.
+    fn remaining_chain_places(&self, command: &TakerSwapCommand) -> super::chain_places::SwapPlaces {
+        use TakerSwapCommand::*;
+        if matches!(command, Finish) {
+            return super::chain_places::SwapPlaces::default();
+        }
+        let before_fee = matches!(command, Start | Negotiate | SendTakerFee);
+        let before_payment =
+            before_fee || matches!(command, WaitForMakerPayment | ValidateMakerPayment | SendTakerPayment);
+        let fee = before_fee && self.r().taker_fee.is_none() && self.sends_dex_fee();
+        let payment = before_payment && self.r().taker_payment.is_none();
+        super::chain_places::SwapPlaces {
+            maker_coin: u32::from(super::chain_places::is_qrc20(&self.maker_coin)),
+            taker_coin: u32::from(fee)
+                + u32::from(payment)
+                + u32::from(super::chain_places::is_qrc20(&self.taker_coin)),
+        }
+    }
+
+    /// Takes back, without a check, the places the swap resumed at `command` still needs.
+    fn retake_chain_places(&self, command: &TakerSwapCommand) {
+        let places = self.remaining_chain_places(command);
+        super::chain_places::retake_swap_places(&self.ctx, self.uuid, &self.maker_coin, &self.taker_coin, places);
+    }
+
+    /// Releases the place of a send the swap recorded as accepted: the fee (a swap without a fee sends none) and
+    /// the payment, both from the taker coin.
+    fn release_chain_place_of(&self, event: &TakerSwapEvent) {
+        let sent = match event {
+            TakerSwapEvent::TakerFeeSent(tx) => !tx.tx_hex.is_empty(),
+            TakerSwapEvent::TakerPaymentSent(_) => true,
+            _ => false,
+        };
+        if sent {
+            self.taker_coin.release_chain_place(self.uuid.as_bytes());
+        }
     }
 
     /// Records, for a swap the kick-start is about to resume at `command`, whether that is the payment step
@@ -6121,6 +6226,146 @@ mod taker_swap_tests {
                 matches!(command, Some(TakerSwapCommand::Finish)),
                 "a failed fee send does not finish the swap"
             );
+        }
+
+        /// The record of a send of `tx`.
+        fn sent_ident(tx: coins::TransactionEnum) -> TransactionIdentifier {
+            TransactionIdentifier {
+                tx_hex: tx.tx_hex().into(),
+                tx_hash: tx.tx_hash(),
+            }
+        }
+
+        /// The requests the taker coin's chain-room check was asked, in order.
+        type Asked = std::sync::Arc<std::sync::Mutex<Vec<coins::ChainRoomRequest>>>;
+
+        fn mock_chain_room(refuse: bool) -> Asked {
+            let asked: Asked = Default::default();
+            let seen = asked.clone();
+            TestCoin::unconfirmed_chain_room.mock_safe(move |_, request| {
+                seen.lock().unwrap().push(request);
+                let answer = match refuse {
+                    true => Err(coins::ChainRoomRefusal {
+                        ticker: "ticker".into(),
+                        count: 24,
+                        limit: 23,
+                    }),
+                    false => Ok(()),
+                };
+                MockResult::Return(Box::pin(async move { answer }))
+            });
+            asked
+        }
+
+        /// Maintainer decisions of 2026-12-14 and 2026-12-15: a taker coin whose chain of unconfirmed transactions
+        /// has no room for the swap's sends stops the swap before any fee is signed or sent.
+        #[test]
+        fn a_full_chain_stops_the_swap_before_the_fee() {
+            let ctx = node_with_records();
+            let uuid = save_record_at_negotiated(&ctx);
+            script_fee_coin();
+            let asked = mock_chain_room(true);
+
+            let (command, events) = run_fee_step_from_record(&ctx, &uuid);
+
+            let error = fee_send_failed(&events);
+            assert!(
+                error.ends_with(
+                    "ticker: too many of this wallet's transactions are waiting for a block (24 of 23); wait for the \
+                     next block and try again"
+                ),
+                "{error}"
+            );
+            assert!(matches!(command, Some(TakerSwapCommand::Finish)));
+            assert_eq!((signed(), broadcast_asks()), (0, 0), "no fee was signed or sent");
+            let asked = asked.lock().unwrap();
+            assert_eq!(asked.len(), 1, "only the taker coin has places: {asked:?}");
+            assert_eq!(asked[0].places, 2, "the fee and the payment");
+            assert_eq!(asked[0].reserve_for, Some(*uuid.as_bytes()));
+        }
+
+        /// A taker coin with room: the places are asked for in the step of the check, and the fee is sent.
+        #[test]
+        fn a_chain_with_room_reserves_the_places_and_sends_the_fee() {
+            let ctx = node_with_records();
+            let uuid = save_record_at_negotiated(&ctx);
+            script_fee_coin();
+            let asked = mock_chain_room(false);
+
+            let (_, events) = run_fee_step_from_record(&ctx, &uuid);
+
+            fee_sent(&events);
+            let asked = asked.lock().unwrap();
+            assert_eq!(asked.len(), 1);
+            assert_eq!((asked[0].places, asked[0].reserve_for), (2, Some(*uuid.as_bytes())));
+            assert!(asked[0].amount > 0.into(), "the swap's amount and its fee");
+        }
+
+        /// A swap resumed from its record takes back the places of the sends it has not made yet: the fee and the
+        /// payment before the fee step, the payment after it, none at the end.
+        #[test]
+        fn a_resumed_swap_needs_the_places_of_the_sends_it_has_not_made() {
+            use crate::mm2::lp_swap::chain_places::SwapPlaces;
+            let ctx = node_with_records();
+            let uuid = save_record_at_negotiated(&ctx);
+            script_fee_coin();
+            let (swap, _) = block_on(TakerSwap::load_from_db_by_uuid(
+                ctx.clone(),
+                MmCoinEnum::Test(TestCoin::default()),
+                MmCoinEnum::Test(TestCoin::default()),
+                &uuid,
+            ))
+            .unwrap();
+            let places = |command| swap.remaining_chain_places(&command);
+            let taker = |n| SwapPlaces {
+                maker_coin: 0,
+                taker_coin: n,
+            };
+            assert_eq!(places(TakerSwapCommand::SendTakerFee), taker(2));
+            assert_eq!(places(TakerSwapCommand::WaitForMakerPayment), taker(1));
+            assert_eq!(places(TakerSwapCommand::SendTakerPayment), taker(1));
+            assert_eq!(places(TakerSwapCommand::WaitForTakerPaymentSpend), taker(0));
+            assert_eq!(places(TakerSwapCommand::Finish), taker(0));
+            swap.apply_event(TakerSwapEvent::TakerFeeSent(sent_ident(fee_tx(1))));
+            assert_eq!(
+                places(TakerSwapCommand::SendTakerFee),
+                taker(1),
+                "the fee is sent already"
+            );
+        }
+
+        /// The place of a send is released when the swap records it as sent: a fee transaction, the payment; a
+        /// swap without a fee records an empty fee, which released nothing.
+        #[test]
+        fn a_recorded_send_releases_one_place() {
+            let ctx = node_with_records();
+            let uuid = save_record_at_negotiated(&ctx);
+            script_fee_coin();
+            let released = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counter = released.clone();
+            TestCoin::release_chain_place.mock_safe(move |_, _| {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                MockResult::Return(())
+            });
+            let (swap, _) = block_on(TakerSwap::load_from_db_by_uuid(
+                ctx.clone(),
+                MmCoinEnum::Test(TestCoin::default()),
+                MmCoinEnum::Test(TestCoin::default()),
+                &uuid,
+            ))
+            .unwrap();
+            let count = || released.load(std::sync::atomic::Ordering::SeqCst);
+            swap.release_chain_place_of(&TakerSwapEvent::TakerFeeSent(TransactionIdentifier {
+                tx_hex: Vec::new().into(),
+                tx_hash: Vec::new().into(),
+            }));
+            assert_eq!(count(), 0);
+            swap.release_chain_place_of(&TakerSwapEvent::TakerFeeSent(sent_ident(fee_tx(1))));
+            assert_eq!(count(), 1);
+            swap.release_chain_place_of(&TakerSwapEvent::TakerPaymentSent(sent_ident(fee_tx(2))));
+            assert_eq!(count(), 2);
+            swap.release_chain_place_of(&TakerSwapEvent::MakerPaymentWaitConfirmStarted);
+            assert_eq!(count(), 2);
         }
     }
 

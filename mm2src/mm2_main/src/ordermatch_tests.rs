@@ -8712,6 +8712,113 @@ mod tendermint_saved_orders {
             assert_eq!(typed.status_code(), StatusCode::SERVICE_UNAVAILABLE);
         }
 
+        /// The requests of the chain-room checks, by coin, and the coins that have no room.
+        type ChainAsks = Arc<Mutex<Vec<(String, coins::ChainRoomRequest)>>>;
+
+        fn mock_full_chains(full: &'static [&'static str]) -> ChainAsks {
+            let asks: ChainAsks = Default::default();
+            let seen = asks.clone();
+            TestCoin::unconfirmed_chain_room.mock_safe(move |coin, request| {
+                let ticker = coins::MarketCoinOps::ticker(coin).to_owned();
+                seen.lock().unwrap().push((ticker.clone(), request));
+                let answer = match full.contains(&ticker.as_str()) {
+                    true => Err(coins::ChainRoomRefusal {
+                        ticker,
+                        count: 24,
+                        limit: 23,
+                    }),
+                    false => Ok(()),
+                };
+                MockResult::Return(Box::pin(async move { answer }))
+            });
+            asks
+        }
+
+        /// Maintainer decisions of 2026-12-14 and 2026-12-15: the maker declines without an answer a request for an
+        /// order whose maker coin has no room in its chain of unconfirmed transactions, and reserves the place of its
+        /// payment, under the request's uuid, when it answers.
+        #[test]
+        fn a_request_for_an_order_of_a_full_chain_gets_no_answer() {
+            let mut node = Restart::new(conf_with_a_wallet_only_test_coin());
+            node.activate(&TEST_COINS);
+            let asks = mock_full_chains(&["BASE"]);
+            lp_connect_start_bob.mock_safe(|_, _, _| panic!("no swap starts from a request alone"));
+            let full = announceable("BASE", "REL");
+            let roomy = announceable("OTHER", "REL");
+            add_maker(&node, &full);
+            add_maker(&node, &roomy);
+
+            block_on(process_taker_request(
+                node.ctx.clone(),
+                H256Json::default(),
+                request_for(&full),
+            ));
+            assert_eq!(node.published().len(), 0, "nothing is sent for the declined request");
+            let order_mutex = node.octx().maker_orders_ctx.lock().get_order(&full.uuid).unwrap();
+            assert!(block_on(order_mutex.lock()).matches.is_empty());
+
+            let request = request_for(&roomy);
+            let uuid = request.uuid;
+            block_on(process_taker_request(node.ctx.clone(), H256Json::default(), request));
+            assert_eq!(count_of(&node.published(), is_reserved), 1, "a coin with room answers");
+            let asks = asks.lock().unwrap();
+            let tickers: Vec<&str> = asks.iter().map(|(ticker, _)| ticker.as_str()).collect();
+            assert_eq!(
+                tickers,
+                vec!["BASE", "OTHER"],
+                "only the maker coin, which pays, is judged"
+            );
+            assert_eq!(asks[1].1.places, 1, "the maker payment");
+            assert_eq!(asks[1].1.reserve_for, Some(*uuid.as_bytes()));
+        }
+
+        /// A taker's `buy` whose paying coin has no room in its chain is refused before the request is sent, with the
+        /// text and the status of a coin that is not ready; nothing is reserved by the order.
+        #[test]
+        fn buy_with_a_full_chain_is_refused_with_the_text() {
+            let mut node = Restart::new(conf_with_a_wallet_only_test_coin());
+            node.activate(&TEST_COINS);
+            let asks = mock_full_chains(&["REL"]);
+            let base = MmCoinEnum::Test(TestCoin::new("BASE"));
+            let rel = MmCoinEnum::Test(TestCoin::new("REL"));
+            let input: AutoBuyInput = json::from_value(json::json!({
+                "base": "BASE", "rel": "REL", "price": "2", "volume": "3", "method": "buy"
+            }))
+            .unwrap();
+            let error = block_on(lp_auto_buy(&node.ctx, &base, &rel, input)).expect_err("refused");
+            assert!(
+                error.contains(
+                    "REL: too many of this wallet's transactions are waiting for a block (24 of 23); wait for the \
+                     next block and try again"
+                ),
+                "{error}"
+            );
+            assert_eq!(node.published().len(), 0, "no request is sent");
+            assert!(node.taker_uuids().is_empty());
+            {
+                let asks = asks.lock().unwrap();
+                assert_eq!(asks.len(), 1, "{asks:?}");
+                let (ticker, request) = &asks[0];
+                assert_eq!(ticker, "REL", "a buy pays with the rel coin");
+                assert_eq!(request.places, 2, "the fee and the payment");
+                assert_eq!(request.amount, "6".parse().unwrap(), "the volume times the price");
+                assert_eq!(request.reserve_for, None, "an order reserves nothing");
+            }
+
+            // A sell pays with the base coin, its volume.
+            asks.lock().unwrap().clear();
+            let input: AutoBuyInput = json::from_value(json::json!({
+                "base": "REL", "rel": "BASE", "price": "2", "volume": "3", "method": "sell"
+            }))
+            .unwrap();
+            block_on(lp_auto_buy(&node.ctx, &rel, &base, input)).expect_err("refused");
+            let asks = asks.lock().unwrap();
+            assert_eq!((asks[0].0.as_str(), &asks[0].1.amount), ("REL", &"3".parse().unwrap()));
+
+            let typed = TakerOrderError::UnconfirmedChainFull("x".to_owned());
+            assert_eq!(typed.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+
         /// The text a taker gets says that the log names the host for the two kinds whose silent host the node names
         /// in an INFO line, and for no other kind.
         #[test]
@@ -13612,6 +13719,57 @@ mod t12_7_order_lock_io_tests {
         probe.assert_ran_without_the_lock(1);
         assert!(block_on(handle.lock()).matches.is_empty());
         assert!(node.in_container(&order.uuid));
+    }
+
+    /// Maintainer decisions of 2026-12-14 and 2026-12-15: a maker's match dropped without a swap releases the
+    /// places its answer reserved in the chains of unconfirmed transactions; a connected match keeps them for its
+    /// swap. Both ways a match is dropped are covered: the match timeout and the removal of the order.
+    #[test]
+    fn a_dropped_match_releases_the_places_of_its_answer() {
+        use crate::mm2::lp_ordermatch::order_write_gate::RemovedMakerOrder;
+        use crate::mm2::lp_swap::chain_places::{check_swap_room, SwapLeg};
+        let released: Arc<Mutex<Vec<[u8; 16]>>> = Default::default();
+        let seen = released.clone();
+        TestCoin::release_chain_places.mock_safe(move |_, uuid| {
+            seen.lock().unwrap().push(*uuid);
+            MockResult::Return(())
+        });
+        let node = Node::new();
+        let dyn_coin = MmCoinEnum::Test(TestCoin::new("DYN"));
+        let reserve = |uuid: Uuid| {
+            let legs = [SwapLeg {
+                coin: &dyn_coin,
+                places: 1,
+                amount: 1.into(),
+            }];
+            block_on(check_swap_room(&node.ctx, Some(uuid), &legs)).unwrap();
+        };
+
+        // The timeout drops the stale unconnected match.
+        let (order, handle) = node.add_order(false, false);
+        let stale = Uuid::new_v4();
+        reserve(stale);
+        block_on(handle.lock()).matches.insert(stale, stale_match());
+        block_on(handle_timed_out_maker_matches(node.ctx.clone(), &node.ordermatch_ctx()));
+        assert_eq!(*released.lock().unwrap(), vec![*stale.as_bytes()]);
+
+        // The removal of the order drops its unconnected match; the connected one keeps its places.
+        released.lock().unwrap().clear();
+        let (waiting, connected) = (Uuid::new_v4(), Uuid::new_v4());
+        reserve(waiting);
+        reserve(connected);
+        let removed = {
+            let mut locked = block_on(handle.lock());
+            locked.matches.insert(waiting, stale_match());
+            let full: MakerOrder = json::from_str(ORDER_JSON).unwrap();
+            locked
+                .matches
+                .insert(connected, full.matches.into_values().next().unwrap());
+            RemovedMakerOrder::take_out(&node.ordermatch_ctx(), &locked).unwrap()
+        };
+        block_on(removed.delete(&node.ctx, MakerOrderCancellationReason::Cancelled));
+        assert_eq!(*released.lock().unwrap(), vec![*waiting.as_bytes()]);
+        assert!(!node.in_container(&order.uuid));
     }
 
     #[test]

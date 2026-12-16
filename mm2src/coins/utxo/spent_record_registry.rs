@@ -9,6 +9,7 @@
 //! instance, the build lock of the Electrum client registry or a map of either registry are held. The map here is a
 //! plain mutex, touched only when an instance is built, and never held across an await.
 
+use super::chain_room::{ChainPlaces, PendingChainPlaces};
 use super::RecentlySpentOutPoints;
 use futures::lock::Mutex as AsyncMutex;
 use keys::bytes::Bytes;
@@ -20,6 +21,9 @@ type SharedRecord = Arc<AsyncMutex<RecentlySpentOutPoints>>;
 #[derive(Default)]
 pub struct SpentRecordRegistry {
     records: Mutex<Vec<(SpentRecordKey, Weak<AsyncMutex<RecentlySpentOutPoints>>)>>,
+    /// The ledgers of the places reserved in the chain of unconfirmed transactions of each key (`chain_room`), kept
+    /// the same way as the records.
+    chain_places: Mutex<Vec<(SpentRecordKey, Weak<ChainPlaces>)>>,
 }
 
 /// The platform (a token's `protocol.protocol_data.platform`, QTUM's own ticker) and the script of the address the
@@ -49,6 +53,32 @@ impl SpentRecordRegistry {
         let record = Arc::new(AsyncMutex::new(RecentlySpentOutPoints::new(key.script.clone())));
         records.push((key, Arc::downgrade(&record)));
         record
+    }
+
+    /// The live ledger of reserved chain places of the key, or a new one that takes the start-up entries of
+    /// `pending`. The entries nobody holds are dropped.
+    pub(crate) fn chain_places(
+        &self,
+        platform: &str,
+        script: Bytes,
+        pending: &Arc<PendingChainPlaces>,
+    ) -> Arc<ChainPlaces> {
+        let key = SpentRecordKey {
+            platform: platform.to_owned(),
+            script,
+        };
+        let mut ledgers = self.chain_places.lock().unwrap_or_else(PoisonError::into_inner);
+        ledgers.retain(|(_, ledger)| ledger.strong_count() > 0);
+        if let Some(ledger) = ledgers
+            .iter()
+            .find(|(known, _)| known == &key)
+            .and_then(|(_, ledger)| ledger.upgrade())
+        {
+            return ledger;
+        }
+        let ledger = Arc::new(ChainPlaces::with_pending(pending.clone()));
+        ledgers.push((key, Arc::downgrade(&ledger)));
+        ledger
     }
 
     /// How many records are alive; the entries nobody holds are dropped first.
@@ -103,6 +133,28 @@ mod tests {
         assert!(Arc::ptr_eq(&token_a, &token_b));
         assert!(Arc::ptr_eq(&token_a, &qtum_iguana));
         assert_eq!(registry.live_records(), 2);
+    }
+
+    /// QTUM and its tokens on one address share one ledger of reserved chain places; another address or another
+    /// platform has its own.
+    #[test]
+    fn one_ledger_of_chain_places_per_platform_and_script() {
+        let registry = SpentRecordRegistry::default();
+        let pending = Arc::new(PendingChainPlaces::default());
+        let qtum = registry.chain_places("QTUM", script(1), &pending);
+        let token = registry.chain_places("QTUM", script(1), &pending);
+        assert!(Arc::ptr_eq(&qtum, &token));
+        assert!(!Arc::ptr_eq(&qtum, &registry.chain_places("QTUM", script(2), &pending)));
+        assert!(!Arc::ptr_eq(
+            &qtum,
+            &registry.chain_places("tQTUM", script(1), &pending)
+        ));
+        qtum.reserve([7; 16], "QTUM", 2);
+        assert_eq!(
+            token.reserved(),
+            2,
+            "a place reserved through QTUM is one of the token too"
+        );
     }
 
     #[test]

@@ -11,6 +11,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Breaking changes and upgrade notes
 
+- **UTXO coins whose nodes have no unconfirmed-chain limit now stop at the same limit as the others.** Every UTXO
+  coin now starts no swap and sends no withdraw when the wallet's chain of unconfirmed transactions has no room (see
+  "Changed" below). The limit is 25 for every coin and two places are kept free, so also for BCH, its SLP tokens and
+  the Komodo family, whose nodes (the Komodo daemon, Bitcoin Cash Node) have no such limit, a withdraw is refused
+  once 23 of the wallet's transactions are waiting for a block, a new maker swap likewise, and a new taker swap once
+  22 are, when no other swap of the coin is running.
+  - *What to do:* set `unconfirmed_chain_limit` in the coin's entry of the coins file to a higher value, or to `0` to
+    turn the check off, for a coin whose nodes allow longer chains. Detail: PR #636.
+- **A withdraw is refused when it would take a place a running swap needs.** A UTXO withdraw counts the places that
+  running swaps of the coin have reserved for their own sends, and is refused with "<ticker>: too many of this
+  wallet's transactions are waiting for a block (<n> of <limit>); wait for the next block and try again" when it
+  would leave them no room. This also applies to `withdraw` with `max`.
+  - *What to do:* wait for the next block, or until the running swaps have sent their payments. Detail: PR #636.
 - **`my_swap_recovery_status` gives the bytes of a claim transaction only on request.** Since 0.5.2 the answer held
   `tx_hex` of every transaction in `attempts` and in `recorded_by_swap`. From this release an entry or an item of a
   claim (`"action": "SpentOtherPayment"`) has its `tx_hash` and an empty `tx_hex`, and so has each item of the
@@ -259,6 +272,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   estimates, QRC20 and QTUM delegation sends, Lightning channel opens and UTXO merges; a withdraw with `max` still
   spends everything. The answers of `fetch_utxos` and the `consolidated_utxos` list of `consolidate_utxos` stay in
   value order. Detail: PR #635; CRD ch.38, status note of 2026-12-15 after R38.5B.4.
+- **A UTXO swap starts only when the wallet's chain of unconfirmed transactions has room for it.** Nodes derived
+  from Bitcoin Core refuse a transaction with more than 25 unconfirmed transactions in its chain. A swap could start,
+  the taker could pay its fee, and then a payment was refused and the swap ended, with the fee lost. Now a coin
+  counts the unconfirmed transactions behind the outputs a send would spend, the places running swaps have reserved,
+  and the sends of the new swap (a taker 2, a maker 1, one more on QTUM for a QRC20 swap), and keeps two places free.
+  Without room, `buy` and `sell` are refused with the text above, a maker declines a request without an answer, and
+  a taker swap ends before its fee. A withdraw is checked the same way and reserves nothing. The chain is measured
+  through the daemon's ancestor counts, or through Electrum's mempool list of the address; when it cannot be
+  measured, only the node's own sends since its start count. Among unconfirmed outputs, those with the shortest chain are spent
+  first. The limit is 25; `unconfirmed_chain_limit` in a coin's entry sets another one, and `0` turns the check off;
+  a QRC20 or SLP token uses the value of its platform's entry. After a restart, the places of unfinished swaps count
+  from the start, before the swaps resume.
+  ZHTLC and coins that are not UTXO coins are not checked. Detail: CRD ch.51, status note of 2026-12-15 before
+  §51.7; PR #636; [Network configuration](docs/NETWORK_CONFIG.md#unconfirmed-chain-limit).
 - **An Electrum server that rejects the protocol version is tried again.** Such a server used to be dropped until
   the coin was enabled again, also when it was only being restarted or updated. It is now set aside like any other
   failing server and asked again after its hold. Until it accepts the version, no request uses it, and
@@ -274,12 +301,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 #### Electrum and lightwalletd servers
 
-- **A failing server is set aside for at most one hour, by one rule for both kinds.** Electrum servers and the `lightwalletd`
-  endpoints of a shielded coin were set aside for 20 seconds, doubling up to 12 hours. The time now doubles up to one
-  hour, so a server is used again sooner after a long outage, and only while at least three servers of the coin are
-  free; with one or two servers it is always 20 seconds. Failures at the same moment count once. A server that asks
-  the node to slow down is left alone for at least 5 minutes. A setting can change both lengths, see the next entry.
-  Detail: PR #NNN; CRD ch.64; ch.38 and ch.39, status notes of 2026-12-15.
+- **A failing server is set aside for at most one hour, by one rule for both kinds.** Electrum servers and the
+  `lightwalletd` endpoints of a shielded coin were set aside for 20 seconds, doubling up to 12 hours. The time now
+  doubles up to one hour, so a server is used again sooner after a long outage, and only while at least three servers
+  of the coin are free; with one or two servers it is always 20 seconds. Failures at the same moment count once. A
+  server that asks the node to slow down is left alone for at least 5 minutes. A setting can change both lengths, see
+  the next entry. Detail: PR #NNN; CRD ch.64; ch.38 and ch.39, status notes of 2026-12-15.
 - **Two new settings for these times, checked at start-up.** The optional `MM2.json` keys `node_hold_start_s` (the
   first time, default 20) and `node_hold_cap_s` (the longest time, default 3600) are whole numbers of seconds above
   0, the first not above the second. Any other value stops the node at start with an error that names the key.
@@ -434,6 +461,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 #### Swaps
 
+- **`import_swaps` no longer replaces the record of a running swap.** The call stored every record it was given,
+  also one for a swap that was running on the node, and so replaced the record that swap works with. Such a record
+  is now listed in `skipped` with the text "the swap is running on this node; its record is not replaced", and the
+  other records of the call are imported as before. A swap that still waits for its coins after a start does not
+  count as running yet, so do not import a record for it. Detail: PR #639; CRD ch.51 §51.6I (status note of
+  2026-12-16).
 - **A taker's fee is signed once per swap.** The taker's fee step built, signed and broadcast the fee in one
   call and saved its event afterwards, and a fee step that ran again signed a new fee. Now the signed fee is
   saved in the swap's own record before it is broadcast, and a fee step that runs again broadcasts the saved

@@ -2130,6 +2130,30 @@ impl ElectrumClient {
     }
 }
 
+// The reads of the room check of the wallet's chain of unconfirmed transactions (`crate::utxo::chain_room`), in a
+// block of their own so that a test can mock them.
+#[cfg_attr(test, mockable)]
+impl ElectrumClient {
+    /// https://electrumx.readthedocs.io/en/latest/protocol-methods.html#blockchain-scripthash-get-mempool
+    /// The waiting transactions of every given script hash, in one request message, in the order requested.
+    pub fn scripthash_get_mempool_batch(&self, hashes: Vec<String>) -> RpcRes<Vec<Vec<ElectrumMempoolEntry>>> {
+        let requests = hashes
+            .iter()
+            .map(|hash| rpc_req!(self, "blockchain.scripthash.get_mempool", hash));
+        self.batch_rpc(requests)
+    }
+
+    /// https://electrumx.readthedocs.io/en/latest/protocol-methods.html#blockchain-transaction-get
+    /// The serialized transactions of every given id, in one request message, in the order requested.
+    pub fn blockchain_transaction_get_batch(&self, txids: Vec<H256Json>) -> RpcRes<Vec<BytesJson>> {
+        let verbose = false;
+        let requests = txids
+            .iter()
+            .map(|txid| rpc_req!(self, "blockchain.transaction.get", txid, verbose));
+        self.batch_rpc(requests)
+    }
+}
+
 fn unspents_to_infos(unspents: &[ElectrumUnspent]) -> Vec<UnspentInfo> {
     unspents
         .iter()

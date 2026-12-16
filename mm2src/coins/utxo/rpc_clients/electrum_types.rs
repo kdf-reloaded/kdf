@@ -17,6 +17,15 @@ pub struct ElectrumUnspent {
     pub value: u64,
 }
 
+/// One entry of the `blockchain.scripthash.get_mempool` answer (protocol 1.1 and later): a transaction of the
+/// address that waits for a block. `height` is `0` when every input of the transaction is confirmed and `-1` when
+/// some input is not.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct ElectrumMempoolEntry {
+    pub tx_hash: H256Json,
+    pub height: i64,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(untagged)]
 pub enum ElectrumNonce {
