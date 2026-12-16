@@ -455,12 +455,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   finds no match in time becomes a maker order. An order cancelled at that moment could be announced to other nodes
   after its cancellation, so they went on showing an order that no longer existed. Its saved record could also be
   written again, and an order placed with `save_in_history: false` then came back at the next start. Now the
-  cancellation waits until the order is saved and announced, and then removes it everywhere. Detail: CRD ch.12, status
-  note of 2026-12-16 after R7b.
+  cancellation waits until the order is saved and announced, and then removes it everywhere. Detail: PR #642; CRD ch.12,
+  status note of 2026-12-16 after R7b.
 - **An order is no longer cancelled by mistake when its pause ends.** While the node announced a paused order again,
   the periodic check for orders missing from the order book could take it for a missing one. It then announced the order
-  a second time, or cancelled it when the balance could not be read at that moment. Detail: CRD ch.12, status note of
-  2026-12-16 after R7b.
+  a second time, or cancelled it when the balance could not be read at that moment. Detail: PR #642; CRD ch.12,
+  status note of 2026-12-16 after R7b.
 
 #### Swaps
 
