@@ -42,10 +42,11 @@
 //! - The look for a kept transaction changes no answer: the second broadcast and the read of a kept transaction
 //!   answer, and record the nonce, as they do without it, and neither waits for the look.
 
+use super::eth_second_broadcast::SecondBroadcasts;
 use super::*;
 use crate::coin_work::CoinWork;
 use crate::swap_evidence::distinct_hosts;
-use crate::{MmCoinEnum, PaymentRebroadcast};
+use crate::{KeptTransactionKind, MmCoinEnum, PaymentRebroadcast};
 use common::log::{debug, info, warn};
 use std::collections::VecDeque;
 use std::sync::PoisonError;
@@ -331,7 +332,8 @@ pub(crate) const KEPT_SEND_LOOKS_CAP: usize = 1_024;
 
 /// What a coin instance holds for the looks it starts for kept transactions that a node holds (CRD ch.35, status
 /// note of 2026-12-14 after R35.1.12, items 2 and 3): the hashes of the transactions for which it started such a
-/// look, and the pace of these looks. It lives as long as the instance, in memory only. A token has its own.
+/// look, and the pace of these looks. It also holds what the guard of a second broadcast of these transactions keeps
+/// ([`SecondBroadcasts`]). It lives as long as the instance, in memory only. A token has its own.
 #[derive(Debug)]
 pub(crate) struct KeptSendLooks {
     /// The hashes, the oldest first, at most [`KEPT_SEND_LOOKS_CAP`] of them.
@@ -339,6 +341,7 @@ pub(crate) struct KeptSendLooks {
     /// When the asks of such a look are made, in seconds after its start: [`LOOK_ASKS_AFTER_S`], except in a test
     /// that builds its coin with shorter ones.
     asks_after_s: [f64; 3],
+    pub(crate) second_broadcasts: SecondBroadcasts,
 }
 
 impl Default for KeptSendLooks {
@@ -346,8 +349,23 @@ impl Default for KeptSendLooks {
         KeptSendLooks {
             hashes: Mutex::default(),
             asks_after_s: LOOK_ASKS_AFTER_S,
+            second_broadcasts: SecondBroadcasts::default(),
         }
     }
+}
+
+/// Keeps `hash` in `hashes`, the oldest first, and answers `true`, unless it is kept already: then nothing changes
+/// and the answer is `false`. When [`KEPT_SEND_LOOKS_CAP`] hashes are kept, the oldest one is dropped for the new one.
+pub(crate) fn keep_hash(hashes: &Mutex<VecDeque<H256>>, hash: H256) -> bool {
+    let mut hashes = hashes.lock().unwrap_or_else(PoisonError::into_inner);
+    if hashes.contains(&hash) {
+        return false;
+    }
+    if hashes.len() >= KEPT_SEND_LOOKS_CAP {
+        hashes.pop_front();
+    }
+    hashes.push_back(hash);
+    true
 }
 
 impl KeptSendLooks {
@@ -355,24 +373,13 @@ impl KeptSendLooks {
     #[cfg(test)]
     pub(crate) fn with_asks_after_s(asks_after_s: [f64; 3]) -> Self {
         KeptSendLooks {
-            hashes: Mutex::default(),
             asks_after_s,
+            ..KeptSendLooks::default()
         }
     }
 
-    /// Keeps `hash` and answers `true`, unless it is kept already: then nothing changes and the answer is `false`.
-    /// When [`KEPT_SEND_LOOKS_CAP`] hashes are kept, the oldest one is dropped for the new one.
-    pub(crate) fn keep(&self, hash: H256) -> bool {
-        let mut hashes = self.hashes.lock().unwrap_or_else(PoisonError::into_inner);
-        if hashes.contains(&hash) {
-            return false;
-        }
-        if hashes.len() >= KEPT_SEND_LOOKS_CAP {
-            hashes.pop_front();
-        }
-        hashes.push_back(hash);
-        true
-    }
+    /// Keeps `hash` and answers `true`, unless it is kept already ([`keep_hash`]).
+    pub(crate) fn keep(&self, hash: H256) -> bool { keep_hash(&self.hashes, hash) }
 
     /// When the asks of a look for a kept transaction are made, in seconds after its start.
     pub(crate) fn asks_after_s(&self) -> [f64; 3] { self.asks_after_s }
@@ -418,8 +425,13 @@ impl EthCoin {
     /// ([`PaymentRebroadcast::Held`]), the look for the kept transaction is started
     /// ([`EthCoin::start_look_for_kept_send`]; CRD ch.35, status note of 2026-12-14 after R35.1.12, item 1). The
     /// answer and the record of the nonce are those of the broadcast, which does not wait for the look (item 4).
-    pub(crate) async fn rebroadcast_kept_send_with_look(&self, kept: &SignedEthTx) -> PaymentRebroadcast {
-        let answer = self.rebroadcast_kept_payment(kept).await;
+    /// `kind` is what the transaction is to its swap.
+    pub(crate) async fn rebroadcast_kept_send_with_look(
+        &self,
+        kept: &SignedEthTx,
+        kind: KeptTransactionKind,
+    ) -> PaymentRebroadcast {
+        let answer = self.rebroadcast_kept_payment(kept, kind).await;
         if answer == PaymentRebroadcast::Held {
             self.start_look_for_kept_send(kept);
         }

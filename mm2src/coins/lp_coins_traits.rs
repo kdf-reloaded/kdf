@@ -88,7 +88,9 @@ pub trait SwapOps {
     /// broadcast. Otherwise it broadcasts the bytes; an answer that means "already known" or "already in a block"
     /// counts as sent, and after any other error the chain is asked once more. Then the coin does what it does after
     /// the broadcast of a new fee, and answers the fee transaction. An error says that the transaction was not
-    /// sent and can be sent no more in this swap.
+    /// sent and can be sent no more in this swap. An EVM coin also answers an error that keeps the transaction, when
+    /// it can still be mined and no node was seen to hold it; the fee step follows that transaction as the one of a
+    /// new fee (CRD ch.51 §51.6M R140).
     ///
     /// `None` says that the coin cannot broadcast a saved fee, which is the default. The swap then ends its fee step
     /// with a failure: it never signs a second fee.
@@ -317,7 +319,18 @@ pub trait SwapOps {
     ///
     /// `None` says that this coin has no such op for `kept_tx`, which is the default. A coin has it only for a
     /// transaction for which it has the read of [`SwapOps::read_kept_transaction`].
-    async fn rebroadcast_kept_transaction(&self, _kept_tx: &TransactionEnum) -> Option<PaymentRebroadcast> { None }
+    ///
+    /// `kind` says what the transaction is to the swap. An EVM coin looks at the nonce of the transaction before it
+    /// broadcasts and decides by the kind what it does when its nodes do not agree; it then answers
+    /// [`PaymentRebroadcast::NonceTaken`] or [`PaymentRebroadcast::NotMade`] when it broadcast nothing. Every other
+    /// coin ignores it.
+    async fn rebroadcast_kept_transaction(
+        &self,
+        _kept_tx: &TransactionEnum,
+        _kind: KeptTransactionKind,
+    ) -> Option<PaymentRebroadcast> {
+        None
+    }
 
     async fn search_for_swap_tx_spend_my(
         &self,
@@ -434,7 +447,9 @@ pub trait SwapOps {
     /// An EVM coin and an ERC20 token send the bytes to every node of the coin and sign nothing (CRD ch.51 §51.6J,
     /// status note of 2026-12-14, item 4). When every node refuses the bytes, such a coin reads the state of the
     /// transaction, and `known_to_server` of its refusal tells whether the coin's nodes hold the transaction: a
-    /// node returns it, or it is mined and succeeded.
+    /// node returns it, or it is mined and succeeded. A coin whose look at the nonce did not allow the broadcast sends
+    /// nothing; it answers [`crate::broadcast_watch::RecordedRebroadcast::NotMade`] when the outcome of the
+    /// transaction is not known either.
     async fn rebroadcast_recorded_spend(&self, _tx_hex: &[u8]) -> crate::broadcast_watch::RecordedRebroadcast {
         crate::broadcast_watch::RecordedRebroadcast::Unknown(
             "this coin does not broadcast a recorded transaction".into(),

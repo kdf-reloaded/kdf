@@ -18,7 +18,9 @@
 //! sent". The wait of a maker payment ends when the read keeps giving that answer after the bound.
 //!
 //! The same wait follows a fee, claim or refund send that ended with such an error (CRD ch.51 §51.6M R142;
-//! `kept_send_follow.rs`): [`ask_after_failed_send`] takes the name of the step for its lines.
+//! `kept_send_follow.rs`): [`ask_after_failed_send`] takes the name of the step for its lines. A claim and a refund
+//! also end it when another transaction of the address has the nonce of the kept one, and their transaction is still
+//! broadcast after the bound while it could not be broadcast again before ([`FailedSendWait::claim_or_refund`]).
 
 use coins::swap_evidence::{is_failed_send_nonce_unused, is_undetermined, undetermined_reason_kind};
 use coins::{FailedBroadcastKind, PaymentRebroadcast, TransactionEnum};
@@ -27,7 +29,7 @@ use common::log::log_crate::Level;
 use common::log::{debug, id_for_log, info, warn};
 use common::now_ms;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use uuid::Uuid;
 
 /// The wait between two attempts of the fast phase: the pace the refund stages use after a failed read.
@@ -92,7 +94,14 @@ pub(crate) enum ResumedPaymentAnswer {
     /// A failed send of a maker payment only ([`FailedSendWait::ends_after_asks`]): after the re-broadcast bound
     /// the read answered that many times in a row that no node returns the transaction and its nonce is unused.
     NoNodeTookIt,
+    /// A failed claim or refund only ([`FailedSendWait::claim_or_refund`]): at [`NONCE_TAKEN_ASKS`] asks in a row
+    /// the coin answered that another transaction of the address has the nonce of the kept one.
+    NonceTaken,
 }
+
+/// This many asks in a row, at each of which the coin answered that another transaction of the address has the nonce
+/// of the kept transaction, end the wait of a claim or a refund.
+const NONCE_TAKEN_ASKS: usize = 2;
 
 /// What the wait after a payment send that ended with an error knows besides the coin's read.
 #[derive(Clone, Copy, Debug)]
@@ -109,6 +118,25 @@ pub(crate) struct FailedSendWait {
     /// reaches it ends there. `false` for the two payments, whose fast phase runs its attempts and whose slow phase
     /// alone ends at the refund deadline; `true` for a fee, a claim and a refund (CRD ch.51 §51.6M R142 item 5).
     pub cap_ends_fast_phase: bool,
+    /// Whether the kept transaction is a claim or a refund. Such a wait:
+    ///
+    /// - ends as [`ResumedPaymentAnswer::NonceTaken`] when another transaction has the nonce at
+    ///   [`NONCE_TAKEN_ASKS`] asks in a row;
+    /// - does not use up the time for broadcasting the transaction again while the coin could not broadcast it:
+    ///   until one second broadcast was really made, the transaction is still broadcast after `rebroadcast_until`,
+    ///   and no ask counts towards `ends_after_asks`.
+    ///
+    /// `false` for a fee and for the two payments.
+    pub claim_or_refund: bool,
+}
+
+/// What a wait after a failed send has seen of the second broadcasts so far.
+#[derive(Default)]
+struct RebroadcastsSeen {
+    /// Whether the coin really broadcast the transaction again at least once.
+    made: AtomicBool,
+    /// At how many asks in a row, up to the last one, another transaction had the nonce of the kept one.
+    nonce_taken_in_a_row: AtomicUsize,
 }
 
 impl FailedSendWait {
@@ -205,8 +233,8 @@ pub(crate) fn rebroadcast_started_line(
     secs_left: u64,
 ) -> String {
     format!(
-        "Swap {} ({} {}, {}): no node holds the transaction of the failed send; it was broadcast again to every \
-         node of the coin, and it is broadcast again at each check while no node holds it (every {} s, later every \
+        "Swap {} ({} {}, {}): no node holds the transaction of the failed send; it was broadcast again to the \
+         nodes of the coin, and it is broadcast again at each check while no node holds it (every {} s, later every \
          {} s), for at most {} s more",
         id_for_log(swap_uuid),
         step.role,
@@ -215,6 +243,32 @@ pub(crate) fn rebroadcast_started_line(
         pacing.fast_interval_secs,
         pacing.slow_interval_secs,
         secs_left
+    )
+}
+
+/// The INFO line of the first re-broadcast of a claim or a refund that could only be made after the re-broadcast
+/// bound ([`FailedSendWait::claim_or_refund`]).
+pub(crate) fn rebroadcast_after_bound_line(swap_uuid: &Uuid, step: FailedSendStep, ticker: &str) -> String {
+    format!(
+        "Swap {} ({} {}, {}): no node holds the transaction of the failed send; it could not be broadcast again \
+         within the bound, and it was broadcast again now",
+        id_for_log(swap_uuid),
+        step.role,
+        step.step,
+        ticker
+    )
+}
+
+/// The WARN line of the first ask of a wait at which another transaction of the address has the nonce of the kept
+/// transaction, so that the kept one was not broadcast again.
+pub(crate) fn nonce_taken_line(swap_uuid: &Uuid, step: FailedSendStep, ticker: &str) -> String {
+    format!(
+        "Swap {} ({} {}, {}): another transaction of the address has the nonce of the transaction of the failed \
+         send; that transaction was not sent again",
+        id_for_log(swap_uuid),
+        step.role,
+        step.step,
+        ticker
     )
 }
 
@@ -350,6 +404,11 @@ where
 ///
 /// The wait of a maker payment also ends when [`FailedSendWait::ends_after_asks`] asks in a row, made after that
 /// bound, gave that answer ([`ResumedPaymentAnswer::NoNodeTookIt`]).
+///
+/// A coin can answer a re-broadcast without having made it: another transaction has the nonce, or whether the nonce
+/// is free is not known ([`PaymentRebroadcast::was_made`]). Both leave the answer of the read as it was, and neither
+/// writes a line that the transaction was broadcast. What they mean for a claim and a refund is said at
+/// [`FailedSendWait::claim_or_refund`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn ask_after_failed_send<R, RFut, B, BFut>(
     swap_uuid: &Uuid,
@@ -368,13 +427,18 @@ where
     B: Fn() -> BFut,
     BFut: Future<Output = Option<PaymentRebroadcast>>,
 {
-    // The lines of the first re-broadcast and of the passed bound are written once in a swap's wait.
-    let rebroadcast_made = AtomicBool::new(false);
+    // The lines of the first re-broadcast, of the passed bound and of a taken nonce are written once in a swap's
+    // wait.
+    let seen = RebroadcastsSeen::default();
     let bound_passed_said = AtomicBool::new(false);
+    let nonce_taken_said = AtomicBool::new(false);
     let ask = || {
         let reading = read();
-        let (rebroadcast, rebroadcast_made, bound_passed_said) = (&rebroadcast, &rebroadcast_made, &bound_passed_said);
+        let (rebroadcast, seen) = (&rebroadcast, &seen);
+        let (bound_passed_said, nonce_taken_said) = (&bound_passed_said, &nonce_taken_said);
         async move {
+            // Every ask that does not answer that the nonce is taken starts the count again.
+            let nonce_taken_before = seen.nonce_taken_in_a_row.swap(0, Ordering::Relaxed);
             let answer = reading.await;
             if !matches!(&answer, Err(e) if is_failed_send_nonce_unused(e)) {
                 return answer;
@@ -383,7 +447,13 @@ where
                 return Ok(None);
             }
             let now = now_ms() / 1000;
-            if now > wait.rebroadcast_until {
+            // A claim or a refund that the coin could not broadcast again so far is broadcast after the bound too,
+            // until the wait ends.
+            let still_owed = wait.claim_or_refund && !seen.made.load(Ordering::Relaxed);
+            if still_owed && now > cap_until {
+                return answer;
+            }
+            if now > wait.rebroadcast_until && !still_owed {
                 if !bound_passed_said.swap(true, Ordering::Relaxed) {
                     say(Level::Info, rebroadcast_bound_passed_line(swap_uuid, step, ticker));
                 }
@@ -393,45 +463,73 @@ where
             let Some(outcome) = rebroadcast().await else {
                 return answer;
             };
-            if !rebroadcast_made.swap(true, Ordering::Relaxed) {
-                let secs_left = wait.rebroadcast_until - now;
-                say(
-                    Level::Info,
-                    rebroadcast_started_line(swap_uuid, step, ticker, &pacing, secs_left),
-                );
+            if outcome.was_made() && !seen.made.swap(true, Ordering::Relaxed) {
+                let line = match wait.rebroadcast_until.checked_sub(now) {
+                    Some(secs_left) => rebroadcast_started_line(swap_uuid, step, ticker, &pacing, secs_left),
+                    None => rebroadcast_after_bound_line(swap_uuid, step, ticker),
+                };
+                say(Level::Info, line);
             }
             match outcome {
                 PaymentRebroadcast::Held => {
                     say(Level::Info, rebroadcast_held_line(swap_uuid, step, ticker));
                     Ok(Some(kept_tx.clone()))
                 },
-                PaymentRebroadcast::Refused | PaymentRebroadcast::Open => answer,
+                PaymentRebroadcast::NonceTaken => {
+                    seen.nonce_taken_in_a_row
+                        .store(nonce_taken_before + 1, Ordering::Relaxed);
+                    if !nonce_taken_said.swap(true, Ordering::Relaxed) {
+                        say(Level::Warn, nonce_taken_line(swap_uuid, step, ticker));
+                    }
+                    answer
+                },
+                PaymentRebroadcast::Refused | PaymentRebroadcast::Open | PaymentRebroadcast::NotMade => answer,
             }
         }
     };
     let question = PaymentQuestion::FailedSend;
-    ask_paced(swap_uuid, step, ticker, question, pacing, cap_until, Some(&wait), ask).await
+    let followed = Some((&wait, &seen));
+    ask_paced(swap_uuid, step, ticker, question, pacing, cap_until, followed, ask).await
 }
 
 /// The asks in a row that count toward the end of the wait of `wait`, after one more ask made at `asked_at`
 /// (seconds since the epoch) answered the error `error`; `before` is the count before that ask. An ask counts when
 /// it was made after the re-broadcast bound and answered that no node returns the transaction and its nonce is
-/// unused; any other ask starts the count again.
-fn unheld_asks_in_a_row(wait: Option<&FailedSendWait>, before: usize, asked_at: u64, error: &str) -> usize {
+/// unused; any other ask starts the count again. `broadcast_before` says whether the transaction had been broadcast
+/// again before that ask: for a claim or a refund an ask without one does not count.
+fn unheld_asks_in_a_row(
+    wait: Option<&FailedSendWait>,
+    broadcast_before: bool,
+    before: usize,
+    asked_at: u64,
+    error: &str,
+) -> usize {
     match wait {
+        Some(wait) if wait.claim_or_refund && !broadcast_before => 0,
         Some(wait) if asked_at > wait.rebroadcast_until && is_failed_send_nonce_unused(error) => before + 1,
         _ => 0,
     }
 }
 
-/// Whether `unheld_asks` asks in a row end the wait of `wait`.
-fn no_node_took_it(wait: Option<&FailedSendWait>, unheld_asks: usize) -> bool {
-    wait.and_then(|wait| wait.ends_after_asks)
-        .is_some_and(|asks| unheld_asks >= asks)
+/// How the wait of `wait` ends after an ask that did not decide the question, if it does: after `unheld_asks` asks
+/// in a row that no node held the transaction, or, for a claim or a refund, after the asks of `seen` at which another
+/// transaction had its nonce.
+fn end_of_an_open_wait(
+    wait: Option<&FailedSendWait>,
+    seen: Option<&RebroadcastsSeen>,
+    unheld_asks: usize,
+) -> Option<ResumedPaymentAnswer> {
+    let wait = wait?;
+    let nonce_taken_asks = seen.map_or(0, |seen| seen.nonce_taken_in_a_row.load(Ordering::Relaxed));
+    if wait.claim_or_refund && nonce_taken_asks >= NONCE_TAKEN_ASKS {
+        return Some(ResumedPaymentAnswer::NonceTaken);
+    }
+    let asks = wait.ends_after_asks?;
+    (unheld_asks >= asks).then_some(ResumedPaymentAnswer::NoNodeTookIt)
 }
 
-/// The question of [`ask_already_sent_resumed`] and of [`ask_after_failed_send`]. `wait` is `Some` for
-/// [`PaymentQuestion::FailedSend`] only.
+/// The question of [`ask_already_sent_resumed`] and of [`ask_after_failed_send`]. `followed` is `Some` for
+/// [`PaymentQuestion::FailedSend`] only: the wait, and what `ask` has seen of the second broadcasts.
 #[allow(clippy::too_many_arguments)]
 async fn ask_paced<F, Fut>(
     swap_uuid: &Uuid,
@@ -440,7 +538,7 @@ async fn ask_paced<F, Fut>(
     question: PaymentQuestion,
     pacing: ResumedPaymentPacing,
     cap_until: u64,
-    wait: Option<&FailedSendWait>,
+    followed: Option<(&FailedSendWait, &RebroadcastsSeen)>,
     mut ask: F,
 ) -> ResumedPaymentAnswer
 where
@@ -449,6 +547,8 @@ where
 {
     let FailedSendStep { role, step: step_name } = step;
     let failed_send = question == PaymentQuestion::FailedSend;
+    let (wait, seen) = followed.unzip();
+    let broadcast_so_far = || seen.is_some_and(|seen| seen.made.load(Ordering::Relaxed));
     if let Some(wait) = wait {
         say(Level::Warn, failed_send_start_line(swap_uuid, step, ticker, wait));
     }
@@ -476,7 +576,7 @@ where
                 break;
             }
         }
-        let asked_at = now_ms() / 1000;
+        let (asked_at, broadcast_before) = (now_ms() / 1000, broadcast_so_far());
         match ask().await {
             Ok(Some(tx)) => return ResumedPaymentAnswer::Found(Box::new(tx)),
             Ok(None) if failed_send && !not_sent_once => {
@@ -500,9 +600,9 @@ where
                 if let Some(line) = fast_wait_line(swap_uuid, role, ticker, question, &pacing, attempt) {
                     info!("{}", line);
                 }
-                unheld_asks = unheld_asks_in_a_row(wait, unheld_asks, asked_at, &e);
-                if no_node_took_it(wait, unheld_asks) {
-                    return ResumedPaymentAnswer::NoNodeTookIt;
+                unheld_asks = unheld_asks_in_a_row(wait, broadcast_before, unheld_asks, asked_at, &e);
+                if let Some(end) = end_of_an_open_wait(wait, seen, unheld_asks) {
+                    return end;
                 }
                 last_error = e;
                 not_sent_once = false;
@@ -546,7 +646,7 @@ where
             pacing.slow_interval_secs
         };
         Timer::sleep(interval_secs.min((cap_until - now) as f64)).await;
-        let asked_at = now_ms() / 1000;
+        let (asked_at, broadcast_before) = (now_ms() / 1000, broadcast_so_far());
         match ask().await {
             Ok(Some(tx)) => return ResumedPaymentAnswer::Found(Box::new(tx)),
             Ok(None) if failed_send && !not_sent_once => {
@@ -566,9 +666,9 @@ where
                     ticker,
                     e
                 );
-                unheld_asks = unheld_asks_in_a_row(wait, unheld_asks, asked_at, &e);
-                if no_node_took_it(wait, unheld_asks) {
-                    return ResumedPaymentAnswer::NoNodeTookIt;
+                unheld_asks = unheld_asks_in_a_row(wait, broadcast_before, unheld_asks, asked_at, &e);
+                if let Some(end) = end_of_an_open_wait(wait, seen, unheld_asks) {
+                    return end;
                 }
                 last_error = e;
                 not_sent_once = false;
@@ -843,6 +943,7 @@ mod tests {
             rebroadcast_until: (now_ms() / 1000).saturating_add_signed(bound_in_secs),
             ends_after_asks,
             cap_ends_fast_phase: false,
+            claim_or_refund: false,
         }
     }
 
@@ -930,7 +1031,7 @@ mod tests {
             rebroadcast_started_line(&uuid, MAKER_PAYMENT, "ETH", &LINE_PACING, 412),
             format!(
                 "Swap {uuid} (maker payment, ETH): no node holds the transaction of the failed send; it was broadcast \
-                 again to every node of the coin, and it is broadcast again at each check while no node holds it \
+                 again to the nodes of the coin, and it is broadcast again at each check while no node holds it \
                  (every 7 s, later every 13 s), for at most 412 s more"
             )
         );
@@ -1012,6 +1113,7 @@ mod tests {
             ResumedPaymentAnswer::UndeterminedAtCap(_) => "undetermined at the cap",
             ResumedPaymentAnswer::Failed(_) => "failed",
             ResumedPaymentAnswer::NoNodeTookIt => "no node took it",
+            ResumedPaymentAnswer::NonceTaken => "nonce taken",
         }
     }
 
@@ -1125,6 +1227,60 @@ mod tests {
             Some(&held),
         );
         assert_eq!((run.answer, run.reads, run.rebroadcasts), ("not sent", 3, 0));
+    }
+
+    /// A payment keeps its ends when the coin answers that another transaction has the nonce, or that the broadcast
+    /// was not made: the read alone ends the wait within the bound, and the asks after the bound end the wait of a
+    /// maker payment without a broadcast.
+    #[test]
+    fn a_payment_that_is_not_broadcast_again_keeps_the_ends_of_its_wait() {
+        for answer in [PaymentRebroadcast::NonceTaken, PaymentRebroadcast::NotMade] {
+            let script = [Read::NonceUnused; 7].into_iter().chain([Read::Found]);
+            let script: Vec<Read> = script.collect();
+            let answers = [answer; 8];
+            let run = run_wait(
+                wait_of(UNANSWERED, 1000, Some(ASKS)),
+                100_000,
+                &script,
+                Read::Fails,
+                Some(&answers),
+            );
+            assert_eq!((run.answer, run.reads, run.rebroadcasts), ("found", 8, 7));
+
+            let run = run_wait(
+                wait_of(UNANSWERED, -10, Some(ASKS)),
+                100_000,
+                &[],
+                Read::NonceUnused,
+                Some(&answers),
+            );
+            assert_eq!((run.answer, run.reads, run.rebroadcasts), ("no node took it", ASKS, 0));
+        }
+    }
+
+    /// The two lines of a claim or a refund that could not be broadcast again at once name the swap, the step and
+    /// the coin.
+    #[test]
+    fn the_lines_of_a_rebroadcast_that_was_not_made_at_once() {
+        let uuid = Uuid::new_v4();
+        let claim = FailedSendStep {
+            role: "maker",
+            step: "claim",
+        };
+        assert_eq!(
+            rebroadcast_after_bound_line(&uuid, claim, "ETH"),
+            format!(
+                "Swap {uuid} (maker claim, ETH): no node holds the transaction of the failed send; it could not be \
+                 broadcast again within the bound, and it was broadcast again now"
+            )
+        );
+        assert_eq!(
+            nonce_taken_line(&uuid, claim, "ETH"),
+            format!(
+                "Swap {uuid} (maker claim, ETH): another transaction of the address has the nonce of the transaction \
+                 of the failed send; that transaction was not sent again"
+            )
+        );
     }
 
     /// A coin without the op broadcasts nothing, and the wait goes on with the answers of the read.

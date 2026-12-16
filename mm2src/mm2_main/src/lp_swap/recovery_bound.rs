@@ -275,7 +275,10 @@ impl RecoveryStages {
         hand_over_outcome(|| match &outcome {
             RecordedRebroadcast::Accepted => BroadcastOutcome::Accepted,
             RecordedRebroadcast::Refused { text, .. } => BroadcastOutcome::Refused(text.clone()),
-            RecordedRebroadcast::Unknown(text) => BroadcastOutcome::Unknown(text.clone()),
+            // Without a broadcast it is not known either what became of the recorded transaction.
+            RecordedRebroadcast::Unknown(text) | RecordedRebroadcast::NotMade(text) => {
+                BroadcastOutcome::Unknown(text.clone())
+            },
         });
         match outcome {
             RecordedRebroadcast::Accepted => Some(Ok(RecoveredSwap {
@@ -305,6 +308,12 @@ impl RecoveryStages {
             },
             RecordedRebroadcast::Unknown(reason) => Some(Err(ERRL!(
                 "The recorded transaction {:02x} on {} was broadcast again and the outcome is not known: {}",
+                recorded.tx_hash,
+                recorded.coin,
+                reason
+            ))),
+            RecordedRebroadcast::NotMade(reason) => Some(Err(ERRL!(
+                "The recorded transaction {:02x} on {} was not broadcast again, and its outcome is not known: {}",
                 recorded.tx_hash,
                 recorded.coin,
                 reason

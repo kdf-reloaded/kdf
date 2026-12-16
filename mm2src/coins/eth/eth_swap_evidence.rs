@@ -1909,7 +1909,7 @@ impl EthCoin {
     /// Whether any node of the coin returns the transaction `hash`: every node is asked at the same time, each on
     /// its own, and one that returns the transaction is enough. A node that does not answer, or does not return the
     /// transaction, says nothing.
-    async fn any_node_returns(&self, hash: H256) -> bool {
+    pub(crate) async fn any_node_returns(&self, hash: H256) -> bool {
         let asking = self.web3_instances.iter().map(|instance| {
             let instance = instance.clone();
             assert_send_future(async move { instance.transaction_by_hash(hash).await })

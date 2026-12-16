@@ -304,6 +304,7 @@ fn send(ctx: &MmArc, coin: &EthCoin, look_asks_after_s: [f64; 3]) -> SignedEthTx
         21_000.into(),
         None,
         look_asks_after_s,
+        None,
     ))
     .unwrap()
 }
@@ -675,6 +676,7 @@ fn a_send_waiting_for_its_nonce_lock_ends_with_the_stop_of_the_node() {
         21_000.into(),
         None,
         NOT_IN_THIS_TEST,
+        None,
     ));
     let waits = block_on(futures::future::poll_fn(|cx| {
         std::task::Poll::Ready(std::future::Future::poll(sending.as_mut(), cx).is_pending())

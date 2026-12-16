@@ -11,7 +11,8 @@
 
 use super::resumed_payment::{ask_after_failed_send, say, FailedSendStep, FailedSendWait, ResumedPaymentAnswer,
                              ResumedPaymentPacing, RESUMED_PAYMENT_PACING};
-use coins::{FailedBroadcastKind, KeptTransactionState, MmCoinEnum, PaymentRebroadcast, TransactionEnum, TransactionErr};
+use coins::{FailedBroadcastKind, KeptTransactionKind, KeptTransactionState, MmCoinEnum, PaymentRebroadcast,
+            TransactionEnum, TransactionErr};
 use common::log::log_crate::Level;
 use common::now_ms;
 use futures::compat::Future01CompatExt;
@@ -34,6 +35,8 @@ pub(crate) const NO_NODE_HELD_IT: &str =
 /// The fixed phrase of a wait that ended by R142 item 5: it reached its bound.
 pub(crate) const STATE_NOT_READ: &str =
     "the state of the signed transaction could not be read within the bound of the wait";
+/// The fixed phrase of a wait that ended because another transaction has the nonce of the kept one.
+pub(crate) const NONCE_TAKEN: &str = "another transaction of the address has the nonce of the signed transaction";
 
 /// Which of the followed sends a wait belongs to (R140). The payments have their own wait (the notes after R29).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -59,6 +62,28 @@ impl FollowedStep {
     /// Whether a transaction that is mined and failed is held (R141 item 1): for a claim it is, because the confirm
     /// stage owns that case; for a fee and a refund it is gone (R141 item 2).
     fn holds_mined_and_failed(self) -> bool { self == FollowedStep::Claim }
+
+    /// Whether the step may sign its transaction again once another transaction of the address has used the nonce of
+    /// the kept one ([`KeptSendEnd::NonceUsed`]).
+    ///
+    /// Only a claim or a refund may: the payment it spends can be spent once, so of two claims or refunds at most one
+    /// succeeds. A fee is never signed again, whatever became of the first one: two fees would both be paid (CRD ch.51
+    /// R27). The same holds for a payment, which does not come here: its wait is in `maker_swap.rs` and
+    /// `taker_swap.rs`, and it never signs a second payment either.
+    pub(crate) fn may_sign_again(self) -> bool {
+        match self {
+            FollowedStep::Claim | FollowedStep::Refund => true,
+            FollowedStep::Fee => false,
+        }
+    }
+
+    /// What the kept transaction of the step is, for the coin that broadcasts it again.
+    fn kept_kind(self) -> KeptTransactionKind {
+        match self {
+            FollowedStep::Fee => KeptTransactionKind::Fee,
+            FollowedStep::Claim | FollowedStep::Refund => KeptTransactionKind::ClaimOrRefund,
+        }
+    }
 }
 
 /// The waits and bounds of the follow-up (R142), given so a test can shorten them.
@@ -96,6 +121,12 @@ pub(crate) enum KeptSendEnd {
     /// by R142 item 3 ([`NO_NODE_HELD_IT`]) or item 5 ([`STATE_NOT_READ`]); `None` for a send that was not
     /// followed and for a transaction the read answered as gone twice in a row.
     NotHeld(Option<&'static str>),
+    /// A claim or a refund only ([`FollowedStep::may_sign_again`]): another transaction of the address used the nonce
+    /// of the kept one, so the kept one can never be mined, and the step may make its send once more. A step that
+    /// does not ends as for [`KeptSendEnd::NotHeld`]. `Some` is the phrase [`NONCE_TAKEN`] of a wait that ended
+    /// because the coin answered so when it was asked to broadcast the kept transaction again; `None` for a
+    /// transaction the read answered as gone.
+    NonceUsed(Option<&'static str>),
 }
 
 /// The stored text of the failure of a step (R144): the send's error `text`, then the fixed phrase of how the wait
@@ -151,10 +182,15 @@ impl FollowedSend<'_> {
     ///
     /// - The read answers held, or a broadcast of the same bytes is taken by a node: [`KeptSendEnd::Held`].
     /// - The read answers gone twice in a row: [`KeptSendEnd::NotHeld`] without a phrase. For a send that every
-    ///   asked node refused, "not taken" counts as gone, and nothing is broadcast again.
+    ///   asked node refused, "not taken" counts as gone, and nothing is broadcast again. For a claim and a refund the
+    ///   end is [`KeptSendEnd::NonceUsed`] when the last of these answers says that the nonce is used: not when the
+    ///   transaction is mined and failed, and not when "not taken" counts as gone.
     /// - The read answers "not taken": the transaction is broadcast again at each ask made within
     ///   `pacing.rebroadcast_secs` of the send's error; after that, `pacing.unheld_asks` such answers in a row end
-    ///   the wait with [`NO_NODE_HELD_IT`].
+    ///   the wait with [`NO_NODE_HELD_IT`]. For a claim and a refund this end needs one second broadcast that the
+    ///   coin really made: until then the transaction is broadcast after that bound too.
+    /// - The coin answers at two asks in a row that another transaction has the nonce of a claim or a refund:
+    ///   [`KeptSendEnd::NonceUsed`] with [`NONCE_TAKEN`].
     /// - The wait reaches the earlier of `pacing.bound_secs` after the send's error and `deadline`: it ends with
     ///   [`STATE_NOT_READ`].
     pub(crate) async fn wait(
@@ -179,6 +215,7 @@ impl FollowedSend<'_> {
             rebroadcast_until: not_past_deadline(error_at + pacing.rebroadcast_secs),
             ends_after_asks: Some(pacing.unheld_asks),
             cap_ends_fast_phase: true,
+            claim_or_refund: step.may_sign_again(),
         };
         let cap_until = not_past_deadline(error_at + pacing.bound_secs);
         let ticker = coin.ticker();
@@ -189,6 +226,8 @@ impl FollowedSend<'_> {
         let mut first_read = Some(first_read);
         // The line of a broadcast that a node took says that the transaction is held; no second line follows it.
         let taken_at_broadcast = AtomicBool::new(false);
+        // Whether the last read answered that another transaction has used the nonce.
+        let gone_by_nonce = AtomicBool::new(false);
         let answer = ask_after_failed_send(
             swap_uuid,
             named,
@@ -199,12 +238,15 @@ impl FollowedSend<'_> {
             &kept_tx,
             || {
                 let asked = first_read.take().or_else(|| coin.read_kept_transaction(&kept_tx));
-                let kept_tx = &kept_tx;
+                let (kept_tx, gone_by_nonce) = (&kept_tx, &gone_by_nonce);
                 async move {
+                    gone_by_nonce.store(false, Ordering::Relaxed);
                     let Some(asked) = asked else {
                         return ERR!("the coin has no read for the kept transaction");
                     };
-                    match asked.compat().await? {
+                    let state = asked.compat().await?;
+                    gone_by_nonce.store(state == KeptTransactionState::Gone, Ordering::Relaxed);
+                    match state {
                         KeptTransactionState::Held => Ok(Some(kept_tx.clone())),
                         KeptTransactionState::MinedFailed if step.holds_mined_and_failed() => Ok(Some(kept_tx.clone())),
                         KeptTransactionState::MinedFailed | KeptTransactionState::Gone => Ok(None),
@@ -214,7 +256,7 @@ impl FollowedSend<'_> {
             || {
                 let (kept_tx, taken_at_broadcast) = (&kept_tx, &taken_at_broadcast);
                 async move {
-                    let outcome = coin.rebroadcast_kept_transaction(kept_tx).await;
+                    let outcome = coin.rebroadcast_kept_transaction(kept_tx, step.kept_kind()).await;
                     if outcome == Some(PaymentRebroadcast::Held) {
                         taken_at_broadcast.store(true, Ordering::Relaxed);
                     }
@@ -230,7 +272,15 @@ impl FollowedSend<'_> {
                 }
                 KeptSendEnd::Held(Box::new(kept_tx))
             },
-            ResumedPaymentAnswer::NotSent | ResumedPaymentAnswer::NotSentAfterBound => KeptSendEnd::NotHeld(None),
+            ResumedPaymentAnswer::NotSent | ResumedPaymentAnswer::NotSentAfterBound => {
+                if step.may_sign_again() && gone_by_nonce.load(Ordering::Relaxed) {
+                    KeptSendEnd::NonceUsed(None)
+                } else {
+                    KeptSendEnd::NotHeld(None)
+                }
+            },
+            // Given for a claim or a refund only.
+            ResumedPaymentAnswer::NonceTaken => KeptSendEnd::NonceUsed(Some(NONCE_TAKEN)),
             ResumedPaymentAnswer::NoNodeTookIt => KeptSendEnd::NotHeld(Some(NO_NODE_HELD_IT)),
             // `Failed` is not an answer to this question; were it given, the transaction would not be known to be
             // gone, so it reads as a wait that reached its bound.
@@ -257,6 +307,37 @@ pub(crate) async fn wait_if_followed(
     }
 }
 
+/// One read of `first`, the refund of a first send whose nonce another transaction had used when the step sent its
+/// refund once more: whether a node holds it, or it is mined and succeeded. A step whose new refund failed asks this
+/// before it records the failure: a refund contract call refuses a payment that is no longer in the sent state, and
+/// the first refund, mined after all, is one reason for it. A read that does not decide answers `false`.
+pub(crate) async fn kept_refund_is_held(coin: &MmCoinEnum, first: &TransactionEnum) -> bool {
+    match coin.read_kept_transaction(first) {
+        Some(asked) => asked.compat().await == Ok(KeptTransactionState::Held),
+        None => false,
+    }
+}
+
+/// The transaction that the failure event of a claim step or a refund step holds (CRD ch.51, status note of 2026-12-14
+/// after R105), when the last send of the step ended with `err`: the one that error kept. When it kept none, it is
+/// `first`, the transaction of a first send whose nonce another transaction had used when the step sent once more.
+///
+/// While the node is stopping (`stopping`), the event does not hold `first`. A failure event that holds a transaction
+/// is saved also then, because following that transaction needs it (`swap_step_stop.rs`). `first` can never be mined,
+/// so nothing follows it, and a saved failure would only keep the swap from resuming at this step. Without it the
+/// event is not saved, and the next start runs the step again. The entry of R118 for `first` is written already.
+pub(crate) fn tx_of_the_failure_event(
+    err: &TransactionErr,
+    first: Option<TransactionEnum>,
+    stopping: bool,
+) -> Option<TransactionEnum> {
+    err.get_tx().or(if stopping { None } else { first })
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "kept_send_resend_cases.rs"]
+pub(crate) mod resend_cases;
+
 /// The stub coin with a scripted read and a scripted broadcast of a kept transaction, and the shortened pace of the
 /// tests of the followed sends.
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -265,7 +346,7 @@ pub(crate) mod scripted {
     use coins::swap_evidence::{undetermined, FAILED_SEND_NONCE_UNUSED};
     use coins::{SwapOps, TestCoin};
     use mocktopus::mocking::*;
-    use std::cell::{Cell, RefCell};
+    use std::cell::RefCell;
 
     /// One answer of the scripted read of a kept transaction.
     #[derive(Clone, Copy, Debug)]
@@ -288,19 +369,35 @@ pub(crate) mod scripted {
     /// The parts of the texts of the scripted coin that no line of a wait and no stored text may carry.
     pub(crate) const NODE_TEXTS: [&str; 4] = [NODE, READ_ERROR, "node-a.example", "node-b.example"];
 
-    thread_local! {
-        static HAS_READ: Cell<bool> = const { Cell::new(false) };
-        /// The answers of the read, in order; `THEN` for ever after the last one.
-        static SCRIPT: RefCell<Vec<Read>> = const { RefCell::new(Vec::new()) };
-        static THEN: Cell<Read> = const { Cell::new(Read::Fails) };
+    /// What the coin answers about one transaction, and what it was asked about it so far.
+    struct Scripted {
+        /// The hash of the transaction.
+        hash: Vec<u8>,
+        coin: Coin,
         /// How many times the coin was asked whether it has the read, and how many reads it gave.
-        static READ_REQUESTS: Cell<usize> = const { Cell::new(0) };
-        static READS: Cell<usize> = const { Cell::new(0) };
-        /// What the broadcast answers, call by call, and "open" after the last one; `None`: the coin has no such op.
-        static BROADCASTS: Cell<Option<&'static [PaymentRebroadcast]>> = const { Cell::new(None) };
-        static BROADCAST_CALLS: Cell<usize> = const { Cell::new(0) };
-        /// The hash of the transaction the coin is to be asked about.
-        static KEPT_HASH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+        read_requests: usize,
+        reads: usize,
+        broadcasts: usize,
+    }
+
+    thread_local! {
+        /// The transactions the coin is to be asked about; the first one is that of the first send.
+        static SCRIPTS: RefCell<Vec<Scripted>> = const { RefCell::new(Vec::new()) };
+        /// What the coin was told each transaction is, at every second broadcast.
+        static KINDS: RefCell<Vec<KeptTransactionKind>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Runs `with` on the script of the transaction `tx`.
+    fn with_script<T>(tx: &TransactionEnum, with: impl FnOnce(&mut Scripted) -> T) -> T {
+        let hash = tx.tx_hash().0;
+        SCRIPTS.with(|scripts| {
+            let mut scripts = scripts.borrow_mut();
+            let script = scripts
+                .iter_mut()
+                .find(|script| script.hash == hash)
+                .expect("the coin is asked about another transaction than a kept one");
+            with(script)
+        })
     }
 
     /// What the scripted coin answers about the kept transaction.
@@ -325,25 +422,33 @@ pub(crate) mod scripted {
     };
 
     /// Makes the stub coin answer as `coin` says about the kept transaction `kept`, and starts the counts again.
-    pub(crate) fn coin_answers(coin: Coin, kept: &TransactionEnum) {
-        HAS_READ.with(|c| c.set(coin.has_read));
-        SCRIPT.with(|script| *script.borrow_mut() = coin.reads.to_vec());
-        THEN.with(|c| c.set(coin.then));
-        READ_REQUESTS.with(|c| c.set(0));
-        READS.with(|c| c.set(0));
-        BROADCASTS.with(|c| c.set(coin.broadcasts));
-        BROADCAST_CALLS.with(|c| c.set(0));
-        KEPT_HASH.with(|hash| *hash.borrow_mut() = kept.tx_hash().0);
+    pub(crate) fn coin_answers(coin: Coin, kept: &TransactionEnum) { coin_answers_about(&[(kept, coin)]) }
+
+    /// [`coin_answers`] for several transactions, each with answers and counts of its own.
+    pub(crate) fn coin_answers_about(about: &[(&TransactionEnum, Coin)]) {
+        let scripts = about.iter().map(|(tx, coin)| Scripted {
+            hash: tx.tx_hash().0,
+            coin: *coin,
+            read_requests: 0,
+            reads: 0,
+            broadcasts: 0,
+        });
+        SCRIPTS.with(|s| *s.borrow_mut() = scripts.collect());
+        KINDS.with(|kinds| kinds.borrow_mut().clear());
         TestCoin::read_kept_transaction.mock_safe(|_, kept| {
-            READ_REQUESTS.with(|c| c.set(c.get() + 1));
-            if !HAS_READ.with(|c| c.get()) {
+            let read = with_script(kept, |script| {
+                script.read_requests += 1;
+                if !script.coin.has_read {
+                    return None;
+                }
+                let read = script.coin.reads.get(script.reads).copied();
+                script.reads += 1;
+                Some(read.unwrap_or(script.coin.then))
+            });
+            let Some(read) = read else {
                 return MockResult::Return(None);
-            }
-            let is_the_kept_tx = KEPT_HASH.with(|hash| *hash.borrow() == kept.tx_hash().0);
-            assert!(is_the_kept_tx, "another transaction than the kept one is read");
-            let asked = READS.with(|c| c.replace(c.get() + 1));
-            let scripted = SCRIPT.with(|script| script.borrow().get(asked).copied());
-            let answer = match scripted.unwrap_or_else(|| THEN.with(|c| c.get())) {
+            };
+            let answer = match read {
                 Read::Held => Ok(KeptTransactionState::Held),
                 Read::MinedFailed => Ok(KeptTransactionState::MinedFailed),
                 Read::Gone => Ok(KeptTransactionState::Gone),
@@ -353,28 +458,37 @@ pub(crate) mod scripted {
             };
             MockResult::Return(Some(Box::new(futures01::future::result(answer))))
         });
-        TestCoin::rebroadcast_kept_transaction.mock_safe(|_, kept| {
-            let call = BROADCAST_CALLS.with(|c| c.replace(c.get() + 1));
-            let is_the_kept_tx = KEPT_HASH.with(|hash| *hash.borrow() == kept.tx_hash().0);
-            assert!(
-                is_the_kept_tx,
-                "another transaction than the kept one is broadcast again"
-            );
-            let outcome = BROADCASTS
-                .with(|c| c.get())
-                .map(|script| script.get(call).copied().unwrap_or(PaymentRebroadcast::Open));
+        TestCoin::rebroadcast_kept_transaction.mock_safe(|_, kept, kind| {
+            KINDS.with(|kinds| kinds.borrow_mut().push(kind));
+            let outcome = with_script(kept, |script| {
+                let call = script.broadcasts;
+                script.broadcasts += 1;
+                let answers = script.coin.broadcasts?;
+                Some(answers.get(call).copied().unwrap_or(PaymentRebroadcast::Open))
+            });
             MockResult::Return(Box::pin(futures::future::ready(outcome)))
         });
     }
 
-    /// How many times the coin was asked whether it has the read.
-    pub(crate) fn read_requests() -> usize { READ_REQUESTS.with(|c| c.get()) }
+    /// The count `of` of the first transaction the coin is asked about.
+    fn of_the_first(of: fn(&Scripted) -> usize) -> usize { SCRIPTS.with(|scripts| of(&scripts.borrow()[0])) }
 
-    /// How many reads the coin gave.
-    pub(crate) fn reads() -> usize { READS.with(|c| c.get()) }
+    /// How many times the coin was asked whether it has the read for the transaction of the first send.
+    pub(crate) fn read_requests() -> usize { of_the_first(|script| script.read_requests) }
 
-    /// How many times the coin was asked to broadcast the kept transaction again.
-    pub(crate) fn broadcasts() -> usize { BROADCAST_CALLS.with(|c| c.get()) }
+    /// How many reads of the transaction of the first send the coin gave.
+    pub(crate) fn reads() -> usize { of_the_first(|script| script.reads) }
+
+    /// How many times the coin was asked to broadcast the transaction of the first send again.
+    pub(crate) fn broadcasts() -> usize { of_the_first(|script| script.broadcasts) }
+
+    /// How many reads of `tx` the coin gave, and how many times it was asked to broadcast it again.
+    pub(crate) fn asked_about(tx: &TransactionEnum) -> (usize, usize) {
+        with_script(tx, |script| (script.reads, script.broadcasts))
+    }
+
+    /// What the coin was told the transactions are, at every second broadcast so far.
+    pub(crate) fn kinds() -> Vec<KeptTransactionKind> { KINDS.with(|kinds| kinds.borrow().clone()) }
 
     /// The asks of the tests: three attempts of the fast phase, a few milliseconds apart.
     pub(crate) const QUICK_ASKS: ResumedPaymentPacing = ResumedPaymentPacing {
@@ -489,6 +603,7 @@ pub(crate) mod scripted {
             rebroadcast_until: 0,
             ends_after_asks: None,
             cap_ends_fast_phase: true,
+            claim_or_refund: false,
         };
         let line = super::super::resumed_payment::failed_send_start_line(&run.uuid, named(step), &run.ticker, &wait);
         (Level::Warn, line)
@@ -604,14 +719,16 @@ pub(crate) mod scripted {
         assert_eq!(lines(&run.uuid), vec![start_line(&run, step, REFUSED_BY_ALL)]);
     }
 
-    /// Not taken past the bound for broadcasting again (R142 item 3): nothing is broadcast, two asks end the wait,
-    /// and the stored text ends with the phrase of that end.
+    /// Not taken past the bound for broadcasting again (R142 item 3). For a fee nothing is broadcast, and two asks
+    /// end the wait. The claim and the refund, which were not broadcast again before the bound, are broadcast once
+    /// after it, and the two asks that end the wait come after that broadcast. The stored text ends with the phrase
+    /// of that end.
     pub(crate) fn check_not_taken_past_the_rebroadcast_bound(step: &Step) {
-        use super::super::resumed_payment::rebroadcast_bound_passed_line;
+        use super::super::resumed_payment::{rebroadcast_after_bound_line, rebroadcast_bound_passed_line};
 
         let script = Coin {
             then: Read::NotTaken,
-            broadcasts: Some(&[PaymentRebroadcast::Held]),
+            broadcasts: Some(&[PaymentRebroadcast::Open, PaymentRebroadcast::Held]),
             ..COIN
         };
         let run = (step.run)(
@@ -620,14 +737,17 @@ pub(crate) mod scripted {
             PAST_THE_REBROADCAST_BOUND,
         );
         assert_not_held(&run, step, Some(NO_NODE_HELD_IT));
-        assert_eq!((reads(), broadcasts()), (2, 0));
-        assert_eq!(lines(&run.uuid), vec![
-            start_line(&run, step, UNANSWERED),
-            (
-                Level::Info,
-                rebroadcast_bound_passed_line(&run.uuid, named(step), &run.ticker)
-            ),
-        ]);
+        let mut expected = vec![start_line(&run, step, UNANSWERED)];
+        if step.step == FollowedStep::Fee {
+            assert_eq!((reads(), broadcasts()), (2, 0));
+        } else {
+            assert_eq!((reads(), broadcasts()), (3, 1));
+            let after_the_bound = rebroadcast_after_bound_line(&run.uuid, named(step), &run.ticker);
+            expected.push((Level::Info, after_the_bound));
+        }
+        let bound_passed = rebroadcast_bound_passed_line(&run.uuid, named(step), &run.ticker);
+        expected.push((Level::Info, bound_passed));
+        assert_eq!(lines(&run.uuid), expected);
     }
 
     /// Undetermined to the bound (R142 items 4 and 5): the step ends as a failed send ends, and the stored text
@@ -816,6 +936,7 @@ mod tests {
                 rebroadcast_until: 0,
                 ends_after_asks: None,
                 cap_ends_fast_phase: true,
+                claim_or_refund: false,
             };
             assert_eq!(scripted::lines(&run.uuid), vec![
                 (Level::Warn, failed_send_start_line(&run.uuid, named, "ETH", &wait)),
@@ -846,19 +967,38 @@ mod tests {
     }
 
     /// R142 item 2: gone twice in a row ends the wait without a phrase; another answer between starts the two
-    /// again.
+    /// again. For a claim and a refund the end says that the nonce was used, for a fee it does not.
     #[test]
     fn gone_twice_in_a_row_ends_the_wait_without_a_phrase() {
         let script = Coin {
             reads: &[Read::Gone, Read::Gone],
             ..COIN
         };
-        let run_twice = run(script, UNANSWERED, FollowedStep::Refund, None, QUICK);
+        for step in [FollowedStep::Claim, FollowedStep::Refund] {
+            let run_twice = run(script, UNANSWERED, step, None, QUICK);
+            assert!(
+                matches!(run_twice.end, KeptSendEnd::NonceUsed(None)),
+                "a claim or a refund that is gone twice does not end with a used nonce and without a phrase"
+            );
+            assert_eq!((run_twice.reads, run_twice.broadcasts), (2, 0));
+        }
+        let run_fee = run(script, UNANSWERED, FollowedStep::Fee, None, QUICK);
         assert!(
-            matches!(run_twice.end, KeptSendEnd::NotHeld(None)),
-            "gone twice has a phrase"
+            matches!(run_fee.end, KeptSendEnd::NotHeld(None)),
+            "a fee that is gone twice ends with a used nonce or with a phrase"
         );
-        assert_eq!((run_twice.reads, run_twice.broadcasts), (2, 0));
+        assert_eq!((run_fee.reads, run_fee.broadcasts), (2, 0));
+
+        // The last of the two answers decides: a refund that is mined and failed used its own nonce.
+        let script = Coin {
+            reads: &[Read::Gone, Read::MinedFailed],
+            ..COIN
+        };
+        let run_mined = run(script, UNANSWERED, FollowedStep::Refund, None, QUICK);
+        assert!(
+            matches!(run_mined.end, KeptSendEnd::NotHeld(None)),
+            "a refund that is mined and failed ends with a used nonce"
+        );
 
         let script = Coin {
             reads: &[Read::Gone, Read::Undetermined, Read::Gone, Read::Gone],
@@ -866,8 +1006,8 @@ mod tests {
         };
         let run_again = run(script, UNANSWERED, FollowedStep::Refund, None, QUICK);
         assert!(
-            matches!(run_again.end, KeptSendEnd::NotHeld(None)),
-            "gone twice has a phrase"
+            matches!(run_again.end, KeptSendEnd::NonceUsed(None)),
+            "a refund that is gone twice does not end with a used nonce and without a phrase"
         );
         assert_eq!(run_again.reads, 4);
 
@@ -900,6 +1040,15 @@ mod tests {
             let run = run(script, UNANSWERED, step, None, QUICK);
             assert!(is_held(&run.end), "the wait did not end as held");
             assert_eq!((run.reads, run.broadcasts), (3, 3));
+            let kind = match step {
+                FollowedStep::Fee => KeptTransactionKind::Fee,
+                FollowedStep::Claim | FollowedStep::Refund => KeptTransactionKind::ClaimOrRefund,
+            };
+            assert_eq!(
+                scripted::kinds(),
+                [kind; 3],
+                "the coin was told another kind of transaction"
+            );
             let named = FailedSendStep {
                 role: "taker",
                 step: step.name(),
@@ -911,6 +1060,7 @@ mod tests {
                 rebroadcast_until: 0,
                 ends_after_asks: None,
                 cap_ends_fast_phase: true,
+                claim_or_refund: false,
             };
             assert_eq!(
                 lines[0],
@@ -946,8 +1096,8 @@ mod tests {
         }
     }
 
-    /// R142 items 3 and 6: after the bound for broadcasting again nothing is broadcast, one line says so, and two
-    /// asks in a row with "not taken" end the wait with the phrase of that end.
+    /// R142 items 3 and 6: after the bound for broadcasting a fee again nothing is broadcast, one line says so, and
+    /// two asks in a row with "not taken" end the wait with the phrase of that end.
     #[test]
     fn not_taken_past_the_rebroadcast_bound_ends_after_two_asks_with_its_phrase() {
         let script = Coin {
@@ -955,13 +1105,7 @@ mod tests {
             broadcasts: Some(&[PaymentRebroadcast::Held]),
             ..COIN
         };
-        let run_past = run(
-            script,
-            UNANSWERED,
-            FollowedStep::Refund,
-            None,
-            PAST_THE_REBROADCAST_BOUND,
-        );
+        let run_past = run(script, UNANSWERED, FollowedStep::Fee, None, PAST_THE_REBROADCAST_BOUND);
         assert!(
             matches!(run_past.end, KeptSendEnd::NotHeld(Some(NO_NODE_HELD_IT))),
             "the wait did not end with the phrase of a transaction no node held"
@@ -969,7 +1113,7 @@ mod tests {
         assert_eq!((run_past.reads, run_past.broadcasts), (2, 0));
         let named = FailedSendStep {
             role: "taker",
-            step: "refund",
+            step: "fee",
         };
         let lines = scripted::lines(&run_past.uuid);
         assert_eq!(lines.len(), 2, "the wait wrote another number of lines than two");
@@ -984,18 +1128,188 @@ mod tests {
             then: Read::NotTaken,
             ..COIN
         };
-        let run_again = run(
-            script,
-            UNANSWERED,
-            FollowedStep::Refund,
-            None,
-            PAST_THE_REBROADCAST_BOUND,
-        );
+        let run_again = run(script, UNANSWERED, FollowedStep::Fee, None, PAST_THE_REBROADCAST_BOUND);
         assert!(
             matches!(run_again.end, KeptSendEnd::NotHeld(Some(NO_NODE_HELD_IT))),
             "the wait did not end with the phrase of a transaction no node held"
         );
         assert_eq!((run_again.reads, run_again.broadcasts), (4, 0));
+    }
+
+    /// A claim and a refund that the coin could not broadcast again within the bound are broadcast at the first ask
+    /// that can, and "no node held it" ends the wait only after that broadcast. While nothing was broadcast no line
+    /// says that something was, or that the bound ended the broadcasts.
+    #[test]
+    fn a_claim_or_a_refund_is_broadcast_after_the_bound_when_it_could_not_be_before() {
+        use crate::mm2::lp_swap::resumed_payment::rebroadcast_after_bound_line;
+        use PaymentRebroadcast::{Held, NotMade, Open};
+
+        let named = |step: FollowedStep| FailedSendStep {
+            role: "taker",
+            step: step.name(),
+        };
+        for step in [FollowedStep::Claim, FollowedStep::Refund] {
+            let script = Coin {
+                then: Read::NotTaken,
+                broadcasts: Some(&[NotMade, NotMade, NotMade, NotMade, NotMade, Open, Held]),
+                ..COIN
+            };
+            let run_made = run(script, UNANSWERED, step, None, PAST_THE_REBROADCAST_BOUND);
+            assert!(
+                matches!(run_made.end, KeptSendEnd::NotHeld(Some(NO_NODE_HELD_IT))),
+                "the wait did not end with the phrase of a transaction no node held"
+            );
+            assert_eq!(
+                (run_made.reads, run_made.broadcasts),
+                (8, 6),
+                "the two asks that end the wait do not follow the broadcast that was made"
+            );
+            let lines = scripted::lines(&run_made.uuid);
+            assert_eq!(lines[1..], [
+                (
+                    Level::Info,
+                    rebroadcast_after_bound_line(&run_made.uuid, named(step), "ETH")
+                ),
+                (
+                    Level::Info,
+                    rebroadcast_bound_passed_line(&run_made.uuid, named(step), "ETH")
+                ),
+            ]);
+
+            // A node takes the late broadcast.
+            let script = Coin {
+                then: Read::NotTaken,
+                broadcasts: Some(&[NotMade, NotMade, NotMade, Held]),
+                ..COIN
+            };
+            let run_taken = run(script, UNANSWERED, step, None, PAST_THE_REBROADCAST_BOUND);
+            assert!(
+                is_held(&run_taken.end),
+                "the late broadcast did not end the wait as held"
+            );
+            assert_eq!((run_taken.reads, run_taken.broadcasts), (4, 4));
+        }
+    }
+
+    /// A claim and a refund whose broadcast is never made wait to the bound of the wait, or to the deadline of the
+    /// step when that is earlier: the wait ends there with the phrase of the bound, and no line says that a
+    /// broadcast was made. That such a wait does not end before, however many asks went by, is the test above.
+    #[test]
+    fn a_claim_or_a_refund_that_is_never_broadcast_again_ends_at_the_bound() {
+        for step in [FollowedStep::Claim, FollowedStep::Refund] {
+            let script = Coin {
+                then: Read::NotTaken,
+                broadcasts: Some(&[PaymentRebroadcast::NotMade; 8]),
+                ..COIN
+            };
+            for (deadline, pacing) in [
+                (None, AT_THE_BOUND),
+                (Some(0), PAST_THE_REBROADCAST_BOUND),
+                (Some(0), QUICK),
+            ] {
+                let run = run(script, UNANSWERED, step, deadline, pacing);
+                assert!(
+                    matches!(run.end, KeptSendEnd::NotHeld(Some(STATE_NOT_READ))),
+                    "the wait did not end with the phrase of the bound"
+                );
+                assert_eq!(run.reads, 1);
+                assert_eq!(
+                    scripted::lines(&run.uuid).len(),
+                    1,
+                    "a wait without a second broadcast wrote another line than its start"
+                );
+            }
+        }
+    }
+
+    /// The coin answers at two asks in a row that another transaction has the nonce: the wait of a claim and of a
+    /// refund ends with that phrase and says so once; another answer between starts the two again.
+    #[test]
+    fn a_taken_nonce_at_two_asks_in_a_row_ends_the_wait_of_a_claim_and_of_a_refund() {
+        use crate::mm2::lp_swap::resumed_payment::nonce_taken_line;
+        use PaymentRebroadcast::{Held, NonceTaken, NotMade};
+
+        for step in [FollowedStep::Claim, FollowedStep::Refund] {
+            for (answers, asks) in [
+                (&[NonceTaken, NonceTaken, Held][..], 2),
+                (&[NonceTaken, NotMade, NonceTaken, NonceTaken, Held][..], 4),
+            ] {
+                let script = Coin {
+                    then: Read::NotTaken,
+                    broadcasts: Some(answers),
+                    ..COIN
+                };
+                let run = run(script, UNANSWERED, step, None, QUICK);
+                assert!(
+                    matches!(run.end, KeptSendEnd::NonceUsed(Some(NONCE_TAKEN))),
+                    "the wait did not end with the phrase of a taken nonce"
+                );
+                assert_eq!((run.reads, run.broadcasts), (asks, asks));
+                let named = FailedSendStep {
+                    role: "taker",
+                    step: step.name(),
+                };
+                assert_eq!(scripted::lines(&run.uuid)[1..], [(
+                    Level::Warn,
+                    nonce_taken_line(&run.uuid, named, "ETH")
+                )]);
+            }
+
+            // An undetermined read between them starts the two again too.
+            let script = Coin {
+                reads: &[Read::NotTaken, Read::Undetermined, Read::NotTaken],
+                then: Read::Held,
+                broadcasts: Some(&[NonceTaken; 8]),
+                ..COIN
+            };
+            let run = run(script, UNANSWERED, step, None, QUICK);
+            assert!(
+                is_held(&run.end),
+                "two answers that are not in a row ended the wait as a taken nonce"
+            );
+            assert_eq!((run.reads, run.broadcasts), (4, 2));
+        }
+    }
+
+    /// A fee keeps its ends: a taken nonce and a broadcast that is not made leave the read to decide, nothing is
+    /// broadcast after the bound, and two asks after the bound end the wait.
+    #[test]
+    fn a_fee_keeps_the_ends_of_its_wait_when_the_coin_does_not_broadcast_it() {
+        use PaymentRebroadcast::{NonceTaken, NotMade};
+
+        for answer in [&[NonceTaken; 8][..], &[NotMade; 8][..]] {
+            let script = Coin {
+                reads: &[Read::NotTaken, Read::NotTaken, Read::NotTaken, Read::NotTaken],
+                then: Read::Held,
+                broadcasts: Some(answer),
+                ..COIN
+            };
+            let run_held = run(script, UNANSWERED, FollowedStep::Fee, None, QUICK);
+            assert!(
+                is_held(&run_held.end),
+                "the wait of a fee ended before its read decided"
+            );
+            assert_eq!((run_held.reads, run_held.broadcasts), (5, 4));
+
+            let script = Coin {
+                then: Read::NotTaken,
+                broadcasts: Some(answer),
+                ..COIN
+            };
+            let run_past = run(script, UNANSWERED, FollowedStep::Fee, None, PAST_THE_REBROADCAST_BOUND);
+            assert!(
+                matches!(run_past.end, KeptSendEnd::NotHeld(Some(NO_NODE_HELD_IT))),
+                "the wait of a fee did not end after two asks past the bound"
+            );
+            assert_eq!((run_past.reads, run_past.broadcasts), (2, 0));
+        }
+    }
+
+    /// Only a claim and a refund may be signed again; a fee never.
+    #[test]
+    fn only_a_claim_and_a_refund_may_be_signed_again() {
+        assert!(FollowedStep::Claim.may_sign_again() && FollowedStep::Refund.may_sign_again());
+        assert!(!FollowedStep::Fee.may_sign_again(), "a fee may be signed again");
     }
 
     /// R142 items 4 and 5: an undetermined answer is asked again, and a wait that reaches its bound ends with the
@@ -1045,19 +1359,21 @@ mod tests {
             broadcasts: Some(&[PaymentRebroadcast::Held]),
             ..COIN
         };
-        // The deadline lay one second before the wait started.
-        let kept = kept_tx();
-        coin_answers(script, &kept);
-        let coin = coin();
-        let err = scripted::send_error_keeping(&kept, UNANSWERED);
-        let followed = followed_send(&coin, &err).expect("the send is followed");
-        let deadline = now_ms() / 1000 - 1;
-        let end = block_on(followed.wait(&Uuid::new_v4(), "taker", FollowedStep::Fee, Some(deadline), QUICK));
-        assert!(
-            matches!(end, KeptSendEnd::NotHeld(Some(STATE_NOT_READ))),
-            "the wait did not end at the step's deadline"
-        );
-        assert_eq!((scripted::reads(), scripted::broadcasts()), (1, 0));
+        for step in STEPS {
+            // The deadline lay one second before the wait started.
+            let kept = kept_tx();
+            coin_answers(script, &kept);
+            let coin = coin();
+            let err = scripted::send_error_keeping(&kept, UNANSWERED);
+            let followed = followed_send(&coin, &err).expect("the send is followed");
+            let deadline = now_ms() / 1000 - 1;
+            let end = block_on(followed.wait(&Uuid::new_v4(), "taker", step, Some(deadline), QUICK));
+            assert!(
+                matches!(end, KeptSendEnd::NotHeld(Some(STATE_NOT_READ))),
+                "the wait did not end at the step's deadline"
+            );
+            assert_eq!((scripted::reads(), scripted::broadcasts()), (1, 0));
+        }
     }
 
     /// The bounds of a running swap are those of R142, and its asks are those of the payment stages.
@@ -1084,6 +1400,7 @@ mod tests {
             rebroadcast_until: 0,
             ends_after_asks: Some(2),
             cap_ends_fast_phase: true,
+            claim_or_refund: false,
         };
         let fee = FailedSendStep {
             role: "taker",
@@ -1119,7 +1436,7 @@ mod tests {
             rebroadcast_started_line(&uuid, refund, "ETH", &RESUMED_PAYMENT_PACING, 90),
             format!(
                 "Swap {uuid} (taker refund, ETH): no node holds the transaction of the failed send; it was \
-                 broadcast again to every node of the coin, and it is broadcast again at each check while no node \
+                 broadcast again to the nodes of the coin, and it is broadcast again at each check while no node \
                  holds it (every 30 s, later every 120 s), for at most 90 s more"
             )
         );
@@ -1178,13 +1495,7 @@ mod tests {
             then: Read::NotTaken,
             ..COIN
         };
-        let run = run(
-            script,
-            UNANSWERED,
-            FollowedStep::Claim,
-            None,
-            PAST_THE_REBROADCAST_BOUND,
-        );
+        let run = run(script, UNANSWERED, FollowedStep::Fee, None, PAST_THE_REBROADCAST_BOUND);
         assert!(
             matches!(run.end, KeptSendEnd::NotHeld(Some(NO_NODE_HELD_IT))),
             "the wait did not end with the phrase of a transaction no node held"
@@ -1192,7 +1503,7 @@ mod tests {
         assert_eq!(run.reads, 7);
         let named = FailedSendStep {
             role: "taker",
-            step: "claim",
+            step: "fee",
         };
         let lines = scripted::lines(&run.uuid);
         assert_eq!(lines.len(), 2, "the wait wrote another number of lines than two");

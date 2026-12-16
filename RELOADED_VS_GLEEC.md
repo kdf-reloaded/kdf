@@ -1059,12 +1059,24 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   event. While no node returns it and its nonce is unused, the same signed bytes go to every node again for 120
   seconds. The wait ends after 600 seconds at most, or at the step's own deadline, and the step then fails as
   before; a send that every asked node refused is not sent again. This applies to ETH and ERC20 tokens, not to
-  TRON coins. On every coin family, a taker whose send of the claim of the maker payment fails in a running swap
+  TRON coins. One case signs again: when another transaction of the address has used the nonce of the maker's claim
+  or of either side's refund, the step checks the swap again and sends once more (PR #637; CRD ch.51, status note of
+  2026-12-16 at the end of §51.6M). On every coin family, a taker whose send of the claim of the maker payment fails
+  in a running swap
   looks at the chain and sends the claim again, with at most three sends, as it already did after a restart. In
   GLEEC KDF a failed send of that claim in a run ends the swap (CRD ch.51 §51.6L, divergence note, item 5); its
   behavior after the other failed sends was not checked. No message between the peers and no event type changes,
   so no switch exists. Detail: PR #625; CRD ch.51 §51.6M (R140 to R146); ch.35, status note of 2026-12-13 after
   R35.1.12.
+
+- **The nonce of a kept EVM transaction is looked at before the transaction is sent again.** Before a swap or a
+  recovery sends the same signed bytes again, KDF Reloaded asks the nodes whether another transaction of the address
+  has taken the nonce. If so, nothing is sent. When the nodes do not agree, a fee or a payment is not sent, and a
+  claim or a refund goes to the nodes that report no later nonce. The signed taker fee of an ETH or ERC20 swap is
+  also saved in the swap's record before it is sent, so a restart pays no second fee. These are Reloaded additions;
+  GLEEC KDF's behavior on these points was not checked. The transactions a peer validates are the same, so no switch
+  exists. Detail: PR #637; CRD ch.35, status note of 2026-12-16 after R35.1.12; ch.51, status note of 2026-12-16
+  after R27a.
 
 - **The nonce of an EVM transaction is the one the nodes agree on, every signing site reads it the same way, and
   the wait after an accepted send has an end.** Both projects ask every node of the coin for the pending nonce of

@@ -993,6 +993,95 @@ coin signs itself (swap payments, spends, refunds, approvals, `withdraw`) is
 > it and it is not mined. Items 2 to 4 of that note hold for it. Test row:
 > chapter 51 T69 item 7.
 
+> **Status note (2026-12-16, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-15).** *The look at the nonce before a second
+> broadcast.* One addition to the second broadcast of item 3 of the status
+> note of 2026-12-11, of item 2 of the status note of 2026-12-13 and of a
+> recorded transaction (the status note above). No existing sentence is
+> changed; where one of them says that the bytes go to every node, this
+> note says when they do not.
+>
+> Below, K is the signed transaction that is to be broadcast again, and N
+> is its nonce. By the time of the second broadcast another transaction of
+> the address can have N. Nodes that do not know that one would take K,
+> and only one of the two can be mined.
+>
+> 1. *When.* Before every second broadcast that a swap or a recovery asks
+>    for. The look after a send and the look for a kept transaction (the
+>    status notes of 2026-12-12 and 2026-12-14) broadcast as before.
+> 2. *Under the lock.* The coin takes the lock that orders the sends of
+>    the address (the status note of 2026-12-14 after T35.41, item 3) and
+>    holds it until the nonce of an accepted K is recorded. It waits for
+>    the lock 30 seconds at most. Past that, or when the node is stopping,
+>    nothing is broadcast, and the answer is *not made*.
+> 3. *The look.*
+>    - The pending nonce is read once from the nodes that a send reads it
+>      from (R35.1.12 step 1 with the status note of 2026-12-14 after
+>      T35.41). A read longer than 30 seconds counts as no answer.
+>    - When the record of the last accepted broadcast of the address
+>      (R35.1.12A item 1) holds N or a later nonce under another hash, the
+>      answers decide by item 4, second list.
+>    - Otherwise every node is asked for K. When a node returns it, K is
+>      broadcast to every node, as before.
+>    - Otherwise the answers decide by item 4, first list.
+> 4. *The decision.* A voice is one host (chapter 51 R100 item 7); for a
+>    coin with a trusted node each of its trusted entries is one, as in the
+>    status note of 2026-12-14 after T35.41. Voices are counted in total
+>    over the configured nodes of the read, also those that did not answer.
+>
+>    Without such a record:
+>    - *taken*: two voices report a nonce above N; or there is one voice in
+>      total and it does; or, for trusted entries, one is above N and none
+>      is at or below it;
+>    - *free*: no answer is above N and at least one node answered. For a
+>      fee or a payment two voices must be at or below N, where there are
+>      two or more in total;
+>    - *undecided*: every other case, no answer included.
+>
+>    With such a record:
+>    - *taken*, when it holds exactly N and a node returns its transaction;
+>    - *free*, when two voices are at or below N, or one when there is one
+>      in total;
+>    - otherwise *taken* for a claim or a refund, and *undecided* for a fee
+>      or a payment.
+> 5. *What follows.* Free: K goes to every node. Taken: nothing is
+>    broadcast, and the answer is *nonce taken*. Undecided: a fee or a
+>    payment is not broadcast, and the answer is *not made*. An undecided
+>    claim or refund goes to every node except those that reported a nonce
+>    above N, because the swap contract lets a payment be claimed or
+>    refunded once only; when no node is left, the answer is *not made*.
+> 6. *The answers.* A broadcast that was made answers held, refused or open
+>    as before. *Nonce taken* and *not made* are two further answers; after
+>    either of them no node was asked to take K. What a swap does with them
+>    is in chapter 51 (the status note of 2026-12-16 at the end of §51.6M,
+>    and the one in §51.6J).
+> 7. *Line.* An undecided claim or refund that is broadcast gives one
+>    warning per transaction: the coin, the hash of K, N, and that the
+>    nodes do not agree whether the nonce is free. It names no node.
+>
+> Known limit: a fee or a payment needs two hosts that agree. While one of
+> two hosts does not answer, it is not broadcast again, and the swap goes
+> on asking within its bound.
+>
+> Local to the node: no wire shape changes and nothing is signed. The
+> reference's behavior on this point was not checked, so nothing here is
+> bound against it.
+>
+> T35.49 *The look at the nonce before a second broadcast.* With scripted
+> nodes, for a fee, a payment, and a claim or refund: the decision for
+> every mix of answers at, below and above N and of silent nodes, over one,
+> two and three hosts and over one and two trusted entries, without a record
+> and with each kind of record; a free nonce sends K to every node; two
+> hosts above N stop it; one of three hosts above N stops a fee and a
+> payment, and a claim goes to the other two only; no answer stops a fee
+> and a payment and not a claim; a node that returns K leads to the
+> broadcast although its nonce is used; a recorded transaction of N that a
+> node returns stops it, also when another node returns K; a send that
+> holds the lock and takes N while the second broadcast waits stops it; a
+> lock that is not free in time, and a node that is stopping, answer *not
+> made*; after a held second broadcast the next send takes N + 1; the
+> warning is written once and names no node.
+
 A caller-supplied raw transaction submitted through the `send_raw_transaction`
 RPC is **not** a signed-by-the-coin send: it is broadcast through R35.1.8, so a
 JSON-RPC rejection from the first node leads to a submission to the next node,
@@ -3670,3 +3759,10 @@ is decided together with this item.
   repository's code and on the status note of 2026-12-14 before it. It
   takes no forbidden-class input, so chapter 01 R38 is not engaged and
   no gate pass is required. No cleared sentence was edited.
+- *Clean-side addition of 2026-12-16 (PR #637; forbidden corpus not
+  consulted):* the status note of 2026-12-16 after R35.1.12 (the look at
+  the nonce before a second broadcast) with the test row T35.49. It
+  records the maintainer's decisions of 2026-12-15 and rests on this
+  repository's code and on the status notes before it. It takes no
+  forbidden-class input, so chapter 01 R38 is not engaged and no gate
+  pass is required. No cleared sentence was edited.

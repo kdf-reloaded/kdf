@@ -645,6 +645,26 @@ backend refused for its fee (item 4).
 > 5. *A shielded coin in native mode.* The rule holds as in Light mode
 >    (chapter 39, the status note of 2026-12-16 after R39.8.0ap). No swap
 >    can use it while chapter 39 R39.11.1a refuses that mode.
+> 6. *An EVM coin and its tokens.* The fee is saved after it is signed and
+>    before a node gets it, under the lock that orders the sends of the
+>    address. When the save fails, no nonce is recorded. So the sentence of
+>    the status note of 2026-12-13 after R27 that an EVM coin sends its fee
+>    as R27 states no longer holds; that its failed send is followed by
+>    §51.6M still does. For saved bytes the coin first reads the state of
+>    the transaction (§51.6M R141):
+>    - a node returns it, or it is mined and succeeded: it is sent;
+>    - it is mined and failed, or it is gone: the stage ends with
+>      `TakerFeeSendFailed`;
+>    - it is not taken: the same bytes are broadcast, after the look at the
+>      nonce of chapter 35 (the status note of 2026-12-16 after R35.1.12);
+>    - the read does not decide, or the broadcast was not made or not
+>      taken: the stage follows the transaction as §51.6M states.
+>
+>    Bytes that are not a transaction of the coin's own address end the
+>    stage with `TakerFeeSendFailed`, and no node is asked.
+> 7. *Not covered.* A coin of the TRON family sends its fee as R27 states.
+>    A coin family whose swaps are switched on later gets the two calls of
+>    this rule first.
 
 **R28.** *Await and validate maker payment.* `STAGE-AWAIT-MAKER-PAYMENT`
 MUST repeatedly broadcast the taker fee message (R45) and wait for the
@@ -3719,6 +3739,21 @@ Writes to the record of one swap do not overlap, whoever makes them.
 > entry are as item 4 states, and the call does not wait for the look.
 > Limits of the look: a coin whose nodes are all of one host has none, and
 > a look ends when the node stops.
+>
+> *Addition of 2026-12-16 (the look at the nonce; maintainer's decisions of
+> 2026-12-15).* Before the second broadcast of item 4 the coin looks at the
+> nonce of the recorded transaction (chapter 35, the status note of
+> 2026-12-16 after R35.1.12), and it can answer without a broadcast:
+>
+> - *Nonce taken*, another transaction of the address has the nonce: the
+>   node reads the recorded transaction as after a refusal by every node,
+>   with the same answers. So a transaction that no node holds is followed
+>   by a new claim or refund, and it is in the `refused_before` list.
+> - *Not made*, or a nonce that is taken while that read does not decide:
+>   nothing is signed and nothing is sent. The call answers an error with
+>   the text "The recorded transaction <hash> on <coin> was not broadcast
+>   again, and its outcome is not known: <reason>", and the entry is
+>   `unknown` with that transaction.
 
 ## 51.6K Bound Lock Duration of a Coin Pair and Its Slow-Coin Factors
 
@@ -4811,6 +4846,60 @@ without the read of R141, R145 excepted.
 > refund later by the length of the wait at most, inside the budgets it
 > already allows; a taker fee is not sent later than R22 allows. The
 > success events carry a transaction as before.
+
+> **Status note (2026-12-16, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-15).** *A kept transaction whose nonce another
+> transaction has.* Additions to R142, R144 and R145. No existing sentence
+> is changed. K is the kept transaction.
+>
+> 1. *Two further answers.* Before a broadcast of R142 item 3 an EVM coin
+>    looks at the nonce of K (chapter 35, the status note of 2026-12-16
+>    after R35.1.12). It can answer *nonce taken* or *not made*; then
+>    nothing was broadcast. Both are asked again at the next ask, and no
+>    line says that K was broadcast. The first *nonce taken* of a wait
+>    gives one warning that another transaction of the address has the
+>    nonce. The same holds for the wait of the two payments (the status
+>    note of 2026-12-11 after R29). A fee and a payment keep the ends of
+>    their waits.
+> 2. *A claim or a refund keeps its time.* The end of R142 item 3 for K
+>    that no node takes needs one second broadcast that was really made.
+>    Until then K can still be broadcast after the 120 s, and the wait goes
+>    on to the bound of item 5 at most. A send that every asked node
+>    refused is not broadcast again, as before.
+> 3. *The new end.* The wait of a claim or of a refund ends with *nonce
+>    used* when the coin answered *nonce taken* at two asks in a row, or
+>    when R142 item 2 ends it and another transaction used the nonce. K can
+>    then never be mined. K that is mined and failed keeps its end.
+> 4. *One new send.* After that end the maker's claim, the maker's refund
+>    and the taker's refund write the entry of R118 for K and make their
+>    send once more, at most once in a run of the stage. The new send is
+>    followed as the first one, and a second end of this kind ends the
+>    stage as R144 states.
+>    - *The maker's claim.* Its deadline (R19) is checked, and the taker
+>      payment is looked at first. A spend that is found is recorded as
+>      `TakerPaymentSpent`, as after a held claim (R143). A refund that is
+>      found ends the stage as R144 states. A look that does not decide is
+>      made again after 30 s until the deadline. Only a look that finds
+>      nothing lets the claim be sent.
+>    - *The two refunds.* The refund gate and the look at the other payment
+>      are made again before the new send. When the new send fails, K is
+>      read once more before a failure is recorded: when it is held, it is
+>      the refund of the stage (R143).
+>    - *The taker's claim.* R145 sends again already, three times in all.
+>      The new end only makes the wait shorter.
+> 5. *The failure event* holds the transaction that the last send kept. When
+>    the last send kept none, it holds K. While the node is stopping it
+>    does not hold K: the event is then not saved, and the swap resumes at
+>    this stage (the status note of 2026-12-15 after R58B). When the stage
+>    ends at a cap of its gate or of its look before the new send, the
+>    event holds no transaction. The entry of R118 holds K in every case.
+> 6. *A fee and a payment are never signed again*, whatever the nonce
+>    shows: a second one could pay twice. A claim or a refund of one swap
+>    payment can take effect once only.
+>
+> No message between the two nodes changes and no event type is added. A
+> coin without the read of R141 has none of this. The reference was not
+> checked for this note. Test row T71.
 
 ## 51.7 Bound Message Contract
 
@@ -6666,6 +6755,15 @@ for:
 >   node, lists no note, signs nothing and does not open the wallet
 >   database. A saved fee past its expiry height fails without a broadcast,
 >   unless the node shows it.
+> - *An EVM coin and a token.* The saved bytes are the broadcast bytes. A
+>   failed save records no nonce. A saved fee that a node returns or that
+>   is mined is sent without a broadcast; one that is not taken is
+>   broadcast once, and the next send takes the next nonce; one that is
+>   gone or mined and failed ends with an error that holds no transaction.
+>   After a refusal, an open broadcast, a nonce that is taken or a read
+>   that does not decide, the error holds the transaction, and the resumed
+>   stage follows it and signs nothing. A coin of the TRON family answers
+>   neither call.
 > - *The swap.* A run that ended after the save and before `TakerFeeSent`
 >   resumes with the saved fee and signs nothing.
 
@@ -6831,6 +6929,38 @@ of 2026-12-15 after R58B).* For a maker and for a taker:
    when the record cannot be read before the send, and when a coin has no
    room in its chain of unconfirmed transactions. The event holds no
    transaction in any case.
+
+**T71.** *A kept transaction whose nonce another transaction has (the
+status note of 2026-12-16 at the end of §51.6M).* For the maker's claim,
+the maker's refund and the taker's refund, on a scripted coin:
+
+1. the nonce taken at two asks in a row, and K gone by a used nonce, give
+   one new send: the entry of R118 for K is written before it, and the
+   success event holds the new transaction;
+2. the nonce taken at one ask and free at the next gives no new send, and
+   K that is mined and failed gives none;
+3. a second end of this kind ends the stage, after two sends, with an
+   entry for each;
+4. a claim or a refund that could not be broadcast within the 120 s is
+   broadcast at the first ask that allows it, and the end "no node held
+   it" comes only after that; one that can never be broadcast ends at the
+   bound or at the deadline of the stage;
+5. the look before the new claim: a spend is recorded without a new send,
+   a refund sends nothing, an undecided look is made again, and nothing is
+   sent past the deadline;
+6. a spend that the look before a new refund finds ends the stage, and no
+   second refund is sent; a new refund that fails while K is held ends
+   with the refund event of K;
+7. a new send that signs nothing leaves K in the failure event; while the
+   node is stopping the event holds no transaction and is not saved, and a
+   new send that kept its own transaction is saved with it;
+8. a fee and a payment whose nonce is taken at every ask are signed once
+   and keep the ends of their waits; the taker's claim makes at most three
+   sends;
+9. the second broadcast of a recorded transaction: the nonce taken and K
+   not held gives a new transaction; K held is answered as found; a
+   broadcast that was not made gives the error of §51.6J, and nothing is
+   signed.
 
 ## 51.13 Deferred Work
 
@@ -7740,7 +7870,9 @@ reference rows alike.
   rests on this repository's code. It takes no reference input and no
   forbidden-class input and changes no sentence of the chapter.
 - *Clean-side addition of 2026-12-16 (PR #637):* the status notes of that date
-  after R27a (more coin families save the taker fee before its broadcast)
-  and after T63. Reloaded-original; they record the maintainer's decisions of
+  after R27a (more coin families save the taker fee before its broadcast),
+  after T63 and at the end of §51.6M (a kept transaction whose nonce another
+  transaction has), the addition of that date in §51.6J, and the test row
+  T71. Reloaded-original; they record the maintainer's decisions of
   2026-12-15 and rest on this repository's code. They take no reference input
   and no forbidden-class input and change no sentence of the chapter.
