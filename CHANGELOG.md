@@ -461,6 +461,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   the periodic check for orders missing from the order book could take it for a missing one. It then announced the order
   a second time, or cancelled it when the balance could not be read at that moment. Detail: PR #642; CRD ch.12,
   status note of 2026-12-16 after R7b.
+- **An order that was just replaced or cancelled no longer starts a swap.** `setprice` with `cancel_previous`, and the
+  removal of an order for lack of balance, also remove an order that a taker is being matched with. The taker's next
+  message could arrive at that moment and still start the swap, at the old price. A taker's first request could in the
+  same way still be answered for an order that was gone; the places it reserved for the swap's transactions, among
+  those that wait for a confirmation, then stayed reserved until a restart. Both messages are now checked against the
+  orders that exist, and a request goes on to the next order that can match. A change of the balance no longer
+  announces a new volume for an order that was removed. Detail: PR #645; CRD ch.12, second status note of 2026-12-16
+  after R7b.
+- **`cancel_order`, `cancel_all_orders` and `disable_coin` find an order that is just becoming a maker order.** Called
+  at the moment the node turned a taker order into a maker order, `cancel_all_orders` and `disable_coin` answered
+  success and `cancel_order` answered that the order does not exist, while the order stayed live. Detail: PR #645;
+  CRD ch.12, second status note of 2026-12-16 after R7b.
+- **A pause that starts during the balance check is respected.** The periodic check for orders missing from the order
+  book looked for a pause only before it read the balance. An order whose pause started during the read could be
+  announced or cancelled. Detail: PR #645; CRD ch.12, second status note of 2026-12-16 after R7b.
+- **An order whose own timeout ends while it is being cancelled stays cancelled.** For an order placed with
+  `timeout_in_minutes`, the cancellation answered success when the timeout ended at that moment, but it was not
+  announced and the saved order was not deleted, so the order came back at the next start with its full timeout.
+  Detail: PR #645; CRD ch.12, second status note of 2026-12-16 after R7b.
 
 #### Swaps
 

@@ -337,19 +337,23 @@ impl MakerOrdersContext {
     }
 
     /// Remove an order by UUID.  Returns the `Arc<AsyncMutex<MakerOrder>>` if it
-    /// was present.
+    /// was present, whether its own timeout has elapsed or not: an expired order
+    /// stays in the container until it is removed here or collected by
+    /// [`MakerOrdersContext::drop_expired`], whichever comes first.
     pub fn remove_order(&mut self, uuid: &Uuid) -> Option<Arc<AsyncMutex<MakerOrder>>> {
         self.remove_order_with_gate(uuid).map(|(order, _)| order)
     }
 
     /// Like [`MakerOrdersContext::remove_order`], and also returns the order's write gate, which is marked as
-    /// removed in the same step (see [`RemovedMakerOrder::take_out`]).
+    /// removed in the same step (see [`RemovedMakerOrder::take_out`]). An expired order that is still in the container
+    /// is returned like any other: the lookups no longer find it, but the caller may have found it before, and once it
+    /// has left the container nothing else would cancel it.
     pub(crate) fn remove_order_with_gate(
         &mut self,
         uuid: &Uuid,
     ) -> Option<(Arc<AsyncMutex<MakerOrder>>, Arc<OrderWriteGate>)> {
         self.sweep_write_gates();
-        let removed = self.orders.remove(uuid)?;
+        let removed = self.orders.remove_unchecked(uuid)?;
         if let Some(ticker) = self.order_tickers.remove(uuid) {
             self.decrement_ticker_count(&ticker);
         }
