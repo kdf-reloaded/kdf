@@ -6499,6 +6499,63 @@ protocol has no request for that minimum; the refusal names it.
 > is broadcast, as the first one was (ch.51 R27a item 4). It spends at least
 > one input of the refused transaction, so the two cannot both be mined.
 
+> **Status note (2026-12-16, Reloaded-original; maintainer's decision of
+> 2026-12-15).** Verus, Zcash and older Bitcoin Core nodes refuse a fee below
+> their minimum with the text `insufficient fee` and name no number. The rule
+> did not recognize it. The following replaces the parts of items 1, 4, 5, 6
+> and 10 that it names; the rest of the rule is unchanged.
+>
+> 1. *The refusal (item 1).* The message is also recognized when it contains
+>    `insufficient fee`, in any letter case, unless the text after it contains
+>    `replacement`: Bitcoin Core from 0.18 on says so when it compares the fee
+>    with that of a conflicting transaction. When one of the two phrases of
+>    item 1 occurs too, that phrase decides. `insufficient priority` is not
+>    recognized.
+> 2. *The rate when no minimum is named (items 4 to 6).* This holds for every
+>    recognized refusal that names no minimum. The send is repeated in up to
+>    two steps. With `N` the normal rate, `s` the size of the refused
+>    transaction, and the limit of `10 × N`:
+>    - step 1: the larger of the estimate and `ceil(N × 1000 × ceil(s / 1000)
+>      / s)`, at most the limit. The transaction then pays at least the
+>      normal rate for every started kilobyte, as these nodes ask;
+>    - step 2: the limit, only when step 1 was refused with a recognized
+>      text that names no minimum.
+>    A step whose rate is not above the rate just used is skipped. A coin that
+>    pays its rate per started kilobyte has no step 1. When step 1 would leave
+>    an HTLC spend below the dust amount, there is no step 2.
+>    A refusal that names a minimum is answered as before, with one retry.
+>    When step 1 is refused with a named minimum, the send ends.
+> 3. *The check of the inputs.* Bitcoin Core 0.12 to 0.17 uses `insufficient
+>    fee` alone also for a conflict with a transaction in its mempool. After a
+>    refusal with that text alone, a send is therefore repeated only when the
+>    inputs of the refused transaction are unspent, the mempool included:
+>    - a send funded from the wallet (item 7a) asks for the unspent outputs
+>      of the sending address. An output of the wallet's own recent
+>      transaction counts as unspent when the list does not show it yet;
+>    - the two refunds of item 7b ask for the unspent outputs of the payment's
+>      address;
+>    - the two claims of item 7b are repeated without a check.
+>    A spent input, or no answer, means no retry. A lightwalletd server gives
+>    no list that takes the mempool into account, so it counts as no answer. A
+>    native node lists only addresses it watches; the node has it watch the
+>    payment's address when it sends the payment.
+> 4. *Texts (item 10).* One WARN line for each retry. The "names no minimum"
+>    clause is used when no step is left to try. A send that ends after a
+>    retry was refused has the "refused again" clause with the last rate,
+>    except when step 2 cannot be made: it then has the "dust amount" or the
+>    "could not be built again" clause. A check that fails before the first
+>    retry adds no clause.
+> 5. *A named rate that does not fit 64 bits* is above the limit.
+> 6. *The taker fee.* The note of 2026-12-13 holds for both steps: each
+>    version is saved before its broadcast, and each spends the first input of
+>    all the earlier ones, so no two of them can both be mined.
+> 7. *A hardware wallet (item 6)* asks for the signature once per version. With
+>    both steps that is up to three times, each with the fee of that version.
+>
+> Of the tests below, this replaces the last clause of T38.6.6o.1, and in
+> T38.6.6o.2 and T38.6.6o.3 the cases without a named minimum. T38.6.6o.7 and
+> T38.6.6o.8 are added.
+
 T38.6.6o.1 *The refusal texts (R38.6.6o items 1 and 2).* The message of an
 Electrum server that wraps the chain node's text and appends the raw
 transaction (`the transaction was rejected by network rules.\n\nmempool min
@@ -6550,6 +6607,26 @@ text it had before this rule; `true` in the entry shall win over `false` at
 the top level. A coin on the ZIP 317 rule shall not retry. A QRC20 contract
 call refused once shall be sent again with the per-kilobyte part of its fee
 at the retry rate and its gas part unchanged.
+
+T38.6.6o.7 *A refusal that names no minimum (status note of 2026-12-16).*
+`66: insufficient fee`, the same text inside an Electrum server's wrapper, and
+`insufficient fee to enter mempool` shall be recognized; `insufficient fee,
+rejecting replacement ...` and `insufficient priority` shall not. With a normal
+rate of 10,000 a refused transaction of 245 bytes shall pay 10,000 at step 1
+and 24,500 at step 2, and one of 1,500 bytes at least 20,000 at step 1; an
+estimate of 100 shall change neither. A send accepted at step 1 shall
+broadcast twice, one accepted at step 2 three times, and one refused at both
+steps three times, with the "refused again" clause. A coin that pays its rate
+per started kilobyte shall go to the limit at once. Three versions of a taker
+fee shall each be saved before their broadcast and share an input.
+
+T38.6.6o.8 *The check of the inputs (status note of 2026-12-16).* After
+`insufficient fee` alone, a wallet send shall broadcast once when its input is
+no longer listed or the list gives no answer, and shall be repeated when the
+input is listed or is the wallet's own change not listed yet. Each refund shall
+broadcast once when the payment is spent or there is no answer, and shall be
+repeated while the payment is unspent. Each claim shall be repeated without a
+request for the list.
 
 ### 38.6.7 FIRO Spark verbose-tx support
 R38.6.7 The project shall parse FIRO Spark verbose transactions (the
@@ -7913,3 +7990,11 @@ R38.8.6 **Tests (two-direction, observable).**
   2026-12-14; their inputs are a field report with the log of a Reloaded
   node and this repository's code; no reference input and no
   forbidden-class input; no sentence of the chapter is changed.
+- *Clean-side addition of 2026-12-16 (PR #638):* the status note of that date
+  before T38.6.6o.1 (a refusal with the text `insufficient fee`, the two steps
+  when no minimum is named, and the check of the inputs), and the tests
+  T38.6.6o.7 and T38.6.6o.8. Reloaded-original; they record the maintainer's
+  decision of 2026-12-15; their inputs are a field report of a refused claim,
+  the public MIT sources of Bitcoin Core, Zcash and Verus, and this
+  repository's code; no reference input and no forbidden-class input; no
+  sentence of the chapter is changed.

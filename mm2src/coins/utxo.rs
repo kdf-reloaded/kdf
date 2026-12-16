@@ -75,7 +75,7 @@ pub use keys::{Address, AddressFormat as UtxoAddressFormat, AddressHashEnum, Key
                Type as ScriptType};
 #[cfg(not(target_arch = "wasm32"))]
 use lightning_invoice::Currency as LightningCurrency;
-use min_fee_retry::{send_with_min_fee_retry, BuildFailure, BuiltSend, SendRate};
+use min_fee_retry::{send_with_min_fee_retry, BuildFailure, BuiltSend, InputCheck, SendRate};
 use mm2_core::mm_ctx::MmArc;
 use mm2_err_handle::prelude::*;
 use mm2_metrics::MetricsArc;
@@ -2471,7 +2471,7 @@ where
 /// by V2 swap wallet-funded HTLC creation so HD/Trezor activation does not fall
 /// back to the Iguana address/keypair path.
 ///
-/// A broadcast the backend refuses for a fee below the node's minimum is repeated once at a raised rate
+/// A broadcast the backend refuses for a fee below the node's minimum is repeated at a raised rate
 /// (CRD ch.38 R38.6.6o). The unspents and the guard of the first attempt are used again: the refused transaction
 /// spent nothing.
 async fn generate_and_send_tx_from_sender<T>(
@@ -2503,8 +2503,9 @@ where
 /// transaction is handed to `save` before its broadcast, and a save that fails broadcasts nothing; the broadcast
 /// then counts an "already known" answer as sent and, after any other error, asks the backend once more whether it
 /// shows the transaction. The retry at a raised rate after a refusal for a fee below the node's minimum hands its
-/// own transaction to `save` before its broadcast, so the record holds the bytes about to be broadcast; it spends
-/// the inputs of the refused one, and the two cannot both be mined.
+/// own transaction to `save` before its broadcast, so the record holds the bytes about to be broadcast. The inputs
+/// of every version are taken from the same list in the same order, so each spends the first input of all the earlier
+/// ones, and no two of them can both be mined.
 ///
 /// The guard of the recently spent outputs is held from the listing to the entry of the accepted transaction, so no
 /// other send of the coin selects the same inputs meanwhile.
@@ -2526,6 +2527,10 @@ where
     let (signed, spent_unspents) = send_with_min_fee_retry(
         coin.as_ref(),
         true,
+        InputCheck::Wallet {
+            address: &sender.address,
+            recently_spent: &recently_spent,
+        },
         |rate| {
             futures::FutureExt::map(
                 build_and_sign_from_sender(
@@ -2829,7 +2834,7 @@ where
 }
 
 /// As [`generate_and_send_tx`], and a broadcast the backend refuses for a fee below the node's minimum is repeated
-/// once at a raised rate (CRD ch.38 R38.6.6o). The SLP token sends use [`generate_and_send_tx`], which the rule
+/// at a raised rate (CRD ch.38 R38.6.6o). The SLP token sends use [`generate_and_send_tx`], which the rule
 /// does not cover.
 async fn generate_and_send_tx_with_min_fee_retry<T>(
     coin: &T,
@@ -2882,6 +2887,10 @@ where
     let (signed, spent_unspents) = send_with_min_fee_retry(
         coin.as_ref(),
         min_fee_retry,
+        InputCheck::Wallet {
+            address: my_address,
+            recently_spent: &recently_spent,
+        },
         |rate| {
             futures::FutureExt::map(
                 build_and_sign_iguana(

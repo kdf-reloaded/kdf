@@ -15,7 +15,7 @@
 use super::*;
 use crate::utxo::qtum::{QtumBasedCoin, QtumCoin, QtumDelegationOps, QtumDelegationRequest};
 use crate::utxo::rpc_clients::electrum_stub_server::StubServer;
-use crate::utxo::rpc_clients::with_call_budget;
+use crate::utxo::rpc_clients::{with_call_budget, ElectrumClient};
 use crate::utxo::UtxoCoinFields;
 use crate::{disable_coin, disable_platform_with_dependents, lp_coinfind, lp_coininit, CoinsContext, MmCoinEnum,
             StakingInfosDetails, WithdrawRequest};
@@ -23,6 +23,7 @@ use chain::{OutPoint, TransactionInput};
 use common::block_on;
 use crypto::CryptoCtx;
 use mm2_core::mm_ctx::MmCtxBuilder;
+use mocktopus::mocking::{MockResult, Mockable};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::time::Duration;
@@ -2676,6 +2677,51 @@ fn t38_6_6o_6_a_contract_call_refused_once_is_sent_again_with_the_per_kilobyte_p
     });
 }
 
+/// CRD ch.38 R38.6.6o item 7a: a contract call refused twice with the text `insufficient fee` alone is sent at both
+/// steps, the gas part unchanged; one whose input the server no longer lists is not sent again.
+#[test]
+fn a_contract_call_refused_without_a_minimum_is_sent_again_in_two_steps_while_its_input_is_unspent() {
+    block_on(async {
+        let _serial = LOCK_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let env = family_env();
+        let server = family_stub().await;
+        let qtum = init_qtum(&env, &[&server]).await;
+        let token = init_token_named(&env, TICKER, &[&server], false).await;
+        fund(&server, &script_of(qtum.as_ref()), 92, &[1_000_000_000]);
+        let gas = 100_000u64 * 40;
+        let call = || {
+            token
+                .transfer_output(H160::from([0x11; 20]), U256::from(1u64), 100_000, 40)
+                .unwrap()
+        };
+        // The second listing, the check of the first send, is empty; the others are served by the stub.
+        let listings = Arc::new(AtomicUsize::new(0));
+        let seen = listings.clone();
+        ElectrumClient::list_unspent_with_p2pk.mock_safe(move |client, address, p2pk_script| {
+            match seen.fetch_add(1, AtomicOrdering::SeqCst) {
+                1 => MockResult::Return(Box::new(futures01::future::ok(Vec::new()))),
+                _ => MockResult::Continue((client, address, p2pk_script)),
+            }
+        });
+        server.set_error_times(BROADCAST, "66: insufficient fee", 1);
+        token.send_contract_calls(vec![call()]).await.unwrap_err();
+        assert_eq!(broadcast_txs(&server).len(), 1, "the input is gone");
+        assert_eq!(listings.load(AtomicOrdering::SeqCst), 2, "the check asked the server");
+
+        server.set_error_times(BROADCAST, "66: insufficient fee", 2);
+        token.send_contract_calls(vec![call()]).await.unwrap();
+
+        let txs = broadcast_txs(&server).split_off(1);
+        assert_eq!(txs.len(), 3, "exactly three broadcasts");
+        let per_kilobyte_part =
+            |tx: &UtxoTx| 1_000_000_000 - tx.outputs.iter().map(|output| output.value).sum::<u64>() - gas;
+        let paid: Vec<u64> = txs.iter().map(per_kilobyte_part).collect();
+        assert!(paid[0] < 1_000 && paid[1] >= 1_000 && paid[1] < paid[2], "{paid:?}");
+        // Floors aside, the last one is at ten times the rate of the first.
+        assert_eq!(paid[2] / 10, paid[0], "{paid:?}");
+    });
+}
+
 /// Items 3 and 4: the withdraw of a token and a delegation of QTUM note a pending entry; the broadcast of exactly
 /// their bytes through `send_raw_tx` of either coin is promoted into the one record. A refused broadcast promotes
 /// nothing. Two withdraws built before either is broadcast select the same input; the second one's broadcast is
@@ -4939,6 +4985,49 @@ mod saved_fee {
                 inputs_of(&txs[1]),
                 "the repeat spends the refused one's inputs"
             );
+        });
+    }
+
+    /// With two steps after a refusal that names no minimum, each of the three versions is saved before its own
+    /// broadcast, and the record ends with the bytes of the accepted one. A higher fee needs more inputs here; each
+    /// version still spends the inputs of all the earlier ones, so no two of them can both be mined.
+    #[test]
+    fn each_of_three_versions_is_saved_before_its_broadcast_and_spends_the_earlier_inputs() {
+        block_on(async {
+            let f = fixture().await;
+            // In spending order. Above the gas part of 100,000 * 40, the first output covers the fee at the normal rate
+            // only, the first two at the first step, all three at the limit.
+            let values = [4_000_500, 2_000, 50_000];
+            let funding = fund(&f.server, &script_of(f.qtum.as_ref()), FUNDING_SEED + 1, &values);
+            let listed = json!([
+                {"tx_hash": txid_of(&funding), "tx_pos": 0, "height": 500, "value": values[0]},
+                {"tx_hash": txid_of(&funding), "tx_pos": 1, "height": 0, "value": values[1]},
+                {"tx_hash": txid_of(&funding), "tx_pos": 2, "height": 0, "value": values[2]},
+            ]);
+            f.server.set_result(LIST_UNSPENT, listed);
+            let in_spending_order: Vec<_> = (0..3).map(|index| outpoint(&funding, index)).collect();
+            f.server.set_error_times(BROADCAST, "66: insufficient fee", 2);
+            let (save, log) = noting_save(&f.server, false);
+
+            let sent = send_fee(&f, save).await.unwrap();
+
+            let txs = broadcast_txs(&f.server);
+            let log = log.lock().unwrap();
+            assert_eq!(txs.len(), 3, "exactly three broadcasts");
+            assert_eq!(
+                log.broadcasts_before,
+                vec![0, 1, 2],
+                "each save came before its broadcast"
+            );
+            assert_eq!(log.saved, txs.iter().map(serialize_bytes).collect::<Vec<_>>());
+            assert_eq!(
+                log.saved.last(),
+                Some(&sent.tx_hex()),
+                "the record ends with the sent bytes"
+            );
+            for (index, tx) in txs.iter().enumerate() {
+                assert_eq!(inputs_of(tx), in_spending_order[..=index]);
+            }
         });
     }
 

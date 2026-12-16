@@ -1058,6 +1058,18 @@ impl MmCoin for BchCoin {
         crate::utxo::chain_room::swap_chain_room(self, &self.chain_ledger_scope(), &request).await
     }
 
+    async fn unconfirmed_chain_rooms(
+        &self,
+        asks: Vec<crate::ChainRoomAsk>,
+        locked: BigDecimal,
+    ) -> crate::ChainRoomJudgement {
+        crate::utxo::chain_room::judge::judge_chain_rooms(self, &self.chain_ledger_scope(), &asks, &locked).await
+    }
+
+    async fn unconfirmed_chain_changed(&self, last: crate::ChainRoomState) -> bool {
+        crate::utxo::chain_room::judge::chain_changed(&self.utxo_arc, &self.chain_ledger_scope(), &last).await
+    }
+
     fn reserve_chain_places(&self, uuid: crate::SwapKey, places: u32) {
         crate::utxo::chain_room::reserve_chain_places(&self.utxo_arc, self.ticker(), uuid, places)
     }

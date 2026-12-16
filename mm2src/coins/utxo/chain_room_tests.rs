@@ -21,9 +21,9 @@ use std::sync::Arc;
 const SWAP_A: SwapKey = [1; 16];
 const SWAP_B: SwapKey = [2; 16];
 
-fn txid(seed: u8) -> H256 { H256::from([seed; 32]) }
+pub(super) fn txid(seed: u8) -> H256 { H256::from([seed; 32]) }
 
-fn unspent(seed: u8, index: u32, value: u64, confirmation: UnspentConfirmation) -> UnspentInfo {
+pub(super) fn unspent(seed: u8, index: u32, value: u64, confirmation: UnspentConfirmation) -> UnspentInfo {
     UnspentInfo {
         outpoint: OutPoint {
             hash: txid(seed),
@@ -59,7 +59,7 @@ fn rpc_error(error: JsonRpcErrorType) -> JsonRpcError {
     }
 }
 
-fn not_in_mempool() -> JsonRpcError {
+pub(super) fn not_in_mempool() -> JsonRpcError {
     rpc_error(JsonRpcErrorType::Response(
         JsonRpcRemoteAddr("node".into()),
         json!({"code": -5, "message": "Transaction not in mempool"}),
@@ -336,16 +336,16 @@ fn server_ancestry_follows_listed_parents_and_counts_unlisted_parents_of_an_own_
 // ---------------------------------------------------------------------------------------------------------------
 // The measurement against a native daemon.
 
-fn native_fields() -> UtxoCoinFields {
+pub(super) fn native_fields() -> UtxoCoinFields {
     utxo_coin_fields_for_test(UtxoRpcClientEnum::Native(native_client_for_test()), None, false)
 }
 
-fn mock_native_block(height: u64) {
+pub(super) fn mock_native_block(height: u64) {
     NativeClientImpl::get_block_count.mock_safe(move |_| MockResult::Return(Box::new(futures01::future::ok(height))));
 }
 
 /// Serves `getmempoolentry` from `answers` (by the first byte of the txid) and counts the requests.
-fn mock_native_entries(answers: fn(u8) -> Result<Option<u64>, JsonRpcError>) -> Arc<AtomicUsize> {
+pub(super) fn mock_native_entries(answers: fn(u8) -> Result<Option<u64>, JsonRpcError>) -> Arc<AtomicUsize> {
     let calls = Arc::new(AtomicUsize::new(0));
     let counter = calls.clone();
     NativeClientImpl::get_mempool_entry.mock_safe(move |_, txid_json| {
@@ -496,18 +496,18 @@ fn native_answers_are_asked_again_after_a_new_block_or_an_own_send() {
 // ---------------------------------------------------------------------------------------------------------------
 // The measurement against an Electrum server.
 
-fn electrum_fields() -> UtxoCoinFields {
+pub(super) fn electrum_fields() -> UtxoCoinFields {
     let client = ElectrumClient(Arc::new(ElectrumClientImpl::new("TEST".into(), Default::default())));
     utxo_coin_fields_for_test(UtxoRpcClientEnum::Electrum(client), None, false)
 }
 
-fn mock_electrum_block(height: u64) {
+pub(super) fn mock_electrum_block(height: u64) {
     ElectrumClient::get_block_count.mock_safe(move |_| MockResult::Return(Box::new(futures01::future::ok(height))));
 }
 
 /// Serves `blockchain.scripthash.get_mempool` with `entries` for the first script hash (the P2PKH one) and nothing
 /// for any other, and counts the requests.
-fn mock_electrum_mempool(entries: Vec<(u8, i64)>) -> Arc<AtomicUsize> {
+pub(super) fn mock_electrum_mempool(entries: Vec<(u8, i64)>) -> Arc<AtomicUsize> {
     let calls = Arc::new(AtomicUsize::new(0));
     let counter = calls.clone();
     ElectrumClient::scripthash_get_mempool_batch.mock_safe(move |_, hashes| {

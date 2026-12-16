@@ -19,7 +19,7 @@ impl SwapOps for Qrc20Coin {
     }
 
     /// The taker fee of `send_taker_fee`, saved before its broadcast (CRD ch.51 R27): the UTXO send's helper hands
-    /// every signed transaction to `save`, the repeat at a raised rate included, while the guard of the recently
+    /// every signed transaction to `save`, every repeat at a raised rate included, while the guard of the recently
     /// spent outputs is held.
     async fn send_taker_fee_saved_first(
         &self,

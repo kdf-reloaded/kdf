@@ -3755,6 +3755,16 @@ impl PoolShared {
     /// The height the connection of `slot` reports, if it has one.
     fn tip_height(slot: &ServerSlot) -> Option<u64> { slot.state().session.as_ref()?.headers().tip() }
 
+    /// The distinct heights the maintained connections report now, ascending.
+    pub(super) fn reported_tips(&self) -> Vec<u64> {
+        let heights: std::collections::BTreeSet<u64> = self
+            .maintained_slots()
+            .iter()
+            .filter_map(|slot| Self::tip_height(slot))
+            .collect();
+        heights.into_iter().collect()
+    }
+
     /// Takes the heights the maintained connections report at `now` into the record of first reports (R38.6.4o item
     /// 4, amendment of 2026-11-15). Called whenever a header answer or notification arrives and a connection joins.
     fn record_first_reports(&self, now: f64) {

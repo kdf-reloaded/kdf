@@ -182,6 +182,46 @@ fn a_retry_that_is_not_saved_is_not_broadcast() {
     assert_eq!(listed_outpoints(&coin), vec![listed_outpoint()]);
 }
 
+/// The second step after a refusal that names no minimum, whose save fails: the first two versions were refused, the
+/// third is not broadcast, and the error is a plain one that carries no transaction.
+#[test]
+fn a_second_retry_that_is_not_saved_is_not_broadcast() {
+    let (coin, server) = coin_over_stub();
+    server.set_error_times(BROADCAST, "66: insufficient fee", 2);
+    let calls = Arc::new(StdMutex::new(0usize));
+    let counted = calls.clone();
+    let save: SaveSignedFee = Arc::new(move |_bytes: Vec<u8>| {
+        let mut calls = counted.lock().unwrap();
+        *calls += 1;
+        let answer = if *calls < 3 {
+            Ok(())
+        } else {
+            Err("the record could not be written".to_owned())
+        };
+        Box::pin(futures::future::ready(answer))
+    });
+
+    let err = block_on(send_outputs_from_my_address_saving(
+        coin.clone(),
+        fee_outputs(),
+        Some(save),
+    ))
+    .unwrap_err();
+
+    let text = match err {
+        TransactionErr::Plain(text) => text,
+        _ => panic!("a retry that was not saved answers a plain error"),
+    };
+    assert!(text.contains(SIGNED_FEE_NOT_SAVED));
+    assert_eq!(*calls.lock().unwrap(), 3);
+    assert_eq!(
+        server.requests(BROADCAST),
+        2,
+        "only the first two versions were broadcast"
+    );
+    assert_eq!(listed_outpoints(&coin), vec![listed_outpoint()]);
+}
+
 /// The retry at a raised rate hands its own transaction to the save before its broadcast: the record holds the
 /// bytes about to be broadcast, and the two transactions spend the same input.
 #[test]
@@ -198,6 +238,46 @@ fn the_retry_after_a_minimum_fee_refusal_is_saved_before_its_broadcast() {
     assert_eq!(log.saved, vec![txs[0].tx_hex(), txs[1].tx_hex()]);
     assert_eq!(sent, txs[1]);
     assert_eq!(txs[0].inputs[0].previous_output, txs[1].inputs[0].previous_output);
+}
+
+/// With two steps after a refusal that names no minimum, every version is saved before its own broadcast. A higher
+/// fee needs more inputs here; each version still spends the inputs of all the earlier ones, so no two of them can
+/// both be mined.
+#[test]
+fn each_of_three_versions_of_the_fee_is_saved_before_its_broadcast_and_spends_the_earlier_inputs() {
+    let (coin, server) = coin_over_stub();
+    let (p2pkh_hash, _) = script_hashes_of_test_coin(false);
+    // In spending order. The fee output is 100,000; the first covers it at the normal rate only, the first two at
+    // the first step, all three at the limit.
+    server.set_scripthash_result(
+        "blockchain.scripthash.listunspent",
+        &p2pkh_hash,
+        json!([
+            {"tx_hash": "01".repeat(32), "tx_pos": 0, "height": 10, "value": 100_300},
+            {"tx_hash": "02".repeat(32), "tx_pos": 0, "height": 0, "value": 2_300},
+            {"tx_hash": "03".repeat(32), "tx_pos": 0, "height": 0, "value": 50_000},
+        ]),
+    );
+    server.set_error_times(BROADCAST, "66: insufficient fee", 2);
+    let (save, log) = noting_save(&server, false);
+
+    let sent = block_on(send_outputs_from_my_address_saving(coin, fee_outputs(), Some(save))).unwrap();
+
+    let txs = broadcast_txs(&server);
+    let log = log.lock().unwrap();
+    assert_eq!(
+        log.broadcasts_before,
+        vec![0, 1, 2],
+        "each save came before its broadcast"
+    );
+    let broadcast: Vec<_> = txs.iter().map(|tx| tx.tx_hex()).collect();
+    assert_eq!(log.saved, broadcast);
+    assert_eq!(sent, txs[2]);
+    let inputs = |tx: &UtxoTx| -> Vec<OutPoint> { tx.inputs.iter().map(|input| input.previous_output).collect() };
+    for (index, tx) in txs.iter().enumerate() {
+        assert_eq!(tx.inputs.len(), index + 1);
+        assert_eq!(inputs(tx), inputs(&txs[2])[..=index]);
+    }
 }
 
 /// The first broadcast: an answer that the node already has the transaction counts as sent.

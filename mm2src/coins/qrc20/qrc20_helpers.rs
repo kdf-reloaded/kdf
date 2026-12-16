@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::saved_fee::SaveSignedFee;
-use crate::utxo::min_fee_retry::{send_with_min_fee_retry, BuildFailure, BuiltSend, SendRate};
+use crate::utxo::min_fee_retry::{send_with_min_fee_retry, BuildFailure, BuiltSend, InputCheck, SendRate};
 use crate::utxo::rpc_clients::UnspentConfirmation;
 use crate::utxo::{plain_if_not_saved, save_then_broadcast};
 
@@ -202,7 +202,7 @@ impl Qrc20Coin {
     /// broadcast and the entry (CRD ch.38 D38.6.4Q.4 status note, items 3 and 4). A broadcast the backend refused
     /// enters nothing. The process-wide `UTXO_LOCK` is not taken.
     ///
-    /// A broadcast the backend refuses for a fee below the node's minimum is repeated once with the
+    /// A broadcast the backend refuses for a fee below the node's minimum is repeated with the
     /// per-kilobyte part of the fee at a raised rate; the gas part is unchanged (CRD ch.38 R38.6.6o). The unspents
     /// and the guard of the first attempt are used again.
     pub async fn send_contract_calls(
@@ -215,9 +215,10 @@ impl Qrc20Coin {
     /// [`Qrc20Coin::send_contract_calls`] with an optional `save` (CRD ch.51 R27). When it is given, every signed
     /// transaction is handed to `save` before its broadcast, through the UTXO send's own helper: a save that fails
     /// broadcasts nothing and enters nothing, and the broadcast counts an "already known" answer as sent and, after
-    /// any other error, asks the backend once more whether it shows the transaction. The repeat at a raised rate
-    /// hands its own transaction to `save`, so the record holds the bytes about to be broadcast; it spends the inputs
-    /// of the refused one, and the two cannot both be mined. The closure serves any number of broadcasts.
+    /// any other error, asks the backend once more whether it shows the transaction. Every version at a raised rate is
+    /// handed to `save` before its own broadcast, so the record holds the bytes about to be broadcast. The inputs of
+    /// every version are taken from the same list in the same order, so each spends the first input of all the earlier
+    /// ones, and no two of them can both be mined.
     ///
     /// The guard of the recently spent outputs is held from the listing to the entry, as for the plain send.
     pub(crate) async fn send_contract_calls_saving(
@@ -230,9 +231,18 @@ impl Qrc20Coin {
             .qrc20_unspents()
             .await
             .map_err(|e| TransactionErr::Plain(ERRL!("{}", e)))?;
+        let my_address = self
+            .utxo
+            .derivation_method
+            .iguana_or_err()
+            .map_err(|e| TransactionErr::Plain(ERRL!("{}", e)))?;
         let (signed, spent) = send_with_min_fee_retry(
             &self.utxo,
             true,
+            InputCheck::Wallet {
+                address: my_address,
+                recently_spent: &recently_spent,
+            },
             |rate| {
                 let (unspents, outputs) = (unspents.clone(), outputs.clone());
                 async move {
