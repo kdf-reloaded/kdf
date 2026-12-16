@@ -4506,6 +4506,28 @@ async fn join_with_heights(client: &Arc<ElectrumClientImpl>, servers: &[&StubSer
     .await;
 }
 
+/// The tips the maintained connections report are known without a request: each distinct height once, ascending, and a
+/// pushed header changes them.
+#[test]
+fn the_reported_tips_follow_the_pushed_headers() {
+    block_on(async {
+        let (a, b, c) = (stub_at(5, 101).await, stub_at(5, 100).await, stub_at(5, 101).await);
+        let client = checked_pool(
+            &[&a, &b, &c],
+            PoolSetup::new(TICKER),
+            quiet_timings(),
+            script_draw(&[], 0.5),
+        );
+        assert_eq!(client.pool.reported_tips(), Vec::<u64>::new(), "no connection yet");
+        join_with_heights(&client, &[&a, &b, &c]).await;
+        assert_eq!(client.pool.reported_tips(), vec![100, 101]);
+        let asked = [&a, &b, &c].map(|server| server.requests(HEADERS));
+        b.set_tip(101);
+        wait_until("the pushed header", || client.pool.reported_tips() == vec![101]).await;
+        assert_eq!([&a, &b, &c].map(|server| server.requests(HEADERS)), asked);
+    });
+}
+
 /// What `electrum_servers` says of `server`'s entry.
 fn view_of(client: &ElectrumClientImpl, server: &StubServer) -> super::electrum_pool::ElectrumServerView {
     client

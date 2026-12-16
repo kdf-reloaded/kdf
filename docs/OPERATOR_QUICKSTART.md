@@ -315,10 +315,17 @@ wait until the new order has passed its checks.
 **A paused order.** When a coin of the pair cannot give the agreed chain reads right now (for example, fewer than
 two of its hosts answer), the order is still accepted and saved, but it is not announced to the network. The
 `setprice` answer then carries `"paused": true` and `"paused_reason"`, for example
-`"RIN: swap evidence not available (fewer than two hosts answering)"`. `my_orders` and `order_status` show
-`"paused": true` while the order is paused, and the log has one warning per order that starts paused. The order is
+`"RIN: swap evidence not available (fewer than two hosts answering)"`. `my_orders` and `order_status` show the same
+two members while the order is paused, and the log has one warning per order that starts paused. The order is
 announced again by the next order refresh once the coin's servers answer; nothing needs to be done. When an order
 is not paused, these members are absent.
+
+An order is also paused when too many of your wallet's transactions of a UTXO coin are waiting for a block. The
+reason is then, for example, `"RIN: too many of this wallet's transactions are waiting for a block (24 of 23); wait
+for the next block and try again"`. All orders of a pair are hidden only when none of them can be served. A large
+order can therefore be shown as paused in `my_orders` while a smaller one of the same pair is still served. Once an
+order of the pair can be served again, usually after the next block, the orders are announced again without your
+help. See [Unconfirmed chain limit](NETWORK_CONFIG.md#unconfirmed-chain-limit).
 
 A taker's `buy` or `sell` on such a coin is refused with the `error_type` `SwapEvidenceNotReady` and a text that
 names the coin and the reason; try again when its servers answer. When a server does not answer, the log names it:

@@ -155,8 +155,11 @@ mod ordermatch_trading;
 pub use ordermatch_trading::*;
 
 #[path = "lp_ordermatch/evidence_pause.rs"] mod evidence_pause;
-pub(crate) use evidence_pause::{converted_maker_order_starts_paused, new_maker_order_starts_paused, pair_not_ready,
-                                refresh_maker_evidence_pause, taker_refusal_text, EvidencePause};
+pub(crate) use evidence_pause::{converted_maker_order_starts_paused, new_maker_order_starts_paused, order_pair,
+                                pair_not_ready, refresh_maker_pauses, taker_refusal_text, EvidencePause, OwnOrder};
+#[path = "lp_ordermatch/chain_pause.rs"] mod chain_pause;
+#[cfg(test)] pub(crate) use chain_pause::locked_of;
+pub(crate) use chain_pause::{add_new_maker_order, pair_is_paused, paused_reason, refresh_chain_pause, ChainPause};
 
 pub const ORDERBOOK_PREFIX: TopicPrefix = "orbk";
 #[cfg(not(test))]
@@ -464,6 +467,10 @@ pub(crate) struct OrdermatchContext {
     /// The coins whose swap evidence is not available now and the pairs of the own maker orders that are paused for
     /// them (maintainer decision of 2026-11-25/26 under CRD ch.51 R100).
     pub(crate) evidence_pause: PaMutex<EvidencePause>,
+    /// The last judgement of the room the own maker orders have in the wallet's chains of unconfirmed transactions, and
+    /// the pairs that are paused because none of their orders has room (maintainer decisions of 2026-12-14 and
+    /// 2026-12-15).
+    pub(crate) chain_pause: PaMutex<ChainPause>,
     #[cfg(target_arch = "wasm32")]
     ordermatch_db: ConstructibleDb<OrdermatchDb>,
 }
@@ -502,6 +509,7 @@ impl Default for OrdermatchContext {
             untradable_orders: Default::default(),
             saved_floor_pending: Default::default(),
             evidence_pause: Default::default(),
+            chain_pause: Default::default(),
             orderbook_tickers: Default::default(),
             original_tickers: Default::default(),
         }
@@ -555,6 +563,7 @@ pub fn init_ordermatch_context(ctx: &MmArc) -> OrdermatchInitResult<()> {
         untradable_orders: Default::default(),
         saved_floor_pending: Default::default(),
         evidence_pause: Default::default(),
+        chain_pause: Default::default(),
         orderbook_tickers,
         original_tickers,
         #[cfg(target_arch = "wasm32")]
@@ -594,6 +603,7 @@ impl OrdermatchContext {
                 untradable_orders: Default::default(),
                 saved_floor_pending: Default::default(),
                 evidence_pause: Default::default(),
+                chain_pause: Default::default(),
                 orderbook_tickers: Default::default(),
                 original_tickers: Default::default(),
             })
@@ -626,6 +636,7 @@ impl OrdermatchContext {
                 untradable_orders: Default::default(),
                 saved_floor_pending: Default::default(),
                 evidence_pause: Default::default(),
+                chain_pause: Default::default(),
                 orderbook_tickers: Default::default(),
                 original_tickers: Default::default(),
                 ordermatch_db: ConstructibleDb::new(&ctx2),

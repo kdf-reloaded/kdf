@@ -286,6 +286,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   from the start, before the swaps resume.
   ZHTLC and coins that are not UTXO coins are not checked. Detail: CRD ch.51, status note of 2026-12-15 before
   §51.7; PR #636; [Network configuration](docs/NETWORK_CONFIG.md#unconfirmed-chain-limit).
+- **A maker's orders are paused when the wallet's chain of unconfirmed transactions has no room for any of them.**
+  Before, the maker declined such requests while its orders stayed in the order book, so takers kept matching orders
+  that nobody answered. Now all own orders of a pair are paused when none of them has room for its minimum volume.
+  They are announced again by the next order refresh once one of them has room, for example after a new block. While
+  at least one has room, all stay visible, and a request that is too large is declined as before. Paused orders stay
+  saved, and nothing is cancelled. Detail: CRD ch.51, second status note of 2026-12-15 before §51.7; PR #640.
+- **`my_orders` and `order_status` say why an order is paused.** An own maker order with `"paused": true` now also has
+  `"paused_reason"`: the text of the coin that cannot give the agreed chain reads, the text that too many of the
+  wallet's transactions are waiting for a block, or both. An order that has no room itself is shown as paused even
+  while another order keeps its pair visible; the `setprice` answer says the same for a new order. When an order is
+  not paused, both members are left out, as before. Detail: CRD ch.51, second status note of 2026-12-15 before §51.7;
+  PR #640.
 - **An Electrum server that rejects the protocol version is tried again.** Such a server used to be dropped until
   the coin was enabled again, also when it was only being restarted or updated. It is now set aside like any other
   failing server and asked again after its hold. Until it accepts the version, no request uses it, and
@@ -342,6 +354,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   When other servers were tried and none could be connected, the failure lists the refused ones as well, after
   `not used`. Which servers are refused is unchanged: an `SSL` server still needs a host name. A script that
   matches the old text needs the new one. Detail: PR #599; CRD ch.38 R38.6.4k-R (status note of 2026-12-12).
+- **A transaction refused with "insufficient fee" is sent again with a higher fee.** Verus, Zcash and older
+  Bitcoin-based nodes refuse a fee below their minimum with this text and do not say how much they want. The node
+  did not recognize it, so every new attempt used the same fee, and a swap claim could fail because of it. The node
+  now sends such a transaction again at up to two higher rates. The first pays the normal fee for every started
+  kilobyte, or the server's estimate if that is higher. The second is ten times the normal rate, which stays the
+  upper limit. The two steps also apply to "min fee not met" texts that name no amount; a refusal that names one is
+  answered as before. "Insufficient fee" can also mean a conflict with another transaction. A taker fee, a swap
+  payment or a refund refused with that text alone is therefore sent again only while its inputs are still unspent.
+  The covered sends and the switch `min_fee_retry` are unchanged. Detail: PR #638; CRD ch.38 R38.6.6o (status note
+  of 2026-12-16).
 - **A failing Electrum server is no longer connected once per second.** While none of a coin's Electrum servers
   was connected, the node tried every server of the coin again each second, without end. A server that accepts
   a connection and drops it at once was connected 86,400 times a day, and each attempt wrote three lines to the

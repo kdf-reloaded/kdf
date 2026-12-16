@@ -42,6 +42,21 @@ impl MmCoin for SlpToken {
         crate::utxo::chain_room::swap_chain_room(&self.platform_coin, &scope, &request).await
     }
 
+    async fn unconfirmed_chain_rooms(
+        &self,
+        asks: Vec<crate::ChainRoomAsk>,
+        _locked: BigDecimal,
+    ) -> crate::ChainRoomJudgement {
+        let asks = crate::utxo::chain_room::judge::without_amounts(asks);
+        let scope = crate::utxo::chain_room::LedgerScope::token(self.ticker(), self.platform_ticker(), true);
+        crate::utxo::chain_room::judge::judge_chain_rooms(&self.platform_coin, &scope, &asks, &0.into()).await
+    }
+
+    async fn unconfirmed_chain_changed(&self, last: crate::ChainRoomState) -> bool {
+        let scope = crate::utxo::chain_room::LedgerScope::token(self.ticker(), self.platform_ticker(), true);
+        crate::utxo::chain_room::judge::chain_changed(self.platform_coin.as_ref(), &scope, &last).await
+    }
+
     fn reserve_chain_places(&self, uuid: crate::SwapKey, places: u32) {
         crate::utxo::chain_room::reserve_chain_places(self.platform_coin.as_ref(), self.ticker(), uuid, places)
     }

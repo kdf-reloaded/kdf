@@ -161,6 +161,46 @@ fn the_retry_after_a_minimum_fee_refusal_is_saved_before_its_broadcast() {
     assert_eq!(txs[0].inputs[0].previous_output, txs[1].inputs[0].previous_output);
 }
 
+/// With two steps after a refusal that names no minimum, every version is saved before its own broadcast. A higher
+/// fee needs more inputs here; each version still spends the inputs of all the earlier ones, so no two of them can
+/// both be mined.
+#[test]
+fn each_of_three_versions_of_the_fee_is_saved_before_its_broadcast_and_spends_the_earlier_inputs() {
+    let (coin, server) = coin_over_stub();
+    let (p2pkh_hash, _) = script_hashes_of_test_coin(false);
+    // In spending order. The fee output is 100,000; the first covers it at the normal rate only, the first two at
+    // the first step, all three at the limit.
+    server.set_scripthash_result(
+        "blockchain.scripthash.listunspent",
+        &p2pkh_hash,
+        json!([
+            {"tx_hash": "01".repeat(32), "tx_pos": 0, "height": 10, "value": 100_300},
+            {"tx_hash": "02".repeat(32), "tx_pos": 0, "height": 0, "value": 2_300},
+            {"tx_hash": "03".repeat(32), "tx_pos": 0, "height": 0, "value": 50_000},
+        ]),
+    );
+    server.set_error_times(BROADCAST, "66: insufficient fee", 2);
+    let (save, log) = noting_save(&server, false);
+
+    let sent = block_on(send_outputs_from_my_address_saving(coin, fee_outputs(), Some(save))).unwrap();
+
+    let txs = broadcast_txs(&server);
+    let log = log.lock().unwrap();
+    assert_eq!(
+        log.broadcasts_before,
+        vec![0, 1, 2],
+        "each save came before its broadcast"
+    );
+    let broadcast: Vec<_> = txs.iter().map(|tx| tx.tx_hex()).collect();
+    assert_eq!(log.saved, broadcast);
+    assert_eq!(sent, txs[2]);
+    let inputs = |tx: &UtxoTx| -> Vec<OutPoint> { tx.inputs.iter().map(|input| input.previous_output).collect() };
+    for (index, tx) in txs.iter().enumerate() {
+        assert_eq!(tx.inputs.len(), index + 1);
+        assert_eq!(inputs(tx), inputs(&txs[2])[..=index]);
+    }
+}
+
 /// The first broadcast: an answer that the node already has the transaction counts as sent.
 #[test]
 fn an_already_known_answer_to_the_first_broadcast_counts_as_sent() {

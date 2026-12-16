@@ -266,6 +266,7 @@ pub use solana::{solana_coin_from_conf_and_params, solana_coin_with_node_order, 
 pub mod siacoin;
 pub mod swap_evidence;
 pub use swap_evidence::{SwapEvidenceNodeNotInList, SwapEvidencePolicy};
+pub use utxo::chain_room::judge::{ChainRoomAsk, ChainRoomJudgement, ChainRoomState};
 pub use utxo::chain_room::{forget_unfinished_swap_places, note_unfinished_swap_places, unfinished_swap_places,
                            ChainRoomRefusal, ChainRoomRequest, SwapKey};
 pub mod tendermint;
