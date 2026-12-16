@@ -773,7 +773,16 @@ fn t64_6_http_answers() {
         (429, None, &empty, Some(SlowDown), Some(SlowDown)),
         (429, None, &reverted, Some(SlowDown), Some(SlowDown)),
         (500, None, &empty, Some(ServerError), Some(ServerError)),
+        // A JSON-RPC error in the body of a 500 decides; a 500 without one, and every other 5xx, is the node's failure.
+        (500, None, &reverted, None, Some(WrongKind)),
+        (500, None, &limited, Some(SlowDown), Some(SlowDown)),
+        (500, None, &batch, Some(SlowDown), Some(SlowDown)),
+        (500, None, &batch_about_request, None, Some(WrongKind)),
+        (500, None, &result, Some(ServerError), Some(ServerError)),
+        (500, None, &page, Some(ServerError), Some(ServerError)),
+        (500, Some("5"), &reverted, Some(SlowDown), Some(SlowDown)),
         (502, None, &page, Some(ServerError), Some(ServerError)),
+        (503, None, &reverted, Some(ServerError), Some(ServerError)),
         (503, None, &empty, Some(ServerError), Some(ServerError)),
         (503, Some("5"), &empty, Some(SlowDown), Some(SlowDown)),
         (503, Some("unreadable"), &empty, Some(SlowDown), Some(SlowDown)),
@@ -805,20 +814,22 @@ fn t64_6_http_answers() {
         // The body is read up to the bound.
         (400, None, &oversized, None, Some(WrongKind)),
     ];
+    let mut wrong = Vec::new();
     for (status, retry_after, body, request, check) in cases {
         for (to, expected) in [(AnswerTo::Request, request), (AnswerTo::Check, check)] {
             let failure = classify_http(status, retry_after, body.as_bytes(), T0, to);
-            assert_eq!(
-                failure.as_ref().map(|f| f.reason),
-                expected,
-                "{status} {retry_after:?} {:.40} {to:?}",
-                body
-            );
+            let reason = failure.as_ref().map(|f| f.reason);
+            if reason != expected {
+                wrong.push(format!(
+                    "{status} {retry_after:?} {body:.80} {to:?}: {reason:?}, not {expected:?}"
+                ));
+            }
             if failure.map_or(false, |f| f.named_secs.is_some()) {
                 assert_eq!(retry_after, Some("5"));
             }
         }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
     assert_eq!(undecodable_answer(AnswerTo::Request).reason, ServerError);
     assert_eq!(undecodable_answer(AnswerTo::Check).reason, WrongKind);
 }

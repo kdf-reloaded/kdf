@@ -96,7 +96,7 @@ check before a swap. Only the family's check asks it.
 |---|---|
 | `unreachable` | name resolution fails, the connection is refused or dropped, the TLS handshake fails, the certificate is refused |
 | `timeout` | the bound of the request passed without an answer |
-| `server_error` | HTTP 5xx or 408; an answer that the server is busy where the family treats it as a failure; an answer that cannot be decoded (item 3) |
+| `server_error` | HTTP 5xx (500: see item 2) or 408; an answer that the server is busy where the family treats it as a failure; an answer that cannot be decoded (item 3) |
 | `slow_down` | HTTP 429; any HTTP failure answer that carries `Retry-After`; a JSON-RPC error with code 429 or with a clear rate phrase (item 4); the resource-limit answer of the family's protocol |
 | `refused` | HTTP 401 or 403 |
 | `not_found` | HTTP 404 |
@@ -111,8 +111,12 @@ check before a swap. Only the family's check asks it.
    on an ordinary request; the request goes to the next node. The same holds
    for HTTP 400, 413 and every other 4xx code that the table does not name. A
    4xx answer whose body is a JSON-RPC answer is judged by that answer, except
-   the codes the table names. The body of a failure answer is read up to a
-   bound and never logged.
+   the codes the table names. HTTP 500 with a JSON-RPC error in its body is
+   judged by that error in the same way, because a node can send an ordinary
+   error, such as a reverted call, with that status. A 500 without one, and
+   every other 5xx whatever its body, is `server_error`. `Retry-After` goes
+   first in each case. The body of a failure answer is read up to a bound and
+   never logged.
 3. *An answer that cannot be decoded* is `server_error` on an ordinary request
    and `wrong_kind` when the family's check gets it. An HTTP status below 200
    and a redirect that is not followed are such answers.
@@ -288,8 +292,9 @@ nodes whose hold ended, then held nodes by the end of their holds; two lists in
 different orders over one record each keep their own. (R64.1)
 
 **T64.6** *Mapping.* One table-driven test of R64.3 with every code and phrase
-it names, the unnamed 4xx codes, a 4xx with a JSON-RPC body, -32005 alone and
-with a rate phrase, and `Retry-After` on a 503. The check variant: a 400 and a
+it names, the unnamed 4xx codes, a 4xx with a JSON-RPC body, a 500 and a 503
+with a JSON-RPC error and a 500 without one, -32005 alone and with a rate
+phrase, and `Retry-After` on a 503 and on a 500 with a JSON-RPC error. The check variant: a 400 and a
 body that cannot be decoded give `wrong_kind`. (R64.3)
 
 **T64.7** *Settings.* Each of 0, a negative number, a fraction, a string, and a

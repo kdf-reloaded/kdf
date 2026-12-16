@@ -37,7 +37,8 @@ static RATE_PHRASE: LazyLock<regex::Regex> = LazyLock::new(|| {
 /// for a 2xx status it is always `None`, and the family reads the body ([`classify_json_rpc`], [`undecodable_answer`]).
 ///
 /// `retry_after` is the raw value of the `Retry-After` header (seconds or a date) and `now` the time of the answer. The
-/// body is read only for a 4xx status that R64.3 does not name.
+/// body is read only for a 4xx status that R64.3 does not name and for 500, and only without a `Retry-After`: a JSON-RPC
+/// answer in the first and a JSON-RPC error in the second decides (R64.3 item 2).
 pub fn classify_http(
     status: u16,
     retry_after: Option<&str>,
@@ -54,24 +55,32 @@ pub fn classify_http(
         ));
     }
     match status {
-        408 | 500.. => Some(NodeFailure::new(FailureReason::ServerError)),
+        500 => match json_rpc_errors(body) {
+            Some(errors) if !errors.is_empty() => failure_of_errors(&errors, to),
+            _ => Some(NodeFailure::new(FailureReason::ServerError)),
+        },
+        408 | 501.. => Some(NodeFailure::new(FailureReason::ServerError)),
         401 | 403 => Some(NodeFailure::new(FailureReason::Refused)),
         404 => Some(NodeFailure::new(FailureReason::NotFound)),
         400..=499 => match json_rpc_errors(body) {
-            Some(errors) => {
-                let mut failures: Vec<NodeFailure> = errors
-                    .iter()
-                    .filter_map(|(code, message)| classify_json_rpc(*code, message, to))
-                    .collect();
-                let slow_down = failures.iter().position(|f| f.reason == FailureReason::SlowDown);
-                (!failures.is_empty()).then(|| failures.swap_remove(slow_down.unwrap_or(0)))
-            },
+            Some(errors) => failure_of_errors(&errors, to),
             None if to == AnswerTo::Check => Some(NodeFailure::new(FailureReason::WrongKind)),
             None => None,
         },
         // A redirect or an informational status is no answer the client can read.
         _ => Some(undecodable_answer(to)),
     }
+}
+
+/// The failure that the errors (code and message) of one JSON-RPC answer stand for together, or `None`: `slow_down` when
+/// one of them does.
+fn failure_of_errors(errors: &[(i64, String)], to: AnswerTo) -> Option<NodeFailure> {
+    let mut failures: Vec<NodeFailure> = errors
+        .iter()
+        .filter_map(|(code, message)| classify_json_rpc(*code, message, to))
+        .collect();
+    let slow_down = failures.iter().position(|f| f.reason == FailureReason::SlowDown);
+    (!failures.is_empty()).then(|| failures.swap_remove(slow_down.unwrap_or(0)))
 }
 
 /// The failure of a node that answered with a JSON-RPC error, or `None`: `slow_down` for the code 429 and for a clear
