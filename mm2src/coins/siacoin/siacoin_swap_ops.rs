@@ -1,9 +1,47 @@
 // siacoin_swap_ops — SwapOps trait implementation and internal swap helper methods.
 
 use super::*;
+use crate::saved_fee::{broadcast_then_look, SaveSignedFee};
 use crate::{HtlcPubkeyError, SWAP_HTLC_PUBKEY_LEN};
 use common::log::warn;
 use keys::Public;
+use sia_rust::types::ChainIndex;
+
+/// Number of unspent outputs requested per walletd call when the proofs of a saved taker fee are replaced.
+const OUTPUTS_PAGE_LEN: i64 = 100;
+
+/// How often the unspent outputs are listed for one broadcast of a saved taker fee: again after a listing during
+/// which the chain moved on.
+const PROOF_LISTINGS: u8 = 3;
+
+/// The transaction of `tx_bytes`, the taker fee a swap saved (CRD ch.51 R27a). The error does not quote the bytes.
+/// Every member of the JSON form but the miner fee may be absent, so a transaction without an input is refused here.
+fn saved_fee_from_bytes(tx_bytes: &[u8]) -> Result<V2Transaction, SavedTakerFeeError> {
+    let tx: V2Transaction = serde_json::from_slice(tx_bytes)
+        .map_err(|e| SavedTakerFeeError::ParseTx(unreadable_body_text(tx_bytes.len(), &e)))?;
+    if tx.siacoin_inputs.is_empty() {
+        return Err(SavedTakerFeeError::NoInput);
+    }
+    Ok(tx)
+}
+
+/// `saved` with `inputs` as the outputs its inputs spend, in the same order, and with `basis`, the chain index the
+/// proofs of `inputs` are valid for. Refused when the id of the transaction would change.
+fn with_proofs(
+    saved: &V2Transaction,
+    inputs: Vec<SiacoinElement>,
+    basis: ChainIndex,
+) -> Result<V2Transaction, SavedTakerFeeError> {
+    let mut tx = saved.clone();
+    for (input, listed) in tx.siacoin_inputs.iter_mut().zip(inputs) {
+        input.parent = listed;
+    }
+    tx.basis = Some(basis);
+    if tx.txid() != saved.txid() {
+        return Err(SavedTakerFeeError::IdChanged);
+    }
+    Ok(tx)
+}
 
 // ── Properly-typed swap methods (called by trait impls) ──────────────
 
@@ -54,11 +92,15 @@ impl SiaCoin {
         ))
     }
 
+    /// Signs the taker fee and broadcasts it. When `save` is given (CRD ch.51 R27a), the signed transaction is handed
+    /// to it first; a save that fails broadcasts nothing, and after a failed broadcast walletd is asked for the
+    /// transaction once more. Without `save` the broadcast is the only call after the signature.
     async fn new_send_taker_fee(
         &self,
         dex_fee: &DexFee,
         uuid: &[u8],
         _fee_addr: &[u8],
+        save: Option<SaveSignedFee>,
     ) -> Result<TransactionEnum, SendTakerFeeError> {
         let uuid_type_check = Uuid::from_slice(uuid)?;
 
@@ -84,9 +126,108 @@ impl SiaCoin {
             .sign_simple(vec![my_keypair])
             .build();
 
-        self.client.broadcast_transaction(&tx).await?;
+        match save {
+            None => self.client.broadcast_transaction(&tx).await?,
+            Some(save) => {
+                let tx_bytes = Vec::<u8>::try_from(SiaTransaction(tx.clone()))?;
+                save(tx_bytes).await.map_err(SendTakerFeeError::NotSaved)?;
+                let txid = tx.txid();
+                broadcast_then_look(
+                    || async {
+                        self.client
+                            .broadcast_transaction(&tx)
+                            .await
+                            .map_err(|e| SendTakerFeeError::BroadcastTx(e).to_string())
+                    },
+                    || self.fee_tx_shown(&txid),
+                )
+                .await
+                .map_err(SendTakerFeeError::NotShown)?;
+            },
+        }
 
         Ok(TransactionEnum::SiaTransaction(tx.into()))
+    }
+
+    /// Broadcasts `tx_bytes`, the taker fee a swap saved, again (CRD ch.51 R27a): nothing is signed. A transaction
+    /// walletd shows counts as sent without a broadcast. Otherwise the inputs get the proofs that are valid now, and
+    /// the transaction is broadcast with the chain index of those proofs; after an error of either step walletd is
+    /// asked for the transaction once more, and only if it still does not show it is the error returned.
+    ///
+    /// The saved JSON holds the proofs of the time of the signature and not their chain index (CRD ch.20 R-W11). The
+    /// id and the signatures cover neither, so both can be replaced. The answer is the transaction as it was saved.
+    async fn broadcast_saved_fee(&self, tx_bytes: &[u8]) -> Result<TransactionEnum, String> {
+        let saved = saved_fee_from_bytes(tx_bytes).map_err(|e| e.to_string())?;
+        let txid = saved.txid();
+        if !self.fee_tx_shown(&txid).await {
+            broadcast_then_look(
+                || async { self.broadcast_with_new_proofs(&saved).await.map_err(|e| e.to_string()) },
+                || self.fee_tx_shown(&txid),
+            )
+            .await?;
+        }
+        Ok(TransactionEnum::SiaTransaction(saved.into()))
+    }
+
+    /// Whether walletd shows the transaction `txid`, mined or waiting, when asked for it by id (CRD ch.51 R27a). A
+    /// walletd that cannot answer does not show it.
+    async fn fee_tx_shown(&self, txid: &TransactionId) -> bool {
+        if let Ok(event) = self.client.get_event(txid).await {
+            if matches!(event.data, EventDataWrapper::V2Transaction(_)) {
+                return true;
+            }
+        }
+        matches!(self.client.get_unconfirmed_transaction(txid).await, Ok(Some(_)))
+    }
+
+    /// Broadcasts `saved` with the proofs that a new listing of the own address gives, and with their chain index. A
+    /// listing during which the chain moved on is made again, [`PROOF_LISTINGS`] listings at most.
+    async fn broadcast_with_new_proofs(&self, saved: &V2Transaction) -> Result<(), SavedTakerFeeError> {
+        for _ in 0..PROOF_LISTINGS {
+            if let Some((inputs, basis)) = self.listed_inputs_of(saved).await? {
+                let refreshed = with_proofs(saved, inputs, basis)?;
+                return Ok(self.client.broadcast_transaction(&refreshed).await?);
+            }
+        }
+        Err(SavedTakerFeeError::BasisChanged(PROOF_LISTINGS))
+    }
+
+    /// The unspent outputs, the mempool included, that the inputs of `tx` spend, in the order of the inputs, and the
+    /// chain index their proofs are valid for. `None` when two pages of the listing have different chain indexes.
+    ///
+    /// The listing is read page by page until every input is found or a page shows no output that was not listed
+    /// before, whatever the length of the page is.
+    async fn listed_inputs_of(
+        &self,
+        tx: &V2Transaction,
+    ) -> Result<Option<(Vec<SiacoinElement>, ChainIndex)>, SavedTakerFeeError> {
+        let address = self.my_keypair()?.public().address();
+        let mut listed: HashMap<Hash256, SiacoinElement> = HashMap::new();
+        let mut basis = None;
+        let mut offset = 0i64;
+        loop {
+            let page = self
+                .client
+                .get_unspent_outputs(&address, Some(OUTPUTS_PAGE_LEN), Some(offset), true)
+                .await?;
+            if *basis.get_or_insert_with(|| page.basis.clone()) != page.basis {
+                return Ok(None);
+            }
+            offset += page.outputs.len() as i64;
+            let listed_before = listed.len();
+            listed.extend(page.outputs.into_iter().map(|output| (output.id.0.clone(), output)));
+            let inputs: Option<Vec<_>> = tx
+                .siacoin_inputs
+                .iter()
+                .map(|input| listed.get(&input.parent.id.0).cloned())
+                .collect();
+            if let Some(inputs) = inputs {
+                return Ok(Some((inputs, page.basis)));
+            }
+            if listed.len() == listed_before {
+                return Err(SavedTakerFeeError::InputNotUnspent);
+            }
+        }
     }
 
     async fn new_send_maker_payment(
@@ -805,11 +946,29 @@ impl SwapOps for SiaCoin {
         let fee_addr = fee_addr.to_vec();
         let uuid = uuid.to_vec();
         let fut = async move {
-            coin.new_send_taker_fee(&dex_fee, &uuid, &fee_addr)
+            coin.new_send_taker_fee(&dex_fee, &uuid, &fee_addr, None)
                 .await
                 .map_err(|e| TransactionErr::Plain(e.to_string()))
         };
         Box::new(fut.boxed().compat())
+    }
+
+    /// The taker fee of `send_taker_fee`, saved before its broadcast (CRD ch.51 R27a); see
+    /// [`SiaCoin::new_send_taker_fee`].
+    async fn send_taker_fee_saved_first(
+        &self,
+        dex_fee: &DexFee,
+        fee_addr: &[u8],
+        uuid: &[u8],
+        save: SaveSignedFee,
+    ) -> Option<Result<TransactionEnum, TransactionErr>> {
+        let sent = self.new_send_taker_fee(dex_fee, uuid, fee_addr, Some(save)).await;
+        Some(sent.map_err(|e| TransactionErr::Plain(e.to_string())))
+    }
+
+    /// Broadcasts the saved taker fee again and signs nothing (CRD ch.51 R27a); see [`SiaCoin::broadcast_saved_fee`].
+    async fn broadcast_saved_taker_fee(&self, tx_bytes: &[u8]) -> Option<Result<TransactionEnum, TransactionErr>> {
+        Some(self.broadcast_saved_fee(tx_bytes).await.map_err(TransactionErr::Plain))
     }
 
     fn send_maker_payment(
@@ -1107,6 +1266,10 @@ impl SwapOps for SiaCoin {
         ed25519_pubkey_from_swap_field(raw_pubkey).map(|_| ())
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "siacoin_saved_fee_tests.rs"]
+mod siacoin_saved_fee_tests;
 
 #[cfg(test)]
 mod swap_field_tests {
@@ -1454,7 +1617,7 @@ mod swap_evidence_read_tests {
 
     /// A coin of a walletd that answers the connection probe (the first request) with a consensus tip and every
     /// later request with `reply(request)`; returns the coin and the number of requests the walletd saw.
-    fn coin_with(
+    pub(super) fn coin_with(
         policy: SwapEvidencePolicy,
         reply: impl Fn(&str) -> Vec<u8> + Send + 'static,
     ) -> (SiaCoin, Arc<AtomicUsize>) {

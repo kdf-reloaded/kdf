@@ -29,9 +29,10 @@ use crypto::privkey::PrivKeyError;
 use crate::node_url::scrub_urls_in_text;
 use crate::siacoin::client_error::{BroadcastTransactionError, ClientError, CurrentHeightError,
                                    FindWhereUtxoSpentError, GetMedianTimestampError, GetUnconfirmedTransactionError,
-                                   UtxoFromTxidError};
+                                   GetUnspentOutputsError, UtxoFromTxidError};
 use crate::siacoin::{Address, Currency, Event, EventDataWrapper, Hash256, Hash256Error, KeypairError, PreimageError,
                      PublicKeyError, SiaTransaction, SiacoinOutput, TransactionId, V2TransactionBuilderError};
+use crate::utxo::SIGNED_FEE_NOT_SAVED;
 use crate::{DexFee, TransactionEnum};
 
 /// The text of an error that comes from the external Sia library or its HTTP client, with every URL in it reduced
@@ -86,7 +87,7 @@ fn failed_answer_text(status: &dyn std::fmt::Display, size: usize, body: Option<
 
 /// How a text names a body that could not be read as JSON: the kind and position of the failure, never the body or
 /// the failing value (the library's error would quote it).
-fn unreadable_body_text(size: usize, error: &serde_json::Error) -> String {
+pub(super) fn unreadable_body_text(size: usize, error: &serde_json::Error) -> String {
     format!(
         "{size} bytes that are not the expected JSON: {:?} error at line {} column {}",
         error.classify(),
@@ -300,6 +301,36 @@ pub enum SendTakerFeeError {
     #[error("[taker-fee] funding failed: {}", sia_text(.0))]
     FundTx(#[from] V2TransactionBuilderError),
     #[error("[taker-fee] broadcast failed: {}", sia_text(.0))]
+    BroadcastTx(#[from] BroadcastTransactionError),
+    #[error("[taker-fee] the signed fee could not be encoded: {0}")]
+    EncodeTx(#[from] SiaTransactionError),
+    #[error("[taker-fee] {}: {}", SIGNED_FEE_NOT_SAVED, .0)]
+    NotSaved(String),
+    /// The broadcast after the save failed and walletd does not show the transaction; carries the text of
+    /// [`SendTakerFeeError::BroadcastTx`].
+    #[error("{0}")]
+    NotShown(String),
+}
+
+/// Errors raised while broadcasting a saved `dex_fee` transaction again (CRD ch.51 R27a). No text quotes the saved
+/// bytes.
+#[derive(Debug, Error)]
+pub enum SavedTakerFeeError {
+    #[error("[saved-taker-fee] the saved fee is not a Sia transaction: {0}")]
+    ParseTx(String),
+    #[error("[saved-taker-fee] the saved fee has no Siacoin input")]
+    NoInput,
+    #[error("[saved-taker-fee] keypair fetch failed: {0}")]
+    MyKeypair(#[from] SiaCoinMyKeypairError),
+    #[error("[saved-taker-fee] listing the unspent outputs failed: {}", sia_text(.0))]
+    ListOutputs(#[from] GetUnspentOutputsError),
+    #[error("[saved-taker-fee] the chain moved on during each of {0} listings of the unspent outputs")]
+    BasisChanged(u8),
+    #[error("[saved-taker-fee] an input of the saved fee is no longer unspent, so nothing was broadcast")]
+    InputNotUnspent,
+    #[error("[saved-taker-fee] the new proofs change the id of the saved fee, so nothing was broadcast")]
+    IdChanged,
+    #[error("[saved-taker-fee] broadcast failed: {}", sia_text(.0))]
     BroadcastTx(#[from] BroadcastTransactionError),
 }
 

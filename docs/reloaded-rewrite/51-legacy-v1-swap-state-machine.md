@@ -620,6 +620,25 @@ backend refused for its fee (item 4).
 >    the outputs to the entry of the spent ones, and an accepted broadcast
 >    enters the token outputs and the plain outputs of the fee. There is no
 >    repeat at a raised fee rate.
+> 4. *Siacoin.* The saved bytes are the JSON of the signed transaction. Each
+>    input carries a proof that is valid for one chain state, the basis,
+>    which the JSON does not hold (chapter 20, R-W11). For this family item
+>    3 reads: the proofs may change, the id and the signature do not. Before
+>    saved bytes are broadcast, the unspent outputs of the own address are
+>    listed, the mempool included, and each input gets the listed output
+>    with its present proof; the transaction goes out with the basis of that
+>    listing. A listing during which the basis changed is made again, three
+>    listings at most. An input that is not in the full list, or an id that
+>    would change, ends the send with an error, and nothing is broadcast.
+>    The backend is asked for the transaction once more before such an error
+>    is returned, as after a failed broadcast (item 3).
+>    The event and the record hold the transaction as it was signed.
+>    Siacoin has no lock on inputs between the listing and the broadcast, so
+>    item 5 does not hold for it: two sends at the same moment can pick one
+>    input, and the second is refused, as before. The save makes that time
+>    longer by one write of the record. There is no repeat at a raised fee
+>    rate. An error text carries the placeholder of item 2 also in place of
+>    the JSON.
 
 **R28.** *Await and validate maker payment.* `STAGE-AWAIT-MAKER-PAYMENT`
 MUST repeatedly broadcast the taker fee message (R45) and wait for the
@@ -6625,6 +6644,15 @@ for:
 >   quotes the transaction. After a broadcast of saved bytes, the next
 >   sends of the token and of the platform coin select none of the fee's
 >   inputs.
+> - *Siacoin.* The saved bytes read back have the id, the outputs, the swap's
+>   identifier and the signatures of the sent fee. After new blocks the fee
+>   goes out with the new proofs and their basis, its id is the same and its
+>   signatures hold. An input on a later page of the list is found; a basis
+>   that changes between two pages starts the listing again; an input that
+>   is missing from the full list ends the send without a broadcast. An
+>   input that waited in the mempool at the signature gets its proof once it
+>   is mined. No error text quotes the transaction. The plain send makes the
+>   same requests as before.
 > - *The swap.* A run that ended after the save and before `TakerFeeSent`
 >   resumes with the saved fee and signs nothing.
 

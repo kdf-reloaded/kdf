@@ -240,16 +240,22 @@ async fn load_signed_taker_fee(ctx: &MmArc, uuid: Uuid) -> Result<Option<Vec<u8>
     }
 }
 
-/// `text` with every occurrence of the hex of `bytes`, a signed fee transaction, replaced by a placeholder: the error
-/// text of a fee step is kept in the record and shown in RPC answers, and a node's error answer may quote the
-/// transaction it was sent (CRD ch.51 R27).
+/// `text` with every occurrence of `bytes`, a signed fee transaction, replaced by a placeholder, in their hex form and,
+/// when they are text themselves (a Sia transaction is JSON), as that text: the error text of a fee step is kept in the
+/// record and shown in RPC answers, and a node's error answer may quote the transaction it was sent (CRD ch.51 R27).
 fn without_signed_fee(text: String, bytes: &[u8]) -> String {
+    const PLACEHOLDER: &str = "<signed fee transaction>";
     if bytes.is_empty() {
         return text;
     }
     let hex_text = hex::encode(bytes);
-    text.replace(&hex_text, "<signed fee transaction>")
-        .replace(&hex_text.to_uppercase(), "<signed fee transaction>")
+    let text = text
+        .replace(&hex_text, PLACEHOLDER)
+        .replace(&hex_text.to_uppercase(), PLACEHOLDER);
+    match std::str::from_utf8(bytes) {
+        Ok(tx_text) => text.replace(tx_text, PLACEHOLDER),
+        Err(_) => text,
+    }
 }
 
 #[derive(Debug, Deserialize, PartialEq, Serialize)]
@@ -6319,6 +6325,17 @@ mod taker_swap_tests {
                 "lower <signed fee transaction>, upper <signed fee transaction>, other abcd02"
             );
             assert_eq!(without_signed_fee("abc".to_owned(), &[]), "abc");
+        }
+
+        /// A signed fee that is text itself, the JSON of a Sia transaction, is replaced as that text and as its hex.
+        #[test]
+        fn an_error_text_never_carries_a_signed_fee_that_is_text() {
+            let fee = r#"{"siacoinInputs":[],"minerFee":"1"}"#;
+            let text = format!("refused {fee}, hex {}, other {{\"minerFee\":\"1\"}}", hex::encode(fee));
+            assert_eq!(
+                without_signed_fee(text, fee.as_bytes()),
+                "refused <signed fee transaction>, hex <signed fee transaction>, other {\"minerFee\":\"1\"}"
+            );
         }
 
         /// R27a item 2 with §51.6M R144: a fee send that ended with an error which kept the transaction is followed
