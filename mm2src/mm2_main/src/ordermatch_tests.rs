@@ -8105,6 +8105,24 @@ mod tendermint_saved_orders {
             .collect()
     }
 
+    /// The creations and cancellations of the order among the published messages, in order.
+    fn life_of(published: &[new_protocol::OrdermatchMessage], uuid: &Uuid) -> Vec<&'static str> {
+        published
+            .iter()
+            .filter_map(|message| match message {
+                new_protocol::OrdermatchMessage::MakerOrderCreated(created) if Uuid::from(created.uuid) == *uuid => {
+                    Some("created")
+                },
+                new_protocol::OrdermatchMessage::MakerOrderCancelled(cancelled)
+                    if Uuid::from(cancelled.uuid) == *uuid =>
+                {
+                    Some("cancelled")
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
     fn count_of(
         published: &[new_protocol::OrdermatchMessage],
         kind: fn(&new_protocol::OrdermatchMessage) -> bool,
@@ -8686,6 +8704,163 @@ mod tendermint_saved_orders {
             assert_eq!(announced(&node.published()), vec![plain.request.uuid]);
             assert!(octx.evidence_pause.lock().is_pair_paused("BASE:REL"));
             assert!(!octx.evidence_pause.lock().is_pair_paused("BASE:OTHER"));
+        }
+
+        /// A taker order that has timed out and becomes a maker order in the next pass.
+        fn timed_out_taker(base: &str, rel: &str, save_in_history: bool) -> TakerOrder {
+            let mut order = taker(base, rel);
+            order.request.conf_settings = Some(OrderConfirmationsSettings::default());
+            order.created_at = now_ms() - 60_000;
+            order.save_in_history = save_in_history;
+            order
+        }
+
+        /// A cancellation that starts while a timed-out taker order is being saved as a maker order waits until the
+        /// order is saved and announced: the cancellation is the last message about the order, and the order is left
+        /// neither among the own orders nor in the own order book, the trie or the storage.
+        #[test]
+        fn a_cancel_during_the_conversion_of_a_taker_order_comes_after_the_order() {
+            for save_in_history in [false, true] {
+                let mut node = Restart::new(conf_with_a_wallet_only_test_coin());
+                node.activate(&TEST_COINS);
+                let order = timed_out_taker("BASE", "REL", save_in_history);
+                let uuid = order.request.uuid;
+                node.save(&[], &[&order]);
+                add_taker(&node, &order);
+                let octx = node.octx();
+
+                // The watch of the base coin starts between the insert of the order and the write of its file. The
+                // cancel starts there: one that has taken the order out runs to its end before the file is written,
+                // one that waits for the order's lock goes on after the conversion.
+                type Cancel =
+                    futures::future::BoxFuture<'static, Result<CancelOrderResponse, MmError<CancelOrderError>>>;
+                let waiting: Arc<Mutex<Option<Cancel>>> = Default::default();
+                let slot = waiting.clone();
+                start_maker_balance_watch.mock_safe(move |ctx, octx, ticker, seed| {
+                    let mut cancel: Cancel = Box::pin(cancel_order(ctx.clone(), CancelOrderReq { uuid }));
+                    let answer = futures::FutureExt::now_or_never(&mut cancel);
+                    if octx.maker_orders_ctx.lock().contains_key(&uuid) {
+                        assert!(answer.is_none(), "a cancel that answers has taken the order out");
+                        *slot.lock().unwrap() = Some(cancel);
+                    } else if answer.is_none() {
+                        std::thread::spawn(move || block_on(cancel)).join().unwrap().unwrap();
+                    }
+                    MockResult::Continue((ctx, octx, ticker, seed))
+                });
+                block_on(handle_timed_out_taker_orders(node.ctx.clone(), &octx));
+                let waiting = waiting.lock().unwrap().take();
+                if let Some(cancel) = waiting {
+                    block_on(cancel).unwrap();
+                }
+
+                octx.wait_trie_ops_flushed();
+                assert_eq!(life_of(&node.published(), &uuid), vec!["created", "cancelled"]);
+                assert!(node.maker_uuids().is_empty());
+                assert!(node.taker_uuids().is_empty());
+                assert!(!octx.orderbook.lock().order_set.contains_key(&uuid));
+                assert_eq!(trie_value_of(&octx, &pubkey(&node), "BASE:REL", &uuid), None);
+                assert!(node.stored_maker_uuids().is_empty(), "{save_in_history}");
+                assert!(node.stored_taker_uuids().is_empty());
+            }
+        }
+
+        /// Without a cancellation every converted order is saved, and its lock is free afterwards. It is announced
+        /// once, unless its pair is paused or cannot trade or one of its coins is not active.
+        #[test]
+        fn a_converted_taker_order_is_saved_and_announced_once_where_it_can_be() {
+            let mut node = Restart::new(conf_with_a_wallet_only_test_coin());
+            node.activate(&TEST_COINS);
+            let octx = node.octx();
+            octx.evidence_pause
+                .lock()
+                .note_not_ready("OTHER", &not_ready_text("OTHER", NotReadyKind::TooFewHostsAnswering));
+            let paused = timed_out_taker("BASE", "OTHER", true);
+            let untradable = timed_out_taker("BASE", "WONLY", true);
+            let inactive = timed_out_taker("BASE", "GHOST", true);
+            let plain = timed_out_taker("BASE", "REL", true);
+            let all = [&paused, &untradable, &inactive, &plain];
+            node.save(&[], &all);
+            for order in all {
+                add_taker(&node, order);
+            }
+
+            block_on(handle_timed_out_taker_orders(node.ctx.clone(), &octx));
+
+            let uuids: HashSet<Uuid> = all.iter().map(|order| order.request.uuid).collect();
+            assert_eq!(node.maker_uuids(), uuids);
+            assert_eq!(node.stored_maker_uuids(), uuids);
+            assert!(node.taker_uuids().is_empty());
+            assert!(node.stored_taker_uuids().is_empty());
+            assert_eq!(announced(&node.published()), vec![plain.request.uuid]);
+            for order in octx.maker_orders_ctx.lock().clone_orders().values() {
+                assert!(order.try_lock().is_some());
+            }
+        }
+
+        /// The keep-alive loop clears a pause first and announces the orders of the pair afterwards. A maintenance
+        /// pass that looks at the pause in between and reads the balance while the order is announced leaves the order
+        /// alone: it is announced once in all, and not cancelled when the balance cannot be read.
+        #[test]
+        fn an_order_announced_at_the_end_of_a_pause_during_the_maintenance_pass_is_left_alone() {
+            use coins::CoinBalance;
+            use futures::{FutureExt, TryFutureExt};
+
+            for balance_fails in [false, true] {
+                let _reads = mock_balance("20");
+                TestCoin::my_balance.mock_safe(move |_| {
+                    let read = async move {
+                        futures::pending!();
+                        match balance_fails {
+                            true => MmError::err(coins::BalanceError::Transport("down".to_owned())),
+                            false => Ok(CoinBalance::new(20.into())),
+                        }
+                    };
+                    MockResult::Return(Box::new(read.boxed().compat()))
+                });
+                let mut node = Restart::new(conf_with_a_wallet_only_test_coin());
+                node.activate(&TEST_COINS);
+                let octx = node.octx();
+                let ctx = node.ctx.clone();
+                // The order starts paused, so it has never been in the order book.
+                let order = announceable("BASE", "REL");
+                add_maker(&node, &order);
+                let _unready = mock_readiness(&["REL"]);
+                block_on(refresh_maker_pauses(&ctx, &octx));
+                assert!(pair_is_paused(&octx, "BASE:REL"));
+                TestCoin::swap_evidence_ready.mock_safe(|_| {
+                    MockResult::Return(Box::pin(async {
+                        futures::pending!();
+                        Ok(())
+                    }))
+                });
+
+                // The keep-alive loop up to the announcement, for which it waits for the order's lock.
+                let order_mutex = octx.maker_orders_ctx.lock().get_order(&order.uuid).unwrap();
+                let mut refresh = Box::pin(refresh_maker_pauses(&ctx, &octx));
+                assert!((&mut refresh).now_or_never().is_none(), "judges the base coin");
+                let locked_order = order_mutex.try_lock().unwrap();
+                assert!((&mut refresh).now_or_never().is_none(), "judges the rel coin");
+                assert!((&mut refresh).now_or_never().is_none(), "waits for the order");
+                drop(locked_order);
+                assert!(!pair_is_paused(&octx, "BASE:REL"));
+                // The maintenance pass up to the balance read.
+                let mut pass = Box::pin(reconcile_missing_own_maker_orders(&ctx, &octx));
+                assert!((&mut pass).now_or_never().is_none(), "reads the balance");
+                assert!(node.published().is_empty());
+
+                block_on(refresh);
+                block_on(pass);
+
+                octx.wait_trie_ops_flushed();
+                assert_eq!(
+                    life_of(&node.published(), &order.uuid),
+                    vec!["created"],
+                    "{balance_fails}"
+                );
+                assert_eq!(node.maker_uuids(), HashSet::from([order.uuid]), "{balance_fails}");
+                assert!(octx.orderbook.lock().order_set.contains_key(&order.uuid));
+                assert!(trie_value_of(&octx, &pubkey(&node), "BASE:REL", &order.uuid).is_some());
+            }
         }
 
         /// A taker's `buy` with a coin that is not ready is refused before the request is sent, with the text.
@@ -9363,26 +9538,6 @@ mod tendermint_saved_orders {
                 );
             }
 
-            /// The creations and cancellations of the order among the published messages, in order.
-            fn life_of(published: &[new_protocol::OrdermatchMessage], uuid: &Uuid) -> Vec<&'static str> {
-                published
-                    .iter()
-                    .filter_map(|message| match message {
-                        new_protocol::OrdermatchMessage::MakerOrderCreated(created)
-                            if Uuid::from(created.uuid) == *uuid =>
-                        {
-                            Some("created")
-                        },
-                        new_protocol::OrdermatchMessage::MakerOrderCancelled(cancelled)
-                            if Uuid::from(cancelled.uuid) == *uuid =>
-                        {
-                            Some("cancelled")
-                        },
-                        _ => None,
-                    })
-                    .collect()
-            }
-
             /// A cancellation on another thread that starts right after `setprice` has added the new order waits for
             /// the order's announcement: the cancellation is the last message about the order, and the order is left
             /// neither among the own orders nor in the own order book or trie.
@@ -9565,6 +9720,65 @@ mod tendermint_saved_orders {
             assert_eq!(announced(&node.published()), vec![order.uuid], "{balance_fails}");
             assert!(node.maker_uuids().contains(&order.uuid), "{balance_fails}");
             assert!(octx.orderbook.lock().order_set.contains_key(&order.uuid));
+        }
+    }
+
+    /// The maintenance pass decides to cancel two missing orders, because the balance cannot be read or is too small.
+    /// The order that is announced before the pass comes to its cancellation is not missing any more and stays; the
+    /// other one is cancelled. An order that stays without enough balance is left to the volume check, which announces
+    /// its cancellation.
+    #[test]
+    fn the_maintenance_pass_does_not_cancel_an_order_announced_before_its_cancellation() {
+        for balance_fails in [false, true] {
+            let _reads = mock_balance("0.5");
+            if balance_fails {
+                TestCoin::my_balance.mock_safe(|_| {
+                    let error = coins::BalanceError::Transport("down".to_owned());
+                    MockResult::Return(Box::new(futures01::future::result(MmError::err(error))))
+                });
+            }
+            let mut node = Restart::new(conf_with_a_wallet_only_test_coin());
+            node.activate(&TEST_COINS);
+            let orders = [announceable("BASE", "REL"), announceable("BASE", "REL")];
+            node.save(&[&orders[0], &orders[1]], &[]);
+            for order in &orders {
+                add_maker(&node, order);
+            }
+            let octx = node.octx();
+
+            // While the first order is deleted from the storage, the second one is announced.
+            let uuids = orders.clone().map(|order| order.uuid);
+            let deleted: Arc<Mutex<Vec<Uuid>>> = Default::default();
+            let log = deleted.clone();
+            delete_my_maker_order.mock_safe(move |ctx, order, reason| {
+                let mut deleted = log.lock().unwrap();
+                deleted.push(order.uuid);
+                if deleted.len() == 1 {
+                    let other = uuids.iter().find(|uuid| **uuid != order.uuid).unwrap();
+                    let octx = OrdermatchContext::from_ctx(&ctx).unwrap();
+                    let other = octx.maker_orders_ctx.lock().get_order(other).unwrap();
+                    let other = other.try_lock().expect("no order lock is held during the deletion");
+                    maker_order_created_p2p_notify(ctx.clone(), &other, vec![], vec![]);
+                }
+                MockResult::Continue((ctx, order, reason))
+            });
+            block_on(reconcile_missing_own_maker_orders(&node.ctx, &octx));
+
+            let deleted_by_the_pass = deleted.lock().unwrap().clone();
+            assert_eq!(deleted_by_the_pass.len(), 1, "{balance_fails}");
+            let gone = deleted_by_the_pass[0];
+            let stays = uuids.into_iter().find(|uuid| *uuid != gone).unwrap();
+            assert_eq!(node.maker_uuids(), HashSet::from([stays]));
+            assert_eq!(node.stored_maker_uuids(), HashSet::from([stays]));
+            let published = node.published();
+            assert!(life_of(&published, &gone).is_empty());
+            assert_eq!(life_of(&published, &stays), vec!["created"]);
+            assert!(octx.orderbook.lock().order_set.contains_key(&stays));
+
+            block_on(check_balance_for_maker_orders(node.ctx.clone(), &octx));
+            let cancelled = life_of(&node.published(), &stays);
+            assert_eq!(cancelled, if balance_fails { vec![] } else { vec!["cancelled"] });
+            assert_eq!(node.maker_uuids().is_empty(), !balance_fails);
         }
     }
 

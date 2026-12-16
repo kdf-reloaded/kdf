@@ -238,6 +238,27 @@ holding. For one order:
 > `t12_7_order_lock_io_tests`, together with a test of the side-map
 > sweep.
 
+*Status note (2026-12-16, clean side; Reloaded-original; maintainer decision of
+2026-12-16). Orders are announced before they are cancelled, and once.* It
+changes no sentence above.
+
+1. *A converted taker order.* A timed-out taker order that becomes a maker order
+   enters the container with its lock held. The lock is released once the order is
+   announced, or left unannounced because its pair cannot trade or is paused or
+   one of its coins is not active. The writes of its record and of its history
+   entry lie in between, so they are made under the lock. This path is not one of
+   the six of R7a; like the negotiation paths it is outside that rule. A
+   cancellation waits for the lock: it is announced after the order, and it
+   deletes a record that is already written, as R7b item 2 asks. No path waits for
+   the taker orders, which this step holds, while it holds the lock of a maker
+   order.
+2. *The end of a pause.* The reconciliation of chapter 60 R60.4.6 item 5 treats an
+   own order that is absent from the own order book as missing. It looks in the
+   order book again under the order's lock, both before it applies its balance
+   read and before it cancels. An order that was announced in between is not
+   missing: the reconciliation neither announces it again nor cancels it, and the
+   balance checks of the announced orders stay responsible for it.
+
 **R7c.** *Restore guard (Reloaded; clean-room original; Decision BK item 2,
 bound 2026-11-03 as Decision 29).* A stored active record that outlives its
 order's removal MUST NOT bring the order back at the next start
@@ -571,3 +592,7 @@ auto-expiry reason (R13) is purely additive.
   at the next start) is chapter 32 R-GH11 item 1, which passed the KDF
   Dirty Gate; R7c itself is Reloaded-original and states no further
   reference behavior.
+- *Clean-side addition (2026-12-16), the status note after the as-built note
+  of R7b:* written by a context that never read the forbidden corpus, from the
+  maintainer's decision of 2026-12-16 and from this repository's own code. It is
+  Reloaded-original and states no reference behavior.
