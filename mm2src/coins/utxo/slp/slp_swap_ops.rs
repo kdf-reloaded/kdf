@@ -8,15 +8,12 @@ impl SwapOps for SlpToken {
 
     fn send_taker_fee(&self, dex_fee: &DexFee, fee_addr: &[u8], _uuid: &[u8]) -> TransactionFut {
         let coin = self.clone();
-        let fee_pubkey = try_tx_fus!(Public::from_slice(fee_addr));
-        let script_pubkey = ScriptBuilder::build_p2pkh(&fee_pubkey.address_hash().into()).into();
-        let amount = try_tx_fus!(sat_from_big_decimal(
-            &dex_fee.total_spend_amount().to_decimal(),
-            self.decimals()
-        ));
+        let slp_out = match self.taker_fee_output(dex_fee, fee_addr) {
+            Ok(slp_out) => slp_out,
+            Err(e) => return Box::new(futures01::future::err(e)),
+        };
 
         let fut = async move {
-            let slp_out = SlpOutput { amount, script_pubkey };
             let (preimage, recently_spent) = try_tx_s!(coin.generate_slp_tx_preimage(vec![slp_out]).await);
             generate_and_send_tx(
                 &coin,
@@ -29,6 +26,29 @@ impl SwapOps for SlpToken {
             .await
         };
         Box::new(fut.boxed().compat().map(|tx| tx.into()))
+    }
+
+    /// The taker fee of `send_taker_fee`, saved before its broadcast (CRD ch.51 R27a); see
+    /// [`SlpToken::send_slp_outputs_saved_first`].
+    async fn send_taker_fee_saved_first(
+        &self,
+        dex_fee: &DexFee,
+        fee_addr: &[u8],
+        _uuid: &[u8],
+        save: crate::saved_fee::SaveSignedFee,
+    ) -> Option<Result<TransactionEnum, TransactionErr>> {
+        let slp_out = match self.taker_fee_output(dex_fee, fee_addr) {
+            Ok(slp_out) => slp_out,
+            Err(e) => return Some(Err(e)),
+        };
+        let sent = self.send_slp_outputs_saved_first(vec![slp_out], save).await;
+        Some(sent.map(TransactionEnum::from))
+    }
+
+    /// Broadcasts the saved taker fee again and signs nothing (CRD ch.51 R27a); see
+    /// [`SlpToken::broadcast_saved_fee`].
+    async fn broadcast_saved_taker_fee(&self, tx_bytes: &[u8]) -> Option<Result<TransactionEnum, TransactionErr>> {
+        Some(self.broadcast_saved_fee(tx_bytes).await.map(TransactionEnum::from))
     }
 
     fn send_maker_payment(

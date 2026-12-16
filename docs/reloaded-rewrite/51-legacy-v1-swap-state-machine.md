@@ -608,6 +608,15 @@ backend refused for its fee (item 4).
 >    is saved and broadcast as the fee of a UTXO coin is, the repeat at a
 >    raised fee rate included (item 4), and its inputs are held by the
 >    guard that every QRC20 send of the coin takes (item 5).
+> 3. *SLP.* The fee is a transfer of the token in a transaction of the
+>    platform coin. The token's check of a signed transaction comes before
+>    the save, so a transaction that the check refuses is neither saved nor
+>    broadcast, and the stage ends with `TakerFeeSendFailed`. Saved bytes
+>    that the backend does not show are checked again before they are
+>    broadcast. The guard of the platform coin is held from the listing of
+>    the outputs to the entry of the spent ones, and an accepted broadcast
+>    enters the token outputs and the plain outputs of the fee. There is no
+>    repeat at a raised fee rate.
 
 **R28.** *Await and validate maker payment.* `STAGE-AWAIT-MAKER-PAYMENT`
 MUST repeatedly broadcast the taker fee message (R45) and wait for the
@@ -6540,6 +6549,12 @@ for:
 > - *QRC20.* The repeat at a raised fee rate is saved before its broadcast
 >   and spends the inputs of the refused transaction; saved bytes whose
 >   input is spent end the send with an error, and nothing is signed.
+> - *SLP.* The order is sign, check, save, broadcast, with the guard of the
+>   platform coin held. A fee that the check refuses is not saved and not
+>   broadcast; saved bytes that it refuses are not broadcast; neither error
+>   quotes the transaction. After a broadcast of saved bytes, the next
+>   sends of the token and of the platform coin select none of the fee's
+>   inputs.
 > - *The swap.* A run that ended after the save and before `TakerFeeSent`
 >   resumes with the saved fee and signs nothing.
 
