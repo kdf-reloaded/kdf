@@ -448,6 +448,16 @@ impl NodeHealthBook {
     /// began, not when the caller began to wait for its turn; every exchange of an enable has the start of the whole
     /// wait (R64.8 item 4).
     pub fn failed(&self, node: usize, started: f64, now: f64, failure: NodeFailure) -> FailureOutcome {
+        self.fail(node, started, now, failure, false)
+    }
+
+    /// [`Self::failed`] for a family that ends a row by a rule of its own: the failure is the first of a new row when it
+    /// takes a place of its own.
+    pub fn failed_in_new_row(&self, node: usize, started: f64, now: f64, failure: NodeFailure) -> FailureOutcome {
+        self.fail(node, started, now, failure, true)
+    }
+
+    fn fail(&self, node: usize, started: f64, now: f64, failure: NodeFailure, new_row: bool) -> FailureOutcome {
         let mut nodes = self.nodes.lock();
         let others_free = nodes
             .iter()
@@ -482,7 +492,7 @@ impl NodeHealthBook {
 
         // The failing node itself is free when its last hold has ended, whatever its mark (R64.4 item 3).
         let free = others_free + usize::from(!entry.on_hold(now));
-        entry.row = entry.row.saturating_add(1);
+        entry.row = if new_row { 1 } else { entry.row.saturating_add(1) };
         let doublings = if free < DOUBLING_MIN_FREE_NODES {
             0
         } else {
@@ -538,10 +548,6 @@ impl NodeHealthBook {
     /// did not fail. Only "not checked yet" is replaced by another cause (R64.2 item 3).
     pub fn leave_out(&self, node: usize, cause: LeftOutCause) { self.update(node, |entry| entry.leave_out(cause)) }
 
-    /// The node's row starts over, for a family that ends a row by a rule of its own: the next failure takes the first
-    /// place. A hold is not touched.
-    pub fn start_row_over(&self, node: usize) { self.update(node, |entry| entry.row = 0) }
-
     /// The client ended its use of the node at `now` without a failure, and its family counts that as the first place
     /// of a new row, without a hold. A running hold ends, but for `slow_down`.
     pub fn new_row_without_hold(&self, node: usize, now: f64) {
@@ -583,6 +589,17 @@ impl NodeHealthBook {
     /// [`Self::health`] of every node, in the order of the indexes.
     pub fn snapshot(&self, now: f64) -> Vec<NodeHealth> {
         self.nodes.lock().iter().map(|entry| entry.health(now)).collect()
+    }
+
+    /// Lets the node's hold end now, whatever its reason, as if its time had passed (tests).
+    #[cfg(test)]
+    pub(crate) fn lapse_for_test(&self, node: usize) {
+        self.update(node, |entry| {
+            if let Some(hold) = &mut entry.hold {
+                hold.until = 0.;
+                hold.slow_until = None;
+            }
+        });
     }
 
     fn update(&self, node: usize, change: impl FnOnce(&mut Entry)) {

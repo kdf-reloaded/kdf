@@ -4271,7 +4271,8 @@ mod tls_tests {
                     "WARN PINMISMATCH: Electrum server {}:{}: the server's key does not match spki_sha256",
                     PIN_HOST, server.port
                 );
-                assert_eq!(warns, vec![expected.clone(), expected]);
+                // One line for each attempt: both activations make three rounds (CRD ch.64 R64.8 item 2).
+                assert_eq!(warns, vec![expected; 6]);
             }
         });
     }
@@ -4787,12 +4788,16 @@ mod tls_tests {
                 assert_eq!(failures_of(&client, addr), 1);
             }
             if capturing {
-                // The mismatch keeps its own line and gets no second one; the two others have none.
-                assert_eq!(warns_about(ticker), vec![format!(
-                    "WARN {ticker}: Electrum server {mismatched_addr}: {SPKI_MISMATCH}"
-                )]);
+                // The mismatch keeps its own line in each of the three rounds (CRD ch.64 R64.8 item 2) and gets no other
+                // one; the two others have none.
+                assert_eq!(warns_about(ticker), vec![
+                    format!(
+                        "WARN {ticker}: Electrum server {mismatched_addr}: {SPKI_MISMATCH}"
+                    );
+                    3
+                ]);
                 for addr in [&down_addr, &closing_addr, &mismatched_addr] {
-                    assert_eq!(debug_failures(ticker, addr), 1);
+                    assert_eq!(debug_failures(ticker, addr), 3);
                 }
             }
         });

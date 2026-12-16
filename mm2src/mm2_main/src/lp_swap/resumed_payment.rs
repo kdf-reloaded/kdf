@@ -639,8 +639,8 @@ mod tests {
     const NODE: &str = "node-a.example:8545";
     const PLAIN: &str = "connection refused by node-b.example:8545";
 
-    /// The base hold of an Electrum server after a resource refusal, in seconds: `RESOURCE_HOLD_BASE` of the
-    /// `coins` crate, which is not visible here.
+    /// The least hold of an Electrum server after a resource refusal, in seconds: `slow_down` of the default
+    /// `NodeHoldSettings` of the `coins` crate.
     const ELECTRUM_BASE_HOLD_SECS: f64 = 300.;
 
     /// The fast phase of a running swap outlasts one base hold of an Electrum server: its last attempt starts more

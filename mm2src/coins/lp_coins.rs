@@ -236,7 +236,6 @@ pub(crate) mod history_absence;
 // R39.6.1: z_coin is available on WASM (with IndexedDB storage backend).
 #[cfg(test)] mod amount_display_tests;
 #[cfg(test)] mod coin_work_removal_tests;
-pub(crate) mod endpoint_suspension;
 #[cfg(test)] mod lp_coins_dependents_tests;
 pub mod my_tx_history_v2;
 pub mod nft;

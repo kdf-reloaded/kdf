@@ -2368,13 +2368,18 @@ R38.6.4f **Routing of ordinary requests.**
 > out (R64.2). While it is left out it is treated as a removed server was: no
 > request, no readiness probe, no re-measure round and no history probe
 > connects it, and it counts neither toward the floor nor as a usable server.
-> The one difference is that a maintenance pass connects it again when its hold
-> has ended. A negotiation that then succeeds clears the mark, and the server
-> is an ordinary server of the pool again. The regular pass is enough for that.
-> When no server is usable, the next pass runs when the first of the holds
-> ends. The first rejection of a row is logged as a warning that names the
+> Only two things connect it: a maintenance pass when its hold has ended, by the
+> pass's ordinary rules of floor, ceiling and rank, and the rounds of an
+> activation (item (f)). A negotiation that then succeeds clears the mark, and
+> the server is an ordinary server of the pool again. The regular pass is enough
+> for that. When no server is usable, the next pass runs when the first of the
+> holds ends. The first rejection of a row is logged as a warning that names the
 > server and the length of the hold. Only a server whose address, transport or
 > settings cannot be used is still removed before any connection.
+>
+> Any other error answer to `server.version`, and an answer to it that cannot be
+> read, is a `server_error` as R38.6.4e item 1 treats it: the server is on hold
+> and not left out. Here this chapter departs from R64.3 items 3 and 5.
 >
 > Every connection begins with the negotiation, which is this family's check.
 > So the mark of a server that was never connected has no effect of its own:
@@ -2395,7 +2400,7 @@ R38.6.4f **Routing of ordinary requests.**
 >   establishment bound of R38.6.4e item 1 from its own start (20 s by
 >   default), so a slow server still enables the coin. A later round starts an
 >   attempt only for a server that has none running, and none for a server on a
->   `slow_down` hold.
+>   `slow_down` hold. A round that starts no attempt ends at once.
 > - The build returns at the first success, whichever round its attempt began
 >   in. No further round starts then; the attempts that run go on in the
 >   background as before.
@@ -3474,6 +3479,7 @@ holds under every value of `electrum_server_order` unless it says otherwise.
           "out_of_date": null,
           "latency_ms": 31.5,
           "suspended": false,
+          "hold_reason": null,
           "poor_demoted": false,
           "removed": false
         }
@@ -3498,6 +3504,8 @@ holds under every value of `electrum_server_order` unless it says otherwise.
     - `near` is the near decision of R38.6.4a item 6 with item 5 here, judged
       at the moment of the request; `false` for a server that is not
       maintained.
+    - `hold_reason` is the reason of the running hold, `null` without one
+      (status note of 2026-12-15 before R38.6.4g, item (g)).
 
     Errors: a ticker that is not active is `NoSuchCoin`; an active coin not
     served by the Electrum client (native daemon, lightwalletd, any non-UTXO

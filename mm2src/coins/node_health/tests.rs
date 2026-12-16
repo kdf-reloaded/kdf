@@ -698,11 +698,20 @@ fn a_connection_that_is_the_check_ends_the_hold_and_keeps_the_row() {
         FailureOutcome::NewHold { secs: 40., row: 2 }
     );
     book.check_passed_keep_row(0, T0 + 70.);
-    book.start_row_over(0);
     assert_eq!(
-        book.failed(0, T0 + 69., T0 + 110., failure(FailureReason::Unreachable)),
+        book.failed_in_new_row(0, T0 + 69., T0 + 110., failure(FailureReason::Unreachable)),
         FailureOutcome::NewHold { secs: 20., row: 1 }
     );
+    // A failure that belongs to one counted already changes no row, also not by starting it over.
+    assert_eq!(
+        book.failed(0, T0 + 111., T0 + 112., failure(FailureReason::Unreachable)),
+        FailureOutcome::NewHold { secs: 20., row: 2 }
+    );
+    assert_eq!(
+        book.failed_in_new_row(0, T0 + 111., T0 + 113., failure(FailureReason::Unreachable)),
+        FailureOutcome::SameFailure { lengthened: None }
+    );
+    assert_eq!(health(&book, 0, T0 + 113.).row, 2);
 }
 
 #[test]
