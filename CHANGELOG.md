@@ -341,22 +341,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   out until the coin was enabled again. The coin now keeps every node of its list: a node that fails is set aside for
   a short time, then checked and used again. This also helps a coin with a trusted node (`swap_evidence_node`): it
   can sign again as soon as that node answers. Tokens share what is known of the nodes with their platform coin.
-  Detail: CRD ch.35, status note of 2026-12-16 after T35.47; CRD ch.64.
+  Detail: PR #647; CRD ch.35, status note of 2026-12-16 after T35.47; CRD ch.64.
 - **Enabling an EVM coin asks its nodes up to three times.** When no node answers, the node tries again after
   2 seconds, and once more after that, before it reports the error. The error now names every node with its reason.
   With silent nodes the failure can take up to about 24 seconds. The coin is enabled as soon as one node answers.
-  Detail: the same note, item (i).
+  Detail: PR #647; the same note, item (i).
 - **A silent EVM node no longer holds up a transaction for 30 seconds.** Before a transaction is signed, the node asks
   its EVM nodes for the next transaction number. A node that does not answer within 10 seconds is set aside, and the
   others decide without waiting for it. A node that is set aside is still asked when the others are too few or do not
-  agree. Detail: the same note, item (f).
+  agree. Detail: PR #647; the same note, item (f).
 - **An EVM node that does not offer `web3_clientVersion` can be used.** Enabling needed an answer to that request; an
-  answer to `eth_chainId` is now enough. Detail: the same note, item (c).
+  answer to `eth_chainId` is now enough. Detail: PR #647; the same note, item (c).
 - **The error of an EVM node that answers with HTTP status 500 is read.** Some nodes send a normal error, for example
-  a reverted contract call, with that status. It was taken for a broken connection. Detail: the same note, item (b).
+  a reverted contract call, with that status. It was taken for a broken connection. Detail: PR #647; the same
+  note, item (b).
 - **Whether a coin needs two agreeing nodes for swaps follows its list of nodes.** It used to follow the nodes that
   answered when the coin was enabled: a coin with two hosts, one of them down at that moment, started no swap until
-  it was enabled again. Now it does as soon as the second host answers. Detail: CRD ch.51 R100, status note of 2026-12-16.
+  it was enabled again. Now it does as soon as the second host answers. Detail: PR #647; CRD ch.51 R100,
+  status note of 2026-12-16.
 
 #### Code scanning
 
