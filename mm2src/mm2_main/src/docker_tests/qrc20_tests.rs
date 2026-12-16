@@ -856,11 +856,9 @@ fn test_check_balance_on_order_post_base_coin_locked() {
 ///
 /// Please note this function should be called before the Qtum balance is filled.
 fn test_get_max_taker_vol_and_trade_with_dynamic_trade_fee(coin: QtumCoin, priv_key: &[u8]) {
-    let confpath = get_qtum_conf_path();
     let coins = json! ([
         {"coin":"MYCOIN","asset":"MYCOIN","txversion":4,"overwintered":1,"txfee":1000,"protocol":{"type":"UTXO"}},
-        {"coin":"QTUM","decimals":8,"pubtype":120,"p2shtype":110,"wiftype":128,"segwit":true,"txfee":0,"txfee_volatility_percent":0.1,
-        "mm2":1,"mature_confirmations":500,"network":"regtest","confpath":confpath,"protocol":{"type":"UTXO"}},
+        qtum_coin_conf_item(),
     ]);
     let mut mm = MarketMakerIt::start(
         json! ({
@@ -1050,11 +1048,9 @@ fn test_trade_preimage_dynamic_fee_not_sufficient_balance() {
     let qtum_balance = MmNumber::from("0.5").to_decimal();
     let (_ctx, _coin, priv_key) = generate_qtum_coin_with_random_privkey("QTUM", qtum_balance.clone(), Some(0));
 
-    let confpath = get_qtum_conf_path();
     let coins = json! ([
         {"coin":"MYCOIN","asset":"MYCOIN","txversion":4,"overwintered":1,"txfee":1000,"protocol":{"type":"UTXO"}},
-        {"coin":"QTUM","decimals":8,"pubtype":120,"p2shtype":110,"wiftype":128,"segwit":true,"txfee":0,"txfee_volatility_percent":0.1,
-        "mm2":1,"mature_confirmations":500,"network":"regtest","confpath":confpath,"protocol":{"type":"UTXO"}},
+        qtum_coin_conf_item(),
     ]);
     let mut mm = MarketMakerIt::start(
         json! ({
@@ -1111,11 +1107,9 @@ fn test_trade_preimage_deduct_fee_from_output_failed() {
     let qtum_balance = MmNumber::from("0.00073").to_decimal();
     let (_ctx, _coin, priv_key) = generate_qtum_coin_with_random_privkey("QTUM", qtum_balance.clone(), Some(0));
 
-    let confpath = get_qtum_conf_path();
     let coins = json! ([
         {"coin":"MYCOIN","asset":"MYCOIN","txversion":4,"overwintered":1,"txfee":1000,"protocol":{"type":"UTXO"}},
-        {"coin":"QTUM","decimals":8,"pubtype":120,"p2shtype":110,"wiftype":128,"segwit":true,"txfee":0,"txfee_volatility_percent":0.1,
-        "mm2":1,"mature_confirmations":500,"network":"regtest","confpath":confpath,"protocol":{"type":"UTXO"}},
+        qtum_coin_conf_item(),
     ]);
     let mut mm = MarketMakerIt::start(
         json! ({
@@ -1171,11 +1165,7 @@ fn test_segwit_native_balance() {
     let (_ctx, _coin, priv_key) =
         generate_segwit_qtum_coin_with_random_privkey("QTUM", BigDecimal::try_from(0.5).unwrap(), Some(0));
 
-    let confpath = get_qtum_conf_path();
-    let coins = json! ([
-        {"coin":"QTUM","decimals":8,"pubtype":120,"p2shtype":110,"wiftype":128,"segwit":true,"txfee":0,"txfee_volatility_percent":0.1,
-        "mm2":1,"mature_confirmations":500,"network":"regtest","confpath":confpath,"protocol":{"type":"UTXO"},"bech32_hrp":"qcrt","address_format":{"format":"segwit"}},
-    ]);
+    let coins = json!([segwit_qtum_coin_conf_item()]);
     let mut mm = MarketMakerIt::start(
         json! ({
             "gui": "nogui",
@@ -1217,11 +1207,7 @@ fn test_withdraw_and_send_from_segwit() {
     let (_ctx, _coin, priv_key) =
         generate_segwit_qtum_coin_with_random_privkey("QTUM", BigDecimal::try_from(0.7).unwrap(), Some(0));
 
-    let confpath = get_qtum_conf_path();
-    let coins = json! ([
-        {"coin":"QTUM","decimals":8,"pubtype":120,"p2shtype":110,"wiftype":128,"segwit":true,"txfee":0,"txfee_volatility_percent":0.1,
-        "mm2":1,"mature_confirmations":500,"network":"regtest","confpath":confpath,"protocol":{"type":"UTXO"},"bech32_hrp":"qcrt","address_format":{"format":"segwit"}},
-    ]);
+    let coins = json!([segwit_qtum_coin_conf_item()]);
     let mut mm = MarketMakerIt::start(
         json! ({
             "gui": "nogui",
@@ -1265,11 +1251,7 @@ fn test_withdraw_and_send_legacy_to_segwit() {
     let (_ctx, _coin, priv_key) =
         generate_qtum_coin_with_random_privkey("QTUM", BigDecimal::try_from(0.7).unwrap(), Some(0));
 
-    let confpath = get_qtum_conf_path();
-    let coins = json! ([
-        {"coin":"QTUM","decimals":8,"pubtype":120,"p2shtype":110,"wiftype":128,"segwit":true,"txfee":0,"txfee_volatility_percent":0.1,
-        "mm2":1,"mature_confirmations":500,"network":"regtest","confpath":confpath,"protocol":{"type":"UTXO"},"bech32_hrp":"qcrt"},
-    ]);
+    let coins = json!([qtum_coin_conf_item()]);
     let mut mm = MarketMakerIt::start(
         json! ({
             "gui": "nogui",
@@ -1412,10 +1394,8 @@ fn segwit_address_in_the_orderbook() {
     let (_ctx, coin, priv_key) =
         generate_qtum_coin_with_random_privkey("QTUM", BigDecimal::try_from(0.5).unwrap(), Some(0));
 
-    let confpath = get_qtum_conf_path();
     let coins = json! ([
-        {"coin":"QTUM","decimals":8,"pubtype":120,"p2shtype":110,"wiftype":128,"segwit":true,"txfee":0,"txfee_volatility_percent":0.1,
-        "mm2":1,"mature_confirmations":500,"network":"regtest","confpath":confpath,"protocol":{"type":"UTXO"},"bech32_hrp":"qcrt"},
+        qtum_coin_conf_item(),
         {"coin":"MYCOIN","asset":"MYCOIN","txversion":4,"overwintered":1,"txfee":1000,"protocol":{"type":"UTXO"}},
     ]);
     let mut mm = MarketMakerIt::start(
