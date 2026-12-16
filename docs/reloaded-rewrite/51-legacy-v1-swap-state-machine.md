@@ -2657,8 +2657,13 @@ follows. It also adds one member to the answers that the status note of
    once for all its orders, and only after a change: a new block, an own send,
    a change of the reserved places or of the locked amounts, or a change of the
    own orders or their minimum volumes. When the outputs cannot be listed, only
-   the reserved places are counted. A judgement that takes longer than 10
-   seconds is dropped; the last one stays in force until the next pass.
+   the reserved places are counted, so a paused pair can be resumed, with the
+   log line of item 7, before its room is known; the next pass judges it
+   again. A judgement that takes longer than 10 seconds is dropped. An order
+   that was judged before with the same minimum volume then keeps its last
+   judgement until the next pass. An order without one, a new order or one
+   whose minimum volume changed, does not count until it is judged, so a
+   paused pair can be announced until the next pass.
 5. *New orders.* `setprice` judges the new order before it answers. When its
    pair then has no order with room, the order starts paused. When another
    order of the pair has room, the new order is announced, also when it has no
@@ -2676,6 +2681,9 @@ follows. It also adds one member to the answers that the status note of
 7. *Log.* One line when a pair is paused by this check, "<base>/<rel>: no order
    has room (<refusal text>); its orders are paused", and one when it is
    resumed, "<base>/<rel>: an order has room again; its orders are resumed".
+   The warning of the status note of 2026-11-28 for a new order that starts
+   paused now says "not announced until the cause is gone" in place of "not
+   announced until its coins are ready", since either cause can hold it back.
 8. *Known limits.* A check that reserves nothing judges each coin of a swap on
    its own. When both coins use the places of one chain (QTUM and a QRC20
    token, or two QRC20 tokens), it can therefore allow one swap too many

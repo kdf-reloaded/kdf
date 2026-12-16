@@ -152,6 +152,7 @@ fn resumed_line(alb_pair: &str) -> String {
 
 /// Whether the order-book pair `alb_pair` is paused, for either cause: its keep-alive is skipped and its orders are not
 /// announced.
+#[cfg_attr(test, mockable)]
 pub(crate) fn pair_is_paused(ordermatch_ctx: &OrdermatchContext, alb_pair: &str) -> bool {
     let no_evidence = ordermatch_ctx.evidence_pause.lock().is_pair_paused(alb_pair);
     no_evidence || ordermatch_ctx.chain_pause.lock().is_pair_paused(alb_pair)
@@ -176,14 +177,18 @@ pub(crate) fn paused_reason(ordermatch_ctx: &OrdermatchContext, order: &MakerOrd
 /// Adds a new maker order to the own orders together with the judgement made for it (`no_room`), in one step, so that no
 /// pass sees the order without it. Its pair is paused when none of the pair's judged orders has room, this one included,
 /// and leaves the pause when this one has.
+///
+/// `order` is the locked state of `order_arc`: the caller holds that lock until it has announced the order, so that a
+/// cancellation, which takes it too, is announced after it.
 pub(crate) fn add_new_maker_order(
     ordermatch_ctx: &OrdermatchContext,
     order: &MakerOrder,
+    order_arc: Arc<AsyncMutex<MakerOrder>>,
     no_room: Option<ChainRoomRefusal>,
 ) {
     let mut pause = ordermatch_ctx.chain_pause.lock();
     let mut maker_orders = ordermatch_ctx.maker_orders_ctx.lock();
-    maker_orders.add_order(order, Arc::new(AsyncMutex::new(order.clone())));
+    maker_orders.add_order(order, order_arc);
     let alb_pair = order_pair(order);
     pause.orders.insert(order.uuid, JudgedOrder { alb_pair, no_room });
     pause.update_pairs(&maker_orders);

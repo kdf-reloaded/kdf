@@ -9330,7 +9330,7 @@ mod tendermint_saved_orders {
                 assert_eq!(chain_lines(&node), vec![PAUSED_BASE_REL.to_owned()]);
                 let warns = node.octx().evidence_pause.lock().new_order_lines();
                 assert_eq!(warns, vec![format!(
-                    "BASE/REL: new maker order {} is saved but paused, not announced until its coins are ready \
+                    "BASE/REL: new maker order {} is saved but paused, not announced until the cause is gone \
                      ({no_room})",
                     uuid_of(&first)
                 )]);
@@ -9361,6 +9361,74 @@ mod tendermint_saved_orders {
                     vec!["BASE"; 3],
                     "one check per new order"
                 );
+            }
+
+            /// The creations and cancellations of the order among the published messages, in order.
+            fn life_of(published: &[new_protocol::OrdermatchMessage], uuid: &Uuid) -> Vec<&'static str> {
+                published
+                    .iter()
+                    .filter_map(|message| match message {
+                        new_protocol::OrdermatchMessage::MakerOrderCreated(created)
+                            if Uuid::from(created.uuid) == *uuid =>
+                        {
+                            Some("created")
+                        },
+                        new_protocol::OrdermatchMessage::MakerOrderCancelled(cancelled)
+                            if Uuid::from(cancelled.uuid) == *uuid =>
+                        {
+                            Some("cancelled")
+                        },
+                        _ => None,
+                    })
+                    .collect()
+            }
+
+            /// A cancellation on another thread that starts right after `setprice` has added the new order waits for
+            /// the order's announcement: the cancellation is the last message about the order, and the order is left
+            /// neither among the own orders nor in the own order book or trie.
+            #[test]
+            fn a_cancel_during_setprice_is_announced_after_the_order() {
+                // `cancel_all_orders`, and the cancel of a `setprice` that replaces the orders of the pair.
+                for replaces in [false, true] {
+                    mock_wallet();
+                    let mut node = Restart::new(conf_with_a_wallet_only_test_coin());
+                    node.activate(&TEST_COINS);
+                    let _ready = mock_readiness(&[]);
+                    let _chains = mock_chains();
+
+                    // `setprice` asks whether the pair is paused between the insert and the announcement. The cancel
+                    // is given a second there: without the order's lock it completes in that time.
+                    let canceller: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Default::default();
+                    let (started, ctx) = (canceller.clone(), node.ctx.clone());
+                    pair_is_paused.mock_safe(move |octx, alb_pair| {
+                        if started.lock().unwrap().is_none() {
+                            let ctx = ctx.clone();
+                            let (done_tx, done_rx) = std::sync::mpsc::channel();
+                            *started.lock().unwrap() = Some(std::thread::spawn(move || {
+                                if replaces {
+                                    let octx = OrdermatchContext::from_ctx(&ctx).unwrap();
+                                    block_on(cancel_previous_maker_orders(&ctx, &octx, "BASE", "REL"));
+                                } else {
+                                    block_on(cancel_all_orders(ctx, CancelBy::All)).unwrap();
+                                }
+                                done_tx.send(()).ok();
+                            }));
+                            done_rx.recv_timeout(Duration::from_secs(1)).ok();
+                        }
+                        MockResult::Continue((octx, alb_pair))
+                    });
+                    let uuid = uuid_of(&setprice(&node, false, 1));
+                    let canceller = canceller.lock().unwrap().take().expect("the cancel was started");
+                    canceller.join().unwrap();
+
+                    let octx = node.octx();
+                    octx.wait_trie_ops_flushed();
+                    assert_eq!(life_of(&node.published(), &uuid), vec!["created", "cancelled"]);
+                    assert!(node.maker_uuids().is_empty());
+                    assert!(node.stored_maker_uuids().is_empty());
+                    assert!(!octx.orderbook.lock().order_set.contains_key(&uuid));
+                    assert_eq!(trie_value_of(&octx, &pubkey(&node), "BASE:REL", &uuid), None);
+                }
             }
 
             /// The orders a `setprice` replaces do not count as orders with room, in both orders of its steps.
@@ -9460,6 +9528,43 @@ mod tendermint_saved_orders {
                 assert_paused(&shown(&node, &alias.uuid), &both);
                 assert_paused(&shown(&node, &plain.uuid), &text("REL"));
             }
+        }
+    }
+
+    /// The periodic maintenance scans while a new order is among the own orders but not announced yet, its lock held
+    /// as `setprice` holds it: once the order is announced it is not missing any more, so it is neither announced a
+    /// second time nor removed, also when the balance cannot be read.
+    #[test]
+    fn the_maintenance_pass_leaves_an_order_alone_that_is_announced_during_the_pass() {
+        for balance_fails in [false, true] {
+            let _reads = mock_balance("20");
+            if balance_fails {
+                TestCoin::my_balance.mock_safe(|_| {
+                    let error = coins::BalanceError::Transport("down".to_owned());
+                    MockResult::Return(Box::new(futures01::future::result(MmError::err(error))))
+                });
+            }
+            let mut node = Restart::new(conf_with_a_wallet_only_test_coin());
+            node.activate(&TEST_COINS);
+            let order = announceable("BASE", "REL");
+            let octx = node.octx();
+            let ctx = node.ctx.clone();
+            let order_arc = Arc::new(AsyncMutex::new(order.clone()));
+            let locked_order = block_on(order_arc.lock());
+            octx.maker_orders_ctx.lock().add_order(&order, order_arc.clone());
+
+            let mut pass = Box::pin(reconcile_missing_own_maker_orders(&ctx, &octx));
+            assert!(
+                futures::FutureExt::now_or_never(&mut pass).is_none(),
+                "the pass has scanned and waits for the order's lock"
+            );
+            maker_order_created_p2p_notify(ctx.clone(), &locked_order, vec![], vec![]);
+            drop(locked_order);
+            block_on(pass);
+
+            assert_eq!(announced(&node.published()), vec![order.uuid], "{balance_fails}");
+            assert!(node.maker_uuids().contains(&order.uuid), "{balance_fails}");
+            assert!(octx.orderbook.lock().order_set.contains_key(&order.uuid));
         }
     }
 
@@ -13479,10 +13584,10 @@ mod t60_7_maker_balance_watch_tests {
         assert!(warns.iter().all(|line| line.starts_with("BASE/REL: new maker order ")));
         assert!(warns.iter().any(|line| line.contains(&paused_uuid)));
         assert!(warns.iter().all(|line| line.ends_with(&format!(
-            " is saved but paused, not announced until its coins are ready ({})",
+            " is saved but paused, not announced until the cause is gone ({})",
             rel_text
         )) || line.ends_with(&format!(
-            " is saved but paused, not announced until its coins are ready ({})",
+            " is saved but paused, not announced until the cause is gone ({})",
             both
         ))));
         std::fs::remove_dir_all(&dbdir).ok();

@@ -1411,6 +1411,11 @@ pub(crate) async fn reconcile_missing_own_maker_orders(ctx: &MmArc, ordermatch_c
         };
         let (base_ticker, rel_ticker, alb_pair) = {
             let order = order_mutex.lock().await;
+            // `setprice` adds a new order to the own orders before it announces it, and holds its lock until then: the
+            // scan above can fall in between, so whether the order is missing is decided here.
+            if ordermatch_ctx.orderbook.lock().order_set.contains_key(&uuid) {
+                continue;
+            }
             (order.base.clone(), order.rel.clone(), order_pair(&order))
         };
         missing_orders.push((uuid, order_mutex, base_ticker, rel_ticker, alb_pair));
@@ -3463,27 +3468,33 @@ async fn create_maker_order_impl(
         cancel_previous_maker_orders(ctx, &ordermatch_ctx, &req.base, &req.rel).await;
     }
 
+    // The lock of the order is held from before it is among the own orders until it is announced. Every cancellation
+    // takes it, so a cancellation on another thread is announced after the order and not before it. The lock is new,
+    // so taking it does not wait.
+    let order_arc = Arc::new(AsyncMutex::new(new_order.clone()));
+    let locked_order = order_arc.lock().await;
     // From here on nothing waits and nothing fails. The order starts paused when its pair is paused, for either cause.
-    add_new_maker_order(&ordermatch_ctx, &new_order, no_room);
-    let starts_paused = !not_ready.is_empty() || pair_is_paused(&ordermatch_ctx, &order_pair(&new_order));
+    add_new_maker_order(&ordermatch_ctx, &locked_order, order_arc.clone(), no_room);
+    let starts_paused = !not_ready.is_empty() || pair_is_paused(&ordermatch_ctx, &order_pair(&locked_order));
     let paused_reason =
-        paused_reason(&ordermatch_ctx, &new_order).or_else(|| starts_paused.then(|| not_ready.join("; ")));
+        paused_reason(&ordermatch_ctx, &locked_order).or_else(|| starts_paused.then(|| not_ready.join("; ")));
     if !starts_paused {
         maker_order_created_p2p_notify(
             ctx.clone(),
-            &new_order,
+            &locked_order,
             base_coin.coin_protocol_info(),
             rel_coin.coin_protocol_info(),
         );
     } else if let Some(reason) = &paused_reason {
         ordermatch_ctx.evidence_pause.lock().log_new_order_paused(format!(
-            "{}/{}: new maker order {} is saved but paused, not announced until its coins are ready ({})",
-            new_order.base,
-            new_order.rel,
-            id_for_log(&new_order.uuid),
+            "{}/{}: new maker order {} is saved but paused, not announced until the cause is gone ({})",
+            locked_order.base,
+            locked_order.rel,
+            id_for_log(&locked_order.uuid),
             reason
         ));
     }
+    drop(locked_order);
     start_maker_balance_watch(ctx, &ordermatch_ctx, &new_order.base, Some(base_balance_read));
     Ok((new_order, paused_reason))
 }
