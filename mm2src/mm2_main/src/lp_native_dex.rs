@@ -326,6 +326,17 @@ fn validate_wc_session_persistence(conf: &json::Value) -> MmInitResult<()> {
     })
 }
 
+/// Refuses the launch when `node_hold_start_s` or `node_hold_cap_s` holds a value the hold of a coin's node cannot use
+/// (CRD ch.64 R64.5, ch.45 R45.7.1).
+fn validate_node_hold_settings(conf: &json::Value) -> MmInitResult<()> {
+    coins::node_health::NodeHoldSettings::from_conf(conf)
+        .map(|_| ())
+        .map_to_mm(|e| MmInitError::ErrorDeserializingConfig {
+            field: e.key.to_owned(),
+            error: e.to_string(),
+        })
+}
+
 fn startup_net_config(netid: u16) -> MmInitResult<&'static dyn NetConfig> {
     match net_config_for(netid) {
         Some(cfg) => Ok(cfg),
@@ -580,6 +591,7 @@ pub async fn lp_init(ctx: MmArc) -> MmInitResult<()> {
 
     validate_netid_range(&ctx.conf)?;
     validate_wc_session_persistence(&ctx.conf)?;
+    validate_node_hold_settings(&ctx.conf)?;
     // The opt-in full key export is a deliberate security trade-off: say so in the log when it is on (CRD ch.07 R-K1).
     coins::rpc_command::get_private_keys::warn_if_insecure_key_export(&ctx);
     coins::utxo::utxo_builder::header_layout_fallback_families(&ctx).mm_err(|e| {
@@ -1099,8 +1111,8 @@ fn wss_certs(ctx: &MmArc) -> P2PResult<Option<WssCerts>> {
 #[cfg(test)]
 mod tests {
     use super::{default_seednodes, default_seednodes_from_strings, parse_passphrase_form, resolve_bootstrap_relays,
-                startup_net_config, validate_netid_range, validate_wc_session_persistence, MmInitError, P2PInitError,
-                PassphraseForm};
+                startup_net_config, validate_netid_range, validate_node_hold_settings,
+                validate_wc_session_persistence, MmInitError, P2PInitError, PassphraseForm};
     #[cfg(not(target_arch = "wasm32"))]
     use crate::mm2::lp_network::lp_network_ports;
     #[cfg(not(target_arch = "wasm32"))] use mm2_p2p::NetworkInfo;
@@ -1413,6 +1425,38 @@ mod tests {
             json!({ "wc_session_persistence": "none" }),
         ] {
             assert!(validate_wc_session_persistence(&conf).is_ok(), "{conf}");
+        }
+    }
+
+    /// CRD ch.64 T64.7 at the node's start-up: an invalid `node_hold_start_s` or `node_hold_cap_s` refuses the launch
+    /// with a configuration error that names the key; absent, `null` and valid values pass.
+    #[test]
+    fn t64_7_invalid_node_hold_settings_refuse_the_launch() {
+        for (conf, key) in [
+            (json!({ "node_hold_start_s": 0 }), "node_hold_start_s"),
+            (json!({ "node_hold_cap_s": -1 }), "node_hold_cap_s"),
+            (json!({ "node_hold_start_s": 1.5 }), "node_hold_start_s"),
+            (json!({ "node_hold_cap_s": "60" }), "node_hold_cap_s"),
+            (
+                json!({ "node_hold_start_s": 61, "node_hold_cap_s": 60 }),
+                "node_hold_start_s",
+            ),
+        ] {
+            let err = validate_node_hold_settings(&conf).unwrap_err();
+            assert!(
+                matches!(
+                    err.get_inner(),
+                    MmInitError::ErrorDeserializingConfig { field, error } if field == key && error.contains(key)
+                ),
+                "{conf}: {err:?}"
+            );
+        }
+        for conf in [
+            json!({}),
+            json!({ "node_hold_start_s": null, "node_hold_cap_s": null }),
+            json!({ "node_hold_start_s": 5, "node_hold_cap_s": 60 }),
+        ] {
+            assert!(validate_node_hold_settings(&conf).is_ok(), "{conf}");
         }
     }
 

@@ -8672,6 +8672,48 @@ less and less often, and a server that answers is back at once.
 > is offered. They are recorded in `docs/GLEEC_COMPATIBILITY.md` with "none --
 > no switch exists".
 
+> **Status note (2026-12-15, Reloaded-original; maintainer decisions of
+> 2026-12-15; no switch).** The endpoints follow
+> [chapter 64](64-node-health.md). The note amends R39.11.31 (a), (b), (e) and
+> (h) and the activation of §39.11.6 as follows; what it does not name stands.
+>
+> (a) *Lengths.* A suspension lasts as R64.4 binds: 20 s, doubling up to one
+> hour, where it went up to 12 hours, and it doubles only while at least three
+> endpoints are free (R64.4 item 3). With one or two endpoints it is always
+> 20 s. The two settings of R64.5 apply. Failures of calls that ran at the same
+> time are one failure (R64.4 item 2).
+>
+> (b) *Reasons.* Of the failures of R39.11.31(a), a connection that cannot be
+> made or breaks and `UNAVAILABLE` are `unreachable`; a time bound that passed
+> and `DEADLINE_EXCEEDED` are `timeout`; `CANCELLED` and `ABORTED` are
+> `server_error`; `RESOURCE_EXHAUSTED` is `slow_down`, so with the default
+> settings it gives at least 300 s. A suspended endpoint of any reason is still
+> asked when no other endpoint has answered (R39.11.31(d)).
+>
+> (c) *What ends a suspension.* R64.6 item 1: any answer, so a service-level
+> answer (R39.11.31(h)) now ends a suspension that is not `slow_down`. It still
+> never starts one. For the readiness check only a successful answer counts as
+> heard from, as before. A probe of the readiness check that fails suspends the
+> endpoint like any other attempt, and one that is answered ends its suspension.
+>
+> (d) *Admission is this family's check.* An endpoint that is not admitted is
+> left out (R64.2): no operation asks it. The cause of the mark is "not checked
+> yet", whatever the verdict was. Admission keeps its own verdict, its
+> texts and its rhythm of 300 s, and an excluded endpoint is not on hold for
+> being excluded. It asks every configured endpoint, also one on a `slow_down`
+> hold, for the reason D39.11.k gives.
+>
+> (e) *Activation.* When no endpoint answered the admission at activation at
+> all, every failure being a transport-level one, the admission is evaluated
+> again 2 s after it ended: at most three evaluations, and none that would
+> begin later than 14 s after the first one began. Each keeps its own bounds,
+> so a slow endpoint has the time it had before; here this section departs from
+> the 5 s of R64.8 item 2. The failures of one endpoint in the whole wait are
+> one failure of its row. After the last one the activation fails with
+> `LightwalletdUnreachable` as before. An admission in which an endpoint
+> answered is not repeated, whatever its verdict. An operation after the
+> activation does not wait in this way.
+
 > **Status (2026-10-28).** Implemented. The lightwalletd backend names every
 > endpoint host-only; `BroadcastRejected` carries the endpoint and is logged
 > once at warn level; and an endpoint that fails at transport level is
@@ -8933,6 +8975,24 @@ against scripted endpoints A, B and C in that order:
 - the reported height stays monotonic and the fresh tip of R39.11.10a comes
   from the endpoint that answered;
 - a new backend starts with no endpoint suspended.
+
+T39.11.w An endpoint test shall prove the status note of 2026-12-15 after
+R39.11.31, with an injected clock:
+
+- with three endpoints free the suspensions of one double up to one hour; with
+  two endpoints each lasts 20 s;
+- `RESOURCE_EXHAUSTED` suspends for 300 s, and an answer during that time does
+  not end it; with every endpoint suspended the operation still asks it;
+- a service-level answer ends a suspension after a timeout and starts none;
+- two calls that run at the same time and both fail give one suspension of
+  20 s;
+- an activation whose only endpoint fails twice at transport level and then
+  answers succeeds with three evaluations; with an endpoint that always fails
+  it ends with `LightwalletdUnreachable` after three; with an endpoint that
+  answers and is excluded it ends after one.
+
+The first clause of T39.11.v (the cap) and T39.11.v's clause on service-level
+answers assert the amended rule from 2026-12-15 on.
 
 #### Deferred Work
 
@@ -10002,3 +10062,8 @@ entries in its list cannot be told apart. Passing the position to the fallback c
   the spend search of an EVM coin. It rests on this repository's code; no
   forbidden-class input, so it needs no Dirty Gate pass. No cleared sentence
   is edited.
+- *Reloaded-original addition (2026-12-15) -- the status note of that date
+  after R39.11.31, with T39.11.w.* The endpoints follow chapter 64. It records
+  the maintainer's decisions of 2026-12-15 and this repository's code; no
+  forbidden-class input, so it needs no Dirty Gate pass. No cleared sentence is
+  edited.
