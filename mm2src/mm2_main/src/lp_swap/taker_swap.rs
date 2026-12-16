@@ -447,6 +447,16 @@ impl RunTakerSwapInput {
             RunTakerSwapInput::KickStart { swap_uuid, .. } => swap_uuid,
         }
     }
+
+    /// The maker and the taker coin of a swap resumed from its record, `None` for a new swap.
+    fn resumed_coins(&self) -> Option<(MmCoinEnum, MmCoinEnum)> {
+        match self {
+            RunTakerSwapInput::StartNew(_) => None,
+            RunTakerSwapInput::KickStart {
+                maker_coin, taker_coin, ..
+            } => Some((maker_coin.clone(), taker_coin.clone())),
+        }
+    }
 }
 
 /// Penalises `maker` when `event` is one of the outcomes of CRD ch.59 R59.5.2, naming the swap and the
@@ -463,7 +473,7 @@ pub(crate) fn penalise_maker_if_due(ctx: &MmArc, maker: chain::hash::H256, uuid:
 /// Every produced event is saved to local DB. Swap status is broadcast to P2P network after completion.
 pub async fn run_taker_swap(swap: RunTakerSwapInput, ctx: MmArc) {
     let uuid = swap.uuid().to_owned();
-    let is_new = matches!(swap, RunTakerSwapInput::StartNew(_));
+    let resumed_coins = swap.resumed_coins();
     let mut attempts = 0;
     let swap_lock = loop {
         match SwapLock::lock(&ctx, uuid, 40.).await {
@@ -474,7 +484,7 @@ pub async fn run_taker_swap(swap: RunTakerSwapInput, ctx: MmArc) {
                         "Swap {} file lock is acquired by another process/thread, aborting",
                         uuid
                     );
-                    super::chain_places::drop_places_of_unrun_swap(&ctx, &uuid, is_new);
+                    super::chain_places::drop_places_of_unrun_swap(&ctx, &uuid, resumed_coins.as_ref());
                     return;
                 } else {
                     attempts += 1;
@@ -483,13 +493,17 @@ pub async fn run_taker_swap(swap: RunTakerSwapInput, ctx: MmArc) {
             },
             Err(e) => {
                 error!("Swap {} file lock error: {}", uuid, e);
-                super::chain_places::drop_places_of_unrun_swap(&ctx, &uuid, is_new);
+                super::chain_places::drop_places_of_unrun_swap(&ctx, &uuid, resumed_coins.as_ref());
                 return;
             },
         }
     };
-    // Every place the swap holds in the chains of unconfirmed transactions is released when this run ends.
+    // Every place the swap holds in the chains of unconfirmed transactions is released when this run ends, those that
+    // a coin's check entered for a resumed swap included.
     let places_guard = super::chain_places::SwapPlacesGuard::new(&ctx, uuid);
+    if let Some((maker_coin, taker_coin)) = &resumed_coins {
+        super::chain_places::hold_places_of_resumed_swap(&ctx, uuid, maker_coin, taker_coin);
+    }
 
     let (swap, mut command) = match swap {
         RunTakerSwapInput::StartNew(swap) => {

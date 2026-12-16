@@ -1,5 +1,6 @@
 //! Tests of the places swaps take in the wallet's chains of unconfirmed transactions: the places by role, the check
-//! and its reservation, the release, and the places of the swaps found unfinished at start-up.
+//! and its reservation, the release, and the places of the swaps found unfinished at start-up. The helpers for the
+//! places a check entered before a swap resumed ([`coins_with_entered_places`]) also serve the tests of the swap runs.
 
 use super::*;
 use coins::{MmCoin, TestCoin};
@@ -218,13 +219,13 @@ fn a_swap_whose_run_never_took_the_lock_drops_its_places() {
     // A new maker swap reserved at its answer: released.
     let new = Uuid::new_v4();
     block_on(check_swap_room(&ctx, Some(new), &[leg(&taker, 1)])).unwrap();
-    drop_places_of_unrun_swap(&ctx, &new, true);
+    drop_places_of_unrun_swap(&ctx, &new, None);
     assert_eq!(places_of(&ledger, "T", &new), None);
 
     // A swap resumed from its record: its start-up entries are dropped.
     let resumed = Uuid::new_v4();
     note_unfinished_swap(&ctx, resumed, "M", "T", false);
-    drop_places_of_unrun_swap(&ctx, &resumed, false);
+    drop_places_of_unrun_swap(&ctx, &resumed, Some(&(coin("M"), taker.clone())));
     assert!(pending(&ctx, "T").is_empty());
 
     // A version-two swap whose state machine started takes its places itself.
@@ -232,4 +233,114 @@ fn a_swap_whose_run_never_took_the_lock_drops_its_places() {
     note_unfinished_swap(&ctx, v2, "M", "T", true);
     forget_unfinished_swap(&ctx, &v2);
     assert!(pending(&ctx, "M").is_empty());
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The places a coin's check entered into its ledger before the swap resumed. The coins are UTXO coins with their own
+// ledgers, over a native daemon that does not answer.
+
+/// A node whose directory of saved swaps exists, so that a swap's lock can be taken.
+pub(crate) fn node_with_swaps_dir() -> MmArc {
+    let ctx = node_without_swaps_dir();
+    std::fs::create_dir_all(crate::mm2::lp_swap::my_swaps_dir(&ctx)).unwrap();
+    ctx
+}
+
+/// A node whose directory of saved swaps does not exist: taking a swap's lock is an error.
+pub(crate) fn node_without_swaps_dir() -> MmArc {
+    let dbdir = std::env::temp_dir().join(format!("kdf-chain-places-{}", Uuid::new_v4()));
+    MmCtxBuilder::default()
+        .with_conf(json!({ "netid": 8762, "dbdir": dbdir.to_str().unwrap() }))
+        .with_secp256k1_key_pair(keys::KeyPair::random_compressed())
+        .into_mm_arc()
+}
+
+/// The UTXO coin `ticker` of the node `ctx`.
+fn utxo_coin(ctx: &MmArc, ticker: &str) -> MmCoinEnum {
+    let confpath = std::env::temp_dir().join(format!("kdf-chain-places-{}.conf", Uuid::new_v4()));
+    // No daemon listens on port 1.
+    std::fs::write(&confpath, "rpcuser=user\nrpcpassword=password\nrpcport=1\n").unwrap();
+    let conf = json!({
+        "coin": ticker, "asset": ticker, "txfee": 1000, "decimals": 8, "confpath": confpath.to_str().unwrap(),
+    });
+    let params = coins::utxo::UtxoActivationParams::from_legacy_req(&json!({ "method": "enable" })).unwrap();
+    let coin = block_on(coins::utxo::utxo_standard::utxo_standard_coin_with_priv_key(
+        ctx, ticker, &conf, &params, &[1; 32],
+    ))
+    .unwrap();
+    std::fs::remove_file(confpath).unwrap();
+    MmCoinEnum::UtxoCoin(coin)
+}
+
+/// The places reserved in the ledger of a coin of [`coins_with_entered_places`].
+pub(crate) fn reserved(coin: &MmCoinEnum) -> u64 {
+    match coin {
+        MmCoinEnum::UtxoCoin(coin) => coin.as_ref().chain_places.reserved(),
+        other => panic!("not a UTXO coin: {}", other.ticker()),
+    }
+}
+
+/// The maker coin `M` and the taker coin `T` after the swap `uuid` was noted at start-up and another swap's check of
+/// each coin entered its places into the coin's ledger.
+pub(crate) fn coins_with_entered_places(ctx: &MmArc, uuid: Uuid, is_maker: bool) -> (MmCoinEnum, MmCoinEnum) {
+    let coins = (utxo_coin(ctx, "M"), utxo_coin(ctx, "T"));
+    note_unfinished_swap(ctx, uuid, "M", "T", is_maker);
+    // The side the role sends nothing from has a place too, as a coin of a QRC20 token's side has.
+    let other_side = if is_maker { "T" } else { "M" };
+    note_unfinished_swap_places(ctx, *uuid.as_bytes(), other_side, 1);
+    block_on(check_swap_room(ctx, None, &[leg(&coins.0, 1), leg(&coins.1, 1)])).unwrap();
+    assert!(pending(ctx, "M").is_empty() && pending(ctx, "T").is_empty());
+    assert_eq!(
+        (reserved(&coins.0), reserved(&coins.1)),
+        if is_maker { (1, 1) } else { (1, 2) },
+        "the checks entered the places into the ledgers"
+    );
+    coins
+}
+
+/// A resumed swap whose lock was not obtained: places that nothing in this process holds are released from the
+/// ledgers of both coins.
+#[test]
+fn an_unobtained_lock_releases_the_places_a_check_entered_when_no_run_holds_them() {
+    for is_maker in [true, false] {
+        let ctx = node_with_swaps_dir();
+        let uuid = Uuid::new_v4();
+        let coins = coins_with_entered_places(&ctx, uuid, is_maker);
+        // An entry that no check has entered goes too.
+        note_unfinished_swap_places(&ctx, *uuid.as_bytes(), "OTHER", 1);
+        // Another swap's places stay.
+        coins.1.reserve_chain_places([7; 16], 4);
+        drop_places_of_unrun_swap(&ctx, &uuid, Some(&coins));
+        assert_eq!((reserved(&coins.0), reserved(&coins.1)), (0, 4), "is_maker: {is_maker}");
+        assert!(pending(&ctx, "OTHER").is_empty());
+    }
+}
+
+/// A resumed swap whose lock was not obtained because another run in this process has it: that run keeps the places,
+/// from its start until it ends.
+#[test]
+fn an_unobtained_lock_releases_nothing_that_another_run_holds() {
+    for is_maker in [true, false] {
+        let ctx = node_with_swaps_dir();
+        let uuid = Uuid::new_v4();
+        let coins = coins_with_entered_places(&ctx, uuid, is_maker);
+        let both = || (reserved(&coins.0), reserved(&coins.1));
+        let entered = both();
+
+        let running = SwapPlacesGuard::new(&ctx, uuid);
+        assert!(hold_places_of_resumed_swap(&ctx, uuid, &coins.0, &coins.1));
+        drop_places_of_unrun_swap(&ctx, &uuid, Some(&coins));
+        assert_eq!(both(), entered, "the run has not taken its places back yet");
+        assert!(!hold_places_of_resumed_swap(&ctx, uuid, &coins.0, &coins.1));
+
+        retake_swap_places(&ctx, uuid, &coins.0, &coins.1, SwapPlaces {
+            maker_coin: 1,
+            taker_coin: 1,
+        });
+        drop_places_of_unrun_swap(&ctx, &uuid, Some(&coins));
+        assert_eq!(both(), (1, 1), "the run took the places it still needs");
+
+        drop(running);
+        assert_eq!(both(), (0, 0));
+    }
 }

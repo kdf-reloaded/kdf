@@ -896,13 +896,30 @@ fn a_ledger_takes_the_start_up_entries_of_the_coins_that_use_it() {
     }
 
     // QTUM on the tokens' address takes their entries; QTUM on an HD address does not; a token takes the entries
-    // of every token of its platform but not QTUM's own.
+    // of every token of its platform, and only counts QTUM's own.
     assert!(LedgerScope::platform("QTUM", true).takes(&pending_entry(SWAP_A, "QRC", "QTUM")));
     assert!(!LedgerScope::platform("QTUM", false).takes(&pending_entry(SWAP_A, "QRC", "QTUM")));
     let qrc = LedgerScope::token("QRC", "QTUM", false);
     assert!(qrc.takes(&pending_entry(SWAP_A, "QRC", "QTUM")));
     assert!(qrc.takes(&pending_entry(SWAP_A, "QC", "QTUM")));
     assert!(!qrc.takes(&pending_entry(SWAP_A, "QTUM", "QTUM")));
+    assert!(qrc.only_counts(&pending_entry(SWAP_A, "QTUM", "QTUM")));
+    assert!(!qrc.only_counts(&pending_entry(SWAP_A, "QC", "QTUM")));
+    assert!(!qrc.only_counts(&pending_entry(SWAP_A, "tQTUM", "tQTUM")));
+    for scope in [rin, bch, usdf, LedgerScope::platform("QTUM", false)] {
+        for entry in [
+            ("QTUM", "QTUM"),
+            ("QRC", "QTUM"),
+            ("BCH", "BCH"),
+            ("USDF", "BCH"),
+            ("RIN", "RIN"),
+        ] {
+            assert!(
+                !scope.only_counts(&pending_entry(SWAP_A, entry.0, entry.1)),
+                "{scope:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -997,4 +1014,99 @@ fn a_swap_check_counts_the_places_of_unfinished_swaps() {
     assert_eq!(coin.as_ref().chain_places.reserved(), 22);
     futures::executor::block_on(swap_chain_room(&coin, &scope, &request(1, "0.5", Some(SWAP_B)))).unwrap();
     assert_eq!(coin.as_ref().chain_places.reserved(), 23);
+}
+
+/// A QRC20 token cannot tell whether QTUM uses its address. Its checks count QTUM's own start-up entries, so that
+/// they are refused when those fill the chain, and leave them pending for QTUM's check, which takes them.
+#[test]
+fn a_token_check_counts_the_start_up_entries_of_its_platform_and_leaves_them() {
+    let pending = Arc::new(PendingChainPlaces::default());
+    let coin = coin_with_pending(&pending, vec![unspent(
+        1,
+        0,
+        100_000_000,
+        UnspentConfirmation::Confirmed,
+    )]);
+    mock_native_entries(|_| panic!("nothing is asked"));
+    let ledger = &coin.as_ref().chain_places;
+    let token = LedgerScope::token("QRC", "QTUM", false);
+    pending.note(SWAP_A, "QTUM", "QTUM", 20);
+    pending.note([3; 16], "QTUM", "QTUM", 1);
+    pending.note([3; 16], "QC", "QTUM", 1);
+    // The entries of another platform are none of the token's.
+    pending.note([4; 16], "tQTUM", "tQTUM", 9);
+
+    let check =
+        |places| futures::executor::block_on(swap_chain_room(&coin, &token, &request(places, "0.5", Some(SWAP_B))));
+    let refusal = check(2).unwrap_err();
+    assert_eq!((refusal.ticker.as_str(), refusal.count, refusal.limit), ("QRC", 24, 23));
+    assert_eq!(
+        pending.of("QTUM"),
+        vec![(SWAP_A, 20), ([3; 16], 1)],
+        "QTUM's entries stay pending"
+    );
+    assert!(!ledger.holds(&SWAP_A, "QTUM") && !ledger.holds(&[3; 16], "QTUM"));
+    assert!(ledger.holds(&[3; 16], "QC"), "a token's entry is taken as before");
+    assert_eq!(ledger.reserved(), 1);
+    check(1).unwrap();
+    assert_eq!(ledger.reserved(), 2);
+
+    // QTUM shares the ledger and checks: it takes its entries, and the token counts them once.
+    assert_eq!(ledger.reserved_with_pending(&LedgerScope::platform("QTUM", true)), 23);
+    assert!(pending.of("QTUM").is_empty());
+    assert!(ledger.holds(&SWAP_A, "QTUM"));
+    assert_eq!(ledger.reserved_with_pending(&token), 23);
+    pending.note(SWAP_A, "QTUM", "QTUM", 20);
+    assert_eq!(
+        ledger.reserved_with_pending(&token),
+        23,
+        "an entry the ledger holds already is not counted again"
+    );
+}
+
+/// The entries a token only counts stop counting when the swap resumes, and when a QTUM on another address takes them
+/// into its own ledger, which in turn does not count the tokens' entries.
+#[test]
+fn a_token_stops_counting_the_platforms_entries_once_they_are_gone() {
+    let pending = Arc::new(PendingChainPlaces::default());
+    let tokens = ChainPlaces::with_pending(pending.clone());
+    let token = LedgerScope::token("QRC", "QTUM", false);
+    pending.note(SWAP_A, "QTUM", "QTUM", 2);
+    pending.note(SWAP_B, "QTUM", "QTUM", 3);
+    assert_eq!(tokens.reserved_with_pending(&token), 5);
+    pending.forget(&SWAP_A);
+    assert_eq!(tokens.reserved_with_pending(&token), 3, "the swap resumed");
+
+    pending.note(SWAP_A, "QRC", "QTUM", 1);
+    let qtum = ChainPlaces::with_pending(pending.clone());
+    assert_eq!(qtum.reserved_with_pending(&LedgerScope::platform("QTUM", false)), 3);
+    assert_eq!(pending.of("QRC"), vec![(SWAP_A, 1)]);
+    assert_eq!(
+        tokens.reserved_with_pending(&token),
+        1,
+        "only the token's own entry is left"
+    );
+}
+
+/// The withdraw check of a token counts QTUM's own start-up entries the same way.
+#[test]
+fn a_token_withdraw_counts_the_start_up_entries_of_its_platform() {
+    let pending = Arc::new(PendingChainPlaces::default());
+    let coin = coin_with_pending(&pending, Vec::new());
+    let token = LedgerScope::token("QRC", "QTUM", false);
+    let fields = coin.as_ref();
+    let withdraw = || {
+        block_on(async {
+            let sender = active_utxo_sender_address(fields, "test").await.unwrap();
+            let mut record = fields.recently_spent_outpoints.lock().await;
+            withdraw_chain_room(fields, &token, &mut record, &sender.address, &[]).await
+        })
+    };
+    pending.note(SWAP_A, "QTUM", "QTUM", 23);
+    let refusal = withdraw().unwrap_err();
+    assert_eq!((refusal.ticker.as_str(), refusal.count, refusal.limit), ("QRC", 24, 23));
+    assert_eq!(pending.of("QTUM"), vec![(SWAP_A, 23)]);
+    assert_eq!(fields.chain_places.reserved(), 0);
+    pending.forget(&SWAP_A);
+    withdraw().unwrap();
 }

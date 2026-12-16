@@ -412,7 +412,8 @@ impl UtxoCommonOps for Qrc20Coin {
     }
 
     /// The tokens of one platform share one ledger. Whether QTUM shares it too depends on the address QTUM is
-    /// activated on, which the token does not know: QTUM's own start-up entries are entered by QTUM's checks.
+    /// activated on, which the token does not know: a token's check counts QTUM's own start-up entries and leaves them
+    /// for QTUM's check to take.
     fn chain_ledger_scope(&self) -> crate::utxo::chain_room::LedgerScope {
         crate::utxo::chain_room::LedgerScope::token(&self.utxo.conf.ticker, &self.platform, false)
     }
