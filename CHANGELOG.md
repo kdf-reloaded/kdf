@@ -310,6 +310,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   When other servers were tried and none could be connected, the failure lists the refused ones as well, after
   `not used`. Which servers are refused is unchanged: an `SSL` server still needs a host name. A script that
   matches the old text needs the new one. Detail: PR #599; CRD ch.38 R38.6.4k-R (status note of 2026-12-12).
+- **A transaction refused with "insufficient fee" is sent again with a higher fee.** Verus, Zcash and older
+  Bitcoin-based nodes refuse a fee below their minimum with this text and do not say how much they want. The node
+  did not recognize it, so every new attempt used the same fee, and a swap claim could fail because of it. The node
+  now sends such a transaction again at up to two higher rates. The first pays the normal fee for every started
+  kilobyte, or the server's estimate if that is higher. The second is ten times the normal rate, which stays the
+  upper limit. The two steps also apply to "min fee not met" texts that name no amount; a refusal that names one is
+  answered as before. "Insufficient fee" can also mean a conflict with another transaction. A taker fee, a swap
+  payment or a refund refused with that text alone is therefore sent again only while its inputs are still unspent.
+  The covered sends and the switch `min_fee_retry` are unchanged. Detail: PR #638; CRD ch.38 R38.6.6o (status note
+  of 2026-12-16).
 - **A failing Electrum server is no longer connected once per second.** While none of a coin's Electrum servers
   was connected, the node tried every server of the coin again each second, without end. A server that accepts
   a connection and drops it at once was connected 86,400 times a day, and each attempt wrote three lines to the

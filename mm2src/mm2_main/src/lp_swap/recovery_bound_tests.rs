@@ -3,7 +3,8 @@
 //! short and the work never ends, so the bound is always what ends the call.
 
 use super::{recover_within, HtlcDetectionParams, RecoveredSwap, RecoveryStage, RecoveryStages};
-use coins::{MmCoinEnum, SwapOps, TestCoin};
+use coins::broadcast_watch::BroadcastOutcome;
+use coins::{MmCoinEnum, SwapOps, TestCoin, TransactionEnum};
 use common::block_on;
 use mocktopus::mocking::{MockResult, Mockable};
 use std::sync::Arc;
@@ -42,6 +43,35 @@ fn error_at_the_bound(stage: RecoveryStage) -> String {
         futures::future::pending::<Result<RecoveredSwap, String>>().await
     };
     block_on(recover_within(Duration::from_millis(20), stages, work)).unwrap_err()
+}
+
+/// CRD ch.51 R115 item 4: a spend that is sent at two raised fees after its first version hands over three
+/// transactions, and the last one answers the two it replaced.
+#[test]
+fn the_third_version_of_a_spend_answers_the_two_it_replaced() {
+    let stages = RecoveryStages::for_legacy(Vec::new());
+    let version = |lock_time: u32| {
+        TransactionEnum::from(coins::utxo::UtxoTx {
+            lock_time,
+            ..Default::default()
+        })
+    };
+    let refusal = |step: u32| BroadcastOutcome::Refused(format!("66: insufficient fee, version {step}"));
+
+    assert!(stages.hand_over_built(version(1)).is_empty());
+    stages.hand_over_outcome(refusal(1));
+    assert_eq!(stages.hand_over_built(version(2)).len(), 1);
+    stages.hand_over_outcome(refusal(2));
+    let refused_before = stages.hand_over_built(version(3));
+
+    let listed: Vec<_> = refused_before
+        .iter()
+        .map(|refused| (refused.tx_hex.0.clone(), refused.error.clone()))
+        .collect();
+    let expected: Vec<_> = [1, 2]
+        .map(|step| (version(step).tx_hex(), format!("66: insufficient fee, version {step}")))
+        .into();
+    assert_eq!(listed, expected);
 }
 
 /// The stub coin reports [`SEARCH`] for the payment the stage tracker holds, and nothing for any other.

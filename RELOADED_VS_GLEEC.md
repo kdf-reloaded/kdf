@@ -1541,7 +1541,7 @@ coin servers and `"google"` matches it for seeds; see its row in
 addition; see its row in [`docs/GLEEC_COMPATIBILITY.md`](docs/GLEEC_COMPATIBILITY.md).
 
 `min_fee_retry` set to `false`, in a coin's entry or at the top level of `MM2.json`, turns off the
-second attempt at a raised fee after a chain node refused a transaction for a fee below its minimum,
+new attempts at a raised fee after a chain node refused a transaction for a fee below its minimum,
 a KDF Reloaded addition; see its row in [`docs/GLEEC_COMPATIBILITY.md`](docs/GLEEC_COMPATIBILITY.md).
 
 ## Detail sections

@@ -4,7 +4,8 @@ use super::*;
 use crate::broadcast_watch::{hand_over_built, hand_over_outcome, is_electrum_refusal, outcome_of};
 use crate::saved_fee::SaveSignedFee;
 use crate::swap_evidence::SwapEvidencePolicy;
-use crate::utxo::min_fee_retry::{raise_to_kept_rate, send_with_min_fee_retry, BuildFailure, BuiltSend, SendRate};
+use crate::utxo::min_fee_retry::{raise_to_kept_rate, send_with_min_fee_retry, BuildFailure, BuiltSend, InputCheck,
+                                 SendRate};
 use crate::utxo::rpc_clients::SpentOutputInfo;
 use crate::utxo::zip317::{self, Zip317Bytes};
 use crate::{SpendSafeAmountError, SwapKeyDisagreement};
@@ -382,9 +383,10 @@ macro_rules! try_build {
 }
 
 /// The legacy HTLC spend shared by the four sends below: the output pays the HTLC value minus the R38.6.6c fee to
-/// `my_address`, and a broadcast the backend refuses for a fee below the node's minimum is repeated once at a raised
+/// `my_address`, and a broadcast the backend refuses for a fee below the node's minimum is repeated at a raised
 /// rate (CRD ch.38 R38.6.6o). The kept rate and the retry rate replace the coin's rate in the R38.6.6c arithmetic of
-/// this send only; the retry also needs an output that stays at or above the coin's dust amount.
+/// this send only; the retry also needs an output that stays at or above the coin's dust amount. `check` is that of
+/// the payment for the two refunds and none for the two claims.
 #[allow(clippy::too_many_arguments)]
 async fn send_legacy_htlc_spend<T: UtxoCommonOps>(
     coin: &T,
@@ -395,11 +397,13 @@ async fn send_legacy_htlc_spend<T: UtxoCommonOps>(
     time_lock: u32,
     key_pair: &KeyPair,
     my_address: &Address,
+    check: InputCheck<'_>,
 ) -> Result<UtxoTx, TransactionErr> {
     let spend_bytes = p2sh_spend_to_p2pkh_bytes(script_data.len(), &redeem_script);
     let (transaction, _) = send_with_min_fee_retry(
         coin.as_ref(),
         true,
+        check,
         |rate| {
             let (prev_tx, redeem_script, script_data) = (prev_tx.clone(), redeem_script.clone(), script_data.clone());
             async move {
@@ -512,6 +516,7 @@ pub fn send_maker_spends_taker_payment<T: UtxoCommonOps>(
             time_lock,
             &key_pair,
             &my_address,
+            InputCheck::NotNeeded,
         )
         .await?;
         Ok(transaction.into())
@@ -572,6 +577,7 @@ pub fn send_taker_spends_maker_payment<T: UtxoCommonOps>(
             time_lock,
             &key_pair,
             &my_address,
+            InputCheck::NotNeeded,
         )
         .await?;
         Ok(transaction.into())
@@ -621,6 +627,7 @@ pub fn send_taker_refunds_payment<T: UtxoCommonOps>(
         &try_tx_fus!(Public::from_slice(maker_pub)),
     );
     let fut = async move {
+        let check = InputCheck::htlc_payment(coin.as_ref(), &redeem_script);
         let transaction = send_legacy_htlc_spend(
             &coin,
             prev_tx,
@@ -630,6 +637,7 @@ pub fn send_taker_refunds_payment<T: UtxoCommonOps>(
             time_lock,
             &key_pair,
             &my_address,
+            check,
         )
         .await?;
         Ok(transaction.into())
@@ -678,6 +686,7 @@ pub fn send_maker_refunds_payment<T: UtxoCommonOps>(
         &try_tx_fus!(Public::from_slice(taker_pub)),
     );
     let fut = async move {
+        let check = InputCheck::htlc_payment(coin.as_ref(), &redeem_script);
         let transaction = send_legacy_htlc_spend(
             &coin,
             prev_tx,
@@ -687,6 +696,7 @@ pub fn send_maker_refunds_payment<T: UtxoCommonOps>(
             time_lock,
             &key_pair,
             &my_address,
+            check,
         )
         .await?;
         Ok(transaction.into())

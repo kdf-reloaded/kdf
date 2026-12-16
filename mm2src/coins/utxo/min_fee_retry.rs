@@ -1,18 +1,28 @@
-//! A send refused for a fee below the node's minimum is sent once more at a raised rate (CRD ch.38 R38.6.6o).
+//! A send refused for a fee below the node's minimum is sent again at a raised rate (CRD ch.38 R38.6.6o): once when
+//! the refusal names the minimum, in up to two steps when it names none.
 //!
 //! The pure part of the rule lives here: recognizing the refusal and the minimum it names (items 1 and 2), the
-//! retry rate (items 4 and 5), the kept rate (item 8), the switch (item 9) and the texts (item 10). The callers
+//! retry rates (items 4 and 5), the kept rate (item 8), the switch (item 9) and the texts (item 10). The callers
 //! (the wallet sends of `utxo.rs`, the QRC20 contract-call send and the four legacy HTLC spends) build, sign and
 //! broadcast; they ask a [`MinFeePlan`] what to do after a refusal.
+//!
+//! The text `insufficient fee` alone can also mean that a conflicting transaction waits in the node's mempool. A send
+//! for which that matters gives an [`InputCheck`], and is sent again only while its inputs are unspent.
 
-use super::{ActualTxFee, TxFee, UtxoCoinFields, UtxoTx, UtxoTxGenerationOps};
-use crate::utxo::rpc_clients::{EstimateFeeMethod, UnspentInfo, UtxoRpcClientEnum};
+use super::{electrum_p2pk_lookup, output_script, ActualTxFee, RecentlySpentOutPoints, TxFee, UtxoAddressFormat,
+            UtxoCoinFields, UtxoTx, UtxoTxGenerationOps};
+use crate::utxo::rpc_clients::{EstimateFeeMethod, UnspentInfo, UtxoRpcClientEnum, UtxoRpcClientOps};
 use crate::utxo::utxo_common::UtxoTxBuilder;
 use crate::{TransactionEnum, TransactionErr};
+use chain::OutPoint;
 use common::log::warn;
 use common::now_ms;
 use futures::compat::Future01CompatExt;
+use kdf_crypto::dhash160;
+use keys::{Address, Type as ScriptType};
+use script::Script;
 use serialization::{serialize, serialize_with_flags, SERIALIZE_TRANSACTION_WITNESS};
+use std::collections::HashSet;
 use std::fmt;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -27,6 +37,13 @@ pub const KEPT_RATE_LIFETIME_MS: u64 = 60 * 60 * 1000;
 const RATE_LIMIT_FACTOR: u64 = 10;
 
 const REFUSAL_PHRASES: [&str; 2] = ["min fee not met", "min relay fee not met"];
+
+/// The refusal that does not say whether the fee is below the node's minimum or below that of a conflicting
+/// transaction in its mempool.
+const BARE_REFUSAL_PHRASE: &str = "insufficient fee";
+
+/// After [`BARE_REFUSAL_PHRASE`], this word says that the node compared the fee with a conflicting transaction.
+const REPLACEMENT_WORD: &str = "replacement";
 
 /// The raised rate a coin keeps after an accepted retry, and the switch (CRD ch.38 R38.6.6o items 8 and 9).
 ///
@@ -107,6 +124,9 @@ pub struct MinFeeRefusal {
     /// The fee in base units the chain node asks for, `b` of `<a> < <b>`; `None` when the message names no
     /// minimum (no two numbers, or `b` not above `a`).
     pub named_fee: Option<u64>,
+    /// Whether the message has only the text `insufficient fee`, which a conflicting transaction in the node's
+    /// mempool can give too.
+    pub bare: bool,
 }
 
 /// Item 1: recognizes a refusal for a fee below the node's minimum in the message of a failed broadcast, and
@@ -114,12 +134,22 @@ pub struct MinFeeRefusal {
 pub fn parse_refusal(message: &str) -> Option<MinFeeRefusal> {
     // ASCII lowercasing keeps every byte offset.
     let lowered = message.to_ascii_lowercase();
-    let after = REFUSAL_PHRASES
+    let after_phrase = |phrase: &str| lowered.find(phrase).map(|at| &lowered[at + phrase.len()..]);
+    // The earliest phrase leaves the longest rest.
+    let explicit = REFUSAL_PHRASES
         .iter()
-        .filter_map(|phrase| lowered.find(phrase).map(|at| at + phrase.len()))
-        .min()?;
+        .filter_map(|phrase| after_phrase(phrase))
+        .max_by_key(|rest| rest.len());
+    if let Some(rest) = explicit {
+        return Some(MinFeeRefusal {
+            named_fee: named_fee_after_phrase(rest),
+            bare: false,
+        });
+    }
+    let rest = after_phrase(BARE_REFUSAL_PHRASE).filter(|rest| !rest.contains(REPLACEMENT_WORD))?;
     Some(MinFeeRefusal {
-        named_fee: named_fee_after_phrase(&lowered[after..]),
+        named_fee: named_fee_after_phrase(rest),
+        bare: true,
     })
 }
 
@@ -162,7 +192,10 @@ pub fn estimate_to_base_units(estimate: f64, decimals: u8) -> Option<u64> {
     Some(base_units as u64)
 }
 
-/// The inputs of the retry decision, all in base units per kilobyte.
+/// Item 4: the limit of the retry rate, for the coin's normal rate.
+fn rate_limit(normal_rate: u64) -> u64 { normal_rate.saturating_mul(RATE_LIMIT_FACTOR) }
+
+/// The inputs of the retry decision after a refusal that names a minimum, all in base units per kilobyte.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RateInputs {
     /// The rate the refused transaction was built with.
@@ -170,7 +203,7 @@ pub struct RateInputs {
     /// The coin's normal rate (item 4).
     pub normal_rate: u64,
     /// The rate the refusal names (item 2).
-    pub named_rate: Option<u64>,
+    pub named_rate: u64,
     /// The fresh estimate (item 3).
     pub estimate: Option<u64>,
 }
@@ -182,42 +215,38 @@ pub enum RetryDecision {
     Retry { rate: u64 },
     /// The named rate itself is above the limit.
     NamedAboveLimit { named_rate: u64, limit: u64 },
-    /// There is neither an estimate nor a named minimum.
-    NoMinimumNoEstimate,
-    /// The retry rate is not above the rate the refused transaction was built with, and the refusal names a
-    /// minimum (one that names none gives `NoMinimumNoEstimate`).
+    /// The retry rate is not above the rate the refused transaction was built with.
     NotAboveUsed,
 }
 
-/// Items 4 and 5 (the rate part): the retry rate, or the reason for none.
+/// Items 4 and 5 (the rate part) after a refusal that names a minimum: the retry rate, or the reason for none.
 pub fn decide_retry_rate(inputs: RateInputs) -> RetryDecision {
-    let limit = inputs.normal_rate.saturating_mul(RATE_LIMIT_FACTOR);
-    if let Some(named) = inputs.named_rate {
-        if named > limit {
-            return RetryDecision::NamedAboveLimit {
-                named_rate: named,
-                limit,
-            };
-        }
-    }
-    let raised_named = inputs.named_rate.map(|named| {
-        let raised = (u128::from(named) * 5).div_ceil(4);
-        u64::try_from(raised).unwrap_or(u64::MAX)
-    });
-    let candidate = match (inputs.estimate, raised_named) {
-        (Some(estimate), Some(raised)) => estimate.max(raised),
-        (Some(value), None) | (None, Some(value)) => value,
-        (None, None) => return RetryDecision::NoMinimumNoEstimate,
-    };
-    let rate = candidate.min(limit);
-    if rate <= inputs.used_rate {
-        // A refusal that names no minimum, with an estimate that does not help, is as good as no figure (item 10).
-        return match inputs.named_rate {
-            Some(_) => RetryDecision::NotAboveUsed,
-            None => RetryDecision::NoMinimumNoEstimate,
+    let limit = rate_limit(inputs.normal_rate);
+    if inputs.named_rate > limit {
+        return RetryDecision::NamedAboveLimit {
+            named_rate: inputs.named_rate,
+            limit,
         };
     }
+    let raised = (u128::from(inputs.named_rate) * 5).div_ceil(4);
+    let raised = u64::try_from(raised).unwrap_or(u64::MAX);
+    let rate = raised.max(inputs.estimate.unwrap_or(0)).min(limit);
+    if rate <= inputs.used_rate {
+        return RetryDecision::NotAboveUsed;
+    }
     RetryDecision::Retry { rate }
+}
+
+/// The rate of the first retry after a refusal that names no minimum: the larger of the estimate and the rate at
+/// which a transaction of `size` bytes pays the normal rate for every started kilobyte, up to the limit.
+pub fn first_step_rate(normal_rate: u64, size: u64, estimate: Option<u64>) -> u64 {
+    let limit = rate_limit(normal_rate);
+    let started_kilobytes_fee = u128::from(normal_rate) * u128::from(size.div_ceil(1000));
+    let rate = (started_kilobytes_fee * 1000).div_ceil(u128::from(size.max(1)));
+    u64::try_from(rate)
+        .unwrap_or(limit)
+        .max(estimate.unwrap_or(0))
+        .min(limit)
 }
 
 /// The clause that item 10 appends to the error of a send that the rule applied to and that still failed.
@@ -333,15 +362,110 @@ impl From<TransactionErr> for BuildFailure {
     fn from(err: TransactionErr) -> Self { BuildFailure::Failed(err) }
 }
 
+/// What has to be unspent before a transaction refused with the text `insufficient fee` alone is sent again: that
+/// text can also mean that a conflicting transaction waits in the node's mempool.
+pub enum InputCheck<'a> {
+    /// Nothing: the claims of an HTLC are sent again in any case.
+    NotNeeded,
+    /// The inputs of a send the wallet funds from `address`. `recently_spent` is the record whose guard the send
+    /// holds, so the check must not lock it.
+    Wallet {
+        address: &'a Address,
+        recently_spent: &'a RecentlySpentOutPoints,
+    },
+    /// The payment a refund spends, at its P2SH address.
+    HtlcPayment { address: Address },
+}
+
+impl InputCheck<'_> {
+    /// The check of a refund of the HTLC payment locked by `redeem_script`.
+    pub fn htlc_payment(coin: &UtxoCoinFields, redeem_script: &Script) -> InputCheck<'static> {
+        InputCheck::HtlcPayment {
+            address: Address {
+                prefix: coin.conf.p2sh_addr_prefix,
+                t_addr_prefix: coin.conf.p2sh_t_addr_prefix,
+                hash: dhash160(redeem_script).into(),
+                checksum_type: coin.conf.checksum_type,
+                hrp: coin.conf.bech32_hrp.clone(),
+                addr_format: UtxoAddressFormat::Standard,
+            },
+        }
+    }
+
+    /// Whether the backend shows every input of `refused` as unspent, its mempool included. An input that is an
+    /// output of this wallet's own recent transaction counts as unspent when the backend does not list it yet.
+    /// `false` also when the backend gives no answer.
+    async fn inputs_unspent(&self, coin: &UtxoCoinFields, refused: &BuiltSend) -> bool {
+        match self {
+            InputCheck::NotNeeded => true,
+            InputCheck::Wallet {
+                address,
+                recently_spent,
+            } => match listed_at_wallet_address(coin, address).await {
+                Some(listed) => refused
+                    .spent
+                    .iter()
+                    .all(|input| listed.contains(&input.outpoint) || recently_spent.supplies(input)),
+                None => false,
+            },
+            InputCheck::HtlcPayment { address } => match listed_at_htlc_address(coin, address).await {
+                Some(listed) => refused
+                    .tx
+                    .inputs
+                    .iter()
+                    .all(|input| listed.contains(&input.previous_output)),
+                None => false,
+            },
+        }
+    }
+}
+
+fn outpoints(unspents: Vec<UnspentInfo>) -> HashSet<OutPoint> {
+    unspents.into_iter().map(|unspent| unspent.outpoint).collect()
+}
+
+/// The outputs the backend lists as unspent for an address of the wallet, the P2PK ones included, as the listing a
+/// send selects from reads them. `None` when it gives no answer, or has no list that takes the mempool into account.
+async fn listed_at_wallet_address(coin: &UtxoCoinFields, address: &Address) -> Option<HashSet<OutPoint>> {
+    let unspents = match (electrum_p2pk_lookup(coin, address), &coin.rpc_client) {
+        (Some((client, p2pk_script)), _) => client.list_unspent_with_p2pk(address, &p2pk_script),
+        (None, UtxoRpcClientEnum::Electrum(client)) => client.list_unspent(address, coin.decimals),
+        (None, UtxoRpcClientEnum::Native(client)) => client.list_unspent(address, coin.decimals),
+        // The service defines no mempool state for the outputs it lists.
+        #[cfg(not(target_arch = "wasm32"))]
+        (None, UtxoRpcClientEnum::LightWalletD(_)) => return None,
+    };
+    unspents.compat().await.ok().map(outpoints)
+}
+
+/// The outputs the backend lists as unspent for the P2SH address of an HTLC payment. `None` as for
+/// [`listed_at_wallet_address`]. A native node lists from confirmation zero, and only an address it was told to
+/// watch: the node imports the address before it sends the payment.
+async fn listed_at_htlc_address(coin: &UtxoCoinFields, address: &Address) -> Option<HashSet<OutPoint>> {
+    let unspents = match &coin.rpc_client {
+        UtxoRpcClientEnum::Electrum(client) => {
+            client.list_unspent_for_script(&output_script(address, ScriptType::P2SH))
+        },
+        UtxoRpcClientEnum::Native(client) => client.list_unspent(address, coin.decimals),
+        #[cfg(not(target_arch = "wasm32"))]
+        UtxoRpcClientEnum::LightWalletD(_) => return None,
+    };
+    unspents.compat().await.ok().map(outpoints)
+}
+
 /// The send of CRD ch.38 R38.6.6o: builds and signs with `build`, broadcasts with `broadcast` (its error is the
 /// text of the failure, ready to be the text of the send error), and on a refusal for a fee below the node's
-/// minimum builds and broadcasts once more at the retry rate. Returns the transaction the backend accepted and
-/// the unspents it spends; the caller enters them in the record of spent outputs.
+/// minimum builds and broadcasts again at a raised rate: once when the refusal names the minimum, up to twice when
+/// it names none. Returns the transaction the backend accepted and the unspents it spends; the caller enters them
+/// in the record of spent outputs.
+///
+/// `check` is what must hold before a transaction refused with the text `insufficient fee` alone is sent again.
 ///
 /// With `retry` false, or the retry switched off for the coin, the first refusal is the error, as before the rule.
 pub async fn send_with_min_fee_retry<Build, BuildFut, Broadcast, BroadcastFut>(
     coin: &UtxoCoinFields,
     retry: bool,
+    check: InputCheck<'_>,
     build: Build,
     broadcast: Broadcast,
 ) -> Result<(UtxoTx, Vec<UnspentInfo>), TransactionErr>
@@ -370,7 +494,7 @@ where
         ),
         (None, Err(failure)) => return Err(failure.into_error()),
     };
-    let message = match broadcast(first.tx.clone()).await {
+    let mut message = match broadcast(first.tx.clone()).await {
         Ok(()) => return Ok((first.tx, first.spent)),
         Err(message) => message,
     };
@@ -378,32 +502,39 @@ where
         return Err(refused_error(&first.tx, message));
     }
     let plan = MinFeePlan::new(coin, first.normal_fee, kept_rate);
-    let due = match plan.after_refusal(&message, &first.tx).await {
-        Ok(due) => due,
-        Err(None) => return Err(refused_error(&first.tx, message)),
-        Err(Some(end)) => return Err(error_with_clause(refused_error(&first.tx, message), end)),
-    };
-    let second = match build(SendRate::Retry(due.fee)).await {
-        Ok(second) => second,
-        Err(BuildFailure::Dust) => return Err(error_with_clause(refused_error(&first.tx, message), MinFeeEnd::Dust)),
-        Err(BuildFailure::Failed(err)) => {
-            return Err(error_with_clause(err, MinFeeEnd::CouldNotBuild {
-                retry_rate: due.retry_rate,
-            }))
-        },
-    };
-    plan.announce(&due);
-    match broadcast(second.tx.clone()).await {
-        Ok(()) => {
-            plan.accepted(&due);
-            Ok((second.tx, second.spent))
-        },
-        Err(message) => Err(error_with_clause(
-            refused_error(&second.tx, message),
-            MinFeeEnd::RefusedAgain {
-                retry_rate: due.retry_rate,
+    let mut refused = first;
+    let mut last_retry = None;
+    // A named minimum gives one retry and an unnamed one at most two, see `DueRetry::limit_next`.
+    loop {
+        let due = match plan
+            .after_refusal(&message, &refused, last_retry.as_ref(), &check)
+            .await
+        {
+            Ok(due) => due,
+            Err(None) => return Err(refused_error(&refused.tx, message)),
+            Err(Some(end)) => return Err(error_with_clause(refused_error(&refused.tx, message), end)),
+        };
+        let next = match build(SendRate::Retry(due.fee)).await {
+            Ok(next) => next,
+            Err(BuildFailure::Dust) => {
+                return Err(error_with_clause(refused_error(&refused.tx, message), MinFeeEnd::Dust))
             },
-        )),
+            Err(BuildFailure::Failed(err)) => {
+                return Err(error_with_clause(err, MinFeeEnd::CouldNotBuild {
+                    retry_rate: due.retry_rate,
+                }))
+            },
+        };
+        plan.announce(&due);
+        match broadcast(next.tx.clone()).await {
+            Ok(()) => {
+                plan.accepted(&due);
+                return Ok((next.tx, next.spent));
+            },
+            Err(next_message) => message = next_message,
+        }
+        refused = next;
+        last_retry = Some(due);
     }
 }
 
@@ -444,6 +575,8 @@ pub struct DueRetry {
     pub fee: ActualTxFee,
     pub used_rate: u64,
     pub retry_rate: u64,
+    /// Whether the limit may be tried after this retry: it is the first step after a refusal that names no minimum.
+    pub limit_next: bool,
 }
 
 /// The rate handling of one send (CRD ch.38 R38.6.6o): made from the coin and the normal fee of the send, it
@@ -472,42 +605,75 @@ impl<'a> MinFeePlan<'a> {
     pub fn first_fee(&self) -> ActualTxFee { self.used_fee }
 
     /// After a failed broadcast of `refused` with the error text `message`: `Ok` when a retry is due, `Err(None)`
-    /// when the rule does not apply (the error stays as it is), `Err(Some(end))` when it applied and no retry is
-    /// made (the error gets the clause).
-    pub async fn after_refusal(&self, message: &str, refused: &UtxoTx) -> Result<DueRetry, Option<MinFeeEnd>> {
+    /// when the error stays as it is, `Err(Some(end))` when it gets the clause. `last` is the retry that built
+    /// `refused`, `None` for the first attempt; after a retry every end is [`MinFeeEnd::RefusedAgain`].
+    ///
+    /// A refusal that names a minimum gets one retry. One that names none gets two steps, the first at
+    /// [`first_step_rate`] and the second at the limit; a step that is not above the rate used is skipped.
+    pub async fn after_refusal(
+        &self,
+        message: &str,
+        refused: &BuiltSend,
+        last: Option<&DueRetry>,
+        check: &InputCheck<'_>,
+    ) -> Result<DueRetry, Option<MinFeeEnd>> {
         if !self.coin.conf.min_fee_retry.enabled() {
             return Err(None);
         }
-        let (Some(used_rate), Some(normal_rate)) = (self.used_fee.rate_per_kb(), self.normal_fee.rate_per_kb()) else {
+        let (Some(first_rate), Some(normal_rate)) = (self.used_fee.rate_per_kb(), self.normal_fee.rate_per_kb()) else {
             // The ZIP 317 rule has no rate to raise.
             return Err(None);
         };
-        let refusal = parse_refusal(message).ok_or(None)?;
-        let named = refusal
-            .named_fee
-            .and_then(|fee| named_rate(fee, refused_tx_size(refused)));
-        let estimate = read_estimate(self.coin).await;
-        let decision = decide_retry_rate(RateInputs {
-            used_rate,
-            normal_rate,
-            named_rate: named,
-            estimate,
+        let used_rate = last.map_or(first_rate, |last| last.retry_rate);
+        let refused_again = last.map(|last| MinFeeEnd::RefusedAgain {
+            retry_rate: last.retry_rate,
         });
-        match decision {
-            RetryDecision::Retry { rate } => {
-                let fee = fee_with_rate(&self.used_fee, rate).ok_or(None)?;
-                Ok(DueRetry {
-                    fee,
+        let refusal = parse_refusal(message).ok_or(refused_again)?;
+        let limit = rate_limit(normal_rate);
+        let (retry_rate, limit_next) = match (refusal.named_fee, last) {
+            (Some(named_fee), None) => {
+                let decision = decide_retry_rate(RateInputs {
                     used_rate,
-                    retry_rate: rate,
-                })
+                    normal_rate,
+                    // A rate that does not fit is above every limit.
+                    named_rate: named_rate(named_fee, refused_tx_size(&refused.tx)).unwrap_or(u64::MAX),
+                    estimate: read_estimate(self.coin).await,
+                });
+                match decision {
+                    RetryDecision::Retry { rate } => (rate, false),
+                    RetryDecision::NamedAboveLimit { named_rate, limit } => {
+                        return Err(Some(MinFeeEnd::NamedAboveLimit { named_rate, limit }))
+                    },
+                    RetryDecision::NotAboveUsed => return Err(None),
+                }
             },
-            RetryDecision::NamedAboveLimit { named_rate, limit } => {
-                Err(Some(MinFeeEnd::NamedAboveLimit { named_rate, limit }))
+            (None, None) => match self.first_step(normal_rate, &refused.tx).await {
+                Some(rate) if rate > used_rate => (rate, true),
+                _ if limit > used_rate => (limit, false),
+                _ => return Err(Some(MinFeeEnd::NoMinimumNoEstimate)),
             },
-            RetryDecision::NoMinimumNoEstimate => Err(Some(MinFeeEnd::NoMinimumNoEstimate)),
-            RetryDecision::NotAboveUsed => Err(None),
+            (None, Some(last)) if last.limit_next && limit > used_rate => (limit, false),
+            _ => return Err(refused_again),
+        };
+        if refusal.bare && !check.inputs_unspent(self.coin, refused).await {
+            return Err(refused_again);
         }
+        Ok(DueRetry {
+            fee: fee_with_rate(&self.used_fee, retry_rate).ok_or(None)?,
+            used_rate,
+            retry_rate,
+            limit_next,
+        })
+    }
+
+    /// The rate of the first step after `refused`; `None` for a coin that pays its rate per started kilobyte, since
+    /// `refused` paid full kilobytes already.
+    async fn first_step(&self, normal_rate: u64, refused: &UtxoTx) -> Option<u64> {
+        if let ActualTxFee::FixedPerStartedKb(_) = self.normal_fee {
+            return None;
+        }
+        let estimate = read_estimate(self.coin).await;
+        Some(first_step_rate(normal_rate, refused_tx_size(refused), estimate))
     }
 
     /// Item 10: the WARN line of a retry that is made. It carries rates only.
@@ -557,46 +723,35 @@ mod tests {
 
     const DASH_TEXT: &str = "the transaction was rejected by network rules.\n\nmempool min fee not met, 226 < 704\n[0100000001e9a54be30d6481d6e4b9e943cfb8d7e7b908c6909d762c59f94b6b23533bbe32020000006b48304502210090aee99e16f23fc319aeb9da598593c627cc1511175ba516096718a9d8bf2c0f02206ad8e1edc668d9c318fef16cc2f778d11f628034e9f70940d9cf4ee0ad1c8ea3012103bfea49a6f8e2a662db6bed70f9b93005190af8f261af005568788d30953d1e09ffffffff0246b20000000000001976a914ca1e04745e8ca0c60d8c5881531d51bec470743f88acc8970100000000001976a9149abd5c14afcfa823c3f883bc7b2af8ee100b912e88acad42126b]";
 
+    /// A refusal with one of the two texts that say the fee is below the node's minimum.
+    fn explicit(named_fee: Option<u64>) -> Option<MinFeeRefusal> { Some(MinFeeRefusal { named_fee, bare: false }) }
+
+    /// A refusal with the text `insufficient fee` alone.
+    fn bare(named_fee: Option<u64>) -> Option<MinFeeRefusal> { Some(MinFeeRefusal { named_fee, bare: true }) }
+
     #[test]
     fn t38_6_6o_1_the_refusal_texts() {
-        assert_eq!(parse_refusal(DASH_TEXT), Some(MinFeeRefusal { named_fee: Some(704) }));
+        assert_eq!(parse_refusal(DASH_TEXT), explicit(Some(704)));
         // The same text as the Debug form of an error, where the line breaks are escaped.
         let debug_text = format!("{DASH_TEXT:?}");
-        assert_eq!(parse_refusal(&debug_text), Some(MinFeeRefusal { named_fee: Some(704) }));
-        assert_eq!(
-            parse_refusal("min relay fee not met, 100 < 226"),
-            Some(MinFeeRefusal { named_fee: Some(226) })
-        );
-        assert_eq!(
-            parse_refusal("Mempool MIN FEE NOT MET, 226 < 704"),
-            Some(MinFeeRefusal { named_fee: Some(704) })
-        );
-        assert_eq!(
-            parse_refusal("66: mempool min fee not met"),
-            Some(MinFeeRefusal { named_fee: None })
-        );
-        assert_eq!(
-            parse_refusal("mempool min fee not met (code 66)"),
-            Some(MinFeeRefusal { named_fee: None })
-        );
+        assert_eq!(parse_refusal(&debug_text), explicit(Some(704)));
+        assert_eq!(parse_refusal("min relay fee not met, 100 < 226"), explicit(Some(226)));
+        assert_eq!(parse_refusal("Mempool MIN FEE NOT MET, 226 < 704"), explicit(Some(704)));
+        assert_eq!(parse_refusal("66: mempool min fee not met"), explicit(None));
+        assert_eq!(parse_refusal("mempool min fee not met (code 66)"), explicit(None));
         // `b` not above `a` names no minimum.
-        assert_eq!(
-            parse_refusal("min fee not met, 704 < 704"),
-            Some(MinFeeRefusal { named_fee: None })
-        );
-        assert_eq!(
-            parse_refusal("min fee not met, 800 < 704"),
-            Some(MinFeeRefusal { named_fee: None })
-        );
+        assert_eq!(parse_refusal("min fee not met, 704 < 704"), explicit(None));
+        assert_eq!(parse_refusal("min fee not met, 800 < 704"), explicit(None));
         // A number that does not fit names no minimum.
         assert_eq!(
             parse_refusal("min fee not met, 1 < 99999999999999999999999"),
-            Some(MinFeeRefusal { named_fee: None })
+            explicit(None)
         );
         for other in [
             "bad-txns-inputs-missingorspent",
             "txn-mempool-conflict",
-            "insufficient fee",
+            "insufficient priority",
+            "66: insufficient priority",
             "",
         ] {
             assert_eq!(parse_refusal(other), None, "{other}");
@@ -604,13 +759,51 @@ mod tests {
     }
 
     #[test]
+    fn t38_6_6o_1_the_text_insufficient_fee_is_recognized() {
+        for text in [
+            "66: insufficient fee",
+            "66: Insufficient Fee",
+            "insufficient fee (code 66)",
+            "insufficient fee to enter mempool",
+            "the transaction was rejected by network rules.\n\n66: insufficient fee\n[0400008085202f8901e9a54be30d6481d6]",
+        ] {
+            assert_eq!(parse_refusal(text), bare(None), "{text}");
+            assert_eq!(parse_refusal(&format!("{text:?}")), bare(None), "{text}");
+        }
+        assert_eq!(parse_refusal("insufficient fee, 100 < 226"), bare(Some(226)));
+        // The texts that say what the fee is compared with win, wherever they stand.
+        assert_eq!(
+            parse_refusal("insufficient fee: mempool min fee not met, 226 < 704"),
+            explicit(Some(704))
+        );
+        assert_eq!(
+            parse_refusal("min relay fee not met (insufficient fee)"),
+            explicit(None)
+        );
+    }
+
+    /// The node compared the fee with that of a conflicting transaction in its mempool.
+    #[test]
+    fn t38_6_6o_1_the_refusal_of_a_replacement_is_not_recognized() {
+        let txid = "ab".repeat(32);
+        for text in [
+            format!("insufficient fee, rejecting replacement {txid}; new feerate 1 <= old feerate 2"),
+            format!("insufficient fee, rejecting replacement {txid}, less fees than conflicting txs; 1 < 2"),
+            format!("insufficient fee, rejecting replacement {txid}, not enough additional fees to relay; 1 < 2"),
+            format!("66: Insufficient Fee, rejecting REPLACEMENT {txid}"),
+        ] {
+            assert_eq!(parse_refusal(&text), None, "{text}");
+        }
+    }
+
+    #[test]
     fn t38_6_6o_1_the_dash_transaction_hex_is_not_read_as_numbers() {
         // The two numbers follow the phrase; the hex digits that follow them are not a third number.
         let text = "mempool min fee not met, 226 < 704\n[0100000001e9a5]";
-        assert_eq!(parse_refusal(text), Some(MinFeeRefusal { named_fee: Some(704) }));
+        assert_eq!(parse_refusal(text), explicit(Some(704)));
         // Digits of the hex before the phrase do not count either.
         let text = "[0100000001 < 99] mempool min fee not met";
-        assert_eq!(parse_refusal(text), Some(MinFeeRefusal { named_fee: None }));
+        assert_eq!(parse_refusal(text), explicit(None));
     }
 
     #[test]
@@ -633,34 +826,31 @@ mod tests {
         assert_eq!(estimate_to_base_units(1e30, 8), None);
     }
 
-    fn fixed(named: Option<u64>, estimate: Option<u64>) -> RetryDecision {
+    fn fixed(named_rate: u64, estimate: Option<u64>) -> RetryDecision {
         decide_retry_rate(RateInputs {
             used_rate: 1000,
             normal_rate: 1000,
-            named_rate: named,
+            named_rate,
             estimate,
         })
     }
 
     #[test]
-    fn t38_6_6o_2_the_rate() {
-        let named = named_rate(704, 226);
+    fn t38_6_6o_2_the_rate_after_a_named_minimum() {
+        let named = named_rate(704, 226).unwrap();
         assert_eq!(fixed(named, Some(53_202)), RetryDecision::Retry { rate: 10_000 });
         assert_eq!(fixed(named, None), RetryDecision::Retry { rate: 3_895 });
-        assert_eq!(fixed(None, Some(4_689)), RetryDecision::Retry { rate: 4_689 });
-        assert_eq!(fixed(Some(9_000), None), RetryDecision::Retry { rate: 10_000 });
-        assert_eq!(fixed(Some(12_000), None), RetryDecision::NamedAboveLimit {
+        assert_eq!(fixed(9_000, None), RetryDecision::Retry { rate: 10_000 });
+        assert_eq!(fixed(12_000, None), RetryDecision::NamedAboveLimit {
             named_rate: 12_000,
             limit: 10_000
         });
-        assert_eq!(fixed(None, None), RetryDecision::NoMinimumNoEstimate);
-        assert_eq!(fixed(None, Some(500)), RetryDecision::NoMinimumNoEstimate);
         // A dynamic coin whose refused transaction was built at 2,000.
         assert_eq!(
             decide_retry_rate(RateInputs {
                 used_rate: 2_000,
                 normal_rate: 2_000,
-                named_rate: Some(3_000),
+                named_rate: 3_000,
                 estimate: Some(2_500),
             }),
             RetryDecision::Retry { rate: 3_750 }
@@ -669,7 +859,7 @@ mod tests {
             decide_retry_rate(RateInputs {
                 used_rate: 2_000,
                 normal_rate: 2_000,
-                named_rate: Some(20_001),
+                named_rate: 20_001,
                 estimate: Some(2_500),
             }),
             RetryDecision::NamedAboveLimit {
@@ -677,6 +867,29 @@ mod tests {
                 limit: 20_000
             }
         );
+    }
+
+    #[test]
+    fn t38_6_6o_2_the_first_step_after_a_refusal_that_names_no_minimum() {
+        let pays = |rate: u64, size: u64| ActualTxFee::FixedPerKb(rate).fee_for_size(size).unwrap();
+        // 245 bytes pay the rate of one kilobyte, and ten times their normal fee at the limit.
+        let rate = first_step_rate(10_000, 245, None);
+        assert_eq!(rate, 40_817);
+        assert_eq!(pays(rate, 245), 10_000);
+        assert_eq!(pays(rate_limit(10_000), 245), 24_500);
+        // 1,500 bytes are two started kilobytes.
+        let rate = first_step_rate(10_000, 1_500, None);
+        assert_eq!(rate, 13_334);
+        assert!(pays(rate, 1_500) >= 20_000);
+        // Full kilobytes are paid at the normal rate already.
+        assert_eq!(first_step_rate(10_000, 2_000, None), 10_000);
+        // An estimate counts when it is the larger of the two.
+        assert_eq!(first_step_rate(10_000, 245, Some(100)), 40_817);
+        assert_eq!(first_step_rate(1_000, 226, Some(4_689)), 4_689);
+        // Neither of the two goes above the limit.
+        assert_eq!(first_step_rate(1_000, 226, Some(53_202)), 10_000);
+        assert_eq!(first_step_rate(1_000, 85, None), 10_000);
+        assert_eq!(first_step_rate(u64::MAX, 85, None), u64::MAX);
     }
 
     #[test]
@@ -690,9 +903,9 @@ mod tests {
             })
         };
         // Kept 4,000; the refusal names 3,800 -> raised 4,750.
-        assert_eq!(decide(4_000, Some(3_800), None), RetryDecision::Retry { rate: 4_750 });
+        assert_eq!(decide(4_000, 3_800, None), RetryDecision::Retry { rate: 4_750 });
         // The limit is still 10,000, so nothing above the kept rate is left to ask for.
-        assert_eq!(decide(10_000, Some(9_000), None), RetryDecision::NotAboveUsed);
+        assert_eq!(decide(10_000, 9_000, None), RetryDecision::NotAboveUsed);
     }
 
     #[test]
