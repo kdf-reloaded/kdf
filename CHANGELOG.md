@@ -414,9 +414,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   a payment step ended the swap, a claim turned to the refund path, a refund was left for
   `recover_funds_of_swap`. Now, while the node is stopping, the failure of a step is not saved, the swap starts
   no further step, and at the next start it continues at that step. A payment step then first looks whether its
-  payment is already on chain. Two failures are still saved, because the swap needs them: a failed send that
-  kept its signed transaction, and in a version-two swap a failed maker payment or taker funding, after which a
-  payment may be out. The exception there is an error that says nothing was signed because the node is stopping.
+  payment is already on chain. Some failures are still saved. They are: a failed send that kept its signed
+  transaction; a swap that could not start; a failed taker fee, when a second fee could be signed after the
+  restart; and in a version-two swap a failed maker payment or taker funding, after which a payment may be out.
+  The last two are not saved when the error says that nothing was signed because the node is stopping.
   An EVM send that waits for another send of the same address when the node is stopping now ends with such an
   error and signs nothing; before, it went on and signed. Nothing needs to be done. Detail: PR #637; CRD ch.51
   (status note of 2026-12-15 after R58B), ch.52 (after R9), ch.35 (after T35.41).

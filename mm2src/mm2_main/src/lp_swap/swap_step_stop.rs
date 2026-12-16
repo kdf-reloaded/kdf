@@ -15,6 +15,7 @@
 //! and the hook of the v2 machines ask them before any effect of an event.
 
 use super::swap_v2_common::SwapStateMachineError;
+use common::log::id_for_log;
 use mm2_err_handle::prelude::*;
 use mm2_state_machine::storable_state_machine::TransitionAnswer;
 use uuid::Uuid;
@@ -78,14 +79,18 @@ pub(super) fn decide_batch<E>(
 /// The line of a run that does not save the event `event`.
 pub(crate) fn unsaved_event_line(uuid: &Uuid, event: &str) -> String {
     format!(
-        "swap {uuid}: the node is stopping, the event {event} is not saved, the swap resumes at this step at the \
-         next start"
+        "swap {}: the node is stopping, the event {event} is not saved, the swap resumes at this step at the \
+         next start",
+        id_for_log(uuid)
     )
 }
 
 /// The line of a run that ends before its next step.
 pub(crate) fn stops_before_next_step_line(uuid: &Uuid) -> String {
-    format!("swap {uuid}: the node is stopping, the swap stops before its next step")
+    format!(
+        "swap {}: the node is stopping, the swap stops before its next step",
+        id_for_log(uuid)
+    )
 }
 
 /// How a transition of a v2 swap counts for the stop of the node.
@@ -417,7 +422,7 @@ mod tests {
         let success = TakerSwapEvent::MakerPaymentWaitConfirmStarted;
         let failure = TakerSwapEvent::TakerPaymentTransactionFailed(failed(false));
         let kept = TakerSwapEvent::TakerPaymentTransactionFailed(failed(true));
-        let decide = |events: &[TakerSwapEvent], stopping| TakerSwapEvent::decide_batch(events, true, stopping);
+        let decide = |events: &[TakerSwapEvent], stopping| TakerSwapEvent::decide_batch(events, true, stopping, false);
 
         for events in [
             vec![success.clone()],
@@ -451,9 +456,11 @@ mod tests {
                 Some(*name),
                 "a failure has another name"
             );
-            assert!(
+            // `StartFailed` is the one exception: it is the first event of a swap, so it is saved.
+            assert_eq!(
                 event.is_unsaved_while_stopping(),
-                "a maker failure is saved while stopping"
+                *name != "StartFailed",
+                "a maker failure is decided wrongly while stopping"
             );
         }
         for (name, event) in maker_failures(|| failed(true)) {
@@ -480,10 +487,36 @@ mod tests {
                 Some(*name),
                 "a failure has another name"
             );
-            assert!(
-                event.is_unsaved_while_stopping(),
-                "a taker failure is saved while stopping"
-            );
+            // `StartFailed` is saved always; `TakerFeeSendFailed` is unsaved only when the fee step says so; every
+            // other failure is unsaved.
+            match *name {
+                "StartFailed" => {
+                    for resumes in [false, true] {
+                        assert!(
+                            !event.is_unsaved_while_stopping(resumes),
+                            "the start failure of a taker is not saved"
+                        );
+                    }
+                },
+                "TakerFeeSendFailed" => {
+                    assert!(
+                        event.is_unsaved_while_stopping(true),
+                        "the fee failure that resumes is saved"
+                    );
+                    assert!(
+                        !event.is_unsaved_while_stopping(false),
+                        "the fee failure without an answer is not saved"
+                    );
+                },
+                _ => {
+                    for resumes in [false, true] {
+                        assert!(
+                            event.is_unsaved_while_stopping(resumes),
+                            "a taker failure is saved while stopping"
+                        );
+                    }
+                },
+            }
         }
         for (name, event) in taker_failures(|| failed(true)) {
             assert_eq!(
@@ -491,14 +524,16 @@ mod tests {
                 Some(name),
                 "a failure has another name"
             );
-            assert!(
-                !event.is_unsaved_while_stopping(),
-                "a taker failure with a kept tx is not saved"
-            );
+            for resumes in [false, true] {
+                assert!(
+                    !event.is_unsaved_while_stopping(resumes),
+                    "a taker failure with a kept tx is not saved"
+                );
+            }
         }
         for event in taker_successes() {
             assert!(event.failure().is_none(), "a taker event that is no failure is one");
-            assert!(!event.is_unsaved_while_stopping(), "a taker success is not saved");
+            assert!(!event.is_unsaved_while_stopping(true), "a taker success is not saved");
         }
     }
 
@@ -739,6 +774,12 @@ mod tests {
                 let at = text.find(effect).expect("an effect is missing");
                 assert!(decide < at, "the {role} run has an effect before the decision");
             }
+            if role == "taker" {
+                assert!(
+                    text.contains("running_swap.decide_batch("),
+                    "the taker run does not ask the decision of the swap, which reads the answer of the fee step"
+                );
+            }
             assert!(
                 text.contains(".take(decision.keep)"),
                 "the {role} run does not keep only the events of the decision"
@@ -751,6 +792,52 @@ mod tests {
             assert!(
                 ends < next && ends < report,
                 "the {role} run decides its end after its next step"
+            );
+        }
+    }
+
+    /// The two v2 machines cannot be built in a unit test, so the hand-over of the marker is pinned at the source
+    /// level. In the state that sends the wallet payment, the member `wallet_send_failure` is set from the error
+    /// value of the send (`WalletSendFailure::of_error_text`) before the first transition that follows the call, and
+    /// the hook of the machine takes the member.
+    #[test]
+    fn each_v2_wallet_send_hands_the_marker_to_its_machine_before_the_transition() {
+        let machines = [
+            (
+                "maker",
+                include_str!("maker_swap_v2.rs"),
+                " State for TakerFundingReceived<M, T> {",
+                ".send_maker_payment_v2(",
+            ),
+            (
+                "taker",
+                include_str!("taker_swap_v2.rs"),
+                " State for Negotiated<M, T> {",
+                ".send_taker_funding(",
+            ),
+        ];
+        for (role, source, state, call) in machines {
+            // The state, not an import, a comment or a test: its impl header, then the first call after it.
+            let state_at = source.find(state).expect("the state of the send is missing");
+            let in_state = &source[state_at..];
+            let call_at = in_state.find(call).expect("the send is not called in its state");
+            let after_call = &in_state[call_at..];
+            let sets_at = after_call
+                .find("wallet_send_failure = Some(WalletSendFailure::of_error_text(")
+                .expect("the member is not set after the send");
+            let transition_at = after_call
+                .find("change_state(")
+                .expect("no transition follows the send");
+            assert!(
+                sets_at < transition_at,
+                "the {role} machine sets the member after the first transition that follows its send"
+            );
+            let hook_at = source.find("fn before_store(").expect("the hook is missing");
+            let hook = &source[hook_at..];
+            let hook_end = hook.find("fn on_event(").expect("the hook is not followed by on_event");
+            assert!(
+                hook[..hook_end].contains("wallet_send_failure.take()"),
+                "the {role} hook does not take the member"
             );
         }
     }

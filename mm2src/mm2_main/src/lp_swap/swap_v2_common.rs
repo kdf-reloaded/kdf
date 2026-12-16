@@ -1529,7 +1529,7 @@ pub(super) async fn swap_kickstart_handler<
     maker_coin: MakerCoin,
     taker_coin: TakerCoin,
 ) where
-    <T::Storage as StateMachineStorage>::MachineId: Copy + std::fmt::Display,
+    T::Storage: StateMachineStorage<MachineId = Uuid>,
     T::RecreateError: std::fmt::Display,
 {
     let recreate_context = SwapRecreateCtx { maker_coin, taker_coin };
@@ -1545,9 +1545,9 @@ pub(super) async fn swap_kickstart_handler<
     if let Err(e) = state_machine.kickstart(state).await {
         // The end of a run by the stop of the node is not an error of the swap.
         if e.get_inner().is_node_stop() {
-            info!("swap {}: {}", uuid, e.get_inner());
+            info!("swap {}: {}", id_for_log(&uuid), e.get_inner());
         } else {
-            error!("Error {} on trying to run the swap {}", e, uuid);
+            error!("Error {} on trying to run the swap {}", e, id_for_log(&uuid));
         }
     }
 }

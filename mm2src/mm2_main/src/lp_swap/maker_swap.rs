@@ -2950,8 +2950,12 @@ impl MakerSwapEvent {
     }
 
     /// Whether the event is not saved while the node is stopping: a failure that carries no kept transaction.
+    ///
+    /// `StartFailed` is always saved: it is the first event of a swap that cannot start, so a swap without it has
+    /// no record and nothing to resume.
     pub(super) fn is_unsaved_while_stopping(&self) -> bool {
-        self.failure().is_some_and(|(_, error)| error.failed_tx.is_none())
+        !matches!(self, MakerSwapEvent::StartFailed(_))
+            && self.failure().is_some_and(|(_, error)| error.failed_tx.is_none())
     }
 
     /// The decision of the run for the batch `events` of a step, when the stop flag is `stopping`.

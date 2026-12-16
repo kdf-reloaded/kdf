@@ -5137,9 +5137,22 @@ Reloaded-original divergence from both rows, documented here as such.
 >    start the swap resumes from its record (R6, R7), at the stage that
 >    failed. A payment stage resumed there first asks whether its
 >    payment is already on chain, as it does after any stop.
-> 2. *The exception.* A failure event of a send that holds the kept
->    signed transaction (the `failed_tx` member, T68) is saved as before,
->    because the follow of that transaction needs it.
+> 2. *The exceptions.* These failure events are saved as before:
+>    - a failure event of a send that holds the kept signed transaction
+>      (the `failed_tx` member, T68), because the follow of that
+>      transaction needs it;
+>    - `StartFailed` of either role. It is the first event of its swap, so
+>      without it the swap has no record and nothing to resume;
+>    - `TakerFeeSendFailed`, unless the resumed fee stage cannot pay a
+>      second fee. It is not saved only when the stage ended before the
+>      send, at the fee deadline of R22 or because a coin is not ready
+>      (§51.6G); when the swap's record holds a signed fee after the send
+>      (R27a); or when the error of the send says that nothing was signed
+>      because the node is stopping (the marker of chapter 35, the status
+>      note of 2026-12-15 after T35.41). In every other case it is saved
+>      and the swap ends, also when the record cannot be read or the
+>      signed fee could not be saved. The event holds no transaction, as
+>      R27a item 2 requires.
 > 3. *No next stage.* When a stage ends while the node is stopping, the
 >    run loop saves what items 1 and 2 let it save and exits instead of
 >    starting the next stage. The swap is not marked finished and no
@@ -6569,7 +6582,16 @@ of 2026-12-15 after R58B).* For a maker and for a taker:
    run loop exits without starting the next stage;
 6. a success event after which the swap has no next stage, returned
    while the node is stopping, is saved and the report is made;
-7. every failure event type of both roles is covered.
+7. every failure event type of both roles is covered, with `StartFailed`
+   saved in both roles;
+8. a failed taker fee while the node is stopping: not saved at the fee
+   deadline, for a coin that is not ready, when the record holds the
+   signed fee, and when the error has the marker; the resumed stage signs
+   no fee when the record holds one, and exactly one after the marker.
+   Saved when the error kept the transaction but the record holds no fee,
+   for a plain error without the marker, when the save of the fee failed,
+   and when the record cannot be read before the send. The event holds no
+   transaction in any case.
 
 ## 51.13 Deferred Work
 
