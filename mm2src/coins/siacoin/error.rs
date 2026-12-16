@@ -324,11 +324,15 @@ pub enum SavedTakerFeeError {
     MyKeypair(#[from] SiaCoinMyKeypairError),
     #[error("[saved-taker-fee] listing the unspent outputs failed: {}", sia_text(.0))]
     ListOutputs(#[from] GetUnspentOutputsError),
-    #[error("[saved-taker-fee] the chain moved on during each of {0} listings of the unspent outputs")]
+    #[error("[saved-taker-fee] the chain moved on during the last of {0} listings of the unspent outputs")]
     BasisChanged(u8),
-    #[error("[saved-taker-fee] an input of the saved fee is no longer unspent, so nothing was broadcast")]
+    /// An earlier run may have sent the fee: walletd can answer the listing and fail to answer the looks for the fee.
+    #[error(
+        "[saved-taker-fee] an input of the saved fee is no longer unspent and walletd does not show the fee; this \
+         run broadcast nothing, and the fee may have been sent before"
+    )]
     InputNotUnspent,
-    #[error("[saved-taker-fee] the new proofs change the id of the saved fee, so nothing was broadcast")]
+    #[error("[saved-taker-fee] the new proofs change the id of the saved fee, so this run broadcast nothing")]
     IdChanged,
     #[error("[saved-taker-fee] broadcast failed: {}", sia_text(.0))]
     BroadcastTx(#[from] BroadcastTransactionError),

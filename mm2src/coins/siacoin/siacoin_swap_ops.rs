@@ -11,7 +11,7 @@ use sia_rust::types::ChainIndex;
 const OUTPUTS_PAGE_LEN: i64 = 100;
 
 /// How often the unspent outputs are listed for one broadcast of a saved taker fee: again after a listing during
-/// which the chain moved on.
+/// which the chain moved on, and after one of several pages that lacks an input.
 const PROOF_LISTINGS: u8 = 3;
 
 /// The transaction of `tx_bytes`, the taker fee a swap saved (CRD ch.51 R27a). The error does not quote the bytes.
@@ -181,38 +181,47 @@ impl SiaCoin {
     }
 
     /// Broadcasts `saved` with the proofs that a new listing of the own address gives, and with their chain index. A
-    /// listing during which the chain moved on is made again, [`PROOF_LISTINGS`] listings at most.
+    /// listing that says nothing certain is made again, [`PROOF_LISTINGS`] listings at most; after the last one its
+    /// reason is the error.
     async fn broadcast_with_new_proofs(&self, saved: &V2Transaction) -> Result<(), SavedTakerFeeError> {
+        let mut uncertain = SavedTakerFeeError::BasisChanged(PROOF_LISTINGS);
         for _ in 0..PROOF_LISTINGS {
-            if let Some((inputs, basis)) = self.listed_inputs_of(saved).await? {
-                let refreshed = with_proofs(saved, inputs, basis)?;
-                return Ok(self.client.broadcast_transaction(&refreshed).await?);
+            match self.listed_inputs_of(saved).await? {
+                Ok((inputs, basis)) => {
+                    let refreshed = with_proofs(saved, inputs, basis)?;
+                    return Ok(self.client.broadcast_transaction(&refreshed).await?);
+                },
+                Err(reason) => uncertain = reason,
             }
         }
-        Err(SavedTakerFeeError::BasisChanged(PROOF_LISTINGS))
+        Err(uncertain)
     }
 
     /// The unspent outputs, the mempool included, that the inputs of `tx` spend, in the order of the inputs, and the
-    /// chain index their proofs are valid for. `None` when two pages of the listing have different chain indexes.
+    /// chain index their proofs are valid for. The inner error is the reason why the listing says nothing certain:
+    /// two of its pages have different chain indexes, or it has several pages and lacks an input, which an output
+    /// that was spent between two pages can hide.
     ///
     /// The listing is read page by page until every input is found or a page shows no output that was not listed
     /// before, whatever the length of the page is.
     async fn listed_inputs_of(
         &self,
         tx: &V2Transaction,
-    ) -> Result<Option<(Vec<SiacoinElement>, ChainIndex)>, SavedTakerFeeError> {
+    ) -> Result<Result<(Vec<SiacoinElement>, ChainIndex), SavedTakerFeeError>, SavedTakerFeeError> {
         let address = self.my_keypair()?.public().address();
         let mut listed: HashMap<Hash256, SiacoinElement> = HashMap::new();
         let mut basis = None;
         let mut offset = 0i64;
+        let mut several_pages = false;
         loop {
             let page = self
                 .client
                 .get_unspent_outputs(&address, Some(OUTPUTS_PAGE_LEN), Some(offset), true)
                 .await?;
             if *basis.get_or_insert_with(|| page.basis.clone()) != page.basis {
-                return Ok(None);
+                return Ok(Err(SavedTakerFeeError::BasisChanged(PROOF_LISTINGS)));
             }
+            several_pages |= offset > 0 && !page.outputs.is_empty();
             offset += page.outputs.len() as i64;
             let listed_before = listed.len();
             listed.extend(page.outputs.into_iter().map(|output| (output.id.0.clone(), output)));
@@ -222,10 +231,11 @@ impl SiaCoin {
                 .map(|input| listed.get(&input.parent.id.0).cloned())
                 .collect();
             if let Some(inputs) = inputs {
-                return Ok(Some((inputs, page.basis)));
+                return Ok(Ok((inputs, page.basis)));
             }
             if listed.len() == listed_before {
-                return Err(SavedTakerFeeError::InputNotUnspent);
+                let missing = SavedTakerFeeError::InputNotUnspent;
+                return if several_pages { Ok(Err(missing)) } else { Err(missing) };
             }
         }
     }

@@ -627,11 +627,14 @@ backend refused for its fee (item 4).
 >    saved bytes are broadcast, the unspent outputs of the own address are
 >    listed, the mempool included, and each input gets the listed output
 >    with its present proof; the transaction goes out with the basis of that
->    listing. A listing during which the basis changed is made again, three
->    listings at most. An input that is not in the full list, or an id that
->    would change, ends the send with an error, and nothing is broadcast.
->    The backend is asked for the transaction once more before such an error
->    is returned, as after a failed broadcast (item 3).
+>    listing. A listing during which the basis changed is made again, and so
+>    is one of several pages that lacks an input, because an output spent
+>    between two pages can hide it; there are three listings at most. An
+>    input that is still missing, or an id that would change, ends the send
+>    with an error, and nothing is broadcast. The backend is asked for the
+>    transaction once more before such an error is returned, as after a
+>    failed broadcast (item 3). The error of a missing input says that this
+>    run broadcast nothing and that the fee may have been sent before.
 >    The event and the record hold the transaction as it was signed.
 >    Siacoin has no lock on inputs between the listing and the broadcast, so
 >    item 5 does not hold for it: two sends at the same moment can pick one
@@ -6651,8 +6654,10 @@ for:
 >   identifier and the signatures of the sent fee. After new blocks the fee
 >   goes out with the new proofs and their basis, its id is the same and its
 >   signatures hold. An input on a later page of the list is found; a basis
->   that changes between two pages starts the listing again; an input that
->   is missing from the full list ends the send without a broadcast. An
+>   that changes between two pages starts the listing again, and so does an
+>   input that is missing after several pages; an input that stays missing
+>   ends the send without a broadcast, and the error does not say that the
+>   fee was never sent. An
 >   input that waited in the mempool at the signature gets its proof once it
 >   is mined. No error text quotes the transaction. The plain send makes the
 >   same requests as before.

@@ -19,6 +19,10 @@ const SERVER_PAGE_LEN: usize = 100;
 /// The leaf index of an output that is not in a block yet.
 const NO_LEAF: u64 = u64::MAX;
 const SC: u128 = 1_000_000_000_000_000_000_000_000;
+/// The text of a saved fee whose input is missing from the listing.
+const INPUT_NOT_UNSPENT: &str =
+    "[saved-taker-fee] an input of the saved fee is no longer unspent and walletd does not show the fee; this run \
+     broadcast nothing, and the fee may have been sent before";
 
 /// What the walletd does with a broadcast.
 #[derive(Clone, Copy)]
@@ -38,6 +42,8 @@ struct Walletd {
     bases: Vec<Json>,
     /// The longest page of the listing.
     page_len: usize,
+    /// Whether the first output is spent after the next page is answered.
+    spend_first_after_page: bool,
     /// The transactions of the mempool.
     pool: Vec<Json>,
     /// How many mempool requests are answered with an error before the others.
@@ -104,7 +110,11 @@ impl Walletd {
                 .skip(offset)
                 .take(limit.min(self.page_len))
                 .collect();
-            return ok(&json!({ "basis": basis, "outputs": page }));
+            let answer = ok(&json!({ "basis": basis, "outputs": page }));
+            if std::mem::take(&mut self.spend_first_after_page) {
+                self.outputs.remove(0);
+            }
+            return answer;
         }
         if request.starts_with("GET /api/events/") {
             self.steps.push("event");
@@ -174,6 +184,7 @@ fn fixture(outputs: Vec<Json>, basis: u64) -> Fixture {
         outputs,
         bases: vec![index(basis)],
         page_len: SERVER_PAGE_LEN,
+        spend_first_after_page: false,
         pool: Vec::new(),
         pool_errors: 0,
         mined: None,
@@ -517,14 +528,76 @@ fn an_input_that_is_no_longer_unspent_fails_without_a_broadcast() {
 
     let text = plain_text(f.broadcast_saved(&saved).unwrap_err());
 
-    assert_eq!(
-        text,
-        "[saved-taker-fee] an input of the saved fee is no longer unspent, so nothing was broadcast"
-    );
+    assert_eq!(text, INPUT_NOT_UNSPENT);
     assert!(f.broadcasts().is_empty(), "the fee was broadcast");
     assert_eq!(f.steps(), [
         "event", "mempool", "listing", "listing", "event", "mempool"
     ]);
+}
+
+/// The fee waits in the mempool, so the listing lacks its inputs, and both looks for it get an error: the text does
+/// not say that the fee was never sent.
+#[test]
+fn a_sent_fee_that_both_looks_miss_is_not_reported_as_never_sent() {
+    let saved = saved_fee();
+    let f = after_new_blocks();
+    f.set(|walletd| {
+        walletd.outputs.clear();
+        walletd.pool = vec![json_of(&saved)];
+        walletd.pool_errors = 2;
+    });
+
+    let text = plain_text(f.broadcast_saved(&saved).unwrap_err());
+
+    assert_eq!(text, INPUT_NOT_UNSPENT);
+    assert!(f.broadcasts().is_empty(), "the fee was broadcast");
+    assert_eq!(f.steps(), ["event", "mempool", "listing", "event", "mempool"]);
+}
+
+/// An output that is spent between two pages moves the later ones forward, so the listing passes over an input: the
+/// outputs are listed again, and the second listing finds it.
+#[test]
+fn an_input_hidden_by_an_output_spent_between_two_pages_is_found_by_a_second_listing() {
+    let saved = saved_fee();
+    let f = after_new_blocks();
+    f.set(|walletd| {
+        walletd.outputs.insert(0, output(1000, 1, 100, &[&proof(5)]));
+        walletd.outputs.push(output(1001, 1, 100, &[&proof(6)]));
+        walletd.page_len = 2;
+        walletd.spend_first_after_page = true;
+    });
+
+    f.broadcast_saved(&saved).unwrap();
+
+    assert_eq!(f.steps(), [
+        "event",
+        "mempool",
+        "listing",
+        "listing",
+        "listing",
+        "listing",
+        "broadcast"
+    ]);
+    assert_eq!(f.broadcasts()[0].1.txid(), tx_of(&saved).txid());
+}
+
+/// An input that is missing from every listing of several pages ends the send after the last listing.
+#[test]
+fn an_input_missing_from_several_pages_fails_after_three_listings() {
+    let saved = saved_fee();
+    let f = after_new_blocks();
+    f.set(|walletd| {
+        walletd.outputs[0] = output(1000, 1, 100, &[&proof(5)]);
+        walletd.outputs.push(output(1001, 1, 100, &[&proof(6)]));
+        walletd.page_len = 2;
+    });
+
+    let text = plain_text(f.broadcast_saved(&saved).unwrap_err());
+
+    assert_eq!(text, INPUT_NOT_UNSPENT);
+    assert!(f.broadcasts().is_empty(), "the fee was broadcast");
+    let listed = f.steps().iter().filter(|step| **step == "listing").count();
+    assert_eq!(listed, 9, "three listings of two pages and an empty one");
 }
 
 /// The first look gets no answer, and the listing lacks the inputs because the fee itself spends them: the look after
@@ -606,7 +679,7 @@ fn a_basis_that_changes_between_two_pages_lists_again() {
     let text = plain_text(f.broadcast_saved(&saved).unwrap_err());
     assert_eq!(
         text,
-        "[saved-taker-fee] the chain moved on during each of 3 listings of the unspent outputs"
+        "[saved-taker-fee] the chain moved on during the last of 3 listings of the unspent outputs"
     );
     assert!(f.broadcasts().is_empty(), "the fee was broadcast");
     let listed = f.steps().iter().filter(|step| **step == "listing").count();
