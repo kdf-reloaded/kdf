@@ -2523,6 +2523,7 @@ async fn generate_and_send_tx_from_sender_saving<T>(
 where
     T: UtxoCommonOps,
 {
+    let save_given = save.is_some();
     let (signed, spent_unspents) = send_with_min_fee_retry(
         coin.as_ref(),
         true,
@@ -2558,20 +2559,35 @@ where
             }
         },
     )
-    .await?;
+    .await
+    .map_err(|err| plain_if_not_saved(err, save_given))?;
 
     recently_spent.add_spent(spent_unspents, signed.hash(), signed.outputs.clone());
 
     Ok(signed)
 }
 
-/// The text of a signed taker fee that the swap could not save: nothing was broadcast (CRD ch.51 R27).
-pub(crate) const SIGNED_FEE_NOT_SAVED: &str = "the signed fee transaction was not saved, nothing was broadcast";
+/// The text of a signed taker fee that the swap could not save (CRD ch.51 R27). It speaks of that transaction only: an
+/// earlier version of the fee may have been broadcast and refused.
+pub(crate) const SIGNED_FEE_NOT_SAVED: &str = "the signed fee transaction was not saved, so it was not broadcast";
+
+/// The error of a send that was given a save (`save_given`), as the caller reports it (CRD ch.51 R27a). The retry
+/// module keeps the transaction of a failed broadcast in its error; one that was not saved was not broadcast, so an
+/// error whose text holds [`SIGNED_FEE_NOT_SAVED`] becomes a plain error with the same text and carries no
+/// transaction. Every other error, and every error of a send without a save, stays as it is.
+pub(crate) fn plain_if_not_saved(err: TransactionErr, save_given: bool) -> TransactionErr {
+    match err {
+        TransactionErr::TxRecoverable(_, text) if save_given && text.contains(SIGNED_FEE_NOT_SAVED) => {
+            TransactionErr::Plain(text)
+        },
+        other => other,
+    }
+}
 
 /// Hands `tx` to `save` and broadcasts it only once it is saved (CRD ch.51 R27), through [`broadcast_then_look`].
-async fn save_then_broadcast<T>(coin: &T, tx: &UtxoTx, save: SaveSignedFee) -> Result<(), String>
+pub(crate) async fn save_then_broadcast<T>(coin: &T, tx: &UtxoTx, save: SaveSignedFee) -> Result<(), String>
 where
-    T: UtxoCommonOps,
+    T: AsRef<UtxoCoinFields> + UtxoTxBroadcastOps,
 {
     if let Err(e) = save(tx.tx_hex()).await {
         return Err(format!("{SIGNED_FEE_NOT_SAVED}: {e}"));
@@ -2610,41 +2626,60 @@ pub(crate) async fn broadcast_saved_utxo_fee<T>(coin: &T, tx_bytes: &[u8]) -> Re
 where
     T: UtxoCommonOps + GetUtxoListOps,
 {
-    let tx = match try_tx_s!(utxo_common::tx_enum_from_bytes(coin.as_ref(), tx_bytes)) {
-        TransactionEnum::UtxoTx(tx) => tx,
-        _ => return Err(TransactionErr::Plain(ERRL!("the saved fee is not a UTXO transaction"))),
-    };
+    let tx = saved_fee_from_bytes(coin.as_ref(), tx_bytes)?;
     if utxo_tx_shown(coin.as_ref(), &tx).await {
         return Ok(tx);
     }
     let sender =
         try_tx_s!(active_utxo_sender_address(coin.as_ref(), "UTXO saved taker fee broadcast sender selection").await);
-    let (listed, mut recently_spent) = match coin.get_unspent_ordered_list(&sender.address).await {
+    let listing = coin.get_unspent_ordered_list(&sender.address).await;
+    broadcast_listed_saved_fee(coin.as_ref(), &tx, listing, || async {
+        coin.as_ref()
+            .rpc_client
+            .send_raw_transaction(tx_bytes.to_vec().into())
+            .compat()
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("{:?}", e))
+    })
+    .await?;
+    Ok(tx)
+}
+
+/// The transaction of `tx_bytes`, the taker fee a swap saved. The error does not quote the bytes.
+fn saved_fee_from_bytes(coin: &UtxoCoinFields, tx_bytes: &[u8]) -> Result<UtxoTx, TransactionErr> {
+    match try_tx_s!(utxo_common::tx_enum_from_bytes(coin, tx_bytes)) {
+        TransactionEnum::UtxoTx(tx) => Ok(tx),
+        _ => Err(TransactionErr::Plain(ERRL!("the saved fee is not a UTXO transaction"))),
+    }
+}
+
+/// The part of a saved fee's broadcast after the first look (CRD ch.51 R27a), shared by the UTXO coins and the SLP
+/// tokens: `send` broadcasts `tx` through [`broadcast_then_look`], and an accepted broadcast enters the inputs that
+/// `listing` shows as spent. The guard of `listing` is held until that entry; a listing that failed leaves the entry
+/// out, and the guard is then taken here.
+async fn broadcast_listed_saved_fee<'a, Broadcast, BroadcastFut>(
+    coin: &'a UtxoCoinFields,
+    tx: &UtxoTx,
+    listing: UtxoRpcResult<(Vec<UnspentInfo>, RecentlySpentOutPointsGuard<'a>)>,
+    send: Broadcast,
+) -> Result<(), TransactionErr>
+where
+    Broadcast: FnOnce() -> BroadcastFut,
+    BroadcastFut: std::future::Future<Output = Result<(), String>>,
+{
+    let (listed, mut recently_spent) = match listing {
         Ok((listed, guard)) => (listed, guard),
         Err(e) => {
             common::log::warn!(
                 "{}: the unspent outputs could not be listed before the saved fee broadcast: {}",
-                coin.as_ref().conf.ticker,
+                coin.conf.ticker,
                 e
             );
-            (Vec::new(), coin.as_ref().recently_spent_outpoints.lock().await)
+            (Vec::new(), coin.recently_spent_outpoints.lock().await)
         },
     };
-    try_tx_s!(
-        broadcast_then_look(
-            || async {
-                coin.as_ref()
-                    .rpc_client
-                    .send_raw_transaction(tx_bytes.to_vec().into())
-                    .compat()
-                    .await
-                    .map(|_| ())
-                    .map_err(|e| format!("{:?}", e))
-            },
-            || utxo_tx_shown(coin.as_ref(), &tx),
-        )
-        .await
-    );
+    try_tx_s!(broadcast_then_look(send, || utxo_tx_shown(coin, tx)).await);
     let spent: Vec<UnspentInfo> = listed
         .into_iter()
         .filter(|unspent| tx.inputs.iter().any(|input| input.previous_output == unspent.outpoint))
@@ -2652,7 +2687,7 @@ where
     if !spent.is_empty() {
         recently_spent.add_spent(spent, tx.hash(), tx.outputs.clone());
     }
-    Ok(tx)
+    Ok(())
 }
 
 async fn build_and_sign_from_sender<T>(
@@ -2794,6 +2829,7 @@ where
         recently_spent,
         outputs,
         false,
+        None,
     )
     .await
 }
@@ -2820,10 +2856,16 @@ where
         recently_spent,
         outputs,
         true,
+        None,
     )
     .await
 }
 
+/// The send of [`generate_and_send_tx`] and [`generate_and_send_tx_with_min_fee_retry`], with an optional `save`
+/// (CRD ch.51 R27a). When it is given, the signed transaction is handed to `save` before its broadcast, and a save
+/// that fails broadcasts nothing, enters nothing and answers a plain error. `recently_spent` is the guard of the
+/// listing the unspents come from; it is held until the accepted transaction is entered.
+#[allow(clippy::too_many_arguments)]
 async fn generate_and_send_tx_inner<T>(
     coin: &T,
     unspents: Vec<UnspentInfo>,
@@ -2832,10 +2874,12 @@ async fn generate_and_send_tx_inner<T>(
     mut recently_spent: RecentlySpentOutPointsGuard<'_>,
     outputs: Vec<TransactionOutput>,
     min_fee_retry: bool,
+    save: Option<SaveSignedFee>,
 ) -> Result<UtxoTx, TransactionErr>
 where
     T: AsRef<UtxoCoinFields> + UtxoTxGenerationOps + UtxoTxBroadcastOps,
 {
+    let save_given = save.is_some();
     let my_address = try_tx_s!(coin.as_ref().derivation_method.iguana_or_err());
     let key_pair = try_tx_s!(coin.as_ref().priv_key_policy.key_pair_or_err());
 
@@ -2864,14 +2908,22 @@ where
                 |built| built.map_err(BuildFailure::Failed),
             )
         },
-        |tx| async move {
-            coin.broadcast_tx(&tx)
-                .await
-                .map(|_| ())
-                .map_err(|e| format!("{}:{}] {:?}", file!(), line!(), e))
+        |tx| {
+            let save = save.clone();
+            async move {
+                match save {
+                    Some(save) => save_then_broadcast(coin, &tx, save).await,
+                    None => coin
+                        .broadcast_tx(&tx)
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| format!("{}:{}] {:?}", file!(), line!(), e)),
+                }
+            }
         },
     )
-    .await?;
+    .await
+    .map_err(|err| plain_if_not_saved(err, save_given))?;
 
     recently_spent.add_spent(spent_unspents, signed.hash(), signed.outputs.clone());
 

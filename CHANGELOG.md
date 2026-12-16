@@ -496,6 +496,36 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   (ARRR); the other coin families send their fee as before. The swap's events and the RPC answers are unchanged,
   and the new field of the record is in no RPC answer. A saved fee that the network no longer takes ends the
   swap at the fee step. Detail: PR #622; CRD ch.51 R27a.
+- **The taker fee of more coins is saved before it is broadcast.** A taker swap that was cut off after its fee was
+  sent could sign and pay a second fee after a restart. For ETH and ERC20 tokens, QRC20 and SLP tokens and Siacoin
+  the fee is now saved in the swap's own record before it is broadcast, and a fee step that runs again sends the
+  saved transaction and signs nothing, as for the coins of PR #622. TRON coins are not covered. Nothing needs to be
+  done. Detail: PR #637; CRD ch.51 (status note of 2026-12-16 after R27a).
+- **A swap transaction of an EVM coin is sent again only when its nonce is still free.** After a failed send, a swap
+  and `recover_funds_of_swap` send the same signed transaction again. Meanwhile another transaction of the address
+  could have taken its nonce, and only one of the two can be mined. The node now looks at the nonce first, while no
+  other send of the address runs. A fee or a payment is sent again only when the nonce is free. A claim or a refund
+  is also sent when the nodes do not agree, but not to a node that reports a later nonce. When another transaction
+  has the nonce of the maker's claim or of either side's refund, the step checks the swap again and signs and sends
+  once more, so the swap no longer needs `recover_funds_of_swap` for that. A fee and a payment are never signed a
+  second time. This applies to ETH and ERC20 tokens. Nothing needs to be done. Detail: PR #637; CRD ch.35 (status
+  note of 2026-12-16 after R35.1.12), ch.51 (the note of the same day at the end of §51.6M).
+- **The error of a refused SLP transaction no longer prints the transaction.** When the check of the bchd server
+  refused an SLP transaction, the error held the whole signed transaction as a list of numbers, also in logs and RPC
+  answers. It now names only the server and the reason. A script that matches the old text needs the new one: "The
+  transaction is not valid with reason ...". Detail: PR #637.
+- **A swap step that fails while the node is stopping no longer ends the swap.** A step that was running when
+  the node was asked to stop could fail because of the stop, and the swap saved that failure as if it were real:
+  a payment step ended the swap, a claim turned to the refund path, a refund was left for
+  `recover_funds_of_swap`. Now, while the node is stopping, the failure of a step is not saved, the swap starts
+  no further step, and at the next start it continues at that step. A payment step then first looks whether its
+  payment is already on chain. Some failures are still saved. They are: a failed send that kept its signed
+  transaction; a swap that could not start; a failed taker fee, when a second fee could be signed after the
+  restart; and in a version-two swap a failed maker payment or taker funding, after which a payment may be out.
+  The last two are not saved when the error says that nothing was signed because the node is stopping.
+  An EVM send that waits for another send of the same address when the node is stopping now ends with such an
+  error and signs nothing; before, it went on and signed. Nothing needs to be done. Detail: PR #637; CRD ch.51
+  (status note of 2026-12-15 after R58B), ch.52 (after R9), ch.35 (after T35.41).
 
 #### Shielded coins
 

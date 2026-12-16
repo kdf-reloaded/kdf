@@ -18,6 +18,11 @@ use std::future::Future as Future03;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
+/// The taker fee that is saved before its broadcast, over the stub nodes of this module.
+mod saved_fee;
+/// The nonce guard of a second broadcast, over the stub nodes of this module.
+mod second_broadcast;
+
 const DIRECT_BOUND_S: f64 = 30.;
 const TX_HASH: &str = "0x1111111111111111111111111111111111111111111111111111111111111111";
 const RECIPIENT: &str = "7Bc1bBDD6A0a722fC9bffC49c921B685ECB84b94";
@@ -63,6 +68,19 @@ enum Shows {
     Fails,
 }
 
+/// What the failover provider of a coin shows when it is asked what became of a transaction the nodes know.
+#[derive(Clone, Copy)]
+enum Fate {
+    /// It does not return the transaction, and the transaction count of the signer is this one.
+    NotReturned(u64),
+    /// It returns the transaction and has no receipt of it.
+    Waits,
+    /// It returns the transaction and a receipt of a success (`true`) or of a failure.
+    Mined(bool),
+    /// Every request fails.
+    Fails,
+}
+
 /// The `eth_getTransactionByHash` result of the legacy transaction `tx`: in the block `block`, or without a block.
 fn node_tx(tx: &SignedEthTx, block: Option<u64>) -> Json {
     let to = match &tx.action {
@@ -86,6 +104,26 @@ fn node_tx(tx: &SignedEthTx, block: Option<u64>) -> Json {
         "v": format!("{:#x}", tx.v),
         "r": format!("{:#x}", tx.r),
         "s": format!("{:#x}", tx.s),
+    })
+}
+
+/// The `eth_getTransactionReceipt` result of the legacy transaction `tx`, mined in the block 90.
+fn node_receipt(tx: &SignedEthTx, succeeded: bool) -> Json {
+    serde_json::json!({
+        "type": "0x0",
+        "status": if succeeded { "0x1" } else { "0x0" },
+        "cumulativeGasUsed": "0x5208",
+        "logs": [],
+        "logsBloom": format!("0x{}", "00".repeat(256)),
+        "transactionHash": format!("{:#x}", tx.tx_hash()),
+        "transactionIndex": "0x0",
+        "blockHash": format!("0x{}", "22".repeat(32)),
+        "blockNumber": "0x5a",
+        "gasUsed": "0x5208",
+        "effectiveGasPrice": "0x3b9aca00",
+        "from": format!("{:#x}", tx.sender()),
+        "to": format!("{:#x}", tx.sender()),
+        "contractAddress": Json::Null,
     })
 }
 
@@ -137,7 +175,11 @@ struct Nodes {
     instances: Vec<Web3Instance>,
     sent: Sent,
     accepting: Arc<AtomicBool>,
+    /// Set: a node that does not accept a broadcast answers an internal error instead of a refusal.
+    internal_errors: Arc<AtomicBool>,
     raw_accepting: Arc<AtomicBool>,
+    /// What the failover provider shows of a transaction; a test that does not set it has no such read.
+    fate: Arc<Mutex<Option<Fate>>>,
     /// The raw transactions the failover provider received.
     submitted: Arc<Mutex<Vec<Vec<u8>>>>,
     nonce_requests: Vec<Arc<AtomicUsize>>,
@@ -159,6 +201,7 @@ impl Nodes {
     fn new(specs: Vec<Spec>) -> Nodes {
         let sent: Sent = Arc::default();
         let accepting = Arc::new(AtomicBool::new(true));
+        let internal_errors = Arc::new(AtomicBool::new(false));
         let asked: Arc<Mutex<Vec<Address>>> = Arc::default();
         let nonce_request_cap = Arc::new(AtomicUsize::new(usize::MAX));
         let shows = Arc::new(Mutex::new(vec![Shows::Nothing; specs.len()]));
@@ -173,6 +216,7 @@ impl Nodes {
             let (sent, accepting, count) = (sent.clone(), accepting.clone(), requests.clone());
             let (asked, cap, script) = (asked.clone(), nonce_request_cap.clone(), spec.script);
             let (shows, known, tx_asked) = (shows.clone(), known.clone(), tx_asked.clone());
+            let internal_errors = internal_errors.clone();
             let handler = move |call: &Call| match call.method.as_str() {
                 "eth_getTransactionByHash" => {
                     let hash = call.request["params"][0].as_str().unwrap().trim_start_matches("0x");
@@ -213,9 +257,20 @@ impl Nodes {
                     if accepting.load(AtomicOrdering::SeqCst) {
                         known.lock().unwrap().insert(tx.tx_hash(), tx);
                         Reply::Body(result_body(&call.request, &format!(r#""{TX_HASH}""#)))
+                    } else if internal_errors.load(AtomicOrdering::SeqCst) {
+                        Reply::Body(error_body(&call.request, -32603, "internal error"))
                     } else {
                         Reply::Body(error_body(&call.request, -32000, "nonce too low"))
                     }
+                },
+                // The tip a read of a kept transaction is made at; a node that is silent has none.
+                "eth_getBlockByNumber" => match script[0] {
+                    Ans::N(_) => {
+                        let tip = super::eth_swap_evidence_tests::rpc_block(100, now_ms() / 1000);
+                        Reply::Body(result_body(&call.request, &tip.to_string()))
+                    },
+                    Ans::Hang => Reply::Hang,
+                    Ans::Fail => Reply::Fail("HTTP 502 Bad Gateway".to_owned()),
                 },
                 _ => panic!("the stub node does not serve this method"),
             };
@@ -236,7 +291,9 @@ impl Nodes {
             instances,
             sent,
             accepting,
+            internal_errors,
             raw_accepting: Arc::new(AtomicBool::new(true)),
+            fate: Arc::default(),
             submitted: Arc::default(),
             nonce_requests,
             asked,
@@ -274,12 +331,33 @@ impl Nodes {
     fn asked(&self) -> Vec<Address> { self.asked.lock().unwrap().clone() }
 }
 
-/// The failover provider of a coin over `nodes`: it answers the gas price and the fee history and takes the raw
-/// submission.
+/// The failover provider of a coin over `nodes`: it answers the gas price and the fee history, takes the raw
+/// submission, and answers what became of a transaction when a test sets a [`Fate`].
 fn main_provider(nodes: &Nodes) -> crate::eth::alloy_compat::KdfProvider {
     let (submitted, raw_accepting) = (nodes.submitted.clone(), nodes.raw_accepting.clone());
-    let known = nodes.known.clone();
+    let (known, fate) = (nodes.known.clone(), nodes.fate.clone());
     let (main, _main_sender) = stub_provider(&["http://main.test"], 10., move |call| match call.method.as_str() {
+        method @ ("eth_getTransactionByHash" | "eth_getTransactionReceipt" | "eth_getTransactionCount") => {
+            let fate = fate.lock().unwrap().expect("the test set no fate of a transaction");
+            let asked_for = || {
+                let hash = call.request["params"][0].as_str().unwrap().trim_start_matches("0x");
+                let tx = known.lock().unwrap().get(&H256::from_str(hash).unwrap()).cloned();
+                tx.expect("the failover provider was asked for a transaction the test did not give")
+            };
+            let result = match (method, fate) {
+                (_, Fate::Fails) => return Reply::Fail("HTTP 502 Bad Gateway".to_owned()),
+                ("eth_getTransactionByHash", Fate::NotReturned(_)) => "null".to_owned(),
+                ("eth_getTransactionByHash", Fate::Waits) => node_tx(&asked_for(), None).to_string(),
+                ("eth_getTransactionByHash", Fate::Mined(_)) => node_tx(&asked_for(), Some(90)).to_string(),
+                ("eth_getTransactionReceipt", Fate::Waits) => "null".to_owned(),
+                ("eth_getTransactionReceipt", Fate::Mined(succeeded)) => {
+                    node_receipt(&asked_for(), succeeded).to_string()
+                },
+                ("eth_getTransactionCount", Fate::NotReturned(count)) => format!(r#""{count:#x}""#),
+                _ => panic!("the fate of the transaction has no such request"),
+            };
+            Reply::Body(result_body(&call.request, &result))
+        },
         "eth_gasPrice" => Reply::Body(result_body(&call.request, r#""0x3b9aca00""#)),
         "eth_feeHistory" => Reply::Body(result_body(
             &call.request,
@@ -3831,7 +3909,7 @@ fn t35_47_the_second_broadcast_of_a_kept_payment_records_its_hash() {
     let coins_ctx = CoinsContext::from_ctx(&ctx).unwrap();
     let kept = signed_tx_of(&own_key(&coin), tx_count(5));
 
-    let answer = block_on(coin.rebroadcast_kept_payment(&kept));
+    let answer = block_on(coin.rebroadcast_kept_payment(&kept, crate::KeptTransactionKind::Payment));
     assert!(
         answer == crate::PaymentRebroadcast::Held,
         "no node took the transaction"

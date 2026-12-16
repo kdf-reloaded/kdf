@@ -51,13 +51,22 @@ fn tron_payment_sent(
     Box::new(fut.boxed().compat())
 }
 
+/// The recipient and the amount, in the smallest unit of `coin`, of the transfer that pays the taker fee of an EVM
+/// coin. Only the fee portion is sent on-chain; the burn portion, if any, is implicit and is not sent as a separate
+/// transfer.
+fn evm_fee_transfer(coin: &EthCoin, dex_fee: &DexFee, fee_addr: &[u8]) -> Result<(Address, U256), String> {
+    let address = try_s!(addr_from_raw_pubkey(fee_addr));
+    let amount = try_s!(wei_from_big_decimal(&dex_fee.fee_amount().to_decimal(), coin.decimals));
+    Ok((address, amount))
+}
+
 #[async_trait]
 impl SwapOps for EthCoin {
     fn send_taker_fee(&self, dex_fee: &DexFee, fee_addr: &[u8], _uuid: &[u8]) -> TransactionFut {
-        let address = try_tx_fus!(addr_from_raw_pubkey(fee_addr));
         // A TRON coin sends a TRX `TransferContract` or a TRC20 `transfer` of the fee, and nothing for a burn
         // share (CRD ch.21 D21.B9, §21.11C).
         if self.is_tron_family() {
+            let address = try_tx_fus!(addr_from_raw_pubkey(fee_addr));
             let (coin, dex_fee) = (self.clone(), dex_fee.clone());
             let fee_address = TronAddress::from_evm_address(address);
             let fut = async move {
@@ -68,17 +77,39 @@ impl SwapOps for EthCoin {
             };
             return Box::new(fut.boxed().compat());
         }
-        // For EVM coins, only the fee portion is sent on-chain; the burn
-        // portion (if any) is implicit — not sent as a separate transfer.
-        let amount = dex_fee.fee_amount();
+        let (address, amount) = try_tx_fus!(evm_fee_transfer(self, dex_fee, fee_addr));
+        Box::new(self.send_to_address(address, amount).map(TransactionEnum::from))
+    }
 
-        Box::new(
-            self.send_to_address(
-                address,
-                try_tx_fus!(wei_from_big_decimal(&amount.to_decimal(), self.decimals)),
-            )
-            .map(TransactionEnum::from),
-        )
+    /// The fee of [`SwapOps::send_taker_fee`], saved under the nonce lock before a node is asked to broadcast it
+    /// ([`EthCoin::send_to_address_saved_first`]). A coin of the TRON family does not support it.
+    async fn send_taker_fee_saved_first(
+        &self,
+        dex_fee: &DexFee,
+        fee_addr: &[u8],
+        _uuid: &[u8],
+        save: crate::saved_fee::SaveSignedFee,
+    ) -> Option<Result<TransactionEnum, TransactionErr>> {
+        if self.is_tron_family() {
+            return None;
+        }
+        let (address, amount) = match evm_fee_transfer(self, dex_fee, fee_addr) {
+            Ok(transfer) => transfer,
+            Err(e) => return Some(Err(TransactionErr::Plain(ERRL!("{}", e)))),
+        };
+        let sending = self.send_to_address_saved_first(address, amount, Some(save));
+        Some(sending.compat().await.map(TransactionEnum::from))
+    }
+
+    /// The read of the saved transaction comes first, and it is broadcast only when its nonce is free
+    /// ([`EthCoin::broadcast_saved_fee`]). A coin of the TRON family does not support it.
+    async fn broadcast_saved_taker_fee(&self, tx_bytes: &[u8]) -> Option<Result<TransactionEnum, TransactionErr>> {
+        use crate::eth::alloy_compat::assert_send_future;
+
+        if self.is_tron_family() {
+            return None;
+        }
+        Some(assert_send_future(self.broadcast_saved_fee(tx_bytes)).await)
     }
 
     fn send_maker_payment(
@@ -554,7 +585,8 @@ impl SwapOps for EthCoin {
         }
         // CRD ch.35, status note of 2026-12-14 after R35.1.12, item 1: a second broadcast that answers that a node
         // holds the transaction starts the look for it. The answer does not wait for the look (item 4).
-        Some(assert_send_future(self.rebroadcast_kept_send_with_look(kept_tx)).await)
+        let kind = crate::KeptTransactionKind::Payment;
+        Some(assert_send_future(self.rebroadcast_kept_send_with_look(kept_tx, kind)).await)
     }
 
     /// An EVM coin has this read for a signed EVM transaction that the coin's own address signed (CRD ch.51 §51.6M
@@ -594,11 +626,15 @@ impl SwapOps for EthCoin {
     ///
     /// A second broadcast that answers that a node holds the transaction starts the look for it
     /// ([`EthCoin::rebroadcast_kept_send_with_look`]; CRD ch.35, status note of 2026-12-14 after R35.1.12, item 1).
-    async fn rebroadcast_kept_transaction(&self, kept_tx: &TransactionEnum) -> Option<crate::PaymentRebroadcast> {
+    async fn rebroadcast_kept_transaction(
+        &self,
+        kept_tx: &TransactionEnum,
+        kind: crate::KeptTransactionKind,
+    ) -> Option<crate::PaymentRebroadcast> {
         use crate::eth::alloy_compat::assert_send_future;
 
         let kept_tx = self.own_kept_transaction(kept_tx)?;
-        Some(assert_send_future(self.rebroadcast_kept_send_with_look(kept_tx)).await)
+        Some(assert_send_future(self.rebroadcast_kept_send_with_look(kept_tx, kind)).await)
     }
 
     /// CRD ch.51 §51.6J, status note of 2026-12-14, items 3 and 5: the legacy claim and refund of an EVM coin and of

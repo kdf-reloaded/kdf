@@ -62,6 +62,9 @@ const SLP_GENESIS: &str = "GENESIS";
 
 #[path = "slp/slp_coin_ops.rs"] mod slp_coin_ops;
 #[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "slp/slp_saved_fee_tests.rs"]
+mod slp_saved_fee_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "slp/slp_swap_evidence_tests.rs"]
 mod slp_swap_evidence_tests;
 

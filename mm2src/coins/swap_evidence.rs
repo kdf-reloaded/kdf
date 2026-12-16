@@ -617,6 +617,25 @@ pub fn is_failed_send_nonce_unused(err: &str) -> bool {
         .is_some_and(|at| err[at + UNDETERMINED_PREFIX.len()..].starts_with(FAILED_SEND_NONCE_UNUSED))
 }
 
+/// The fixed text that says a send signed nothing because the node is stopping: the wait for the nonce lock of the
+/// send ended with the stop of the node, so no nonce was read, nothing was signed and nothing was broadcast. It holds
+/// no character that the `{:?}` formatting of a text changes, so it stays in an error text that a swap formats into
+/// an abort reason.
+pub const SEND_STOPPED_BEFORE_SIGNING: &str = "the send signed nothing because the node is stopping";
+
+/// The error text of a send of `ticker` whose wait for the nonce lock ended because the node is stopping: the
+/// marker [`SEND_STOPPED_BEFORE_SIGNING`], the ticker and the stop of the node.
+pub fn send_stopped_before_signing_text(ticker: &str) -> String {
+    format!(
+        "{SEND_STOPPED_BEFORE_SIGNING}: {ticker} send, MM is stopping, aborting sign_and_send_transaction_impl in \
+         NONCE_LOCK"
+    )
+}
+
+/// Whether the error text of a send carries [`SEND_STOPPED_BEFORE_SIGNING`]. The text may be wrapped (`file:line] `)
+/// or formatted with `{:?}`.
+pub fn is_send_stopped_before_signing(err: &str) -> bool { err.contains(SEND_STOPPED_BEFORE_SIGNING) }
+
 impl Undetermined {
     /// The error text of this read: [`UNDETERMINED_PREFIX`], the reason, and what each node said, as
     /// `(label: summary; label: summary)`. A summary is the decision or the fixed error text of the node's `ask`,
@@ -1118,6 +1137,42 @@ mod tests {
             "a plain error is recognized"
         );
         assert!(!is_failed_send_nonce_unused(""), "an empty text is recognized");
+    }
+
+    /// The error text of a send that signed nothing because the node is stopping is recognized, plain, wrapped and
+    /// after the `{:?}` formatting that the swap states give it; a text without the marker is not, and the marker
+    /// is not part of any other fixed text of this module.
+    #[test]
+    fn the_stop_of_a_send_before_signing_is_recognized_by_its_marker() {
+        let text = send_stopped_before_signing_text("ETH");
+        assert!(
+            text.contains("ETH") && text.contains("MM is stopping"),
+            "the text lost its facts"
+        );
+        let wrapped = format!("eth_impl.rs:1:1] {text:?}");
+        let formatted = format!("{:?}", crate::TransactionErr::Plain(wrapped.clone()));
+        let in_reason = format!("Maker payment send failed: {formatted:?}");
+        for shown in [text.clone(), wrapped, formatted, in_reason] {
+            assert!(
+                is_send_stopped_before_signing(&shown),
+                "the marker is not recognized in a text of a send"
+            );
+        }
+        for other in [
+            "",
+            "connection refused",
+            "MM is stopping, aborting sign_and_send_transaction_impl in NONCE_LOCK",
+            FAILED_SEND_NONCE_UNUSED,
+        ] {
+            assert!(
+                !is_send_stopped_before_signing(other),
+                "a text without the marker is recognized"
+            );
+        }
+        assert!(
+            !is_send_stopped_before_signing(&undetermined(FAILED_SEND_NONCE_UNUSED, &[])),
+            "the unused nonce of a failed send carries the marker"
+        );
     }
 
     #[test]

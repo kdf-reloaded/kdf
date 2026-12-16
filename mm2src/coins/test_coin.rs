@@ -291,7 +291,13 @@ impl SwapOps for TestCoin {
     }
 
     // The trait default, listed so a test can mock it.
-    async fn rebroadcast_kept_transaction(&self, kept_tx: &TransactionEnum) -> Option<PaymentRebroadcast> { None }
+    async fn rebroadcast_kept_transaction(
+        &self,
+        kept_tx: &TransactionEnum,
+        kind: crate::KeptTransactionKind,
+    ) -> Option<PaymentRebroadcast> {
+        None
+    }
 
     async fn search_for_swap_tx_spend_my(
         &self,

@@ -206,8 +206,8 @@ pub enum SendOutputsErr {
         _0
     )]
     InFlightSpendWaitTimeout(u64),
-    /// The swap could not save the signed taker fee; nothing was broadcast (CRD ch.51 R27).
-    #[display(fmt = "the signed fee transaction was not saved, nothing was broadcast: {}", _0)]
+    /// The swap could not save the signed taker fee, so it was not broadcast (CRD ch.51 R27).
+    #[display(fmt = "the signed fee transaction was not saved, so it was not broadcast: {}", _0)]
     SignedFeeNotSaved(String),
     /// The saved taker fee could not be broadcast and the backend does not show it (CRD ch.51 R27).
     #[display(
