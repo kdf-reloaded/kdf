@@ -2567,13 +2567,14 @@ where
     Ok(signed)
 }
 
-/// The text of a signed taker fee that the swap could not save: nothing was broadcast (CRD ch.51 R27).
-pub(crate) const SIGNED_FEE_NOT_SAVED: &str = "the signed fee transaction was not saved, nothing was broadcast";
+/// The text of a signed taker fee that the swap could not save (CRD ch.51 R27). It speaks of that transaction only: an
+/// earlier version of the fee may have been broadcast and refused.
+pub(crate) const SIGNED_FEE_NOT_SAVED: &str = "the signed fee transaction was not saved, so it was not broadcast";
 
 /// The error of a send that was given a save (`save_given`), as the caller reports it (CRD ch.51 R27a). The retry
-/// module keeps the transaction of a failed broadcast in its error; a save that failed broadcast nothing, so an error
-/// whose text holds [`SIGNED_FEE_NOT_SAVED`] becomes a plain error with the same text and carries no transaction.
-/// Every other error, and every error of a send without a save, stays as it is.
+/// module keeps the transaction of a failed broadcast in its error; one that was not saved was not broadcast, so an
+/// error whose text holds [`SIGNED_FEE_NOT_SAVED`] becomes a plain error with the same text and carries no
+/// transaction. Every other error, and every error of a send without a save, stays as it is.
 pub(crate) fn plain_if_not_saved(err: TransactionErr, save_given: bool) -> TransactionErr {
     match err {
         TransactionErr::TxRecoverable(_, text) if save_given && text.contains(SIGNED_FEE_NOT_SAVED) => {

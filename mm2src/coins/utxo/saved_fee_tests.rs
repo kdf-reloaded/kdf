@@ -146,6 +146,34 @@ fn a_fee_that_is_not_saved_is_not_broadcast() {
     assert_eq!(listed_outpoints(&coin), vec![listed_outpoint()]);
 }
 
+/// The text of a save that fails is never read as a refusal for the fee: the send ends without another version.
+#[test]
+fn a_failed_save_that_speaks_of_an_insufficient_fee_is_not_a_refusal() {
+    let (coin, server) = coin_over_stub();
+    let calls = Arc::new(StdMutex::new(0usize));
+    let counted = calls.clone();
+    let save: SaveSignedFee = Arc::new(move |_bytes: Vec<u8>| {
+        *counted.lock().unwrap() += 1;
+        Box::pin(futures::future::ready(Err("66: insufficient fee".to_owned())))
+    });
+
+    let err = block_on(send_outputs_from_my_address_saving(
+        coin.clone(),
+        fee_outputs(),
+        Some(save),
+    ))
+    .unwrap_err();
+
+    let text = match err {
+        TransactionErr::Plain(text) => text,
+        _ => panic!("a fee that was not saved answers a plain error"),
+    };
+    assert!(text.contains(SIGNED_FEE_NOT_SAVED));
+    assert_eq!(*calls.lock().unwrap(), 1, "no other version was signed");
+    assert_eq!(server.requests(BROADCAST), 0, "nothing was broadcast");
+    assert_eq!(listed_outpoints(&coin), vec![listed_outpoint()]);
+}
+
 /// The retry at a raised rate whose save fails: the first version was refused, the second is not broadcast, and the
 /// error is a plain one that carries no transaction.
 #[test]
@@ -176,7 +204,8 @@ fn a_retry_that_is_not_saved_is_not_broadcast() {
         TransactionErr::Plain(text) => text,
         _ => panic!("a retry that was not saved answers a plain error"),
     };
-    assert!(text.contains(SIGNED_FEE_NOT_SAVED), "{text}");
+    assert!(text.contains(SIGNED_FEE_NOT_SAVED));
+    assert!(!text.contains("refused again"), "the second version was not sent");
     assert_eq!(*calls.lock().unwrap(), 2);
     assert_eq!(server.requests(BROADCAST), 1, "only the first version was broadcast");
     assert_eq!(listed_outpoints(&coin), vec![listed_outpoint()]);
@@ -213,6 +242,7 @@ fn a_second_retry_that_is_not_saved_is_not_broadcast() {
         _ => panic!("a retry that was not saved answers a plain error"),
     };
     assert!(text.contains(SIGNED_FEE_NOT_SAVED));
+    assert!(!text.contains("refused again"), "the third version was not sent");
     assert_eq!(*calls.lock().unwrap(), 3);
     assert_eq!(
         server.requests(BROADCAST),

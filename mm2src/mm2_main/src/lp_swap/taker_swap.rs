@@ -197,9 +197,9 @@ async fn save_my_taker_swap_event(ctx: &MmArc, swap: &TakerSwap, event: TakerSav
 /// in the browser build). The swap must have a taker record. The error text never carries the bytes.
 ///
 /// The save refuses when the record already holds a different signed fee, unless that fee is one of
-/// `saved_by_this_step`, the bytes the same fee step handed to its save before (the repeat at a raised fee rate
-/// replacing its own first attempt): within one swap a fee that another step saved is never replaced. The same bytes
-/// saved again are a success with nothing written. A refusal leaves the record as it was.
+/// `saved_by_this_step`, the bytes the same fee step handed to its save before (every repeat at a raised fee rate may
+/// replace the versions this step saved before it): within one swap a fee that another step saved is never replaced.
+/// The same bytes saved again are a success with nothing written. A refusal leaves the record as it was.
 async fn save_signed_taker_fee(
     ctx: &MmArc,
     uuid: Uuid,
@@ -5912,7 +5912,7 @@ mod taker_swap_tests {
                 MockResult::Return(Box::pin(async move {
                     if let Err(e) = save(tx.tx_hex()).await {
                         return Some(Err(coins::TransactionErr::Plain(format!(
-                            "the signed fee transaction was not saved, nothing was broadcast: {e}"
+                            "the signed fee transaction was not saved, so it was not broadcast: {e}"
                         ))));
                     }
                     Some(broadcast(&tx).map(|_| tx))

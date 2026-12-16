@@ -604,10 +604,13 @@ backend refused for its fee (item 4).
 >
 > 1. *A failed save.* In every family the error of a fee that could not be
 >    saved holds no transaction, because that transaction was not broadcast.
+>    When it is a repeat at a raised fee rate that could not be saved, the
+>    send ends there, and the error does not say that the repeat was refused.
 > 2. *QRC20.* The fee is a transfer of the token in a QTUM transaction. It
->    is saved and broadcast as the fee of a UTXO coin is, the repeat at a
->    raised fee rate included (item 4), and its inputs are held by the
->    guard that every QRC20 send of the coin takes (item 5).
+>    is saved and broadcast as the fee of a UTXO coin is, every repeat at a
+>    raised fee rate included (item 4; chapter 38, the status note of
+>    2026-12-16 before T38.6.6o.1), and its inputs are held by the guard
+>    that every QRC20 send of the coin takes (item 5).
 > 3. *SLP.* The fee is a transfer of the token in a transaction of the
 >    platform coin. The token's check of a signed transaction comes before
 >    the save, so a transaction that the check refuses is neither saved nor
@@ -5313,7 +5316,10 @@ Reloaded-original divergence from both rows, documented here as such.
 >      signed fee could not be saved, and when a coin has no room in its
 >      chain of unconfirmed transactions (the status note of 2026-12-15 in
 >      §51.6G): a resumed swap takes its places without a check. The event
->      holds no transaction, as R27a item 2 requires.
+>      holds no transaction, as R27a item 2 requires. Known limit: a swap
+>      that stopped at the fee stage before its room was checked resumes
+>      there without that check, so its fee can be sent although its
+>      payment then finds no room.
 > 3. *No next stage.* When a stage ends while the node is stopping, the
 >    run loop saves what items 1 and 2 let it save and exits instead of
 >    starting the next stage. The swap is not marked finished and no
@@ -6607,10 +6613,12 @@ for:
 >   them; a failed broadcast whose transaction the backend then shows counts
 >   as sent.
 > - *A UTXO coin.* A repeat whose save fails is not broadcast, and the error
->   holds no transaction.
-> - *QRC20.* The repeat at a raised fee rate is saved before its broadcast
->   and spends the inputs of the refused transaction; saved bytes whose
->   input is spent end the send with an error, and nothing is signed.
+>   holds no transaction and does not say that the repeat was refused. This
+>   holds for the first and for the second repeat.
+> - *QRC20.* Every repeat at a raised fee rate is saved before its broadcast
+>   and spends the inputs of all the refused transactions before it; saved
+>   bytes whose input is spent end the send with an error, and nothing is
+>   signed.
 > - *SLP.* The order is sign, check, save, broadcast, with the guard of the
 >   platform coin held. A fee that the check refuses is not saved and not
 >   broadcast; saved bytes that it refuses are not broadcast; neither error
