@@ -98,6 +98,14 @@ as library tests of `mm2_main`, with no Docker. The `docker_tests` binary is onl
 local Docker chains: it pulls images and starts containers unless `_MM2_TEST_CONF` is set. The tests of
 `mm2_tests` that need no public server run in CI; see [Node tests of `mm2_main`](#node-tests-of-mm2_main).
 
+The QRC20 and SLP docker tests run with the command below. It takes about eight minutes without the build, and needs
+the host ports 7000, 8000, 9000 and 10000. At the start the runner removes every running container of its two images.
+
+```bash
+scripts/with-test-passphrases.sh cargo test -p mm2_main --bin docker_tests --features regtest-netid -- \
+  --test-threads=1 docker_tests::qrc20_tests docker_tests::slp_tests
+```
+
 What carries the attribute:
 
 - `coins`: the tests of `utxo/utxo_tests.rs` that build an Electrum client or activate a coin on a public
