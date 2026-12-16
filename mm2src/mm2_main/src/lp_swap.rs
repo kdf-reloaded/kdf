@@ -734,6 +734,18 @@ pub(crate) fn add_active_swap_v2_for_test(ctx: &MmArc, uuid: Uuid, maker_coin: &
     SwapsContext::from_ctx(ctx).unwrap().add_active_swap_v2(info);
 }
 
+/// Removes the swap that [`add_active_swap_v2_for_test`] registered, as the V2 swap state machines do at their end.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn remove_active_swap_v2_for_test(ctx: &MmArc, uuid: &Uuid) {
+    SwapsContext::from_ctx(ctx).unwrap().remove_active_swap_v2(uuid);
+}
+
+/// Registers a running legacy swap, as the run functions of the legacy swaps do. It runs until the guard is dropped.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn register_running_swap_for_test(ctx: &MmArc, swap: Arc<dyn AtomicSwap>) -> RunningSwapGuard {
+    SwapsContext::from_ctx(ctx).unwrap().register_running_swap(swap)
+}
+
 /// Get number of currently running swaps
 pub fn running_swaps_num(ctx: &MmArc) -> u64 {
     let swap_ctx = SwapsContext::from_ctx(ctx).unwrap();

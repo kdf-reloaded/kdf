@@ -15,8 +15,10 @@
 
 use super::*;
 use crate::mm2::database::init_and_migrate_db;
-use crate::mm2::lp_swap::my_swaps_dir;
 use crate::mm2::lp_swap::terminal_report_tests::{record, Outcome, Role};
+use crate::mm2::lp_swap::{add_active_swap_v2_for_test, my_swap_file_path, my_swaps_dir,
+                          register_running_swap_for_test, remove_active_swap_v2_for_test, AtomicSwap, LockedAmount,
+                          SavedSwapIo};
 use common::block_on;
 use db_common::sqlite::rusqlite::Connection;
 use mm2_core::mm_ctx::MmCtxBuilder;
@@ -389,6 +391,87 @@ fn import_swaps_skips_a_redacted_copy_on_both_surfaces() {
         &sorted(&[legacy_complete, versioned_complete]),
         "the listing after the two imports",
     );
+}
+
+/// An entry of the registry of the running legacy swaps.
+struct RunningSwap {
+    uuid: Uuid,
+}
+
+impl AtomicSwap for RunningSwap {
+    fn locked_amount(&self) -> Vec<LockedAmount> { Vec::new() }
+
+    fn uuid(&self) -> &Uuid { &self.uuid }
+
+    fn maker_coin(&self) -> &str { "RIN" }
+
+    fn taker_coin(&self) -> &str { "KMD" }
+}
+
+/// The record of a swap that runs in this node is not replaced, on both surfaces, for a legacy swap and for a
+/// version-two swap: it is an entry of `skipped` with one fixed text, the stored record and the swap index stay as they
+/// are, and the other record of the call is imported. The same call imports it after the swap has left the registry.
+#[test]
+fn import_swaps_does_not_replace_the_record_of_a_running_swap_on_both_surfaces() {
+    let text = "the swap is running on this node; its record is not replaced";
+    for (on_versioned_surface, version_two) in [(false, false), (false, true), (true, false), (true, true)] {
+        let node = SwapNode::new();
+        let ctx = &node.ctx;
+        let (running, other) = (Uuid::new_v4(), Uuid::new_v4());
+        let import = || -> Json {
+            let replacement = record(running, Role::Maker, "RIN", "KMD", Outcome::NegotiationRefusal, false);
+            let params = json!({ "swaps": [replacement, record_json(other, Role::Maker)] });
+            if on_versioned_surface {
+                versioned_result(versioned(ctx, "import_swaps", Some(params), 216), 216)
+            } else {
+                let body: Json = json::from_str(&legacy_success(ctx, "import_swaps", params)).unwrap();
+                body["result"].clone()
+            }
+        };
+        let stored = || std::fs::read(my_swap_file_path(ctx, &running)).unwrap();
+        let listed = || {
+            let body: Json = json::from_str(&legacy_success(ctx, "all_swaps_uuids_by_filter", json!({}))).unwrap();
+            sorted_uuids(&body["result"])
+        };
+
+        // The record is stored without a row in the swap index, so that a written row would be seen.
+        let own_record = record(running, Role::Maker, "RIN", "KMD", Outcome::Success, false);
+        assert!(block_on(own_record.save_to_db(ctx)).is_ok(), "the record is stored");
+        let own_file = stored();
+        let guard = if version_two {
+            add_active_swap_v2_for_test(ctx, running, "RIN", "KMD");
+            None
+        } else {
+            Some(register_running_swap_for_test(
+                ctx,
+                Arc::new(RunningSwap { uuid: running }),
+            ))
+        };
+
+        let mut skipped = json::Map::new();
+        skipped.insert(running.to_string(), json!(text));
+        same(
+            &import(),
+            &json!({ "imported": [other], "skipped": skipped }),
+            "the result while the swap runs",
+        );
+        same(&stored(), &own_file, "the stored record of the running swap");
+        same(&listed(), &sorted(&[other]), "the listing while the swap runs");
+
+        drop(guard);
+        remove_active_swap_v2_for_test(ctx, &running);
+        same(
+            &import(),
+            &json!({ "imported": [running, other], "skipped": {} }),
+            "the result after the swap has left the registry",
+        );
+        assert!(stored() != own_file, "the record is replaced after the swap has ended");
+        same(
+            &listed(),
+            &sorted(&[running, other]),
+            "the listing after the swap has left the registry",
+        );
+    }
 }
 
 /// A request without a list of swaps is refused: the legacy handler reads the `swaps` member of the body with the
