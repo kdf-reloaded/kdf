@@ -540,6 +540,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   switched off now keeps its port without a moment in which another test could be given it. With two copies of the
   module side by side on two cores, 51 of 220 runs failed before and 0 of 60 after. Five tests of the dial gap
   still measure wall-clock time and can fail on a host loaded that heavily. No production code changes.
+- **Three more tests no longer depend on how fast the host is.** The test that a search for a spend asks every
+  Electrum server relied on the server with the spend not being the fastest; that server now answers only after the
+  two others were asked. A QRC20 subscription test gave a repeated placement 5 seconds; the test server now holds its
+  answer back until the placement has happened, and two related tests do the same. A taker test had a lock time one
+  second away; it now repeats its run with a later lock time when the host was too slow for the run to say anything.
+  With many copies side by side, the search test failed in 6 of 400 runs before and the taker test in 75 of 400; the
+  QRC20 test, with its process stopped for 6 seconds at a time, failed in 7 of 400. After, none of 400 runs of each
+  failed. No production code changes. Detail: PR #644.
+- **CI no longer needs packages.microsoft.com to install protoc.** The hosted runner image lists that server as a
+  package source, and when it refused, `apt-get update` failed and the job stopped. Every "Install protoc" step now
+  runs `scripts/install-protoc.sh`, which removes that source first. protoc comes from the Ubuntu archive, as before.
+  Detail: PR #644.
 - **Two more tests no longer fail on a loaded host.** A swap-evidence readiness test closed a test server's
   connection and started the check before the client had seen that connection end. The check then failed at once
   over the dead connection and never waited for the silent server. The test now waits until the client has seen
