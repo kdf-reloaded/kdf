@@ -514,12 +514,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   cores, the readiness test failed in 12 of 56 runs before and in none of 408 after. The recovery test failed in 1
   of 304 runs before, and its module in 40 of 56 runs next to a build; after, the test passed all 408 runs and
   the module all 168. No production code changes.
-- **Seven QRC20 and SLP docker tests work again.** No CI job ran them, so they had fallen behind the node.
+- **Seven QRC20 and SLP docker tests work again, and CI runs them now.** No CI job ran them before, so they had
+  fallen behind the node. The `docker-tests` job now runs every QRC20 and SLP docker test that is not ignored.
   Four QTUM tests started their node with a coin entry without `dust`, which made the smallest trade of an order too
   small to be accepted; they now use the value of the public coins file. A QRC20 swap test compared the swap status
   with an old list of event names, and a unit test now keeps that list equal to the node's. The two swap tests of an
   SLP token named no bchd node, which such a swap needs; they now start a small one that validates the tokens against
-  the test chain. The node itself is unchanged.
+  the test chain. The node itself is unchanged. Detail: PR #641.
 
 ### Plans touched
 

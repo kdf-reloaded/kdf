@@ -98,8 +98,9 @@ as library tests of `mm2_main`, with no Docker. The `docker_tests` binary is onl
 local Docker chains: it pulls images and starts containers unless `_MM2_TEST_CONF` is set. The tests of
 `mm2_tests` that need no public server run in CI; see [Node tests of `mm2_main`](#node-tests-of-mm2_main).
 
-The QRC20 and SLP docker tests run with the command below. It takes about eight minutes without the build, and needs
-the host ports 7000, 8000, 9000 and 10000. At the start the runner removes every running container of its two images.
+The QRC20 and SLP docker tests run in the CI job `docker-tests`. The command below runs them locally. It takes about
+eight minutes without the build, and needs the host ports 7000, 8000, 9000 and 10000. At the start the runner removes
+every running container of its two images.
 
 ```bash
 scripts/with-test-passphrases.sh cargo test -p mm2_main --bin docker_tests --features regtest-netid -- \
