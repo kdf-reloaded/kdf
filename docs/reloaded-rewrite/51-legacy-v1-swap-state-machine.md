@@ -5236,7 +5236,10 @@ Reloaded-original divergence from both rows, documented here as such.
 >    starting the next stage. The swap is not marked finished and no
 >    report of R48 is made. A stage after which the swap has no next
 >    stage, and whose events are all saved, ends the run as before,
->    with its report.
+>    with its report. One exception: after a saved `StartFailed` the run
+>    goes on to the end of the swap, so `Finished` is saved and the report
+>    is made. A record that does not begin with `Started` cannot be
+>    resumed, so the next start could not finish that swap.
 >
 > The stop signal of a running swap is unchanged. A swap whose loop has
 > not yet observed it still ends at its next stage end by item 3.
@@ -6661,7 +6664,8 @@ of 2026-12-15 after R58B).* For a maker and for a taker:
 6. a success event after which the swap has no next stage, returned
    while the node is stopping, is saved and the report is made;
 7. every failure event type of both roles is covered, with `StartFailed`
-   saved in both roles;
+   saved in both roles; the record of a swap that could not start while
+   the node is stopping holds `StartFailed` and `Finished`;
 8. a failed taker fee while the node is stopping: not saved at the fee
    deadline, for a coin that is not ready, when the record holds the
    signed fee, and when the error has the marker; the resumed stage signs

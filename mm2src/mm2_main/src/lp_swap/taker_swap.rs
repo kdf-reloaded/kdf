@@ -1046,6 +1046,10 @@ impl TakerSwapEvent {
         }
     }
 
+    /// Whether a later start cannot resume from the record that ends with this event: `StartFailed`, whose record
+    /// does not begin with the start event. The run goes on to the end of such a swap while stopping.
+    pub(super) fn cannot_be_resumed(&self) -> bool { matches!(self, TakerSwapEvent::StartFailed(_)) }
+
     /// The decision of the run for the batch `events` of a step, when the stop flag is `stopping`.
     /// `fee_step_resumes` is the answer of the fee step for this batch.
     pub(super) fn decide_batch(
@@ -1054,9 +1058,13 @@ impl TakerSwapEvent {
         stopping: bool,
         fee_step_resumes: bool,
     ) -> super::swap_step_stop::BatchDecision {
-        super::swap_step_stop::decide_batch(events, has_next_step, stopping, |event| {
-            event.is_unsaved_while_stopping(fee_step_resumes)
-        })
+        super::swap_step_stop::decide_batch(
+            events,
+            has_next_step,
+            stopping,
+            |event| event.is_unsaved_while_stopping(fee_step_resumes),
+            TakerSwapEvent::cannot_be_resumed,
+        )
     }
 }
 
@@ -6657,6 +6665,89 @@ mod taker_swap_tests {
                 // Each case in a thread of its own: its mocks and its scripted chain stay in it.
                 let decision = std::thread::spawn(move || case().decision(false)).join().unwrap();
                 assert_eq!(decision, SAVED_AND_GOES_ON);
+            }
+        }
+
+        /// A taker swap of its own node whose start step fails, run as `run_taker_swap` runs its loop (the run itself
+        /// needs the peer-to-peer context of a whole node, so the loop is driven here in its order: the step, the
+        /// decision, the save and the apply of the kept events, then the end of the batch). Returns the saved record.
+        fn drive_a_swap_whose_start_fails(stopping: bool) -> TakerSavedSwap {
+            let ctx = node_with_records();
+            if stopping {
+                ctx.stop().unwrap();
+            }
+            assert_eq!(ctx.is_stopping(), stopping);
+            TestCoin::ticker.mock_safe(|_| MockResult::Return("TICKER"));
+            TestCoin::swap_contract_address.mock_safe(|_| MockResult::Return(None));
+            TestCoin::min_tx_amount.mock_safe(|_| MockResult::Return(0.into()));
+            TestCoin::get_htlc_key_pair.mock_safe(|_| MockResult::Return(key_pair_from_seed(SEED).ok()));
+            TestCoin::get_fee_to_send_taker_fee.mock_safe(|_, _, _| {
+                MockResult::Return(Box::pin(async {
+                    MmError::err(coins::TradePreimageError::InternalError("no fee estimate".to_owned()))
+                }))
+            });
+            let key_pair = key_pair_from_seed(SEED).unwrap();
+            let swap = TakerSwap::new(
+                ctx.clone(),
+                H256Json::default().0.into(),
+                1.into(),
+                1.into(),
+                key_pair,
+                new_uuid(),
+                None,
+                SwapConfirmationsSettings {
+                    maker_coin_confs: 1,
+                    maker_coin_nota: false,
+                    taker_coin_confs: 1,
+                    taker_coin_nota: false,
+                },
+                MmCoinEnum::Test(TestCoin::default()),
+                MmCoinEnum::Test(TestCoin::default()),
+                7800,
+                None,
+            );
+            let mut command = TakerSwapCommand::Start;
+            for _ in 0..4 {
+                let (next, events) = block_on(swap.handle_command(command)).unwrap();
+                let decision = swap.decide_batch(&events, next.is_some(), ctx.is_stopping());
+                for event in events.into_iter().take(decision.keep) {
+                    let to_save = TakerSavedEvent {
+                        timestamp: now_ms(),
+                        event: event.clone(),
+                    };
+                    block_on(save_my_taker_swap_event(&ctx, &swap, to_save)).unwrap();
+                    swap.apply_event(event);
+                }
+                if decision.end != RunEnd::Continues {
+                    break;
+                }
+                match next {
+                    Some(c) => command = c,
+                    None => break,
+                }
+            }
+            match block_on(SavedSwap::load_my_swap_from_db(&ctx, swap.uuid)).unwrap() {
+                Some(SavedSwap::Taker(saved)) => saved,
+                _ => panic!("expected the record of a taker swap"),
+            }
+        }
+
+        /// A swap whose start fails has the record `StartFailed`, `Finished` whether the node is stopping or not, and
+        /// the record is finished: a later start cannot finish it.
+        #[test]
+        fn a_swap_whose_start_fails_is_finished_also_while_the_node_is_stopping() {
+            for stopping in [true, false] {
+                let saved = std::thread::spawn(move || drive_a_swap_whose_start_fails(stopping))
+                    .join()
+                    .unwrap();
+                assert!(
+                    matches!(saved.events.iter().map(|e| &e.event).collect::<Vec<_>>().as_slice(), [
+                        TakerSwapEvent::StartFailed(_),
+                        TakerSwapEvent::Finished
+                    ]),
+                    "the record is not StartFailed, Finished"
+                );
+                assert!(saved.is_finished(), "the record is not finished");
             }
         }
 

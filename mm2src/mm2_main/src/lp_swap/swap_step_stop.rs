@@ -2,14 +2,19 @@
 //!
 //! When a step of a swap ends and the stop flag of the node is set (`MmArc::is_stopping`):
 //!
-//! 1. a failure the step returns is not saved, except as rule 4 says; what the step returned before the failure is
-//!    saved as always, and the run ends. At the next start the swap resumes at that step from its saved record;
-//! 2. the run saves what rules 1 and 4 let it save and then ends instead of starting the next step;
+//! 1. a failure the step returns is not saved, except as rules 3 and 4 say; what the step returned before the
+//!    failure is saved as always, and the run ends. At the next start the swap resumes at that step from its saved
+//!    record;
+//! 2. the run saves what rule 1 lets it save and then ends instead of starting the next step;
 //! 3. a failure of a send that carries the kept signed transaction is saved as always (legacy swaps, the member
 //!    `failed_tx` of the send-failure events), because following that transaction needs it. In a v2 swap the two
 //!    sends that pay from the wallet (the maker payment and the taker funding) save their abort as always, unless
 //!    the error of the send carries the marker that the send signed nothing because the node is stopping
-//!    ([`coins::swap_evidence::SEND_STOPPED_BEFORE_SIGNING`]).
+//!    ([`coins::swap_evidence::SEND_STOPPED_BEFORE_SIGNING`]);
+//! 4. two legacy events are saved as always for another reason. `StartFailed` is the first event of a swap that
+//!    could not start: a record that does not begin with its start event cannot be loaded, so the run saves it and
+//!    goes on to its end, where the swap is finished and reported. `TakerFeeSendFailed` is saved unless the step
+//!    that ran it can be run again at the next start without signing a second fee (the answer of the fee step).
 //!
 //! An event that is not saved has no other effect either. The decisions here are free of I/O: the legacy run loops
 //! and the hook of the v2 machines ask them before any effect of an event.
@@ -24,7 +29,8 @@ use uuid::Uuid;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum RunEnd {
     /// The run goes on as it does when the node is not stopping: the next step, or the terminal report when the
-    /// swap has no next step.
+    /// swap has no next step. While the node is stopping this is also the answer for a batch with a kept
+    /// `StartFailed`, whose record no later start can finish.
     Continues,
     /// A failure of the batch is not saved, and the run ends without a terminal report.
     UnsavedFailure,
@@ -44,15 +50,20 @@ pub(super) struct BatchDecision {
 /// Decides what a legacy run does with `events`, the batch a step returned, when the stop flag is `stopping`.
 /// `has_next_step` says whether the step returned a command for a next step. `is_unsaved_failure` says whether an
 /// event is a failure that is not saved while the node is stopping: a failure without a kept transaction.
+/// `cannot_resume` says whether a kept event is one that a later start cannot resume from (the record of a swap
+/// that could not start, which does not begin with its start event).
 ///
 /// While the node is not stopping every event is kept and the run continues. While it is stopping the events before
 /// the first unsaved failure are kept and the run ends there; a batch without one is kept, and the run ends instead
-/// of starting the next step, or continues with the terminal report when there is no next step.
+/// of starting the next step, or continues with the terminal report when there is no next step. The exception is a
+/// batch with a kept event that cannot be resumed: the run then continues to its end, so that the swap is finished
+/// and reported now, because no later start can finish it.
 pub(super) fn decide_batch<E>(
     events: &[E],
     has_next_step: bool,
     stopping: bool,
     is_unsaved_failure: impl Fn(&E) -> bool,
+    cannot_resume: impl Fn(&E) -> bool,
 ) -> BatchDecision {
     if !stopping {
         return BatchDecision {
@@ -68,7 +79,7 @@ pub(super) fn decide_batch<E>(
     }
     BatchDecision {
         keep: events.len(),
-        end: if has_next_step {
+        end: if has_next_step && !events.iter().any(cannot_resume) {
             RunEnd::BeforeNextStep
         } else {
             RunEnd::Continues
@@ -192,9 +203,27 @@ mod tests {
     const SUCCESS: u8 = 0;
     const FAILURE_NO_TX: u8 = 1;
     const FAILURE_KEPT_TX: u8 = 2;
+    /// A failure that is saved while stopping and whose record no later start can finish.
+    const START_FAILED: u8 = 3;
 
     fn decide(events: &[u8], has_next: bool, stopping: bool) -> BatchDecision {
-        decide_batch(events, has_next, stopping, |e| *e == FAILURE_NO_TX)
+        decide_batch(
+            events,
+            has_next,
+            stopping,
+            |e| *e == FAILURE_NO_TX,
+            |e| *e == START_FAILED,
+        )
+    }
+
+    #[test]
+    fn a_stopping_node_saves_a_start_failure_and_the_run_goes_on_to_its_end() {
+        for stopping in [true, false] {
+            let decision = decide(&[START_FAILED], true, stopping);
+            assert_eq!((decision.keep, decision.end), (1, RunEnd::Continues));
+        }
+        let decision = decide(&[SUCCESS], false, true);
+        assert_eq!((decision.keep, decision.end), (1, RunEnd::Continues));
     }
 
     #[test]
@@ -441,6 +470,54 @@ mod tests {
         assert_eq!((stopping.keep, stopping.end), (1, RunEnd::UnsavedFailure));
         let stopping = decide(&[kept], true);
         assert_eq!((stopping.keep, stopping.end), (1, RunEnd::BeforeNextStep));
+    }
+
+    /// A swap that could not start: its record does not begin with the start event, so the run saves `StartFailed`
+    /// and goes on to the end, also while stopping, and then `Finished`. Every other saved failure still ends the run
+    /// before its next step.
+    #[test]
+    fn the_maker_run_goes_on_to_the_end_after_a_start_failure_only() {
+        let decide = |events: &[MakerSwapEvent], has_next, stopping| {
+            let decision = MakerSwapEvent::decide_batch(events, has_next, stopping);
+            (decision.keep, decision.end)
+        };
+        let start_failed = [MakerSwapEvent::StartFailed(failed(false))];
+        assert_eq!(decide(&start_failed, true, true), (1, RunEnd::Continues));
+        assert_eq!(decide(&start_failed, true, false), (1, RunEnd::Continues));
+        assert_eq!(decide(&[MakerSwapEvent::Finished], false, true), (1, RunEnd::Continues));
+        for (name, event) in maker_failures(|| failed(true)) {
+            if name != "StartFailed" {
+                assert_eq!(
+                    decide(&[event], true, true),
+                    (1, RunEnd::BeforeNextStep),
+                    "a saved maker failure does not end the run before its next step"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_taker_run_goes_on_to_the_end_after_a_start_failure_only() {
+        let decide = |events: &[TakerSwapEvent], has_next, stopping| {
+            let decision = TakerSwapEvent::decide_batch(events, has_next, stopping, false);
+            (decision.keep, decision.end)
+        };
+        let start_failed = [TakerSwapEvent::StartFailed(failed(false))];
+        assert_eq!(decide(&start_failed, true, true), (1, RunEnd::Continues));
+        assert_eq!(decide(&start_failed, true, false), (1, RunEnd::Continues));
+        assert_eq!(decide(&[TakerSwapEvent::Finished], false, true), (1, RunEnd::Continues));
+        for (name, event) in taker_failures(|| failed(true)) {
+            if name != "StartFailed" {
+                assert_eq!(
+                    decide(&[event], true, true),
+                    (1, RunEnd::BeforeNextStep),
+                    "a saved taker failure does not end the run before its next step"
+                );
+            }
+        }
+        // The fee failure without an answer of the fee step is saved, and the run ends before its next step.
+        let fee_failed = [TakerSwapEvent::TakerFeeSendFailed(failed(false))];
+        assert_eq!(decide(&fee_failed, true, true), (1, RunEnd::BeforeNextStep));
     }
 
     /// The eleven failure variants of the maker and the twelve of the taker: each is a failure with its name, is not

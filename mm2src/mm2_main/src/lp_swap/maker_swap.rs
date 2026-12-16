@@ -2986,6 +2986,10 @@ impl MakerSwapEvent {
             && self.failure().is_some_and(|(_, error)| error.failed_tx.is_none())
     }
 
+    /// Whether a later start cannot resume from the record that ends with this event: `StartFailed`, whose record
+    /// does not begin with the start event. The run goes on to the end of such a swap while stopping.
+    pub(super) fn cannot_be_resumed(&self) -> bool { matches!(self, MakerSwapEvent::StartFailed(_)) }
+
     /// The decision of the run for the batch `events` of a step, when the stop flag is `stopping`.
     pub(super) fn decide_batch(
         events: &[MakerSwapEvent],
@@ -2997,6 +3001,7 @@ impl MakerSwapEvent {
             has_next_step,
             stopping,
             MakerSwapEvent::is_unsaved_while_stopping,
+            MakerSwapEvent::cannot_be_resumed,
         )
     }
 }
@@ -7107,6 +7112,76 @@ mod maker_swap_tests {
         let mut field = [0u8; SWAP_WIRE_PUBKEY_LEN];
         field[..32].copy_from_slice(&[7u8; 32]);
         H264::from(&field[..])
+    }
+
+    /// A maker swap of its own node whose start step fails, run as `run_maker_swap` runs its loop (the run itself
+    /// needs the peer-to-peer context of a whole node, so the loop is driven here in its order: the step, the
+    /// decision, the save and the apply of the kept events, then the end of the batch). Returns the saved record.
+    fn drive_a_swap_whose_start_fails(stopping: bool) -> MakerSavedSwap {
+        let dbdir = std::env::temp_dir().join(format!("kdf-maker-start-failed-{}", Uuid::new_v4()));
+        let ctx = MmCtxBuilder::default()
+            .with_conf(json!({ "netid": 8762, "dbdir": dbdir.to_string_lossy() }))
+            .with_secp256k1_key_pair(
+                key_pair_from_seed("spice describe gravity federal blast come thank unfair canal monkey style afraid")
+                    .unwrap(),
+            )
+            .into_mm_arc();
+        std::fs::create_dir_all(crate::mm2::lp_swap::my_swaps_dir(&ctx)).unwrap();
+        if stopping {
+            ctx.stop().unwrap();
+        }
+        assert_eq!(ctx.is_stopping(), stopping);
+        TestCoin::get_sender_trade_fee.mock_safe(|_, _, _| {
+            MockResult::Return(Box::pin(async {
+                MmError::err(coins::TradePreimageError::InternalError("no fee estimate".to_owned()))
+            }))
+        });
+        let swap = maker_swap_for_negotiation(ctx.clone());
+        let mut command = MakerSwapCommand::Start;
+        for _ in 0..4 {
+            let (next, events) = block_on(swap.handle_command(command)).unwrap();
+            let decision = MakerSwapEvent::decide_batch(&events, next.is_some(), ctx.is_stopping());
+            for event in events.into_iter().take(decision.keep) {
+                let to_save = MakerSavedEvent {
+                    timestamp: now_ms(),
+                    event: event.clone(),
+                };
+                block_on(save_my_maker_swap_event(&ctx, &swap, to_save)).unwrap();
+                swap.apply_event(event);
+            }
+            if decision.end != super::super::swap_step_stop::RunEnd::Continues {
+                break;
+            }
+            match next {
+                Some(c) => command = c,
+                None => break,
+            }
+        }
+        let saved = match block_on(SavedSwap::load_my_swap_from_db(&ctx, swap.uuid)).unwrap() {
+            Some(SavedSwap::Maker(saved)) => saved,
+            _ => panic!("expected the record of a maker swap"),
+        };
+        std::fs::remove_dir_all(dbdir).ok();
+        saved
+    }
+
+    /// A swap whose start fails has the record `StartFailed`, `Finished` whether the node is stopping or not, and
+    /// the record is finished: a later start cannot finish it.
+    #[test]
+    fn a_maker_swap_whose_start_fails_is_finished_also_while_the_node_is_stopping() {
+        for stopping in [true, false] {
+            let saved = std::thread::spawn(move || drive_a_swap_whose_start_fails(stopping))
+                .join()
+                .unwrap();
+            assert!(
+                matches!(saved.events.iter().map(|e| &e.event).collect::<Vec<_>>().as_slice(), [
+                    MakerSwapEvent::StartFailed(_),
+                    MakerSwapEvent::Finished
+                ]),
+                "the record is not StartFailed, Finished"
+            );
+            assert!(saved.is_finished(), "the record is not finished");
+        }
     }
 
     fn maker_swap_for_negotiation(ctx: MmArc) -> MakerSwap {
