@@ -72,9 +72,11 @@ use crate::mm2::lp_swap::{calc_max_maker_vol, check_balance_for_maker_swap, chec
 
 pub use best_orders::{best_orders_rpc, best_orders_rpc_v2};
 use maker_balance_watch::{start_maker_balance_watch, BalanceWatches};
-use my_orders_storage::{delete_my_maker_order, delete_my_taker_order, maker_restore_skips_cancelled,
-                        removal_recorded_in_history, save_my_new_maker_order, save_my_new_taker_order, MyActiveOrders,
-                        MyOrdersFilteringHistory, MyOrdersHistory, MyOrdersStorage};
+use my_orders_storage::{complete_conversion_in_history, delete_active_taker_order_with_retry, delete_my_maker_order,
+                        delete_my_taker_order, maker_restore_skips_cancelled, removal_recorded_in_history,
+                        replace_taker_record_by_maker_record, retry_leftover_deletions, save_conversion_in_history,
+                        save_my_new_maker_order, save_my_new_taker_order, ActiveRecord, MyActiveOrders,
+                        MyOrdersFilteringHistory, MyOrdersHistory, MyOrdersStorage, TakerConversions};
 use order_write_gate::{OrderWriteGate, PublishedState, RemovedMakerOrder};
 pub use orderbook_depth::{orderbook_depth_core, orderbook_depth_rpc};
 pub use orderbook_rpc::{orderbook_rpc, orderbook_rpc_v2};
@@ -468,6 +470,9 @@ pub(crate) struct OrdermatchContext {
     /// The saved maker orders restored at startup whose coins' minimum trading volume has not been applied to them
     /// yet; the check waits until both coins of the order are active (the coins are not active at the restore).
     pub(crate) saved_floor_pending: PaMutex<HashSet<Uuid>>,
+    /// The taker orders whose conversion to a maker order waits for another attempt, and the records such a conversion
+    /// has left behind. See [`TakerConversions`] for the rules.
+    pub(crate) taker_conversions: PaMutex<TakerConversions>,
     /// The coins whose swap evidence is not available now and the pairs of the own maker orders that are paused for
     /// them (maintainer decision of 2026-11-25/26 under CRD ch.51 R100).
     pub(crate) evidence_pause: PaMutex<EvidencePause>,
@@ -512,6 +517,7 @@ impl Default for OrdermatchContext {
             maker_outbox: Default::default(),
             untradable_orders: Default::default(),
             saved_floor_pending: Default::default(),
+            taker_conversions: Default::default(),
             evidence_pause: Default::default(),
             chain_pause: Default::default(),
             orderbook_tickers: Default::default(),
@@ -566,6 +572,7 @@ pub fn init_ordermatch_context(ctx: &MmArc) -> OrdermatchInitResult<()> {
         maker_outbox: Default::default(),
         untradable_orders: Default::default(),
         saved_floor_pending: Default::default(),
+        taker_conversions: Default::default(),
         evidence_pause: Default::default(),
         chain_pause: Default::default(),
         orderbook_tickers,
@@ -606,6 +613,7 @@ impl OrdermatchContext {
                 maker_outbox: Default::default(),
                 untradable_orders: Default::default(),
                 saved_floor_pending: Default::default(),
+                taker_conversions: Default::default(),
                 evidence_pause: Default::default(),
                 chain_pause: Default::default(),
                 orderbook_tickers: Default::default(),
@@ -639,6 +647,7 @@ impl OrdermatchContext {
                 maker_outbox: Default::default(),
                 untradable_orders: Default::default(),
                 saved_floor_pending: Default::default(),
+                taker_conversions: Default::default(),
                 evidence_pause: Default::default(),
                 chain_pause: Default::default(),
                 orderbook_tickers: Default::default(),

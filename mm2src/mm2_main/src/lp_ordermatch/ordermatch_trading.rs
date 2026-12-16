@@ -1564,29 +1564,37 @@ pub async fn clean_memory_loop(ctx_weak: MmWeak) {
     }
 }
 
-/// Transforms the timed out and unmatched GTC taker orders to maker.
+/// Transforms the timed out and unmatched GTC taker orders to maker. An order becomes a live maker order only once its
+/// maker record is written and its taker record is gone, so a stop at any point leaves at least one of the two records
+/// (see [`orders_kick_start`] for both). Where storage refuses one of the steps, the order stays a taker order and
+/// waits for another attempt ([`TakerConversions`]).
 ///
 /// # Safety
 ///
 /// The function locks the [`OrdermatchContext::maker_orders_ctx`] and [`OrdermatchContext::my_taker_orders`] mutexes.
 pub(crate) async fn handle_timed_out_taker_orders(ctx: MmArc, ordermatch_ctx: &OrdermatchContext) {
-    handle_timed_out_taker_orders_with(ctx, ordermatch_ctx, &shielded_coin_floor).await
+    handle_timed_out_taker_orders_with(ctx, ordermatch_ctx, &shielded_coin_floor, now_ms()).await
 }
 
-/// [`handle_timed_out_taker_orders`] with the scope of the coin floor given: `floor_of` names the minimum trading
-/// volume that applies to a coin of a saved order, or `None` where none applies.
+/// [`handle_timed_out_taker_orders`] with the scope of the coin floor and the time given: `floor_of` names the minimum
+/// trading volume that applies to a coin of a saved order, or `None` where none applies; `now` is the time of the step
+/// in milliseconds, by which the orders time out and the waiting ones are tried again.
 pub(crate) async fn handle_timed_out_taker_orders_with(
     ctx: MmArc,
     ordermatch_ctx: &OrdermatchContext,
     floor_of: &CoinFloorScope<'_>,
+    now: u64,
 ) {
     let mut my_taker_orders = ordermatch_ctx.my_taker_orders.lock().await;
+
+    // Before any conversion of this step, so a maker record written below is never taken for a leftover one.
+    retry_leftover_deletions(&ctx, ordermatch_ctx, now).await;
 
     let storage = MyOrdersStorage::new(ctx.clone());
     let mut my_actual_taker_orders = HashMap::with_capacity(my_taker_orders.len());
 
     for (uuid, order) in my_taker_orders.drain() {
-        if order.created_at + order.timeout * 1000 >= now_ms() {
+        if order.created_at + order.timeout * 1000 >= now {
             my_actual_taker_orders.insert(uuid, order);
             continue;
         }
@@ -1602,8 +1610,10 @@ pub(crate) async fn handle_timed_out_taker_orders_with(
         // transform the timed out taker order to maker
 
         let mut maker_order: MakerOrder = order.clone().into();
-        // The minimum trading volume of the coins applies to the order that is about to be created. Where a coin
-        // is not active the order is created and checked once both coins are.
+        // The minimum trading volume of the coins applies to the order that is about to be created, also while it waits
+        // for another attempt. Where a coin is not active the order is created and checked once both coins are.
+        let mut raised_from = None;
+        let mut floor_is_pending = false;
         match find_pair(&ctx, &maker_order.base, &maker_order.rel).await {
             Ok(Some((base, rel))) => {
                 match saved_order_floor_decision(&maker_order, floor_of(&base).as_ref(), floor_of(&rel).as_ref()) {
@@ -1623,31 +1633,53 @@ pub(crate) async fn handle_timed_out_taker_orders_with(
                         continue;
                     },
                     SavedOrderFloor::Raise(new_min) => {
-                        log::info!(
-                            "Taker order {} ({}/{}) becomes a maker order with its minimum volume raised from {} to {}, \
-                             the minimum trading volume of its coins",
-                            maker_order.uuid,
-                            maker_order.base,
-                            maker_order.rel,
-                            maker_order.min_base_vol.to_decimal(),
-                            new_min.to_decimal()
-                        );
-                        maker_order.min_base_vol = new_min;
+                        raised_from = Some(std::mem::replace(&mut maker_order.min_base_vol, new_min));
                     },
                 }
             },
-            _ => {
-                ordermatch_ctx.saved_floor_pending.lock().insert(maker_order.uuid);
-            },
+            _ => floor_is_pending = true,
         }
-        delete_my_taker_order(ctx.clone(), order, TakerOrderCancellationReason::ToMaker)
-            .compat()
-            .await
-            .ok();
+
+        if !ordermatch_ctx.taker_conversions.lock().may_convert(&uuid, now) {
+            my_actual_taker_orders.insert(uuid, order);
+            continue;
+        }
+        // The stored order first: it becomes a live maker order only once the maker record is written and the taker
+        // record is gone, so a stop in between loses nothing.
+        if let Err(reason) = replace_taker_record_by_maker_record(&ctx, ordermatch_ctx, &order, &maker_order, now).await
+        {
+            log::warn!(
+                "Taker order {} ({}/{}) stays a taker order and cannot be matched for now: {}. The next attempt to \
+                 make it a maker order follows in 60 seconds",
+                id_for_log(&uuid),
+                order.request.base,
+                order.request.rel,
+                reason
+            );
+            ordermatch_ctx.taker_conversions.lock().wait(uuid, now);
+            my_actual_taker_orders.insert(uuid, order);
+            continue;
+        }
+
+        if let Some(old_min) = raised_from {
+            log::info!(
+                "Taker order {} ({}/{}) becomes a maker order with its minimum volume raised from {} to {}, \
+                 the minimum trading volume of its coins",
+                maker_order.uuid,
+                maker_order.base,
+                maker_order.rel,
+                old_min.to_decimal(),
+                maker_order.min_base_vol.to_decimal()
+            );
+        }
+        if floor_is_pending {
+            ordermatch_ctx.saved_floor_pending.lock().insert(uuid);
+        }
         // The lock of the order is held from before it is among the own orders until it is announced or left unannounced.
-        // Every cancellation takes it, so a cancellation on another thread deletes the file after it is written here, and
-        // is announced after the order. The lock is new, so taking it does not wait. No task waits for the taker orders,
-        // which are locked here, while it holds the lock of a maker order.
+        // Every cancellation takes it, so a cancellation on another thread deletes the record, which is written already,
+        // and writes its status to the history after the one written here, and is announced after the order. The lock is
+        // new, so taking it does not wait. No task waits for the taker orders, which are locked here, while it holds the
+        // lock of a maker order.
         let order_arc = Arc::new(AsyncMutex::new(maker_order));
         let maker_order = order_arc.lock().await;
         ordermatch_ctx
@@ -1657,15 +1689,8 @@ pub(crate) async fn handle_timed_out_taker_orders_with(
         // CRD ch.60 R60.4.6 item 4: the watch of the base coin starts unseeded, no balance is read here.
         start_maker_balance_watch(&ctx, ordermatch_ctx, &maker_order.base, None);
 
-        storage
-            .save_new_active_maker_order(&maker_order)
-            .await
-            .error_log_with_msg("!save_new_active_maker_order");
         if maker_order.save_in_history {
-            storage
-                .update_was_taker_in_filtering_history(uuid)
-                .await
-                .error_log_with_msg("!update_was_taker_in_filtering_history");
+            save_conversion_in_history(&storage, uuid).await;
         }
 
         // notify other peers, unless the pair cannot trade (CRD ch.60 R60.6.5)
@@ -1963,6 +1988,15 @@ pub(crate) async fn process_maker_reserved(ctx: MmArc, from_pubkey: H256Json, re
         if !my_taker_orders.contains_key(&reserved_msg.taker_order_uuid) {
             return;
         }
+        // An order that waits to become a maker order takes no reservation: the next pass would end a matched one as
+        // timed out, and only the maker would start the swap.
+        if ordermatch_ctx
+            .taker_conversions
+            .lock()
+            .is_waiting(&reserved_msg.taker_order_uuid)
+        {
+            return;
+        }
     }
     // CRD ch.60 R60.6.5: a taker order kept although its pair cannot trade is not matched.
     if ordermatch_ctx.is_kept_untradable(&reserved_msg.taker_order_uuid) {
@@ -1995,6 +2029,12 @@ pub(crate) async fn process_maker_reserved(ctx: MmArc, from_pubkey: H256Json, re
         Entry::Vacant(_) => return,
         Entry::Occupied(entry) => entry.into_mut(),
     };
+    // The conversion may have been tried, and have failed, while this reservation waited: no connect message is sent,
+    // and the reservations collected for the order are dropped.
+    if ordermatch_ctx.taker_conversions.lock().is_waiting(&uuid) {
+        ordermatch_ctx.pending_maker_reserved.lock().await.remove(&uuid);
+        return;
+    }
 
     // our base and rel coins should match maker's side tickers for a proper is_coin_protocol_supported check
     let (base_coin, rel_coin) = match find_pair(&ctx, my_order.maker_coin_ticker(), my_order.taker_coin_ticker()).await
@@ -3899,12 +3939,13 @@ impl serde::Serialize for OrderStatusResponse {
     }
 }
 
-/// The typed core of `order_status`: looks the order up among the active maker orders, the active taker orders and
-/// the order history, in that order. The legacy surface renders its answer as the bare object ([`order_status`]).
+/// The typed core of `order_status`: looks the order up among the active maker orders, the active taker orders, the
+/// active maker orders once more and the order history, in that order. The legacy surface renders its answer as the bare
+/// object ([`order_status`]).
 ///
 /// # Errors
 ///
-/// An [`OrderStatusError`]: the UUID is unknown to all three, or the history cannot be read.
+/// An [`OrderStatusError`]: the UUID is unknown to all of them, or the history cannot be read.
 pub async fn order_status_core(
     ctx: MmArc,
     req: OrderStatusReq,
@@ -3912,16 +3953,19 @@ pub async fn order_status_core(
     let ordermatch_ctx = OrdermatchContext::from_ctx(&ctx).map_to_mm(OrderStatusError::InternalError)?;
     let storage = MyOrdersStorage::new(ctx.clone());
 
-    let maybe_order_mutex = ordermatch_ctx.maker_orders_ctx.lock().get_order(&req.uuid);
-    if let Some(order_mutex) = maybe_order_mutex {
-        let order = order_mutex.lock().await.clone();
-        let paused_reason = paused_reason(&ordermatch_ctx, &order);
-        return Ok(OrderStatusResponse::Maker(order, paused_reason));
+    if let Some(status) = own_maker_order_status(&ordermatch_ctx, &req.uuid).await {
+        return Ok(status);
     }
 
-    let taker_orders = ordermatch_ctx.my_taker_orders.lock().await;
-    if let Some(order) = taker_orders.get(&req.uuid) {
-        return Ok(OrderStatusResponse::Taker(order.clone()));
+    let taker_order = ordermatch_ctx.my_taker_orders.lock().await.get(&req.uuid).cloned();
+    if let Some(order) = taker_order {
+        return Ok(OrderStatusResponse::Taker(order));
+    }
+
+    // The order may have been converted from taker to maker between the two looks above: the conversion holds the taker
+    // orders until the order is among the maker orders.
+    if let Some(status) = own_maker_order_status(&ordermatch_ctx, &req.uuid).await {
+        return Ok(status);
     }
 
     let order = storage
@@ -3936,6 +3980,14 @@ pub async fn order_status_core(
         order,
         cancellation_reason,
     })
+}
+
+/// The part of [`order_status_core`] for the active maker orders: the answer, or `None` if the order is not among them.
+async fn own_maker_order_status(ordermatch_ctx: &OrdermatchContext, uuid: &Uuid) -> Option<OrderStatusResponse> {
+    let order_mutex = ordermatch_ctx.maker_orders_ctx.lock().get_order(uuid)?;
+    let order = order_mutex.lock().await.clone();
+    let paused_reason = paused_reason(ordermatch_ctx, &order);
+    Some(OrderStatusResponse::Maker(order, paused_reason))
 }
 
 /// The legacy `order_status`: decodes the inline body, calls [`order_status_core`] and answers the bare object.
@@ -4411,7 +4463,14 @@ pub async fn my_orders_core(
     _req: MyOrdersRequest,
 ) -> Result<MyOrdersRpcResponse, MmError<MyOrdersRpcError>> {
     let ordermatch_ctx = OrdermatchContext::from_ctx(&ctx).map_to_mm(MyOrdersRpcError::InternalError)?;
-    let my_maker_orders = ordermatch_ctx.maker_orders_ctx.lock().clone_orders();
+    // Both lists are copied with the taker orders locked: an order that is being converted from taker to maker, which is
+    // done under that lock, is in exactly one of them. The lock is released before the locks of the maker orders are
+    // waited for, so a slow negotiation does not hold up the taker orders.
+    let (taker_orders, my_maker_orders) = {
+        let taker_orders = ordermatch_ctx.my_taker_orders.lock().await;
+        let maker_orders = ordermatch_ctx.maker_orders_ctx.lock().clone_orders();
+        (taker_orders.clone(), maker_orders)
+    };
     let mut maker_orders = HashMap::with_capacity(my_maker_orders.len());
     let mut paused = HashMap::new();
     for (uuid, order_mutex) in my_maker_orders.iter() {
@@ -4421,7 +4480,6 @@ pub async fn my_orders_core(
         }
         maker_orders.insert(*uuid, order);
     }
-    let taker_orders = ordermatch_ctx.my_taker_orders.lock().await.clone();
     Ok(MyOrdersRpcResponse {
         maker_orders,
         taker_orders,
@@ -4472,6 +4530,11 @@ pub struct HistoricalOrder {
 /// and one INFO line names it (CRD ch.60 R60.6.5). No coin is active here, so the coins configuration decides
 /// ([`untradable_pair_by_conf`]). The coins of such an order are among the coins the kick-start needs, as those of
 /// any other restored order.
+///
+/// An order with both a maker and a taker record was being converted from taker to maker when the node stopped. The
+/// maker record decides alone: it is restored or dropped like any other, the taker record is deleted, and the history
+/// of a restored order is completed. Only a conversion gives a maker order the UUID of a taker order, and it writes
+/// the maker record completely before it touches the taker record.
 pub async fn orders_kick_start(ctx: &MmArc) -> Result<HashSet<String>, String> {
     let mut coins = HashSet::new();
     let ordermatch_ctx = try_s!(OrdermatchContext::from_ctx(ctx));
@@ -4479,6 +4542,24 @@ pub async fn orders_kick_start(ctx: &MmArc) -> Result<HashSet<String>, String> {
     let storage = MyOrdersStorage::new(ctx.clone());
     let saved_maker_orders = try_s!(storage.load_active_maker_orders().await);
     let saved_taker_orders = try_s!(storage.load_active_taker_orders().await);
+
+    let maker_uuids: HashSet<Uuid> = saved_maker_orders.iter().map(|order| order.uuid).collect();
+    let (converted_orders, saved_taker_orders): (Vec<_>, Vec<_>) = saved_taker_orders
+        .into_iter()
+        .partition(|order| maker_uuids.contains(&order.request.uuid));
+    let converted_uuids: HashSet<Uuid> = converted_orders.iter().map(|order| order.request.uuid).collect();
+    for uuid in &converted_uuids {
+        log::info!(
+            "Order {} has a maker and a taker record: the taker record is deleted and not restored",
+            id_for_log(uuid)
+        );
+        if !delete_active_taker_order_with_retry(ctx, *uuid).await {
+            ordermatch_ctx
+                .taker_conversions
+                .lock()
+                .add_leftover(*uuid, ActiveRecord::Taker, now_ms());
+        }
+    }
 
     // CRD ch.12 R7c item 1: a stored active record whose removal the history already records is not restored.
     let skip_cancelled = maker_restore_skips_cancelled(ctx);
@@ -4504,6 +4585,9 @@ pub async fn orders_kick_start(ctx: &MmArc) -> Result<HashSet<String>, String> {
         let untradable = ordermatch_ctx.keep_untradable_saved_order(ctx, "Maker", &order.uuid, &order.base, &order.rel);
         coins.insert(order.base.clone());
         coins.insert(order.rel.clone());
+        if order.save_in_history && converted_uuids.contains(&order.uuid) {
+            complete_conversion_in_history(&storage, order.uuid).await;
+        }
         let order_arc = Arc::new(AsyncMutex::new(order.clone()));
         ordermatch_ctx.maker_orders_ctx.lock().add_order(&order, order_arc);
         // The coins are not active yet: the minimum trading volume is applied to the order once they are.

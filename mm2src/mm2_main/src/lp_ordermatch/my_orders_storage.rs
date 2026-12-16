@@ -1,8 +1,8 @@
-use super::{MakerOrder, MakerOrderCancellationReason, MyOrdersFilter, Order, RecentOrdersSelectResult, TakerOrder,
-            TakerOrderCancellationReason};
+use super::{MakerOrder, MakerOrderCancellationReason, MyOrdersFilter, Order, OrdermatchContext,
+            RecentOrdersSelectResult, TakerOrder, TakerOrderCancellationReason};
 use async_trait::async_trait;
 use common::executor::Timer;
-use common::log::LogOnError;
+use common::log::{id_for_log, LogOnError};
 use common::{BoxFut, PagingOptions};
 use derive_more::Display;
 use futures::compat::Future01CompatExt;
@@ -10,6 +10,7 @@ use futures::{FutureExt, TryFutureExt};
 use mm2_core::mm_ctx::MmArc;
 use mm2_err_handle::prelude::*;
 #[cfg(test)] use mocktopus::macros::*;
+use std::collections::HashMap;
 use std::future::Future;
 use uuid::Uuid;
 
@@ -92,7 +93,9 @@ pub async fn save_my_new_taker_order(ctx: MmArc, order: &TakerOrder) -> MyOrders
 
 /// Writes the state of a maker order to storage: its active record, and the history database row when
 /// `with_history` is set and the order is kept in the history. Every write of a changed maker order goes
-/// through the order's write gate (CRD ch.12 R7b), which calls this function with no order lock held.
+/// through the order's write gate (CRD ch.12 R7b), which calls this function with no order lock held. The first
+/// record of an order converted from taker to maker is written here directly, before the order is in the container
+/// ([`replace_taker_record_by_maker_record`]). A record of the order that is already stored is replaced.
 #[cfg_attr(test, mockable)]
 pub fn write_maker_order_state(
     ctx: MmArc,
@@ -111,39 +114,249 @@ pub fn write_maker_order_state(
     Box::new(fut.boxed().compat())
 }
 
+/// Deletes the active record of a taker order that has left the taker orders.
+///
+/// With the reason `ToMaker` the order does not end, it goes on as a maker order: only its taker record is deleted,
+/// with the retrying deletion of CRD ch.12 R7c item 4, and `Err` says that the record is still there. The history
+/// follows once the order is among the maker orders ([`save_conversion_in_history`]).
+///
+/// With any other reason the order ends: its record is deleted in one attempt, its history is written, its waiting
+/// time is forgotten and a leftover record of it is deleted ([`TakerConversions`]). The answer is always `Ok`. The
+/// caller may hold the lock of the taker orders.
 #[cfg_attr(test, mockable)]
 pub fn delete_my_taker_order(ctx: MmArc, order: TakerOrder, reason: TakerOrderCancellationReason) -> BoxFut<(), ()> {
     let fut = async move {
         let uuid = order.request.uuid;
         let save_in_history = order.save_in_history;
 
+        if let TakerOrderCancellationReason::ToMaker = reason {
+            return match delete_active_taker_order_with_retry(&ctx, uuid).await {
+                true => Ok(()),
+                false => Err(()),
+            };
+        }
+
+        let leftover_ctx = ctx.clone();
         let storage = MyOrdersStorage::new(ctx);
         storage
             .delete_active_taker_order(uuid)
             .await
             .error_log_with_msg("!delete_active_taker_order");
 
-        match reason {
-            TakerOrderCancellationReason::ToMaker => (),
-            _ => {
-                if save_in_history {
-                    storage
-                        .save_order_in_history(&Order::Taker(order))
-                        .await
-                        .error_log_with_msg("!save_order_in_history");
-                }
-            },
-        }
-
         if save_in_history {
+            storage
+                .save_order_in_history(&Order::Taker(order))
+                .await
+                .error_log_with_msg("!save_order_in_history");
             storage
                 .update_order_status_in_filtering_history(uuid, reason.to_string())
                 .await
                 .error_log_with_msg("!update_order_status_in_filtering_history");
         }
+        forget_ended_order(&leftover_ctx, uuid).await;
         Ok(())
     };
     Box::new(fut.boxed().compat())
+}
+
+/// Time between two attempts to convert a taker order, and between two attempts to delete a leftover record.
+pub(crate) const CONVERSION_RETRY_INTERVAL_MS: u64 = 60_000;
+
+/// The active record of an order as a maker order or as a taker order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ActiveRecord {
+    Maker,
+    Taker,
+}
+
+struct LeftoverRecord {
+    record: ActiveRecord,
+    /// The time of the next attempt to delete it, in milliseconds.
+    next_attempt: u64,
+}
+
+/// What the node remembers about conversions from taker to maker order that storage did not let it finish. It is kept
+/// in memory only; after a restart the stored records decide ([`super::orders_kick_start`]).
+///
+/// * A *waiting* order is a taker order whose conversion has failed. It is listed and can be cancelled like any taker
+///   order, but takes no reservation, and its conversion is tried again after [`CONVERSION_RETRY_INTERVAL_MS`]. The
+///   entry is removed when a conversion succeeds ([`replace_taker_record_by_maker_record`]) and when the order ends
+///   ([`delete_my_taker_order`]).
+/// * A *leftover* record is an active record that could not be deleted although its order lives on in the other form:
+///   the maker record of a waiting taker order, or the taker record of a maker order. Left alone, it would bring the
+///   order back after its end. So the entry outlives the order and is removed only when the record is gone, or when it
+///   is the live one again because the conversion has succeeded. The places are
+///   [`replace_taker_record_by_maker_record`], [`retry_leftover_deletions`] and [`forget_ended_order`].
+///
+/// An order has at most one leftover record. The lock of this structure is short and synchronous; it is never held
+/// across an `await`, and no other lock is taken under it.
+#[derive(Default)]
+pub(crate) struct TakerConversions {
+    /// The waiting orders, each with the time of its next attempt, in milliseconds.
+    waiting: HashMap<Uuid, u64>,
+    leftover: HashMap<Uuid, LeftoverRecord>,
+}
+
+impl TakerConversions {
+    /// Whether the taker order waits for another attempt to convert it, also when the attempt is due.
+    pub(crate) fn is_waiting(&self, uuid: &Uuid) -> bool { self.waiting.contains_key(uuid) }
+
+    /// Whether a conversion of the order may be tried at `now`: its first one, or the next one when its time has come.
+    pub(crate) fn may_convert(&self, uuid: &Uuid, now: u64) -> bool {
+        self.waiting.get(uuid).is_none_or(|next_attempt| now >= *next_attempt)
+    }
+
+    /// The order waits from `now` on.
+    pub(crate) fn wait(&mut self, uuid: Uuid, now: u64) {
+        self.waiting.insert(uuid, now + CONVERSION_RETRY_INTERVAL_MS);
+    }
+
+    /// The `record` of the order could not be deleted.
+    pub(crate) fn add_leftover(&mut self, uuid: Uuid, record: ActiveRecord, now: u64) {
+        let next_attempt = now + CONVERSION_RETRY_INTERVAL_MS;
+        self.leftover.insert(uuid, LeftoverRecord { record, next_attempt });
+    }
+
+    pub(crate) fn leftover_of(&self, uuid: &Uuid) -> Option<ActiveRecord> {
+        self.leftover.get(uuid).map(|leftover| leftover.record)
+    }
+
+    /// The leftover records whose next attempt is due at `now`. The one after it is planned in the same step.
+    fn take_due_leftovers(&mut self, now: u64) -> Vec<(Uuid, ActiveRecord)> {
+        let mut due = Vec::new();
+        for (uuid, leftover) in self.leftover.iter_mut() {
+            if now >= leftover.next_attempt {
+                leftover.next_attempt = now + CONVERSION_RETRY_INTERVAL_MS;
+                due.push((*uuid, leftover.record));
+            }
+        }
+        due
+    }
+}
+
+/// Makes the stored taker order a stored maker order: writes the maker record, replacing one that is there, and then
+/// deletes the taker record. Only after `Ok` may the order become a live maker order. On an error the order is still a
+/// taker order with its taker record, and the text says why; a maker record that was written is deleted again, and is
+/// a leftover record if that fails too (see [`TakerConversions`]). `now` is the time of the attempt.
+///
+/// The caller holds the lock of the taker orders, and the order is in no container.
+///
+/// # Errors
+///
+/// Why the order stays a taker order.
+pub(crate) async fn replace_taker_record_by_maker_record(
+    ctx: &MmArc,
+    ordermatch_ctx: &OrdermatchContext,
+    taker_order: &TakerOrder,
+    maker_order: &MakerOrder,
+    now: u64,
+) -> Result<(), String> {
+    let uuid = maker_order.uuid;
+    // After a failed write an older leftover maker record is still stored, so its entry stays.
+    write_maker_order_state(ctx.clone(), maker_order.clone(), false)
+        .compat()
+        .await
+        .map_err(|e| format!("its maker record cannot be written: {}", e))?;
+
+    let taker_record_deleted =
+        delete_my_taker_order(ctx.clone(), taker_order.clone(), TakerOrderCancellationReason::ToMaker)
+            .compat()
+            .await
+            .is_ok();
+    if taker_record_deleted {
+        let mut conversions = ordermatch_ctx.taker_conversions.lock();
+        conversions.waiting.remove(&uuid);
+        // The maker record is the live one now.
+        conversions.leftover.remove(&uuid);
+        return Ok(());
+    }
+
+    let maker_record_deleted = delete_active_maker_order_with_retry(ctx, uuid).await;
+    let mut conversions = ordermatch_ctx.taker_conversions.lock();
+    if maker_record_deleted {
+        conversions.leftover.remove(&uuid);
+    } else {
+        conversions.add_leftover(uuid, ActiveRecord::Maker, now);
+    }
+    Err("its taker record cannot be deleted".to_owned())
+}
+
+/// Tries once more to delete each leftover record whose time has come, one attempt each. The caller holds the lock of
+/// the taker orders, so no conversion writes a maker record meanwhile. A failed attempt is logged at debug level only:
+/// the first failure had its warn lines.
+pub(crate) async fn retry_leftover_deletions(ctx: &MmArc, ordermatch_ctx: &OrdermatchContext, now: u64) {
+    let due = ordermatch_ctx.taker_conversions.lock().take_due_leftovers(now);
+    for (uuid, record) in due {
+        let attempt = match record {
+            ActiveRecord::Maker => delete_active_maker_order_attempt(ctx.clone(), uuid),
+            ActiveRecord::Taker => delete_active_taker_order_attempt(ctx.clone(), uuid),
+        };
+        match attempt.compat().await {
+            Ok(()) => {
+                ordermatch_ctx.taker_conversions.lock().leftover.remove(&uuid);
+            },
+            Err(e) => common::log::debug!(
+                "The leftover {:?} record of order {} is still not deleted: {}",
+                record,
+                id_for_log(&uuid),
+                e
+            ),
+        }
+    }
+}
+
+/// Forgets the waiting time of an order that has ended, and tries to delete its leftover record, if it has one, with
+/// the three attempts of CRD ch.12 R7c item 4. If they fail, the entry stays for [`retry_leftover_deletions`]. The
+/// order has left its container, so no conversion of it can run, and the lock of the taker orders is not needed. It
+/// must not be taken here: the caller may hold it.
+async fn forget_ended_order(ctx: &MmArc, uuid: Uuid) {
+    let ordermatch_ctx = match OrdermatchContext::from_ctx(ctx) {
+        Ok(ordermatch_ctx) => ordermatch_ctx,
+        Err(e) => {
+            common::log::error!("!OrdermatchContext::from_ctx: {}", e);
+            return;
+        },
+    };
+    let leftover = {
+        let mut conversions = ordermatch_ctx.taker_conversions.lock();
+        conversions.waiting.remove(&uuid);
+        conversions.leftover_of(&uuid)
+    };
+    let deleted = match leftover {
+        Some(ActiveRecord::Maker) => delete_active_maker_order_with_retry(ctx, uuid).await,
+        Some(ActiveRecord::Taker) => delete_active_taker_order_with_retry(ctx, uuid).await,
+        None => return,
+    };
+    if deleted {
+        ordermatch_ctx.taker_conversions.lock().leftover.remove(&uuid);
+    }
+}
+
+/// Writes to the filtering history that the taker order `uuid` has become a maker order: the status `ToMaker` and the
+/// flag `was_taker`. A failure is only logged.
+pub(crate) async fn save_conversion_in_history(storage: &MyOrdersStorage, uuid: Uuid) {
+    storage
+        .update_order_status_in_filtering_history(uuid, TakerOrderCancellationReason::ToMaker.to_string())
+        .await
+        .error_log_with_msg("!update_order_status_in_filtering_history");
+    storage
+        .update_was_taker_in_filtering_history(uuid)
+        .await
+        .error_log_with_msg("!update_was_taker_in_filtering_history");
+}
+
+/// Completes at start the history of a conversion that was interrupted: like [`save_conversion_in_history`], but a
+/// status later than `Created`, the one an order is saved with, stays. A failure is only logged.
+pub(crate) async fn complete_conversion_in_history(storage: &MyOrdersStorage, uuid: Uuid) {
+    match storage.select_order_status(uuid).await {
+        Ok(status) if status == "Created" => return save_conversion_in_history(storage, uuid).await,
+        Ok(_) => (),
+        Err(e) => common::log::error!("!select_order_status of order {}: {}", id_for_log(&uuid), e),
+    }
+    storage
+        .update_was_taker_in_filtering_history(uuid)
+        .await
+        .error_log_with_msg("!update_was_taker_in_filtering_history");
 }
 
 /// Number of times the deletion of an active record is tried (CRD ch.12 R7c item 4).
@@ -179,16 +392,16 @@ pub(crate) fn delete_active_maker_order_attempt(ctx: MmArc, uuid: Uuid) -> BoxFu
 }
 
 /// One attempt to delete the active record of a taker order, with the same rule as
-/// [`delete_active_maker_order_attempt`]: a failed deletion is followed by a read of the stored records, and a
-/// record the read does not find counts as deleted.
+/// [`delete_active_maker_order_attempt`]: a failed deletion is followed by a read of that one record, and only a
+/// record the read reports as missing counts as deleted. One that is there but cannot be read does not.
 #[cfg_attr(test, mockable)]
 pub(crate) fn delete_active_taker_order_attempt(ctx: MmArc, uuid: Uuid) -> BoxFut<(), MmError<MyOrdersError>> {
     let fut = async move {
         let storage = MyOrdersStorage::new(ctx);
         match storage.delete_active_taker_order(uuid).await {
             Ok(()) => Ok(()),
-            Err(delete_err) => match storage.load_active_taker_orders().await {
-                Ok(stored) if stored.iter().all(|order| order.request.uuid != uuid) => Ok(()),
+            Err(delete_err) => match storage.load_active_taker_order(uuid).await {
+                Err(load_err) if matches!(load_err.get_inner(), MyOrdersError::NoSuchOrder { .. }) => Ok(()),
                 _ => Err(delete_err),
             },
         }
@@ -197,8 +410,8 @@ pub(crate) fn delete_active_taker_order_attempt(ctx: MmArc, uuid: Uuid) -> BoxFu
 }
 
 /// CRD ch.12 R7c item 4: tries to delete the active record of a maker order up to [`ACTIVE_RECORD_DELETE_ATTEMPTS`]
-/// times, 200 ms apart. See [`delete_active_record_with_retry`].
-async fn delete_active_maker_order_with_retry(ctx: &MmArc, uuid: Uuid) {
+/// times, 200 ms apart. Returns whether the record is gone. See [`delete_active_record_with_retry`].
+async fn delete_active_maker_order_with_retry(ctx: &MmArc, uuid: Uuid) -> bool {
     delete_active_record_with_retry("maker", uuid, || {
         delete_active_maker_order_attempt(ctx.clone(), uuid).compat()
     })
@@ -207,7 +420,7 @@ async fn delete_active_maker_order_with_retry(ctx: &MmArc, uuid: Uuid) {
 
 /// CRD ch.12 R7c item 4: the same retrying deletion for the active record of a taker order, which
 /// `orders_kick_start` restores like a maker record.
-async fn delete_active_taker_order_with_retry(ctx: &MmArc, uuid: Uuid) {
+pub(crate) async fn delete_active_taker_order_with_retry(ctx: &MmArc, uuid: Uuid) -> bool {
     delete_active_record_with_retry("taker", uuid, || {
         delete_active_taker_order_attempt(ctx.clone(), uuid).compat()
     })
@@ -216,15 +429,15 @@ async fn delete_active_taker_order_with_retry(ctx: &MmArc, uuid: Uuid) {
 
 /// Runs `attempt` up to [`ACTIVE_RECORD_DELETE_ATTEMPTS`] times, 200 ms apart, until it succeeds. Each failed
 /// attempt is logged once at warn level; after the last failure one more warn line gives up and names the order.
-/// Nothing else is logged. `kind` is `maker` or `taker`.
-async fn delete_active_record_with_retry<F, Fut>(kind: &str, uuid: Uuid, mut attempt: F)
+/// Nothing else is logged. `kind` is `maker` or `taker`. Returns whether the record is gone.
+async fn delete_active_record_with_retry<F, Fut>(kind: &str, uuid: Uuid, mut attempt: F) -> bool
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = MyOrdersResult<()>>,
 {
     for attempt_number in 1..=ACTIVE_RECORD_DELETE_ATTEMPTS {
         match attempt().await {
-            Ok(()) => return,
+            Ok(()) => return true,
             Err(e) => common::log::warn!(
                 "Deleting the active record of {} order {} failed (attempt {} of {}): {}",
                 kind,
@@ -244,8 +457,11 @@ where
         uuid,
         ACTIVE_RECORD_DELETE_ATTEMPTS
     );
+    false
 }
 
+/// Deletes the active record of a maker order that has left the container, writes its history, and deletes a leftover
+/// taker record of it ([`TakerConversions`]). The caller may hold the lock of the taker orders.
 #[cfg_attr(test, mockable)]
 pub fn delete_my_maker_order(ctx: MmArc, order: MakerOrder, reason: MakerOrderCancellationReason) -> BoxFut<(), ()> {
     let fut = async move {
@@ -280,6 +496,7 @@ pub fn delete_my_maker_order(ctx: MmArc, order: MakerOrder, reason: MakerOrderCa
                 .await
                 .error_log_with_msg("!update_order_status_in_filtering_history");
         }
+        forget_ended_order(&deletion_ctx, uuid).await;
         Ok(())
     };
     Box::new(fut.boxed().compat())
@@ -327,6 +544,8 @@ pub trait MyActiveOrders {
     async fn load_active_maker_order(&self, uuid: Uuid) -> MyOrdersResult<MakerOrder>;
 
     async fn load_active_taker_orders(&self) -> MyOrdersResult<Vec<TakerOrder>>;
+
+    async fn load_active_taker_order(&self, uuid: Uuid) -> MyOrdersResult<TakerOrder>;
 
     async fn save_new_active_maker_order(&self, order: &MakerOrder) -> MyOrdersResult<()>;
 
@@ -422,6 +641,14 @@ mod native_impl {
         async fn load_active_taker_orders(&self) -> MyOrdersResult<Vec<TakerOrder>> {
             let dir_path = my_taker_orders_dir(&self.ctx);
             Ok(read_dir_json(&dir_path).await.mm_err(Into::into)?)
+        }
+
+        async fn load_active_taker_order(&self, uuid: Uuid) -> MyOrdersResult<TakerOrder> {
+            let path = my_taker_order_file_path(&self.ctx, &uuid);
+            read_json(&path)
+                .await
+                .mm_err(Into::into)?
+                .or_mm_err(|| MyOrdersError::NoSuchOrder { uuid })
         }
 
         async fn save_new_active_maker_order(&self, order: &MakerOrder) -> MyOrdersResult<()> {
@@ -603,6 +830,19 @@ mod wasm_impl {
                 .into_iter()
                 .map(|(_item_id, MyActiveTakerOrdersTable { order_payload, .. })| order_payload)
                 .collect())
+        }
+
+        async fn load_active_taker_order(&self, uuid: Uuid) -> MyOrdersResult<TakerOrder> {
+            let db = self.ctx.ordermatch_db().await.map_mm_err()?;
+            let transaction = db.transaction().await.map_mm_err()?;
+            let table = transaction.table::<MyActiveTakerOrdersTable>().await.map_mm_err()?;
+
+            table
+                .get_item_by_unique_index("uuid", uuid)
+                .await
+                .map_mm_err()?
+                .map(|(_item_id, MyActiveTakerOrdersTable { order_payload, .. })| order_payload)
+                .or_mm_err(|| MyOrdersError::NoSuchOrder { uuid })
         }
 
         async fn save_new_active_maker_order(&self, order: &MakerOrder) -> MyOrdersResult<()> {
@@ -1124,6 +1364,33 @@ mod tests {
         assert_eq!(error.into_inner(), MyOrdersError::NoSuchOrder {
             uuid: taker2.request.uuid
         });
+    }
+
+    /// A conversion replaces a maker record of the same order that is stored already, and deletes the taker record.
+    #[wasm_bindgen_test]
+    async fn test_replace_taker_record_by_maker_record() {
+        let ctx = MmCtxBuilder::new().with_test_db_namespace().into_mm_arc();
+        let storage = MyOrdersStorage::new(ctx.clone());
+        let ordermatch_ctx = OrdermatchContext::from_ctx(&ctx).unwrap();
+
+        let taker = taker_order_for_test();
+        let uuid = taker.request.uuid;
+        let maker = MakerOrder::from(taker.clone());
+        let older = MakerOrder {
+            max_base_vol: 1.into(),
+            ..maker.clone()
+        };
+        save_my_new_taker_order(ctx.clone(), &taker).await.unwrap();
+        storage.save_new_active_maker_order(&older).await.unwrap();
+        assert_eq!(storage.load_active_taker_order(uuid).await.unwrap(), taker);
+
+        replace_taker_record_by_maker_record(&ctx, &ordermatch_ctx, &taker, &maker, now_ms())
+            .await
+            .unwrap();
+
+        assert_eq!(storage.load_active_maker_orders().await.unwrap(), vec![maker]);
+        let error = storage.load_active_taker_order(uuid).await.unwrap_err();
+        assert_eq!(error.into_inner(), MyOrdersError::NoSuchOrder { uuid });
     }
 
     #[wasm_bindgen_test]
