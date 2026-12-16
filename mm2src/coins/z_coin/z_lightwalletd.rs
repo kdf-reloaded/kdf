@@ -959,8 +959,9 @@ fn mined_height(raw: u64) -> Option<u64> {
 /// The reason of a gRPC status that counts as a transport-level failure of the attempt, after which the endpoint is
 /// suspended (R39.11.31(a); the reasons: status note of 2026-12-15 after it, item (b)). `None` for every other status.
 ///
-/// A status with a source was made by the client, not sent by the endpoint: it stands for a connection that broke or for
-/// the client's own time bound, and the code alone does not tell them apart.
+/// A status with a source was made by the client, not sent by the endpoint: it stands for a connection that broke, a
+/// stream that was reset included, or for the client's own time bound. So it counts whatever its code is. A message that
+/// cannot be decoded gives a status without a source: it is an answer.
 fn transport_reason(status: &tonic::Status) -> Option<FailureReason> {
     let mut causes = std::iter::successors(StdError::source(status), |cause| (*cause).source());
     match status.code() {
@@ -979,7 +980,7 @@ fn transport_reason(status: &tonic::Status) -> Option<FailureReason> {
         ),
         Code::Aborted => Some(FailureReason::ServerError),
         Code::ResourceExhausted => Some(FailureReason::SlowDown),
-        Code::Unknown if causes.next().is_some() => Some(FailureReason::Unreachable),
+        _ if causes.next().is_some() => Some(FailureReason::Unreachable),
         _ => None,
     }
 }

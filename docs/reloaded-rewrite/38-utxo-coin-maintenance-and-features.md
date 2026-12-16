@@ -8052,4 +8052,5 @@ R38.8.6 **Tests (two-direction, observable).**
   Reloaded-original, clean side; it records the maintainer's decisions of
   2026-12-15 on node health (chapter 64) and this repository's code. No
   forbidden-class input, so it needs no Dirty Gate pass. No cleared sentence is
-  changed.
+  changed; the answer described in R38.6.4o item 10, also Reloaded-original,
+  has the new field `hold_reason`.

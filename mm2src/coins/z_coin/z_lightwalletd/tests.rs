@@ -642,6 +642,8 @@ pub(crate) enum ClosesAfter {
     TheRequest,
     /// The head of a successful answer, without a message and without its end.
     TheAnswerBegan,
+    /// That head and a reset of the stream with `INTERNAL_ERROR`.
+    AStreamReset,
     /// That head and a message that cannot be decoded.
     AnUnreadableMessage,
     /// A complete successful answer without a message.
@@ -655,6 +657,8 @@ pub(crate) async fn closing_stub(stage: ClosesAfter) -> (String, tokio::task::Jo
     const SETTINGS: [u8; 9] = [0, 0, 0, 4, 0, 0, 0, 0, 0];
     /// `HEADERS` of stream 1: `:status 200`, `content-type: application/grpc`.
     const HEAD: &[u8] = b"\x00\x00\x13\x01\x04\x00\x00\x00\x01\x88\x5f\x10application/grpc";
+    /// `RST_STREAM` of stream 1: `INTERNAL_ERROR`.
+    const RESET: &[u8] = b"\x00\x00\x04\x03\x00\x00\x00\x00\x01\x00\x00\x00\x02";
     /// `DATA` of stream 1: a message of one byte that is no protobuf field.
     const UNREADABLE: &[u8] = b"\x00\x00\x06\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x01\xff";
     /// The last `HEADERS` of stream 1: `grpc-status: 0`.
@@ -673,6 +677,7 @@ pub(crate) async fn closing_stub(stage: ClosesAfter) -> (String, tokio::task::Jo
             let answer: &[&[u8]] = match stage {
                 ClosesAfter::TheConnect | ClosesAfter::TheRequest => continue,
                 ClosesAfter::TheAnswerBegan => &[HEAD],
+                ClosesAfter::AStreamReset => &[HEAD, RESET],
                 ClosesAfter::AnUnreadableMessage => &[HEAD, UNREADABLE],
                 ClosesAfter::AnEmptyAnswer => &[HEAD, END],
             };
@@ -2905,6 +2910,26 @@ mod node_holds {
                 "{stage:?}: {error:?}"
             );
             assert!(!error.serve_failure);
+            stub.abort();
+        }
+    }
+
+    /// R39.11.31(a), item (b) of the note, over the real transport: a stream that is reset after the answer began is a
+    /// broken connection, whatever status code the client gives it, and a message that cannot be decoded is an answer.
+    #[tokio::test]
+    async fn a_reset_stream_is_unreachable_and_an_unreadable_message_is_an_answer() {
+        for (stage, reason) in [
+            (ClosesAfter::AStreamReset, Some(FailureReason::Unreachable)),
+            (ClosesAfter::AnUnreadableMessage, None),
+        ] {
+            let (url, stub) = closing_stub(stage).await;
+            // The stub closes the connection after each answer, so each call has a transport of its own.
+            let failure = GrpcTransport::default().light_info(&url).await.unwrap_err();
+            assert_eq!(failure.transport_reason(), reason, "{stage:?}: {failure:?}");
+            let read = GrpcTransport::default().taddr_txids(&url, "t1", 1, 2).await;
+            let error = read.error.expect("the stream failed");
+            assert_eq!(error.transport, reason, "{stage:?}: {error:?}");
+            assert_eq!(error.serve_failure, reason.is_none(), "{stage:?}: {error:?}");
             stub.abort();
         }
     }
