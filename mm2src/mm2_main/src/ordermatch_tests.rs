@@ -10878,8 +10878,14 @@ mod tendermint_saved_orders {
 
         fn is_waiting(node: &Restart, uuid: &Uuid) -> bool { node.octx().taker_conversions.lock().is_waiting(uuid) }
 
-        fn leftover_of(node: &Restart, uuid: &Uuid) -> Option<ActiveRecord> {
-            node.octx().taker_conversions.lock().leftover_of(uuid)
+        /// The leftover records of the order that the node remembers, as in [`places_of_order`].
+        fn leftover_of(node: &Restart, uuid: &Uuid) -> String {
+            let octx = node.octx();
+            let conversions = octx.taker_conversions.lock();
+            [('m', ActiveRecord::Maker), ('t', ActiveRecord::Taker)]
+                .into_iter()
+                .filter_map(|(place, record)| conversions.is_leftover(*uuid, record).then_some(place))
+                .collect()
         }
 
         /// A disk that refuses the steps whose flag is set, and counts the attempts of all three.
@@ -10951,7 +10957,7 @@ mod tendermint_saved_orders {
             run_pass(node, now);
             assert_eq!(places_of_order(node, &uuid), "Tmt");
             assert!(is_waiting(node, &uuid));
-            assert_eq!(leftover_of(node, &uuid), Some(ActiveRecord::Maker));
+            assert_eq!(leftover_of(node, &uuid), "m");
             disk.attempts();
             (uuid, now)
         }
@@ -10964,7 +10970,7 @@ mod tendermint_saved_orders {
             disk.refuse(false, true, false);
             let next = restart(&node);
             assert_eq!(places_of_order(&next, &uuid), "Mmt");
-            assert_eq!(leftover_of(&next, &uuid), Some(ActiveRecord::Taker));
+            assert_eq!(leftover_of(&next, &uuid), "t");
             disk.attempts();
             (node, next, uuid)
         }
@@ -11107,7 +11113,7 @@ mod tendermint_saved_orders {
                 assert_eq!(disk.attempts(), (writes, 0, 0), "{after}");
                 assert_eq!(places_of_order(&node, &uuid), "Tt", "{after}");
                 assert!(is_waiting(&node, &uuid));
-                assert_eq!(leftover_of(&node, &uuid), None);
+                assert_eq!(leftover_of(&node, &uuid), "");
                 assert_eq!(node.published().len(), 0);
                 let listed = block_on(my_orders_core(node.ctx.clone(), MyOrdersRequest {})).unwrap();
                 assert!(listed.maker_orders.is_empty() && listed.taker_orders.contains_key(&uuid));
@@ -11168,7 +11174,7 @@ mod tendermint_saved_orders {
             run_pass(&node, now);
             assert_eq!(disk.attempts(), (1, 3, 1));
             assert_eq!(places_of_order(&node, &uuid), "Tt");
-            assert_eq!(leftover_of(&node, &uuid), None);
+            assert_eq!(leftover_of(&node, &uuid), "");
             assert_eq!(node.published().len(), 0);
             if logs {
                 let lines = lines_for(uuid);
@@ -11203,7 +11209,7 @@ mod tendermint_saved_orders {
                 assert_eq!(disk.attempts(), (0, 0, 0));
                 run_pass(&node, now + RETRY);
                 assert_eq!(disk.attempts(), (1, 0, 1), "one attempt for the leftover record");
-                assert_eq!(leftover_of(&node, &uuid), Some(ActiveRecord::Maker));
+                assert_eq!(leftover_of(&node, &uuid), "m");
                 if logs {
                     assert_eq!(lines_for(uuid).len(), lines + 1, "the failed attempt adds no warning");
                 }
@@ -11212,19 +11218,17 @@ mod tendermint_saved_orders {
                 cancel(&node, uuid);
                 assert!(!is_waiting(&node, &uuid));
                 if refuses_at_the_cancel {
-                    assert_eq!(disk.attempts(), (0, 0, 3));
+                    assert_eq!(disk.attempts(), (0, 1, 3));
                     assert_eq!(places_of_order(&node, &uuid), "m");
-                    assert_eq!(
-                        leftover_of(&node, &uuid),
-                        Some(ActiveRecord::Maker),
-                        "kept until it is gone"
-                    );
+                    assert_eq!(leftover_of(&node, &uuid), "m", "kept until it is gone");
                     disk.refuse(false, false, false);
                     run_pass(&node, now + 2 * RETRY);
+                    assert_eq!(disk.attempts(), (0, 0, 1));
+                } else {
+                    assert_eq!(disk.attempts(), (0, 1, 1));
                 }
-                assert_eq!(disk.attempts(), (0, 0, 1));
                 assert_eq!(places_of_order(&node, &uuid), "");
-                assert_eq!(leftover_of(&node, &uuid), None);
+                assert_eq!(leftover_of(&node, &uuid), "");
 
                 let next = restart(&node);
                 assert_eq!(places_of_order(&next, &uuid), "", "{refuses_at_the_cancel}");
@@ -11242,7 +11246,7 @@ mod tendermint_saved_orders {
             disk.refuse(true, false, true);
             run_pass(&node, now + RETRY);
             assert_eq!(disk.attempts(), (1, 0, 1));
-            assert_eq!(leftover_of(&node, &uuid), Some(ActiveRecord::Maker));
+            assert_eq!(leftover_of(&node, &uuid), "m");
             assert_eq!(places_of_order(&node, &uuid), "Tmt");
 
             disk.refuse(false, false, false);
@@ -11258,10 +11262,16 @@ mod tendermint_saved_orders {
             let node = new_node();
             let (uuid, now) = waiting_with_leftover_maker_record(&node, &disk, false);
 
+            // No path makes an entry for the record of a live taker order. One made by hand, not due in this pass, shows
+            // that no entry of either kind is left after a conversion.
+            node.octx()
+                .taker_conversions
+                .lock()
+                .add_leftover(uuid, ActiveRecord::Taker, now + RETRY);
             disk.refuse(false, false, true);
             run_pass(&node, now + RETRY);
             assert_eq!(disk.attempts(), (1, 1, 1));
-            assert_eq!(leftover_of(&node, &uuid), None);
+            assert_eq!(leftover_of(&node, &uuid), "");
             disk.refuse(false, false, false);
             for n in 2..5 {
                 run_pass(&node, now + n * RETRY);
@@ -11299,7 +11309,7 @@ mod tendermint_saved_orders {
                     } else {
                         assert_eq!(disk.attempts(), (0, 1, 1));
                     }
-                    assert_eq!(leftover_of(&node, &uuid), None);
+                    assert_eq!(leftover_of(&node, &uuid), "");
                     assert_eq!(
                         places_of_order(&restart(&node), &uuid),
                         "",
@@ -11314,32 +11324,145 @@ mod tendermint_saved_orders {
             disk.refuse(false, false, false);
             run_pass(&node, now_ms() + RETRY);
             assert_eq!(places_of_order(&node, &uuid), "Mm");
-            assert_eq!(leftover_of(&node, &uuid), None);
+            assert_eq!(leftover_of(&node, &uuid), "");
+        }
+
+        /// A taker order ends while the disk refuses to delete its record: cancelled while it waits after a refused
+        /// conversion, or without any conversion cancelled, filled or timed out. After three attempts the record is
+        /// remembered, the history is written, and a pass deletes the record once the disk accepts it: the next start
+        /// brings nothing back.
+        #[test]
+        fn the_refused_taker_record_of_an_ended_order_does_not_bring_it_back() {
+            #[derive(Clone, Copy, Debug, PartialEq)]
+            enum End {
+                CancelledWhileItWaits,
+                Cancelled,
+                Filled,
+                TimedOut,
+            }
+
+            let logs = capture_installed();
+            for (end, status) in [
+                (End::CancelledWhileItWaits, "Cancelled"),
+                (End::Cancelled, "Cancelled"),
+                (End::Filled, "Fulfilled"),
+                (End::TimedOut, "TimedOut"),
+            ] {
+                let disk = Disk::mock();
+                disk.refuse(false, true, false);
+                let node = new_node();
+                let octx = node.octx();
+                let uuid = add_timed_out(&node, true);
+                if end == End::CancelledWhileItWaits {
+                    run_pass(&node, now_ms());
+                    assert!(is_waiting(&node, &uuid));
+                    assert_eq!(leftover_of(&node, &uuid), "", "the maker record is gone");
+                    disk.attempts();
+                }
+                let lines = lines_for(uuid).len();
+
+                let before = now_ms();
+                match end {
+                    End::CancelledWhileItWaits | End::Cancelled => cancel(&node, uuid),
+                    // As `process_maker_connected` ends a matched order.
+                    End::Filled => {
+                        let mut taker_orders = block_on(octx.my_taker_orders.lock());
+                        let order = taker_orders.remove(&uuid).unwrap();
+                        let deletion =
+                            delete_my_taker_order(node.ctx.clone(), order, TakerOrderCancellationReason::Fulfilled);
+                        assert_eq!(block_on(deletion.compat()), Ok(()));
+                    },
+                    End::TimedOut => {
+                        let order_type = OrderType::FillOrKill;
+                        block_on(octx.my_taker_orders.lock()).get_mut(&uuid).unwrap().order_type = order_type;
+                        run_pass(&node, before);
+                    },
+                }
+                let after = now_ms();
+
+                assert_eq!(disk.attempts(), (0, 3, 0), "{end:?}");
+                assert_eq!(places_of_order(&node, &uuid), "t", "{end:?}");
+                assert_eq!(leftover_of(&node, &uuid), "t", "{end:?}");
+                assert!(!is_waiting(&node, &uuid));
+                assert_eq!(history_row(&node, &uuid), Some((status.to_owned(), false)), "{end:?}");
+                run_pass(&node, before + RETRY - 1);
+                assert_eq!(disk.attempts(), (0, 0, 0));
+                run_pass(&node, after + RETRY);
+                assert_eq!(disk.attempts(), (0, 1, 0), "one attempt in a pass");
+                assert_eq!(leftover_of(&node, &uuid), "t");
+                if logs {
+                    let logged = lines_for(uuid).len() - lines;
+                    assert_eq!(logged, 4, "three attempts and giving up, nothing for the pass");
+                }
+
+                disk.refuse(false, false, false);
+                run_pass(&node, after + 2 * RETRY);
+                assert_eq!(disk.attempts(), (0, 1, 0));
+                assert_eq!(places_of_order(&node, &uuid), "", "{end:?}");
+                assert_eq!(leftover_of(&node, &uuid), "");
+                assert_eq!(places_of_order(&restart(&node), &uuid), "", "{end:?}");
+            }
+        }
+
+        /// A waiting order with a leftover maker record is cancelled while the disk refuses to delete either record: both
+        /// are remembered, both are tried in a later pass, and the next start brings nothing back.
+        #[test]
+        fn both_leftover_records_of_a_cancelled_order_are_remembered() {
+            let disk = Disk::mock();
+            let node = new_node();
+            let (uuid, _) = waiting_with_leftover_maker_record(&node, &disk, false);
+
+            cancel(&node, uuid);
+            let after = now_ms();
+            assert_eq!(disk.attempts(), (0, 3, 3), "three attempts for each record, no more");
+            assert_eq!(places_of_order(&node, &uuid), "mt");
+            assert_eq!(leftover_of(&node, &uuid), "mt");
+
+            // One of the two goes first, the other stays remembered.
+            disk.refuse(false, true, false);
+            run_pass(&node, after + RETRY);
+            assert_eq!(disk.attempts(), (0, 1, 1));
+            assert_eq!(leftover_of(&node, &uuid), "t");
+            disk.refuse(false, false, false);
+            run_pass(&node, after + 2 * RETRY);
+            assert_eq!(disk.attempts(), (0, 1, 0));
+            assert_eq!(leftover_of(&node, &uuid), "");
+            assert_eq!(places_of_order(&node, &uuid), "");
+            assert_eq!(places_of_order(&restart(&node), &uuid), "");
         }
 
         /// `cancel_all_orders` holds the lock of the taker orders while it deletes the orders. It ends also when leftover
-        /// records of both kinds are deleted with them.
+        /// records of both kinds are deleted with them, and when the disk refuses to delete the taker records.
         #[test]
         fn cancel_all_orders_with_leftover_records_does_not_block() {
-            let disk = Disk::mock();
-            let (_before, node, maker_uuid) = restored_with_leftover_taker_record(&disk, true);
-            let (taker_uuid, _) = waiting_with_leftover_maker_record(&node, &disk, true);
+            for refuses_at_the_cancel in [false, true] {
+                let disk = Disk::mock();
+                let (_before, node, maker_uuid) = restored_with_leftover_taker_record(&disk, true);
+                let (waiting, _) = waiting_with_leftover_maker_record(&node, &disk, true);
+                let ordinary = add_timed_out(&node, true);
+                let all = HashSet::from([maker_uuid, waiting, ordinary]);
 
-            disk.refuse(false, false, false);
-            let ctx = node.ctx.clone();
-            let cancelling = Box::pin(async move { cancel_orders_by(&ctx, CancelBy::All).await });
-            // The time limit only ends a test that blocks.
-            let cancelled = match block_on(select(cancelling, Box::pin(Timer::sleep(60.)))) {
-                Either::Left((answer, _)) => answer.unwrap().0,
-                Either::Right(_) => panic!("cancel_orders_by blocks"),
-            };
+                disk.refuse(false, refuses_at_the_cancel, false);
+                let ctx = node.ctx.clone();
+                let cancelling = Box::pin(async move { cancel_orders_by(&ctx, CancelBy::All).await });
+                // The time limit only ends a test that blocks.
+                let cancelled = match block_on(select(cancelling, Box::pin(Timer::sleep(60.)))) {
+                    Either::Left((answer, _)) => answer.unwrap().0,
+                    Either::Right(_) => panic!("cancel_orders_by blocks"),
+                };
 
-            assert_eq!(
-                cancelled.into_iter().collect::<HashSet<_>>(),
-                HashSet::from([maker_uuid, taker_uuid])
-            );
-            for node in [&node, &restart(&node)] {
-                assert_eq!(places(node), [(); 4].map(|_| HashSet::new()));
+                assert_eq!(cancelled.into_iter().collect::<HashSet<_>>(), all);
+                if refuses_at_the_cancel {
+                    for uuid in &all {
+                        assert_eq!(places_of_order(&node, uuid), "t");
+                        assert_eq!(leftover_of(&node, uuid), "t");
+                    }
+                    disk.refuse(false, false, false);
+                    run_pass(&node, now_ms() + RETRY);
+                }
+                for node in [&node, &restart(&node)] {
+                    assert_eq!(places(node), [(); 4].map(|_| HashSet::new()));
+                }
             }
         }
 

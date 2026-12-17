@@ -470,8 +470,8 @@ pub(crate) struct OrdermatchContext {
     /// The saved maker orders restored at startup whose coins' minimum trading volume has not been applied to them
     /// yet; the check waits until both coins of the order are active (the coins are not active at the restore).
     pub(crate) saved_floor_pending: PaMutex<HashSet<Uuid>>,
-    /// The taker orders whose conversion to a maker order waits for another attempt, and the records such a conversion
-    /// has left behind. See [`TakerConversions`] for the rules.
+    /// The taker orders whose conversion to a maker order waits for another attempt, and the records that such a
+    /// conversion or the end of a taker order has left behind. See [`TakerConversions`] for the rules.
     pub(crate) taker_conversions: PaMutex<TakerConversions>,
     /// The coins whose swap evidence is not available now and the pairs of the own maker orders that are paused for
     /// them (maintainer decision of 2026-11-25/26 under CRD ch.51 R100).

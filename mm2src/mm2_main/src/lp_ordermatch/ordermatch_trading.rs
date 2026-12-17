@@ -1665,7 +1665,7 @@ pub(crate) async fn handle_timed_out_taker_orders_with(
             log::info!(
                 "Taker order {} ({}/{}) becomes a maker order with its minimum volume raised from {} to {}, \
                  the minimum trading volume of its coins",
-                maker_order.uuid,
+                id_for_log(&maker_order.uuid),
                 maker_order.base,
                 maker_order.rel,
                 old_min.to_decimal(),

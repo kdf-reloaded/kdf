@@ -356,14 +356,16 @@ and its taker record is gone.
    not announced, it is listed by `my_orders`, it can be cancelled, and it takes
    no reservation of a maker. The check of the minimum trading volume applies to
    it in every pass.
-3. *Leftover records.* A record that could not be deleted although its order lives
-   on in the other form is remembered in memory until it is gone: the maker record
-   of a waiting taker order, or the taker record of a restored maker order (item
-   4). Its deletion is tried every 60 seconds, one attempt, and with the three
-   attempts when the order ends. The entry survives a failed write of a later
-   conversion, and ends when that conversion succeeds, because the record is then
-   the live one. The attempt at the end of an order does not take the lock of the
-   taker orders, which `cancel_all_orders` holds meanwhile.
+3. *Leftover records.* A record that could not be deleted and that no live order
+   owns is remembered in memory until it is gone: the maker record of a waiting
+   taker order, the taker record of a restored maker order (item 4), or the taker
+   record of a taker order that has ended (item 6). An order can have both kinds
+   at once. The deletion is tried every 60 seconds, one attempt; a record left by
+   an order that lives on in the other form is also tried with the three attempts
+   when that order ends. The entry of a maker record survives a failed write of a
+   later conversion, and ends when that conversion succeeds, because the record is
+   then the live one. The attempts at the end of an order do not take the lock of
+   the taker orders, which `cancel_all_orders` holds meanwhile.
 4. *At start.* For an order with both a maker and a taker record, the maker record
    decides alone: it passes items 1 and 2 of R7c like any other. The taker record
    is not restored and is deleted with the same retries. The history of a restored
@@ -376,18 +378,21 @@ and its taker record is gone.
    deleted, one that cannot be read does not.
 6. *What R7c item 4 no longer covers.* Its last sentence, by which other deletions
    of a taker record stay a single attempt, does not hold for the conversion, for
-   the start (item 4 here) and for leftover records. The removal of a taker order
-   that ends stays a single attempt. R7c item 5 is unchanged.
+   the start (item 4 here), for leftover records, and for a taker order that ends:
+   cancelled, filled or timed out. The record of such an order is deleted with the
+   three attempts, and is a leftover record if they fail. The history is written
+   in both cases, and the order counts as ended. R7c item 5 is unchanged.
 7. *The calls that show an order.* `my_orders` copies the taker orders and the
    list of the maker orders with the taker orders locked, and releases them before
    it waits for a maker order. `order_status` looks among the maker orders once
    more after a miss among the taker orders. An order is found during its
    conversion, and listed once.
 8. *What stays open.* A leftover record whose order has ended brings the order
-   back if the node stops while storage still refuses the deletion; a maker record
-   kept in the history is then caught by item 1 of R7c. After a stop between the
-   deletion of the taker record and the history step, the history still says
-   `Created`.
+   back if the node stops while storage still refuses the deletion; a maker
+   record kept in the history is then caught by item 1 of R7c. The maker record
+   of a maker order that ends is not remembered after its three attempts; items
+   1 and 2 of R7c apply to it as before. After a stop between the deletion of
+   the taker record and the history step, the history still says `Created`.
 
 ## 12.5 Bound TTL Semantics
 

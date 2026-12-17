@@ -488,9 +488,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
   **What changes while the disk refuses:** the order stays a taker order. It is not announced, `my_orders` lists it and
   it can be cancelled, but it cannot be matched. The node tries again every 60 seconds, with one warning per attempt,
-  until the order has become a maker order. Until now such an order was announced, and lost at the next start. A saved
-  order that cannot be deleted is remembered and deleted later, so that it does not bring a finished order back.
+  until the order has become a maker order. Until now such an order was announced, and lost at the next start.
   Detail: PR #646; CRD ch.12, status note of 2026-12-16 after R7c.
+- **A finished taker order no longer comes back when the disk refuses to delete it.** When a taker order was cancelled,
+  filled or timed out, its saved order was deleted in one attempt, and a failure was only logged. The next start then
+  restored the finished order. Now the node makes three attempts, and after that tries again every 60 seconds until the
+  saved order is gone. If the node stops before that, the order can still come back. Detail: PR #646; CRD ch.12, status
+  note of 2026-12-16 after R7c.
 - **`my_orders` and `order_status` no longer miss an order that is just becoming a maker order.** Called at that moment,
   `my_orders` left the order out and `order_status` answered that it does not exist. Detail: PR #646; CRD ch.12,
   status note of 2026-12-16 after R7c.

@@ -3,7 +3,7 @@ use super::{MakerOrder, MakerOrderCancellationReason, MyOrdersFilter, Order, Ord
 use async_trait::async_trait;
 use common::executor::Timer;
 use common::log::{id_for_log, LogOnError};
-use common::{BoxFut, PagingOptions};
+use common::{now_ms, BoxFut, PagingOptions};
 use derive_more::Display;
 use futures::compat::Future01CompatExt;
 use futures::{FutureExt, TryFutureExt};
@@ -12,6 +12,7 @@ use mm2_err_handle::prelude::*;
 #[cfg(test)] use mocktopus::macros::*;
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::Arc;
 use uuid::Uuid;
 
 pub type MyOrdersResult<T> = Result<T, MmError<MyOrdersError>>;
@@ -120,9 +121,10 @@ pub fn write_maker_order_state(
 /// with the retrying deletion of CRD ch.12 R7c item 4, and `Err` says that the record is still there. The history
 /// follows once the order is among the maker orders ([`save_conversion_in_history`]).
 ///
-/// With any other reason the order ends: its record is deleted in one attempt, its history is written, its waiting
-/// time is forgotten and a leftover record of it is deleted ([`TakerConversions`]). The answer is always `Ok`. The
-/// caller may hold the lock of the taker orders.
+/// With any other reason the order ends: its record is deleted with the same retrying deletion and becomes a leftover
+/// record if that fails ([`TakerConversions`]), since the next start would restore the order from it. Then its history
+/// is written, its waiting time is forgotten and a leftover maker record of it is deleted. The answer is always `Ok`.
+/// The caller may hold the lock of the taker orders.
 #[cfg_attr(test, mockable)]
 pub fn delete_my_taker_order(ctx: MmArc, order: TakerOrder, reason: TakerOrderCancellationReason) -> BoxFut<(), ()> {
     let fut = async move {
@@ -136,13 +138,14 @@ pub fn delete_my_taker_order(ctx: MmArc, order: TakerOrder, reason: TakerOrderCa
             };
         }
 
-        let leftover_ctx = ctx.clone();
-        let storage = MyOrdersStorage::new(ctx);
-        storage
-            .delete_active_taker_order(uuid)
-            .await
-            .error_log_with_msg("!delete_active_taker_order");
+        let record_deleted = delete_active_taker_order_with_retry(&ctx, uuid).await;
+        let ordermatch_ctx = ordermatch_ctx_of(&ctx);
+        if let (false, Some(ordermatch_ctx)) = (record_deleted, &ordermatch_ctx) {
+            let mut conversions = ordermatch_ctx.taker_conversions.lock();
+            conversions.add_leftover(uuid, ActiveRecord::Taker, now_ms());
+        }
 
+        let storage = MyOrdersStorage::new(ctx.clone());
         if save_in_history {
             storage
                 .save_order_in_history(&Order::Taker(order))
@@ -153,7 +156,9 @@ pub fn delete_my_taker_order(ctx: MmArc, order: TakerOrder, reason: TakerOrderCa
                 .await
                 .error_log_with_msg("!update_order_status_in_filtering_history");
         }
-        forget_ended_order(&leftover_ctx, uuid).await;
+        if let Some(ordermatch_ctx) = ordermatch_ctx {
+            forget_ended_order(&ctx, &ordermatch_ctx, uuid, ActiveRecord::Maker).await;
+        }
         Ok(())
     };
     Box::new(fut.boxed().compat())
@@ -163,38 +168,39 @@ pub fn delete_my_taker_order(ctx: MmArc, order: TakerOrder, reason: TakerOrderCa
 pub(crate) const CONVERSION_RETRY_INTERVAL_MS: u64 = 60_000;
 
 /// The active record of an order as a maker order or as a taker order.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum ActiveRecord {
     Maker,
     Taker,
 }
 
-struct LeftoverRecord {
-    record: ActiveRecord,
-    /// The time of the next attempt to delete it, in milliseconds.
-    next_attempt: u64,
-}
-
-/// What the node remembers about conversions from taker to maker order that storage did not let it finish. It is kept
-/// in memory only; after a restart the stored records decide ([`super::orders_kick_start`]).
+/// What the node remembers about conversions from taker to maker order, and about deletions of active records, that
+/// storage did not let it finish. It is kept in memory only; after a restart the stored records decide
+/// ([`super::orders_kick_start`]).
 ///
 /// * A *waiting* order is a taker order whose conversion has failed. It is listed and can be cancelled like any taker
 ///   order, but takes no reservation, and its conversion is tried again after [`CONVERSION_RETRY_INTERVAL_MS`]. The
 ///   entry is removed when a conversion succeeds ([`replace_taker_record_by_maker_record`]) and when the order ends
 ///   ([`delete_my_taker_order`]).
-/// * A *leftover* record is an active record that could not be deleted although its order lives on in the other form:
-///   the maker record of a waiting taker order, or the taker record of a maker order. Left alone, it would bring the
-///   order back after its end. So the entry outlives the order and is removed only when the record is gone, or when it
-///   is the live one again because the conversion has succeeded. The places are
+/// * A *leftover* record is an active record that could not be deleted and that no live order owns: the maker record of
+///   a waiting taker order, the taker record of a maker order, or the taker record of a taker order that has ended.
+///   Left alone, it would bring the order back at the next start. So the entry outlives the order and is removed only
+///   when the record is gone, or when it is the live one again because the conversion has succeeded. The places are
 ///   [`replace_taker_record_by_maker_record`], [`retry_leftover_deletions`] and [`forget_ended_order`].
 ///
-/// An order has at most one leftover record. The lock of this structure is short and synchronous; it is never held
-/// across an `await`, and no other lock is taken under it.
+/// An order can have both leftover records at once: a waiting order whose maker record is a leftover one ends, and its
+/// taker record cannot be deleted either. The taker record of a live taker order is never a leftover one: an entry for
+/// it is made only for an order that has left the taker orders or is not restored to them, and the UUID of an order is
+/// not used again.
+///
+/// The lock of this structure is short and synchronous; it is never held across an `await`, and no other lock is taken
+/// under it.
 #[derive(Default)]
 pub(crate) struct TakerConversions {
     /// The waiting orders, each with the time of its next attempt, in milliseconds.
     waiting: HashMap<Uuid, u64>,
-    leftover: HashMap<Uuid, LeftoverRecord>,
+    /// The leftover records, each with the time of the next attempt to delete it, in milliseconds.
+    leftover: HashMap<(Uuid, ActiveRecord), u64>,
 }
 
 impl TakerConversions {
@@ -213,21 +219,24 @@ impl TakerConversions {
 
     /// The `record` of the order could not be deleted.
     pub(crate) fn add_leftover(&mut self, uuid: Uuid, record: ActiveRecord, now: u64) {
-        let next_attempt = now + CONVERSION_RETRY_INTERVAL_MS;
-        self.leftover.insert(uuid, LeftoverRecord { record, next_attempt });
+        self.leftover.insert((uuid, record), now + CONVERSION_RETRY_INTERVAL_MS);
     }
 
-    pub(crate) fn leftover_of(&self, uuid: &Uuid) -> Option<ActiveRecord> {
-        self.leftover.get(uuid).map(|leftover| leftover.record)
+    /// Whether the `record` of the order is a leftover one.
+    pub(crate) fn is_leftover(&self, uuid: Uuid, record: ActiveRecord) -> bool {
+        self.leftover.contains_key(&(uuid, record))
     }
+
+    /// The `record` of the order is gone, or is the live one again.
+    fn remove_leftover(&mut self, uuid: Uuid, record: ActiveRecord) { self.leftover.remove(&(uuid, record)); }
 
     /// The leftover records whose next attempt is due at `now`. The one after it is planned in the same step.
     fn take_due_leftovers(&mut self, now: u64) -> Vec<(Uuid, ActiveRecord)> {
         let mut due = Vec::new();
-        for (uuid, leftover) in self.leftover.iter_mut() {
-            if now >= leftover.next_attempt {
-                leftover.next_attempt = now + CONVERSION_RETRY_INTERVAL_MS;
-                due.push((*uuid, leftover.record));
+        for (leftover, next_attempt) in self.leftover.iter_mut() {
+            if now >= *next_attempt {
+                *next_attempt = now + CONVERSION_RETRY_INTERVAL_MS;
+                due.push(*leftover);
             }
         }
         due
@@ -266,15 +275,16 @@ pub(crate) async fn replace_taker_record_by_maker_record(
     if taker_record_deleted {
         let mut conversions = ordermatch_ctx.taker_conversions.lock();
         conversions.waiting.remove(&uuid);
-        // The maker record is the live one now.
-        conversions.leftover.remove(&uuid);
+        // The maker record is the live one now, and the taker record is gone.
+        conversions.remove_leftover(uuid, ActiveRecord::Maker);
+        conversions.remove_leftover(uuid, ActiveRecord::Taker);
         return Ok(());
     }
 
     let maker_record_deleted = delete_active_maker_order_with_retry(ctx, uuid).await;
     let mut conversions = ordermatch_ctx.taker_conversions.lock();
     if maker_record_deleted {
-        conversions.leftover.remove(&uuid);
+        conversions.remove_leftover(uuid, ActiveRecord::Maker);
     } else {
         conversions.add_leftover(uuid, ActiveRecord::Maker, now);
     }
@@ -293,7 +303,7 @@ pub(crate) async fn retry_leftover_deletions(ctx: &MmArc, ordermatch_ctx: &Order
         };
         match attempt.compat().await {
             Ok(()) => {
-                ordermatch_ctx.taker_conversions.lock().leftover.remove(&uuid);
+                ordermatch_ctx.taker_conversions.lock().remove_leftover(uuid, record);
             },
             Err(e) => common::log::debug!(
                 "The leftover {:?} record of order {} is still not deleted: {}",
@@ -305,30 +315,38 @@ pub(crate) async fn retry_leftover_deletions(ctx: &MmArc, ordermatch_ctx: &Order
     }
 }
 
-/// Forgets the waiting time of an order that has ended, and tries to delete its leftover record, if it has one, with
-/// the three attempts of CRD ch.12 R7c item 4. If they fail, the entry stays for [`retry_leftover_deletions`]. The
-/// order has left its container, so no conversion of it can run, and the lock of the taker orders is not needed. It
-/// must not be taken here: the caller may hold it.
-async fn forget_ended_order(ctx: &MmArc, uuid: Uuid) {
-    let ordermatch_ctx = match OrdermatchContext::from_ctx(ctx) {
-        Ok(ordermatch_ctx) => ordermatch_ctx,
+/// The order-matching context, or `None` after an error line. Only a context of another type in its place, a
+/// programming error, makes it fail.
+fn ordermatch_ctx_of(ctx: &MmArc) -> Option<Arc<OrdermatchContext>> {
+    match OrdermatchContext::from_ctx(ctx) {
+        Ok(ordermatch_ctx) => Some(ordermatch_ctx),
         Err(e) => {
             common::log::error!("!OrdermatchContext::from_ctx: {}", e);
-            return;
+            None
         },
-    };
-    let leftover = {
+    }
+}
+
+/// Forgets the waiting time of an order that has ended, and tries to delete its record of the `other` form, if that is
+/// a leftover one, with the three attempts of CRD ch.12 R7c item 4. If they fail, the entry stays for
+/// [`retry_leftover_deletions`]. The record of the form in which the order has ended is not looked at: the caller has
+/// just tried to delete it. The order has left its container, so no conversion of it can run, and the lock of the taker
+/// orders is not needed. It must not be taken here: the caller may hold it.
+async fn forget_ended_order(ctx: &MmArc, ordermatch_ctx: &OrdermatchContext, uuid: Uuid, other: ActiveRecord) {
+    let is_leftover = {
         let mut conversions = ordermatch_ctx.taker_conversions.lock();
         conversions.waiting.remove(&uuid);
-        conversions.leftover_of(&uuid)
+        conversions.is_leftover(uuid, other)
     };
-    let deleted = match leftover {
-        Some(ActiveRecord::Maker) => delete_active_maker_order_with_retry(ctx, uuid).await,
-        Some(ActiveRecord::Taker) => delete_active_taker_order_with_retry(ctx, uuid).await,
-        None => return,
+    if !is_leftover {
+        return;
+    }
+    let deleted = match other {
+        ActiveRecord::Maker => delete_active_maker_order_with_retry(ctx, uuid).await,
+        ActiveRecord::Taker => delete_active_taker_order_with_retry(ctx, uuid).await,
     };
     if deleted {
-        ordermatch_ctx.taker_conversions.lock().leftover.remove(&uuid);
+        ordermatch_ctx.taker_conversions.lock().remove_leftover(uuid, other);
     }
 }
 
@@ -496,7 +514,9 @@ pub fn delete_my_maker_order(ctx: MmArc, order: MakerOrder, reason: MakerOrderCa
                 .await
                 .error_log_with_msg("!update_order_status_in_filtering_history");
         }
-        forget_ended_order(&deletion_ctx, uuid).await;
+        if let Some(ordermatch_ctx) = ordermatch_ctx_of(&deletion_ctx) {
+            forget_ended_order(&deletion_ctx, &ordermatch_ctx, uuid, ActiveRecord::Taker).await;
+        }
         Ok(())
     };
     Box::new(fut.boxed().compat())
