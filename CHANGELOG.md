@@ -675,7 +675,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   wallet sync failed, or while the scan is more than 3 blocks behind the chain tip. As when its servers do not
   answer, the maker's orders with the coin are paused and announced again when it is ready, and a taker's `buy`
   or `sell` is refused with the text "<ticker>: swap evidence not available (<kind>); try again when the coin's
-  wallet scan has caught up". A swap that has already started is not affected. Native mode is unchanged.
+  wallet scan has caught up". A taker swap checks once more before it sends its fee and ends there when the coin is
+  not ready. A swap that has sent its fee is not affected. Native mode is unchanged.
   Detail: PR #653; CRD ch.51 (status note of 2026-12-17 under R100).
 
 ### Tests

@@ -2882,12 +2882,12 @@ status note of 2026-11-26, for a shielded coin in Light mode only.
    behind the chain tip the wallet knows. The margin of 3 blocks is fixed.
 2. *Kinds.* The kinds in the coin's text are "the wallet scan has not finished
    its first pass", "the last wallet sync failed" and "the wallet scan is <n>
-   blocks behind the chain tip". The last one names no host and no error text.
+   blocks behind the chain tip". None of them names a host or an error text.
 3. *Where.* Everything else is as under the status notes of 2026-11-26 and
    2026-11-27: a maker declines a request and pauses its orders, one log line
    names each change of the coin between ready and not ready, a taker refuses
    `buy` and `sell`, and a taker swap ends before its fee is sent. A swap that
-   has started is not affected.
+   has sent its fee is not affected, and a maker still sends its payment.
 4. *Taker's text.* For these three kinds the refusal a taker gets ends with
    "try again when the coin's wallet scan has caught up" in place of the advice
    about the coin's servers.
