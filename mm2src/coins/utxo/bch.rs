@@ -1279,6 +1279,71 @@ mod bch_tests {
         storage
     }
 
+    /// The log lines about an output whose transaction cannot be read, or has no outputs, name the transaction by its
+    /// id and do not quote its bytes.
+    #[test]
+    fn the_log_lines_about_undetermined_outputs_name_the_transaction_by_its_id() {
+        use super::super::rpc_clients::UnspentConfirmation;
+        use crate::eth::alloy_compat::transport::test_support::{captured_log_lines_of_this_thread, install_log_capture};
+        use chain::{OutPoint, TransactionInput};
+        use mocktopus::mocking::{MockResult, Mockable};
+
+        let no_outputs = UtxoTx {
+            inputs: vec![TransactionInput {
+                previous_output: OutPoint::default(),
+                script_sig: vec![7; 40].into(),
+                sequence: 0,
+                script_witness: vec![],
+            }],
+            ..UtxoTx::default()
+        };
+        let id_of = |first: u8| {
+            let mut id = [0x11; 32];
+            id[0] = first;
+            H256Json::from(id)
+        };
+        let cases = [
+            ("Failed to deserialize prev_tx", id_of(1), vec![0xab; 40]),
+            ("Prev_tx", id_of(2), serialize(&no_outputs).take()),
+        ];
+        let listed: HashMap<H256Json, VerboseTransactionFrom> = cases
+            .iter()
+            .map(|(_, id, bytes)| {
+                let tx =
+                    json!({"hex": hex::encode(bytes), "txid": id, "version": 1, "locktime": 0, "vin": [], "vout": []});
+                (*id, VerboseTransactionFrom::Rpc(json::from_value(tx).unwrap()))
+            })
+            .collect();
+        let unspents: Vec<UnspentInfo> = cases
+            .iter()
+            .map(|(_, id, _)| UnspentInfo {
+                outpoint: OutPoint {
+                    hash: H256::from(id.0).reversed(),
+                    index: 1,
+                },
+                value: 1000,
+                height: Some(1),
+                confirmation: UnspentConfirmation::Confirmed,
+            })
+            .collect();
+        BchCoin::get_verbose_transactions_from_cache_or_rpc
+            .mock_safe(move |_, _| MockResult::Return(Box::new(futures01::future::ok(listed.clone()))));
+        let capturing = install_log_capture();
+
+        let sorted = block_on(bch_coin_without_network_for_test().utxos_into_bch_unspents(unspents.clone())).unwrap();
+
+        assert_eq!(sorted.undetermined, unspents);
+        let lines = captured_log_lines_of_this_thread();
+        for (start, id, bytes) in cases {
+            let named = format!("{start} {id:02x} ");
+            assert_eq!(
+                lines.iter().filter(|line| line.contains(&named)).count(),
+                usize::from(capturing)
+            );
+            assert!(!lines.iter().any(|line| line.contains(&hex::encode(&bytes))));
+        }
+    }
+
     #[test]
     #[cfg_attr(not(feature = "live-network-tests"), ignore = "needs public servers")]
     fn test_get_slp_genesis_params() {

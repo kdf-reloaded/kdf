@@ -198,7 +198,7 @@ fn gates_after_a_send() -> usize { GATES_AFTER_A_SEND.with(|c| c.get()) }
 
 fn entries_at_sends() -> Vec<usize> { ENTRIES_AT_SENDS.with(|entries| entries.borrow().clone()) }
 
-fn look_clock() -> u64 { clock_secs() + CLOCK_AHEAD_SECS.with(|c| c.get()) }
+pub(crate) fn look_clock() -> u64 { clock_secs() + CLOCK_AHEAD_SECS.with(|c| c.get()) }
 
 /// The pace of the looks before a new claim, with short waits and the clock that the looks of the case move.
 pub(crate) const QUICK_LOOKS: ClaimWaitPacing = ClaimWaitPacing {
@@ -449,6 +449,54 @@ pub(crate) fn check_a_spend_found_before_the_new_refund_stops_it(step: &ResendSt
             "the step sent a second refund of a payment whose counterpart is spent"
         );
         assert_entries(&outcome, &[kept_tx()]);
+    }
+}
+
+/// The refund step of the taker, whose look after a failed send ends at a cap: the failure event holds no transaction.
+/// When the look before the new send ends at its cap, the record holds the entry of the first refund once. When the new
+/// refund fails too and the look after it ends at its cap, the record holds one entry for each refund, and the second
+/// one carries the text of the event.
+pub(crate) fn check_a_look_at_its_cap_records_each_refund_once(step: &ResendStep) {
+    const PAST_THE_CAP_SECS: u64 = 4_000;
+
+    for first in [TAKEN, GONE] {
+        for (looks, recorded) in [
+            (vec![OtherLook::Undetermined], vec![kept_tx()]),
+            (vec![OtherLook::Nothing, OtherLook::Undetermined], vec![
+                kept_tx(),
+                second_tx(),
+            ]),
+        ] {
+            let expected_looks = looks.len();
+            let outcome = (step.run)(Case {
+                second: GONE,
+                looks,
+                look_secs: PAST_THE_CAP_SECS,
+                ..case(first, failing_with(&second_tx()))
+            });
+            let End::Failed(text, None) = &outcome.end else {
+                panic!("the step did not end with a failure event without a transaction");
+            };
+            assert_eq!(
+                (sends(), looks_after_a_send()),
+                (recorded.len(), expected_looks),
+                "the step did not end at the cap of the expected look"
+            );
+            assert_entries(&outcome, &recorded);
+            let texts: Vec<_> = outcome
+                .entries
+                .iter()
+                .map(|entry| entry.error.as_deref().unwrap_or_default())
+                .collect();
+            assert!(
+                texts[0].contains(SEND_ERROR),
+                "the first entry does not carry the send's error"
+            );
+            assert!(
+                texts[1..].iter().all(|entry_text| entry_text == text),
+                "the second entry does not carry the text of the event"
+            );
+        }
     }
 }
 

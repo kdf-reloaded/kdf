@@ -518,8 +518,14 @@ impl UtxoRpcClientOps for NativeClient {
     }
 
     /// https://developer.bitcoin.org/reference/rpc/sendrawtransaction
+    /// The error does not hold the hex of `tx`.
     fn send_raw_transaction(&self, tx: BytesJson) -> UtxoRpcFut<H256Json> {
-        Box::new(rpc_func!(self, "sendrawtransaction", tx).map_to_mm_fut(UtxoRpcError::from))
+        let tx_bytes = tx.0.clone();
+        Box::new(
+            rpc_func!(self, "sendrawtransaction", tx)
+                .map_err(move |e| broadcast_error_without_tx(e, &tx_bytes))
+                .map_to_mm_fut(UtxoRpcError::from),
+        )
     }
 
     fn get_transaction_bytes(&self, txid: &H256Json) -> UtxoRpcFut<BytesJson> {

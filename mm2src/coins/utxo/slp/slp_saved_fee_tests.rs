@@ -30,7 +30,7 @@ const TOKEN_AMOUNT: u64 = 5000;
 /// The fee of the tests, 0.1 of a token with 4 decimals.
 const FEE_AMOUNT: u64 = 1000;
 const REFUSAL_REASON: &str = "outputs greater than inputs";
-const PLACEHOLDER: &str = "<signed fee transaction>";
+const PLACEHOLDER: &str = "<signed transaction>";
 
 /// One step of a fee send before its broadcast.
 #[derive(Debug, PartialEq)]
@@ -140,6 +140,11 @@ fn show_verbose(server: &StubServer, tx: &UtxoTx) {
 /// every broadcast and shows no transaction asked for by id, and over a scripted bchd node whose check accepts every
 /// transaction, or refuses every one when `check_refuses` is set.
 fn fixture_with_check(check_refuses: bool) -> Fixture {
+    fixture_with_refusal(check_refuses.then(|| REFUSAL_REASON.to_owned()))
+}
+
+/// [`fixture_with_check`] whose check refuses every transaction with the reason `refusal`, if there is one.
+fn fixture_with_refusal(refusal: Option<String>) -> Fixture {
     let funding_tx = token_funding();
     let (client, server) = electrum_client_over_stub(|server| {
         server.set_result(LIST_UNSPENT, json!([]));
@@ -175,12 +180,8 @@ fn fixture_with_check(check_refuses: bool) -> Fixture {
         if request.contains("/pb.bchrpc/CheckSlpTransaction") {
             noted.note("check");
             message = CheckSlpTransactionResponse {
-                is_valid: !check_refuses,
-                invalid_reason: if check_refuses {
-                    REFUSAL_REASON.to_owned()
-                } else {
-                    String::new()
-                },
+                is_valid: refusal.is_none(),
+                invalid_reason: refusal.clone().unwrap_or_default(),
                 best_height: 0,
             }
             .encode_to_vec();
@@ -357,6 +358,44 @@ fn the_plain_send_still_answers_the_transaction_the_slp_check_refuses() {
         },
         _ => panic!("expected an error that holds the transaction"),
     }
+    assert_eq!(f.steps.checks(), 1);
+    assert_eq!(f.server.requests(BROADCAST), 0, "nothing was broadcast");
+}
+
+/// The token's broadcast, refused by the SLP check or by the server with a reason that quotes the hex: neither text
+/// form of the error holds it.
+#[test]
+fn a_refused_broadcast_of_the_token_does_not_quote_its_hex() {
+    let bytes = fee_signed_elsewhere();
+    let reason = |quoted: &str| format!("the transaction {quoted} is refused");
+    for refused_by_the_check in [true, false] {
+        let quoting = reason(&hex::encode(&bytes));
+        let f = fixture_with_refusal(refused_by_the_check.then(|| quoting.clone()));
+        f.server.set_error(BROADCAST, &quoting);
+
+        let err = block_on(f.token.broadcast_tx(&tx_of(&bytes))).unwrap_err().into_inner();
+
+        for text in [err.to_string(), format!("{err:?}")] {
+            assert!(text.contains(&reason(PLACEHOLDER)), "the reason is gone");
+            assert_no_bytes(&text, &bytes);
+        }
+        assert_eq!(f.steps.checks(), 1);
+        assert_eq!(f.server.requests(BROADCAST), usize::from(!refused_by_the_check));
+    }
+}
+
+/// A new fee that the SLP check refuses with a reason that quotes its hex: the error does not quote it.
+#[test]
+fn a_new_fee_the_slp_check_refuses_with_its_hex_is_not_quoted() {
+    // The same key, outputs and fee sign the same bytes.
+    let bytes = fee_signed_elsewhere();
+    let reason = |quoted: &str| format!("the transaction {quoted} is refused");
+    let f = fixture_with_refusal(Some(reason(&hex::encode(&bytes))));
+
+    let text = plain_text(f.send_fee(false).unwrap_err());
+
+    assert!(text.contains(&reason(PLACEHOLDER)), "the reason is gone");
+    assert_no_bytes(&text, &bytes);
     assert_eq!(f.steps.checks(), 1);
     assert_eq!(f.server.requests(BROADCAST), 0, "nothing was broadcast");
 }
