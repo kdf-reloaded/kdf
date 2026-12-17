@@ -3783,6 +3783,55 @@ and uses the wallet's last scanned height where it would otherwise use the tip.
 > and while no block arrived the view grew older than one poll period, which
 > R39.8.0aj forbids.
 
+> **Status note (2026-12-17, Reloaded-original, clean side).** *A time limit for the
+> mempool poll.* One addition to R39.8.0ai. No sentence above is changed.
+>
+> The poll of one endpoint ends 60 s after its `GetMempoolTx` request was sent at the
+> latest, whether its stream is silent or still sending by then. The connection and
+> the request keep their own limits as before. Such an end is a `timeout` failure of
+> that endpoint (status note of 2026-12-15 after R39.11.31, item (b)), and it is
+> handled as a stream that ends with an error: the wallet-owned outputs read until
+> then are the pending view of this pass, and no other endpoint is asked in that
+> pass. One debug line names the endpoint in the form of R39.11.29 and says that
+> the poll reached its limit.
+>
+> Without the limit, an endpoint that kept the stream open without ending it held the
+> pass for as long as it did, and with it every later pass of the background sync,
+> since a pass ends with this poll (R39.8.0aj1).
+
+> **Status note (2026-12-17, Reloaded-original, clean side; maintainer decision of
+> 2026-12-17).** *Which identifiers the poll passes in `Exclude`.* It makes the
+> "already-known transaction identifiers" of R39.8.0ai exact. No sentence above is
+> changed.
+>
+> 1. *What is known.* A transaction is known when an earlier poll of this coin, at
+>    any endpoint, received it, each of its outputs had fields of the full size, and
+>    none of them decrypted with the wallet's key. Its outputs cannot change, so it
+>    can never become a pending receipt. A transaction with an output that could not
+>    be read is not known, so that a damaged answer of one endpoint does not hide a
+>    receipt from the next poll.
+> 2. *What is never excluded.* A transaction with a pending receipt is never in the
+>    list. An endpoint leaves an excluded transaction out of its answer without a
+>    sign, so the node could not tell such a transaction from one that was dropped,
+>    and R39.8.0ah removes a receipt whose transaction does not reappear.
+> 3. *Form.* Each entry is the whole identifier in the byte order in which the
+>    endpoint sent it in `CompactTx.hash` (the internal order); the endpoint
+>    compares it after reversing it. An entry that does not have 32 bytes is not
+>    kept.
+> 4. *Bound.* The list keeps at most 1000 entries, in the order they were first
+>    received, and drops the oldest first. An entry for a transaction that has left
+>    the mempool is harmless (the endpoint ignores it), so nothing else removes
+>    entries. The list is held in memory only and starts empty when the coin is
+>    enabled.
+> 5. *Partial answers.* A transaction received before a poll ended early (its time
+>    limit, or a stream that ended with an error) is known in the same way.
+>
+> *Known limit.* Whether a transaction is known rests on the answer of one endpoint.
+> An answer whose outputs have the full size but wrong content, or that leaves an
+> output out, makes the transaction known, and its receipt is then not shown as
+> pending until the transaction is mined or its entry is dropped from the list. Only
+> the pending view is affected: the scan of the block counts the note as before.
+
 #### Tests
 
 T39.8.0f Background-sync tests shall prove that, after a Light activation
@@ -3844,6 +3893,24 @@ pass scripted, that:
 - a pass that scans refreshes only after its scan;
 - a pass that cannot read the tip refreshes with the wallet's scanned height
   (R39.8.0aj1).
+
+T39.8.0g2 *The time limit of the mempool poll (status note of 2026-12-17 after
+R39.8.0aj1).* Over a local endpoint whose stream sends one wallet-owned output and
+then stays open without ending it, and over one that sends nothing, the poll ends
+at its limit (shortened by the test), with the output read until then in the first
+case and an empty view in the second. The endpoint's exchange is recorded as a
+`timeout`, a second endpoint is not asked, and the debug line carries no path or
+key of the URL. A stream that ends before the limit gives all of its outputs, as before.
+
+T39.8.0g3 *The `Exclude` list (status note of 2026-12-17 on `Exclude`).* Over a
+local endpoint that records each request: the first poll sends an empty list; after
+a poll that received one transaction with a wallet-owned output and one without, the
+next request carries the identifier of the second one only, byte for byte as
+received, and the first one is still reported as pending; a transaction received
+before a poll reached its time limit, or before its stream ended with an error, is
+known as well; an identifier that is not 32 bytes long is not kept, nor is a
+transaction with an output whose fields are short; with more than 1000 known
+transactions the oldest one is dropped first.
 
 #### Deferred Work
 
@@ -10258,3 +10325,15 @@ entries in its list cannot be told apart. Passing the position to the fallback c
   scanning. It rests on this repository's code and on the published
   `zcash_client_sqlite` crate; no forbidden-class input, so it needs no Dirty
   Gate pass. No cleared sentence is edited.
+- *Reloaded-original addition (2026-12-17) -- the status note of that date
+  after R39.8.0aj1, with T39.8.0g2.* A time limit for the mempool poll. It
+  rests on this repository's code and the status note of 2026-12-15 after
+  R39.11.31; no forbidden-class input, so it needs no Dirty Gate pass. No
+  cleared sentence is edited.
+- *Reloaded-original addition (2026-12-17) -- the status note of that date
+  on `Exclude`, after R39.8.0aj1, with T39.8.0g3.* Which identifiers the
+  mempool poll passes in `Exclude`. It records the maintainer's decision of
+  2026-12-17 and rests on this repository's code and on the public,
+  MIT-licensed `lightwalletd` servers of Pirate Chain and Zcash; no
+  forbidden-class input, so it needs no Dirty Gate pass. No cleared sentence
+  is edited.
