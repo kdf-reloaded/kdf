@@ -149,17 +149,38 @@ const HOST_NAMED_KINDS: [coins::swap_evidence::NotReadyKind; 2] = [
     coins::swap_evidence::NotReadyKind::TrustedNodeSilent,
 ];
 
+/// Whether `not_ready` ends with the kind of a Light-mode shielded coin's wallet scan in parentheses
+/// (`coins::z_coin::wallet_scan_readiness`): the last wallet sync failed, the first scan pass has not finished, or the
+/// scan is a number of blocks behind the chain tip. The last kind is recognized by its fixed parts around the number.
+fn is_wallet_scan_kind(not_ready: &str) -> bool {
+    use coins::z_coin::{WALLET_FIRST_PASS_KIND, WALLET_SCAN_BEHIND_KIND_END, WALLET_SCAN_BEHIND_KIND_START,
+                        WALLET_SYNC_FAILED_KIND};
+    let fixed = [WALLET_SYNC_FAILED_KIND, WALLET_FIRST_PASS_KIND]
+        .iter()
+        .any(|kind| not_ready.ends_with(&format!("({kind})")));
+    fixed
+        || not_ready
+            .strip_suffix(&format!("{WALLET_SCAN_BEHIND_KIND_END})"))
+            .and_then(|head| head.rsplit_once(&format!("({WALLET_SCAN_BEHIND_KIND_START}")))
+            .is_some_and(|(_, blocks)| !blocks.is_empty() && blocks.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
 /// The text a taker gets: `"{ticker}: swap evidence not available ({kind}); try again when the coin's servers
 /// answer"`. For the kinds whose silent host the log names ([`HOST_NAMED_KINDS`]) it says so before the advice:
 /// `"{ticker}: swap evidence not available ({kind}); the log names the host that is not answering; try again when the
-/// coin's servers answer"`. `not_ready` is the coin's text (`coins::swap_evidence::not_ready_text`), which ends with
-/// the phrase of its kind in parentheses.
+/// coin's servers answer"`. For the kinds of a Light-mode shielded coin's wallet scan ([`is_wallet_scan_kind`]) the
+/// servers are not the cause, and the advice is to wait for the scan: `"{ticker}: swap evidence not available
+/// ({kind}); try again when the coin's wallet scan has caught up"`. `not_ready` is the coin's text
+/// (`coins::swap_evidence::not_ready_text` or `coins::z_coin::wallet_scan_readiness`), which ends with the phrase of
+/// its kind in parentheses.
 pub(crate) fn taker_refusal_text(not_ready: &str) -> String {
     let host_named = HOST_NAMED_KINDS
         .iter()
         .any(|kind| not_ready.ends_with(&format!("({})", kind.phrase())));
     if host_named {
         format!("{not_ready}; the log names the host that is not answering; try again when the coin's servers answer")
+    } else if is_wallet_scan_kind(not_ready) {
+        format!("{not_ready}; try again when the coin's wallet scan has caught up")
     } else {
         format!("{not_ready}; try again when the coin's servers answer")
     }

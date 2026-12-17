@@ -328,6 +328,18 @@ impl End {
 /// How far ahead of the deadline the tests that do not end at it run, in seconds.
 const IN_TIME: i64 = 1_000;
 
+/// How long a step may run before it reaches the point where its test cuts it, in seconds.
+const CUT_BOUND_SECS: u64 = 60;
+
+/// A cut point: the step waits for a block and no scripted block is left. It read the height twice since the last
+/// block, or since the start, and nothing came.
+fn waiting_with_no_block_left(w: &World) -> bool { w.blocks.is_empty() && w.reads_since_block >= 2 }
+
+/// A cut point: the node took the payment of the last broadcast, and the send does not return.
+fn hanging_after_a_broadcast(w: &World) -> bool {
+    w.hangs_after_broadcast && matches!(w.asks.last(), Some(Ask::Broadcast(number)) if w.held.contains(number))
+}
+
 impl Swap {
     /// A swap whose payment can be sent for `secs` more seconds.
     fn new(role: Role, secs: i64) -> Swap {
@@ -461,17 +473,25 @@ impl Swap {
 
     fn run(&self) -> End { block_on(self.step()) }
 
-    /// Runs the step and drops it after a moment, as a node that is killed does.
-    fn run_cut(&self) {
-        let ended = block_on(async {
-            let step = Box::pin(self.step());
-            let cut = Box::pin(Timer::sleep(0.5));
-            matches!(
-                futures::future::select(step, cut).await,
-                futures::future::Either::Left(_)
-            )
+    /// Runs the step until the scripted chain is at `cut_point`, and drops it there, as a node that is killed does.
+    fn run_cut(&self, cut_point: fn(&World) -> bool) {
+        let bound = now_ms() + CUT_BOUND_SECS * 1000;
+        block_on(async {
+            let mut step = Box::pin(self.step());
+            loop {
+                let look = Box::pin(Timer::sleep(0.01));
+                if let futures::future::Either::Left((end, _)) = futures::future::select(&mut step, look).await {
+                    panic!("the step ended before it was cut: {end:?}");
+                }
+                if world(|w| cut_point(w)) {
+                    return;
+                }
+                assert!(
+                    now_ms() < bound,
+                    "the step did not reach its cut point in {CUT_BOUND_SECS} s"
+                );
+            }
         });
-        assert!(!ended, "the step ended before it was cut");
     }
 
     /// The node starts again on the same records.
@@ -946,7 +966,7 @@ fn a_restart_during_the_wait_sends_the_saved_payment_at_once() {
     each_role(|role| {
         let mut swap = Swap::new(role, IN_TIME);
         refuse(CHAIN_REFUSAL);
-        swap.run_cut();
+        swap.run_cut(waiting_with_no_block_left);
         assert!(swap.is_at_the_payment_step());
         assert_eq!(swap.saved_payment(), Some(1));
 
@@ -981,11 +1001,11 @@ fn a_restart_signs_nothing_until_the_first_input_is_spent() {
         world(|w| w.versions = 2);
         refuse(CHAIN_REFUSAL);
         block(|_| {});
-        swap.run_cut();
+        swap.run_cut(waiting_with_no_block_left);
         assert_eq!((signed(), swap.saved_payment()), (2, Some(2)));
         swap.restart();
         block(|_| {});
-        swap.run_cut();
+        swap.run_cut(waiting_with_no_block_left);
         assert_eq!(signed(), 2, "the restart signed nothing");
 
         swap.restart();
@@ -1022,7 +1042,7 @@ fn a_run_cut_after_the_broadcast_signs_nothing_after_the_restart() {
                     w.after_save.insert(2, Box::new(|w| w.refusal = None));
                 });
             }
-            swap.run_cut();
+            swap.run_cut(hanging_after_a_broadcast);
             let last = if second { 2 } else { 1 };
             assert_eq!(signed(), last as usize);
             assert_eq!(swap.saved_payment(), Some(last));
@@ -1050,7 +1070,7 @@ fn a_restart_after_the_deadline_broadcasts_nothing() {
     each_role(|role| {
         let mut swap = Swap::new(role, IN_TIME);
         refuse(CHAIN_REFUSAL);
-        swap.run_cut();
+        swap.run_cut(waiting_with_no_block_left);
         let before = asks().len();
         swap.restart();
         swap.move_deadline(-1);
@@ -1077,7 +1097,7 @@ fn a_refused_resend_after_a_restart_leaves_no_signed_bytes_in_the_event() {
     each_role(|role| {
         let mut swap = Swap::new(role, IN_TIME);
         refuse(CHAIN_REFUSAL);
-        swap.run_cut();
+        swap.run_cut(waiting_with_no_block_left);
         swap.restart();
         swap.move_deadline(1);
         let end = swap.run();
@@ -1096,7 +1116,7 @@ fn a_step_that_ends_at_its_first_question_keeps_the_saved_payment() {
     each_role(|role| {
         let mut swap = Swap::new(role, IN_TIME);
         refuse(CHAIN_REFUSAL);
-        swap.run_cut();
+        swap.run_cut(waiting_with_no_block_left);
         swap.restart();
         let before = asks().len();
         world(|w| {
