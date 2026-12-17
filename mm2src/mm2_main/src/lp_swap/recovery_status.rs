@@ -4,6 +4,7 @@
 //!
 //! The method's name lives in [`SWAP_RECOVERY_STATUS_METHOD`] only, which both dispatchers use.
 
+use super::claim_retry::ClaimRetry;
 use super::maker_swap::MakerSwapEvent as LegacyMakerEvent;
 use super::maker_swap_v2::{recoverable_maker_refund, MakerSwapEvent as MakerV2Event};
 use super::recovery_record::{load_attempts, RecoveryEntry};
@@ -131,6 +132,9 @@ pub struct SwapRecoveryStatus {
     /// events (CRD ch.51, status note of 2026-12-14 after R105, item 9). Always present; empty when the events hold
     /// no such member and for a swap of version two. The item of a claim has its bytes on request only (item 10).
     pub failed_sends: Vec<FailedSend>,
+    /// The tries to send the claim of a legacy taker swap, as the saved swap holds them; absent when it holds none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claim_retry: Option<ClaimRetry>,
     /// Only with `include_recovery_preview` (R116).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recovery_preview: Option<RecoveryPreview>,
@@ -248,6 +252,7 @@ async fn status_of_request(
                 refund_not_before: None,
                 recorded_by_swap: maker_v2_recorded(row.events(), maker_coin, taker_coin),
                 failed_sends: Vec::new(),
+                claim_retry: None,
             })
             .await;
         }
@@ -264,6 +269,7 @@ async fn status_of_request(
                 refund_not_before: None,
                 recorded_by_swap: taker_v2_recorded(row.events(), maker_coin, taker_coin),
                 failed_sends: Vec::new(),
+                claim_retry: None,
             })
             .await;
         }
@@ -284,6 +290,10 @@ async fn status_of_request(
         refund_not_before: legacy_refund_not_before(&swap),
         recorded_by_swap: legacy_recorded(&swap, &maker_coin, &taker_coin),
         failed_sends: legacy_failed_sends(&swap, &maker_coin, &taker_coin, req.options.include_claim_bytes),
+        claim_retry: match &swap {
+            SavedSwap::Maker(_) => None,
+            SavedSwap::Taker(saved) => saved.claim_retry.clone(),
+        },
     };
     let role = match swap {
         SavedSwap::Maker(_) => SwapRole::Maker,
@@ -320,6 +330,7 @@ struct StatusFacts {
     refund_not_before: Option<u64>,
     recorded_by_swap: Vec<RecordedTransaction>,
     failed_sends: Vec<FailedSend>,
+    claim_retry: Option<ClaimRetry>,
 }
 
 async fn status(
@@ -341,6 +352,7 @@ async fn status(
         recovery_running: RecoveryInFlight::is_running(&uuid),
         attempts,
         failed_sends: facts.failed_sends,
+        claim_retry: facts.claim_retry,
         recovery_preview: None,
     })
 }

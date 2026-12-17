@@ -227,6 +227,22 @@ pub(crate) fn failed_send_start_line(
     )
 }
 
+/// The WARN line that starts the wait of a kept transaction that is asked about again later, when no send has just
+/// ended: the read answered that no node holds it, or that its nonce is used.
+pub(crate) fn later_ask_start_line(swap_uuid: &Uuid, step: FailedSendStep, ticker: &str) -> String {
+    format!(
+        "Swap {} ({} {}, {}): the transaction of an earlier {} send was asked about again, and no node holds it or \
+         its nonce is used; no new {} is signed while the chain is asked, and the signed transaction is broadcast \
+         again within a bound while no node holds it",
+        id_for_log(swap_uuid),
+        step.role,
+        step.step,
+        ticker,
+        step.step,
+        step.step
+    )
+}
+
 /// The INFO line of the first re-broadcast of a swap: the pace and the bound.
 pub(crate) fn rebroadcast_started_line(
     swap_uuid: &Uuid,
@@ -421,6 +437,41 @@ pub(crate) async fn ask_after_failed_send<R, RFut, B, BFut>(
     cap_until: u64,
     wait: FailedSendWait,
     kept_tx: &TransactionEnum,
+    read: R,
+    rebroadcast: B,
+) -> ResumedPaymentAnswer
+where
+    R: FnMut() -> RFut,
+    RFut: Future<Output = Result<Option<TransactionEnum>, String>>,
+    B: Fn() -> BFut,
+    BFut: Future<Output = Option<PaymentRebroadcast>>,
+{
+    say(Level::Warn, failed_send_start_line(swap_uuid, step, ticker, &wait));
+    ask_about_kept_transaction(
+        swap_uuid,
+        step,
+        ticker,
+        pacing,
+        cap_until,
+        wait,
+        kept_tx,
+        read,
+        rebroadcast,
+    )
+    .await
+}
+
+/// The wait of [`ask_after_failed_send`] without its start line, for a caller that starts it at another moment than
+/// the error of a send and says so in a line of its own.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn ask_about_kept_transaction<R, RFut, B, BFut>(
+    swap_uuid: &Uuid,
+    step: FailedSendStep<'_>,
+    ticker: &str,
+    pacing: ResumedPaymentPacing,
+    cap_until: u64,
+    wait: FailedSendWait,
+    kept_tx: &TransactionEnum,
     mut read: R,
     rebroadcast: B,
 ) -> ResumedPaymentAnswer
@@ -552,9 +603,6 @@ where
     let failed_send = question == PaymentQuestion::FailedSend;
     let (wait, seen) = followed.unzip();
     let broadcast_so_far = || seen.is_some_and(|seen| seen.made.load(Ordering::Relaxed));
-    if let Some(wait) = wait {
-        say(Level::Warn, failed_send_start_line(swap_uuid, step, ticker, wait));
-    }
     // CRD ch.51 §51.6M R142 item 5: the wait of a fee, a claim or a refund ends at `cap_until` in either phase.
     let capped = wait.is_some_and(|wait| wait.cap_ends_fast_phase);
     let started_ms = now_ms();

@@ -121,12 +121,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   taker's claim in a running swap used to end the swap, and the claim then needed a restart or
   `recover_funds_of_swap`. The taker now looks at the chain for a spend or a refund of the maker payment and sends
   the claim again, with at most three sends inside the deadline of the claim stage, as it already did after a
-  restart. This applies to every coin family. Detail: PR #625; CRD ch.51 §51.6M (R145).
+  restart. This applies to every coin family. The limit of three sends and the deadline are gone since PR #649: see
+  the next entry. Detail: PR #625; CRD ch.51 §51.6M (R145).
+- **A taker keeps claiming the maker payment until the claim is in or the maker's refund is confirmed.** In a legacy
+  swap the taker gave up after three failed sends of its claim, or at a deadline, and the swap then needed
+  `recover_funds_of_swap`. Now the node keeps trying by itself, also after a restart. What changes:
+  - After three quick tries the pauses grow from 1 to 15 minutes. Near the lock time of the maker payment they are at
+    most 5 minutes, and from 24 hours after it the node tries once an hour.
+  - A claim that was sent is watched without a deadline until it is confirmed. It is sent again, or replaced by a new
+    claim, when it failed, when no node holds it any more, or when the servers refuse its fee.
+  - The swap ends as failed only when the maker's refund is confirmed on the chain.
+  - On UTXO coins the claim is also sent when the servers do not agree on the state of the maker payment: such a claim
+    costs nothing when the payment is already spent. EVM and other coins still wait for an agreed answer.
+  - From the third failed try on, `my_swap_status`, `my_recent_swaps`, `active_swaps` with `include_status` and
+    `my_swap_recovery_status` show the new member `claim_retry`: the number of failed tries, the times of the first,
+    the last and the next one (seconds since the epoch), and the kind of the last error.
+  - The recovery record keeps the newest five failed claims of the swap's own run. The event
+    `MakerPaymentSpendFailed` names no failed transaction any more, because it is written only for a refund.
+
+  A swap whose claim can never be sent, and whose maker never takes the refund, stays unfinished; see "Known
+  limitations". The maker's claim and the refunds of both sides are unchanged. This applies to every coin family.
+  Detail: PR #649; CRD ch.51, status note of 2026-12-17 at the end of §51.6M; ch.44, status note of 2026-12-17 after
+  R44.8A.2.
 - **A failed send in a legacy swap names its transaction in the swap's events.** Six failure events of a legacy swap
   (`MakerPaymentTransactionFailed`, `TakerPaymentTransactionFailed`, `TakerPaymentSpendFailed`,
   `MakerPaymentSpendFailed`, `MakerPaymentRefundFailed`, `TakerPaymentRefundFailed`) gain the optional member
-  `failed_tx` with `tx_hash` and `tx_hex`, set when the send's error kept the signed transaction. The stored swap
-  record holds both. `my_swap_status`, `my_recent_swaps`, `active_swaps` with `include_status`, the swap-status
+  `failed_tx` with `tx_hash` and `tx_hex`, set when the send's error kept the signed transaction. (Since PR #649
+  `MakerPaymentSpendFailed` no longer gets it: see the entry above.) The stored swap record holds both. `my_swap_status`, `my_recent_swaps`, `active_swaps` with `include_status`, the swap-status
   event stream and the published swap report give the id with an empty `tx_hex`. `my_swap_recovery_status` lists
   each of them in the new member `failed_sends`: the id always, the bytes of a payment or a refund always, and
   the bytes of a claim when the request sets `"include_claim_bytes": true`. An event without a kept transaction
@@ -762,6 +783,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   wait leaves a server that is not kept connected and asks two servers every 5 minutes, in PR #634.
 - [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 10 built: one rule for every
   EVM nonce read, in PR #633.
+- [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 14 added and built: the taker
+  claims until the claim is in or the maker's refund is confirmed, in PR #649.
+
+### Known limitations
+
+- **A taker swap whose claim can never be sent stays unfinished.** The node keeps trying until the claim is in or the
+  maker's refund is confirmed. When neither can happen, for example because the maker coin's network is gone, the
+  swap stays in the list of active swaps and its coins count as used by a swap. No method ends such a swap yet.
+  Detail: PR #649.
 
 ## [0.5.3-beta.1] — 2026-12-12
 
