@@ -73,11 +73,7 @@ fn eth_coin_for_test_with_netid_and_decimals(
     decimals: u8,
 ) -> (MmArc, EthCoin) {
     let web3 = crate::eth::alloy_compat::build_provider(crate::node_url::listed_nodes("TEST", urls), vec![]).unwrap();
-    let web3_instances = vec![Web3Instance {
-        url: String::new(),
-        web3: web3.clone(),
-        is_parity: true,
-    }];
+    let web3_instances = vec![Web3Instance::for_test("", web3.clone()).parity_for_test()];
     eth_coin_for_test_with_providers(coin_type, web3, web3_instances, fallback_swap_contract, netid, decimals)
 }
 
@@ -154,11 +150,7 @@ fn eth_hd_coin_for_test(coin_type: EthCoinType) -> (MmArc, EthCoin, Address) {
         vec![],
     )
     .unwrap();
-    let web3_instances = vec![Web3Instance {
-        url: String::new(),
-        web3: web3.clone(),
-        is_parity: true,
-    }];
+    let web3_instances = vec![Web3Instance::for_test("", web3.clone()).parity_for_test()];
     eth_hd_coin_for_test_with_providers(coin_type, web3, web3_instances)
 }
 
@@ -423,11 +415,7 @@ fn test_wait_for_payment_spend_timeout() {
         swap_contract_address: Address::from_slice(&hex::decode("7Bc1bBDD6A0a722fC9bffC49c921B685ECB84b94").unwrap()),
         fallback_swap_contract: None,
         ticker: "ETH".into(),
-        web3_instances: vec![Web3Instance {
-            url: String::new(),
-            web3: web3.clone(),
-            is_parity: true,
-        }],
+        web3_instances: vec![Web3Instance::for_test("", web3.clone()).parity_for_test()],
         web3,
         ctx: ctx.weak(),
         required_confirmations: 1.into(),
@@ -610,11 +598,7 @@ mod search_for_swap_tx_spend_scripted {
             swap_contract_address,
             fallback_swap_contract: None,
             ticker: ticker.into(),
-            web3_instances: vec![Web3Instance {
-                url: String::new(),
-                web3: web3.clone(),
-                is_parity: true,
-            }],
+            web3_instances: vec![Web3Instance::for_test("", web3.clone()).parity_for_test()],
             web3,
             ctx: ctx.weak(),
             required_confirmations: 1.into(),
@@ -2270,7 +2254,7 @@ fn test_withdraw_impl_refuses_the_cosmos_fee_forms() {
         let balance = wei_from_big_decimal(&1000000000.into(), 18).unwrap();
         MockResult::Return(Box::new(futures01::future::ok(balance)))
     });
-    get_addr_nonce.mock_safe(|_, _| MockResult::Return(Box::new(futures01::future::ok(0.into()))));
+    get_addr_nonce.mock_safe(|_, _, _| MockResult::Return(Box::new(futures01::future::ok(0.into()))));
 
     for fee in [
         WithdrawFee::CosmosGas {
@@ -2309,7 +2293,7 @@ fn test_withdraw_impl_refuses_the_tron_fee_form() {
         let balance = wei_from_big_decimal(&1000000000.into(), 18).unwrap();
         MockResult::Return(Box::new(futures01::future::ok(balance)))
     });
-    get_addr_nonce.mock_safe(|_, _| MockResult::Return(Box::new(futures01::future::ok(0.into()))));
+    get_addr_nonce.mock_safe(|_, _, _| MockResult::Return(Box::new(futures01::future::ok(0.into()))));
 
     let withdraw_req = WithdrawRequest {
         memo: None,
@@ -3133,11 +3117,7 @@ fn test_message_hash() {
         signer: EthSigner::Local(key_pair),
         swap_contract_address: Address::from_slice(&hex::decode("7Bc1bBDD6A0a722fC9bffC49c921B685ECB84b94").unwrap()),
         fallback_swap_contract: None,
-        web3_instances: vec![Web3Instance {
-            url: String::new(),
-            web3: web3.clone(),
-            is_parity: true,
-        }],
+        web3_instances: vec![Web3Instance::for_test("", web3.clone()).parity_for_test()],
         web3,
         decimals: 18,
         gas_station_url: None,
@@ -3193,11 +3173,7 @@ fn test_sign_verify_message() {
         signer: EthSigner::Local(key_pair),
         swap_contract_address: Address::from_slice(&hex::decode("7Bc1bBDD6A0a722fC9bffC49c921B685ECB84b94").unwrap()),
         fallback_swap_contract: None,
-        web3_instances: vec![Web3Instance {
-            url: String::new(),
-            web3: web3.clone(),
-            is_parity: true,
-        }],
+        web3_instances: vec![Web3Instance::for_test("", web3.clone()).parity_for_test()],
         web3,
         decimals: 18,
         gas_station_url: None,
@@ -3405,11 +3381,7 @@ pub(super) fn trezor_eth_coin_for_test(coin_type: EthCoinType) -> (MmArc, EthCoi
         swap_contract_address: Address::from_slice(&hex::decode("7Bc1bBDD6A0a722fC9bffC49c921B685ECB84b94").unwrap()),
         fallback_swap_contract: None,
         ticker,
-        web3_instances: vec![Web3Instance {
-            url: String::new(),
-            web3: web3.clone(),
-            is_parity: true,
-        }],
+        web3_instances: vec![Web3Instance::for_test("", web3.clone()).parity_for_test()],
         web3,
         ctx: ctx.weak(),
         required_confirmations: 1.into(),
@@ -4050,11 +4022,7 @@ mod swap_send_path_wire_form {
             swap_contract_address: Address::from_str("9130b257d37a52e52f21054c4da3450c72f595ce").unwrap(),
             fallback_swap_contract: None,
             ticker: "USDC-PLG20".to_owned(),
-            web3_instances: vec![Web3Instance {
-                url: String::new(),
-                web3: web3.clone(),
-                is_parity: true,
-            }],
+            web3_instances: vec![Web3Instance::for_test("", web3.clone()).parity_for_test()],
             web3,
             ctx: ctx.weak(),
             required_confirmations: 1.into(),
@@ -4572,18 +4540,16 @@ mod scripted_node_ports {
         let dead_url = crate::closed_port::closed_url();
         let instances: Vec<Web3Instance> = [behind.url.clone(), ahead.url.clone(), dead_url]
             .into_iter()
-            .map(|url| Web3Instance {
-                url: String::new(),
-                web3: crate::eth::alloy_compat::build_provider(
-                    crate::node_url::listed_nodes("TEST", vec![url]),
-                    vec![],
+            .map(|url| {
+                Web3Instance::for_test(
+                    "",
+                    crate::eth::alloy_compat::build_provider(crate::node_url::listed_nodes("TEST", vec![url]), vec![])
+                        .unwrap(),
                 )
-                .unwrap(),
-                is_parity: false,
             })
             .collect();
         let key = EthKeyPair::from_secret_slice(&hex::decode(TEST_KEY).unwrap()).unwrap();
-        let nonce = get_addr_nonce(key.address(), instances).wait().unwrap();
+        let nonce = get_addr_nonce(key.address(), instances, vec![]).wait().unwrap();
         assert_eq!(nonce, U256::from(5u64));
         assert_eq!(
             lagging_calls.load(std::sync::atomic::Ordering::SeqCst),

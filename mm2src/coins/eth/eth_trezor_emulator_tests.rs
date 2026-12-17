@@ -640,11 +640,7 @@ fn build_trezor_coin(
         swap_contract_address: Address::from_str("7Bc1bBDD6A0a722fC9bffC49c921B685ECB84b94").unwrap(),
         fallback_swap_contract: None,
         ticker: ticker.to_string(),
-        web3_instances: vec![Web3Instance {
-            url: String::new(),
-            web3: web3.clone(),
-            is_parity: false,
-        }],
+        web3_instances: vec![Web3Instance::for_test("", web3.clone())],
         web3,
         ctx: ctx.weak(),
         required_confirmations: 1.into(),

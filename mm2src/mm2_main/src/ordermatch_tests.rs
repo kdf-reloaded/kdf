@@ -3833,7 +3833,7 @@ mod t12_7c_restore_guard_tests {
 
     /// Installs the capture of the warn lines. `false` when another logger already owns the process, in which case a
     /// test must not assert that a line is present.
-    fn capture_installed() -> bool {
+    pub(super) fn capture_installed() -> bool {
         let installed = set_logger(&CAPTURE).is_ok();
         if installed {
             set_max_level(LevelFilter::Warn);
@@ -3844,7 +3844,7 @@ mod t12_7c_restore_guard_tests {
     }
 
     /// The warn lines that name the order.
-    fn lines_for(uuid: Uuid) -> Vec<String> {
+    pub(super) fn lines_for(uuid: Uuid) -> Vec<String> {
         let uuid = uuid.to_string();
         LINES
             .lock()
@@ -8720,9 +8720,9 @@ mod tendermint_saved_orders {
             order
         }
 
-        /// A cancellation that starts while a timed-out taker order is being saved as a maker order waits until the
-        /// order is saved and announced: the cancellation is the last message about the order, and the order is left
-        /// neither among the own orders nor in the own order book, the trie or the storage.
+        /// A cancellation that finds a timed-out taker order among the maker orders before its conversion is complete
+        /// waits until the order is announced: the cancellation is the last message about the order, and the order is
+        /// left neither among the own orders nor in the own order book, the trie or the storage.
         #[test]
         fn a_cancel_during_the_conversion_of_a_taker_order_comes_after_the_order() {
             for save_in_history in [false, true] {
@@ -8734,9 +8734,10 @@ mod tendermint_saved_orders {
                 add_taker(&node, &order);
                 let octx = node.octx();
 
-                // The watch of the base coin starts between the insert of the order and the write of its file. The
-                // cancel starts there: one that has taken the order out runs to its end before the file is written,
-                // one that waits for the order's lock goes on after the conversion.
+                // The record of the maker order is written before the order enters the container. The watch of the base
+                // coin starts after that insert, and before the history entry and the announcement. The cancel starts
+                // there: one that has taken the order out runs to its end before the order is announced, so the
+                // announcement would come last; one that waits for the order's lock goes on after the conversion.
                 type Cancel =
                     futures::future::BoxFuture<'static, Result<CancelOrderResponse, MmError<CancelOrderError>>>;
                 let waiting: Arc<Mutex<Option<Cancel>>> = Default::default();
@@ -11019,6 +11020,7 @@ mod tendermint_saved_orders {
             node.ctx.clone(),
             &octx,
             &base_floor_scope,
+            now_ms(),
         ));
 
         assert_eq!(
@@ -11036,6 +11038,886 @@ mod tendermint_saved_orders {
         assert!(log.contains(&(tiny.request.uuid, "Cancelled".to_owned())), "{log:?}");
         assert!(log.contains(&(low_min.request.uuid, "ToMaker".to_owned())), "{log:?}");
         assert!(log.contains(&(fine.request.uuid, "ToMaker".to_owned())), "{log:?}");
+    }
+
+    /// A taker order that becomes a maker order always has a complete record, and neither a stop of the node nor a
+    /// disk that refuses a write or a deletion loses it, doubles it or brings it back after its end.
+    mod taker_to_maker_conversion {
+        use super::super::t12_7c_restore_guard_tests::{capture_installed, lines_for};
+        use super::*;
+        use crate::mm2::lp_ordermatch::my_orders_storage::{delete_active_maker_order_attempt,
+                                                           delete_active_taker_order_attempt, write_maker_order_state,
+                                                           MyOrdersError, CONVERSION_RETRY_INTERVAL_MS};
+        use futures::channel::oneshot;
+        use futures::compat::Future01CompatExt;
+        use futures::future::{select, Either};
+        use futures::{FutureExt, TryFutureExt};
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+
+        const RETRY: u64 = CONVERSION_RETRY_INTERVAL_MS;
+
+        fn new_node() -> Restart {
+            let node = Restart::new(conf_with_a_wallet_only_test_coin());
+            node.activate(&TEST_COINS);
+            node
+        }
+
+        /// A saved taker order that sells BASE for REL and has timed out.
+        fn add_timed_out(node: &Restart, save_in_history: bool) -> Uuid {
+            let mut order = taker("BASE", "REL");
+            order.request.action = TakerAction::Sell;
+            order.request.conf_settings = Some(OrderConfirmationsSettings::default());
+            order.created_at = now_ms() - 60_000;
+            order.save_in_history = save_in_history;
+            node.save(&[], &[&order]);
+            add_taker(node, &order);
+            order.request.uuid
+        }
+
+        async fn pass(ctx: MmArc, octx: Arc<OrdermatchContext>, now: u64) {
+            handle_timed_out_taker_orders_with(ctx, &octx, &shielded_coin_floor, now).await
+        }
+
+        fn run_pass(node: &Restart, now: u64) { block_on(pass(node.ctx.clone(), node.octx(), now)) }
+
+        /// The next start of the node: a new context on the same orders directory and with the same history database,
+        /// after the kick-start.
+        fn restart(node: &Restart) -> Restart { restart_with(node, json::json!({})) }
+
+        fn restart_with(node: &Restart, mut conf: Json) -> Restart {
+            conf["coins"] = conf_with_a_wallet_only_test_coin();
+            let next = Restart::in_dir(conf, node.dbdir.clone());
+            std::mem::swap(&mut *node.ctx.sqlite_connection(), &mut *next.ctx.sqlite_connection());
+            block_on(orders_kick_start(&next.ctx)).unwrap();
+            next.activate(&TEST_COINS);
+            next
+        }
+
+        /// The status and the flag `was_taker` of the order in the filtering history.
+        fn history_row(node: &Restart, uuid: &Uuid) -> Option<(String, bool)> {
+            node.ctx
+                .sqlite_connection()
+                .query_row(
+                    "SELECT status, was_taker FROM my_orders WHERE uuid = ?1",
+                    [uuid.to_string()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .ok()
+        }
+
+        /// The orders in memory and in the storage: maker orders, taker orders, maker records, taker records.
+        fn places(node: &Restart) -> [HashSet<Uuid>; 4] {
+            [
+                node.maker_uuids(),
+                node.taker_uuids(),
+                node.stored_maker_uuids(),
+                node.stored_taker_uuids(),
+            ]
+        }
+
+        /// [`places`] of one order: `M` and `T` in memory, `m` and `t` in the storage.
+        fn places_of_order(node: &Restart, uuid: &Uuid) -> String {
+            "MTmt"
+                .chars()
+                .zip(places(node))
+                .filter_map(|(place, orders)| orders.contains(uuid).then_some(place))
+                .collect()
+        }
+
+        fn is_waiting(node: &Restart, uuid: &Uuid) -> bool { node.octx().taker_conversions.lock().is_waiting(uuid) }
+
+        /// The leftover records of the order that the node remembers, as in [`places_of_order`].
+        fn leftover_of(node: &Restart, uuid: &Uuid) -> String {
+            let octx = node.octx();
+            let conversions = octx.taker_conversions.lock();
+            [('m', ActiveRecord::Maker), ('t', ActiveRecord::Taker)]
+                .into_iter()
+                .filter_map(|(place, record)| conversions.is_leftover(*uuid, record).then_some(place))
+                .collect()
+        }
+
+        /// A disk that refuses the steps whose flag is set, and counts the attempts of all three.
+        #[derive(Default)]
+        struct Disk {
+            refuses_write: AtomicBool,
+            refuses_taker_deletion: AtomicBool,
+            refuses_maker_deletion: AtomicBool,
+            writes: AtomicUsize,
+            taker_deletions: AtomicUsize,
+            maker_deletions: AtomicUsize,
+        }
+
+        impl Disk {
+            fn mock() -> Arc<Disk> {
+                fn step<Args>(
+                    refuses: &AtomicBool,
+                    count: &AtomicUsize,
+                    args: Args,
+                ) -> MockResult<Args, common::BoxFut<(), MmError<MyOrdersError>>> {
+                    count.fetch_add(1, AtomicOrdering::SeqCst);
+                    if refuses.load(AtomicOrdering::SeqCst) {
+                        let error = MmError::err(MyOrdersError::ErrorSaving("disk refuses".to_owned()));
+                        return MockResult::Return(Box::new(futures01::future::result(error)));
+                    }
+                    MockResult::Continue(args)
+                }
+
+                let disk = Arc::new(Disk::default());
+                let d = disk.clone();
+                write_maker_order_state.mock_safe(move |ctx, order, with_history| {
+                    step(&d.refuses_write, &d.writes, (ctx, order, with_history))
+                });
+                let d = disk.clone();
+                delete_active_taker_order_attempt
+                    .mock_safe(move |ctx, uuid| step(&d.refuses_taker_deletion, &d.taker_deletions, (ctx, uuid)));
+                let d = disk.clone();
+                delete_active_maker_order_attempt
+                    .mock_safe(move |ctx, uuid| step(&d.refuses_maker_deletion, &d.maker_deletions, (ctx, uuid)));
+                disk
+            }
+
+            /// Sets what the disk refuses: the write of a maker record, the deletion of a taker record, the deletion
+            /// of a maker record.
+            fn refuse(&self, write: bool, taker_deletion: bool, maker_deletion: bool) {
+                self.refuses_write.store(write, AtomicOrdering::SeqCst);
+                self.refuses_taker_deletion
+                    .store(taker_deletion, AtomicOrdering::SeqCst);
+                self.refuses_maker_deletion
+                    .store(maker_deletion, AtomicOrdering::SeqCst);
+            }
+
+            /// The attempts since the last call: writes, deletions of a taker record, deletions of a maker record.
+            fn attempts(&self) -> (usize, usize, usize) {
+                let take = |count: &AtomicUsize| count.swap(0, AtomicOrdering::SeqCst);
+                (
+                    take(&self.writes),
+                    take(&self.taker_deletions),
+                    take(&self.maker_deletions),
+                )
+            }
+        }
+
+        /// A waiting taker order whose maker record is a leftover one, from a pass at the returned time.
+        fn waiting_with_leftover_maker_record(node: &Restart, disk: &Disk, save_in_history: bool) -> (Uuid, u64) {
+            let uuid = add_timed_out(node, save_in_history);
+            let now = now_ms();
+            disk.refuse(false, true, true);
+            run_pass(node, now);
+            assert_eq!(places_of_order(node, &uuid), "Tmt");
+            assert!(is_waiting(node, &uuid));
+            assert_eq!(leftover_of(node, &uuid), "m");
+            disk.attempts();
+            (uuid, now)
+        }
+
+        /// A restored maker order whose taker record could not be deleted at the start. The first node is the one before
+        /// the start; its end removes the directory.
+        fn restored_with_leftover_taker_record(disk: &Disk, save_in_history: bool) -> (Restart, Restart, Uuid) {
+            let node = new_node();
+            let uuid = stored_pair(&node, save_in_history).uuid;
+            disk.refuse(false, true, false);
+            let next = restart(&node);
+            assert_eq!(places_of_order(&next, &uuid), "Mmt");
+            assert_eq!(leftover_of(&next, &uuid), "t");
+            disk.attempts();
+            (node, next, uuid)
+        }
+
+        /// Both records of an order, as a stop during its conversion leaves them.
+        fn stored_pair(node: &Restart, save_in_history: bool) -> MakerOrder {
+            let mut order = taker("BASE", "REL");
+            order.request.action = TakerAction::Sell;
+            order.request.conf_settings = Some(OrderConfirmationsSettings::default());
+            order.save_in_history = save_in_history;
+            node.save(&[], &[&order]);
+            let maker_order = MakerOrder::from(order);
+            store_maker_record(node, &maker_order);
+            maker_order
+        }
+
+        fn store_maker_record(node: &Restart, order: &MakerOrder) {
+            block_on(MyOrdersStorage::new(node.ctx.clone()).update_active_maker_order(order)).unwrap();
+        }
+
+        fn cancel(node: &Restart, uuid: Uuid) {
+            block_on(cancel_order(node.ctx.clone(), CancelOrderReq { uuid })).unwrap();
+        }
+
+        /// The node stops at each point of the conversion and starts again: the order is there once, with one record.
+        /// Before the maker record is written it is a taker order, which the first pass converts; afterwards it is a
+        /// maker order. The history is complete, unless the stop lay between the last deletion and the history.
+        #[test]
+        fn a_stop_at_any_point_of_the_conversion_loses_no_order() {
+            #[derive(Clone, Copy, Debug, PartialEq)]
+            enum Stop {
+                BeforeTheWrite,
+                BeforeTheDeletion,
+                AfterTheDeletion,
+                InTheContainer,
+                BeforeTheAnnouncement,
+                AfterTheStep,
+            }
+            type Held = common::BoxFut<(), MmError<MyOrdersError>>;
+
+            /// Reports that the point is reached, after `work`, and never goes on.
+            fn held(
+                reached: oneshot::Sender<()>,
+                work: impl std::future::Future<Output = ()> + Send + 'static,
+            ) -> Held {
+                let fut = async move {
+                    work.await;
+                    reached.send(()).unwrap();
+                    futures::future::pending().await
+                };
+                Box::new(fut.boxed().compat())
+            }
+
+            for (stop, at_the_stop, after_the_start, history) in [
+                (Stop::BeforeTheWrite, "t", "Tt", ("Created", false)),
+                (Stop::BeforeTheDeletion, "mt", "Mm", ("ToMaker", true)),
+                (Stop::AfterTheDeletion, "m", "Mm", ("Created", false)),
+                (Stop::InTheContainer, "m", "Mm", ("Created", false)),
+                (Stop::BeforeTheAnnouncement, "m", "Mm", ("ToMaker", true)),
+                (Stop::AfterTheStep, "m", "Mm", ("ToMaker", true)),
+            ] {
+                for save_in_history in [false, true] {
+                    let context = format!("{stop:?}, history: {save_in_history}");
+                    let node = new_node();
+                    let uuid = add_timed_out(&node, save_in_history);
+
+                    let (tx, reached) = oneshot::channel();
+                    let tx = Mutex::new(Some(tx));
+                    let take_tx = move || tx.lock().unwrap().take().unwrap();
+                    match stop {
+                        Stop::BeforeTheWrite => write_maker_order_state
+                            .mock_safe(move |_, _, _| MockResult::Return(held(take_tx(), async {}))),
+                        Stop::BeforeTheDeletion => delete_active_taker_order_attempt
+                            .mock_safe(move |_, _| MockResult::Return(held(take_tx(), async {}))),
+                        Stop::AfterTheDeletion => delete_active_taker_order_attempt.mock_safe(move |ctx, uuid| {
+                            MockResult::Return(held(take_tx(), async move {
+                                MyOrdersStorage::new(ctx).delete_active_taker_order(uuid).await.unwrap();
+                            }))
+                        }),
+                        Stop::InTheContainer => start_maker_balance_watch.mock_safe(|_, _, _, _| panic!("the stop")),
+                        Stop::BeforeTheAnnouncement => pair_is_paused.mock_safe(|_, _| panic!("the stop")),
+                        Stop::AfterTheStep => (),
+                    }
+                    let mut step = Box::pin(pass(node.ctx.clone(), node.octx(), now_ms()));
+                    match stop {
+                        Stop::BeforeTheWrite | Stop::BeforeTheDeletion | Stop::AfterTheDeletion => {
+                            assert!(matches!(block_on(select(step, reached)), Either::Right((Ok(()), _))));
+                        },
+                        Stop::InTheContainer | Stop::BeforeTheAnnouncement => {
+                            assert!(catch_unwind(AssertUnwindSafe(|| block_on(&mut step))).is_err());
+                        },
+                        Stop::AfterTheStep => block_on(step),
+                    }
+                    mocktopus::mocking::clear_mocks();
+                    let stored = [node.stored_maker_uuids(), node.stored_taker_uuids()].map(|uuids| uuids.len());
+                    let expected = ["m", "t"].map(|record| usize::from(at_the_stop.contains(record)));
+                    assert_eq!(stored, expected, "{context}");
+
+                    let mut next = restart(&node);
+                    assert_eq!(places_of_order(&next, &uuid), after_the_start, "{context}");
+                    if save_in_history {
+                        let (status, was_taker) = history;
+                        assert_eq!(
+                            history_row(&next, &uuid),
+                            Some((status.to_owned(), was_taker)),
+                            "{context}"
+                        );
+                    } else {
+                        assert_eq!(history_row(&next, &uuid), None);
+                    }
+                    run_pass(&next, now_ms());
+                    assert_eq!(places_of_order(&next, &uuid), "Mm", "{context}");
+                    let converted_again = usize::from(stop == Stop::BeforeTheWrite);
+                    assert_eq!(announced(&next.published()).len(), converted_again, "{context}");
+                }
+            }
+        }
+
+        /// The maker record cannot be written: the order stays a taker order with its record, it is not announced,
+        /// `my_orders` lists it, and one line per attempt says so. It is tried again after 60 seconds, not before. A
+        /// start meanwhile restores the taker order. Once the disk accepts the record, the order becomes a maker
+        /// order, with one write.
+        #[test]
+        fn an_order_whose_maker_record_cannot_be_written_stays_a_taker_order() {
+            let logs = capture_installed();
+            let disk = Disk::mock();
+            let mut node = new_node();
+            let uuid = add_timed_out(&node, true);
+            let now = now_ms();
+            disk.refuse(true, false, false);
+
+            for (after, writes, lines) in [
+                (0, 1, 1),
+                (800, 0, 1),
+                (RETRY - 1, 0, 1),
+                (RETRY, 1, 2),
+                (RETRY + 800, 0, 2),
+            ] {
+                run_pass(&node, now + after);
+                assert_eq!(disk.attempts(), (writes, 0, 0), "{after}");
+                assert_eq!(places_of_order(&node, &uuid), "Tt", "{after}");
+                assert!(is_waiting(&node, &uuid));
+                assert_eq!(leftover_of(&node, &uuid), "");
+                assert_eq!(node.published().len(), 0);
+                let listed = block_on(my_orders_core(node.ctx.clone(), MyOrdersRequest {})).unwrap();
+                assert!(listed.maker_orders.is_empty() && listed.taker_orders.contains_key(&uuid));
+                if logs {
+                    let logged = lines_for(uuid);
+                    assert_eq!(logged.len(), lines, "{logged:?}");
+                    assert!(
+                        logged
+                            .iter()
+                            .all(|l| l.contains("stays a taker order") && l.contains("disk refuses")),
+                        "{logged:?}"
+                    );
+                }
+            }
+            assert_eq!(history_row(&node, &uuid), Some(("Created".to_owned(), false)));
+
+            disk.refuse(false, false, false);
+            run_pass(&node, now + 2 * RETRY - 1);
+            assert_eq!(disk.attempts(), (0, 0, 0));
+            run_pass(&node, now + 2 * RETRY);
+            assert_eq!(places_of_order(&node, &uuid), "Mm");
+            assert!(!is_waiting(&node, &uuid));
+            assert_eq!(announced(&node.published()), vec![uuid]);
+            assert_eq!(history_row(&node, &uuid), Some(("ToMaker".to_owned(), true)));
+            run_pass(&node, now + 3 * RETRY);
+            assert_eq!(disk.attempts(), (1, 1, 0), "the record is written once");
+        }
+
+        /// A start while the order waits: the time of the next attempt is in memory only, so the first pass converts
+        /// the restored order.
+        #[test]
+        fn a_waiting_order_is_converted_in_the_first_pass_after_a_start() {
+            let disk = Disk::mock();
+            let node = new_node();
+            let uuid = add_timed_out(&node, false);
+            let now = now_ms();
+            disk.refuse(true, false, false);
+            run_pass(&node, now);
+
+            let next = restart(&node);
+            assert_eq!(places_of_order(&next, &uuid), "Tt");
+            disk.refuse(false, false, false);
+            run_pass(&next, now + 1);
+            assert_eq!(places_of_order(&next, &uuid), "Mm");
+        }
+
+        /// The taker record cannot be deleted: after three attempts the maker record just written is deleted again,
+        /// and the order stays a taker order. The next attempt after 60 seconds succeeds.
+        #[test]
+        fn an_order_whose_taker_record_cannot_be_deleted_stays_a_taker_order() {
+            let logs = capture_installed();
+            let disk = Disk::mock();
+            let mut node = new_node();
+            let uuid = add_timed_out(&node, false);
+            let now = now_ms();
+            disk.refuse(false, true, false);
+
+            run_pass(&node, now);
+            assert_eq!(disk.attempts(), (1, 3, 1));
+            assert_eq!(places_of_order(&node, &uuid), "Tt");
+            assert_eq!(leftover_of(&node, &uuid), "");
+            assert_eq!(node.published().len(), 0);
+            if logs {
+                let lines = lines_for(uuid);
+                assert_eq!(lines.len(), 5, "three attempts, giving up, and the order: {lines:?}");
+                assert!(lines[4].contains("stays a taker order") && lines[4].contains("taker record"));
+            }
+
+            disk.refuse(false, false, false);
+            run_pass(&node, now + RETRY - 1);
+            assert_eq!(disk.attempts(), (0, 0, 0));
+            run_pass(&node, now + RETRY);
+            assert_eq!(disk.attempts(), (1, 1, 0));
+            assert_eq!(places_of_order(&node, &uuid), "Mm");
+            assert_eq!(announced(&node.published()), vec![uuid]);
+        }
+
+        /// The maker record of a waiting order could not be deleted either. Every 60 seconds one attempt is made, before
+        /// the next conversion. The order is cancelled: its leftover record is deleted with it, or by a later pass if the
+        /// disk still refuses, and the next start brings nothing back.
+        #[test]
+        fn a_leftover_maker_record_does_not_bring_a_cancelled_taker_order_back() {
+            let logs = capture_installed();
+            for refuses_at_the_cancel in [false, true] {
+                let disk = Disk::mock();
+                let node = new_node();
+                let (uuid, now) = waiting_with_leftover_maker_record(&node, &disk, false);
+                let lines = lines_for(uuid).len();
+
+                // The write is refused, so the three attempts after a conversion do not count here.
+                disk.refuse(true, true, true);
+                run_pass(&node, now + RETRY - 1);
+                assert_eq!(disk.attempts(), (0, 0, 0));
+                run_pass(&node, now + RETRY);
+                assert_eq!(disk.attempts(), (1, 0, 1), "one attempt for the leftover record");
+                assert_eq!(leftover_of(&node, &uuid), "m");
+                if logs {
+                    assert_eq!(lines_for(uuid).len(), lines + 1, "the failed attempt adds no warning");
+                }
+
+                disk.refuse(false, false, refuses_at_the_cancel);
+                cancel(&node, uuid);
+                assert!(!is_waiting(&node, &uuid));
+                if refuses_at_the_cancel {
+                    assert_eq!(disk.attempts(), (0, 1, 3));
+                    assert_eq!(places_of_order(&node, &uuid), "m");
+                    assert_eq!(leftover_of(&node, &uuid), "m", "kept until it is gone");
+                    disk.refuse(false, false, false);
+                    run_pass(&node, now + 2 * RETRY);
+                    assert_eq!(disk.attempts(), (0, 0, 1));
+                } else {
+                    assert_eq!(disk.attempts(), (0, 1, 1));
+                }
+                assert_eq!(places_of_order(&node, &uuid), "");
+                assert_eq!(leftover_of(&node, &uuid), "");
+
+                let next = restart(&node);
+                assert_eq!(places_of_order(&next, &uuid), "", "{refuses_at_the_cancel}");
+            }
+        }
+
+        /// The conversion of an order with a leftover maker record is tried again and its write fails: the older record
+        /// is still stored, so it is still a leftover one and goes when the order is cancelled.
+        #[test]
+        fn a_leftover_maker_record_is_remembered_after_a_failed_write() {
+            let disk = Disk::mock();
+            let node = new_node();
+            let (uuid, now) = waiting_with_leftover_maker_record(&node, &disk, false);
+
+            disk.refuse(true, false, true);
+            run_pass(&node, now + RETRY);
+            assert_eq!(disk.attempts(), (1, 0, 1));
+            assert_eq!(leftover_of(&node, &uuid), "m");
+            assert_eq!(places_of_order(&node, &uuid), "Tmt");
+
+            disk.refuse(false, false, false);
+            cancel(&node, uuid);
+            assert_eq!(places_of_order(&restart(&node), &uuid), "");
+        }
+
+        /// The conversion of an order with a leftover maker record succeeds: the record is the live one, so no later pass
+        /// deletes it, and the next start restores the maker order.
+        #[test]
+        fn a_leftover_maker_record_is_the_live_one_after_the_conversion() {
+            let disk = Disk::mock();
+            let node = new_node();
+            let (uuid, now) = waiting_with_leftover_maker_record(&node, &disk, false);
+
+            // No path makes an entry for the record of a live taker order. One made by hand, not due in this pass, shows
+            // that no entry of either kind is left after a conversion.
+            node.octx()
+                .taker_conversions
+                .lock()
+                .add_leftover(uuid, ActiveRecord::Taker, now + RETRY);
+            disk.refuse(false, false, true);
+            run_pass(&node, now + RETRY);
+            assert_eq!(disk.attempts(), (1, 1, 1));
+            assert_eq!(leftover_of(&node, &uuid), "");
+            disk.refuse(false, false, false);
+            for n in 2..5 {
+                run_pass(&node, now + n * RETRY);
+            }
+            assert_eq!(disk.attempts(), (0, 0, 0));
+            assert_eq!(places_of_order(&node, &uuid), "Mm");
+            assert_eq!(places_of_order(&restart(&node), &uuid), "Mm");
+        }
+
+        /// The taker record of a pair cannot be deleted at the start: it is deleted when the maker order is cancelled or
+        /// filled, or by a later pass, while the order is live or after its end, and the next start brings nothing back.
+        #[test]
+        fn a_leftover_taker_record_does_not_bring_an_ended_maker_order_back() {
+            for filled in [false, true] {
+                for refuses_at_the_end in [false, true] {
+                    let disk = Disk::mock();
+                    let (_before, node, uuid) = restored_with_leftover_taker_record(&disk, false);
+
+                    disk.refuse(false, refuses_at_the_end, false);
+                    if filled {
+                        let octx = node.octx();
+                        let order_mutex = octx.maker_orders_ctx.lock().get_order(&uuid).unwrap();
+                        let order = block_on(order_mutex.lock()).clone();
+                        let removed = order_write_gate::RemovedMakerOrder::take_out(&octx, &order).unwrap();
+                        block_on(removed.delete(&node.ctx, MakerOrderCancellationReason::Fulfilled));
+                    } else {
+                        cancel(&node, uuid);
+                    }
+                    if refuses_at_the_end {
+                        assert_eq!(disk.attempts(), (0, 3, 1));
+                        assert_eq!(places_of_order(&node, &uuid), "t");
+                        disk.refuse(false, false, false);
+                        run_pass(&node, now_ms() + RETRY);
+                        assert_eq!(disk.attempts(), (0, 1, 0));
+                    } else {
+                        assert_eq!(disk.attempts(), (0, 1, 1));
+                    }
+                    assert_eq!(leftover_of(&node, &uuid), "");
+                    assert_eq!(
+                        places_of_order(&restart(&node), &uuid),
+                        "",
+                        "{filled} {refuses_at_the_end}"
+                    );
+                }
+            }
+
+            // While the order is live.
+            let disk = Disk::mock();
+            let (_before, node, uuid) = restored_with_leftover_taker_record(&disk, false);
+            disk.refuse(false, false, false);
+            run_pass(&node, now_ms() + RETRY);
+            assert_eq!(places_of_order(&node, &uuid), "Mm");
+            assert_eq!(leftover_of(&node, &uuid), "");
+        }
+
+        /// A taker order ends while the disk refuses to delete its record: cancelled while it waits after a refused
+        /// conversion, or without any conversion cancelled, filled or timed out. After three attempts the record is
+        /// remembered, the history is written, and a pass deletes the record once the disk accepts it: the next start
+        /// brings nothing back.
+        #[test]
+        fn the_refused_taker_record_of_an_ended_order_does_not_bring_it_back() {
+            #[derive(Clone, Copy, Debug, PartialEq)]
+            enum End {
+                CancelledWhileItWaits,
+                Cancelled,
+                Filled,
+                TimedOut,
+            }
+
+            let logs = capture_installed();
+            for (end, status) in [
+                (End::CancelledWhileItWaits, "Cancelled"),
+                (End::Cancelled, "Cancelled"),
+                (End::Filled, "Fulfilled"),
+                (End::TimedOut, "TimedOut"),
+            ] {
+                let disk = Disk::mock();
+                disk.refuse(false, true, false);
+                let node = new_node();
+                let octx = node.octx();
+                let uuid = add_timed_out(&node, true);
+                if end == End::CancelledWhileItWaits {
+                    run_pass(&node, now_ms());
+                    assert!(is_waiting(&node, &uuid));
+                    assert_eq!(leftover_of(&node, &uuid), "", "the maker record is gone");
+                    disk.attempts();
+                }
+                let lines = lines_for(uuid).len();
+
+                let before = now_ms();
+                match end {
+                    End::CancelledWhileItWaits | End::Cancelled => cancel(&node, uuid),
+                    // As `process_maker_connected` ends a matched order.
+                    End::Filled => {
+                        let mut taker_orders = block_on(octx.my_taker_orders.lock());
+                        let order = taker_orders.remove(&uuid).unwrap();
+                        let deletion =
+                            delete_my_taker_order(node.ctx.clone(), order, TakerOrderCancellationReason::Fulfilled);
+                        assert_eq!(block_on(deletion.compat()), Ok(()));
+                    },
+                    End::TimedOut => {
+                        let order_type = OrderType::FillOrKill;
+                        block_on(octx.my_taker_orders.lock()).get_mut(&uuid).unwrap().order_type = order_type;
+                        run_pass(&node, before);
+                    },
+                }
+                let after = now_ms();
+
+                assert_eq!(disk.attempts(), (0, 3, 0), "{end:?}");
+                assert_eq!(places_of_order(&node, &uuid), "t", "{end:?}");
+                assert_eq!(leftover_of(&node, &uuid), "t", "{end:?}");
+                assert!(!is_waiting(&node, &uuid));
+                assert_eq!(history_row(&node, &uuid), Some((status.to_owned(), false)), "{end:?}");
+                run_pass(&node, before + RETRY - 1);
+                assert_eq!(disk.attempts(), (0, 0, 0));
+                run_pass(&node, after + RETRY);
+                assert_eq!(disk.attempts(), (0, 1, 0), "one attempt in a pass");
+                assert_eq!(leftover_of(&node, &uuid), "t");
+                if logs {
+                    let logged = lines_for(uuid).len() - lines;
+                    assert_eq!(logged, 4, "three attempts and giving up, nothing for the pass");
+                }
+
+                disk.refuse(false, false, false);
+                run_pass(&node, after + 2 * RETRY);
+                assert_eq!(disk.attempts(), (0, 1, 0));
+                assert_eq!(places_of_order(&node, &uuid), "", "{end:?}");
+                assert_eq!(leftover_of(&node, &uuid), "");
+                assert_eq!(places_of_order(&restart(&node), &uuid), "", "{end:?}");
+            }
+        }
+
+        /// A waiting order with a leftover maker record is cancelled while the disk refuses to delete either record: both
+        /// are remembered, both are tried in a later pass, and the next start brings nothing back.
+        #[test]
+        fn both_leftover_records_of_a_cancelled_order_are_remembered() {
+            let disk = Disk::mock();
+            let node = new_node();
+            let (uuid, _) = waiting_with_leftover_maker_record(&node, &disk, false);
+
+            cancel(&node, uuid);
+            let after = now_ms();
+            assert_eq!(disk.attempts(), (0, 3, 3), "three attempts for each record, no more");
+            assert_eq!(places_of_order(&node, &uuid), "mt");
+            assert_eq!(leftover_of(&node, &uuid), "mt");
+
+            // One of the two goes first, the other stays remembered.
+            disk.refuse(false, true, false);
+            run_pass(&node, after + RETRY);
+            assert_eq!(disk.attempts(), (0, 1, 1));
+            assert_eq!(leftover_of(&node, &uuid), "t");
+            disk.refuse(false, false, false);
+            run_pass(&node, after + 2 * RETRY);
+            assert_eq!(disk.attempts(), (0, 1, 0));
+            assert_eq!(leftover_of(&node, &uuid), "");
+            assert_eq!(places_of_order(&node, &uuid), "");
+            assert_eq!(places_of_order(&restart(&node), &uuid), "");
+        }
+
+        /// `cancel_all_orders` holds the lock of the taker orders while it deletes the orders. It ends also when leftover
+        /// records of both kinds are deleted with them, and when the disk refuses to delete the taker records.
+        #[test]
+        fn cancel_all_orders_with_leftover_records_does_not_block() {
+            for refuses_at_the_cancel in [false, true] {
+                let disk = Disk::mock();
+                let (_before, node, maker_uuid) = restored_with_leftover_taker_record(&disk, true);
+                let (waiting, _) = waiting_with_leftover_maker_record(&node, &disk, true);
+                let ordinary = add_timed_out(&node, true);
+                let all = HashSet::from([maker_uuid, waiting, ordinary]);
+
+                disk.refuse(false, refuses_at_the_cancel, false);
+                let ctx = node.ctx.clone();
+                let cancelling = Box::pin(async move { cancel_orders_by(&ctx, CancelBy::All).await });
+                // The time limit only ends a test that blocks.
+                let cancelled = match block_on(select(cancelling, Box::pin(Timer::sleep(60.)))) {
+                    Either::Left((answer, _)) => answer.unwrap().0,
+                    Either::Right(_) => panic!("cancel_orders_by blocks"),
+                };
+
+                assert_eq!(cancelled.into_iter().collect::<HashSet<_>>(), all);
+                if refuses_at_the_cancel {
+                    for uuid in &all {
+                        assert_eq!(places_of_order(&node, uuid), "t");
+                        assert_eq!(leftover_of(&node, uuid), "t");
+                    }
+                    disk.refuse(false, false, false);
+                    run_pass(&node, now_ms() + RETRY);
+                }
+                for node in [&node, &restart(&node)] {
+                    assert_eq!(places(node), [(); 4].map(|_| HashSet::new()));
+                }
+            }
+        }
+
+        /// Both records at the start: the maker order is restored as it is stored, the taker order is not, and the taker
+        /// record is deleted. The history of the conversion is completed for an order that is kept in the history; a
+        /// status later than `Created` stays. An order with a taker record only is restored as before.
+        #[test]
+        fn a_maker_record_wins_over_the_taker_record_of_the_same_order() {
+            for (save_in_history, updated) in [(false, false), (true, false), (true, true)] {
+                let node = new_node();
+                let mut order = stored_pair(&node, save_in_history);
+                if updated {
+                    let storage = MyOrdersStorage::new(node.ctx.clone());
+                    order.max_base_vol = 7.into();
+                    store_maker_record(&node, &order);
+                    block_on(storage.update_maker_order_in_filtering_history(&order)).unwrap();
+                }
+                let alone = taker("BASE", "REL");
+                node.save(&[], &[&alone]);
+
+                let mut next = restart(&node);
+
+                assert_eq!(places_of_order(&next, &order.uuid), "Mm");
+                assert_eq!(places_of_order(&next, &alone.request.uuid), "Tt");
+                let order_mutex = next.octx().maker_orders_ctx.lock().get_order(&order.uuid).unwrap();
+                assert_eq!(*block_on(order_mutex.lock()), order);
+                let status = if updated { "Updated" } else { "ToMaker" };
+                assert_eq!(
+                    history_row(&next, &order.uuid),
+                    save_in_history.then(|| (status.to_owned(), true))
+                );
+                assert_eq!(next.published().len(), 0);
+            }
+        }
+
+        /// Both records at the start, and the history records the removal of the maker order: neither order is restored
+        /// and both records are deleted. With the restore guard switched off the maker order is restored, and the taker
+        /// order is not.
+        #[test]
+        fn a_pair_whose_maker_order_was_removed_is_not_restored() {
+            for guard in [true, false] {
+                let node = new_node();
+                let order = stored_pair(&node, true);
+                let storage = MyOrdersStorage::new(node.ctx.clone());
+                block_on(storage.save_order_in_history(&Order::Maker(order.clone()))).unwrap();
+                block_on(storage.update_order_status_in_filtering_history(order.uuid, "Cancelled".to_owned())).unwrap();
+
+                let next = restart_with(&node, json::json!({ "maker_restore_skips_cancelled": guard }));
+
+                assert_eq!(places_of_order(&next, &order.uuid), if guard { "" } else { "Mm" });
+                assert_eq!(history_row(&next, &order.uuid), Some(("Cancelled".to_owned(), !guard)));
+            }
+        }
+
+        /// The history cannot be completed at the start: the order is restored all the same.
+        #[test]
+        fn a_failed_history_step_does_not_stop_the_start() {
+            let node = new_node();
+            let order = stored_pair(&node, true);
+            node.ctx
+                .sqlite_connection()
+                .execute("DROP TABLE my_orders", [])
+                .unwrap();
+            assert_eq!(places_of_order(&restart(&node), &order.uuid), "Mm");
+        }
+
+        /// A taker record that is there but can be neither deleted nor read does not count as deleted.
+        #[test]
+        fn a_taker_record_that_cannot_be_read_does_not_count_as_deleted() {
+            let node = new_node();
+            let uuid = Uuid::new_v4();
+            let delete = || block_on(delete_active_taker_order_attempt(node.ctx.clone(), uuid).compat());
+            delete().expect("a missing record counts as deleted");
+            // A directory in the place of the file can be neither read nor removed as a file.
+            std::fs::create_dir(my_taker_order_file_path(&node.ctx, &uuid)).unwrap();
+            assert!(delete().is_err());
+        }
+
+        /// An order that waits takes no reservation, one that comes while it waits and one whose three seconds run when the
+        /// conversion fails: no connect is sent, the order holds no match and no reservation is left behind.
+        #[test]
+        fn a_waiting_order_sends_no_connect() {
+            for waits_before in [true, false] {
+                let disk = Disk::mock();
+                disk.refuse(true, false, false);
+                let mut node = new_node();
+                let uuid = add_timed_out(&node, false);
+                let octx = node.octx();
+                let order = block_on(octx.my_taker_orders.lock())[&uuid].clone();
+                // The order sells, so the maker's base coin is its rel coin.
+                let reserved = MakerReserved {
+                    base: order.request.rel.clone(),
+                    rel: order.request.base.clone(),
+                    ..reservation_for(&order)
+                };
+                assert_eq!(order.match_reserved(&reserved), MatchReservedResult::Matched);
+
+                let mut handling = Box::pin(process_maker_reserved(node.ctx.clone(), H256Json::default(), reserved));
+                if waits_before {
+                    run_pass(&node, now_ms());
+                    assert!((&mut handling).now_or_never().is_some(), "returns at its first look");
+                } else {
+                    assert!((&mut handling).now_or_never().is_none(), "collects reservations");
+                    assert_eq!(block_on(octx.pending_maker_reserved.lock()).len(), 1);
+                    run_pass(&node, now_ms());
+                    block_on(handling);
+                }
+
+                assert!(is_waiting(&node, &uuid));
+                assert_eq!(node.published().len(), 0, "{waits_before}");
+                assert!(block_on(octx.pending_maker_reserved.lock()).is_empty());
+                assert!(block_on(octx.my_taker_orders.lock())[&uuid].matches.is_empty());
+            }
+        }
+
+        /// The minimum trading volume is applied to a waiting order in every pass: one that is below it is cancelled before
+        /// its next attempt. An order whose coins are not active is marked for the later check only when it is converted.
+        #[test]
+        fn the_coin_floor_applies_to_a_waiting_order() {
+            mock_floor_of_base();
+            let disk = Disk::mock();
+            disk.refuse(true, false, false);
+            let node = new_node();
+            let octx = node.octx();
+            let mut tiny = taker("BASE", "REL");
+            tiny.request.action = TakerAction::Sell;
+            tiny.request.base_amount = MmNumber::from("0.0005");
+            let mut inactive = taker("BASE", "GHOST");
+            for order in [&mut tiny, &mut inactive] {
+                order.created_at = now_ms() - 60_000;
+                node.save(&[], &[order]);
+                add_taker(&node, order);
+            }
+            let (tiny, inactive) = (tiny.request.uuid, inactive.request.uuid);
+            let now = now_ms();
+            run_pass(&node, now);
+            assert!(is_waiting(&node, &tiny) && is_waiting(&node, &inactive));
+            assert!(octx.saved_floor_pending.lock().is_empty());
+
+            let floor_pass = |now| {
+                let pass = handle_timed_out_taker_orders_with(node.ctx.clone(), &octx, &base_floor_scope, now);
+                block_on(pass)
+            };
+            floor_pass(now + 800);
+            assert_eq!(places_of_order(&node, &tiny), "");
+            assert!(!is_waiting(&node, &tiny));
+            assert_eq!(places_of_order(&node, &inactive), "Tt");
+
+            disk.refuse(false, false, false);
+            floor_pass(now + RETRY);
+            assert_eq!(places_of_order(&node, &inactive), "Mm");
+            assert_eq!(*octx.saved_floor_pending.lock(), HashSet::from([inactive]));
+        }
+
+        /// `my_orders` and `order_status` asked while a conversion is held at its storage step: the order is in each
+        /// answer, and once.
+        #[test]
+        fn an_order_is_shown_once_while_it_is_converted() {
+            let node = new_node();
+            let uuid = add_timed_out(&node, false);
+            let (reached_tx, reached) = oneshot::channel::<()>();
+            let (go_on, gate) = oneshot::channel::<()>();
+            let channels = Mutex::new(Some((reached_tx, gate)));
+            write_maker_order_state.mock_safe(move |ctx, order, _| {
+                let (reached_tx, gate) = channels.lock().unwrap().take().unwrap();
+                let fut = async move {
+                    reached_tx.send(()).unwrap();
+                    gate.await.unwrap();
+                    MyOrdersStorage::new(ctx).update_active_maker_order(&order).await
+                };
+                MockResult::Return(Box::new(fut.boxed().compat()))
+            });
+            let step = Box::pin(pass(node.ctx.clone(), node.octx(), now_ms()));
+            let step = match block_on(select(step, reached)) {
+                Either::Right((Ok(()), step)) => step,
+                _ => panic!("the conversion is not held"),
+            };
+
+            let mut my_orders = Box::pin(my_orders_core(node.ctx.clone(), MyOrdersRequest {}));
+            let mut status = Box::pin(order_status_core(node.ctx.clone(), OrderStatusReq { uuid }));
+            assert!((&mut my_orders).now_or_never().is_none(), "waits for the taker orders");
+            assert!((&mut status).now_or_never().is_none(), "waits for the taker orders");
+            go_on.send(()).unwrap();
+            block_on(step);
+
+            let listed = block_on(my_orders).unwrap();
+            assert_eq!(listed.maker_orders.keys().collect::<Vec<_>>(), vec![&uuid]);
+            assert!(listed.taker_orders.is_empty());
+            assert!(matches!(block_on(status), Ok(OrderStatusResponse::Maker(order, None)) if order.uuid == uuid));
+        }
+
+        /// `my_orders` that waits for the lock of a maker order does not hold the taker orders meanwhile.
+        #[test]
+        fn my_orders_does_not_hold_the_taker_orders_while_it_waits_for_a_maker_order() {
+            let node = new_node();
+            let order = announceable("BASE", "REL");
+            add_maker(&node, &order);
+            let octx = node.octx();
+            let order_mutex = octx.maker_orders_ctx.lock().get_order(&order.uuid).unwrap();
+            let locked_order = order_mutex.try_lock().unwrap();
+            let mut my_orders = Box::pin(my_orders_core(node.ctx.clone(), MyOrdersRequest {}));
+            assert!((&mut my_orders).now_or_never().is_none(), "waits for the order");
+            assert!(octx.my_taker_orders.try_lock().is_some());
+            drop(locked_order);
+            assert!(block_on(my_orders).unwrap().maker_orders.contains_key(&order.uuid));
+        }
     }
 }
 
@@ -11063,6 +11945,7 @@ fn ordermatch_ctx_without_worker() -> (Arc<OrdermatchContext>, mpsc::UnboundedRe
         maker_outbox: Default::default(),
         untradable_orders: Default::default(),
         saved_floor_pending: Default::default(),
+        taker_conversions: Default::default(),
         evidence_pause: Default::default(),
         chain_pause: Default::default(),
         orderbook_tickers: Default::default(),

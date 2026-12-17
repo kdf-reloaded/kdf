@@ -802,9 +802,16 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   2026-12-12 and 2026-12-14 before R38.6.4g).
 - **A shielded coin's `lightwalletd` endpoints are named and suspended on failure.** The endpoint that
   rejected a broadcast is named (host-only) in the error and the log; an endpoint that fails at
-  transport level is suspended for 20 s, doubling up to 12 hours, and endpoints that are not
+  transport level is suspended for 20 s, doubling up to one hour, and endpoints that are not
   suspended are tried first. Only the order in which the operator's own endpoints are asked, and
-  error texts, change. Row in [`docs/GLEEC_COMPATIBILITY.md`](docs/GLEEC_COMPATIBILITY.md); CRD ch.39 R39.11.30, R39.11.31.
+  error texts, change. Row in [`docs/GLEEC_COMPATIBILITY.md`](docs/GLEEC_COMPATIBILITY.md); CRD ch.39 R39.11.30,
+  R39.11.31 and the status note of 2026-12-15 after it.
+- **One rule says how long a failing server of a coin is set aside.** For Electrum servers, `lightwalletd`
+  endpoints and EVM nodes Reloaded uses the same times, 20 s doubling up to one hour, and at least 300 s for a server that asks
+  the node to slow down. Two `MM2.json` keys set them (`node_hold_start_s`, `node_hold_cap_s`). No failure removes
+  a server for good, also not a rejected Electrum protocol version, and enabling a coin gives its servers up to
+  three tries. An EVM node that was down when the coin was enabled is used once it answers. This is Reloaded's own design; the CRD records no claim about GLEEC KDF for it. Row in
+  [`docs/GLEEC_COMPATIBILITY.md`](docs/GLEEC_COMPATIBILITY.md); CRD ch.64.
 - **A Tendermint coin can carry priority gas prices, and a request or a swap fee policy can pick one.**
   Reloaded reads the optional `priority_gas_prices` member (three numbers, the chain's low, average and high gas
   prices) of a `TENDERMINT` entry's `protocol_data`, accepts the `CosmosGasPriority` fee form beside the
@@ -1132,6 +1139,14 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   R38.5B.4) but records no preference for confirmed outputs. The answers of `fetch_utxos` and `consolidate_utxos`
   stay in value order. A peer sees only which outputs a payment spends, which it does not check, so no switch
   exists. Detail: PR #635; CRD ch.38, status note of 2026-12-15 after R38.5B.4.
+
+- **A swap payment refused for a long unconfirmed chain is sent again after the next block.** On UTXO coins, BCH, QTUM,
+  QRC20 and SLP tokens, KDF Reloaded saves every signed payment of a legacy swap in the swap's record before it sends
+  it. When a node refuses the payment because too many of the wallet's transactions wait for a block, the same
+  transaction is sent again at each new block until the deadline of the payment. A new one is signed only when a block
+  shows that the old one can no longer be mined. These are Reloaded additions; GLEEC KDF's behavior on these points was
+  not checked. No message between the peers and nothing that a peer validates changes, so no switch exists. Detail:
+  PR #648; CRD ch.51, status note of 2026-12-17 after R29.
 
 ### Removed / disabled in KDF Reloaded
 

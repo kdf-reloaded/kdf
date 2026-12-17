@@ -25,6 +25,8 @@
 //! - A fee or a payment is broadcast only when the nonce is known to be free. A claim or a refund is also broadcast
 //!   when the nodes do not agree, since the swap contract lets one claim or refund of a payment succeed: it then goes
 //!   to the nodes that do not report a later nonce.
+//! - A node that is left out gets neither the nonce request nor the transaction before it has passed a check, and it is
+//!   counted in the voices in total (CRD ch.35, status note of 2026-12-16 after T35.47, item (g)).
 //! - No text of the guard carries a node, a host or a text of a node.
 
 use super::eth_look_after_send::keep_hash;
@@ -40,7 +42,8 @@ const AGREEING_VOICES: usize = 2;
 /// How long a second broadcast waits for the nonce lock, in seconds.
 const LOCK_LIMIT_S: f64 = 30.;
 
-/// How long the nonce read of a second broadcast may take, in seconds. A longer read counts as no answer.
+/// How long the nonce read of a second broadcast may take, in seconds. A longer read counts as no answer. The round of
+/// the read ([`NonceRound::SecondBroadcast`]) ends before it, with the answers it has.
 const READ_LIMIT_S: f64 = 30.;
 
 /// The longest pause between two looks at whether the node is stopping, while the lock is waited for.
@@ -85,7 +88,7 @@ pub(crate) enum RecordOfAnother {
 /// What the look at the nonce of a kept transaction shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NonceOfKept {
-    /// The transaction may go to every node of the coin.
+    /// The transaction may go to every node of the coin that is not left out.
     Free,
     /// Another transaction of the address has the nonce.
     Taken,
@@ -94,7 +97,7 @@ pub(crate) enum NonceOfKept {
 }
 
 /// The number of voices the nodes of the read have together: the distinct hosts of the configured nodes, or, in a
-/// read over trusted entries, the entries. The nodes that did not answer count too.
+/// read over trusted entries, the entries. The nodes that did not answer count too, also those that are left out.
 pub(crate) fn voices_in_total(readers: &NonceReaders) -> usize {
     match readers.counting {
         Counting::Hosts => {
@@ -188,7 +191,8 @@ pub(crate) fn undecided_nonce_text(ticker: &str, hash: H256, nonce: U256) -> Str
 
 /// What the guard of a second broadcast answers.
 pub(crate) enum GuardAnswer {
-    /// The transaction may be broadcast to these nodes; never empty.
+    /// The transaction may be broadcast to these nodes; never empty. They hold a left-out node only when all of them
+    /// are left out: the broadcast then makes their checks first.
     Broadcast(Vec<Web3Instance>),
     /// Another transaction of the address has its nonce: nothing may be broadcast.
     NonceTaken,
@@ -220,8 +224,8 @@ impl EthCoin {
     /// answers where it may be broadcast. The caller holds the lock of [`EthCoin::lock_for_second_broadcast`] until
     /// it has recorded the nonce of the broadcast.
     ///
-    /// 1. The pending nonce is read once from the nodes of [`EthCoin::nonce_readers`]. A read that fails, or reaches
-    ///    its limit, is a read without an answer.
+    /// 1. The pending nonce is read in one round ([`NonceRound::SecondBroadcast`]) from the nodes of
+    ///    [`EthCoin::nonce_readers`]. A read that fails, or reaches its limit, is a read without an answer.
     /// 2. When the last accepted broadcast of the address has the nonce of `kept` or a later one under another hash,
     ///    the answers and that record decide. This comes before the next step on purpose: one node can hold `kept`
     ///    while others hold the other transaction.
@@ -231,6 +235,9 @@ impl EthCoin {
     /// The decisions of items 2 and 4 are [`decide_second_broadcast`]. An undecided claim or refund goes to every node
     /// of the coin except those that reported a nonce above the one of `kept`, with one warn line per transaction; an
     /// undecided fee or payment is not broadcast.
+    ///
+    /// "Every node" are those that are not left out when the guard answers, on hold or not ([`nodes_to_ask`]). Only
+    /// when every node that may get the transaction is left out does it go to these, after their checks.
     pub(crate) async fn guard_second_broadcast(
         &self,
         coins_ctx: &CoinsContext,
@@ -243,6 +250,7 @@ impl EthCoin {
         let read = Box::pin(pending_nonce_answers(
             self.my_address,
             &readers.nodes,
+            NonceRound::SecondBroadcast,
             NONCE_ROUND_INTERVAL_S,
         ));
         let read = match select(read, Timer::sleep(second_broadcasts.limits.read_s)).await {
@@ -272,12 +280,12 @@ impl EthCoin {
             None => None,
         };
         if record.is_none() && self.any_node_returns(hash).await {
-            return GuardAnswer::Broadcast(self.web3_instances.clone());
+            return GuardAnswer::Broadcast(nodes_to_ask(&self.web3_instances));
         }
         let in_total = voices_in_total(&readers);
         let decision = decide_second_broadcast(&answers, readers.counting, in_total, nonce, kind, record);
         match (decision, kind) {
-            (NonceOfKept::Free, _) => GuardAnswer::Broadcast(self.web3_instances.clone()),
+            (NonceOfKept::Free, _) => GuardAnswer::Broadcast(nodes_to_ask(&self.web3_instances)),
             (NonceOfKept::Taken, _) => GuardAnswer::NonceTaken,
             (NonceOfKept::Undecided, KeptTransactionKind::Fee | KeptTransactionKind::Payment) => GuardAnswer::NotMade,
             (NonceOfKept::Undecided, KeptTransactionKind::ClaimOrRefund) => {
@@ -286,19 +294,20 @@ impl EthCoin {
                     .filter(|answer| answer.nonce > nonce)
                     .map(|answer| answer.node.url.as_str())
                     .collect();
-                let nodes: Vec<Web3Instance> = self
+                // The left-out nodes are taken out after the ones above: they remain when no other node does.
+                let not_above: Vec<Web3Instance> = self
                     .web3_instances
                     .iter()
                     .filter(|node| !above.contains(node.url.as_str()))
                     .cloned()
                     .collect();
-                if nodes.is_empty() {
+                if not_above.is_empty() {
                     return GuardAnswer::NotMade;
                 }
                 if keep_hash(&second_broadcasts.undecided, hash) {
                     common::log::warn!("{}", undecided_nonce_text(self.ticker(), hash, nonce));
                 }
-                GuardAnswer::Broadcast(nodes)
+                GuardAnswer::Broadcast(nodes_to_ask(&not_above))
             },
         }
     }

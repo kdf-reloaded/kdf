@@ -1,7 +1,7 @@
 // qrc20_helpers — Constructor, builder, internal methods, and UTXO trait implementations.
 
 use super::*;
-use crate::saved_fee::SaveSignedFee;
+use crate::saved_fee::SaveFirst;
 use crate::utxo::min_fee_retry::{send_with_min_fee_retry, BuildFailure, BuiltSend, InputCheck, SendRate};
 use crate::utxo::rpc_clients::UnspentConfirmation;
 use crate::utxo::{plain_if_not_saved, save_then_broadcast};
@@ -218,13 +218,15 @@ impl Qrc20Coin {
     /// any other error, asks the backend once more whether it shows the transaction. Every version at a raised rate is
     /// handed to `save` before its own broadcast, so the record holds the bytes about to be broadcast. The inputs of
     /// every version are taken from the same list in the same order, so each spends the first input of all the earlier
-    /// ones, and no two of them can both be mined.
+    /// ones, and no two of them can both be mined. The check whether a saved payment is dead
+    /// ([`crate::utxo::payment_dead`]) relies on the shared first input: it looks at that input only, and a new payment
+    /// is signed once it is spent.
     ///
     /// The guard of the recently spent outputs is held from the listing to the entry, as for the plain send.
     pub(crate) async fn send_contract_calls_saving(
         &self,
         outputs: Vec<ContractCallOutput>,
-        save: Option<SaveSignedFee>,
+        save: Option<SaveFirst>,
     ) -> Result<TransactionEnum, TransactionErr> {
         let save_was_given = save.is_some();
         let (unspents, mut recently_spent) = self

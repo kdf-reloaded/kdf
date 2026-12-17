@@ -119,6 +119,31 @@ impl SwapOps for TestCoin {
         None
     }
 
+    fn saves_payment_before_broadcast(&self) -> bool { false }
+
+    async fn send_payment_saved_first(
+        &self,
+        _payment: &crate::saved_payment::SwapPaymentArgs,
+        _save: crate::saved_fee::SaveSignedFee,
+    ) -> Option<Result<TransactionEnum, crate::TransactionErr>> {
+        None
+    }
+
+    async fn broadcast_saved_payment(
+        &self,
+        _tx_bytes: &[u8],
+    ) -> Option<Result<TransactionEnum, crate::TransactionErr>> {
+        None
+    }
+
+    async fn is_saved_payment_dead(
+        &self,
+        _tx_bytes: &[u8],
+        _payment: &crate::saved_payment::SwapPaymentArgs,
+    ) -> Result<bool, String> {
+        Ok(false)
+    }
+
     fn send_maker_payment(
         &self,
         time_lock: u32,

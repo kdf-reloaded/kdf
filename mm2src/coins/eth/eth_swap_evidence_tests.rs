@@ -15,6 +15,8 @@ use crypto::secret_hash_algo::SecretHashAlgo;
 
 // The log search of a node asked on its own (CRD ch.17 T17.8.14 to T17.8.18), over the fixtures of this file.
 #[path = "eth_agreed_spend_scan_tests.rs"] mod agreed_spend_scan;
+// Which nodes of the coin count (CRD ch.51 R100, status note of 2026-12-16), over the fixtures of this file.
+#[path = "eth_evidence_nodes_tests.rs"] mod evidence_nodes;
 
 const A: &str = "http://a.example:8545";
 /// A second port of the host of [`A`].
@@ -341,6 +343,9 @@ fn answer(world: &World, call: &Call) -> Reply {
         },
         // The readiness probe before a swap starts.
         "eth_blockNumber" => json!(format!("{:#x}", node.tip)),
+        // The check of a node.
+        "eth_chainId" => json!("0x1"),
+        "web3_clientVersion" => json!("Geth/v1"),
         other => panic!("the scripted node does not serve `{other}`"),
     };
     Reply::Body(result_body(&call.request, &result.to_string()))
@@ -395,18 +400,15 @@ impl Fixture {
 
     fn new(coin_type: EthCoinType, urls: &[&str], policy: SwapEvidencePolicy, time_lock: u32) -> Fixture {
         let world = Arc::new(World::default());
-        let instances: Vec<Web3Instance> = urls
+        let instances = urls
             .iter()
             .map(|url| {
                 let world = world.clone();
                 let (web3, _) = stub_provider(&[*url], 10., move |call| answer(&world, call));
-                Web3Instance {
-                    url: (*url).to_owned(),
-                    web3,
-                    is_parity: false,
-                }
+                ((*url).to_owned(), web3)
             })
             .collect();
+        let instances = Web3Instance::list_for_test(instances);
         for url in urls {
             world.nodes.lock().unwrap().insert(host_of(url), Node {
                 down: false,
@@ -1276,7 +1278,7 @@ fn the_evm_family_answers_its_stored_policy() {
     assert_eq!(fx.coin.swap_evidence_policy(), two);
     assert_eq!(fx.coin.swap_evidence_refusal(), None);
 
-    // One probed node and no `swap_evidence_node`: an order and a swap start are refused with this text.
+    // One node and no `swap_evidence_node`: an order and a swap start are refused with this text.
     let fx = Fixture::eth(&[A], listed(&[A]));
     assert_eq!(
         fx.coin.swap_evidence_refusal().as_deref(),
@@ -1459,11 +1461,7 @@ fn the_readiness_probe_bounds_its_own_exchange() {
     let (web3, sender) = stub_provider(&[PA], 30., |call| {
         Reply::Body(result_body(&call.request, &json!("0x64").to_string()))
     });
-    let instance = Web3Instance {
-        url: PA.to_owned(),
-        web3,
-        is_parity: false,
-    };
+    let instance = Web3Instance::for_test(PA, web3);
     assert!(block_on(
         instance.readiness_probe(crate::swap_evidence::READY_PROBE_TIMEOUT_SECS)
     ));

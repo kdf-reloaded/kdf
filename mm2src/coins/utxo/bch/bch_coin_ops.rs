@@ -3,6 +3,22 @@ use crate::utxo::header_layout_fallback::HeaderReadPolicy;
 
 fn no_outputs_message(tx_hash: &H256Json) -> String { format!("transaction {:02x} has no outputs", tx_hash) }
 
+/// The log text for an output whose transaction cannot be read. It names the transaction by its id.
+fn unreadable_prev_tx_message(tx_hash: &H256Json, error: &serialization::Error, unspent: &UnspentInfo) -> String {
+    format!(
+        "Failed to deserialize prev_tx {:02x} with error {:?}, considering {:?} as undetermined",
+        tx_hash, error, unspent
+    )
+}
+
+/// The log text for an output whose transaction has no outputs. It names the transaction by its id.
+fn empty_prev_tx_message(tx_hash: &H256Json, unspent: &UnspentInfo) -> String {
+    format!(
+        "Prev_tx {:02x} outputs are empty, considering {:?} as undetermined",
+        tx_hash, unspent
+    )
+}
+
 /// The decimals of an SLP token. A genesis script is read from chain data, so its decimals field
 /// can be empty; such a transaction is malformed, not a reason to panic (CRD ch.38 R38.5A.9).
 pub(super) fn slp_decimals<E: TxHistoryStorageError>(
@@ -75,20 +91,14 @@ impl BchCoin {
             let prev_tx: UtxoTx = match deserialize(prev_tx_bytes.hex.as_slice()) {
                 Ok(b) => b,
                 Err(e) => {
-                    warn!(
-                        "Failed to deserialize prev_tx {:?} with error {:?}, considering {:?} as undetermined",
-                        prev_tx_bytes, e, unspent
-                    );
+                    warn!("{}", unreadable_prev_tx_message(&prev_tx_hash, &e, &unspent));
                     result.add_undetermined(unspent);
                     continue;
                 },
             };
 
             if prev_tx.outputs.is_empty() {
-                warn!(
-                    "Prev_tx {:?} outputs are empty, considering {:?} as undetermined",
-                    prev_tx_bytes, unspent
-                );
+                warn!("{}", empty_prev_tx_message(&prev_tx_hash, &unspent));
                 result.add_undetermined(unspent);
                 continue;
             }

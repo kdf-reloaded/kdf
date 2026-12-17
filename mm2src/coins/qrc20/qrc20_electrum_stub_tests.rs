@@ -5052,4 +5052,219 @@ mod saved_fee {
     }
 
     fn serialize_bytes(tx: &UtxoTx) -> Vec<u8> { serialize(tx).take() }
+
+    /// The payments of a legacy swap, saved before their broadcast through the same send.
+    mod payment {
+        use super::*;
+        use crate::qrc20::script_pubkey::is_contract_call;
+        use crate::saved_fee::SIGNED_PAYMENT_NOT_SAVED;
+        use crate::saved_payment::{refused_for_unconfirmed_chain, SwapPaymentArgs};
+
+        const SCRIPT_HISTORY: &str = "blockchain.scripthash.get_history";
+        const CHAIN_REFUSAL: &str = "the transaction was rejected by network rules.\n\n64: too-long-mempool-chain";
+        const START_BLOCK: u64 = 600;
+
+        /// The payment of the swap whose secret hash is made of `seed`.
+        fn payment(seed: u8) -> SwapPaymentArgs {
+            let pubkey = fee_addr().to_vec();
+            SwapPaymentArgs {
+                time_lock: 1_700_000_000,
+                my_pub: pubkey.clone(),
+                other_pub: pubkey,
+                secret_hash: vec![seed; 20],
+                amount: "0.000005".parse().unwrap(),
+                swap_contract_address: Some(hex::decode(SWAP_CONTRACT.trim_start_matches("0x")).unwrap().into()),
+                search_from_block: START_BLOCK,
+            }
+        }
+
+        /// The fixture with a token that trusts its one server for the reads that can allow a second payment.
+        async fn trusting_fixture() -> Fixture {
+            let serial = LOCK_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+            let env = family_env();
+            let server = Arc::new(family_stub().await);
+            let qtum = init_qtum(&env, &[&*server]).await;
+            let token = init_token_trusting(&env, &server).await;
+            let funding = fund(&server, &script_of(qtum.as_ref()), FUNDING_SEED, &[1_000_000_000]);
+            server.set_result(SCRIPT_HISTORY, json!([]));
+            Fixture {
+                qtum,
+                token,
+                server,
+                funding,
+                _serial: serial,
+                _env: env,
+            }
+        }
+
+        async fn pay(
+            f: &Fixture,
+            payment: &SwapPaymentArgs,
+            save: SaveSignedFee,
+        ) -> Result<TransactionEnum, TransactionErr> {
+            f.token
+                .send_payment_saved_first(payment, save)
+                .await
+                .expect("the token saves its payment first")
+        }
+
+        /// The server shows `tx` at `height` in the history of the address.
+        fn show(f: &Fixture, tx: &UtxoTx, height: i64) {
+            f.server
+                .set_result(SCRIPT_HISTORY, json!([{"tx_hash": txid_of(tx), "height": height}]));
+            f.server.set_params_result(
+                GET_TX,
+                json!([txid_of(tx), false]),
+                json!(hex::encode(serialize_bytes(tx))),
+            );
+        }
+
+        async fn is_dead(f: &Fixture, bytes: &[u8], payment: &SwapPaymentArgs) -> Result<bool, String> {
+            f.token.is_saved_payment_dead(bytes, payment).await
+        }
+
+        /// Every version of the payment is saved before its broadcast, and a save that fails broadcasts nothing.
+        #[test]
+        fn each_version_is_saved_before_its_broadcast() {
+            block_on(async {
+                let f = fixture().await;
+                f.server.set_error_times(BROADCAST, MIN_FEE_REFUSAL, 1);
+                let (save, log) = noting_save(&f.server, false);
+                let sent = pay(&f, &payment(1), save).await.unwrap();
+                let txs = broadcast_txs(&f.server);
+                {
+                    let log = log.lock().unwrap();
+                    assert_eq!(log.broadcasts_before, vec![0, 1]);
+                    assert_eq!(log.saved, txs.iter().map(serialize_bytes).collect::<Vec<_>>());
+                    assert_eq!(log.saved.last(), Some(&sent.tx_hex()));
+                }
+                assert_eq!(inputs_of(&txs[0])[0], inputs_of(&txs[1])[0], "the shared first input");
+                let swap_id = qrc20_swap_id(payment(1).time_lock, &payment(1).secret_hash);
+                assert!(crate::qrc20::swap::holds_payment_of_swap(&txs[1], &swap_id).unwrap());
+
+                let before = f.server.requests(BROADCAST);
+                let (failing, _) = noting_save(&f.server, true);
+                let err = pay(&f, &payment(2), failing).await.unwrap_err();
+                assert!(plain_text(err).contains(SIGNED_PAYMENT_NOT_SAVED));
+                assert_eq!(f.server.requests(BROADCAST), before, "nothing was broadcast");
+            });
+        }
+
+        /// A payment refused for the unconfirmed chain is kept by the error, recognized, and accepted later with the
+        /// same bytes.
+        #[test]
+        fn a_payment_refused_for_the_chain_is_sent_again_with_the_same_bytes() {
+            block_on(async {
+                let f = fixture().await;
+                f.server.set_error(BROADCAST, CHAIN_REFUSAL);
+                let (save, log) = noting_save(&f.server, false);
+                let err = pay(&f, &payment(1), save).await.unwrap_err();
+                let saved = log.lock().unwrap().saved.clone();
+                assert_eq!(saved.len(), 1);
+                assert_eq!(err.get_tx().expect("the error keeps the payment").tx_hex(), saved[0]);
+                assert!(refused_for_unconfirmed_chain(&err), "{err:?}");
+
+                f.server.clear_error(BROADCAST);
+                let sent = f.token.broadcast_saved_payment(&saved[0]).await.unwrap().unwrap();
+                assert_eq!(sent.tx_hex(), saved[0]);
+                assert_eq!(
+                    broadcast_txs(&f.server).iter().map(serialize_bytes).last(),
+                    Some(saved[0].clone())
+                );
+                assert_eq!(log.lock().unwrap().saved.len(), 1, "nothing was signed for it");
+            });
+        }
+
+        /// The first input is spent by another version of this payment, told by its swap id: waiting in a memory pool,
+        /// in a block, and in a block where the contract reverted it. The saved payment is not dead. The payment of
+        /// another swap in a block makes it dead.
+        #[test]
+        fn a_version_is_told_by_its_swap_id_whatever_the_contract_made_of_it() {
+            block_on(async {
+                let f = trusting_fixture().await;
+                f.server.set_error(BROADCAST, CHAIN_REFUSAL);
+                let (save, log) = noting_save(&f.server, false);
+                for payment in [payment(1), payment(1), payment(2)] {
+                    pay(&f, &payment, save.clone()).await.unwrap_err();
+                }
+                let saved = log.lock().unwrap().saved.clone();
+                let mut version: UtxoTx = deserialize(saved[1].as_slice()).unwrap();
+                version.lock_time += 1;
+                let of_another_swap: UtxoTx = deserialize(saved[2].as_slice()).unwrap();
+                assert_eq!(inputs_of(&version)[0], outpoint(&f.funding, 0));
+                assert_eq!(inputs_of(&of_another_swap)[0], outpoint(&f.funding, 0));
+
+                assert_eq!(
+                    is_dead(&f, &saved[0], &payment(1)).await,
+                    Ok(false),
+                    "nothing spends the input"
+                );
+                show(&f, &version, 0);
+                assert_eq!(
+                    is_dead(&f, &saved[0], &payment(1)).await,
+                    Ok(false),
+                    "the version waits"
+                );
+                show(&f, &version, 700);
+                assert_eq!(
+                    is_dead(&f, &saved[0], &payment(1)).await,
+                    Ok(false),
+                    "the version is mined"
+                );
+                // A reverted call leaves the state of the contract as if no payment was made.
+                serve_payment_state(&f.server, 0);
+                assert_eq!(
+                    is_dead(&f, &saved[0], &payment(1)).await,
+                    Ok(false),
+                    "the version is reverted"
+                );
+
+                show(&f, &of_another_swap, 0);
+                assert_eq!(
+                    is_dead(&f, &saved[0], &payment(1)).await,
+                    Ok(false),
+                    "the other payment waits"
+                );
+                show(&f, &of_another_swap, 700);
+                assert_eq!(is_dead(&f, &saved[0], &payment(1)).await, Ok(true));
+                assert_eq!(
+                    is_dead(&f, &saved[2], &payment(2)).await,
+                    Ok(false),
+                    "it is its own version"
+                );
+            });
+        }
+
+        /// A spender with a contract call that cannot be read decides nothing.
+        #[test]
+        fn a_spender_with_an_unreadable_contract_call_decides_nothing() {
+            block_on(async {
+                let f = trusting_fixture().await;
+                f.server.set_error(BROADCAST, CHAIN_REFUSAL);
+                let (save, log) = noting_save(&f.server, false);
+                pay(&f, &payment(1), save.clone()).await.unwrap_err();
+                pay(&f, &payment(2), save).await.unwrap_err();
+                let saved = log.lock().unwrap().saved.clone();
+                let mut spender: UtxoTx = deserialize(saved[1].as_slice()).unwrap();
+                let call = spender
+                    .outputs
+                    .iter_mut()
+                    .rev()
+                    .find(|output| is_contract_call(&output.script_pubkey.clone().into()))
+                    .unwrap();
+                let contract: H160 = SWAP_CONTRACT.trim_start_matches("0x").parse().unwrap();
+                let mut data = eth::SWAP_CONTRACT
+                    .function("erc20Payment")
+                    .unwrap()
+                    .short_signature()
+                    .to_vec();
+                data.push(1);
+                call.script_pubkey = generate_contract_call_script_pubkey(&data, 100_000, 40, contract.as_bytes())
+                    .unwrap()
+                    .to_bytes();
+                show(&f, &spender, 700);
+                assert!(is_dead(&f, &saved[0], &payment(1)).await.is_err());
+            });
+        }
+    }
 }

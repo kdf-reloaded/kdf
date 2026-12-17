@@ -2327,6 +2327,107 @@ R38.6.4f **Routing of ordinary requests.**
 > by the second arm of the default-side rule of `docs/COMPAT_SWITCHES.md`
 > Reloaded's variant is the default and there is no switch.
 
+> **Status note (2026-12-15, clean side; Reloaded-original; maintainer
+> decisions of 2026-12-15; no switch).** The coin's servers follow
+> [chapter 64](64-node-health.md): one rule for every server that fails. The
+> note amends R38.6.4d items 1 to 3, R38.6.4e item 1 (the removal), R38.6.4f
+> item 2 (the visiting order), items 2, 4 and 5 of R38.6.4k-R, items (a) and
+> (b) of the status note of 2026-11-30, items (a) and (d) of the status note
+> of 2026-12-03, and item (g) of the status note of 2026-12-12. What it does
+> not name stands. "Suspended" below and in the sentences above means: on hold
+> under chapter 64 with any reason but `slow_down`.
+>
+> (a) *Lengths.* A suspension lasts as R64.4 binds: 20 s, doubling up to one
+> hour, where it went up to 12 hours. The two settings of R64.5 apply. A
+> suspended server no longer counts as a free one in the rule by which a
+> length doubles (R64.4 item 3), so while several servers fail at once the
+> suspensions stay short.
+>
+> (b) *The row* stays the one of item (a) of the status note of 2026-12-12, as
+> amended on 2026-12-14: it starts over when a connection has been open for
+> 30 s, at a release and at a demotion, and not at an answered request. An
+> established connection ends the suspension and keeps the row. Here this
+> chapter departs from R64.6 item 1, because a server can answer the version
+> negotiation and drop the connection again and again. A demotion sets the
+> server aside for the first length (R64.1 item 4). The retry gap counts the
+> same row.
+>
+> (c) *Resource limit.* The hold after an answer with the code -101 is a hold
+> with the reason `slow_down`. With the default settings it lasts at least
+> 300 s, and in a row of refusals 300, 300, 300, 300, 320 and 640 s with three
+> free servers, where it was 300, 600 and 1200 s. It shares the row of item
+> (b): the refusal and the end of the connection it came over are one failure.
+> As before no connection to the
+> server is made while this hold runs, by any path, and the server is not
+> answering for the readiness check; here this chapter departs from R64.1
+> item 2.
+>
+> (d) *A rejected protocol version no longer removes the server.* An error
+> answer to `server.version` with the code 1, and a version answer outside the
+> client's range, are a failure `wrong_kind`: the server is on hold and left
+> out (R64.2). While it is left out it is treated as a removed server was: no
+> request, no readiness probe, no re-measure round and no history probe
+> connects it, and it counts neither toward the floor nor as a usable server.
+> Only two things connect it: a maintenance pass when its hold has ended, by the
+> pass's ordinary rules of floor, ceiling and rank, and the rounds of an
+> activation (item (f)). A negotiation that then succeeds clears the mark, and
+> the server is an ordinary server of the pool again. The regular pass is enough
+> for that. When no server is usable, the next pass runs when the first of the
+> holds ends. The first rejection of a row is logged as a warning that names the
+> server and the length of the hold. Only a server whose address, transport or
+> settings cannot be used is still removed before any connection.
+>
+> Any other error answer to `server.version`, and an answer to it that cannot be
+> read, is a `server_error` as R38.6.4e item 1 treats it: the server is on hold
+> and not left out. Here this chapter departs from R64.3 items 3 and 5.
+>
+> Every connection begins with the negotiation, which is this family's check.
+> So the mark of a server that was never connected has no effect of its own:
+> whoever connects the server checks it.
+>
+> (e) *Visiting order.* The retry over all servers (R38.6.4f item 2) visits the
+> servers not yet tried in the call that are not suspended, then the suspended
+> ones, the one whose suspension ends first before the others, and then those
+> that already failed in the call. Among the first, a server whose suspension
+> has ended and that has not been connected since comes after the others
+> (R64.1 item 1).
+>
+> (f) *Activation.* The probe of R38.6.4k-R makes the rounds of R64.8 inside
+> the call budget *B*. The second round begins 2 s after the first has ended,
+> and the third 2 s after the second; a round ends when all its attempts have
+> ended and after 5 s at the latest.
+> - An attempt that is still running at the end of its round goes on, up to the
+>   establishment bound of R38.6.4e item 1 from its own start (20 s by
+>   default), so a slow server still enables the coin. A later round starts an
+>   attempt only for a server that has none running, and none for a server on a
+>   `slow_down` hold. A round that starts no attempt ends at once.
+> - The build returns at the first success, whichever round its attempt began
+>   in. No further round starts then; the attempts that run go on in the
+>   background as before.
+> - Without a success the build fails when the third round is over and no
+>   attempt runs any more, or when *B* is spent. With the default bound that is
+>   after about 34 s at the latest. It fails earlier when no server is left to
+>   ask: every one is on a `slow_down` hold. The text is the one of item 5 of
+>   R38.6.4k-R with each server's last failure.
+> - The failures of one server in the whole wait are one failure of its row
+>   (R64.8 item 4).
+>
+> (g) *`electrum_servers`.* Each server has a new field `hold_reason`: the
+> reason of the running hold by its name in R64.3, `demoted` for a server set
+> aside by a demotion, and `null` without a hold. `suspended` stays as it is
+> and is true for a suspended server only. `removed` is true only for a server
+> removed before any connection.
+>
+> (h) *Not changed.* The demotion of a poor connection (R38.6.4l item 7), the
+> retry gaps, the log lines of item (f) of the status note of 2026-12-12, the
+> answers with the codes -102 and -32603, and the certificate rules of
+> R38.6.4m.
+>
+> **Reloaded divergence (informative).** R38.6.4d stands above as it was bound.
+> No peer observes how a node connects its own servers, so by the second arm of
+> the default-side rule of `docs/COMPAT_SWITCHES.md` Reloaded's variant is the
+> default and there is no switch.
+
 R38.6.4g **Directed requests.** A request addressed to one named server --
 header retrieval from a chosen server, the per-server block-count survey, and
 the version negotiation itself -- uses that server's connection, opening it
@@ -3378,6 +3479,7 @@ holds under every value of `electrum_server_order` unless it says otherwise.
           "out_of_date": null,
           "latency_ms": 31.5,
           "suspended": false,
+          "hold_reason": null,
           "poor_demoted": false,
           "removed": false
         }
@@ -3402,6 +3504,8 @@ holds under every value of `electrum_server_order` unless it says otherwise.
     - `near` is the near decision of R38.6.4a item 6 with item 5 here, judged
       at the moment of the request; `false` for a server that is not
       maintained.
+    - `hold_reason` is the reason of the running hold, `null` without one
+      (status note of 2026-12-15 before R38.6.4g, item (g)).
 
     Errors: a ticker that is not active is `NoSuchCoin`; an active coin not
     served by the Electrum client (native daemon, lightwalletd, any non-UTXO
@@ -3907,6 +4011,37 @@ that scale alike:
 Clause (e) of T38.6.4.16 holds as amended: after a release the count and the
 gap are the first ones and no suspension follows; after a demotion the
 suspension is the first one.
+
+T38.6.4.18 *Servers follow chapter 64 (added 2026-12-15; status note of
+2026-12-15 before R38.6.4g).* Against stub servers, with shortened timings that
+scale alike:
+- (a) With three free servers the suspensions of a failing server double up to
+  the cap of one hour. With two of three servers suspended, the third one's
+  suspension has the first length.
+- (b) Refusals with the code -101 in a row give holds of 300, 300, 300, 300 and
+  320 units. A refusal and the end of its connection take one place in the row.
+  No path connects the server while the hold runs.
+- (c) A server that answers `server.version` with the code 1, and one that
+  answers with a version outside the range: no request connects it, it does not
+  count toward the floor, and it is not shown as removed. After its hold a pass
+  connects it. When it then accepts the version it answers requests again; when
+  it rejects again its hold is the next one of the row.
+- (d) With every server rejecting the version, the next pass runs at the end of
+  the first hold, and a request in between fails without a connection attempt
+  with an error that names the servers.
+- (e) The retry over all servers asks a suspended server after the others.
+- (f) Activation: a server that refuses the first two attempts and accepts the
+  third enables the coin. A server whose establishment takes longer than one
+  round and less than its bound enables the coin, over one connection. With
+  every server refusing, the build fails after the third round, names each
+  server once, and each server has one failure in its row. With every server
+  on a `slow_down` hold the build fails without a further round.
+- (g) `electrum_servers` shows `hold_reason` for a suspended server, for one on
+  a resource hold, for one that rejected the version and for a demoted one, and
+  `null` for a server without a hold.
+
+T38.6.4.4 (the cap), T38.6.4.5 (the server that rejects the version) and
+T38.6.4.16 (i) assert the amended rule from 2026-12-15 on.
 
 T38.6.4j.1 *Sliding retry window.* With an empty maintained set, `max_connected`
 2 and three servers in the visiting order dead (never accepts), refusing (fails
@@ -7998,3 +8133,9 @@ R38.8.6 **Tests (two-direction, observable).**
   the public MIT sources of Bitcoin Core, Zcash and Verus, and this
   repository's code; no reference input and no forbidden-class input; no
   sentence of the chapter is changed.
+- *Status note added 2026-12-15 -- before R38.6.4g, with T38.6.4.18.*
+  Reloaded-original, clean side; it records the maintainer's decisions of
+  2026-12-15 on node health (chapter 64) and this repository's code. No
+  forbidden-class input, so it needs no Dirty Gate pass. No cleared sentence is
+  changed; the answer described in R38.6.4o item 10, also Reloaded-original,
+  has the new field `hold_reason`.

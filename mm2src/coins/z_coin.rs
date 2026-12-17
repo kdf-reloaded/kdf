@@ -3507,6 +3507,9 @@ impl<'a> UtxoCoinBuilderCommonOps for ZCoinBuilder<'a> {
                             &self.swap_evidence_policy()?,
                         ),
                         self.ticker,
+                        // Checked when the node was launched (CRD ch.64 R64.5), so it does not fail here.
+                        crate::node_health::NodeHoldSettings::from_conf(&self.ctx.conf)
+                            .map_to_mm(|e| UtxoCoinBuildError::Internal(e.to_string()))?,
                     )))
                 }
             },

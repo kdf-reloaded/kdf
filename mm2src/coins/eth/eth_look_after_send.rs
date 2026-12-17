@@ -70,8 +70,11 @@ fn hosts_of<'a>(nodes: impl Iterator<Item = &'a Web3Instance>) -> Vec<String> {
 impl EthCoinImpl {
     /// Whether an accepted send of this coin has a look (CRD ch.35 R35.1.12, status note of 2026-12-12, item 1): the
     /// coin is not of the TRON family and its node list holds nodes of at least two distinct hosts.
+    ///
+    /// The nodes that are left out for a wrong chain or a wrong kind do not count ([`usable_hosts`]); a node that is
+    /// down does (status note of 2026-12-16 after T35.47, item (h)).
     pub(crate) fn has_look_after_send(&self) -> bool {
-        !self.is_tron_family() && hosts_of(self.web3_instances.iter()).len() >= LOOK_HOSTS_NEEDED
+        !self.is_tron_family() && usable_hosts(&self.web3_instances) >= LOOK_HOSTS_NEEDED
     }
 }
 
@@ -168,9 +171,11 @@ pub(crate) fn look_end_text(ticker: &str, hash: H256, end: LookEnd) -> String {
 
 /// One ask of a look (CRD ch.35 R35.1.12, status note of 2026-12-12, item 3): every node of `nodes` is asked at
 /// the same time, each on its own, for the transaction `hash` (`eth_getTransactionByHash`), and the hosts of the
-/// nodes that return it are counted. A read that fails counts as a node that does not return it.
+/// nodes that return it are counted. A read that fails counts as a node that does not return it. The ended hold of a
+/// node does not delay its request (status note of 2026-12-16 after T35.47, item (g)).
 async fn ask_nodes(nodes: &[Web3Instance], hash: H256) -> LookAsk {
-    let answers = join_all(nodes.iter().map(|node| node.transaction_by_hash(hash))).await;
+    let asking = nodes.iter().map(Web3Instance::without_check_first);
+    let answers = join_all(asking.map(|node| async move { node.transaction_by_hash(hash).await })).await;
     let mut returning = Vec::new();
     let (mut mined, mut failed) = (false, 0);
     for (node, answer) in nodes.iter().zip(answers) {
@@ -203,11 +208,12 @@ fn node_is_stopping(ctx: &MmWeak) -> bool {
 /// ch.35 R35.1.12, status note of 2026-12-12, items 3 to 5).
 ///
 /// An ask is made at each of `asks_after_s`, seconds after the acceptance ([`LOOK_ASKS_AFTER_S`]; a test gives
-/// shorter ones). Every node of the coin is asked at the same time for the transaction by its hash:
+/// shorter ones). Every node of the coin that is not left out then is asked at the same time for the transaction by its
+/// hash:
 ///
 /// - a node returns it with a block: the look ends;
 /// - nodes of two or more hosts return it: the look ends;
-/// - otherwise, also when a read failed: the same signed bytes are broadcast again to every node of the coin
+/// - otherwise, also when a read failed: the same signed bytes are broadcast again to every node that is not left out
 ///   ([`rebroadcast_signed_tx`]: nothing is signed and no nonce is asked or recorded). When every node refuses
 ///   them, the look ends; otherwise it goes on to the next ask. After the last ask and its broadcast the look ends.
 ///
@@ -222,9 +228,7 @@ pub(crate) async fn look_after_send(
     asks_after_s: [f64; 3],
 ) -> LookEnd {
     let ticker = coin.ticker();
-    let nodes = &coin.web3_instances;
     let hash = H256::from_slice(Keccak256::digest(&raw).as_slice());
-    let hosts = hosts_of(nodes.iter()).len();
     let ended = |end: LookEnd| {
         debug!("{}", look_end_text(ticker, hash, end));
         end
@@ -241,7 +245,8 @@ pub(crate) async fn look_after_send(
             return ended(LookEnd::NodeStopping);
         }
         let secs = (common::now_float() - accepted_at).max(0.).round() as u64;
-        let ask = ask_nodes(nodes, hash).await;
+        let ask = ask_nodes(&nodes_to_ask(&coin.web3_instances), hash).await;
+        let hosts = usable_hosts(&coin.web3_instances);
         debug!(
             "{}",
             look_ask_text(ticker, hash, index + 1, asks_after_s.len(), &ask, hosts, secs)
@@ -259,12 +264,12 @@ pub(crate) async fn look_after_send(
             info!("{}", look_broadcast_text(ticker, hash, ask.hosts, hosts, secs));
         }
         broadcasts += 1;
-        if rebroadcast_signed_tx(nodes, &raw).await == PaymentRebroadcast::Refused {
+        if rebroadcast_signed_tx(&nodes_to_ask(&coin.web3_instances), &raw).await == PaymentRebroadcast::Refused {
             return ended(LookEnd::EveryNodeRefused);
         }
-        last_ask = Some((ask.hosts, secs));
+        last_ask = Some((ask.hosts, hosts, secs));
     }
-    if let Some((seen, secs)) = last_ask {
+    if let Some((seen, hosts, secs)) = last_ask {
         warn!(
             "{}",
             look_not_followed_text(ticker, hash, seen, hosts, secs, broadcasts)

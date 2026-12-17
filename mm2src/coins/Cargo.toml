@@ -90,6 +90,8 @@ hex = "0.4.2"
 # are already in the lock file through other crates of the workspace.
 hmac = "0.12"
 http = "1"
+# The date form of a `Retry-After` header (CRD ch.64 R64.4 item 4); already in the lock file through hyper.
+httpdate = "1"
 itertools = { version = "0.10", features = ["use_std"] }
 jsonrpc-core = "8.0.1"
 kdf_walletconnect = { path = "../kdf_walletconnect" }

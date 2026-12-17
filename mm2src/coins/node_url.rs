@@ -66,7 +66,10 @@ impl NodeSlot {
         )
     }
 
-    #[cfg(test)]
+    /// The ticker of the coin whose activation request supplied the node list.
+    pub(crate) fn ticker(&self) -> &str { &self.ticker }
+
+    /// The position of the node in the list as the request gave it, from 1.
     pub(crate) fn position(&self) -> usize { self.position }
 }
 

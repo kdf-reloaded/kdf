@@ -61,15 +61,11 @@ impl Nodes {
                 "eth_getTransactionByHash" => Reply::Body(result_body(&call.request, "null")),
                 other => panic!("the stub node does not serve `{other}`"),
             });
-            instances.push(Web3Instance {
-                url: String::new(),
-                web3,
-                is_parity: false,
-            });
+            instances.push((String::new(), web3));
             nonce_requests.push(requests);
         }
         Nodes {
-            instances,
+            instances: Web3Instance::list_for_test(instances),
             sent,
             accepting,
             nonce_requests,
@@ -175,8 +171,8 @@ fn t35_39_a_stale_answer_is_asked_again() {
     assert!(!hosts(&sent).contains(&"n1.test"), "{sent:?}");
     assert_eq!(
         nodes.nonce_requests(),
-        5,
-        "two rounds of step 1, then one poll of step 3"
+        4,
+        "two rounds of step 1; the poll of step 3 does not ask the node, which is on hold and got no transaction"
     );
     assert_eq!(clock.pauses(), 1, "one pause, injected");
     assert_eq!(
@@ -355,7 +351,9 @@ fn t35_41_the_polls_of_step_three_never_wait() {
         .record(&coin.nonce_chain(), coin.my_address, tx_count(9), H256::repeat_byte(9));
     let before = stale_lines().len();
 
-    let nonce = get_addr_nonce(coin.my_address, nodes.instances.clone()).wait().unwrap();
+    let nonce = get_addr_nonce(coin.my_address, nodes.instances.clone(), vec![])
+        .wait()
+        .unwrap();
     assert_eq!(nonce, U256::from(7));
     assert_eq!(nodes.nonce_requests(), 1);
     assert_eq!(clock.pauses(), 0);
