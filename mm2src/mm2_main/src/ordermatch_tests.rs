@@ -10544,6 +10544,88 @@ mod tendermint_saved_orders {
         assert_eq!(node.lines().len(), 1);
     }
 
+    /// CRD ch.59 T17: a pass that ends because a coin of the taker order is not active sends nothing and leaves no
+    /// collection for the order. Once the coins are active, the next reservation starts a new pass, which connects.
+    #[test]
+    fn a_pass_without_the_coins_of_the_taker_order_leaves_no_collection() {
+        let mut node = Restart::new(conf_with_a_wallet_only_test_coin());
+        let order = taker("BASE", "REL");
+        add_taker(&node, &order);
+        let octx = node.octx();
+
+        let reserved = reservation_for(&order);
+        assert_eq!(order.match_reserved(&reserved), MatchReservedResult::Matched);
+        block_on(process_maker_reserved(node.ctx.clone(), H256Json::default(), reserved));
+        assert_eq!(node.published().len(), 0);
+        assert!(block_on(octx.pending_maker_reserved.lock()).is_empty());
+
+        node.activate(&TEST_COINS);
+        block_on(process_maker_reserved(
+            node.ctx.clone(),
+            H256Json::default(),
+            reservation_for(&order),
+        ));
+        assert_eq!(count_of(&node.published(), is_connect), 1);
+        assert!(block_on(octx.pending_maker_reserved.lock()).is_empty());
+        assert_eq!(
+            block_on(octx.my_taker_orders.lock())[&order.request.uuid].matches.len(),
+            1
+        );
+    }
+
+    /// CRD ch.59 T17: a pass whose taker order is removed while the pass waits sends nothing and leaves no collection
+    /// for the order.
+    #[test]
+    fn a_pass_whose_taker_order_is_removed_while_it_waits_leaves_no_collection() {
+        use futures::FutureExt;
+
+        let mut node = Restart::new(conf_with_a_wallet_only_test_coin());
+        node.activate(&TEST_COINS);
+        let order = taker("BASE", "REL");
+        add_taker(&node, &order);
+        let octx = node.octx();
+
+        let reserved = reservation_for(&order);
+        let mut handling = Box::pin(process_maker_reserved(node.ctx.clone(), H256Json::default(), reserved));
+        assert!((&mut handling).now_or_never().is_none(), "collects reservations");
+        assert_eq!(block_on(octx.pending_maker_reserved.lock()).len(), 1);
+        block_on(octx.my_taker_orders.lock()).remove(&order.request.uuid);
+        block_on(handling);
+
+        assert_eq!(node.published().len(), 0);
+        assert!(block_on(octx.pending_maker_reserved.lock()).is_empty());
+    }
+
+    /// CRD ch.59 T17: a pass that reaches the selection leaves no collection for the order, whether it connects or no
+    /// reservation satisfies the conditions.
+    #[test]
+    fn a_pass_that_reaches_the_selection_leaves_no_collection() {
+        for matching in [true, false] {
+            let mut node = Restart::new(conf_with_a_wallet_only_test_coin());
+            node.activate(&TEST_COINS);
+            let order = taker("BASE", "REL");
+            add_taker(&node, &order);
+            let octx = node.octx();
+
+            let reserved = MakerReserved {
+                base_amount: if matching { 10 } else { 11 }.into(),
+                ..reservation_for(&order)
+            };
+            assert_eq!(
+                order.match_reserved(&reserved) == MatchReservedResult::Matched,
+                matching
+            );
+            block_on(process_maker_reserved(node.ctx.clone(), H256Json::default(), reserved));
+
+            assert_eq!(count_of(&node.published(), is_connect), usize::from(matching));
+            assert!(block_on(octx.pending_maker_reserved.lock()).is_empty(), "{matching}");
+            assert_eq!(
+                block_on(octx.my_taker_orders.lock())[&order.request.uuid].matches.len(),
+                usize::from(matching)
+            );
+        }
+    }
+
     /// A good-till-cancelled taker order that times out becomes a maker order, as before; the maker order of an
     /// untradable pair is not announced, the plain one is.
     #[test]

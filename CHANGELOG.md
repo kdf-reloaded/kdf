@@ -554,6 +554,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 #### Orders
 
+- **A taker order whose coin was not active once can be matched again.** A taker order waits 3 seconds after the
+  first reservation from a maker, then chooses the cheapest one. If one of its coins was not active at that moment,
+  the reservations stayed behind, and every later reservation for the order was ignored, also after the coin was
+  enabled, so the order could never be matched as a taker order. The reservations are
+  now dropped whenever the choice ends, and the next reservation starts a new one. Detail: PR #652; CRD ch.59,
+  status note of 2026-12-17 after R59.3.2.
 - **An order that is cancelled while the node creates it from a taker order stays cancelled.** A taker order that
   finds no match in time becomes a maker order. An order cancelled at that moment could be announced to other nodes
   after its cancellation, so they went on showing an order that no longer existed. Its saved record could also be
