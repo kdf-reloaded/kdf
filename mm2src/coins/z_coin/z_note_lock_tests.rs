@@ -244,6 +244,7 @@ impl LightCoinFixture {
             shielded_history: history,
             wallet_db_scan_complete: AtomicBool::new(true),
             wallet_db_scanned_through: AtomicU64::new(scanned_through),
+            wallet_scan_not_ready: AtomicBool::new(false),
             pending_receipts: Mutex::new(HashMap::new()),
             consensus_params: params.clone(),
             v6_decline_log: Mutex::new(V6DeclineLog::default()),
@@ -2523,6 +2524,8 @@ mod internal_change;
 mod native_saved_fee;
 mod pirate1_withdraw;
 mod saved_fee;
+mod scan_readiness;
+mod send_during_scan;
 mod swap_addresses;
 mod wallet_db_busy;
 mod withdraw_balance_change;

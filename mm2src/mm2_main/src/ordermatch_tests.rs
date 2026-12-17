@@ -9238,6 +9238,255 @@ mod tendermint_saved_orders {
             );
         }
 
+        /// The wallet scan of a Light-mode shielded coin in the readiness check (maintainer decision of 2026-12-17
+        /// under CRD ch.51 R100): the coin answers with the text of `coins::z_coin::wallet_scan_readiness`, and the
+        /// order side treats it as any other coin that is not ready.
+        mod wallet_scan {
+            use super::*;
+            use coins::z_coin::{wallet_scan_readiness, WalletScanState};
+
+            /// The scan state of REL's wallet; every other test coin is ready.
+            type Scan = Arc<Mutex<WalletScanState>>;
+
+            /// A wallet past its first pass, with no sync error, that has scanned `scanned_through` of `known_tip`.
+            fn scan_at(known_tip: u64, scanned_through: u64) -> WalletScanState {
+                WalletScanState {
+                    sync_failed: false,
+                    first_pass_done: true,
+                    known_tip,
+                    scanned_through,
+                }
+            }
+
+            fn mock_wallet_scan(start: WalletScanState) -> Scan {
+                let scan: Scan = Arc::new(Mutex::new(start));
+                let shared = scan.clone();
+                TestCoin::swap_evidence_ready.mock_safe(move |coin| {
+                    let ticker = coins::MarketCoinOps::ticker(coin).to_owned();
+                    let result = match ticker.as_str() {
+                        "REL" => wallet_scan_readiness(&ticker, *shared.lock().unwrap()),
+                        _ => Ok(()),
+                    };
+                    MockResult::Return(Box::pin(async move { result }))
+                });
+                scan
+            }
+
+            fn paused_line(blocks: u64) -> String {
+                format!(
+                    "REL: swap evidence not available (the wallet scan is {blocks} blocks behind the chain tip); its \
+                     orders are paused"
+                )
+            }
+
+            const RESUMED_LINE: &str = "REL: swap evidence available again; its orders are resumed";
+
+            /// A node with one announced order of the coin whose wallet scans and one of other coins.
+            fn node_with_two_orders() -> (Restart, MakerOrder) {
+                let mut node = Restart::new(conf_with_a_wallet_only_test_coin());
+                node.activate(&TEST_COINS);
+                let scanning = announceable("BASE", "REL");
+                let other = announceable("BASE", "OTHER");
+                for order in [&scanning, &other] {
+                    add_maker(&node, order);
+                    maker_order_created_p2p_notify(node.ctx.clone(), order, vec![], vec![]);
+                }
+                node.octx().wait_trie_ops_flushed();
+                node.published();
+                (node, scanning)
+            }
+
+            /// Sets REL's scan to `state`, runs the keep-alive of the node's orders, and returns what was published.
+            fn keep_alive_with(
+                node: &mut Restart,
+                scan: &Scan,
+                state: WalletScanState,
+            ) -> Vec<new_protocol::OrdermatchMessage> {
+                *scan.lock().unwrap() = state;
+                let (octx, pubkey) = (node.octx(), pubkey(node));
+                block_on(broadcast_keep_alives_for_own_pubkeys(&node.ctx, &octx, &pubkey));
+                octx.wait_trie_ops_flushed();
+                node.published()
+            }
+
+            /// A taker's `buy` of 1 BASE for REL at price 1 on `node`.
+            fn buy(node: &Restart) -> Result<String, String> {
+                let base = MmCoinEnum::Test(TestCoin::new("BASE"));
+                let rel = MmCoinEnum::Test(TestCoin::new("REL"));
+                let input: AutoBuyInput = json::from_value(json::json!({
+                    "base": "BASE", "rel": "REL", "price": "1", "volume": "1", "method": "buy"
+                }))
+                .unwrap();
+                block_on(lp_auto_buy(&node.ctx, &base, &rel, input))
+            }
+
+            /// While the wallet scan is more than the margin behind its tip, the orders of the coin are paused with
+            /// the number of blocks in the one line and a request for such an order gets no answer; once the scan has
+            /// caught up, the orders are announced again with one line.
+            #[test]
+            fn a_wallet_scan_behind_its_tip_pauses_the_orders_until_the_scan_is_done() {
+                let (mut node, scanning) = node_with_two_orders();
+                let scan = mock_wallet_scan(scan_at(100, 100));
+                lp_connect_start_bob.mock_safe(|_, _, _| panic!("no swap starts from a request alone"));
+                let octx = node.octx();
+                let pubkey = pubkey(&node);
+
+                *scan.lock().unwrap() = scan_at(110, 100);
+                block_on(broadcast_keep_alives_for_own_pubkeys(&node.ctx, &octx, &pubkey));
+                assert_eq!(keep_alive_pairs(&node.published()), vec!["BASE:OTHER"]);
+                assert_eq!(pause_lines(&node), vec![paused_line(10)]);
+                block_on(process_taker_request(
+                    node.ctx.clone(),
+                    H256Json::default(),
+                    request_for(&scanning),
+                ));
+                assert_eq!(node.published().len(), 0, "the request is declined");
+                assert_eq!(node.maker_uuids().len(), 2, "a paused order stays");
+
+                *scan.lock().unwrap() = scan_at(110, 110);
+                block_on(broadcast_keep_alives_for_own_pubkeys(&node.ctx, &octx, &pubkey));
+                node.octx().wait_trie_ops_flushed();
+                assert_eq!(announced(&node.published()), vec![scanning.uuid], "announced again");
+                assert_eq!(pause_lines(&node), vec![paused_line(10), RESUMED_LINE.to_owned()]);
+                block_on(broadcast_keep_alives_for_own_pubkeys(&node.ctx, &octx, &pubkey));
+                assert_eq!(keep_alive_pairs(&node.published()), vec!["BASE:OTHER", "BASE:REL"]);
+            }
+
+            /// A wallet that comes back within the margin and falls behind again: the orders resume and pause
+            /// again, with one line for each change and none for the checks that change nothing.
+            #[test]
+            fn orders_resume_within_the_margin_and_pause_again_when_the_wallet_falls_behind() {
+                let (mut node, scanning) = node_with_two_orders();
+                let scan = mock_wallet_scan(scan_at(100, 100));
+
+                for state in [scan_at(105, 100), scan_at(106, 100)] {
+                    let published = keep_alive_with(&mut node, &scan, state);
+                    assert_eq!(keep_alive_pairs(&published), vec!["BASE:OTHER"], "paused");
+                }
+                assert_eq!(pause_lines(&node), vec![paused_line(5)]);
+
+                let published = keep_alive_with(&mut node, &scan, scan_at(106, 103));
+                assert_eq!(announced(&published), vec![scanning.uuid], "resumed");
+                let published = keep_alive_with(&mut node, &scan, scan_at(107, 104));
+                assert_eq!(
+                    keep_alive_pairs(&published),
+                    vec!["BASE:OTHER", "BASE:REL"],
+                    "within the margin"
+                );
+                assert_eq!(pause_lines(&node), vec![paused_line(5), RESUMED_LINE.to_owned()]);
+
+                for state in [scan_at(108, 104), scan_at(109, 104)] {
+                    let published = keep_alive_with(&mut node, &scan, state);
+                    assert_eq!(keep_alive_pairs(&published), vec!["BASE:OTHER"], "paused again");
+                }
+                assert_eq!(pause_lines(&node), vec![
+                    paused_line(5),
+                    RESUMED_LINE.to_owned(),
+                    paused_line(4),
+                ]);
+            }
+
+            /// A taker's `buy` while the wallet scan is behind, while the first pass runs, or after a failed sync is
+            /// refused before the request is sent, with the text of the coin.
+            #[test]
+            fn buy_while_the_wallet_scan_is_not_ready_is_refused_with_the_text() {
+                let mut node = Restart::new(conf_with_a_wallet_only_test_coin());
+                node.activate(&TEST_COINS);
+                let scan = mock_wallet_scan(scan_at(110, 100));
+                let kinds = [
+                    (scan_at(110, 100), "the wallet scan is 10 blocks behind the chain tip"),
+                    (
+                        WalletScanState {
+                            first_pass_done: false,
+                            ..scan_at(100, 100)
+                        },
+                        "the wallet scan has not finished its first pass",
+                    ),
+                    (
+                        WalletScanState {
+                            sync_failed: true,
+                            ..scan_at(100, 100)
+                        },
+                        "the last wallet sync failed",
+                    ),
+                ];
+                for (state, kind) in kinds {
+                    *scan.lock().unwrap() = state;
+                    let error = buy(&node).expect_err("refused");
+                    let expected = format!(
+                        "REL: swap evidence not available ({kind}); try again when the coin's wallet scan has caught up"
+                    );
+                    assert!(error.contains(&expected), "{error}");
+                    assert!(!error.contains("servers"), "{error}");
+                }
+                assert_eq!(node.published().len(), 0, "no request is sent");
+                assert!(node.taker_uuids().is_empty());
+
+                // Within the margin the coin is ready: whatever else the test node answers, it is not this refusal.
+                *scan.lock().unwrap() = scan_at(103, 100);
+                if let Err(error) = buy(&node) {
+                    assert!(!error.contains("swap evidence not available"), "{error}");
+                }
+            }
+
+            /// The taker's text for a wallet sync that failed advises to wait for the wallet scan, not for the
+            /// servers.
+            #[test]
+            fn the_taker_text_of_a_failed_wallet_sync_advises_to_wait_for_the_scan() {
+                let not_ready = wallet_scan_readiness("REL", WalletScanState {
+                    sync_failed: true,
+                    ..scan_at(100, 100)
+                })
+                .unwrap_err();
+                assert_eq!(
+                    taker_refusal_text(&not_ready),
+                    "REL: swap evidence not available (the last wallet sync failed); try again when the coin's \
+                     wallet scan has caught up"
+                );
+            }
+
+            /// The taker's text for a first scan pass that has not finished advises to wait for the wallet scan.
+            #[test]
+            fn the_taker_text_of_an_unfinished_first_pass_advises_to_wait_for_the_scan() {
+                let not_ready = wallet_scan_readiness("REL", WalletScanState {
+                    first_pass_done: false,
+                    ..scan_at(100, 100)
+                })
+                .unwrap_err();
+                assert_eq!(
+                    taker_refusal_text(&not_ready),
+                    "REL: swap evidence not available (the wallet scan has not finished its first pass); try again \
+                     when the coin's wallet scan has caught up"
+                );
+            }
+
+            /// The taker's text for a wallet scan behind its tip advises to wait for the wallet scan, whatever the
+            /// number of blocks; a text that only resembles the kind keeps the servers' advice.
+            #[test]
+            fn the_taker_text_of_a_wallet_scan_behind_its_tip_advises_to_wait_for_the_scan() {
+                for (known_tip, blocks) in [(104, 4), (100_100, 100_000)] {
+                    let not_ready = wallet_scan_readiness("REL", scan_at(known_tip, 100)).unwrap_err();
+                    assert_eq!(
+                        taker_refusal_text(&not_ready),
+                        format!(
+                            "REL: swap evidence not available (the wallet scan is {blocks} blocks behind the chain \
+                             tip); try again when the coin's wallet scan has caught up"
+                        )
+                    );
+                }
+                for resembling in [
+                    "REL: swap evidence not available (the wallet scan is some blocks behind the chain tip)",
+                    "REL: swap evidence not available (the wallet scan is  blocks behind the chain tip)",
+                    "REL: swap evidence not available (the wallet scan is 4 blocks behind the chain tip) later",
+                ] {
+                    assert_eq!(
+                        taker_refusal_text(resembling),
+                        format!("{resembling}; try again when the coin's servers answer")
+                    );
+                }
+            }
+        }
+
         /// The pause of a pair none of whose orders has room in the wallet's chain of unconfirmed transactions
         /// (maintainer decisions of 2026-12-14 and 2026-12-15).
         mod chain_room_pause {
