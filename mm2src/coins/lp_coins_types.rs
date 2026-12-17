@@ -111,7 +111,7 @@ pub trait Transaction: fmt::Debug + 'static {
     /// Serializable representation of tx hash for displaying purpose
     fn tx_hash(&self) -> BytesJson;
 }
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum TransactionEnum {
     UtxoTx(UtxoTx),
     SignedEthTx(SignedEthTx),
@@ -123,6 +123,11 @@ pub enum TransactionEnum {
     TronTransaction(crate::eth::tron::swap::TronSwapTx),
     /// A Solana wire transaction (CRD ch.40 R40.6D.9): the swap's payment, claim, refund and dex fee.
     SolanaTransaction(solana::SolanaSwapTx),
+}
+/// The debug form names the transaction by its id. An error that keeps a signed transaction, such as
+/// [`TransactionErr::TxRecoverable`], is printed with it, and the content of the transaction does not belong there.
+impl fmt::Debug for TransactionEnum {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "Transaction({:02x})", self.tx_hash()) }
 }
 ifrom!(TransactionEnum, UtxoTx);
 ifrom!(TransactionEnum, SignedEthTx);

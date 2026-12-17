@@ -671,6 +671,22 @@ backend refused for its fee (item 4).
 >    A coin family whose swaps are switched on later gets the two calls of
 >    this rule first.
 
+> **Status note (2026-12-17, Reloaded-original, clean side).** *No signed
+> transaction in the text of a failed broadcast.* The last part of item 2
+> of R27a holds for every broadcast of a UTXO-based coin (the standard UTXO
+> coins, BCH, QTUM, and the SLP and QRC20 tokens), not for the taker fee
+> only. When a server or a full node refuses a transaction, or does not
+> answer, the error carries a placeholder in place of the transaction's
+> hex, also where the answer quotes it. Everything else in the error stays,
+> as the node reads from it why the transaction was refused. The answer of
+> the check that an SLP transaction gets before its broadcast is treated
+> alike. The debug form of a transaction that an error keeps is its id, for
+> every coin family.
+>
+> Limits: a server that quotes a part of the transaction, or quotes it in
+> another form than hex, is quoted as it answered, and so is an answer of
+> the light-wallet server of a shielded coin.
+
 **R28.** *Await and validate maker payment.* `STAGE-AWAIT-MAKER-PAYMENT`
 MUST repeatedly broadcast the taker fee message (R45) and wait for the
 maker payment message within the maker-payment budget (R46). Failure to
@@ -2719,6 +2735,26 @@ whose silent host the node names in a host line (item 5 of the status note of
 no host itself. Its `error_type`, the reason text of a paused order and the log
 lines are unchanged.
 
+*Status note (2026-12-16, clean side; Reloaded-original; maintainer decision of
+2026-12-15). EVM counts the configured nodes.* It replaces, in item 3 of the
+status note of 2026-11-23, the sentence that EVM counts the nodes that passed
+the activation probe, and changes no other sentence above.
+
+1. *The policy* of an EVM coin is judged by its configured node list, as item 2
+   of the status note of 2026-11-24 judges a coin with one host. A coin whose
+   list names two or more hosts needs two that agree, also when only one of them
+   answered at activation.
+2. *What that changes.* Such a coin was refused as having too few nodes until it
+   was enabled again. It is now not ready while fewer than two hosts answer
+   (status note of 2026-11-26), and ready when a second one does.
+3. *Which nodes are asked.* A node that has not passed the check of its family,
+   or is left out for another reason, is never asked by an agreed read and is no
+   voice in it ([chapter 64](64-node-health.md) R64.2; chapter 35, status note
+   of 2026-12-16 after T35.47). A node on hold is asked after the others, as item
+   5 of the status note of 2026-11-23 lets the family's order decide.
+4. *The trusted node* may have been down at activation. A read that needs it
+   makes its check first and takes its answer once it has passed.
+
 *Status note (2026-12-15, clean side; Reloaded-original; maintainer decisions
 of 2026-12-14 and 2026-12-15). Room in the chain of unconfirmed transactions.*
 It changes no sentence above and adds no condition to R100. Nodes derived from
@@ -3831,6 +3867,17 @@ Writes to the record of one swap do not overlap, whoever makes them.
 > broadcast, so in its place the node logs, for every coin: "Swap <uuid>:
 > the recorded transaction <hash> on <coin> cannot be used: <text>; going
 > on with the recovery".
+
+> **Status note (2026-12-17, Reloaded-original, clean side).** *The
+> taker's refund whose look does not decide.* After a refund send that
+> failed, the taker looks at the chain once more (R31a item 3). When that
+> look stays undetermined until its cap, the step ends with
+> `TakerPaymentRefundFailed`, and R118 holds for this end too: when the
+> error of the send kept the transaction, the entry is written, with the
+> text of that event as its `error`. The event holds no transaction, as
+> before. A look that finds a spend or a refund writes no entry. Until
+> this note the step ended here without the entry, and a recovery then
+> signed a new refund. Test row T73.
 
 ## 51.6K Bound Lock Duration of a Coin Pair and Its Slow-Coin Factors
 
@@ -7068,6 +7115,21 @@ status note of 2026-12-17 after R29).* For both roles:
 10. on a regtest node with stopped blocks, one swap per role goes through after
     one block, with the refused transaction.
 
+**T73.** *The taker's refund whose look ends at its cap (R118, the status
+note of 2026-12-17 before §51.6K).* With a scripted coin whose refund send
+fails:
+
+1. the error kept the transaction, and the look after it stays undetermined
+   until its cap: one entry with that transaction and the text of the
+   failure event, and the event holds no transaction;
+2. the error kept none: no entry;
+3. the look finds the maker's spend, or the payment already refunded: no
+   entry;
+4. the refund was sent once more because another transaction used its nonce:
+   a cap of the look before the new send leaves the one entry of the first
+   refund, and a cap of the look after the new send leaves one entry for
+   each of the two.
+
 ## 51.13 Deferred Work
 
 **D1.** *Migration of the legacy machines onto the chapter-14 runtime.*
@@ -7975,6 +8037,12 @@ reference rows alike.
   Reloaded-original; it records the maintainer's decision of 2026-12-15 and
   rests on this repository's code. It takes no reference input and no
   forbidden-class input and changes no sentence of the chapter.
+- *Clean-side addition of 2026-12-16:* the status note of that date under R100,
+  before the one on the chain of unconfirmed transactions (EVM counts the
+  configured nodes). Reloaded-original; it records the maintainer's decision of
+  2026-12-15 and rests on chapter 64 and on this repository's code. It takes no
+  reference input and no forbidden-class input and changes no sentence of the
+  chapter besides the one it names.
 - *Clean-side addition of 2026-12-16 (PR #637):* the status notes of that date
   after R27a (more coin families save the taker fee before its broadcast),
   after T63 and at the end of §51.6M (a kept transaction whose nonce another
@@ -7990,3 +8058,9 @@ reference rows alike.
   this repository's code and on the public mempool rules of Bitcoin Core. They
   take no reference input and no forbidden-class input and change no sentence
   of the chapter.
+- *Clean-side addition of 2026-12-17 (PR #650):* the status notes of that
+  date after R27a (no signed transaction in the text of a failed broadcast)
+  and before §51.6K (the taker's refund whose look does not decide), and the
+  test row T73. Reloaded-original; they rest on this repository's code, take
+  no reference input and no forbidden-class input and change no sentence of
+  the chapter.

@@ -3,6 +3,7 @@
 //! shared client are checked against a loopback stub server.
 
 use super::*;
+use crate::node_health::FailureReason;
 use crate::utxo::rpc_clients::electrum_stub_server::{StubBehavior, StubServer};
 use crate::utxo::utxo_common::extract_secret_from_script_sigs;
 use crate::z_coin::z_coin_wallet_db::tests::test_params_with_zip212;
@@ -931,7 +932,10 @@ async fn without_a_fresh_tip_no_server_is_vetted() {
     let rig = Rig::new(&["a"]);
     rig.edit_lwd(|script| {
         script.tip_floor = None;
-        script.info = Some(Err(EndpointError::Transport("unreachable".to_owned())));
+        script.info = Some(Err(EndpointError::Transport(
+            FailureReason::Unreachable,
+            "unreachable".to_owned(),
+        )));
     });
 
     let reasons = conditions(rig.sent().await);
@@ -1218,7 +1222,12 @@ async fn every_endpoint_marked_and_no_electrum_server_is_refused_with_the_named_
 #[tokio::test]
 async fn an_endpoint_that_fails_the_read_otherwise_is_named_and_not_marked() {
     let rig = Rig::new(&[]);
-    rig.edit_lwd(|s| s.address_error = Some(EndpointError::Transport("connection reset".to_owned())));
+    rig.edit_lwd(|s| {
+        s.address_error = Some(EndpointError::Transport(
+            FailureReason::Unreachable,
+            "connection reset".to_owned(),
+        ))
+    });
 
     let error = rig.watch_source().await.unwrap_err();
     assert!(

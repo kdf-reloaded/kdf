@@ -3296,11 +3296,24 @@ impl TakerSwap {
                     // R31a item 3: before the rejection ends the swap, the chain is asked once more; a maker
                     // that spent the payment is the usual cause. After a followed send the look comes after the
                     // wait (§51.6M R144).
-                    if let Some(outcome) = self
+                    if let Some((next, events)) = self
                         .settled_refund_look(pacing, &mut wait_log, &mut first_could_act)
                         .await
                     {
-                        return Ok(outcome);
+                        // CRD ch.51 R118: a look that ends at its cap ends the step with the refund not sent, so the
+                        // transaction the error kept is recorded. A spend or a refund that was found needs no entry.
+                        if let [TakerSwapEvent::TakerPaymentRefundFailed(failure)] = events.as_slice() {
+                            record_run_send_failure(
+                                &self.ctx,
+                                &self.uuid,
+                                RecoveredSwapAction::RefundedMyPayment,
+                                self.taker_coin.ticker(),
+                                err.get_tx(),
+                                &failure.error,
+                            )
+                            .await;
+                        }
+                        return Ok((next, events));
                     }
 
                     if !helper_message_sent {
@@ -9875,6 +9888,121 @@ mod taker_swap_tests {
         assert_eq!(SENDS.load(Ordering::SeqCst), 1, "the one rejected attempt");
     }
 
+    /// Runs the refund step of a swap with a record of its own, whose refund send ends with `err`. The look on entry
+    /// and the look before the send find nothing; the look after the send answers `after_the_send`, as often as it is
+    /// asked. Returns what follows the step, its events and the entries of the record.
+    fn refund_step_whose_send_fails(
+        err: coins::TransactionErr,
+        after_the_send: fn() -> Result<Option<FoundSwapTxSpend>, String>,
+    ) -> (Option<TakerSwapCommand>, Vec<TakerSwapEvent>, Vec<RecoveryEntry>) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let sent: &'static AtomicBool = Box::leak(Box::default());
+        let (mut taker_swap, _published) = taker_swap_ready_to_refund(100);
+        let dbdir = recovery_stage_two::with_a_record_of_its_own(&mut taker_swap);
+        start_test_clock();
+        TestCoin::search_for_swap_tx_spend_my.mock_safe(move |_, _, _, _, _, _, _, _| {
+            let answer = if sent.load(Ordering::SeqCst) {
+                advance_test_clock(UNDETERMINED_ANSWER_SECS);
+                after_the_send()
+            } else {
+                Ok(None)
+            };
+            MockResult::Return(Box::pin(futures::future::ready(answer)))
+        });
+        TestCoin::extract_secret.mock_safe(|_, _, _| MockResult::Return(Ok(MAKER_SECRET.to_vec())));
+        TestCoin::send_taker_refunds_payment.mock_safe(move |_, _, _, _, _, _, _| {
+            assert!(!sent.swap(true, Ordering::SeqCst), "the refund is sent once");
+            MockResult::Return(Box::new(futures01::future::err(err.clone())))
+        });
+        let (next, events) = block_on(taker_swap.refund_taker_payment_paced(cap_pacing())).unwrap();
+        let entries = recovery_stage_two::entries_of(&taker_swap);
+        std::fs::remove_dir_all(dbdir).ok();
+        (next, events, entries)
+    }
+
+    fn refund_error_with_its_tx() -> coins::TransactionErr {
+        coins::TransactionErr::TxRecoverable(eth_tx_for_test().into(), "the node did not answer".to_owned())
+    }
+
+    /// CRD ch.51 R118: a refund send failed and kept its transaction, and the look after it stays undetermined until
+    /// its cap. The step ends with the refund failure, which holds no transaction, and the record gets one entry with
+    /// the kept transaction and the text of that event.
+    #[test]
+    fn r118_a_look_that_ends_at_its_cap_after_a_failed_refund_records_the_kept_transaction() {
+        use crate::mm2::lp_swap::recovery_record::RecoveryOrigin;
+
+        let (next, events, entries) =
+            refund_step_whose_send_fails(refund_error_with_its_tx(), || Err(undetermined_read()));
+
+        assert!(matches!(next, Some(TakerSwapCommand::Finish)));
+        let [TakerSwapEvent::TakerPaymentRefundFailed(failure)] = events.as_slice() else {
+            panic!("the step did not end with the refund failure");
+        };
+        assert!(
+            failure.error.contains("recover_funds_of_swap"),
+            "not the text of the cap"
+        );
+        assert!(failure.failed_tx.is_none(), "the event holds a transaction");
+        let kept: coins::TransactionEnum = eth_tx_for_test().into();
+        let [entry] = entries.as_slice() else {
+            panic!("the record does not hold exactly one entry");
+        };
+        assert_eq!(entry.origin, RecoveryOrigin::Swap);
+        assert_eq!(entry.broadcast, RecoveryBroadcast::Unknown);
+        assert_eq!(entry.stage, Some(RecoveryStage::RefundMyPayment));
+        assert_eq!(entry.action, Some(RecoveredSwapAction::RefundedMyPayment));
+        assert_eq!(entry.coin.as_deref(), Some("ticker"));
+        assert!(
+            entry.tx_hash == Some(kept.tx_hash()),
+            "not the hash of the kept transaction"
+        );
+        assert!(
+            entry.tx_hex == Some(kept.tx_hex().into()),
+            "not the bytes of the kept transaction"
+        );
+        assert!(
+            entry.error.as_deref() == Some(failure.error.as_str()),
+            "the entry does not carry the text of the event"
+        );
+    }
+
+    /// CRD ch.51 R118: without a kept transaction the cap of the look after a failed refund adds no entry.
+    #[test]
+    fn r118_a_look_that_ends_at_its_cap_after_a_refund_without_a_transaction_records_nothing() {
+        let err = coins::TransactionErr::Plain(SCRIPT_FAILURE_TEXT.to_owned());
+
+        let (_, events, entries) = refund_step_whose_send_fails(err, || Err(undetermined_read()));
+
+        assert!(
+            is_refund_failed(&events),
+            "the step did not end with the refund failure"
+        );
+        assert!(entries.is_empty(), "an entry without a transaction is written");
+    }
+
+    /// CRD ch.51 R118: a look after a failed refund that finds the maker's spend, or the payment already refunded, ends
+    /// the step without the failure event, so the record gets no entry although the error kept its transaction.
+    #[test]
+    fn r118_a_spend_or_a_refund_found_after_a_failed_refund_records_nothing() {
+        let (next, events, entries) =
+            refund_step_whose_send_fails(refund_error_with_its_tx(), || Ok(Some(spent_by_the_maker())));
+        assert!(matches!(next, Some(TakerSwapCommand::SpendMakerPayment)));
+        assert!(matches!(events.as_slice(), [TakerSwapEvent::TakerPaymentSpent(_)]));
+        assert!(
+            entries.is_empty(),
+            "an entry is written although the maker spent the payment"
+        );
+
+        let (next, events, entries) =
+            refund_step_whose_send_fails(refund_error_with_its_tx(), || Ok(Some(already_refunded())));
+        assert!(matches!(next, Some(TakerSwapCommand::Finish)));
+        assert!(matches!(events.as_slice(), [TakerSwapEvent::TakerPaymentRefunded(_)]));
+        assert!(
+            entries.is_empty(),
+            "an entry is written although the payment is refunded"
+        );
+    }
+
     /// The refund gate stays undetermined after the lock time: no refund, and one hour after the first
     /// undetermined answer the step ends with the refund failure that names the cause and the fix.
     #[test]
@@ -10363,7 +10491,12 @@ mod taker_swap_tests {
             let (mut swap, _) = taker_swap_ready_to_refund(100);
             let dbdir = with_a_record_of_its_own(&mut swap);
             resend_cases::install(case, &swap.ctx, swap.uuid);
-            let (next, events) = block_on(swap.refund_taker_payment_following(fast_pacing(), QUICK)).unwrap();
+            // The cap of a look is counted on the clock that the looks of the case move.
+            let pacing = RefundPacing {
+                now_secs: resend_cases::look_clock,
+                ..fast_pacing()
+            };
+            let (next, events) = block_on(swap.refund_taker_payment_following(pacing, QUICK)).unwrap();
             let end = match events.as_slice() {
                 [TakerSwapEvent::TakerPaymentRefunded(refund)] => End::Sent(refund.tx_hash.0.clone()),
                 [TakerSwapEvent::TakerPaymentRefundFailed(error)] => End::Failed(
@@ -10430,6 +10563,11 @@ mod taker_swap_tests {
         #[test]
         fn a_claim_found_before_a_new_taker_refund_stops_it() {
             resend_cases::check_a_spend_found_before_the_new_refund_stops_it(&REFUND_AGAIN);
+        }
+
+        #[test]
+        fn a_look_at_its_cap_around_a_new_taker_refund_records_each_refund_once() {
+            resend_cases::check_a_look_at_its_cap_records_each_refund_once(&REFUND_AGAIN);
         }
 
         #[test]

@@ -165,7 +165,7 @@ pub(crate) struct SteppedClock {
 impl SteppedClock {
     fn now(&self) -> f64 { *self.now.lock() }
 
-    fn advance(&self, seconds: f64) {
+    pub(crate) fn advance(&self, seconds: f64) {
         *self.now.lock() += seconds;
         self.pauses.fetch_add(1, AtomicOrdering::SeqCst);
     }
@@ -318,7 +318,7 @@ impl NonceReaders {
     /// - A trusted node: the trusted entries alone, which are the entries of `web3s` with the node name of the
     ///   trusted node, as the swap-evidence reads find it ([`node_name`]: host and port, so two schemes of one host
     ///   and port are two trusted entries, and another port of that host is none). An entry whose URL names no
-    ///   host is never one of them. There may be none: the trusted node did not pass the activation probe.
+    ///   host is never one of them.
     /// - The operator's own daemon: every entry of `web3s`, as trusted entries.
     /// - Every other policy: the nodes of the coin, counted by host.
     pub(crate) fn of(policy: &SwapEvidencePolicy, web3s: &[Web3Instance]) -> NonceReaders {
@@ -479,6 +479,21 @@ pub(crate) fn decide_nonce_at_the_bound(
     }
 }
 
+/// Whether the answers of a round settle the nonce of a read, so that no node is needed beyond those that gave them
+/// (CRD ch.35, status note of 2026-12-16 after T35.47, item (f)). By the decision of [`decide_nonce`] over them they do
+/// not when the round is stale, when an answer above the nonce is left out, or when answers are counted by host, no
+/// record exists and no two hosts report the nonce.
+pub(crate) fn is_settled(answers: &[RoundAnswer], counting: Counting, recorded: Option<U256>) -> bool {
+    match decide_nonce(answers, counting, recorded) {
+        Some(NonceDecision::Agreed(agreed)) => {
+            let is_agreed_on =
+                recorded.is_some() || counting == Counting::TrustedEntries || agreed.hosts >= AGREEING_VOICES;
+            agreed.left_out.is_empty() && is_agreed_on
+        },
+        Some(NonceDecision::Stale { .. } | NonceDecision::StaleAhead { .. }) | None => false,
+    }
+}
+
 /// What one node answered when it was asked for the recorded transaction at the bound of a stale round (CRD ch.35,
 /// status note of 2026-12-14 after T35.41, item 5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -595,23 +610,29 @@ pub(crate) fn decide_at_the_bound(
     Some(BoundDecision::Next(NextNonce { nonce, nodes, left_out }))
 }
 
-/// Asks every node of `web3s` for the transaction `hash`, at the same time, each on its own and within the bound of
-/// one node ([`Web3Instance::transaction_by_hash`]). The answers are in the order of `web3s`, each with the host of
-/// its node.
-async fn recorded_tx_answers(web3s: &[Web3Instance], hash: H256) -> Vec<NodeTxAnswer> {
+/// Asks every node of `web3s` that is not left out for the transaction `hash`, on hold or not, at the same time, each
+/// on its own, within the bound of one node ([`Web3Instance::transaction_by_hash`]) and without a check first. The
+/// answers are in the order of `web3s`, each with the host of its node. A node that is left out gave none (CRD ch.35,
+/// status note of 2026-12-16 after T35.47, item (f)); only when every one is left out do their checks come first
+/// (item (d)).
+pub(crate) async fn recorded_tx_answers(web3s: &[Web3Instance], hash: H256) -> Vec<NodeTxAnswer> {
+    let asked = nodes_to_ask(web3s);
     let asking = web3s.iter().map(|node| {
-        let node = node.clone();
+        let asked = asked.iter().find(|asked| asked.place.index() == node.place.index());
+        let node = asked.map(Web3Instance::without_check_first);
         // The request of a node is not `Send` in the browser build, where one thread runs everything.
-        crate::eth::alloy_compat::assert_send_future(async move { node.transaction_by_hash(hash).await })
+        crate::eth::alloy_compat::assert_send_future(async move {
+            match node?.transaction_by_hash(hash).await {
+                Ok(Some(_)) => Some(RecordedTxAnswer::Returned),
+                Ok(None) => Some(RecordedTxAnswer::NotHeld),
+                Err(_) => None,
+            }
+        })
     });
     let answers = join_all(asking).await;
     let answers = web3s.iter().zip(answers).map(|(node, answer)| NodeTxAnswer {
         host: node_host(&node.url),
-        answer: match answer {
-            Ok(Some(_)) => RecordedTxAnswer::Returned,
-            Ok(None) => RecordedTxAnswer::NotHeld,
-            Err(_) => RecordedTxAnswer::NoAnswer,
-        },
+        answer: answer.unwrap_or(RecordedTxAnswer::NoAnswer),
     });
     answers.collect()
 }
@@ -661,7 +682,8 @@ fn positions_of(answers: &[RoundAnswer], keep: impl Fn(U256) -> bool) -> Vec<usi
 
 /// The nonce read of every transaction a coin signs (CRD ch.35, status note of 2026-12-14 after T35.41, items 1,
 /// 2 and 5): step 1 of R35.1.12, made by `ask` over the nodes of `readers`, the decision of [`decide_nonce`] over
-/// its answers, and the wait on a stale round of R35.1.12A items 2 and 3.
+/// its answers, and the wait on a stale round of R35.1.12A items 2 and 3. `ask` is told which round to make: step 1
+/// with what decides whether its answers settle the nonce, or the one that decides at the bound.
 ///
 /// `readers` are the nodes of the read and the way their answers are counted ([`NonceReaders`]): the nodes of the
 /// coin, or its trusted entries alone. `ask` must make its rounds over those nodes and no other. In a read over
@@ -671,8 +693,9 @@ fn positions_of(answers: &[RoundAnswer], keep: impl Fn(U256) -> bool) -> Vec<usi
 /// While a record of `chain` and `addr` exists and no answer counts against it, `ask` is made again after a pause,
 /// up to [`STALE_NONCE_BOUND_S`] from the first stale round. The first stale round writes one warn line:
 /// [`stale_nonce_text`], or [`stale_nonce_ahead_text`] when no answer of that round is at or below the recorded
-/// nonce. At the bound every node of the read is asked for the recorded transaction, and the read does what
-/// [`decide_at_the_bound`] gives:
+/// nonce. The first round that begins when the bound has been reached decides; one that began before it decides
+/// nothing, whenever it ends (status note of 2026-12-16 after T35.47, item (f)). When that round is stale too, the
+/// nodes of the read are asked for the recorded transaction, and the read does what [`decide_at_the_bound`] gives:
 ///
 /// - a node returns the transaction, and an answer of the round is at or below the recorded nonce: the read goes
 ///   on with the nonce after the recorded one, the record is kept, and the nodes of step 2 are the nodes that
@@ -700,7 +723,7 @@ pub(crate) async fn agreed_pending_nonce<F, Fut>(
     mut ask: F,
 ) -> Result<PendingNonce, String>
 where
-    F: FnMut() -> Fut,
+    F: FnMut(NonceRound<'static>) -> Fut,
     Fut: std::future::Future<Output = Result<Vec<NodeNonce>, String>>,
 {
     let (web3s, counting) = (readers.nodes.as_slice(), readers.counting);
@@ -709,9 +732,25 @@ where
     if over_trusted_entries && web3s.is_empty() {
         return ERR!("{}", no_trusted_node_answered_text(ticker, addr));
     }
+    let recorded_tx = || {
+        if guarded {
+            records.recorded_tx(chain, addr)
+        } else {
+            None
+        }
+    };
     let mut first_stale_at: Option<f64> = None;
     loop {
-        let answers = match ask().await {
+        let decides = first_stale_at.map_or(false, |since| records.now() - since >= STALE_NONCE_BOUND_S);
+        let round = if decides {
+            NonceRound::AtTheBound
+        } else {
+            NonceRound::StepOne {
+                counting,
+                recorded: recorded_tx().map(|accepted| accepted.nonce),
+            }
+        };
+        let answers = match ask(round).await {
             Ok(answers) => answers,
             // No trusted entry answered step 1, after its rounds or at the limit of the site.
             Err(_) if over_trusted_entries => return ERR!("{}", no_trusted_node_answered_text(ticker, addr)),
@@ -724,11 +763,7 @@ where
                 nonce: answer.nonce,
             })
             .collect();
-        let recorded = if guarded {
-            records.recorded_tx(chain, addr)
-        } else {
-            None
-        };
+        let recorded = recorded_tx();
         let mut decision = decide_nonce(&of_hosts, counting, recorded.map(|accepted| accepted.nonce));
         let mut after_the_bound = false;
         // A round is stale only against a record. `ahead` says that no answer is at or below the recorded nonce.
@@ -738,9 +773,8 @@ where
             _ => None,
         };
         if let Some((highest, accepted, ahead)) = stale {
-            let now = records.now();
             match first_stale_at {
-                Some(since) if now - since >= STALE_NONCE_BOUND_S => {
+                Some(_) if decides => {
                     // CRD ch.35, status note of 2026-12-14 after T35.41, item 5: before a nonce is taken, every
                     // node of the read is asked for the recorded transaction.
                     let tx_answers = recorded_tx_answers(web3s, accepted.hash).await;
@@ -776,8 +810,11 @@ where
                         None => decision = None,
                     }
                 },
-                Some(_) => {
-                    records.pause(STALE_NONCE_PAUSE_S).await;
+                Some(since) => {
+                    // A round that ended after the bound is followed by the one that decides at once.
+                    if records.now() - since < STALE_NONCE_BOUND_S {
+                        records.pause(STALE_NONCE_PAUSE_S).await;
+                    }
                     continue;
                 },
                 None => {
@@ -787,7 +824,7 @@ where
                         stale_nonce_text(ticker, highest, addr, accepted.nonce)
                     };
                     common::log::warn!("{line}");
-                    first_stale_at = Some(now);
+                    first_stale_at = Some(records.now());
                     records.pause(STALE_NONCE_PAUSE_S).await;
                     continue;
                 },
@@ -827,7 +864,8 @@ impl EthCoin {
     /// step 1 is bounded by `step_limit_s` seconds ([`BUILD_NONCE_STEP_LIMIT_S`]; a test gives a shorter one) and
     /// fails the read with a fixed text when it reaches the bound. The wait on a stale round is not cut by that
     /// limit: it runs to its own bound, where the nodes are asked for the recorded transaction as in every read
-    /// (item 5). The read writes no record.
+    /// (item 5). The round that decides there is not cut either (status note of 2026-12-16 after T35.47, item (f)).
+    /// The read writes no record.
     pub(crate) fn nonce_for_build(
         &self,
         coins_ctx: Arc<CoinsContext>,
@@ -839,8 +877,11 @@ impl EthCoin {
             let chain = coin.nonce_chain();
             let readers = coin.nonce_readers();
             let web3s = &readers.nodes;
-            let step_one = || async move {
-                let step = Box::pin(pending_nonce_answers(addr, web3s, NONCE_ROUND_INTERVAL_S));
+            let step_one = |round: NonceRound<'static>| async move {
+                let step = Box::pin(pending_nonce_answers(addr, web3s, round, NONCE_ROUND_INTERVAL_S));
+                if matches!(round, NonceRound::AtTheBound) {
+                    return step.await;
+                }
                 match select(step, Timer::sleep(step_limit_s)).await {
                     Either::Left((answers, _)) => answers,
                     Either::Right(_) => Err(NONCE_STEP_TIMED_OUT.to_owned()),
@@ -859,7 +900,9 @@ impl EthCoin {
     /// The nodes the nonce reads of this coin are made over, and the way their answers are counted
     /// ([`NonceReaders`]): by the policy for swap evidence that the coin answers with since its activation, over
     /// the node list of the coin. A token answers with the policy and the node list of its platform coin, which it
-    /// was made from. Every site that reads a nonce to sign with takes its nodes from here.
+    /// was made from. The nodes that are on hold or left out are among them: a round asks them by what is known of
+    /// them then ([`super::eth_nonce_round::nonce_round`]). Every site that reads a nonce to sign with takes its nodes
+    /// from here.
     pub(crate) fn nonce_readers(&self) -> NonceReaders {
         NonceReaders::of(&self.swap_evidence_policy(), &self.web3_instances)
     }

@@ -802,9 +802,16 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   2026-12-12 and 2026-12-14 before R38.6.4g).
 - **A shielded coin's `lightwalletd` endpoints are named and suspended on failure.** The endpoint that
   rejected a broadcast is named (host-only) in the error and the log; an endpoint that fails at
-  transport level is suspended for 20 s, doubling up to 12 hours, and endpoints that are not
+  transport level is suspended for 20 s, doubling up to one hour, and endpoints that are not
   suspended are tried first. Only the order in which the operator's own endpoints are asked, and
-  error texts, change. Row in [`docs/GLEEC_COMPATIBILITY.md`](docs/GLEEC_COMPATIBILITY.md); CRD ch.39 R39.11.30, R39.11.31.
+  error texts, change. Row in [`docs/GLEEC_COMPATIBILITY.md`](docs/GLEEC_COMPATIBILITY.md); CRD ch.39 R39.11.30,
+  R39.11.31 and the status note of 2026-12-15 after it.
+- **One rule says how long a failing server of a coin is set aside.** For Electrum servers, `lightwalletd`
+  endpoints and EVM nodes Reloaded uses the same times, 20 s doubling up to one hour, and at least 300 s for a server that asks
+  the node to slow down. Two `MM2.json` keys set them (`node_hold_start_s`, `node_hold_cap_s`). No failure removes
+  a server for good, also not a rejected Electrum protocol version, and enabling a coin gives its servers up to
+  three tries. An EVM node that was down when the coin was enabled is used once it answers. This is Reloaded's own design; the CRD records no claim about GLEEC KDF for it. Row in
+  [`docs/GLEEC_COMPATIBILITY.md`](docs/GLEEC_COMPATIBILITY.md); CRD ch.64.
 - **A Tendermint coin can carry priority gas prices, and a request or a swap fee policy can pick one.**
   Reloaded reads the optional `priority_gas_prices` member (three numbers, the chain's low, average and high gas
   prices) of a `TENDERMINT` entry's `protocol_data`, accepts the `CosmosGasPriority` fee form beside the

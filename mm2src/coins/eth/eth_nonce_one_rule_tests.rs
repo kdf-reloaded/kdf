@@ -18,6 +18,9 @@ use std::future::Future as Future03;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
+/// The nodes on hold and the left-out ones in the read, the broadcast and the look.
+#[path = "eth_nonce_hold_tests.rs"]
+mod holds;
 /// The taker fee that is saved before its broadcast, over the stub nodes of this module.
 mod saved_fee;
 /// The nonce guard of a second broadcast, over the stub nodes of this module.
@@ -280,15 +283,11 @@ impl Nodes {
             } else {
                 String::new()
             };
-            instances.push(Web3Instance {
-                url,
-                web3: provider_from_transport(transport),
-                is_parity: false,
-            });
+            instances.push((url, provider_from_transport(transport)));
             nonce_requests.push(requests);
         }
         Nodes {
-            instances,
+            instances: Web3Instance::list_for_test(instances),
             sent,
             accepting,
             internal_errors,
@@ -2203,7 +2202,7 @@ fn t35_43_a_send_fails_while_the_trusted_node_is_silent_without_a_record() {
 fn t35_43_a_trusted_node_that_is_not_among_the_nodes_fails_the_read_and_no_node_is_asked() {
     mock_withdraw_balance();
     for count in [Some(5), None] {
-        // The trusted node did not pass the activation probe: the coin has no trusted entry, and no other node
+        // The node list of the coin does not hold the trusted node: the coin has no trusted entry, and no other node
         // stands in for it. Both nodes of the coin would answer one same value.
         let nodes = Nodes::new(vec![node("http://n2.test", &[9]), node("http://n3.test", &[9])]);
         let (ctx, coin) = eth_over(&nodes);
@@ -3207,7 +3206,7 @@ fn t35_46_a_poll_whose_read_failed_is_followed_by_a_pause_of_one_second() {
     // The polls of step 3 read through `get_addr_nonce`: the first read fails, the second one gives 8.
     let polls = Arc::new(AtomicUsize::new(0));
     let counted = polls.clone();
-    get_addr_nonce.mock_safe(move |_, _| {
+    get_addr_nonce.mock_safe(move |_, _, _| {
         let answer = match counted.fetch_add(1, AtomicOrdering::SeqCst) {
             0 => Err("no node answered".to_owned()),
             _ => Ok(U256::from(8)),
@@ -3237,7 +3236,7 @@ fn t35_46_a_stopping_node_ends_the_wait() {
     // The node stops while the first poll is under way; the poll reports no higher nonce.
     let polls = Arc::new(AtomicUsize::new(0));
     let (counted, stopping) = (polls.clone(), ctx.clone());
-    get_addr_nonce.mock_safe(move |_, _| {
+    get_addr_nonce.mock_safe(move |_, _, _| {
         counted.fetch_add(1, AtomicOrdering::SeqCst);
         stopping.stop().unwrap();
         MockResult::Return(Box::new(futures01::future::ok(U256::from(7))))

@@ -312,6 +312,67 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   while another order keeps its pair visible; the `setprice` answer says the same for a new order. When an order is
   not paused, both members are left out, as before. Detail: CRD ch.51, second status note of 2026-12-15 before §51.7;
   PR #640.
+- **An Electrum server that rejects the protocol version is tried again.** Such a server used to be dropped until
+  the coin was enabled again, also when it was only being restarted or updated. It is now set aside like any other
+  failing server and asked again after its hold. Until it accepts the version, no request uses it, and
+  `electrum_servers` no longer shows it as `removed`. Detail: PR #643; CRD ch.38, status note of 2026-12-15 before
+  R38.6.4g, item (d).
+- **Enabling a UTXO coin gives its Electrum servers up to three tries.** When no server of the list can be
+  connected, the node asks them again after 2 seconds, and once more after that, before the activation fails. The
+  error still names every server with its last failure. With no server reachable the failure can take up to about
+  34 seconds. Detail: PR #643; CRD ch.38, the same note, item (f).
+- **`electrum_servers` says why a server is set aside.** Each server has the new field `hold_reason`, for example
+  `timeout`, `slow_down` or `wrong_kind`, and `null` for a server that is not set aside. Detail: PR #643; CRD ch.38,
+  the same note, item (g).
+
+#### Electrum and lightwalletd servers
+
+- **A failing server is set aside for at most one hour, by one rule for both kinds.** Electrum servers and the
+  `lightwalletd` endpoints of a shielded coin were set aside for 20 seconds, doubling up to 12 hours. The time now
+  doubles up to one hour, so a server is used again sooner after a long outage, and only while at least three servers
+  of the coin are free; with one or two servers it is always 20 seconds. Failures at the same moment count once. A
+  server that asks the node to slow down is left alone for at least 5 minutes. A setting can change both lengths, see
+  the next entry. Detail: PR #643; CRD ch.64; ch.38 and ch.39, status notes of 2026-12-15.
+- **Two new settings for these times, checked at start-up.** The optional `MM2.json` keys `node_hold_start_s` (the
+  first time, default 20) and `node_hold_cap_s` (the longest time, default 3600) are whole numbers of seconds above
+  0, the first not above the second. Any other value stops the node at start with an error that names the key.
+  Detail: PR #643; CRD ch.64 R64.5; [Network Configuration](docs/NETWORK_CONFIG.md#when-a-coins-server-fails).
+- **A `lightwalletd` connection that breaks during a call counts as a failure of the endpoint.** Most such breaks
+  were taken for an answer, so the endpoint stayed first in the order. Any answer of an endpoint now ends its time
+  aside, also one that reports an error about the request; a request to slow down is the exception. Detail:
+  PR #643; CRD ch.39, status note of 2026-12-15 after R39.11.31, items (b) and (c).
+- **Enabling a shielded coin asks its `lightwalletd` endpoints again when none answers.** The node tries up to three
+  times, 2 seconds apart, before the activation fails with the same error as before. Detail: PR #643; CRD ch.39,
+  the same note, item (e).
+- **A `lightwalletd` endpoint that was down is used as soon as the others fail.** The node checks the endpoints of a
+  shielded coin every 5 minutes and uses only those that passed. An endpoint that did not answer that check stayed
+  unused until the next one, also when every endpoint in use had failed meanwhile. The check is now repeated at the
+  next attempt in that case. Detail: PR #643; CRD ch.39, the same note, item (g).
+
+#### EVM nodes
+
+- **An EVM node that was down when the coin was enabled is used again when it is back.** Such a node used to be left
+  out until the coin was enabled again. The coin now keeps every node of its list: a node that fails is set aside for
+  a short time, then checked and used again. This also helps a coin with a trusted node (`swap_evidence_node`): it
+  can sign again as soon as that node answers. Tokens share what is known of the nodes with their platform coin.
+  Detail: PR #647; CRD ch.35, status note of 2026-12-16 after T35.47; CRD ch.64.
+- **Enabling an EVM coin asks its nodes up to three times.** When no node answers, the node tries again after
+  2 seconds, and once more after that, before it reports the error. The error now names every node with its reason.
+  With silent nodes the failure can take up to about 24 seconds. The coin is enabled as soon as one node answers.
+  Detail: PR #647; the same note, item (i).
+- **A silent EVM node no longer holds up a transaction for 30 seconds.** Before a transaction is signed, the node asks
+  its EVM nodes for the next transaction number. A node that does not answer within 10 seconds is set aside, and the
+  others decide without waiting for it. A node that is set aside is still asked when the others are too few or do not
+  agree. Detail: PR #647; the same note, item (f).
+- **An EVM node that does not offer `web3_clientVersion` can be used.** Enabling needed an answer to that request; an
+  answer to `eth_chainId` is now enough. Detail: PR #647; the same note, item (c).
+- **The error of an EVM node that answers with HTTP status 500 is read.** Some nodes send a normal error, for example
+  a reverted contract call, with that status. It was taken for a broken connection. Detail: PR #647; the same
+  note, item (b).
+- **Whether a coin needs two agreeing nodes for swaps follows its list of nodes.** It used to follow the nodes that
+  answered when the coin was enabled: a coin with two hosts, one of them down at that moment, started no swap until
+  it was enabled again. Now it does as soon as the second host answers. Detail: PR #647; CRD ch.51 R100,
+  status note of 2026-12-16.
 
 #### Code scanning
 
@@ -384,6 +445,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
   Nothing needs to be done. Detail: PR #634; CRD ch.38 R38.6.4o item 6 (status note of 2026-12-14) and the status
   note of 2026-12-14 before R38.6.4g.
+- **The error of a failed broadcast no longer prints the signed transaction.** When a server or a full node refused a
+  transaction of a UTXO coin, BCH, QTUM, or an SLP or QRC20 token, or did not answer, the error could hold the whole
+  transaction as hex, in logs, swap events and RPC answers. It now shows `<signed transaction>` in its place; the
+  server, the code and the reason are as before. For every coin, an error that keeps a signed transaction now names
+  it by its id. Two warnings of BCH about an output whose transaction cannot be read also name that transaction by
+  its id. A script that reads the transaction from such a text needs another source, such as the swap's recovery
+  record. Detail: PR #650; CRD ch.51 (status note of 2026-12-17 after R27a).
 
 #### EVM coins and ERC20 tokens
 
@@ -564,6 +632,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   An EVM send that waits for another send of the same address when the node is stopping now ends with such an
   error and signs nothing; before, it went on and signed. Nothing needs to be done. Detail: PR #637; CRD ch.51
   (status note of 2026-12-15 after R58B), ch.52 (after R9), ch.35 (after T35.41).
+- **A taker's refund that could not be sent is recorded in one more case.** After a failed refund the taker looks at
+  the chain once more. When no server gave a usable answer until the time limit of that look, the swap ended without
+  a record of the signed refund, and `recover_funds_of_swap` signed a new one. The refund is now in the swap's
+  recovery record in this case too. Nothing needs to be done. Detail: PR #650; CRD ch.51 (status note of 2026-12-17
+  before §51.6K).
 
 #### Shielded coins
 
@@ -583,6 +656,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   rebuild the record could not answer for a payment that was broadcast and not mined yet. The sent transaction is
   now also kept in the coin's address-record file, which no rebuild replaces, until its expiry height has passed.
   It is read even when the wallet database itself cannot be read. Detail: PR #621; CRD ch.39 R39.11.26a.
+- **The change of a shielded send stays spendable when the send is recorded after its block was scanned.** A
+  Light-mode shielded coin (ARRR) records each of its own sends in the wallet database. When the scan had already
+  stored that transaction from its block, the record declared the change again and replaced the note the scan had
+  stored. Every later send that took that change then failed, while the change still counted in the balance. This
+  happened when a taker swap stopped while it waited for its fee's confirmation and found the fee mined after the
+  restart, and it could happen when a block was mined and scanned between a send and its record. The record now
+  leaves the notes of a transaction that is already mined as the scan stored them. The case after a restart came
+  with PR #622 and is in no release. A wallet whose change was hit is repaired by scanning it again: activate the
+  coin once, while no swap of the coin is unfinished, with a `sync_params` start that differs from the current one
+  and lies before the wallet's first funds. Detail: PR #651; CRD ch.39 (status note of 2026-12-17 after R39.8.0ap,
+  T39.8.0n).
 
 ### Tests
 

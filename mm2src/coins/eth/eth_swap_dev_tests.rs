@@ -55,11 +55,7 @@ fn dev_eth_coin(coin_type: EthCoinType, node: &GethDev, swap_contract: Address) 
         signer: EthSigner::Local(key_pair),
         swap_contract_address: swap_contract,
         fallback_swap_contract: None,
-        web3_instances: vec![Web3Instance {
-            url: String::new(),
-            web3: web3.clone(),
-            is_parity: false,
-        }],
+        web3_instances: vec![Web3Instance::for_test("", web3.clone())],
         web3,
         decimals: 18,
         gas_station_url: None,
@@ -239,18 +235,12 @@ fn dev_eth_coin_agreeing_over(
     let (ctx, mut coin) = dev_eth_coin(coin_type, node, swap_contract);
     let fields = Arc::get_mut(&mut coin.0).expect("the coin is not shared yet");
     fields.swap_evidence = crate::swap_evidence::swap_evidence_policy_from("ETH", None, urls).unwrap();
-    fields.web3_instances = urls
-        .iter()
-        .map(|url| Web3Instance {
-            url: url.clone(),
-            web3: crate::eth::alloy_compat::build_provider(
-                crate::node_url::listed_nodes("TEST", vec![url.clone()]),
-                vec![],
-            )
-            .unwrap(),
-            is_parity: false,
-        })
-        .collect();
+    let node = |url: &String| {
+        let listed = crate::node_url::listed_nodes("TEST", vec![url.clone()]);
+        let web3 = crate::eth::alloy_compat::build_provider(listed, vec![]).unwrap();
+        (url.clone(), web3)
+    };
+    fields.web3_instances = Web3Instance::list_for_test(urls.iter().map(node).collect());
     (ctx, coin)
 }
 
