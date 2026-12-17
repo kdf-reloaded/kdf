@@ -3918,6 +3918,25 @@ requirement of R39.8.0at, not by moving the record earlier.
 > accepted send (the addresses, the kept own send of R39.11.26a and the wallet database's record) and waits
 > for the confirmation as a first send does. Light mode only.
 
+> **Status note (2026-12-16, Reloaded-original; maintainer's decision of
+> 2026-12-15).** *Native mode.* The note of 2026-12-13 above holds for native
+> mode as well; its last sentence no longer applies. The differences:
+>
+> - the backend is the full node. It is asked for the transaction by its id,
+>   and the bytes are broadcast through it;
+> - of the records of an accepted send only the addresses are written. The
+>   kept own send and the wallet database's record belong to Light mode, and
+>   a broadcast of saved bytes does not open the wallet database;
+> - the height that the expiry is compared with is the full node's tip.
+>
+> *Known limits.* Nothing reserves the notes of a saved fee that never reached
+> the full node, so another send can spend them; the saved fee is then
+> refused and the stage fails. A mined fee that the full node does not show by
+> its id can end the stage with `TakerFeeSendFailed`. No second fee is signed
+> in either case.
+>
+> Nothing here can be reached while R39.11.1a refuses native mode.
+
 R39.8.0aq **Release.** The release in the normal case is the block scan: once the
 block containing the transaction is scanned into the shielded wallet database, the
 notes it spends are recorded as spent there and the separate in-flight exclusion
@@ -10112,3 +10131,9 @@ entries in its list cannot be told apart. Passing the position to the fallback c
   and this repository's code; no
   forbidden-class input, so it needs no Dirty Gate pass. No cleared sentence is
   edited.
+- *Reloaded-original addition (2026-12-16, PR #637) -- the status note of
+  that date after R39.8.0ap.* The taker fee that is saved before its
+  broadcast, in native mode. It records the maintainer's decision of
+  2026-12-15 and rests on this repository's code and ch.51 R27a; no
+  forbidden-class input, so it needs no Dirty Gate pass. No cleared sentence
+  is edited.

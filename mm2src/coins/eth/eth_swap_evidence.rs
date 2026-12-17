@@ -1906,7 +1906,7 @@ impl EthCoin {
     /// same time, each on its own, and one that returns the transaction is enough. A node that does not answer, or
     /// does not return the transaction, says nothing. The ended hold of a node does not delay it (CRD ch.35, status
     /// note of 2026-12-16 after T35.47, item (g)).
-    async fn any_node_returns(&self, hash: H256) -> bool {
+    pub(crate) async fn any_node_returns(&self, hash: H256) -> bool {
         let asking = nodes_to_ask(&self.web3_instances)
             .into_iter()
             .map(|instance| instance.without_check_first())

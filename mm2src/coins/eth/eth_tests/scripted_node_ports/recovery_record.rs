@@ -86,8 +86,8 @@ enum Returns {
     Nothing,
     /// The node returns the transaction without a block.
     NotMined,
-    /// The node returns the transaction without a block from the second time it is asked on.
-    NotMinedFromTheSecondAsk,
+    /// The node returns the transaction without a block from the third time it is asked on.
+    NotMinedFromTheThirdAsk,
 }
 
 /// What the reads of the state of the recorded transaction of a test are answered.
@@ -215,7 +215,7 @@ fn node_answer(call: &Call, takes: Takes, returns: Returns, asks: &AtomicUsize, 
             let returned = match (asked_for, returns) {
                 (Some((tx, State::ReturnedByTheListOnly)), _) => rpc_tx(&tx, MINED_IN).to_string(),
                 (Some((tx, _)), Returns::NotMined) => rpc_tx_not_mined(&tx).to_string(),
-                (Some((tx, _)), Returns::NotMinedFromTheSecondAsk) if asked_before >= 1 => {
+                (Some((tx, _)), Returns::NotMinedFromTheThirdAsk) if asked_before >= 2 => {
                     rpc_tx_not_mined(&tx).to_string()
                 },
                 _ => "null".to_owned(),
@@ -1063,15 +1063,15 @@ fn assert_no_look_was_started(cases: &[(Fixture, (Vec<usize>, Vec<usize>))]) {
 }
 
 /// T69 item 7: a second broadcast that a node takes starts one look. The first node accepts the bytes and returns
-/// the transaction; the second one returns it from the second ask on. So the look sees one host at its first ask,
-/// sends the same bytes again, and ends at its second ask. The answer and the record of the nonce are those of
-/// item 3.
+/// the transaction; the second one returns it from the third ask on. The first ask is the one of the look at the
+/// nonce before the second broadcast. So the look after the broadcast sees one host at its first ask, sends the same
+/// bytes again, and ends at its second ask. The answer and the record of the nonce are those of item 3.
 #[test]
 fn a_second_broadcast_that_a_node_takes_starts_one_look() {
     for kind in KINDS {
         let scripts = [
             (A, Takes::Accepts, Returns::NotMined),
-            (B, Takes::Limits, Returns::NotMinedFromTheSecondAsk),
+            (B, Takes::Limits, Returns::NotMinedFromTheThirdAsk),
         ];
         let fx = Fixture::registered(kind, &scripts, PACE);
         assert!(fx.coin.has_look_after_send(), "the coin of the test has no look");
@@ -1081,7 +1081,7 @@ fn a_second_broadcast_that_a_node_takes_starts_one_look() {
         assert_eq!(fx.rebroadcast(&recorded.tx_hex()), RecordedRebroadcast::Accepted);
         assert_eq!(fx.hashes_kept(), 1, "the hash of the recorded transaction was not kept");
         assert!(
-            comes(|| fx.asks() == [2, 2] && fx.looks() == Some(0)),
+            comes(|| fx.asks() == [3, 3] && fx.looks() == Some(0)),
             "the look did not end at its second ask"
         );
         // The second broadcast and the one of the look each end when the first node accepts, so the first node got
@@ -1106,7 +1106,8 @@ fn a_second_broadcast_that_a_node_takes_starts_one_look() {
 }
 
 /// T69 item 7: a second broadcast that a node answers with "already known" starts the look too. Both nodes return
-/// the transaction, so the look ends at its first ask without a broadcast of its own.
+/// the transaction, so the look ends at its first ask without a broadcast of its own. Each node is asked once more
+/// before the broadcast, by the look at the nonce.
 #[test]
 fn a_second_broadcast_that_a_node_already_has_starts_the_look() {
     for kind in KINDS {
@@ -1120,7 +1121,7 @@ fn a_second_broadcast_that_a_node_already_has_starts_the_look() {
         assert_eq!(fx.rebroadcast(&recorded.tx_hex()), RecordedRebroadcast::Accepted);
         assert_eq!(fx.hashes_kept(), 1, "the hash of the recorded transaction was not kept");
         assert!(
-            comes(|| fx.asks() == [1, 1] && fx.looks() == Some(0)),
+            comes(|| fx.asks() == [2, 2] && fx.looks() == Some(0)),
             "the look did not end at its first ask"
         );
         // The second broadcast ends at the first answer, and the look made none.
@@ -1140,13 +1141,14 @@ fn a_second_broadcast_that_a_node_already_has_starts_the_look() {
 
 /// T69 item 7: when every node refuses the bytes and a node returns the transaction not mined, the look starts and
 /// the answer is the one of item 3. The look sees one host at its first ask and sends the same bytes again; every
-/// node refuses them, which ends the look.
+/// node refuses them, which ends the look. Each node is asked once more before the second broadcast, by the look at
+/// the nonce.
 #[test]
 fn a_refused_second_broadcast_of_a_transaction_that_is_not_mined_starts_the_look() {
     for kind in KINDS {
         let scripts = [
             (A, Takes::Refuses, Returns::NotMined),
-            (B, Takes::Refuses, Returns::NotMinedFromTheSecondAsk),
+            (B, Takes::Refuses, Returns::NotMinedFromTheThirdAsk),
         ];
         let fx = Fixture::registered(kind, &scripts, PACE);
         let recorded = fx.recorded(State::Returned);
@@ -1155,7 +1157,7 @@ fn a_refused_second_broadcast_of_a_transaction_that_is_not_mined_starts_the_look
         assert_eq!(fx.rebroadcast(&recorded.tx_hex()), refused(true));
         assert_eq!(fx.hashes_kept(), 1, "the hash of the recorded transaction was not kept");
         assert!(
-            comes(|| fx.asks() == [1, 1] && fx.broadcasts() == [2, 2] && fx.looks() == Some(0)),
+            comes(|| fx.asks() == [2, 2] && fx.broadcasts() == [2, 2] && fx.looks() == Some(0)),
             "the look did not ask every node once and send the transaction once more"
         );
         assert_eq!(signatures.load(AtomicOrd::SeqCst), 0, "a transaction was signed");
@@ -1263,7 +1265,8 @@ fn a_second_broadcast_of_the_same_recorded_transaction_starts_no_second_look() {
     std::thread::sleep(PAST_THE_START_OF_A_LOOK);
     for fx in &cases {
         assert_eq!(fx.looks(), Some(1), "the second broadcast started a second look");
-        assert_eq!(fx.asks(), [0, 0], "an ask was made before its time");
+        // Each of the two broadcasts asked every node once, by its look at the nonce.
+        assert_eq!(fx.asks(), [2, 2], "an ask was made before its time");
     }
 
     // Another recorded transaction of the same coin has a look of its own. The nodes of the first case answer

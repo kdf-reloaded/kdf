@@ -993,6 +993,95 @@ coin signs itself (swap payments, spends, refunds, approvals, `withdraw`) is
 > it and it is not mined. Items 2 to 4 of that note hold for it. Test row:
 > chapter 51 T69 item 7.
 
+> **Status note (2026-12-16, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-15).** *The look at the nonce before a second
+> broadcast.* One addition to the second broadcast of item 3 of the status
+> note of 2026-12-11, of item 2 of the status note of 2026-12-13 and of a
+> recorded transaction (the status note above). No existing sentence is
+> changed; where one of them says that the bytes go to every node, this
+> note says when they do not.
+>
+> Below, K is the signed transaction that is to be broadcast again, and N
+> is its nonce. By the time of the second broadcast another transaction of
+> the address can have N. Nodes that do not know that one would take K,
+> and only one of the two can be mined.
+>
+> 1. *When.* Before every second broadcast that a swap or a recovery asks
+>    for. The look after a send and the look for a kept transaction (the
+>    status notes of 2026-12-12 and 2026-12-14) broadcast as before.
+> 2. *Under the lock.* The coin takes the lock that orders the sends of
+>    the address (the status note of 2026-12-14 after T35.41, item 3) and
+>    holds it until the nonce of an accepted K is recorded. It waits for
+>    the lock 30 seconds at most. Past that, or when the node is stopping,
+>    nothing is broadcast, and the answer is *not made*.
+> 3. *The look.*
+>    - The pending nonce is read once from the nodes that a send reads it
+>      from (R35.1.12 step 1 with the status note of 2026-12-14 after
+>      T35.41). A read longer than 30 seconds counts as no answer.
+>    - When the record of the last accepted broadcast of the address
+>      (R35.1.12A item 1) holds N or a later nonce under another hash, the
+>      answers decide by item 4, second list.
+>    - Otherwise every node is asked for K. When a node returns it, K is
+>      broadcast to every node, as before.
+>    - Otherwise the answers decide by item 4, first list.
+> 4. *The decision.* A voice is one host (chapter 51 R100 item 7); for a
+>    coin with a trusted node each of its trusted entries is one, as in the
+>    status note of 2026-12-14 after T35.41. Voices are counted in total
+>    over the configured nodes of the read, also those that did not answer.
+>
+>    Without such a record:
+>    - *taken*: two voices report a nonce above N; or there is one voice in
+>      total and it does; or, for trusted entries, one is above N and none
+>      is at or below it;
+>    - *free*: no answer is above N and at least one node answered. For a
+>      fee or a payment two voices must be at or below N, where there are
+>      two or more in total;
+>    - *undecided*: every other case, no answer included.
+>
+>    With such a record:
+>    - *taken*, when it holds exactly N and a node returns its transaction;
+>    - *free*, when two voices are at or below N, or one when there is one
+>      in total;
+>    - otherwise *taken* for a claim or a refund, and *undecided* for a fee
+>      or a payment.
+> 5. *What follows.* Free: K goes to every node. Taken: nothing is
+>    broadcast, and the answer is *nonce taken*. Undecided: a fee or a
+>    payment is not broadcast, and the answer is *not made*. An undecided
+>    claim or refund goes to every node except those that reported a nonce
+>    above N, because the swap contract lets a payment be claimed or
+>    refunded once only; when no node is left, the answer is *not made*.
+> 6. *The answers.* A broadcast that was made answers held, refused or open
+>    as before. *Nonce taken* and *not made* are two further answers; after
+>    either of them no node was asked to take K. What a swap does with them
+>    is in chapter 51 (the status note of 2026-12-16 at the end of §51.6M,
+>    and the one in §51.6J).
+> 7. *Line.* An undecided claim or refund that is broadcast gives one
+>    warning per transaction: the coin, the hash of K, N, and that the
+>    nodes do not agree whether the nonce is free. It names no node.
+>
+> Known limit: a fee or a payment needs two hosts that agree. While one of
+> two hosts does not answer, it is not broadcast again, and the swap goes
+> on asking within its bound.
+>
+> Local to the node: no wire shape changes and nothing is signed. The
+> reference's behavior on this point was not checked, so nothing here is
+> bound against it.
+>
+> T35.49 *The look at the nonce before a second broadcast.* With scripted
+> nodes, for a fee, a payment, and a claim or refund: the decision for
+> every mix of answers at, below and above N and of silent nodes, over one,
+> two and three hosts and over one and two trusted entries, without a record
+> and with each kind of record; a free nonce sends K to every node; two
+> hosts above N stop it; one of three hosts above N stops a fee and a
+> payment, and a claim goes to the other two only; no answer stops a fee
+> and a payment and not a claim; a node that returns K leads to the
+> broadcast although its nonce is used; a recorded transaction of N that a
+> node returns stops it, also when another node returns K; a send that
+> holds the lock and takes N while the second broadcast waits stops it; a
+> lock that is not free in time, and a node that is stopping, answer *not
+> made*; after a held second broadcast the next send takes N + 1; the
+> warning is written once and names no node.
+
 A caller-supplied raw transaction submitted through the `send_raw_transaction`
 RPC is **not** a signed-by-the-coin send: it is broadcast through R35.1.8, so a
 JSON-RPC rejection from the first node leads to a submission to the next node,
@@ -1390,6 +1479,30 @@ never wait under item 2.
 > written by the raw submission holds the hash of the raw transaction,
 > and the build-only sites take the same nonce at the bound.
 
+> **Status note (2026-12-15, Reloaded-original, clean side; maintainer
+> decision of 2026-12-15).** *A send that waits for the lock while the
+> node is stopping.* One addition to item 3 of the status note of
+> 2026-12-14 above. No sentence above is changed.
+>
+> A send that waits for the lock of item 3 when the node is stopping ends
+> with an error that names the coin and the stop. It reads no nonce,
+> signs nothing, broadcasts nothing, writes no record and keeps no
+> transaction. `withdraw` and the raw-transaction signer already end so.
+> The error of the send carries a fixed marker that says nothing was
+> signed because the node is stopping; a version-two swap uses it to tell
+> such a failure of its payment send from one after which a payment may
+> be out (chapter 52, the status note of 2026-12-15 after R9). A legacy
+> swap does not save the failure of such a send while the node is
+> stopping, since it holds no kept transaction (chapter 51, the status
+> note of 2026-12-15 after R58B). The reference was not checked for this
+> note.
+>
+> T35.48 *The lock when the node is stopping.* A send that waits for the
+> lock of its chain and address while another holder has it, on a node
+> that is stopping, ends with the error of the stop and its marker; no
+> node is asked for a nonce, no node gets a transaction, and no record is
+> written.
+
 > **Status note (2026-12-16, clean side; Reloaded-original; maintainer decisions
 > of 2026-12-15 and 2026-12-16; no switch).** *The nodes of an EVM coin follow
 > [chapter 64](64-node-health.md).* The note amends the node list of R35.1.7,
@@ -1501,7 +1614,11 @@ never wait under item 2.
 >   other readers for 2 s, counted from the latest of three moments: the first
 >   answer of the round, the moment that reader was asked, and the moment its
 >   hold began. A reader that gives no answer for 10 s is on hold from then on
->   (item (b)), so one silent node no longer keeps a round for 30 s.
+>   (item (b)). For the round, a reader whose nonce request has had no answer for
+>   10 s is one of the other readers from that moment on, also when an answer to
+>   another request ends its hold; the 10 s count from that request, not from a
+>   check or a question for its kind before it. So one silent node does not keep
+>   a round for 30 s.
 > - The round that decides at the bound of a stale round (item 3 of R35.1.12A)
 >   does not end early. It begins when the bound has been reached, asks every
 >   reader that is not left out, on hold or not, at once, and waits for each up
@@ -1544,6 +1661,23 @@ never wait under item 2.
 > were asked, as before. A node that was not asked did not answer that it lacks
 > the transaction.
 >
+> *The look at the nonce before a second broadcast* (the status note of
+> 2026-12-16 after R35.1.12) reads the pending nonce in a round of its own
+> kind. It asks every reader that is not left out, on hold or not, at once; a
+> reader whose hold has ended, and a left-out one whose check is due, gets its
+> check first. It is a single round. It ends as a round of step 1 does (item
+> (f)), and after 25 s at the latest, always with the answers it has, so a
+> silent reader does not use up the 30 s of that look. The voices in total are
+> those of the configured readers, also of those that are left out. So with two
+> hosts of which one has been down since the coin was enabled, a fee or a
+> payment is not broadcast again until that host answers. For a swap this adds
+> no new wait: the read of the kept transaction that comes before the look needs
+> two agreeing hosts or the trusted node as well (chapter 51 R100). Where that
+> note says that every node is asked for K, or that K goes to every node, these
+> are the nodes that are not left out. An undecided claim or refund goes to those
+> of them that reported no nonce above N; when only left-out nodes remain for it,
+> their checks come first.
+>
 > (h) *The look after an accepted send* is made for a coin whose configured
 > nodes, without those left out for a wrong chain or a wrong kind, are on at
 > least two hosts. Its lines count these hosts. So it runs also while one of two
@@ -1580,7 +1714,7 @@ never wait under item 2.
 > without a reader that needs more than 12 s for an answer, which the 30 s of an
 > exchange allowed before.
 >
-> T35.48 *The record (items (a), (b), (d), (e)).* Over scripted nodes: a node
+> T35.50 *The record (items (a), (b), (d), (e)).* Over scripted nodes: a node
 > that refuses connections when the coin is enabled is used after its hold, by
 > the platform and by a token; a request started while that check runs is
 > answered by the other node without waiting; a held node is asked by a request
@@ -1590,7 +1724,7 @@ never wait under item 2.
 > no hold; an answer after 10 s ends the hold that the 10 s began, and the two
 > are one failure.
 >
-> T35.49 *Answers (item (b)).* A reverted `eth_call` with HTTP 500 and one with
+> T35.51 *Answers (item (b)).* A reverted `eth_call` with HTTP 500 and one with
 > HTTP 400 give the caller the code, message and data and no hold; "nonce too
 > low" and an error -32000 with HTTP 500 are no refusal for the broadcast, which
 > returns their text, and "already known" with HTTP 500 is "already has it"; a
@@ -1598,7 +1732,7 @@ never wait under item 2.
 > JSON-RPC error in the body stays a transport failure and gives `slow_down`,
 > with the time of `Retry-After`; 503 with such a body gives `server_error`.
 >
-> T35.50 *The check and the kind (item (c)).* A node that refuses
+> T35.52 *The check and the kind (item (c)).* A node that refuses
 > `web3_clientVersion` and answers `eth_chainId` passes; its kind follows
 > `parity_nextNonce`; a 503 to the version leaves a known kind as it was; a coin
 > whose only node never settles its kind signs with the transaction count of
@@ -1610,7 +1744,7 @@ never wait under item 2.
 > used by the next request. When no such check passes, the failure is one that a
 > swap's wait repeats.
 >
-> T35.51 *The nonce during a hold (item (f)).* With three hosts and one on hold
+> T35.53 *The nonce during a hold (item (f)).* With three hosts and one on hold
 > only two are asked, and the third one too when one of the two is silent. With
 > two hosts and the second on hold and silent the round ends about 2 s after the
 > first one's answer; with a record of 5 an answer of 6 is taken and an answer
@@ -1631,21 +1765,35 @@ never wait under item 2.
 > one give 8; without a record, 5, 5 and 9 of three free hosts and 9 of a held
 > one give 9. An answer of the record plus one from a free reader, with no
 > higher one beside it, asks no held one. A silent host whose hold has ended
-> does not keep a round for 10 s.
+> does not keep a round for 10 s. A free host that is silent for the nonce
+> request while it answers another one counts as silent after 10 s: the held one
+> is asked, and the round ends after about 12 s, in a poll as well.
 >
-> T35.52 *The broadcast during a hold (items (g), (h)).* A node that reported
+> T35.54 *The broadcast during a hold (items (g), (h)).* A node that reported
 > the nonce and is on hold gets the transaction; a refusal gives it no hold; a
 > second broadcast goes to held nodes and not to left-out ones; a coin with two
 > hosts of which one was down when it was enabled has the look. When every node
 > is left out, a second broadcast is sent only after a check has passed. A poll
 > after a send asks a held node that took the transaction.
 >
-> T35.53 *Enabling (item (i)).* A node that answers in the second round enables
+> T35.55 *Enabling (item (i)).* A node that answers in the second round enables
 > the coin; a node that needs 8 s enables it; one node of two enables it without
 > waiting for the other; when none answers the call fails after three rounds
 > with `Transport`, HTTP 502, and a text with both nodes as host and port and
 > their reasons, without a scheme, a path or a key; the failures of the wait are
 > one place in the row.
+>
+> T35.56 *The look at the nonce before a second broadcast (item (g)).* A reader
+> on hold that reports a nonce above N is asked and counts: with a second one
+> above N nothing is broadcast. With one of two hosts silent, a claim is
+> broadcast before the 30 s of the look have passed, and the answer of the other
+> host is used: when that one is above N, the claim goes to the silent host only.
+> A left-out node gets neither the nonce question nor K before its check has
+> passed and is still counted in the voices in total, so a payment beside one
+> answering host is not broadcast. With two hosts of which one has been down
+> since the coin was enabled, the read of a kept fee and of a kept payment does
+> not decide, and the look answers *not made* for both; once that host has passed
+> its check, the read decides and both are broadcast.
 
 R35.1.13 **Token-metadata reads (informative; Reloaded choice).** In both
 reference rows the reads of an ERC-20 contract's `symbol` and `decimals`
@@ -3896,9 +4044,23 @@ is decided together with this item.
   and of chapter 51 R100.
   It takes no forbidden-class input, so chapter 01 R38 is not engaged and
   no gate pass is required. No cleared sentence was edited.
+- *Clean-side addition of 2026-12-15 (forbidden corpus not consulted):*
+  the status note of 2026-12-15 after T35.41 (a send that waits for the
+  lock while the node is stopping) with the test row T35.48. It records
+  the maintainer's decisions of 2026-12-15 and rests on this
+  repository's code and on the status note of 2026-12-14 before it. It
+  takes no forbidden-class input, so chapter 01 R38 is not engaged and
+  no gate pass is required. No cleared sentence was edited.
+- *Clean-side addition of 2026-12-16 (PR #637; forbidden corpus not
+  consulted):* the status note of 2026-12-16 after R35.1.12 (the look at
+  the nonce before a second broadcast) with the test row T35.49. It
+  records the maintainer's decisions of 2026-12-15 and rests on this
+  repository's code and on the status notes before it. It takes no
+  forbidden-class input, so chapter 01 R38 is not engaged and no gate
+  pass is required. No cleared sentence was edited.
 - *Clean-side addition of 2026-12-16 (forbidden corpus not consulted):* the
   status note of 2026-12-16 after T35.47 (the nodes of an EVM coin follow
-  chapter 64) with the test rows T35.48 to T35.53. It records the maintainer's
+  chapter 64) with the test rows T35.50 to T35.56. It records the maintainer's
   decisions of 2026-12-15 and 2026-12-16 and rests on chapter 64 and on this
   repository's code. It takes no forbidden-class input, so chapter 01 R38 is
   not engaged and no gate pass is required. No cleared sentence was edited.

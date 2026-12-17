@@ -300,6 +300,7 @@ fn send(ctx: &MmArc, coin: &EthCoin, look_asks_after_s: [f64; 3]) -> SignedEthTx
         21_000.into(),
         None,
         look_asks_after_s,
+        None,
     ))
     .unwrap()
 }
@@ -643,6 +644,71 @@ fn a_look_makes_no_request_once_the_node_is_stopping() {
         nodes.broadcasts(),
         [0, 0],
         "a transaction was broadcast while the node is stopping"
+    );
+}
+
+/// A send that waits for the nonce lock of its chain and address, which another holder has, ends with the error of
+/// the stop of the node when the node stops during the wait. It reads no nonce, signs nothing, broadcasts nothing
+/// and records nothing, and its error carries the marker that says so.
+#[test]
+fn a_send_waiting_for_its_nonce_lock_ends_with_the_stop_of_the_node() {
+    let ticker = "TSENDSTOPPING";
+    let nodes = Nodes::of_two_hosts(ticker);
+    let (ctx, coin) = coin_over(ticker, &nodes);
+    let coins_ctx = CoinsContext::from_ctx(&ctx).unwrap();
+    let chain = coin.nonce_chain();
+    let holder = block_on(
+        coins_ctx
+            .evm_nonce_locks
+            .lock(&chain, coin.my_address, |_, _| Ok::<f64, String>(0.5)),
+    )
+    .unwrap();
+
+    let mut sending = Box::pin(sign_and_send_transaction_paced_impl(
+        ctx.clone(),
+        coin.clone(),
+        1_000_000_000_000u64.into(),
+        Action::Call(coin.my_address),
+        vec![],
+        21_000.into(),
+        None,
+        NOT_IN_THIS_TEST,
+        None,
+    ));
+    let waits = block_on(futures::future::poll_fn(|cx| {
+        std::task::Poll::Ready(std::future::Future::poll(sending.as_mut(), cx).is_pending())
+    }));
+    assert!(
+        waits,
+        "the send did not wait for the nonce lock that another holder has"
+    );
+
+    ctx.stop().unwrap();
+    let err = block_on(sending).expect_err("the send went on while the node is stopping");
+    let text = err.get_plain_text_format();
+    assert!(
+        crate::swap_evidence::is_send_stopped_before_signing(&text),
+        "the error of the send does not carry the marker of the stop"
+    );
+    assert!(
+        text.contains(ticker) && text.contains("MM is stopping"),
+        "the error of the send does not name the ticker and the stop"
+    );
+    assert!(err.get_tx().is_none(), "the error of the send keeps a transaction");
+    drop(holder);
+
+    assert_eq!(
+        nodes.requests("eth_getTransactionCount"),
+        [0, 0],
+        "a node was asked for a nonce"
+    );
+    assert_eq!(nodes.broadcasts(), [0, 0], "a transaction was broadcast");
+    assert!(
+        coins_ctx
+            .evm_accepted_nonces
+            .recorded(&chain, coin.my_address)
+            .is_none(),
+        "a record was written"
     );
 }
 

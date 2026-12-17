@@ -245,6 +245,41 @@ finished one. A swap whose coin pair is not a supported version-two
 combination MUST be left unfinished in storage and retried on a later
 start rather than marked finished.
 
+> **Status note (2026-12-15, Reloaded-original, clean side; maintainer
+> decision of 2026-12-15).** *A state that fails while the node is
+> stopping.* The rules of chapter 51 (its status note of 2026-12-15 after
+> R58B) for the version-two machines. No existing sentence is changed.
+>
+> 1. *A failure is not stored.* When a state ends while the node is
+>    stopping and its transition goes to `Aborted` or to a state whose
+>    name ends in `RefundRequired`, the event of that transition is not
+>    stored. The machine's own handling of the event does not run
+>    either, so its reservations and the stream are unchanged. The run
+>    ends, the swap is not marked finished, and at the next start it
+>    resumes at the state that failed (R8).
+> 2. *The exception.* The two states that pay from the wallet send
+>    without looking for an earlier send of the same payment:
+>    `TakerFundingReceived` (the maker payment) and `Negotiated` (the
+>    taker funding). When such a send fails while the node is stopping,
+>    its transition to `Aborted` is stored as before, unless the error
+>    of the send says that nothing was signed because the node is
+>    stopping. That error carries a fixed marker; the EVM send whose wait
+>    for the nonce lock ends because the node is stopping is the first to
+>    carry it (chapter 35, the status note of 2026-12-15 after T35.41).
+>    With the marker, item 1 applies.
+> 3. *No next state.* When a state ends while the node is stopping, the
+>    machine stores what items 1 and 2 let it store and then ends the run
+>    instead of running the next state. A transition to a final state
+>    that is not a failure (`Completed`, or a state whose name ends in
+>    `Refunded`) is stored and finishes the swap as before, and so does
+>    the stored abort of item 2: the final state only finishes the swap,
+>    and a stored final event that is not finished would not resume.
+>
+> The events and the reason vocabularies of R22 and R36 are unchanged. A
+> fresh version-two swap does not start in Reloaded today (the status
+> note of 2026-11-27 after R18), so the rules apply to swaps resumed from
+> storage. The reference was not checked for this note. Test row T24.
+
 ## 52.4 Bound Maker State Graph
 
 **R10.** *State set.* The maker machine MUST have exactly twelve states:
@@ -1800,6 +1835,23 @@ configured for netid `8762` and for netid `6133`, and the encoded bytes
 of every message kind are identical to those produced against the
 `v2.6.0-beta` schema (R74, R75, R77).
 
+**T24.** *A state that fails while the node is stopping (the status note
+of 2026-12-15 after R9).* For a maker and for a taker:
+
+1. a transition to `Aborted` while the node is stopping is not stored,
+   the machine's own handling of it does not run, and the run ends with
+   the swap unfinished;
+2. a transition to a success state while the node is stopping is stored
+   and the run ends without running that state; a transition to
+   `Completed` or to a refunded state is stored and the swap finishes;
+3. nothing changes while the node is not stopping;
+4. a failed send of the maker payment and of the taker funding while the
+   node is stopping is stored as an abort when its error has no marker,
+   and not stored when it has the marker;
+5. the shared state-machine runtime answers each of the three outcomes
+   (store and go on, store and end, do not store and end) with its own
+   test storage.
+
 ## 52.13 Deferred Work
 
 **D1.** *A structured refusal taxonomy.* R38 and R39 bind seven
@@ -2116,3 +2168,8 @@ divergence rather than resolving it.
   that date after R18: the version-two coin reads of the UTXO and EVM
   families ask two nodes under the coin's evidence policy.
   Reloaded-original; no forbidden-class input.
+- *Clean-side addition of 2026-12-15:* the status note of that date
+  after R9 (a state that fails while the node is stopping) and the test
+  row T24. Reloaded-original; it records the maintainer's decisions of
+  2026-12-15 and rests on this repository's code. No forbidden-class
+  input.

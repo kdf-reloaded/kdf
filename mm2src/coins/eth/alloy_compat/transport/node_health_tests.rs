@@ -1,5 +1,5 @@
-//! The transport over the node set of a coin (CRD ch.35, status note of 2026-12-16 after T35.47): T35.48, T35.49 and
-//! T35.50 with stub nodes. The 10 s of an exchange and of a check are scaled to [`SILENCE`].
+//! The transport over the node set of a coin (CRD ch.35, status note of 2026-12-16 after T35.47): T35.50, T35.51 and
+//! T35.52 with stub nodes. The 10 s of an exchange and of a check are scaled to [`SILENCE`].
 
 use super::test_support::*;
 use super::*;
@@ -85,12 +85,12 @@ fn lines_of(ticker: &str) -> Vec<String> {
         .collect()
 }
 
-// ---- T35.48: the record --------------------------------------------------------------------------
+// ---- T35.50: the record --------------------------------------------------------------------------
 
 /// Item (d): the check that a request starts runs beside it. The node that has passed answers at once, and the other is
 /// used when its check has passed.
 #[test]
-fn t35_48_a_request_does_not_wait_for_a_check_that_is_due() {
+fn t35_50_a_request_does_not_wait_for_a_check_that_is_due() {
     let nodes = stub_nodes_of_a_set("T3548A", &[A, B], 10. * SILENCE, |call| match call.host.as_str() {
         "a.test" if call.method != "eth_call" => Reply::BodyAfter(5. * SILENCE, result_body(&call.request, r#""0x1""#)),
         _ => healthy(call),
@@ -114,7 +114,7 @@ fn t35_48_a_request_does_not_wait_for_a_check_that_is_due() {
 /// Items (d) and (e): a node on hold is asked last, by a request that no other node answered, without a check, and its
 /// answer ends the hold. The rotation is made in the coin's own order, not in the order of the request.
 #[test]
-fn t35_48_a_held_node_is_asked_last_and_the_rotation_keeps_the_coins_order() {
+fn t35_50_a_held_node_is_asked_last_and_the_rotation_keeps_the_coins_order() {
     let refusing = Arc::new(Mutex::new(vec!["a.test"]));
     let refuses = refusing.clone();
     let nodes = checked_nodes("T3548B", &[A, B, C], move |call| {
@@ -145,7 +145,7 @@ fn t35_48_a_held_node_is_asked_last_and_the_rotation_keeps_the_coins_order() {
 
 /// Item (d): a node whose hold has ended gets its check before the request, and is passed over when that fails.
 #[test]
-fn t35_48_a_node_whose_hold_has_ended_is_checked_before_the_request() {
+fn t35_50_a_node_whose_hold_has_ended_is_checked_before_the_request() {
     let down = Arc::new(AtomicBool::new(true));
     let is_down = down.clone();
     let nodes = checked_nodes("T3548C", &[A, B], move |call| match call.host.as_str() {
@@ -175,7 +175,7 @@ fn t35_48_a_node_whose_hold_has_ended_is_checked_before_the_request() {
 /// Item (d): a request that none of its nodes answered waits, before it fails, for the check of its left-out node that
 /// runs, and asks that node when it passes. A check that fails leaves the error of the request as it is.
 #[test]
-fn t35_48_a_left_out_node_whose_check_runs_is_the_last_resort_of_a_request() {
+fn t35_50_a_left_out_node_whose_check_runs_is_the_last_resort_of_a_request() {
     for passes in [true, false] {
         let nodes = stub_nodes_of_a_set("T3548H", &[A, B, C], SILENCE, move |call| match call.host.as_str() {
             "a.test" => Reply::Body(error_body(&call.request, 3, "execution reverted")),
@@ -212,7 +212,7 @@ fn t35_48_a_left_out_node_whose_check_runs_is_the_last_resort_of_a_request() {
 /// Item (d): while the request waits for the check of a left-out node, also for one that something else has started, an
 /// exchange that it has started may still answer.
 #[test]
-fn t35_48_a_started_exchange_answers_while_a_check_is_waited_for() {
+fn t35_50_a_started_exchange_answers_while_a_check_is_waited_for() {
     let nodes = stub_nodes_of_a_set("T3548I", &[A, B], SILENCE, |call| match call.method.as_str() {
         "eth_call" => Reply::BodyAfter(1.5 * SILENCE, result_body(&call.request, "\"late\"")),
         _ => Reply::Hang,
@@ -232,7 +232,7 @@ fn t35_48_a_started_exchange_answers_while_a_check_is_waited_for() {
 
 /// Item (b): the exchange of a node that lost to a faster one, and one that its caller ended, report nothing.
 #[test]
-fn t35_48_an_exchange_that_was_ended_leaves_no_hold() {
+fn t35_50_an_exchange_that_was_ended_leaves_no_hold() {
     let nodes = checked_nodes("T3548D", &[A, B], |call| match call.host.as_str() {
         // It answers after its cutoff, while B is being asked.
         "a.test" => Reply::BodyAfter(1.5 * SILENCE, result_body(&call.request, r#""a.test""#)),
@@ -262,7 +262,7 @@ fn t35_48_an_exchange_that_was_ended_leaves_no_hold() {
 /// Item (b): the silence is reported when its time has passed, while the caller waits on. The answer that comes after
 /// it ends the hold; a failure that comes after it belongs to the same failure.
 #[test]
-fn t35_48_a_late_answer_ends_the_hold_of_its_own_silence() {
+fn t35_50_a_late_answer_ends_the_hold_of_its_own_silence() {
     for (late, row_after) in [(r#"{"jsonrpc":"2.0","id":0,"result":"late"}"#, 0), ("a page", 1)] {
         let nodes = checked_nodes("T3548E", &[A], move |_| Reply::BodyAfter(2. * SILENCE, late.to_owned()));
         let (answer, silent) = block_on(join(ask(&nodes.direct[0]), async {
@@ -285,7 +285,7 @@ fn t35_48_a_late_answer_ends_the_hold_of_its_own_silence() {
 /// Item (b): an exchange with a shorter bound reports its silence at that bound, also when the caller's own timer of
 /// the same length ends first.
 #[test]
-fn t35_48_an_exchange_is_silent_at_its_shorter_bound() {
+fn t35_50_an_exchange_is_silent_at_its_shorter_bound() {
     let short = 0.5 * SILENCE;
     let nodes = checked_nodes("T3548F", &[A, B], |_| Reply::Hang);
     block_on(ask(&nodes.direct[0].with_cutoff(short))).unwrap_err();
@@ -299,7 +299,7 @@ fn t35_48_an_exchange_is_silent_at_its_shorter_bound() {
 /// Item (k): the first hold of a row is a warning with the node, the length and the reason, the later ones are at debug
 /// level, and the node that comes back has one info line.
 #[test]
-fn t35_48_the_lines_of_a_hold() {
+fn t35_50_the_lines_of_a_hold() {
     let capturing = install_log_capture();
     let down = Arc::new(AtomicBool::new(true));
     let is_down = down.clone();
@@ -337,11 +337,11 @@ fn t35_48_the_lines_of_a_hold() {
     assert!(back[0].starts_with("INFO ") && back[0].contains(node), "another text");
 }
 
-// ---- T35.49: the answers -------------------------------------------------------------------------
+// ---- T35.51: the answers -------------------------------------------------------------------------
 
 /// Item (b): what the caller gets and what the record learns from one answer.
 #[test]
-fn t35_49_an_answer_is_judged_once_for_the_caller_and_for_the_record() {
+fn t35_51_an_answer_is_judged_once_for_the_caller_and_for_the_record() {
     struct Case {
         status: u16,
         retry_after: Option<&'static str>,
@@ -413,7 +413,7 @@ fn t35_49_an_answer_is_judged_once_for_the_caller_and_for_the_record() {
     }
 }
 
-// ---- T35.50: the check and the kind --------------------------------------------------------------
+// ---- T35.52: the check and the kind --------------------------------------------------------------
 
 /// The check of one node that answers as `handler` says, and the node.
 fn check_of(ticker: &str, handler: impl Fn(&Call) -> Reply + Send + Sync + 'static) -> (CheckOutcome, StubNodes) {
@@ -425,7 +425,7 @@ fn check_of(ticker: &str, handler: impl Fn(&Call) -> Reply + Send + Sync + 'stat
 /// Item (c): a node passes with a result of either question, and then counts as heard from. It fails when both failed,
 /// with the reason of `eth_chainId`, or with `slow_down` when either gave that.
 #[test]
-fn t35_50_what_passes_the_check() {
+fn t35_52_what_passes_the_check() {
     use FailureReason::*;
     const PAGE: fn(&Call) -> Reply = |_| Reply::Body("a page".to_owned());
     const RESULT: fn(&Call) -> Reply = |call| ok(call, r#""0x1""#);
@@ -466,7 +466,7 @@ fn t35_50_what_passes_the_check() {
 /// Item (c): the kind of a node by the text of its version; a node that refuses the version is asked `parity_nextNonce`
 /// once; every other answer leaves the kind as it was.
 #[test]
-fn t35_50_the_nonce_kind() {
+fn t35_52_the_nonce_kind() {
     use NonceKind::*;
     const PARITY: fn(&Call) -> Reply = |call| ok(call, r#""OpenEthereum//Parity-Ethereum//v2""#);
     const GETH: fn(&Call) -> Reply = |call| ok(call, r#""Geth/v1""#);
@@ -506,7 +506,7 @@ fn t35_50_the_nonce_kind() {
 /// Item (c): a version that comes after the chain id sets the kind, and a 503 to the version of a later check leaves
 /// it.
 #[test]
-fn t35_50_a_late_version_sets_the_kind_and_a_failure_keeps_it() {
+fn t35_52_a_late_version_sets_the_kind_and_a_failure_keeps_it() {
     let broken = Arc::new(AtomicBool::new(false));
     let is_broken = broken.clone();
     let (outcome, nodes) = check_of("T3550C", move |call| match call.method.as_str() {
@@ -533,7 +533,7 @@ fn t35_50_a_late_version_sets_the_kind_and_a_failure_keeps_it() {
 /// nonce read, which everyone who reads meanwhile waits for, and not at every read. It gets no hold for that, and its
 /// transaction count is a voice beside another host.
 #[test]
-fn t35_50_a_kind_that_stays_unknown_is_asked_for_once_after_a_check() {
+fn t35_52_a_kind_that_stays_unknown_is_asked_for_once_after_a_check() {
     let nodes = stub_nodes_of_a_set("T3550J", &[A, B], SILENCE, |call| match call.method.as_str() {
         VERSION if call.host == "a.test" => Reply::Hang,
         "eth_getTransactionCount" => ok(call, r#""0x7""#),
@@ -604,7 +604,7 @@ fn t35_50_a_kind_that_stays_unknown_is_asked_for_once_after_a_check() {
 /// Item (c): how the question for a kind that stayed unknown ends is no failure of the node, but for `slow_down`. An
 /// answer of the node is an answer also here: it ends a hold.
 #[test]
-fn t35_50_the_question_for_the_kind_is_no_failure_of_the_node() {
+fn t35_52_the_question_for_the_kind_is_no_failure_of_the_node() {
     use NonceKind::*;
     const DOWN: fn(&Call) -> Reply = |_| refused();
     const BROKEN: fn(&Call) -> Reply = |_| Reply::Http(503, None, String::new());
@@ -651,7 +651,7 @@ fn t35_50_the_question_for_the_kind_is_no_failure_of_the_node() {
 /// Item (d): a trusted node among three hosts, which a direct path asks alone, passed its check once and then failed
 /// one with a page. While it is on hold the next request makes its check and uses it; no other node is asked.
 #[test]
-fn t35_50_the_only_node_a_request_may_ask_is_found_again() {
+fn t35_52_the_only_node_a_request_may_ask_is_found_again() {
     let page = Arc::new(AtomicBool::new(true));
     let serves_page = page.clone();
     let nodes = checked_nodes("T3550D", &[A, B, C], move |call| match call.host.as_str() {
@@ -692,7 +692,7 @@ fn t35_50_the_only_node_a_request_may_ask_is_found_again() {
 /// Item (d): a request that finds every node left out makes their checks, also of the nodes on hold, and goes on with
 /// the first that passes. A node on a wrong chain gets none while its hold runs.
 #[test]
-fn t35_50_every_node_left_out_is_checked_first() {
+fn t35_52_every_node_left_out_is_checked_first() {
     let up = Arc::new(Mutex::new(vec![]));
     let is_up = up.clone();
     let nodes = stub_nodes_of_a_set(
@@ -734,7 +734,7 @@ fn t35_50_every_node_left_out_is_checked_first() {
 /// Item (d): a request goes by the check it has started, also when that fails at once: it makes no second one and sends
 /// the node nothing.
 #[test]
-fn t35_50_a_request_goes_by_the_check_it_has_started() {
+fn t35_52_a_request_goes_by_the_check_it_has_started() {
     let nodes = stub_nodes_of_a_set("T3550K", &[A, B], SILENCE, |_| refused());
     let inner = &nodes.failover.inner;
     let started = inner.start_due_checks(&[0, 1]);
@@ -753,7 +753,7 @@ fn t35_50_a_request_goes_by_the_check_it_has_started() {
 
 /// Item (d): at most one check of a node runs at a time, and everyone who needs it waits for that one.
 #[test]
-fn t35_50_one_check_of_a_node_at_a_time() {
+fn t35_52_one_check_of_a_node_at_a_time() {
     let running = Arc::new(AtomicUsize::new(0));
     let asked = running.clone();
     let nodes = stub_nodes_of_a_set("T3550F", &[A], SILENCE, move |call| match call.method.as_str() {
@@ -781,7 +781,7 @@ fn t35_50_one_check_of_a_node_at_a_time() {
 
 /// A check that is cut at a bound shorter than its own is a `timeout`, not a node of the wrong kind.
 #[test]
-fn t35_50_a_check_cut_short_is_a_timeout() {
+fn t35_52_a_check_cut_short_is_a_timeout() {
     let nodes = checked_nodes("T3550G", &[A], |call| match call.method.as_str() {
         CHAIN_ID => unknown_method(call),
         _ => Reply::Hang,
@@ -798,7 +798,7 @@ fn t35_50_a_check_cut_short_is_a_timeout() {
 
 /// A check in the background holds nothing of the transport that started it, and ends at its bound.
 #[test]
-fn t35_50_a_check_does_not_hold_the_transport() {
+fn t35_52_a_check_does_not_hold_the_transport() {
     let nodes = stub_nodes_of_a_set("T3550H", &[A], SILENCE, |_| Reply::Hang);
     nodes.direct[0].start_due_checks_of_left_out();
     let StubNodes {
@@ -817,7 +817,7 @@ fn t35_50_a_check_does_not_hold_the_transport() {
 /// Item (g): a transport that makes no check first sends to a node whose hold has ended, and the answer ends the hold;
 /// a left-out node gets its check first here as well.
 #[test]
-fn t35_50_without_a_check_first() {
+fn t35_52_without_a_check_first() {
     let nodes = checked_nodes("T3550I", &[A], healthy);
     let direct = nodes.direct[0].without_check_first();
     fail(&nodes, 0, FailureReason::Unreachable);

@@ -1146,6 +1146,7 @@ fn a_signed_send_whose_broadcast_failed_keeps_the_transaction_and_names_the_kind
 /// requests, and is held once the node accepts: the same bytes each time.
 #[test]
 fn a_signed_send_to_one_node_that_answers_an_internal_error_is_not_refused_and_is_broadcast_again() {
+    use crate::KeptTransactionKind::Payment;
     use crate::PaymentRebroadcast::{Held, Open};
 
     // What the node answers to a sent transaction: 0 an internal error, 1 a limit of its requests, 2 it accepts.
@@ -1155,6 +1156,8 @@ fn a_signed_send_to_one_node_that_answers_an_internal_error_is_not_refused_and_i
         let (answers, sent) = (answers.clone(), sent.clone());
         instance(NODE_1, move |call| match call.method.as_str() {
             "eth_getTransactionCount" => nonce_reply(call, 7),
+            // The look at the nonce before a second broadcast asks for the kept transaction.
+            "eth_getTransactionByHash" => Reply::Body(result_body(&call.request, "null")),
             "eth_sendRawTransaction" => {
                 sent.lock()
                     .unwrap()
@@ -1207,9 +1210,9 @@ fn a_signed_send_to_one_node_that_answers_an_internal_error_is_not_refused_and_i
     assert_eq!(sender.hosts_for("eth_sendRawTransaction").len(), 1);
 
     answers.store(1, AtomicOrd::SeqCst);
-    assert_eq!(block_on(coin.rebroadcast_kept_payment(&kept)), Open);
+    assert_eq!(block_on(coin.rebroadcast_kept_payment(&kept, Payment)), Open);
     answers.store(2, AtomicOrd::SeqCst);
-    assert_eq!(block_on(coin.rebroadcast_kept_payment(&kept)), Held);
+    assert_eq!(block_on(coin.rebroadcast_kept_payment(&kept, Payment)), Held);
 
     let sent = sent.lock().unwrap();
     assert_eq!(sent.len(), 3, "the send and two re-broadcasts");
@@ -1351,11 +1354,11 @@ fn t35_33_activating_a_token_reads_decimals_through_failover_and_the_token_share
     assert_eq!(order_of(&platform_provider), ["http://b.test", "http://a.test"]);
 }
 
-/// CRD ch.35, status note of 2026-12-16 after T35.47, item (b), T35.49: a JSON-RPC error that came with HTTP 500 is no
+/// CRD ch.35, status note of 2026-12-16 after T35.47, item (b), T35.51: a JSON-RPC error that came with HTTP 500 is no
 /// refusal of the broadcast, whatever its text, and the text is returned; "already known" in this form is "already has
 /// it". HTTP 429 is no answer about the transaction, whatever the body. Only `slow_down` gives a hold.
 #[test]
-fn t35_49_an_error_with_a_failure_status_is_no_refusal_of_a_broadcast() {
+fn t35_51_an_error_with_a_failure_status_is_no_refusal_of_a_broadcast() {
     use crate::node_health::NodeState;
     use crate::FailedBroadcastKind::{self, EveryNodeRefused, NodeAlreadyHasIt, NotEveryNodeAnswered};
 
@@ -1413,10 +1416,10 @@ fn t35_49_an_error_with_a_failure_status_is_no_refusal_of_a_broadcast() {
     }
 }
 
-/// CRD ch.35, status note of 2026-12-16 after T35.47, item (c), T35.50: a coin whose only node never settles its kind
+/// CRD ch.35, status note of 2026-12-16 after T35.47, item (c), T35.52: a coin whose only node never settles its kind
 /// signs with the transaction count of that node.
 #[test]
-fn t35_50_a_node_of_an_unknown_kind_gives_its_transaction_count() {
+fn t35_52_a_node_of_an_unknown_kind_gives_its_transaction_count() {
     use crate::eth::alloy_compat::node_set::NonceKind;
 
     let sent: Arc<Mutex<Vec<u64>>> = Arc::default();

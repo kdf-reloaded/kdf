@@ -46,6 +46,10 @@ pub enum RecordedRebroadcast {
         known_to_server: bool,
     },
     Unknown(String),
+    /// Nothing was broadcast, and the outcome of the recorded transaction is not known; the reason. An EVM coin or an
+    /// ERC20 token answers it when the look at the nonce before the broadcast did not allow it: whether the nonce is
+    /// free is not known, or another transaction has it and the state of the recorded one could not be read.
+    NotMade(String),
 }
 
 /// The side of a recovery attempt that the covered send paths hand over to.

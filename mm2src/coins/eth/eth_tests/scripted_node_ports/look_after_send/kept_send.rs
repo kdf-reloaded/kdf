@@ -13,7 +13,7 @@
 
 use super::*;
 use crate::eth::eth_look_after_send::{KeptSendLooks, KEPT_SEND_LOOKS_CAP};
-use crate::{KeptTransactionState, PaymentRebroadcast};
+use crate::{KeptTransactionKind, KeptTransactionState, PaymentRebroadcast};
 
 /// The time lock of the swap whose payment call the tests keep.
 const TIME_LOCK: u32 = 1_700_000_000;
@@ -204,7 +204,10 @@ impl Kept {
                         .rebroadcast_payment_after_failed_send(&tx, TIME_LOCK, &secret_hash(), &contract),
                 )
             },
-            Op::Kept => block_on(self.coin.rebroadcast_kept_transaction(&tx)),
+            Op::Kept => {
+                let kind = KeptTransactionKind::ClaimOrRefund;
+                block_on(self.coin.rebroadcast_kept_transaction(&tx, kind))
+            },
         }
     }
 
@@ -252,13 +255,14 @@ fn assert_no_look_was_started(cases: &[(Kept, (Vec<usize>, Vec<usize>))]) {
 }
 
 /// A second broadcast through `op` that a node takes starts one look for the kept transaction. The first node
-/// accepts a sent transaction and returns it from then on; the second one returns it from the second ask on. So the
-/// look sees one host at its first ask, sends the same bytes again, and ends at its second ask.
+/// accepts a sent transaction and returns it from then on; the second one returns it from the third ask on. The
+/// first ask is the one of the look at the nonce before the second broadcast. So the look after the broadcast sees one
+/// host at its first ask, sends the same bytes again, and ends at its second ask.
 fn a_broadcast_that_a_node_takes_starts_one_look(ticker: &str, op: Op) {
     let capturing = install_log_capture();
     let scripts = vec![
         (A, vec![Shows::Pending], Takes::Accepts),
-        (B, vec![Shows::Nothing, Shows::Pending], Takes::Limits),
+        (B, vec![Shows::Nothing, Shows::Nothing, Shows::Pending], Takes::Limits),
     ];
     let fx = Kept::new(ticker, scripts, Reads::NotMined, PACE);
     let (hash, raw) = (fx.tx.tx_hash(), rlp::encode(&fx.tx).to_vec());
@@ -270,7 +274,7 @@ fn a_broadcast_that_a_node_takes_starts_one_look(ticker: &str, op: Op) {
     );
     assert_eq!(fx.hashes_kept(), 1, "the hash of the kept transaction was not kept");
     assert!(
-        comes(|| fx.nodes.asks() == [2, 2] && fx.looks() == Some(0)),
+        comes(|| fx.nodes.asks() == [3, 3] && fx.looks() == Some(0)),
         "the look did not end at its second ask"
     );
     // The broadcast of the swap op and the one of the look each end when the first node accepts, so the first node
@@ -318,7 +322,8 @@ fn a_second_broadcast_of_a_kept_transaction_that_a_node_takes_starts_one_look() 
 }
 
 /// A second broadcast that a node answers with "already known" starts the look too. Both nodes return the
-/// transaction, so the look ends at its first ask without a broadcast of its own.
+/// transaction, so the look ends at its first ask without a broadcast of its own. Each node is asked once more before
+/// the broadcast, by the look at the nonce.
 #[test]
 fn a_second_broadcast_that_a_node_answers_with_already_known_starts_the_look() {
     let capturing = install_log_capture();
@@ -333,7 +338,7 @@ fn a_second_broadcast_that_a_node_answers_with_already_known_starts_the_look() {
         );
         assert_eq!(fx.hashes_kept(), 1, "the hash of the kept transaction was not kept");
         assert!(
-            comes(|| fx.nodes.asks() == [1, 1] && fx.looks() == Some(0)),
+            comes(|| fx.nodes.asks() == [2, 2] && fx.looks() == Some(0)),
             "the look did not end at its first ask"
         );
         // The broadcast of the swap op ends at the first answer, and the look made none.
@@ -514,6 +519,61 @@ fn an_open_second_broadcast_starts_no_look() {
     assert_no_look_was_started(&cases);
 }
 
+/// The manual recovery of a recorded transaction whose nonce another transaction of the address has: nothing is
+/// broadcast, the state of the recorded one is read once, and that read answers. A transaction that is held is
+/// answered as found; one that is gone, mined and failed, or not taken is answered as refused, so the recovery signs
+/// a new one; after a read that does not decide the answer says that nothing was broadcast.
+#[test]
+fn a_recorded_transaction_whose_nonce_is_taken_is_read_and_not_broadcast() {
+    use crate::broadcast_watch::RecordedRebroadcast::{self, NotMade, Refused};
+
+    let refused = |known_to_server| Refused {
+        text: RECORDED_TX_NONCE_TAKEN.to_owned(),
+        known_to_server,
+    };
+    let rows: [(Reads, RecordedRebroadcast); 6] = [
+        (Reads::NotMined, refused(true)),
+        (Reads::MinedSucceeded, refused(true)),
+        (Reads::MinedFailed, refused(false)),
+        (Reads::NonceUsed, refused(false)),
+        (Reads::NotTaken, refused(false)),
+        (Reads::Fails, NotMade(RECORDED_TX_NONCE_TAKEN_STATE_NOT_READ.to_owned())),
+    ];
+    for (reads, answer) in rows {
+        let fx = Kept::of_two_hosts(
+            "TKEPTTAKENNONCE",
+            Shows::Pending,
+            Takes::Accepts,
+            reads,
+            NOT_IN_THIS_TEST,
+        );
+        // The last accepted broadcast of the address is another transaction of the same nonce, and the nodes return
+        // it.
+        let other = UnSignedEthTx {
+            nonce: KEPT_NONCE.into(),
+            value: 1.into(),
+            action: Action::Call(fx.coin.my_address),
+            data: vec![],
+            gas: 21_000.into(),
+            gas_price: 1_000_000_000u64.into(),
+        };
+        let other = fx.coin.sign_tx_for_send(other).unwrap();
+        let (chain, addr) = (fx.coin.nonce_chain(), fx.coin.my_address);
+        let records = &fx.coins_ctx.evm_accepted_nonces;
+        records.record(&chain, addr, KEPT_NONCE.into(), other.tx_hash());
+        *fx.nodes.known.lock().unwrap() = Some(other);
+
+        let recorded = rlp::encode(&fx.tx).to_vec();
+        assert_eq!(block_on(fx.coin.rebroadcast_recorded(&recorded)), answer);
+        assert_eq!(
+            fx.nodes.broadcasts(),
+            [0, 0],
+            "a transaction whose nonce is taken was broadcast"
+        );
+        fx.end();
+    }
+}
+
 /// An event of the tests of one look per transaction.
 #[derive(Clone, Copy)]
 enum Event {
@@ -569,17 +629,19 @@ fn a_second_event_for_the_same_transaction_starts_no_second_look() {
         assert!(comes(|| fx.looks() == Some(1)), "the first event started no look");
         held_at(&fx, second);
         assert_eq!(fx.hashes_kept(), 1, "the second event kept a second hash");
-        cases.push(fx);
+        // Each second broadcast asks every node once, by its look at the nonce; a read asks none of them.
+        let asks = |event| usize::from(matches!(event, Event::Broadcast(_)));
+        cases.push((fx, asks(first) + asks(second)));
     }
     // A second look would be bound to the instance within milliseconds.
     std::thread::sleep(PAST_THE_LAST_ASK);
-    for fx in &cases {
+    for (fx, broadcasts) in &cases {
         assert_eq!(fx.looks(), Some(1), "the second event started a second look");
-        assert_eq!(fx.nodes.asks(), [0, 0], "an ask was made before its time");
+        assert_eq!(fx.nodes.asks(), [*broadcasts; 2], "an ask was made before its time");
     }
 
     // Another kept transaction of the same coin has a look of its own.
-    let fx = &cases[0];
+    let (fx, _) = &cases[0];
     let other = payment_call(&fx.coin, KEPT_NONCE + 1);
     assert_eq!(
         fx.broadcast_again(Op::Kept, &other),
@@ -593,7 +655,7 @@ fn a_second_event_for_the_same_transaction_starts_no_second_look() {
     );
 
     // Ends the looks that wait.
-    for fx in cases {
+    for (fx, _) in cases {
         fx.end();
     }
 }

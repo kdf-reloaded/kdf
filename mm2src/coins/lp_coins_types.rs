@@ -183,8 +183,22 @@ impl FailedBroadcastKind {
     }
 }
 
-/// What a broadcast of a kept payment transaction to every node of the coin showed
-/// ([`SwapOps::rebroadcast_payment_after_failed_send`]).
+/// What a signed transaction that is broadcast once more is to its swap. An EVM coin decides by it whether the second
+/// broadcast is made while its nodes do not agree that the nonce of the transaction is free: a claim and a refund of
+/// one swap payment can succeed once, whatever their nonce, while a second fee or payment would pay twice.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum KeptTransactionKind {
+    /// The taker fee.
+    Fee,
+    /// The payment of either role to the swap.
+    Payment,
+    /// A claim or a refund of a swap payment.
+    ClaimOrRefund,
+}
+
+/// What a second broadcast of a kept transaction showed ([`SwapOps::rebroadcast_payment_after_failed_send`],
+/// [`SwapOps::rebroadcast_kept_transaction`]). The first three answers are those of a broadcast that was made; after
+/// the other two no node was asked to take the transaction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PaymentRebroadcast {
     /// At least one node accepted the transaction, or answered that it already has it.
@@ -195,6 +209,21 @@ pub enum PaymentRebroadcast {
     Refused,
     /// Anything else: at least one node gave no usable answer, and no node holds the transaction.
     Open,
+    /// Nothing was broadcast: another transaction of the address has the nonce of the transaction.
+    NonceTaken,
+    /// Nothing was broadcast: whether the nonce of the transaction is free could not be established, or the coin
+    /// could not start the broadcast in time.
+    NotMade,
+}
+
+impl PaymentRebroadcast {
+    /// Whether the transaction was really handed to a node.
+    pub fn was_made(self) -> bool {
+        match self {
+            PaymentRebroadcast::Held | PaymentRebroadcast::Refused | PaymentRebroadcast::Open => true,
+            PaymentRebroadcast::NonceTaken | PaymentRebroadcast::NotMade => false,
+        }
+    }
 }
 
 /// What the read of a kept transaction answers when it can decide ([`SwapOps::read_kept_transaction`]; CRD ch.35,

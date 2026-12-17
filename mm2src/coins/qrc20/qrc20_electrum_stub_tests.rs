@@ -4717,3 +4717,339 @@ fn t39_11_5a_5_qrc20_state_without_matching_transaction_is_undetermined() {
             .contains(&json!([txid_of(&other.tx), true])));
     });
 }
+
+// ---- CRD ch.51 R27a: the taker fee of a token is saved before it is broadcast ----
+
+mod saved_fee {
+    use super::*;
+    use crate::saved_fee::SaveSignedFee;
+    use crate::utxo::SIGNED_FEE_NOT_SAVED;
+    use crate::{DexFee, SwapOps};
+    use std::sync::Mutex as StdMutex;
+
+    /// A refusal of a server for a fee below its minimum, as the retry of a contract call is tested above.
+    const MIN_FEE_REFUSAL: &str =
+        "the transaction was rejected by network rules.\n\nmempool min fee not met, 226 < 704\n[00]";
+    const FUNDING_SEED: u32 = 120;
+    /// The text of an answer that says an input is spent already.
+    const INPUT_SPENT: &str = "bad-txns-inputs-missingorspent";
+
+    /// A token and its platform coin over a scripted server that lists one funding output of the address, accepts
+    /// every broadcast and shows no transaction asked for by id, unless a test scripts otherwise. The coins come
+    /// before the environment: they are dropped first.
+    struct Fixture {
+        qtum: QtumCoin,
+        token: Qrc20Coin,
+        server: Arc<StubServer>,
+        funding: UtxoTx,
+        _serial: std::sync::MutexGuard<'static, ()>,
+        _env: TokenEnv,
+    }
+
+    async fn fixture() -> Fixture {
+        let serial = LOCK_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let env = family_env();
+        let server = Arc::new(family_stub().await);
+        let qtum = init_qtum(&env, &[&*server]).await;
+        let token = init_token_named(&env, TICKER, &[&*server], false).await;
+        let funding = fund(&server, &script_of(qtum.as_ref()), FUNDING_SEED, &[1_000_000_000]);
+        Fixture {
+            qtum,
+            token,
+            server,
+            funding,
+            _serial: serial,
+            _env: env,
+        }
+    }
+
+    fn fee() -> DexFee { DexFee::Standard("0.001".parse::<BigDecimal>().unwrap().into()) }
+
+    fn fee_addr() -> &'static [u8] { mm2_net_config::net_config_or_panic(8762).dex_fee_addr_raw_pubkey() }
+
+    /// What the save of a test saw: the bytes of each call, and how many broadcasts the server had been asked for
+    /// when it was called.
+    #[derive(Default)]
+    struct SaveLog {
+        saved: Vec<Vec<u8>>,
+        broadcasts_before: Vec<usize>,
+    }
+
+    /// A save that notes every call; it fails when `fails` is set.
+    fn noting_save(server: &Arc<StubServer>, fails: bool) -> (SaveSignedFee, Arc<StdMutex<SaveLog>>) {
+        let log = Arc::new(StdMutex::new(SaveLog::default()));
+        let (server, noted) = (server.clone(), log.clone());
+        let save: SaveSignedFee = Arc::new(move |bytes: Vec<u8>| {
+            let mut log = noted.lock().unwrap();
+            log.saved.push(bytes);
+            log.broadcasts_before.push(server.requests(BROADCAST));
+            Box::pin(futures::future::ready(if fails {
+                Err("the record could not be written".to_owned())
+            } else {
+                Ok(())
+            }))
+        });
+        (save, log)
+    }
+
+    /// The fee sent through the saved-first call of `fixture`'s token.
+    async fn send_fee(fixture: &Fixture, save: SaveSignedFee) -> Result<TransactionEnum, TransactionErr> {
+        fixture
+            .token
+            .send_taker_fee_saved_first(&fee(), fee_addr(), &[], save)
+            .await
+            .expect("the token supports the saved fee")
+    }
+
+    /// The bytes of a fee signed and accepted by the server of another node over the same wallet: the bytes a swap
+    /// saved before a restart. The fixture of this call ends before it returns, so that the serial lock is free for
+    /// the fixture of the test.
+    async fn fee_signed_elsewhere() -> Vec<u8> {
+        let other = fixture().await;
+        let (save, _) = noting_save(&other.server, false);
+        send_fee(&other, save).await.unwrap().tx_hex()
+    }
+
+    fn shown_by_server(fixture: &Fixture) { fixture.server.set_result(GET_TX, json!("00")); }
+
+    fn plain_text(err: TransactionErr) -> String {
+        match err {
+            TransactionErr::Plain(text) => text,
+            _ => panic!("expected a plain error"),
+        }
+    }
+
+    /// Whether the next send of the token is offered the funding output.
+    async fn funding_is_offered(fixture: &Fixture) -> bool {
+        listed_outpoints(&fixture.qtum)
+            .await
+            .contains(&outpoint(&fixture.funding, 0))
+    }
+
+    /// Every family 1: the fee is signed, saved, and only then broadcast; the saved bytes are the broadcast bytes.
+    #[test]
+    fn the_signed_fee_is_saved_before_it_is_broadcast() {
+        block_on(async {
+            let f = fixture().await;
+            let (save, log) = noting_save(&f.server, false);
+
+            let sent = send_fee(&f, save).await.unwrap();
+
+            let log = log.lock().unwrap();
+            assert_eq!(log.broadcasts_before, vec![0], "the save came before any broadcast");
+            assert_eq!(log.saved, vec![sent.tx_hex()]);
+            assert_eq!(
+                broadcast_txs(&f.server).iter().map(serialize_bytes).collect::<Vec<_>>(),
+                vec![sent.tx_hex()]
+            );
+            assert!(
+                !funding_is_offered(&f).await,
+                "the accepted fee spends the funding output"
+            );
+        });
+    }
+
+    /// Every family 2: a save that fails broadcasts nothing, enters no spent output, and the error is a plain one
+    /// with the text of a fee that was not saved.
+    #[test]
+    fn a_fee_that_is_not_saved_is_not_broadcast() {
+        block_on(async {
+            let f = fixture().await;
+            let (save, log) = noting_save(&f.server, true);
+
+            let err = send_fee(&f, save).await.unwrap_err();
+
+            // `plain_text` accepts the variant `Plain` only.
+            assert!(plain_text(err).contains(SIGNED_FEE_NOT_SAVED));
+            assert_eq!(log.lock().unwrap().saved.len(), 1);
+            assert_eq!(f.server.requests(BROADCAST), 0, "nothing was broadcast");
+            assert!(funding_is_offered(&f).await, "no spent output was entered");
+        });
+    }
+
+    /// Every family 3: a saved fee that the server shows (waiting or mined: the server answers the bytes alike) is
+    /// sent without a broadcast and without a signature.
+    #[test]
+    fn a_saved_fee_the_server_shows_is_not_broadcast_again() {
+        block_on(async {
+            let saved = fee_signed_elsewhere().await;
+            let f = fixture().await;
+            shown_by_server(&f);
+
+            let sent = f.token.broadcast_saved_taker_fee(&saved).await.unwrap().unwrap();
+
+            assert_eq!(sent.tx_hex(), saved);
+            assert_eq!(f.server.requests(BROADCAST), 0, "nothing was broadcast");
+            assert!(
+                f.server.requests(GET_TX) >= 1,
+                "the server was asked for the transaction"
+            );
+        });
+    }
+
+    /// Every family 4: a saved fee the server does not show is broadcast once with the same bytes, and its input is
+    /// then no longer offered.
+    #[test]
+    fn a_saved_fee_that_is_not_shown_is_broadcast_as_it_is() {
+        block_on(async {
+            let saved = fee_signed_elsewhere().await;
+            let f = fixture().await;
+
+            let sent = f.token.broadcast_saved_taker_fee(&saved).await.unwrap().unwrap();
+
+            assert_eq!(sent.tx_hex(), saved);
+            let txs = broadcast_txs(&f.server);
+            assert_eq!(txs.len(), 1);
+            assert_eq!(serialize_bytes(&txs[0]), saved, "the saved bytes, as they are");
+            assert!(!funding_is_offered(&f).await, "the fee's input is spent");
+        });
+    }
+
+    /// Every family 5: bytes that are not a transaction are an error, nothing is broadcast, and the bytes are not in
+    /// the text.
+    #[test]
+    fn bytes_that_are_not_a_transaction_are_refused_without_a_broadcast() {
+        block_on(async {
+            let f = fixture().await;
+            let bytes = [0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03];
+
+            let err = f.token.broadcast_saved_taker_fee(&bytes).await.unwrap().unwrap_err();
+
+            let text = plain_text(err);
+            assert!(!text.contains(&hex::encode(bytes)), "the text carries the bytes as hex");
+            assert!(
+                !text.contains(&format!("{bytes:?}")),
+                "the text carries the bytes as numbers"
+            );
+            assert_eq!(f.server.requests(BROADCAST), 0, "nothing was broadcast");
+            assert!(funding_is_offered(&f).await);
+        });
+    }
+
+    /// Every family 6, new fee: a failed broadcast whose transaction the server then shows counts as sent.
+    #[test]
+    fn a_failed_broadcast_of_a_new_fee_that_is_then_shown_counts_as_sent() {
+        block_on(async {
+            let f = fixture().await;
+            f.server.set_error(BROADCAST, "connection reset");
+            shown_by_server(&f);
+            let (save, _) = noting_save(&f.server, false);
+
+            let sent = send_fee(&f, save).await.unwrap();
+
+            let txs = broadcast_txs(&f.server);
+            assert_eq!(txs.len(), 1);
+            assert_eq!(serialize_bytes(&txs[0]), sent.tx_hex());
+        });
+    }
+
+    /// Every family 6, saved fee: a failed broadcast whose transaction the server then shows counts as sent.
+    #[test]
+    fn a_failed_broadcast_of_a_saved_fee_that_is_then_shown_counts_as_sent() {
+        block_on(async {
+            let saved = fee_signed_elsewhere().await;
+            let f = fixture().await;
+            f.server.set_error(BROADCAST, "connection reset");
+            // The first look finds nothing; the look after the failed broadcast finds the transaction.
+            f.server
+                .set_error_times(GET_TX, "No such mempool or blockchain transaction", 1);
+            shown_by_server(&f);
+
+            let sent = f.token.broadcast_saved_taker_fee(&saved).await.unwrap().unwrap();
+
+            assert_eq!(sent.tx_hex(), saved);
+            assert_eq!(f.server.requests(BROADCAST), 1);
+        });
+    }
+
+    /// QRC20 7: the repeat at a raised rate hands its own bytes to the save before its broadcast, and the record
+    /// holds the bytes of the transaction that was accepted.
+    #[test]
+    fn the_repeat_at_a_raised_rate_is_saved_before_its_broadcast() {
+        block_on(async {
+            let f = fixture().await;
+            f.server.set_error_times(BROADCAST, MIN_FEE_REFUSAL, 1);
+            let (save, log) = noting_save(&f.server, false);
+
+            let sent = send_fee(&f, save).await.unwrap();
+
+            let txs = broadcast_txs(&f.server);
+            let log = log.lock().unwrap();
+            assert_eq!(txs.len(), 2, "exactly two broadcasts");
+            assert_eq!(log.broadcasts_before, vec![0, 1]);
+            assert_eq!(log.saved, vec![serialize_bytes(&txs[0]), serialize_bytes(&txs[1])]);
+            assert_eq!(
+                log.saved.last(),
+                Some(&sent.tx_hex()),
+                "the record ends with the sent bytes"
+            );
+            assert_eq!(
+                inputs_of(&txs[0]),
+                inputs_of(&txs[1]),
+                "the repeat spends the refused one's inputs"
+            );
+        });
+    }
+
+    /// With two steps after a refusal that names no minimum, each of the three versions is saved before its own
+    /// broadcast, and the record ends with the bytes of the accepted one. A higher fee needs more inputs here; each
+    /// version still spends the inputs of all the earlier ones, so no two of them can both be mined.
+    #[test]
+    fn each_of_three_versions_is_saved_before_its_broadcast_and_spends_the_earlier_inputs() {
+        block_on(async {
+            let f = fixture().await;
+            // In spending order. Above the gas part of 100,000 * 40, the first output covers the fee at the normal rate
+            // only, the first two at the first step, all three at the limit.
+            let values = [4_000_500, 2_000, 50_000];
+            let funding = fund(&f.server, &script_of(f.qtum.as_ref()), FUNDING_SEED + 1, &values);
+            let listed = json!([
+                {"tx_hash": txid_of(&funding), "tx_pos": 0, "height": 500, "value": values[0]},
+                {"tx_hash": txid_of(&funding), "tx_pos": 1, "height": 0, "value": values[1]},
+                {"tx_hash": txid_of(&funding), "tx_pos": 2, "height": 0, "value": values[2]},
+            ]);
+            f.server.set_result(LIST_UNSPENT, listed);
+            let in_spending_order: Vec<_> = (0..3).map(|index| outpoint(&funding, index)).collect();
+            f.server.set_error_times(BROADCAST, "66: insufficient fee", 2);
+            let (save, log) = noting_save(&f.server, false);
+
+            let sent = send_fee(&f, save).await.unwrap();
+
+            let txs = broadcast_txs(&f.server);
+            let log = log.lock().unwrap();
+            assert_eq!(txs.len(), 3, "exactly three broadcasts");
+            assert_eq!(
+                log.broadcasts_before,
+                vec![0, 1, 2],
+                "each save came before its broadcast"
+            );
+            assert_eq!(log.saved, txs.iter().map(serialize_bytes).collect::<Vec<_>>());
+            assert_eq!(
+                log.saved.last(),
+                Some(&sent.tx_hex()),
+                "the record ends with the sent bytes"
+            );
+            for (index, tx) in txs.iter().enumerate() {
+                assert_eq!(inputs_of(tx), in_spending_order[..=index]);
+            }
+        });
+    }
+
+    /// QRC20 8: a saved fee whose input is spent is refused by the server and not shown: the step fails, and the
+    /// funding output stays as the listing had it.
+    #[test]
+    fn a_saved_fee_with_a_spent_input_fails() {
+        block_on(async {
+            let saved = fee_signed_elsewhere().await;
+            let f = fixture().await;
+            f.server.set_error(BROADCAST, INPUT_SPENT);
+
+            let err = f.token.broadcast_saved_taker_fee(&saved).await.unwrap().unwrap_err();
+
+            assert!(plain_text(err).contains(INPUT_SPENT));
+            assert_eq!(f.server.requests(BROADCAST), 1);
+            assert!(funding_is_offered(&f).await);
+        });
+    }
+
+    fn serialize_bytes(tx: &UtxoTx) -> Vec<u8> { serialize(tx).take() }
+}

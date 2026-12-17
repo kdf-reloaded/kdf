@@ -50,6 +50,7 @@ use uuid::Uuid;
 use super::display_amounts::{display_rounded_up, display_truncated};
 use super::evidence_wait::{recovery_unanswered_text, Read};
 use super::swap_lock::SwapLock;
+use super::swap_step_stop::{answer_for_transition, V2Transition, WalletSendFailure};
 use super::swap_v2_common::*;
 use super::swap_v2_pb::*;
 use super::SwapConfirmationsSettings;
@@ -221,6 +222,34 @@ pub struct MakerSwapStateMachine<MakerCoin: MmCoin + MakerCoinSwapOpsV2, TakerCo
     /// `WaitingForTakerFunding` and `TakerFundingReceived`, which also
     /// re-create this reservation on resume (R63), do not themselves carry it.
     pub maker_payment_trade_fee_reservable: MmNumber,
+    /// What the failed maker payment send says about its error, from the send to the transition into `Aborted` that
+    /// follows it. The hook before a transition reads it, and it is never persisted (it is not part of any event).
+    wallet_send_failure: Option<WalletSendFailure>,
+}
+
+impl MakerSwapEvent {
+    /// The name of the event and how its transition counts for the stop of the node: a failure is a transition into
+    /// `Aborted` or into `MakerPaymentRefundRequired`. The match lists every variant with no wildcard arm, so a
+    /// variant added later does not compile until it is decided here.
+    pub(super) fn stop_class(&self) -> (&'static str, V2Transition) {
+        match self {
+            MakerSwapEvent::Initialized { .. } => ("Initialized", V2Transition::Success),
+            MakerSwapEvent::WaitingForTakerFunding { .. } => ("WaitingForTakerFunding", V2Transition::Success),
+            MakerSwapEvent::TakerFundingReceived { .. } => ("TakerFundingReceived", V2Transition::Success),
+            MakerSwapEvent::MakerPaymentSentFundingSpendGenerated { .. } => {
+                ("MakerPaymentSentFundingSpendGenerated", V2Transition::Success)
+            },
+            MakerSwapEvent::MakerPaymentRefundRequired { .. } => ("MakerPaymentRefundRequired", V2Transition::Failure),
+            MakerSwapEvent::MakerPaymentRefunded { .. } => ("MakerPaymentRefunded", V2Transition::SuccessFinal),
+            MakerSwapEvent::TakerPaymentReceived { .. } => ("TakerPaymentReceived", V2Transition::Success),
+            MakerSwapEvent::TakerPaymentReceivedPreimageSkipped { .. } => {
+                ("TakerPaymentReceivedPreimageSkipped", V2Transition::Success)
+            },
+            MakerSwapEvent::TakerPaymentSpent { .. } => ("TakerPaymentSpent", V2Transition::Success),
+            MakerSwapEvent::Aborted { .. } => ("Aborted", V2Transition::Failure),
+            MakerSwapEvent::Completed => ("Completed", V2Transition::SuccessFinal),
+        }
+    }
 }
 
 impl<MakerCoin, TakerCoin> MakerSwapStateMachine<MakerCoin, TakerCoin>
@@ -1004,6 +1033,7 @@ where
             swap_version: repr.swap_version,
             taker_payment_spend_headroom,
             maker_payment_trade_fee_reservable,
+            wallet_send_failure: None,
         };
 
         Ok((RestoredMachine::new(machine), current_state))
@@ -1072,6 +1102,15 @@ where
         // Every place of the swap in the chains of unconfirmed transactions.
         self.maker_coin.release_chain_places(self.uuid.as_bytes());
         super::chain_places::release_swap_places(&self.ctx, &self.uuid);
+    }
+
+    fn before_store(&mut self, event: &MakerSwapEvent) -> TransitionAnswer<Self::Error> {
+        // Asked before `on_event`, so that a transition that is not stored changes nothing of the machine.
+        answer_for_transition(
+            event.stop_class(),
+            self.wallet_send_failure.take(),
+            self.ctx.is_stopping(),
+        )
     }
 
     fn on_event(&mut self, event: &MakerSwapEvent) {
@@ -1721,6 +1760,8 @@ impl<M: MmCoin + MakerCoinSwapOpsV2, T: MmCoin + TakerCoinSwapOpsV2> State for T
         let maker_payment = match sm.maker_coin.send_maker_payment_v2(send_args).await {
             Ok(tx) => tx,
             Err(e) => {
+                // The decision of the stop reads the error value of the send, before it is formatted below.
+                sm.wallet_send_failure = Some(WalletSendFailure::of_error_text(&e.get_plain_text_format()));
                 let reason = AbortReason::FailedToSendTx(format!("Maker payment send failed: {:?}", e));
                 return Self::change_state(Aborted::new(reason), sm).await;
             },

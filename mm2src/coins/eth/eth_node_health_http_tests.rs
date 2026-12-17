@@ -155,10 +155,10 @@ fn eth_call(provider: &KdfProvider) -> Result<String, TransportError> {
     block_on(provider.client().request("eth_call", json!([{}, "latest"])))
 }
 
-/// T35.49, item (b): a reverted call that comes with HTTP 500 or HTTP 400 reaches the caller with its code, message and
+/// T35.51, item (b): a reverted call that comes with HTTP 500 or HTTP 400 reaches the caller with its code, message and
 /// data, as one that comes with 200 does.
 #[test]
-fn t35_49_a_revert_with_a_failure_status_reaches_the_caller() {
+fn t35_51_a_revert_with_a_failure_status_reaches_the_caller() {
     for status in ["200 OK", "500 Internal Server Error", "400 Bad Request"] {
         let node = reverting(status, "");
         match eth_call(&provider_over(&node.url)).unwrap_err() {
@@ -173,10 +173,10 @@ fn t35_49_a_revert_with_a_failure_status_reaches_the_caller() {
     }
 }
 
-/// T35.49, item (b): HTTP 429 and 503 decide themselves, whatever the body, and so does every failure status that comes
+/// T35.51, item (b): HTTP 429 and 503 decide themselves, whatever the body, and so does every failure status that comes
 /// with `Retry-After`: the caller sees a transport failure.
 #[test]
-fn t35_49_other_failure_statuses_stay_transport_failures() {
+fn t35_51_other_failure_statuses_stay_transport_failures() {
     let answers = [
         ("429 Too Many Requests", ""),
         ("503 Service Unavailable", ""),
@@ -191,10 +191,10 @@ fn t35_49_other_failure_statuses_stay_transport_failures() {
     }
 }
 
-/// T35.49, item (b): a log range that a node refuses with HTTP 400 makes the log window smaller, as a refusal with 200
+/// T35.51, item (b): a log range that a node refuses with HTTP 400 makes the log window smaller, as a refusal with 200
 /// does (CRD ch.17 R17.8.2).
 #[test]
-fn t35_49_a_log_range_refused_with_http_400_makes_the_window_smaller() {
+fn t35_51_a_log_range_refused_with_http_400_makes_the_window_smaller() {
     let number = |value: &Json| u64::from_str_radix(value.as_str().unwrap().trim_start_matches("0x"), 16).unwrap();
     let asked = Arc::new(Mutex::new(Vec::new()));
     let sizes = asked.clone();
@@ -216,9 +216,9 @@ fn t35_49_a_log_range_refused_with_http_400_makes_the_window_smaller() {
     assert_eq!(coin.logs_window(), 500);
 }
 
-/// T35.50, item (c): a node that offers no `web3_clientVersion` and answers `eth_chainId` enables a coin.
+/// T35.52, item (c): a node that offers no `web3_clientVersion` and answers `eth_chainId` enables a coin.
 #[test]
-fn t35_50_a_node_without_a_client_version_enables_a_coin() {
+fn t35_52_a_node_without_a_client_version_enables_a_coin() {
     let node = HttpNode::spawn(|request| match request["method"].as_str().unwrap() {
         "eth_chainId" => result(request, json!("0x1")),
         _ => error(
@@ -231,10 +231,10 @@ fn t35_50_a_node_without_a_client_version_enables_a_coin() {
     enable(vec![node.url.clone()]);
 }
 
-/// T35.48, items (a) and (d): a node that does not answer when the coin is enabled is used when its hold has ended, by
+/// T35.50, items (a) and (d): a node that does not answer when the coin is enabled is used when its hold has ended, by
 /// the platform coin and by a token, which share what is known of it.
 #[test]
-fn t35_48_a_node_down_at_enable_is_used_after_its_hold() {
+fn t35_50_a_node_down_at_enable_is_used_after_its_hold() {
     /// A node that passes its check and whose balance answer is `balance`; it closes every connection while `down`.
     fn node(balance: u64, down: &Arc<AtomicBool>) -> HttpNode {
         let down = down.clone();
@@ -296,10 +296,10 @@ fn t35_48_a_node_down_at_enable_is_used_after_its_hold() {
     assert_eq!((balance(&token), balance(&coin)), (2, 2));
 }
 
-/// T35.51, items (d) and (f): a coin whose trusted node was down when it was enabled reads no nonce to sign with while
+/// T35.53, items (d) and (f): a coin whose trusted node was down when it was enabled reads no nonce to sign with while
 /// that node is down, and reads it from that node as soon as it answers, without being enabled again.
 #[test]
-fn t35_51_a_coin_whose_trusted_node_was_down_at_enable_signs_when_it_is_back() {
+fn t35_53_a_coin_whose_trusted_node_was_down_at_enable_signs_when_it_is_back() {
     let down = Arc::new(AtomicBool::new(true));
     let is_down = down.clone();
     let other = HttpNode::spawn(|request| result(request, json!("0x1")));
@@ -318,7 +318,7 @@ fn t35_51_a_coin_whose_trusted_node_was_down_at_enable_signs_when_it_is_back() {
     assert_eq!(nonce(BUILD_NONCE_STEP_LIMIT_S), Ok(U256::from(7)));
 }
 
-// ---- T35.53: enabling ----------------------------------------------------------------------------
+// ---- T35.55: enabling ----------------------------------------------------------------------------
 
 /// The 10 s of a check, scaled; [`WAIT`] has the bounds of the rounds in the same scale.
 const SILENCE: f64 = 2.;
@@ -376,7 +376,7 @@ async fn probe(ticker: &str, urls: Vec<String>, wait: EnableWait) -> Result<Vec<
 
 /// A node that gives no usable answer in the first round and passes in the second one enables the coin.
 #[test]
-fn t35_53_a_node_that_answers_in_the_second_round_enables_the_coin() {
+fn t35_55_a_node_that_answers_in_the_second_round_enables_the_coin() {
     let node = CheckedNode::spawn(|request, check| {
         if check == 1 {
             closed()
@@ -398,7 +398,7 @@ fn t35_53_a_node_that_answers_in_the_second_round_enables_the_coin() {
 /// A node that needs longer than a round passes in a later one, by the check that the first round began: no second one
 /// is made beside it.
 #[test]
-fn t35_53_a_node_that_needs_longer_than_a_round_enables_the_coin() {
+fn t35_55_a_node_that_needs_longer_than_a_round_enables_the_coin() {
     let node = CheckedNode::spawn(|request, _| {
         sleep_s(0.8 * SILENCE);
         result(request, json!("0x1"))
@@ -411,7 +411,7 @@ fn t35_53_a_node_that_needs_longer_than_a_round_enables_the_coin() {
 
 /// One node of two enables the coin without waiting for the other, which stays a node of the coin.
 #[test]
-fn t35_53_one_node_enables_the_coin_without_waiting_for_the_other() {
+fn t35_55_one_node_enables_the_coin_without_waiting_for_the_other() {
     let silent = CheckedNode::spawn(|_, _| {
         sleep_s(1.5 * SILENCE);
         closed()
@@ -445,7 +445,7 @@ fn t35_53_one_node_enables_the_coin_without_waiting_for_the_other() {
 /// their last check, in the order of the request. The failures of the wait are one place in the row of a node, and
 /// each node has one line.
 #[test]
-fn t35_53_no_node_enables_no_coin() {
+fn t35_55_no_node_enables_no_coin() {
     use super::alloy_compat::transport::test_support::{captured_log_lines, install_log_capture};
 
     let capturing = install_log_capture();
@@ -502,7 +502,7 @@ fn t35_53_no_node_enables_no_coin() {
 /// An enable that is given up leaves nothing behind but the checks that run: each ends at its bound, and no node is
 /// asked or put on hold again afterwards.
 #[test]
-fn t35_53_an_enable_that_is_given_up_makes_no_further_check() {
+fn t35_55_an_enable_that_is_given_up_makes_no_further_check() {
     use super::alloy_compat::transport::test_support::{captured_log_lines, install_log_capture};
 
     let capturing = install_log_capture();

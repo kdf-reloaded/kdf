@@ -128,10 +128,10 @@ fn every_node_answering_502_or_refusing_connections_is_transport_string_502() {
     assert!(block_on(lp_coinfind(&ctx, PLATFORM)).unwrap().is_none());
 }
 
-/// T35.53: the error of an enable that no node answered names every node by host and port with its reason, and nothing
+/// T35.55: the error of an enable that no node answered names every node by host and port with its reason, and nothing
 /// else of its URL.
 #[test]
-fn t35_53_a_failed_enable_names_every_node_and_its_reason() {
+fn t35_55_a_failed_enable_names_every_node_and_its_reason() {
     let ctx = iguana_ctx();
     let gateway = bad_gateway_node();
     let gateway_name = gateway.url.trim_start_matches("http://").to_owned();

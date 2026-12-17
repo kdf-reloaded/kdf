@@ -1,8 +1,10 @@
 // qrc20_helpers — Constructor, builder, internal methods, and UTXO trait implementations.
 
 use super::*;
+use crate::saved_fee::SaveSignedFee;
 use crate::utxo::min_fee_retry::{send_with_min_fee_retry, BuildFailure, BuiltSend, InputCheck, SendRate};
 use crate::utxo::rpc_clients::UnspentConfirmation;
+use crate::utxo::{plain_if_not_saved, save_then_broadcast};
 
 pub(crate) struct Qrc20CoinBuilder<'a> {
     ctx: &'a MmArc,
@@ -178,6 +180,22 @@ impl Qrc20Coin {
         Ok(rate_per_kb + gas_fee)
     }
 
+    /// The contract call that pays the taker fee: a transfer of the fee's total spend amount to the fee address.
+    pub(crate) fn taker_fee_outputs(
+        &self,
+        dex_fee: &DexFee,
+        fee_addr: &[u8],
+    ) -> Result<Vec<ContractCallOutput>, TransactionErr> {
+        let to_address = try_tx_s!(self.contract_address_from_raw_pubkey(fee_addr));
+        let amount = try_tx_s!(wei_from_big_decimal(
+            &dex_fee.total_spend_amount().to_decimal(),
+            self.utxo.decimals
+        ));
+        let transfer_output =
+            try_tx_s!(self.transfer_output(to_address, amount, QRC20_GAS_LIMIT_DEFAULT, QRC20_GAS_PRICE_DEFAULT));
+        Ok(vec![transfer_output])
+    }
+
     /// Generate and send a transaction with the specified UTXO outputs.
     ///
     /// The lock of the address, the shared recently-spent record's guard, is held from the listing through the
@@ -191,6 +209,24 @@ impl Qrc20Coin {
         &self,
         outputs: Vec<ContractCallOutput>,
     ) -> Result<TransactionEnum, TransactionErr> {
+        self.send_contract_calls_saving(outputs, None).await
+    }
+
+    /// [`Qrc20Coin::send_contract_calls`] with an optional `save` (CRD ch.51 R27). When it is given, every signed
+    /// transaction is handed to `save` before its broadcast, through the UTXO send's own helper: a save that fails
+    /// broadcasts nothing and enters nothing, and the broadcast counts an "already known" answer as sent and, after
+    /// any other error, asks the backend once more whether it shows the transaction. Every version at a raised rate is
+    /// handed to `save` before its own broadcast, so the record holds the bytes about to be broadcast. The inputs of
+    /// every version are taken from the same list in the same order, so each spends the first input of all the earlier
+    /// ones, and no two of them can both be mined.
+    ///
+    /// The guard of the recently spent outputs is held from the listing to the entry, as for the plain send.
+    pub(crate) async fn send_contract_calls_saving(
+        &self,
+        outputs: Vec<ContractCallOutput>,
+        save: Option<SaveSignedFee>,
+    ) -> Result<TransactionEnum, TransactionErr> {
+        let save_was_given = save.is_some();
         let (unspents, mut recently_spent) = self
             .qrc20_unspents()
             .await
@@ -221,17 +257,25 @@ impl Qrc20Coin {
                     })
                 }
             },
-            |tx| async move {
-                self.utxo
-                    .rpc_client
-                    .send_transaction(&tx)
-                    .compat()
-                    .await
-                    .map(|_| ())
-                    .map_err(|e| format!("{}:{}] {:?}", file!(), line!(), e))
+            |tx| {
+                let save = save.clone();
+                async move {
+                    match save {
+                        Some(save) => save_then_broadcast(self, &tx, save).await,
+                        None => self
+                            .utxo
+                            .rpc_client
+                            .send_transaction(&tx)
+                            .compat()
+                            .await
+                            .map(|_| ())
+                            .map_err(|e| format!("{}:{}] {:?}", file!(), line!(), e)),
+                    }
+                }
             },
         )
-        .await?;
+        .await
+        .map_err(|err| plain_if_not_saved(err, save_was_given))?;
         recently_spent.add_spent(spent, signed.hash(), signed.outputs.clone());
         Ok(signed.into())
     }

@@ -22,6 +22,8 @@
 //    eth_nodes      – the nodes a direct path asks, the wait for the first usable one (CRD ch.35)
 //    eth_nonce_round – which nodes a round of nonce requests asks, and when it ends (CRD ch.35 R35.1.12)
 //    eth_look_after_send – the look after an accepted send (CRD ch.35 R35.1.12)
+//    eth_saved_fee  – the taker fee a swap saved before its broadcast (CRD ch.51 R27)
+//    eth_second_broadcast – the nonce guard of a second broadcast of a signed transaction
 //    eth_swap_ops   – SwapOps + WatcherOps trait impls
 //    eth_swap_evidence – directed per-node reads and the agreed legacy swap reads (CRD ch.51 R100)
 //    eth_market_ops – MarketCoinOps trait impl
@@ -104,6 +106,8 @@ mod eth_market_ops;
 mod eth_mm_coin;
 mod eth_nodes;
 mod eth_nonce_round;
+mod eth_saved_fee;
+mod eth_second_broadcast;
 mod eth_stale_nonce;
 mod eth_swap_evidence;
 mod eth_swap_ops;
