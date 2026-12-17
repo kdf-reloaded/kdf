@@ -480,6 +480,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `timeout_in_minutes`, the cancellation answered success when the timeout ended at that moment, but it was not
   announced and the saved order was not deleted, so the order came back at the next start with its full timeout.
   Detail: PR #645; CRD ch.12, second status note of 2026-12-16 after R7b.
+- **A taker order that becomes a maker order is no longer lost when the node stops at that moment or the disk
+  refuses.** A taker order that finds no match in time becomes a maker order. Its saved taker order was deleted before
+  the maker order was written, so a stop in between lost it. A maker order that could not be written, on a full disk for
+  example, worked until the next start and was then gone. Now the maker order is written first. If a stop leaves both
+  on the disk, the next start restores the maker order and deletes the saved taker order.
+
+  **What changes while the disk refuses:** the order stays a taker order. It is not announced, `my_orders` lists it and
+  it can be cancelled, but it cannot be matched. The node tries again every 60 seconds, with one warning per attempt,
+  until the order has become a maker order. Until now such an order was announced, and lost at the next start.
+  Detail: PR #646; CRD ch.12, status note of 2026-12-16 after R7c.
+- **A finished taker order no longer comes back when the disk refuses to delete it.** When a taker order was cancelled,
+  filled or timed out, its saved order was deleted in one attempt, and a failure was only logged. The next start then
+  restored the finished order. Now the node makes three attempts, and after that tries again every 60 seconds until the
+  saved order is gone. If the node stops before that, the order can still come back. Detail: PR #646; CRD ch.12, status
+  note of 2026-12-16 after R7c.
+- **`my_orders` and `order_status` no longer miss an order that is just becoming a maker order.** Called at that moment,
+  `my_orders` left the order out and `order_status` answered that it does not exist. Detail: PR #646; CRD ch.12,
+  status note of 2026-12-16 after R7c.
 
 #### Swaps
 
