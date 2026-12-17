@@ -7926,7 +7926,7 @@ reference rows alike.
   T71. Reloaded-original; they record the maintainer's decisions of
   2026-12-15 and rest on this repository's code. They take no reference input
   and no forbidden-class input and change no sentence of the chapter.
-- *Clean-side addition of 2026-12-17 (PR #649):* the status notes of that
+- *Clean-side addition of 2026-12-17 (PR #650):* the status notes of that
   date after R27a (no signed transaction in the text of a failed broadcast)
   and before §51.6K (the taker's refund whose look does not decide), and the
   test row T72. Reloaded-original; they rest on this repository's code, take

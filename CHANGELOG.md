@@ -376,7 +376,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   server, the code and the reason are as before. For every coin, an error that keeps a signed transaction now names
   it by its id. Two warnings of BCH about an output whose transaction cannot be read also name that transaction by
   its id. A script that reads the transaction from such a text needs another source, such as the swap's recovery
-  record. Detail: PR #649; CRD ch.51 (status note of 2026-12-17 after R27a).
+  record. Detail: PR #650; CRD ch.51 (status note of 2026-12-17 after R27a).
 
 #### EVM coins and ERC20 tokens
 
@@ -536,7 +536,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **A taker's refund that could not be sent is recorded in one more case.** After a failed refund the taker looks at
   the chain once more. When no server gave a usable answer until the time limit of that look, the swap ended without
   a record of the signed refund, and `recover_funds_of_swap` signed a new one. The refund is now in the swap's
-  recovery record in this case too. Nothing needs to be done. Detail: PR #649; CRD ch.51 (status note of 2026-12-17
+  recovery record in this case too. Nothing needs to be done. Detail: PR #650; CRD ch.51 (status note of 2026-12-17
   before §51.6K).
 
 #### Shielded coins
