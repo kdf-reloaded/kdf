@@ -638,6 +638,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   rebuild the record could not answer for a payment that was broadcast and not mined yet. The sent transaction is
   now also kept in the coin's address-record file, which no rebuild replaces, until its expiry height has passed.
   It is read even when the wallet database itself cannot be read. Detail: PR #621; CRD ch.39 R39.11.26a.
+- **An unfinished mempool answer of a `lightwalletd` endpoint no longer stops the background sync of a shielded
+  coin.** At the end of each pass the node asks one endpoint for the mempool, to show incoming payments that are not
+  mined yet. An endpoint that kept this answer open without finishing it held the pass, and every later pass, for
+  as long as it did, so new blocks were no longer scanned. The question now ends 60 seconds after it was sent at the
+  latest. The payments read until then are shown, and the endpoint counts as one that did not answer in time.
+  Nothing needs to be done. Detail: CRD ch.39, status note of 2026-12-17 after R39.8.0aj1.
 
 ### Tests
 

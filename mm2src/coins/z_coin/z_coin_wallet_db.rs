@@ -49,6 +49,9 @@ const DEFAULT_LIGHT_WALLETD_RECENT_SCAN_BLOCKS: u64 = 2_880;
 const LIGHTWALLETD_BLOCK_BATCH_SIZE: u64 = 500;
 const LIGHTWALLETD_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const LIGHTWALLETD_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// The latest a mempool poll of one endpoint ends, counted from its `GetMempoolTx` request, whether the stream is
+/// silent or still sending (CRD ch.39, status note of 2026-12-17 after R39.8.0aj1).
+const LIGHTWALLETD_MEMPOOL_POLL_LIMIT: Duration = Duration::from_secs(60);
 const LIGHTWALLETD_GRPC_SERVICE: &str = "pirate.wallet.sdk.rpc.CompactTxStreamer";
 /// How far back the shielded wallet rewinds when it finds it has scanned a block
 /// that is no longer on the chain.
@@ -210,6 +213,8 @@ pub(crate) struct ZCoinShieldedHistory {
     /// Set once a fetch of this activation kept the wallet's start instead of resetting it for a
     /// changed start, because swaps of the coin are unfinished (CRD ch.39 R39.8.0be).
     start_change_deferred: Arc<AtomicBool>,
+    /// [`LIGHTWALLETD_MEMPOOL_POLL_LIMIT`]; tests shorten it.
+    mempool_poll_limit: Duration,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -440,7 +445,15 @@ impl ZCoinShieldedHistory {
             first_pass_done: Arc::new(AtomicBool::new(false)),
             last_fetch_server: Arc::new(Mutex::new(None)),
             start_change_deferred: Arc::new(AtomicBool::new(false)),
+            mempool_poll_limit: LIGHTWALLETD_MEMPOOL_POLL_LIMIT,
         })
+    }
+
+    /// Replaces the time limit of the mempool poll of one endpoint.
+    #[cfg(test)]
+    pub(crate) fn with_mempool_poll_limit(mut self, limit: Duration) -> Self {
+        self.mempool_poll_limit = limit;
+        self
     }
 
     /// Whether a fetch of this activation kept the wallet's start instead of resetting the wallet for
@@ -9716,6 +9729,9 @@ impl ZCoinShieldedHistory {
                 },
             };
             let began = health.now();
+            // The poll of one endpoint ends at this deadline at the latest, whether the stream is silent or still
+            // sending; the request keeps its own limit (CRD ch.39, status note of 2026-12-17 after R39.8.0aj1).
+            let deadline = tokio::time::Instant::now() + self.mempool_poll_limit;
             let stream = match client.get_mempool_tx(z_coin_grpc::Exclude { txid: Vec::new() }).await {
                 Ok(resp) => {
                     health.exchange_ended(server, began, Ok(()));
@@ -9733,7 +9749,25 @@ impl ZCoinShieldedHistory {
             futures::pin_mut!(stream);
 
             let mut found = Vec::new();
-            while let Some(tx) = stream.next().await {
+            loop {
+                let tx = match tokio::time::timeout_at(deadline, stream.next()).await {
+                    Ok(Some(tx)) => tx,
+                    Ok(None) => break,
+                    // Handled as a stream that ends with an error: the outputs read until now are kept, and no
+                    // other endpoint is asked.
+                    Err(_) => {
+                        let failure = EndpointError::Transport(
+                            FailureReason::Timeout,
+                            format!("GetMempoolTx did not end within {:?}", self.mempool_poll_limit),
+                        );
+                        health.exchange_ended(server, began, Err(&failure));
+                        log::debug!(
+                            "ZCoin mempool poll: {name} reached its time limit of {:?}",
+                            self.mempool_poll_limit
+                        );
+                        break;
+                    },
+                };
                 let tx = match tx {
                     Ok(tx) => tx,
                     Err(e) => {
@@ -10003,13 +10037,14 @@ mod v6_transaction_parsing_tests {
 /// report every exchange.
 #[cfg(test)]
 mod endpoint_report_tests {
-    use super::tests::{test_db_dir, test_extfvk, test_params_with_zip212};
+    use super::tests::{compact_block_with_received_notes, test_db_dir, test_extfvk, test_params_with_zip212};
     use super::*;
+    use crate::eth::alloy_compat::transport::test_support::{captured_log_lines, install_log_capture};
     use crate::z_coin::z_lightwalletd::tests::{backend_over, closing_stub, healthy, BoundBranch, ClosesAfter,
                                                FakeTransport, Script};
 
     /// What the walks reported: the endpoint, when the exchange began, and why it failed. Each reading of its clock is
-    /// one second later.
+    /// one second later. It names an endpoint host only, as production does.
     #[derive(Default)]
     struct Recorder {
         clock: Mutex<f64>,
@@ -10017,7 +10052,7 @@ mod endpoint_report_tests {
     }
 
     impl EndpointHealth for Recorder {
-        fn name(&self, server: &str) -> String { server.to_owned() }
+        fn name(&self, server: &str) -> String { crate::node_url::lightwalletd_endpoint_label(server, 0) }
 
         fn now(&self) -> f64 {
             let mut clock = self.clock.lock();
@@ -10236,6 +10271,236 @@ mod endpoint_report_tests {
         let (servers, fetched) = attempt().await;
         assert_eq!(servers, [back]);
         assert!(matches!(fetched, Ok(height) if height == target), "{fetched:?}");
+        stub.abort();
+    }
+
+    /// What a mempool stub does after the messages of its answer.
+    #[derive(Clone)]
+    enum Then {
+        /// It ends the answer.
+        Ends,
+        /// Nothing: the answer stays open.
+        StaysOpen,
+        /// It sends the message again after every interval, and the answer stays open.
+        KeepsSending(Vec<u8>, Duration),
+    }
+
+    /// A server that answers the first request of each connection with `messages` and then does what `then` says, and
+    /// its URL. The URL carries a path, which no log line may show.
+    async fn mempool_stub(messages: Vec<Vec<u8>>, then: Then) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const DATA: u8 = 0;
+        const HEADERS: u8 = 1;
+        const SETTINGS: u8 = 4;
+        const END_STREAM: u8 = 1;
+        const END_HEADERS: u8 = 4;
+        /// `:status 200`, `content-type: application/grpc`.
+        const HEAD: &[u8] = b"\x88\x5f\x10application/grpc";
+        /// `grpc-status: 0`.
+        const TRAILERS: &[u8] = b"\x00\x0bgrpc-status\x010";
+        fn frame(kind: u8, flags: u8, stream: [u8; 4], payload: &[u8]) -> Vec<u8> {
+            let len = (payload.len() as u32).to_be_bytes();
+            [&len[1..], &[kind, flags], &stream, payload].concat()
+        }
+        fn message(stream: [u8; 4], bytes: &[u8]) -> Vec<u8> {
+            frame(
+                DATA,
+                0,
+                stream,
+                &[&[0], &(bytes.len() as u32).to_be_bytes()[..], bytes].concat(),
+            )
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/key/SECRET", listener.local_addr().unwrap());
+        let stub = tokio::spawn(async move {
+            while let Ok((connection, _)) = listener.accept().await {
+                let (mut reader, mut writer) = connection.into_split();
+                let (messages, then) = (messages.clone(), then.clone());
+                tokio::spawn(async move {
+                    let _ = writer.write_all(&frame(SETTINGS, 0, [0; 4], &[])).await;
+                    let mut preface = [0; 24];
+                    let _ = reader.read_exact(&mut preface).await;
+                    // The request has arrived with the frame that ends its stream.
+                    let mut head = [0; 9];
+                    let id = loop {
+                        if reader.read_exact(&mut head).await.is_err() {
+                            return;
+                        }
+                        let [len @ .., kind, flags, s0, s1, s2, s3] = head;
+                        let mut payload = vec![0; u32::from_be_bytes([0, len[0], len[1], len[2]]) as usize];
+                        let _ = reader.read_exact(&mut payload).await;
+                        if kind == DATA && flags & END_STREAM != 0 {
+                            break [s0, s1, s2, s3];
+                        }
+                    };
+                    let mut answer = vec![frame(HEADERS, END_HEADERS, id, HEAD)];
+                    answer.extend(messages.iter().map(|bytes| message(id, bytes)));
+                    if matches!(then, Then::Ends) {
+                        answer.push(frame(HEADERS, END_HEADERS | END_STREAM, id, TRAILERS));
+                    }
+                    let _ = writer.write_all(&answer.concat()).await;
+                    if let Then::KeepsSending(bytes, every) = &then {
+                        loop {
+                            tokio::time::sleep(*every).await;
+                            if writer.write_all(&message(id, bytes)).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    // The connection stays open until the client closes it.
+                    let mut rest = [0; 4096];
+                    while let Ok(1..) = reader.read(&mut rest).await {}
+                });
+            }
+        });
+        (url, stub)
+    }
+
+    /// The limit the tests shorten the poll to.
+    const SHORT_LIMIT: Duration = Duration::from_secs(1);
+    /// Far beyond [`SHORT_LIMIT`]: a poll that has not ended by then has no limit.
+    const OUTER_LIMIT: Duration = Duration::from_secs(10);
+    const VALUE: u64 = 50_000;
+
+    /// A mempool transaction `[txid_byte; 32]` that pays `VALUE` to the wallet of `history()`, as the stream carries it.
+    fn wallet_owned_tx(txid_byte: u8) -> Vec<u8> {
+        let tx = compact_block_with_received_notes(2, 2, 1, &test_extfvk(9), &[(VALUE, txid_byte, txid_byte)])
+            .vtx
+            .remove(0);
+        z_coin_grpc::CompactTx {
+            hash: tx.txid,
+            outputs: tx
+                .outputs
+                .into_iter()
+                .map(|output| z_coin_grpc::CompactOutput {
+                    cmu: output.cmu,
+                    epk: output.ephemeral_key,
+                    ciphertext: output.ciphertext,
+                })
+                .collect(),
+            ..Default::default()
+        }
+        .encode_to_vec()
+    }
+
+    fn receipt(txid_byte: u8) -> PendingReceipt {
+        PendingReceipt {
+            txid: [txid_byte; 32],
+            output_index: 0,
+            value: VALUE,
+        }
+    }
+
+    type Reports = Vec<(String, f64, Option<EndpointError>)>;
+
+    /// Polls `url` and, after it, an endpoint that refuses every connection: the outputs, the time the poll took and
+    /// the reports. Fails when the poll has not ended within [`OUTER_LIMIT`].
+    async fn poll_then_refused(history: &ZCoinShieldedHistory, url: &str) -> (Vec<PendingReceipt>, Duration, Reports) {
+        let free = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let refused = format!("http://{}", free.local_addr().unwrap());
+        drop(free);
+        let reports = Recorder::default();
+        let started = Instant::now();
+        let found = tokio::time::timeout(
+            OUTER_LIMIT,
+            history.fetch_pending_receipts(&[url.to_owned(), refused], &reports, 100),
+        )
+        .await
+        .expect("the mempool poll did not end");
+        (found, started.elapsed(), reports.reports.into_inner())
+    }
+
+    /// The exchange with `url` is reported twice, both times with the beginning of its request: answered, then a
+    /// timeout. No other endpoint is reported, so none was asked.
+    fn assert_reached_the_limit(reports: &Reports, url: &str, elapsed: Duration) {
+        assert!(
+            matches!(&reports[..], [
+                (first, began_first, None),
+                (second, began_second, Some(EndpointError::Transport(FailureReason::Timeout, _))),
+            ] if first == url && second == url && *began_first == 2. && *began_second == 2.),
+            "{reports:?}"
+        );
+        assert!(elapsed >= SHORT_LIMIT, "the poll ended before its limit: {elapsed:?}");
+    }
+
+    /// One debug line says that the poll of `url` reached its limit, and no line shows more of `url` than its host.
+    fn assert_one_limit_line(capturing: bool, url: &str) {
+        if !capturing {
+            return;
+        }
+        let name = crate::node_url::lightwalletd_endpoint_label(url, 0);
+        let lines: Vec<String> = captured_log_lines()
+            .into_iter()
+            .filter(|line| line.contains(&name))
+            .collect();
+        let limit_lines: Vec<&String> = lines.iter().filter(|line| line.contains("time limit")).collect();
+        assert_eq!(limit_lines.len(), 1, "{lines:?}");
+        assert!(limit_lines[0].starts_with("DEBUG "), "{lines:?}");
+        assert!(lines.iter().all(|line| !line.contains("SECRET")), "{lines:?}");
+    }
+
+    /// T39.8.0g2: a stream that sends one wallet-owned output and then stays open ends at the limit, with that output.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn t39_8_0g2_an_open_stream_ends_at_the_limit_with_the_output_read() {
+        let capturing = install_log_capture();
+        let history = history().with_mempool_poll_limit(SHORT_LIMIT);
+        let (url, stub) = mempool_stub(vec![wallet_owned_tx(68)], Then::StaysOpen).await;
+        let (found, elapsed, reports) = poll_then_refused(&history, &url).await;
+        assert_eq!(found, [receipt(68)]);
+        assert_reached_the_limit(&reports, &url, elapsed);
+        assert_one_limit_line(capturing, &url);
+        stub.abort();
+    }
+
+    /// T39.8.0g2: a stream that sends nothing and stays open ends at the limit, with an empty view.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn t39_8_0g2_a_silent_stream_ends_at_the_limit_with_an_empty_view() {
+        let capturing = install_log_capture();
+        let history = history().with_mempool_poll_limit(SHORT_LIMIT);
+        let (url, stub) = mempool_stub(Vec::new(), Then::StaysOpen).await;
+        let (found, elapsed, reports) = poll_then_refused(&history, &url).await;
+        assert!(found.is_empty(), "{found:?}");
+        assert_reached_the_limit(&reports, &url, elapsed);
+        assert_one_limit_line(capturing, &url);
+        stub.abort();
+    }
+
+    /// The status note of 2026-12-17 after R39.8.0aj1: the limit is one over the whole reading. A stream that sends a
+    /// message more often than the limit, and never ends, still ends at the limit, with the outputs read until then.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn t39_8_0g2_a_stream_that_keeps_sending_ends_at_the_limit() {
+        let capturing = install_log_capture();
+        let history = history().with_mempool_poll_limit(SHORT_LIMIT);
+        let unrelated = z_coin_grpc::CompactTx {
+            hash: vec![7; 32],
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let (url, stub) = mempool_stub(
+            vec![wallet_owned_tx(68)],
+            Then::KeepsSending(unrelated, SHORT_LIMIT / 10),
+        )
+        .await;
+        let (found, elapsed, reports) = poll_then_refused(&history, &url).await;
+        assert_eq!(found, [receipt(68)]);
+        assert_reached_the_limit(&reports, &url, elapsed);
+        assert_one_limit_line(capturing, &url);
+        stub.abort();
+    }
+
+    /// T39.8.0g2: a stream that ends before the limit gives all of its outputs, and its exchange is reported once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn t39_8_0g2_a_stream_that_ends_gives_all_of_its_outputs() {
+        let history = history();
+        let (url, stub) = mempool_stub(vec![wallet_owned_tx(68), wallet_owned_tx(69)], Then::Ends).await;
+        let (found, _, reports) = poll_then_refused(&history, &url).await;
+        assert_eq!(found, [receipt(68), receipt(69)]);
+        assert!(
+            matches!(&reports[..], [(server, _, None)] if server == &url),
+            "{reports:?}"
+        );
         stub.abort();
     }
 }

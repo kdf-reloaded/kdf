@@ -3783,6 +3783,22 @@ and uses the wallet's last scanned height where it would otherwise use the tip.
 > and while no block arrived the view grew older than one poll period, which
 > R39.8.0aj forbids.
 
+> **Status note (2026-12-17, Reloaded-original, clean side).** *A time limit for the
+> mempool poll.* One addition to R39.8.0ai. No sentence above is changed.
+>
+> The poll of one endpoint ends 60 s after its `GetMempoolTx` request was sent at the
+> latest, whether its stream is silent or still sending by then. The connection and
+> the request keep their own limits as before. Such an end is a `timeout` failure of
+> that endpoint (status note of 2026-12-15 after R39.11.31, item (b)), and it is
+> handled as a stream that ends with an error: the wallet-owned outputs read until
+> then are the pending view of this pass, and no other endpoint is asked in that
+> pass. One debug line names the endpoint in the form of R39.11.29 and says that
+> the poll reached its limit.
+>
+> Without the limit, an endpoint that kept the stream open without ending it held the
+> pass for as long as it did, and with it every later pass of the background sync,
+> since a pass ends with this poll (R39.8.0aj1).
+
 #### Tests
 
 T39.8.0f Background-sync tests shall prove that, after a Light activation
@@ -3844,6 +3860,14 @@ pass scripted, that:
 - a pass that scans refreshes only after its scan;
 - a pass that cannot read the tip refreshes with the wallet's scanned height
   (R39.8.0aj1).
+
+T39.8.0g2 *The time limit of the mempool poll (status note of 2026-12-17 after
+R39.8.0aj1).* Over a local endpoint whose stream sends one wallet-owned output and
+then stays open without ending it, and over one that sends nothing, the poll ends
+at its limit (shortened by the test), with the output read until then in the first
+case and an empty view in the second. The endpoint's exchange is recorded as a
+`timeout`, a second endpoint is not asked, and the debug line carries no path or
+key of the URL. A stream that ends before the limit gives all of its outputs, as before.
 
 #### Deferred Work
 
@@ -10137,3 +10161,8 @@ entries in its list cannot be told apart. Passing the position to the fallback c
   2026-12-15 and rests on this repository's code and ch.51 R27a; no
   forbidden-class input, so it needs no Dirty Gate pass. No cleared sentence
   is edited.
+- *Reloaded-original addition (2026-12-17) -- the status note of that date
+  after R39.8.0aj1, with T39.8.0g2.* A time limit for the mempool poll. It
+  rests on this repository's code and the status note of 2026-12-15 after
+  R39.11.31; no forbidden-class input, so it needs no Dirty Gate pass. No
+  cleared sentence is edited.
