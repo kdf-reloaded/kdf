@@ -445,6 +445,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
   Nothing needs to be done. Detail: PR #634; CRD ch.38 R38.6.4o item 6 (status note of 2026-12-14) and the status
   note of 2026-12-14 before R38.6.4g.
+- **The error of a failed broadcast no longer prints the signed transaction.** When a server or a full node refused a
+  transaction of a UTXO coin, BCH, QTUM, or an SLP or QRC20 token, or did not answer, the error could hold the whole
+  transaction as hex, in logs, swap events and RPC answers. It now shows `<signed transaction>` in its place; the
+  server, the code and the reason are as before. For every coin, an error that keeps a signed transaction now names
+  it by its id. Two warnings of BCH about an output whose transaction cannot be read also name that transaction by
+  its id. A script that reads the transaction from such a text needs another source, such as the swap's recovery
+  record. Detail: PR #650; CRD ch.51 (status note of 2026-12-17 after R27a).
 
 #### EVM coins and ERC20 tokens
 
@@ -619,6 +626,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   An EVM send that waits for another send of the same address when the node is stopping now ends with such an
   error and signs nothing; before, it went on and signed. Nothing needs to be done. Detail: PR #637; CRD ch.51
   (status note of 2026-12-15 after R58B), ch.52 (after R9), ch.35 (after T35.41).
+- **A taker's refund that could not be sent is recorded in one more case.** After a failed refund the taker looks at
+  the chain once more. When no server gave a usable answer until the time limit of that look, the swap ended without
+  a record of the signed refund, and `recover_funds_of_swap` signed a new one. The refund is now in the swap's
+  recovery record in this case too. Nothing needs to be done. Detail: PR #650; CRD ch.51 (status note of 2026-12-17
+  before §51.6K).
 
 #### Shielded coins
 
@@ -638,6 +650,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   rebuild the record could not answer for a payment that was broadcast and not mined yet. The sent transaction is
   now also kept in the coin's address-record file, which no rebuild replaces, until its expiry height has passed.
   It is read even when the wallet database itself cannot be read. Detail: PR #621; CRD ch.39 R39.11.26a.
+- **The change of a shielded send stays spendable when the send is recorded after its block was scanned.** A
+  Light-mode shielded coin (ARRR) records each of its own sends in the wallet database. When the scan had already
+  stored that transaction from its block, the record declared the change again and replaced the note the scan had
+  stored. Every later send that took that change then failed, while the change still counted in the balance. This
+  happened when a taker swap stopped while it waited for its fee's confirmation and found the fee mined after the
+  restart, and it could happen when a block was mined and scanned between a send and its record. The record now
+  leaves the notes of a transaction that is already mined as the scan stored them. The case after a restart came
+  with PR #622 and is in no release. A wallet whose change was hit is repaired by scanning it again: activate the
+  coin once, while no swap of the coin is unfinished, with a `sync_params` start that differs from the current one
+  and lies before the wallet's first funds. Detail: PR #651; CRD ch.39 (status note of 2026-12-17 after R39.8.0ap,
+  T39.8.0n).
 - **An unfinished mempool answer of a `lightwalletd` endpoint no longer stops the background sync of a shielded
   coin.** At the end of each pass the node asks one endpoint for the mempool, to show incoming payments that are not
   mined yet. An endpoint that kept this answer open without finishing it held the pass, and every later pass, for

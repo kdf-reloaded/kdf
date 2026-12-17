@@ -30,7 +30,7 @@ const SECRET_HASH: [u8; 20] = [5; 20];
 
 /// The test parameters with the Ironwood upgrade active from height 5: the build height 12 is on the
 /// Ironwood branch.
-fn ironwood_params() -> ZcoinConsensusParams {
+pub(super) fn ironwood_params() -> ZcoinConsensusParams {
     let mut params = test_params_with_zip212();
     params.ironwood_activation_height = Some(IRONWOOD_HEIGHT);
     params
@@ -115,7 +115,7 @@ fn sapling_verifies_over(fixture: &LightCoinFixture, tx: &ZTransaction, sighash:
 /// [`sapling_verifies_over`] the transaction's own shielded signature hash: a version-6 transaction
 /// without transparent inputs signs its identifier. A sighash off by one bit must not verify, so a pass
 /// is not a verifier that accepts anything.
-fn sapling_verifies(fixture: &LightCoinFixture, tx: &ZTransaction) -> bool {
+pub(super) fn sapling_verifies(fixture: &LightCoinFixture, tx: &ZTransaction) -> bool {
     assert_eq!(tx.version(), TxVersion::V6);
     let sighash = shielded_sighash(tx);
     let mut wrong = sighash;
