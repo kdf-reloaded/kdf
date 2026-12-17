@@ -742,8 +742,15 @@ impl ZCoin {
     /// pause of the coin's send pacing, until it succeeds or the pacing's budget, counted from the first
     /// such refusal, is used up; it then fails with that error naming the time waited (CRD ch.39 R39.8.0ay
     /// items 4 and 5). Nothing is broadcast or recorded before a build succeeds, so a failed one leaves
-    /// every note selectable. No other error is repeated. The section stays held across the pauses: the
-    /// connection holding the file does not need it to finish.
+    /// every note selectable. The section stays held across the pauses: the connection holding the file does
+    /// not need it to finish.
+    ///
+    /// A build that finds too little to spend while the wallet is still scanning new blocks (the typed
+    /// [`GenTxError::ShieldedWalletStillScanning`]) is repeated in the same way, with the same pause, budget and
+    /// bound; the scan does not need the section either. When the budget is used up, the build fails with that
+    /// error, which names what the last build found, the amount required and the time waited (CRD ch.39, the
+    /// note after R39.8.0ay). One budget, counted from the first failure of either kind, covers both. No other
+    /// error is repeated.
     ///
     /// With a `send_deadline` (the bound of a send's wait, R39.8.0at) the repeat does not lengthen the
     /// time before a broadcast either (R39.8.0ay item 4): no build is repeated once the bound has passed,
@@ -769,21 +776,15 @@ impl ZCoin {
         let pacing = self.z_fields.send_pacing;
         let left_to_deadline =
             || send_deadline.map(|deadline| deadline.saturating_duration_since(std::time::Instant::now()));
-        let busy_error = |error: String, first: std::time::Instant| {
-            MmError::new(GenTxError::ShieldedWalletDbBusy {
-                error,
-                waited_secs: first.elapsed().as_secs(),
-            })
-        };
-        // The first refusal of this repeat and the text of the last one.
-        let mut refused: Option<(std::time::Instant, String)> = None;
+        // The first repeated failure of this repeat, with its cause, and the last one.
+        let mut repeated: Option<(std::time::Instant, RepeatCause, GenTxError)> = None;
         loop {
             let busy_wait = match left_to_deadline() {
                 None => pacing.wallet_db_busy_wait,
                 Some(left) => {
                     if left.is_zero() {
-                        if let Some((first, error)) = refused {
-                            return Err(busy_error(error, first));
+                        if let Some((first, _, last)) = repeated {
+                            return MmError::err(with_waited_secs(last, first.elapsed().as_secs()));
                         }
                     }
                     pacing.wallet_db_busy_wait.min(left)
@@ -798,7 +799,7 @@ impl ZCoin {
                 my_addr: &self.z_fields.my_z_addr,
                 prover: &self.z_fields.z_tx_prover,
             };
-            let error = match build_from_wallet_db_waiting(
+            let (cause, error) = match build_from_wallet_db_waiting(
                 &inputs,
                 busy_wait,
                 t_outputs.clone(),
@@ -807,43 +808,65 @@ impl ZCoin {
                 tx_fee.clone(),
                 builder_height,
             ) {
-                Err(e) => match e.get_inner() {
-                    GenTxError::ShieldedWalletDbBusy { error, .. } => error.clone(),
-                    _ => return Err(e),
+                Err(e) => match RepeatCause::of(e.get_inner()) {
+                    Some(cause) => (cause, e.into_inner()),
+                    None => return Err(e),
                 },
                 Ok(built) => {
-                    if let Some((first, _)) = refused {
+                    if let Some((first, first_cause, _)) = repeated {
+                        let found = match first_cause {
+                            RepeatCause::Busy => "the DB was first found held by another connection",
+                            RepeatCause::StillScanning => "the wallet was first found still scanning new blocks",
+                        };
                         log::info!(
-                            "ZCoin {}: the build from the shielded wallet DB succeeded {:?} after the DB was first \
-                             found held by another connection",
+                            "ZCoin {}: the build from the shielded wallet DB succeeded {:?} after {}",
                             self.ticker(),
-                            first.elapsed()
+                            first.elapsed(),
+                            found
                         );
                     }
                     return Ok(built);
                 },
             };
-            let first = match refused {
-                Some((first, _)) => first,
+            let (first, first_cause) = match repeated {
+                Some((first, first_cause, _)) => (first, first_cause),
                 None => {
                     let limit = left_to_deadline().map_or(pacing.wallet_db_busy_budget, |left| {
                         left.min(pacing.wallet_db_busy_budget)
                     });
-                    log::warn!(
-                        "ZCoin {}: the shielded wallet DB is held by another connection ({}); the build is \
-                         repeated for up to {:?}",
-                        self.ticker(),
-                        error,
-                        limit
-                    );
-                    std::time::Instant::now()
+                    match &error {
+                        GenTxError::ShieldedWalletStillScanning {
+                            available, required, ..
+                        } => log::warn!(
+                            "ZCoin {}: the build found {} spendable of the {} required while the wallet is still \
+                             scanning new blocks; the build is repeated for up to {:?}",
+                            self.ticker(),
+                            available,
+                            required,
+                            limit
+                        ),
+                        GenTxError::ShieldedWalletDbBusy { error, .. } => log::warn!(
+                            "ZCoin {}: the shielded wallet DB is held by another connection ({}); the build is \
+                             repeated for up to {:?}",
+                            self.ticker(),
+                            error,
+                            limit
+                        ),
+                        other => log::warn!(
+                            "ZCoin {}: the build is repeated for up to {:?}: {}",
+                            self.ticker(),
+                            limit,
+                            other
+                        ),
+                    }
+                    (std::time::Instant::now(), cause)
                 },
             };
             let deadline_passed = left_to_deadline().is_some_and(|left| left.is_zero());
             if first.elapsed() >= pacing.wallet_db_busy_budget || deadline_passed {
-                return Err(busy_error(error, first));
+                return MmError::err(with_waited_secs(error, first.elapsed().as_secs()));
             }
-            refused = Some((first, error));
+            repeated = Some((first, first_cause, error));
             let pause = left_to_deadline().map_or(pacing.wallet_db_busy_retry, |left| {
                 left.min(pacing.wallet_db_busy_retry)
             });
@@ -1417,6 +1440,12 @@ static FIRST_IRONWOOD_BUILD_STARTED: AtomicBool = AtomicBool::new(false);
 /// [`GenTxError::ShieldedWalletDbBusy`], recognized from SQLite's result code (item 3); every other wallet
 /// database error is [`GenTxError::ShieldedWalletDb`]. The database phase and the proving both run in
 /// `block_in_place`, because a wait inside SQLite sleeps the calling thread.
+///
+/// The reads of the database phase (the heights, the note selection, the anchor's root and the paths of the
+/// notes) are one write transaction, so a commit of the scan cannot fall between two of them; the proving runs
+/// after the transaction. A selection that does not cover the amount fails with
+/// [`GenTxError::ShieldedWalletStillScanning`] when, in the same transaction, the wallet's chain tip is above its
+/// highest scanned block, and with [`GenTxError::InsufficientBalance`] otherwise.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn build_from_wallet_db_waiting(
     inputs: &WalletDbBuild<'_>,
@@ -1454,60 +1483,112 @@ pub(crate) fn build_from_wallet_db_waiting(
         let mut wallet_db =
             z_coin_wallet_db::open_wallet_db_for_writing(inputs.wallet_db_path, inputs.params.clone(), busy_wait)
                 .map_to_mm(|e| wallet_db_build_error(z_coin_wallet_db::sqlite_error_is_busy(&e), e))?;
-        let account_id = wallet_db
-            .get_account_ids()
-            .map_to_mm(|e| wallet_db_build_error(z_coin_wallet_db::wallet_db_error_is_busy(&e), e))?
-            .into_iter()
-            .next()
-            .or_mm_err(|| GenTxError::ShieldedWalletDb("shielded wallet DB has no account".to_owned()))?;
-        let (height, anchor_height) = wallet_db
-            .get_target_and_anchor_heights(NonZeroU32::MIN)
-            .map_to_mm(|e| wallet_db_build_error(z_coin_wallet_db::wallet_db_error_is_busy(&e), e))?
-            .or_mm_err(|| GenTxError::ShieldedWalletDb("shielded wallet DB scan is required".to_owned()))?;
-        let selected_notes = wallet_db
-            .select_spendable_notes(
-                account_id,
-                TargetValue::AtLeast(target_value),
-                &[ShieldedPool::Sapling],
-                height,
-                ConfirmationsPolicy::MIN,
-                &[],
-                // The wallet takes no shielded note locks, so lock state is ignored.
-                LockFilter::Unfiltered,
-            )
-            .map_to_mm(|e| wallet_db_build_error(z_coin_wallet_db::wallet_db_error_is_busy(&e), e))?
-            .take_sapling();
-        let selected_value_sat = selected_notes
-            .iter()
-            .try_fold(0u64, |sum, note| {
-                note.note_value()
-                    .ok()
-                    .and_then(|value| sum.checked_add(u64::from(value)))
-            })
-            .or_mm_err(|| GenTxError::NumConversion(NumConversError("ZCoin selected note overflow".to_owned())))?;
-        if selected_value_sat < total_required_sat {
-            return MmError::err(GenTxError::InsufficientBalance {
-                coin: inputs.ticker.into(),
-                available: big_decimal_from_sat_unsigned(selected_value_sat, inputs.decimals),
-                required: big_decimal_from_sat_unsigned(total_required_sat, inputs.decimals),
-            });
-        }
+        // The heights, the note selection, the anchor's root and the paths of the notes are read in one write
+        // transaction, which waits for the file at its start. A commit of the scan then falls before or after
+        // the four reads, never between two of them, so they all come from one state of the database.
+        wallet_db
+            .transactionally(|wallet_db| {
+                let account_id = wallet_db
+                    .get_account_ids()
+                    .map_to_mm(|e| wallet_db_build_error(z_coin_wallet_db::wallet_db_error_is_busy(&e), e))?
+                    .into_iter()
+                    .next()
+                    .or_mm_err(|| GenTxError::ShieldedWalletDb("shielded wallet DB has no account".to_owned()))?;
+                let (height, anchor_height) = wallet_db
+                    .get_target_and_anchor_heights(NonZeroU32::MIN)
+                    .map_to_mm(|e| wallet_db_build_error(z_coin_wallet_db::wallet_db_error_is_busy(&e), e))?
+                    .or_mm_err(|| GenTxError::ShieldedWalletDb("shielded wallet DB scan is required".to_owned()))?;
+                #[cfg(test)]
+                wallet_db_step_done(inputs.wallet_db_path, WalletDbStep::HeightsRead);
+                let selected_notes = wallet_db
+                    .select_spendable_notes(
+                        account_id,
+                        TargetValue::AtLeast(target_value),
+                        &[ShieldedPool::Sapling],
+                        height,
+                        ConfirmationsPolicy::MIN,
+                        &[],
+                        // The wallet takes no shielded note locks, so lock state is ignored.
+                        LockFilter::Unfiltered,
+                    )
+                    .map_to_mm(|e| wallet_db_build_error(z_coin_wallet_db::wallet_db_error_is_busy(&e), e))?
+                    .take_sapling();
+                let selected_value_sat = selected_notes
+                    .iter()
+                    .try_fold(0u64, |sum, note| {
+                        note.note_value()
+                            .ok()
+                            .and_then(|value| sum.checked_add(u64::from(value)))
+                    })
+                    .or_mm_err(|| {
+                        GenTxError::NumConversion(NumConversError("ZCoin selected note overflow".to_owned()))
+                    })?;
+                if selected_value_sat < total_required_sat {
+                    let available = big_decimal_from_sat_unsigned(selected_value_sat, inputs.decimals);
+                    let required = big_decimal_from_sat_unsigned(total_required_sat, inputs.decimals);
+                    // Read in the same transaction as the selection: while the wallet's chain tip is above its
+                    // highest scanned block, the scan of new blocks has not finished, and the library offers no
+                    // note of a part of the tree that still has blocks to scan.
+                    let chain_tip = wallet_db
+                        .chain_height()
+                        .map_to_mm(|e| wallet_db_build_error(z_coin_wallet_db::wallet_db_error_is_busy(&e), e))?;
+                    let scanned = wallet_db
+                        .block_max_scanned()
+                        .map_to_mm(|e| wallet_db_build_error(z_coin_wallet_db::wallet_db_error_is_busy(&e), e))?
+                        .map(|block| block.block_height());
+                    let still_scanning = match (chain_tip, scanned) {
+                        (Some(tip), Some(scanned)) => tip > scanned,
+                        (Some(_), None) => true,
+                        (None, _) => false,
+                    };
+                    let coin = inputs.ticker.to_owned();
+                    let error = if still_scanning {
+                        GenTxError::ShieldedWalletStillScanning {
+                            coin,
+                            available,
+                            required,
+                            waited_secs: 0,
+                        }
+                    } else {
+                        GenTxError::InsufficientBalance {
+                            coin,
+                            available,
+                            required,
+                        }
+                    };
+                    return Err(SpendInputsError::Build(MmError::new(error)));
+                }
+                #[cfg(test)]
+                wallet_db_step_done(inputs.wallet_db_path, WalletDbStep::NotesSelected);
 
-        let sapling_anchor = wallet_db
-            .with_sapling_tree_mut(|tree| tree.root_at_checkpoint_id(&anchor_height))
-            .map_to_mm(|e| wallet_db_build_error(z_coin_wallet_db::error_chain_is_busy(&e), e))?
-            .or_mm_err(|| GenTxError::ShieldedWalletDb("shielded wallet anchor is unavailable".to_owned()))?;
-        let mut selected_notes_with_paths = Vec::with_capacity(selected_notes.len());
-        for selected in selected_notes {
-            let merkle_path = wallet_db
-                .with_sapling_tree_mut(|tree| {
-                    tree.witness_at_checkpoint_id_caching(selected.note_commitment_tree_position(), &anchor_height)
-                })
-                .map_to_mm(|e| wallet_db_build_error(z_coin_wallet_db::error_chain_is_busy(&e), e))?
-                .or_mm_err(|| GenTxError::FailedToGetMerklePath)?;
-            selected_notes_with_paths.push((selected.spending_key_scope(), selected.note().clone(), merkle_path));
-        }
-        Ok::<_, MmError<GenTxError>>((selected_value_sat, sapling_anchor, selected_notes_with_paths))
+                let sapling_anchor = wallet_db
+                    .with_sapling_tree_mut(|tree| tree.root_at_checkpoint_id(&anchor_height))
+                    .map_to_mm(|e| wallet_db_build_error(z_coin_wallet_db::error_chain_is_busy(&e), e))?
+                    .or_mm_err(|| GenTxError::ShieldedWalletDb("shielded wallet anchor is unavailable".to_owned()))?;
+                #[cfg(test)]
+                wallet_db_step_done(inputs.wallet_db_path, WalletDbStep::AnchorRead);
+                let mut selected_notes_with_paths = Vec::with_capacity(selected_notes.len());
+                for selected in selected_notes {
+                    let merkle_path = wallet_db
+                        .with_sapling_tree_mut(|tree| {
+                            tree.witness_at_checkpoint_id_caching(
+                                selected.note_commitment_tree_position(),
+                                &anchor_height,
+                            )
+                        })
+                        .map_to_mm(|e| wallet_db_build_error(z_coin_wallet_db::error_chain_is_busy(&e), e))?
+                        .or_mm_err(|| GenTxError::FailedToGetMerklePath)?;
+                    selected_notes_with_paths.push((
+                        selected.spending_key_scope(),
+                        selected.note().clone(),
+                        merkle_path,
+                    ));
+                    #[cfg(test)]
+                    wallet_db_step_done(inputs.wallet_db_path, WalletDbStep::PathRead);
+                }
+                Ok::<_, SpendInputsError>((selected_value_sat, sapling_anchor, selected_notes_with_paths))
+            })
+            .map_err(SpendInputsError::into_build_error)
     })?;
 
     // `height` above only selects notes and picks the anchor from the wallet database. The builder
@@ -1650,6 +1731,83 @@ fn wallet_db_build_error(busy: bool, error: impl fmt::Display) -> GenTxError {
     }
 }
 
+/// Why a Light-mode build from the wallet database is repeated: the two errors that are.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug)]
+enum RepeatCause {
+    /// [`GenTxError::ShieldedWalletDbBusy`] (CRD ch.39 R39.8.0ay item 4).
+    Busy,
+    /// [`GenTxError::ShieldedWalletStillScanning`] (CRD ch.39, the note after R39.8.0ay).
+    StillScanning,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl RepeatCause {
+    fn of(error: &GenTxError) -> Option<RepeatCause> {
+        match error {
+            GenTxError::ShieldedWalletDbBusy { .. } => Some(RepeatCause::Busy),
+            GenTxError::ShieldedWalletStillScanning { .. } => Some(RepeatCause::StillScanning),
+            _ => None,
+        }
+    }
+}
+
+/// `error` naming `secs` as the time its build was repeated; an error that names no such time is unchanged.
+#[cfg(not(target_arch = "wasm32"))]
+fn with_waited_secs(error: GenTxError, secs: u64) -> GenTxError {
+    match error {
+        GenTxError::ShieldedWalletDbBusy { error, .. } => GenTxError::ShieldedWalletDbBusy {
+            error,
+            waited_secs: secs,
+        },
+        GenTxError::ShieldedWalletStillScanning {
+            coin,
+            available,
+            required,
+            ..
+        } => GenTxError::ShieldedWalletStillScanning {
+            coin,
+            available,
+            required,
+            waited_secs: secs,
+        },
+        other => other,
+    }
+}
+
+/// Why the reads of a build from the wallet database failed: the transaction around them could not be started
+/// or committed, or a read failed with the error of the build.
+#[cfg(not(target_arch = "wasm32"))]
+enum SpendInputsError {
+    Transaction(db_common::sqlite::rusqlite::Error),
+    Build(MmError<GenTxError>),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl From<db_common::sqlite::rusqlite::Error> for SpendInputsError {
+    fn from(error: db_common::sqlite::rusqlite::Error) -> Self { SpendInputsError::Transaction(error) }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl From<MmError<GenTxError>> for SpendInputsError {
+    fn from(error: MmError<GenTxError>) -> Self { SpendInputsError::Build(error) }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SpendInputsError {
+    /// The error of the build: a transaction refused because another connection holds the file is
+    /// [`GenTxError::ShieldedWalletDbBusy`], as a refused read is.
+    fn into_build_error(self) -> MmError<GenTxError> {
+        match self {
+            SpendInputsError::Transaction(error) => MmError::new(wallet_db_build_error(
+                z_coin_wallet_db::sqlite_error_is_busy(&error),
+                error,
+            )),
+            SpendInputsError::Build(error) => error,
+        }
+    }
+}
+
 /// How many builds from a wallet database each wallet database file saw, for the tests of the repeat
 /// (CRD ch.39 T39.8.0l).
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -1697,11 +1855,20 @@ pub(crate) fn build_attempts(wallet_db_path: &Path) -> usize {
         .unwrap_or(0)
 }
 
-/// A point in the record of a sent transaction where a test can run a commit of another connection to the
-/// wallet database, or look at it.
+/// A point in a build from the wallet database or in the record of a sent transaction where a test can start or
+/// run a commit of another connection to the wallet database, or look at it. The four steps of a build all lie
+/// inside the build's one transaction.
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum WalletDbStep {
+    /// The build has read the target height and the anchor height.
+    HeightsRead,
+    /// The build has selected notes that cover the amount.
+    NotesSelected,
+    /// The build has read the root of the note commitment tree at the anchor height.
+    AnchorRead,
+    /// The build has read the path of one of the selected notes.
+    PathRead,
     /// The record has made its reads and has not opened its write transaction yet.
     RecordReadsDone,
     /// The record has read the mined height of the transaction inside its write transaction and has not
@@ -1724,7 +1891,8 @@ fn wallet_db_step_done(wallet_db_path: &Path, step: WalletDbStep) {
     }
 }
 
-/// Runs `hook` once, the next time `step` is done on the wallet database at `wallet_db_path`.
+/// Runs `hook` once, the next time `step` is done on the wallet database at `wallet_db_path`, by a build or by the
+/// record of a sent transaction. A build's steps run the hook inside the build's transaction.
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) fn after_next_wallet_db_step(
     wallet_db_path: &Path,

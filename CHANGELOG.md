@@ -701,6 +701,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   coin once, while no swap of the coin is unfinished, with a `sync_params` start that differs from the current one
   and lies before the wallet's first funds. Detail: PR #651; CRD ch.39 (status note of 2026-12-17 after R39.8.0ap,
   T39.8.0n).
+- **A shielded send no longer fails because the wallet scan committed blocks while it was built.** A Light-mode
+  shielded coin (ARRR) read the notes and the tree for a send in several separate reads, and a scan that committed
+  new blocks, pruned old checkpoints or rewound the wallet in between could make the send fail. A payment made
+  while the scan was between its two commits could also find nothing to spend. The reads of a send are now one
+  transaction. A send that finds too little to spend while the wallet is still scanning new blocks is repeated
+  every 2 seconds for up to 120 seconds, as a send is repeated when the wallet database is busy; if it still fails,
+  its error says that the wallet was still scanning, with the amount found, the amount required and the time
+  waited. A shortfall while the scan has caught up fails at once, as before. Native mode is unchanged. Detail: PR
+  #653; CRD ch.39 (status note of 2026-12-17 after R39.8.0ay, T39.8.0o).
+- **Orders and new swaps of a shielded coin pause while its wallet scan is behind.** A Light-mode shielded coin
+  (ARRR) is now not ready for a new swap while its wallet scan has not finished its first pass, while the last
+  wallet sync failed, or while the scan is more than 3 blocks behind the chain tip. As when its servers do not
+  answer, the maker's orders with the coin are paused and announced again when it is ready, and a taker's `buy`
+  or `sell` is refused with the text "<ticker>: swap evidence not available (<kind>); try again when the coin's
+  wallet scan has caught up". A taker swap checks once more before it sends its fee and ends there when the coin is
+  not ready. A swap that has sent its fee is not affected. Native mode is unchanged.
+  Detail: PR #653; CRD ch.51 (status note of 2026-12-17 under R100).
 
 ### Tests
 

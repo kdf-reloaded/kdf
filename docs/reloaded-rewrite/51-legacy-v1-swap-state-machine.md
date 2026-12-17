@@ -2878,6 +2878,30 @@ follows. It also adds one member to the answers that the status note of
    connected or times out, so at the limit a pair can be paused for that time
    and until the next pass.
 
+*Status note (2026-12-17, clean side; Reloaded-original; maintainer decision of
+2026-12-17). A shielded coin's wallet scan in the readiness check.* It adds no
+condition to R100 and changes no sentence above. It adds to item 1 of the
+status note of 2026-11-26, for a shielded coin in Light mode only.
+
+1. *Not ready.* Besides its servers, such a coin is not ready while its wallet
+   scan has not finished its first pass, while the last pass of its wallet sync
+   failed (until a pass succeeds), or while the scan is more than 3 blocks
+   behind the chain tip the wallet knows. The margin of 3 blocks is fixed.
+2. *Kinds.* The kinds in the coin's text are "the wallet scan has not finished
+   its first pass", "the last wallet sync failed" and "the wallet scan is <n>
+   blocks behind the chain tip". None of them names a host or an error text.
+3. *Where.* Everything else is as under the status notes of 2026-11-26 and
+   2026-11-27: a maker declines a request and pauses its orders, one log line
+   names each change of the coin between ready and not ready, a taker refuses
+   `buy` and `sell`, and a taker swap ends before its fee is sent. A swap that
+   has sent its fee is not affected, and a maker still sends its payment.
+4. *Taker's text.* For these three kinds the refusal a taker gets ends with
+   "try again when the coin's wallet scan has caught up" in place of the advice
+   about the coin's servers.
+5. *Reads.* The check reads the scan's state from memory and never opens the
+   wallet database, so a scan that holds the file does not delay it.
+6. *Native mode* reads through the operator's own daemon and is unchanged.
+
 > **Status note (2026-11-27, Reloaded-original, clean side; maintainer
 > decision of 2026-11-27).** The confirmation wait of an EVM coin under
 > the agreed-reads policy is agreed by two nodes for every caller. The
@@ -8418,10 +8442,16 @@ reference rows alike.
   2026-12-17 and rest on this repository's code. They take no reference input
   besides the cleared text of §51.6L and §51.6M that they name, and no
   forbidden-class input, and change no sentence of the chapter.
+- *Clean-side addition of 2026-12-17 (PR #653):* the status note of that date
+  under R100 (a shielded coin's wallet scan in the readiness check). It records
+  the maintainer's decision of 2026-12-17 and rests on this repository's code;
+  its tests are T39.8.0o in chapter 39. Reloaded-original; it takes no
+  reference input and no forbidden-class input and changes no sentence of the
+  chapter.
 - *Clean-side addition of 2026-12-17 (PR #654):* the second status
   note of that date at the end of §51.6M (`recover_funds_of_swap` for a swap
   that is still claiming), the notes of that date after R76, R116, R135 and
-  T57 that point at it, and the test row T75. Reloaded-original; they record the maintainer's
-  decisions of 2026-12-15 and 2026-12-17 and rest on this repository's code.
-  They take no reference input and no forbidden-class input and change no
-  sentence of the chapter.
+  T57 that point at it, and the test row T75. Reloaded-original; they
+  record the maintainer's decisions of 2026-12-15 and 2026-12-17 and rest on
+  this repository's code. They take no reference input and no forbidden-class
+  input and change no sentence of the chapter.
