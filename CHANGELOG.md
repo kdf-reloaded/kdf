@@ -286,6 +286,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   from the start, before the swaps resume.
   ZHTLC and coins that are not UTXO coins are not checked. Detail: CRD ch.51, status note of 2026-12-15 before
   §51.7; PR #636; [Network configuration](docs/NETWORK_CONFIG.md#unconfirmed-chain-limit).
+- **A swap payment that a node refuses because of a long unconfirmed chain is sent again after the next block.** The
+  check above prevents most of these refusals, but not all: another wallet with the same seed can make the chain
+  longer at any time. Until now the refusal (`too-long-mempool-chain`) ended the swap. Now the swap keeps the signed
+  payment and sends the same transaction again after each new block, until the time for the payment is over. It signs
+  a new payment only when a block shows that the old one can no longer be mined, so that a swap does not pay twice. This
+  applies to both payments of legacy swaps on UTXO coins, BCH, QTUM, QRC20 and SLP tokens, not to shielded coins.
+
+  **Every payment of these coins is now saved in the swap's own record before it is sent**, also without a refusal. If
+  the record cannot be written, for example on a full disk, nothing is sent and the swap ends without a payment. The
+  saved copy is in no RPC answer.
+
+  **Limits:** a maker has at most 10 minutes after the taker fee, so a slow chain may have no block in time. When
+  several payments wait for the same output, some need more than one block. Detail: PR #648; CRD ch.51, status note of
+  2026-12-17 after R29.
 - **A maker's orders are paused when the wallet's chain of unconfirmed transactions has no room for any of them.**
   Before, the maker declined such requests while its orders stayed in the order book, so takers kept matching orders
   that nobody answered. Now all own orders of a pair are paused when none of them has room for its minimum volume.
@@ -487,6 +501,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `timeout_in_minutes`, the cancellation answered success when the timeout ended at that moment, but it was not
   announced and the saved order was not deleted, so the order came back at the next start with its full timeout.
   Detail: PR #645; CRD ch.12, second status note of 2026-12-16 after R7b.
+- **A taker order that becomes a maker order is no longer lost when the node stops at that moment or the disk
+  refuses.** A taker order that finds no match in time becomes a maker order. Its saved taker order was deleted before
+  the maker order was written, so a stop in between lost it. A maker order that could not be written, on a full disk for
+  example, worked until the next start and was then gone. Now the maker order is written first. If a stop leaves both
+  on the disk, the next start restores the maker order and deletes the saved taker order.
+
+  **What changes while the disk refuses:** the order stays a taker order. It is not announced, `my_orders` lists it and
+  it can be cancelled, but it cannot be matched. The node tries again every 60 seconds, with one warning per attempt,
+  until the order has become a maker order. Until now such an order was announced, and lost at the next start.
+  Detail: PR #646; CRD ch.12, status note of 2026-12-16 after R7c.
+- **A finished taker order no longer comes back when the disk refuses to delete it.** When a taker order was cancelled,
+  filled or timed out, its saved order was deleted in one attempt, and a failure was only logged. The next start then
+  restored the finished order. Now the node makes three attempts, and after that tries again every 60 seconds until the
+  saved order is gone. If the node stops before that, the order can still come back. Detail: PR #646; CRD ch.12, status
+  note of 2026-12-16 after R7c.
+- **`my_orders` and `order_status` no longer miss an order that is just becoming a maker order.** Called at that moment,
+  `my_orders` left the order out and `order_status` answered that it does not exist. Detail: PR #646; CRD ch.12,
+  status note of 2026-12-16 after R7c.
 
 #### Swaps
 

@@ -248,6 +248,7 @@ pub mod rpc_command;
 #[cfg(test)]
 mod rpc_response_tests;
 pub mod saved_fee;
+pub mod saved_payment;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod sql_tx_history_storage;
 #[doc(hidden)]

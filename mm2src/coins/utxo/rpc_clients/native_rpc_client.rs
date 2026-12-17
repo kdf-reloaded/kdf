@@ -880,6 +880,21 @@ impl NativeClientImpl {
         )
     }
 
+    /// The ids of the wallet's transactions in a block of the active chain, from the block at height `from_block` on.
+    pub(crate) async fn wallet_transactions_mined_since(&self, from_block: u64) -> Result<Vec<H256Json>, String> {
+        // `listsinceblock` lists what came after the block it is given.
+        let before = try_s!(self.get_block_hash(from_block.saturating_sub(1)).compat().await);
+        let listed = try_s!(self.list_since_block(before).compat().await);
+        // A transaction with several outputs of the wallet is listed once for each.
+        let mined: std::collections::HashSet<H256Json> = listed
+            .transactions
+            .into_iter()
+            .filter(|tx| tx.confirmations >= 1)
+            .map(|tx| tx.txid)
+            .collect();
+        Ok(mined.into_iter().collect())
+    }
+
     /// https://developer.bitcoin.org/reference/rpc/sendtoaddress.html
     pub fn send_to_address(&self, addr: &str, amount: &BigDecimal) -> RpcRes<H256Json> {
         rpc_func!(self, "sendtoaddress", addr, amount)

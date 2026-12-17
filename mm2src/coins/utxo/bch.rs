@@ -650,6 +650,34 @@ impl SwapOps for BchCoin {
         Some(utxo_common::broadcast_saved_taker_fee(self, tx_bytes).await)
     }
 
+    fn saves_payment_before_broadcast(&self) -> bool { crate::utxo::payment_dead::saves_payments(self.as_ref()) }
+
+    async fn send_payment_saved_first(
+        &self,
+        payment: &crate::saved_payment::SwapPaymentArgs,
+        save: crate::saved_fee::SaveSignedFee,
+    ) -> Option<Result<TransactionEnum, TransactionErr>> {
+        if !crate::utxo::payment_dead::saves_payments(self.as_ref()) {
+            return None;
+        }
+        Some(utxo_common::send_payment_saved_first(self.clone(), payment, save).await)
+    }
+
+    async fn broadcast_saved_payment(&self, tx_bytes: &[u8]) -> Option<Result<TransactionEnum, TransactionErr>> {
+        if !crate::utxo::payment_dead::saves_payments(self.as_ref()) {
+            return None;
+        }
+        Some(utxo_common::broadcast_saved_payment(self, tx_bytes).await)
+    }
+
+    async fn is_saved_payment_dead(
+        &self,
+        tx_bytes: &[u8],
+        payment: &crate::saved_payment::SwapPaymentArgs,
+    ) -> Result<bool, String> {
+        utxo_common::is_saved_payment_dead(self.as_ref(), &self.swap_evidence_policy(), tx_bytes, payment).await
+    }
+
     fn send_maker_payment(
         &self,
         time_lock: u32,

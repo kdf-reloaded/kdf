@@ -2,7 +2,8 @@
 
 use super::*;
 use crate::broadcast_watch::{hand_over_built, hand_over_outcome, is_electrum_refusal, outcome_of};
-use crate::saved_fee::SaveSignedFee;
+use crate::saved_fee::{SaveFirst, SaveSignedFee, SavedTx};
+use crate::saved_payment::SwapPaymentArgs;
 use crate::swap_evidence::SwapEvidencePolicy;
 use crate::utxo::min_fee_retry::{raise_to_kept_rate, send_with_min_fee_retry, BuildFailure, BuiltSend, InputCheck,
                                  SendRate};
@@ -223,6 +224,77 @@ where
     crate::utxo::broadcast_saved_utxo_fee(coin, tx_bytes)
         .await
         .map(TransactionEnum::from)
+}
+
+/// The maker or the taker payment of a legacy swap (the two are built the same way), signed and saved before it is
+/// broadcast: every signed version is handed to `save`, and broadcast only once the swap has saved it. In native mode
+/// the address of the payment's script is imported before the send, as in [`send_maker_payment`]. The standard UTXO
+/// coins, BCH and QTUM send their payments through it.
+pub async fn send_payment_saved_first<T>(
+    coin: T,
+    payment: &SwapPaymentArgs,
+    save: SaveSignedFee,
+) -> Result<TransactionEnum, TransactionErr>
+where
+    T: UtxoCommonOps + GetUtxoListOps,
+{
+    let SwapPaymentOutputsResult {
+        payment_address,
+        outputs,
+    } = try_tx_s!(generate_swap_payment_outputs(
+        &coin,
+        payment.time_lock,
+        &payment.my_pub,
+        &payment.other_pub,
+        &payment.secret_hash,
+        payment.amount.clone()
+    ));
+    if let UtxoRpcClientEnum::Native(client) = &coin.as_ref().rpc_client {
+        let address = try_tx_s!(payment_address.display_address());
+        client
+            .import_address(&address, &address, false)
+            .compat()
+            .await
+            .map_err(|e| TransactionErr::Plain(ERRL!("{}", e)))?;
+    }
+    crate::utxo::send_outputs_from_my_address_saved_first(coin, outputs, Some(SaveFirst::payment(save)))
+        .await
+        .map(TransactionEnum::from)
+}
+
+/// Broadcasts the payment a swap saved, again, and signs nothing; see [`crate::utxo::broadcast_saved_utxo_tx`].
+pub async fn broadcast_saved_payment<T>(coin: &T, tx_bytes: &[u8]) -> Result<TransactionEnum, TransactionErr>
+where
+    T: UtxoCommonOps + GetUtxoListOps,
+{
+    crate::utxo::broadcast_saved_utxo_tx(coin, tx_bytes, SavedTx::Payment)
+        .await
+        .map(TransactionEnum::from)
+}
+
+/// Whether the saved payment `tx_bytes` can no longer be mined, for a coin whose payment pays a payment script: the
+/// standard UTXO coins, QTUM, BCH and the SLP tokens (with their platform coin). A transaction that pays the payment
+/// script of this swap is a version of the payment, whatever else it holds.
+pub async fn is_saved_payment_dead(
+    coin: &UtxoCoinFields,
+    policy: &SwapEvidencePolicy,
+    tx_bytes: &[u8],
+    payment: &SwapPaymentArgs,
+) -> Result<bool, String> {
+    let redeem_script = payment_script(
+        payment.time_lock,
+        &payment.secret_hash,
+        &try_s!(Public::from_slice(&payment.my_pub)),
+        &try_s!(Public::from_slice(&payment.other_pub)),
+    );
+    let payment_output = Builder::build_p2sh(&dhash160(&redeem_script).into()).to_bytes();
+    crate::utxo::payment_dead::is_payment_dead(coin, policy, tx_bytes, payment.search_from_block, |spender| {
+        Ok(spender
+            .outputs
+            .iter()
+            .any(|output| output.script_pubkey == payment_output))
+    })
+    .await
 }
 
 /// Builds the transaction outputs for a taker fee payment.
