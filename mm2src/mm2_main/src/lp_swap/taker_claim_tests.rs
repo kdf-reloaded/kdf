@@ -31,6 +31,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+#[path = "taker_claim_request_tests.rs"] mod requests;
+
 const MINUTE: u64 = 60;
 const HOUR: u64 = 60 * MINUTE;
 const SEND: &str = "send None";
@@ -212,17 +214,26 @@ fn utxo_coin() { TestCoin::claim_is_utxo_transaction.mock_safe(|_| MockResult::R
 
 /// Runs the stages from `command` as the run loop does: every event is saved, then applied. The answer is the events
 /// of the run; it ends at the finish, or when the node is stopping.
-fn drive(swap: &TakerSwap, mut command: TakerSwapCommand, follow: KeptSendPacing) -> Vec<TakerSwapEvent> {
+fn drive(swap: &TakerSwap, command: TakerSwapCommand, follow: KeptSendPacing) -> Vec<TakerSwapEvent> {
+    block_on(drive_at(swap, command, follow, scripted_pace()))
+}
+
+/// [`drive`] with the pace of the stages given.
+async fn drive_at(
+    swap: &TakerSwap,
+    mut command: TakerSwapCommand,
+    follow: KeptSendPacing,
+    pace: ClaimWaitPacing,
+) -> Vec<TakerSwapEvent> {
     let mut all = Vec::new();
     loop {
-        let pace = scripted_pace();
         let (next, events) = match command {
-            TakerSwapCommand::SpendMakerPayment => block_on(swap.spend_maker_payment_following(pace, follow)),
+            TakerSwapCommand::SpendMakerPayment => swap.spend_maker_payment_following(pace, follow).await,
             TakerSwapCommand::SpendMakerPaymentAfterFailedSend => {
-                block_on(swap.spend_maker_payment_after_failed_send(pace, follow))
+                swap.spend_maker_payment_after_failed_send(pace, follow).await
             },
-            TakerSwapCommand::ConfirmMakerPaymentSpend => block_on(swap.confirm_maker_payment_spend(pace, follow)),
-            other => block_on(swap.handle_command(other)),
+            TakerSwapCommand::ConfirmMakerPaymentSpend => swap.confirm_maker_payment_spend(pace, follow).await,
+            other => swap.handle_command(other).await,
         }
         .unwrap();
         for event in events {
@@ -230,7 +241,7 @@ fn drive(swap: &TakerSwap, mut command: TakerSwapCommand, follow: KeptSendPacing
                 timestamp: 0,
                 event: event.clone(),
             };
-            block_on(save_my_taker_swap_event(&swap.ctx, swap, saved)).unwrap();
+            save_my_taker_swap_event(&swap.ctx, swap, saved).await.unwrap();
             swap.apply_event(event.clone());
             all.push(event);
         }

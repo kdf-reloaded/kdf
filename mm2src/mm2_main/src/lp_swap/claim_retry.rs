@@ -50,7 +50,7 @@ pub struct ClaimRetry {
 }
 
 /// The moment [`LEAD_BEFORE_LOCK_SECS`] before the lock time of the maker payment.
-fn lead_moment(lock: u64) -> u64 { lock.saturating_sub(LEAD_BEFORE_LOCK_SECS) }
+pub(super) fn lead_moment(lock: u64) -> u64 { lock.saturating_sub(LEAD_BEFORE_LOCK_SECS) }
 
 /// `at`, or the moment [`LEAD_BEFORE_LOCK_SECS`] before the lock time `lock` when that moment is ahead of `now` and
 /// earlier than `at`: no pause runs past it.
@@ -81,8 +81,33 @@ pub(super) fn claim_pause_secs(tries: u32, now: u64, lock: u64) -> u64 {
     not_past_the_lead(now, now + pause, lock) - now
 }
 
+/// When the next try or look of the send stage comes, after one that ended at `now`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct NextTry {
+    /// In seconds since the epoch, and never before `now`.
+    pub(super) at: u64,
+    /// Whether the try or look that ended was a requested one that leaves the node's own pauses as they were.
+    pub(super) own_pauses_go_on: bool,
+}
+
+/// The next try after a try or look that ended at `now`; `pause` is the pause after it as a try of the run's own, in
+/// seconds. `planned` is the end of the pause that a request ended early, when the try was a requested one: a moment
+/// that is still ahead stays. One that has passed was taken by the requested try, which then counts as the run's own.
+pub(super) fn next_try(planned: Option<u64>, now: u64, pause: u64) -> NextTry {
+    match planned {
+        Some(at) if at > now => NextTry {
+            at,
+            own_pauses_go_on: true,
+        },
+        _ => NextTry {
+            at: now + pause,
+            own_pauses_go_on: false,
+        },
+    }
+}
+
 /// The looks in a row that gave no agreed answer and were not followed by a send.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct UnansweredLooks {
     /// The moment of the first of them.
     since: Option<u64>,
@@ -312,6 +337,21 @@ mod tests {
             }
         }
         assert_eq!(unconfirmed_refund_pause_secs(1, LOCK, LOCK), MINUTE);
+    }
+
+    #[test]
+    fn a_requested_try_leaves_the_planned_moment_until_it_has_passed() {
+        // (the planned moment, now, the next try, the own pauses go on)
+        let cases = [
+            (None, 100, 160, false),
+            (Some(101), 100, 101, true),
+            (Some(500), 100, 500, true),
+            (Some(100), 100, 160, false),
+            (Some(99), 100, 160, false),
+        ];
+        for (planned, now, at, own_pauses_go_on) in cases {
+            assert_eq!(next_try(planned, now, 60), NextTry { at, own_pauses_go_on });
+        }
     }
 
     #[test]

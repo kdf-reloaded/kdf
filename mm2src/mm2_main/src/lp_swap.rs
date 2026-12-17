@@ -57,6 +57,7 @@
 
 use crate::mm2::lp_network::{broadcast_p2p_msg, Libp2pPeerId};
 use async_std::sync as async_std_sync;
+use claim_request::ClaimRequests;
 use coins::{lp_coinfind, lp_coinfind_or_err, CoinFindError, HtlcPaymentCheck, MmCoinEnum, TradeFee, TransactionEnum,
             SWAP_HTLC_PUBKEY_LEN};
 use common::log::{debug, id_for_log, warn};
@@ -94,6 +95,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 #[path = "lp_swap/chain_places.rs"] pub(crate) mod chain_places;
 #[path = "lp_swap/check_balance.rs"] mod check_balance;
+#[path = "lp_swap/claim_request.rs"] mod claim_request;
 #[path = "lp_swap/claim_retry.rs"] mod claim_retry;
 #[path = "lp_swap/dex_fee.rs"] mod dex_fee;
 #[path = "lp_swap/display_amounts.rs"]
@@ -298,6 +300,10 @@ pub trait AtomicSwap: Send + Sync {
     fn maker_coin(&self) -> &str;
 
     fn taker_coin(&self) -> &str;
+
+    /// The claim stages of the run, which a call of `recover_funds_of_swap` can ask for a try. `None`: the run of the
+    /// swap has none that can be asked.
+    fn claim_requests(&self) -> Option<&ClaimRequests> { None }
 }
 
 #[derive(Serialize)]
@@ -747,6 +753,16 @@ pub(crate) fn remove_active_swap_v2_for_test(ctx: &MmArc, uuid: &Uuid) {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) fn register_running_swap_for_test(ctx: &MmArc, swap: Arc<dyn AtomicSwap>) -> RunningSwapGuard {
     SwapsContext::from_ctx(ctx).unwrap().register_running_swap(swap)
+}
+
+/// Runs `ask` on the claim stages of the running swap `uuid` and answers with the ticker of its maker coin. `None`: the
+/// swap does not run on this node, or its run has no claim stage that can be asked. The handle of the swap is given
+/// back before the answer is returned, so a caller that waits for a try does not keep the swap alive.
+fn ask_running_claim<T>(ctx: &MmArc, uuid: &Uuid, ask: impl FnOnce(&ClaimRequests) -> T) -> Option<(String, T)> {
+    let swap_ctx = SwapsContext::from_ctx(ctx).ok()?;
+    let swap = lock_ignoring_poison(&swap_ctx.running_swaps).get(uuid).cloned()?;
+    let answer = ask(swap.claim_requests()?);
+    Some((swap.maker_coin().to_owned(), answer))
 }
 
 /// Get number of currently running swaps

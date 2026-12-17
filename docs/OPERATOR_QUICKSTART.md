@@ -360,7 +360,8 @@ place of building a new one.
 When the claim of a taker cannot be sent, the node keeps trying until the claim is in or the maker's refund is
 confirmed, also after a restart. Leave the node running. From the third failed try on, the member `claim_retry` in the
 answers of `my_swap_status`, `my_recent_swaps` and `my_swap_recovery_status` shows how many tries failed, the kind of
-the last error and the time of the next try.
+the last error and the time of the next try. To try at once, for example after you have fixed the server list, call
+`recover_funds_of_swap` for the swap: it starts a try and answers with its result.
 
 ## 8. Logs and data
 
