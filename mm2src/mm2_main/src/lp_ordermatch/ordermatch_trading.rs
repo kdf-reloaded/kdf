@@ -2025,14 +2025,15 @@ pub(crate) async fn process_maker_reserved(ctx: MmArc, from_pubkey: H256Json, re
     Timer::sleep(3.).await;
 
     let mut my_taker_orders = ordermatch_ctx.my_taker_orders.lock().await;
+    // CRD ch.59, status note after R59.3.2: the pass takes the reservations collected for the order before any way out,
+    // so none is left behind and the next reservation starts a new pass. The lock of the orders is taken first.
+    let collected = ordermatch_ctx.pending_maker_reserved.lock().await.remove(&uuid);
     let my_order = match my_taker_orders.entry(uuid) {
         Entry::Vacant(_) => return,
         Entry::Occupied(entry) => entry.into_mut(),
     };
-    // The conversion may have been tried, and have failed, while this reservation waited: no connect message is sent,
-    // and the reservations collected for the order are dropped.
+    // The conversion may have been tried, and have failed, while this reservation waited: no connect message is sent.
     if ordermatch_ctx.taker_conversions.lock().is_waiting(&uuid) {
-        ordermatch_ctx.pending_maker_reserved.lock().await.remove(&uuid);
         return;
     }
 
@@ -2042,14 +2043,12 @@ pub(crate) async fn process_maker_reserved(ctx: MmArc, from_pubkey: H256Json, re
         Ok(Some(c)) => c,
         _ => return, // attempt to match with deactivated coin
     };
-    let mut pending_map = ordermatch_ctx.pending_maker_reserved.lock().await;
     // CRD ch.60 R60.6.5: the check of order creation, on the active coins: no connect message is sent for a pair
-    // that cannot trade, and the reservations collected for the order are dropped.
+    // that cannot trade.
     if ordermatch_ctx.order_is_untradable(&ctx, "Taker", &uuid, &base_coin, &rel_coin) {
-        pending_map.remove(&uuid);
         return;
     }
-    if let Some(mut reserved_messages) = pending_map.remove(&uuid) {
+    if let Some(mut reserved_messages) = collected {
         reserved_messages.sort_unstable_by_key(|r| r.price());
 
         let mut declined = 0usize;

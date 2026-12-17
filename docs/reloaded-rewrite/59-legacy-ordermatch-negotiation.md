@@ -114,6 +114,18 @@ order identifier, persist the updated taker order, emit the
 order-status stream event, and **stop walking**. If no entry satisfies
 the conditions, no connect is sent and the collection is discarded.
 
+> **Status note (2026-12-17, Reloaded-original, clean side).** *Every end
+> of the deferred pass drops the collection.* The deferred pass of R59.3.1
+> can end before the selection of R59.3.2: the taker order is gone by then,
+> or one of its coins is not active. In both cases the pass shall still
+> remove the pending collection of that taker order, as it does when no
+> entry satisfies the conditions. Otherwise the next `MakerReserved` for the
+> order finds the collection non-empty, starts no pass, and the order is
+> never matched again, also after its coin is enabled. Every way out of the
+> pass after its delay leaves no collection for the order, and the next
+> `MakerReserved` starts a new pass under R59.3.1. No sentence of R59.3.1 or
+> R59.3.2 is changed. Test: T17.
+
 **R59.3.3** *Single-shot by construction.* The empty-match-map condition
 of R59.3.2 makes the loop single-shot: once any match is inserted for a
 taker order, no later `MakerReserved` for that order can be acted on,
@@ -1207,6 +1219,13 @@ obligations on the reference facts of that section.)*
 - (h) *Switch (R59.4C.7).* With the requirement's switch off, (d), (f) and
   (g) give the results of a node without this section.
 
+**T17.** *Every end of the deferred pass drops the collection (status note
+after R59.3.2).* For a pass that ends because the taker order is gone, and
+for one that ends because a coin of the order is not active: no collection
+for the order is left. In the second case, after the coin is active, a new
+`MakerReserved` for the same order starts a new pass, and that pass sends
+`TakerConnect`. The other ways out of the pass leave no collection either.
+
 ## 59.8 Deferred Work
 
 **D1.** *Amount-and-lock-time-aware protocol support.* The finding under
@@ -1702,3 +1721,7 @@ its gating is not.*
   answers of R59.4C.3" in the compatibility note of §59.4C.* Written from
   this repository's own code and from the cleared R59.4B.6. No further
   forbidden-class input; they need no Dirty Gate pass.
+- *Reloaded-original addition (2026-12-17): the status note after R59.3.2 and
+  T17.* Every end of the deferred pass drops the pending collection. Written
+  from this repository's own taker-side code. The forbidden corpus was not
+  consulted, and it needs no Dirty Gate pass.
