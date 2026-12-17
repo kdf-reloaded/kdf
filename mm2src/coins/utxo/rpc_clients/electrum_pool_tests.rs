@@ -6306,6 +6306,10 @@ fn t38_6_4o_31_g_the_check_during_the_wait_leaves_the_polled_server_out() {
 /// three stubs, one that fails every request, one whose history of the HTLC script is empty and one that holds the
 /// spend, the spend is found; with every server failing or empty nothing is found. Each stub receives only directed
 /// requests of its own, and the search names the server that found the spend in one INFO line.
+///
+/// The search ends with the first spend found and drops the requests to the other servers, so the server that holds
+/// the spend answers only when the two others have received their request. No time limit of the pool decides the
+/// result: they only end a run that hangs.
 #[test]
 fn r31a_the_search_for_a_spend_asks_every_server() {
     use chain::{OutPoint, TransactionInput, TransactionOutput};
@@ -6334,6 +6338,12 @@ fn r31a_the_search_for_a_spend_asks_every_server() {
         let history = json!([{"tx_hash": "aa".repeat(32), "height": 5}, {"tx_hash": "bb".repeat(32), "height": 6}]);
         let spend_hex = json!(hex::encode(serialize(&spend).take()));
         let found = |info: SpentOutputInfo| Some(info.spending_tx.hash());
+        let timings = ElectrumPoolTimings {
+            establishment: ms(60_000),
+            request: ms(60_000),
+            call_budget: ms(180_000),
+            ..quiet_timings()
+        };
 
         let (failing, empty, holding) = (stub_at(5, H).await, stub_at(5, H).await, stub_at(5, H).await);
         failing.set_error(GET_HISTORY, "history too large");
@@ -6343,14 +6353,21 @@ fn r31a_the_search_for_a_spend_asks_every_server() {
         let client = checked_pool(
             &[&failing, &empty, &holding],
             PoolSetup::new("R31A"),
-            quiet_timings(),
+            timings.clone(),
             script_draw(&[], 0.5),
         );
         join_with_heights(&client, &[&failing, &empty, &holding]).await;
         let electrum = ElectrumClient(client.clone());
-        let answer = electrum
-            .find_output_spend_on_every_server(payment_hash, &script_pubkey, 0, found)
+        holding.hold_replies(GET_HISTORY, true);
+        let search = electrum.find_output_spend_on_every_server(payment_hash, &script_pubkey, 0, found);
+        let release = async {
+            wait_until("the two other servers to be asked", || {
+                failing.requests(GET_HISTORY) > 0 && empty.requests(GET_HISTORY) > 0
+            })
             .await;
+            holding.hold_replies(GET_HISTORY, false);
+        };
+        let (answer, ()) = futures::join!(search, release);
         assert_eq!(answer, Some(spend.hash()));
         for server in [&failing, &empty, &holding] {
             assert_eq!(server.requests(GET_HISTORY), 1, "{}", server.addr());
@@ -6369,12 +6386,7 @@ fn r31a_the_search_for_a_spend_asks_every_server() {
         let (down, empty) = (stub_at(5, H).await, stub_at(5, H).await);
         down.set_error(GET_HISTORY, "history too large");
         empty.set_scripthash_result(GET_HISTORY, &script_hash, json!([]));
-        let client = checked_pool(
-            &[&down, &empty],
-            PoolSetup::new("R31B"),
-            quiet_timings(),
-            script_draw(&[], 0.5),
-        );
+        let client = checked_pool(&[&down, &empty], PoolSetup::new("R31B"), timings, script_draw(&[], 0.5));
         join_with_heights(&client, &[&down, &empty]).await;
         let answer = ElectrumClient(client.clone())
             .find_output_spend_on_every_server(payment_hash, &script_pubkey, 0, found)

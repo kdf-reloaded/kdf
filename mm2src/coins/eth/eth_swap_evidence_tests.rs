@@ -159,7 +159,7 @@ fn rpc_tx(tx: &SignedEthTx) -> Json {
 }
 
 /// The `eth_getBlockByNumber` result of an empty block with the given height and timestamp.
-fn rpc_block(number: u64, timestamp: u64) -> Json {
+pub(super) fn rpc_block(number: u64, timestamp: u64) -> Json {
     json!({
         "hash": format!("0x{}", "11".repeat(32)),
         "parentHash": format!("0x{}", "22".repeat(32)),
@@ -324,7 +324,8 @@ fn answer(world: &World, call: &Call) -> Reply {
             assert_eq!(params[0], json!("latest"), "only the latest block is read");
             rpc_block(node.tip, node.timestamp)
         },
-        // The transaction count of the payment's sender, at the block a directed read names or at `latest`.
+        // The transaction count of the payment's sender, at the block a directed read names, at `latest`, or, for the
+        // look at the nonce before a second broadcast, at `pending`.
         "eth_getTransactionCount" => {
             let asked = params[0].as_str().unwrap().to_ascii_lowercase();
             assert_eq!(
@@ -332,7 +333,8 @@ fn answer(world: &World, call: &Call) -> Reply {
                 format!("{:#x}", payment.sender()),
                 "the count of another account was asked"
             );
-            if params[1] != json!("latest") && block_of(&params[1]) > node.tip {
+            let names_a_block = params[1] != json!("latest") && params[1] != json!("pending");
+            if names_a_block && block_of(&params[1]) > node.tip {
                 return Reply::Body(error_body(&call.request, -32000, "header not found"));
             }
             json!(format!("{:#x}", node.sender_count))
@@ -2281,7 +2283,8 @@ impl Fixture {
 
     /// The broadcast of the kept transaction `kept` once more; `None` when the coin has no such op for it.
     fn rebroadcast_kept(&self, kept: &TransactionEnum) -> Option<crate::PaymentRebroadcast> {
-        block_on(self.coin.rebroadcast_kept_transaction(kept))
+        let kind = crate::KeptTransactionKind::ClaimOrRefund;
+        block_on(self.coin.rebroadcast_kept_transaction(kept, kind))
     }
 
     /// Whether any node, or the failover provider, was asked for a state of the swap contract.

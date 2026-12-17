@@ -128,6 +128,7 @@ mod recovery_status_tests;
 #[path = "lp_swap/stale_tip_watch.rs"] mod stale_tip_watch;
 #[path = "lp_swap/swap_events.rs"] pub(crate) mod swap_events;
 #[path = "lp_swap/swap_lock.rs"] mod swap_lock;
+#[path = "lp_swap/swap_step_stop.rs"] mod swap_step_stop;
 #[path = "lp_swap/mm2_swap_v2.pb.rs"]
 #[rustfmt::skip]
 mod swap_v2_pb;

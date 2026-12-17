@@ -1154,6 +1154,7 @@ fn a_signed_send_whose_broadcast_failed_keeps_the_transaction_and_names_the_kind
 /// requests, and is held once the node accepts: the same bytes each time.
 #[test]
 fn a_signed_send_to_one_node_that_answers_an_internal_error_is_not_refused_and_is_broadcast_again() {
+    use crate::KeptTransactionKind::Payment;
     use crate::PaymentRebroadcast::{Held, Open};
 
     // What the node answers to a sent transaction: 0 an internal error, 1 a limit of its requests, 2 it accepts.
@@ -1163,6 +1164,8 @@ fn a_signed_send_to_one_node_that_answers_an_internal_error_is_not_refused_and_i
         let (answers, sent) = (answers.clone(), sent.clone());
         instance(NODE_1, move |call| match call.method.as_str() {
             "eth_getTransactionCount" => nonce_reply(call, 7),
+            // The look at the nonce before a second broadcast asks for the kept transaction.
+            "eth_getTransactionByHash" => Reply::Body(result_body(&call.request, "null")),
             "eth_sendRawTransaction" => {
                 sent.lock()
                     .unwrap()
@@ -1215,9 +1218,9 @@ fn a_signed_send_to_one_node_that_answers_an_internal_error_is_not_refused_and_i
     assert_eq!(sender.hosts_for("eth_sendRawTransaction").len(), 1);
 
     answers.store(1, AtomicOrd::SeqCst);
-    assert_eq!(block_on(coin.rebroadcast_kept_payment(&kept)), Open);
+    assert_eq!(block_on(coin.rebroadcast_kept_payment(&kept, Payment)), Open);
     answers.store(2, AtomicOrd::SeqCst);
-    assert_eq!(block_on(coin.rebroadcast_kept_payment(&kept)), Held);
+    assert_eq!(block_on(coin.rebroadcast_kept_payment(&kept, Payment)), Held);
 
     let sent = sent.lock().unwrap();
     assert_eq!(sent.len(), 3, "the send and two re-broadcasts");
