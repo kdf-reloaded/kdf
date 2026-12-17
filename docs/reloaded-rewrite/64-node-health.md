@@ -31,7 +31,7 @@ This chapter binds one model. The families adopt it one after the other:
 |---|---|---|
 | Electrum | with the first change | [chapter 38](38-utxo-coin-maintenance-and-features.md), status note of 2026-12-15 before R38.6.4g |
 | lightwalletd | with the first change | [chapter 39](39-zcash---z_coin-shielded-coin.md), status note of 2026-12-15 after R39.11.31 |
-| EVM | with the second change | chapter 35 and chapter 51 R100 |
+| EVM | with the second change | [chapter 35](35-evm-v2-activation-rpcs.md), status note of 2026-12-16 after T35.47; [chapter 51](51-legacy-v1-swap-state-machine.md) R100, status note of 2026-12-16 |
 | TRON, Tendermint, Solana, Sia, native daemon | later, one change each (D64.1) | their chapters |
 
 Until a family has adopted this chapter, its present rules stand. A rule of a
@@ -300,13 +300,12 @@ body that cannot be decoded give `wrong_kind`. (R64.3)
 **T64.7** *Settings.* Each of 0, a negative number, a fraction, a string, and a
 start above the cap refuses the launch with an error that names the key. (R64.5)
 
-**T64.8** *Enable wait.* The family tests of chapters 38 and 39 cover R64.8.
+**T64.8** *Enable wait.* The family tests of chapters 35, 38 and 39 cover R64.8.
 
 ## 64.8 Deferred Work
 
-**D64.1** *Families still to adopt this chapter:* EVM (the next change), then
-TRON, Tendermint, Solana, Sia and the native daemon. Until then each keeps its
-present rules.
+**D64.1** *Families still to adopt this chapter:* TRON, Tendermint, Solana, Sia
+and the native daemon. Until then each keeps its present rules.
 
 **D64.2** *Chain identity.* `wrong_chain` needs a value to compare with. The
 EVM chain id is in the coins file; the values of those coins are to be audited

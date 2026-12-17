@@ -8,6 +8,7 @@ use crate::broadcast_watch::{hand_over_built, hand_over_outcome, BroadcastOutcom
 // callable from the helpers below.
 use crate::eth::alloy_compat::transport::NotedFailure;
 use crate::eth::eth_logs_window::REORG_MARGIN_BLOCKS;
+use crate::eth::eth_nonce_round::RoundEnd;
 use crate::hd_wallet::{HDAccountOps, HDWalletCoinOps, HDWalletOps};
 use crate::node_url::{host_only, scrub_node_url};
 use crate::saved_fee::SaveSignedFee;
@@ -1666,7 +1667,7 @@ pub(crate) async fn sign_and_send_transaction_paced_impl(
     let records = &coins_ctx.evm_accepted_nonces;
     let stale_guard = coin.guards_stale_nonce();
     let readers = coin.nonce_readers();
-    let step_one = || pending_nonce_answers(addr, &readers.nodes, NONCE_ROUND_INTERVAL_S);
+    let step_one = |round| pending_nonce_answers(addr, &readers.nodes, round, NONCE_ROUND_INTERVAL_S);
     let read = super::eth_stale_nonce::agreed_pending_nonce;
     let pending = try_tx_s!(read(records, stale_guard, coin.ticker(), &chain, addr, &readers, step_one).await);
     let nonce = pending.nonce;
@@ -1754,7 +1755,7 @@ pub(crate) async fn sign_and_send_transaction_paced_impl(
         // Parity has reliable "nextNonce" method that always returns correct nonce for address
         // But we can't expect that all nodes will always be Parity.
         // Some of ETH forks use Geth only so they don't have Parity nodes at all.
-        match get_addr_nonce(coin.my_address, coin.web3_instances.clone())
+        match get_addr_nonce(coin.my_address, coin.web3_instances.clone(), pending.nodes.clone())
             .compat()
             .await
         {
@@ -4451,64 +4452,34 @@ pub(crate) fn nonce_failure_log(
     }
 }
 
-/// Requests the pending nonce of `addr` from every node concurrently and returns every answer of the round, in the
-/// order of `web3s` (CRD ch.35 R35.1.12 step 1). A node that fails is logged and ignored. When no node answers, the
-/// round is repeated after `round_interval_s`, up to five more times, before the request fails. Nodes that lag
-/// behind do not hold the request: the round ends with the answers it got, and it holds at least one.
+/// Requests the pending nonce of `addr` from the nodes of `web3s` that the round `round` asks, concurrently, and
+/// returns every answer of the round, in the order of `web3s` (CRD ch.35 R35.1.12 steps 1 and 3;
+/// [`super::eth_nonce_round::nonce_round`]). A node that fails is logged and ignored. When no node answers, the round
+/// is repeated after `round_interval_s`, up to five more times, before the request fails. The round that decides at
+/// the bound of a stale round ([`NonceRound::AtTheBound`]) and the one before a second broadcast
+/// ([`NonceRound::SecondBroadcast`]), which the swap asks for again by itself, are made once. Nodes that lag behind do
+/// not hold the request: the round ends with the answers it got, and it holds at least one.
 ///
 /// Which answer is the nonce is not decided here: [`super::eth_stale_nonce::agreed_pending_nonce`] decides it for a
-/// transaction the coin signs (CRD ch.35, status note of 2026-12-14 after T35.41, item 1), and
-/// [`pending_nonce_from_nodes`] takes the highest one.
+/// transaction the coin signs (CRD ch.35, status note of 2026-12-14 after T35.41, item 1),
+/// [`pending_nonce_from_nodes`] takes the highest one, and [`super::eth_second_broadcast::decide_second_broadcast`]
+/// decides it for a transaction that is broadcast again.
 pub(crate) async fn pending_nonce_answers(
     addr: Address,
     web3s: &[Web3Instance],
+    round: NonceRound<'_>,
     round_interval_s: f64,
 ) -> Result<Vec<NodeNonce>, String> {
+    let is_single = matches!(round, NonceRound::AtTheBound | NonceRound::SecondBroadcast);
     // The rounds in which no node answered so far; the round being made is the next one.
-    let mut errors: u32 = 0;
+    let mut errors: u32 = if is_single { NONCE_ROUNDS - 1 } else { 0 };
     loop {
-        let futures: Vec<_> = web3s
-            .iter()
-            .map(|w| {
-                let provider = w.web3.clone();
-                let is_parity = w.is_parity;
-                use crate::eth::alloy_compat::assert_send_future;
-                assert_send_future(async move {
-                    // LP-17: alloy raw RPC for parity_nextNonce / eth_getTransactionCount.
-                    if is_parity {
-                        provider
-                            .client()
-                            .request::<_, U256>("parity_nextNonce", (addr,))
-                            .await
-                            .map_err(|e| e.to_string())
-                    } else {
-                        provider
-                            .client()
-                            .request::<_, U256>("eth_getTransactionCount", (addr, BlockNumber::Pending))
-                            .await
-                            .map_err(|e| e.to_string())
-                    }
-                })
-            })
-            .collect();
-
-        let mut answers: Vec<NodeNonce> = Vec::new();
         // The failing nodes are logged after the round, when it is known whether another node answered.
-        let mut failed: Vec<(&Web3Instance, String)> = Vec::new();
-        for (place, (web3, answer)) in web3s.iter().zip(join_all(futures).await).enumerate() {
-            match answer {
-                Ok(nonce) => answers.push(NodeNonce {
-                    node: web3.clone(),
-                    place,
-                    nonce,
-                }),
-                Err(e) => failed.push((web3, e)),
-            }
-        }
-        for (web3, e) in failed {
+        let RoundEnd { answers, failed } = super::eth_nonce_round::nonce_round(addr, web3s, round).await;
+        for (place, e) in failed {
             // R35.1.16: the failing node is named, with the coin's ticker and the node's list position.
             let (level, text) = nonce_failure_log(&e, addr, !answers.is_empty(), errors + 1, |before, after| {
-                crate::eth::alloy_compat::provider::direct_node_line(&web3.web3, before, after)
+                crate::eth::alloy_compat::provider::direct_node_line(&web3s[place].web3, before, after)
             });
             match level {
                 common::log::log_crate::Level::Warn => common::log::warn!("{text}"),
@@ -4517,6 +4488,9 @@ pub(crate) async fn pending_nonce_answers(
         }
         if !answers.is_empty() {
             return Ok(answers);
+        }
+        if is_single {
+            return ERR!("No node answered the nonce request for addr {:?}", addr);
         }
         // all requests errored
         errors += 1;
@@ -4527,8 +4501,9 @@ pub(crate) async fn pending_nonce_answers(
     }
 }
 
-/// Step 1 of CRD ch.35 R35.1.12 with the highest answer as the nonce: the round of [`pending_nonce_answers`], the
-/// highest pending nonce it holds and the nodes that reported it. No record is read and no node is left out.
+/// The read of a poll of CRD ch.35 R35.1.12 step 3 after a transaction that was sent to the nodes `sent_to`: the round
+/// [`NonceRound::Poll`] of [`pending_nonce_answers`], the highest pending nonce it holds and the nodes that reported
+/// it. No record is read and the answer of no node is left out.
 ///
 /// This is not the nonce read of a transaction the coin signs, which is
 /// [`super::eth_stale_nonce::agreed_pending_nonce`] (CRD ch.35, status note of 2026-12-14 after T35.41, items 1 and
@@ -4536,9 +4511,10 @@ pub(crate) async fn pending_nonce_answers(
 pub(crate) async fn pending_nonce_from_nodes(
     addr: Address,
     web3s: &[Web3Instance],
+    sent_to: &[Web3Instance],
     round_interval_s: f64,
 ) -> Result<PendingNonce, String> {
-    let answers = pending_nonce_answers(addr, web3s, round_interval_s).await?;
+    let answers = pending_nonce_answers(addr, web3s, NonceRound::Poll { sent_to }, round_interval_s).await?;
     let Some(nonce) = answers.iter().map(|answer| answer.nonce).max() else {
         return ERR!("No node answered the nonce request for addr {:?}", addr);
     };
@@ -4549,7 +4525,8 @@ pub(crate) async fn pending_nonce_from_nodes(
     })
 }
 
-/// Requests the pending nonce from all available nodes and returns the highest one (CRD ch.35 R35.1.12).
+/// Requests the pending nonce from the nodes of `web3s` after a transaction that was sent to the nodes `sent_to`, and
+/// returns the highest one (CRD ch.35 R35.1.12 step 3; status note of 2026-12-16 after T35.47, item (f)).
 /// Nodes might need some time to sync and there can be other coins that use same nodes in different order;
 /// a lagging node is outvoted instead of being waited for.
 ///
@@ -4558,9 +4535,13 @@ pub(crate) async fn pending_nonce_from_nodes(
 /// [`super::eth_stale_nonce::agreed_pending_nonce`] instead, where a node whose answer stands alone above the
 /// others does not decide the nonce (item 1).
 #[cfg_attr(test, mockable)]
-pub fn get_addr_nonce(addr: Address, web3s: Vec<Web3Instance>) -> Box<dyn Future<Item = U256, Error = String> + Send> {
+pub fn get_addr_nonce(
+    addr: Address,
+    web3s: Vec<Web3Instance>,
+    sent_to: Vec<Web3Instance>,
+) -> Box<dyn Future<Item = U256, Error = String> + Send> {
     let fut = async move {
-        pending_nonce_from_nodes(addr, &web3s, NONCE_ROUND_INTERVAL_S)
+        pending_nonce_from_nodes(addr, &web3s, &sent_to, NONCE_ROUND_INTERVAL_S)
             .await
             .map(|pending| pending.nonce)
     };
@@ -4673,7 +4654,9 @@ pub(crate) fn broadcast_failure_log(
 
 /// How the asked nodes answered a broadcast that none of them accepted, from the failure of each. A node whose
 /// JSON-RPC error says nothing about the transaction ([`BroadcastErrorAnswer::NoAnswerAboutTx`]) counts as a node
-/// that did not answer, as a node whose failure is not a JSON-RPC error does.
+/// that did not answer, as a node whose failure is not a JSON-RPC error does. So does a refusal that came with a
+/// failure status: a gateway can send an error of its own in this form (CRD ch.35, status note of 2026-12-16 after
+/// T35.47, item (b)).
 pub(crate) fn failed_broadcast_kind<'a>(
     failures: impl Iterator<Item = &'a NotedFailure>,
 ) -> crate::FailedBroadcastKind {
@@ -4682,11 +4665,16 @@ pub(crate) fn failed_broadcast_kind<'a>(
     let (mut asked, mut refused, mut already_has_it) = (0usize, 0usize, false);
     for failure in failures {
         asked += 1;
-        if let NotedFailure::JsonRpc { code, message } = failure {
+        if let NotedFailure::JsonRpc {
+            code,
+            message,
+            http_status,
+        } = failure
+        {
             match broadcast_error_answer(*code, message) {
                 BroadcastErrorAnswer::AlreadyHasTx => already_has_it = true,
-                BroadcastErrorAnswer::Refusal => refused += 1,
-                BroadcastErrorAnswer::NoAnswerAboutTx => {},
+                BroadcastErrorAnswer::Refusal if http_status.is_none() => refused += 1,
+                BroadcastErrorAnswer::Refusal | BroadcastErrorAnswer::NoAnswerAboutTx => {},
             }
         }
     }
@@ -4751,6 +4739,7 @@ async fn send_raw_to_node(
         alloy::transports::TransportError::ErrorResp(payload) => NotedFailure::JsonRpc {
             code: payload.code,
             message: payload.message.to_string(),
+            http_status: None,
         },
         other => NotedFailure::Other(other.to_string()),
     });
@@ -4761,7 +4750,8 @@ async fn send_raw_to_node(
 /// has its own per-request bound and neither the cutoff nor the rotation of the failover path applies. The round
 /// ends with the first acceptance, or, when `already_held_ends`, with the first answer that the node already has
 /// the transaction; a failure that would end later is not waited for. Without such an answer it ends when every
-/// node has failed.
+/// node has failed. The ended hold of a node does not delay it (CRD ch.35, status note of 2026-12-16 after T35.47, item
+/// (g)).
 async fn broadcast_round(nodes: &[Web3Instance], raw: &[u8], already_held_ends: bool) -> BroadcastRound {
     use crate::eth::alloy_compat::assert_send_future;
     use futures::stream::{FuturesUnordered, StreamExt};
@@ -4770,7 +4760,7 @@ async fn broadcast_round(nodes: &[Web3Instance], raw: &[u8], already_held_ends: 
         .iter()
         .enumerate()
         .map(|(index, node)| {
-            let (provider, raw) = (node.web3.clone(), raw.to_vec());
+            let (provider, raw) = (node.without_check_first().web3, raw.to_vec());
             assert_send_future(async move { (index, send_raw_to_node(provider, raw).await) })
         })
         .collect();

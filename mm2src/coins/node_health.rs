@@ -13,6 +13,8 @@
 //!   answers.
 //! - [`classify_http`], [`classify_json_rpc`], [`undecodable_answer`], [`AnswerTo`], [`FAILURE_BODY_BOUND`] — the shared
 //!   mapping of HTTP and JSON-RPC answers to failures (R64.3).
+//! - [`json_rpc_error_of_http`] / [`JsonRpcError`] — the JSON-RPC error that is the answer of a node which sent it
+//!   with a failure status, by the same conditions.
 //! - [`NodeHoldSettings`] / [`NodeHoldConfError`] — the two `MM2.json` keys (R64.5).
 //!
 //! # Invariants
@@ -29,7 +31,8 @@ mod answers;
 mod settings;
 #[cfg(test)] mod tests;
 
-pub use answers::{classify_http, classify_json_rpc, undecodable_answer, AnswerTo, FAILURE_BODY_BOUND};
+pub use answers::{classify_http, classify_json_rpc, json_rpc_error_of_http, undecodable_answer, AnswerTo,
+                  JsonRpcError, FAILURE_BODY_BOUND};
 pub use settings::{NodeHoldConfError, NodeHoldSettings, NODE_HOLD_CAP_KEY, NODE_HOLD_START_KEY};
 
 use parking_lot::Mutex;
@@ -157,6 +160,8 @@ pub struct NodeHealth {
     pub reason: Option<HoldReason>,
     /// When that hold ends or ended, in seconds since the epoch.
     pub hold_until: Option<f64>,
+    /// When that hold began, in seconds since the epoch.
+    pub hold_began: Option<f64>,
     /// The failures of the node in a row.
     pub row: u32,
     /// Why the node is left out; `None` when it is not (R64.2).
@@ -324,6 +329,7 @@ impl Entry {
             },
             reason: self.hold.as_ref().map(|hold| hold.reason_at(now)),
             hold_until: self.hold.as_ref().map(|hold| hold.until),
+            hold_began: self.hold_began.filter(|_| self.hold.is_some()),
             row: self.row,
             left_out: self.left_out,
             last_failure: self.last_failure,

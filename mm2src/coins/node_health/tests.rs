@@ -229,6 +229,20 @@ fn t64_2_the_failures_of_one_wait_are_one_place_in_the_row() {
     assert_eq!(after.last_failure, Some(FailureReason::Refused));
 }
 
+/// The beginning of a hold is told for as long as the hold or its end is, and a failure that belongs to it does not
+/// move it.
+#[test]
+fn the_beginning_of_a_hold_is_told_with_the_hold() {
+    let book = checked(2, NodeHoldSettings::default());
+    let began = |now: f64| health(&book, 0, now).hold_began;
+    assert_eq!(began(T0), None);
+    book.failed(0, T0, T0 + 10., timeout());
+    book.failed(0, T0 + 5., T0 + 12., failure(FailureReason::Unreachable));
+    assert_eq!((began(T0 + 12.), began(T0 + 1_000.)), (Some(T0 + 10.), Some(T0 + 10.)));
+    book.served(0, T0 + 1_001.);
+    assert_eq!(began(T0 + 1_001.), None);
+}
+
 // ---- T64.3: slow down --------------------------------------------------------------------------
 
 #[test]
@@ -841,6 +855,51 @@ fn t64_6_http_answers() {
     assert!(wrong.is_empty(), "{wrong:#?}");
     assert_eq!(undecodable_answer(AnswerTo::Request).reason, ServerError);
     assert_eq!(undecodable_answer(AnswerTo::Check).reason, WrongKind);
+}
+
+/// R64.3 item 2: where a JSON-RPC error in the body of a failure answer decides, the caller gets that error, and only
+/// there.
+#[test]
+fn t64_6_the_error_in_the_body_is_the_answer_where_it_decides() {
+    let reverted = json!({ "code": 3, "message": "execution reverted", "data": "0x08c379a0" });
+    let one = json!({ "jsonrpc": "2.0", "id": 1, "error": reverted }).to_string();
+    let result = json!({ "jsonrpc": "2.0", "id": 1, "result": "0x1" }).to_string();
+    let limited = json!({ "jsonrpc": "2.0", "id": 3, "error": { "code": -32005, "message": "rate limit" } });
+    let batch = format!("[{result},{one},{limited}]");
+    let bare = json!({ "error": { "code": -32000 } }).to_string();
+    let error = |code, message: &str, data| {
+        Some(JsonRpcError {
+            code,
+            message: message.to_owned(),
+            data,
+        })
+    };
+    let revert = || error(3, "execution reverted", Some(json!("0x08c379a0")));
+    let cases = [
+        (500, None, one.as_str(), revert()),
+        (400, None, one.as_str(), revert()),
+        (413, None, one.as_str(), revert()),
+        (400, None, batch.as_str(), revert()),
+        (400, None, bare.as_str(), error(-32000, "", None)),
+        // No error in the body, or a status that decides itself.
+        (500, None, result.as_str(), None),
+        (400, None, result.as_str(), None),
+        (400, None, "a page", None),
+        (200, None, one.as_str(), None),
+        (401, None, one.as_str(), None),
+        (403, None, one.as_str(), None),
+        (404, None, one.as_str(), None),
+        (408, None, one.as_str(), None),
+        (429, None, one.as_str(), None),
+        (502, None, one.as_str(), None),
+        (503, None, one.as_str(), None),
+        (500, Some("5"), one.as_str(), None),
+        (400, Some("5"), one.as_str(), None),
+    ];
+    for (status, retry_after, body, expected) in cases {
+        let answer = json_rpc_error_of_http(status, retry_after, body.as_bytes());
+        assert_eq!(answer, expected, "{status} {retry_after:?} {body:.40}");
+    }
 }
 
 #[test]

@@ -2719,6 +2719,26 @@ whose silent host the node names in a host line (item 5 of the status note of
 no host itself. Its `error_type`, the reason text of a paused order and the log
 lines are unchanged.
 
+*Status note (2026-12-16, clean side; Reloaded-original; maintainer decision of
+2026-12-15). EVM counts the configured nodes.* It replaces, in item 3 of the
+status note of 2026-11-23, the sentence that EVM counts the nodes that passed
+the activation probe, and changes no other sentence above.
+
+1. *The policy* of an EVM coin is judged by its configured node list, as item 2
+   of the status note of 2026-11-24 judges a coin with one host. A coin whose
+   list names two or more hosts needs two that agree, also when only one of them
+   answered at activation.
+2. *What that changes.* Such a coin was refused as having too few nodes until it
+   was enabled again. It is now not ready while fewer than two hosts answer
+   (status note of 2026-11-26), and ready when a second one does.
+3. *Which nodes are asked.* A node that has not passed the check of its family,
+   or is left out for another reason, is never asked by an agreed read and is no
+   voice in it ([chapter 64](64-node-health.md) R64.2; chapter 35, status note
+   of 2026-12-16 after T35.47). A node on hold is asked after the others, as item
+   5 of the status note of 2026-11-23 lets the family's order decide.
+4. *The trusted node* may have been down at activation. A read that needs it
+   makes its check first and takes its answer once it has passed.
+
 *Status note (2026-12-15, clean side; Reloaded-original; maintainer decisions
 of 2026-12-14 and 2026-12-15). Room in the chain of unconfirmed transactions.*
 It changes no sentence above and adds no condition to R100. Nodes derived from
@@ -7975,6 +7995,12 @@ reference rows alike.
   Reloaded-original; it records the maintainer's decision of 2026-12-15 and
   rests on this repository's code. It takes no reference input and no
   forbidden-class input and changes no sentence of the chapter.
+- *Clean-side addition of 2026-12-16:* the status note of that date under R100,
+  before the one on the chain of unconfirmed transactions (EVM counts the
+  configured nodes). Reloaded-original; it records the maintainer's decision of
+  2026-12-15 and rests on chapter 64 and on this repository's code. It takes no
+  reference input and no forbidden-class input and changes no sentence of the
+  chapter besides the one it names.
 - *Clean-side addition of 2026-12-16 (PR #637):* the status notes of that date
   after R27a (more coin families save the taker fee before its broadcast),
   after T63 and at the end of §51.6M (a kept transaction whose nonce another

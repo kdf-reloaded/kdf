@@ -444,7 +444,9 @@ pub struct EthCoinImpl {
     pub(crate) swap_contract_address: Address,
     pub(crate) fallback_swap_contract: Option<Address>,
     pub(crate) web3: super::alloy_compat::KdfProvider,
-    /// The separate provider instances kept to get nonce, will replace the web3 completely soon
+    /// The configured nodes, each with the provider that asks it on its own, in the order drawn at activation. A node
+    /// is here also while it is left out: which of them a path asks, [`super::nodes_to_ask`] says. Empty for a TRON
+    /// coin.
     pub(crate) web3_instances: Vec<Web3Instance>,
     /// The swap-evidence policy fixed at activation (CRD ch.51 R100). A token of the platform shares the platform's.
     pub(crate) swap_evidence: crate::SwapEvidencePolicy,
@@ -768,8 +770,10 @@ pub struct Web3Instance {
     /// The configured URL of the node, as the activation request gave it. It may carry a credential: name it
     /// host-only in any text.
     pub(crate) url: String,
+    /// Talks to this node alone.
     pub(crate) web3: super::alloy_compat::KdfProvider,
-    pub(crate) is_parity: bool,
+    /// The node in the set that the coin shares with its tokens: the health record and the nonce kind.
+    pub(crate) place: super::alloy_compat::node_set::NodePlace,
 }
 
 #[derive(Deserialize, Serialize)]
