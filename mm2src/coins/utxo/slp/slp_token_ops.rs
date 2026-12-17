@@ -1,13 +1,15 @@
 use super::*;
 use crate::saved_fee::{SaveFirst, SaveSignedFee, SavedTx};
 use crate::saved_payment::SwapPaymentArgs;
-use crate::utxo::rpc_clients::UnspentConfirmation;
+use crate::utxo::rpc_clients::{without_tx_hex, UnspentConfirmation};
 use crate::utxo::{broadcast_listed_saved_tx, generate_and_send_tx_inner, saved_tx_from_bytes, utxo_tx_shown};
 
-/// `text` with the hex of a signed taker fee or payment (`what`) replaced by a placeholder: the error of a failed
-/// broadcast holds the request with the hex, and the answer of a node may quote it (CRD ch.51 R27a item 2).
-pub(super) fn without_tx_bytes(text: String, tx_bytes: &[u8], what: SavedTx) -> String {
-    text.replace(&hex::encode(tx_bytes), what.placeholder())
+/// The SLP check of the transaction `tx_bytes` by the bchd nodes `bchd_urls`. The error text does not hold the hex of
+/// the transaction, which the answer of a node may quote.
+pub(super) async fn slp_check_text(bchd_urls: &[String], tx_bytes: &[u8]) -> Result<(), String> {
+    check_slp_transaction(bchd_urls, tx_bytes.to_vec())
+        .await
+        .map_err(|e| without_tx_hex(&e.to_string(), tx_bytes))
 }
 
 /// The token output that pays the payment script of a swap.
@@ -189,9 +191,7 @@ impl SlpToken {
         let checked_save: SaveSignedFee = Arc::new(move |tx_bytes: Vec<u8>| {
             let (token, save) = (token.clone(), save.clone());
             Box::pin(async move {
-                check_slp_transaction(token.platform_coin.bchd_urls(), tx_bytes.clone())
-                    .await
-                    .map_err(|e| without_tx_bytes(e.to_string(), &tx_bytes, what))?;
+                slp_check_text(token.platform_coin.bchd_urls(), &tx_bytes).await?;
                 save(tx_bytes).await
             })
         });
@@ -231,10 +231,7 @@ impl SlpToken {
                 (token_outputs.chain(bch_unspents).collect(), guard)
             });
         broadcast_listed_saved_tx(platform, &tx, what, listing, || async {
-            self.broadcast_tx(&tx)
-                .await
-                .map(|_| ())
-                .map_err(|e| without_tx_bytes(format!("{:?}", e), tx_bytes, what))
+            self.broadcast_tx(&tx).await.map(|_| ()).map_err(|e| format!("{:?}", e))
         })
         .await?;
         Ok(tx)

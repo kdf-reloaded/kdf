@@ -671,6 +671,22 @@ backend refused for its fee (item 4).
 >    A coin family whose swaps are switched on later gets the two calls of
 >    this rule first.
 
+> **Status note (2026-12-17, Reloaded-original, clean side).** *No signed
+> transaction in the text of a failed broadcast.* The last part of item 2
+> of R27a holds for every broadcast of a UTXO-based coin (the standard UTXO
+> coins, BCH, QTUM, and the SLP and QRC20 tokens), not for the taker fee
+> only. When a server or a full node refuses a transaction, or does not
+> answer, the error carries a placeholder in place of the transaction's
+> hex, also where the answer quotes it. Everything else in the error stays,
+> as the node reads from it why the transaction was refused. The answer of
+> the check that an SLP transaction gets before its broadcast is treated
+> alike. The debug form of a transaction that an error keeps is its id, for
+> every coin family.
+>
+> Limits: a server that quotes a part of the transaction, or quotes it in
+> another form than hex, is quoted as it answered, and so is an answer of
+> the light-wallet server of a shielded coin.
+
 **R28.** *Await and validate maker payment.* `STAGE-AWAIT-MAKER-PAYMENT`
 MUST repeatedly broadcast the taker fee message (R45) and wait for the
 maker payment message within the maker-payment budget (R46). Failure to
@@ -3851,6 +3867,17 @@ Writes to the record of one swap do not overlap, whoever makes them.
 > broadcast, so in its place the node logs, for every coin: "Swap <uuid>:
 > the recorded transaction <hash> on <coin> cannot be used: <text>; going
 > on with the recovery".
+
+> **Status note (2026-12-17, Reloaded-original, clean side).** *The
+> taker's refund whose look does not decide.* After a refund send that
+> failed, the taker looks at the chain once more (R31a item 3). When that
+> look stays undetermined until its cap, the step ends with
+> `TakerPaymentRefundFailed`, and R118 holds for this end too: when the
+> error of the send kept the transaction, the entry is written, with the
+> text of that event as its `error`. The event holds no transaction, as
+> before. A look that finds a spend or a refund writes no entry. Until
+> this note the step ended here without the entry, and a recovery then
+> signed a new refund. Test row T73.
 
 ## 51.6K Bound Lock Duration of a Coin Pair and Its Slow-Coin Factors
 
@@ -7088,6 +7115,21 @@ status note of 2026-12-17 after R29).* For both roles:
 10. on a regtest node with stopped blocks, one swap per role goes through after
     one block, with the refused transaction.
 
+**T73.** *The taker's refund whose look ends at its cap (R118, the status
+note of 2026-12-17 before §51.6K).* With a scripted coin whose refund send
+fails:
+
+1. the error kept the transaction, and the look after it stays undetermined
+   until its cap: one entry with that transaction and the text of the
+   failure event, and the event holds no transaction;
+2. the error kept none: no entry;
+3. the look finds the maker's spend, or the payment already refunded: no
+   entry;
+4. the refund was sent once more because another transaction used its nonce:
+   a cap of the look before the new send leaves the one entry of the first
+   refund, and a cap of the look after the new send leaves one entry for
+   each of the two.
+
 ## 51.13 Deferred Work
 
 **D1.** *Migration of the legacy machines onto the chapter-14 runtime.*
@@ -8016,3 +8058,9 @@ reference rows alike.
   this repository's code and on the public mempool rules of Bitcoin Core. They
   take no reference input and no forbidden-class input and change no sentence
   of the chapter.
+- *Clean-side addition of 2026-12-17 (PR #650):* the status notes of that
+  date after R27a (no signed transaction in the text of a failed broadcast)
+  and before §51.6K (the taker's refund whose look does not decide), and the
+  test row T73. Reloaded-original; they rest on this repository's code, take
+  no reference input and no forbidden-class input and change no sentence of
+  the chapter.

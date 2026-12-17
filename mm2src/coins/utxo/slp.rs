@@ -562,9 +562,9 @@ impl AsRef<UtxoCoinFields> for SlpToken {
 impl UtxoTxBroadcastOps for SlpToken {
     async fn broadcast_tx(&self, tx: &UtxoTx) -> Result<H256Json, MmError<BroadcastTxErr>> {
         let tx_bytes = serialize(tx);
-        check_slp_transaction(self.platform_coin.bchd_urls(), tx_bytes.clone().take())
+        slp_token_ops::slp_check_text(self.platform_coin.bchd_urls(), &tx_bytes)
             .await
-            .mm_err(|e| BroadcastTxErr::Other(e.to_string()))?;
+            .map_to_mm(BroadcastTxErr::Other)?;
 
         let hash = self
             .rpc()

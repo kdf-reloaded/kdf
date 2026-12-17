@@ -1998,8 +1998,13 @@ impl ElectrumClient {
     }
 
     /// https://electrumx.readthedocs.io/en/latest/protocol-methods.html#blockchain-transaction-broadcast
+    /// The error does not hold the hex of `tx`.
     pub fn blockchain_transaction_broadcast(&self, tx: BytesJson) -> RpcRes<H256Json> {
-        rpc_func!(self, "blockchain.transaction.broadcast", tx)
+        let tx_bytes = tx.0.clone();
+        Box::new(
+            rpc_func!(self, "blockchain.transaction.broadcast", tx)
+                .map_err(move |e| broadcast_error_without_tx(e, &tx_bytes)),
+        )
     }
 
     /// https://electrumx.readthedocs.io/en/latest/protocol-methods.html#blockchain-estimatefee

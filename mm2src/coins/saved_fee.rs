@@ -45,14 +45,6 @@ impl SavedTx {
         }
     }
 
-    /// What stands in an error text in place of the signed bytes.
-    pub(crate) fn placeholder(self) -> &'static str {
-        match self {
-            SavedTx::TakerFee => "<signed fee transaction>",
-            SavedTx::Payment => "<signed payment transaction>",
-        }
-    }
-
     /// The name in the other texts about the saved transaction.
     pub(crate) fn name(self) -> &'static str {
         match self {

@@ -413,6 +413,35 @@ fn a_saved_fee_that_cannot_be_broadcast_and_is_not_shown_is_an_error() {
     assert_eq!(listed_outpoints(&coin), vec![listed_outpoint()]);
 }
 
+/// A refused send without a save keeps its transaction, and neither the text of the error nor its debug form, which
+/// names the transaction by its id, holds the content of the transaction.
+#[test]
+fn a_refused_send_without_a_save_holds_no_bytes_of_its_transaction_in_the_text() {
+    let (coin, server) = coin_over_stub();
+    server.set_error(BROADCAST, "64: non-final");
+
+    let err = block_on(send_outputs_from_my_address_saving(coin, fee_outputs(), None)).unwrap_err();
+
+    let sent = broadcast_txs(&server);
+    assert_eq!(sent.len(), 1);
+    let debug_form = format!("{err:?}");
+    let (kept, text) = match err {
+        TransactionErr::TxRecoverable(TransactionEnum::UtxoTx(kept), text) => (kept, text),
+        _ => panic!("expected an error that holds the transaction"),
+    };
+    assert_eq!(kept, sent[0]);
+    assert!(debug_form.contains(&format!("{:02x}", kept.tx_hash())));
+    for text in [text, debug_form] {
+        assert!(text.contains("64: non-final"), "the reason is gone");
+        assert!(text.contains(BROADCAST), "the method is gone");
+        assert!(!text.contains(&hex::encode(kept.tx_hex())), "the text holds the hex");
+        assert!(
+            !text.contains(&hex::encode(&*kept.inputs[0].script_sig)),
+            "the text holds the signature"
+        );
+    }
+}
+
 /// The standard UTXO coin sends its fee through the common helper and keeps the saved-fee broadcast.
 #[test]
 fn the_standard_utxo_coin_supports_the_saved_fee() {
