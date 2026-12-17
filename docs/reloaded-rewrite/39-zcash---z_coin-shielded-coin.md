@@ -4189,6 +4189,43 @@ for it, and a build shall not end a send because the file was held:
 > the second it started, with the error text of that tree call; which connection
 > held the file was not recorded.
 
+> **Status note (2026-12-17, Reloaded-original).** *A build while the scan
+> commits.* A pass of the scan commits the chain tip first and the scanned
+> blocks after it, and it may prune old checkpoints of the note commitment tree
+> or rewind the wallet. A build read the heights, the notes, the anchor's root
+> and the notes' paths in four separate reads, so such a commit could fall
+> between two of them: a note committed in between, an anchor pruned in
+> between or a rewind in between made the build fail, and a payment between
+> the two commits of a pass found nothing to spend.
+>
+> 1. *One state.* The four reads of a build are one write transaction, which
+>    waits for the file at its start under item 1. A commit of the scan falls
+>    before or after them, never between two of them. The proving runs after
+>    the transaction.
+> 2. *Still scanning.* A build whose selection does not cover the amount, while
+>    in the same transaction the wallet's chain tip is above its highest scanned
+>    block, fails with an error of its own,
+>    `GenTxError::ShieldedWalletStillScanning`, in place of the insufficient
+>    balance. It is repeated as item 4 repeats a busy build, with the same
+>    pause, budget and bound; one budget, counted from the first failure of
+>    either kind, covers both. When the budget or the bound ends, the error
+>    names the amount found, the amount required and the time waited, and says that
+>    the spendable balance may be higher once the scan is done. A withdrawal
+>    gets it as it gets the busy error.
+> 3. *Nothing else is repeated*, an anchor mismatch included. A shortfall while
+>    the scan has caught up fails at once, as before.
+> 4. *Native mode* does not build from the wallet database and is unchanged.
+>
+> Known limit: no test forces a commit between the reads of the former form,
+> because the next read starts at once and a test that does not rest on timing
+> cannot win the lock in between; item 1 rests on the four reads being inside
+> one transaction. A send whose amount an in-flight spend would cover later
+> still ends with the error when the budget ends.
+>
+> The readiness check of a swap start (chapter 51, status note of 2026-12-17
+> under R100) also treats a Light-mode coin as not ready while its scan is
+> behind.
+
 #### Tests
 
 T39.8.0h In-flight exclusion tests shall prove, for a Light-mode shielded coin:
@@ -4293,6 +4330,34 @@ the chain tip, a pruning of the anchor or a rewind is committed before it.
 
 > **Coverage (2026-12-17).** Every case is covered, in the harness of T39.8.0h
 > (`z_note_lock_tests/record_after_scan.rs`, 14 tests).
+
+T39.8.0o *A build while the scan commits, and the wallet scan in the readiness
+check (the status note of 2026-12-17 under R39.8.0ay; chapter 51, the status
+note of that date under R100).* Unit tests over a real wallet database, with
+real Sapling proofs, shall prove, for a send and for a withdrawal: that a build
+succeeds when a note it needs, or one it does not need, is committed after its
+heights are read; when only the chain tip is committed after any of its reads;
+when the anchor is pruned or becomes the oldest kept checkpoint between any two
+of its reads; when the wallet is rewound or other blocks replace the anchor
+between them; and when one block is scanned after any of them. They shall
+prove that a payment made between the two commits of a pass succeeds after a
+second build; that a scan that outlasts the budget ends in the still-scanning
+error with its exact text and the time waited, nothing broadcast and nothing
+recorded, and that the payment succeeds once the scan is done; and that a
+shortfall without a scan fails at once. For the readiness check they shall
+prove that the margin is 3; that 4 blocks behind is not ready, and 0, 1 and 3
+behind and a tip below the scanned height are ready; that an unfinished first
+pass and a sync error make the coin not ready; that one log line is written per
+change and none per check; that the check answers while another connection
+holds the wallet database exclusively; that a coin on its own daemon has no
+wallet-scan condition; that orders pause and resume and `buy` is refused with
+the text of each kind; that a taker fee is not sent while the scan is behind;
+and that a running maker swap still sends its payment.
+
+> **Coverage (2026-12-17).** Every case is covered:
+> `z_note_lock_tests/send_during_scan.rs` (24 tests),
+> `z_note_lock_tests/scan_readiness.rs` (9 tests), and 8 tests in
+> `mm2_main` (order book, taker and maker swap).
 
 #### Deferred Work
 
@@ -10187,3 +10252,9 @@ entries in its list cannot be told apart. Passing the position to the fallback c
   repository's code and on the published `zcash_client_sqlite` crate; no
   forbidden-class input, so it needs no Dirty Gate pass. No cleared sentence
   is edited.
+- *Reloaded-original addition (2026-12-17, PR #653) -- the status note of
+  that date after R39.8.0ay, with T39.8.0o.* A build while the scan commits:
+  one transaction for its reads, and the repeat while the wallet is still
+  scanning. It rests on this repository's code and on the published
+  `zcash_client_sqlite` crate; no forbidden-class input, so it needs no Dirty
+  Gate pass. No cleared sentence is edited.
