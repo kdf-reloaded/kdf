@@ -1063,11 +1063,21 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   or of either side's refund, the step checks the swap again and sends once more (PR #637; CRD ch.51, status note of
   2026-12-16 at the end of §51.6M). On every coin family, a taker whose send of the claim of the maker payment fails
   in a running swap
-  looks at the chain and sends the claim again, with at most three sends, as it already did after a restart. In
+  looks at the chain and sends the claim again, with at most three sends (no limit since PR #649: see the next
+  entry), as it already did after a restart. In
   GLEEC KDF a failed send of that claim in a run ends the swap (CRD ch.51 §51.6L, divergence note, item 5); its
   behavior after the other failed sends was not checked. No message between the peers and no event type changes,
   so no switch exists. Detail: PR #625; CRD ch.51 §51.6M (R140 to R146); ch.35, status note of 2026-12-13 after
   R35.1.12.
+
+- **A legacy taker claims until its claim is in or the maker's refund is confirmed.** Once the maker has spent the
+  taker payment, KDF Reloaded's taker sends and watches its claim of the maker payment without a deadline and without
+  a highest number of tries, on every coin family and across restarts. This replaces the limit of three sends and the
+  deadline described in the entries above and in "A legacy swap confirms its own claim". The swap fails only on a
+  confirmed refund of the maker payment. On UTXO coins the claim is also sent when the servers do not agree on the
+  state of the payment. GLEEC KDF ends the swap after a failed send and bounds its wait for the confirmation (CRD ch.51
+  §51.6L, divergence note, items 1, 2 and 5). No message between the peers and no event type changes, so no switch
+  exists. Detail: PR #649; CRD ch.51, status note of 2026-12-17 at the end of §51.6M.
 
 - **The nonce of a kept EVM transaction is looked at before the transaction is sent again.** Before a swap or a
   recovery sends the same signed bytes again, KDF Reloaded asks the nodes whether another transaction of the address

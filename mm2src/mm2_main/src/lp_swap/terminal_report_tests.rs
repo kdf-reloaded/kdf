@@ -372,6 +372,7 @@ pub(crate) fn record(
             success_events,
             error_events,
             signed_taker_fee: None,
+            claim_retry: None,
         }),
     }
 }

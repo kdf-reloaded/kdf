@@ -1714,7 +1714,6 @@ impl MakerSwap {
             confirmations,
             deadline: self.wait_refund_until(),
             entered_at: (pacing.now_secs)(),
-            warn_once: false,
         };
         let end = wait_for_own_claim(self, wait, pacing).await;
         let text = match &end {

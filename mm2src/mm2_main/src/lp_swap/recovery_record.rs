@@ -22,6 +22,9 @@ use uuid::Uuid;
 /// A record holds at most this many entries (R102 item 4).
 pub(super) const MAX_RECOVERY_ENTRIES: usize = 50;
 
+/// A record holds at most this many claim entries of the taker's own run ([`record_taker_claim_failure`]).
+pub(super) const MAX_TAKER_CLAIM_ENTRIES: usize = 5;
+
 /// Whether an attempt may have put a transaction on the network (R101 item 3, R115, R117).
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -288,18 +291,30 @@ impl Drop for RecordLock {
 /// added under the merge and cap rules. A record that cannot be read or written is logged with one error line naming
 /// the uuid and the reason; the caller's answer does not change (R102 item 5).
 async fn write_entry(ctx: &MmArc, uuid: &Uuid, entry: RecoveryEntry, replaces: Option<RecoveryEntry>) {
-    let share = RecordLock::of(uuid);
-    let _guard = share.lock.lock().await;
-    let written = async {
-        let mut attempts = store::load(ctx, uuid).await?;
+    change_record(ctx, uuid, |attempts| {
         let place = replaces.and_then(|old| attempts.iter().rposition(|e| *e == old));
-        let recorded = match place {
+        match place {
             Some(place) => {
                 attempts[place] = entry.clone();
                 entry
             },
-            None => add_entry(&mut attempts, entry),
-        };
+            None => add_entry(attempts, entry),
+        }
+    })
+    .await
+}
+
+/// Reads the record of `uuid`, changes it with `change`, which answers the entry it wrote, and saves it, under the
+/// lock of the record. A failure is logged as [`write_entry`] says.
+async fn change_record<F>(ctx: &MmArc, uuid: &Uuid, change: F)
+where
+    F: FnOnce(&mut Vec<RecoveryEntry>) -> RecoveryEntry,
+{
+    let share = RecordLock::of(uuid);
+    let _guard = share.lock.lock().await;
+    let written = async {
+        let mut attempts = store::load(ctx, uuid).await?;
+        let recorded = change(&mut attempts);
         store::save(ctx, uuid, &attempts).await?;
         Ok::<_, String>(recorded)
     }
@@ -388,12 +403,17 @@ pub(super) async fn record_run_send_failure(
     let Some(tx) = kept_tx else {
         return;
     };
+    write_entry(ctx, uuid, entry_of_run(action, coin, &tx, event_text), None).await
+}
+
+/// The entry of a claim or a refund `tx` that the swap's own run could not send.
+fn entry_of_run(action: RecoveredSwapAction, coin: &str, tx: &TransactionEnum, text: &str) -> RecoveryEntry {
     let stage = match action {
         RecoveredSwapAction::SpentOtherPayment => RecoveryStage::SpendOtherPayment,
         RecoveredSwapAction::RefundedMyPayment => RecoveryStage::RefundMyPayment,
     };
     let at = now_ms();
-    let entry = RecoveryEntry {
+    RecoveryEntry {
         started_at: at,
         ended_at: at,
         stage: Some(stage),
@@ -403,11 +423,66 @@ pub(super) async fn record_run_send_failure(
         tx_hash: Some(tx.tx_hash()),
         tx_hex: Some(BytesJson::from(tx.tx_hex())),
         refused_before: Vec::new(),
-        error: Some(event_text.to_owned()),
+        error: Some(text.to_owned()),
         repeats: 1,
         origin: RecoveryOrigin::Swap,
+    }
+}
+
+/// Whether the entry is a claim of the swap's own run on `coin`.
+fn is_claim_of_run(entry: &RecoveryEntry, coin: &str) -> bool {
+    entry.origin == RecoveryOrigin::Swap
+        && entry.action == Some(RecoveredSwapAction::SpentOtherPayment)
+        && entry.coin.as_deref() == Some(coin)
+}
+
+/// [`record_run_send_failure`] for the claim of a taker, which is tried until it is in or the maker's refund is
+/// confirmed. Such a run can fail any number of times, so its entries do not grow with the tries: the same
+/// transaction as in the newest of them updates that entry, and the record holds at most [`MAX_TAKER_CLAIM_ENTRIES`]
+/// of them, the sixth taking the place of the oldest. An entry of another origin and an entry of a refund is never
+/// removed for that limit; the limit of the whole record ([`MAX_RECOVERY_ENTRIES`]) holds as for every entry.
+pub(super) async fn record_taker_claim_failure(
+    ctx: &MmArc,
+    uuid: &Uuid,
+    coin: &str,
+    kept_tx: Option<TransactionEnum>,
+    text: &str,
+) {
+    let Some(tx) = kept_tx else {
+        return;
     };
-    write_entry(ctx, uuid, entry, None).await
+    let entry = entry_of_run(RecoveredSwapAction::SpentOtherPayment, coin, &tx, text);
+    change_record(ctx, uuid, |attempts| add_taker_claim_entry(attempts, coin, entry)).await
+}
+
+/// Adds `entry`, a failed claim of a taker's own run on `coin`, under the rules of [`record_taker_claim_failure`],
+/// and returns the entry as the record holds it afterwards.
+fn add_taker_claim_entry(attempts: &mut Vec<RecoveryEntry>, coin: &str, entry: RecoveryEntry) -> RecoveryEntry {
+    let newest = attempts.iter_mut().rev().find(|held| is_claim_of_run(held, coin));
+    if let Some(newest) = newest.filter(|held| held.tx_hex == entry.tx_hex) {
+        newest.ended_at = entry.ended_at;
+        newest.error = entry.error;
+        newest.repeats = newest.repeats.saturating_add(1);
+        return newest.clone();
+    }
+    while attempts.iter().filter(|held| is_claim_of_run(held, coin)).count() >= MAX_TAKER_CLAIM_ENTRIES {
+        let Some(oldest) = attempts.iter().position(|held| is_claim_of_run(held, coin)) else {
+            break;
+        };
+        attempts.remove(oldest);
+    }
+    add_entry(attempts, entry)
+}
+
+/// The bytes of the newest claim on `coin` that the swap's own run could not send and that the record of `uuid` holds.
+pub(super) async fn newest_claim_of_run(ctx: &MmArc, uuid: &Uuid, coin: &str) -> Result<Option<Vec<u8>>, String> {
+    let attempts = store::load(ctx, uuid).await?;
+    Ok(attempts
+        .into_iter()
+        .rev()
+        .filter(|entry| is_claim_of_run(entry, coin))
+        .find_map(|entry| entry.tx_hex)
+        .map(|bytes| bytes.0))
 }
 
 /// A transaction of the record that a repeated recovery can answer (R117 item 1).

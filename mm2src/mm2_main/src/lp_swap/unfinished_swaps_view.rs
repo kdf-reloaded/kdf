@@ -240,6 +240,7 @@ mod tests {
                 success_events: Vec::new(),
                 error_events: Vec::new(),
                 signed_taker_fee: None,
+                claim_retry: None,
             }
         };
 
@@ -340,6 +341,7 @@ mod tests {
             success_events: Vec::new(),
             error_events: Vec::new(),
             signed_taker_fee: None,
+            claim_retry: None,
         };
         assert!(taker_leg(&empty, "ARRR").is_err());
     }

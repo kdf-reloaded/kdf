@@ -6,14 +6,18 @@
 //! again within a bound (R142), before it records a failure. A transaction a node holds counts as sent (R143); one
 //! that no node holds ends the step as it ended before, and the stored text says how the wait ended (R144).
 //!
-//! The wait itself is [`ask_after_failed_send`], which the two payment stages use as well; this module gives it the
-//! read and the broadcast of a kept transaction, the bounds of R142 and the name of the step.
+//! The wait itself is [`ask_about_kept_transaction`], which the two payment stages use as well; this module gives it
+//! the read and the broadcast of a kept transaction, the bounds of R142 and the name of the step. A claim that stays
+//! open is asked about again later, without a new send, through [`ask_again`].
 
-use super::resumed_payment::{ask_after_failed_send, say, FailedSendStep, FailedSendWait, ResumedPaymentAnswer,
-                             ResumedPaymentPacing, RESUMED_PAYMENT_PACING};
+use super::resumed_payment::{ask_about_kept_transaction, failed_send_start_line, later_ask_start_line, say,
+                             FailedSendStep, FailedSendWait, ResumedPaymentAnswer, ResumedPaymentPacing,
+                             RESUMED_PAYMENT_PACING};
+use coins::swap_evidence::is_failed_send_nonce_unused;
 use coins::{FailedBroadcastKind, KeptTransactionKind, KeptTransactionState, MmCoinEnum, PaymentRebroadcast,
             TransactionEnum, TransactionErr};
 use common::log::log_crate::Level;
+use common::log::{debug, id_for_log};
 use common::now_ms;
 use futures::compat::Future01CompatExt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -157,8 +161,10 @@ pub(crate) struct FollowedSend<'a> {
     kind: Option<FailedBroadcastKind>,
     /// The first read, which the coin gave when it was asked whether it has one.
     first_read: KeptRead,
-    /// The moment of the send's error, in seconds since the epoch.
+    /// The moment of the send's error, in seconds since the epoch; of a later ask, the moment of that ask.
     error_at: u64,
+    /// Whether the wait follows a later ask ([`ask_again`]) and not a send that has just ended with an error.
+    asked_later: bool,
 }
 
 /// The send of `coin` that ended with `err`, when it is followed (R140); `None` when the error kept no transaction
@@ -173,7 +179,62 @@ pub(crate) fn followed_send<'a>(coin: &'a MmCoinEnum, err: &TransactionErr) -> O
         kind: err.failed_broadcast_kind(),
         first_read,
         error_at: now_ms() / 1000,
+        asked_later: false,
     })
+}
+
+/// Asks again about `kept_tx`, the transaction of an earlier send of the step `step` that the step still has, without
+/// a new send. `None`: the coin has no read for it.
+///
+/// One read comes first. Held, and mined and failed where the step holds such a transaction
+/// ([`FollowedStep::holds_mined_and_failed`]), end as [`KeptSendEnd::Held`]; an answer that does not decide ends as
+/// [`KeptSendEnd::NotHeld`] with [`STATE_NOT_READ`]. Neither writes a line above the debug level. Only when no node
+/// returns the transaction and its nonce is unused, or when it is gone, the wait of [`FollowedSend::wait`] follows,
+/// with this answer as its first read, the moment of this ask in the place of the send's error, and
+/// [`FailedBroadcastKind::NotEveryNodeAnswered`] as the kind, so that the same bytes are broadcast again.
+pub(crate) async fn ask_again(
+    coin: &MmCoinEnum,
+    kept_tx: &TransactionEnum,
+    swap_uuid: &Uuid,
+    role: &str,
+    step: FollowedStep,
+    pacing: KeptSendPacing,
+) -> Option<KeptSendEnd> {
+    let answer = coin.read_kept_transaction(kept_tx)?.compat().await;
+    let held = match &answer {
+        Ok(KeptTransactionState::Held) => Some(true),
+        Ok(KeptTransactionState::MinedFailed) if step.holds_mined_and_failed() => Some(true),
+        Ok(KeptTransactionState::MinedFailed | KeptTransactionState::Gone) => None,
+        Err(e) if is_failed_send_nonce_unused(e) => None,
+        Err(_) => Some(false),
+    };
+    if let Some(held) = held {
+        debug!(
+            "Swap {} ({} {}, {}): the transaction of an earlier send was asked about again: {}",
+            id_for_log(swap_uuid),
+            role,
+            step.name(),
+            coin.ticker(),
+            if held {
+                "a node holds it"
+            } else {
+                "its state is not known"
+            }
+        );
+        return Some(match held {
+            true => KeptSendEnd::Held(Box::new(kept_tx.clone())),
+            false => KeptSendEnd::NotHeld(Some(STATE_NOT_READ)),
+        });
+    }
+    let asked_later = FollowedSend {
+        coin,
+        kept_tx: kept_tx.clone(),
+        kind: Some(FailedBroadcastKind::NotEveryNodeAnswered),
+        first_read: Box::new(futures01::future::result(answer)),
+        error_at: now_ms() / 1000,
+        asked_later: true,
+    };
+    Some(asked_later.wait(swap_uuid, role, step, None, pacing).await)
 }
 
 impl FollowedSend<'_> {
@@ -209,6 +270,7 @@ impl FollowedSend<'_> {
             kind,
             first_read,
             error_at,
+            asked_later,
         } = self;
         let error_at = error_at.saturating_sub(pacing.error_age_secs);
         let not_past_deadline = |until: u64| deadline.map_or(until, |deadline| until.min(deadline));
@@ -225,12 +287,17 @@ impl FollowedSend<'_> {
             role,
             step: step.name(),
         };
+        let start_line = match asked_later {
+            true => later_ask_start_line(swap_uuid, named, ticker),
+            false => failed_send_start_line(swap_uuid, named, ticker, &wait),
+        };
+        say(Level::Warn, start_line);
         let mut first_read = Some(first_read);
         // The line of a broadcast that a node took says that the transaction is held; no second line follows it.
         let taken_at_broadcast = AtomicBool::new(false);
         // Whether the last read answered that another transaction has used the nonce.
         let gone_by_nonce = AtomicBool::new(false);
-        let answer = ask_after_failed_send(
+        let answer = ask_about_kept_transaction(
             swap_uuid,
             named,
             ticker,

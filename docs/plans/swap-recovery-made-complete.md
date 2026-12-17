@@ -46,6 +46,15 @@ The parts are built in this order, each as its own PR into `dev` with its CRD te
 8. **The recovery preview for swap protocol v2.**
 9. **Solana and Lightning**, covered in full.
 
+### The taker's claim
+
+14. **The taker claims until the claim is in.** Once the maker has spent the taker payment, a legacy taker tries to
+    claim the maker payment, and watches a claim it has sent, until the claim is confirmed or the maker's refund is.
+    No number of tries and no deadline ends the swap before. The saved swap shows the state of the tries. CRD
+    ch.51, status note of 2026-12-17 at the end of §51.6M. Added by the maintainer's decision of 2026-12-15. *Built
+    in PR #649.* Two further PRs let `recover_funds_of_swap` start a try in a running swap, and open swaps again
+    that ended before this rule.
+
 ### EVM nonce handling
 
 10. **One rule for every nonce read.** `withdraw` and the other signing sites use the guarded read and the

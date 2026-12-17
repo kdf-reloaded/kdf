@@ -66,8 +66,8 @@ fn keep_running_events(swap: &mut SavedSwap, outcome: Outcome) {
 }
 
 /// An entry of the running-swap registry: `active_swaps` lists its uuid.
-struct RunningSwap {
-    uuid: Uuid,
+pub(super) struct RunningSwap {
+    pub(super) uuid: Uuid,
 }
 
 impl AtomicSwap for RunningSwap {

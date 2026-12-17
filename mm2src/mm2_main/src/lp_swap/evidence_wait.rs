@@ -7,6 +7,7 @@
 
 use coins::swap_evidence::is_undetermined;
 use common::executor::Timer;
+use common::log::log_crate::Level;
 use common::log::{debug, id_for_log, warn};
 use common::now_ms;
 use std::fmt::Display;
@@ -36,6 +37,8 @@ pub(crate) const FIX_HINT: &str = "add a server on a second host to the coin's n
 pub(crate) enum Read {
     /// The look at the taker payment for a spend or a refund.
     Look,
+    /// The look at the maker payment for a spend or a refund, which the claim of the taker rests on.
+    MakerPaymentLook,
     /// The refund gate's check of the chain time.
     Gate,
     /// The check of the taker's payment (the maker's payment check, the watcher's validation).
@@ -55,6 +58,7 @@ impl Read {
     fn waiting_on(self) -> &'static str {
         match self {
             Read::Look => "the state of the taker payment",
+            Read::MakerPaymentLook => "the state of the maker payment",
             Read::Gate => "the chain time of the refund gate",
             Read::TakerPaymentCheck => "the check of the taker payment",
             Read::MakerPaymentCheck => "the check of the maker payment",
@@ -68,6 +72,7 @@ impl Read {
     fn capped_on(self) -> &'static str {
         match self {
             Read::Look => "the look for a spend or refund of the taker payment",
+            Read::MakerPaymentLook => "the look for a spend or refund of the maker payment",
             Read::Gate => "the refundability check",
             Read::TakerPaymentCheck => "the check of the taker payment",
             Read::MakerPaymentCheck => "the check of the maker payment",
@@ -79,7 +84,7 @@ impl Read {
 
     fn plain_kind(self) -> &'static str {
         match self {
-            Read::Look | Read::TakerFundingSearch => "the search failed or did not finish",
+            Read::Look | Read::MakerPaymentLook | Read::TakerFundingSearch => "the search failed or did not finish",
             Read::Gate | Read::TakerPaymentCheck | Read::MakerPaymentCheck => "the check failed",
             Read::TakerPaymentConfirmation | Read::MakerPaymentConfirmation => "the read failed or did not finish",
         }
@@ -187,11 +192,21 @@ pub(crate) struct WaitLog {
 impl WaitLog {
     pub(crate) fn new() -> Self { Self::default() }
 
+    /// The next line of the situation, without the swap, and its level, for a step that writes its lines itself: WARN
+    /// the first time, DEBUG after it. The line names the ticker, the read and the kind, never the `reason`.
+    pub(crate) fn next_line(&mut self, ticker: &str, read: Read, reason: &str) -> (Level, String) {
+        let level = match std::mem::replace(&mut self.warned, true) {
+            false => Level::Warn,
+            true => Level::Debug,
+        };
+        (level, wait_text(ticker, read, reason))
+    }
+
     /// Returns whether the line went out at WARN (the first one) rather than at DEBUG. The warning names the
     /// ticker and the kind only; the full `reason` goes to DEBUG, every time.
     pub(crate) fn note(&mut self, swap_uuid: &Uuid, ticker: &str, read: Read, reason: &str) -> bool {
-        let text = wait_text(ticker, read, reason);
-        let first = !std::mem::replace(&mut self.warned, true);
+        let (level, text) = self.next_line(ticker, read, reason);
+        let first = level == Level::Warn;
         if first {
             warn!("Swap {}: {}", swap_uuid, text);
         } else {
@@ -340,6 +355,7 @@ mod tests {
                 maker_refund_gate_cap_text("KMD", &reason),
                 wait_text("BTC", Read::TakerPaymentCheck, &reason),
                 wait_text("BTC", Read::MakerPaymentCheck, &reason),
+                wait_text("BTC", Read::MakerPaymentLook, &reason),
             ] {
                 assert!(!text.contains("node.example") && !text.contains("http"), "{text}");
                 assert!(!text.contains("connection refused"), "{text}");
@@ -474,6 +490,10 @@ mod tests {
         assert!(log.note(&uuid, "BTC", Read::Look, "x"));
         assert!(!log.note(&uuid, "BTC", Read::Look, "x"));
         assert!(!log.note(&uuid, "BTC", Read::Gate, "y"));
+
+        let mut log = WaitLog::new();
+        let levels = [(); 3].map(|()| log.next_line("BTC", Read::MakerPaymentLook, "x").0);
+        assert_eq!(levels, [Level::Warn, Level::Debug, Level::Debug]);
     }
 
     #[test]

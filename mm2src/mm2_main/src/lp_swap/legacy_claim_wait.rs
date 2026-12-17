@@ -4,27 +4,32 @@
 //! their current claim of the counterparty's payment. A claim that was mined and failed is sent again with a higher
 //! gas limit after a look at the payment (R130); a claim on a UTXO-based coin that is not confirmed is broadcast again
 //! with the same bytes (R138). The version-two machines keep their own wait (`swap_v2_common.rs`).
+//!
+//! The maker reads within its cut-off with [`wait_for_own_claim`]. The taker has no deadline: its stage is in
+//! `taker_claim.rs` and shares the look, the claim and the resend of a failed claim with the maker's.
 
-use super::evidence_wait::{clock_secs, FIX_HINT};
+use super::evidence_wait::clock_secs;
 use super::recovery_record::record_run_send_failure;
 use super::swap_v2_common::log_own_claim_line;
 use super::taker_swap::spend_secret;
 use super::{RecoveredSwapAction, TransactionIdentifier, WAIT_CONFIRM_INTERVAL};
 use async_trait::async_trait;
-use coins::swap_evidence::{is_mined_and_failed, is_undetermined};
-use coins::{ClaimGasStep, FoundSwapTxSpend, LegacyClaimant, MmCoinEnum, TransactionEnum, TransactionFut};
+use coins::swap_evidence::is_mined_and_failed;
+use coins::{ClaimGasStep, FoundSwapTxSpend, LegacyClaimant, MmCoinEnum, TransactionEnum, TransactionErr,
+            TransactionFut};
 use common::executor::Timer;
+use common::log::id_for_log;
 use common::log::log_crate::Level;
 use futures::compat::Future01CompatExt;
+use futures::future::BoxFuture;
+use futures::FutureExt;
 use mm2_core::mm_ctx::MmArc;
 use rpc::v1::types::Bytes as BytesJson;
 use std::fmt::Display;
 use uuid::Uuid;
 
-/// How long a claim stage keeps trying past the later of the maker payment's lock time and its entry (R129).
-pub(super) const CLAIM_STAGE_WAIT_SECS: u64 = 3700;
-
-/// How many resend attempts one run of a claim stage makes (R130 item 4, R137 item 3).
+/// How many resend attempts one run of a claim stage makes (R130 item 4); the taker goes on after them at a slower
+/// pace.
 pub(super) const MAX_CLAIM_ATTEMPTS: u32 = 3;
 
 /// The waits of a claim stage; tests shorten the sleeps and script the clock.
@@ -40,6 +45,9 @@ pub(super) struct ClaimWaitPacing {
     pub(super) rebroadcast_interval_secs: u64,
     /// The clock of the deadline and of the broadcast pacing, in seconds since the epoch.
     pub(super) now_secs: fn() -> u64,
+    /// One step of a pause of the taker's claim stages, which check between two steps whether the node is stopping;
+    /// the argument is its length in seconds. A test moves its clock on instead of waiting.
+    pub(super) pause_step: fn(f64) -> BoxFuture<'static, ()>,
     /// Where the stage's log lines go; a test collects them.
     pub(super) report: fn(Level, String),
 }
@@ -50,14 +58,9 @@ pub(super) const CLAIM_WAIT_PACING: ClaimWaitPacing = ClaimWaitPacing {
     look_bound_secs: 120.,
     rebroadcast_interval_secs: 600,
     now_secs: clock_secs,
+    pause_step: |secs| Timer::sleep(secs).boxed(),
     report: log_own_claim_line,
 };
-
-/// The deadline of the taker's claim stages (R129, R137 item 3): the later of the maker payment's lock time and
-/// the moment the stage was entered in its current run, plus [`CLAIM_STAGE_WAIT_SECS`].
-pub(super) fn claim_stage_deadline(maker_payment_lock: u64, entered_at: u64) -> u64 {
-    maker_payment_lock.max(entered_at) + CLAIM_STAGE_WAIT_SECS
-}
 
 /// What a look at the counterparty's payment found (R130 item 2, R137 item 1, R138 item 2).
 pub(super) enum ClaimLook {
@@ -145,6 +148,18 @@ pub(super) trait OwnClaim: Sync {
     async fn look_at_claimed_payment(&self, bound_secs: f64) -> ClaimLook;
     /// Builds and sends the claim (see [`send_legacy_claim`]).
     fn send_claim(&self, step: Option<ClaimGasStep>) -> TransactionFut;
+    /// Adds the entry of R118 of a claim that could not be sent and whose error kept the transaction `kept_tx`.
+    async fn record_failed_claim(&self, kept_tx: Option<TransactionEnum>, text: &str) {
+        record_run_send_failure(
+            self.claim_ctx(),
+            self.claim_uuid(),
+            RecoveredSwapAction::SpentOtherPayment,
+            self.claim_coin().ticker(),
+            kept_tx,
+            text,
+        )
+        .await
+    }
 }
 
 /// One wait of a claim stage.
@@ -153,12 +168,10 @@ pub(super) struct ClaimWait {
     pub(super) claim: TransactionIdentifier,
     /// The confirmations one read asks for (R128 item 1, R133).
     pub(super) confirmations: u64,
-    /// The stage deadline (R129) or cut-off (R133).
+    /// The cut-off of the stage (R133).
     pub(super) deadline: u64,
     /// The moment the stage was entered in this run.
     pub(super) entered_at: u64,
-    /// Whether the first read that ends without a confirmation gives one warning (R129).
-    pub(super) warn_once: bool,
 }
 
 /// How a wait of a claim stage ended.
@@ -181,10 +194,99 @@ pub(super) enum ClaimWaitEnd {
     },
 }
 
-fn identifier(tx: &TransactionEnum) -> TransactionIdentifier {
+pub(super) fn identifier(tx: &TransactionEnum) -> TransactionIdentifier {
     TransactionIdentifier {
         tx_hex: tx.tx_hex().into(),
         tx_hash: tx.tx_hash(),
+    }
+}
+
+/// The DEBUG line of a read that ended without the confirmation of `claim`.
+pub(super) fn read_ended_line(uuid: &Uuid, ticker: &str, claim: &TransactionIdentifier, error: &str) -> String {
+    format!(
+        "Swap {}: the read of the confirmation of the {} claim {:02x} ended without it: {}",
+        id_for_log(uuid),
+        ticker,
+        claim.tx_hash,
+        error
+    )
+}
+
+/// The INFO line of a look that found a spend with the swap's secret by another transaction than the current claim.
+pub(super) fn claim_adopted_line(uuid: &Uuid, ticker: &str, claim: &TransactionIdentifier) -> String {
+    format!(
+        "Swap {}: the {} payment is spent by {:02x}, which carries the swap's secret; that claim is read from now on",
+        id_for_log(uuid),
+        ticker,
+        claim.tx_hash
+    )
+}
+
+/// The INFO line of a broadcast of the same bytes (R138).
+pub(super) fn rebroadcast_line(uuid: &Uuid, ticker: &str, claim: &TransactionIdentifier) -> String {
+    format!(
+        "Swap {}: the {} claim {:02x} is not confirmed yet; its bytes are broadcast again",
+        id_for_log(uuid),
+        ticker,
+        claim.tx_hash
+    )
+}
+
+/// Sends the claim of `party` again after `claim` was mined and failed, as the resend number `attempt` of the run
+/// (R130 items 3, 6 and 10): at the gas step of that number, with its lines, and with the entry of R118 when the send
+/// fails and its error kept the transaction.
+pub(super) async fn send_failed_claim_again<C: OwnClaim + ?Sized>(
+    party: &C,
+    claim: &TransactionIdentifier,
+    attempt: u32,
+    report: fn(Level, String),
+) -> Result<TransactionEnum, TransactionErr> {
+    let coin = party.claim_coin();
+    let ticker = coin.ticker();
+    let uuid = id_for_log(party.claim_uuid());
+    let step = ClaimGasStep::for_resend(attempt);
+    let gas = coin
+        .legacy_claim_gas_limit(step)
+        .map(|limit| format!(", gas limit {limit}"))
+        .unwrap_or_default();
+    // Only a taker makes more resends than the quick ones; their number has no limit.
+    let attempt = match attempt <= MAX_CLAIM_ATTEMPTS {
+        true => format!("attempt {attempt} of {MAX_CLAIM_ATTEMPTS}"),
+        false => format!("attempt {attempt}"),
+    };
+    match party.send_claim(Some(step)).compat().await {
+        Ok(tx) => {
+            report(
+                Level::Warn,
+                format!(
+                    "Swap {}: the {} claim {:02x} was mined and failed; sent it again as {:02x}, {}{}",
+                    uuid,
+                    ticker,
+                    claim.tx_hash,
+                    tx.tx_hash(),
+                    attempt,
+                    gas
+                ),
+            );
+            Ok(tx)
+        },
+        Err(err) => {
+            report(
+                Level::Warn,
+                format!(
+                    "Swap {}: the {} claim {:02x} was mined and failed; sending it again failed, {}{}",
+                    uuid, ticker, claim.tx_hash, attempt, gas
+                ),
+            );
+            let text = ERRL!("{}", err.get_plain_text_format());
+            report(
+                Level::Debug,
+                format!("Swap {}: the resend of the {} claim failed: {}", uuid, ticker, text),
+            );
+            // R130 item 6: a failed send that kept its transaction gets the entry of R118.
+            party.record_failed_claim(err.get_tx(), &text).await;
+            Err(err)
+        },
     }
 }
 
@@ -204,7 +306,6 @@ pub(super) async fn wait_for_own_claim<C: OwnClaim + ?Sized>(
     let report = pacing.report;
     let mut claim = wait.claim;
     let mut attempts = 0u32;
-    let mut warned = false;
     // R138 item 1: 600 s after the stage entry or the send of the current claim, whichever is later; the claim
     // the stage starts with was sent before the stage was entered.
     let mut next_broadcast = wait.entered_at + interval;
@@ -232,23 +333,7 @@ pub(super) async fn wait_for_own_claim<C: OwnClaim + ?Sized>(
             Ok(()) => return ClaimWaitEnd::Confirmed,
             Err(e) => e,
         };
-        report(
-            Level::Debug,
-            format!(
-                "Swap {}: the read of the confirmation of the {} claim {:02x} ended without it: {}",
-                uuid, ticker, claim.tx_hash, error
-            ),
-        );
-        if wait.warn_once && !warned {
-            warned = true;
-            report(
-                Level::Warn,
-                format!(
-                    "Swap {}: the {} claim {:02x} is not confirmed yet; its confirmation is read again every {} s",
-                    uuid, ticker, claim.tx_hash, WAIT_CONFIRM_INTERVAL
-                ),
-            );
-        }
+        report(Level::Debug, read_ended_line(uuid, ticker, &claim, &error));
         if (pacing.now_secs)() >= wait.deadline {
             return ClaimWaitEnd::AtDeadline {
                 claim,
@@ -268,10 +353,7 @@ pub(super) async fn wait_for_own_claim<C: OwnClaim + ?Sized>(
                     claim = identifier(&tx);
                     broadcast_stopped = false;
                     next_broadcast = (pacing.now_secs)() + interval;
-                    report(Level::Info, format!(
-                        "Swap {}: the {} payment is spent by {:02x}, which carries the swap's secret; that claim is read from now on",
-                        uuid, ticker, claim.tx_hash
-                    ));
+                    report(Level::Info, claim_adopted_line(uuid, ticker, &claim));
                 },
                 ClaimLook::Refunded(tx) => {
                     return ClaimWaitEnd::Refunded {
@@ -294,43 +376,10 @@ pub(super) async fn wait_for_own_claim<C: OwnClaim + ?Sized>(
                         };
                     }
                     attempts += 1;
-                    let step = ClaimGasStep::for_resend(attempts);
-                    let gas = coin
-                        .legacy_claim_gas_limit(step)
-                        .map(|limit| format!(", gas limit {limit}"))
-                        .unwrap_or_default();
-                    match party.send_claim(Some(step)).compat().await {
-                        Ok(tx) => {
-                            let again = identifier(&tx);
-                            report(Level::Warn, format!(
-                                "Swap {}: the {} claim {:02x} was mined and failed; sent it again as {:02x}, attempt {} of {}{}",
-                                uuid, ticker, claim.tx_hash, again.tx_hash, attempts, MAX_CLAIM_ATTEMPTS, gas
-                            ));
-                            claim = again;
-                            broadcast_stopped = false;
-                            next_broadcast = (pacing.now_secs)() + interval;
-                        },
-                        Err(err) => {
-                            report(Level::Warn, format!(
-                                "Swap {}: the {} claim {:02x} was mined and failed; sending it again failed, attempt {} of {}{}",
-                                uuid, ticker, claim.tx_hash, attempts, MAX_CLAIM_ATTEMPTS, gas
-                            ));
-                            let text = ERRL!("{}", err.get_plain_text_format());
-                            report(
-                                Level::Debug,
-                                format!("Swap {}: the resend of the {} claim failed: {}", uuid, ticker, text),
-                            );
-                            // R130 item 6: a failed send that kept its transaction gets the entry of R118.
-                            record_run_send_failure(
-                                party.claim_ctx(),
-                                uuid,
-                                RecoveredSwapAction::SpentOtherPayment,
-                                ticker,
-                                err.get_tx(),
-                                &text,
-                            )
-                            .await;
-                        },
+                    if let Ok(again) = send_failed_claim_again(party, &claim, attempts, report).await {
+                        claim = identifier(&again);
+                        broadcast_stopped = false;
+                        next_broadcast = (pacing.now_secs)() + interval;
                     }
                 },
             }
@@ -341,10 +390,7 @@ pub(super) async fn wait_for_own_claim<C: OwnClaim + ?Sized>(
                 ClaimLook::Spent(tx) if tx.tx_hash() == claim.tx_hash => (),
                 ClaimLook::Spent(tx) => {
                     claim = identifier(&tx);
-                    report(Level::Info, format!(
-                        "Swap {}: the {} payment is spent by {:02x}, which carries the swap's secret; that claim is read from now on",
-                        uuid, ticker, claim.tx_hash
-                    ));
+                    report(Level::Info, claim_adopted_line(uuid, ticker, &claim));
                 },
                 ClaimLook::Refunded(tx) => {
                     return ClaimWaitEnd::Refunded {
@@ -360,13 +406,7 @@ pub(super) async fn wait_for_own_claim<C: OwnClaim + ?Sized>(
                 ),
                 ),
                 ClaimLook::Nothing => {
-                    report(
-                        Level::Info,
-                        format!(
-                            "Swap {}: the {} claim {:02x} is not confirmed yet; its bytes are broadcast again",
-                            uuid, ticker, claim.tx_hash
-                        ),
-                    );
+                    report(Level::Info, rebroadcast_line(uuid, ticker, &claim));
                     // R138 item 3: the outcome changes nothing and is logged at debug level only.
                     match coin.send_raw_tx_bytes(&claim.tx_hex).compat().await {
                         Ok(_) => report(
@@ -386,42 +426,6 @@ pub(super) async fn wait_for_own_claim<C: OwnClaim + ?Sized>(
         }
         Timer::sleep(pacing.read_retry_secs).await;
     }
-}
-
-/// The text of `MakerPaymentSpendConfirmFailed` (R131 item 3): the fixed opening phrase, the coin, the claim, the
-/// case and the recovery, and the fix when the last read was undetermined under R100.
-pub(super) fn taker_claim_not_confirmed_text(ticker: &str, end: &ClaimWaitEnd) -> String {
-    use super::swap_v2_common::OWN_CLAIM_NOT_CONFIRMED_PHRASE;
-    let (case, undetermined) = match end {
-        ClaimWaitEnd::Confirmed => return String::new(),
-        ClaimWaitEnd::AtDeadline { claim, last_error } => (
-            format!(
-                "the {ticker} claim {:02x} was not confirmed by the stage deadline",
-                claim.tx_hash
-            ),
-            is_undetermined(last_error),
-        ),
-        ClaimWaitEnd::AttemptsUsedUp { claim, attempts } => (
-            format!(
-                "the {ticker} claim {:02x} was mined and failed after the {attempts} resends of this run",
-                claim.tx_hash
-            ),
-            false,
-        ),
-        ClaimWaitEnd::Refunded { claim, refund_hash } => (
-            format!(
-                "the {ticker} claim {:02x} is not confirmed and the maker refunded its payment in {:02x}",
-                claim.tx_hash, refund_hash
-            ),
-            false,
-        ),
-    };
-    let fix = if undetermined {
-        format!("; to read the confirmation, {FIX_HINT}")
-    } else {
-        String::new()
-    };
-    format!("{OWN_CLAIM_NOT_CONFIRMED_PHRASE}{case}; recover_funds_of_swap can recover the funds{fix}")
 }
 
 /// The text of `TakerPaymentSpendConfirmFailed` for the two endings at once of R133 item 2; `None` for the other
@@ -464,6 +468,11 @@ pub(super) mod scripted {
         Unanswered,
     }
 
+    /// The answer of a read from the clock after it and the bytes it was asked about.
+    pub(crate) type ThenRead = Box<dyn FnMut(u64, &[u8]) -> Result<(), String>>;
+    /// The answer of a claim send from the clock and the number of the send.
+    pub(crate) type ThenSend = Box<dyn FnMut(u64, u32) -> Result<TransactionEnum, TransactionErr>>;
+
     #[derive(Default)]
     pub(crate) struct Chain {
         /// The answers of the reads, in order; a plain "not confirmed yet" when the script is used up.
@@ -471,16 +480,30 @@ pub(super) mod scripted {
         /// How far each read moves the clock, in order; `read_secs` when used up.
         pub(crate) read_advances: VecDeque<u64>,
         pub(crate) read_secs: u64,
+        /// Whether a read without a scripted advance moves the clock to its limit, as a read of a claim that does not
+        /// confirm does.
+        pub(crate) reads_last: bool,
+        /// The answer of a read when `reads` is used up, from the clock after the read and the bytes it was asked
+        /// about.
+        pub(crate) then_read: Option<ThenRead>,
         /// How far each look moves the clock.
         pub(crate) look_secs: u64,
         /// The answers of the looks, in order; "nothing found" when used up.
         pub(crate) looks: VecDeque<Look>,
+        /// What a look finds when `looks` is used up, from the clock after the look.
+        pub(crate) then_look: Option<Box<dyn FnMut(u64) -> Look>>,
         /// The answers of the claim sends, in order; a new transaction when used up.
         pub(crate) sends: VecDeque<Result<TransactionEnum, TransactionErr>>,
+        /// The answer of a claim send when `sends` is used up, from the clock and the number of the send.
+        pub(crate) then_send: Option<ThenSend>,
+        /// The text of the servers' refusal of a raw broadcast; a fixed text without it.
+        pub(crate) broadcast_refusal: Option<String>,
         /// Whether the servers refuse a raw broadcast.
         pub(crate) broadcast_refused: bool,
         /// What happened, in order: "read", "look", "send <step>", "broadcast".
         pub(crate) ops: Vec<String>,
+        /// The clock at the start of each of `ops`.
+        pub(crate) op_times: Vec<u64>,
         /// The arguments of each read: the bytes, the confirmations, the notarization, the limit and the interval.
         pub(crate) read_args: Vec<(Vec<u8>, u64, bool, u64, u64)>,
         /// The gas step of each claim send; `None` for a send at the normal limit.
@@ -509,6 +532,21 @@ pub(super) mod scripted {
         now
     }
 
+    /// Notes one operation of the script. A stage that never ends fails its test here.
+    fn note_op(c: &mut Chain, op: String) {
+        assert!(c.ops.len() < 20_000, "the stage does not end with this script");
+        c.ops.push(op);
+        c.op_times.push(clock());
+    }
+
+    /// The clock at the start of each operation `op` so far.
+    pub(crate) fn times_of(op: &str) -> Vec<u64> {
+        with_chain(|c| {
+            let named = c.ops.iter().zip(&c.op_times).filter(|(name, _)| *name == op);
+            named.map(|(_, at)| *at).collect()
+        })
+    }
+
     fn collect(level: Level, line: String) { with_chain(|c| c.lines.push((level, line))) }
 
     /// The pacing of a test: no sleeps, the scripted clock, the lines collected.
@@ -519,6 +557,10 @@ pub(super) mod scripted {
             look_bound_secs: 5.,
             rebroadcast_interval_secs: CLAIM_WAIT_PACING.rebroadcast_interval_secs,
             now_secs: clock,
+            pause_step: |secs| {
+                advance(secs as u64);
+                futures::future::ready(()).boxed()
+            },
             report: collect,
         }
     }
@@ -556,10 +598,14 @@ pub(super) mod scripted {
 
     fn next_send(step: Option<ClaimGasStep>) -> TransactionFut {
         let answer = with_chain(|c| {
-            c.ops.push(format!("send {step:?}"));
+            note_op(c, format!("send {step:?}"));
             c.sent_steps.push(step);
-            let n = 1000 + c.sent_steps.len() as u32;
-            c.sends.pop_front().unwrap_or_else(|| Ok(tx(n)))
+            let number = c.sent_steps.len() as u32;
+            match (c.sends.pop_front(), c.then_send.as_mut()) {
+                (Some(answer), _) => answer,
+                (None, Some(then)) => then(clock(), number),
+                (None, None) => Ok(tx(1000 + number)),
+            }
         });
         Box::new(futures01::future::result(answer))
     }
@@ -569,19 +615,32 @@ pub(super) mod scripted {
         CHAIN.with(|c| *c.borrow_mut() = chain);
         TestCoin::wait_for_confirmations.mock_safe(|_, tx, confirmations, nota, until, every| {
             let answer = with_chain(|c| {
-                c.ops.push("read".to_owned());
+                note_op(c, "read".to_owned());
                 c.read_args.push((tx.to_vec(), confirmations, nota, until, every));
-                let secs = c.read_advances.pop_front().unwrap_or(c.read_secs);
+                let secs = match c.read_advances.pop_front() {
+                    Some(secs) => secs,
+                    None if c.reads_last => until.saturating_sub(clock()),
+                    None => c.read_secs,
+                };
                 advance(secs);
-                c.reads.pop_front().unwrap_or_else(pending)
+                match (c.reads.pop_front(), c.then_read.as_mut()) {
+                    (Some(answer), _) => answer,
+                    (None, Some(then)) => then(clock(), tx),
+                    (None, None) => pending(),
+                }
             });
             MockResult::Return(Box::new(futures01::future::result(answer)))
         });
         TestCoin::search_for_swap_tx_spend_other.mock_safe(|_, _, _, _, _, _, _, _| {
             let answer = with_chain(|c| {
-                c.ops.push("look".to_owned());
+                note_op(c, "look".to_owned());
                 advance(c.look_secs);
-                match c.looks.pop_front().unwrap_or(Look::Nothing) {
+                let look = match (c.looks.pop_front(), c.then_look.as_mut()) {
+                    (Some(look), _) => look,
+                    (None, Some(then)) => then(clock()),
+                    (None, None) => Look::Nothing,
+                };
+                match look {
                     Look::Spent(tx) => Ok(Some(FoundSwapTxSpend::Spent(tx))),
                     Look::Refunded(tx) => Ok(Some(FoundSwapTxSpend::Refunded(tx))),
                     Look::Nothing => Ok(None),
@@ -599,14 +658,17 @@ pub(super) mod scripted {
         TestCoin::legacy_claim_gas_limit.mock_safe(|_, step| MockResult::Return(Some(step.limit(65_000))));
         TestCoin::send_raw_tx_bytes.mock_safe(|_, bytes| {
             let refused = with_chain(|c| {
-                c.ops.push("broadcast".to_owned());
+                note_op(c, "broadcast".to_owned());
                 c.broadcasts.push(bytes.to_vec());
-                c.broadcast_refused
+                match &c.broadcast_refusal {
+                    Some(text) => Some(text.clone()),
+                    None if c.broadcast_refused => Some("rejected by node.example: txn-already-known".to_owned()),
+                    None => None,
+                }
             });
-            let answer = if refused {
-                Err("rejected by node.example: txn-already-known".to_owned())
-            } else {
-                Ok("taken".to_owned())
+            let answer = match refused {
+                Some(text) => Err(text),
+                None => Ok("taken".to_owned()),
             };
             MockResult::Return(Box::new(futures01::future::result(answer)))
         });

@@ -94,6 +94,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 #[path = "lp_swap/chain_places.rs"] pub(crate) mod chain_places;
 #[path = "lp_swap/check_balance.rs"] mod check_balance;
+#[path = "lp_swap/claim_retry.rs"] mod claim_retry;
 #[path = "lp_swap/dex_fee.rs"] mod dex_fee;
 #[path = "lp_swap/display_amounts.rs"]
 pub(crate) mod display_amounts;
