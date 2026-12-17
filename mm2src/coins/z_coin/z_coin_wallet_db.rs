@@ -16,7 +16,7 @@ use mm2_err_handle::prelude::*;
 use parking_lot::Mutex;
 use prost_14::Message as ProstMessage;
 use sapling::zip32::ExtendedFullViewingKey;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::error::Error as StdError;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
@@ -52,6 +52,9 @@ const LIGHTWALLETD_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// The latest a mempool poll of one endpoint ends, counted from its `GetMempoolTx` request, whether the stream is
 /// silent or still sending (CRD ch.39, status note of 2026-12-17 after R39.8.0aj1).
 const LIGHTWALLETD_MEMPOOL_POLL_LIMIT: Duration = Duration::from_secs(60);
+/// The most transaction identifiers a mempool poll passes in `Exclude` (CRD ch.39, status note of 2026-12-17 on
+/// `Exclude`).
+const MEMPOOL_EXCLUDE_MAX: usize = 1000;
 const LIGHTWALLETD_GRPC_SERVICE: &str = "pirate.wallet.sdk.rpc.CompactTxStreamer";
 /// How far back the shielded wallet rewinds when it finds it has scanned a block
 /// that is no longer on the chain.
@@ -215,6 +218,33 @@ pub(crate) struct ZCoinShieldedHistory {
     start_change_deferred: Arc<AtomicBool>,
     /// [`LIGHTWALLETD_MEMPOOL_POLL_LIMIT`]; tests shorten it.
     mempool_poll_limit: Duration,
+    /// The mempool transactions that can never become a pending receipt, which the next poll leaves out.
+    known_mempool_txs: Arc<Mutex<KnownMempoolTxs>>,
+}
+
+/// The identifiers of the mempool transactions known to hold no output of this wallet, in the order they were first
+/// received and as the endpoint sent them; at most [`MEMPOOL_EXCLUDE_MAX`] (CRD ch.39, status note of 2026-12-17 on
+/// `Exclude`).
+#[derive(Debug, Default)]
+struct KnownMempoolTxs(VecDeque<[u8; 32]>);
+
+impl KnownMempoolTxs {
+    /// Adds `txid` unless it is in the list, and drops the oldest entry of a full list.
+    fn add(&mut self, txid: [u8; 32]) {
+        if self.0.contains(&txid) {
+            return;
+        }
+        if self.0.len() == MEMPOOL_EXCLUDE_MAX {
+            self.0.pop_front();
+        }
+        self.0.push_back(txid);
+    }
+
+    fn to_exclude(&self) -> z_coin_grpc::Exclude {
+        z_coin_grpc::Exclude {
+            txid: self.0.iter().map(|txid| txid.to_vec()).collect(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -446,6 +476,7 @@ impl ZCoinShieldedHistory {
             last_fetch_server: Arc::new(Mutex::new(None)),
             start_change_deferred: Arc::new(AtomicBool::new(false)),
             mempool_poll_limit: LIGHTWALLETD_MEMPOOL_POLL_LIMIT,
+            known_mempool_txs: Arc::default(),
         })
     }
 
@@ -7278,7 +7309,7 @@ pub(crate) mod tests {
 
         let ivk = PreparedIncomingViewingKey::new(&extfvk.fvk().vk.ivk());
         let enforcement = zip212_enforcement(&ZcoinDecryptionParams::new(params.clone()), BlockHeight::from_u32(11));
-        let receipts = pending_receipts_in_tx(&ivk, enforcement, &streamed);
+        let receipts = read_mempool_tx(&ivk, enforcement, &streamed).receipts;
         assert_eq!(
             receipts,
             vec![PendingReceipt {
@@ -7292,7 +7323,7 @@ pub(crate) mod tests {
         // Another wallet's key finds nothing in the same transaction.
         let other = test_extfvk(31);
         let other_ivk = PreparedIncomingViewingKey::new(&other.fvk().vk.ivk());
-        assert!(pending_receipts_in_tx(&other_ivk, enforcement, &streamed).is_empty());
+        assert!(read_mempool_tx(&other_ivk, enforcement, &streamed).receipts.is_empty());
 
         // It counts as pending while the wallet database has not scanned it, and the mined note
         // replaces it afterwards (R39.8.0ah): one output is never counted from both sources.
@@ -9632,45 +9663,67 @@ pub(crate) struct PendingReceipt {
     pub(crate) value: u64,
 }
 
-/// The wallet-owned Sapling outputs of one compact mempool transaction, by trial decryption with `ivk`.
+/// What trial decryption of one compact mempool transaction yields.
+#[derive(Debug, Default)]
+struct MempoolTxReading {
+    /// The wallet-owned outputs.
+    receipts: Vec<PendingReceipt>,
+    /// The identifier of a transaction that can never become a pending receipt: every output was read and none of them
+    /// is the wallet's. `None` for any other transaction, a damaged one included.
+    known: Option<[u8; 32]>,
+}
+
+/// The wallet-owned Sapling outputs of one compact mempool transaction, by trial decryption with `ivk`, and whether the
+/// transaction is known to hold none.
 ///
 /// Only the Sapling outputs of the compact transaction are read. Any other field of the dictated wire
 /// message, the Ironwood actions of a version-6 transaction included, is not part of this project's
 /// message definition and never reaches this reader (CRD ch.39 R39.8.0bb).
-fn pending_receipts_in_tx(
+fn read_mempool_tx(
     ivk: &sapling::keys::PreparedIncomingViewingKey,
     enforcement: sapling::note_encryption::Zip212Enforcement,
     tx: &z_coin_grpc::CompactTx,
-) -> Vec<PendingReceipt> {
+) -> MempoolTxReading {
     use sapling::note::ExtractedNoteCommitment;
     use sapling::note_encryption::COMPACT_NOTE_SIZE;
     use sapling::note_encryption::{try_sapling_compact_note_decryption, CompactOutputDescription};
     use sapling::Note;
     use zcash_note_encryption::EphemeralKeyBytes;
 
-    let mut found = Vec::new();
+    let mut receipts = Vec::new();
+    let mut unread_output = false;
     let txid: [u8; 32] = match tx.hash.as_slice().try_into() {
         Ok(hash) => hash,
         // A malformed identifier cannot be reconciled against the
         // wallet database later, so the entry is unusable.
-        Err(_) => return Vec::new(),
+        Err(_) => return MempoolTxReading::default(),
     };
     for (index, output) in tx.outputs.iter().enumerate() {
         let Some(cmu) = Option::from(ExtractedNoteCommitment::from_bytes(
             &match output.cmu.as_slice().try_into() {
                 Ok(bytes) => bytes,
-                Err(_) => continue,
+                Err(_) => {
+                    unread_output = true;
+                    continue;
+                },
             },
         )) else {
+            unread_output = true;
             continue;
         };
         let epk: [u8; 32] = match output.epk.as_slice().try_into() {
             Ok(bytes) => bytes,
-            Err(_) => continue,
+            Err(_) => {
+                unread_output = true;
+                continue;
+            },
         };
         let enc_ciphertext: [u8; COMPACT_NOTE_SIZE] = match output.ciphertext.as_slice().try_into() {
             Ok(bytes) => bytes,
-            Err(_) => continue,
+            Err(_) => {
+                unread_output = true;
+                continue;
+            },
         };
         let description = CompactOutputDescription {
             ephemeral_key: EphemeralKeyBytes(epk),
@@ -9678,14 +9731,15 @@ fn pending_receipts_in_tx(
             enc_ciphertext,
         };
         if let Some((note, _addr)) = try_sapling_compact_note_decryption(ivk, &description, enforcement) {
-            found.push(PendingReceipt {
+            receipts.push(PendingReceipt {
                 txid,
                 output_index: index as u32,
                 value: Note::value(&note).inner(),
             });
         }
     }
-    found
+    let known = (receipts.is_empty() && !unread_output).then_some(txid);
+    MempoolTxReading { receipts, known }
 }
 
 impl ZCoinShieldedHistory {
@@ -9732,7 +9786,8 @@ impl ZCoinShieldedHistory {
             // The poll of one endpoint ends at this deadline at the latest, whether the stream is silent or still
             // sending; the request keeps its own limit (CRD ch.39, status note of 2026-12-17 after R39.8.0aj1).
             let deadline = tokio::time::Instant::now() + self.mempool_poll_limit;
-            let stream = match client.get_mempool_tx(z_coin_grpc::Exclude { txid: Vec::new() }).await {
+            let exclude = self.known_mempool_txs.lock().to_exclude();
+            let stream = match client.get_mempool_tx(exclude).await {
                 Ok(resp) => {
                     health.exchange_ended(server, began, Ok(()));
                     resp.into_inner()
@@ -9779,7 +9834,12 @@ impl ZCoinShieldedHistory {
                         break;
                     },
                 };
-                found.extend(pending_receipts_in_tx(&ivk, enforcement, &tx));
+                let reading = read_mempool_tx(&ivk, enforcement, &tx);
+                found.extend(reading.receipts);
+                // Added as it is read, so a poll that ends early keeps it.
+                if let Some(txid) = reading.known {
+                    self.known_mempool_txs.lock().add(txid);
+                }
             }
             return found;
         }
@@ -10279,15 +10339,20 @@ mod endpoint_report_tests {
     enum Then {
         /// It ends the answer.
         Ends,
+        /// It ends the answer with an error status.
+        Fails,
         /// Nothing: the answer stays open.
         StaysOpen,
         /// It sends the message again after every interval, and the answer stays open.
         KeepsSending(Vec<u8>, Duration),
     }
 
-    /// A server that answers the first request of each connection with `messages` and then does what `then` says, and
-    /// its URL. The URL carries a path, which no log line may show.
-    async fn mempool_stub(messages: Vec<Vec<u8>>, then: Then) -> (String, tokio::task::JoinHandle<()>) {
+    /// The `Exclude.txid` list of each `GetMempoolTx` request a mempool stub received, in the order they arrived.
+    type Requests = Arc<Mutex<Vec<Vec<Vec<u8>>>>>;
+
+    /// A server that answers the first request of each connection with `messages` and then does what `then` says, its
+    /// URL, and the requests it records. The URL carries a path, which no log line may show.
+    async fn mempool_stub(messages: Vec<Vec<u8>>, then: Then) -> (String, Requests, tokio::task::JoinHandle<()>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         const DATA: u8 = 0;
@@ -10299,6 +10364,8 @@ mod endpoint_report_tests {
         const HEAD: &[u8] = b"\x88\x5f\x10application/grpc";
         /// `grpc-status: 0`.
         const TRAILERS: &[u8] = b"\x00\x0bgrpc-status\x010";
+        /// `grpc-status: 2`.
+        const FAILED_TRAILERS: &[u8] = b"\x00\x0bgrpc-status\x012";
         fn frame(kind: u8, flags: u8, stream: [u8; 4], payload: &[u8]) -> Vec<u8> {
             let len = (payload.len() as u32).to_be_bytes();
             [&len[1..], &[kind, flags], &stream, payload].concat()
@@ -10314,16 +10381,19 @@ mod endpoint_report_tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/key/SECRET", listener.local_addr().unwrap());
+        let requests = Requests::default();
+        let recorded = requests.clone();
         let stub = tokio::spawn(async move {
             while let Ok((connection, _)) = listener.accept().await {
                 let (mut reader, mut writer) = connection.into_split();
-                let (messages, then) = (messages.clone(), then.clone());
+                let (messages, then, recorded) = (messages.clone(), then.clone(), recorded.clone());
                 tokio::spawn(async move {
                     let _ = writer.write_all(&frame(SETTINGS, 0, [0; 4], &[])).await;
                     let mut preface = [0; 24];
                     let _ = reader.read_exact(&mut preface).await;
-                    // The request has arrived with the frame that ends its stream.
+                    // The request has arrived with the frame that ends its stream. A long one comes in several frames.
                     let mut head = [0; 9];
+                    let mut body = Vec::new();
                     let id = loop {
                         if reader.read_exact(&mut head).await.is_err() {
                             return;
@@ -10331,14 +10401,22 @@ mod endpoint_report_tests {
                         let [len @ .., kind, flags, s0, s1, s2, s3] = head;
                         let mut payload = vec![0; u32::from_be_bytes([0, len[0], len[1], len[2]]) as usize];
                         let _ = reader.read_exact(&mut payload).await;
-                        if kind == DATA && flags & END_STREAM != 0 {
-                            break [s0, s1, s2, s3];
+                        if kind == DATA {
+                            body.extend_from_slice(&payload);
+                            if flags & END_STREAM != 0 {
+                                break [s0, s1, s2, s3];
+                            }
                         }
                     };
+                    // The message follows its flag byte and its length.
+                    let exclude = z_coin_grpc::Exclude::decode(&body[5..]).unwrap();
+                    recorded.lock().push(exclude.txid);
                     let mut answer = vec![frame(HEADERS, END_HEADERS, id, HEAD)];
                     answer.extend(messages.iter().map(|bytes| message(id, bytes)));
-                    if matches!(then, Then::Ends) {
-                        answer.push(frame(HEADERS, END_HEADERS | END_STREAM, id, TRAILERS));
+                    match then {
+                        Then::Ends => answer.push(frame(HEADERS, END_HEADERS | END_STREAM, id, TRAILERS)),
+                        Then::Fails => answer.push(frame(HEADERS, END_HEADERS | END_STREAM, id, FAILED_TRAILERS)),
+                        Then::StaysOpen | Then::KeepsSending(..) => (),
                     }
                     let _ = writer.write_all(&answer.concat()).await;
                     if let Then::KeepsSending(bytes, every) = &then {
@@ -10355,7 +10433,7 @@ mod endpoint_report_tests {
                 });
             }
         });
-        (url, stub)
+        (url, requests, stub)
     }
 
     /// The limit the tests shorten the poll to.
@@ -10365,8 +10443,11 @@ mod endpoint_report_tests {
     const VALUE: u64 = 50_000;
 
     /// A mempool transaction `[txid_byte; 32]` that pays `VALUE` to the wallet of `history()`, as the stream carries it.
-    fn wallet_owned_tx(txid_byte: u8) -> Vec<u8> {
-        let tx = compact_block_with_received_notes(2, 2, 1, &test_extfvk(9), &[(VALUE, txid_byte, txid_byte)])
+    fn wallet_owned_tx(txid_byte: u8) -> Vec<u8> { tx_paying(9, txid_byte).encode_to_vec() }
+
+    /// A mempool transaction `[txid_byte; 32]` with one output that pays `VALUE` to the wallet of `test_extfvk(seed)`.
+    fn tx_paying(seed: u8, txid_byte: u8) -> z_coin_grpc::CompactTx {
+        let tx = compact_block_with_received_notes(2, 2, 1, &test_extfvk(seed), &[(VALUE, txid_byte, txid_byte)])
             .vtx
             .remove(0);
         z_coin_grpc::CompactTx {
@@ -10382,7 +10463,6 @@ mod endpoint_report_tests {
                 .collect(),
             ..Default::default()
         }
-        .encode_to_vec()
     }
 
     fn receipt(txid_byte: u8) -> PendingReceipt {
@@ -10446,7 +10526,7 @@ mod endpoint_report_tests {
     async fn t39_8_0g2_an_open_stream_ends_at_the_limit_with_the_output_read() {
         let capturing = install_log_capture();
         let history = history().with_mempool_poll_limit(SHORT_LIMIT);
-        let (url, stub) = mempool_stub(vec![wallet_owned_tx(68)], Then::StaysOpen).await;
+        let (url, _, stub) = mempool_stub(vec![wallet_owned_tx(68)], Then::StaysOpen).await;
         let (found, elapsed, reports) = poll_then_refused(&history, &url).await;
         assert_eq!(found, [receipt(68)]);
         assert_reached_the_limit(&reports, &url, elapsed);
@@ -10459,7 +10539,7 @@ mod endpoint_report_tests {
     async fn t39_8_0g2_a_silent_stream_ends_at_the_limit_with_an_empty_view() {
         let capturing = install_log_capture();
         let history = history().with_mempool_poll_limit(SHORT_LIMIT);
-        let (url, stub) = mempool_stub(Vec::new(), Then::StaysOpen).await;
+        let (url, _, stub) = mempool_stub(Vec::new(), Then::StaysOpen).await;
         let (found, elapsed, reports) = poll_then_refused(&history, &url).await;
         assert!(found.is_empty(), "{found:?}");
         assert_reached_the_limit(&reports, &url, elapsed);
@@ -10478,7 +10558,7 @@ mod endpoint_report_tests {
             ..Default::default()
         }
         .encode_to_vec();
-        let (url, stub) = mempool_stub(
+        let (url, _, stub) = mempool_stub(
             vec![wallet_owned_tx(68)],
             Then::KeepsSending(unrelated, SHORT_LIMIT / 10),
         )
@@ -10494,13 +10574,216 @@ mod endpoint_report_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn t39_8_0g2_a_stream_that_ends_gives_all_of_its_outputs() {
         let history = history();
-        let (url, stub) = mempool_stub(vec![wallet_owned_tx(68), wallet_owned_tx(69)], Then::Ends).await;
+        let (url, _, stub) = mempool_stub(vec![wallet_owned_tx(68), wallet_owned_tx(69)], Then::Ends).await;
         let (found, _, reports) = poll_then_refused(&history, &url).await;
         assert_eq!(found, [receipt(68), receipt(69)]);
         assert!(
             matches!(&reports[..], [(server, _, None)] if server == &url),
             "{reports:?}"
         );
+        stub.abort();
+    }
+
+    /// A transaction identifier of 32 bytes for `n`, which reads differently backwards.
+    fn id(n: u32) -> Vec<u8> {
+        let mut id: Vec<u8> = (1..=32).collect();
+        id[..4].copy_from_slice(&n.to_be_bytes());
+        id
+    }
+
+    /// A mempool transaction `hash` without outputs, as the stream carries it.
+    fn tx_without_outputs(hash: Vec<u8>) -> Vec<u8> {
+        z_coin_grpc::CompactTx {
+            hash,
+            ..Default::default()
+        }
+        .encode_to_vec()
+    }
+
+    /// A mempool transaction `hash` with one output that pays another wallet, which the wallet of `history()` reads in
+    /// full and cannot decrypt.
+    fn foreign_tx(hash: Vec<u8>) -> z_coin_grpc::CompactTx {
+        z_coin_grpc::CompactTx {
+            hash,
+            ..tx_paying(10, 7)
+        }
+    }
+
+    /// One poll of `url` alone, with the outputs it found. Fails when the poll has not ended within [`OUTER_LIMIT`].
+    async fn poll(history: &ZCoinShieldedHistory, url: &str) -> Vec<PendingReceipt> {
+        tokio::time::timeout(
+            OUTER_LIMIT,
+            history.fetch_pending_receipts(&[url.to_owned()], &Recorder::default(), 100),
+        )
+        .await
+        .expect("the mempool poll did not end")
+    }
+
+    /// T39.8.0g3: the first poll of a coin sends an empty list.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn t39_8_0g3_the_first_poll_sends_an_empty_list() {
+        let history = history();
+        let (url, requests, stub) = mempool_stub(vec![foreign_tx(id(1)).encode_to_vec()], Then::Ends).await;
+        assert!(poll(&history, &url).await.is_empty());
+        assert_eq!(*requests.lock(), [Vec::<Vec<u8>>::new()]);
+        stub.abort();
+    }
+
+    /// T39.8.0g3: after a poll that received a transaction with a wallet-owned output and one without, the next request
+    /// carries the second one's identifier only, byte for byte as received, and the first is still pending.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn t39_8_0g3_only_a_transaction_without_a_wallet_output_is_excluded() {
+        let history = history();
+        let (url, requests, stub) =
+            mempool_stub(vec![wallet_owned_tx(68), foreign_tx(id(1)).encode_to_vec()], Then::Ends).await;
+        assert_eq!(poll(&history, &url).await, [receipt(68)]);
+        assert_eq!(poll(&history, &url).await, [receipt(68)]);
+        assert_eq!(poll(&history, &url).await, [receipt(68)]);
+        assert_eq!(*requests.lock(), [vec![], vec![id(1)], vec![id(1)]]);
+        stub.abort();
+    }
+
+    /// T39.8.0g3: a transaction received before a poll reached its time limit is known; the next request, at another
+    /// endpoint, carries it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn t39_8_0g3_a_transaction_read_before_the_time_limit_is_known() {
+        let history = history().with_mempool_poll_limit(SHORT_LIMIT);
+        let (open, _, open_stub) = mempool_stub(
+            vec![wallet_owned_tx(68), foreign_tx(id(1)).encode_to_vec()],
+            Then::StaysOpen,
+        )
+        .await;
+        let (found, elapsed, reports) = poll_then_refused(&history, &open).await;
+        assert_eq!(found, [receipt(68)]);
+        assert_reached_the_limit(&reports, &open, elapsed);
+
+        let (next, requests, next_stub) = mempool_stub(Vec::new(), Then::Ends).await;
+        assert!(poll(&history, &next).await.is_empty());
+        assert_eq!(*requests.lock(), [vec![id(1)]]);
+        open_stub.abort();
+        next_stub.abort();
+    }
+
+    /// The status note of 2026-12-17 on `Exclude`, item 5: a transaction received before the stream ended with an error is
+    /// known too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn t39_8_0g3_a_transaction_read_before_the_stream_failed_is_known() {
+        let history = history();
+        let (url, requests, stub) = mempool_stub(
+            vec![wallet_owned_tx(68), foreign_tx(id(1)).encode_to_vec()],
+            Then::Fails,
+        )
+        .await;
+        let (found, _, reports) = poll_then_refused(&history, &url).await;
+        assert_eq!(found, [receipt(68)]);
+        // Answered, then failed; the endpoint after it was not asked.
+        assert!(
+            matches!(&reports[..], [(first, _, None), (second, _, Some(_))] if first == &url && second == &url),
+            "{reports:?}"
+        );
+        poll(&history, &url).await;
+        assert_eq!(*requests.lock(), [vec![], vec![id(1)]]);
+        stub.abort();
+    }
+
+    /// T39.8.0g3: an identifier that is not 32 bytes long is not kept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn t39_8_0g3_an_identifier_that_is_not_32_bytes_long_is_not_kept() {
+        let history = history();
+        let (url, requests, stub) = mempool_stub(
+            vec![
+                tx_without_outputs(Vec::new()),
+                tx_without_outputs(id(1)[..31].to_vec()),
+                tx_without_outputs([id(2), vec![0]].concat()),
+                foreign_tx([id(3), vec![0]].concat()).encode_to_vec(),
+                tx_without_outputs(id(4)),
+            ],
+            Then::Ends,
+        )
+        .await;
+        poll(&history, &url).await;
+        poll(&history, &url).await;
+        assert_eq!(*requests.lock(), [vec![], vec![id(4)]]);
+        stub.abort();
+    }
+
+    /// T39.8.0g3: a transaction with an output whose fields are short, or whose note commitment cannot be read, is not
+    /// kept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn t39_8_0g3_a_transaction_with_a_short_output_field_is_not_kept() {
+        let history = history();
+        let damaged = |n: u32, damage: fn(&mut z_coin_grpc::CompactOutput)| {
+            let mut tx = foreign_tx(id(n));
+            damage(&mut tx.outputs[0]);
+            tx.encode_to_vec()
+        };
+        // A whole output first, then a damaged one.
+        let mut second_damaged = foreign_tx(id(5));
+        let mut short = second_damaged.outputs[0].clone();
+        short.epk.pop();
+        second_damaged.outputs.push(short);
+        let (url, requests, stub) = mempool_stub(
+            vec![
+                damaged(1, |output| {
+                    output.cmu.pop();
+                }),
+                damaged(2, |output| {
+                    output.epk.pop();
+                }),
+                damaged(3, |output| {
+                    output.ciphertext.pop();
+                }),
+                damaged(4, |output| output.cmu = vec![0xff; 32]),
+                second_damaged.encode_to_vec(),
+                foreign_tx(id(6)).encode_to_vec(),
+            ],
+            Then::Ends,
+        )
+        .await;
+        poll(&history, &url).await;
+        poll(&history, &url).await;
+        assert_eq!(*requests.lock(), [vec![], vec![id(6)]]);
+        stub.abort();
+    }
+
+    /// T39.8.0g3: with more than 1000 known transactions the oldest are dropped first; the list holds the newest 1000 in
+    /// the order they were received.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn t39_8_0g3_the_list_drops_the_oldest_beyond_1000() {
+        let history = history();
+        let (first, _, first_stub) =
+            mempool_stub((0..600).map(|n| tx_without_outputs(id(n))).collect(), Then::Ends).await;
+        let (second, requests, second_stub) =
+            mempool_stub((600..1200).map(|n| tx_without_outputs(id(n))).collect(), Then::Ends).await;
+        poll(&history, &first).await;
+        poll(&history, &second).await;
+        poll(&history, &second).await;
+        let requests = requests.lock();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0], (0..600).map(id).collect::<Vec<_>>());
+        assert_eq!(requests[1], (200..1200).map(id).collect::<Vec<_>>());
+        first_stub.abort();
+        second_stub.abort();
+    }
+
+    /// T39.8.0g3: an identifier received again, in the same poll or a later one, is not added twice. The list is the
+    /// coin's: a clone of the history uses it too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn t39_8_0g3_a_repeated_identifier_is_not_duplicated() {
+        let history = history();
+        let (url, requests, stub) = mempool_stub(
+            vec![
+                foreign_tx(id(1)).encode_to_vec(),
+                tx_without_outputs(id(2)),
+                foreign_tx(id(1)).encode_to_vec(),
+            ],
+            Then::Ends,
+        )
+        .await;
+        poll(&history, &url).await;
+        poll(&history.clone(), &url).await;
+        poll(&history, &url).await;
+        assert_eq!(*requests.lock(), [vec![], vec![id(1), id(2)], vec![id(1), id(2)]]);
         stub.abort();
     }
 }
