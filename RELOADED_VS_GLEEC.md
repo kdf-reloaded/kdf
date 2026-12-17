@@ -1133,6 +1133,14 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   stay in value order. A peer sees only which outputs a payment spends, which it does not check, so no switch
   exists. Detail: PR #635; CRD ch.38, status note of 2026-12-15 after R38.5B.4.
 
+- **A swap payment refused for a long unconfirmed chain is sent again after the next block.** On UTXO coins, BCH, QTUM,
+  QRC20 and SLP tokens, KDF Reloaded saves every signed payment of a legacy swap in the swap's record before it sends
+  it. When a node refuses the payment because too many of the wallet's transactions wait for a block, the same
+  transaction is sent again at each new block until the deadline of the payment. A new one is signed only when a block
+  shows that the old one can no longer be mined. These are Reloaded additions; GLEEC KDF's behavior on these points was
+  not checked. No message between the peers and nothing that a peer validates changes, so no switch exists. Detail:
+  PR #PRNUM; CRD ch.51, status note of 2026-12-17 after R29.
+
 ### Removed / disabled in KDF Reloaded
 
 - iOS build target removed from the alpha release matrix.

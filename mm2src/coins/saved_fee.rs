@@ -6,7 +6,9 @@
 //! saved bytes through [`crate::SwapOps::broadcast_saved_taker_fee`] and signs nothing.
 //!
 //! This module holds what the families share: the type of the save function, the reading of a broadcast answer that
-//! means the transaction is already known, and the broadcast followed by one more look at the chain.
+//! means the transaction is already known, and the broadcast followed by one more look at the chain. The swap payments
+//! of the UTXO coins are saved before their broadcast through the same code ([`crate::saved_payment`]); [`SaveFirst`]
+//! says which of the two a send saves.
 
 use futures::future::BoxFuture;
 use std::future::Future;
@@ -18,6 +20,80 @@ use std::sync::Arc;
 /// (the UTXO send's retry at a raised fee rate after a refusal for a fee below the node's minimum): the record then
 /// holds the bytes about to be broadcast.
 pub type SaveSignedFee = Arc<dyn Fn(Vec<u8>) -> BoxFuture<'static, Result<(), String>> + Send + Sync>;
+
+/// The text of a signed taker fee that the swap could not save (CRD ch.51 R27). It speaks of that transaction only: an
+/// earlier version of the fee may have been broadcast and refused.
+pub(crate) const SIGNED_FEE_NOT_SAVED: &str = "the signed fee transaction was not saved, so it was not broadcast";
+
+/// [`SIGNED_FEE_NOT_SAVED`] for a swap payment.
+pub(crate) const SIGNED_PAYMENT_NOT_SAVED: &str =
+    "the signed payment transaction was not saved, so it was not broadcast";
+
+/// What a transaction that is saved before its broadcast is to the swap. The texts about it name it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SavedTx {
+    TakerFee,
+    Payment,
+}
+
+impl SavedTx {
+    /// The start of the text that says the signed transaction was not saved.
+    pub(crate) fn not_saved(self) -> &'static str {
+        match self {
+            SavedTx::TakerFee => SIGNED_FEE_NOT_SAVED,
+            SavedTx::Payment => SIGNED_PAYMENT_NOT_SAVED,
+        }
+    }
+
+    /// What stands in an error text in place of the signed bytes.
+    pub(crate) fn placeholder(self) -> &'static str {
+        match self {
+            SavedTx::TakerFee => "<signed fee transaction>",
+            SavedTx::Payment => "<signed payment transaction>",
+        }
+    }
+
+    /// The name in the other texts about the saved transaction.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            SavedTx::TakerFee => "fee",
+            SavedTx::Payment => "payment",
+        }
+    }
+}
+
+/// Whether `text` starts with the text of a transaction that was not saved, of either kind.
+pub(crate) fn starts_as_not_saved(text: &str) -> bool {
+    text.starts_with(SIGNED_FEE_NOT_SAVED) || text.starts_with(SIGNED_PAYMENT_NOT_SAVED)
+}
+
+/// Whether `text` holds the text of a transaction that was not saved, of either kind.
+pub(crate) fn tells_not_saved(text: &str) -> bool {
+    text.contains(SIGNED_FEE_NOT_SAVED) || text.contains(SIGNED_PAYMENT_NOT_SAVED)
+}
+
+/// The save that a send of the UTXO family gets, with what the transaction is to the swap.
+#[derive(Clone)]
+pub(crate) struct SaveFirst {
+    pub(crate) what: SavedTx,
+    pub(crate) save: SaveSignedFee,
+}
+
+impl SaveFirst {
+    pub(crate) fn fee(save: SaveSignedFee) -> SaveFirst {
+        SaveFirst {
+            what: SavedTx::TakerFee,
+            save,
+        }
+    }
+
+    pub(crate) fn payment(save: SaveSignedFee) -> SaveFirst {
+        SaveFirst {
+            what: SavedTx::Payment,
+            save,
+        }
+    }
+}
 
 /// The node texts that mean the transaction of a broadcast is already in the node's memory pool or in a block.
 const ALREADY_KNOWN: [&str; 4] = [
@@ -34,9 +110,9 @@ pub(crate) fn answer_means_already_known(text: &str) -> bool {
     ALREADY_KNOWN.iter().any(|phrase| lowered.contains(phrase))
 }
 
-/// The broadcast of a taker fee (CRD ch.51 R27): `send` broadcasts the bytes; an answer that means the transaction is
-/// already known counts as sent; after any other error the chain is asked once more with `look` (whether it shows
-/// the transaction, mined or waiting), and only if it still does not is the error returned.
+/// The broadcast of a saved transaction (CRD ch.51 R27): `send` broadcasts the bytes; an answer that means the
+/// transaction is already known counts as sent; after any other error the chain is asked once more with `look`
+/// (whether it shows the transaction, mined or waiting), and only if it still does not is the error returned.
 pub(crate) async fn broadcast_then_look<Broadcast, BroadcastFut, Look, LookFut>(
     send: Broadcast,
     look: Look,

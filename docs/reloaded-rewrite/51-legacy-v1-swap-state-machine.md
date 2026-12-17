@@ -320,6 +320,11 @@ payment MUST emit `TakerPaymentValidateFailed`. Each of these three MUST
 be immediately followed by `MakerPaymentWaitRefundStarted` carrying the
 refund deadline (R18) and MUST transition to `STAGE-REFUND-PREPARE`.
 
+> **Pointer (2026-12-17, Reloaded-original, clean side).** A maker payment of
+> a UTXO coin is saved before its broadcast, and one that a node refuses for a
+> long chain of unconfirmed transactions is sent again: the status note of
+> 2026-12-17 after R29. No sentence of R17 is changed.
+
 **R18.** *Refund deadline and refund chain.* The maker's refund deadline
 MUST be the maker payment locktime plus 3700 seconds. Every maker
 failure occurring after `MakerPaymentSent` MUST route into the
@@ -880,6 +885,73 @@ has since closed.
 >
 > The reference's behavior on these points was not checked, so nothing
 > here is bound against it. Detail: PR #594.
+
+> **Status note (2026-12-17, Reloaded-original, clean side; maintainer
+> decisions of 2026-12-14 and 2026-12-16).** *A swap payment refused for a long
+> chain of unconfirmed transactions is sent again after the next block.* It
+> adds to R17 and R29, for both payments of a legacy swap, on standard UTXO
+> coins, BCH, QTUM, QRC20 and SLP tokens served by Electrum or by an own
+> daemon. Shielded coins, coins over lightwalletd and every other family keep
+> the stages as they are. No existing sentence is changed.
+>
+> 1. *Saved before the broadcast.* Every signed version of the payment, each
+>    repeat at a raised fee rate included (ch.38 R38.6.6o), is saved in one
+>    optional field of the swap's own record before it is broadcast, as R27a
+>    item 2 says for the fee. This holds for every payment of these coins, not
+>    only after a refusal. A save that fails broadcasts nothing and ends the
+>    stage with the payment-failed event. A version replaces an earlier one of
+>    the same send, or a payment that item 4 showed to be dead; every other
+>    replacement is refused. The field is in no RPC answer, report or copy,
+>    and an error text carries a placeholder in place of the bytes.
+> 2. *The refusal.* A node derived from Bitcoin Core answers
+>    `too-long-mempool-chain`, a later version `too-large-cluster`. Only the
+>    node's answer counts, not the request or the transaction that an error
+>    quotes. After it the stage waits. Any other error of the send ends the
+>    stage as before.
+> 3. *The wait.* The height of the coin is read every 10 s. At each new block
+>    the stage, in this order, broadcasts the saved bytes again (R27a item 3);
+>    asks the search of R17 or R29; asks whether the saved payment is dead
+>    (item 4); asks the search once more; and only then signs a new payment,
+>    saved first like the first one. An accepted broadcast and a payment that
+>    a search finds end the stage with the payment-sent event. Every answer
+>    that decides nothing waits for the next block.
+> 4. *When a payment is dead.* The versions of one payment share their first
+>    input for certain, and no other. The payment is dead when that input is
+>    spent by a transaction that is in a block and is no version of this
+>    payment. A version pays the swap's payment script; for QRC20 it carries a
+>    payment call with the swap's id. The bytes of the spender are read and
+>    checked. Over Electrum the answer follows R100; an own daemon answers for
+>    itself. An unspent input, a spender that only waits, servers that do not
+>    agree and an answer that cannot be read are "not dead".
+> 5. *The deadline.* It is that of a first send: for the taker the stored
+>    `maker_payment_wait`; for the maker the earlier of the deadline of R17
+>    and 600 s after the validated taker fee. After it nothing is sent or
+>    signed. The search is asked once more, and without a payment the stage
+>    ends with the payment-failed event. The event holds the node's text and
+>    keeps the saved payment (R50A), unless that payment was shown to be dead.
+> 6. *After a restart.* The stage asks the search first, as before. When it
+>    answers "not sent" and the record holds a payment, the stage goes on with
+>    the wait and makes the first pass at once. It signs nothing before that
+>    pass.
+> 7. *While the node is stopping.* The stage ends with a failure that keeps no
+>    transaction, which is not saved, so the swap resumes at this stage
+>    (status note of 2026-12-15 after R58B). This holds for a failed send
+>    too, which that note otherwise saves: the record holds the bytes, and
+>    the next start sends them again.
+> 8. *What §51.6M says.* Its sentence that a payment is never signed again
+>    holds for the sends that §51.6M and the notes above follow, those of EVM
+>    coins. The signing of item 3 is the only exception, and no coin has both.
+> 9. *Known limits.* One confirmation shows that a payment is dead. If that
+>    block is later replaced and the spender does not return, both payments
+>    could be mined. Of several payments refused over the same output, one is
+>    accepted per block at best, and the others need a new signature. The maker
+>    has at most 600 s, which can pass without a block on a slow chain. If
+>    the node dies after a version was refused for its fee and before the next
+>    version is saved, the restarted stage sends only the version with the low
+>    fee; that is safe, but the swap can fail.
+>
+> The event sets and resume maps of R19 and R32 and the messages between the
+> two nodes are unchanged. Detail: PR #PRNUM; test row T72.
 
 **R30.** *Await spend.* `STAGE-AWAIT-TAKER-PAYMENT-SPEND` MUST
 repeatedly broadcast the taker payment message on a fifteen-second
@@ -6970,6 +7042,32 @@ the maker's refund and the taker's refund, on a scripted coin:
    broadcast that was not made gives the error of §51.6J, and nothing is
    signed.
 
+**T72.** *A payment refused for a long chain of unconfirmed transactions (the
+status note of 2026-12-17 after R29).* For both roles:
+
+1. the refused payment is accepted after a block as the same bytes, and one
+   signature was made;
+2. of two payments over one output, the second is signed anew once after the
+   first is in a block, and the two are never both valid;
+3. with several signed versions, a spent second input gives no new signature,
+   also after a restart; a first input spent in a block by another
+   transaction gives one;
+4. no new signature for a spender that only waits, a spender that is a version
+   of the payment (for QRC20 also a reverted one), servers that do not agree,
+   an error, and an output that is only missing from a listing;
+5. every version is in the record before its broadcast, in each family, and a
+   save that fails broadcasts nothing;
+6. a run that is cut off after a broadcast signs nothing after the restart
+   while that payment can be mined; a restart past the deadline broadcasts
+   nothing;
+7. a payment found by the search is adopted, during the wait and after the
+   deadline;
+8. the bytes are in no RPC answer, report, redacted copy or event text;
+9. a stop during the wait, right before a signature or during a broadcast that
+   fails saves no failure, and the swap resumes at the stage;
+10. on a regtest node with stopped blocks, one swap per role goes through after
+    one block, with the refused transaction.
+
 ## 51.13 Deferred Work
 
 **D1.** *Migration of the legacy machines onto the chapter-14 runtime.*
@@ -7884,3 +7982,11 @@ reference rows alike.
   T71. Reloaded-original; they record the maintainer's decisions of
   2026-12-15 and rest on this repository's code. They take no reference input
   and no forbidden-class input and change no sentence of the chapter.
+- *Clean-side addition of 2026-12-17 (PR #PRNUM):* the pointer after R17, the
+  status note of that date after R29 (a payment of a UTXO coin is saved before
+  its broadcast, and sent again after a refusal for a long chain of
+  unconfirmed transactions) and the test row T72. Reloaded-original; they
+  record the maintainer's decisions of 2026-12-14 and 2026-12-16 and rest on
+  this repository's code and on the public mempool rules of Bitcoin Core. They
+  take no reference input and no forbidden-class input and change no sentence
+  of the chapter.

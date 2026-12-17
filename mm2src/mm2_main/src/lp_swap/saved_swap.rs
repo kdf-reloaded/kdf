@@ -233,12 +233,14 @@ impl SavedSwap {
     /// that it sends. Every other member of those events is untouched.
     ///
     /// Outside the events, a taker record loses the signed fee transaction its fee step saved before the broadcast
-    /// (CRD ch.51 R27): no RPC answer and no report carries it.
+    /// (CRD ch.51 R27), and a record of either role loses the signed payment its payment step saved before the
+    /// broadcast: no RPC answer and no report carries them.
     ///
     /// The record is modified in place: callers must pass a copy, never the node's own stored record.
     pub fn hide_secrets(&mut self) {
         match self {
             SavedSwap::Maker(swap) => {
+                swap.signed_payment = None;
                 if let Some(ref mut event) = swap.events.first_mut() {
                     if let MakerSwapEvent::Started(ref mut data) = event.event {
                         data.hide_secrets();
@@ -250,6 +252,7 @@ impl SavedSwap {
             },
             SavedSwap::Taker(swap) => {
                 swap.signed_taker_fee = None;
+                swap.signed_payment = None;
                 if let Some(ref mut event) = swap.events.first_mut() {
                     if let TakerSwapEvent::Started(ref mut data) = event.event {
                         data.hide_secrets();

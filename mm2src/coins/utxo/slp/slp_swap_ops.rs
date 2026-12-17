@@ -1,4 +1,6 @@
 use super::*;
+use crate::saved_fee::{SaveFirst, SaveSignedFee, SavedTx};
+use crate::saved_payment::SwapPaymentArgs;
 use crate::CanRefundHtlc;
 
 #[async_trait]
@@ -41,14 +43,57 @@ impl SwapOps for SlpToken {
             Ok(slp_out) => slp_out,
             Err(e) => return Some(Err(e)),
         };
-        let sent = self.send_slp_outputs_saved_first(vec![slp_out], save).await;
+        let sent = self
+            .send_slp_outputs_saved_first(vec![slp_out], SaveFirst::fee(save))
+            .await;
         Some(sent.map(TransactionEnum::from))
     }
 
     /// Broadcasts the saved taker fee again and signs nothing (CRD ch.51 R27a); see
-    /// [`SlpToken::broadcast_saved_fee`].
+    /// [`SlpToken::broadcast_saved_tx`].
     async fn broadcast_saved_taker_fee(&self, tx_bytes: &[u8]) -> Option<Result<TransactionEnum, TransactionErr>> {
-        Some(self.broadcast_saved_fee(tx_bytes).await.map(TransactionEnum::from))
+        Some(
+            self.broadcast_saved_tx(tx_bytes, SavedTx::TakerFee)
+                .await
+                .map(TransactionEnum::from),
+        )
+    }
+
+    /// Saved before broadcast over the same backends as the payments of the platform coin.
+    fn saves_payment_before_broadcast(&self) -> bool { self.platform_coin.saves_payment_before_broadcast() }
+
+    /// See [`SlpToken::send_htlc_saved_first`].
+    async fn send_payment_saved_first(
+        &self,
+        payment: &SwapPaymentArgs,
+        save: SaveSignedFee,
+    ) -> Option<Result<TransactionEnum, TransactionErr>> {
+        Some(
+            self.send_htlc_saved_first(payment, save)
+                .await
+                .map(TransactionEnum::from),
+        )
+    }
+
+    /// See [`SlpToken::broadcast_saved_tx`].
+    async fn broadcast_saved_payment(&self, tx_bytes: &[u8]) -> Option<Result<TransactionEnum, TransactionErr>> {
+        Some(
+            self.broadcast_saved_tx(tx_bytes, SavedTx::Payment)
+                .await
+                .map(TransactionEnum::from),
+        )
+    }
+
+    /// The first input of a token payment is a token output, a plain output of the platform chain: the platform's
+    /// servers answer for it under the token's policy, as they do for the already-sent read.
+    async fn is_saved_payment_dead(&self, tx_bytes: &[u8], payment: &SwapPaymentArgs) -> Result<bool, String> {
+        utxo_common::is_saved_payment_dead(
+            self.platform_coin.as_ref(),
+            &self.swap_evidence_policy(),
+            tx_bytes,
+            payment,
+        )
+        .await
     }
 
     fn send_maker_payment(
