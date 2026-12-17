@@ -322,6 +322,8 @@ pub(crate) struct SwapStatus {
 
 /// Loads the node's own record of the swap and redacts it for the terminal report (CRD ch.51 R50A items 2-3).
 /// The stored record is not changed: only the loaded copy is redacted (secrets hidden, no node named in an error text).
+/// The copy of a taker record does not hold the member `claim_retry` either: the tries to send the claim are shown by
+/// the node's own RPC answers only.
 /// In the copy, the member `failed_tx` of every event that carries a swap error keeps the id and holds no bytes (CRD
 /// ch.51, status note of 2026-12-14 after R50A, item 3); the same copy is the one stored in the node's own statistics
 /// store.
@@ -330,6 +332,9 @@ async fn load_redacted_my_swap(ctx: &MmArc, uuid: Uuid) -> Result<SavedSwap, Str
         Some(status) => status,
         None => return ERR!("swap data is not found"),
     };
+    if let SavedSwap::Taker(ref mut taker) = status {
+        taker.claim_retry = None;
+    }
     status.strip_node_names();
     Ok(status)
 }
@@ -1652,6 +1657,10 @@ pub(crate) mod terminal_report_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "swap_status_answer_tests.rs"]
 mod swap_status_answer_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "claim_retry_answer_tests.rs"]
+mod claim_retry_answer_tests;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "redacted_copy_tests.rs"]

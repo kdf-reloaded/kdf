@@ -441,6 +441,16 @@ not renamed by this chapter.
 > [chapter 51](51-legacy-v1-swap-state-machine.md), status note of
 > 2026-12-14 after R50A. No sentence above is changed.
 
+> **Status note (2026-12-17, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-15).** A saved taker swap can hold one optional
+> member beside its events: `claim_retry`, an object with `attempts`,
+> `first_failed_at`, `last_tried_at`, `next_try_at` and `last_error`. The
+> key is absent when the member is not set. A record without the key reads
+> as before, and a reader that does not know the key ignores it. When it is
+> set and who shows it is stated in
+> [chapter 51](51-legacy-v1-swap-state-machine.md), status note of
+> 2026-12-17 at the end of §51.6M, item 8. No sentence above is changed.
+
 R44.8A.3 The maker-side event parser shall accept these persisted event
 `type` values:
 
@@ -1148,3 +1158,7 @@ T44.9B.5 *Unwritable file.* With a read-only `.migration` file holding the
   six event types). It is Reloaded-original, rests only on this repository's own
   code, takes no forbidden-class input, and changes no sentence of the
   chapter.
+- *Clean-side addition of 2026-12-17:* the status note of that date after
+  R44.8A.2 (the optional member `claim_retry` of a saved taker swap). It is
+  Reloaded-original, rests only on this repository's own code, takes no
+  forbidden-class input, and changes no sentence of the chapter.

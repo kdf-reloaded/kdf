@@ -376,6 +376,7 @@ pub(crate) fn record(
             success_events,
             error_events,
             signed_taker_fee: None,
+            claim_retry: None,
             signed_payment: Some(signed_payment().into()),
         }),
     }

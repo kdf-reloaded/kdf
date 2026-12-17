@@ -292,6 +292,41 @@ impl MinFeeEnd {
     }
 }
 
+/// The clause of [`MinFeeEnd::clause`] that closes the error text `text`, without its leading space; `None` when the
+/// text does not close with one. The answer holds no other part of the text, which can name a server or hold a
+/// transaction: a clause is recognized by its whole wording, and only its numbers are free.
+pub fn closing_clause(text: &str) -> Option<String> {
+    // The text with each run of digits replaced by one digit.
+    let wording = |text: &str| {
+        let mut out = String::with_capacity(text.len());
+        for c in text.chars() {
+            if !c.is_ascii_digit() {
+                out.push(c);
+            } else if !out.ends_with('0') {
+                out.push('0');
+            }
+        }
+        out
+    };
+    [
+        MinFeeEnd::NamedAboveLimit {
+            named_rate: 0,
+            limit: 0,
+        },
+        MinFeeEnd::NoMinimumNoEstimate,
+        MinFeeEnd::Dust,
+        MinFeeEnd::RefusedAgain { retry_rate: 0 },
+        MinFeeEnd::CouldNotBuild { retry_rate: 0 },
+    ]
+    .iter()
+    .find_map(|end| {
+        let known = end.clause();
+        let opening = &known[..known.find(':')?];
+        let clause = &text[text.rfind(opening)?..];
+        (wording(clause) == known).then(|| clause.trim_start().to_owned())
+    })
+}
+
 /// Appends the clause of `end` to the text of a send error.
 pub fn error_with_clause(err: TransactionErr, end: MinFeeEnd) -> TransactionErr {
     let clause = end.clause();
@@ -951,6 +986,33 @@ mod tests {
             err.get_plain_text_format(),
             "boom (fee below the node's minimum: the raised fee would leave less than the dust amount)"
         );
+    }
+
+    #[test]
+    fn the_closing_clause_is_read_back_without_the_rest_of_the_text() {
+        let ends = [
+            MinFeeEnd::NamedAboveLimit {
+                named_rate: 12_000,
+                limit: 10_000,
+            },
+            MinFeeEnd::NoMinimumNoEstimate,
+            MinFeeEnd::Dust,
+            MinFeeEnd::RefusedAgain { retry_rate: 3_895 },
+            MinFeeEnd::CouldNotBuild { retry_rate: 0 },
+        ];
+        for end in ends {
+            let refused = TransactionErr::Plain("node.example:50002: min relay fee not met, 200 < 1000".to_owned());
+            let text = error_with_clause(refused, end).get_plain_text_format();
+            assert_eq!(closing_clause(&text).as_deref(), Some(end.clause().trim_start()));
+        }
+        for text in [
+            "",
+            "min relay fee not met, 200 < 1000",
+            "x (fee below the node's minimum: ask node.example)",
+            "x (fee below the node's minimum: the raised fee would leave less than the dust amount) at node.example",
+        ] {
+            assert_eq!(closing_clause(text), None);
+        }
     }
 
     #[test]
