@@ -710,12 +710,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   mined yet. An endpoint that kept this answer open without finishing it held the pass, and every later pass, for
   as long as it did, so new blocks were no longer scanned. The question now ends 60 seconds after it was sent at the
   latest. The payments read until then are shown, and the endpoint counts as one that did not answer in time.
-  Nothing needs to be done. Detail: CRD ch.39, status note of 2026-12-17 after R39.8.0aj1.
+  Nothing needs to be done. Detail: PR #655; CRD ch.39, status note of 2026-12-17 after R39.8.0aj1.
 - **The node no longer asks a `lightwalletd` endpoint for mempool transactions it already knows are not for the
   wallet.** Each question for the mempool asked for all of it again. The node now names the transactions it has read
   and that pay nothing to the wallet, at most the last 1000, and the endpoint can leave them out. An incoming payment
-  is never among them, so it stays shown as pending. Nothing needs to be done. Detail: CRD ch.39, status note of
-  2026-12-17 on `Exclude`.
+  is never among them, so it stays shown as pending. Nothing needs to be done. Detail: PR #655; CRD ch.39, status
+  note of 2026-12-17 on `Exclude`.
 
 ### Tests
 
