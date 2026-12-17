@@ -17,6 +17,9 @@
 //! bound. A send that every asked node refused is not broadcast again; for it that answer of the read is "not
 //! sent". The wait of a maker payment ends when the read keeps giving that answer after the bound.
 //!
+//! A coin that saves its payment before the broadcast (the UTXO coins and their tokens) has no such read. Its payment
+//! has a wait of its own, `payment_retry.rs`, which can sign a new payment once the first one can no longer be mined.
+//!
 //! The same wait follows a fee, claim or refund send that ended with such an error (CRD ch.51 §51.6M R142;
 //! `kept_send_follow.rs`): [`ask_after_failed_send`] takes the name of the step for its lines. A claim and a refund
 //! also end it when another transaction of the address has the nonce of the kept one, and their transaction is still

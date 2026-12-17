@@ -16307,6 +16307,10 @@ mod min_fee_retry_tests;
 #[path = "saved_fee_tests.rs"]
 mod saved_fee_tests;
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "saved_payment_tests.rs"]
+mod saved_payment_tests;
+
 // ------------------------------------------------------------------------------------------------------------
 // Confirmed outputs are spent first (CRD ch.38 R38.5B.4 step 3).
 // ------------------------------------------------------------------------------------------------------------

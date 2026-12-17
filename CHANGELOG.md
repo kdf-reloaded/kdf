@@ -286,6 +286,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   from the start, before the swaps resume.
   ZHTLC and coins that are not UTXO coins are not checked. Detail: CRD ch.51, status note of 2026-12-15 before
   §51.7; PR #636; [Network configuration](docs/NETWORK_CONFIG.md#unconfirmed-chain-limit).
+- **A swap payment that a node refuses because of a long unconfirmed chain is sent again after the next block.** The
+  check above prevents most of these refusals, but not all: another wallet with the same seed can make the chain
+  longer at any time. Until now the refusal (`too-long-mempool-chain`) ended the swap. Now the swap keeps the signed
+  payment and sends the same transaction again after each new block, until the time for the payment is over. It signs
+  a new payment only when a block shows that the old one can no longer be mined, so that a swap does not pay twice. This
+  applies to both payments of legacy swaps on UTXO coins, BCH, QTUM, QRC20 and SLP tokens, not to shielded coins.
+
+  **Every payment of these coins is now saved in the swap's own record before it is sent**, also without a refusal. If
+  the record cannot be written, for example on a full disk, nothing is sent and the swap ends without a payment. The
+  saved copy is in no RPC answer.
+
+  **Limits:** a maker has at most 10 minutes after the taker fee, so a slow chain may have no block in time. When
+  several payments wait for the same output, some need more than one block. Detail: PR #648; CRD ch.51, status note of
+  2026-12-17 after R29.
 - **A maker's orders are paused when the wallet's chain of unconfirmed transactions has no room for any of them.**
   Before, the maker declined such requests while its orders stayed in the order book, so takers kept matching orders
   that nobody answered. Now all own orders of a pair are paused when none of them has room for its minimum volume.

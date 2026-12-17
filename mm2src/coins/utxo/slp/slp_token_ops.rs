@@ -1,13 +1,20 @@
 use super::*;
-use crate::saved_fee::SaveSignedFee;
+use crate::saved_fee::{SaveFirst, SaveSignedFee, SavedTx};
+use crate::saved_payment::SwapPaymentArgs;
 use crate::utxo::rpc_clients::UnspentConfirmation;
-use crate::utxo::{broadcast_listed_saved_fee, generate_and_send_tx_inner, saved_fee_from_bytes, utxo_tx_shown};
+use crate::utxo::{broadcast_listed_saved_tx, generate_and_send_tx_inner, saved_tx_from_bytes, utxo_tx_shown};
 
-/// `text` with the hex of a signed taker fee replaced by a placeholder: the error of a failed broadcast holds the
-/// request with the hex, and the answer of a node may quote it (CRD ch.51 R27a item 2).
-fn without_tx_bytes(text: String, tx_bytes: &[u8]) -> String {
-    const PLACEHOLDER: &str = "<signed fee transaction>";
-    text.replace(&hex::encode(tx_bytes), PLACEHOLDER)
+/// `text` with the hex of a signed taker fee or payment (`what`) replaced by a placeholder: the error of a failed
+/// broadcast holds the request with the hex, and the answer of a node may quote it (CRD ch.51 R27a item 2).
+pub(super) fn without_tx_bytes(text: String, tx_bytes: &[u8], what: SavedTx) -> String {
+    text.replace(&hex::encode(tx_bytes), what.placeholder())
+}
+
+/// The token output that pays the payment script of a swap.
+fn htlc_output(my_pub: &Public, other_pub: &Public, time_lock: u32, secret_hash: &[u8], amount: u64) -> SlpOutput {
+    let payment_script = payment_script(time_lock, secret_hash, my_pub, other_pub);
+    let script_pubkey = ScriptBuilder::build_p2sh(&dhash160(&payment_script).into()).to_bytes();
+    SlpOutput { amount, script_pubkey }
 }
 
 impl SlpToken {
@@ -174,8 +181,9 @@ impl SlpToken {
     pub(super) async fn send_slp_outputs_saved_first(
         &self,
         slp_outputs: Vec<SlpOutput>,
-        save: SaveSignedFee,
+        first: SaveFirst,
     ) -> Result<UtxoTx, TransactionErr> {
+        let SaveFirst { what, save } = first;
         let (preimage, recently_spent) = try_tx_s!(self.generate_slp_tx_preimage(slp_outputs).await);
         let token = self.clone();
         let checked_save: SaveSignedFee = Arc::new(move |tx_bytes: Vec<u8>| {
@@ -183,7 +191,7 @@ impl SlpToken {
             Box::pin(async move {
                 check_slp_transaction(token.platform_coin.bchd_urls(), tx_bytes.clone())
                     .await
-                    .map_err(|e| without_tx_bytes(e.to_string(), &tx_bytes))?;
+                    .map_err(|e| without_tx_bytes(e.to_string(), &tx_bytes, what))?;
                 save(tx_bytes).await
             })
         });
@@ -195,20 +203,23 @@ impl SlpToken {
             recently_spent,
             preimage.outputs,
             false,
-            Some(checked_save),
+            Some(SaveFirst {
+                what,
+                save: checked_save,
+            }),
         )
         .await
     }
 
-    /// Broadcasts `tx_bytes`, the taker fee a swap saved, again (CRD ch.51 R27a): nothing is signed. A transaction
-    /// the platform coin's backend shows counts as sent without a broadcast; otherwise the token's own broadcast
-    /// makes the SLP check and sends the bytes, and after an error the backend is asked once more.
+    /// Broadcasts `tx_bytes`, the taker fee or the payment a swap saved, again (CRD ch.51 R27a): nothing is signed. A
+    /// transaction the platform coin's backend shows counts as sent without a broadcast; otherwise the token's own
+    /// broadcast makes the SLP check and sends the bytes, and after an error the backend is asked once more.
     ///
-    /// The platform coin's guard of the recently spent outputs is held from the listing until the inputs of the fee,
-    /// the token outputs and the plain ones, are entered as spent.
-    pub(super) async fn broadcast_saved_fee(&self, tx_bytes: &[u8]) -> Result<UtxoTx, TransactionErr> {
+    /// The platform coin's guard of the recently spent outputs is held from the listing until the inputs of
+    /// the transaction, the token outputs and the plain ones, are entered as spent.
+    pub(super) async fn broadcast_saved_tx(&self, tx_bytes: &[u8], what: SavedTx) -> Result<UtxoTx, TransactionErr> {
         let platform = self.platform_coin.as_ref();
-        let tx = saved_fee_from_bytes(platform, tx_bytes)?;
+        let tx = saved_tx_from_bytes(platform, tx_bytes, what)?;
         if utxo_tx_shown(platform, &tx).await {
             return Ok(tx);
         }
@@ -219,14 +230,33 @@ impl SlpToken {
                 let token_outputs = slp_unspents.into_iter().map(|slp| slp.bch_unspent);
                 (token_outputs.chain(bch_unspents).collect(), guard)
             });
-        broadcast_listed_saved_fee(platform, &tx, listing, || async {
+        broadcast_listed_saved_tx(platform, &tx, what, listing, || async {
             self.broadcast_tx(&tx)
                 .await
                 .map(|_| ())
-                .map_err(|e| without_tx_bytes(format!("{:?}", e), tx_bytes))
+                .map_err(|e| without_tx_bytes(format!("{:?}", e), tx_bytes, what))
         })
         .await?;
         Ok(tx)
+    }
+
+    /// The payment of [`SlpToken::send_htlc`], saved before its broadcast: see
+    /// [`SlpToken::send_slp_outputs_saved_first`]. The error of the send is handed on as it is, with the transaction
+    /// it keeps.
+    pub(super) async fn send_htlc_saved_first(
+        &self,
+        payment: &SwapPaymentArgs,
+        save: SaveSignedFee,
+    ) -> Result<UtxoTx, TransactionErr> {
+        let slp_out = htlc_output(
+            &try_tx_s!(Public::from_slice(&payment.my_pub)),
+            &try_tx_s!(Public::from_slice(&payment.other_pub)),
+            payment.time_lock,
+            &payment.secret_hash,
+            try_tx_s!(sat_from_big_decimal(&payment.amount, self.decimals())),
+        );
+        self.send_slp_outputs_saved_first(vec![slp_out], SaveFirst::payment(save))
+            .await
     }
 
     pub(crate) async fn send_htlc(
@@ -237,9 +267,7 @@ impl SlpToken {
         secret_hash: &[u8],
         amount: u64,
     ) -> Result<UtxoTx, TransactionErr> {
-        let payment_script = payment_script(time_lock, secret_hash, my_pub, other_pub);
-        let script_pubkey = ScriptBuilder::build_p2sh(&dhash160(&payment_script).into()).to_bytes();
-        let slp_out = SlpOutput { amount, script_pubkey };
+        let slp_out = htlc_output(my_pub, other_pub, time_lock, secret_hash, amount);
         let (preimage, recently_spent) = try_tx_s!(self.generate_slp_tx_preimage(vec![slp_out]).await);
         generate_and_send_tx(
             self,

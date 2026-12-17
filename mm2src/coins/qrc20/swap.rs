@@ -1,5 +1,7 @@
 use super::history::TransferHistoryBuilder;
 use super::*;
+use crate::saved_fee::{SaveFirst, SaveSignedFee};
+use crate::saved_payment::SwapPaymentArgs;
 use crate::ClaimGasStep;
 use common::log::debug;
 use script_pubkey::{extract_contract_addr_from_script, extract_contract_call_from_script, is_contract_call};
@@ -42,6 +44,46 @@ pub struct ReceiverSpendDetails {
 }
 
 impl Qrc20Coin {
+    /// The maker or the taker payment of a legacy swap, saved before its broadcast.
+    pub(super) async fn send_payment_saved_first_impl(
+        &self,
+        payment: &SwapPaymentArgs,
+        save: SaveSignedFee,
+    ) -> Result<TransactionEnum, TransactionErr> {
+        let receiver = try_tx_s!(self.contract_address_from_raw_pubkey(&payment.other_pub));
+        let value = try_tx_s!(wei_from_big_decimal(&payment.amount, self.utxo.decimals));
+        let swap_contract_address = try_tx_s!(payment.swap_contract_address.try_to_address());
+        self.send_hash_time_locked_payment_saving(
+            qrc20_swap_id(payment.time_lock, &payment.secret_hash),
+            value,
+            payment.time_lock,
+            payment.secret_hash.clone(),
+            receiver,
+            swap_contract_address,
+            Some(SaveFirst::payment(save)),
+        )
+        .await
+    }
+
+    /// Whether the saved payment `tx_bytes` can no longer be mined. The payment spends QTUM outputs, so the read of the
+    /// UTXO coins answers for its first input, under the token's policy. A transaction with an `erc20Payment` call of
+    /// this swap's id is a version of the payment, whatever the swap contract made of it: waiting, mined, or reverted.
+    pub(super) async fn is_saved_payment_dead_impl(
+        &self,
+        tx_bytes: &[u8],
+        payment: &SwapPaymentArgs,
+    ) -> Result<bool, String> {
+        let swap_id = qrc20_swap_id(payment.time_lock, &payment.secret_hash);
+        crate::utxo::payment_dead::is_payment_dead(
+            &self.utxo,
+            &self.swap_evidence_policy(),
+            tx_bytes,
+            payment.search_from_block,
+            |spender| holds_payment_of_swap(spender, &swap_id),
+        )
+        .await
+    }
+
     pub async fn send_hash_time_locked_payment(
         &self,
         id: Vec<u8>,
@@ -50,6 +92,31 @@ impl Qrc20Coin {
         secret_hash: Vec<u8>,
         receiver_addr: H160,
         swap_contract_address: H160,
+    ) -> Result<TransactionEnum, TransactionErr> {
+        self.send_hash_time_locked_payment_saving(
+            id,
+            value,
+            time_lock,
+            secret_hash,
+            receiver_addr,
+            swap_contract_address,
+            None,
+        )
+        .await
+    }
+
+    /// [`Qrc20Coin::send_hash_time_locked_payment`] with an optional `save`: see
+    /// [`Qrc20Coin::send_contract_calls_saving`].
+    #[allow(clippy::too_many_arguments)]
+    async fn send_hash_time_locked_payment_saving(
+        &self,
+        id: Vec<u8>,
+        value: U256,
+        time_lock: u32,
+        secret_hash: Vec<u8>,
+        receiver_addr: H160,
+        swap_contract_address: H160,
+        save: Option<SaveFirst>,
     ) -> Result<TransactionEnum, TransactionErr> {
         let balance = try_tx_s!(self.my_spendable_balance().compat().await);
         let balance = try_tx_s!(wei_from_big_decimal(&balance, self.utxo.decimals));
@@ -72,7 +139,7 @@ impl Qrc20Coin {
             .await
         );
 
-        self.send_contract_calls(outputs).await
+        self.send_contract_calls_saving(outputs, save).await
     }
 
     /// Claims the payment `payment_tx` with `secret`. `check` says what the read of the payment before the claim
@@ -1338,6 +1405,33 @@ pub(super) fn bound_swap_event_output(
         return ERR!("no '{}' call of the swap in the transaction", expected.name());
     }
     Err(reasons.join("; "))
+}
+
+/// Whether `tx` carries an `erc20Payment` call with `swap_id`. A contract call that cannot be read is an error:
+/// [`find_swap_contract_call_with_swap_id`] passes over it, and what it holds is then not known.
+pub(super) fn holds_payment_of_swap(tx: &UtxoTx, swap_id: &[u8]) -> Result<bool, String> {
+    if find_swap_contract_call_with_swap_id(MutContractCallType::Erc20Payment, tx, swap_id).is_some() {
+        return Ok(true);
+    }
+    for output in tx.outputs.iter() {
+        let script_pubkey: Script = output.script_pubkey.clone().into();
+        if !is_contract_call(&script_pubkey) {
+            continue;
+        }
+        let call = extract_contract_call_from_script(&script_pubkey)
+            .map_err(|_| ERRL!("a contract call of the transaction cannot be read"))?;
+        let call_type = MutContractCallType::from_script_pubkey(&call)
+            .map_err(|_| ERRL!("the type of a contract call of the transaction cannot be read"))?;
+        if matches!(call_type, Some(MutContractCallType::Erc20Payment))
+            && MutContractCallType::Erc20Payment
+                .as_function()
+                .decode_input(&call[4..])
+                .is_err()
+        {
+            return ERR!("a payment call of the transaction cannot be read");
+        }
+    }
+    Ok(false)
 }
 
 pub(super) fn find_swap_contract_call_with_swap_id(

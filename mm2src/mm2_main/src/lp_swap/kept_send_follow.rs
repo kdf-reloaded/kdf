@@ -69,7 +69,9 @@ impl FollowedStep {
     /// Only a claim or a refund may: the payment it spends can be spent once, so of two claims or refunds at most one
     /// succeeds. A fee is never signed again, whatever became of the first one: two fees would both be paid (CRD ch.51
     /// R27). The same holds for a payment, which does not come here: its wait is in `maker_swap.rs` and
-    /// `taker_swap.rs`, and it never signs a second payment either.
+    /// `taker_swap.rs`, and it never signs a second payment either. The one payment that can be signed again is that of
+    /// the coins that save it before the broadcast, once the first one can no longer be mined (`payment_retry.rs`);
+    /// these coins have no nonce and no followed send.
     pub(crate) fn may_sign_again(self) -> bool {
         match self {
             FollowedStep::Claim | FollowedStep::Refund => true,
