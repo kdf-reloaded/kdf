@@ -1,5 +1,6 @@
 use crate::hd_wallet::{HDAccountsMap, HDAccountsMutex};
 use crate::hd_wallet_storage::{HDWalletCoinStorage, HDWalletStorageError, HDWalletStorageKeyPolicy};
+use crate::node_health::NodeHoldSettings;
 use crate::rpc_command::get_my_address::PathToAddress;
 use crate::swap_evidence::{swap_evidence_policy_from, SwapEvidenceNodeNotInList, SwapEvidencePolicy};
 use crate::utxo::chain_room::ChainPlaces;
@@ -610,12 +611,17 @@ pub(crate) async fn build_electrum_client(
     let client_name = args
         .negotiate_version
         .then(|| format!("{} GUI/MM2 {}", ctx.gui().unwrap_or("UNKNOWN"), ctx.mm_version()));
+    let timings = ElectrumPoolTimings {
+        // Checked when the node was launched (CRD ch.64 R64.5), so it does not fail here.
+        holds: NodeHoldSettings::from_conf(&ctx.conf).map_to_mm(|e| UtxoCoinBuildError::Internal(e.to_string()))?,
+        ..ElectrumPoolTimings::default()
+    };
     let mut client = ElectrumClientImpl::new(ticker.to_owned(), event_handlers);
     client.configure_pool(ElectrumPoolOptions {
         min_connected: min_connected.unwrap_or(1),
         max_connected,
         client_name,
-        timings: ElectrumPoolTimings::default(),
+        timings,
         order: electrum_server_order(ctx),
         spread_reads: electrum_spread_reads(ctx),
         listed_order_for_spends: electrum_listed_order_for_spends(coin_conf),

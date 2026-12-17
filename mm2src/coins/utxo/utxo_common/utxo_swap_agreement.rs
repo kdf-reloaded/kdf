@@ -117,7 +117,7 @@ where
 }
 
 /// The error text of a failed ask: never the server's own text, which may name an address.
-fn ask_error(what: &str, label: &str, detail: impl std::fmt::Display) -> String {
+pub(crate) fn ask_error(what: &str, label: &str, detail: impl std::fmt::Display) -> String {
     debug!("swap evidence: {what} on {label} failed: {detail}");
     format!("{what} failed")
 }

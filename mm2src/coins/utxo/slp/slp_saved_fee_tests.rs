@@ -10,7 +10,7 @@ use crate::utxo::bchd_pb::CheckSlpTransactionResponse;
 use crate::utxo::rpc_clients::electrum_rpc_client::electrum_client_over_stub;
 use crate::utxo::rpc_clients::electrum_script_hash;
 use crate::utxo::rpc_clients::electrum_stub_server::StubServer;
-use crate::utxo::utxo_swap_evidence_tests::txid_hex;
+use crate::utxo::utxo_swap_evidence_tests::{adopted_fields, start_servers, txid_hex};
 use crate::utxo::utxo_tests::utxo_coin_fields_for_test;
 use crate::utxo::{output_script, send_outputs_from_my_address_saving, RecentlySpentOutPoints, ScriptType,
                   SIGNED_FEE_NOT_SAVED};
@@ -30,7 +30,7 @@ const TOKEN_AMOUNT: u64 = 5000;
 /// The fee of the tests, 0.1 of a token with 4 decimals.
 const FEE_AMOUNT: u64 = 1000;
 const REFUSAL_REASON: &str = "outputs greater than inputs";
-const PLACEHOLDER: &str = "<signed fee transaction>";
+const PLACEHOLDER: &str = "<signed transaction>";
 
 /// One step of a fee send before its broadcast.
 #[derive(Debug, PartialEq)]
@@ -140,6 +140,11 @@ fn show_verbose(server: &StubServer, tx: &UtxoTx) {
 /// every broadcast and shows no transaction asked for by id, and over a scripted bchd node whose check accepts every
 /// transaction, or refuses every one when `check_refuses` is set.
 fn fixture_with_check(check_refuses: bool) -> Fixture {
+    fixture_with_refusal(check_refuses.then(|| REFUSAL_REASON.to_owned()))
+}
+
+/// [`fixture_with_check`] whose check refuses every transaction with the reason `refusal`, if there is one.
+fn fixture_with_refusal(refusal: Option<String>) -> Fixture {
     let funding_tx = token_funding();
     let (client, server) = electrum_client_over_stub(|server| {
         server.set_result(LIST_UNSPENT, json!([]));
@@ -175,12 +180,8 @@ fn fixture_with_check(check_refuses: bool) -> Fixture {
         if request.contains("/pb.bchrpc/CheckSlpTransaction") {
             noted.note("check");
             message = CheckSlpTransactionResponse {
-                is_valid: !check_refuses,
-                invalid_reason: if check_refuses {
-                    REFUSAL_REASON.to_owned()
-                } else {
-                    String::new()
-                },
+                is_valid: refusal.is_none(),
+                invalid_reason: refusal.clone().unwrap_or_default(),
                 best_height: 0,
             }
             .encode_to_vec();
@@ -361,6 +362,44 @@ fn the_plain_send_still_answers_the_transaction_the_slp_check_refuses() {
     assert_eq!(f.server.requests(BROADCAST), 0, "nothing was broadcast");
 }
 
+/// The token's broadcast, refused by the SLP check or by the server with a reason that quotes the hex: neither text
+/// form of the error holds it.
+#[test]
+fn a_refused_broadcast_of_the_token_does_not_quote_its_hex() {
+    let bytes = fee_signed_elsewhere();
+    let reason = |quoted: &str| format!("the transaction {quoted} is refused");
+    for refused_by_the_check in [true, false] {
+        let quoting = reason(&hex::encode(&bytes));
+        let f = fixture_with_refusal(refused_by_the_check.then(|| quoting.clone()));
+        f.server.set_error(BROADCAST, &quoting);
+
+        let err = block_on(f.token.broadcast_tx(&tx_of(&bytes))).unwrap_err().into_inner();
+
+        for text in [err.to_string(), format!("{err:?}")] {
+            assert!(text.contains(&reason(PLACEHOLDER)), "the reason is gone");
+            assert_no_bytes(&text, &bytes);
+        }
+        assert_eq!(f.steps.checks(), 1);
+        assert_eq!(f.server.requests(BROADCAST), usize::from(!refused_by_the_check));
+    }
+}
+
+/// A new fee that the SLP check refuses with a reason that quotes its hex: the error does not quote it.
+#[test]
+fn a_new_fee_the_slp_check_refuses_with_its_hex_is_not_quoted() {
+    // The same key, outputs and fee sign the same bytes.
+    let bytes = fee_signed_elsewhere();
+    let reason = |quoted: &str| format!("the transaction {quoted} is refused");
+    let f = fixture_with_refusal(Some(reason(&hex::encode(&bytes))));
+
+    let text = plain_text(f.send_fee(false).unwrap_err());
+
+    assert!(text.contains(&reason(PLACEHOLDER)), "the reason is gone");
+    assert_no_bytes(&text, &bytes);
+    assert_eq!(f.steps.checks(), 1);
+    assert_eq!(f.server.requests(BROADCAST), 0, "nothing was broadcast");
+}
+
 /// Every family 3: a saved fee that the server shows (waiting or mined: the server answers the bytes alike) is sent
 /// without a broadcast.
 #[test]
@@ -491,4 +530,155 @@ fn a_refused_broadcast_of_a_saved_fee_does_not_quote_its_hex() {
     assert_no_bytes(&text, &saved);
     assert_eq!(f.broadcast_bytes(), vec![saved]);
     assert_eq!(f.offered(), funding());
+}
+
+/// The payments of a legacy swap, saved before their broadcast through the same send.
+mod payment {
+    use super::*;
+    use crate::saved_fee::SIGNED_PAYMENT_NOT_SAVED;
+    use crate::saved_payment::{refused_for_unconfirmed_chain, SwapPaymentArgs};
+
+    const GET_HISTORY: &str = "blockchain.scripthash.get_history";
+    const CHAIN_REFUSAL: &str = "the transaction was rejected by network rules.\n\n64: too-long-mempool-chain";
+
+    /// The payment of the swap whose secret hash is made of `seed`. The two roles pay alike.
+    fn payment(seed: u8) -> SwapPaymentArgs {
+        SwapPaymentArgs {
+            time_lock: 1_700_000_000,
+            my_pub: fee_addr().to_vec(),
+            other_pub: fee_addr().to_vec(),
+            secret_hash: vec![seed; 20],
+            amount: "0.1".parse().unwrap(),
+            swap_contract_address: None,
+            search_from_block: 100,
+        }
+    }
+
+    impl Fixture {
+        fn pay(&self, payment: &SwapPaymentArgs, fails: bool) -> Result<TransactionEnum, TransactionErr> {
+            let (steps, saved) = (self.steps.clone(), self.saved.clone());
+            let save: SaveSignedFee = Arc::new(move |bytes: Vec<u8>| {
+                steps.note("save");
+                saved.lock().unwrap().push(bytes);
+                Box::pin(futures::future::ready(if fails {
+                    Err("the record could not be written".to_owned())
+                } else {
+                    Ok(())
+                }))
+            });
+            block_on(self.token.send_payment_saved_first(payment, save)).expect("the token saves its payment first")
+        }
+    }
+
+    /// The payment is signed, checked, saved and only then broadcast; a save that fails broadcasts nothing.
+    #[test]
+    fn the_signed_payment_is_checked_and_saved_before_it_is_broadcast() {
+        let f = fixture();
+        let sent = f.pay(&payment(1), false).unwrap().tx_hex();
+        let step = |what| Step {
+            what,
+            guard_held: true,
+            broadcasts: 0,
+        };
+        assert_eq!(*f.steps.log.lock().unwrap(), vec![step("check"), step("save")]);
+        assert_eq!(f.saved(), vec![sent.clone()]);
+        assert_eq!(f.broadcast_bytes(), vec![sent]);
+
+        let f = fixture();
+        let text = plain_text(f.pay(&payment(1), true).unwrap_err());
+        assert!(text.contains(SIGNED_PAYMENT_NOT_SAVED), "{text}");
+        assert_eq!(f.server.requests(BROADCAST), 0, "nothing was broadcast");
+    }
+
+    /// The payment refused for the unconfirmed chain is in the error of the send, which the swap reads to start its
+    /// wait; the plain payment send turns the error into text. After the block the same bytes are accepted.
+    #[test]
+    fn a_payment_refused_for_the_chain_keeps_its_transaction() {
+        let f = fixture();
+        f.server.set_error(BROADCAST, CHAIN_REFUSAL);
+
+        let err = f.pay(&payment(1), false).unwrap_err();
+
+        let saved = f.saved();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(err.get_tx().expect("the error keeps the payment").tx_hex(), saved[0]);
+        assert!(refused_for_unconfirmed_chain(&err), "{err:?}");
+
+        f.server.clear_error(BROADCAST);
+        let sent = block_on(f.token.broadcast_saved_payment(&saved[0])).unwrap().unwrap();
+        assert_eq!(sent.tx_hex(), saved[0]);
+        assert_eq!(f.broadcast_bytes(), vec![saved[0].clone(), saved[0].clone()]);
+        assert_eq!(f.saved().len(), 1, "nothing was signed for it");
+    }
+
+    /// The texts about the signed bytes of a payment hold the placeholder in place of its hex, in the check before the
+    /// save and in the answer to a resend.
+    #[test]
+    fn the_texts_about_a_payment_hold_the_placeholder() {
+        let saved = fixture().pay(&payment(1), false).unwrap().tx_hex();
+        let refused = |quoted: &str| format!("refused {quoted}");
+
+        let f = fixture();
+        f.server.set_error(BROADCAST, &refused(&hex::encode(&saved)));
+        let text = plain_text(block_on(f.token.broadcast_saved_payment(&saved)).unwrap().unwrap_err());
+        assert!(text.contains(&refused(PLACEHOLDER)), "{text}");
+        assert_no_bytes(&text, &saved);
+
+        // The same key, outputs and payment sign the same bytes.
+        let f = fixture_with_refusal(Some(refused(&hex::encode(&saved))));
+        let text = plain_text(f.pay(&payment(1), false).unwrap_err());
+        assert!(text.contains(SIGNED_PAYMENT_NOT_SAVED), "{text}");
+        assert!(text.contains(&refused(PLACEHOLDER)), "{text}");
+        assert_no_bytes(&text, &saved);
+        assert_eq!(f.server.requests(BROADCAST), 0, "nothing was broadcast");
+
+        let f = fixture_with_check(true);
+        let text = plain_text(f.pay(&payment(1), false).unwrap_err());
+        assert!(text.contains(SIGNED_PAYMENT_NOT_SAVED), "{text}");
+        assert!(text.contains(&refusal_text()), "{text}");
+    }
+
+    /// The first input of a token payment is the token output. Another transaction in a block that spends it makes the
+    /// payment dead; a version of the payment, told by the payment script it pays, does not.
+    #[test]
+    fn the_token_output_decides_whether_the_payment_is_dead() {
+        let f = fixture();
+        f.server.set_error(BROADCAST, CHAIN_REFUSAL);
+        f.pay(&payment(1), false).unwrap_err();
+        f.pay(&payment(2), false).unwrap_err();
+        let saved = f.saved();
+        assert_eq!(inputs_of(&tx_of(&saved[0])), funding());
+
+        // The question is put to two servers that must agree.
+        let servers = block_on(start_servers(2));
+        let platform = bch_coin_over_fields_and_bchd_for_test(adopted_fields(&[&servers[0], &servers[1]], None), &[
+            "https://bchd1.example",
+            "https://bchd2.example",
+        ]);
+        let token = SlpToken::new(4, "FUSD".into(), token_id(), platform, 0);
+        let is_dead = || block_on(token.is_saved_payment_dead(&saved[0], &payment(1)));
+        // The servers show `tx` at `height` in the history of the address.
+        let show = |tx: &UtxoTx, height: i64| {
+            for server in &servers {
+                server.set_result(GET_HISTORY, json!([{"tx_hash": txid_hex(tx), "height": height}]));
+                server.set_params_result(GET_TX, json!([txid_hex(tx), false]), json!(hex::encode(tx.tx_hex())));
+            }
+        };
+
+        for server in &servers {
+            server.set_result(GET_HISTORY, json!([]));
+        }
+        assert_eq!(is_dead(), Ok(false), "nothing spends the input");
+        let mut version = tx_of(&saved[0]);
+        version.lock_time += 1;
+        show(&version, 101);
+        assert_eq!(is_dead(), Ok(false), "a version is in a block");
+        let of_another_swap = tx_of(&saved[1]);
+        show(&of_another_swap, 0);
+        assert_eq!(is_dead(), Ok(false), "the spender waits");
+        show(&of_another_swap, 101);
+        assert_eq!(is_dead(), Ok(true));
+        servers[1].set_result(GET_HISTORY, json!([]));
+        assert!(is_dead().is_err(), "the two servers do not agree");
+    }
 }

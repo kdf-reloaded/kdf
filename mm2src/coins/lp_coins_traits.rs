@@ -274,6 +274,56 @@ pub trait SwapOps {
         None
     }
 
+    /// Whether the coin saves a swap payment before it broadcasts it: it then has
+    /// [`SwapOps::send_payment_saved_first`], [`SwapOps::broadcast_saved_payment`] and
+    /// [`SwapOps::is_saved_payment_dead`]. The default says that this coin has none of them; the payment is then sent
+    /// through [`SwapOps::send_maker_payment`] or [`SwapOps::send_taker_payment`], as before.
+    fn saves_payment_before_broadcast(&self) -> bool { false }
+
+    /// The maker or the taker payment of a legacy swap (`payment` names this wallet's key and the other side's, so one
+    /// op serves both), with its bytes saved before they are broadcast. The coin builds and signs the payment as
+    /// `send_maker_payment` and `send_taker_payment` do, calls `save` with the signed bytes, and broadcasts only once
+    /// `save` has answered `Ok`; when it answers an error, nothing is broadcast and the send ends with a plain error.
+    /// A coin that signs again within the same send (the UTXO retry at a raised fee rate) calls `save` again before
+    /// that broadcast. Every transaction signed in one send spends the first input of the earlier ones.
+    ///
+    /// An error of the broadcast keeps the signed transaction ([`TransactionErr::get_tx`]).
+    ///
+    /// `None` says that the coin has no such send, which is the default.
+    async fn send_payment_saved_first(
+        &self,
+        _payment: &crate::saved_payment::SwapPaymentArgs,
+        _save: crate::saved_fee::SaveSignedFee,
+    ) -> Option<Result<TransactionEnum, TransactionErr>> {
+        None
+    }
+
+    /// Broadcasts again the payment whose bytes `tx_bytes` a payment step saved through
+    /// [`SwapOps::send_payment_saved_first`]. Nothing is signed. It works as [`SwapOps::broadcast_saved_taker_fee`]: a
+    /// transaction the chain shows counts as sent and is not broadcast, an answer that means "already known" counts as
+    /// sent, and after any other error the chain is asked once more. An error does not say that the payment can be
+    /// sent no more.
+    ///
+    /// `None` says that the coin cannot do it, which is the default.
+    async fn broadcast_saved_payment(&self, _tx_bytes: &[u8]) -> Option<Result<TransactionEnum, TransactionErr>> {
+        None
+    }
+
+    /// Whether the saved payment `tx_bytes`, and with it every version of it that was signed in the same send, can no
+    /// longer be mined. `Ok(true)` only when the first input of `tx_bytes` is spent by another transaction that is in a
+    /// block and is no version of this swap's payment; a new payment may be signed then, and only then. Everything else
+    /// is `Ok(false)` or an error: the input unspent, its spender waiting in a memory pool, a spender that pays this
+    /// swap, nodes that do not agree, and an answer that cannot be read.
+    ///
+    /// The default is `Ok(false)`.
+    async fn is_saved_payment_dead(
+        &self,
+        _tx_bytes: &[u8],
+        _payment: &crate::saved_payment::SwapPaymentArgs,
+    ) -> Result<bool, String> {
+        Ok(false)
+    }
+
     /// Broadcasts once more the signed payment transaction `kept_tx` whose send ended with an error
     /// ([`TransactionErr::get_tx`]): the same bytes, to every node of the coin. Nothing is signed. The swap machine
     /// calls it while it waits after such a send and the read of

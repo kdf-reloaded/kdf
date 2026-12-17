@@ -1503,6 +1503,298 @@ never wait under item 2.
 > node is asked for a nonce, no node gets a transaction, and no record is
 > written.
 
+> **Status note (2026-12-16, clean side; Reloaded-original; maintainer decisions
+> of 2026-12-15 and 2026-12-16; no switch).** *The nodes of an EVM coin follow
+> [chapter 64](64-node-health.md).* The note amends the node list of R35.1.7,
+> the order of R35.1.8 and R35.1.9, what counts as a failure answer in R35.1.8,
+> step 1 of R35.1.12, item 1 of the status note of 2026-12-12 after R35.1.12,
+> and items 1, 4 and 5 of the status note of 2026-12-14 after T35.41 with the
+> sentence of its known limits about a trusted node that did not pass the probe.
+> No sentence above is edited; where one differs, this note holds for Reloaded.
+> What it does not name stands. TRX and TRC20 coins are outside it. None of it
+> is visible to a peer.
+>
+> (a) *One record.* Every configured node of a coin is a node of the coin for as
+> long as the coin is enabled, whether or not it answered when the coin was
+> enabled. A platform coin and the tokens enabled on it share one record (R64.9)
+> and what is known of each node (item (c)); each keeps its own order (R35.1.7).
+> A token that is enabled with a node list of its own, as the legacy `enable`
+> allows, has a record of its own. The failover path and the requests to one
+> node read and write the same record.
+>
+> (b) *What is reported.* Every exchange with a node is reported to the record
+> once, whichever path made it:
+> - a result is an answer, and the node counts as heard from;
+> - a JSON-RPC error is judged by R64.3; without a failure there, it is an
+>   answer that does not count as heard from. So "already known", "nonce too
+>   low", "underpriced", a reverted call and a refused log range give no hold;
+> - an HTTP status other than 2xx is judged by R64.3 with its `Retry-After` and
+>   its body. When R64.3 judges the answer by a JSON-RPC error in the body (a
+>   500, or a 4xx code that its table does not name, without `Retry-After`),
+>   that error is the node's answer everywhere else as well, as if it had come
+>   with 2xx: the caller gets its code, message and data; and a log range
+>   refused in this way makes the window smaller (chapter 17). There is one
+>   exception: a broadcast takes such an error for "already has it" and for the
+>   text it returns, and never counts it as a refusal of the transaction,
+>   because a gateway can send an error of its own in this form. The node then
+>   gave no answer about the transaction, as before. Every other non-2xx answer
+>   stays a transport failure. The browser build does not see `Retry-After`, so
+>   a 429 there names no time;
+> - no answer within 10 s of the start of the exchange is `timeout`, reported at
+>   that moment, also where the caller waits longer; an exchange with a shorter
+>   bound reports it at that bound. An answer that comes later, while it is
+>   still waited for, is an answer (R64.4 item 6);
+> - an exchange that the caller ends before that, because another node answered
+>   or the work was stopped, reports nothing.
+>
+> (c) *The check* asks the node for `eth_chainId` and `web3_clientVersion` at
+> the same time, within 10 s. It passes as soon as one of them gives a result,
+> which also counts as heard from. It fails when both have failed, with the
+> reason of `eth_chainId`, or `slow_down` when either gave that. When
+> `eth_chainId` has passed the check, the version request goes on to its own
+> end, so that the node's kind is learned. The value of `eth_chainId` is not
+> compared here (D64.2). What the client version says about the nonce request of
+> the node (`parity_nextNonce` or `eth_getTransactionCount`) is the node's
+> *nonce kind*:
+> - a result for `web3_clientVersion` sets the kind by its text, as before;
+> - a definite refusal of it, which is a JSON-RPC error without a failure under
+>   R64.3 or a 4xx status other than 408 and 429 without `Retry-After`, from a
+>   node that answers `eth_chainId`: the node is asked `parity_nextNonce` once.
+>   A result means the first kind, a definite refusal the second;
+> - anything else leaves the kind as it was: unknown, when it was never known.
+>
+> A known kind stays until a new answer gives another one. When the kind is
+> still unknown after a check, the first nonce read that needs it asks once
+> more, and waits at most 10 s for that. Without a clear answer the node is read
+> as one of the second kind until its next check. How that extra question ends
+> is no failure of the node, but for `slow_down`: a node that serves everything
+> else is not put on hold again and again for it. A node that does not offer
+> `web3_clientVersion` was left out for as long as the coin was enabled; it is
+> now used.
+>
+> (d) *When a check is made.* At most one check of a node runs at a time;
+> whoever needs its outcome waits for the one that runs. A request starts the
+> checks that are due (R64.6 item 2) and does not wait for them, unless it comes
+> to that node: then the check ends first, and the node gets the request only
+> when it passed and is otherwise passed over. A request of the failover path
+> that none of its nodes answered waits, before it fails, for the checks of its
+> left-out nodes that run, and asks each one that passes. When every node that a
+> request may ask is left out, the request makes their checks first (R64.2 item
+> 4), also of the nodes that are on hold, whatever the cause of the mark but a
+> wrong chain. Here this chapter departs from R64.2 item 4: the only node a
+> request may ask, such as a trusted node, is found again by the next request
+> that needs it, whether it was down when the coin was enabled or failed a later
+> check. The request goes on with the first node that passes. When none passes,
+> it fails with `no node of <ticker> is usable: <host[:port]> (<reason>), ...`,
+> the nodes named as R64.8 item 3 says. That is a transport failure for every
+> caller, so what repeats a request after such a failure repeats it here as
+> well.
+>
+> (e) *The failover path.* A request tries the nodes of the coin's order as
+> R64.1 item 1 sorts them, without the left-out ones. The rotation of R35.1.9 is
+> made in the coin's own order: the answering node first, then the nodes after
+> it, then the nodes before it.
+>
+> (f) *The nonce read (step 1 of R35.1.12).* The readers are the entries that
+> item 1 of the note of 2026-12-14 names, taken from the configured list: all
+> nodes, or the trusted entries alone. *Enough* are nodes of two distinct hosts,
+> or one trusted entry.
+> - The active readers are asked first. A reader on hold, one whose hold has
+>   ended and that nothing has brought back yet, and a left-out reader whose
+>   check is due or runs are the *other* readers. They are asked in the same
+>   round: at once when the active readers are not enough; and otherwise when
+>   those have ended and either fewer than enough of them answered, or their
+>   answers do not settle the nonce. They do not settle it when the round is
+>   stale by item 1 of that note; when an answer above the nonce they would give
+>   is left out; or when answers are counted by host, no record exists and no
+>   two hosts report that nonce. A left-out reader is asked only after its check
+>   has passed.
+> - A round ends when every asked reader has ended. It ends earlier when a
+>   reader has answered and every reader it still waits for has been one of the
+>   other readers for 2 s, counted from the latest of three moments: the first
+>   answer of the round, the moment that reader was asked, and the moment its
+>   hold began. A reader that gives no answer for 10 s is on hold from then on
+>   (item (b)). For the round, a reader whose nonce request has had no answer for
+>   10 s is one of the other readers from that moment on, also when an answer to
+>   another request ends its hold; the 10 s count from that request, not from a
+>   check or a question for its kind before it. So one silent node does not keep
+>   a round for 30 s.
+> - The round that decides at the bound of a stale round (item 3 of R35.1.12A)
+>   does not end early. It begins when the bound has been reached, asks every
+>   reader that is not left out, on hold or not, at once, and waits for each up
+>   to the 30 s of an exchange. A reader whose hold has ended is asked without a
+>   check first. It is a single round: when no reader answers it, the read fails
+>   as a step 1 without an answer does, and the record is kept. The limit of 30
+>   s that the build-only sites keep for a step 1 does not cut it.
+> - A reader that was not asked, or whose answer was not waited for, gave no
+>   answer. It is no voice, and nothing is concluded from it. How answers are
+>   counted does not change: with two hosts of which one is on hold, the other
+>   one's answer is the answer of one host.
+> - A trusted entry on hold is still asked, and no other node in its place. A
+>   trusted entry that is left out gets its check first (item (d)), so a coin
+>   whose trusted node was down when it was enabled signs again as soon as that
+>   node answers, without being enabled again.
+> - A reader whose nonce kind is unknown is asked for it as item (c) says, but
+>   not in the round that decides at the bound. A node of the second kind is
+>   asked `eth_getTransactionCount` for the pending state.
+> - The question of item 5 of that note is asked of every reader that is not
+>   left out, on hold or not, each within its bound and without a check first;
+>   the 2 s do not apply. A reader that is left out gave no answer to it, and
+>   never "not found".
+>
+> A poll of step 3 asks nodes of the whole list, also under a trusted node, as
+> before. It takes them anew each time: the active ones, and those the
+> transaction was sent to, on hold or not. One answer is enough for it, so it
+> asks the rest only when none of these answers.
+>
+> (g) *The broadcast.* Step 2 of R35.1.12 goes to the nodes of the nonce read as
+> before, whether or not one of them is on hold by then; under a trusted node
+> that is the trusted entries alone. A second broadcast of the same bytes, the
+> look after an accepted send, and the question whether any node returns a
+> transaction go to every node that is not left out, on hold or not, as the
+> record says at that moment. An ended hold does not delay them: they are sent
+> without a check first, and the answer ends the hold. These requests, the round
+> that decides at the bound and the question for the recorded transaction are
+> the only exceptions to the check of R64.6 item 2. Only when every node that
+> may be asked is left out do their checks come first (item (d)); nothing is
+> sent to a node that is left out. "Every node refused" speaks of the nodes that
+> were asked, as before. A node that was not asked did not answer that it lacks
+> the transaction.
+>
+> *The look at the nonce before a second broadcast* (the status note of
+> 2026-12-16 after R35.1.12) reads the pending nonce in a round of its own
+> kind. It asks every reader that is not left out, on hold or not, at once; a
+> reader whose hold has ended, and a left-out one whose check is due, gets its
+> check first. It is a single round. It ends as a round of step 1 does (item
+> (f)), and after 25 s at the latest, always with the answers it has, so a
+> silent reader does not use up the 30 s of that look. The voices in total are
+> those of the configured readers, also of those that are left out. So with two
+> hosts of which one has been down since the coin was enabled, a fee or a
+> payment is not broadcast again until that host answers. For a swap this adds
+> no new wait: the read of the kept transaction that comes before the look needs
+> two agreeing hosts or the trusted node as well (chapter 51 R100). Where that
+> note says that every node is asked for K, or that K goes to every node, these
+> are the nodes that are not left out. An undecided claim or refund goes to those
+> of them that reported no nonce above N; when only left-out nodes remain for it,
+> their checks come first.
+>
+> (h) *The look after an accepted send* is made for a coin whose configured
+> nodes, without those left out for a wrong chain or a wrong kind, are on at
+> least two hosts. Its lines count these hosts. So it runs also while one of two
+> hosts is down, and ends then when the transaction is in a block or after its
+> last ask.
+>
+> (i) *Enabling* follows R64.8. In a round every node gets its check, on hold or
+> not; a check that still runs at the end of a round goes on to its 10 s, and a
+> later round starts no second one beside it. The coin is enabled when the first
+> node passes, and the other checks go on. When none passes, the error is
+> `Transport` (R35.1.6) with the text `Failed to get client version for all
+> nodes: <host[:port]> (<reason>), ...`: the text as before and after it every
+> node with its last reason. That takes at most about 24 s. A URL that cannot be
+> used refuses the call before any node is asked, as before.
+>
+> (j) *Swap reads.* Chapter 51, status note of 2026-12-16 under R100, says which
+> nodes count. The agreed reads ask the nodes of the coin in the order of item
+> (e). A node counts as answering for the readiness check when the record heard
+> from it (R64.6 item 4). A left-out node gets its check in place of the
+> readiness probe, within the bound of one attempt.
+>
+> (k) *Lines,* in the form of R35.1.16. The first hold of a row is logged as a
+> warning, `[<ticker>] EVM RPC <host> (node <i> of <n>) is on hold for <s> s
+> (<reason>)`, every later one at debug level. A node that comes back from a
+> hold has one info line that ends with `answers again`. When a check fails
+> while the coin is being enabled, the line `Couldn't get client version for
+> node` is written once per node.
+>
+> *Known limits.* A node whose kind stays unknown is read as one of the second
+> kind; were it of the first kind, it could leave queued transactions out of its
+> count, as a node that lags does. A host that is down when the coin is enabled
+> is not a second voice until it passes its check; as before, such a coin starts
+> no swap meanwhile. A nonce round that does not decide at the bound can end
+> without a reader that needs more than 12 s for an answer, which the 30 s of an
+> exchange allowed before.
+>
+> T35.50 *The record (items (a), (b), (d), (e)).* Over scripted nodes: a node
+> that refuses connections when the coin is enabled is used after its hold, by
+> the platform and by a token; a request started while that check runs is
+> answered by the other node without waiting; a held node is asked by a request
+> that no other node answered; the rotation keeps the coin's own order; a
+> request whose other nodes all failed is answered by a left-out node whose
+> running check passes; the exchange of a node that lost to a faster one leaves
+> no hold; an answer after 10 s ends the hold that the 10 s began, and the two
+> are one failure.
+>
+> T35.51 *Answers (item (b)).* A reverted `eth_call` with HTTP 500 and one with
+> HTTP 400 give the caller the code, message and data and no hold; "nonce too
+> low" and an error -32000 with HTTP 500 are no refusal for the broadcast, which
+> returns their text, and "already known" with HTTP 500 is "already has it"; a
+> range refused with HTTP 400 makes the log window smaller; HTTP 429 with a
+> JSON-RPC error in the body stays a transport failure and gives `slow_down`,
+> with the time of `Retry-After`; 503 with such a body gives `server_error`.
+>
+> T35.52 *The check and the kind (item (c)).* A node that refuses
+> `web3_clientVersion` and answers `eth_chainId` passes; its kind follows
+> `parity_nextNonce`; a 503 to the version leaves a known kind as it was; a coin
+> whose only node never settles its kind signs with the transaction count of
+> that node; a node that never answers `web3_clientVersion` is asked for it once
+> more after a check and not at every read, gets no hold for that, and is a
+> voice beside another host; a version answer that comes after the one for the
+> chain id sets the kind. A trusted node among three hosts that passed once,
+> then failed a check with a page that is no JSON and is on hold, is checked and
+> used by the next request. When no such check passes, the failure is one that a
+> swap's wait repeats.
+>
+> T35.53 *The nonce during a hold (item (f)).* With three hosts and one on hold
+> only two are asked, and the third one too when one of the two is silent. With
+> two hosts and the second on hold and silent the round ends about 2 s after the
+> first one's answer; with a record of 5 an answer of 6 is taken and an answer
+> of 9 is a stale round. With one host on hold its answer is taken. A trusted
+> entry on hold is the only one asked; a trusted entry left out is checked and
+> then asked, also before its hold has ended. At the bound of a stale round a
+> held reader that returns the recorded transaction gives the next nonce, and
+> one that does not answer is not "not found". No round asks a left-out node for
+> a nonce. Without a record, 5 and 7 of two free hosts and 5 of a held third one
+> give 5, with the node of 7 left out; with a record of 5, answers 7 and 9 of
+> two free hosts and 7 of a held one give 7. With two hosts, a record of 5, an
+> answer of 5, and a second host whose answer of 6 needs 15 s: that answer is
+> taken by the round that decides, and nonce 5 is not used again; `withdraw`
+> does the same. The same holds when that host needs 15 s for every answer, its
+> check included, and its hold has ended just before the bound. A round that
+> decides and gets no answer is the only one, and the read fails with the record
+> kept. With a record of 5, answers 6 and 8 of two free hosts and 8 of a held
+> one give 8; without a record, 5, 5 and 9 of three free hosts and 9 of a held
+> one give 9. An answer of the record plus one from a free reader, with no
+> higher one beside it, asks no held one. A silent host whose hold has ended
+> does not keep a round for 10 s. A free host that is silent for the nonce
+> request while it answers another one counts as silent after 10 s: the held one
+> is asked, and the round ends after about 12 s, in a poll as well.
+>
+> T35.54 *The broadcast during a hold (items (g), (h)).* A node that reported
+> the nonce and is on hold gets the transaction; a refusal gives it no hold; a
+> second broadcast goes to held nodes and not to left-out ones; a coin with two
+> hosts of which one was down when it was enabled has the look. When every node
+> is left out, a second broadcast is sent only after a check has passed. A poll
+> after a send asks a held node that took the transaction.
+>
+> T35.55 *Enabling (item (i)).* A node that answers in the second round enables
+> the coin; a node that needs 8 s enables it; one node of two enables it without
+> waiting for the other; when none answers the call fails after three rounds
+> with `Transport`, HTTP 502, and a text with both nodes as host and port and
+> their reasons, without a scheme, a path or a key; the failures of the wait are
+> one place in the row.
+>
+> T35.56 *The look at the nonce before a second broadcast (item (g)).* A reader
+> on hold that reports a nonce above N is asked and counts: with a second one
+> above N nothing is broadcast. With one of two hosts silent, a claim is
+> broadcast before the 30 s of the look have passed, and the answer of the other
+> host is used: when that one is above N, the claim goes to the silent host only.
+> A left-out node gets neither the nonce question nor K before its check has
+> passed and is still counted in the voices in total, so a payment beside one
+> answering host is not broadcast. With two hosts of which one has been down
+> since the coin was enabled, the read of a kept fee and of a kept payment does
+> not decide, and the look answers *not made* for both; once that host has passed
+> its check, the read decides and both are broadcast.
+
 R35.1.13 **Token-metadata reads (informative; Reloaded choice).** In both
 reference rows the reads of an ERC-20 contract's `symbol` and `decimals`
 (`get_token_info`, and the on-chain decimals read of R35.1.2 phase 5) do not
@@ -3766,3 +4058,9 @@ is decided together with this item.
   repository's code and on the status notes before it. It takes no
   forbidden-class input, so chapter 01 R38 is not engaged and no gate
   pass is required. No cleared sentence was edited.
+- *Clean-side addition of 2026-12-16 (forbidden corpus not consulted):* the
+  status note of 2026-12-16 after T35.47 (the nodes of an EVM coin follow
+  chapter 64) with the test rows T35.50 to T35.56. It records the maintainer's
+  decisions of 2026-12-15 and 2026-12-16 and rests on chapter 64 and on this
+  repository's code. It takes no forbidden-class input, so chapter 01 R38 is
+  not engaged and no gate pass is required. No cleared sentence was edited.

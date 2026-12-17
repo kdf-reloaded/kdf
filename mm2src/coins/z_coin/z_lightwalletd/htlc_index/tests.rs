@@ -623,7 +623,10 @@ impl LightwalletdTransport for Scripted {
                 block_height: TIP,
             })
         } else {
-            Err(EndpointError::Transport("unreachable".to_owned()))
+            Err(EndpointError::Transport(
+                FailureReason::Unreachable,
+                "unreachable".to_owned(),
+            ))
         }
     }
 
@@ -641,7 +644,10 @@ impl LightwalletdTransport for Scripted {
     async fn block_time(&self, _server: &str, height: u64) -> Result<u32, EndpointError> { Ok(height as u32) }
 
     async fn block_hash(&self, _server: &str, _height: u64) -> Result<[u8; 32], EndpointError> {
-        Err(EndpointError::Transport("not scripted".to_owned()))
+        Err(EndpointError::Transport(
+            FailureReason::Unreachable,
+            "not scripted".to_owned(),
+        ))
     }
 
     async fn transaction(&self, server: &str, _txid: [u8; 32]) -> Result<RawTx, EndpointError> {
@@ -653,11 +659,17 @@ impl LightwalletdTransport for Scripted {
     }
 
     async fn send_transaction(&self, _server: &str, _data: Vec<u8>) -> Result<Option<String>, EndpointError> {
-        Err(EndpointError::Transport("not scripted".to_owned()))
+        Err(EndpointError::Transport(
+            FailureReason::Unreachable,
+            "not scripted".to_owned(),
+        ))
     }
 
     async fn taddr_balance(&self, _server: &str, _addresses: Vec<String>) -> Result<i64, EndpointError> {
-        Err(EndpointError::Transport("not scripted".to_owned()))
+        Err(EndpointError::Transport(
+            FailureReason::Unreachable,
+            "not scripted".to_owned(),
+        ))
     }
 
     async fn taddr_txids(&self, server: &str, address: &str, start: u64, end: u64) -> WindowRead {
@@ -689,7 +701,7 @@ impl LightwalletdTransport for Scripted {
                 txs: Vec::new(),
                 error: Some(WindowError {
                     serve_failure: false,
-                    transport: false,
+                    transport: None,
                     message: "502 Bad Gateway".to_owned(),
                 }),
             };
@@ -699,7 +711,7 @@ impl LightwalletdTransport for Scripted {
                 txs: Vec::new(),
                 error: Some(WindowError {
                     serve_failure: true,
-                    transport: false,
+                    transport: None,
                     message: "no such mempool or blockchain transaction".to_owned(),
                 }),
             };

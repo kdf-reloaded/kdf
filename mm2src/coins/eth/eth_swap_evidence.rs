@@ -108,9 +108,10 @@ where
 
 impl EthCoin {
     /// The readiness check before a swap starts (maintainer decision of 2026-11-25/26 under CRD ch.51 R100): the
-    /// coin's probe-passed nodes (a token's are its platform's) under its effective policy. A node counts as
-    /// answering when it answered a request within [`crate::swap_evidence::READY_WINDOW_SECS`]; otherwise, and only
-    /// while the answering hosts are not enough, it gets an `eth_blockNumber` bounded by the probe timeout, in a
+    /// coin's configured nodes (a token's are its platform's) under its effective policy. A node counts as
+    /// answering when the record of the nodes heard from it within [`crate::swap_evidence::READY_WINDOW_SECS`] (CRD
+    /// ch.64 R64.6 item 4), which it never does of a left-out node; otherwise, and only
+    /// while the answering hosts are not enough, it gets the probe of [`Web3Instance::readiness_probe`], in a
     /// series of attempts, at most once per window per host (one probe for a platform and all its tokens). A TRON
     /// coin, whose swaps are off, is ready. `mode` is who asks ([`crate::swap_evidence::ReadyMode`]).
     ///
@@ -126,14 +127,20 @@ impl EthCoin {
         }
         let policy = self.swap_evidence_policy();
         let scope = format!("evm:{}", self.platform_ticker());
+        // Of two entries of one host the probe takes the first that is not known to answer, so the left-out ones are
+        // last.
+        let nodes = with_the_rest(nodes_to_ask(&self.web3_instances), &self.web3_instances, |_| true);
         evidence_ready(
             self.ticker(),
             &policy,
-            &self.web3_instances,
+            &nodes,
             |instance| instance.node_name(),
-            |instance| match super::alloy_compat::transport::node_last_answer(&instance.url) {
-                Some(at) if common::now_float() - at < READY_WINDOW_SECS => HostReadiness::Answering,
-                _ => HostReadiness::Unknown,
+            |instance| {
+                if instance.heard_within(READY_WINDOW_SECS) {
+                    HostReadiness::Answering
+                } else {
+                    HostReadiness::Unknown
+                }
             },
             shared_readiness_probes(),
             ReadyScope {
@@ -163,21 +170,6 @@ impl Web3Instance {
     /// nodes names no node; its node is then kept under [`Self::node_name`].
     pub(crate) fn scan_name(&self) -> String {
         direct_node_line(&self.web3, "", "").unwrap_or_else(|| self.node_name())
-    }
-
-    /// One readiness probe of this node (maintainer decision of 2026-11-25/26 under CRD ch.51 R100): an
-    /// `eth_blockNumber` whose exchange is bounded by `bound` seconds itself, not by the lower-layer bound of the
-    /// node's direct provider, so a node that accepts and never answers keeps nothing running past the probe's
-    /// bound. `true` when the node answered.
-    pub(crate) async fn readiness_probe(&self, bound: f64) -> bool {
-        use alloy::providers::Provider;
-
-        match super::alloy_compat::provider::provider_with_cutoff(&self.web3, bound) {
-            Some(provider) => provider.get_block_number().await.is_ok(),
-            // A provider not backed by the project's transport (none is built in production): its own bound, and the
-            // check's bound around the probe.
-            None => self.web3.get_block_number().await.is_ok(),
-        }
     }
 
     /// The height and the timestamp of this node's latest block (`eth_getBlockByNumber`).
@@ -792,21 +784,25 @@ impl EthCoin {
         agreed_reads_policy(self.is_tron_family(), self.swap_evidence_policy())
     }
 
-    /// The nodes a read under `policy` may ask: the coin's probe-passed nodes. Under a trusted node and without
+    /// The nodes a read under `policy` asks, in their order ([`nodes_to_ask`]): the nodes of the coin that are not left
+    /// out, those on hold last (CRD ch.51 R100, status note of 2026-12-16, item 3). Under a trusted node and without
     /// `with_rest` only that node, found as [`agree`] finds it (by its `node_name`): the other nodes could only be
-    /// asked for an answer that proves itself, which such a read never has. The trusted node is absent when it did
-    /// not pass the activation probe; the read is then undetermined.
+    /// asked for an answer that proves itself, which such a read never has. The trusted node is there also while it is
+    /// left out: the read then makes its check first, and is undetermined when the node does not pass (item 4).
     fn evidence_instances(&self, policy: &SwapEvidencePolicy, with_rest: bool) -> Vec<Web3Instance> {
         match policy {
-            SwapEvidencePolicy::Trusted { node } if !with_rest => {
+            SwapEvidencePolicy::Trusted { node } => {
                 let trusted_name = node_name(node);
-                self.web3_instances
-                    .iter()
-                    .filter(|instance| instance.node_name() == trusted_name)
-                    .cloned()
-                    .collect()
+                let rest = if with_rest {
+                    nodes_to_ask(&self.web3_instances)
+                } else {
+                    Vec::new()
+                };
+                with_the_rest(rest, &self.web3_instances, |instance| {
+                    instance.node_name() == trusted_name
+                })
             },
-            _ => self.web3_instances.clone(),
+            _ => nodes_to_ask(&self.web3_instances),
         }
     }
 
@@ -1906,14 +1902,15 @@ impl EthCoin {
         }
     }
 
-    /// Whether any node of the coin returns the transaction `hash`: every node is asked at the same time, each on
-    /// its own, and one that returns the transaction is enough. A node that does not answer, or does not return the
-    /// transaction, says nothing.
+    /// Whether any node of the coin returns the transaction `hash`: every node that is not left out is asked at the
+    /// same time, each on its own, and one that returns the transaction is enough. A node that does not answer, or
+    /// does not return the transaction, says nothing. The ended hold of a node does not delay it (CRD ch.35, status
+    /// note of 2026-12-16 after T35.47, item (g)).
     pub(crate) async fn any_node_returns(&self, hash: H256) -> bool {
-        let asking = self.web3_instances.iter().map(|instance| {
-            let instance = instance.clone();
-            assert_send_future(async move { instance.transaction_by_hash(hash).await })
-        });
+        let asking = nodes_to_ask(&self.web3_instances)
+            .into_iter()
+            .map(|instance| instance.without_check_first())
+            .map(|instance| assert_send_future(async move { instance.transaction_by_hash(hash).await }));
         join_all(asking)
             .await
             .into_iter()

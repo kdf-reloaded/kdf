@@ -333,6 +333,9 @@ fn taker_events(started: TakerSwapData, outcome: Outcome) -> Vec<TakerSavedEvent
         .collect()
 }
 
+/// The signed payment that a record of the builder holds outside its events: bytes found nowhere else in the record.
+pub(super) fn signed_payment() -> Vec<u8> { vec![0xd7; 40] }
+
 /// A finished saved swap of `role` for the coin pair, with every start-event field set to a non-default value.
 /// `ephemeral` is whether the swap signed its peer-to-peer traffic with a per-swap key.
 pub(crate) fn record(
@@ -358,6 +361,7 @@ pub(crate) fn record(
             mm_version: Some("test-version".into()),
             success_events,
             error_events,
+            signed_payment: Some(signed_payment().into()),
         }),
         Role::Taker => SavedSwap::Taker(TakerSavedSwap {
             uuid,
@@ -373,6 +377,7 @@ pub(crate) fn record(
             error_events,
             signed_taker_fee: None,
             claim_retry: None,
+            signed_payment: Some(signed_payment().into()),
         }),
     }
 }
@@ -613,7 +618,7 @@ pub(super) fn redaction_set(role: Role, ephemeral: bool) -> Vec<&'static str> {
 /// The JSON of the redacted record: `stored` with exactly the fields of [`redaction_set`] set to their blank
 /// values, each field in its place, and with the bytes of the member `failed_tx` emptied in every event that holds
 /// the member (CRD ch.51, status notes of 2026-12-14 after R50A and in §51.6I): the id and every other member of
-/// those events are the stored ones.
+/// those events are the stored ones. The signed payment that the record holds outside its events is left out.
 pub(super) fn with_redaction_set_blanked(stored: &Value, role: Role, ephemeral: bool) -> Value {
     let mut expected = stored.clone();
     let data = start_event_data(&mut expected);
@@ -624,6 +629,10 @@ pub(super) fn with_redaction_set_blanked(stored: &Value, role: Role, ephemeral: 
             _ => Value::Null,
         };
         data.insert(field.into(), blank);
+    }
+    if let Some(record) = expected.as_object_mut() {
+        // A record of an older build holds none.
+        record.remove("signed_payment");
     }
     if let Some(events) = expected.pointer_mut("/events").and_then(Value::as_array_mut) {
         for saved in events {
@@ -693,6 +702,43 @@ fn t27_redaction_set_is_exact() {
                 stored_json["events"].as_array().unwrap()[1..]
             );
         }
+    }
+}
+
+/// The signed payment that the payment step saved is in the node's own record only: not in the published report, not in
+/// the statistics copy, and not in a redacted copy, for either role.
+#[test]
+fn the_signed_payment_is_in_no_report_and_no_redacted_copy() {
+    for role in ROLES {
+        let mut node = TestNode::new();
+        let uuid = Uuid::new_v4();
+        node.store_own_record(&record(uuid, role, "RIN", "KMD", Outcome::PaymentSendFailure, false));
+        node.report(uuid);
+
+        let published = String::from_utf8(only_publication(node.published(), uuid)).unwrap();
+        let stats_dir = match role {
+            Role::Maker => crate::mm2::lp_swap::maker_swap::stats_maker_swap_dir(&node.ctx),
+            Role::Taker => crate::mm2::lp_swap::taker_swap::stats_taker_swap_dir(&node.ctx),
+        };
+        let stats_copy = std::fs::read_to_string(stats_dir.join(format!("{uuid}.json"))).unwrap();
+        let redacted = block_on(SavedSwap::load_my_swap_secrets_hidden(&node.ctx, uuid))
+            .unwrap()
+            .unwrap();
+        let redacted = json::to_string(&redacted).unwrap();
+        let payment_hex = hex::encode(signed_payment());
+        for (what, text) in [
+            ("report", published),
+            ("statistics", stats_copy),
+            ("redacted", redacted),
+        ] {
+            assert!(
+                !text.contains("signed_payment"),
+                "{role:?}: the {what} copy has the field"
+            );
+            assert!(!text.contains(&payment_hex), "{role:?}: the {what} copy has the bytes");
+        }
+        let own = std::fs::read_to_string(my_swap_file_path(&node.ctx, &uuid)).unwrap();
+        assert!(own.contains(&payment_hex), "{role:?}: the node's own record keeps them");
     }
 }
 

@@ -13,7 +13,7 @@ use std::thread::ThreadId;
 pub(crate) enum Reply {
     /// HTTP 200 with this body.
     Body(String),
-    /// The exchange fails (connection refused, HTTP 502, ...); the text is the lower layer's message.
+    /// The exchange fails (connection refused, ...); the text is the lower layer's message.
     Fail(String),
     /// The node never answers; only the bound of the exchange ends the attempt.
     Hang,
@@ -21,6 +21,8 @@ pub(crate) enum Reply {
     BodyAfter(f64, String),
     /// The exchange fails with this text, `seconds` after the request was sent.
     FailAfter(f64, String),
+    /// An answer with this HTTP status, this `Retry-After` and this body.
+    Http(u16, Option<&'static str>, String),
 }
 
 /// One request as a stub node saw it.
@@ -98,19 +100,25 @@ impl NodeSender for StubSender {
             .push((call.host.clone(), call.method.clone()));
         self.bounds.lock().unwrap().push(bound_s);
         let reply = (self.handler)(&call);
+        let ok = |body: String| Ok(NodeAnswer::new(http::StatusCode::OK, None, body.into_bytes()));
         Box::pin(async move {
             match reply {
-                Reply::Body(body) => Ok(body.into_bytes()),
+                Reply::Body(body) => ok(body),
                 Reply::Fail(text) => Err(text),
                 Reply::Hang => futures::future::pending().await,
                 Reply::BodyAfter(seconds, body) => {
                     Timer::sleep(seconds).await;
-                    Ok(body.into_bytes())
+                    ok(body)
                 },
                 Reply::FailAfter(seconds, text) => {
                     Timer::sleep(seconds).await;
                     Err(text)
                 },
+                Reply::Http(status, retry_after, body) => Ok(NodeAnswer::new(
+                    http::StatusCode::from_u16(status).unwrap(),
+                    retry_after.map(str::to_owned),
+                    body.into_bytes(),
+                )),
             }
         })
     }
@@ -168,6 +176,52 @@ pub(crate) fn stub_provider(
     (provider_from_transport(transport), sender)
 }
 
+/// Stub nodes that share a node set, as the nodes of a coin do.
+pub(crate) struct StubNodes {
+    pub(crate) failover: AlloyTransport,
+    /// The transport of each node on its own, in the order of the set.
+    pub(crate) direct: Vec<AlloyTransport>,
+    pub(crate) places: Vec<NodePlace>,
+    pub(crate) sender: StubSender,
+}
+
+impl StubNodes {
+    /// The nodes as the list of a coin holds them.
+    pub(crate) fn web3_instances(&self) -> Vec<crate::eth::Web3Instance> {
+        let instance = |(direct, place): (&AlloyTransport, &NodePlace)| crate::eth::Web3Instance {
+            url: direct.inner.nodes[0].configured.clone(),
+            web3: provider_from_transport(direct.clone()),
+            place: place.clone(),
+        };
+        self.direct.iter().zip(&self.places).map(instance).collect()
+    }
+}
+
+/// The nodes `urls` of the coin `ticker`, none of them checked. An exchange is silent after `silence_s` in place of the
+/// 10 s, and the other bounds have the same ratio to it as in production.
+pub(crate) fn stub_nodes_of_a_set(
+    ticker: &str,
+    urls: &[&str],
+    silence_s: f64,
+    handler: impl Fn(&Call) -> Reply + Send + Sync + 'static,
+) -> StubNodes {
+    let nodes = listed_nodes(ticker, urls.iter().map(|url| (*url).to_owned()).collect());
+    let places = NodeSet::with_silence(&nodes, Default::default(), silence_s).places();
+    let (failover, sender) = stub_transport_of_nodes(nodes.clone(), silence_s, vec![], handler);
+    let direct_bound_s = silence_s * (DIRECT_NODE_TIMEOUT_S / NODE_CUTOFF_S);
+    let direct = nodes.into_iter().zip(&places).map(|(node, place)| {
+        AlloyTransport::with_sender(vec![node], vec![], Arc::new(sender.clone()), direct_bound_s)
+            .unwrap()
+            .in_places(vec![place.clone()])
+    });
+    StubNodes {
+        direct: direct.collect(),
+        failover: failover.in_places(places.clone()),
+        places,
+        sender,
+    }
+}
+
 /// Collects every log line emitted while it is installed, so a test can look for a leaked credential.
 struct CapturingLogger;
 
@@ -220,6 +274,12 @@ pub(crate) fn captured_log_lines() -> Vec<String> {
         .iter()
         .map(|(_, line)| line.clone())
         .collect()
+}
+
+/// Whether `line` says that a node goes on hold or comes back from one (CRD ch.35, status note of 2026-12-16 after
+/// T35.47, item (k)). Such a line is about the node; a test that counts the lines of a request leaves it out.
+pub(crate) fn is_hold_line(line: &str) -> bool {
+    line.contains("] EVM RPC ") && (line.contains(" is on hold for ") || line.ends_with(" answers again"))
 }
 
 /// The lines captured so far that the calling thread wrote itself, in the order it wrote them. A test that counts

@@ -681,23 +681,19 @@ impl LightwalletdBackend {
                 hash,
                 format!("{}, {:?} form, GetAddressUtxos of {}", name, encoding, address),
             );
-            let utxos = match within_budget(deadline, self.transport.address_utxos(server, &address)).await {
+            let began = self.now();
+            let utxos = within_budget(deadline, self.transport.address_utxos(server, &address)).await;
+            if let Some(result) = &utxos {
+                self.exchange_ended(server, began, result.as_ref().map(|_| ()));
+            }
+            let utxos = match utxos {
                 None => Err(format!(
                     "lightwalletd {}: {:?} form, GetAddressUtxos of {}: the {:?} time budget for this detection on \
                      this endpoint was used up",
                     name, encoding, address, budget
                 )),
-                Some(Ok(rows)) => {
-                    self.reset_suspension(server);
-                    Ok(rows)
-                },
-                Some(Err(e)) => {
-                    let text = self.scrub(&e.to_string(), server);
-                    if matches!(e, EndpointError::Transport(_)) {
-                        self.suspend_on_failure(server, &text);
-                    }
-                    Err(text)
-                },
+                Some(Ok(rows)) => Ok(rows),
+                Some(Err(e)) => Err(self.scrub(&e.to_string(), server)),
             };
             let history = {
                 let transport = self.transport.clone();
@@ -721,24 +717,21 @@ impl LightwalletdBackend {
                         let address = history_address.clone();
                         let server = history_server.clone();
                         async move {
+                            let began = this.now();
                             match within_budget(deadline, transport.taddr_txids(&server, &address, start, end)).await {
                                 Some(mut read) => {
-                                    match read.error.as_mut() {
-                                        Some(error) => {
-                                            error.message = this.scrub(&error.message, &server);
-                                            if error.transport {
-                                                this.suspend_on_failure(&server, &error.message);
-                                            }
-                                        },
-                                        None => this.reset_suspension(&server),
-                                    }
+                                    let failure = read.error.as_mut().map(|error| {
+                                        error.message = this.scrub(&error.message, &server);
+                                        EndpointError::from(&*error)
+                                    });
+                                    this.exchange_ended(&server, began, failure.as_ref().map_or(Ok(()), Err));
                                     read
                                 },
                                 None => WindowRead {
                                     txs: Vec::new(),
                                     error: Some(WindowError {
                                         serve_failure: false,
-                                        transport: false,
+                                        transport: None,
                                         message: format!(
                                             "the {:?} time budget for this detection on this endpoint was used up in \
                                          the history read of blocks {}..={}",
@@ -865,7 +858,12 @@ impl LightwalletdBackend {
                 continue;
             }
             let deadline = tokio::time::Instant::now() + self.endpoint_budget;
-            match within_budget(deadline, self.transport.address_utxos(&server, &encoded)).await {
+            let began = self.now();
+            let answer = within_budget(deadline, self.transport.address_utxos(&server, &encoded)).await;
+            if let Some(result) = &answer {
+                self.exchange_ended(&server, began, result.as_ref().map(|_| ()));
+            }
+            match answer {
                 Some(Ok(_)) => {
                     common::log::info!(
                         "lightwalletd {} answered a transparent-address read; it can watch an HTLC",

@@ -56,7 +56,7 @@ These apply to every `task::` activation family.
 
 | Case | Public docs say | GLEEC KDF does | Reloaded does | Why | CRD rule |
 | --- | --- | --- | --- | --- | --- |
-| Every node unresponsive | `Transport`, string (example message "Failed to get client version for all nodes") | No probe before use; the failed chain-height read is answered as `Internal`, HTTP 500 | `Transport`, string, HTTP 502 | Docs explicit (rule 1); 502 is the platform-family status for `Transport` (rule 2) | R35.1.6, R55.3.2 |
+| Every node unresponsive | `Transport`, string (example message "Failed to get client version for all nodes") | No probe before use; the failed chain-height read is answered as `Internal`, HTTP 500 | `Transport`, string, HTTP 502, after up to three tries (about 24 s at most); the text goes on with every node and its reason | Docs explicit (rule 1); 502 is the platform-family status for `Transport` (rule 2) | R35.1.6, R55.3.2 |
 | Node proxy flag name | CoinNode table says `komodo_auth`; every example uses `komodo_proxy` | Uses `komodo_proxy` | `komodo_proxy`; `komodo_auth` is ignored | Docs contradict themselves (rule 2); erratum | R35.1.1 |
 | `nodes[].ws_url` | Shown in examples next to an HTTP `url` | Does not use it | Accepted and ignored | Docs show it but give it no effect (rule 2); erratum | R35.1.1 |
 | `swap_v2_contracts` members | Links to a table copied from TokensRequest; the example shows the real members | Uses the example's members | The example's members | Docs contradict themselves (rule 2); erratum | R35.1.1 |

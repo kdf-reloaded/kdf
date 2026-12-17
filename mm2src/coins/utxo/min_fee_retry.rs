@@ -10,7 +10,8 @@
 //! for which that matters gives an [`InputCheck`], and is sent again only while its inputs are unspent.
 
 use super::{electrum_p2pk_lookup, output_script, ActualTxFee, RecentlySpentOutPoints, TxFee, UtxoAddressFormat,
-            UtxoCoinFields, UtxoTx, UtxoTxGenerationOps, SIGNED_FEE_NOT_SAVED};
+            UtxoCoinFields, UtxoTx, UtxoTxGenerationOps};
+use crate::saved_fee::starts_as_not_saved;
 use crate::utxo::rpc_clients::{EstimateFeeMethod, UnspentInfo, UtxoRpcClientEnum, UtxoRpcClientOps};
 use crate::utxo::utxo_common::UtxoTxBuilder;
 use crate::{TransactionEnum, TransactionErr};
@@ -496,7 +497,8 @@ async fn listed_at_htlc_address(coin: &UtxoCoinFields, address: &Address) -> Opt
 ///
 /// `check` is what must hold before a transaction refused with the text `insufficient fee` alone is sent again.
 ///
-/// A text of `broadcast` that starts with [`SIGNED_FEE_NOT_SAVED`] is no refusal: it ends the send as it is.
+/// A text of `broadcast` that says the signed transaction was not saved ([`starts_as_not_saved`]) is no refusal: it
+/// ends the send as it is.
 ///
 /// With `retry` false, or the retry switched off for the coin, the first refusal is the error, as before the rule.
 pub async fn send_with_min_fee_retry<Build, BuildFut, Broadcast, BroadcastFut>(
@@ -544,7 +546,7 @@ where
     // A named minimum gives one retry and an unnamed one at most two, see `DueRetry::limit_next`.
     loop {
         // A transaction that could not be saved was not broadcast, so nothing refused it, whatever the text says.
-        if message.starts_with(SIGNED_FEE_NOT_SAVED) {
+        if starts_as_not_saved(&message) {
             return Err(refused_error(&refused.tx, message));
         }
         let due = match plan

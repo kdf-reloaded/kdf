@@ -16,7 +16,9 @@
 //! - [`build_provider`] — convenience constructor that takes the same
 //!   arguments as the legacy `Web3Transport::with_event_handlers` and
 //!   returns a ready-to-use [`KdfProvider`].
-//! - [`build_direct_provider`] — a provider for one node addressed on its own.
+//! - `build_provider_over_set` — the same over the shared node set of a coin, which is what a coin uses.
+//! - `alloy_transport_of` — the transport behind a provider, for the node check and the nonce kind.
+//! - `provider_without_check_first` — a provider that sends to a node whose hold has ended without its check.
 //! - [`provider_with_own_node_order`] — a copy of a provider's node order.
 //! - `direct_node_line` — the R35.1.16 log line for the node of a direct provider.
 //!
@@ -34,9 +36,11 @@ use alloy::network::Ethereum;
 use alloy::providers::{Provider, RootProvider};
 use alloy::rpc::client::RpcClient;
 
+use crate::eth::alloy_compat::node_set::NodeSet;
 use crate::eth::alloy_compat::transport::{AlloyTransport, FailureNotes};
 use crate::node_url::ListedNode;
 use crate::RpcTransportEventHandlerShared;
+use std::sync::Arc;
 
 /// Concrete provider type used by every EVM coin in the project.
 ///
@@ -46,7 +50,8 @@ pub type KdfProvider = RootProvider<Ethereum>;
 
 /// Build a [`KdfProvider`] from a list of equivalent RPC nodes and a
 /// list of metrics handlers. The provider fails over between the nodes
-/// (CRD ch.35 §35.1.F). Each node carries the ticker and the list position its log lines name (R35.1.16).
+/// (CRD ch.35 §35.1.F). Each node carries the ticker and the list position its log lines name (R35.1.16). Nothing is
+/// kept of the nodes' health: a coin uses [`build_provider_over_set`].
 pub fn build_provider(
     nodes: Vec<ListedNode>,
     event_handlers: Vec<RpcTransportEventHandlerShared>,
@@ -55,48 +60,51 @@ pub fn build_provider(
     Ok(provider_from_transport(transport))
 }
 
-/// Build a [`KdfProvider`] for one node that is addressed on its own: the multi-node logic (nonce gathering and
-/// the signed-transaction broadcast of CRD ch.35 R35.1.12) lives in the caller, so the request gets the
-/// lower-layer bound instead of the failover cutoff.
-pub fn build_direct_provider(
-    node: ListedNode,
+/// Build a [`KdfProvider`] that fails over between the nodes of `set`; `nodes` is the list the set was made of.
+pub(crate) fn build_provider_over_set(
+    set: &Arc<NodeSet>,
+    nodes: Vec<ListedNode>,
     event_handlers: Vec<RpcTransportEventHandlerShared>,
 ) -> Result<KdfProvider, String> {
-    let transport = AlloyTransport::direct(node, event_handlers)?;
-    Ok(provider_from_transport(transport))
+    Ok(provider_from_transport(AlloyTransport::over_set(
+        set,
+        nodes,
+        event_handlers,
+    )?))
+}
+
+/// The transport of `provider`. `None` when the provider is not backed by an [`AlloyTransport`].
+pub(crate) fn alloy_transport_of(provider: &KdfProvider) -> Option<&AlloyTransport> {
+    provider.client().transport().as_any().downcast_ref::<AlloyTransport>()
+}
+
+/// A provider over the same nodes as `provider` that makes no check first of a node whose hold has ended (see
+/// [`AlloyTransport::without_check_first`]). `None` when the provider is not backed by an [`AlloyTransport`].
+pub(crate) fn provider_without_check_first(provider: &KdfProvider) -> Option<KdfProvider> {
+    Some(provider_from_transport(
+        alloy_transport_of(provider)?.without_check_first(),
+    ))
 }
 
 /// A provider over the same nodes as `provider` that starts from `provider`'s current node order and keeps its
 /// own order afterwards (CRD ch.35 R35.1.7 / D35.8 (i): a token that starts from a copy). `None` when the
 /// provider is not backed by an [`AlloyTransport`].
 pub fn provider_with_own_node_order(provider: &KdfProvider) -> Option<KdfProvider> {
-    let transport = provider
-        .client()
-        .transport()
-        .as_any()
-        .downcast_ref::<AlloyTransport>()?;
+    let transport = alloy_transport_of(provider)?;
     Some(provider_from_transport(transport.with_own_order()))
 }
 
 /// A provider over the same nodes as `provider` whose every exchange is bounded by `cutoff_s` (see
 /// [`AlloyTransport::with_cutoff`]). `None` when the provider is not backed by an [`AlloyTransport`].
 pub(crate) fn provider_with_cutoff(provider: &KdfProvider, cutoff_s: f64) -> Option<KdfProvider> {
-    let transport = provider
-        .client()
-        .transport()
-        .as_any()
-        .downcast_ref::<AlloyTransport>()?;
+    let transport = alloy_transport_of(provider)?;
     Some(provider_from_transport(transport.with_cutoff(cutoff_s)))
 }
 
 /// A provider over the same nodes as `provider` whose node failures are noted for the caller, with the notes (see
 /// [`AlloyTransport::with_failures_noted`]). `None` when the provider is not backed by an [`AlloyTransport`].
 pub(crate) fn provider_with_failures_noted(provider: &KdfProvider) -> Option<(KdfProvider, FailureNotes)> {
-    let transport = provider
-        .client()
-        .transport()
-        .as_any()
-        .downcast_ref::<AlloyTransport>()?;
+    let transport = alloy_transport_of(provider)?;
     let (transport, notes) = transport.with_failures_noted();
     Some((provider_from_transport(transport), notes))
 }
@@ -105,12 +113,7 @@ pub(crate) fn provider_with_failures_noted(provider: &KdfProvider) -> Option<(Kd
 /// R35.1.16: `[<ticker>] <before><host> (node <i> of <n>)<after>`. `None` when the provider is not backed by an
 /// [`AlloyTransport`] or has no node.
 pub(crate) fn direct_node_line(provider: &KdfProvider, before: &str, after: &str) -> Option<String> {
-    provider
-        .client()
-        .transport()
-        .as_any()
-        .downcast_ref::<AlloyTransport>()?
-        .first_node_line(before, after)
+    alloy_transport_of(provider)?.first_node_line(before, after)
 }
 
 pub(crate) fn provider_from_transport(transport: AlloyTransport) -> KdfProvider {

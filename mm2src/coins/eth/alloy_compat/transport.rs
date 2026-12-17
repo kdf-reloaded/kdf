@@ -8,13 +8,17 @@
 //!    answers with a decodable, successful result. A connection failure, a non-2xx status, an undecodable body,
 //!    a batch envelope answering a single request, a JSON-RPC error object and the per-node cutoff are all node
 //!    failures that advance the request to the next node.
-//! 2. The node that answers is rotated to the front of the order (sticky last-good node), the failed nodes
-//!    follow in their previous relative order.
+//! 2. The node that answers is rotated to the front of the coin's order (sticky last-good node), the nodes after it
+//!    follow, then the nodes before it.
 //! 3. Every node attempt is bounded by a wall-clock cutoff that covers the whole attempt: at the cutoff the
 //!    request moves on to the next node. *Reloaded divergence (CRD ch.35 D35.11):* the exchange of a node that
 //!    hit the cutoff is not abandoned. It keeps running until [`DIRECT_NODE_TIMEOUT_S`] after its own start and
 //!    the first answer from any node already asked ends the request; nothing is sent twice.
-//! 4. Every outbound request and inbound response fires the `RpcTransportEventHandler` callbacks so the
+//! 4. The nodes of a coin follow the node-health model (CRD ch.64; ch.35, status note of 2026-12-16 after T35.47): a
+//!    request asks them in the order of their shared record and leaves the left-out ones out, a check that is due is
+//!    started, and every exchange is reported to the record once, whether the request may go to several nodes or to one
+//!    ([`super::node_set`]). Nodes that are in no set are asked in the coin's order and nothing is reported.
+//! 5. Every outbound request and inbound response fires the `RpcTransportEventHandler` callbacks so the
 //!    metrics layer keeps counting bytes per coin.
 //!
 //! # Public exports
@@ -27,7 +31,8 @@
 //! # Invariants
 //!
 //! - **JSON-RPC wire bytes are unchanged.** Outgoing requests are serialised by alloy's own
-//!   [`RequestPacket::Serialize`] impl. A successful response is handed on as the node sent it.
+//!   [`RequestPacket::Serialize`] impl. A successful response is handed on as the node sent it. Only the questions of
+//!   the node check are the client's own.
 //! - **Nothing is sent twice.** A request sends to each node at most once. An exchange that hit the cutoff stays
 //!   in the request's in-flight set (the future is kept, not re-created) until it ends or its own bound elapses.
 //! - **Concurrent requests.** The node order lives behind a short `std` lock that is never held across an
@@ -42,13 +47,17 @@
 //! - **`Send + Sync + Clone + 'static`.** Required by the alloy [`Transport`] blanket impl. Internal state is
 //!   `Arc`-shared so cloning the transport shares the node order.
 
+mod check;
+mod judge;
+
+use std::collections::VecDeque;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 
-use alloy::rpc::json_rpc::{ErrorPayload, RequestPacket, ResponsePacket, ResponsePayload};
+use alloy::rpc::json_rpc::{ErrorPayload, RequestPacket, ResponsePacket};
 use alloy::transports::{TransportError, TransportErrorKind, TransportFut};
 use common::executor::Timer;
 use common::log::{debug, warn};
@@ -56,6 +65,11 @@ use futures::future::{select, Either};
 use futures::stream::{FuturesUnordered, StreamExt};
 use tower::Service;
 
+pub(crate) use self::check::Admission;
+use self::check::Gate;
+use self::judge::{judge, ExchangeReport, Judged};
+use super::node_set::{outcome_of, CheckFailure, CheckWait, NodePlace, NodeSet};
+use crate::node_health::{AnswerTo, FAILURE_BODY_BOUND};
 use crate::node_url::{host_only, scrub_node_url, ListedNode, NodeSlot};
 use crate::{RpcTransportEventHandler, RpcTransportEventHandlerShared};
 
@@ -79,12 +93,12 @@ pub struct AlloyTransport {
 
 #[derive(Debug)]
 struct Inner {
+    /// The nodes of one set in the order of the set, or one node of it, or nodes that are in no set.
     nodes: Vec<Node>,
-    /// Indices into `nodes`, in the order the next request starts with (CRD ch.35 R35.1.9). Never held across
-    /// an `.await`.
+    /// Indices into `nodes`: the coin's own order (CRD ch.35 R35.1.9), from which the next request makes its own by the
+    /// record of the nodes. Never held across an `.await`.
     order: Mutex<Vec<usize>>,
-    event_handlers: Vec<RpcTransportEventHandlerShared>,
-    sender: Arc<dyn NodeSender>,
+    wire: Wire,
     /// Seconds after which the request moves on to the next node.
     cutoff_s: f64,
     /// Seconds one exchange may run from its own start, kept past its cutoff or not (CRD ch.35 D35.11). Equal to
@@ -93,14 +107,30 @@ struct Inner {
     /// `Some` for a transport made by [`AlloyTransport::with_failures_noted`]: every node failure is noted here for
     /// the caller, which writes the log line of the failure itself.
     noted_failures: Option<FailureNotes>,
+    /// Whether a node whose hold has ended gets its check before the request (R64.6 item 2). `false` only for a
+    /// transport made by [`AlloyTransport::without_check_first`].
+    check_first: bool,
+}
+
+/// What a request goes out with, whichever node it goes to.
+#[derive(Clone, Debug)]
+struct Wire {
+    sender: Arc<dyn NodeSender>,
+    event_handlers: Vec<RpcTransportEventHandlerShared>,
 }
 
 /// Why a node of a transport made by [`AlloyTransport::with_failures_noted`] did not produce an answer, as the
 /// caller that writes the log line needs it. Every text is scrubbed of the node's URL.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum NotedFailure {
-    /// The node answered 2xx with a JSON-RPC error object.
-    JsonRpc { code: i64, message: String },
+    /// The node answered with a JSON-RPC error object.
+    JsonRpc {
+        code: i64,
+        message: String,
+        /// The failure status the error came with, `None` for a 2xx status. A gateway can send an error of its own in
+        /// this form.
+        http_status: Option<http::StatusCode>,
+    },
     /// No answer within the exchange bound, a failure of the connection, the status, the body or its framing, or
     /// an answer the caller could not use. The text says which.
     Other(String),
@@ -109,7 +139,7 @@ pub(crate) enum NotedFailure {
 impl fmt::Display for NotedFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            NotedFailure::JsonRpc { code, message } => write!(f, "error {code}: {message}"),
+            NotedFailure::JsonRpc { code, message, .. } => write!(f, "error {code}: {message}"),
             NotedFailure::Other(text) => write!(f, "{text}"),
         }
     }
@@ -127,6 +157,8 @@ struct Node {
     label: String,
     /// The coin's ticker and the node's position in the coin's list as the request gave it (R35.1.16).
     slot: NodeSlot,
+    /// The node in the set of its coin; `None` for a node whose health is not kept.
+    place: Option<NodePlace>,
 }
 
 /// The debug form names the node by its host-only form only (CRD ch.35 R35.1.17).
@@ -143,13 +175,36 @@ impl Node {
     fn line(&self, before: &str, after: &str) -> String { self.slot.line(before, &self.label, after) }
 }
 
-/// The result of one HTTP exchange with one node: the body of a 2xx answer, or a description of the failure.
-pub(crate) type NodeSendFuture<'a> = Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send + 'a>>;
+/// The HTTP answer of a node, whatever its status.
+#[derive(Debug)]
+pub(crate) struct NodeAnswer {
+    pub(crate) status: http::StatusCode,
+    /// The value of the `Retry-After` header of an answer that is not 2xx. The browser build does not see it.
+    pub(crate) retry_after: Option<String>,
+    /// The body; of an answer that is not 2xx at most the first [`FAILURE_BODY_BOUND`] bytes.
+    pub(crate) body: Vec<u8>,
+}
+
+impl NodeAnswer {
+    fn new(status: http::StatusCode, retry_after: Option<String>, mut body: Vec<u8>) -> NodeAnswer {
+        if !status.is_success() {
+            body.truncate(FAILURE_BODY_BOUND);
+        }
+        NodeAnswer {
+            status,
+            retry_after,
+            body,
+        }
+    }
+}
+
+/// The result of one HTTP exchange with one node: its answer, or a description of why none came.
+pub(crate) type NodeSendFuture<'a> = Pin<Box<dyn Future<Output = Result<NodeAnswer, String>> + Send + 'a>>;
 
 /// Performs the HTTP exchange with a single node. Production uses [`HttpSender`]; unit tests inject a stub so
 /// that the failover rules can be checked without a network.
 pub(crate) trait NodeSender: fmt::Debug + Send + Sync + 'static {
-    /// POSTs `body` to `uri`. A non-2xx status is a failure, not a body. The returned text may carry the
+    /// POSTs `body` to `uri`. A non-2xx status is an answer too. The returned text may carry the
     /// URL: the caller scrubs it. `bound_s` is the exchange's own bound: everything the exchange starts must
     /// have ended by then (the caller's [`within_cutoff`] only stops waiting, it cannot stop spawned work).
     fn send<'a>(&'a self, uri: &'a http::Uri, body: &'a [u8], bound_s: f64) -> NodeSendFuture<'a>;
@@ -166,7 +221,8 @@ impl NodeSender for HttpSender {
 
 impl AlloyTransport {
     /// Build a transport that fails over between `nodes` with the [`NODE_CUTOFF_S`] per-node cutoff and a list of
-    /// metrics handlers. Returns `Err` if any URL cannot be parsed as an [`http::Uri`].
+    /// metrics handlers. Returns `Err` if any URL cannot be parsed as an [`http::Uri`]. The nodes are in no set: they
+    /// are asked in their order and nothing is known of their health.
     pub fn with_event_handlers(
         nodes: Vec<ListedNode>,
         event_handlers: Vec<RpcTransportEventHandlerShared>,
@@ -174,10 +230,24 @@ impl AlloyTransport {
         Self::with_sender(nodes, event_handlers, Arc::new(HttpSender), NODE_CUTOFF_S)
     }
 
+    /// Like [`Self::with_event_handlers`] for the nodes of `set`: `nodes` is the list the set was made of.
+    pub(crate) fn over_set(
+        set: &Arc<NodeSet>,
+        nodes: Vec<ListedNode>,
+        event_handlers: Vec<RpcTransportEventHandlerShared>,
+    ) -> Result<Self, String> {
+        Ok(Self::with_event_handlers(nodes, event_handlers)?.in_places(set.places()))
+    }
+
     /// Like [`Self::with_event_handlers`] for a single node that is reached outside the failover path, with the
-    /// [`DIRECT_NODE_TIMEOUT_S`] bound instead of the cutoff.
-    pub fn direct(node: ListedNode, event_handlers: Vec<RpcTransportEventHandlerShared>) -> Result<Self, String> {
-        Self::with_sender(vec![node], event_handlers, Arc::new(HttpSender), DIRECT_NODE_TIMEOUT_S)
+    /// [`DIRECT_NODE_TIMEOUT_S`] bound instead of the cutoff. `place` is the node in the set of its coin.
+    pub(crate) fn direct(
+        node: ListedNode,
+        place: NodePlace,
+        event_handlers: Vec<RpcTransportEventHandlerShared>,
+    ) -> Result<Self, String> {
+        let direct = Self::with_sender(vec![node], event_handlers, Arc::new(HttpSender), DIRECT_NODE_TIMEOUT_S)?;
+        Ok(direct.in_places(vec![place]))
     }
 
     pub(crate) fn with_sender(
@@ -197,6 +267,7 @@ impl AlloyTransport {
                     uri,
                     label,
                     slot,
+                    place: None,
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
@@ -206,32 +277,42 @@ impl AlloyTransport {
             inner: Arc::new(Inner {
                 nodes,
                 order,
-                event_handlers,
-                sender,
+                wire: Wire { sender, event_handlers },
                 cutoff_s,
                 exchange_bound_s,
                 noted_failures: None,
+                check_first: true,
             }),
+        })
+    }
+
+    /// A transport over the same nodes that starts from this transport's *current* order, with what `change` changes.
+    fn derived(&self, change: impl FnOnce(&mut Inner)) -> Self {
+        let mut inner = Inner {
+            nodes: self.inner.nodes.clone(),
+            order: Mutex::new(self.inner.current_order()),
+            wire: self.inner.wire.clone(),
+            cutoff_s: self.inner.cutoff_s,
+            exchange_bound_s: self.inner.exchange_bound_s,
+            noted_failures: self.inner.noted_failures.clone(),
+            check_first: self.inner.check_first,
+        };
+        change(&mut inner);
+        Self { inner: Arc::new(inner) }
+    }
+
+    /// This transport with its nodes in `places`, in their order.
+    pub(crate) fn in_places(&self, places: Vec<NodePlace>) -> Self {
+        self.derived(|inner| {
+            for (node, place) in inner.nodes.iter_mut().zip(places) {
+                node.place = Some(place);
+            }
         })
     }
 
     /// A transport over the same nodes that starts from this transport's *current* order and evolves it on its
     /// own from then on (CRD ch.35 R35.1.7: a token that starts from a copy of its platform's order).
-    pub(crate) fn with_own_order(&self) -> Self {
-        let nodes = self.inner.nodes.clone();
-        let order = Mutex::new(self.inner.current_order());
-        Self {
-            inner: Arc::new(Inner {
-                nodes,
-                order,
-                event_handlers: self.inner.event_handlers.clone(),
-                sender: self.inner.sender.clone(),
-                cutoff_s: self.inner.cutoff_s,
-                exchange_bound_s: self.inner.exchange_bound_s,
-                noted_failures: self.inner.noted_failures.clone(),
-            }),
-        }
-    }
+    pub(crate) fn with_own_order(&self) -> Self { self.derived(|_| ()) }
 
     /// A transport over the same nodes, from this transport's current order, whose node failures are noted for the
     /// caller, with the notes. The caller writes the log line of each failure itself, so this transport logs a
@@ -243,45 +324,48 @@ impl AlloyTransport {
     /// log read writes the line at WARN itself, with the same text.
     pub(crate) fn with_failures_noted(&self) -> (Self, FailureNotes) {
         let notes = FailureNotes::default();
-        let transport = Self {
-            inner: Arc::new(Inner {
-                nodes: self.inner.nodes.clone(),
-                order: Mutex::new(self.inner.current_order()),
-                event_handlers: self.inner.event_handlers.clone(),
-                sender: self.inner.sender.clone(),
-                cutoff_s: self.inner.cutoff_s,
-                exchange_bound_s: self.inner.exchange_bound_s,
-                noted_failures: Some(notes.clone()),
-            }),
-        };
-        (transport, notes)
+        (self.derived(|inner| inner.noted_failures = Some(notes.clone())), notes)
     }
+
+    /// A transport over the same nodes, from this transport's current order, that sends to a node whose hold has ended
+    /// without making its check first; the answer of the node ends the hold (CRD ch.35, status note of 2026-12-16 after
+    /// T35.47, item (g)). A left-out node still gets its check first.
+    pub(crate) fn without_check_first(&self) -> Self { self.derived(|inner| inner.check_first = false) }
 
     /// A transport over the same nodes, from this transport's current order, whose every exchange is bounded by
     /// `cutoff_s` instead (a short probe of a node that must not wait for the lower-layer bound); the exchange of a
     /// transport with one node ends at that cutoff, spawned work included.
     pub(crate) fn with_cutoff(&self, cutoff_s: f64) -> Self {
-        let nodes = self.inner.nodes.clone();
-        let order = Mutex::new(self.inner.current_order());
-        let exchange_bound_s = exchange_bound(cutoff_s, nodes.len());
-        Self {
-            inner: Arc::new(Inner {
-                nodes,
-                order,
-                event_handlers: self.inner.event_handlers.clone(),
-                sender: self.inner.sender.clone(),
-                cutoff_s,
-                exchange_bound_s,
-                noted_failures: self.inner.noted_failures.clone(),
-            }),
-        }
+        self.derived(|inner| {
+            inner.cutoff_s = cutoff_s;
+            inner.exchange_bound_s = exchange_bound(cutoff_s, inner.nodes.len());
+        })
     }
+
+    /// Starts the checks of the nodes of this transport that are due and does not wait for them.
+    pub(crate) fn start_due_checks(&self) {
+        let nodes: Vec<usize> = (0..self.inner.nodes.len()).collect();
+        let _running = self.inner.start_due_checks(&nodes);
+    }
+
+    /// [`Self::start_due_checks`] of the left-out nodes alone.
+    pub(crate) fn start_due_checks_of_left_out(&self) { self.without_check_first().start_due_checks() }
 
     /// `[<ticker>] <before><host> (node <i> of <n>)<after>` for the first node of this transport; the line of a
     /// provider that talks to one node on its own (CRD ch.35 R35.1.12, R35.1.16). `None` for a transport without
     /// nodes.
     pub(crate) fn first_node_line(&self, before: &str, after: &str) -> Option<String> {
         self.inner.nodes.first().map(|node| node.line(before, after))
+    }
+
+    /// The nodes of this transport, as they were given to it.
+    #[cfg(test)]
+    pub(crate) fn listed_nodes_for_test(&self) -> Vec<ListedNode> {
+        let listed = |node: &Node| ListedNode {
+            url: node.configured.clone(),
+            slot: node.slot.clone(),
+        };
+        self.inner.nodes.iter().map(listed).collect()
     }
 
     /// The host-only names of the nodes in the order the next request starts with.
@@ -300,6 +384,37 @@ impl Inner {
     fn current_order(&self) -> Vec<usize> { self.order.lock().unwrap_or_else(PoisonError::into_inner).clone() }
 
     fn set_order(&self, order: Vec<usize>) { *self.order.lock().unwrap_or_else(PoisonError::into_inner) = order; }
+
+    /// After how many seconds without an answer an exchange with `node` is reported as a `timeout`: 10 s, or the bound
+    /// of the exchange when that is shorter (CRD ch.35, status note of 2026-12-16 after T35.47, item (b)).
+    fn silent_after_s(&self, node: &Node) -> f64 {
+        node.place.as_ref().map_or(self.exchange_bound_s, |place| {
+            place.set().silence_s().min(self.exchange_bound_s)
+        })
+    }
+
+    /// The nodes a request asks, in the order of their record over the coin's order `base` (R64.1 item 1), each with
+    /// whether its check comes first because its hold has ended. A transport that sends without a check first does not
+    /// wait for one that runs either. Empty when every node is left out. `base` itself for nodes that are in no set.
+    fn nodes_to_ask(&self, base: &[usize]) -> VecDeque<(usize, bool)> {
+        let Some(place) = self.nodes.first().and_then(|node| node.place.as_ref()) else {
+            return base.iter().map(|index| (*index, false)).collect();
+        };
+        // The index of a node in the record, beside its index here.
+        let places: Vec<(usize, usize)> = base
+            .iter()
+            .filter_map(|index| Some((self.nodes[*index].place.as_ref()?.index(), *index)))
+            .collect();
+        let in_record: Vec<usize> = places.iter().map(|(in_record, _)| *in_record).collect();
+        let ordered = place.set().book().order(&in_record, common::now_float());
+        ordered
+            .into_iter()
+            .filter_map(|ordered| {
+                let (_, index) = places.iter().find(|(in_record, _)| *in_record == ordered.node)?;
+                Some((*index, ordered.check_first && self.check_first))
+            })
+            .collect()
+    }
 }
 
 impl Service<RequestPacket> for AlloyTransport {
@@ -322,8 +437,13 @@ enum NodeFailure {
     Cutoff,
     /// The connection, the status, the body or its framing was unusable. The text is already scrubbed.
     Transport(String),
-    /// The node answered 2xx with a JSON-RPC error object.
-    JsonRpc(ErrorPayload),
+    /// The node answered with a JSON-RPC error object, with a 2xx status or with `http_status`.
+    JsonRpc {
+        payload: ErrorPayload,
+        http_status: Option<http::StatusCode>,
+    },
+    /// The node was not asked: it did not pass the check that came before the request.
+    Unusable(CheckFailure),
 }
 
 /// What a failure is called in the all-failed text.
@@ -331,16 +451,18 @@ fn describe(failure: &NodeFailure, cutoff_s: f64) -> String {
     match failure {
         NodeFailure::Cutoff => format!("no answer within {cutoff_s} s"),
         NodeFailure::Transport(text) => text.clone(),
-        NodeFailure::JsonRpc(payload) => format!("error code {}: {}", payload.code, payload.message),
+        NodeFailure::JsonRpc { payload, .. } => format!("error code {}: {}", payload.code, payload.message),
+        NodeFailure::Unusable(failure) => format!("not usable ({})", failure.reason.name()),
     }
 }
 
 /// What a failure is noted as for the caller of a transport made by [`AlloyTransport::with_failures_noted`].
 fn noted_failure(node: &Node, failure: &NodeFailure, cutoff_s: f64) -> NotedFailure {
     match failure {
-        NodeFailure::JsonRpc(payload) => NotedFailure::JsonRpc {
+        NodeFailure::JsonRpc { payload, http_status } => NotedFailure::JsonRpc {
             code: payload.code,
             message: node.scrub(&payload.message),
+            http_status: *http_status,
         },
         other => NotedFailure::Other(describe(other, cutoff_s)),
     }
@@ -400,32 +522,64 @@ fn late_answer_line(node: &Node, method: &str) -> String {
 /// The exchange of one node, ending with the position the node has in the request's order.
 type Exchange<'a> = Pin<Box<dyn Future<Output = (usize, Result<ResponsePacket, NodeFailure>)> + Send + 'a>>;
 
-/// Sends the request to the node at `position` of the order. The returned future is the only handle of the
-/// exchange: the request keeps it in its in-flight set for as long as it may still answer.
+/// Sends the request `method` to the node that the request asks as number `position`. The returned future is the only
+/// handle of the exchange: the request keeps it in its in-flight set for as long as it may still answer.
 fn start_exchange<'a>(
     inner: &'a Inner,
     node: &'a Node,
     position: usize,
+    method: &'a str,
     is_batch: bool,
     body: &'a [u8],
 ) -> Exchange<'a> {
-    Box::pin(async move { (position, attempt(inner, node, is_batch, body).await) })
+    Box::pin(async move {
+        let report = ExchangeReport::begin(node.place.as_ref(), method, inner.silent_after_s(node));
+        let bound_s = inner.exchange_bound_s;
+        let judged = exchange(
+            &inner.wire,
+            node,
+            is_batch,
+            body,
+            AnswerTo::Request,
+            bound_s,
+            Some(report),
+        )
+        .await;
+        (position, judged.outcome)
+    })
 }
 
 /// What one request knows about the nodes it has asked.
 struct Walk<'a> {
     inner: &'a Inner,
-    /// The order the request started with; a position below is an index into it.
-    order: &'a [usize],
+    /// The coin's order when the request started.
+    base: &'a [usize],
+    /// The nodes the request has come to, in that order; a position below is an index into it.
+    asked: Vec<usize>,
     method: &'a str,
-    /// `(position, failure)` of every exchange that ended without an answer, in the order the exchanges ended.
+    /// `(position, failure)` of every exchange that ended without an answer and of every node that was passed over, in
+    /// the order they ended.
     failures: Vec<(usize, NodeFailure)>,
 }
 
 impl<'a> Walk<'a> {
     fn node(&self, position: usize) -> &'a Node {
         let inner: &'a Inner = self.inner;
-        &inner.nodes[self.order[position]]
+        &inner.nodes[self.asked[position]]
+    }
+
+    /// The request has come to the node `index`. Returns the node's position.
+    fn come_to(&mut self, index: usize) -> usize {
+        self.asked.push(index);
+        self.asked.len() - 1
+    }
+
+    /// The request passes the node `index` over: it did not pass its check.
+    fn pass_over(&mut self, index: usize, failure: CheckFailure) {
+        let position = self.come_to(index);
+        let text = format!(" gets no {}: {}", self.method, failure.text);
+        debug!("{}", self.node(position).line("EVM RPC ", &text));
+        self.failures.push((position, NodeFailure::Unusable(failure)));
     }
 
     /// Takes the end of the exchange at `position`. An answer ends the request: the order is rotated to the
@@ -444,13 +598,12 @@ impl<'a> Walk<'a> {
                 if asking != Some(position) {
                     debug!("{}", late_answer_line(node, self.method));
                 }
-                // The answering node first, the nodes after it behind it, the nodes before it last in their
-                // previous relative order.
-                let order = self.order;
-                let mut rotated = Vec::with_capacity(order.len());
-                rotated.push(order[position]);
-                rotated.extend_from_slice(&order[position + 1..]);
-                rotated.extend_from_slice(&order[..position]);
+                // In the coin's own order: the answering node first, the nodes after it behind it, the nodes before
+                // it last in their previous relative order.
+                let mut rotated = self.base.to_vec();
+                if let Some(at) = rotated.iter().position(|index| *index == self.asked[position]) {
+                    rotated.rotate_left(at);
+                }
                 self.inner.set_order(rotated);
                 Some(packet)
             },
@@ -458,7 +611,7 @@ impl<'a> Walk<'a> {
                 if let Some(notes) = &self.inner.noted_failures {
                     // The caller writes the line of this failure, so it is noted and logged here at DEBUG only.
                     let line = match &failure {
-                        NodeFailure::JsonRpc(payload) => answered_with_error_line(node, self.method, payload),
+                        NodeFailure::JsonRpc { payload, .. } => answered_with_error_line(node, self.method, payload),
                         other => attempt_failed_line(node, self.method, other, self.inner.cutoff_s),
                     };
                     debug!("{line}");
@@ -467,7 +620,7 @@ impl<'a> Walk<'a> {
                         &failure,
                         self.inner.cutoff_s,
                     ));
-                } else if let NodeFailure::JsonRpc(payload) = &failure {
+                } else if let NodeFailure::JsonRpc { payload, .. } = &failure {
                     warn!("{}", answered_with_error_line(node, self.method, payload));
                 } else {
                     debug!(
@@ -483,18 +636,44 @@ impl<'a> Walk<'a> {
 
     /// The failures as `(node index, failure)` in the order the nodes were asked, whatever order they ended in.
     fn into_failures(mut self) -> Vec<(usize, NodeFailure)> {
-        let order = self.order;
+        let asked = self.asked;
         self.failures.sort_by_key(|(position, _)| *position);
         self.failures
             .into_iter()
-            .map(|(position, failure)| (order[position], failure))
+            .map(|(position, failure)| (asked[position], failure))
             .collect()
     }
 }
 
-/// Serialise the [`RequestPacket`], try the nodes in the current order (CRD ch.35 R35.1.8), fire metrics
-/// callbacks, rotate the answering node to the front (R35.1.9) and return its answer, or the all-failed error
-/// (R35.1.11).
+/// Waits for `awaited`, which stands before the next node of the request, while the exchanges that were started may
+/// still answer: the first answer ends the request and is the error here.
+async fn while_listening<F: Future>(
+    walk: &mut Walk<'_>,
+    in_flight: &mut FuturesUnordered<Exchange<'_>>,
+    awaited: F,
+) -> Result<F::Output, ResponsePacket> {
+    let mut awaited = Box::pin(awaited);
+    loop {
+        match select(in_flight.next(), &mut awaited).await {
+            Either::Left((Some((ended, outcome)), _)) => {
+                if let Some(packet) = walk.settle(ended, outcome, None) {
+                    return Err(packet);
+                }
+            },
+            Either::Left((None, _)) => return Ok(awaited.await),
+            Either::Right((output, _)) => return Ok(output),
+        }
+    }
+}
+
+/// Serialise the [`RequestPacket`], try the nodes in the order of their record over the coin's order (CRD ch.35
+/// R35.1.8; status note of 2026-12-16 after T35.47, items (d) and (e)), rotate the answering node to the front
+/// (R35.1.9) and return its answer, or the all-failed error (R35.1.11).
+///
+/// The checks that are due are started first and not waited for. The check of a node whose hold has ended is waited for
+/// when the request comes to that node, and the node is passed over when it fails. When every node is left out, the
+/// request waits for their checks and asks each node as its check passes. A request that none of its nodes answered
+/// does so before it fails with the left-out nodes whose check runs.
 ///
 /// A node that is still silent at the cutoff does not end its exchange (D35.11): the request moves on and keeps
 /// the exchange in `in_flight`, and the first answer of any node already asked ends the request. After the last
@@ -506,19 +685,82 @@ async fn send_packet(inner: Arc<Inner>, req: RequestPacket) -> Result<ResponsePa
     let body = req.serialize().map_err(TransportError::ser_err)?;
     let body_bytes = body.get().as_bytes().to_vec();
 
-    let order = inner.current_order();
+    let base = inner.current_order();
     let mut walk = Walk {
         inner: &inner,
-        order: &order,
+        base: &base,
+        asked: Vec::with_capacity(base.len()),
         method: &method,
         failures: Vec::new(),
     };
     let keeps_exchanges = inner.exchange_bound_s > inner.cutoff_s;
     let mut in_flight = FuturesUnordered::new();
-    for (position, &index) in order.iter().enumerate() {
-        inner.event_handlers.on_outgoing_request(&body_bytes);
-        let exchange = start_exchange(&inner, &inner.nodes[index], position, is_batch, &body_bytes);
-        in_flight.push(exchange);
+
+    // The nodes are sorted before a check can end, and a check that this request has started is the one it goes by,
+    // also when it fails before the request comes to the node.
+    let mut to_ask = inner.nodes_to_ask(&base);
+    let started = inner.start_due_checks(&base);
+    // The checks of left-out nodes that the request waits for because it has no other node to ask.
+    let mut checks = FuturesUnordered::new();
+    let check_of = |index: usize, check: CheckWait| async move { (index, outcome_of(check).await) };
+    let mut came_to_left_out = to_ask.is_empty();
+    if came_to_left_out {
+        for &index in &base {
+            match inner.gate_of_request(&started, index, true) {
+                Gate::Open => to_ask.push_back((index, false)),
+                Gate::Check(check) => checks.push(check_of(index, check)),
+                Gate::Shut(failure) => walk.pass_over(index, failure),
+            }
+        }
+    }
+    loop {
+        // The next node of the request, and the outcome of its check where that came first.
+        let (index, checked) = match to_ask.pop_front() {
+            Some((index, false)) => (index, Ok(())),
+            Some((index, true)) => match inner.gate_of_request(&started, index, false) {
+                Gate::Open => (index, Ok(())),
+                Gate::Shut(failure) => (index, Err(failure)),
+                Gate::Check(check) => match while_listening(&mut walk, &mut in_flight, outcome_of(check)).await {
+                    Ok(outcome) => (index, outcome),
+                    Err(packet) => return Ok(packet),
+                },
+            },
+            // No node has answered so far: the left-out nodes come last.
+            None if !came_to_left_out => {
+                came_to_left_out = true;
+                let left: Vec<usize> = base
+                    .iter()
+                    .filter(|index| !walk.asked.contains(*index))
+                    .copied()
+                    .collect();
+                for index in left {
+                    match inner.gate_of_left_out(&started, index) {
+                        Some(Gate::Open) => to_ask.push_back((index, false)),
+                        Some(Gate::Check(check)) => checks.push(check_of(index, check)),
+                        Some(Gate::Shut(_)) | None => (),
+                    }
+                }
+                continue;
+            },
+            None => match while_listening(&mut walk, &mut in_flight, checks.next()).await {
+                Ok(Some(checked)) => checked,
+                Ok(None) => break,
+                Err(packet) => return Ok(packet),
+            },
+        };
+        if let Err(failure) = checked {
+            walk.pass_over(index, failure);
+            continue;
+        }
+        let position = walk.come_to(index);
+        in_flight.push(start_exchange(
+            &inner,
+            &inner.nodes[index],
+            position,
+            &method,
+            is_batch,
+            &body_bytes,
+        ));
 
         let mut cutoff = Timer::sleep(inner.cutoff_s);
         loop {
@@ -554,84 +796,77 @@ async fn send_packet(inner: Arc<Inner>, req: RequestPacket) -> Result<ResponsePa
     Err(all_failed(&inner, walk.into_failures()))
 }
 
-/// One exchange with one node, bounded by the exchange bound, classified per CRD ch.35 R35.1.8. The request
-/// moves on at the cutoff without waiting for this to end (D35.11).
-async fn attempt(inner: &Inner, node: &Node, is_batch: bool, body: &[u8]) -> Result<ResponsePacket, NodeFailure> {
-    let bound_s = inner.exchange_bound_s;
-    let sent = within_cutoff(bound_s, inner.sender.send(&node.uri, body, bound_s)).await;
-    let response_bytes = match sent {
-        None => return Err(NodeFailure::Cutoff),
-        Some(Err(text)) => return Err(NodeFailure::Transport(node.scrub(&text))),
-        Some(Ok(bytes)) => bytes,
-    };
-    inner.event_handlers.on_incoming_response(&response_bytes);
-    let answer = decode_answer(&response_bytes, is_batch);
-    if answer.is_ok() {
-        note_node_answer(&node.configured);
+/// One exchange with one node, at most `bound_s` seconds long, judged per CRD ch.35 R35.1.8. `to` says what the node
+/// is answering. A request moves on at the cutoff without waiting for this to end (D35.11). `report` tells the record
+/// of the node; `None` for a question of the check, which is reported as a whole.
+async fn exchange(
+    wire: &Wire,
+    node: &Node,
+    is_batch: bool,
+    body: &[u8],
+    to: AnswerTo,
+    bound_s: f64,
+    mut report: Option<ExchangeReport<'_>>,
+) -> Judged {
+    wire.event_handlers.on_outgoing_request(body);
+    let mut sent = wire.sender.send(&node.uri, body, bound_s);
+    let silent_after_s = report
+        .as_ref()
+        .map_or(bound_s, |report| report.silent_after_s.min(bound_s));
+    let mut answer = within_cutoff(silent_after_s, &mut sent).await;
+    if answer.is_none() {
+        if let Some(report) = &mut report {
+            report.silent();
+        }
+        if bound_s > silent_after_s {
+            answer = within_cutoff(bound_s - silent_after_s, sent).await;
+        }
     }
-    answer
-}
-
-/// When each configured node last answered a request with a successful result (seconds since the epoch), keyed by
-/// the configured URL, which never leaves this map. The readiness check before a swap starts reads it (maintainer
-/// decision of 2026-11-25/26 under CRD ch.51 R100). One entry per configured URL.
-static NODE_ANSWERS: Mutex<Option<std::collections::HashMap<String, f64>>> = Mutex::new(None);
-
-/// Records that the node `url` answered now.
-pub(crate) fn note_node_answer(url: &str) {
-    let mut answers = NODE_ANSWERS.lock().unwrap_or_else(PoisonError::into_inner);
-    answers
-        .get_or_insert_with(Default::default)
-        .insert(url.to_owned(), common::now_float());
-}
-
-/// When the node `url` last answered a request with a successful result, `None` when it has not since the start.
-pub(crate) fn node_last_answer(url: &str) -> Option<f64> {
-    let answers = NODE_ANSWERS.lock().unwrap_or_else(PoisonError::into_inner);
-    answers.as_ref().and_then(|answers| answers.get(url).copied())
-}
-
-/// Decodes the body of a 2xx answer. A JSON-RPC error object, an undecodable body and a framing that does not
-/// match the request (a batch for a single request or the other way round) are node failures; for a batch, an
-/// error in any element fails the node as a whole (CRD ch.35 D35.8 (ii)).
-fn decode_answer(bytes: &[u8], is_batch: bool) -> Result<ResponsePacket, NodeFailure> {
-    let packet = serde_json::from_slice::<ResponsePacket>(bytes)
-        .map_err(|_| NodeFailure::Transport("undecodable JSON-RPC response body".to_owned()))?;
-    match (&packet, is_batch) {
-        (ResponsePacket::Single(response), false) => match &response.payload {
-            ResponsePayload::Failure(payload) => Err(NodeFailure::JsonRpc(payload.clone())),
-            ResponsePayload::Success(_) => Ok(packet),
-        },
-        (ResponsePacket::Batch(responses), true) => {
-            let failed = responses.iter().find_map(|response| match &response.payload {
-                ResponsePayload::Failure(payload) => Some(payload.clone()),
-                ResponsePayload::Success(_) => None,
-            });
-            match failed {
-                Some(payload) => Err(NodeFailure::JsonRpc(payload)),
-                None => Ok(packet),
+    let judged = match &answer {
+        None => return Judged::silent(),
+        Some(Err(text)) => {
+            if let Some(report) = &mut report {
+                report.broken();
             }
+            return Judged::unreachable(node.scrub(text));
         },
-        (ResponsePacket::Batch(_), false) => Err(NodeFailure::Transport(
-            "a batch response answered a single request".to_owned(),
-        )),
-        (ResponsePacket::Single(_), true) => Err(NodeFailure::Transport(
-            "a single response answered a batch request".to_owned(),
-        )),
+        Some(Ok(answer)) => {
+            let judged = judge(answer, is_batch, to);
+            // The body of an answer that fails by its status alone is not handed on.
+            if answer.status.is_success() || matches!(judged.outcome, Err(NodeFailure::JsonRpc { .. })) {
+                wire.event_handlers.on_incoming_response(&answer.body);
+            }
+            judged
+        },
+    };
+    if let Some(report) = &mut report {
+        report.answered(&judged.verdict);
     }
+    judged
 }
 
 /// The error of a request that every node failed (CRD ch.35 R35.1.11). A transport with exactly one node names
 /// that node's transport-class failure as `<host>: <failure>`, without the "all EVM nodes failed:" prefix
 /// (R35.1.14).
+///
+/// A node that was passed over gave no answer to the request, so its failure decides nothing while another node was
+/// asked. When no node was, the error names every one with the reason of its check (status note of 2026-12-16 after
+/// T35.47, item (d)).
 fn all_failed(inner: &Inner, failures: Vec<(usize, NodeFailure)>) -> TransportError {
+    if let Some(text) = no_node_usable_text(inner, &failures) {
+        return TransportErrorKind::custom_str(&text);
+    }
     let last_non_cutoff = failures
         .iter()
         .rev()
-        .find(|(_, failure)| !matches!(failure, NodeFailure::Cutoff));
+        .find(|(_, failure)| !matches!(failure, NodeFailure::Cutoff | NodeFailure::Unusable(_)))
+        .or_else(|| {
+            let unusable = |(_, failure): &&(usize, NodeFailure)| matches!(failure, NodeFailure::Unusable(_));
+            failures.iter().find(unusable)
+        });
     match last_non_cutoff {
         // The responding node's own error, naming that node (R35.1.15).
-        Some((index, NodeFailure::JsonRpc(payload))) => {
+        Some((index, NodeFailure::JsonRpc { payload, .. })) => {
             let node = &inner.nodes[*index];
             TransportError::ErrorResp(ErrorPayload {
                 code: payload.code,
@@ -671,6 +906,25 @@ fn all_failed(inner: &Inner, failures: Vec<(usize, NodeFailure)>) -> TransportEr
     }
 }
 
+/// `no node of <ticker> is usable: <host[:port]> (<reason>), ...` when the request asked no node because none passed
+/// its check.
+///
+/// The nodes are named in the order of their list, whatever order their checks ended in.
+fn no_node_usable_text(inner: &Inner, failures: &[(usize, NodeFailure)]) -> Option<String> {
+    let mut failures: Vec<&(usize, NodeFailure)> = failures.iter().collect();
+    failures.sort_by_key(|(index, _)| *index);
+    let named = failures.iter().map(|(index, failure)| match failure {
+        NodeFailure::Unusable(failure) => {
+            let place = inner.nodes[*index].place.as_ref()?;
+            Some(format!("{} ({})", place.name(), failure.reason.name()))
+        },
+        _ => None,
+    });
+    let named = named.collect::<Option<Vec<String>>>()?;
+    let ticker = inner.nodes[failures.first()?.0].slot.ticker();
+    Some(format!("no node of {ticker} is usable: {}", named.join(", ")))
+}
+
 /// Runs `fut` for at most `seconds`; `None` means the bound elapsed first. The same select-with-timer on the
 /// native and the WASM target.
 async fn within_cutoff<F: Future>(seconds: f64, fut: F) -> Option<F::Output> {
@@ -689,7 +943,7 @@ async fn within_cutoff<F: Future>(seconds: f64, fut: F) -> Option<F::Output> {
 const SPAWNED_EXCHANGE_GRACE_S: f64 = 1.;
 
 #[cfg(not(target_arch = "wasm32"))]
-async fn send_http(uri: &http::Uri, body: &[u8], bound_s: f64) -> Result<Vec<u8>, String> {
+async fn send_http(uri: &http::Uri, body: &[u8], bound_s: f64) -> Result<NodeAnswer, String> {
     use http::header::HeaderValue;
     use mm2_net::transport::slurp_req_bounded;
 
@@ -699,17 +953,17 @@ async fn send_http(uri: &http::Uri, body: &[u8], bound_s: f64) -> Result<Vec<u8>
     req.headers_mut()
         .insert(http::header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
 
-    let (status, _headers, response_bytes) = slurp_req_bounded(req, bound_s + SPAWNED_EXCHANGE_GRACE_S)
+    let (status, headers, response_bytes) = slurp_req_bounded(req, bound_s + SPAWNED_EXCHANGE_GRACE_S)
         .await
         .map_err(|e| e.to_string())?;
-    if !status.is_success() {
-        return Err(format!("HTTP {status}"));
-    }
-    Ok(response_bytes)
+    let retry_after = headers
+        .get(http::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok());
+    Ok(NodeAnswer::new(status, retry_after.map(str::to_owned), response_bytes))
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn send_http(uri: &http::Uri, body: &[u8], _bound_s: f64) -> Result<Vec<u8>, String> {
+async fn send_http(uri: &http::Uri, body: &[u8], _bound_s: f64) -> Result<NodeAnswer, String> {
     use mm2_net::wasm_http::FetchRequest;
 
     let body_string = String::from_utf8(body.to_vec()).map_err(|e| e.to_string())?;
@@ -722,11 +976,9 @@ async fn send_http(uri: &http::Uri, body: &[u8], _bound_s: f64) -> Result<Vec<u8
         .await
         .map_err(|e| format!("{e:?}"))?;
 
-    if !status.is_success() {
-        return Err(format!("HTTP {status}"));
-    }
-    Ok(response_str.into_bytes())
+    Ok(NodeAnswer::new(status, None, response_str.into_bytes()))
 }
 
+#[cfg(test)] mod node_health_tests;
 #[cfg(test)] pub(crate) mod test_support;
 #[cfg(test)] mod tests;

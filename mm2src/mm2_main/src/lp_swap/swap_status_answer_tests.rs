@@ -12,9 +12,11 @@
 //! T68 item 4; the status notes of 2026-12-14 after R50A and in §51.6I): in the answer, the member of each of the
 //! six events keeps the id and holds no bytes, and every other member of the event is the stored one.
 //!
+//! Every record of the table holds a signed payment outside its events; no answer has the member.
+//!
 //! No assertion message carries a value, a record or an answer body: the messages are fixed texts.
 
-use super::terminal_report_tests::{failed_tx_members, record, redaction_set, send_failure_events,
+use super::terminal_report_tests::{failed_tx_members, record, redaction_set, send_failure_events, signed_payment,
                                    with_redaction_set_blanked, Outcome, Role, TestNode, ROLES};
 use super::*;
 use crate::mm2::lp_swap::maker_swap::MakerSwapEvent;
@@ -214,6 +216,10 @@ impl Case {
                 "the answer carries the bytes of a failed send"
             );
         }
+        assert!(
+            !compact.contains("signed_payment") && !compact.contains(&hex::encode(signed_payment())),
+            "the answer carries the signed payment of the record"
+        );
     }
 
     /// The node's own stored record is the one that was stored: loaded again, and byte by byte in its file.

@@ -8,6 +8,7 @@ use super::kept_send_follow::{followed_send, kept_refund_is_held, tx_of_the_fail
 use super::legacy_claim_wait::{classify_claim_look, maker_claim_ended_at_once_text, send_legacy_claim,
                                wait_for_own_claim, ClaimLook, ClaimWait, ClaimWaitEnd, ClaimWaitPacing, OwnClaim,
                                CLAIM_WAIT_PACING};
+use super::payment_retry::{PaymentRole, SavedPayment};
 use super::pubkey_banning::ban_pubkey_on_failed_swap;
 use super::recovery_record::record_run_send_failure;
 use super::resumed_payment::{ask_after_failed_send, ask_already_sent_resumed, failed_send_undetermined_at_cap_text,
@@ -33,6 +34,7 @@ use crate::mm2::lp_ordermatch::{check_pre_trade_spend_safety, raised_default_for
                                 MakerOrderBuilder, OrderConfirmationsSettings};
 use crate::mm2::lp_swap::{broadcast_p2p_tx_msg, retried_refund_rejection, tx_helper_topic, NON_FINAL_REFUND_RETRY_SECS};
 use crate::mm2::MM_VERSION;
+use coins::saved_payment::SwapPaymentArgs;
 use coins::swap_evidence::{is_mined_and_failed, is_undetermined};
 use coins::{CanRefundHtlc, ClaimGasStep, DexFee, FeeApproxStage, FoundSwapTxSpend, LegacyClaimant, MmCoinEnum,
             PaymentInstructions, TradeFee, TradePreimageValue, TransactionEnum, TransactionErr, TransactionFut,
@@ -115,6 +117,7 @@ async fn save_my_maker_swap_event(ctx: &MmArc, swap: &MakerSwap, event: MakerSav
             events: vec![],
             success_events: MAKER_SUCCESS_EVENTS.iter().map(|event| event.to_string()).collect(),
             error_events: MAKER_ERROR_EVENTS.iter().map(|event| event.to_string()).collect(),
+            signed_payment: None,
         }),
         Err(e) => return ERR!("{}", e),
     };
@@ -1125,6 +1128,43 @@ impl MakerSwap {
         transaction_f.await
     }
 
+    /// The maker payment on a coin that saves it before the broadcast (`payment_retry.rs`).
+    fn saved_maker_payment(&self, secret_hash: &[u8]) -> SavedPayment<'_> {
+        let r = self.r();
+        SavedPayment {
+            ctx: &self.ctx,
+            uuid: self.uuid,
+            role: PaymentRole::Maker,
+            coin: &self.maker_coin,
+            payment: SwapPaymentArgs {
+                time_lock: r.data.maker_payment_lock as u32,
+                my_pub: r.my_maker_coin_htlc_pub.to_vec(),
+                other_pub: r.other_maker_coin_htlc_pub.to_vec(),
+                secret_hash: secret_hash.to_vec(),
+                amount: self.maker_amount.clone(),
+                swap_contract_address: r.data.maker_coin_swap_contract_address.clone(),
+                search_from_block: r.data.maker_coin_start_block,
+            },
+        }
+    }
+
+    /// The text of the payment-failed event when a new send of the maker payment is too late at `now`.
+    ///
+    /// ch.51 R17/R29: the send deadline applies only when no payment of ours is on chain yet. A second bound, for every
+    /// maker coin: no new send is started after the taker's wait for the maker payment, counted from the validated
+    /// taker fee, because the taker has ended the swap by then. Without that time only the send deadline applies.
+    fn maker_payment_deadline_passed(&self, now: u64) -> Option<String> {
+        let timeout = self.maker_payment_send_deadline();
+        if now > timeout {
+            return Some(ERRL!("Timeout {} > {}", now, timeout));
+        }
+        let validated_at = self.taker_fee_validated_at()?;
+        taker_wait_for_maker_payment_passed(now, validated_at).then(|| {
+            let waited_until = validated_at + TAKER_WAIT_FOR_MAKER_PAYMENT_SECS;
+            ERRL!("{}", taker_wait_passed_text(now, waited_until))
+        })
+    }
+
     /// What follows a maker payment send that ended with the error `err` (CRD ch.51, status note of 2026-11-28
     /// after R29). Returns the payment the chain holds, which the swap adopts, or the text of the payment-failed
     /// event.
@@ -1214,7 +1254,8 @@ impl MakerSwap {
             ResumedPaymentAnswer::UndeterminedAtCap(e) | ResumedPaymentAnswer::Failed(e) => {
                 Err(failed_send_undetermined_at_cap_text("maker", ticker, &e))
             },
-            // Only the wait of a claim or a refund ends so; a payment is never signed again.
+            // Only the wait of a claim or a refund ends so; a payment that this wait follows is never signed again (a
+            // coin with such a wait does not save its payment first, see `payment_retry.rs`).
             ResumedPaymentAnswer::NonceTaken => Err(failed_send_undetermined_at_cap_text(
                 "maker",
                 ticker,
@@ -1271,14 +1312,21 @@ impl MakerSwap {
                 ResumedPaymentAnswer::NotSentAfterBound => {
                     return Ok((Some(MakerSwapCommand::Finish), vec![
                         MakerSwapEvent::MakerPaymentTransactionFailed(
-                            ERRL!("{}", not_sent_after_bound_text("maker", ticker)).into(),
+                            self.saved_maker_payment(&secret_hash)
+                                .failed_without_send(ERRL!("{}", not_sent_after_bound_text("maker", ticker)))
+                                .await,
                         ),
                     ]))
                 },
                 ResumedPaymentAnswer::UndeterminedAtCap(e) => {
                     return Ok((Some(MakerSwapCommand::Finish), vec![
                         MakerSwapEvent::MakerPaymentTransactionFailed(
-                            ERRL!("{}", undetermined_at_cap_text("maker", ticker, question, &e)).into(),
+                            self.saved_maker_payment(&secret_hash)
+                                .failed_without_send(ERRL!(
+                                    "{}",
+                                    undetermined_at_cap_text("maker", ticker, question, &e)
+                                ))
+                                .await,
                         ),
                     ]))
                 },
@@ -1293,29 +1341,30 @@ impl MakerSwap {
         let transaction = match already_sent {
             Ok(res) => match res {
                 Some(tx) => tx,
-                None => {
-                    // ch.51 R17/R29: the send deadline applies only when no payment of ours is on chain yet.
-                    let timeout = self.maker_payment_send_deadline();
-                    let now = now_ms() / 1000;
-                    if now > timeout {
-                        return Ok((Some(MakerSwapCommand::Finish), vec![
-                            MakerSwapEvent::MakerPaymentTransactionFailed(
-                                ERRL!("Timeout {} > {}", now, timeout).into(),
-                            ),
-                        ]));
-                    }
-                    // A second bound, for every maker coin: no new send is started after the taker's wait for the
-                    // maker payment, counted from the validated taker fee, because the taker has ended the swap by
-                    // then. Without that time only the deadline above applies.
-                    if let Some(validated_at) = self.taker_fee_validated_at() {
-                        if taker_wait_for_maker_payment_passed(now, validated_at) {
-                            let waited_until = validated_at + TAKER_WAIT_FOR_MAKER_PAYMENT_SECS;
+                // The coin saves its payment before the broadcast: a payment that was refused, or that the record
+                // holds from before a restart, is sent again after each new block.
+                None if self.maker_coin.saves_payment_before_broadcast() => {
+                    let sent = self
+                        .saved_maker_payment(&secret_hash)
+                        .pay(
+                            |now| self.maker_payment_deadline_passed(now),
+                            || self.ask_maker_payment_sent(&secret_hash),
+                        )
+                        .await;
+                    match sent {
+                        Ok(tx) => tx,
+                        Err(error) => {
                             return Ok((Some(MakerSwapCommand::Finish), vec![
-                                MakerSwapEvent::MakerPaymentTransactionFailed(
-                                    ERRL!("{}", taker_wait_passed_text(now, waited_until)).into(),
-                                ),
-                            ]));
-                        }
+                                MakerSwapEvent::MakerPaymentTransactionFailed(error),
+                            ]))
+                        },
+                    }
+                },
+                None => {
+                    if let Some(text) = self.maker_payment_deadline_passed(now_ms() / 1000) {
+                        return Ok((Some(MakerSwapCommand::Finish), vec![
+                            MakerSwapEvent::MakerPaymentTransactionFailed(text.into()),
+                        ]));
                     }
 
                     let payment_fut = self.maker_coin.send_maker_payment(
@@ -1347,7 +1396,11 @@ impl MakerSwap {
             },
             Err(e) => {
                 return Ok((Some(MakerSwapCommand::Finish), vec![
-                    MakerSwapEvent::MakerPaymentTransactionFailed(ERRL!("{}", e).into()),
+                    MakerSwapEvent::MakerPaymentTransactionFailed(
+                        self.saved_maker_payment(&secret_hash)
+                            .failed_without_send(ERRL!("{}", e))
+                            .await,
+                    ),
                 ]))
             },
         };
@@ -3216,6 +3269,38 @@ impl<'de> Deserialize<'de> for MakerSwapEvent {
     }
 }
 
+/// The payment step of the swap `uuid` from its saved record, as a kick-start runs it, for the tests of
+/// `payment_retry.rs`: the events of the step, of which the kept ones are saved and applied as the run loop does, and
+/// whether all of them are kept.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+impl MakerSwap {
+    pub(super) async fn run_saved_payment_step(
+        ctx: &MmArc,
+        maker_coin: MmCoinEnum,
+        taker_coin: MmCoinEnum,
+        uuid: &Uuid,
+        pacing: ResumedPaymentPacing,
+    ) -> (Vec<MakerSwapEvent>, bool) {
+        let (swap, command) = MakerSwap::load_from_db_by_uuid(ctx.clone(), maker_coin, taker_coin, uuid)
+            .await
+            .unwrap();
+        assert!(matches!(command, Some(MakerSwapCommand::SendPayment)));
+        swap.note_kick_start_command(&MakerSwapCommand::SendPayment);
+        let (next, events) = swap.maker_payment_paced(pacing).await.unwrap();
+        let decision = MakerSwapEvent::decide_batch(&events, next.is_some(), ctx.is_stopping());
+        for event in events.iter().take(decision.keep) {
+            let to_save = MakerSavedEvent {
+                timestamp: now_ms(),
+                event: event.clone(),
+            };
+            save_my_maker_swap_event(ctx, &swap, to_save).await.unwrap();
+            swap.apply_event(event.clone());
+        }
+        let all_are_kept = decision.keep == events.len();
+        (events, all_are_kept)
+    }
+}
+
 #[cfg(test)]
 mod maker_event_deser_tests {
     use super::*;
@@ -3397,6 +3482,13 @@ pub struct MakerSavedSwap {
     pub mm_version: Option<String>,
     pub success_events: Vec<String>,
     pub error_events: Vec<String>,
+    /// The signed transaction of the maker payment, saved before it is broadcast, for the coins that save their payment
+    /// first (`payment_retry.rs`). It is the last signed version; a payment step that runs again sends these bytes
+    /// again before it signs anything. Absent in a record whose payment step has not signed a payment, in a record
+    /// written by an older build, and in every copy that an RPC answer or the swap-status report carries
+    /// ([`SavedSwap::hide_secrets`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_payment: Option<BytesJson>,
 }
 
 #[cfg(test)]
@@ -3452,6 +3544,7 @@ impl MakerSavedSwap {
             mm_version: None,
             success_events: vec![],
             error_events: vec![],
+            signed_payment: None,
         }
     }
 }

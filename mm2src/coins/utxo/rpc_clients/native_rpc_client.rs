@@ -518,8 +518,14 @@ impl UtxoRpcClientOps for NativeClient {
     }
 
     /// https://developer.bitcoin.org/reference/rpc/sendrawtransaction
+    /// The error does not hold the hex of `tx`.
     fn send_raw_transaction(&self, tx: BytesJson) -> UtxoRpcFut<H256Json> {
-        Box::new(rpc_func!(self, "sendrawtransaction", tx).map_to_mm_fut(UtxoRpcError::from))
+        let tx_bytes = tx.0.clone();
+        Box::new(
+            rpc_func!(self, "sendrawtransaction", tx)
+                .map_err(move |e| broadcast_error_without_tx(e, &tx_bytes))
+                .map_to_mm_fut(UtxoRpcError::from),
+        )
     }
 
     fn get_transaction_bytes(&self, txid: &H256Json) -> UtxoRpcFut<BytesJson> {
@@ -872,6 +878,21 @@ impl NativeClientImpl {
             target_confirmations,
             include_watch_only
         )
+    }
+
+    /// The ids of the wallet's transactions in a block of the active chain, from the block at height `from_block` on.
+    pub(crate) async fn wallet_transactions_mined_since(&self, from_block: u64) -> Result<Vec<H256Json>, String> {
+        // `listsinceblock` lists what came after the block it is given.
+        let before = try_s!(self.get_block_hash(from_block.saturating_sub(1)).compat().await);
+        let listed = try_s!(self.list_since_block(before).compat().await);
+        // A transaction with several outputs of the wallet is listed once for each.
+        let mined: std::collections::HashSet<H256Json> = listed
+            .transactions
+            .into_iter()
+            .filter(|tx| tx.confirmations >= 1)
+            .map(|tx| tx.txid)
+            .collect();
+        Ok(mined.into_iter().collect())
     }
 
     /// https://developer.bitcoin.org/reference/rpc/sendtoaddress.html

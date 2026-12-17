@@ -106,6 +106,10 @@ pub(crate) mod electrum_stub_server;
 #[path = "rpc_clients/electrum_pool_tests.rs"]
 mod electrum_pool_tests;
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "rpc_clients/broadcast_error_tests.rs"]
+mod broadcast_error_tests;
+
 type ElectrumScriptHash = String;
 type ScriptHashUnspents = Vec<ElectrumUnspent>;
 
@@ -501,6 +505,50 @@ impl From<JsonRpcError> for UtxoRpcError {
             JsonRpcErrorType::Parse(_, _) | JsonRpcErrorType::Response(_, _) => UtxoRpcError::ResponseParseError(e),
         }
     }
+}
+
+/// What an error text shows in place of the hex of a signed transaction.
+pub(crate) const SIGNED_TX_PLACEHOLDER: &str = "<signed transaction>";
+
+/// `text` with the hex of the signed transaction `tx_bytes`, in lower or upper case, replaced by
+/// [`SIGNED_TX_PLACEHOLDER`].
+pub(crate) fn without_tx_hex(text: &str, tx_bytes: &[u8]) -> String {
+    if tx_bytes.is_empty() {
+        return text.to_owned();
+    }
+    let hex = hex::encode(tx_bytes);
+    text.replace(&hex, SIGNED_TX_PLACEHOLDER)
+        .replace(&hex.to_uppercase(), SIGNED_TX_PLACEHOLDER)
+}
+
+/// Applies [`without_tx_hex`] to every string value inside `value`.
+fn hide_tx_hex_in_json(value: &mut Json, tx_bytes: &[u8]) {
+    match value {
+        Json::String(text) => *text = without_tx_hex(text, tx_bytes),
+        Json::Array(items) => items.iter_mut().for_each(|item| hide_tx_hex_in_json(item, tx_bytes)),
+        Json::Object(fields) => fields
+            .values_mut()
+            .for_each(|field| hide_tx_hex_in_json(field, tx_bytes)),
+        Json::Null | Json::Bool(_) | Json::Number(_) => (),
+    }
+}
+
+/// The error of a failed broadcast of `tx_bytes` without the hex of the transaction: the copy of the request in the
+/// error carries it as a parameter, and the answer of a node may quote it. Everything else of the error stays, as the
+/// callers read the kind of a refusal from it.
+fn broadcast_error_without_tx(mut error: JsonRpcError, tx_bytes: &[u8]) -> JsonRpcError {
+    if let JsonRpcRequestEnum::Single(request) = &mut error.request {
+        for param in request.params.iter_mut() {
+            hide_tx_hex_in_json(param, tx_bytes);
+        }
+    }
+    match &mut error.error {
+        JsonRpcErrorType::InvalidRequest(text)
+        | JsonRpcErrorType::Transport(text)
+        | JsonRpcErrorType::Parse(_, text) => *text = without_tx_hex(text, tx_bytes),
+        JsonRpcErrorType::Response(_, answer) => hide_tx_hex_in_json(answer, tx_bytes),
+    }
+    error
 }
 
 impl From<serialization::Error> for UtxoRpcError {
