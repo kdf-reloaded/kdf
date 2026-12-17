@@ -650,6 +650,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   rebuild the record could not answer for a payment that was broadcast and not mined yet. The sent transaction is
   now also kept in the coin's address-record file, which no rebuild replaces, until its expiry height has passed.
   It is read even when the wallet database itself cannot be read. Detail: PR #621; CRD ch.39 R39.11.26a.
+- **The change of a shielded send stays spendable when the send is recorded after its block was scanned.** A
+  Light-mode shielded coin (ARRR) records each of its own sends in the wallet database. When the scan had already
+  stored that transaction from its block, the record declared the change again and replaced the note the scan had
+  stored. Every later send that took that change then failed, while the change still counted in the balance. This
+  happened when a taker swap stopped while it waited for its fee's confirmation and found the fee mined after the
+  restart, and it could happen when a block was mined and scanned between a send and its record. The record now
+  leaves the notes of a transaction that is already mined as the scan stored them. The case after a restart came
+  with PR #622 and is in no release. A wallet whose change was hit is repaired by scanning it again: activate the
+  coin once, while no swap of the coin is unfinished, with a `sync_params` start that differs from the current one
+  and lies before the wallet's first funds. Detail: PR #651; CRD ch.39 (status note of 2026-12-17 after R39.8.0ap,
+  T39.8.0n).
 
 ### Tests
 

@@ -3937,6 +3937,32 @@ requirement of R39.8.0at, not by moving the record earlier.
 >
 > Nothing here can be reached while R39.11.1a refuses native mode.
 
+> **Status note (2026-12-17, Reloaded-original).** *The record of a
+> transaction the scan has already stored.* The wallet database's record of an
+> accepted send declares the transaction's outputs to the wallet as change and
+> stores them over the notes the database holds for the same outputs. When the
+> block scan has already stored the transaction from its block, each of those
+> notes carries the key scope the scan found it with, and the record's write
+> would replace it. The note is then rebuilt with another address, no longer
+> matches its commitment in the tree, and every build that takes it fails;
+> a later scan does not correct it, and the note stays in the balance.
+>
+> The record therefore reads, in the same write transaction of the wallet
+> database as its store, whether the transaction is held with a mined height:
+>
+> - when it is not, the record is written as before, and the notes it spends
+>   wait for its block (R39.8.0ao);
+> - when it is, the transaction is stored without its outputs to the wallet.
+>   The notes the scan stored stay as they are, the notes it spends stay
+>   marked as spent, a fee is filled in only where the row has none, and the
+>   mined height is kept. No note waits for its block.
+>
+> The case arises when the saved taker fee of the note of 2026-12-13 above is
+> broadcast again after a restart and its block is already scanned, and when
+> a block is mined and scanned between a send's broadcast and its record.
+> A mined height above the chain tip that the wallet database holds counts as
+> not mined.
+
 R39.8.0aq **Release.** The release in the normal case is the block scan: once the
 block containing the transaction is scanned into the shielded wallet database, the
 notes it spends are recorded as spent there and the separate in-flight exclusion
@@ -4249,6 +4275,24 @@ the budget are installed with the values of R39.8.0ay.
 > refused at once on a connection opened the former way, and waits on a writing
 > connection. The cases that build a transaction need the Sapling parameter
 > files and say so and return where they are absent.
+
+T39.8.0n *The record of a transaction the scan has already stored (the status
+note of 2026-12-17 under R39.8.0ap).* Unit tests over a real wallet database,
+with real Sapling proofs, shall prove: that the change of a sent transaction
+whose own block is scanned before its record is written stays spendable, keeps
+the key scope the scan stored, and a send that takes it builds a transaction
+that verifies; that the same holds for a saved taker fee recorded again after
+its block was scanned, also after a restart, and for a withdrawal whose block
+is scanned before its record; that the history row of such a transaction keeps
+its fee and its mined height, and the note it spends stays spent; that no note
+waits for the block of such a transaction; that a transaction recorded before
+its scan, and a saved fee recorded again before its scan, are recorded and
+held as before; that the record holds the write lock from its read of the
+mined height to its store; and that the record is written when one block, only
+the chain tip, a pruning of the anchor or a rewind is committed before it.
+
+> **Coverage (2026-12-17).** Every case is covered, in the harness of T39.8.0h
+> (`z_note_lock_tests/record_after_scan.rs`, 14 tests).
 
 #### Deferred Work
 
@@ -10135,5 +10179,11 @@ entries in its list cannot be told apart. Passing the position to the fallback c
   that date after R39.8.0ap.* The taker fee that is saved before its
   broadcast, in native mode. It records the maintainer's decision of
   2026-12-15 and rests on this repository's code and ch.51 R27a; no
+  forbidden-class input, so it needs no Dirty Gate pass. No cleared sentence
+  is edited.
+- *Reloaded-original addition (2026-12-17, PR #651) -- the status note of
+  that date after R39.8.0ap, with T39.8.0n.* The record of a sent transaction
+  that the block scan has already stored as mined. It rests on this
+  repository's code and on the published `zcash_client_sqlite` crate; no
   forbidden-class input, so it needs no Dirty Gate pass. No cleared sentence
   is edited.
