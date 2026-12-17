@@ -412,6 +412,50 @@ count. The remedy is the same in both cases: remove the servers that follow the 
 the coin's list, or activate the coin with servers that agree. The checks are on by default and the
 top-level `MM2.json` boolean `electrum_tip_checks` set to `false` turns them off.
 
+### When a Coin's Server Fails
+
+This applies to Electrum servers and to the `lightwalletd` endpoints of a shielded coin.
+
+When a server does not answer, drops the connection or answers with a failure, the node sets it aside for a
+while and uses the coin's other servers first. The server comes back by itself. No failure removes it for good,
+so you need not enable the coin again.
+
+- *How long:* 20 seconds after the first failure, then 40, 80, 160 and so on with each further failure in a row, up
+  to one hour. The time doubles only while at least three servers of the coin are free; with one or two servers it
+  is always 20 seconds.
+- *A server that asks the node to slow down* is left alone for at least 5 minutes.
+- *When every server is set aside,* a request asks them all the same before it fails. The exceptions are an Electrum
+  server that asked the node to slow down and one that rejected the protocol version: these are asked again only
+  when their time is over.
+- *When you enable a coin* and no server answers, the node tries up to three times before it reports the error.
+
+Two optional top-level `MM2.json` keys change the lengths, for all coins:
+
+| Key | Meaning | Default |
+|---|---|---|
+| `node_hold_start_s` | the time after the first failure, in seconds | `20` |
+| `node_hold_cap_s` | the longest time, in seconds | `3600` |
+
+```json
+{
+  "node_hold_start_s": 20,
+  "node_hold_cap_s": 600,
+  ...
+}
+```
+
+Each is a whole number above 0, and the first is not above the second; an absent key or `null` gives the default.
+Any other value stops the node at start with an error naming the key. The longest time always wins: with
+`"node_hold_cap_s": 60` a server that asks the node to slow down is left alone for 60 seconds only.
+
+The request `electrum_servers` shows for each Electrum server of a coin whether it is set aside and why
+(`hold_reason`).
+
+> **Compatibility:** a KDF Reloaded addition. Nothing changes for other nodes. See
+> [GLEEC compatibility](GLEEC_COMPATIBILITY.md).
+
+Read more: CRD chapter 64, with chapter 38 (Electrum) and chapter 39 (`lightwalletd`).
+
 ### Swap evidence from one host
 
 Before a swap refunds, or uses the swap's secret, the chain reads it rests on must agree between two

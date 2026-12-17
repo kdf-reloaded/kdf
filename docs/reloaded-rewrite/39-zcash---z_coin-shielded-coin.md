@@ -8691,6 +8691,83 @@ less and less often, and a server that answers is back at once.
 > is offered. They are recorded in `docs/GLEEC_COMPATIBILITY.md` with "none --
 > no switch exists".
 
+> **Status note (2026-12-15, Reloaded-original; maintainer decisions of
+> 2026-12-15; no switch).** The endpoints follow
+> [chapter 64](64-node-health.md). The note amends R39.11.31 (a), (b), (e) and
+> (h) and the activation of §39.11.6 as follows; what it does not name stands.
+>
+> (a) *Lengths.* A suspension lasts as R64.4 binds: 20 s, doubling up to one
+> hour, where it went up to 12 hours, and it doubles only while at least three
+> endpoints are free (R64.4 item 3). With one or two endpoints it is always
+> 20 s. The two settings of R64.5 apply. Failures of calls that ran at the same
+> time are one failure (R64.4 item 2).
+>
+> (b) *Reasons.* Of the failures of R39.11.31(a), a connection that cannot be
+> made or breaks and `UNAVAILABLE` are `unreachable`; a time bound that passed
+> and `DEADLINE_EXCEEDED` are `timeout`; `CANCELLED` and `ABORTED` are
+> `server_error`; `RESOURCE_EXHAUSTED` is `slow_down`, so with the default
+> settings it gives at least 300 s. A suspended endpoint of any reason is still
+> asked when no other endpoint has answered (R39.11.31(d)). A connection that
+> breaks during a call counts as such also when the client library reports the
+> break with another status code, for example `UNKNOWN`: a status that the
+> client made itself is no answer of the endpoint. A history read that breaks
+> this way ends, and its window is not bisected (R39.11.4b(c) is about a
+> failure that the server reports).
+>
+> (c) *What ends a suspension.* R64.6 item 1: any answer, so a service-level
+> answer (R39.11.31(h)) now ends a suspension that is not `slow_down`. It still
+> never starts one. For the readiness check only a successful answer counts as
+> heard from, as before. A probe of the readiness check that fails suspends the
+> endpoint like any other attempt, and one that is answered ends its suspension.
+>
+> (d) *Admission is this family's check.* An endpoint that is not admitted is
+> left out (R64.2): no operation asks it. The cause of the mark is "not checked
+> yet", whatever the verdict was. Admission keeps its own verdict, its
+> texts and its rhythm of 300 s (item (g) names the one case in which it comes
+> earlier), and an excluded endpoint is not on hold for being excluded. It asks every configured endpoint, also one on a `slow_down`
+> hold, for the reason D39.11.k gives.
+>
+> (e) *Activation.* When no endpoint answered the admission at activation at
+> all, every failure being a transport-level one, the admission is evaluated
+> again 2 s after it ended: at most three evaluations, and none that would
+> begin later than 14 s after the first one began. Each keeps its own bounds,
+> so a slow endpoint has the time it had before; here this section departs from
+> the 5 s of R64.8 item 2. The failures of one endpoint in the whole wait are
+> one failure of its row. After the last one the activation fails with
+> `LightwalletdUnreachable` as before. An admission in which an endpoint
+> answered is not repeated, whatever its verdict. An operation after the
+> activation does not wait in this way.
+>
+> (f) *What stays, against chapter 64.* The order of attempts is the one of
+> R39.11.31(c) and (d): every endpoint that is not suspended in the configured
+> order, also one whose suspension has just ended, and then the suspended ones
+> in the configured order. This departs from R64.1 item 1 and R64.6 item 2. The
+> check of this family is the admission with its own rhythm, so without this a
+> preferred endpoint would come back to its place only with the next admission.
+> The readiness check never starts an admission and does not probe an endpoint
+> that is not admitted; this departs from R64.6 item 3.
+>
+> (g) *An early admission (decision of 2026-12-16).* The next use of the
+> endpoints evaluates the admission again before its 300 s are over when both
+> of these hold: the latest exchange with every admitted endpoint failed at
+> transport level (item (b)), and the last admission found at least one
+> configured endpoint unreachable. Without this, an endpoint that was down
+> during one admission stays unused for up to 300 s although every admitted
+> one has failed since. The rule binds every operation that asks the admitted
+> endpoints: the block download of an activation and of a later pass, the
+> mempool poll, HTLC detection and the agreed reads of chapter 51 R100. Any
+> answer of an admitted endpoint, a service-level one included, means that it
+> did not fail, also while it is on a `slow_down` hold. An endpoint excluded
+> for its verdict (R39.11.7a(a) to (d), (h), (j)) is not unreachable and gives
+> no reason for an early admission. The early admission is an ordinary one: it
+> asks every configured endpoint, and the vote, the binding of R39.11.7a(e) and
+> the rule of R39.11.7a(g) that no evaluation widens it are unchanged, so a
+> wallet without scanned blocks still needs two endpoints that agree. Uses that
+> find the admission due at the same time share one successful evaluation. 300 s
+> stays the longest age of an admission. An ordinary call that failed on every
+> admitted endpoint still makes the next use evaluate the admission, whatever
+> was left out (status update under R39.11.3).
+
 > **Status (2026-10-28).** Implemented. The lightwalletd backend names every
 > endpoint host-only; `BroadcastRejected` carries the endpoint and is logged
 > once at warn level; and an endpoint that fails at transport level is
@@ -8952,6 +9029,33 @@ against scripted endpoints A, B and C in that order:
 - the reported height stays monotonic and the fresh tip of R39.11.10a comes
   from the endpoint that answered;
 - a new backend starts with no endpoint suspended.
+
+T39.11.w An endpoint test shall prove the status note of 2026-12-15 after
+R39.11.31, with an injected clock:
+
+- with three endpoints free the suspensions of one double up to one hour; with
+  two endpoints each lasts 20 s;
+- `RESOURCE_EXHAUSTED` suspends for 300 s, and an answer during that time does
+  not end it; with every endpoint suspended the operation still asks it;
+- a service-level answer ends a suspension after a timeout and starts none;
+- two calls that run at the same time and both fail give one suspension of
+  20 s;
+- an activation whose only endpoint fails twice at transport level and then
+  answers succeeds with three evaluations; with an endpoint that always fails
+  it ends with `LightwalletdUnreachable` after three; with an endpoint that
+  answers and is excluded it ends after one;
+- item (g): an endpoint that was unreachable during the admission and is back
+  serves the next attempt of a block download, and the next agreed HTLC read,
+  after every admitted endpoint has failed, with no time passing on the clock
+  of the admission. No early evaluation happens when an admitted endpoint's
+  latest exchange was answered (also by a service-level answer, also during a
+  `slow_down` hold), when no endpoint was unreachable, or when the only
+  endpoints left out were excluded for their verdict. Two uses at the same time
+  give one evaluation. An endpoint that is back on another branch stays
+  excluded.
+
+The first clause of T39.11.v (the cap) and T39.11.v's clause on service-level
+answers assert the amended rule from 2026-12-15 on.
 
 #### Deferred Work
 
@@ -10021,6 +10125,12 @@ entries in its list cannot be told apart. Passing the position to the fallback c
   the spend search of an EVM coin. It rests on this repository's code; no
   forbidden-class input, so it needs no Dirty Gate pass. No cleared sentence
   is edited.
+- *Reloaded-original addition (2026-12-15) -- the status note of that date
+  after R39.11.31, with T39.11.w.* The endpoints follow chapter 64. It records
+  the maintainer's decisions of 2026-12-15 and, for item (g), of 2026-12-16,
+  and this repository's code; no
+  forbidden-class input, so it needs no Dirty Gate pass. No cleared sentence is
+  edited.
 - *Reloaded-original addition (2026-12-16, PR #637) -- the status note of
   that date after R39.8.0ap.* The taker fee that is saved before its
   broadcast, in native mode. It records the maintainer's decision of

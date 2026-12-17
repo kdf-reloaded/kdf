@@ -2721,8 +2721,9 @@ fn test_network_info_negative_time_offset() {
     let _info: NetworkInfo = json::from_str(&info_str).unwrap();
 }
 
-/// A server that answers a protocol version outside the client's range is removed from the pool; with no other
-/// server the activation probe fails (CRD ch.38 R38.6.4e item 1, R38.6.4k-R item 5), naming the server.
+/// A server that answers a protocol version outside the client's range is left out; with no other server the activation
+/// probe fails after its three rounds (CRD ch.38 R38.6.4e item 1, status note of 2026-12-15 before R38.6.4g, items (d) and
+/// (f)), naming the server.
 #[test]
 #[cfg(not(target_arch = "wasm32"))]
 fn test_unavailable_electrum_proto_version() {
@@ -2752,7 +2753,8 @@ fn test_unavailable_electrum_proto_version() {
     .err()
     .unwrap();
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(5),
+        // Two pauses of 2 s lie between the rounds.
+        started.elapsed() < std::time::Duration::from_secs(10),
         "{:?}",
         started.elapsed()
     );

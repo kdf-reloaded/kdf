@@ -334,6 +334,12 @@ error (never a panic).
 | `enable_hd` | Tolerated → `false` (Iguana single-key identity) | Non-boolean → `false` | `false`; truthy selects the global-HD identity (R45.4.8) |
 | `malloc_arena_max` *(Reloaded-original, §45.6A)* | Tolerated → limit `2` | Not a whole number from `0` to `2147483647` → warning and limit `2` (R45.6A.4) | `2`; `0` leaves the allocator's own default |
 
+> **Pointer (2026-12-15, Reloaded-original).** The top-level keys
+> `node_hold_start_s` and `node_hold_cap_s` are bound by
+> [chapter 64](64-node-health.md) R64.5: absent or `null` gives the default, and
+> a value outside its bounds refuses the launch with a clean configuration
+> error (R45.7.1).
+
 R45.5.2 **`rpc_password` absence/empty.** An absent or empty `rpc_password`
 shall not silently grant unauthenticated access to protected methods: protected
 RPCs remain gated (Chapter 43 R43.3.1). Any derivation of a default password
