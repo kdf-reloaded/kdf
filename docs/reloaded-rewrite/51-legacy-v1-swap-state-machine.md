@@ -951,7 +951,7 @@ has since closed.
 >    fee; that is safe, but the swap can fail.
 >
 > The event sets and resume maps of R19 and R32 and the messages between the
-> two nodes are unchanged. Detail: PR #PRNUM; test row T72.
+> two nodes are unchanged. Detail: PR #648; test row T72.
 
 **R30.** *Await spend.* `STAGE-AWAIT-TAKER-PAYMENT-SPEND` MUST
 repeatedly broadcast the taker payment message on a fifteen-second
@@ -7982,7 +7982,7 @@ reference rows alike.
   T71. Reloaded-original; they record the maintainer's decisions of
   2026-12-15 and rest on this repository's code. They take no reference input
   and no forbidden-class input and change no sentence of the chapter.
-- *Clean-side addition of 2026-12-17 (PR #PRNUM):* the pointer after R17, the
+- *Clean-side addition of 2026-12-17 (PR #648):* the pointer after R17, the
   status note of that date after R29 (a payment of a UTXO coin is saved before
   its broadcast, and sent again after a refusal for a long chain of
   unconfirmed transactions) and the test row T72. Reloaded-original; they

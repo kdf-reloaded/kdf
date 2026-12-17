@@ -1139,7 +1139,7 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   transaction is sent again at each new block until the deadline of the payment. A new one is signed only when a block
   shows that the old one can no longer be mined. These are Reloaded additions; GLEEC KDF's behavior on these points was
   not checked. No message between the peers and nothing that a peer validates changes, so no switch exists. Detail:
-  PR #PRNUM; CRD ch.51, status note of 2026-12-17 after R29.
+  PR #648; CRD ch.51, status note of 2026-12-17 after R29.
 
 ### Removed / disabled in KDF Reloaded
 

@@ -298,7 +298,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   saved copy is in no RPC answer.
 
   **Limits:** a maker has at most 10 minutes after the taker fee, so a slow chain may have no block in time. When
-  several payments wait for the same output, some need more than one block. Detail: PR #PRNUM; CRD ch.51, status note of
+  several payments wait for the same output, some need more than one block. Detail: PR #648; CRD ch.51, status note of
   2026-12-17 after R29.
 - **A maker's orders are paused when the wallet's chain of unconfirmed transactions has no room for any of them.**
   Before, the maker declined such requests while its orders stayed in the order book, so takers kept matching orders
