@@ -979,8 +979,12 @@ impl ZCoin {
     /// an "already known" answer counts as sent, and after any other error the backend is asked once more. Then the
     /// records of an accepted send are written, as `send_outputs` writes them: the addresses of `addresses`, and in
     /// Light mode the kept send and the wallet database's record, which keeps the spent notes from being selected.
-    /// A second write leaves each of them as it is. In Native mode the full node lists no note that a transaction in
-    /// its memory pool spends. Outside the section, the transaction is waited for to be mined.
+    /// The addresses and the kept send are written again as they are. The wallet database's record of a
+    /// transaction that is still unmined is written again as it is too; the record of a transaction the block scan
+    /// has already stored as mined, as when the fee was mined before a restart, is written without the
+    /// transaction's outputs to the wallet, so the notes the scan stored for them stay as they are (see
+    /// [`record_sent_in_wallet_db`]). In Native mode the full node lists no note that a transaction in its memory
+    /// pool spends. Outside the section, the transaction is waited for to be mined.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) async fn broadcast_saved_send(
         &self,
@@ -1129,7 +1133,9 @@ impl ZCoin {
             fee_sat,
         ) {
             // The value is read back from the wallet database, which waits for a held file.
-            Ok(()) => tokio::task::block_in_place(|| self.note_in_flight_spend(tx)),
+            Ok(SentTxRecord::Unmined) => tokio::task::block_in_place(|| self.note_in_flight_spend(tx)),
+            // The block scan has already stored the spends: no note waits for a block.
+            Ok(SentTxRecord::AlreadyMined) => {},
             Err(e) => log::warn!(
                 "ZCoin {}: could not record sent transaction {:?} in the shielded wallet DB: {}. \
                  Its notes stay selectable until the containing block is scanned.",
@@ -1680,17 +1686,76 @@ pub(crate) fn build_attempts(wallet_db_path: &Path) -> usize {
         .unwrap_or(0)
 }
 
-/// Writes a transaction this wallet built into the shielded wallet database as sent and
-/// unmined, which marks the notes it spends so `select_spendable_notes` stops offering them.
-/// The wallet database releases them by itself once the transaction is mined (the scan
-/// re-marks them) or once the chain passes the transaction's expiry height (R39.8.0ar).
+/// A point in the record of a sent transaction where a test can run a commit of another connection to the
+/// wallet database, or look at it.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum WalletDbStep {
+    /// The record has made its reads and has not opened its write transaction yet.
+    RecordReadsDone,
+    /// The record has read the mined height of the transaction inside its write transaction and has not
+    /// stored the transaction yet.
+    RecordHeightRead,
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+static WALLET_DB_STEP_HOOKS: std::sync::Mutex<std::collections::BTreeMap<(PathBuf, WalletDbStep), BuildAttemptHook>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+fn wallet_db_step_done(wallet_db_path: &Path, step: WalletDbStep) {
+    let hook = WALLET_DB_STEP_HOOKS
+        .lock()
+        .ok()
+        .and_then(|mut hooks| hooks.remove(&(wallet_db_path.to_path_buf(), step)));
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Runs `hook` once, the next time `step` is done on the wallet database at `wallet_db_path`.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn after_next_wallet_db_step(
+    wallet_db_path: &Path,
+    step: WalletDbStep,
+    hook: impl FnOnce() + Send + 'static,
+) {
+    if let Ok(mut hooks) = WALLET_DB_STEP_HOOKS.lock() {
+        hooks.insert((wallet_db_path.to_path_buf(), step), Box::new(hook));
+    }
+}
+
+/// What [`record_sent_in_wallet_db`] found in the wallet database before it stored a sent transaction.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SentTxRecord {
+    /// The wallet database held the transaction without a mined height, or not at all. It is stored as sent
+    /// and unmined, with its outputs to the wallet, and the notes it spends are not selected until its block
+    /// is scanned or the chain passes its expiry height.
+    Unmined,
+    /// The block scan had already stored the transaction with a mined height. It is stored without its
+    /// outputs to the wallet, and nothing is waiting for its block.
+    AlreadyMined,
+}
+
+/// Writes a transaction this wallet built into the shielded wallet database as sent, which marks the notes it
+/// spends so `select_spendable_notes` stops offering them. A transaction the wallet database does not hold as
+/// mined is written as unmined; the wallet database releases its notes by itself once the transaction is mined
+/// (the scan re-marks them) or once the chain passes the transaction's expiry height (R39.8.0ar). A
+/// transaction the scan has already stored as mined is written without its outputs to the wallet
+/// ([`SentTxRecord::AlreadyMined`]).
+///
+/// # Errors
+///
+/// [`RecordSentTxErr`] when the wallet database cannot be opened, read or written, holds no account, has not
+/// been scanned, or when `fee_sat` is not a valid amount.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn record_sent_in_wallet_db(
     wallet_db_path: &Path,
     params: &ZcoinConsensusParams,
     tx: &ZTransaction,
     fee_sat: u64,
-) -> Result<(), MmError<RecordSentTxErr>> {
+) -> Result<SentTxRecord, MmError<RecordSentTxErr>> {
     // A writer that waits for a held file (CRD ch.39 R39.8.0ay items 1 and 6), on a thread that may sleep
     // for that wait.
     tokio::task::block_in_place(|| record_sent_in_open_wallet_db(wallet_db_path, params, tx, fee_sat))
@@ -1702,7 +1767,7 @@ fn record_sent_in_open_wallet_db(
     params: &ZcoinConsensusParams,
     tx: &ZTransaction,
     fee_sat: u64,
-) -> Result<(), MmError<RecordSentTxErr>> {
+) -> Result<SentTxRecord, MmError<RecordSentTxErr>> {
     let mut wallet_db = z_coin_wallet_db::open_wallet_db_for_writing(
         wallet_db_path,
         params.clone(),
@@ -1759,17 +1824,37 @@ fn record_sent_in_open_wallet_db(
             Some(output.memo().clone()),
         ));
     }
+    #[cfg(test)]
+    wallet_db_step_done(wallet_db_path, WalletDbStep::RecordReadsDone);
 
+    // The declared outputs are written over the notes the wallet database holds for the same outputs, with
+    // the key scope of a change note. The block scan stores each note with the scope it found it with, so
+    // a transaction the scan has already stored as mined is stored without its own outputs: its notes keep
+    // what the scan stored, and the record only adds the fee where the row has none and marks the spent notes
+    // again. The read of the mined height and the store run in one write transaction, so no scan commits
+    // between them.
+    let txid = tx.txid();
     wallet_db
-        .store_transactions_to_be_sent(&[SentTransaction::new(
-            tx,
-            time::OffsetDateTime::now_utc(),
-            target_height,
-            account_id,
-            &own_outputs,
-            fee_amount,
-            &[],
-        )])
+        .transactionally(|wallet_db| {
+            let mined = wallet_db.get_tx_height(txid)?.is_some();
+            #[cfg(test)]
+            wallet_db_step_done(wallet_db_path, WalletDbStep::RecordHeightRead);
+            let (record, outputs) = if mined {
+                (SentTxRecord::AlreadyMined, &[][..])
+            } else {
+                (SentTxRecord::Unmined, &own_outputs[..])
+            };
+            wallet_db.store_transactions_to_be_sent(&[SentTransaction::new(
+                tx,
+                time::OffsetDateTime::now_utc(),
+                target_height,
+                account_id,
+                outputs,
+                fee_amount,
+                &[],
+            )])?;
+            Ok::<_, zcash_client_sqlite::error::SqliteClientError>(record)
+        })
         .map_to_mm(|e| RecordSentTxErr::ShieldedWalletDb(e.to_string()))
 }
 
@@ -1907,7 +1992,10 @@ pub(crate) fn rebroadcast_refusal(
 
 /// Records raw transaction bytes the backend has accepted, deriving everything from the bytes.
 ///
-/// `Ok(None)` when the bytes are not a transaction that spends Sapling notes (nothing to record).
+/// `Ok(Some(tx))` when `tx` is recorded as unmined, so the notes it spends wait for its block. `Ok(None)` when
+/// the bytes are not a transaction that spends Sapling notes (nothing to record), and when the block scan had
+/// already stored the transaction as mined: it is recorded without its outputs to the wallet
+/// ([`SentTxRecord::AlreadyMined`]) and nothing waits for its block.
 /// A transaction that spends none of this wallet's notes is recorded harmlessly: the wallet
 /// database matches spends to its own notes by nullifier and ignores the rest.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1932,8 +2020,10 @@ pub(crate) fn record_broadcast_in_wallet_db(
             tx.txid()
         )
     })?;
-    record_sent_in_wallet_db(wallet_db_path, params, &tx, fee_sat).map_err(|e| e.to_string())?;
-    Ok(Some(tx))
+    match record_sent_in_wallet_db(wallet_db_path, params, &tx, fee_sat).map_err(|e| e.to_string())? {
+        SentTxRecord::Unmined => Ok(Some(tx)),
+        SentTxRecord::AlreadyMined => Ok(None),
+    }
 }
 
 /// The fee of a transaction with no transparent inputs, from its bytes alone (R39.6.5g): the sum of the
