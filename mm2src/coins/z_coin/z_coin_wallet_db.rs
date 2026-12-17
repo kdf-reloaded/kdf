@@ -19,7 +19,7 @@ use sapling::zip32::ExtendedFullViewingKey;
 use std::collections::HashMap;
 use std::error::Error as StdError;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
@@ -204,6 +204,9 @@ pub(crate) struct ZCoinShieldedHistory {
     /// Set once a scan has completed since this history was opened, which ends the
     /// first sync pass of the activation (see [`sync_pass_log_level`]).
     first_pass_done: Arc<AtomicBool>,
+    /// The chain tip the last scan of this history committed to the wallet database before its blocks; 0 before
+    /// the first one.
+    committed_chain_tip: Arc<AtomicU64>,
     /// The lightwalletd endpoint that served the last successful compact-block fetch, so
     /// that a pass served by another endpoint is logged at `info`.
     last_fetch_server: Arc<Mutex<Option<String>>>,
@@ -438,6 +441,7 @@ impl ZCoinShieldedHistory {
             initial_chain_state: Arc::new(Mutex::new(initial_chain_state)),
             birth_anchor_height,
             first_pass_done: Arc::new(AtomicBool::new(false)),
+            committed_chain_tip: Arc::new(AtomicU64::new(0)),
             last_fetch_server: Arc::new(Mutex::new(None)),
             start_change_deferred: Arc::new(AtomicBool::new(false)),
         })
@@ -449,6 +453,9 @@ impl ZCoinShieldedHistory {
     pub(crate) fn start_change_deferred(&self) -> bool { self.start_change_deferred.load(AtomicOrdering::Relaxed) }
 
     pub(crate) fn wallet_db_path(&self) -> &Path { &self.wallet_db_path }
+
+    /// The chain tip the last scan committed to the wallet database, read from memory; 0 before the first scan.
+    pub(crate) fn committed_chain_tip(&self) -> u64 { self.committed_chain_tip.load(AtomicOrdering::Relaxed) }
 
     pub(crate) fn tx_addresses_path(&self) -> &Path { self.tx_addresses.path() }
 
@@ -1828,6 +1835,7 @@ impl ZCoinShieldedHistory {
         wallet_db
             .update_chain_tip(BlockHeight::from_u32(target_height_u32))
             .map_err(|e| e.to_string())?;
+        self.committed_chain_tip.store(target_height, AtomicOrdering::Relaxed);
 
         // Scan in bounded batches so activation can report incremental
         // `BuildingWalletDb` progress (R39.3.1). The modern scanner requires
@@ -4265,6 +4273,11 @@ pub(crate) mod tests {
             blocks: &[zcash_compact::CompactBlock],
         ) -> Result<(), String> {
             self.insert_compact_blocks(blocks)
+        }
+
+        /// Test access to the rewind of a chain reorganization, which is private to this module.
+        pub(crate) fn truncate_wallet_to_height_for_test(&self, height: u64) -> Result<u64, String> {
+            self.truncate_wallet_to_height(height)
         }
 
         /// Test access to the node's address record (R39.8.9d2), by transaction id.

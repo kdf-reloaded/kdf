@@ -5720,6 +5720,55 @@ mod taker_swap_tests {
         assert_eq!(FEES.load(Ordering::SeqCst), 0, "no fee was sent");
     }
 
+    /// A Light-mode shielded coin whose wallet scan is more than the margin behind its tip is not ready (maintainer
+    /// decision of 2026-12-17 under CRD ch.51 R100): the swap fails on the step that sends the fee, before the fee,
+    /// with the coin's text.
+    #[test]
+    fn the_taker_fee_is_not_sent_while_a_wallet_scan_is_behind_its_tip() {
+        use coins::z_coin::{wallet_scan_readiness, WalletScanState};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static FEES: AtomicUsize = AtomicUsize::new(0);
+
+        let swap = taker_swap_with_coins("MAKERSCAN", "TAKERSCAN");
+        {
+            let mut data = swap.w();
+            data.data.started_at = now_ms() / 1000;
+            data.data.lock_duration = 7800;
+        }
+        TestCoin::swap_evidence_ready.mock_safe(|coin| {
+            let ticker = coins::MarketCoinOps::ticker(coin);
+            let result = match ticker {
+                "TAKERSCAN" => wallet_scan_readiness(ticker, WalletScanState {
+                    sync_failed: false,
+                    first_pass_done: true,
+                    known_tip: 104,
+                    scanned_through: 100,
+                }),
+                _ => Ok(()),
+            };
+            MockResult::Return(Box::pin(async move { result }))
+        });
+        TestCoin::send_taker_fee.mock_safe(|_, _, _, _| {
+            FEES.fetch_add(1, Ordering::SeqCst);
+            MockResult::Return(Box::new(futures01::future::ok(eth_tx_for_test().into())))
+        });
+
+        let (command, events) = block_on(swap.send_taker_fee()).unwrap();
+        assert!(matches!(command, Some(TakerSwapCommand::Finish)));
+        match events.as_slice() {
+            [TakerSwapEvent::TakerFeeSendFailed(err)] => assert!(
+                err.error.ends_with(
+                    "TAKERSCAN: swap evidence not available (the wallet scan is 4 blocks behind the chain tip); try \
+                     again when the coin's wallet scan has caught up"
+                ),
+                "{}",
+                err.error
+            ),
+            other => panic!("expected TakerFeeSendFailed, got {other:?}"),
+        }
+        assert_eq!(FEES.load(Ordering::SeqCst), 0, "no fee was sent");
+    }
+
     /// CRD ch.51 R27: within one swap the taker signs at most one fee transaction; its bytes are saved by the swap
     /// before they are broadcast, and a fee step that runs again broadcasts the saved bytes and signs nothing.
     ///

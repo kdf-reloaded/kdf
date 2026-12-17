@@ -78,7 +78,7 @@ fn hold_at_next_build(path: &Path, hold: Hold) -> Arc<parking_lot::Mutex<Option<
 }
 
 /// The coin of `fixture` with the waits for a held wallet database shortened.
-fn with_busy_pacing(
+pub(super) fn with_busy_pacing(
     mut fixture: LightCoinFixture,
     wait: Duration,
     retry: Duration,

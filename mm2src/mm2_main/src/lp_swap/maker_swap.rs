@@ -5135,6 +5135,28 @@ mod maker_swap_tests {
         assert_maker_payment_adopted(&result);
     }
 
+    /// A swap that runs is not touched by the readiness check (maintainer decision of 2026-12-17 under CRD ch.51
+    /// R100): while a Light-mode shielded coin's wallet scan is behind its tip, its maker payment is sent as before.
+    #[test]
+    fn a_running_swap_sends_its_maker_payment_while_a_wallet_scan_is_behind() {
+        use coins::z_coin::{wallet_scan_readiness, WalletScanState};
+        let behind = || {
+            wallet_scan_readiness("ARRR", WalletScanState {
+                sync_failed: false,
+                first_pass_done: true,
+                known_tip: 110,
+                scanned_through: 100,
+            })
+        };
+        assert!(behind().is_err(), "the wallet scan is not ready");
+        TestCoin::swap_evidence_ready.mock_safe(move |_| MockResult::Return(Box::pin(async move { behind() })));
+        TestCoin::swap_evidence_ready_for_pause
+            .mock_safe(move |_| MockResult::Return(Box::pin(async move { behind() })));
+        let (sends, _, result) = run_maker_payment_step_after_fee(Some(0));
+        assert_eq!(sends, 1);
+        assert_maker_payment_adopted(&result);
+    }
+
     /// A payment of the swap that is on chain is adopted whatever the time: the search comes first, and both
     /// bounds of a new send are far in the past here.
     #[test]
