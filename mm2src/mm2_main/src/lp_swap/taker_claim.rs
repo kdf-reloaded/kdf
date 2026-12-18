@@ -7,12 +7,16 @@
 //! same: a look at the maker payment, then the claim the stage still has (on a coin that has the read of a kept
 //! transaction), then the send. The pauses and the decisions are the functions of `claim_retry.rs`.
 //!
+//! A call of `recover_funds_of_swap` can ask for a try (`claim_request.rs`): it ends the pause of the send stage, and the
+//! stage itself looks, signs and sends as in every other try. The node's own pauses stay as they are without the call.
+//!
 //! A stop of the node ends either stage without an event, so the next start resumes at the same stage. What that start
 //! needs is in the saved swap and in the recovery record.
 
 use super::{TakerSwap, TakerSwapCommand, TakerSwapEvent};
-use crate::mm2::lp_swap::claim_retry::{after_kept_claim, claim_failure_kind, claim_pause_secs,
-                                       look_may_be_followed_by_a_send, next_resend_at, not_past_the_lead,
+use crate::mm2::lp_swap::claim_request::{ClaimStage, ClaimStageGuard, NoClaim};
+use crate::mm2::lp_swap::claim_retry::{after_kept_claim, claim_failure_kind, claim_pause_secs, lead_moment,
+                                       look_may_be_followed_by_a_send, next_resend_at, next_try, not_past_the_lead,
                                        state_was_not_read, unconfirmed_refund_pause_secs, unread_claim_text,
                                        AfterKeptClaim, ClaimRetry, UnansweredLooks, QUICK_TRIES};
 use crate::mm2::lp_swap::evidence_wait::{Read, WaitLog};
@@ -119,10 +123,44 @@ impl SendStage {
     }
 }
 
+/// What chooses the next pause of the send stage. A requested try that leaves the run's own pauses as they were gives
+/// these counts back as it found them.
+#[derive(Clone, Default)]
+struct PauseCounts {
+    /// The place in the pauses after a failed try: the failed tries without the requested ones. After a restart it
+    /// comes from [`ClaimRetry::attempts`], which counts the requested ones as well.
+    tries: u32,
+    unanswered: UnansweredLooks,
+    /// The looks in a row that found the maker's refund without a confirmation.
+    refund_looks: u32,
+    /// The answers since the last try that let nothing be signed.
+    open_asks: u32,
+}
+
+/// What a request found when it ended a pause.
+struct PausedAt {
+    /// The end of that pause.
+    planned: u64,
+    counts: PauseCounts,
+}
+
+/// How a pause ended.
+enum PauseEnd {
+    /// The node is stopping.
+    Stopping,
+    /// Its time has passed.
+    Passed,
+    /// Somebody waits for a try.
+    Requested,
+}
+
 /// What the send stage knows between two tries.
 struct SendRun {
-    /// The failed tries: those of the saved swap and those of this run.
-    tries: u32,
+    /// The failed tries: those of the saved swap and those of this run, the requested ones included.
+    attempts: u32,
+    counts: PauseCounts,
+    /// Set while a requested try runs.
+    requested: Option<PausedAt>,
     first_failed_at: Option<u64>,
     /// The state of the tries as the saved swap holds it.
     shown: Option<ClaimRetry>,
@@ -132,19 +170,41 @@ struct SendRun {
     looks_first: bool,
     /// Whether the swap resumed at its claim and has made no send since.
     first_send_after_restart: bool,
-    unanswered: UnansweredLooks,
-    /// The looks in a row that found the maker's refund without a confirmation.
-    refund_looks: u32,
-    /// The answers since the last try that let nothing be signed.
-    open_asks: u32,
     /// The looks without an agreed answer after which nothing was sent.
     wait_log: WaitLog,
     /// Whether the stage has warned that the state of its kept claim could not be read.
     unread_claim_warned: bool,
 }
 
+impl SendRun {
+    /// When the next try or look comes, after one that ended at `now`; `pause` is the pause after it as a try of the
+    /// run's own, in seconds, with its counts in [`SendRun::counts`] already.
+    ///
+    /// After a requested try that leaves the planned one in its place, the counts are as they were before it, and the
+    /// kept claim is asked about in the planned try too: that one can come sooner after this one than
+    /// [`ASK_VALID_SECS`].
+    fn next_try_at(&mut self, now: u64, pause: u64) -> u64 {
+        let paused = self.requested.take();
+        let next = next_try(paused.as_ref().map(|paused| paused.planned), now, pause);
+        if let (true, Some(paused)) = (next.own_pauses_go_on, paused) {
+            self.counts = paused.counts;
+            self.ask_about_the_kept_claim_first();
+        }
+        next.at
+    }
+
+    /// The kept claim is asked about before the next send, however short the time since the last answer.
+    fn ask_about_the_kept_claim_first(&mut self) {
+        if let Some(kept) = self.kept.as_mut() {
+            kept.asked_at = None;
+        }
+    }
+}
+
 /// What the confirm stage knows between two reads.
-struct ConfirmRun {
+struct ConfirmRun<'a> {
+    stage: ClaimStageGuard<'a>,
+    /// Changed by [`ConfirmRun::set_claim`] only.
     claim: TransactionIdentifier,
     kept: Option<KeptClaim>,
     /// Whether the current claim can never be mined and no new one was sent yet.
@@ -167,7 +227,13 @@ struct ConfirmRun {
     unread_claim_warned: bool,
 }
 
-impl ConfirmRun {
+impl ConfirmRun<'_> {
+    /// `claim` is the current claim from now on, also for a caller that asks for a try.
+    fn set_claim(&mut self, claim: TransactionIdentifier) {
+        self.stage.confirming(claim.tx_hash.clone());
+        self.claim = claim;
+    }
+
     /// When the next look at the maker payment is due. `failed` says that the current claim was mined and failed: then
     /// a resend, which a look comes before, can be due earlier.
     fn look_due_at(&self, failed: bool) -> u64 {
@@ -218,6 +284,7 @@ impl TakerSwap {
         follow: KeptSendPacing,
     ) -> Result<StageEnd, String> {
         let pace = Pace { claim: pacing, follow };
+        let guard = self.claim_requests.enter_send_stage();
         let run = if self.resumed_at_claim_step.load(Ordering::Relaxed) {
             SendRun {
                 first_send_after_restart: true,
@@ -225,20 +292,19 @@ impl TakerSwap {
             }
         } else {
             SendRun {
-                tries: 0,
+                attempts: 0,
+                counts: PauseCounts::default(),
+                requested: None,
                 first_failed_at: None,
                 shown: None,
                 kept: None,
                 looks_first: false,
                 first_send_after_restart: false,
-                unanswered: UnansweredLooks::default(),
-                refund_looks: 0,
-                open_asks: 0,
                 wait_log: WaitLog::new(),
                 unread_claim_warned: false,
             }
         };
-        Ok(self.send_claim_until_in(run, pace, SendStage::Claim).await)
+        Ok(self.send_claim_until_in(run, guard, pace, SendStage::Claim).await)
     }
 
     /// `STAGE-SPEND-MAKER-PAYMENT` of a swap resumed after a failed claim send (CRD ch.51 §51.6L R137): a look at
@@ -249,8 +315,11 @@ impl TakerSwap {
         follow: KeptSendPacing,
     ) -> Result<StageEnd, String> {
         let pace = Pace { claim: pacing, follow };
+        let guard = self.claim_requests.enter_send_stage();
         let run = self.resumed_send_run(pace).await;
-        Ok(self.send_claim_until_in(run, pace, SendStage::AfterFailedSend).await)
+        Ok(self
+            .send_claim_until_in(run, guard, pace, SendStage::AfterFailedSend)
+            .await)
     }
 
     /// The send stage of a resumed swap: the tries go on from the saved swap, and the claim that an earlier run signed
@@ -276,23 +345,32 @@ impl TakerSwap {
                 None
             },
         };
+        let attempts = shown.as_ref().map_or(0, |retry| retry.attempts);
         SendRun {
-            tries: shown.as_ref().map_or(0, |retry| retry.attempts),
+            attempts,
+            counts: PauseCounts {
+                tries: attempts,
+                ..PauseCounts::default()
+            },
+            requested: None,
             first_failed_at: shown.as_ref().map(|retry| retry.first_failed_at),
             shown,
             kept: kept.map(KeptClaim::not_asked_yet),
             looks_first: true,
             first_send_after_restart: false,
-            unanswered: UnansweredLooks::default(),
-            refund_looks: 0,
-            open_asks: 0,
             wait_log: WaitLog::new(),
             unread_claim_warned: false,
         }
     }
 
     /// Sends the claim of the maker payment until it is in or the maker's refund is confirmed (R137, R145).
-    async fn send_claim_until_in(&self, mut run: SendRun, pace: Pace, stage: SendStage) -> StageEnd {
+    async fn send_claim_until_in(
+        &self,
+        mut run: SendRun,
+        mut guard: ClaimStageGuard<'_>,
+        pace: Pace,
+        stage: SendStage,
+    ) -> StageEnd {
         let uuid = id_for_log(&self.uuid);
         let ticker = self.maker_coin.ticker();
         let lock = self.maker_payment_lock.load(Ordering::Relaxed);
@@ -322,24 +400,32 @@ impl TakerSwap {
                                 tx.tx_hash()
                             ),
                         );
+                        let claim = identifier(&tx);
+                        guard.finish(ClaimStage::Confirming(claim.tx_hash.clone()), Ok(tx));
                         return (Some(TakerSwapCommand::ConfirmMakerPaymentSpend), vec![
-                            TakerSwapEvent::MakerPaymentSpent(identifier(&tx)),
+                            TakerSwapEvent::MakerPaymentSpent(claim),
                         ]);
                     },
                     ClaimLook::Refunded(refund) => {
                         if self.refund_is_confirmed(&refund, pace).await {
                             let unspent = self.unspent_taker_payment_note(pace).await;
                             let text = refunded_text(ticker, &refund.tx_hash(), unspent.as_str());
+                            guard.finish(ClaimStage::Ending, Err(NoClaim::Refunded));
                             return (Some(TakerSwapCommand::Finish), vec![
                                 TakerSwapEvent::MakerPaymentSpendFailed(text.into()),
                             ]);
                         }
-                        run.unanswered.answered();
-                        run.refund_looks = run.refund_looks.saturating_add(1);
-                        self.say_unconfirmed_refund(&refund, run.refund_looks, pace);
+                        run.counts.unanswered.answered();
+                        run.counts.refund_looks = run.counts.refund_looks.saturating_add(1);
+                        self.say_unconfirmed_refund(&refund, run.counts.refund_looks, pace);
                         let now = pace.now();
-                        let pause = unconfirmed_refund_pause_secs(run.refund_looks, now, lock);
-                        if !self.pause_between_tries(&mut run, now + pause, pace).await {
+                        let pause = unconfirmed_refund_pause_secs(run.counts.refund_looks, now, lock);
+                        let next_look_at = run.next_try_at(now, pause);
+                        let end = NoClaim::RefundNotConfirmed { next_look_at };
+                        if !self
+                            .pause_between_tries(&mut run, next_look_at, end, &guard, pace)
+                            .await
+                        {
                             return stage.stopped();
                         }
                         continue;
@@ -361,8 +447,13 @@ impl TakerSwap {
                         if !may_send {
                             self.say_nothing_is_sent(&mut run.wait_log, &reason, pace);
                             let now = pace.now();
-                            let pause = run.unanswered.pause_after(now, lock);
-                            if !self.pause_between_tries(&mut run, now + pause, pace).await {
+                            let pause = run.counts.unanswered.pause_after(now, lock);
+                            let next_look_at = run.next_try_at(now, pause);
+                            let end = NoClaim::NoAgreedAnswer { next_look_at };
+                            if !self
+                                .pause_between_tries(&mut run, next_look_at, end, &guard, pace)
+                                .await
+                            {
                                 return stage.stopped();
                             }
                             continue;
@@ -370,23 +461,27 @@ impl TakerSwap {
                         unanswered = Some(reason);
                     },
                     ClaimLook::Nothing => {
-                        run.unanswered.answered();
-                        run.refund_looks = 0;
+                        run.counts.unanswered.answered();
+                        run.counts.refund_looks = 0;
                     },
                 }
             }
 
             match self.ask_about_kept_claim(&mut run.kept, pace).await {
-                BeforeSend::Held(claim) => return self.claim_sent(*claim, false),
+                BeforeSend::Held(claim) => return self.claim_sent(&mut guard, *claim, false),
                 BeforeSend::AskAgain => {
                     if let Some(reason) = unanswered.as_ref() {
                         self.say_nothing_is_sent(&mut run.wait_log, reason, pace);
                     }
                     self.say_claim_is_unread(&mut run.unread_claim_warned, &run.kept, pace);
-                    run.open_asks = run.open_asks.saturating_add(1);
+                    run.counts.open_asks = run.counts.open_asks.saturating_add(1);
                     let now = pace.now();
-                    let pause = claim_pause_secs(run.tries.saturating_add(run.open_asks), now, lock);
-                    if !self.pause_between_tries(&mut run, now + pause, pace).await {
+                    let place = run.counts.tries.saturating_add(run.counts.open_asks);
+                    let next_ask_at = run.next_try_at(now, claim_pause_secs(place, now, lock));
+                    let end = NoClaim::EarlierClaimUnread {
+                        new_claim_from: lead_moment(lock),
+                    };
+                    if !self.pause_between_tries(&mut run, next_ask_at, end, &guard, pace).await {
                         return stage.stopped();
                     }
                     continue;
@@ -398,8 +493,13 @@ impl TakerSwap {
             if let (true, Some(reason)) = (claim_unread, unanswered.as_ref()) {
                 self.say_nothing_is_sent(&mut run.wait_log, reason, pace);
                 let now = pace.now();
-                let pause = run.unanswered.pause_after(now, lock);
-                if !self.pause_between_tries(&mut run, now + pause, pace).await {
+                let pause = run.counts.unanswered.pause_after(now, lock);
+                let next_look_at = run.next_try_at(now, pause);
+                let end = NoClaim::NoAgreedAnswer { next_look_at };
+                if !self
+                    .pause_between_tries(&mut run, next_look_at, end, &guard, pace)
+                    .await
+                {
                     return stage.stopped();
                 }
                 continue;
@@ -414,27 +514,33 @@ impl TakerSwap {
             run.looks_first = true;
             let tried_at = pace.now();
             let err = match self.send_claim(None).compat().await {
-                Ok(claim) => return self.claim_sent(claim, true),
+                Ok(claim) => return self.claim_sent(&mut guard, claim, true),
                 Err(err) => err,
             };
             if is_send_stopped_before_signing(&err.get_plain_text_format()) {
                 return stage.stopped();
             }
             run.first_send_after_restart = false;
-            run.open_asks = 0;
-            run.tries = run.tries.saturating_add(1);
+            run.counts.open_asks = 0;
+            run.counts.tries = run.counts.tries.saturating_add(1);
+            run.attempts = run.attempts.saturating_add(1);
             let first_failed_at = *run.first_failed_at.get_or_insert(tried_at);
             let line = format!(
                 "Swap {}: sending the claim of the {} maker payment failed, try {}; the node keeps trying until the claim is in or the maker's refund is confirmed",
-                uuid, ticker, run.tries
+                uuid, ticker, run.attempts
             );
             let last_error = match self.claim_send_failed(&err, line, &mut run.kept, pace).await {
-                Ok(held) => return self.claim_sent(held, false),
+                Ok(held) => return self.claim_sent(&mut guard, held, false),
                 Err(last_error) => last_error,
             };
             let now = pace.now();
-            let next_try_at = now + claim_pause_secs(run.tries, now, lock);
-            if run.tries >= QUICK_TRIES {
+            let pause = claim_pause_secs(run.counts.tries, now, lock);
+            let next_try_at = run.next_try_at(now, pause);
+            let end = NoClaim::SendFailed {
+                kind: last_error.clone(),
+                next_try_at,
+            };
+            if run.attempts >= QUICK_TRIES {
                 pace.report(
                     Level::Info,
                     format!(
@@ -445,7 +551,7 @@ impl TakerSwap {
                     ),
                 );
                 run.shown = Some(ClaimRetry {
-                    attempts: run.tries,
+                    attempts: run.attempts,
                     first_failed_at,
                     last_tried_at: tried_at,
                     next_try_at,
@@ -453,7 +559,7 @@ impl TakerSwap {
                 });
                 self.save_claim_retry(&run.shown, pace).await;
             }
-            if !self.pause_between_tries(&mut run, next_try_at, pace).await {
+            if !self.pause_between_tries(&mut run, next_try_at, end, &guard, pace).await {
                 return stage.stopped();
             }
         }
@@ -462,12 +568,13 @@ impl TakerSwap {
     /// The end of the claim stage with the claim `transaction`: `MakerPaymentSpent`, and the confirm stage next
     /// (CRD ch.51 §51.6L R128). `announce` sends the transaction-helper message; it is `false` for a kept
     /// transaction a node holds (§51.6M R143), whose message was sent at the send's error.
-    fn claim_sent(&self, transaction: TransactionEnum, announce: bool) -> StageEnd {
+    fn claim_sent(&self, guard: &mut ClaimStageGuard<'_>, transaction: TransactionEnum, announce: bool) -> StageEnd {
         if announce {
             self.announce_claim(&transaction);
         }
         let claim = identifier(&transaction);
         log!({"Maker payment spend tx {:02x}", claim.tx_hash });
+        guard.finish(ClaimStage::Confirming(claim.tx_hash.clone()), Ok(transaction));
         // CRD ch.51 §51.6L R128: the claim's confirmation is read next.
         (Some(TakerSwapCommand::ConfirmMakerPaymentSpend), vec![
             TakerSwapEvent::MakerPaymentSpent(claim),
@@ -570,34 +677,59 @@ impl TakerSwap {
         }
     }
 
-    /// Waits until `until` on the clock of `pace`, and checks at least once a second whether the node is stopping.
-    /// Answers `false` when it is.
-    async fn pause_until(&self, until: u64, pace: Pace) -> bool {
+    /// Waits until `until` on the clock of `pace`, and checks at least once a second whether the node is stopping and
+    /// whether a try is `requested`.
+    async fn pause_until(&self, until: u64, requested: impl Fn() -> bool, pace: Pace) -> PauseEnd {
         loop {
             if self.ctx.is_stopping() {
-                return false;
+                return PauseEnd::Stopping;
             }
             if pace.now() >= until {
-                return true;
+                return PauseEnd::Passed;
+            }
+            if requested() {
+                return PauseEnd::Requested;
             }
             (pace.claim.pause_step)(1.).await;
         }
     }
 
-    /// The pause before the next try or look of the send stage. The saved swap shows its end as the next try, except
-    /// for the short pauses between quick looks.
-    async fn pause_between_tries(&self, run: &mut SendRun, until: u64, pace: Pace) -> bool {
+    /// The pause before the next try or look of the send stage, after one that ended with `end`, which the waiting
+    /// callers get. The saved swap shows the end of the pause as the next try, except for the short pauses between
+    /// quick looks that nobody waits for. A caller that comes during the pause ends it. Answers `false` when the node
+    /// is stopping.
+    async fn pause_between_tries(
+        &self,
+        run: &mut SendRun,
+        until: u64,
+        end: NoClaim,
+        guard: &ClaimStageGuard<'_>,
+        pace: Pace,
+    ) -> bool {
         if let Some(kept) = run.kept.as_mut() {
             kept.cleared = false;
         }
         let shown_already = run.shown.as_ref().is_none_or(|shown| shown.next_try_at == until);
-        if !shown_already && until >= pace.now() + SHOWN_PAUSE_SECS {
+        if !shown_already && (until >= pace.now() + SHOWN_PAUSE_SECS || guard.is_waited_for()) {
             if let Some(shown) = run.shown.as_mut() {
                 shown.next_try_at = until;
             }
             self.save_claim_retry(&run.shown, pace).await;
         }
-        self.pause_until(until, pace).await
+        guard.pause(end);
+        match self.pause_until(until, || guard.is_waited_for(), pace).await {
+            PauseEnd::Stopping => return false,
+            PauseEnd::Passed => (),
+            PauseEnd::Requested => {
+                run.requested = Some(PausedAt {
+                    planned: until,
+                    counts: run.counts.clone(),
+                });
+                run.ask_about_the_kept_claim_first();
+            },
+        }
+        guard.begin_try();
+        true
     }
 
     /// Writes the state of the tries into the saved swap. The record is read, changed and written whole, so only the
@@ -741,6 +873,7 @@ impl TakerSwap {
         let interval = pace.claim.rebroadcast_interval_secs;
         let entered_at = pace.now();
         let mut run = ConfirmRun {
+            stage: self.claim_requests.enter_confirm_stage(claim.tx_hash.clone()),
             kept: self.claim_to_ask_about(coin.tx_enum_from_bytes(&claim.tx_hex).ok()),
             claim,
             new_claim_due: false,
@@ -767,9 +900,10 @@ impl TakerSwap {
             let read = coin.wait_for_confirmations(hex, confirmations, false, read_until, WAIT_CONFIRM_INTERVAL);
             let error = match read.compat().await {
                 Ok(()) => {
+                    run.stage.finish(ClaimStage::Ending, Err(NoClaim::Finishing));
                     return Ok((Some(TakerSwapCommand::Finish), vec![
                         TakerSwapEvent::MakerPaymentSpendConfirmed,
-                    ]))
+                    ]));
                 },
                 Err(e) => e,
             };
@@ -807,7 +941,7 @@ impl TakerSwap {
                 // The answer about this claim is final; it is read again when there is something to do.
                 next_read_at = next_read_at.max(run.look_due_at(failed));
             }
-            if !self.pause_until(next_read_at, pace).await {
+            if let PauseEnd::Stopping = self.pause_until(next_read_at, || false, pace).await {
                 return Ok(confirm_stopped());
             }
         }
@@ -823,7 +957,7 @@ impl TakerSwap {
     /// One look of the confirm stage at the maker payment after a read that ended without a confirmation, and what it
     /// leads to. `failed` says that the read answered that the claim was mined and failed. `Some` is the end of the
     /// stage.
-    async fn look_from_confirm_stage(&self, run: &mut ConfirmRun, failed: bool, pace: Pace) -> Option<StageEnd> {
+    async fn look_from_confirm_stage(&self, run: &mut ConfirmRun<'_>, failed: bool, pace: Pace) -> Option<StageEnd> {
         let uuid = id_for_log(&self.uuid);
         let coin = &self.maker_coin;
         let ticker = coin.ticker();
@@ -840,7 +974,7 @@ impl TakerSwap {
                     run.unanswered.answered();
                     run.refund_looks = 0;
                     if tx.tx_hash() != run.claim.tx_hash {
-                        run.claim = identifier(&tx);
+                        run.set_claim(identifier(&tx));
                         run.kept = self.claim_to_ask_about(Some(tx));
                         run.new_claim_due = false;
                         pace.report(Level::Info, claim_adopted_line(&self.uuid, ticker, &run.claim));
@@ -851,6 +985,7 @@ impl TakerSwap {
                     if self.refund_is_confirmed(&refund, pace).await {
                         let unspent = self.unspent_taker_payment_note(pace).await;
                         let text = refunded_after_claim_text(ticker, &run.claim, &refund.tx_hash(), &unspent);
+                        run.stage.finish(ClaimStage::Ending, Err(NoClaim::Refunded));
                         // R131 item 2: no refund chain follows.
                         return Some((Some(TakerSwapCommand::Finish), vec![
                             TakerSwapEvent::MakerPaymentSpendConfirmFailed(text.into()),
@@ -913,7 +1048,7 @@ impl TakerSwap {
             let reason = match self.ask_about_kept_claim(&mut run.kept, pace).await {
                 BeforeSend::Held(tx) => {
                     if tx.tx_hash() != run.claim.tx_hash {
-                        run.claim = identifier(&tx);
+                        run.set_claim(identifier(&tx));
                     }
                     return None;
                 },
@@ -952,7 +1087,7 @@ impl TakerSwap {
 
     /// Sends the claim again that was mined and failed (R130): the first [`QUICK_TRIES`] resends of a run follow the
     /// reads, the later ones are an hour apart.
-    async fn resend_failed_claim(&self, run: &mut ConfirmRun, pace: Pace) -> Option<StageEnd> {
+    async fn resend_failed_claim(&self, run: &mut ConfirmRun<'_>, pace: Pace) -> Option<StageEnd> {
         run.resends = run.resends.saturating_add(1);
         let sent = send_failed_claim_again(self, &run.claim, run.resends, pace.claim.report).await;
         let now = pace.now();
@@ -960,7 +1095,7 @@ impl TakerSwap {
         run.next_resend_at = next_resend_at(run.resends, now, lock);
         match sent {
             Ok(tx) => {
-                run.claim = identifier(&tx);
+                run.set_claim(identifier(&tx));
                 run.kept = self.claim_to_ask_about(Some(tx));
                 run.next_look_at = not_past_the_lead(now, now + pace.claim.rebroadcast_interval_secs, lock);
                 None
@@ -973,7 +1108,7 @@ impl TakerSwap {
     /// Broadcasts the bytes of a UTXO claim again (R138), also after a look without an agreed answer: such a broadcast
     /// costs nothing when the payment is spent already. When the servers refuse them for their fee, a new claim is
     /// built, because these bytes can not get in any more. Every other outcome changes nothing.
-    async fn broadcast_claim_again(&self, run: &mut ConfirmRun, pace: Pace) -> Option<StageEnd> {
+    async fn broadcast_claim_again(&self, run: &mut ConfirmRun<'_>, pace: Pace) -> Option<StageEnd> {
         let uuid = id_for_log(&self.uuid);
         let ticker = self.maker_coin.ticker();
         pace.report(Level::Info, rebroadcast_line(&self.uuid, ticker, &run.claim));
@@ -1002,7 +1137,7 @@ impl TakerSwap {
 
     /// Signs and sends a new claim in the place of the current one, which is kept as the current one when the send
     /// fails. `reason` is the fixed phrase of why.
-    async fn send_new_claim(&self, run: &mut ConfirmRun, reason: &str, pace: Pace) -> Option<StageEnd> {
+    async fn send_new_claim(&self, run: &mut ConfirmRun<'_>, reason: &str, pace: Pace) -> Option<StageEnd> {
         let uuid = id_for_log(&self.uuid);
         let ticker = self.maker_coin.ticker();
         if self.ctx.is_stopping() {
@@ -1021,7 +1156,7 @@ impl TakerSwap {
                         tx.tx_hash()
                     ),
                 );
-                run.claim = identifier(&tx);
+                run.set_claim(identifier(&tx));
                 run.kept = self.claim_to_ask_about(Some(tx));
                 run.new_claim_due = false;
             },
@@ -1034,7 +1169,7 @@ impl TakerSwap {
                     uuid, ticker, run.claim.tx_hash, reason
                 );
                 if let Ok(held) = self.claim_send_failed(&err, line, &mut run.kept, pace).await {
-                    run.claim = identifier(&held);
+                    run.set_claim(identifier(&held));
                 }
                 run.new_claim_due = run.kept.is_none();
             },

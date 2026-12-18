@@ -301,11 +301,7 @@ async fn status_of_request(
     };
     // R116: without `include_recovery_preview` no coin is reached.
     let recovery_preview = match include_recovery_preview {
-        true => Some(
-            super::swap_rpc::recovery_preview(&ctx, uuid, swap)
-                .await
-                .map_err(internal)?,
-        ),
+        true => Some(super::swap_rpc::recovery_preview(&ctx, uuid).await.map_err(internal)?),
         false => None,
     };
     let mut answer = status(&ctx, uuid, role, SwapRecordVersion::Legacy, facts).await?;

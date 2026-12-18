@@ -52,8 +52,10 @@ The parts are built in this order, each as its own PR into `dev` with its CRD te
     claim the maker payment, and watches a claim it has sent, until the claim is confirmed or the maker's refund is.
     No number of tries and no deadline ends the swap before. The saved swap shows the state of the tries. CRD
     ch.51, status note of 2026-12-17 at the end of §51.6M. Added by the maintainer's decision of 2026-12-15. *Built
-    in PR #649.* Two further PRs let `recover_funds_of_swap` start a try in a running swap, and open swaps again
-    that ended before this rule.
+    in PR #649.*
+15. **The recovery call for a swap that is still claiming.** `recover_funds_of_swap` starts a try in the running swap
+    and answers with its result. CRD ch.51, second status note of 2026-12-17 at the end of §51.6M. *Built in PR #654.* A
+    further PR opens swaps again that ended before the rule of part 14.
 
 ### EVM nonce handling
 

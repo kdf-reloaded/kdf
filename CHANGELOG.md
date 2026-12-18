@@ -143,6 +143,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   limitations". The maker's claim and the refunds of both sides are unchanged. This applies to every coin family.
   Detail: PR #649; CRD ch.51, status note of 2026-12-17 at the end of §51.6M; ch.44, status note of 2026-12-17 after
   R44.8A.2.
+- **`recover_funds_of_swap` starts a try at once for a taker swap that is still claiming.** The call used to refuse a
+  swap that was not finished. For a legacy taker swap that cannot send its claim of the maker payment, it now ends the
+  pause between two tries, waits for the try and answers with its result: the claim, or why nothing was sent and when
+  the node tries again by itself. The call sends nothing itself, so it cannot lead to two claims at the same time. A
+  claim that was already sent is named in the answer. The node's own tries keep their times, however often the method
+  is called.
+  - The member `recoverable` of the swap status is now also true for such a swap once its claim has failed three times,
+    although the swap is not finished. A wallet that offers the recovery by this member offers it then as well.
+  - The recovery preview of `my_swap_recovery_status` answers `would_send` for such a swap without a look at the chain.
+  - `use_recorded_tx` is refused for such a swap: the node handles its recorded claims itself.
+
+  Other unfinished swaps are refused as before. Detail: PR #654; CRD ch.51, second status note of 2026-12-17 at the
+  end of §51.6M.
 - **A failed send in a legacy swap names its transaction in the swap's events.** Six failure events of a legacy swap
   (`MakerPaymentTransactionFailed`, `TakerPaymentTransactionFailed`, `TakerPaymentSpendFailed`,
   `MakerPaymentSpendFailed`, `MakerPaymentRefundFailed`, `TakerPaymentRefundFailed`) gain the optional member
@@ -819,6 +832,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   EVM nonce read, in PR #633.
 - [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 14 added and built: the taker
   claims until the claim is in or the maker's refund is confirmed, in PR #649.
+- [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 15 added and built:
+  `recover_funds_of_swap` for a swap that is still claiming, in PR #654.
 
 ### Known limitations
 
