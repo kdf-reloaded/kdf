@@ -283,6 +283,48 @@ impl SwapOps for UtxoStandardCoin {
         utxo_common::send_taker_fee(self.clone(), dex_fee, fee_addr)
     }
 
+    async fn send_taker_fee_saved_first(
+        &self,
+        dex_fee: &DexFee,
+        fee_addr: &[u8],
+        _uuid: &[u8],
+        save: crate::saved_fee::SaveSignedFee,
+    ) -> Option<Result<TransactionEnum, TransactionErr>> {
+        Some(utxo_common::send_taker_fee_saved_first(self.clone(), dex_fee, fee_addr, save).await)
+    }
+
+    async fn broadcast_saved_taker_fee(&self, tx_bytes: &[u8]) -> Option<Result<TransactionEnum, TransactionErr>> {
+        Some(utxo_common::broadcast_saved_taker_fee(self, tx_bytes).await)
+    }
+
+    fn saves_payment_before_broadcast(&self) -> bool { crate::utxo::payment_dead::saves_payments(self.as_ref()) }
+
+    async fn send_payment_saved_first(
+        &self,
+        payment: &crate::saved_payment::SwapPaymentArgs,
+        save: crate::saved_fee::SaveSignedFee,
+    ) -> Option<Result<TransactionEnum, TransactionErr>> {
+        if !crate::utxo::payment_dead::saves_payments(self.as_ref()) {
+            return None;
+        }
+        Some(utxo_common::send_payment_saved_first(self.clone(), payment, save).await)
+    }
+
+    async fn broadcast_saved_payment(&self, tx_bytes: &[u8]) -> Option<Result<TransactionEnum, TransactionErr>> {
+        if !crate::utxo::payment_dead::saves_payments(self.as_ref()) {
+            return None;
+        }
+        Some(utxo_common::broadcast_saved_payment(self, tx_bytes).await)
+    }
+
+    async fn is_saved_payment_dead(
+        &self,
+        tx_bytes: &[u8],
+        payment: &crate::saved_payment::SwapPaymentArgs,
+    ) -> Result<bool, String> {
+        utxo_common::is_saved_payment_dead(self.as_ref(), &self.swap_evidence_policy(), tx_bytes, payment).await
+    }
+
     fn send_maker_payment(
         &self,
         time_lock: u32,
@@ -497,6 +539,12 @@ impl SwapOps for UtxoStandardCoin {
         )
     }
 
+    /// CRD ch.39 R39.5.13 for the UTXO family of ch.51 R88 item 3: a refund the node rejected as non-final
+    /// goes back to the refund gate until the leg's refund deadline.
+    fn retriable_refund_rejection(&self, rejection: &str) -> Option<String> {
+        utxo_common::non_final_rejection(rejection)
+    }
+
     fn negotiate_swap_contract_addr(
         &self,
         _other_side_address: Option<&[u8]>,
@@ -636,6 +684,33 @@ impl MmCoin for UtxoStandardCoin {
             crate::swap_evidence::ReadyMode::Pause,
         )
         .await
+    }
+
+    /// The room of the wallet's chain of unconfirmed transactions (`crate::utxo::chain_room`).
+    async fn unconfirmed_chain_room(&self, request: crate::ChainRoomRequest) -> Result<(), crate::ChainRoomRefusal> {
+        crate::utxo::chain_room::swap_chain_room(self, &self.chain_ledger_scope(), &request).await
+    }
+
+    async fn unconfirmed_chain_rooms(
+        &self,
+        asks: Vec<crate::ChainRoomAsk>,
+        locked: BigDecimal,
+    ) -> crate::ChainRoomJudgement {
+        crate::utxo::chain_room::judge::judge_chain_rooms(self, &self.chain_ledger_scope(), &asks, &locked).await
+    }
+
+    async fn unconfirmed_chain_changed(&self, last: crate::ChainRoomState) -> bool {
+        crate::utxo::chain_room::judge::chain_changed(&self.utxo_arc, &self.chain_ledger_scope(), &last).await
+    }
+
+    fn reserve_chain_places(&self, uuid: crate::SwapKey, places: u32) {
+        crate::utxo::chain_room::reserve_chain_places(&self.utxo_arc, self.ticker(), uuid, places)
+    }
+
+    fn release_chain_place(&self, uuid: &crate::SwapKey) { self.utxo_arc.chain_places.release_one(uuid, self.ticker()) }
+
+    fn release_chain_places(&self, uuid: &crate::SwapKey) {
+        self.utxo_arc.chain_places.release_all(uuid, self.ticker())
     }
 
     fn get_raw_transaction(&self, req: RawTransactionRequest) -> RawTransactionFut {

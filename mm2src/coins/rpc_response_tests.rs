@@ -317,6 +317,36 @@ mod electrum_responses {
         assert_eq!(unspent.height, None);
     }
 
+    /// CRD ch.38 R38.5B.4 step 3: a positive height is confirmed, height 0 (the mempool) is unconfirmed, and a
+    /// missing height says nothing. The height itself is kept as the server gave it.
+    #[test]
+    fn test_electrum_unspent_confirmation_state() {
+        use crate::utxo::rpc_clients::{UnspentConfirmation, UnspentInfo};
+        for (height, expected) in [
+            ("650000", UnspentConfirmation::Confirmed),
+            ("1", UnspentConfirmation::Confirmed),
+            ("0", UnspentConfirmation::Unconfirmed),
+            ("null", UnspentConfirmation::NotKnown),
+        ] {
+            let json_str = format!(
+                r#"{{"height": {height}, "tx_hash": "a08e6907dbbd3d809776dbfc5d82e371b764ed838b5655e72f463568df1aadf0", "tx_pos": 0, "value": 50000}}"#
+            );
+            let unspent: ElectrumUnspent = json::from_str(&json_str).unwrap();
+            assert_eq!(
+                UnspentConfirmation::from_electrum_height(unspent.height),
+                expected,
+                "{height}"
+            );
+            let info = UnspentInfo::from(unspent.clone());
+            assert_eq!(info.confirmation, expected, "{height}");
+            assert_eq!(info.height, unspent.height);
+        }
+        // The member left out altogether is a missing height too.
+        let json_str = r#"{"tx_hash": "a08e6907dbbd3d809776dbfc5d82e371b764ed838b5655e72f463568df1aadf0", "tx_pos": 0, "value": 50000}"#;
+        let unspent: ElectrumUnspent = json::from_str(json_str).unwrap();
+        assert_eq!(UnspentInfo::from(unspent).confirmation, UnspentConfirmation::NotKnown);
+    }
+
     #[test]
     fn test_electrum_balance() {
         let json_str = r#"{"confirmed": 1000000, "unconfirmed": 50000}"#;

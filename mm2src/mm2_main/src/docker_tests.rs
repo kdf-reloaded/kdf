@@ -109,6 +109,8 @@ mod docker_tests {
     #[rustfmt::skip]
     mod qrc20_tests;
     #[rustfmt::skip]
+    mod regtest_bchd;
+    #[rustfmt::skip]
     mod slp_tests;
     #[rustfmt::skip]
     mod solana_tests;
@@ -122,7 +124,7 @@ mod docker_tests {
     use chain::{OutPoint, TransactionOutput};
     use coins::eth::{eth_coin_from_conf_and_request, EthCoin};
     use coins::utxo::bch::{bch_coin_from_conf_and_params, BchActivationRequest, BchCoin};
-    use coins::utxo::rpc_clients::{UnspentInfo, UtxoRpcClientEnum};
+    use coins::utxo::rpc_clients::{UnspentConfirmation, UnspentInfo, UtxoRpcClientEnum};
     use coins::utxo::slp::SlpToken;
     use coins::utxo::slp::{slp_genesis_output, SlpOutput};
     use coins::utxo::utxo_common::{send_outputs_from_my_address, tx_size_in_v_bytes, UtxoTxBuilder};
@@ -612,6 +614,7 @@ mod docker_tests {
                     },
                     value: tx.outputs[2].value,
                     height: None,
+                    confirmation: UnspentConfirmation::NotKnown,
                 });
                 sent_tx.push(tx);
             }
@@ -628,16 +631,23 @@ mod docker_tests {
         let after = now_ms();
         log!("Took "(after - before));
 
+        // The replacement may hold one outpoint twice: the last change is listed above (`NotKnown`) and supplied by
+        // the record as the change of the 99th payment (`Unconfirmed`); the two copies differ in that state. The
+        // listing keeps one entry per outpoint, the most certain one, so the test reduces the set the same way.
+        unspents.sort_by_key(|unspent| unspent.confirmation);
+        let mut seen = std::collections::HashSet::new();
+        unspents.retain(|unspent| seen.insert(unspent.outpoint));
+
         let last_tx = sent_tx.last().unwrap();
-        let expected_unspent = UnspentInfo {
-            outpoint: OutPoint {
-                hash: last_tx.hash(),
-                index: 2,
-            },
-            value: last_tx.outputs[2].value,
-            height: None,
-        };
-        assert_eq!(vec![expected_unspent], unspents);
+        assert_eq!(unspents.len(), 1, "{unspents:?}");
+        assert_eq!(unspents[0].outpoint, OutPoint {
+            hash: last_tx.hash(),
+            index: 2,
+        });
+        assert_eq!(unspents[0].value, last_tx.outputs[2].value);
+        assert_eq!(unspents[0].height, None);
+        // The listed copy says `NotKnown`, the record's copy `Unconfirmed`; `NotKnown` is the more certain state.
+        assert_eq!(unspents[0].confirmation, UnspentConfirmation::NotKnown);
     }
 
     // https://github.com/KomodoPlatform/atomicDEX-API/issues/554

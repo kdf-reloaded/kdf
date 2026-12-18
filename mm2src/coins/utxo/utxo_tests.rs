@@ -216,6 +216,7 @@ pub(crate) fn utxo_coin_fields_for_test(
             header_layout_fallback_logged: Default::default(),
             header_time_only_logged: Default::default(),
             min_fee_retry: crate::utxo::min_fee_retry::MinFeeRetry::new(true),
+            unconfirmed_chain_limit: crate::utxo::chain_room::DEFAULT_UNCONFIRMED_CHAIN_LIMIT,
         },
         decimals: TEST_COIN_DECIMALS,
         dust_amount: UTXO_DUST_AMOUNT,
@@ -230,6 +231,7 @@ pub(crate) fn utxo_coin_fields_for_test(
         block_headers_storage: None,
         recently_spent_outpoints: Arc::new(AsyncMutex::new(RecentlySpentOutPoints::new(my_script_pubkey))),
         spent_record_is_shared: false,
+        chain_places: Default::default(),
         tx_hash_algo: TxHashAlgo::DSHA256,
         check_utxo_maturity: false,
         swap_evidence: crate::SwapEvidencePolicy::NotAdopted,
@@ -288,6 +290,45 @@ fn test_utxo_families_do_not_opt_in_to_watchers() {
     assert!(!utxo_coin_from_fields(fields()).is_supported_by_watchers());
     assert!(!QtumCoin::from(UtxoArc::new(fields())).is_supported_by_watchers());
     assert!(!crate::utxo::bch::bch_coin_without_network_for_test().is_supported_by_watchers());
+}
+
+/// CRD ch.39 R39.5.13 applied to the UTXO family of ch.51 R88 item 3: a standard UTXO coin (KMD among them),
+/// BCH, the QTUM base coin and an SLP token (whose refund is a transaction of its platform chain) retry a refund
+/// the node rejected as non-final and keep every other rejection terminal.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn test_utxo_families_retry_a_non_final_refund_rejection() {
+    use crate::utxo::slp::SlpToken;
+
+    const NON_FINAL: &str = "the transaction was rejected by network rules.\n\nnon-final (code 64)\n[0100]";
+    const MISSING_INPUTS: &str =
+        "the transaction was rejected by network rules.\n\nbad-txns-inputs-missingorspent\n[0100]";
+
+    let fields = || utxo_coin_fields_for_test(UtxoRpcClientEnum::Native(native_client_for_test()), None, false);
+    let utxo = utxo_coin_from_fields(fields());
+    let kmd = software_coin_for_test("KMD");
+    let qtum = QtumCoin::from(UtxoArc::new(fields()));
+    let bch = crate::utxo::bch::bch_coin_without_network_for_test();
+    let token_id = H256::from("bb309e48930671582bea508f9a1d9b491e49b69be3d6f372dc08da2ac6e90eb7");
+    let slp = SlpToken::new(4, "FUSD".into(), token_id, bch.clone(), 0);
+    let answers: [(&str, &dyn SwapOps); 5] = [
+        ("UTXO", &utxo),
+        ("KMD", &kmd),
+        ("QTUM", &qtum),
+        ("BCH", &bch),
+        ("SLP", &slp),
+    ];
+    for (family, coin) in answers {
+        let quoted = coin
+            .retriable_refund_rejection(NON_FINAL)
+            .unwrap_or_else(|| panic!("{family} retries a non-final rejection"));
+        assert!(quoted.contains("non-final (code 64)"), "{family}: {quoted}");
+        assert_eq!(
+            coin.retriable_refund_rejection(MISSING_INPUTS),
+            None,
+            "{family} keeps another rejection terminal"
+        );
+    }
 }
 
 /// T60.1: exact minimum trading volume values, ticker-independent (R38.6.6e, R38.6.6f).
@@ -664,6 +705,7 @@ fn test_generate_transaction() {
         value: 10000000000,
         outpoint: OutPoint::default(),
         height: Default::default(),
+        confirmation: UnspentConfirmation::NotKnown,
     }];
 
     let outputs = vec![TransactionOutput {
@@ -682,6 +724,7 @@ fn test_generate_transaction() {
         value: 100000,
         outpoint: OutPoint::default(),
         height: Default::default(),
+        confirmation: UnspentConfirmation::NotKnown,
     }];
 
     let outputs = vec![TransactionOutput {
@@ -707,6 +750,7 @@ fn test_generate_transaction() {
         value: 100000,
         outpoint: OutPoint::default(),
         height: Default::default(),
+        confirmation: UnspentConfirmation::NotKnown,
     }];
 
     let outputs = vec![TransactionOutput {
@@ -733,6 +777,7 @@ fn test_generate_transaction() {
         value: 100000,
         outpoint: OutPoint::default(),
         height: Default::default(),
+        confirmation: UnspentConfirmation::NotKnown,
     }];
 
     let outputs = vec![TransactionOutput {
@@ -761,6 +806,7 @@ fn required_inputs_test_unspent(seed: u8, value: u64) -> UnspentInfo {
             index: 0,
         },
         height: Default::default(),
+        confirmation: UnspentConfirmation::NotKnown,
     }
 }
 
@@ -1135,6 +1181,7 @@ fn test_withdraw_impl_set_fixed_fee() {
             },
             value: 1000000000,
             height: Default::default(),
+            confirmation: UnspentConfirmation::NotKnown,
         }];
         MockResult::Return(Box::pin(futures::future::ok((unspents, cache))))
     });
@@ -1185,6 +1232,7 @@ fn test_withdraw_impl_sat_per_kb_fee() {
             },
             value: 1000000000,
             height: Default::default(),
+            confirmation: UnspentConfirmation::NotKnown,
         }];
         MockResult::Return(Box::pin(futures::future::ok((unspents, cache))))
     });
@@ -1271,6 +1319,7 @@ fn explicit_fee_withdraw_on_coin_with_fee(
                 },
                 value: input_value,
                 height: Default::default(),
+                confirmation: UnspentConfirmation::NotKnown,
             })
             .collect();
         MockResult::Return(Box::pin(futures::future::ok((unspents, cache))))
@@ -1418,6 +1467,7 @@ fn test_withdraw_impl_sat_per_kb_fee_amount_equal_to_max() {
             },
             value: 1000000000,
             height: Default::default(),
+            confirmation: UnspentConfirmation::NotKnown,
         }];
         MockResult::Return(Box::pin(futures::future::ok((unspents, cache))))
     });
@@ -1468,6 +1518,7 @@ fn test_withdraw_impl_sat_per_kb_fee_amount_equal_to_max_dust_included_to_fee() 
             },
             value: 1000000000,
             height: Default::default(),
+            confirmation: UnspentConfirmation::NotKnown,
         }];
         MockResult::Return(Box::pin(futures::future::ok((unspents, cache))))
     });
@@ -1518,6 +1569,7 @@ fn test_withdraw_impl_sat_per_kb_fee_amount_over_max() {
             },
             value: 1000000000,
             height: Default::default(),
+            confirmation: UnspentConfirmation::NotKnown,
         }];
         MockResult::Return(Box::pin(futures::future::ok((unspents, cache))))
     });
@@ -1555,6 +1607,7 @@ fn test_withdraw_impl_sat_per_kb_fee_max() {
             },
             value: 1000000000,
             height: Default::default(),
+            confirmation: UnspentConfirmation::NotKnown,
         }];
         MockResult::Return(Box::pin(futures::future::ok((unspents, cache))))
     });
@@ -1610,6 +1663,7 @@ fn test_withdraw_kmd_rewards_impl(
             },
             value: tx.outputs[0].value,
             height: unspent_height,
+            confirmation: UnspentConfirmation::from_electrum_height(unspent_height),
         }];
         let cache = block_on(coin.as_ref().recently_spent_outpoints.lock());
         MockResult::Return(Box::pin(futures::future::ok((unspents, cache))))
@@ -1710,6 +1764,7 @@ fn test_withdraw_kmd_rewards_post_fork_reduction() {
             },
             value: UTXO_VALUE,
             height: Some(UTXO_HEIGHT),
+            confirmation: UnspentConfirmation::Confirmed,
         }];
         let cache = block_on(coin.as_ref().recently_spent_outpoints.lock());
         MockResult::Return(Box::pin(futures::future::ok((unspents, cache))))
@@ -1981,6 +2036,7 @@ fn test_kmd_rewards_info_agrees_with_kmd_interest_post_fork() {
             },
             value: UTXO_VALUE,
             height: Some(UTXO_HEIGHT),
+            confirmation: UnspentConfirmation::Confirmed,
         }];
         MockResult::Return(Box::new(futures01::future::ok(unspents)))
     });
@@ -2037,6 +2093,7 @@ fn test_withdraw_doc_rewards_none() {
             },
             value: tx.outputs[0].value,
             height: Some(1431628),
+            confirmation: UnspentConfirmation::Confirmed,
         }];
         let cache = block_on(coin.as_ref().recently_spent_outpoints.lock());
         MockResult::Return(Box::pin(futures::future::ok((unspents, cache))))
@@ -2268,6 +2325,7 @@ fn test_generate_transaction_relay_fee_is_used_when_dynamic_fee_is_lower() {
         value: 1000000000,
         outpoint: OutPoint::default(),
         height: Default::default(),
+        confirmation: UnspentConfirmation::NotKnown,
     }];
 
     let outputs = vec![TransactionOutput {
@@ -2312,6 +2370,7 @@ fn test_generate_transaction_relay_fee_is_used_when_dynamic_fee_is_lower_and_ded
         value: 1000000000,
         outpoint: OutPoint::default(),
         height: Default::default(),
+        confirmation: UnspentConfirmation::NotKnown,
     }];
 
     let outputs = vec![TransactionOutput {
@@ -2355,6 +2414,7 @@ fn test_generate_transaction_forced_relay_fee_is_proportional_r38_6_6b() {
         value: 100_000,
         outpoint: OutPoint::default(),
         height: Default::default(),
+        confirmation: UnspentConfirmation::NotKnown,
     }];
     // one input and a 40-byte output script make a 226-byte transaction without a change output
     let outputs = vec![TransactionOutput {
@@ -2394,6 +2454,7 @@ fn test_generate_tx_fee_is_correct_when_dynamic_fee_is_larger_than_relay() {
             value: 1000000000,
             outpoint: OutPoint::default(),
             height: Default::default(),
+            confirmation: UnspentConfirmation::NotKnown,
         };
         20
     ];
@@ -2661,8 +2722,9 @@ fn test_network_info_negative_time_offset() {
     let _info: NetworkInfo = json::from_str(&info_str).unwrap();
 }
 
-/// A server that answers a protocol version outside the client's range is removed from the pool; with no other
-/// server the activation probe fails (CRD ch.38 R38.6.4e item 1, R38.6.4k-R item 5), naming the server.
+/// A server that answers a protocol version outside the client's range is left out; with no other server the activation
+/// probe fails after its three rounds (CRD ch.38 R38.6.4e item 1, status note of 2026-12-15 before R38.6.4g, items (d) and
+/// (f)), naming the server.
 #[test]
 #[cfg(not(target_arch = "wasm32"))]
 fn test_unavailable_electrum_proto_version() {
@@ -2692,7 +2754,8 @@ fn test_unavailable_electrum_proto_version() {
     .err()
     .unwrap();
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(5),
+        // Two pauses of 2 s lie between the rounds.
+        started.elapsed() < std::time::Duration::from_secs(10),
         "{:?}",
         started.elapsed()
     );
@@ -2948,6 +3011,7 @@ fn test_qtum_my_balance() {
                 },
                 value: 5000000000,
                 height: Default::default(),
+                confirmation: UnspentConfirmation::NotKnown,
             },
             UnspentInfo {
                 outpoint: OutPoint {
@@ -2956,6 +3020,7 @@ fn test_qtum_my_balance() {
                 },
                 value: 1600000000,
                 height: Default::default(),
+                confirmation: UnspentConfirmation::NotKnown,
             },
         ];
         // unspendable (2.0)
@@ -2966,6 +3031,7 @@ fn test_qtum_my_balance() {
             },
             value: 200000000,
             height: Default::default(),
+            confirmation: UnspentConfirmation::NotKnown,
         }];
         MockResult::Return(Box::pin(futures::future::ok((
             MatureUnspentList { mature, immature },
@@ -3068,6 +3134,7 @@ fn test_get_mature_unspent_ordered_map_from_cache_impl(
             },
             value: 1000000000,
             height: unspent_height,
+            confirmation: UnspentConfirmation::from_electrum_height(unspent_height),
         }];
         MockResult::Return(Box::new(futures01::future::ok(unspents)))
     });
@@ -3242,11 +3309,13 @@ fn test_native_client_unspents_filtered_using_tx_cache_single_tx_in_cache() {
             outpoint: tx.inputs[0].previous_output.clone(),
             value: 886737,
             height: Some(642293),
+            confirmation: UnspentConfirmation::Confirmed,
         },
         UnspentInfo {
             outpoint: tx.inputs[1].previous_output.clone(),
             value: 88843,
             height: Some(642293),
+            confirmation: UnspentConfirmation::Confirmed,
         },
     ];
 
@@ -3267,6 +3336,8 @@ fn test_native_client_unspents_filtered_using_tx_cache_single_tx_in_cache() {
         },
         value: tx.outputs[2].value,
         height: None,
+        // The recently-spent record supplies it: the change of a transaction this node broadcast.
+        confirmation: UnspentConfirmation::Unconfirmed,
     };
     assert_eq!(vec![expected_unspent], unspents_ordered);
 }
@@ -3288,11 +3359,13 @@ fn test_native_client_unspents_filtered_using_tx_cache_single_several_chained_tx
             outpoint: tx_0.inputs[0].previous_output.clone(),
             value: 886737,
             height: Some(642293),
+            confirmation: UnspentConfirmation::Confirmed,
         },
         UnspentInfo {
             outpoint: tx_0.inputs[1].previous_output.clone(),
             value: 88843,
             height: Some(642293),
+            confirmation: UnspentConfirmation::Confirmed,
         },
     ];
     block_on(coin.as_ref().recently_spent_outpoints.lock()).add_spent(
@@ -3308,16 +3381,19 @@ fn test_native_client_unspents_filtered_using_tx_cache_single_several_chained_tx
             outpoint: tx_1.inputs[0].previous_output.clone(),
             value: 300803,
             height: Some(642293),
+            confirmation: UnspentConfirmation::Confirmed,
         },
         UnspentInfo {
             outpoint: tx_1.inputs[1].previous_output.clone(),
             value: 888544,
             height: Some(642293),
+            confirmation: UnspentConfirmation::Confirmed,
         },
         UnspentInfo {
             outpoint: tx_1.inputs[2].previous_output.clone(),
             value: 888642,
             height: Some(642293),
+            confirmation: UnspentConfirmation::Confirmed,
         },
     ];
     block_on(coin.as_ref().recently_spent_outpoints.lock()).add_spent(
@@ -3332,11 +3408,13 @@ fn test_native_client_unspents_filtered_using_tx_cache_single_several_chained_tx
             outpoint: tx_2.inputs[0].previous_output.clone(),
             value: 832532,
             height: Some(642293),
+            confirmation: UnspentConfirmation::Confirmed,
         },
         UnspentInfo {
             outpoint: tx_2.inputs[1].previous_output.clone(),
             value: 888823,
             height: Some(642293),
+            confirmation: UnspentConfirmation::Confirmed,
         },
     ];
     block_on(coin.as_ref().recently_spent_outpoints.lock()).add_spent(
@@ -3362,6 +3440,8 @@ fn test_native_client_unspents_filtered_using_tx_cache_single_several_chained_tx
         },
         value: tx_2.outputs[2].value,
         height: None,
+        // The recently-spent record supplies it: the change of a transaction this node broadcast.
+        confirmation: UnspentConfirmation::Unconfirmed,
     };
     assert_eq!(vec![expected_unspent], unspents_ordered);
 }
@@ -3711,6 +3791,7 @@ fn test_get_sender_trade_fee_dynamic_tx_fee() {
             },
             value: 222_222_000,
             height: Default::default(),
+            confirmation: UnspentConfirmation::NotKnown,
         }];
         MockResult::Return(Box::pin(futures::future::ok((unspents, cache))))
     });
@@ -3768,6 +3849,7 @@ fn fixed_policy_preview_fee_sat(policy: ActualTxFee, count: u64, unspent_value: 
                 },
                 value: unspent_value,
                 height: Default::default(),
+                confirmation: UnspentConfirmation::NotKnown,
             })
             .collect();
         MockResult::Return(Box::pin(futures::future::ok((unspents, cache))))
@@ -3856,6 +3938,7 @@ fn test_tx_builder_fixed_policies_r38_6_6b() {
             value: 10_000_000,
             outpoint: OutPoint::default(),
             height: None,
+            confirmation: UnspentConfirmation::NotKnown,
         }];
         let outputs = vec![TransactionOutput {
             value: 100_000,
@@ -3904,6 +3987,7 @@ fn test_tx_builder_change_output_is_rounded_once_t38_6_6b_1() {
                     index: 0,
                 },
                 height: None,
+                confirmation: UnspentConfirmation::NotKnown,
             })
             .collect::<Vec<_>>();
         let outputs = vec![TransactionOutput {
@@ -4311,6 +4395,7 @@ fn test_generate_tx_doge_fee() {
             outpoint: Default::default(),
             value: 1000000000000,
             height: None,
+            confirmation: UnspentConfirmation::NotKnown,
         }];
         let outputs = vec![
             TransactionOutput {
@@ -4634,6 +4719,7 @@ fn test_withdraw_to_p2pkh() {
             },
             value: 1000000000,
             height: Default::default(),
+            confirmation: UnspentConfirmation::NotKnown,
         }];
         MockResult::Return(Box::pin(futures::future::ok((unspents, cache))))
     });
@@ -4685,6 +4771,7 @@ fn test_withdraw_to_p2sh() {
             },
             value: 1000000000,
             height: Default::default(),
+            confirmation: UnspentConfirmation::NotKnown,
         }];
         MockResult::Return(Box::pin(futures::future::ok((unspents, cache))))
     });
@@ -4736,6 +4823,7 @@ fn test_withdraw_to_p2wpkh() {
             },
             value: 1000000000,
             height: Default::default(),
+            confirmation: UnspentConfirmation::NotKnown,
         }];
         MockResult::Return(Box::pin(futures::future::ok((unspents, cache))))
     });
@@ -6431,7 +6519,7 @@ mod swap_v2_taker_payment_spend_tests {
 /// §16.6 — Pre-burn output unit tests for the V2 taker-payment-spend.
 #[cfg(test)]
 mod swap_v2_pre_burn_tests {
-    use crate::utxo::rpc_clients::{NativeClient, UnspentInfo, UtxoRpcClientEnum, UtxoRpcClientOps};
+    use crate::utxo::rpc_clients::{NativeClient, UnspentConfirmation, UnspentInfo, UtxoRpcClientEnum, UtxoRpcClientOps};
     use crate::utxo::utxo_common;
     use crate::utxo::utxo_standard::UtxoStandardCoin;
     use crate::utxo::utxo_tests::{native_client_for_test, utxo_coin_fields_for_test, utxo_coin_from_fields};
@@ -6665,6 +6753,7 @@ mod swap_v2_pre_burn_tests {
                 value: 10_000_000,
                 outpoint: OutPoint::default(),
                 height: None,
+                confirmation: UnspentConfirmation::NotKnown,
             }];
             let (tx, _) = block_on(
                 utxo_common::UtxoTxBuilder::new(&builder_coin)
@@ -9851,7 +9940,7 @@ mod order_posting_latency {
     /// so is the one after it by the third; the spent output stays out and its replacement is in.
     #[test]
     fn a_spent_output_stays_excluded_when_another_session_answers_the_read() {
-        use crate::utxo::rpc_clients::electrum_rpc_client::electrum_client_over_stubs;
+        use crate::utxo::rpc_clients::electrum_rpc_client::electrum_client_over_stubs_all_near;
         use crate::utxo::rpc_clients::UnspentInfo;
         use chain::TransactionOutput;
 
@@ -9868,7 +9957,12 @@ mod order_posting_latency {
             script_electrum(server, &p2pkh_hash, &p2pk_hash);
             server.set_result("blockchain.transaction.broadcast", json!("ab".repeat(32)));
         }
-        let client = block_on(electrum_client_over_stubs(&[&servers[0], &servers[1], &servers[2]]));
+        // Every session is near, so the reads go round the servers in turn whatever each one's measured latency.
+        let client = block_on(electrum_client_over_stubs_all_near(&[
+            &servers[0],
+            &servers[1],
+            &servers[2],
+        ]));
         let coin = utxo_coin_from_fields(utxo_coin_fields_for_test(
             UtxoRpcClientEnum::Electrum(client),
             None,
@@ -10042,6 +10136,8 @@ mod withdraw_recent_spent {
             },
             value: output.value,
             height: None,
+            // The recently-spent record supplies it: the change of a transaction this node broadcast.
+            confirmation: UnspentConfirmation::Unconfirmed,
         }
     }
 
@@ -10345,6 +10441,7 @@ mod withdraw_recent_spent {
             outpoint: listed_outpoint(),
             value: LISTED_VALUE,
             height: Some(10),
+            confirmation: UnspentConfirmation::Confirmed,
         };
         let tx_hash = H256::from([9; 32]);
         let outputs = vec![
@@ -10371,6 +10468,8 @@ mod withdraw_recent_spent {
             },
             value: 790_000,
             height: None,
+            // The record supplies the change as unconfirmed.
+            confirmation: UnspentConfirmation::Unconfirmed,
         };
         let replaced = record.replace_spent_outputs_with_cache([spent].into_iter().collect());
         assert_eq!(replaced, [change].into_iter().collect::<HashSet<_>>());
@@ -11232,7 +11331,7 @@ mod hd_coin_swap_key_tests {
         }
     }
 
-    fn at_address(address_id: u32) -> PathToAddress {
+    pub(super) fn at_address(address_id: u32) -> PathToAddress {
         PathToAddress {
             account_id: 0,
             chain: Bip44Chain::External,
@@ -11241,7 +11340,7 @@ mod hd_coin_swap_key_tests {
     }
 
     /// The key at `m/44'/141'/0'/0/<address_id>` of the test wallet, derived by path.
-    fn key_at(address_id: u32) -> KeyPair {
+    pub(super) fn key_at(address_id: u32) -> KeyPair {
         let path = DerivationPath::from_str(&format!("m/44'/141'/0'/0/{}", address_id)).unwrap();
         let secret = global_hd().derive_secp256k1_secret(&path).unwrap();
         key_pair_from_secret(secret.as_slice()).unwrap()
@@ -11259,7 +11358,7 @@ mod hd_coin_swap_key_tests {
 
     /// The fields of a coin activated through the HD route at `path_to_address`, built the way the builder
     /// builds them: the activated key is the key at the path, derived from the same wallet.
-    fn hd_fields_at(path_to_address: PathToAddress) -> UtxoCoinFields {
+    pub(super) fn hd_fields_at(path_to_address: PathToAddress) -> UtxoCoinFields {
         let client = native_client_for_test();
         let mut fields = utxo_coin_fields_for_test(UtxoRpcClientEnum::Native(client), None, false);
         let global_hd = global_hd();
@@ -11274,7 +11373,7 @@ mod hd_coin_swap_key_tests {
         fields
     }
 
-    fn address_of(fields: &UtxoCoinFields, key: &KeyPair) -> Address {
+    pub(super) fn address_of(fields: &UtxoCoinFields, key: &KeyPair) -> Address {
         address_from_pubkey(
             key.public(),
             fields.conf.pub_addr_prefix,
@@ -11340,6 +11439,7 @@ mod hd_coin_swap_key_tests {
             value: 100_000_000,
             outpoint: OutPoint::default(),
             height: Default::default(),
+            confirmation: UnspentConfirmation::NotKnown,
         }];
         let (unsigned, _) = block_on(
             UtxoTxBuilder::new(&coin)
@@ -11556,6 +11656,7 @@ mod hd_coin_swap_key_tests {
                 },
                 value: 1_000_000_000,
                 height: Default::default(),
+                confirmation: UnspentConfirmation::NotKnown,
             }]
         }
 
@@ -15579,6 +15680,7 @@ mod zip317_fee_tests {
                     index: 0,
                 },
                 height: None,
+                confirmation: UnspentConfirmation::NotKnown,
             })
             .collect()
     }
@@ -16286,3 +16388,242 @@ mod posv_build_tests {
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "min_fee_retry_tests.rs"]
 mod min_fee_retry_tests;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "saved_fee_tests.rs"]
+mod saved_fee_tests;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "saved_payment_tests.rs"]
+mod saved_payment_tests;
+
+// ------------------------------------------------------------------------------------------------------------
+// Confirmed outputs are spent first (CRD ch.38 R38.5B.4 step 3).
+// ------------------------------------------------------------------------------------------------------------
+
+/// The native daemon's answer for one output: `seed` names its transaction, `sat` is its value.
+#[cfg(not(target_arch = "wasm32"))]
+fn native_unspent(seed: u8, sat: u64, confirmations: u64) -> NativeUnspent {
+    NativeUnspent {
+        txid: H256Json::from([seed; 32]),
+        vout: 0,
+        amount: big_decimal_from_sat_unsigned(sat, TEST_COIN_DECIMALS).into(),
+        confirmations,
+        spendable: true,
+        ..Default::default()
+    }
+}
+
+/// The outpoint [`native_unspent`] lists for `seed`.
+#[cfg(not(target_arch = "wasm32"))]
+fn native_outpoint(seed: u8) -> OutPoint {
+    OutPoint {
+        hash: H256Json::from([seed; 32]).reversed().into(),
+        index: 0,
+    }
+}
+
+/// Mocks the native daemon's `listunspent`: every call answers what `answer` holds at that time.
+#[cfg(not(target_arch = "wasm32"))]
+fn mock_native_listunspent(answer: Arc<Mutex<Vec<NativeUnspent>>>) {
+    NativeClient::list_unspent_impl.mock_safe(move |_, _, _, _| {
+        let unspents = answer.lock().unwrap().clone();
+        MockResult::Return(Box::new(futures01::future::ok(unspents)))
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn confirmed_first_coin() -> UtxoStandardCoin {
+    utxo_coin_for_test(UtxoRpcClientEnum::Native(native_client_for_test()), None, false)
+}
+
+/// A withdraw of `amount` (or of everything, with `max`) built from the coin's normal listing.
+#[cfg(not(target_arch = "wasm32"))]
+fn confirmed_first_withdraw(coin: &UtxoStandardCoin, amount: &str, max: bool) -> UtxoTx {
+    let withdraw_req = WithdrawRequest {
+        memo: None,
+        expiration_seconds: None,
+        fee_method: None,
+        gasless: None,
+        amount: BigDecimal::from_str(amount).unwrap(),
+        from: None,
+        to: "RQq6fWoy8aGGMLjvRfMY5mBNVm2RQxJyLa".to_string(),
+        coin: TEST_COIN_NAME.into(),
+        max,
+        fee: None,
+    };
+    let tx_details = coin.withdraw(withdraw_req).wait().unwrap();
+    deserialize(tx_details.tx_hex.as_slice()).unwrap()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn spent_by(tx: &UtxoTx) -> Vec<OutPoint> { tx.inputs.iter().map(|input| input.previous_output).collect() }
+
+/// The native `confirmations` count gives the state: 0 is unconfirmed, more is confirmed.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn confirmed_first_native_confirmations_give_the_state() {
+    mock_native_listunspent(Arc::new(Mutex::new(vec![
+        native_unspent(1, 1_000, 0),
+        native_unspent(2, 2_000, 1),
+        native_unspent(3, 3_000, 250),
+    ])));
+    let coin = confirmed_first_coin();
+    let address = coin.as_ref().derivation_method.unwrap_iguana().clone();
+
+    let listed = block_on(
+        coin.as_ref()
+            .rpc_client
+            .list_unspent(&address, TEST_COIN_DECIMALS)
+            .compat(),
+    )
+    .unwrap();
+
+    let states: Vec<(u64, UnspentConfirmation)> = listed.iter().map(|u| (u.value, u.confirmation)).collect();
+    assert_eq!(states, vec![
+        (1_000, UnspentConfirmation::Unconfirmed),
+        (2_000, UnspentConfirmation::Confirmed),
+        (3_000, UnspentConfirmation::Confirmed),
+    ]);
+    // `height` stays as the native client always gave it.
+    assert!(listed.iter().all(|u| u.height.is_none()));
+}
+
+/// A large confirmed output and a small unconfirmed one: only the confirmed one is spent, though the unconfirmed one
+/// alone would cover the amount and the fee.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn confirmed_first_builder_spends_the_confirmed_output_only() {
+    mock_native_listunspent(Arc::new(Mutex::new(vec![
+        native_unspent(1, 100_000_000, 3),
+        native_unspent(2, 10_000_000, 0),
+    ])));
+    let coin = confirmed_first_coin();
+
+    let tx = confirmed_first_withdraw(&coin, "0.05", false);
+
+    assert_eq!(spent_by(&tx), vec![native_outpoint(1)]);
+}
+
+/// Confirmed outputs that do not cover the amount and the fee: they are all spent, and the smallest unconfirmed
+/// output that completes the sum is added after them.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn confirmed_first_builder_adds_an_unconfirmed_output_when_confirmed_ones_do_not_cover() {
+    mock_native_listunspent(Arc::new(Mutex::new(vec![
+        native_unspent(1, 50_000_000, 0),
+        native_unspent(2, 2_000_000, 6),
+        native_unspent(3, 30_000_000, 0),
+        native_unspent(4, 1_000_000, 1),
+    ])));
+    let coin = confirmed_first_coin();
+
+    let tx = confirmed_first_withdraw(&coin, "0.1", false);
+
+    assert_eq!(spent_by(&tx), vec![
+        native_outpoint(4),
+        native_outpoint(2),
+        native_outpoint(3)
+    ]);
+}
+
+/// Only unconfirmed outputs: the send works as before, smallest first.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn confirmed_first_builder_spends_unconfirmed_outputs_when_there_is_nothing_else() {
+    mock_native_listunspent(Arc::new(Mutex::new(vec![
+        native_unspent(1, 50_000_000, 0),
+        native_unspent(2, 20_000_000, 0),
+    ])));
+    let coin = confirmed_first_coin();
+
+    let tx = confirmed_first_withdraw(&coin, "0.3", false);
+
+    assert_eq!(spent_by(&tx), vec![native_outpoint(2), native_outpoint(1)]);
+}
+
+/// A withdraw with `max` still spends every listed output, confirmed or not.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn confirmed_first_withdraw_max_spends_everything() {
+    mock_native_listunspent(Arc::new(Mutex::new(vec![
+        native_unspent(1, 50_000_000, 0),
+        native_unspent(2, 2_000_000, 6),
+        native_unspent(3, 30_000_000, 0),
+        native_unspent(4, 1_000_000, 1),
+    ])));
+    let coin = confirmed_first_coin();
+
+    let tx = confirmed_first_withdraw(&coin, "0", true);
+
+    let spent: HashSet<OutPoint> = spent_by(&tx).into_iter().collect();
+    let expected: HashSet<OutPoint> = (1..=4).map(native_outpoint).collect();
+    assert_eq!(spent, expected);
+    assert_eq!(tx.outputs.len(), 1);
+}
+
+/// After a send, its change is offered as unconfirmed until the server lists it as confirmed.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn confirmed_first_own_change_is_unconfirmed_until_listed_as_confirmed() {
+    // A small confirmed output and a large one; the send below spends the small one only.
+    let answer = Arc::new(Mutex::new(vec![
+        native_unspent(1, 100_000_000, 10),
+        native_unspent(2, 900_000_000, 10),
+    ]));
+    mock_native_listunspent(answer.clone());
+    NativeClient::send_transaction.mock_safe(|_, tx| {
+        let hash: H256Json = tx.hash().reversed().into();
+        MockResult::Return(Box::new(futures01::future::ok(hash)))
+    });
+    let coin = confirmed_first_coin();
+    let my_address = coin.as_ref().derivation_method.unwrap_iguana().clone();
+    let other_script = Builder::build_p2pkh(&AddressHashEnum::default_address_hash()).to_bytes();
+    let output = TransactionOutput {
+        value: 30_000_000,
+        script_pubkey: other_script,
+    };
+
+    let sent = block_on(send_outputs_from_my_address_impl(coin.clone(), vec![output])).unwrap();
+    assert_eq!(spent_by(&sent), vec![native_outpoint(1)]);
+    let my_script = Builder::build_p2pkh(&my_address.hash).to_bytes();
+    let change_index = sent
+        .outputs
+        .iter()
+        .position(|output| output.script_pubkey == my_script)
+        .expect("the send has a change output") as u32;
+    let change = OutPoint {
+        hash: sent.hash(),
+        index: change_index,
+    };
+
+    let listing = |coin: &UtxoStandardCoin| -> Vec<(OutPoint, UnspentConfirmation)> {
+        let (unspents, _guard) = block_on(coin.get_unspent_ordered_list(&my_address)).unwrap();
+        unspents.into_iter().map(|u| (u.outpoint, u.confirmation)).collect()
+    };
+
+    // The server has not seen the send: it still lists the spent output. The record replaces it with the change,
+    // which comes after the confirmed output though its value is smaller.
+    assert_eq!(listing(&coin), vec![
+        (native_outpoint(2), UnspentConfirmation::Confirmed),
+        (change, UnspentConfirmation::Unconfirmed),
+    ]);
+
+    // A server that still lists the spent output but already lists the change as confirmed: the change is listed
+    // once, as confirmed.
+    let mut change_listed = native_unspent(0, sent.outputs[change_index as usize].value, 1);
+    change_listed.txid = sent.hash().reversed().into();
+    change_listed.vout = change_index;
+    answer.lock().unwrap().push(change_listed.clone());
+    assert_eq!(listing(&coin), vec![
+        (change, UnspentConfirmation::Confirmed),
+        (native_outpoint(2), UnspentConfirmation::Confirmed),
+    ]);
+
+    // The server has indexed the send: the spent output is gone and the change is listed as confirmed.
+    *answer.lock().unwrap() = vec![native_unspent(2, 900_000_000, 10), change_listed];
+    assert_eq!(listing(&coin), vec![
+        (change, UnspentConfirmation::Confirmed),
+        (native_outpoint(2), UnspentConfirmation::Confirmed),
+    ]);
+}

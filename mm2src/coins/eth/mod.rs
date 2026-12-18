@@ -19,6 +19,11 @@
 //    eth_types      – constants, ABIs, structs, enums, error conversions
 //    eth_gas_limit  – per-coin `gas_limit` / `gas_limit_v2` overrides (CRD ch. 57)
 //    eth_impl       – EthCoinImpl methods, transaction helpers, utility fns
+//    eth_nodes      – the nodes a direct path asks, the wait for the first usable one (CRD ch.35)
+//    eth_nonce_round – which nodes a round of nonce requests asks, and when it ends (CRD ch.35 R35.1.12)
+//    eth_look_after_send – the look after an accepted send (CRD ch.35 R35.1.12)
+//    eth_saved_fee  – the taker fee a swap saved before its broadcast (CRD ch.51 R27)
+//    eth_second_broadcast – the nonce guard of a second broadcast of a signed transaction
 //    eth_swap_ops   – SwapOps + WatcherOps trait impls
 //    eth_swap_evidence – directed per-node reads and the agreed legacy swap reads (CRD ch.51 R100)
 //    eth_market_ops – MarketCoinOps trait impl
@@ -29,7 +34,6 @@
 
 pub(crate) use async_trait::async_trait;
 pub(crate) use bigdecimal::BigDecimal;
-pub(crate) use common::custom_futures::TimedAsyncMutex;
 pub(crate) use common::executor::Timer;
 pub(crate) use common::log::error;
 pub(crate) use common::{now_ms, small_rng};
@@ -97,8 +101,13 @@ mod eth_activation;
 mod eth_gas_limit;
 mod eth_impl;
 mod eth_logs_window;
+mod eth_look_after_send;
 mod eth_market_ops;
 mod eth_mm_coin;
+mod eth_nodes;
+mod eth_nonce_round;
+mod eth_saved_fee;
+mod eth_second_broadcast;
 mod eth_stale_nonce;
 mod eth_swap_evidence;
 mod eth_swap_ops;
@@ -120,7 +129,10 @@ pub use eth_gas_limit::*;
 pub use eth_impl::*;
 pub(crate) use eth_logs_window::{LogsWindow, PaymentKey, SPEND_WAIT_POLL_S};
 pub use eth_mm_coin::EthTxFeeDetails;
-pub(crate) use eth_stale_nonce::AcceptedNonces;
+pub use eth_nodes::EnableWait;
+pub(crate) use eth_nodes::{nodes_to_ask, usable_hosts, with_the_rest};
+pub(crate) use eth_nonce_round::NonceRound;
+pub(crate) use eth_stale_nonce::{AcceptedNonces, NonceLockGuard, NonceLocks, BUILD_NONCE_STEP_LIMIT_S};
 pub use eth_types::*;
 pub(crate) use secret_hash_value::{check_payment_secret_hash_arg, contract_secret_hash};
 // EVM Trezor activation entrypoints (native, non-iOS).
@@ -150,6 +162,12 @@ pub(crate) use abi::{AbiError, Contract, Function, Token};
 #[cfg(test)] mod abi_golden_tests;
 #[cfg(test)] mod eth_failover_tests;
 #[cfg(test)] mod eth_gas_limit_call_site_tests;
+// The nonce rule tests reach the NFT withdraw, which is native only.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod eth_nonce_one_rule_tests;
+// The HTTP tests listen on a loopback socket.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod eth_node_health_http_tests;
 #[cfg(test)] mod eth_secret_hash_tests;
 #[cfg(test)] mod eth_stale_nonce_tests;
 #[cfg(test)] mod eth_swap_evidence_tests;

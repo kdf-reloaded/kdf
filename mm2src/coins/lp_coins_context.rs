@@ -272,6 +272,10 @@ pub struct CoinsContext {
     /// The recently-spent records that QTUM and its QRC20 tokens share, by weak reference (CRD ch.38 D38.6.4Q.4
     /// status note).
     pub(crate) spent_records: SpentRecordRegistry,
+    /// The places in the chains of unconfirmed transactions that the swaps found unfinished at start-up keep until
+    /// they resume, by coin; every UTXO coin's ledger of places takes its entries at its next check
+    /// (`utxo::chain_room::PendingChainPlaces`).
+    pub(crate) pending_chain_places: Arc<crate::utxo::chain_room::PendingChainPlaces>,
     pub(crate) balance_update_handlers: AsyncMutex<Vec<Box<dyn BalanceTradeFeeUpdatedHandler + Send + Sync>>>,
     /// The swap layer's reader of the saved swaps that are not finished, registered at start; a shielded
     /// coin's activation checks the key against it (CRD ch.39 R39.8.0bd).
@@ -285,6 +289,9 @@ pub struct CoinsContext {
     pub(crate) fee_estimate_cache: Arc<FeeEstimateCache>,
     /// The nonces of the last accepted EVM broadcasts, by chain and sending address (CRD ch.35 R35.1.12A item 1).
     pub(crate) evm_accepted_nonces: crate::eth::AcceptedNonces,
+    /// The locks that order the EVM sites which read a nonce and sign with it, by chain and sending address (CRD
+    /// ch.35, status note of 2026-12-14 after T35.41, item 3).
+    pub(crate) evm_nonce_locks: crate::eth::NonceLocks,
     /// The tickers whose last activation relaxed their swap evidence to a single host (`swap_evidence_allow_single_host`).
     single_host_relaxed: parking_lot::Mutex<BTreeSet<String>>,
     /// The BCH tickers whose last activation relaxed their SLP token reads to a single bchd host. A set apart from
@@ -394,6 +401,7 @@ impl CoinsContext {
                 activation_locks: ActivationLocks::default(),
                 electrum_clients: ElectrumClientRegistry::default(),
                 spent_records: SpentRecordRegistry::default(),
+                pending_chain_places: Default::default(),
                 balance_update_handlers: AsyncMutex::new(vec![]),
                 unfinished_swaps_view: parking_lot::Mutex::new(None),
                 withdraw_task_manager: WithdrawTaskManager::new_shared(),
@@ -403,6 +411,7 @@ impl CoinsContext {
                 account_balance_task_manager: AccountBalanceTaskManager::new_shared(),
                 fee_estimate_cache: Arc::new(FeeEstimateCache::for_node(ctx)),
                 evm_accepted_nonces: Default::default(),
+                evm_nonce_locks: Default::default(),
                 single_host_relaxed: parking_lot::Mutex::new(BTreeSet::new()),
                 single_bchd_host_relaxed: parking_lot::Mutex::new(BTreeSet::new()),
                 #[cfg(target_arch = "wasm32")]

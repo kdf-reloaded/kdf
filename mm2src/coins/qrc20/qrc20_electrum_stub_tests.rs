@@ -15,7 +15,7 @@
 use super::*;
 use crate::utxo::qtum::{QtumBasedCoin, QtumCoin, QtumDelegationOps, QtumDelegationRequest};
 use crate::utxo::rpc_clients::electrum_stub_server::StubServer;
-use crate::utxo::rpc_clients::with_call_budget;
+use crate::utxo::rpc_clients::{with_call_budget, ElectrumClient};
 use crate::utxo::UtxoCoinFields;
 use crate::{disable_coin, disable_platform_with_dependents, lp_coinfind, lp_coininit, CoinsContext, MmCoinEnum,
             StakingInfosDetails, WithdrawRequest};
@@ -23,6 +23,7 @@ use chain::{OutPoint, TransactionInput};
 use common::block_on;
 use crypto::CryptoCtx;
 use mm2_core::mm_ctx::MmCtxBuilder;
+use mocktopus::mocking::{MockResult, Mockable};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::time::Duration;
@@ -2676,6 +2677,51 @@ fn t38_6_6o_6_a_contract_call_refused_once_is_sent_again_with_the_per_kilobyte_p
     });
 }
 
+/// CRD ch.38 R38.6.6o item 7a: a contract call refused twice with the text `insufficient fee` alone is sent at both
+/// steps, the gas part unchanged; one whose input the server no longer lists is not sent again.
+#[test]
+fn a_contract_call_refused_without_a_minimum_is_sent_again_in_two_steps_while_its_input_is_unspent() {
+    block_on(async {
+        let _serial = LOCK_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let env = family_env();
+        let server = family_stub().await;
+        let qtum = init_qtum(&env, &[&server]).await;
+        let token = init_token_named(&env, TICKER, &[&server], false).await;
+        fund(&server, &script_of(qtum.as_ref()), 92, &[1_000_000_000]);
+        let gas = 100_000u64 * 40;
+        let call = || {
+            token
+                .transfer_output(H160::from([0x11; 20]), U256::from(1u64), 100_000, 40)
+                .unwrap()
+        };
+        // The second listing, the check of the first send, is empty; the others are served by the stub.
+        let listings = Arc::new(AtomicUsize::new(0));
+        let seen = listings.clone();
+        ElectrumClient::list_unspent_with_p2pk.mock_safe(move |client, address, p2pk_script| {
+            match seen.fetch_add(1, AtomicOrdering::SeqCst) {
+                1 => MockResult::Return(Box::new(futures01::future::ok(Vec::new()))),
+                _ => MockResult::Continue((client, address, p2pk_script)),
+            }
+        });
+        server.set_error_times(BROADCAST, "66: insufficient fee", 1);
+        token.send_contract_calls(vec![call()]).await.unwrap_err();
+        assert_eq!(broadcast_txs(&server).len(), 1, "the input is gone");
+        assert_eq!(listings.load(AtomicOrdering::SeqCst), 2, "the check asked the server");
+
+        server.set_error_times(BROADCAST, "66: insufficient fee", 2);
+        token.send_contract_calls(vec![call()]).await.unwrap();
+
+        let txs = broadcast_txs(&server).split_off(1);
+        assert_eq!(txs.len(), 3, "exactly three broadcasts");
+        let per_kilobyte_part =
+            |tx: &UtxoTx| 1_000_000_000 - tx.outputs.iter().map(|output| output.value).sum::<u64>() - gas;
+        let paid: Vec<u64> = txs.iter().map(per_kilobyte_part).collect();
+        assert!(paid[0] < 1_000 && paid[1] >= 1_000 && paid[1] < paid[2], "{paid:?}");
+        // Floors aside, the last one is at ten times the rate of the first.
+        assert_eq!(paid[2] / 10, paid[0], "{paid:?}");
+    });
+}
+
 /// Items 3 and 4: the withdraw of a token and a delegation of QTUM note a pending entry; the broadcast of exactly
 /// their bytes through `send_raw_tx` of either coin is promoted into the one record. A refused broadcast promotes
 /// nothing. Two withdraws built before either is broadcast select the same input; the second one's broadcast is
@@ -4143,8 +4189,10 @@ fn t38_6_4q_1_a_pass_sends_nothing_for_a_subscription_placed_over_the_current_se
 /// then fails. The owner stays remembered, because the server holds the subscription: a later request of the owner
 /// sends nothing, and the key goes on being placed again after reconnects.
 ///
-/// The request's answer, an error, is decided when the stub receives the request and is delivered 5 s later; the
-/// pass has that long to place the key, and it needs a few milliseconds.
+/// The stub answers the first request, and only that one, with an error, and holds the answer back until the pass has
+/// placed the key. The pool gives up a request without an answer after 18 s here (20 s at most, and no more than a
+/// third of what the call budget of 60 s leaves after its reserve); the wait for the pass ends before that, so that a
+/// pass that does not come is named as such.
 #[test]
 fn t38_6_4q_1_a_failed_first_request_keeps_its_owner_when_a_pass_placed_the_key_over_the_current_session() {
     block_on(async {
@@ -4155,21 +4203,19 @@ fn t38_6_4q_1_a_failed_first_request_keeps_its_owner_when_a_pass_placed_the_key_
         let client = electrum_client_of(&token);
         let owner = token.utxo.electrum_owner;
 
-        a.set_error(SCRIPTHASH_SUBSCRIBE, "stub subscribe error");
-        a.set_reply_delay(SCRIPTHASH_SUBSCRIBE, Duration::from_secs(5));
+        a.set_error_times(SCRIPTHASH_SUBSCRIBE, "stub subscribe error", 1);
+        let held = a.hold_next_reply(SCRIPTHASH_SUBSCRIBE);
         let request = client.subscribe_scripthash(owner, "d8d2".to_owned());
         let session_change = async {
             wait_until("the request to be sent", 10., || a.requests(SCRIPTHASH_SUBSCRIBE) == 1).await;
-            // What the first server answers from now on: a result, at once.
-            a.clear_error(SCRIPTHASH_SUBSCRIBE);
-            a.set_reply_delay(SCRIPTHASH_SUBSCRIBE, Duration::ZERO);
             // The second server's connection drops: a new session epoch, and a pass, while the request waits.
             b.kill_connections();
-            wait_until("the pass to place the key", 60., || {
+            wait_until("the pass to place the key", 15., || {
                 client.script_hash_placed_in_this_session("d8d2")
             })
             .await;
             assert_eq!(a.requests(SCRIPTHASH_SUBSCRIBE), 2);
+            held.release();
         };
         let (outcome, ()) = futures::join!(request, session_change);
         let error = outcome.unwrap_err();
@@ -4214,18 +4260,20 @@ async fn failed_request_after_a_skipping_pass_script_hash(new_owner: bool) {
     })
     .await;
 
-    // R is in flight (and will fail with the error answer decided now) while the pool's repeat comes round.
-    server.set_reply_delay(SCRIPTHASH_SUBSCRIBE, Duration::from_millis(2_500));
+    // R is in flight while the pool's repeat comes round. It alone will fail; its answer is held back until then.
+    server.clear_error(SCRIPTHASH_SUBSCRIBE);
+    server.set_error_times(SCRIPTHASH_SUBSCRIBE, "stub subscribe error", 1);
+    let held = server.hold_next_reply(SCRIPTHASH_SUBSCRIBE);
     let request = client.subscribe_scripthash(requester, "a6a1".to_owned());
     let watcher = async {
         wait_until("R to be sent", 10., || server.requests(SCRIPTHASH_SUBSCRIBE) == 3).await;
         // A pass comes round while R is in flight: it skips the key (and marks the skip) and sends nothing.
         assert!(client.resubscribe_watched_scripthashes().await);
         assert_eq!(server.requests(SCRIPTHASH_SUBSCRIBE), 3);
-        server.clear_error(SCRIPTHASH_SUBSCRIBE);
         // The pool's own repeat runs while R is in flight and sends nothing either.
         Timer::sleep(1.6).await;
         assert_eq!(server.requests(SCRIPTHASH_SUBSCRIBE), 3);
+        held.release();
     };
     let (outcome, ()) = futures::join!(request, watcher);
     assert!(outcome.is_err());
@@ -4284,17 +4332,19 @@ async fn failed_request_after_a_skipping_pass_contract_event(new_owner: bool, pa
     wait_until("the failing placement", 10., || server.requests(EVENT_SUBSCRIBE) == 2).await;
     Timer::sleep(1.).await;
 
-    // R is in flight and will fail with the error answer decided now.
-    server.set_reply_delay(EVENT_SUBSCRIBE, Duration::from_millis(1_500));
+    // R is in flight and will fail, alone when `pass_succeeds`; its answer is held back until the pass has gone by.
+    if pass_succeeds {
+        server.clear_error(EVENT_SUBSCRIBE);
+        server.set_error_times(EVENT_SUBSCRIBE, "stub subscribe error", 1);
+    }
+    let held = server.hold_next_reply(EVENT_SUBSCRIBE);
     let request = subscribe(requester);
     let watcher = async {
         wait_until("R to be sent", 10., || server.requests(EVENT_SUBSCRIBE) == 3).await;
         // A pass is asked for while R is in flight: it skips the subscription (and marks the skip), sending nothing.
         client.resubscribe_watched_contract_events().await;
         assert_eq!(server.requests(EVENT_SUBSCRIBE), 3);
-        if pass_succeeds {
-            server.clear_error(EVENT_SUBSCRIBE);
-        }
+        held.release();
     };
     let (outcome, ()) = futures::join!(request, watcher);
     assert!(outcome.is_err());
@@ -4307,7 +4357,6 @@ async fn failed_request_after_a_skipping_pass_contract_event(new_owner: bool, pa
     assert_eq!(server.requests(EVENT_SUBSCRIBE), 4, "asked once, not repeated");
     assert_eq!(client.contract_event_subscriptions(), 1);
     if pass_succeeds {
-        server.set_reply_delay(EVENT_SUBSCRIBE, Duration::ZERO);
         subscribe(owner_a).await.unwrap();
         assert_eq!(server.requests(EVENT_SUBSCRIBE), 4, "placed over this session");
     }
@@ -4667,4 +4716,555 @@ fn t39_11_5a_5_qrc20_state_without_matching_transaction_is_undetermined() {
             .request_params(GET_TX)
             .contains(&json!([txid_of(&other.tx), true])));
     });
+}
+
+// ---- CRD ch.51 R27a: the taker fee of a token is saved before it is broadcast ----
+
+mod saved_fee {
+    use super::*;
+    use crate::saved_fee::SaveSignedFee;
+    use crate::utxo::SIGNED_FEE_NOT_SAVED;
+    use crate::{DexFee, SwapOps};
+    use std::sync::Mutex as StdMutex;
+
+    /// A refusal of a server for a fee below its minimum, as the retry of a contract call is tested above.
+    const MIN_FEE_REFUSAL: &str =
+        "the transaction was rejected by network rules.\n\nmempool min fee not met, 226 < 704\n[00]";
+    const FUNDING_SEED: u32 = 120;
+    /// The text of an answer that says an input is spent already.
+    const INPUT_SPENT: &str = "bad-txns-inputs-missingorspent";
+
+    /// A token and its platform coin over a scripted server that lists one funding output of the address, accepts
+    /// every broadcast and shows no transaction asked for by id, unless a test scripts otherwise. The coins come
+    /// before the environment: they are dropped first.
+    struct Fixture {
+        qtum: QtumCoin,
+        token: Qrc20Coin,
+        server: Arc<StubServer>,
+        funding: UtxoTx,
+        _serial: std::sync::MutexGuard<'static, ()>,
+        _env: TokenEnv,
+    }
+
+    async fn fixture() -> Fixture {
+        let serial = LOCK_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let env = family_env();
+        let server = Arc::new(family_stub().await);
+        let qtum = init_qtum(&env, &[&*server]).await;
+        let token = init_token_named(&env, TICKER, &[&*server], false).await;
+        let funding = fund(&server, &script_of(qtum.as_ref()), FUNDING_SEED, &[1_000_000_000]);
+        Fixture {
+            qtum,
+            token,
+            server,
+            funding,
+            _serial: serial,
+            _env: env,
+        }
+    }
+
+    fn fee() -> DexFee { DexFee::Standard("0.001".parse::<BigDecimal>().unwrap().into()) }
+
+    fn fee_addr() -> &'static [u8] { mm2_net_config::net_config_or_panic(8762).dex_fee_addr_raw_pubkey() }
+
+    /// What the save of a test saw: the bytes of each call, and how many broadcasts the server had been asked for
+    /// when it was called.
+    #[derive(Default)]
+    struct SaveLog {
+        saved: Vec<Vec<u8>>,
+        broadcasts_before: Vec<usize>,
+    }
+
+    /// A save that notes every call; it fails when `fails` is set.
+    fn noting_save(server: &Arc<StubServer>, fails: bool) -> (SaveSignedFee, Arc<StdMutex<SaveLog>>) {
+        let log = Arc::new(StdMutex::new(SaveLog::default()));
+        let (server, noted) = (server.clone(), log.clone());
+        let save: SaveSignedFee = Arc::new(move |bytes: Vec<u8>| {
+            let mut log = noted.lock().unwrap();
+            log.saved.push(bytes);
+            log.broadcasts_before.push(server.requests(BROADCAST));
+            Box::pin(futures::future::ready(if fails {
+                Err("the record could not be written".to_owned())
+            } else {
+                Ok(())
+            }))
+        });
+        (save, log)
+    }
+
+    /// The fee sent through the saved-first call of `fixture`'s token.
+    async fn send_fee(fixture: &Fixture, save: SaveSignedFee) -> Result<TransactionEnum, TransactionErr> {
+        fixture
+            .token
+            .send_taker_fee_saved_first(&fee(), fee_addr(), &[], save)
+            .await
+            .expect("the token supports the saved fee")
+    }
+
+    /// The bytes of a fee signed and accepted by the server of another node over the same wallet: the bytes a swap
+    /// saved before a restart. The fixture of this call ends before it returns, so that the serial lock is free for
+    /// the fixture of the test.
+    async fn fee_signed_elsewhere() -> Vec<u8> {
+        let other = fixture().await;
+        let (save, _) = noting_save(&other.server, false);
+        send_fee(&other, save).await.unwrap().tx_hex()
+    }
+
+    fn shown_by_server(fixture: &Fixture) { fixture.server.set_result(GET_TX, json!("00")); }
+
+    fn plain_text(err: TransactionErr) -> String {
+        match err {
+            TransactionErr::Plain(text) => text,
+            _ => panic!("expected a plain error"),
+        }
+    }
+
+    /// Whether the next send of the token is offered the funding output.
+    async fn funding_is_offered(fixture: &Fixture) -> bool {
+        listed_outpoints(&fixture.qtum)
+            .await
+            .contains(&outpoint(&fixture.funding, 0))
+    }
+
+    /// Every family 1: the fee is signed, saved, and only then broadcast; the saved bytes are the broadcast bytes.
+    #[test]
+    fn the_signed_fee_is_saved_before_it_is_broadcast() {
+        block_on(async {
+            let f = fixture().await;
+            let (save, log) = noting_save(&f.server, false);
+
+            let sent = send_fee(&f, save).await.unwrap();
+
+            let log = log.lock().unwrap();
+            assert_eq!(log.broadcasts_before, vec![0], "the save came before any broadcast");
+            assert_eq!(log.saved, vec![sent.tx_hex()]);
+            assert_eq!(
+                broadcast_txs(&f.server).iter().map(serialize_bytes).collect::<Vec<_>>(),
+                vec![sent.tx_hex()]
+            );
+            assert!(
+                !funding_is_offered(&f).await,
+                "the accepted fee spends the funding output"
+            );
+        });
+    }
+
+    /// Every family 2: a save that fails broadcasts nothing, enters no spent output, and the error is a plain one
+    /// with the text of a fee that was not saved.
+    #[test]
+    fn a_fee_that_is_not_saved_is_not_broadcast() {
+        block_on(async {
+            let f = fixture().await;
+            let (save, log) = noting_save(&f.server, true);
+
+            let err = send_fee(&f, save).await.unwrap_err();
+
+            // `plain_text` accepts the variant `Plain` only.
+            assert!(plain_text(err).contains(SIGNED_FEE_NOT_SAVED));
+            assert_eq!(log.lock().unwrap().saved.len(), 1);
+            assert_eq!(f.server.requests(BROADCAST), 0, "nothing was broadcast");
+            assert!(funding_is_offered(&f).await, "no spent output was entered");
+        });
+    }
+
+    /// Every family 3: a saved fee that the server shows (waiting or mined: the server answers the bytes alike) is
+    /// sent without a broadcast and without a signature.
+    #[test]
+    fn a_saved_fee_the_server_shows_is_not_broadcast_again() {
+        block_on(async {
+            let saved = fee_signed_elsewhere().await;
+            let f = fixture().await;
+            shown_by_server(&f);
+
+            let sent = f.token.broadcast_saved_taker_fee(&saved).await.unwrap().unwrap();
+
+            assert_eq!(sent.tx_hex(), saved);
+            assert_eq!(f.server.requests(BROADCAST), 0, "nothing was broadcast");
+            assert!(
+                f.server.requests(GET_TX) >= 1,
+                "the server was asked for the transaction"
+            );
+        });
+    }
+
+    /// Every family 4: a saved fee the server does not show is broadcast once with the same bytes, and its input is
+    /// then no longer offered.
+    #[test]
+    fn a_saved_fee_that_is_not_shown_is_broadcast_as_it_is() {
+        block_on(async {
+            let saved = fee_signed_elsewhere().await;
+            let f = fixture().await;
+
+            let sent = f.token.broadcast_saved_taker_fee(&saved).await.unwrap().unwrap();
+
+            assert_eq!(sent.tx_hex(), saved);
+            let txs = broadcast_txs(&f.server);
+            assert_eq!(txs.len(), 1);
+            assert_eq!(serialize_bytes(&txs[0]), saved, "the saved bytes, as they are");
+            assert!(!funding_is_offered(&f).await, "the fee's input is spent");
+        });
+    }
+
+    /// Every family 5: bytes that are not a transaction are an error, nothing is broadcast, and the bytes are not in
+    /// the text.
+    #[test]
+    fn bytes_that_are_not_a_transaction_are_refused_without_a_broadcast() {
+        block_on(async {
+            let f = fixture().await;
+            let bytes = [0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03];
+
+            let err = f.token.broadcast_saved_taker_fee(&bytes).await.unwrap().unwrap_err();
+
+            let text = plain_text(err);
+            assert!(!text.contains(&hex::encode(bytes)), "the text carries the bytes as hex");
+            assert!(
+                !text.contains(&format!("{bytes:?}")),
+                "the text carries the bytes as numbers"
+            );
+            assert_eq!(f.server.requests(BROADCAST), 0, "nothing was broadcast");
+            assert!(funding_is_offered(&f).await);
+        });
+    }
+
+    /// Every family 6, new fee: a failed broadcast whose transaction the server then shows counts as sent.
+    #[test]
+    fn a_failed_broadcast_of_a_new_fee_that_is_then_shown_counts_as_sent() {
+        block_on(async {
+            let f = fixture().await;
+            f.server.set_error(BROADCAST, "connection reset");
+            shown_by_server(&f);
+            let (save, _) = noting_save(&f.server, false);
+
+            let sent = send_fee(&f, save).await.unwrap();
+
+            let txs = broadcast_txs(&f.server);
+            assert_eq!(txs.len(), 1);
+            assert_eq!(serialize_bytes(&txs[0]), sent.tx_hex());
+        });
+    }
+
+    /// Every family 6, saved fee: a failed broadcast whose transaction the server then shows counts as sent.
+    #[test]
+    fn a_failed_broadcast_of_a_saved_fee_that_is_then_shown_counts_as_sent() {
+        block_on(async {
+            let saved = fee_signed_elsewhere().await;
+            let f = fixture().await;
+            f.server.set_error(BROADCAST, "connection reset");
+            // The first look finds nothing; the look after the failed broadcast finds the transaction.
+            f.server
+                .set_error_times(GET_TX, "No such mempool or blockchain transaction", 1);
+            shown_by_server(&f);
+
+            let sent = f.token.broadcast_saved_taker_fee(&saved).await.unwrap().unwrap();
+
+            assert_eq!(sent.tx_hex(), saved);
+            assert_eq!(f.server.requests(BROADCAST), 1);
+        });
+    }
+
+    /// QRC20 7: the repeat at a raised rate hands its own bytes to the save before its broadcast, and the record
+    /// holds the bytes of the transaction that was accepted.
+    #[test]
+    fn the_repeat_at_a_raised_rate_is_saved_before_its_broadcast() {
+        block_on(async {
+            let f = fixture().await;
+            f.server.set_error_times(BROADCAST, MIN_FEE_REFUSAL, 1);
+            let (save, log) = noting_save(&f.server, false);
+
+            let sent = send_fee(&f, save).await.unwrap();
+
+            let txs = broadcast_txs(&f.server);
+            let log = log.lock().unwrap();
+            assert_eq!(txs.len(), 2, "exactly two broadcasts");
+            assert_eq!(log.broadcasts_before, vec![0, 1]);
+            assert_eq!(log.saved, vec![serialize_bytes(&txs[0]), serialize_bytes(&txs[1])]);
+            assert_eq!(
+                log.saved.last(),
+                Some(&sent.tx_hex()),
+                "the record ends with the sent bytes"
+            );
+            assert_eq!(
+                inputs_of(&txs[0]),
+                inputs_of(&txs[1]),
+                "the repeat spends the refused one's inputs"
+            );
+        });
+    }
+
+    /// With two steps after a refusal that names no minimum, each of the three versions is saved before its own
+    /// broadcast, and the record ends with the bytes of the accepted one. A higher fee needs more inputs here; each
+    /// version still spends the inputs of all the earlier ones, so no two of them can both be mined.
+    #[test]
+    fn each_of_three_versions_is_saved_before_its_broadcast_and_spends_the_earlier_inputs() {
+        block_on(async {
+            let f = fixture().await;
+            // In spending order. Above the gas part of 100,000 * 40, the first output covers the fee at the normal rate
+            // only, the first two at the first step, all three at the limit.
+            let values = [4_000_500, 2_000, 50_000];
+            let funding = fund(&f.server, &script_of(f.qtum.as_ref()), FUNDING_SEED + 1, &values);
+            let listed = json!([
+                {"tx_hash": txid_of(&funding), "tx_pos": 0, "height": 500, "value": values[0]},
+                {"tx_hash": txid_of(&funding), "tx_pos": 1, "height": 0, "value": values[1]},
+                {"tx_hash": txid_of(&funding), "tx_pos": 2, "height": 0, "value": values[2]},
+            ]);
+            f.server.set_result(LIST_UNSPENT, listed);
+            let in_spending_order: Vec<_> = (0..3).map(|index| outpoint(&funding, index)).collect();
+            f.server.set_error_times(BROADCAST, "66: insufficient fee", 2);
+            let (save, log) = noting_save(&f.server, false);
+
+            let sent = send_fee(&f, save).await.unwrap();
+
+            let txs = broadcast_txs(&f.server);
+            let log = log.lock().unwrap();
+            assert_eq!(txs.len(), 3, "exactly three broadcasts");
+            assert_eq!(
+                log.broadcasts_before,
+                vec![0, 1, 2],
+                "each save came before its broadcast"
+            );
+            assert_eq!(log.saved, txs.iter().map(serialize_bytes).collect::<Vec<_>>());
+            assert_eq!(
+                log.saved.last(),
+                Some(&sent.tx_hex()),
+                "the record ends with the sent bytes"
+            );
+            for (index, tx) in txs.iter().enumerate() {
+                assert_eq!(inputs_of(tx), in_spending_order[..=index]);
+            }
+        });
+    }
+
+    /// QRC20 8: a saved fee whose input is spent is refused by the server and not shown: the step fails, and the
+    /// funding output stays as the listing had it.
+    #[test]
+    fn a_saved_fee_with_a_spent_input_fails() {
+        block_on(async {
+            let saved = fee_signed_elsewhere().await;
+            let f = fixture().await;
+            f.server.set_error(BROADCAST, INPUT_SPENT);
+
+            let err = f.token.broadcast_saved_taker_fee(&saved).await.unwrap().unwrap_err();
+
+            assert!(plain_text(err).contains(INPUT_SPENT));
+            assert_eq!(f.server.requests(BROADCAST), 1);
+            assert!(funding_is_offered(&f).await);
+        });
+    }
+
+    fn serialize_bytes(tx: &UtxoTx) -> Vec<u8> { serialize(tx).take() }
+
+    /// The payments of a legacy swap, saved before their broadcast through the same send.
+    mod payment {
+        use super::*;
+        use crate::qrc20::script_pubkey::is_contract_call;
+        use crate::saved_fee::SIGNED_PAYMENT_NOT_SAVED;
+        use crate::saved_payment::{refused_for_unconfirmed_chain, SwapPaymentArgs};
+
+        const SCRIPT_HISTORY: &str = "blockchain.scripthash.get_history";
+        const CHAIN_REFUSAL: &str = "the transaction was rejected by network rules.\n\n64: too-long-mempool-chain";
+        const START_BLOCK: u64 = 600;
+
+        /// The payment of the swap whose secret hash is made of `seed`.
+        fn payment(seed: u8) -> SwapPaymentArgs {
+            let pubkey = fee_addr().to_vec();
+            SwapPaymentArgs {
+                time_lock: 1_700_000_000,
+                my_pub: pubkey.clone(),
+                other_pub: pubkey,
+                secret_hash: vec![seed; 20],
+                amount: "0.000005".parse().unwrap(),
+                swap_contract_address: Some(hex::decode(SWAP_CONTRACT.trim_start_matches("0x")).unwrap().into()),
+                search_from_block: START_BLOCK,
+            }
+        }
+
+        /// The fixture with a token that trusts its one server for the reads that can allow a second payment.
+        async fn trusting_fixture() -> Fixture {
+            let serial = LOCK_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+            let env = family_env();
+            let server = Arc::new(family_stub().await);
+            let qtum = init_qtum(&env, &[&*server]).await;
+            let token = init_token_trusting(&env, &server).await;
+            let funding = fund(&server, &script_of(qtum.as_ref()), FUNDING_SEED, &[1_000_000_000]);
+            server.set_result(SCRIPT_HISTORY, json!([]));
+            Fixture {
+                qtum,
+                token,
+                server,
+                funding,
+                _serial: serial,
+                _env: env,
+            }
+        }
+
+        async fn pay(
+            f: &Fixture,
+            payment: &SwapPaymentArgs,
+            save: SaveSignedFee,
+        ) -> Result<TransactionEnum, TransactionErr> {
+            f.token
+                .send_payment_saved_first(payment, save)
+                .await
+                .expect("the token saves its payment first")
+        }
+
+        /// The server shows `tx` at `height` in the history of the address.
+        fn show(f: &Fixture, tx: &UtxoTx, height: i64) {
+            f.server
+                .set_result(SCRIPT_HISTORY, json!([{"tx_hash": txid_of(tx), "height": height}]));
+            f.server.set_params_result(
+                GET_TX,
+                json!([txid_of(tx), false]),
+                json!(hex::encode(serialize_bytes(tx))),
+            );
+        }
+
+        async fn is_dead(f: &Fixture, bytes: &[u8], payment: &SwapPaymentArgs) -> Result<bool, String> {
+            f.token.is_saved_payment_dead(bytes, payment).await
+        }
+
+        /// Every version of the payment is saved before its broadcast, and a save that fails broadcasts nothing.
+        #[test]
+        fn each_version_is_saved_before_its_broadcast() {
+            block_on(async {
+                let f = fixture().await;
+                f.server.set_error_times(BROADCAST, MIN_FEE_REFUSAL, 1);
+                let (save, log) = noting_save(&f.server, false);
+                let sent = pay(&f, &payment(1), save).await.unwrap();
+                let txs = broadcast_txs(&f.server);
+                {
+                    let log = log.lock().unwrap();
+                    assert_eq!(log.broadcasts_before, vec![0, 1]);
+                    assert_eq!(log.saved, txs.iter().map(serialize_bytes).collect::<Vec<_>>());
+                    assert_eq!(log.saved.last(), Some(&sent.tx_hex()));
+                }
+                assert_eq!(inputs_of(&txs[0])[0], inputs_of(&txs[1])[0], "the shared first input");
+                let swap_id = qrc20_swap_id(payment(1).time_lock, &payment(1).secret_hash);
+                assert!(crate::qrc20::swap::holds_payment_of_swap(&txs[1], &swap_id).unwrap());
+
+                let before = f.server.requests(BROADCAST);
+                let (failing, _) = noting_save(&f.server, true);
+                let err = pay(&f, &payment(2), failing).await.unwrap_err();
+                assert!(plain_text(err).contains(SIGNED_PAYMENT_NOT_SAVED));
+                assert_eq!(f.server.requests(BROADCAST), before, "nothing was broadcast");
+            });
+        }
+
+        /// A payment refused for the unconfirmed chain is kept by the error, recognized, and accepted later with the
+        /// same bytes.
+        #[test]
+        fn a_payment_refused_for_the_chain_is_sent_again_with_the_same_bytes() {
+            block_on(async {
+                let f = fixture().await;
+                f.server.set_error(BROADCAST, CHAIN_REFUSAL);
+                let (save, log) = noting_save(&f.server, false);
+                let err = pay(&f, &payment(1), save).await.unwrap_err();
+                let saved = log.lock().unwrap().saved.clone();
+                assert_eq!(saved.len(), 1);
+                assert_eq!(err.get_tx().expect("the error keeps the payment").tx_hex(), saved[0]);
+                assert!(refused_for_unconfirmed_chain(&err), "{err:?}");
+
+                f.server.clear_error(BROADCAST);
+                let sent = f.token.broadcast_saved_payment(&saved[0]).await.unwrap().unwrap();
+                assert_eq!(sent.tx_hex(), saved[0]);
+                assert_eq!(
+                    broadcast_txs(&f.server).iter().map(serialize_bytes).last(),
+                    Some(saved[0].clone())
+                );
+                assert_eq!(log.lock().unwrap().saved.len(), 1, "nothing was signed for it");
+            });
+        }
+
+        /// The first input is spent by another version of this payment, told by its swap id: waiting in a memory pool,
+        /// in a block, and in a block where the contract reverted it. The saved payment is not dead. The payment of
+        /// another swap in a block makes it dead.
+        #[test]
+        fn a_version_is_told_by_its_swap_id_whatever_the_contract_made_of_it() {
+            block_on(async {
+                let f = trusting_fixture().await;
+                f.server.set_error(BROADCAST, CHAIN_REFUSAL);
+                let (save, log) = noting_save(&f.server, false);
+                for payment in [payment(1), payment(1), payment(2)] {
+                    pay(&f, &payment, save.clone()).await.unwrap_err();
+                }
+                let saved = log.lock().unwrap().saved.clone();
+                let mut version: UtxoTx = deserialize(saved[1].as_slice()).unwrap();
+                version.lock_time += 1;
+                let of_another_swap: UtxoTx = deserialize(saved[2].as_slice()).unwrap();
+                assert_eq!(inputs_of(&version)[0], outpoint(&f.funding, 0));
+                assert_eq!(inputs_of(&of_another_swap)[0], outpoint(&f.funding, 0));
+
+                assert_eq!(
+                    is_dead(&f, &saved[0], &payment(1)).await,
+                    Ok(false),
+                    "nothing spends the input"
+                );
+                show(&f, &version, 0);
+                assert_eq!(
+                    is_dead(&f, &saved[0], &payment(1)).await,
+                    Ok(false),
+                    "the version waits"
+                );
+                show(&f, &version, 700);
+                assert_eq!(
+                    is_dead(&f, &saved[0], &payment(1)).await,
+                    Ok(false),
+                    "the version is mined"
+                );
+                // A reverted call leaves the state of the contract as if no payment was made.
+                serve_payment_state(&f.server, 0);
+                assert_eq!(
+                    is_dead(&f, &saved[0], &payment(1)).await,
+                    Ok(false),
+                    "the version is reverted"
+                );
+
+                show(&f, &of_another_swap, 0);
+                assert_eq!(
+                    is_dead(&f, &saved[0], &payment(1)).await,
+                    Ok(false),
+                    "the other payment waits"
+                );
+                show(&f, &of_another_swap, 700);
+                assert_eq!(is_dead(&f, &saved[0], &payment(1)).await, Ok(true));
+                assert_eq!(
+                    is_dead(&f, &saved[2], &payment(2)).await,
+                    Ok(false),
+                    "it is its own version"
+                );
+            });
+        }
+
+        /// A spender with a contract call that cannot be read decides nothing.
+        #[test]
+        fn a_spender_with_an_unreadable_contract_call_decides_nothing() {
+            block_on(async {
+                let f = trusting_fixture().await;
+                f.server.set_error(BROADCAST, CHAIN_REFUSAL);
+                let (save, log) = noting_save(&f.server, false);
+                pay(&f, &payment(1), save.clone()).await.unwrap_err();
+                pay(&f, &payment(2), save).await.unwrap_err();
+                let saved = log.lock().unwrap().saved.clone();
+                let mut spender: UtxoTx = deserialize(saved[1].as_slice()).unwrap();
+                let call = spender
+                    .outputs
+                    .iter_mut()
+                    .rev()
+                    .find(|output| is_contract_call(&output.script_pubkey.clone().into()))
+                    .unwrap();
+                let contract: H160 = SWAP_CONTRACT.trim_start_matches("0x").parse().unwrap();
+                let mut data = eth::SWAP_CONTRACT
+                    .function("erc20Payment")
+                    .unwrap()
+                    .short_signature()
+                    .to_vec();
+                data.push(1);
+                call.script_pubkey = generate_contract_call_script_pubkey(&data, 100_000, 40, contract.as_bytes())
+                    .unwrap()
+                    .to_bytes();
+                show(&f, &spender, 700);
+                assert!(is_dead(&f, &saved[0], &payment(1)).await.is_err());
+            });
+        }
+    }
 }

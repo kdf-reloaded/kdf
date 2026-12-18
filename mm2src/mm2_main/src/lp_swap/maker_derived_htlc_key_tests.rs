@@ -334,3 +334,96 @@ fn start_saves_no_private_key_for_a_derived_key_and_still_saves_any_other() {
     assert_eq!(pair.unwrap().public(), kept.public());
     assert_eq!(saved.unwrap().priv_key(), kept.private().secret.take());
 }
+
+/// A kick-start that ends before the swap takes its places back releases those a coin's check entered before: the
+/// saved record cannot be loaded, the swap is finished already, or the swap's lock cannot be taken.
+#[test]
+fn a_maker_kick_start_that_ends_early_releases_the_places_a_check_entered() {
+    use crate::mm2::lp_swap::chain_places::chain_places_tests::{coins_with_entered_places, node_with_swaps_dir,
+                                                                node_without_swaps_dir, reserved};
+    let finished: MakerSavedSwap = json::from_str(SAVED).unwrap();
+    let uuid = finished.uuid;
+    let kick_start = |ctx: &MmArc, coins: &(MmCoinEnum, MmCoinEnum)| {
+        block_on(run_maker_swap(
+            RunMakerSwapInput::KickStart {
+                maker_coin: coins.0.clone(),
+                taker_coin: coins.1.clone(),
+                swap_uuid: uuid,
+            },
+            ctx.clone(),
+        ));
+        (reserved(&coins.0), reserved(&coins.1))
+    };
+
+    let ctx = node_with_swaps_dir();
+    let coins = coins_with_entered_places(&ctx, uuid, true);
+    assert_eq!(kick_start(&ctx, &coins), (0, 0), "no saved record");
+
+    let ctx = node_with_swaps_dir();
+    let coins = coins_with_entered_places(&ctx, uuid, true);
+    let finished = crate::mm2::lp_swap::recorded_by_maker(finished, &ctx);
+    block_on(SavedSwap::Maker(finished).save_to_db(&ctx)).unwrap();
+    let (_, command) = block_on(MakerSwap::load_from_db_by_uuid(
+        ctx.clone(),
+        coins.0.clone(),
+        coins.1.clone(),
+        &uuid,
+    ))
+    .unwrap();
+    assert!(command.is_none(), "the record is loaded and has no next step");
+    assert_eq!(kick_start(&ctx, &coins), (0, 0), "a finished swap");
+
+    let ctx = node_without_swaps_dir();
+    let coins = coins_with_entered_places(&ctx, uuid, true);
+    assert_eq!(kick_start(&ctx, &coins), (0, 0), "the lock cannot be taken");
+}
+
+/// The same for a swap that is not resumed because its HTLC key is not the one this wallet derives
+/// (CRD ch.39 R39.5.11).
+#[test]
+fn a_maker_kick_start_refused_for_its_htlc_key_releases_the_places_a_check_entered() {
+    use crate::mm2::lp_swap::chain_places::chain_places_tests::{coins_with_entered_places, node_with_swaps_dir,
+                                                                reserved};
+    BASE_SECRET.with(|b| b.set(vector_base_key("taker").private().secret.take()));
+    mock_deriving_coin();
+    let mut saved = saved_swap(&vector_maker_arrr_pub(), None);
+    saved.events.truncate(1);
+    let uuid = saved.uuid;
+    let ctx = node_with_swaps_dir();
+    // The maker coin derives its key and is the mocked coin; the taker coin has the ledger.
+    let arrr = MmCoinEnum::Test(TestCoin::default());
+    let (_, taker_coin) = coins_with_entered_places(&ctx, uuid, true);
+    let saved = crate::mm2::lp_swap::recorded_by_maker(saved, &ctx);
+    block_on(SavedSwap::Maker(saved).save_to_db(&ctx)).unwrap();
+    let (swap, command) = block_on(MakerSwap::load_from_db_by_uuid(
+        ctx.clone(),
+        arrr.clone(),
+        taker_coin.clone(),
+        &uuid,
+    ))
+    .unwrap();
+    assert!(command.is_some(), "the swap has a next step");
+    assert!(swap.check_rederived_htlc_keys().is_err());
+    drop(swap);
+
+    let released: std::sync::Arc<std::sync::Mutex<Vec<coins::SwapKey>>> = Default::default();
+    let seen = released.clone();
+    TestCoin::release_chain_places.mock_safe(move |_, key| {
+        seen.lock().unwrap().push(*key);
+        MockResult::Return(())
+    });
+    block_on(run_maker_swap(
+        RunMakerSwapInput::KickStart {
+            maker_coin: arrr,
+            taker_coin: taker_coin.clone(),
+            swap_uuid: uuid,
+        },
+        ctx,
+    ));
+    assert_eq!(reserved(&taker_coin), 0);
+    assert_eq!(
+        *released.lock().unwrap(),
+        vec![*uuid.as_bytes()],
+        "the maker coin's places"
+    );
+}

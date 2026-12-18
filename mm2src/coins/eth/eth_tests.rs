@@ -73,11 +73,7 @@ fn eth_coin_for_test_with_netid_and_decimals(
     decimals: u8,
 ) -> (MmArc, EthCoin) {
     let web3 = crate::eth::alloy_compat::build_provider(crate::node_url::listed_nodes("TEST", urls), vec![]).unwrap();
-    let web3_instances = vec![Web3Instance {
-        url: String::new(),
-        web3: web3.clone(),
-        is_parity: true,
-    }];
+    let web3_instances = vec![Web3Instance::for_test("", web3.clone()).parity_for_test()];
     eth_coin_for_test_with_providers(coin_type, web3, web3_instances, fallback_swap_contract, netid, decimals)
 }
 
@@ -134,6 +130,7 @@ pub(super) fn eth_coin_for_test_with_providers(
         swap_gas_fee_policy: Mutex::new(SwapGasFeePolicy::default()),
         erc20_tokens_infos: Default::default(),
         custom_token: false,
+        kept_send_looks: Default::default(),
         chain_id: None,
         logs_block_range: DEFAULT_LOGS_BLOCK_RANGE,
         logs_window: Default::default(),
@@ -148,6 +145,22 @@ pub(super) fn eth_coin_for_test_with_providers(
 }
 
 fn eth_hd_coin_for_test(coin_type: EthCoinType) -> (MmArc, EthCoin, Address) {
+    let web3 = crate::eth::alloy_compat::build_provider(
+        crate::node_url::listed_nodes("TEST", vec!["http://dummy.dummy".into()]),
+        vec![],
+    )
+    .unwrap();
+    let web3_instances = vec![Web3Instance::for_test("", web3.clone()).parity_for_test()];
+    eth_hd_coin_for_test_with_providers(coin_type, web3, web3_instances)
+}
+
+/// The HD coin of the tests above over ready-made providers, as [`eth_coin_for_test_with_providers`] takes them. The
+/// coin's own address is address 0 of account 0 of the wallet; the address in the answer is address 1 of it.
+pub(super) fn eth_hd_coin_for_test_with_providers(
+    coin_type: EthCoinType,
+    web3: crate::eth::alloy_compat::KdfProvider,
+    web3_instances: Vec<Web3Instance>,
+) -> (MmArc, EthCoin, Address) {
     const TEST_MNEMONIC: &str =
         "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 
@@ -196,11 +209,6 @@ fn eth_hd_coin_for_test(coin_type: EthCoinType) -> (MmArc, EthCoin, Address) {
         .unwrap()
         .address();
 
-    let web3 = crate::eth::alloy_compat::build_provider(
-        crate::node_url::listed_nodes("TEST", vec!["http://dummy.dummy".into()]),
-        vec![],
-    )
-    .unwrap();
     let ticker = match coin_type {
         EthCoinType::Eth => "ETH".to_string(),
         EthCoinType::Erc20 { .. } => "JST".to_string(),
@@ -220,11 +228,7 @@ fn eth_hd_coin_for_test(coin_type: EthCoinType) -> (MmArc, EthCoin, Address) {
         swap_contract_address: Address::from_slice(&hex::decode("7Bc1bBDD6A0a722fC9bffC49c921B685ECB84b94").unwrap()),
         fallback_swap_contract: None,
         ticker,
-        web3_instances: vec![Web3Instance {
-            url: String::new(),
-            web3: web3.clone(),
-            is_parity: true,
-        }],
+        web3_instances,
         web3,
         ctx: ctx.weak(),
         required_confirmations: 1.into(),
@@ -234,6 +238,7 @@ fn eth_hd_coin_for_test(coin_type: EthCoinType) -> (MmArc, EthCoin, Address) {
         swap_gas_fee_policy: Mutex::new(SwapGasFeePolicy::default()),
         erc20_tokens_infos: Default::default(),
         custom_token: false,
+        kept_send_looks: Default::default(),
         chain_id: None,
         logs_block_range: DEFAULT_LOGS_BLOCK_RANGE,
         logs_window: Default::default(),
@@ -410,11 +415,7 @@ fn test_wait_for_payment_spend_timeout() {
         swap_contract_address: Address::from_slice(&hex::decode("7Bc1bBDD6A0a722fC9bffC49c921B685ECB84b94").unwrap()),
         fallback_swap_contract: None,
         ticker: "ETH".into(),
-        web3_instances: vec![Web3Instance {
-            url: String::new(),
-            web3: web3.clone(),
-            is_parity: true,
-        }],
+        web3_instances: vec![Web3Instance::for_test("", web3.clone()).parity_for_test()],
         web3,
         ctx: ctx.weak(),
         required_confirmations: 1.into(),
@@ -424,6 +425,7 @@ fn test_wait_for_payment_spend_timeout() {
         swap_gas_fee_policy: Mutex::new(SwapGasFeePolicy::default()),
         erc20_tokens_infos: Default::default(),
         custom_token: false,
+        kept_send_looks: Default::default(),
         chain_id: None,
         logs_block_range: DEFAULT_LOGS_BLOCK_RANGE,
         logs_window: Default::default(),
@@ -596,11 +598,7 @@ mod search_for_swap_tx_spend_scripted {
             swap_contract_address,
             fallback_swap_contract: None,
             ticker: ticker.into(),
-            web3_instances: vec![Web3Instance {
-                url: String::new(),
-                web3: web3.clone(),
-                is_parity: true,
-            }],
+            web3_instances: vec![Web3Instance::for_test("", web3.clone()).parity_for_test()],
             web3,
             ctx: ctx.weak(),
             required_confirmations: 1.into(),
@@ -610,6 +608,7 @@ mod search_for_swap_tx_spend_scripted {
             swap_gas_fee_policy: Mutex::new(SwapGasFeePolicy::default()),
             erc20_tokens_infos: Default::default(),
             custom_token: false,
+            kept_send_looks: Default::default(),
             chain_id: None,
             logs_block_range,
             logs_window: Default::default(),
@@ -1205,31 +1204,30 @@ mod search_for_swap_tx_spend_scripted {
             if capturing {
                 let warns = lines("GLW1", "WARN");
                 assert_eq!(warns.len(), 1, "{warns:?}");
-                // The WARN reports the first reduction (1000 -> 500); the later ones are debug lines.
-                assert!(warns[0].contains("now 500 blocks"), "{}", warns[0]);
+                // The WARN reports the one reduction, to the size the node answered (1000 -> 62): the refused
+                // sizes in between never were the window.
+                assert!(warns[0].contains("now 62 blocks"), "{}", warns[0]);
                 assert!(
                     warns[0].contains(&format!("(node {})", fx._node.url)),
                     "the node is named by host only: {}",
                     warns[0]
                 );
-                // INFO carries the value: once at the first query, then on every change with its cause.
+                // INFO carries the value: once at the first query, then on the change with its cause.
                 let infos = lines("GLW1", "INFO");
                 let windows: Vec<&String> = infos.iter().filter(|l| l.contains("eth_getLogs window is")).collect();
-                assert_eq!(windows.len(), 5, "{infos:?}");
+                assert_eq!(windows.len(), 2, "{infos:?}");
                 assert!(
                     windows[0].contains("window is 1000 blocks") && !windows[0].contains("was"),
                     "{}",
                     windows[0]
                 );
-                for (line, (w, was)) in
-                    windows[1..]
-                        .iter()
-                        .zip([("500", "1000"), ("250", "500"), ("125", "250"), ("62", "125")])
-                {
-                    assert!(line.contains(&format!("window is {w} blocks (was {was})")), "{line}");
-                    assert!(line.contains("block range too large"), "{line}");
-                    assert!(line.contains(&format!("(node {})", fx._node.url)), "{line}");
-                }
+                assert!(windows[1].contains("window is 62 blocks (was 1000)"), "{}", windows[1]);
+                assert!(windows[1].contains("block range too large"), "{}", windows[1]);
+                assert!(
+                    windows[1].contains(&format!("(node {})", fx._node.url)),
+                    "{}",
+                    windows[1]
+                );
             }
         }
 
@@ -2171,7 +2169,7 @@ fn test_withdraw_impl_manual_fee() {
         let balance = wei_from_big_decimal(&1000000000.into(), 18).unwrap();
         MockResult::Return(Box::new(futures01::future::ok(balance)))
     });
-    get_addr_nonce.mock_safe(|_, _| MockResult::Return(Box::new(futures01::future::ok(0.into()))));
+    EthCoin::nonce_for_build.mock_safe(|_, _, _, _| MockResult::Return(Box::new(futures01::future::ok(0.into()))));
 
     let withdraw_req = WithdrawRequest {
         memo: None,
@@ -2216,7 +2214,7 @@ fn test_withdraw_impl_fee_details() {
         let balance = wei_from_big_decimal(&1000000000.into(), 18).unwrap();
         MockResult::Return(Box::new(futures01::future::ok(balance)))
     });
-    get_addr_nonce.mock_safe(|_, _| MockResult::Return(Box::new(futures01::future::ok(0.into()))));
+    EthCoin::nonce_for_build.mock_safe(|_, _, _, _| MockResult::Return(Box::new(futures01::future::ok(0.into()))));
 
     let withdraw_req = WithdrawRequest {
         memo: None,
@@ -2256,7 +2254,7 @@ fn test_withdraw_impl_refuses_the_cosmos_fee_forms() {
         let balance = wei_from_big_decimal(&1000000000.into(), 18).unwrap();
         MockResult::Return(Box::new(futures01::future::ok(balance)))
     });
-    get_addr_nonce.mock_safe(|_, _| MockResult::Return(Box::new(futures01::future::ok(0.into()))));
+    get_addr_nonce.mock_safe(|_, _, _| MockResult::Return(Box::new(futures01::future::ok(0.into()))));
 
     for fee in [
         WithdrawFee::CosmosGas {
@@ -2295,7 +2293,7 @@ fn test_withdraw_impl_refuses_the_tron_fee_form() {
         let balance = wei_from_big_decimal(&1000000000.into(), 18).unwrap();
         MockResult::Return(Box::new(futures01::future::ok(balance)))
     });
-    get_addr_nonce.mock_safe(|_, _| MockResult::Return(Box::new(futures01::future::ok(0.into()))));
+    get_addr_nonce.mock_safe(|_, _, _| MockResult::Return(Box::new(futures01::future::ok(0.into()))));
 
     let withdraw_req = WithdrawRequest {
         memo: None,
@@ -2424,7 +2422,7 @@ fn direct_withdraw_evm_explicit_hd_from_signs_with_selected_sender() {
         let balance = wei_from_big_decimal(&1000000000.into(), 18).unwrap();
         MockResult::Return(Box::new(futures01::future::ok(balance)))
     });
-    get_addr_nonce.mock_safe(move |addr, _| {
+    EthCoin::nonce_for_build.mock_safe(move |_, _, addr, _| {
         assert_eq!(addr, selected_addr);
         MockResult::Return(Box::new(futures01::future::ok(0.into())))
     });
@@ -3119,11 +3117,7 @@ fn test_message_hash() {
         signer: EthSigner::Local(key_pair),
         swap_contract_address: Address::from_slice(&hex::decode("7Bc1bBDD6A0a722fC9bffC49c921B685ECB84b94").unwrap()),
         fallback_swap_contract: None,
-        web3_instances: vec![Web3Instance {
-            url: String::new(),
-            web3: web3.clone(),
-            is_parity: true,
-        }],
+        web3_instances: vec![Web3Instance::for_test("", web3.clone()).parity_for_test()],
         web3,
         decimals: 18,
         gas_station_url: None,
@@ -3138,6 +3132,7 @@ fn test_message_hash() {
         swap_gas_fee_policy: Mutex::new(SwapGasFeePolicy::default()),
         erc20_tokens_infos: Default::default(),
         custom_token: false,
+        kept_send_looks: Default::default(),
         chain_id: None,
         logs_block_range: DEFAULT_LOGS_BLOCK_RANGE,
         logs_window: Default::default(),
@@ -3178,11 +3173,7 @@ fn test_sign_verify_message() {
         signer: EthSigner::Local(key_pair),
         swap_contract_address: Address::from_slice(&hex::decode("7Bc1bBDD6A0a722fC9bffC49c921B685ECB84b94").unwrap()),
         fallback_swap_contract: None,
-        web3_instances: vec![Web3Instance {
-            url: String::new(),
-            web3: web3.clone(),
-            is_parity: true,
-        }],
+        web3_instances: vec![Web3Instance::for_test("", web3.clone()).parity_for_test()],
         web3,
         decimals: 18,
         gas_station_url: None,
@@ -3197,6 +3188,7 @@ fn test_sign_verify_message() {
         swap_gas_fee_policy: Mutex::new(SwapGasFeePolicy::default()),
         erc20_tokens_infos: Default::default(),
         custom_token: false,
+        kept_send_looks: Default::default(),
         chain_id: None,
         logs_block_range: DEFAULT_LOGS_BLOCK_RANGE,
         logs_window: Default::default(),
@@ -3389,11 +3381,7 @@ pub(super) fn trezor_eth_coin_for_test(coin_type: EthCoinType) -> (MmArc, EthCoi
         swap_contract_address: Address::from_slice(&hex::decode("7Bc1bBDD6A0a722fC9bffC49c921B685ECB84b94").unwrap()),
         fallback_swap_contract: None,
         ticker,
-        web3_instances: vec![Web3Instance {
-            url: String::new(),
-            web3: web3.clone(),
-            is_parity: true,
-        }],
+        web3_instances: vec![Web3Instance::for_test("", web3.clone()).parity_for_test()],
         web3,
         ctx: ctx.weak(),
         required_confirmations: 1.into(),
@@ -3403,6 +3391,7 @@ pub(super) fn trezor_eth_coin_for_test(coin_type: EthCoinType) -> (MmArc, EthCoi
         swap_gas_fee_policy: Mutex::new(SwapGasFeePolicy::default()),
         erc20_tokens_infos: Default::default(),
         custom_token: false,
+        kept_send_looks: Default::default(),
         chain_id: Some(1),
         logs_block_range: DEFAULT_LOGS_BLOCK_RANGE,
         logs_window: Default::default(),
@@ -4033,11 +4022,7 @@ mod swap_send_path_wire_form {
             swap_contract_address: Address::from_str("9130b257d37a52e52f21054c4da3450c72f595ce").unwrap(),
             fallback_swap_contract: None,
             ticker: "USDC-PLG20".to_owned(),
-            web3_instances: vec![Web3Instance {
-                url: String::new(),
-                web3: web3.clone(),
-                is_parity: true,
-            }],
+            web3_instances: vec![Web3Instance::for_test("", web3.clone()).parity_for_test()],
             web3,
             ctx: ctx.weak(),
             required_confirmations: 1.into(),
@@ -4047,6 +4032,7 @@ mod swap_send_path_wire_form {
             swap_gas_fee_policy: Mutex::new(policy),
             erc20_tokens_infos: Default::default(),
             custom_token: false,
+            kept_send_looks: Default::default(),
             chain_id: Some(POLYGON_CHAIN_ID),
             logs_block_range: DEFAULT_LOGS_BLOCK_RANGE,
             logs_window: Default::default(),
@@ -4481,7 +4467,7 @@ mod scripted_node_ports {
     /// The original sent five transactions at once to a public dev node and only checked that every
     /// send succeeded and the nonce lookup was logged, which cannot detect a nonce collision on its
     /// own. The scripted node here behaves like a real one in the one respect that matters: its
-    /// next nonce moves only when a transaction is actually broadcast. Without `NONCE_LOCK` the five
+    /// next nonce moves only when a transaction is actually broadcast. Without the nonce lock the five
     /// concurrent sends would all read nonce 0; the assertion is that the nodes saw 0..5 exactly once.
     #[test]
     fn test_nonce_lock() {
@@ -4554,18 +4540,16 @@ mod scripted_node_ports {
         let dead_url = crate::closed_port::closed_url();
         let instances: Vec<Web3Instance> = [behind.url.clone(), ahead.url.clone(), dead_url]
             .into_iter()
-            .map(|url| Web3Instance {
-                url: String::new(),
-                web3: crate::eth::alloy_compat::build_provider(
-                    crate::node_url::listed_nodes("TEST", vec![url]),
-                    vec![],
+            .map(|url| {
+                Web3Instance::for_test(
+                    "",
+                    crate::eth::alloy_compat::build_provider(crate::node_url::listed_nodes("TEST", vec![url]), vec![])
+                        .unwrap(),
                 )
-                .unwrap(),
-                is_parity: false,
             })
             .collect();
         let key = EthKeyPair::from_secret_slice(&hex::decode(TEST_KEY).unwrap()).unwrap();
-        let nonce = get_addr_nonce(key.address(), instances).wait().unwrap();
+        let nonce = get_addr_nonce(key.address(), instances, vec![]).wait().unwrap();
         assert_eq!(nonce, U256::from(5u64));
         assert_eq!(
             lagging_calls.load(std::sync::atomic::Ordering::SeqCst),
@@ -5059,10 +5043,16 @@ mod scripted_node_ports {
             let (_ctx, coin) = token(&node, SwapGasFeePolicy::Legacy);
 
             let err = approve(&coin).expect_err("the node rejects twice");
-            let TransactionErr::FeeCapBelowBaseFee { rejection, tx } = &err else {
+            let TransactionErr::FeeCapBelowBaseFee {
+                rejection,
+                tx,
+                broadcast,
+            } = &err
+            else {
                 panic!("expected the typed fee-cap error, got {err:?}");
             };
             assert!(tx.is_none(), "nothing was signed");
+            assert!(broadcast.is_none(), "nothing was broadcast, so no broadcast failed");
             assert!(rejection.max_fee_per_gas.is_some() && rejection.base_fee.is_some());
             assert!(rejection.max_fee_per_gas < rejection.base_fee);
             assert!(
@@ -5155,10 +5145,22 @@ mod scripted_node_ports {
                 let (_ctx, coin) = token(&node, policy);
                 let err = block_on(coin.send_to_address(spender(), U256::one()).compat())
                     .expect_err("the node rejects the broadcast");
-                let TransactionErr::FeeCapBelowBaseFee { rejection, tx } = &err else {
+                let TransactionErr::FeeCapBelowBaseFee {
+                    rejection,
+                    tx,
+                    broadcast,
+                } = &err
+                else {
                     panic!("{policy:?}: expected the typed fee-cap error, got {err:?}");
                 };
                 assert!(tx.is_some(), "{policy:?}: the signed transaction is kept for recovery");
+                // The one asked node answered with an error of its own, so the send was refused by every asked node.
+                assert_eq!(
+                    *broadcast,
+                    Some(crate::FailedBroadcastKind::EveryNodeRefused),
+                    "{policy:?}"
+                );
+                assert_eq!(err.failed_broadcast_kind(), *broadcast, "{policy:?}");
                 assert!(
                     rejection.max_fee_per_gas.is_some() && rejection.base_fee.is_some(),
                     "{policy:?}"
@@ -5480,6 +5482,17 @@ mod scripted_node_ports {
             );
         }
     }
+
+    /// CRD ch.35 R35.1.12, status note of 2026-12-12: the look after an accepted send. Its nodes are stub senders,
+    /// not scripted sockets; the module is a child of this one so that the test workflow's cell for this path runs
+    /// it.
+    mod look_after_send;
+
+    /// CRD ch.51 §51.6J, status note of 2026-12-14 (T69): EVM coins and ERC20 tokens in the recovery record of a
+    /// legacy swap. Its nodes are stub senders as well. The test watcher of the hand-over exists in a native build
+    /// only.
+    #[cfg(not(target_arch = "wasm32"))]
+    mod recovery_record;
 }
 
 /// ch.57 T10 (R57.7A.1, R57.7A.3): an EVM coin's minimum trading volume is exactly one smallest unit,

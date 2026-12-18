@@ -128,6 +128,20 @@ macro_rules! construct_detailed {
                 pub fn as_ratio(&self) -> &$crate::mm_number::BigRational {
                     &self.[<$field _rat>]
                 }
+
+                /// Cuts the decimal member to `decimals` places toward zero, for an answer that shows an amount.
+                /// The fraction and rational members stay exact.
+                pub fn with_decimal_truncated(mut self, decimals: u8) -> Self {
+                    self.$field = $crate::mm_number::display_truncated(&self.$field, decimals);
+                    self
+                }
+
+                /// Cuts the decimal member to `decimals` places upward, for an answer that shows a requirement.
+                /// The fraction and rational members stay exact.
+                pub fn with_decimal_rounded_up(mut self, decimals: u8) -> Self {
+                    self.$field = $crate::mm_number::display_rounded_up(&self.$field, decimals);
+                    self
+                }
             }
         }
     };

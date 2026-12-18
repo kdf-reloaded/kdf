@@ -125,6 +125,12 @@ drops a connection soon after it was made is redialed up to 5 minutes later. It 
 seed it is already connected to, whichever side opened the connection. While nothing is left to
 dial, the warning "P2P relays below low watermark" appears at most once per 5 minutes.
 
+**Unreachable addresses.** An address of a known peer that refuses two dials in a row, or does not
+answer them, is skipped for 10 minutes, then for twice as long after each further failure, up to
+6 hours; a connection through it ends the hold-off. Configured seeds are never skipped this way.
+A failed dial is logged with its cause: "connection refused", "no answer within 20 s" or "timed
+out". The hold-off is kept in memory, so a restart starts afresh.
+
 ### Hostnames from Other Peers
 
 Nodes ask each other for peer addresses every five minutes, and some peers give a seed by its
@@ -173,8 +179,8 @@ use. One setting chooses those servers for every name:
 
 | `dns_resolver` | The node asks |
 |---|---|
-| absent, `null` or `"google"` (the default) | Google Public DNS: `8.8.8.8`, `8.8.4.4`, `2001:4860:4860::8888`, `2001:4860:4860::8844` |
-| `"system"` | your computer's own resolver, exactly as other programs do |
+| absent, `null` or `"system"` (the default) | your computer's own resolver, exactly as other programs do |
+| `"google"` | Google Public DNS: `8.8.8.8`, `8.8.4.4`, `2001:4860:4860::8888`, `2001:4860:4860::8844` |
 | an array of up to 8 addresses | only those DNS servers, in the order given |
 
 An address in the array is an IPv4 or IPv6 address, with an optional port (53 by default):
@@ -190,6 +196,11 @@ Any other value (a misspelled keyword, an empty array, a hostname) stops the nod
 an error naming the key. The node never falls back to the default: a resolver you did not choose
 would see every name.
 
+**Which one to choose.** The default works wherever the other programs on your computer can
+resolve names, also on a VPN or a network that lets DNS queries through only to its own
+resolver. `"google"` and your own servers do not depend on the resolver of the local network,
+but they resolve nothing where that network blocks them. Up to 0.5.3 the default was `"google"`.
+
 **When the node looks names up.** Not only at start:
 - A seed is looked up again each time it is redialed, which includes every reconnect after a
   dropped connection.
@@ -204,13 +215,21 @@ would see every name.
 **Cache.** With Google Public DNS or your own servers, answers are kept in memory for as long as
 their DNS records allow, but at least 30 seconds and at most an hour. An answer that a name does
 not exist is kept between 5 seconds and 5 minutes. Nothing is written to disk, so a restart
-starts with an empty cache. With `"system"`, your computer's resolver does its own caching.
+starts with an empty cache. With `"system"`, the default, the node keeps no cache: your
+computer's resolver does its own caching.
 
 **When the resolver can't be reached.** With Google Public DNS or your own servers, the node uses
 the last answer it got for a name, for up to 24 hours after that answer expired, and logs a
 warning once an hour. It does that only when no server answered, or a server reported its own
 failure, never when a server answered that the name does not exist. No other resolver is ever
-asked.
+asked. With `"system"`, the default, the node keeps no earlier answers: a name your computer's
+resolver cannot resolve fails until it can.
+
+**Many lookups at once.** With `"system"`, the default, the node asks your computer's resolver
+for at most 32 names at a time, and further lookups wait their turn. Lookups of the same name at
+the same moment are made once. When the resolver reports a temporary failure, the node asks once
+more after a second. A wallet that enables many coins at start would otherwise send hundreds of
+lookups in one burst, which the resolver of a home or office network may leave partly unanswered.
 
 **When a name can't be resolved.** Only the connection that needed it fails, and it is retried
 as usual. The node keeps running. A warning, at most once per hour per name, says which resolver
@@ -221,7 +240,9 @@ was asked and that `dns_resolver` chooses it.
 **What the setting does not hide:**
 - DNS queries go unencrypted on port 53, so the networks they cross can see and block them.
 - The names still appear in the TLS handshake and the HTTP headers sent to each server.
-- With the default, Google Public DNS learns every name the node looks up.
+- With the default, the resolver your computer uses learns every name the node looks up. That
+  is usually the resolver of your router, your internet provider or your VPN. With `"google"`,
+  Google Public DNS learns them.
 - With Google Public DNS or your own servers, the computer's hosts file (`/etc/hosts`) is read
   first, when the node starts. A name it lists is answered from it, and a later change to the
   file applies at the next start.
@@ -231,8 +252,8 @@ was asked and that `dns_resolver` chooses it.
 method still use your computer's resolver, whatever `dns_resolver` says.
 
 > **Compatibility:** GLEEC KDF has no such setting. It looks seeds up through Google Public DNS,
-> as KDF Reloaded's default does, and every other name through the computer's resolver, as
-> `"system"` does. No single value reproduces that mix. See
+> as `"google"` does, and every other name through the computer's resolver, as KDF Reloaded's
+> default does. No single value reproduces that mix. See
 > [GLEEC compatibility](GLEEC_COMPATIBILITY.md).
 
 ### Clock Check
@@ -391,6 +412,53 @@ count. The remedy is the same in both cases: remove the servers that follow the 
 the coin's list, or activate the coin with servers that agree. The checks are on by default and the
 top-level `MM2.json` boolean `electrum_tip_checks` set to `false` turns them off.
 
+### When a Coin's Server Fails
+
+This applies to Electrum servers, to the `lightwalletd` endpoints of a shielded coin and to the nodes of an EVM coin.
+It does not apply to the nodes of TRON, Solana, Tendermint and Sia coins.
+
+When a server does not answer, drops the connection or answers with a failure, the node sets it aside for a
+while and uses the coin's other servers first. The server comes back by itself. No failure removes it for good,
+so you need not enable the coin again.
+
+- *How long:* 20 seconds after the first failure, then 40, 80, 160 and so on with each further failure in a row, up
+  to one hour. The time doubles only while at least three servers of the coin are free; with one or two servers it
+  is always 20 seconds.
+- *A server that asks the node to slow down* is left alone for at least 5 minutes.
+- *When every server is set aside,* a request asks them all the same before it fails. The exceptions are an Electrum
+  server that asked the node to slow down and one that rejected the protocol version: these are asked again only
+  when their time is over.
+- *When you enable a coin* and no server answers, the node tries up to three times before it reports the error.
+- *An EVM node that was down when you enabled the coin* stays in the coin's list and is used once it answers. Before
+  an EVM node is used again, it has to pass a short check. The tokens of a coin use the same record of its nodes.
+
+Two optional top-level `MM2.json` keys change the lengths, for all coins:
+
+| Key | Meaning | Default |
+|---|---|---|
+| `node_hold_start_s` | the time after the first failure, in seconds | `20` |
+| `node_hold_cap_s` | the longest time, in seconds | `3600` |
+
+```json
+{
+  "node_hold_start_s": 20,
+  "node_hold_cap_s": 600,
+  ...
+}
+```
+
+Each is a whole number above 0, and the first is not above the second; an absent key or `null` gives the default.
+Any other value stops the node at start with an error naming the key. The longest time always wins: with
+`"node_hold_cap_s": 60` a server that asks the node to slow down is left alone for 60 seconds only.
+
+The request `electrum_servers` shows for each Electrum server of a coin whether it is set aside and why
+(`hold_reason`).
+
+> **Compatibility:** a KDF Reloaded addition. Nothing changes for other nodes. See
+> [GLEEC compatibility](GLEEC_COMPATIBILITY.md).
+
+Read more: CRD chapter 64, with chapter 35 (EVM), chapter 38 (Electrum) and chapter 39 (`lightwalletd`).
+
 ### Swap evidence from one host
 
 Before a swap refunds, or uses the swap's secret, the chain reads it rests on must agree between two
@@ -423,6 +491,40 @@ answers again. Three top-level `MM2.json` keys tune this; absent or `null` means
 | `swap_evidence_host_log_interval_s` | whole number of seconds, at least 0: how often a silent host's line repeats while nothing changes | `3600` |
 
 An invalid value stops the start with an error naming the key. This is a Reloaded addition.
+
+### Unconfirmed chain limit
+
+Nodes derived from Bitcoin Core refuse a transaction that would have more than 25 unconfirmed transactions in its
+chain, itself included (`too-long-mempool-chain`). So that a swap does not stop halfway, a UTXO coin starts no swap,
+and sends no withdraw, when the wallet's chain of unconfirmed transactions has no room for it. Two places are kept free
+for other sends, and the places that running swaps will still need are counted. When no room is left, `buy`, `sell`
+and `withdraw` answer "<ticker>: too many of this wallet's transactions are waiting for a block (<n> of <limit>); wait
+for the next block and try again", and a maker declines a request without an answer. When none of the maker's orders of
+a pair can be served, all of them are hidden until one can be, and `my_orders` gives the reason in `paused_reason`.
+
+Two effects can show exactly at the limit:
+
+- For a swap of QTUM with a QRC20 token, or of two QRC20 tokens, an order can stay visible, or a `buy` or `sell` can be
+  accepted, although one place is missing. The swap then ends before the taker fee is sent.
+- A request that the maker has accepted holds its place until the swap starts or the request times out (30 seconds).
+  Until the next order refresh after that, the orders of the pair can be hidden.
+
+The limit is 25 for every UTXO coin. The coin's entry in the coins file can set another one:
+
+| Key (coin entry) | Value | Default |
+|---|---|---|
+| `unconfirmed_chain_limit` | whole number, at least 0; `0` turns the check off | `25` |
+
+A QRC20 token uses the value of QTUM's entry and an SLP token the value of its BCH platform's entry, since they
+share that chain. An invalid value stops the coin's activation with an error naming the key. This is a Reloaded
+addition. Some nodes have no such limit, for example the Komodo daemon and Bitcoin Cash Node; for their coins the
+default still applies until their entries set the key.
+
+After a restart, a swap that was not finished keeps its places until it resumes, and it resumes only when both of its
+coins are enabled. While one of them is not enabled, the other coin has less room for new swaps and withdraws, even when
+the swap has already sent its payment. To free the places, enable the missing coin, or set the limit to `0`.
+
+Read more: CRD ch.51, status note of 2026-12-15 before §51.7.
 
 ### Electrum Servers over TLS
 

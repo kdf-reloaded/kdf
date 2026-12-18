@@ -9,7 +9,7 @@ use super::{RecoveredSwap, RecoveredSwapAction};
 use coins::broadcast_watch::{hand_over_built, hand_over_outcome, BroadcastOutcome, RecordedRebroadcast};
 use coins::{MmCoinEnum, TransactionEnum};
 use common::custom_futures::FutureTimerExt;
-use common::log::info;
+use common::log::{id_for_log, info};
 use parking_lot::Mutex;
 use rpc::v1::types::Bytes as BytesJson;
 use std::future::Future;
@@ -275,7 +275,10 @@ impl RecoveryStages {
         hand_over_outcome(|| match &outcome {
             RecordedRebroadcast::Accepted => BroadcastOutcome::Accepted,
             RecordedRebroadcast::Refused { text, .. } => BroadcastOutcome::Refused(text.clone()),
-            RecordedRebroadcast::Unknown(text) => BroadcastOutcome::Unknown(text.clone()),
+            // Without a broadcast it is not known either what became of the recorded transaction.
+            RecordedRebroadcast::Unknown(text) | RecordedRebroadcast::NotMade(text) => {
+                BroadcastOutcome::Unknown(text.clone())
+            },
         });
         match outcome {
             RecordedRebroadcast::Accepted => Some(Ok(RecoveredSwap {
@@ -295,8 +298,11 @@ impl RecoveryStages {
             },
             RecordedRebroadcast::Refused { text, .. } => {
                 log_info(format!(
-                    "Swap {}: the recorded transaction {:02x} on {} was refused on the second broadcast: {}; going on with the recovery",
-                    uuid, recorded.tx_hash, recorded.coin, text
+                    "Swap {}: the recorded transaction {:02x} on {} cannot be used: {}; going on with the recovery",
+                    id_for_log(uuid),
+                    recorded.tx_hash,
+                    recorded.coin,
+                    text
                 ));
                 if let Some(stage) = own_stage {
                     self.enter(stage, coin, Some(payment_tx), None);
@@ -305,6 +311,12 @@ impl RecoveryStages {
             },
             RecordedRebroadcast::Unknown(reason) => Some(Err(ERRL!(
                 "The recorded transaction {:02x} on {} was broadcast again and the outcome is not known: {}",
+                recorded.tx_hash,
+                recorded.coin,
+                reason
+            ))),
+            RecordedRebroadcast::NotMade(reason) => Some(Err(ERRL!(
+                "The recorded transaction {:02x} on {} was not broadcast again, and its outcome is not known: {}",
                 recorded.tx_hash,
                 recorded.coin,
                 reason
@@ -365,7 +377,8 @@ impl RecoveryStages {
     pub(crate) fn send_attempt(&self) -> Option<SendAttempt> { self.send.lock().clone() }
 
     /// The error returned when `bound` was reached: the stage, the coin and the payment; what a shielded
-    /// coin's detection read last; and, for a spend or a refund, that the transaction may have been sent.
+    /// coin's detection read last; for the search for a spend, what the coin's spend search has done so far, when
+    /// the coin reports it; and, for a spend or a refund, that the transaction may have been sent.
     fn deadline_error(&self, bound: Duration) -> String {
         let guard = self.current.lock();
         let Some(current) = guard.as_ref() else {
@@ -388,6 +401,18 @@ impl RecoveryStages {
         });
         if let Some(progress) = progress {
             message.push_str(&format!("; the HTLC detection was reading last: {}", progress));
+        }
+        // CRD ch.39, status note of 2026-12-13 after R39.5.5: what the coin's spend search has done so far.
+        let search = match (current.stage, current.detection.as_ref()) {
+            (RecoveryStage::SearchSpend, Some(d)) => {
+                current
+                    .coin
+                    .spend_search_progress(d.time_lock, &d.first_pub, &d.second_pub, &d.secret_hash)
+            },
+            _ => None,
+        };
+        if let Some(search) = search {
+            message.push_str(&format!("; the progress of the spend search: {}", search));
         }
         if current.stage.may_have_broadcast() {
             message.push_str(

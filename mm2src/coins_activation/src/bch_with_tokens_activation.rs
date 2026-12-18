@@ -308,11 +308,25 @@ mod platform_error_tests {
             text(platform_build_error(
                 "BCH".to_owned(),
                 UtxoCoinBuildError::NoUsableElectrumServers {
-                    ticker: "BCH".to_owned()
+                    ticker: "BCH".to_owned(),
+                    refused: Vec::new(),
                 }
             )),
-            "No usable Electrum servers for BCH: none are configured, or every configured server was rejected as \
-             unusable by this build (native builds cannot use 'ws'/'wss' servers)."
+            "No usable Electrum servers for BCH: none are listed."
+        );
+        assert_eq!(
+            text(platform_build_error(
+                "BCH".to_owned(),
+                UtxoCoinBuildError::NoUsableElectrumServers {
+                    ticker: "BCH".to_owned(),
+                    refused: vec![
+                        ("1.2.3.4:50002".to_owned(), "reason one".to_owned()),
+                        ("bch.example:443".to_owned(), "reason two".to_owned()),
+                    ],
+                }
+            )),
+            "No usable Electrum servers for BCH: every listed server was refused (2): 1.2.3.4:50002: reason one; \
+             bch.example:443: reason two"
         );
         assert_eq!(
             text(platform_build_error(

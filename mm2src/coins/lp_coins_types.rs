@@ -111,7 +111,7 @@ pub trait Transaction: fmt::Debug + 'static {
     /// Serializable representation of tx hash for displaying purpose
     fn tx_hash(&self) -> BytesJson;
 }
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum TransactionEnum {
     UtxoTx(UtxoTx),
     SignedEthTx(SignedEthTx),
@@ -123,6 +123,11 @@ pub enum TransactionEnum {
     TronTransaction(crate::eth::tron::swap::TronSwapTx),
     /// A Solana wire transaction (CRD ch.40 R40.6D.9): the swap's payment, claim, refund and dex fee.
     SolanaTransaction(solana::SolanaSwapTx),
+}
+/// The debug form names the transaction by its id. An error that keeps a signed transaction, such as
+/// [`TransactionErr::TxRecoverable`], is printed with it, and the content of the transaction does not belong there.
+impl fmt::Debug for TransactionEnum {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "Transaction({:02x})", self.tx_hash()) }
 }
 ifrom!(TransactionEnum, UtxoTx);
 ifrom!(TransactionEnum, SignedEthTx);
@@ -155,6 +160,91 @@ impl Deref for TransactionEnum {
         }
     }
 }
+
+/// How the nodes that were asked answered the broadcast of a transaction an EVM coin signed, when none of them
+/// accepted it (CRD ch.35 R35.1.12 step 2).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FailedBroadcastKind {
+    /// Every asked node answered a JSON-RPC error that refuses the transaction: none of these errors says that the
+    /// node already has the transaction, and none is an error that says nothing about the transaction (see
+    /// [`FailedBroadcastKind::NotEveryNodeAnswered`]). No asked node took it.
+    EveryNodeRefused,
+    /// At least one asked node gave no answer within its bound, or failed at the transport level, or gave an
+    /// answer that could not be used, or answered a JSON-RPC error that says nothing about the transaction (an
+    /// internal error, a limit of the requests it serves, a method or a resource it does not have).
+    NotEveryNodeAnswered,
+    /// At least one asked node answered a JSON-RPC error which says that the node already has the transaction.
+    NodeAlreadyHasIt,
+}
+
+impl FailedBroadcastKind {
+    /// The fixed phrase of the kind. It carries no text of a node.
+    pub fn phrase(&self) -> &'static str {
+        match self {
+            FailedBroadcastKind::EveryNodeRefused => "every asked node refused the transaction",
+            FailedBroadcastKind::NotEveryNodeAnswered => "not every asked node answered",
+            FailedBroadcastKind::NodeAlreadyHasIt => "an asked node answered that it already has the transaction",
+        }
+    }
+}
+
+/// What a signed transaction that is broadcast once more is to its swap. An EVM coin decides by it whether the second
+/// broadcast is made while its nodes do not agree that the nonce of the transaction is free: a claim and a refund of
+/// one swap payment can succeed once, whatever their nonce, while a second fee or payment would pay twice.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum KeptTransactionKind {
+    /// The taker fee.
+    Fee,
+    /// The payment of either role to the swap.
+    Payment,
+    /// A claim or a refund of a swap payment.
+    ClaimOrRefund,
+}
+
+/// What a second broadcast of a kept transaction showed ([`SwapOps::rebroadcast_payment_after_failed_send`],
+/// [`SwapOps::rebroadcast_kept_transaction`]). The first three answers are those of a broadcast that was made; after
+/// the other two no node was asked to take the transaction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PaymentRebroadcast {
+    /// At least one node accepted the transaction, or answered that it already has it.
+    Held,
+    /// Every node answered a JSON-RPC error that refuses the transaction: none of these errors says that the node
+    /// already has the transaction, and none is an error that says nothing about the transaction (see
+    /// [`FailedBroadcastKind::NotEveryNodeAnswered`]).
+    Refused,
+    /// Anything else: at least one node gave no usable answer, and no node holds the transaction.
+    Open,
+    /// Nothing was broadcast: another transaction of the address has the nonce of the transaction.
+    NonceTaken,
+    /// Nothing was broadcast: whether the nonce of the transaction is free could not be established, or the coin
+    /// could not start the broadcast in time.
+    NotMade,
+}
+
+impl PaymentRebroadcast {
+    /// Whether the transaction was really handed to a node.
+    pub fn was_made(self) -> bool {
+        match self {
+            PaymentRebroadcast::Held | PaymentRebroadcast::Refused | PaymentRebroadcast::Open => true,
+            PaymentRebroadcast::NonceTaken | PaymentRebroadcast::NotMade => false,
+        }
+    }
+}
+
+/// What the read of a kept transaction answers when it can decide ([`SwapOps::read_kept_transaction`]; CRD ch.35,
+/// status note of 2026-12-13 after R35.1.12, item 1; CRD ch.51 §51.6M R141).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum KeptTransactionState {
+    /// A node of the coin returns the transaction and it is not mined, or it is mined and succeeded.
+    Held,
+    /// The transaction is mined and failed. The swap machine reads this by its step: held for a claim, gone for a
+    /// fee and for a refund (CRD ch.51 R141).
+    MinedFailed,
+    /// No node of the coin returns the transaction and another transaction has used its nonce: it can never be
+    /// mined.
+    Gone,
+}
+
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 pub enum TransactionErr {
@@ -164,10 +254,20 @@ pub enum TransactionErr {
     Plain(String),
     /// CRD ch.56 R5: an EVM node rejected the transaction, or its gas estimation, for a fee cap below the
     /// block base fee. A rejected broadcast keeps its signed transaction, as [`TransactionErr::TxRecoverable`]
-    /// does: a node that did not answer may still have taken it.
+    /// does: a node that did not answer may still have taken it. `broadcast` says how the asked nodes answered a
+    /// rejected broadcast; it is `None` for a rejected gas estimation.
     FeeCapBelowBaseFee {
         rejection: FeeCapBelowBaseFee,
         tx: Option<TransactionEnum>,
+        broadcast: Option<FailedBroadcastKind>,
+    },
+    /// CRD ch.35 R35.1.12 step 2: no asked node accepted the broadcast of a transaction an EVM coin signed. It
+    /// keeps the signed transaction and the error text as [`TransactionErr::TxRecoverable`] does, and says how the
+    /// asked nodes answered.
+    BroadcastFailed {
+        tx: TransactionEnum,
+        text: String,
+        kind: FailedBroadcastKind,
     },
 }
 impl TransactionErr {
@@ -177,6 +277,7 @@ impl TransactionErr {
         match self {
             TransactionErr::TxRecoverable(tx, _) => Some(tx.clone()),
             TransactionErr::FeeCapBelowBaseFee { tx, .. } => tx.clone(),
+            TransactionErr::BroadcastFailed { tx, .. } => Some(tx.clone()),
             TransactionErr::Plain(_) => None,
         }
     }
@@ -188,6 +289,17 @@ impl TransactionErr {
             TransactionErr::TxRecoverable(_, err) => err.to_string(),
             TransactionErr::Plain(err) => err.to_string(),
             TransactionErr::FeeCapBelowBaseFee { rejection, .. } => rejection.to_string(),
+            TransactionErr::BroadcastFailed { text, .. } => text.to_string(),
+        }
+    }
+
+    /// How the asked nodes answered, when the error is a broadcast of an EVM coin that no asked node accepted.
+    #[inline]
+    pub fn failed_broadcast_kind(&self) -> Option<FailedBroadcastKind> {
+        match self {
+            TransactionErr::BroadcastFailed { kind, .. } => Some(*kind),
+            TransactionErr::FeeCapBelowBaseFee { broadcast, .. } => *broadcast,
+            TransactionErr::TxRecoverable(..) | TransactionErr::Plain(_) => None,
         }
     }
 }

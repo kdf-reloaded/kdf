@@ -194,6 +194,11 @@ resume, if the log's last event yields no next stage, the swap is
 already finished and the runner MUST abandon the run without emitting
 any event.
 
+> **Status note (2026-12-18, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-15).** A finished legacy taker swap whose claim
+> failed can be opened again by the node: the status note of 2026-12-18 at
+> the end of §51.6M. No sentence above is changed.
+
 **R7.** *Resumption is a total function of the last event.* Every event
 type MUST map to exactly one resume stage, or to termination. The map is
 bound per role by R19 and R32. Two consequences are load-bearing: the
@@ -320,6 +325,11 @@ payment MUST emit `TakerPaymentValidateFailed`. Each of these three MUST
 be immediately followed by `MakerPaymentWaitRefundStarted` carrying the
 refund deadline (R18) and MUST transition to `STAGE-REFUND-PREPARE`.
 
+> **Pointer (2026-12-17, Reloaded-original, clean side).** A maker payment of
+> a UTXO coin is saved before its broadcast, and one that a node refuses for a
+> long chain of unconfirmed transactions is sent again: the status note of
+> 2026-12-17 after R29. No sentence of R17 is changed.
+
 **R18.** *Refund deadline and refund chain.* The maker's refund deadline
 MUST be the maker payment locktime plus 3700 seconds. Every maker
 failure occurring after `MakerPaymentSent` MUST route into the
@@ -340,6 +350,12 @@ project R39.5.13 (Decision AP): the refund also waits for the chain's
 median time past, and a refund rejected as non-final is retried instead
 of ending in `MakerPaymentRefundFailed`. The taker chain of R31 follows
 the same rules.
+
+> **Status note (2026-12-13, Reloaded-original, clean side; maintainer
+> decisions of 2026-12-12).** For Reloaded, a refund broadcast that ended
+> with an error which kept the signed transaction is followed before
+> `MakerPaymentRefundFailed` is emitted, on a coin that has the read for
+> it: §51.6M (R140 to R144). No sentence of R18 is changed.
 
 **R19.** *Maker event set and resume map.* The maker machine MUST use
 exactly the twenty-seven event types below, with exactly these resume
@@ -412,6 +428,13 @@ refund deadline as its cut-off and emits `TakerPaymentSpendConfirmed`.
 > deadline of the spend stage does not bind a resend. On a UTXO-based taker
 > coin, a claim that is not confirmed is broadcast again (R138). No sentence
 > of R19 is changed.
+
+> **Status note (2026-12-11, Reloaded-original, clean side; maintainer
+> decision of 2026-12-11).** `STAGE-SEND-MAKER-PAYMENT` of R17 has a second
+> bound for a new send: the maker starts none later than 600 s after it
+> validated the taker fee. The status note of 2026-12-11 after R29 in §51.5
+> states it, together with what the stage does after a send that ended with
+> an error. No sentence of R17 is changed.
 
 ## 51.5 Bound Taker Stage Graph
 
@@ -506,6 +529,169 @@ Otherwise it MUST broadcast the fee transaction, emitting
 `TakerFeeSendFailed` and transitioning to `STAGE-FINISH` on failure and
 `TakerFeeSent` on success.
 
+> **Status note (2026-12-13, Reloaded-original, clean side; maintainer
+> decisions of 2026-12-12).** For Reloaded, a fee broadcast that ended with
+> an error which kept the signed transaction is followed before
+> `TakerFeeSendFailed` is emitted, on a coin that has the read for it:
+> §51.6M (R140 to R144). No sentence of R27 is changed. The coin families
+> of R27a item 6 have no such read, so their fee stage is as R27a states;
+> an EVM coin sends its fee as R27 states and is followed by §51.6M. The
+> text of `TakerFeeSendFailed` carries the placeholder of R27a item 2 in
+> place of signed fee bytes after a wait of §51.6M as well.
+
+**R27a.** *The taker fee is saved before it is broadcast.*
+*(Reloaded-original, maintainer's decision of 2026-12-13; how the fee stage
+meets R7 for a coin family of item 6.)* Within one swap at most one fee
+transaction can be mined. The fee stage signs a fee transaction, saves its
+bytes in the swap's own saved record, and broadcasts them only once the save
+is durable. A fee stage that runs again broadcasts the saved bytes and signs
+nothing. A second fee transaction is signed only to replace one that the
+backend refused for its fee (item 4).
+
+1. *Order.* The checks of R27 come first, also when the stage runs again:
+   the deadline, the readiness of both coins (§51.6G), the no-fee
+   descriptor. Then: a record that holds saved bytes goes to item 3;
+   otherwise the coin signs, the swap saves, and the coin broadcasts. A
+   save that fails emits `TakerFeeSendFailed`, and nothing was broadcast.
+2. *Where the bytes are saved.* In one optional field of the taker's saved
+   record, outside the event list, written with the durable replace of an
+   event (ch.44 R44.8A.6). There is no new event and no new event type, and
+   a record written by an earlier build loads unchanged. The field is in no
+   RPC answer, no report and no statistics copy, and an error text of the
+   stage that would quote the bytes carries a placeholder in their place.
+   So before `TakerFeeSent` the bytes are in no answer, report or copy that
+   the node makes; that event carries the fee transaction, as it always
+   has. The field may stay in the record after `TakerFeeSent`. A save is
+   refused when the record already holds other bytes, unless this run of
+   the stage handed those bytes to its save before (the exception of item
+   4); nothing is then broadcast, the record keeps the bytes it held, and
+   the stage emits `TakerFeeSendFailed`. A save of the bytes the record
+   already holds succeeds and writes nothing. The save reads the record
+   once and then writes it; it does not serialize two writers of one
+   record.
+3. *Broadcast of saved bytes.* The coin first asks its backend for the
+   transaction by its id. A transaction the backend shows, waiting or
+   mined, counts as sent, and nothing is broadcast. Otherwise the bytes are
+   broadcast as they are. An answer that means the backend already has the
+   transaction, waiting or in a block, counts as sent. After any other
+   error the backend is asked once more, and only if it still does not show
+   the transaction is the error returned. The same one more look follows
+   the first broadcast of newly signed bytes.
+4. *No replacement, with one exception.* Saved bytes that cannot be
+   broadcast and that the backend does not show end the stage with
+   `TakerFeeSendFailed`; the stage does not sign another fee for the swap.
+   The exception is inside a single send: the repeat at a raised fee rate
+   after a refusal for a fee below the node's minimum (ch.38 R38.6.6o) signs
+   a second transaction in place of the refused one. It is saved before its
+   broadcast, so the record holds the bytes about to be broadcast, and it
+   spends at least one input of the refused one, so at most one of the two
+   can be mined.
+5. *Inputs.* The save runs inside the coin's own send, while the family's
+   exclusion of the fee's inputs from its other sends is held. A refused
+   broadcast leaves the inputs free, as before.
+6. *Families.* The rule holds for standard UTXO coins, BCH and QTUM, and for
+   a shielded coin in Light mode (ch.39, status note of 2026-12-13 after
+   R39.8.0ap). Every other family sends its fee as R27 states until it
+   implements the two coin calls of this rule; a record that holds saved
+   bytes for such a family ends the stage with `TakerFeeSendFailed`.
+7. *Unchanged.* `TakerFeeSent` and its fields, the fee message of R45, the
+   maker's validation of the fee, and both payment stages.
+
+> **Notes to R27a (2026-12-13, as built; maintainer's decisions of that
+> date).**
+>
+> - *A full node without a transaction index.* Asked by id, such a node
+>   shows a waiting transaction only. A saved fee that is already mined is
+>   then recognized by the node's answer to the broadcast, which says that
+>   the transaction is already in the chain (item 3). Kept as built.
+> - *Imported records.* `import_swaps` takes a taker record as it is given,
+>   the field of item 2 included. Kept as built.
+
+> **Status note (2026-12-16, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-15).** *More families of R27a.* The rule holds for
+> the families below too, in addition to those of item 6. No existing
+> sentence is changed.
+>
+> 1. *A failed save.* In every family the error of a fee that could not be
+>    saved holds no transaction, because that transaction was not broadcast.
+>    When it is a repeat at a raised fee rate that could not be saved, the
+>    send ends there, and the error does not say that the repeat was refused.
+> 2. *QRC20.* The fee is a transfer of the token in a QTUM transaction. It
+>    is saved and broadcast as the fee of a UTXO coin is, every repeat at a
+>    raised fee rate included (item 4; chapter 38, the status note of
+>    2026-12-16 before T38.6.6o.1), and its inputs are held by the guard
+>    that every QRC20 send of the coin takes (item 5).
+> 3. *SLP.* The fee is a transfer of the token in a transaction of the
+>    platform coin. The token's check of a signed transaction comes before
+>    the save, so a transaction that the check refuses is neither saved nor
+>    broadcast, and the stage ends with `TakerFeeSendFailed`. Saved bytes
+>    that the backend does not show are checked again before they are
+>    broadcast. The guard of the platform coin is held from the listing of
+>    the outputs to the entry of the spent ones, and an accepted broadcast
+>    enters the token outputs and the plain outputs of the fee. There is no
+>    repeat at a raised fee rate.
+> 4. *Siacoin.* The saved bytes are the JSON of the signed transaction. Each
+>    input carries a proof that is valid for one chain state, the basis,
+>    which the JSON does not hold (chapter 20, R-W11). For this family item
+>    3 reads: the proofs may change, the id and the signature do not. Before
+>    saved bytes are broadcast, the unspent outputs of the own address are
+>    listed, the mempool included, and each input gets the listed output
+>    with its present proof; the transaction goes out with the basis of that
+>    listing. A listing during which the basis changed is made again, and so
+>    is one of several pages that lacks an input, because an output spent
+>    between two pages can hide it; there are three listings at most. An
+>    input that is still missing, or an id that would change, ends the send
+>    with an error, and nothing is broadcast. The backend is asked for the
+>    transaction once more before such an error is returned, as after a
+>    failed broadcast (item 3). The error of a missing input says that this
+>    run broadcast nothing and that the fee may have been sent before.
+>    The event and the record hold the transaction as it was signed.
+>    Siacoin has no lock on inputs between the listing and the broadcast, so
+>    item 5 does not hold for it: two sends at the same moment can pick one
+>    input, and the second is refused, as before. The save makes that time
+>    longer by one write of the record. There is no repeat at a raised fee
+>    rate. An error text carries the placeholder of item 2 also in place of
+>    the JSON.
+> 5. *A shielded coin in native mode.* The rule holds as in Light mode
+>    (chapter 39, the status note of 2026-12-16 after R39.8.0ap). No swap
+>    can use it while chapter 39 R39.11.1a refuses that mode.
+> 6. *An EVM coin and its tokens.* The fee is saved after it is signed and
+>    before a node gets it, under the lock that orders the sends of the
+>    address. When the save fails, no nonce is recorded. So the sentence of
+>    the status note of 2026-12-13 after R27 that an EVM coin sends its fee
+>    as R27 states no longer holds; that its failed send is followed by
+>    §51.6M still does. For saved bytes the coin first reads the state of
+>    the transaction (§51.6M R141):
+>    - a node returns it, or it is mined and succeeded: it is sent;
+>    - it is mined and failed, or it is gone: the stage ends with
+>      `TakerFeeSendFailed`;
+>    - it is not taken: the same bytes are broadcast, after the look at the
+>      nonce of chapter 35 (the status note of 2026-12-16 after R35.1.12);
+>    - the read does not decide, or the broadcast was not made or not
+>      taken: the stage follows the transaction as §51.6M states.
+>
+>    Bytes that are not a transaction of the coin's own address end the
+>    stage with `TakerFeeSendFailed`, and no node is asked.
+> 7. *Not covered.* A coin of the TRON family sends its fee as R27 states.
+>    A coin family whose swaps are switched on later gets the two calls of
+>    this rule first.
+
+> **Status note (2026-12-17, Reloaded-original, clean side).** *No signed
+> transaction in the text of a failed broadcast.* The last part of item 2
+> of R27a holds for every broadcast of a UTXO-based coin (the standard UTXO
+> coins, BCH, QTUM, and the SLP and QRC20 tokens), not for the taker fee
+> only. When a server or a full node refuses a transaction, or does not
+> answer, the error carries a placeholder in place of the transaction's
+> hex, also where the answer quotes it. Everything else in the error stays,
+> as the node reads from it why the transaction was refused. The answer of
+> the check that an SLP transaction gets before its broadcast is treated
+> alike. The debug form of a transaction that an error keeps is its id, for
+> every coin family.
+>
+> Limits: a server that quotes a part of the transaction, or quotes it in
+> another form than hex, is quoted as it answered, and so is an answer of
+> the light-wallet server of a shielded coin.
+
 **R28.** *Await and validate maker payment.* `STAGE-AWAIT-MAKER-PAYMENT`
 MUST repeatedly broadcast the taker fee message (R45) and wait for the
 maker payment message within the maker-payment budget (R46). Failure to
@@ -527,6 +713,19 @@ has committed only the dex fee, and there is nothing to refund.
 > validation every 15 seconds until the maker-payment wait deadline of R22. At
 > the deadline, or on any other error, it emits `MakerPaymentValidateFailed` as
 > this rule states.
+
+> **Status note (2026-12-12, as built).** For an EVM coin (ETH and ERC20 on
+> the legacy path), a payment validation whose contract read shows the payment
+> as sent, but whose node does not return the payment transaction, now answers
+> an undetermined read instead of a refusal. This holds on every read path:
+> one node without a policy, two nodes that agree under R100, and the node
+> named by `swap_evidence_node`. So the repeat of this note, and the maker's
+> under R17, reads again until the stage's deadline. A transaction that is
+> returned and does not match is refused at once, and so is a contract state
+> other than sent, as before. TRON validates through its own path and is
+> unchanged. Tests: on each read path, a missing transaction is undetermined,
+> a later read that returns it validates, and a wrong amount or a refunded
+> state is refused at once.
 
 **R29.** *Send taker payment.* `STAGE-SEND-TAKER-PAYMENT` MUST first
 search the chain for a taker payment it may already have broadcast. Only
@@ -635,6 +834,146 @@ has since closed.
 > the bounds are unchanged. No existing sentence is changed.
 > Detail: PR #588.
 
+> **Status note (2026-12-11, Reloaded-original, clean side; maintainer
+> decisions of 2026-12-11 and 2026-12-12).** A second bound for a new maker
+> payment, and what the payment stages do after a send that ended with an
+> error. It adds to R17 and R29 and to items 3 and 4 of the note of 2026-11-28
+> above. No existing sentence is changed; where this note differs from that
+> note, this note holds.
+>
+> 1. *A second bound for a new maker payment (every maker coin).* When the
+>    search of R17 found no payment and the deadline of R17 has not passed,
+>    the maker still starts no new send later than 600 s after it validated
+>    the taker fee. Past that time the stage ends with
+>    `MakerPaymentTransactionFailed` and goes to `STAGE-FINISH`. The 600 s
+>    are the taker's budget for the maker payment message (R46): a taker
+>    that waited so long has ended the swap. A running swap takes the time
+>    at which it applies `TakerFeeValidated`, a swap restored from its
+>    record the saved time of that event; no new field is stored. When the
+>    time is not known, only the deadline of R17 applies. The order of R7
+>    is kept: a payment found on chain is adopted past both bounds.
+> 2. *The kept transaction is broadcast again (EVM).* While the read of
+>    item 3 of that note answers that no node of the coin returns the kept
+>    transaction and its nonce is unused, and for no other answer, the
+>    stage has the coin send the same signed bytes again at each ask
+>    ([chapter 35](35-evm-v2-activation-rpcs.md), status note of 2026-12-11
+>    after R35.1.12, item 3). No new payment is signed. This is done within
+>    a bound: for the maker the earlier of the deadline of R17 and of the
+>    bound of item 1; for the taker the stored `maker_payment_wait`, the
+>    deadline of R29. When a node holds the transaction, the payment counts
+>    as sent and the swap goes on with the kept transaction
+>    (`MakerPaymentSent`, `TakerPaymentSent`). Any other end of the
+>    broadcast leaves the answer of the read as it was. The stage writes
+>    one line at the information level at the first such broadcast, with
+>    the pace and the time left, one when the bound has passed, and one
+>    when a node holds the transaction.
+> 3. *A send that every asked node refused.* When the send's error says
+>    that every asked node refused the transaction (chapter 35, the same
+>    note, item 2), the transaction is not broadcast again, and the answer
+>    "no node returns it and its nonce is unused" counts as "not sent". Two
+>    such answers in a row, 30 s apart, end the stage with the
+>    payment-failed event and the send's error, as item 3 of that note
+>    says for "not sent". Only an answer that refuses the transaction
+>    counts here. A node's error that says nothing about the transaction,
+>    such as a rate limit or an internal error, is a node without an
+>    answer: such a send is broadcast again by item 2, and its wait ends
+>    by item 4 or as before.
+> 4. *The end of the maker's wait.* After the bound of item 2, five asks in
+>    a row that answer "no node returns it and its nonce is unused" end the
+>    maker's stage with `MakerPaymentTransactionFailed`. Any other answer
+>    starts the count again. The stored text names the kind of the send
+>    failure and `recover_funds_of_swap`. This holds whatever the kind of
+>    the send failure. For the maker it replaces the wait until the refund
+>    deadline that item 3 of that note gives such a send. The taker's wait
+>    does not end this way: it runs to the refund deadline as before,
+>    because the maker payment is on chain by then and a late taker payment
+>    is handled by the running swap.
+> 5. *Warnings and texts.* The warning at the start of the wait names the
+>    kind of the send failure by a fixed phrase and says whether the signed
+>    transaction is broadcast again. The kinds are those of chapter 35; a
+>    send error without a kind has a phrase of its own. The warning carries
+>    no text of a node. The warning of the slow phase no longer says that
+>    the chain is asked until the refund deadline. The text of an answer
+>    still undetermined at the refund deadline says that no new payment was
+>    signed, in place of "nothing more was sent", and still names
+>    `recover_funds_of_swap`.
+> 6. *Kept as it was.* No event is written while the stage waits, so a
+>    restart resumes at the payment stage; there item 1 binds a new send of
+>    the maker. The reads, the pace and the two "not sent" answers of that
+>    note are unchanged. No other coin family has the broadcast of item 2
+>    or a read for a failed send. The event sets and the resume maps of R19
+>    and R32 are unchanged, and no message between the two nodes changes.
+>
+> The reference's behavior on these points was not checked, so nothing
+> here is bound against it. Detail: PR #594.
+
+> **Status note (2026-12-17, Reloaded-original, clean side; maintainer
+> decisions of 2026-12-14 and 2026-12-16).** *A swap payment refused for a long
+> chain of unconfirmed transactions is sent again after the next block.* It
+> adds to R17 and R29, for both payments of a legacy swap, on standard UTXO
+> coins, BCH, QTUM, QRC20 and SLP tokens served by Electrum or by an own
+> daemon. Shielded coins, coins over lightwalletd and every other family keep
+> the stages as they are. No existing sentence is changed.
+>
+> 1. *Saved before the broadcast.* Every signed version of the payment, each
+>    repeat at a raised fee rate included (ch.38 R38.6.6o), is saved in one
+>    optional field of the swap's own record before it is broadcast, as R27a
+>    item 2 says for the fee. This holds for every payment of these coins, not
+>    only after a refusal. A save that fails broadcasts nothing and ends the
+>    stage with the payment-failed event. A version replaces an earlier one of
+>    the same send, or a payment that item 4 showed to be dead; every other
+>    replacement is refused. The field is in no RPC answer, report or copy,
+>    and an error text carries a placeholder in place of the bytes.
+> 2. *The refusal.* A node derived from Bitcoin Core answers
+>    `too-long-mempool-chain`, a later version `too-large-cluster`. Only the
+>    node's answer counts, not the request or the transaction that an error
+>    quotes. After it the stage waits. Any other error of the send ends the
+>    stage as before.
+> 3. *The wait.* The height of the coin is read every 10 s. At each new block
+>    the stage, in this order, broadcasts the saved bytes again (R27a item 3);
+>    asks the search of R17 or R29; asks whether the saved payment is dead
+>    (item 4); asks the search once more; and only then signs a new payment,
+>    saved first like the first one. An accepted broadcast and a payment that
+>    a search finds end the stage with the payment-sent event. Every answer
+>    that decides nothing waits for the next block.
+> 4. *When a payment is dead.* The versions of one payment share their first
+>    input for certain, and no other. The payment is dead when that input is
+>    spent by a transaction that is in a block and is no version of this
+>    payment. A version pays the swap's payment script; for QRC20 it carries a
+>    payment call with the swap's id. The bytes of the spender are read and
+>    checked. Over Electrum the answer follows R100; an own daemon answers for
+>    itself. An unspent input, a spender that only waits, servers that do not
+>    agree and an answer that cannot be read are "not dead".
+> 5. *The deadline.* It is that of a first send: for the taker the stored
+>    `maker_payment_wait`; for the maker the earlier of the deadline of R17
+>    and 600 s after the validated taker fee. After it nothing is sent or
+>    signed. The search is asked once more, and without a payment the stage
+>    ends with the payment-failed event. The event holds the node's text and
+>    keeps the saved payment (R50A), unless that payment was shown to be dead.
+> 6. *After a restart.* The stage asks the search first, as before. When it
+>    answers "not sent" and the record holds a payment, the stage goes on with
+>    the wait and makes the first pass at once. It signs nothing before that
+>    pass.
+> 7. *While the node is stopping.* The stage ends with a failure that keeps no
+>    transaction, which is not saved, so the swap resumes at this stage
+>    (status note of 2026-12-15 after R58B). This holds for a failed send
+>    too, which that note otherwise saves: the record holds the bytes, and
+>    the next start sends them again.
+> 8. *What §51.6M says.* Its sentence that a payment is never signed again
+>    holds for the sends that §51.6M and the notes above follow, those of EVM
+>    coins. The signing of item 3 is the only exception, and no coin has both.
+> 9. *Known limits.* One confirmation shows that a payment is dead. If that
+>    block is later replaced and the spender does not return, both payments
+>    could be mined. Of several payments refused over the same output, one is
+>    accepted per block at best, and the others need a new signature. The maker
+>    has at most 600 s, which can pass without a block on a slow chain. If
+>    the node dies after a version was refused for its fee and before the next
+>    version is saved, the restarted stage sends only the version with the low
+>    fee; that is safe, but the swap can fail.
+>
+> The event sets and resume maps of R19 and R32 and the messages between the
+> two nodes are unchanged. Detail: PR #648; test row T72.
+
 **R30.** *Await spend.* `STAGE-AWAIT-TAKER-PAYMENT-SPEND` MUST
 repeatedly broadcast the taker payment message on a fifteen-second
 interval and, when the coin pair supports third-party watchers and both
@@ -686,6 +1025,29 @@ carrying both the spending transaction and the recovered secret.
 > built in Reloaded as of 0.5.2; planned for 0.6.0: see
 > [the 0.6.0 parity plan](../plans/0.6.0-crd-parity-gaps.md).
 
+> **Status note (2026-12-12, as built; maintainer decision of 2026-12-12).**
+> Reloaded deviation from R30, which supersedes the note of 2026-12-09 above.
+> Reloaded's taker keeps its wait for its own taker payment's confirmations, but
+> it now runs R30's search for the spend of the taker payment alongside that
+> wait, from the start of this stage. A spend found while the wait runs ends the
+> wait: the secret is extracted as R30 states, `TakerPaymentSpent` is emitted
+> and the swap goes on to `STAGE-SPEND-MAKER-PAYMENT`. A wait that ends, with or
+> without the confirmations, changes nothing else: a failed wait is written to
+> the log, emits no event and does not enter the refund chain, and the search
+> goes on until the taker payment locktime, where R30's timeout applies
+> (`TakerPaymentWaitForSpendFailed`, `TakerPaymentWaitRefundStarted`, the refund
+> chain with R31a's look). A search that fails before the locktime is started
+> again after ten seconds, whether the wait still runs or has ended; the first
+> restart of a stage is logged at info level, later ones at debug level. The
+> taker no longer emits `TakerPaymentWaitConfirmFailed`. A record stored before
+> this change that holds it still resumes into the refund chain by R32, so
+> R31a's entry from that event remains for such records only. The broadcasts of
+> this stage are unchanged. Tests: a failed wait with a found claim ends the
+> swap successful with no failure event; a claim found during the wait cuts it
+> short; a failed wait without a claim ends at R30's timeout; a confirmed
+> payment and a later claim go on as before; a stored
+> `TakerPaymentWaitConfirmFailed` still resumes in the refund chain.
+
 **R31.** *Spend maker payment and refund chain.*
 `STAGE-SPEND-MAKER-PAYMENT` MUST broadcast the spend of the maker
 payment using the recovered secret, emitting `MakerPaymentSpent` on
@@ -708,6 +1070,15 @@ finalize emits `TakerPaymentRefundFinished`.
 > resume from that event enters the refund chain, by R32. In a run Reloaded
 > does the same. On a resume it claims again instead (R137, decision LKP of
 > 2026-12-10). No sentence of R31 is changed.
+
+> **Status note (2026-12-13, Reloaded-original, clean side; maintainer
+> decisions of 2026-12-12).** The note above says that in a run Reloaded
+> ends the swap after a failed send of the claim. §51.6M replaces that: a
+> claim send that fails in a run is the first send attempt of R137, on
+> every coin family (R145), and on a coin that has the read for it the kept
+> transaction of a claim or of a refund is followed first (R140 to R144).
+> The note above stays as written; where the two differ, this note holds.
+> No sentence of R31 is changed.
 
 **R31a.** *The taker's refund chain claims a payment the maker has spent
 (Reloaded addition, 2026-10-29, Decision AV).* The taker enters its
@@ -1061,6 +1432,18 @@ refund it.
 event to the log of the swap, change its status or its recoverable flag, or
 write the swap record. The recoverable flag is derived from the events of the
 swap and is not a statement about the chain; it is not consulted by the call.
+
+> **Status note (2026-12-17, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-15 and 2026-12-17).** The flag of a taker swap that
+> is still claiming rests on a member of the saved swap besides its
+> events: the second status note of 2026-12-17 at the end of §51.6M,
+> item 7. It is still no statement about the chain, and no call consults
+> it.
+
+> **Status note (2026-12-18, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-15).** The flag of a taker swap also rests on the
+> member `maker_payment_settled` of the saved swap: the status note of
+> 2026-12-18 at the end of §51.6M, item 8.
 
 **R77.** *Nothing refunds a completed swap automatically.* No part of the node
 refunds the maker payment of a completed swap on its own, at start-up or later.
@@ -1649,6 +2032,20 @@ refunded now" has one general rule and a few family rules.
 > refund call is sent, for example the tip block's timestamp against the lock
 > time, instead of relying on the local clock.
 
+> **Status note (2026-12-12, as built).** The families of item 3 (the
+> standard UTXO coins, KMD included, BCH and the QTUM base coin) and SLP
+> tokens, whose refund is a transaction of the BCH chain, now answer a
+> refund that the node rejects as not yet final as retriable, as the shielded
+> coin does (chapter 39 R39.5.13): the refund stages of R18 and R31 wait, go
+> back to the gate and send again, until the lock time plus 3700 seconds; at
+> that bound the refund fails as before. A rejection is recognized by the text
+> "non-final" in the node's or the Electrum server's error, in any case, by
+> one helper that both families use. Every other rejection stays terminal, and
+> the other families keep the default, which never retries. Tests: the
+> classifier on coin-daemon and Electrum texts and on other rejections, the
+> answer of each family, and a maker and a taker refund stage that is rejected
+> as non-final and then accepted, or still rejected at the bound.
+
 **R89.** *QRC20: candidates by token history and event presence, the match
 by call data.* The search and the wait work on the token's `Transfer`
 history (chapter 38 R38.6.4Q.8 for the Electrum methods).
@@ -2235,6 +2632,11 @@ changes no sentence above.
    node answered, each node named by host and port only. The swap step
    recognizes it by one marker in that text, wherever the text is wrapped.
 
+*Pointer (2026-12-13, clean side).* How the spend read of an EVM coin
+searches the logs of a node that is asked on its own, and what it keeps
+between two reads, is stated in [chapter 17](17-swap-v2-evm-path.md), status
+note of 2026-12-13 after R17.8.3a. It changes no sentence above.
+
 *Status note (2026-11-24, clean side; Reloaded-original; maintainer decision of
 2026-11-24). A coin listed with one host.* It changes no sentence above.
 
@@ -2350,6 +2752,166 @@ whose silent host the node names in a host line (item 5 of the status note of
 no host itself. Its `error_type`, the reason text of a paused order and the log
 lines are unchanged.
 
+*Status note (2026-12-16, clean side; Reloaded-original; maintainer decision of
+2026-12-15). EVM counts the configured nodes.* It replaces, in item 3 of the
+status note of 2026-11-23, the sentence that EVM counts the nodes that passed
+the activation probe, and changes no other sentence above.
+
+1. *The policy* of an EVM coin is judged by its configured node list, as item 2
+   of the status note of 2026-11-24 judges a coin with one host. A coin whose
+   list names two or more hosts needs two that agree, also when only one of them
+   answered at activation.
+2. *What that changes.* Such a coin was refused as having too few nodes until it
+   was enabled again. It is now not ready while fewer than two hosts answer
+   (status note of 2026-11-26), and ready when a second one does.
+3. *Which nodes are asked.* A node that has not passed the check of its family,
+   or is left out for another reason, is never asked by an agreed read and is no
+   voice in it ([chapter 64](64-node-health.md) R64.2; chapter 35, status note
+   of 2026-12-16 after T35.47). A node on hold is asked after the others, as item
+   5 of the status note of 2026-11-23 lets the family's order decide.
+4. *The trusted node* may have been down at activation. A read that needs it
+   makes its check first and takes its answer once it has passed.
+
+*Status note (2026-12-15, clean side; Reloaded-original; maintainer decisions
+of 2026-12-14 and 2026-12-15). Room in the chain of unconfirmed transactions.*
+It changes no sentence above and adds no condition to R100. Nodes derived from
+Bitcoin Core refuse a transaction with too many unconfirmed ancestors in their
+mempool. A UTXO coin therefore starts no swap, and sends no withdraw, when the
+wallet's chain of unconfirmed transactions has no room for it.
+
+1. *Rule.* A coin has room when A + U + N is at most L - 2. L is the coin's
+   limit: 25, or the value of `unconfirmed_chain_limit` in the coin's entry of
+   the coins file, where `0` means no limit and no check; a QRC20 or SLP token
+   takes the value of its platform's entry, whose chain it shares. A is the number of
+   unconfirmed transactions behind the outputs the send would spend: none when
+   confirmed outputs cover the amount together with what running swaps still
+   have to pay from the coin. U is the number of places reserved by running
+   swaps of the coin. N is what this swap sends from the coin: a taker 2 (its
+   fee and its payment; 1 without a fee), a maker 1, and a swap with a QRC20
+   token 1 more on QTUM for each side. A withdraw counts N = 1 and reserves
+   nothing, so it never takes a place a running swap holds. ZHTLC and coins
+   that are not UTXO coins are not checked.
+2. *Measurement.* With the operator's own daemon, A comes from the daemon's
+   ancestor count of each unconfirmed output. With Electrum, it comes from the
+   address's mempool list and the transactions in it. Every unconfirmed
+   transaction that pays the address is on that list, so a listed transaction
+   that spends an output of another listed one is this wallet's own send, and
+   its parents that are not listed are confirmed. A listed transaction none of
+   whose parents is listed is not known. The node's own sends that the
+   server does not list yet are counted too. When A cannot be measured, only
+   the node's own sends since its start count and the swap may start. Answers are kept until a
+   new block or an own send. Among unconfirmed outputs, the listing offers
+   those with the fewest known ancestors first.
+3. *Places.* A swap reserves N places in the same step as the check, so two
+   swaps judged at the same moment cannot both take the last place. The maker
+   reserves when it answers a request, and gives the places back when the
+   match is dropped or the swap does not start. The taker reserves right before
+   its fee. A place is given back when its send is accepted, and all places
+   when the swap ends. After a restart, the places of unfinished swaps are
+   counted by every check and every withdraw of their coin from the start,
+   before the swaps resume; the swaps are never refused. An unfinished swap
+   counts all the sends of its role until it resumes, also when some of them
+   were made before the restart. When its other coin is not enabled, it does
+   not resume, and its places stay counted until that coin is enabled or the
+   node stops. A check of a QRC20 token counts the places that unfinished
+   swaps keep on QTUM, also when QTUM uses another address. A swap of version
+   two reserves its places at its start without a check and gives them back at
+   its end.
+4. *Where.* The check runs where the readiness check of the status note of
+   2026-11-26 runs. A maker declines a request without room without an
+   answer. A taker's `buy` or `sell` is refused with the text "<ticker>: too
+   many of this wallet's transactions are waiting for a block (<n> of
+   <limit>); wait for the next block and try again", where n is A + U + N and
+   limit is L - 2. A taker swap without room ends before its fee is sent. A
+   withdraw without room is refused with the same text. The maker's orders are
+   not paused by this check.
+
+*Status note (2026-12-15, a second one; clean side; Reloaded-original;
+maintainer decisions of 2026-12-14 and 2026-12-15). A maker's orders are paused
+when none of them has room.* It adds no condition to R100. It replaces the last
+sentence of item 4 of the status note above: the orders are now paused as
+follows. It also adds one member to the answers that the status note of
+2026-11-28 describes.
+
+1. *Room of an order.* An own maker order has room when the check of the status
+   note above would allow a swap of its minimum volume now. Nothing is
+   reserved for this.
+2. *Pause.* The unit is the order-book pair, which holds both directions and
+   the tickers that share an order-book ticker. When at least one own order of
+   the pair was judged and none has room, the pair is paused as under the
+   status note of 2026-11-26: its keep-alives are not sent and its orders are
+   not announced, so peers drop them. They stay saved, and nothing is
+   cancelled. As long as one order has room, every order of the pair stays
+   announced, and a request that its own amount leaves without room is
+   declined as before.
+3. *Resume.* When an order of the pair has room again, every order of the pair
+   is announced again in full. A pair that is also paused for swap evidence
+   stays paused until neither cause is left.
+4. *When it is judged.* The orders are judged in the keep-alive loop, each coin
+   once for all its orders, and only after a change: a new block, an own send,
+   a change of the reserved places or of the locked amounts, or a change of the
+   own orders or their minimum volumes. When the outputs cannot be listed, only
+   the reserved places are counted, so a paused pair can be resumed, with the
+   log line of item 7, before its room is known; the next pass judges it
+   again. A judgement that takes longer than 10 seconds is dropped. An order
+   that was judged before with the same minimum volume then keeps its last
+   judgement until the next pass. An order without one, a new order or one
+   whose minimum volume changed, does not count until it is judged, so a
+   paused pair can be announced until the next pass.
+5. *New orders.* `setprice` judges the new order before it answers. When its
+   pair then has no order with room, the order starts paused. When another
+   order of the pair has room, the new order is announced, also when it has no
+   room itself. An order that is about to be replaced does not count. A taker
+   order that becomes a maker order starts paused when its pair is paused, and
+   is judged at the next pass.
+6. *Answers.* `my_orders` and `order_status` carry `paused` with the value
+   `true` and `paused_reason` for an own maker order whose pair is paused for
+   either cause, and for one that has no room itself while its pair is
+   announced. `paused_reason` is the not-ready text of the order's coins, the
+   refusal text of item 4 of the status note above, or both, the not-ready
+   text first, joined by "; ". The answer to `setprice` carries the same two
+   members in the same cases. Both are absent when the order is not paused.
+   They give the last judgement, and reading them sends no request.
+7. *Log.* One line when a pair is paused by this check, "<base>/<rel>: no order
+   has room (<refusal text>); its orders are paused", and one when it is
+   resumed, "<base>/<rel>: an order has room again; its orders are resumed".
+   The warning of the status note of 2026-11-28 for a new order that starts
+   paused now says "not announced until the cause is gone" in place of "not
+   announced until its coins are ready", since either cause can hold it back.
+8. *Known limits.* A check that reserves nothing judges each coin of a swap on
+   its own. When both coins use the places of one chain (QTUM and a QRC20
+   token, or two QRC20 tokens), it can therefore allow one swap too many
+   exactly at the limit: an order stays announced, or a `buy` or `sell` is
+   accepted. The check that reserves, before the maker's answer and before the
+   taker's fee, counts both coins, so the swap ends there and no fee is sent.
+   A request that the maker has accepted holds its places until the match is
+   connected or times out, so at the limit a pair can be paused for that time
+   and until the next pass.
+
+*Status note (2026-12-17, clean side; Reloaded-original; maintainer decision of
+2026-12-17). A shielded coin's wallet scan in the readiness check.* It adds no
+condition to R100 and changes no sentence above. It adds to item 1 of the
+status note of 2026-11-26, for a shielded coin in Light mode only.
+
+1. *Not ready.* Besides its servers, such a coin is not ready while its wallet
+   scan has not finished its first pass, while the last pass of its wallet sync
+   failed (until a pass succeeds), or while the scan is more than 3 blocks
+   behind the chain tip the wallet knows. The margin of 3 blocks is fixed.
+2. *Kinds.* The kinds in the coin's text are "the wallet scan has not finished
+   its first pass", "the last wallet sync failed" and "the wallet scan is <n>
+   blocks behind the chain tip". None of them names a host or an error text.
+3. *Where.* Everything else is as under the status notes of 2026-11-26 and
+   2026-11-27: a maker declines a request and pauses its orders, one log line
+   names each change of the coin between ready and not ready, a taker refuses
+   `buy` and `sell`, and a taker swap ends before its fee is sent. A swap that
+   has sent its fee is not affected, and a maker still sends its payment.
+4. *Taker's text.* For these three kinds the refusal a taker gets ends with
+   "try again when the coin's wallet scan has caught up" in place of the advice
+   about the coin's servers.
+5. *Reads.* The check reads the scan's state from memory and never opens the
+   wallet database, so a scan that holds the file does not delay it.
+6. *Native mode* reads through the operator's own daemon and is unchanged.
+
 > **Status note (2026-11-27, Reloaded-original, clean side; maintainer
 > decision of 2026-11-27).** The confirmation wait of an EVM coin under
 > the agreed-reads policy is agreed by two nodes for every caller. The
@@ -2440,6 +3002,17 @@ restart.*
    would have, logs the error line of item 5 and writes nothing, and the
    method of R105 answers an error for that swap.
 
+> **Status note (2026-12-17, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-15 and 2026-12-17).** The taker's claim has a limit
+> and an update of its own in the record, beside items 3 and 4 of R102:
+> the status note of 2026-12-17 at the end of §51.6M, item 9. No sentence
+> above is changed.
+
+> **Status note (2026-12-18, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-15).** An entry can hold `confirmed_at`, and a claim
+> that is final changes its entry, found by its transaction: the status note
+> of 2026-12-18 at the end of §51.6M, item 7. No sentence above is changed.
+
 **R103.** *An attempt runs to its end.* Once an attempt has begun it runs to
 its end, within the total bound of R39.5.5, and writes its entry whether or
 not the caller still waits for the answer.
@@ -2509,6 +3082,58 @@ the text is the one `recover_funds_of_swap` answers for it.
 > `cargo test -p mm2_main --lib` passed 1,539 tests; the 12 tests that start
 > a node process did not run, because the node of this local build refuses
 > the netid they use.
+
+> **Status note (2026-12-14, Reloaded-original, clean side; maintainer
+> decisions of 2026-12-12).** The result of `my_swap_recovery_status` gains
+> one member. No sentence above is changed.
+>
+> 9. `failed_sends`: one item for each send-failure event of the saved swap
+>    that holds the member `failed_tx` (the status note of 2026-12-14 after
+>    R50A), in the order of the events. An item has `event` (the type name
+>    of the event), `coin` (the ticker of the coin the transaction is of),
+>    `tx_hash` and `tx_hex`, the bytes in full. The list is always present
+>    and is empty when the events hold no such member. A swap of version two
+>    answers an empty list.
+> 10. *The bytes of a claim are answered on request (maintainer decision of
+>    2026-12-14).* The request takes the optional boolean member
+>    `include_claim_bytes`. When it is absent or false, an item of
+>    `failed_sends` whose event is a claim (`TakerPaymentSpendFailed` in a
+>    maker's record, `MakerPaymentSpendFailed` in a taker's record) has
+>    `tx_hash` and an empty `tx_hex`. When it is true, the item has the
+>    bytes in full. An item of a payment or of a refund has the bytes in
+>    every case. Where this item differs from item 9, this item holds.
+> 11. *The same member governs the claims of `attempts` and of
+>    `recorded_by_swap` (maintainer decision of 2026-12-14).* A claim is an
+>    entry or an item whose `action` is `SpentOtherPayment`. An entry of
+>    `attempts` without an `action` that holds a transaction is answered
+>    as a claim, since the record does not say what the transaction is.
+>    When `include_claim_bytes` is absent or false:
+>    - an entry of `attempts` that is a claim has `tx_hash` as recorded and,
+>      when the recorded entry has `tx_hex`, an empty `tx_hex`;
+>    - each item of that entry's `refused_before` has `tx_hash` and `error`
+>      as recorded and an empty `tx_hex`;
+>    - an item of `recorded_by_swap` that is a claim has an empty `tx_hex`,
+>      whoever sent it. Its `tx_hash` is present or absent as before; for a
+>      swap of version two it is absent, so the item then names the action,
+>      the coin and the source only.
+>
+>    When the member is true, each of them answers as it did before this
+>    item. An entry or an item of another action answers as before in both
+>    cases, and an entry without a transaction has no bytes to answer. The
+>    rule is of the answer alone: the record file (R101, R118) holds the
+>    bytes as before, and the preview (R116) and the repeated recovery
+>    (R117) read the record and not the answer. Where this item differs
+>    from R101, from item 6 of R105 or from R118, this item holds for the
+>    answer of this method. It changes an answer released with 0.5.2: a
+>    client that read the bytes of a claim from `attempts` or from
+>    `recorded_by_swap` sets the member.
+>
+> Items 10 and 11 state all that the member changes.
+>
+> The other members of the result are as before. The method reads the saved
+> record itself, which holds the bytes; the copies of the record that leave
+> the node through the other answers do not (§51.6I, status note of
+> 2026-12-14).
 
 ## 51.6I Reference Behavior of Swap Recovery: Status Report, Repeated Recovery, Concurrent Recovery
 
@@ -2779,6 +3404,115 @@ items 1, 2 and 4 are Reloaded's own rules for them.
 Tests: `swap_status_answer_tests.rs` (item 1) and `redacted_copy_tests.rs`
 (items 2 and 4) in `mm2src/mm2_main/src/lp_swap/`.
 
+*Status note (2026-12-12, clean side; Reloaded-original; maintainer decisions
+of 2026-12-12). The answers and the stream show the amounts of a swap at the
+decimals of their coins.* It changes no sentence above. It adds to items 1
+and 2 of the note of 2026-12-07, and it narrows two of their sentences, as
+said in items 1 and 5 below.
+
+A swap amount is an exact fraction. Written as a decimal, a fraction that
+does not end was shown with about one hundred decimal places. Since this
+change an amount is shown with the decimal places its coin has.
+
+1. *The answers of item 1 above.* In the copy that those answers return, the
+   amounts are cut to the decimals of their coins as well: the top-level
+   `maker_amount` and `taker_amount`; in the start event `maker_amount`,
+   `taker_amount` and the `amount` of each fee descriptor
+   (`maker_payment_trade_fee` and `taker_payment_spend_trade_fee` in a maker's
+   record; `fee_to_send_taker_fee`, `taker_payment_trade_fee` and
+   `maker_payment_spend_trade_fee` in a taker's record), each fee in the coin
+   it names. The sentence "exactly the fields of R50A item 3 are altered"
+   therefore holds for the secret material; the amounts keep their place and
+   their type and name the same amount with fewer digits. The members
+   `my_info.my_amount` and `my_info.other_amount` of the legacy form are
+   computed from the cut copy and follow it.
+2. *The direction.* An amount is cut toward zero. The conversion to the
+   coin's smallest unit cuts toward zero as well for the UTXO family (and
+   for the families that use its conversion: Tendermint, the shielded coins,
+   SLP) and for the EVM family, which the tests compare with the cut, and by
+   reading for Sia; for these the shown amount is the one the swap sends. A
+   value that is exact at the coin's decimals is shown as it is.
+3. *The decimals.* They are those of the active coin; for a coin that is not
+   active, those of the coins configuration; for a coin that is in neither,
+   24 places.
+4. *The swap-status stream.* The start event of item 2 above is sent with the
+   same amounts cut. The event that the swap saves and applies is not cut.
+5. *Version-two swaps.* In the versioned answers for a version-two swap the
+   `decimal` member of `maker_volume`, `taker_volume`, `premium` and
+   `dex_fee` is cut in the same way; the `rational` and `fraction` members
+   beside it are exact. The last sentence of item 1 above ("are unchanged")
+   holds for everything else in those answers.
+6. *What is not cut.* The node's own saved record (item 3 above), the copy
+   in the peer-to-peer swap-status message and in the statistics, the answer
+   of `recreate_swap_data`, and the record that the node's own market maker
+   reads. `import_swaps` takes a record as before.
+7. *The error texts of the events.* The answers still do not change them. A
+   swap that fails its balance check at the start now saves a text whose
+   figures are at the coin's decimals: what is available or locked is cut
+   toward zero, what is required is rounded up, so that a balance that meets
+   the shown figure is enough. A record saved before this change keeps its
+   text.
+
+No configuration switch selects the earlier form.
+
+*Relation to the reference.* This chapter records no number of decimal
+places for the reference's answers, and no rule above says that a decimal is
+exact; items 1 to 7 are Reloaded's own rules.
+
+Tests: `amount_display_tests.rs` and the `display_tests` of
+`check_balance.rs` in `mm2src/mm2_main/src/lp_swap/`; the cut itself in
+`mm2src/mm2_number/src/lib.rs` and, against the conversions to the smallest
+unit, in `mm2src/coins/amount_display_tests.rs`.
+
+*Status note (2026-12-14, clean side; Reloaded-original; maintainer decisions
+of 2026-12-12). The answers and the stream give the id of the transaction of
+a failed send and not its bytes.* It changes no sentence above. It adds to
+items 1, 2 and 4 of the note of 2026-12-07, for the member `failed_tx` of
+the six send-failure events (the status note of 2026-12-14 after R50A).
+
+1. *The answers of item 1.* In the copy that those answers return, the
+   member `failed_tx` of each of the six events keeps `tx_hash`, and its
+   `tx_hex` is empty. The member keeps its place and its type. Every other
+   member of the event is unchanged. A node writes the member in those six
+   events only; a record that was imported can hold the key in another
+   failure event, and the copy holds no bytes there either.
+2. *The swap-status stream.* The stream's copy of a failure event is altered
+   in the same way. So far the stream altered the start event only; it now
+   alters the start event and the failure events. The failure events are
+   written once per role and used for the record and for the stream.
+3. *The saved record is not changed*, as item 3 of that note states; the
+   event that the swap holds and applies has the bytes.
+4. *Import.* The rule of item 4 is unchanged: a redacted copy is recognized
+   by its start event and is not imported. A complete record with the member
+   is imported and read back with it.
+5. *The bytes.* `my_swap_recovery_status` answers them (the status note of
+   2026-12-14 after R105). It is an answer about one swap of the node's own.
+
+No configuration switch selects another form. This chapter records no such
+member for the reference; items 1 to 5 are Reloaded's own rules.
+
+*Status note (2026-12-16, clean side; Reloaded-original; maintainer's decision
+of 2026-12-15). `import_swaps` does not replace the record of a running swap.*
+It changes no sentence above and adds to item 4 of the note of 2026-12-07.
+
+1. *The rule.* A record whose swap runs in this node, legacy or version two,
+   is not stored: its uuid is listed in `skipped` with a fixed text, the saved
+   record and the swap index are not written, and the other records of the
+   call are imported as before. When the node cannot read its list of running
+   swaps, the record is listed in `skipped` with that error. The check follows
+   the one for a redacted copy. Both request forms answer the same.
+2. *Why.* A running swap saves its events in its record. An import in between
+   replaced that record.
+3. *Two limits.* The check and the save are not one step: the record of a swap
+   that starts in between can still be replaced. An unfinished swap that waits
+   for its coins or for its swap lock after a start is not in the list of
+   running swaps, so its record can still be replaced.
+
+No configuration switch selects the earlier behavior. This chapter records no
+reference behavior for such an import. Test:
+`import_swaps_does_not_replace_the_record_of_a_running_swap_on_both_surfaces`
+in `mm2src/mm2_main/src/rpc/lp_commands/swap_rpc_tests.rs`.
+
 ## 51.6J Bound Record Before a Broadcast, Recovery Preview, and Repeated Recovery
 
 > **Scope and provenance (2026-12-07).** Reloaded-original, clean side;
@@ -2904,6 +3638,11 @@ result of R105 gains the member `recovery_preview`:
 For a swap of version two a request with `include_recovery_preview` true is
 answered with an error whose text is "The recovery preview is not available
 for a swap of version two"; no part of the result is given.
+
+> **Status note (2026-12-17, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-15 and 2026-12-17).** For a legacy taker swap that
+> is still claiming, the preview makes no look at the chain: the second
+> status note of 2026-12-17 at the end of §51.6M, item 6.
 
 **R117.** *A repeated recovery can answer the recorded transaction.* The
 method `recover_funds_of_swap` takes the optional boolean member
@@ -3074,6 +3813,136 @@ Writes to the record of one swap do not overlap, whoever makes them.
 >   and `recorded_by_swap` answer as R139 states.
 >
 > No sentence of R101 to R118 is changed.
+
+> **Status note (2026-12-14, Reloaded-original, clean side; maintainer
+> order of 2026-12-12).** *EVM coins and ERC20 tokens are covered.* The
+> send of a transaction that an EVM coin or an ERC20 token signs (chapter
+> 35 R35.1.12) becomes the third covered send path of R114. It sends the
+> claim and the refund of a legacy swap on such a coin. No sentence of R114
+> to R118 is changed; for the two paths R114 names, every rule holds as it
+> is.
+>
+> 1. *The hand-over (R114).* While a recovery attempt of a legacy swap is
+>    in a stage that sends, the path hands the attempt the signed
+>    transaction after it is signed and before a node is asked to broadcast
+>    it, and then the outcome of the broadcast as one of:
+>    - *accepted*: a node took the transaction;
+>    - *refused*: no node took it, and every asked node answered an error
+>      that refuses the transaction (the kind "every asked node refused the
+>      transaction" of R35.1.12 step 2); the error text of the send is
+>      kept;
+>    - *unknown*: every other end of the broadcast, among them a node that
+>      gave no answer about the transaction, and a node that answered that
+>      it already has the transaction while no node took it.
+>
+>    A send that ends before a transaction is signed hands over nothing.
+>    Outside a recovery attempt the path behaves as before: its result, its
+>    error with the kept transaction, the nonce it records and the look
+>    after an accepted send are not changed.
+> 2. *The entry before the broadcast (R115).* It is written as R115 item 1
+>    says, between the signing and the broadcast, while the send holds its
+>    nonce lock, so another send of an EVM coin of the node waits for that
+>    write. One send signs one transaction, so the member `refused_before`
+>    is written for such a coin by item 4 only.
+> 3. *The repeated recovery (R117).* An EVM coin and an ERC20 token are
+>    covered coins for R117 item 2, and items 1, 3, 5 and 6 hold as stated.
+> 4. *The second broadcast (R117 item 4) on such a coin.* The bytes of the
+>    recorded transaction go to every node of the coin; nothing is signed.
+>    - A node takes it, or a node answers that it already has it: the call
+>      answers that transaction in the shape of a successful recovery, and
+>      the entry is `accepted`. The nonce of the transaction is recorded as
+>      the nonce of an accepted broadcast (R35.1.12A item 1). No look after
+>      the send is started for a second broadcast.
+>    - Every node refuses it: the node reads the state of the recorded
+>      transaction as §51.6M R141 reads a kept transaction. *Held* (a node
+>      returns it, or it is mined and succeeded): the call answers as R117
+>      item 3 and the entry is `found`. *Mined and failed*, *gone* or *not
+>      taken*: the attempt goes on as without the member, the coin signs
+>      and sends, and the entry of the attempt is the one that send gives,
+>      with the refused transaction in its `refused_before` list. A read
+>      that cannot decide: the call answers the error of the last case of
+>      R117 item 4, and the entry is `unknown` with that transaction.
+>    - Any other end of the broadcast: the last case of R117 item 4, as
+>      stated there.
+>    - Recorded bytes that are not a transaction signed by the coin's own
+>      address: nothing is sent, and the call answers the last case of R117
+>      item 4.
+>
+>    The text that a second broadcast gives for a refusal or for an unknown
+>    outcome is one of a fixed set and holds no text of a node.
+> 5. *Not covered.* A TRON coin and its tokens are not covered by this
+>    note; for them R101 holds unchanged and `use_recorded_tx` is refused
+>    as R117 item 2 says. An entry of R118 is written for every coin
+>    family as before.
+> 6. *What a peer or a client sees.* Nothing that is sent to a peer
+>    changes. A client sees, for a swap on such a coin, entries with
+>    `sending`, `refused` and `found`, and a call with `use_recorded_tx`
+>    that is no longer refused for the coin.
+>
+> Known limits: a recorded transaction that a node takes on the second
+> broadcast is answered as `accepted` whatever its fee and its nonce are; a
+> transaction whose fee is below what the chain asks now, or whose nonce
+> is above the next one, can wait unmined, and a later call without the
+> member signs a new transaction. The error text kept with a refused send
+> of item 1 is the text of the send's error and can hold what a node
+> answered, as the `error` of an entry does since R101. The reference has
+> no counterpart (§51.6I: R110, R111).
+>
+> *Addition of 2026-12-14 (the look for a second broadcast).* It stands in
+> place of the last sentence of the first case of item 4. A second
+> broadcast of item 4 starts the look for a kept transaction that a node
+> holds (chapter 35, status note of 2026-12-14 after R35.1.12 about that
+> look, items 1 to 4), once per transaction:
+>
+> - when a node takes the recorded transaction, or answers that it already
+>   has it;
+> - when every node refuses it and the read shows that a node returns it
+>   and it is not mined.
+>
+> A read that shows it mined and succeeded starts no look, and neither does
+> any other end of the second broadcast. The answer of the call and the
+> entry are as item 4 states, and the call does not wait for the look.
+> Limits of the look: a coin whose nodes are all of one host has none, and
+> a look ends when the node stops.
+>
+> *Addition of 2026-12-16 (the look at the nonce; maintainer's decisions of
+> 2026-12-15).* Before the second broadcast of item 4 the coin looks at the
+> nonce of the recorded transaction (chapter 35, the status note of
+> 2026-12-16 after R35.1.12), and it can answer without a broadcast:
+>
+> - *Nonce taken*, another transaction of the address has the nonce: the
+>   node reads the recorded transaction as after a refusal by every node,
+>   with the same answers. So a transaction that no node holds is followed
+>   by a new claim or refund, and it is in the `refused_before` list.
+> - *Not made*, or a nonce that is taken while that read does not decide:
+>   nothing is signed and nothing is sent. The call answers an error with
+>   the text "The recorded transaction <hash> on <coin> was not broadcast
+>   again, and its outcome is not known: <reason>", and the entry is
+>   `unknown` with that transaction.
+>
+> The third line of R117 item 6 also stands for a transaction that was not
+> broadcast, so in its place the node logs, for every coin: "Swap <uuid>:
+> the recorded transaction <hash> on <coin> cannot be used: <text>; going
+> on with the recovery".
+
+> **Status note (2026-12-17, Reloaded-original, clean side).** *The
+> taker's refund whose look does not decide.* After a refund send that
+> failed, the taker looks at the chain once more (R31a item 3). When that
+> look stays undetermined until its cap, the step ends with
+> `TakerPaymentRefundFailed`, and R118 holds for this end too: when the
+> error of the send kept the transaction, the entry is written, with the
+> text of that event as its `error`. The event holds no transaction, as
+> before. A look that finds a spend or a refund writes no entry. Until
+> this note the step ended here without the entry, and a recovery then
+> signed a new refund. Test row T73.
+
+> **Status note (2026-12-17, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-15 and 2026-12-17).** R118 for the taker's claim:
+> an entry is written for a failed try of the claim also when no failure
+> event follows, and a try that kept the same transaction updates the
+> entry there is: item 9 of the status note of 2026-12-17 at the end of
+> §51.6M. The maker's claim and both refunds keep R118 as written and
+> as the note above extends it.
 
 ## 51.6K Bound Lock Duration of a Coin Pair and Its Slow-Coin Factors
 
@@ -3449,6 +4318,13 @@ The warning names the maker coin's ticker and the hash of the claim. As R80
 requires, it carries no server address, URL, host or response text. The
 error text of a read goes to the debug log only.
 
+> **Status note (2026-12-17, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-15 and 2026-12-17).** The taker's two claim stages
+> have no deadline any more: the status note of 2026-12-17 at the end of
+> §51.6M, items 1 and 7. Where R129, R130, R131, R134 item 4 or R137 name
+> the taker's stage deadline, or three attempts of the taker as an end of
+> its stage, that note holds. The maker's stage (R133) is unchanged.
+
 **R130.** *A claim that was mined and failed is sent again (Reloaded-own;
 both roles).* This rule applies to the taker's stage of R128 and to the
 maker's `STAGE-CONFIRM-SPEND` (R133).
@@ -3763,6 +4639,18 @@ R139.
    and is not listed. A claim the recovery sends appears in `attempts`.
 8. *No event.* R76 holds: the recovery writes no event.
 
+> **Status note (2026-12-17, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-15 and 2026-12-17).** Items 1, 3 and 6 of R135 hold
+> for a swap that is finished. A swap that is still claiming has the flag,
+> the answer and the preview of the second status note of 2026-12-17 at
+> the end of §51.6M.
+
+> **Status note (2026-12-18, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-15).** A taker swap whose saved swap holds
+> `maker_payment_settled` is not recoverable, and a failed swap that got its
+> funds later has the answer member `recovered_later`: the status note of
+> 2026-12-18 at the end of §51.6M, items 7 and 8.
+
 **R136.** *Families (Reloaded-own).* Whether a claim can be mined and still
 fail depends on the coin family. A coin MUST give the marker of R128 item 3
 exactly for a transaction that is mined and has failed. It gives it from
@@ -3818,6 +4706,18 @@ no `MakerPaymentSpendConfirmed`. That is a swap resumed from
    ends the swap at `STAGE-FINISH`, as the reference record of R31 states.
    The manual recovery then sends the claim (R135 item 4).
 
+> **Status note (2026-12-13, Reloaded-original, clean side; maintainer
+> decisions of 2026-12-12).** Item 5 is replaced by R145 of §51.6M: a claim
+> send that fails in a run is the first of the at most three send attempts
+> of this rule, on every coin family. Items 1 to 4 are unchanged. Item 5
+> stays as written; where it and R145 differ, R145 holds.
+
+> **Status note (2026-12-17, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-15 and 2026-12-17).** Items 1, 3 and 4 of R137 are
+> replaced for the taker by the status note of 2026-12-17 at the end of
+> §51.6M: the tries go on until a claim is in or the maker's refund is
+> confirmed.
+
 **R138.** *A claim on a UTXO-based coin that is not confirmed is broadcast
 again (Reloaded-own; both roles; decisions LKQ and LKT).* While the confirm
 stage of the taker (R128) or of the maker (R133) waits for a claim on a coin
@@ -3863,6 +4763,13 @@ current claim again. Those coins are:
 5. *Not covered.* EVM coins are not covered: a pending EVM claim stays in
    the node's pool under its nonce, and chapter 35 R35.1.12A governs
    nonces. The coins whose swaps are switched off are not covered either.
+
+> **Status note (2026-12-17, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-15 and 2026-12-17).** For the taker, the broadcast
+> of R138 goes on without a deadline. A look without an agreed answer is
+> followed by it as well, and a refusal for the fee leads to a new claim:
+> the status note of 2026-12-17 at the end of §51.6M, item 7. The maker
+> keeps R138 as written.
 
 **R139.** *The maker's manual recovery may send again a claim that was mined
 and failed (Reloaded-own; decision LKO).* This rule adds one exception to
@@ -4034,6 +4941,529 @@ so the exception never applies there. The answers of the other methods:
 > 8. *An older test.* The test of R31a for a record that already holds a
 >    spend still passes. It calls the refund function directly, which a
 >    swap with a recorded spend no longer reaches through the stage (R132).
+
+## 51.6M Bound Follow-up of a Fee, Claim or Refund Send That Ended With an Error
+
+> **Scope and provenance (2026-12-13).** Reloaded-original, clean side;
+> maintainer decisions of 2026-12-12. R140 to R146 are Reloaded's own
+> requirements. They extend to the taker fee, to both claims and to both
+> refunds of a legacy swap what the status note of 2026-12-11 after R29
+> gives the two payments: after a send that ended with an error which kept
+> the signed transaction, the step asks the chain about that transaction
+> and broadcasts the same bytes again within a bound, before it records a
+> failure. They also let a taker whose claim send failed in a run claim
+> again in that run. No message between the two nodes changes, no event
+> type is added, and the event sets and resume maps of R19 and R32 are
+> kept. The reference's behavior on these points was not checked, except
+> for the record R145 names, so nothing else here is bound against it.
+
+**R140.** *Which sends are followed.* The follow-up of this section exists
+for five sends of a legacy swap: the taker fee (R27), the maker's claim of
+the taker payment, the taker's claim of the maker payment (R31), the
+maker's refund (R18) and the taker's refund (R31, R31a). A send is
+followed when it ended with an error that kept the signed transaction and
+the coin has the read of R141 for that transaction. An EVM coin has the
+read for a transaction that the coin's own address signed; a coin of the
+TRON family and every other coin family have none. A send that is not
+followed ends its step as before this section; R145 is the one exception.
+The sends of the manual recovery (§51.6J), the claim that the confirm
+stage sends again (R130) and a swap of version two are not followed.
+
+**R141.** *The read of the kept transaction.* The coin answers one of
+four things about the kept transaction
+([chapter 35](35-evm-v2-activation-rpcs.md), status note of 2026-12-13
+after R35.1.12):
+
+1. *Held.* A node of the coin returns the transaction, or it is mined and
+   succeeded. For a claim, a transaction that is mined and failed is held
+   as well: the confirm stage owns that case (R130, R133).
+2. *Gone.* The transaction can no longer take effect: it is mined and
+   failed (fee and refunds), or another transaction used its nonce and no
+   node returns it.
+3. *Not taken.* No node returns the transaction and its nonce is unused.
+4. *Undetermined.* A read failed, or the nodes do not agree (R100).
+
+The reads are those of the payment's read after a failed send; where the
+coin has agreed swap reads (R100), they are agreed in the same way.
+
+**R142.** *The wait.* A followed send starts a wait at the pace of the
+payment stages (the note of 2026-11-28 after R29: asks 30 s apart in the
+fast phase):
+
+1. *Held* ends the wait at once: R143.
+2. *Gone*, answered twice in a row, ends the wait: R144.
+3. *Not taken:* the step has the coin broadcast the same signed bytes
+   again, to every node of the coin, at each ask made not later than
+   120 s after the send's error. Nothing is signed. When a node takes the
+   transaction, it is held (R143). A send that every asked node refused
+   (chapter 35, the kinds of a failed broadcast) is not broadcast again,
+   and for it this answer counts as *gone*. After the 120 s, two asks in
+   a row with this answer end the wait: R144.
+4. *Undetermined* is asked again.
+5. *Bound.* The wait runs no longer than the earlier of 600 s after the
+   send's error and the step's own deadline, where the step has one: the
+   fee send deadline of R22, the four-fifths deadline of the maker's
+   `STAGE-SPEND-TAKER-PAYMENT` (R19), the taker's stage deadline of
+   R129. A wait that reaches the bound ends as R144, and the stored text
+   says that the state of the transaction could not be read.
+6. *Lines.* One warning when the wait starts, with the kind of the send
+   failure by its fixed phrase and whether the transaction is broadcast
+   again; one line at the information level at the first broadcast, one
+   when the 120 s have passed, one when a node holds the transaction. The
+   lines name the swap, the role, the coin and the step. They carry no
+   text of a node, no address of a server and no URL.
+
+No event is written while the wait runs. A restart during the wait
+resumes at the step, as R19 and R32 state for the last stored event.
+
+**R143.** *A held transaction counts as sent.* The step goes on as after a
+send that returned the kept transaction: it records the success event of
+the step with that transaction (`TakerFeeSent`, `TakerPaymentSpent`,
+`MakerPaymentSpent`, `MakerPaymentRefunded`, `TakerPaymentRefunded`) and
+moves to the stage that follows a successful send. No failure event is
+written and no entry of R118 is added. A claim then goes through its
+confirm stage (R128, R133), which owns everything that can still happen
+to it.
+
+**R144.** *A transaction that no node holds.* The step ends as it ended
+before this section, with the same events and the same next stage:
+
+- the taker fee: `TakerFeeSendFailed`, then `STAGE-FINISH`;
+- the maker's claim: the entry of R118, `TakerPaymentSpendFailed`, then
+  the refund chain, which looks at the taker payment first (R82);
+- the maker's refund and the taker's refund: the entry of R118 and the
+  failure event of the step; the taker's look of R31a item 3 stays in
+  its place, after the wait and before the event;
+- the taker's claim: R145.
+
+The transaction-helper message of a failed claim or refund (R50B) is sent
+at the send's error, before the wait, as before this section. The stored
+text of the failure event is the send's error; when the wait ended by
+R142 item 3 or item 5, a fixed phrase after it says so.
+
+**R145.** *A taker whose claim send fails in a run claims again (replaces
+R137 item 5).* A send of the taker's claim that ends with an error in a
+run is the first send attempt of R137, on every coin family: it writes
+no event, adds the entry of R118 when the error kept the transaction, and
+is followed by the look of R137 item 1 after 15 seconds. The run makes
+at most three sends of the claim, the first one included, within the
+stage deadline of R129, and ends as R137 item 4 states. On a coin that
+has the read of R141, the wait of R142 comes before the look, after the
+first send and after each later send of R137 that kept its transaction;
+a held transaction ends the stage by R143, and the fixed phrase of a wait
+that ended by R142 item 3 or item 5 goes into the text of the R118 entry.
+The reference record for this
+point is item 5 of the divergence note of §51.6L: there a failed claim
+send in a run ends the swap. Reloaded now differs from it in a run as it
+already does after a resume.
+
+**R146.** *Kept as it was.* The steps of a send that returned its
+transaction, the refusal of a refund for its lock time (R39.5.13), the
+reads and looks of R82, R31a and R137, the record of §51.6H and §51.6J,
+the two payment stages (the notes after R29), and every send on a coin
+without the read of R141, R145 excepted.
+
+> **Compatibility.** Local to the node. A peer sees a fee, a claim or a
+> refund later by the length of the wait at most, inside the budgets it
+> already allows; a taker fee is not sent later than R22 allows. The
+> success events carry a transaction as before.
+
+> **Status note (2026-12-16, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-15).** *A kept transaction whose nonce another
+> transaction has.* Additions to R142, R144 and R145. No existing sentence
+> is changed. K is the kept transaction.
+>
+> 1. *Two further answers.* Before a broadcast of R142 item 3 an EVM coin
+>    looks at the nonce of K (chapter 35, the status note of 2026-12-16
+>    after R35.1.12). It can answer *nonce taken* or *not made*; then
+>    nothing was broadcast. Both are asked again at the next ask, and no
+>    line says that K was broadcast. The first *nonce taken* of a wait
+>    gives one warning that another transaction of the address has the
+>    nonce. The same holds for the wait of the two payments (the status
+>    note of 2026-12-11 after R29). A fee and a payment keep the ends of
+>    their waits. The bounds of a wait and the deadline of the step are
+>    checked before the coin is asked to broadcast; with the wait for the
+>    lock and the read of the nonce, 30 s each at most, the broadcast can
+>    come that much later.
+> 2. *A claim or a refund keeps its time.* The end of R142 item 3 for K
+>    that no node takes needs one second broadcast that was really made.
+>    Until then K can still be broadcast after the 120 s, and the wait goes
+>    on to the bound of item 5 at most. A send that every asked node
+>    refused is not broadcast again, as before.
+> 3. *The new end.* The wait of a claim or of a refund ends with *nonce
+>    used* when the coin answered *nonce taken* at two asks in a row, or
+>    when R142 item 2 ends it and another transaction used the nonce. K can
+>    then never be mined. K that is mined and failed keeps its end.
+> 4. *One new send.* After that end the maker's claim, the maker's refund
+>    and the taker's refund write the entry of R118 for K and make their
+>    send once more, at most once in a run of the stage. The new send is
+>    followed as the first one, and a second end of this kind ends the
+>    stage as R144 states.
+>    - *The maker's claim.* Its deadline (R19) is checked, and the taker
+>      payment is looked at first. A spend that is found is recorded as
+>      `TakerPaymentSpent`, as after a held claim (R143). A refund that is
+>      found ends the stage as R144 states. A look that does not decide is
+>      made again after 30 s until the deadline. Only a look that finds
+>      nothing lets the claim be sent.
+>    - *The two refunds.* The refund gate and the look at the other payment
+>      are made again before the new send. When the new send fails, K is
+>      read once more before a failure is recorded: when it is held, it is
+>      the refund of the stage (R143).
+>    - *The taker's claim.* R145 sends again already, three times in all.
+>      The new end only makes the wait shorter.
+> 5. *The failure event* holds the transaction that the last send kept. When
+>    the last send kept none, it holds K. While the node is stopping it
+>    does not hold K: the event is then not saved, and the swap resumes at
+>    this stage (the status note of 2026-12-15 after R58B). When the stage
+>    ends at a cap of its gate or of its look before the new send, the
+>    event holds no transaction. The entry of R118 holds K in every case.
+> 6. *A fee and a payment are never signed again*, whatever the nonce
+>    shows: a second one could pay twice. A claim or a refund of one swap
+>    payment can take effect once only.
+>
+> No message between the two nodes changes and no event type is added. A
+> coin without the read of R141 has none of this. The reference was not
+> checked for this note. Test row T71.
+
+> **Status note (2026-12-17, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-15 and 2026-12-17).** *The taker claims until its
+> claim is in or the maker's refund is confirmed.* It replaces, for the
+> taker only, the stage deadline of R129 and the limit of three attempts
+> in R130 item 4, R131 item 2, R137 items 3 and 4 and R145. The maker's
+> claim, both refunds, the two payments, the taker fee and a swap of
+> version two are unchanged.
+>
+> Once the maker has spent the taker payment, the maker payment is the
+> taker's, and the claim is the only way to it. A try costs little, and an
+> end of the tries can cost the payment.
+>
+> 1. *No end by time.* Neither `STAGE-SPEND-MAKER-PAYMENT` nor
+>    `STAGE-CONFIRM-MAKER-PAYMENT-SPEND` has a deadline or a highest number
+>    of tries.
+> 2. *The order of a try.* The stage looks at the maker payment (R137
+>    item 1), then asks about the claim it has kept (item 6), then sends.
+>    When more than 120 seconds have passed since the look, it looks again
+>    before anything is signed. The first claim of a swap that was not
+>    resumed is sent without a look, as R31 states.
+> 3. *The pauses after a failed try.* Between the first three tries: 15
+>    seconds. After the third and the later ones: 1, 2, 5, 10 and then
+>    always 15 minutes. From 30 minutes before the maker payment locktime
+>    to 1 hour after it a pause is at most 5 minutes, and a pause that
+>    would run past the moment 30 minutes before the locktime ends at that
+>    moment. From 24 hours after the locktime the tries are 60 minutes
+>    apart.
+> 4. *A look without an agreed answer* (R134).
+>    - On a coin whose claim is a UTXO-based transaction (the coins R138
+>      names) it is followed by the send, and the send counts as a try. Such
+>      a claim costs nothing when the payment is spent already. Every other
+>      read of these coins keeps R100.
+>    - On every other coin nothing is sent. The look is made again every 30
+>      seconds for 10 minutes and then at the pauses of item 3, and it is
+>      no try. The one exception is the first send of a swap that resumed at
+>      this stage.
+>    - Such looks give one warning per stage, with the way to fix it (the
+>      notes under R100 item 9).
+> 5. *The end on a refund.* A refund of the maker payment ends a stage only
+>    when it is confirmed. On a UTXO-based coin, whose look also sees
+>    transactions that wait for a block, the refund needs one confirmation,
+>    read under R134. The look of the other coins reads the state of the
+>    chain and is enough. While a refund is not confirmed, nothing is sent,
+>    and the look is made again after at most 5 minutes; a refund that
+>    disappears lets the tries go on. The events are those of R131 item 2
+>    and R137 item 1. Before the event the stage looks once at the taker
+>    payment. When that is agreed to be unspent, the text of the event ends
+>    with `; the <ticker> taker payment is unspent`.
+>    `MakerPaymentSpendFailed` holds no `failed_tx` any more (the status
+>    note of 2026-12-14 after R50A), because no failed send ends the stage;
+>    the failed claims are in the recovery record (item 9).
+> 6. *The kept claim* (a coin that has the read of R141). The end of the
+>    wait of R142 decides:
+>    - *held:* the claim counts as sent (R143);
+>    - *nonce used*, *no node held it*, or a send that is not followed: a
+>      look, then a new claim;
+>    - *its state could not be read:* nothing is signed, and the same claim
+>      is asked about again at the next pause; that is no try. This ends 30
+>      minutes before the maker payment locktime. From then on a look that
+>      is agreed unspent is followed by a new claim, because a second claim
+>      can cost its gas and a missing one costs the payment. One
+>      warning per stage names the claim and that moment.
+>
+>    Slow blocks alone do not make the state unreadable: a claim that a node
+>    returns while it waits for a block counts as held. Before a later try
+>    the stage asks about the kept claim again, with one read; only a
+>    transaction that no node returns starts a new wait of R142. After
+>    *nonce used* the claim is forgotten. A resumed swap takes the kept
+>    claim from the recovery record.
+> 7. *The confirm stage.* It reads the claim until it is confirmed.
+>    - One confirmation read takes at most 600 seconds.
+>    - After a read without a confirmation, the stage looks at the maker
+>      payment on every coin family, at most every 600 seconds. A spend with
+>      the swap's secret is adopted (R130 item 2), and a refund goes to
+>      item 5.
+>    - A claim that was mined and failed is sent again as R130 states. After
+>      the third resend, one follows every 60 minutes, and one at the moment
+>      30 minutes before the maker payment locktime.
+>    - A UTXO-based claim is broadcast again every 600 seconds (R138), also
+>      after a look without an agreed answer. When the servers refuse the
+>      bytes for their fee (chapter 38 R38.6.6o), the taker builds and sends
+>      a new claim.
+>    - A claim on a coin that has the read of R141 is asked about as in
+>      item 6, at most every 600 seconds, and is replaced under the same
+>      conditions. After three replacements of claims whose state could not
+>      be read, the next ones are 60 minutes apart.
+>    - A failed new send leaves the current claim in its place. No event is
+>      written for a claim that replaces another one (R130 item 5). After a
+>      restart the recorded claim is read again, and the look adopts the one
+>      that was mined.
+> 8. *The state of the tries.* From the third failed try on, the saved swap
+>    of the taker holds the optional member `claim_retry`: `attempts`,
+>    `first_failed_at`, `last_tried_at`, `next_try_at` (seconds since the
+>    epoch) and `last_error`. `last_error` is the kind of the failure by a
+>    fixed phrase, with the closing clause of chapter 38 R38.6.6o item 10
+>    for a refused fee; it holds no text of a server, no address and no
+>    transaction. The count goes on after a restart. The member is removed
+>    when the stage ends. `my_swap_status`, `my_recent_swaps`,
+>    `active_swaps` with the status and `my_swap_recovery_status` show it.
+>    The report to the network and the node's own statistics do not hold it.
+>    It is no event, and a reader that does not know it ignores it.
+> 9. *The recovery record.* A failed try of the taker's claim in the swap's
+>    own run writes its entry after the wait of item 6. When the try kept
+>    the transaction of the newest such entry, that entry gets the new end
+>    time and text and one more in `repeats`. Otherwise an entry is added,
+>    and the record keeps the newest five of them. No other entry is removed
+>    for this limit. The limit of 50 entries (R102 item 4) stays.
+> 10. *A stop of the node* ends either stage within about a second of its
+>     pause, without an event, and the next start resumes there. A send that
+>     signed nothing because the node was stopping is no try.
+> 11. *`recover_funds_of_swap`* still refuses a swap that is not finished.
+>     When the saved swap holds `claim_retry`, the text gives the number of
+>     failed tries, the last error and the time of the next try.
+> 12. *Known limits.*
+>     - A swap whose claim can never be sent, and whose maker never takes
+>       the refund, stays unfinished. Its coins count as used by a swap. No
+>       method ends such a swap yet.
+>     - A stop of the node during the wait of R142 loses the kept claim. The
+>       next start can then sign a second claim while the first one still
+>       waits. Only one of them can take effect; the other one costs its fee
+>       at most.
+>     - A swap that ended before this rule is not opened again.
+>
+> No message between the two nodes changes and no event type is added. The
+> reference was not checked for this note beyond the record R145 names. Test
+> row T74.
+
+> **Status note (2026-12-17, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-15 and 2026-12-17).** *`recover_funds_of_swap` for
+> a swap that is still claiming.* It replaces item 11 of the first status
+> note of 2026-12-17 above for a legacy taker swap that runs and is in one
+> of its two claim stages. Every other swap that is not finished is refused
+> as before.
+>
+> 1. *One sender.* The call builds, signs and sends nothing. It asks the
+>    run of the swap for a try and waits for its end. Every claim comes from
+>    the run, one after the other.
+> 2. *What the call meets.*
+>    - The send stage waits between two tries: the pause ends within about a
+>      second and the try begins.
+>    - A try is running: the call waits for that one. No second try follows
+>      for it.
+>    - The claim is sent: an error that names the claim's id.
+>    - The stage has ended and the swap is finishing: an error that says to
+>      call again.
+> 3. *A requested try* follows items 2, 4, 5 and 6 of the note above: the
+>    look, the kept claim, the send. The kept claim is asked about in every
+>    requested try and in the planned try after it, however short the time
+>    since the last ask. Nothing is signed that the run would not sign by
+>    itself at that moment.
+> 4. *The run's own tries keep their times.* A requested try changes neither
+>    the moment of the next planned try nor the place in the pauses of
+>    item 3 of the note above. A requested try that ends after the planned
+>    moment takes the place of the planned one. `attempts` of `claim_retry`
+>    counts a requested try whose send failed, as it counts every other.
+>    After a restart the place in the pauses comes from `attempts`.
+> 5. *The answers.* Success has the members of R39.5.4, with
+>    `SpentOtherPayment`, the maker coin and the claim. A claim that the look
+>    finds in the chain, or that a node holds already, is a success too. An
+>    error says which of these cases it is:
+>    - the send failed, with the kind of the failure and the time of the
+>      next try;
+>    - the look had no agreed answer and nothing was sent, with the fix of
+>      the notes under R100 item 9;
+>    - the state of the kept claim could not be read and nothing was signed,
+>      with the time from which a new claim can be signed;
+>    - a refund by the maker is seen and not confirmed;
+>    - the maker's refund is confirmed;
+>    - no end of the try within the bound of R39.5.5. The run goes on, and
+>      the outcome is not known yet;
+>    - the node is stopping;
+>    - the run was interrupted. The node starts it again by itself.
+>
+>    No text holds a server address, URL, host, text of a node or raw
+>    transaction. A caller that goes away changes nothing for the run.
+> 6. *The other members and methods.*
+>    - The guard of R104 is taken before the saved swap is read and held
+>      while the call waits.
+>    - With `use_recorded_tx` the call is refused: the run handles its
+>      recorded claims itself (item 6 of the note above).
+>    - The preview of R116 answers `would_send` with `SpentOtherPayment` and
+>      the maker coin while the send stage waits or tries. It says that a
+>      call would start or join a try. It makes no look and wakes nothing. Once
+>      the claim is sent it answers `would_refuse` with the text of the call.
+>    - A failed try has the entry the run writes (item 9 of the note above).
+>      The call adds none.
+> 7. *The flag.* `recoverable` is also true for a taker swap that is not
+>    finished, holds `claim_retry` and holds no claim. The saved swap holds
+>    `claim_retry` from the third failed try on; a call works before that
+>    too. A swap with the flag that does not run at the moment, for example
+>    because a coin is not active, is refused by the call with the reason.
+> 8. *Known limit.* A call does not bring forward the resend of a claim that
+>    was mined and failed.
+>
+> No message between the two nodes changes and no event type is added. The
+> reference was not checked for this note. Test row T75.
+
+> **Status note (2026-12-18, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-15).** *Swaps that ended while the taker could not
+> claim are opened again.* It replaces the third known limit of item 12 of
+> the first status note of 2026-12-17 above. A legacy taker swap that ended
+> before that note, or that ended on a refund of the maker that the node
+> saw confirmed, is looked at again by the node, and claimed when the maker
+> payment is still unspent.
+>
+> 1. *Which saved swaps.* At start-up the node reads its saved swaps as R6
+>    states. A finished legacy taker swap is a candidate when all of these
+>    hold:
+>    - its events hold `TakerPaymentSpent` and no refund of the taker
+>      payment;
+>    - its last two events are `MakerPaymentSpendFailed` and `Finished`, and
+>      it holds no claim (`MakerPaymentSpent` or
+>      `MakerPaymentSpentByWatcher`); or its last two events are
+>      `MakerPaymentSpendConfirmFailed` and `Finished`, and it holds the
+>      claim;
+>    - the maker payment locktime is at most 30 days ago;
+>    - the saved swap holds no `maker_payment_settled` (item 5).
+>
+>    A swap that the start-up skips for its coin is skipped here too.
+>    Finding the candidates makes no read of a chain and needs no coin, so
+>    the start of the other swaps is not delayed.
+> 2. *Waiting for the coins.* A candidate waits until both of its coins are
+>    enabled. Its coins are not named by `coins_needed_for_kick_start`. One
+>    log line per candidate names the swap and the two coins. A candidate
+>    without its coins holds up no other one.
+> 3. *The check.* The node checks one candidate at a time in one background
+>    task. For one check it holds the swap lock (R5) and the guard of R104,
+>    and gives both back at its end. It reads the saved swap again, checks
+>    the conditions of item 1 again, checks that the wallet's keys fit the
+>    swap as a resume does, and looks at the maker payment (R137 item 1).
+>    When the lock is lost during the look, nothing is written. While a check
+>    runs, `recover_funds_of_swap` for that swap answers that an attempt is
+>    running (R104).
+> 4. *The outcomes.*
+>    - *Unspent:* the node removes the last event `Finished` from the saved
+>      swap in one write and hands the swap to the start of R6. By R7 it
+>      resumes at its claim: after `MakerPaymentSpendFailed` in the send
+>      stage, after `MakerPaymentSpendConfirmFailed` in the confirm stage
+>      with its recorded claim. From then on it claims by the first status
+>      note of 2026-12-17 above, and the call of the second status note of
+>      that date starts a try in it. Between the end of the check and the
+>      start of the run the call refuses the swap as not finished.
+>    - *Unspent, and worth no more than the normal claim fee and the dust
+>      limit of the coin:* one warning, and the swap stays as it is. The two
+>      are compared only when the claim fee is paid in the coin of the
+>      payment. A token payment is opened without the comparison.
+>    - *Spent or refunded, and final* (item 5 of the first status note of
+>      2026-12-17, for a spend as for a refund): the saved swap gets
+>      `maker_payment_settled` (item 5). No event is added or removed. A
+>      claim is first written to the recovery record (item 7).
+>    - *Keys that do not fit:* one warning, and the swap stays as it is.
+>    - *Spent or refunded and not final, no agreed answer, a lock or guard
+>      that another task holds, or a claim fee that cannot be read:* the swap
+>      stays as it is, and the node checks it again after 15 minutes while it
+>      runs. A candidate that waits holds neither the lock nor the guard.
+>
+>    A stop of the node before the write of an outcome leaves the finished
+>    swap, and the next start checks it again. A stop after the removal of
+>    `Finished` leaves a swap that is not finished, and the next start
+>    resumes it.
+> 5. *`maker_payment_settled`.* An optional member of the saved taker swap:
+>    `result` (`claimed` or `refunded`) and `at` (milliseconds since the
+>    epoch). It says that the end of the maker payment is final and that the
+>    node does not look at the swap again. Besides item 4, a taker run saves
+>    it with `refunded` in the same write as `MakerPaymentSpendFailed` or
+>    `MakerPaymentSpendConfirmFailed`, which a run writes only after the
+>    maker's refund is confirmed. A later `MakerPaymentSpent`,
+>    `MakerPaymentSpentByWatcher` or `MakerPaymentSpendConfirmed` removes
+>    it. `my_swap_status`, `my_recent_swaps` and `my_swap_recovery_status`
+>    show it as part of the saved swap. The report to the network and the
+>    node's own statistics do not hold it. It is no event, and a reader that
+>    does not know it ignores it.
+> 6. *The kept EVM claim.*
+>    - In the send stage the kept claim is the newest claim entry on the
+>      maker coin in the recovery record, of any origin, also one of
+>      `recover_funds_of_swap`. The limit of five entries of item 9 of the
+>      first status note of 2026-12-17 still counts the entries of the
+>      swap's own run only.
+>    - In the confirm stage the recorded claim stays the claim of the stage.
+>      A claim entry of the recovery record is asked about as well when it is
+>      another transaction and ended after the event that recorded the
+>      claim. Before every new signature, also before a resend of R130, the
+>      stage asks about it: while a node holds it, it becomes the claim of
+>      the stage and nothing is signed; while its state cannot be read,
+>      nothing is signed until the moment of item 6 of that note. A claim
+>      that is mined and failed becomes the claim of the stage too, the next
+>      read finds the failure, and its resend follows.
+>    - A claim that another address signed (`MakerPaymentSpentByWatcher`, or
+>      an entry made with another address of the wallet) is not judged by
+>      the nonces of this wallet's address. While a node holds it, nothing is
+>      signed; a claim that no node holds lets a new claim be signed after a
+>      look that finds the payment unspent.
+> 7. *`recovered_later`.* An optional member of the answers of
+>    `my_swap_status`, `my_recent_swaps` and `my_swap_recovery_status`. In
+>    the legacy answers it stands beside `recoverable`; in the versioned
+>    answers it is a member of the data of the swap. It tells a client that a
+>    swap that ended as failed got its funds later. It is computed when the
+>    answer is built and is no part of the saved swap.
+>    - Members: `action` (`SpentOtherPayment` or `RefundedMyPayment`, the
+>      names of R39.5.4), `coin`, `tx_hash`, `timestamp` (when the
+>      transaction was accepted or found) and `confirmed_at` (when the node
+>      saw it final); both times in milliseconds since the epoch.
+>      `confirmed_at` is absent when the node has not seen that.
+>    - Source: the recovery record. An entry gets the optional member
+>      `confirmed_at`. When the confirm stage of a swap that holds a failure
+>      event, or the check of item 4, finds a claim final, the node writes
+>      the transaction that is final: an entry with that transaction becomes
+>      `found` with `confirmed_at` and without `error`, and keeps its origin;
+>      otherwise an entry of origin `swap` is added. A second write of the
+>      same claim changes nothing. The entry is written before the event or
+>      the member that ends the swap.
+>    - Present for a finished legacy swap of either role whose `is_success`
+>      is false and whose record has such an entry; absent in every other
+>      case. The claim entries of a taker swap whose `maker_payment_settled`
+>      says `refunded` are not used. Of the rest the newest entry with
+>      `confirmed_at` is taken, otherwise the newest accepted or found one.
+>    - `active_swaps`, the answer of `recover_funds_of_swap` (R39.5.4), the
+>      report to the network, the statistics and the event stream do not
+>      hold it. When the recovery record cannot be read, `my_swap_status`
+>      and `my_recent_swaps` leave the member out, log one line and answer;
+>      `my_swap_recovery_status` answers as R102 item 6 states.
+> 8. *The flag.* `recoverable` of a taker swap is false while the saved swap
+>    holds `maker_payment_settled`. Without the member the rules of R135 and
+>    of item 7 of the second status note of 2026-12-17 hold.
+> 9. *Unchanged.* The failure event stays in the swap, so `is_success` stays
+>    false after a late claim. The run ends with its normal report, and the
+>    row of the swap in the statistics stays a failed one. The browser build
+>    behaves the same.
+> 10. *Known limits.*
+>     - A swap whose maker payment locktime passed more than 30 days before
+>       the start is not looked at.
+>     - `maker_payment_settled` records only what happened to the maker
+>       payment. When the maker's spend of the taker payment never got into
+>       the chain, the taker payment can be unspent, and `recoverable` is
+>       false for that swap although the text of its failure event names the
+>       unspent taker payment.
+>
+> No message between the two nodes changes and no event type is added. The
+> reference was not checked for this note. Test row T78.
 
 ## 51.7 Bound Message Contract
 
@@ -4306,6 +5736,43 @@ same copy is the one stored in the node's own statistics store (item 2). The
 node's own saved swap record, its log and the answers about its own swaps
 (`my_swap_status`, `my_recent_swaps`) are not changed and still name the node.
 
+*Status note (2026-12-14, clean side; Reloaded-original; maintainer decisions
+of 2026-12-12). A send-failure event names the transaction whose send
+failed.* It changes no sentence above. Six events of a legacy swap end a
+send: `MakerPaymentTransactionFailed`, `TakerPaymentTransactionFailed`,
+`TakerPaymentSpendFailed`, `MakerPaymentSpendFailed`,
+`MakerPaymentRefundFailed` and `TakerPaymentRefundFailed`. Their payload is
+the swap error with its text (`error`).
+
+1. *The member.* When one of the six events ends a send whose error kept the
+   signed transaction, its payload has one more member, `failed_tx`, with
+   the id of that transaction (`tx_hash`) and its bytes (`tx_hex`), in the
+   form the success events give a transaction. An event of the six that ends
+   for another reason (a deadline, a refusal before a send, an error that
+   kept no transaction) has no such member, and its JSON has no such key. No
+   other event type is written with the member; the failure event of the
+   taker fee has none. The taker's claim stage sends up to three times in a
+   run (R137, R145): the event that ends the stage after its sends are used
+   up names the transaction that the last failed send kept, when it kept
+   one; an end of the stage at its deadline, or at a maker payment found
+   refunded, has no member.
+2. *The saved record.* The record that the swap saves, applies and reads
+   back holds the member with id and bytes. A record saved before this
+   change has no such member and reads as before.
+3. *The published report.* In the copy of the record that is made for the
+   report, the member keeps `tx_hash`, and its `tx_hex` is empty. The same
+   copy is the one stored in the node's own statistics store (item 2 of
+   R50A). The member is an addition to the report of a Reloaded node: R50A
+   records no such member for the reference.
+4. *The answers and the stream.* The rule for the copies that the RPC
+   answers and the swap-status stream carry is in the status note of
+   2026-12-14 in §51.6I.
+5. *The bytes.* They are answered by `my_swap_recovery_status` (the status
+   note of 2026-12-14 after R105).
+6. *Nothing else changes.* The course of a swap, the order and the texts of
+   its events, the resume maps, the entries of R118 and the messages between
+   the two nodes are as before. No read of the chain is added.
+
 **R50B.** *The transaction-helper topic (2026-10-30, Decision BB; the
 publisher side is parity, the receiver side a Reloaded correction of a
 reference defect -- see the notes below and D6).* Each side publishes the spend and refund transactions it
@@ -4493,6 +5960,60 @@ itself a party to, which consults the store, no longer recognizes a
 finished swap — a difference only for a reused identifier, which
 version-4 random identifiers make negligible. This is a
 Reloaded-original divergence from both rows, documented here as such.
+
+> **Status note (2026-12-15, Reloaded-original, clean side; maintainer
+> decision of 2026-12-15).** *A step that fails while the node is
+> stopping.* Three rules for the run loop of R4. No existing sentence is
+> changed.
+>
+> 1. *A failure is not saved.* When a stage ends while the node is
+>    stopping, an event of a failure that the stage returns is not saved.
+>    A failure event is an event whose type name ends in `Failed`; the
+>    refund events of R19 and R32 are not failure events. The events that
+>    the stage returned before the failure are saved as always. The event
+>    that is not saved has no other effect: no ban or penalty of the
+>    counterparty, no status line, no stream event, no published report,
+>    no change of the swap's state. The run loop then exits. At the next
+>    start the swap resumes from its record (R6, R7), at the stage that
+>    failed. A payment stage resumed there first asks whether its
+>    payment is already on chain, as it does after any stop.
+> 2. *The exceptions.* These failure events are saved as before:
+>    - a failure event of a send that holds the kept signed transaction
+>      (the `failed_tx` member, T68), because the follow of that
+>      transaction needs it;
+>    - `StartFailed` of either role. It is the first event of its swap, so
+>      without it the swap has no record and nothing to resume;
+>    - `TakerFeeSendFailed`, unless the resumed fee stage cannot pay a
+>      second fee. It is not saved only when the stage ended before the
+>      send, at the fee deadline of R22 or because a coin is not ready
+>      (§51.6G); when the swap's record holds a signed fee after the send
+>      (R27a); or when the error of the send says that nothing was signed
+>      because the node is stopping (the marker of chapter 35, the status
+>      note of 2026-12-15 after T35.41). In every other case it is saved
+>      and the swap ends, also when the record cannot be read or the
+>      signed fee could not be saved, and when a coin has no room in its
+>      chain of unconfirmed transactions (the status note of 2026-12-15 in
+>      §51.6G): a resumed swap takes its places without a check. The event
+>      holds no transaction, as R27a item 2 requires. Known limit: a swap
+>      that stopped at the fee stage before its room was checked resumes
+>      there without that check, so its fee can be sent although its
+>      payment then finds no room.
+> 3. *No next stage.* When a stage ends while the node is stopping, the
+>    run loop saves what items 1 and 2 let it save and exits instead of
+>    starting the next stage. The swap is not marked finished and no
+>    report of R48 is made. A stage after which the swap has no next
+>    stage, and whose events are all saved, ends the run as before,
+>    with its report. One exception: after a saved `StartFailed` the run
+>    goes on to the end of the swap, so `Finished` is saved and the report
+>    is made. A record that does not begin with `Started` cannot be
+>    resumed, so the next start could not finish that swap.
+>
+> The stop signal of a running swap is unchanged. A swap whose loop has
+> not yet observed it still ends at its next stage end by item 3.
+> Chapter 52 has the same rules for version-two swaps (its status note of
+> 2026-12-15 after R9), and chapter 35 the EVM send that ends because the
+> node is stopping (its status note of 2026-12-15 after T35.41). The
+> reference was not checked for this note. Test row T70.
 
 ## 51.9 Bound Wire Field and Type Expectations
 
@@ -5557,6 +7078,10 @@ maker coin and clock:
    server address or node text;
 8. the warning of R129 is written once per wait.
 
+> **Status note (2026-12-17, clean side).** Items 5 and 6 no longer hold:
+> the stage has no deadline (T74). Item 4 holds for a claim that a node
+> holds. No sentence above is changed.
+
 **T53.** *Claim resend (R130).* With a scripted EVM coin whose read answers
 with the marker of R128 item 3:
 
@@ -5580,6 +7105,10 @@ with the marker of R128 item 3:
    seconds later;
 8. a watcher's claim that was mined and failed leads to the taker's own
    claim, which counts as a resend.
+
+> **Status note (2026-12-17, clean side).** Item 3 no longer holds for the
+> taker: after three resends the next ones are an hour apart (T74 item 9).
+> In item 5 the refund ends the stage once it is confirmed.
 
 **T54.** *Saved swaps and the refund stages (R132).* For each row of the
 table of R132, a record ending with that event resumes as the table
@@ -5650,6 +7179,10 @@ states. In particular:
    the normal limit when the record holds a claim, and the normal limit
    when it holds none.
 
+> **Status note (2026-12-17, clean side).** In item 1, a record that is not
+> finished, holds `claim_retry` and holds no claim has the flag as well
+> (T75).
+
 **T58.** *Families (R136).*
 
 1. An EVM coin's single-node read and agreed read each give the marker for
@@ -5690,6 +7223,15 @@ with `MakerPaymentSpendFailed` after `TakerPaymentSpent`, on resume:
 7. a claim send that fails in a run, not after a resume, still ends at
    `STAGE-FINISH`.
 
+> **Status note (2026-12-13, clean side).** R145 replaces R137 item 5, so
+> item 7 no longer holds: T67 item 1 takes its place. No sentence above is
+> changed.
+
+> **Status note (2026-12-17, clean side).** Item 5 no longer holds, and the
+> refund of item 3 ends the stage once it is confirmed. Item 4 holds for a
+> coin whose claim is not a UTXO-based transaction; also there the first
+> send after a resume is made (T74).
+
 **T61.** *The same bytes broadcast again (R138).* With a scripted UTXO coin,
 for the taker's and for the maker's confirm stage:
 
@@ -5709,6 +7251,11 @@ for the taker's and for the maker's confirm stage:
    counterparty's refund ends the stage at once, and a look that is not
    answered broadcasts nothing.
 
+> **Status note (2026-12-17, clean side).** For the taker the deadline of
+> item 1 and the rule of item 4 no longer hold, and the refund of items 3
+> and 8 ends the stage once it is confirmed (T74). For the maker all items
+> hold.
+
 **T62.** *The maker's recovery exception (R139).* For a maker record with the
 sent claim unconfirmed, the maker payment unspent and the taker payment
 found unspent:
@@ -5726,6 +7273,431 @@ found unspent:
    recovery's claim;
 6. no event is written;
 7. a UTXO taker coin never meets the exception.
+
+**T63.** *The fee is signed once (R27a).* With a scripted coin that gives a
+new transaction for every signature and notes every broadcast it is asked
+for:
+
+1. a fee stage that broadcast its fee and ended before `TakerFeeSent` was
+   saved, run again from the saved record, asks for the broadcast of one
+   distinct transaction in all, and signs once;
+2. a save that fails broadcasts nothing and ends the stage with
+   `TakerFeeSendFailed`;
+3. saved bytes that cannot be broadcast and are not on the chain end the
+   stage with `TakerFeeSendFailed`, and nothing is signed;
+4. a coin on the default sends its fee as before;
+5. a record of an earlier build loads and runs, and the saved field is in
+   no redacted copy of the record;
+6. an error text that quotes the saved bytes carries the placeholder;
+7. for a UTXO coin: the bytes are saved before they are broadcast, the
+   transaction of the repeat of R38.6.6o is saved before its own broadcast
+   and spends an input of the refused one, a transaction the backend shows
+   is not broadcast again, an "already known" answer counts as sent, and a
+   refused broadcast leaves the inputs free;
+8. for a shielded coin in Light mode: the same order, the three records and
+   the confirmation wait after a broadcast of saved bytes, and a saved fee
+   past its expiry height that the backend does not show ends the send;
+9. a save that finds other bytes in the record, which this run of the stage
+   did not save, is refused, nothing is broadcast and the record keeps its
+   bytes; the second save of one send replaces the first; a save of the
+   same bytes succeeds.
+
+> **Status note (2026-12-16, Reloaded-original).** *T63 for the families of
+> the status note of 2026-12-16 after R27a.*
+>
+> - *Every family.* The save comes before any broadcast; a save that fails
+>   broadcasts nothing, leaves the inputs free and answers an error without
+>   a transaction; saved bytes that the backend shows are not broadcast;
+>   saved bytes that it does not show are broadcast once, as they are; bytes
+>   that are not a transaction are refused, and the error does not quote
+>   them; a failed broadcast whose transaction the backend then shows counts
+>   as sent.
+> - *A UTXO coin.* A repeat whose save fails is not broadcast, and the error
+>   holds no transaction and does not say that the repeat was refused. This
+>   holds for the first and for the second repeat.
+> - *QRC20.* Every repeat at a raised fee rate is saved before its broadcast
+>   and spends the inputs of all the refused transactions before it; saved
+>   bytes whose input is spent end the send with an error, and nothing is
+>   signed.
+> - *SLP.* The order is sign, check, save, broadcast, with the guard of the
+>   platform coin held. A fee that the check refuses is not saved and not
+>   broadcast; saved bytes that it refuses are not broadcast; neither error
+>   quotes the transaction. After a broadcast of saved bytes, the next
+>   sends of the token and of the platform coin select none of the fee's
+>   inputs.
+> - *Siacoin.* The saved bytes read back have the id, the outputs, the swap's
+>   identifier and the signatures of the sent fee. After new blocks the fee
+>   goes out with the new proofs and their basis, its id is the same and its
+>   signatures hold. An input on a later page of the list is found; a basis
+>   that changes between two pages starts the listing again, and so does an
+>   input that is missing after several pages; an input that stays missing
+>   ends the send without a broadcast, and the error does not say that the
+>   fee was never sent. An
+>   input that waited in the mempool at the signature gets its proof once it
+>   is mined. No error text quotes the transaction. The plain send makes the
+>   same requests as before.
+> - *A shielded coin in native mode.* The save runs inside the serialized
+>   section of the sends. A broadcast of saved bytes goes through the full
+>   node, lists no note, signs nothing and does not open the wallet
+>   database. A saved fee past its expiry height fails without a broadcast,
+>   unless the node shows it.
+> - *An EVM coin and a token.* The saved bytes are the broadcast bytes. A
+>   failed save records no nonce. A saved fee that a node returns or that
+>   is mined is sent without a broadcast; one that is not taken is
+>   broadcast once, and the next send takes the next nonce; one that is
+>   gone or mined and failed ends with an error that holds no transaction.
+>   After a refusal, an open broadcast, a nonce that is taken or a read
+>   that does not decide, the error holds the transaction, and the resumed
+>   stage follows it and signs nothing. A coin of the TRON family answers
+>   neither call.
+> - *The swap.* A run that ended after the save and before `TakerFeeSent`
+>   resumes with the saved fee and signs nothing.
+
+**T64.** *The read of a kept transaction (R141).* With scripted EVM nodes
+and a kept claim transaction:
+
+1. a transaction that a node returns, and one that is mined and succeeded,
+   is held;
+2. a transaction that is mined and failed is answered as such;
+3. a transaction that no node returns, with its nonce used, is gone;
+4. a transaction that no node returns, with its nonce unused, is not taken;
+5. nodes that disagree leave the read undetermined;
+6. a coin without agreed reads reads through its node failover;
+7. a TRON coin, a transaction of another family and a transaction that
+   another address signed have no read and no broadcast;
+8. a broadcast that a node takes answers held and records the nonce as
+   that of an accepted broadcast; a broadcast that no node takes answers
+   refused or open.
+
+**T65.** *The wait (R142).* With a scripted read and a scripted broadcast:
+
+1. held at the first ask ends the wait with the kept transaction;
+2. mined and failed is held for a claim and gone for a fee and a refund;
+3. gone, answered twice in a row, ends the wait without a phrase;
+4. not taken is broadcast again, and a broadcast that a node takes is held;
+5. a send that every node refused is not broadcast again and ends after
+   two asks;
+6. not taken past the 120 seconds ends after two asks, with its phrase;
+7. an undetermined wait ends at its bound, with the phrase of the bound;
+8. nothing is broadcast past the deadline of the step;
+9. the lines name the swap, the role, the coin and the step, and no line
+   and no stored text carries a text of a node;
+10. a send without a kept transaction, and a send on a coin without the
+    read, is not followed.
+
+**T66.** *The followed steps (R143, R144).* For the taker fee, the maker's
+claim, the maker's refund and the taker's refund, each on a scripted coin:
+
+1. held at the first ask records the success event of the step with the
+   kept transaction, no failure event and no entry of R118;
+2. not taken and then taken at a broadcast does the same;
+3. a send that every node refused fails as before, without a broadcast;
+4. not taken past the bound fails as before, with its phrase in the stored
+   text;
+5. undetermined to the bound fails as before, with the phrase of the bound;
+6. mined and failed is held for the maker's claim and gone for the fee and
+   the two refunds;
+7. a send that is not followed fails at once, as before;
+8. the transaction-helper message of a followed claim or refund is sent
+   once;
+9. the look of the taker's refund (R31a item 3) runs after the wait.
+
+**T67.** *The taker's claim in a run (R145).*
+
+1. a claim send that fails in a run writes no event and is the first send
+   of the run;
+2. three failed sends of a run end as the resumed stage ends (R137 item 4);
+3. the look after a failed first send can end the stage;
+4. a later send of the run that kept its transaction is followed;
+5. the wait of a claim ends at the stage deadline;
+6. on a coin with the read: held at the first ask, and a broadcast that a
+   node takes, record `MakerPaymentSpent` with the kept transaction;
+   mined and failed is held; a wait that ends without a held transaction
+   goes on to the look, with its phrase in the entry of R118;
+7. a send that is not followed goes on to the look at once.
+
+> **Status note (2026-12-17, clean side).** Items 2 and 5 no longer hold:
+> the tries go on, and the stage has no deadline (T74). In item 6, a wait
+> that ends because the state of the claim could not be read is followed by
+> another ask, not by a send.
+
+**T68.** *The transaction of a failed send in the events (the status notes
+of 2026-12-14 after R50A, after R105 and in §51.6I).*
+
+1. an event of each of the six types with the member is saved, loaded and
+   equal; its JSON has `failed_tx` with `tx_hash` and `tx_hex`; the same
+   event without the member has no such key;
+2. a record saved before this change, whose failure event has `error` only,
+   loads, and its event has no member;
+3. at each of the six send sites, on a scripted coin: an error that kept its
+   transaction gives an event with that transaction's id and bytes; an error
+   without one, and an end without a send, give none;
+4. the copy for the RPC answers, the copy for the published report and the
+   stream's copy of an event keep `tx_hash` and hold an empty `tx_hex`, for
+   each of the six events and both roles; every other member is equal, an
+   event without a swap error is unchanged, and the saved record is
+   unchanged; a member in another failure event loses its bytes as well;
+5. `my_swap_recovery_status` lists `failed_sends` in the order of the events
+   with the bytes in full, for a maker's and for a taker's record; the list
+   is empty for a record without such an event and for a swap of version
+   two;
+6. a redacted copy is still not imported; a complete record with the member
+   is imported and read back with it;
+7. without `include_claim_bytes`, and with it false, the item of a claim in
+   `failed_sends` has its id and an empty `tx_hex`, for a maker's and for a
+   taker's record, while the items of a payment and of a refund have their
+   bytes; with it true every item has its bytes; the member is read on both
+   surfaces of the method;
+8. without `include_claim_bytes`, a claim entry of `attempts` has its id and
+   an empty `tx_hex`, and so has each item of its `refused_before`; a claim
+   item of `recorded_by_swap` has an empty `tx_hex`, for a maker's and for
+   a taker's legacy record, sent by the swap or by a watcher, and for a
+   record of version two; an entry without an action that holds a
+   transaction answers as a claim entry does; a refund entry, a refund
+   item and an entry without a transaction answer as before; with the
+   member true every one of them has its bytes; the record file is the
+   same, byte for byte, before and after a call.
+
+> **Status note (2026-12-17, clean side).** The taker's claim no longer ends
+> with a `failed_tx` in `MakerPaymentSpendFailed` (T74). A record that holds
+> one reads and is answered as before.
+
+**T69.** *EVM coins and ERC20 tokens in the recovery record (the status note
+of 2026-12-14 in §51.6J).* With scripted EVM nodes:
+
+1. inside a recovery attempt, a claim and a refund hand over the signed
+   transaction before a node sees a broadcast, and then the outcome:
+   accepted when a node takes it, refused when every asked node refuses it,
+   unknown when a node gives no answer about it and when a node answers
+   that it already has it while none took it;
+2. a send that ends before signing hands over nothing; outside an attempt
+   the result, the error and its kept transaction are the same as before;
+3. the second broadcast of recorded bytes: taken, and already held by a
+   node, answer accepted and record the nonce; refused by every node with
+   the transaction held answers found; refused by every node with the
+   transaction mined and failed, gone or not taken lets the recovery go on;
+   refused by every node with an undecided read, and a node without an
+   answer, give the unknown outcome; bytes that are not a transaction of
+   the coin's own address give it too and nothing is sent; a second
+   broadcast that a node takes starts no look; nothing is signed;
+4. an EVM coin and an ERC20 token answer that they are covered, a TRON coin
+   answers that it is not;
+5. a repeated recovery with `use_recorded_tx` on an EVM coin is not
+   refused before its first stage, answers a recorded transaction that the
+   recovery finds as the spend, and broadcasts recorded bytes again;
+6. the recorded bytes of a legacy and of a type-2 transaction are read
+   back as the transaction with the recorded id;
+7. in place of the clause of item 3 about the look (the addition of
+   2026-12-14 in §51.6J): a second broadcast that a node takes starts one
+   look, which asks the nodes for the transaction and sends the same bytes
+   again while nodes of fewer than two hosts return it; one that a node
+   answers with "already known" starts it too; when every node refuses and
+   a node returns the transaction not mined, the look starts and the
+   answer is found; when it is mined and succeeded, and at every other
+   end, none starts; a second broadcast of the same recorded transaction
+   starts no second look; the answers are those of item 3.
+
+**T70.** *A stage that fails while the node is stopping (the status note
+of 2026-12-15 after R58B).* For a maker and for a taker:
+
+1. a failure event without a kept transaction, returned while the node is
+   stopping, is not saved, causes no ban, penalty, status line or stream
+   event, and the run loop exits; the record resumes at that stage;
+2. the same event while the node is not stopping is saved as before;
+3. a send failure with a kept transaction, returned while the node is
+   stopping, is saved and the run loop exits;
+4. a success event followed by a failure in one return, while the node is
+   stopping, saves the success event only;
+5. a success event returned while the node is stopping is saved and the
+   run loop exits without starting the next stage;
+6. a success event after which the swap has no next stage, returned
+   while the node is stopping, is saved and the report is made;
+7. every failure event type of both roles is covered, with `StartFailed`
+   saved in both roles; the record of a swap that could not start while
+   the node is stopping holds `StartFailed` and `Finished`;
+8. a failed taker fee while the node is stopping: not saved at the fee
+   deadline, for a coin that is not ready, when the record holds the
+   signed fee, and when the error has the marker; the resumed stage signs
+   no fee when the record holds one, and exactly one after the marker.
+   Saved when the error kept the transaction but the record holds no fee,
+   for a plain error without the marker, when the save of the fee failed,
+   when the record cannot be read before the send, and when a coin has no
+   room in its chain of unconfirmed transactions. The event holds no
+   transaction in any case.
+
+**T71.** *A kept transaction whose nonce another transaction has (the
+status note of 2026-12-16 at the end of §51.6M).* For the maker's claim,
+the maker's refund and the taker's refund, on a scripted coin:
+
+1. the nonce taken at two asks in a row, and K gone by a used nonce, give
+   one new send: the entry of R118 for K is written before it, and the
+   success event holds the new transaction;
+2. the nonce taken at one ask and free at the next gives no new send, and
+   K that is mined and failed gives none;
+3. a second end of this kind ends the stage, after two sends, with an
+   entry for each;
+4. a claim or a refund that could not be broadcast within the 120 s is
+   broadcast at the first ask that allows it, and the end "no node held
+   it" comes only after that; one that can never be broadcast ends at the
+   bound or at the deadline of the stage;
+5. the look before the new claim: a spend is recorded without a new send,
+   a refund sends nothing, an undecided look is made again, and nothing is
+   sent past the deadline;
+6. a spend that the look before a new refund finds ends the stage, and no
+   second refund is sent; a new refund that fails while K is held ends
+   with the refund event of K;
+7. a new send that signs nothing leaves K in the failure event; while the
+   node is stopping the event holds no transaction and is not saved, and a
+   new send that kept its own transaction is saved with it;
+8. a fee and a payment whose nonce is taken at every ask are signed once
+   and keep the ends of their waits; the taker's claim makes at most three
+   sends;
+9. the second broadcast of a recorded transaction: the nonce taken and K
+   not held gives a new transaction; K held is answered as found; a
+   broadcast that was not made gives the error of §51.6J, and nothing is
+   signed.
+
+> **Status note (2026-12-17, clean side).** In item 8, the taker's claim is
+> sent until it is in: the limit of three sends no longer holds (T74).
+
+**T72.** *A payment refused for a long chain of unconfirmed transactions (the
+status note of 2026-12-17 after R29).* For both roles:
+
+1. the refused payment is accepted after a block as the same bytes, and one
+   signature was made;
+2. of two payments over one output, the second is signed anew once after the
+   first is in a block, and the two are never both valid;
+3. with several signed versions, a spent second input gives no new signature,
+   also after a restart; a first input spent in a block by another
+   transaction gives one;
+4. no new signature for a spender that only waits, a spender that is a version
+   of the payment (for QRC20 also a reverted one), servers that do not agree,
+   an error, and an output that is only missing from a listing;
+5. every version is in the record before its broadcast, in each family, and a
+   save that fails broadcasts nothing;
+6. a run that is cut off after a broadcast signs nothing after the restart
+   while that payment can be mined; a restart past the deadline broadcasts
+   nothing;
+7. a payment found by the search is adopted, during the wait and after the
+   deadline;
+8. the bytes are in no RPC answer, report, redacted copy or event text;
+9. a stop during the wait, right before a signature or during a broadcast that
+   fails saves no failure, and the swap resumes at the stage;
+10. on a regtest node with stopped blocks, one swap per role goes through after
+    one block, with the refused transaction.
+
+**T73.** *The taker's refund whose look ends at its cap (R118, the status
+note of 2026-12-17 before §51.6K).* With a scripted coin whose refund send
+fails:
+
+1. the error kept the transaction, and the look after it stays undetermined
+   until its cap: one entry with that transaction and the text of the
+   failure event, and the event holds no transaction;
+2. the error kept none: no entry;
+3. the look finds the maker's spend, or the payment already refunded: no
+   entry;
+4. the refund was sent once more because another transaction used its nonce:
+   a cap of the look before the new send leaves the one entry of the first
+   refund, and a cap of the look after the new send leaves one entry for
+   each of the two.
+
+**T74.** *The taker claims until the claim is in (the status note of
+2026-12-17 at the end of §51.6M).* With a scripted coin and clock:
+
+1. a claim that is accepted at a late try gives one `MakerPaymentSpent`,
+   and `claim_retry` is gone;
+2. the pause after each try follows item 3, also around the locktime and
+   24 hours after it;
+3. a refund that is not confirmed sends nothing and ends nothing; when it
+   disappears the claim is sent; a confirmed one ends the stage, and the
+   text names a taker payment that is agreed unspent;
+4. without an agreed answer a UTXO-based coin sends at the pauses, and an
+   EVM coin sends nothing, except once after a resume;
+5. each end of the wait for a kept claim is followed by what item 6
+   states; while its state cannot be read nothing is signed until 30
+   minutes before the locktime, and then one new claim follows a look that
+   is agreed unspent;
+6. a resumed swap asks about the claim of the recovery record before it
+   signs, and its count goes on;
+7. a claim that is mined but short of its confirmations is never replaced;
+8. in the confirm stage a claim on every coin family ends with the maker's
+   confirmed refund, and the kept claim is asked about at most every 600
+   seconds, also when every read fails at once;
+9. after three resends of a failed claim the next ones are an hour apart,
+   and one is made 30 minutes before the locktime;
+10. a UTXO-based claim that is refused for its fee is built again;
+11. many failed tries leave the newest five entries of the taker's claim in
+    the recovery record and every other entry; tries that kept one
+    transaction leave one entry; the entries of the maker's claim and of
+    the refunds are written as before;
+12. a stop during a pause ends the run within two seconds and leaves the
+    record unchanged; a send that signed nothing because of a stop is no
+    try;
+13. `claim_retry` is in the answers of the four methods and not in the
+    report to the network, and neither it nor the refusal of
+    `recover_funds_of_swap` holds a text of a server.
+
+**T75.** *`recover_funds_of_swap` for a swap that is still claiming (the
+second status note of 2026-12-17 at the end of §51.6M).* With a scripted
+coin and clock:
+
+1. a call during a pause gives one look and one send, and its answer is the
+   claim the swap records;
+2. a call during a try waits for that try, and one send is made in total;
+3. a call that comes exactly when a pause ends is answered, in a thousand
+   repeats;
+4. ten calls in a row leave the planned try and the pause after it where
+   they would have been; a requested try that ends after the planned moment
+   is followed by the pause of the table;
+5. each error of item 5 has its text, and none holds a text of a server;
+6. a stop of the node and a lost swap lock while a call waits answer it at
+   once, each with its own text; a caller that goes away and the bound
+   leave the run as it is;
+7. a kept EVM claim is asked about in every requested try: one that a node
+   holds meanwhile is the answer, and one whose state cannot be read gives
+   no second signature in ten calls;
+8. the error for a sent claim names the current claim, also after each way
+   the confirm stage changes it;
+9. `use_recorded_tx`, the preview and `recoverable` answer as items 6 and 7
+   state; the preview wakes nothing;
+10. a swap in an earlier stage, one without its coins, a finished one and a
+    maker's swap are answered as before;
+11. a failed requested try leaves one entry in the recovery record.
+
+**T78.** *Swaps that ended while the taker could not claim (the status note
+of 2026-12-18 at the end of §51.6M).* With a scripted coin and clock:
+
+1. a reopened swap that is claimed has the whole list of events of a failed
+   swap that claimed, `is_success` false and `recoverable` false;
+2. each condition of item 1 broken once leaves the saved swap byte for byte
+   as it was;
+3. a final spend or refund saves the member, and the next start does not
+   look; one that is not final saves nothing and is looked at again in the
+   next round;
+4. a swap of the second ending whose claim is final is settled, and one
+   whose claim waits is opened in the confirm stage and writes its final
+   claim once;
+5. coins enabled late, a candidate without its coins beside one with them,
+   a payment worth less than the fee, a token payment, keys that do not
+   fit, a lock or guard held elsewhere and a lock lost during the look
+   answer as items 2 to 4 state;
+6. a stop during the check, and between the entry of item 7 and the member,
+   ends at the next start in one entry and the member, or in the resumed
+   swap;
+7. a call of `recover_funds_of_swap` during the check answers that an
+   attempt is running;
+8. a run that ends on the maker's confirmed refund saves the member in the
+   same write as the failure event; a run that claims after the failure
+   event removes it;
+9. the kept EVM claim of item 6: a claim of a call in the send stage, an
+   older and a newer entry in the confirm stage, and a claim of another
+   sender give no second signature while a node holds them;
+10. `recovered_later` is present in each answer that item 7 names, for both
+    roles, names the transaction that is final, holds one entry after a
+    repeated write, and is absent in `active_swaps`, in the report and in
+    the other cases of item 7; an unreadable recovery record leaves it out;
+11. a saved swap with the member, and a recovery record of an older build,
+    are read.
 
 ## 51.13 Deferred Work
 
@@ -6562,3 +8534,130 @@ reference rows alike.
   end of §51.6L. Reloaded-original; it records how R128 to R139 were made
   and how T52 to T62 are covered. It edits no sentence of §51.6L and takes
   no reference input besides the cleared text of that section.
+- *Clean-side addition of 2026-12-11 (PR #594):* the status note of
+  2026-12-11 after R29 (a second bound for a new maker payment, the
+  broadcast of the kept transaction after a failed send, a send that every
+  asked node refused, the end of the maker's wait, the warnings and texts)
+  and the pointer note of the same date at the end of §51.4.
+  Reloaded-original; they record the maintainer's decisions of 2026-12-11
+  and 2026-12-12 and rest on public chain data of BNB Smart Chain and on this
+  repository's code. The reference's behavior on these points was not
+  checked and nothing is bound against it. They take no reference input
+  and no forbidden-class input, and change no sentence of the chapter.
+- *Clean-side addition of 2026-12-12 (PR #613):* the status note of
+  2026-12-12 at the end of §51.6I (swap amounts shown at the decimals of
+  their coins). Reloaded-original; it edits no sentence of the chapter and
+  takes no reference input. No forbidden-class input; it needs no Dirty Gate
+  pass.
+- *Clean-side addition of 2026-12-13 (PR #622):* R27a with T63.
+  Reloaded-original; it records the maintainer's decision of 2026-12-13 and
+  this repository's code, edits no sentence of the chapter and takes no
+  reference input. No forbidden-class input; it needs no Dirty Gate pass.
+- *Clean-side addition of 2026-12-13 (PR #625):* §51.6M (R140 to R146: the
+  follow-up of a fee, claim or refund send that ended with an error, and the
+  taker's
+  claim sent again in a run), the test rows T64 to T67, and the status
+  notes of 2026-12-13 after R18, R27, R31, R137 and T60 that point at
+  them. Reloaded-original; they record the maintainer's decisions of
+  2026-12-12 and rest on this repository's code.
+  The reference's behavior on these points was not checked and nothing is
+  bound against it. They take no reference input besides the cleared text
+  of §51.6L (item 5 of its divergence note, which R145 names) and no
+  forbidden-class input, and change no sentence of the chapter.
+- *Clean-side addition of 2026-12-14 (PR #627):* the status notes of 2026-12-14
+  after R50A, after R105 and in §51.6I (the transaction of a failed send in six
+  failure events of a legacy swap, what the copies of a record carry of it,
+  the member `failed_sends` of the recovery status and its request member
+  `include_claim_bytes`), and the test row T68. Reloaded-original; they
+  record the maintainer's decisions of 2026-12-12 and of 2026-12-14 and
+  rest on this repository's code. They take no
+  forbidden-class input and no reference input besides the cleared text of
+  R50A and §51.6I that they name, and change no sentence of the chapter.
+- *Clean-side addition of 2026-12-14 (PR #630):* the status note of
+  2026-12-14 in
+  §51.6J (EVM coins and ERC20 tokens as covered coins of the recovery
+  record and of the repeated recovery) and the test row T69.
+  Reloaded-original; it records the maintainer's order of 2026-12-12 and
+  rests on this repository's code and on the cleared text of §51.6J, §51.6M
+  and chapter 35 R35.1.12. It takes no forbidden-class input and changes no
+  sentence of the chapter. The addition of 2026-12-14 at the end of that
+  note (the look for a second broadcast) and item 7 of T69 belong to it;
+  they record the maintainer's decision of 2026-12-14 and rest on the
+  status note of 2026-12-14 after chapter 35 R35.1.12 about the look.
+- *Clean-side addition of 2026-12-15:* the status note of 2026-12-15
+  after R58B (a stage that fails while the node is stopping) and the test
+  row T70. Reloaded-original; it records the maintainer's decisions of
+  2026-12-15 and rests on this repository's code and on the cleared text
+  of R4, R6, R7, R19 and R32. It takes no forbidden-class input and
+  changes no sentence of the chapter.
+- *Clean-side addition of 2026-12-15 (PR #636):* the status note before §51.7
+  on the room in the chain of unconfirmed transactions. Reloaded-original; it
+  records the maintainer's decisions of 2026-12-14 and 2026-12-15, rests on
+  this repository's code and on the public mempool rules of Bitcoin Core,
+  takes no forbidden-class input and changes no sentence of the chapter.
+- *Clean-side addition of 2026-12-15 (PR #640):* the second status note of that
+  date before §51.7, on the pause of a maker's orders without room and on the
+  `paused_reason` member of `my_orders` and `order_status`. Reloaded-original;
+  it records the maintainer's decisions of 2026-12-14 and 2026-12-15, rests on
+  this repository's code, takes no forbidden-class input and changes no
+  sentence of the chapter besides the one of the status note it names.
+- *Clean-side addition of 2026-12-16 (PR #639):* the status note of that date
+  in §51.6I (`import_swaps` does not replace the record of a running swap).
+  Reloaded-original; it records the maintainer's decision of 2026-12-15 and
+  rests on this repository's code. It takes no reference input and no
+  forbidden-class input and changes no sentence of the chapter.
+- *Clean-side addition of 2026-12-16:* the status note of that date under R100,
+  before the one on the chain of unconfirmed transactions (EVM counts the
+  configured nodes). Reloaded-original; it records the maintainer's decision of
+  2026-12-15 and rests on chapter 64 and on this repository's code. It takes no
+  reference input and no forbidden-class input and changes no sentence of the
+  chapter besides the one it names.
+- *Clean-side addition of 2026-12-16 (PR #637):* the status notes of that date
+  after R27a (more coin families save the taker fee before its broadcast),
+  after T63 and at the end of §51.6M (a kept transaction whose nonce another
+  transaction has), the addition of that date in §51.6J, and the test row
+  T71. Reloaded-original; they record the maintainer's decisions of
+  2026-12-15 and rest on this repository's code. They take no reference input
+  and no forbidden-class input and change no sentence of the chapter.
+- *Clean-side addition of 2026-12-17 (PR #648):* the pointer after R17, the
+  status note of that date after R29 (a payment of a UTXO coin is saved before
+  its broadcast, and sent again after a refusal for a long chain of
+  unconfirmed transactions) and the test row T72. Reloaded-original; they
+  record the maintainer's decisions of 2026-12-14 and 2026-12-16 and rest on
+  this repository's code and on the public mempool rules of Bitcoin Core. They
+  take no reference input and no forbidden-class input and change no sentence
+  of the chapter.
+- *Clean-side addition of 2026-12-17 (PR #650):* the status notes of that
+  date after R27a (no signed transaction in the text of a failed broadcast)
+  and before §51.6K (the taker's refund whose look does not decide), and the
+  test row T73. Reloaded-original; they rest on this repository's code, take
+  no reference input and no forbidden-class input and change no sentence of
+  the chapter.
+- *Clean-side addition of 2026-12-17:* the status note of that date at the
+  end of §51.6M (the taker claims until its claim is in or the maker's refund
+  is confirmed), the notes of that date after R102, R118, R129, R137, R138,
+  T52, T53, T60, T61, T67, T68 and T71 that point at it, and the test row T74.
+  Reloaded-original; they record the maintainer's decisions of 2026-12-15 and
+  2026-12-17 and rest on this repository's code. They take no reference input
+  besides the cleared text of §51.6L and §51.6M that they name, and no
+  forbidden-class input, and change no sentence of the chapter.
+- *Clean-side addition of 2026-12-17 (PR #653):* the status note of that date
+  under R100 (a shielded coin's wallet scan in the readiness check). It records
+  the maintainer's decision of 2026-12-17 and rests on this repository's code;
+  its tests are T39.8.0o in chapter 39. Reloaded-original; it takes no
+  reference input and no forbidden-class input and changes no sentence of the
+  chapter.
+- *Clean-side addition of 2026-12-17 (PR #654):* the second status
+  note of that date at the end of §51.6M (`recover_funds_of_swap` for a swap
+  that is still claiming), the notes of that date after R76, R116, R135 and
+  T57 that point at it, and the test row T75. Reloaded-original; they
+  record the maintainer's decisions of 2026-12-15 and 2026-12-17 and rest on
+  this repository's code. They take no reference input and no forbidden-class
+  input and change no sentence of the chapter.
+- *Clean-side addition of 2026-12-18 (PR #658):* the status note of that
+  date at the end of §51.6M (swaps that ended while the taker could not
+  claim are opened again), the notes of that date after R6, R76, R102 and
+  R135 that point at it, and the test row T78. Reloaded-original; they
+  record the maintainer's decisions of 2026-12-15 and rest on this
+  repository's code. They take no reference input and no forbidden-class
+  input and change no sentence of the chapter.

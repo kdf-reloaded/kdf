@@ -18,6 +18,39 @@ impl MmCoin for Qrc20Coin {
         self.evidence_ready(crate::swap_evidence::ReadyMode::Strict).await
     }
 
+    /// The room of the wallet's chain of unconfirmed transactions (`crate::utxo::chain_room`): the token's sends are
+    /// QTUM transactions of the address, so the chain and its ledger are QTUM's. The token amount is not paid from
+    /// QTUM outputs, so only the outputs a send spends for its gas at least are measured.
+    async fn unconfirmed_chain_room(&self, request: crate::ChainRoomRequest) -> Result<(), crate::ChainRoomRefusal> {
+        let request = crate::ChainRoomRequest {
+            amount: 0.into(),
+            locked: 0.into(),
+            ..request
+        };
+        crate::utxo::chain_room::swap_chain_room(self, &self.chain_ledger_scope(), &request).await
+    }
+
+    async fn unconfirmed_chain_rooms(
+        &self,
+        asks: Vec<crate::ChainRoomAsk>,
+        _locked: BigDecimal,
+    ) -> crate::ChainRoomJudgement {
+        let asks = crate::utxo::chain_room::judge::without_amounts(asks);
+        crate::utxo::chain_room::judge::judge_chain_rooms(self, &self.chain_ledger_scope(), &asks, &0.into()).await
+    }
+
+    async fn unconfirmed_chain_changed(&self, last: crate::ChainRoomState) -> bool {
+        crate::utxo::chain_room::judge::chain_changed(&self.utxo, &self.chain_ledger_scope(), &last).await
+    }
+
+    fn reserve_chain_places(&self, uuid: crate::SwapKey, places: u32) {
+        crate::utxo::chain_room::reserve_chain_places(&self.utxo, self.ticker(), uuid, places)
+    }
+
+    fn release_chain_place(&self, uuid: &crate::SwapKey) { self.utxo.chain_places.release_one(uuid, self.ticker()) }
+
+    fn release_chain_places(&self, uuid: &crate::SwapKey) { self.utxo.chain_places.release_all(uuid, self.ticker()) }
+
     async fn swap_evidence_ready_for_pause(&self) -> Result<(), String> {
         self.evidence_ready(crate::swap_evidence::ReadyMode::Pause).await
     }
@@ -250,11 +283,33 @@ pub(crate) async fn qrc20_withdraw(coin: Qrc20Coin, req: WithdrawRequest) -> Wit
             miner_fee,
             gas_fee,
         },
+        listed,
         mut recently_spent,
     ) = coin
         .generate_qrc20_transaction(outputs)
         .await
         .mm_err(|gen_tx_error| gen_tx_error.into_withdraw_error(coin.platform.clone(), coin.utxo.decimals))?;
+    // The transaction spends QTUM outputs: the room of the QTUM chain of the address for it (maintainer decisions of
+    // 2026-12-14 and 2026-12-15), judged before the transaction is returned.
+    let spends: Vec<UnspentInfo> = listed
+        .into_iter()
+        .filter(|unspent| {
+            signed
+                .inputs
+                .iter()
+                .any(|input| input.previous_output == unspent.outpoint)
+        })
+        .collect();
+    let sender = coin.utxo.derivation_method.iguana_or_err().mm_err(Into::into)?.clone();
+    crate::utxo::chain_room::withdraw_chain_room(
+        &coin.utxo,
+        &coin.chain_ledger_scope(),
+        &mut recently_spent,
+        &sender,
+        &spends,
+    )
+    .await
+    .map_to_mm(WithdrawError::from)?;
     let tx_bytes = serialize(&signed);
     recently_spent.note_pending_withdraw(&tx_bytes, spent, signed.hash(), signed.outputs.clone());
     drop(recently_spent);

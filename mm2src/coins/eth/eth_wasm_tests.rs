@@ -49,11 +49,7 @@ async fn test_send() {
         estimate_gas_mult: None,
         taker_fee_quote_at_limit: true,
         derivation_method: DerivationMethod::Iguana(key_pair.address()),
-        web3_instances: vec![Web3Instance {
-            url: String::new(),
-            web3: web3.clone(),
-            is_parity: true,
-        }],
+        web3_instances: vec![Web3Instance::for_test("", web3.clone()).parity_for_test()],
         web3,
         decimals: 18,
         gas_station_url: None,
@@ -71,6 +67,7 @@ async fn test_send() {
         swap_gas_fee_policy: Mutex::new(SwapGasFeePolicy::default()),
         erc20_tokens_infos: Default::default(),
         custom_token: false,
+        kept_send_looks: Default::default(),
     }));
     let tx = coin
         .send_maker_payment(

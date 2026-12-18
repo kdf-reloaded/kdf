@@ -106,6 +106,10 @@ pub(crate) mod electrum_stub_server;
 #[path = "rpc_clients/electrum_pool_tests.rs"]
 mod electrum_pool_tests;
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "rpc_clients/broadcast_error_tests.rs"]
+mod broadcast_error_tests;
+
 type ElectrumScriptHash = String;
 type ScriptHashUnspents = Vec<ElectrumUnspent>;
 
@@ -401,6 +405,41 @@ impl UtxoRpcClientEnum {
     }
 }
 
+/// Whether an unspent output is in a block, as far as the source that named it can tell.
+///
+/// The variants are declared in the order in which the unspent listing offers outputs for spending: confirmed
+/// outputs first, then those whose state is not known, then unconfirmed ones (CRD ch.38 R38.5B.4 step 3).
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum UnspentConfirmation {
+    /// The output's transaction is in a block.
+    Confirmed,
+    /// The source does not say whether the output's transaction is in a block.
+    NotKnown,
+    /// The output's transaction is not in a block yet.
+    Unconfirmed,
+}
+
+impl UnspentConfirmation {
+    /// The state an Electrum `listunspent` height gives: a positive height is a block, `0` is the mempool, and a
+    /// missing height says nothing.
+    pub fn from_electrum_height(height: Option<u64>) -> Self {
+        match height {
+            Some(0) => UnspentConfirmation::Unconfirmed,
+            Some(_) => UnspentConfirmation::Confirmed,
+            None => UnspentConfirmation::NotKnown,
+        }
+    }
+
+    /// The state a native daemon's `confirmations` count gives.
+    pub fn from_confirmations(confirmations: u64) -> Self {
+        if confirmations > 0 {
+            UnspentConfirmation::Confirmed
+        } else {
+            UnspentConfirmation::Unconfirmed
+        }
+    }
+}
+
 /// Generic unspent info required to build transactions, we need this separate type because native
 /// and Electrum provide different list_unspent format.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -410,6 +449,10 @@ pub struct UnspentInfo {
     /// The block height transaction mined in.
     /// Note None if the transaction is not mined yet.
     pub height: Option<u64>,
+    /// Whether the output is confirmed, as the source of this entry tells. It is part of the equality, so two
+    /// entries for one outpoint that differ in it are both kept until the listing removes the duplicates, which
+    /// keeps the better confirmed one.
+    pub confirmation: UnspentConfirmation,
 }
 
 impl From<ElectrumUnspent> for UnspentInfo {
@@ -421,6 +464,7 @@ impl From<ElectrumUnspent> for UnspentInfo {
             },
             value: electrum.value,
             height: electrum.height,
+            confirmation: UnspentConfirmation::from_electrum_height(electrum.height),
         }
     }
 }
@@ -461,6 +505,50 @@ impl From<JsonRpcError> for UtxoRpcError {
             JsonRpcErrorType::Parse(_, _) | JsonRpcErrorType::Response(_, _) => UtxoRpcError::ResponseParseError(e),
         }
     }
+}
+
+/// What an error text shows in place of the hex of a signed transaction.
+pub(crate) const SIGNED_TX_PLACEHOLDER: &str = "<signed transaction>";
+
+/// `text` with the hex of the signed transaction `tx_bytes`, in lower or upper case, replaced by
+/// [`SIGNED_TX_PLACEHOLDER`].
+pub(crate) fn without_tx_hex(text: &str, tx_bytes: &[u8]) -> String {
+    if tx_bytes.is_empty() {
+        return text.to_owned();
+    }
+    let hex = hex::encode(tx_bytes);
+    text.replace(&hex, SIGNED_TX_PLACEHOLDER)
+        .replace(&hex.to_uppercase(), SIGNED_TX_PLACEHOLDER)
+}
+
+/// Applies [`without_tx_hex`] to every string value inside `value`.
+fn hide_tx_hex_in_json(value: &mut Json, tx_bytes: &[u8]) {
+    match value {
+        Json::String(text) => *text = without_tx_hex(text, tx_bytes),
+        Json::Array(items) => items.iter_mut().for_each(|item| hide_tx_hex_in_json(item, tx_bytes)),
+        Json::Object(fields) => fields
+            .values_mut()
+            .for_each(|field| hide_tx_hex_in_json(field, tx_bytes)),
+        Json::Null | Json::Bool(_) | Json::Number(_) => (),
+    }
+}
+
+/// The error of a failed broadcast of `tx_bytes` without the hex of the transaction: the copy of the request in the
+/// error carries it as a parameter, and the answer of a node may quote it. Everything else of the error stays, as the
+/// callers read the kind of a refusal from it.
+fn broadcast_error_without_tx(mut error: JsonRpcError, tx_bytes: &[u8]) -> JsonRpcError {
+    if let JsonRpcRequestEnum::Single(request) = &mut error.request {
+        for param in request.params.iter_mut() {
+            hide_tx_hex_in_json(param, tx_bytes);
+        }
+    }
+    match &mut error.error {
+        JsonRpcErrorType::InvalidRequest(text)
+        | JsonRpcErrorType::Transport(text)
+        | JsonRpcErrorType::Parse(_, text) => *text = without_tx_hex(text, tx_bytes),
+        JsonRpcErrorType::Response(_, answer) => hide_tx_hex_in_json(answer, tx_bytes),
+    }
+    error
 }
 
 impl From<serialization::Error> for UtxoRpcError {

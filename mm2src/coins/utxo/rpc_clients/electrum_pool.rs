@@ -2,11 +2,10 @@
 //!
 //! The servers listed at activation form the pool for the coin's lifetime. The pool keeps a *maintained
 //! set* of connections between a floor and a ceiling, prefers the servers ranked first (the order
-//! drawn once at activation, or the listed order, see [`ServerOrder`]), suspends a
-//! server that keeps failing for a growing time (for the base time only while fewer than three usable servers are
-//! free of a hold), routes every request through the maintained set in
-//! priority order, retries over every server of the pool when the maintained set fails, and derives
-//! the time each attempt may take from the call's overall budget (R38.6.4j).
+//! drawn once at activation, or the listed order, see [`ServerOrder`]), puts a server that fails on hold for a
+//! growing time by the rules every coin family shares ([`crate::node_health`], CRD ch.64), routes every request
+//! through the maintained set in priority order, retries over every server of the pool when the maintained set
+//! fails, and derives the time each attempt may take from the call's overall budget (R38.6.4j).
 //!
 //! With `electrum_server_order` set to `mixed` or `measured` the rank is not drawn once but follows what the
 //! pool measures (R38.6.4l): the activation probe sends one header request per server, maintained
@@ -15,6 +14,9 @@
 //!
 //! Every duration is held in [`ElectrumPoolTimings`]; production uses [`ElectrumPoolTimings::default`],
 //! tests build the pool with millisecond values.
+//!
+//! Lock order: a server's state ([`SlotState`]) first, then the health record, which has a lock of its own and calls
+//! nothing while it holds it. The states of two servers are never locked at the same time.
 
 use super::electrum_chain_view::{base_of, ChainView, TipPlan};
 use super::electrum_measure::{agreed_tip, block_interval_from_conf, common_height, eligible_servers,
@@ -24,10 +26,11 @@ use super::electrum_measure::{agreed_tip, block_interval_from_conf, common_heigh
                               round_agreed_tip, same_block, shuffle, signed_lag, stale_limit, stuck_period,
                               tolerance_blocks, Draw, Measurement, Measuring, OutOfDate, PoorReason, RoundServer,
                               ServerQuality, BASE_HEADER_LEN, NEAR_FACTOR_DEFAULT, NEAR_OFFSET_DEFAULT_MS};
-use super::electrum_rpc_client::{open_session, server_spec, CertRefusal, HeaderNotified, HeaderSource, ServerSpec,
-                                 Session, SessionEnded, TlsNotice};
+use super::electrum_rpc_client::{open_session, server_spec, CertRefusal, HeaderNotified, HeaderSource, QuietStart,
+                                 ServerSpec, Session, SessionEnded, TlsNotice};
 use super::*;
-use crate::endpoint_suspension::{Suspension, SUSPENSION_BASE, SUSPENSION_CAP};
+use crate::node_health::{FailureOutcome, FailureReason, HoldReason, NodeFailure, NodeHealth, NodeHealthBook,
+                         NodeHoldSettings, NodeState};
 use crate::swap_evidence::READY_WINDOW_SECS;
 use common::log::{debug, warn};
 use futures::channel::mpsc as futures_mpsc;
@@ -58,22 +61,20 @@ pub struct ElectrumPoolTimings {
     pub maintenance_interval: Duration,
     /// The pause before a pass that ended below the floor is repeated (R38.6.4c item 4).
     pub short_repass: Duration,
-    /// The first suspension of a server (R38.6.4d item 1), and the length of every suspension that starts while fewer
-    /// than three usable servers of the pool are free of a hold.
-    pub suspension_base: Duration,
-    /// The longest suspension of a server (R38.6.4d item 1); reached only by the doubling, so only by a suspension
-    /// that starts while at least three usable servers of the pool are free of a hold.
-    pub suspension_cap: Duration,
-    /// The first hold of a server that refused a request for its resource limit (CRD ch.38 R38.6.4d item 3).
-    pub resource_hold_base: Duration,
-    /// The longest hold of a server that refused a request for its resource limit.
-    pub resource_hold_cap: Duration,
+    /// The lengths of the holds of a server that failed (CRD ch.64 R64.4, R64.5; status note of 2026-12-15 before
+    /// R38.6.4g, items (a) and (c)).
+    pub holds: NodeHoldSettings,
     /// The default overall budget *B* of a call (R38.6.4j item 1).
     pub call_budget: Duration,
     /// The part of *B* no round may use up (R38.6.4j item 2).
     pub budget_reserve: Duration,
     /// The smallest budget of a round (R38.6.4j item 2).
     pub round_floor: Duration,
+    /// The longest time a round of the activation probe lasts (CRD ch.64 R64.8 item 2). An attempt that is still running
+    /// then goes on.
+    pub probe_round: Duration,
+    /// The time between the end of a round of the activation probe and the start of the next one.
+    pub probe_pause: Duration,
     /// The shortest time between the starts of two re-measure rounds of a coin (R38.6.4l items 3 and 7).
     pub remeasure_limit: Duration,
     /// The longest the least time between two re-measure rounds grows to after rounds without a replacement
@@ -105,24 +106,27 @@ pub struct ElectrumPoolTimings {
     /// How long a behind or ahead state must last before its WARN line is logged (R38.6.4o item 9). The state
     /// itself is instant; only the line waits.
     pub out_of_date_warn_delay: Duration,
+    /// The retry gap after the first failure of a row: a maintenance pass does not connect the server before it has
+    /// lapsed. Each further failure of the row doubles it (status note of 2026-12-12 before R38.6.4g, item (c)).
+    pub retry_gap_base: Duration,
+    /// The longest retry gap.
+    pub retry_gap_cap: Duration,
+    /// A connection that has been open this long starts the server's count of failures in a row over when it ends
+    /// (status note of 2026-12-12, item (a)); the lines of a connection opened by a quiet attempt are written at DEBUG
+    /// until it has been open this long (item (f)).
+    pub settled_after: Duration,
+    /// The least time between the first two WARN lines saying that a server keeps failing (item (f)); each further
+    /// line of the row doubles it.
+    pub keeps_failing_warn_gap: Duration,
+    /// The longest time between two such lines.
+    pub keeps_failing_warn_cap: Duration,
+    /// How often a confirmation wait also asks the agreed check of CRD ch.51 R100 while it runs, the first time when
+    /// the wait has run this long (R38.6.4o item 6, status note of 2026-12-14, case (iv)).
+    pub wait_agreed_check: Duration,
 }
 
-/// The first hold of a server that refused a request for its resource limit, and the length of every hold that starts
-/// while fewer than [`DOUBLING_HOLD_MIN_SERVERS`] usable servers of the pool are free of a hold.
-pub(crate) const RESOURCE_HOLD_BASE: Duration = Duration::from_secs(300);
-
-/// The longest hold of a server that refused a request for its resource limit; reached only by the doubling, so only
-/// by a hold that starts while at least [`DOUBLING_HOLD_MIN_SERVERS`] usable servers of the pool are free of a hold.
-pub(crate) const RESOURCE_HOLD_CAP: Duration = Duration::from_secs(3600);
-
-/// The fewest usable servers (servers not removed) of a pool that must be free of a hold, when a hold starts, for
-/// that hold to double with every further refusal; the refusing server is one of them, since it is free of a hold at
-/// that moment. So a doubled hold leaves at least two other servers free. With fewer the pool cannot spare a server
-/// for longer, and the hold has the base length.
-///
-/// The same count decides whether a suspension that starts doubles with every further failure
-/// ([`PoolShared::suspension_cap_at`]): with fewer servers free of a hold it has the base length.
-const DOUBLING_HOLD_MIN_SERVERS: usize = 3;
+/// The most rounds the activation probe makes (CRD ch.64 R64.8 item 2).
+const PROBE_ROUNDS: usize = 3;
 
 /// The least time between two WARN lines about the same server answering `server.version` with "server busy", in
 /// seconds.
@@ -154,6 +158,10 @@ const INTERNAL_ERROR_REASON: &str = "answered internal error";
 /// The default of [`ElectrumPoolTimings::out_of_date_warn_delay`], in seconds.
 const OUT_OF_DATE_WARN_DELAY_SECS: f64 = 5.0;
 
+/// The default of [`ElectrumPoolTimings::wait_agreed_check`]: the agreed check is asked every 5 minutes during a
+/// confirmation wait (CRD ch.38 R38.6.4o item 6, status note of 2026-12-14, case (iv)).
+pub(crate) const WAIT_AGREED_CHECK_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
 impl Default for ElectrumPoolTimings {
     fn default() -> Self {
         ElectrumPoolTimings {
@@ -163,13 +171,12 @@ impl Default for ElectrumPoolTimings {
             ping_interval: Duration::from_secs(30),
             maintenance_interval: Duration::from_secs(5 * 60),
             short_repass: Duration::from_secs(1),
-            suspension_base: SUSPENSION_BASE,
-            suspension_cap: SUSPENSION_CAP,
-            resource_hold_base: RESOURCE_HOLD_BASE,
-            resource_hold_cap: RESOURCE_HOLD_CAP,
+            holds: NodeHoldSettings::default(),
             call_budget: Duration::from_secs(60),
             budget_reserve: Duration::from_secs(5),
             round_floor: Duration::from_secs(5),
+            probe_round: Duration::from_secs(5),
+            probe_pause: Duration::from_secs(2),
             remeasure_limit: Duration::from_secs(5 * 60),
             remeasure_cap: Duration::from_secs(60 * 60),
             activation_window: Duration::from_secs(5),
@@ -182,6 +189,12 @@ impl Default for ElectrumPoolTimings {
             latency_floor: Duration::from_millis(300),
             slow_floor: Duration::from_secs(1),
             out_of_date_warn_delay: Duration::from_secs_f64(OUT_OF_DATE_WARN_DELAY_SECS),
+            retry_gap_base: Duration::from_secs(1),
+            retry_gap_cap: Duration::from_secs(60),
+            settled_after: Duration::from_secs(30),
+            keeps_failing_warn_gap: Duration::from_secs(300),
+            keeps_failing_warn_cap: Duration::from_secs(3600),
+            wait_agreed_check: WAIT_AGREED_CHECK_INTERVAL,
         }
     }
 }
@@ -494,6 +507,19 @@ pub(super) fn qualifying_listing_tip(disagreement: bool, up_to_date: Option<bool
     }
 }
 
+/// The server a confirmation wait continues on when it leaves a server that is not a maintained connection (CRD ch.38
+/// R38.6.4o item 6, status note of 2026-12-14, case (iii)), over `maintained`, the maintained connections in priority
+/// order, each with whether it is up to date (item 4): the first up-to-date one that is not in `failed`, else the
+/// first up-to-date one. `None` when none is up to date: the wait then stays on its server.
+pub(super) fn first_up_to_date_wait_server(maintained: &[(String, bool)], failed: &[String]) -> Option<String> {
+    let mut up_to_date = maintained.iter().filter(|(_, up_to_date)| *up_to_date);
+    up_to_date
+        .clone()
+        .find(|(addr, _)| !failed.contains(addr))
+        .or_else(|| up_to_date.next())
+        .map(|(addr, _)| addr.clone())
+}
+
 /// Whether `request` is a read-only query: a single request whose method is on [`READ_ONLY_METHODS`], or a
 /// non-empty batch of which every element is (R38.6.4a item 1, R38.6.3a batches).
 pub(super) fn is_read_only(request: &JsonRpcRequestEnum) -> bool {
@@ -783,19 +809,34 @@ enum Wake {
     Compare,
 }
 
-/// Why an attempt to establish a connection failed (CRD ch.38 R38.6.4d items 1 and 3).
+/// Who asks for a connection. It decides what a left-out server answers (status note of 2026-12-15 before R38.6.4g, item
+/// (d)) and which failures are one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum ConnectFor {
+    /// A maintenance pass: the only one that connects a left-out server, when its hold has ended.
+    Pass,
+    /// A request, a readiness probe, a measurement or a history probe: never connects a left-out server.
+    Call,
+    /// The activation probe that began at this time (seconds since the epoch): it asks every server, and every failure of
+    /// a server in the whole wait is one failure of its row (CRD ch.64 R64.8 items 2 and 4).
+    Activation(f64),
+}
+
+/// Why an attempt to establish a connection failed (CRD ch.38 R38.6.4d item 1).
 #[derive(Debug)]
 enum EstablishError {
-    /// Retrying cannot cure it: the server leaves the pool.
-    Removed(String),
-    /// The server is suspended and tried again later.
-    Recoverable(String),
-    /// The TLS library refused the server's certificate. The server is suspended and tried again later, as after any
-    /// other recoverable failure; the kind of the refusal is for the WARN line only.
+    /// A failure of the server, tried again later.
+    Failed(FailureReason, String),
+    /// The server rejects the protocol versions offered, or answers one outside the client's range: a failure
+    /// `wrong_kind`, which leaves the server out until it accepts (status note of 2026-12-15 before R38.6.4g, item
+    /// (d)).
+    Rejected(String),
+    /// The TLS library refused the server's certificate: a failure like a refused connection; the kind of the refusal is
+    /// for the WARN line only.
     CertificateRefused(String, CertRefusal),
-    /// The server is on hold after a resource-limit refusal: nothing was sent, and the attempt is no failure of the
-    /// server (it neither suspends nor removes it).
-    Held(String),
+    /// Nothing was sent, and the attempt is no failure of the server: it is on hold after a resource-limit refusal, or
+    /// its settings cannot be used.
+    NotTried(String),
 }
 
 /// The kinds of certificate refusal a WARN line has named for a server since the coin was activated, or since the
@@ -819,57 +860,99 @@ impl CertRefusalsWarned {
     pub(crate) fn clear(&mut self) { self.0.clear(); }
 }
 
-/// The hold of a server that refused a request for its resource limit (CRD ch.38 R38.6.4d item 3): while it runs, no
-/// connection to the server is made, by any path. The length is the base it is given, doubled by every further
-/// refusal up to the cap it is given; a request served while no hold runs brings it back to the base (establishing a
-/// connection does not, nor does an answer that arrives during a hold). The pool gives [`RESOURCE_HOLD_BASE`] and
-/// [`RESOURCE_HOLD_CAP`], and the base as the cap too for a hold that starts while fewer than three of its usable
-/// servers are free of a hold, so that such a hold is not a doubled one ([`PoolShared::start_hold`]). Like
-/// [`Suspension`] it is a pure function of the times it was given.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct ResourceHold {
-    /// The refusals that started a hold since the server last served a request while no hold ran.
-    refusals: u32,
-    /// The time (seconds since the epoch) the hold lapses.
-    until: f64,
+/// The last failure a WARN line saying that a server keeps failing names for a connection that ended: a fixed text and
+/// the age of the connection.
+fn ended_after(age: f64) -> String { format!("the connection ended after {:.0} s", age) }
+
+/// `base` doubled `times` times, never more than `cap`, in seconds.
+fn doubled_secs(base: Duration, times: u32, cap: Duration) -> f64 {
+    (base.as_secs_f64() * 2f64.powi(times.min(60) as i32)).min(cap.as_secs_f64())
 }
 
-impl ResourceHold {
-    /// A refusal at `now`. Starts a hold and returns its length in seconds; `None` when a hold runs already (a refusal
-    /// of a request that was in flight when it began is part of that hold and does not lengthen it).
-    pub(crate) fn on_refusal(&mut self, now: f64, base: Duration, cap: Duration) -> Option<f64> {
-        if self.left(now).is_some() {
-            return None;
+/// What the pool keeps of a server's failures in a row beside their count, which the health record holds (CRD ch.38,
+/// status note of 2026-12-12 before R38.6.4g, items (a), (c) and (f)): when the last failure happened, from which the
+/// retry gap runs, and the WARN lines of the row. Like the record it is a pure function of the times it was given.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct FailureRow {
+    /// When the last failure of the row happened (seconds since the epoch).
+    last_at: f64,
+    /// The WARN lines of the row so far and when the last one was logged; `None` before the first.
+    warned: Option<(u32, f64)>,
+    /// A WARN line has said that the server rejected the protocol versions (status note of 2026-12-15 before R38.6.4g,
+    /// item (d)).
+    rejection_warned: bool,
+}
+
+impl FailureRow {
+    /// A failure at `now`, the `count`-th of the row. `true` when a WARN line is due: at the third failure of the row,
+    /// and then at a failure no sooner than `warn_gap` after the last line, the wait doubling with each line up to
+    /// `warn_cap`.
+    fn on_failure(&mut self, now: f64, count: u32, warn_gap: Duration, warn_cap: Duration) -> bool {
+        self.last_at = now;
+        if count < 3 {
+            return false;
         }
-        let secs = (base.as_secs_f64() * 2f64.powi(self.refusals.min(60) as i32)).min(cap.as_secs_f64());
-        self.refusals = self.refusals.saturating_add(1);
-        self.until = now + secs;
-        Some(secs)
+        let due = match self.warned {
+            None => true,
+            Some((lines, at)) => now - at >= doubled_secs(warn_gap, lines.saturating_sub(1), warn_cap),
+        };
+        if due {
+            let lines = self.warned.map_or(1, |(lines, _)| lines.saturating_add(1));
+            self.warned = Some((lines, now));
+        }
+        due
     }
 
-    /// The server served a request at `now` over an established connection: the next hold is the base one again. An
-    /// answer that arrives while a hold runs belongs to a request sent before the refusal and changes nothing.
-    pub(crate) fn on_served(&mut self, now: f64) {
-        if self.left(now).is_none() {
-            self.refusals = 0;
-        }
+    /// The row ends: the next failure is the first of a new one, and the WARN lines start over with it.
+    fn start_over(&mut self) { *self = FailureRow::default(); }
+
+    /// When the retry gap after the `count`-th failure of the row lapses (seconds since the epoch): `base` after the
+    /// first, doubled by each further one, never more than `cap`, counted from the last failure. `None` without a
+    /// failure.
+    fn gap_lapses_at(&self, count: u32, base: Duration, cap: Duration) -> Option<f64> {
+        (count > 0).then(|| self.last_at + doubled_secs(base, count - 1, cap))
     }
+}
 
-    /// The seconds the hold has left at `now`; `None` when no hold runs.
-    pub(crate) fn left(&self, now: f64) -> Option<f64> { (now < self.until).then(|| self.until - now) }
+/// How the client's use of a server ended, as the server's row counts it (CRD ch.38, status note of 2026-12-12 before
+/// R38.6.4g, item (a), and status note of 2026-12-14 before R38.6.4g).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SessionEnd {
+    /// No connection was established, the server or the network ended it, the idle cutoff struck, or the client closed it
+    /// because a request over it failed or was refused: a further failure of the row, with the hold of R64.4.
+    Failed(FailureReason),
+    /// The client released a connection that did not fail (R38.6.4f item 2, R38.6.4g, R38.6.4k-R item 3, an answered
+    /// measurement of R38.6.4l). The count of failures starts over and the end is the first failure of a new row, so
+    /// its retry gap runs; the server is not suspended (status note of 2026-12-14, item (a)).
+    Released,
+    /// The client demoted the server (R38.6.4c items 2 and 5) and closed its connection: as a release, but the server is
+    /// set aside for the first suspension (status note of 2026-12-14, item (b); CRD ch.64 R64.1 item 4).
+    Demoted,
+}
 
-    /// Ends the hold now, keeping the doubling (tests move a hold to its end without waiting).
-    #[cfg(test)]
-    pub(crate) fn lapse(&mut self) { self.until = 0.; }
+/// What [`ServerSlot::count`] did, for the log lines.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Counted {
+    /// How long the server is on hold from now, in seconds; `0` when it is not.
+    secs: f64,
+    /// A hold after a resource refusal began with it.
+    resource_hold_began: bool,
+    /// The count of failures in a row, when a WARN line saying that the server keeps failing is due.
+    warn: Option<u32>,
 }
 
 struct SlotState {
     removed: Option<String>,
     maintained: bool,
     session: Option<Arc<Session>>,
-    suspension: Suspension,
-    /// The hold after a resource refusal; it keeps every connection path from the server (see [`ResourceHold`]).
-    hold: ResourceHold,
+    /// When the exchange began that the end of `session` would end (seconds since the epoch): when the connection was
+    /// made, or the start of the activation probe until the probe has taken the connection as a success (CRD ch.64
+    /// R64.8 item 4).
+    session_since: f64,
+    /// What the server's row keeps beside the health record.
+    failure_row: FailureRow,
+    /// What the server answered to `server.version` when it was left out last.
+    rejection: String,
     /// When the last WARN line about a "server busy" answer to `server.version` was logged.
     busy_warned_at: Option<f64>,
     /// The kinds of certificate refusal a WARN line has named for the server (see [`CertRefusalsWarned`]).
@@ -880,6 +963,14 @@ struct SlotState {
     /// connection may have joined the maintained set already (R38.6.4k-R item 3); it then sends no header request
     /// of its own, and when it is displaced it stays open until its measurement has ended.
     probing: bool,
+    /// The server was demoted while the activation probe measured over its connection, which therefore stayed open:
+    /// the probe's release of that connection ends it as a demotion, which suspends (CRD ch.38, status note of
+    /// 2026-12-14 before R38.6.4g, item (b)).
+    demoted_open: bool,
+    /// The connection with this id was opened for a request to a server that is not maintained, and this many calls use
+    /// it: the opener and the calls that found it open since. The last of them releases it (status note of 2026-12-14
+    /// before R38.6.4g, item (c)). Cleared when the connection ends or joins the maintained set.
+    call_owners: Option<(u64, usize)>,
     /// The header request over the server's connection has ended, answered or not (the activation waits for it, R38.6.4o
     /// item 12).
     header_resolved: bool,
@@ -887,6 +978,13 @@ struct SlotState {
     /// When the server last answered a request over any of its connections (seconds since the epoch); the readiness
     /// check before a swap starts reads it (maintainer decision of 2026-11-25/26 under CRD ch.51 R100).
     last_answer: Option<f64>,
+}
+
+/// A server's entry in the pool's health record. A server whose settings cannot be used has none: it is never
+/// connected (CRD ch.64 R64.1).
+struct HealthEntry {
+    book: Arc<NodeHealthBook>,
+    node: usize,
 }
 
 /// One server of the pool. `id` is its place in the list of the pool and never changes. `rank` is its place
@@ -905,13 +1003,24 @@ pub(super) struct ServerSlot {
     spec: Result<ServerSpec, String>,
     /// Held while a connection of this server is being established, so two attempts never both connect.
     connect_lock: AsyncMutex<()>,
+    health: Option<HealthEntry>,
     state: StdMutex<SlotState>,
 }
 
 impl ServerSlot {
-    fn new(id: usize, listed_position: usize, req: &ElectrumRpcRequest, timings: &ElectrumPoolTimings) -> ServerSlot {
+    fn new(
+        id: usize,
+        listed_position: usize,
+        req: &ElectrumRpcRequest,
+        timings: &ElectrumPoolTimings,
+        book: &Arc<NodeHealthBook>,
+    ) -> ServerSlot {
         let spec = server_spec(req);
         let removed = spec.as_ref().err().cloned();
+        let health = spec.is_ok().then(|| HealthEntry {
+            book: book.clone(),
+            node: book.add_node(),
+        });
         // Only a host with a port is a name; anything else (a bare word may be a secret) is a placeholder.
         let label =
             electrum_server_name(&req.url).unwrap_or_else(|| format!("{UNNAMED_SERVER} #{}", listed_position + 1));
@@ -924,16 +1033,20 @@ impl ServerSlot {
             establish_timeout: req.request_timeout().unwrap_or(timings.establishment),
             spec,
             connect_lock: AsyncMutex::new(()),
+            health,
             state: StdMutex::new(SlotState {
                 removed,
                 maintained: false,
                 session: None,
-                suspension: Suspension::default(),
-                hold: ResourceHold::default(),
+                session_since: 0.,
+                failure_row: FailureRow::default(),
+                rejection: String::new(),
                 busy_warned_at: None,
                 cert_refusals_warned: CertRefusalsWarned::default(),
                 quality: ServerQuality::default(),
                 probing: false,
+                demoted_open: false,
+                call_owners: None,
                 header_resolved: false,
                 contract_history: ContractHistoryState::default(),
                 last_answer: None,
@@ -947,16 +1060,150 @@ impl ServerSlot {
         self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn is_removed(&self) -> bool { self.state().removed.is_some() }
-
+    /// The reason why the server was removed from the pool before any connection; `None` for every other server.
     fn removed_reason(&self) -> Option<String> { self.state().removed.clone() }
+
+    /// What the health record knows of the server at `now`; `None` for a removed server.
+    fn health(&self, now: f64) -> Option<NodeHealth> {
+        let entry = self.health.as_ref()?;
+        entry.book.health(entry.node, now)
+    }
+
+    /// Whether the server is left out: it rejected the protocol versions and has not accepted them since (CRD ch.64 R64.2,
+    /// status note of 2026-12-15 before R38.6.4g, item (d)).
+    fn is_left_out(&self) -> bool {
+        // The mark does not depend on the time.
+        self.health(0.).map_or(false, |health| health.left_out.is_some())
+    }
+
+    /// Whether a request may use the server: it is neither removed nor left out.
+    fn is_usable(&self) -> bool { self.health(0.).map_or(false, |health| health.left_out.is_none()) }
 
     fn is_maintained(&self) -> bool { self.state().maintained }
 
-    fn is_suspended(&self, now: f64) -> bool { self.state().suspension.is_suspended(now) }
+    /// Whether the server is suspended at `now`: on hold with any reason but a resource refusal.
+    fn is_suspended(&self, now: f64) -> bool { self.health(now).map_or(false, |health| is_suspended(&health)) }
 
-    /// The seconds the server's hold has left at `now`; `None` when it is not on hold.
-    fn hold_left(&self, now: f64) -> Option<f64> { self.state().hold.left(now) }
+    /// The seconds the hold after a resource refusal has left at `now`; `None` when none runs. It keeps every connection
+    /// path from the server (status note of 2026-12-15 before R38.6.4g, item (c)).
+    fn resource_hold_left(&self, now: f64) -> Option<f64> {
+        self.health(now).and_then(|health| resource_hold_left(&health, now))
+    }
+
+    /// When the server's retry gap lapses (seconds since the epoch; status note of 2026-12-12 before R38.6.4g, item
+    /// (c)); `None` when it has no failure in a row.
+    fn retry_gap_lapses_at(&self, state: &SlotState, timings: &ElectrumPoolTimings) -> Option<f64> {
+        let row = self.health(0.).map_or(0, |health| health.row);
+        state
+            .failure_row
+            .gap_lapses_at(row, timings.retry_gap_base, timings.retry_gap_cap)
+    }
+
+    /// The earliest moment, not before `now`, at which a maintenance pass may connect the server: when its retry gap has
+    /// lapsed and, for a server on hold after a resource refusal or left out, when its hold has ended (status note of
+    /// 2026-12-12 before R38.6.4g, items (c) and (d); status note of 2026-12-15, item (d)).
+    fn connectable_at(&self, now: f64, timings: &ElectrumPoolTimings) -> f64 {
+        let gap = self.retry_gap_lapses_at(&self.state(), timings).unwrap_or(now);
+        let hold = self
+            .health(now)
+            .filter(|health| resource_hold_left(health, now).is_some() || health.left_out.is_some())
+            .and_then(|health| health.hold_until)
+            .unwrap_or(now);
+        gap.max(hold).max(now)
+    }
+
+    /// The server's connection was established at `now`, its version negotiation included: the suspension ends and a
+    /// left-out server is an ordinary one again. The count of failures in a row stays (status note of 2026-12-15 before
+    /// R38.6.4g, items (b) and (d)).
+    fn note_connected(&self, state: &mut SlotState, now: f64) {
+        if let Some(entry) = &self.health {
+            entry.book.check_passed_keep_row(entry.node, now);
+        }
+        state.cert_refusals_warned.clear();
+    }
+
+    /// Counts the end of the client's use of the server at `now`, in the exchange that began at `since`, as `end` says
+    /// (status note of 2026-12-12 before R38.6.4g, item (a), status note of 2026-12-15, items (b) and (c)). With
+    /// `settled` (the connection had been open for `settled_after`) the count starts over first, so that a failure is the
+    /// first of a new row. A failure of an exchange that began before the server's latest hold belongs to the failure
+    /// that began the hold and takes no place of its own (CRD ch.64 R64.4 item 2): so a resource refusal and the end of
+    /// its connection are one.
+    fn count(
+        &self,
+        state: &mut SlotState,
+        since: f64,
+        now: f64,
+        end: SessionEnd,
+        settled: bool,
+        timings: &ElectrumPoolTimings,
+    ) -> Counted {
+        let Some(HealthEntry { book, node }) = &self.health else {
+            return Counted::default();
+        };
+        let held_before = self.resource_hold_left(now).is_some();
+        let place = match end {
+            SessionEnd::Failed(reason) => {
+                let failure = NodeFailure::new(reason);
+                let outcome = if settled {
+                    book.failed_in_new_row(*node, since, now, failure)
+                } else {
+                    book.failed(*node, since, now, failure)
+                };
+                match outcome {
+                    FailureOutcome::NewHold { row, .. } => Some(row),
+                    FailureOutcome::SameFailure { .. } => None,
+                }
+            },
+            SessionEnd::Released => {
+                book.new_row_without_hold(*node, now);
+                Some(1)
+            },
+            SessionEnd::Demoted => {
+                book.set_aside(*node, now);
+                Some(1)
+            },
+        };
+        let warn = place.filter(|place| {
+            if *place == 1 {
+                state.failure_row.start_over();
+            }
+            state.failure_row.on_failure(
+                now,
+                *place,
+                timings.keeps_failing_warn_gap,
+                timings.keeps_failing_warn_cap,
+            )
+        });
+        Counted {
+            secs: self
+                .health(now)
+                .map_or(0., |health| hold_left(&health, now).unwrap_or(0.)),
+            resource_hold_began: !held_before && self.resource_hold_left(now).is_some(),
+            warn,
+        }
+    }
+
+    /// Why the pool does not connect the server for `purpose` at `now`; `None` when it may be tried.
+    fn refused_to(&self, purpose: ConnectFor, now: f64) -> Option<String> {
+        if let Some(reason) = self.removed_reason() {
+            return Some(format!("the server was removed from the pool: {}", reason));
+        }
+        let left_out = self.health(now).filter(|health| health.left_out.is_some())?;
+        let connects = match purpose {
+            ConnectFor::Pass => left_out.state != NodeState::OnHold,
+            ConnectFor::Call => false,
+            ConnectFor::Activation(_) => true,
+        };
+        (!connects).then(|| self.left_out_text())
+    }
+
+    /// Why a left-out server is not used.
+    fn left_out_text(&self) -> String {
+        format!(
+            "the server is left out until it accepts the protocol version: {}",
+            self.state().rejection
+        )
+    }
 
     /// The established connection, if the server has one that is still open.
     fn live_session(&self) -> Option<Arc<Session>> {
@@ -965,6 +1212,44 @@ impl ServerSlot {
             .as_ref()
             .filter(|session| !session.is_closed())
             .cloned()
+    }
+}
+
+/// The seconds the hold of a server has left at `now`; `None` when it is not on hold.
+fn hold_left(health: &NodeHealth, now: f64) -> Option<f64> {
+    health
+        .hold_until
+        .filter(|_| health.state == NodeState::OnHold)
+        .map(|until| until - now)
+}
+
+/// [`hold_left`] for a hold after a resource refusal (CRD ch.64, reason `slow_down`).
+fn resource_hold_left(health: &NodeHealth, now: f64) -> Option<f64> {
+    hold_left(health, now).filter(|_| health.reason == Some(HoldReason::Failure(FailureReason::SlowDown)))
+}
+
+/// Whether a server is suspended: on hold with any reason but a resource refusal (status note of 2026-12-15 before
+/// R38.6.4g).
+fn is_suspended(health: &NodeHealth) -> bool {
+    health.state == NodeState::OnHold && health.reason != Some(HoldReason::Failure(FailureReason::SlowDown))
+}
+
+/// The name of the reason of a server's running hold as `electrum_servers` shows it (status note of 2026-12-15 before
+/// R38.6.4g, item (g)); `None` without one.
+fn hold_reason_name(health: &NodeHealth) -> Option<&'static str> {
+    match health.reason.filter(|_| health.state == NodeState::OnHold)? {
+        HoldReason::Failure(reason) => Some(reason.name()),
+        HoldReason::SetAside => Some("demoted"),
+    }
+}
+
+/// Why a request sent at `started` with the bound `timeout` got no answer: its time ran out, or the connection ended.
+fn no_answer_reason(started: f64, timeout: Duration) -> FailureReason {
+    // On WASM the clock counts whole milliseconds, so the time can read up to one short.
+    if now_float() - started + 0.001 >= timeout.as_secs_f64() {
+        FailureReason::Timeout
+    } else {
+        FailureReason::Unreachable
     }
 }
 
@@ -1097,8 +1382,14 @@ pub struct ElectrumServerView {
     pub out_of_date: Option<&'static str>,
     /// The smoothed latency of a maintained connection (R38.6.4l item 2).
     pub latency_ms: Option<f64>,
+    /// On hold after a failure or a demotion; `false` for a hold after a resource refusal.
     pub suspended: bool,
+    /// The reason of the running hold by its name in CRD ch.64 R64.3, `"demoted"` for a server set aside by a demotion,
+    /// `None` without a hold (status note of 2026-12-15 before R38.6.4g, item (g)).
+    pub hold_reason: Option<&'static str>,
     pub poor_demoted: bool,
+    /// The server was removed before any connection, because its address, its transport or one of its settings cannot be
+    /// used.
     pub removed: bool,
 }
 
@@ -1125,17 +1416,20 @@ pub struct ServerStateSnapshot {
     pub addr: String,
     pub rank: usize,
     pub maintained: bool,
-    /// Not maintained, not removed: a candidate of the maintenance passes.
+    /// Not maintained and usable: a candidate of the maintenance passes.
     pub candidate: bool,
     /// The server has an open connection, maintained or not.
     pub connected: bool,
     pub removed: bool,
     pub suspended_until: Option<f64>,
+    /// The failures in a row (status note of 2026-12-12 before R38.6.4g, item (a)).
     pub suspension_level: u32,
-    /// Seconds the hold after a resource refusal has left; `None` when the server is not on hold.
+    /// When the retry gap lapses (seconds since the epoch); `None` when it does not run at this moment (item (c)).
+    pub retry_gap_until: Option<f64>,
+    /// When the last failure in a row happened (seconds since the epoch); `0` before the first.
+    pub failed_at: f64,
+    /// Seconds the hold after a resource refusal has left; `None` when none runs.
     pub hold_left: Option<f64>,
-    /// The refusals that started a hold since the server last served a request while no hold ran.
-    pub hold_refusals: u32,
     /// The smoothed latency of the maintained connection and the samples behind it (R38.6.4l item 2).
     pub smoothed_ms: Option<f64>,
     pub samples: u32,
@@ -1261,6 +1555,9 @@ pub(super) struct PoolShared {
     me: Weak<PoolShared>,
     ticker: String,
     servers: RwLock<Vec<Arc<ServerSlot>>>,
+    /// The holds of the servers, their failures in a row and the left-out marks (CRD ch.64); one entry for every server
+    /// that was not removed before any connection.
+    health: Arc<NodeHealthBook>,
     min_connected: usize,
     max_connected: Option<usize>,
     pub(super) timings: ElectrumPoolTimings,
@@ -1337,6 +1634,8 @@ impl PoolShared {
             me: me.clone(),
             ticker,
             servers: RwLock::new(Vec::new()),
+            // Every connection begins with the version negotiation, the check of this family.
+            health: Arc::new(NodeHealthBook::with_check_on_connect(0, options.timings.holds)),
             min_connected: options.min_connected.max(1),
             max_connected: options.max_connected,
             timings: options.timings,
@@ -1390,7 +1689,13 @@ impl PoolShared {
     /// carries the name a text may use for the server.
     fn add_server_at(&self, listed_position: usize, req: &ElectrumRpcRequest) -> Result<(), (String, String)> {
         let mut servers = self.servers.write().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let slot = Arc::new(ServerSlot::new(servers.len(), listed_position, req, &self.timings));
+        let slot = Arc::new(ServerSlot::new(
+            servers.len(),
+            listed_position,
+            req,
+            &self.timings,
+            &self.health,
+        ));
         let removed = slot.removed_reason();
         let label = slot.label.clone();
         // Once per activation of the coin, a server that skips its certificate checks is flagged, and a pinned one is
@@ -1412,8 +1717,9 @@ impl PoolShared {
     }
 
     /// Adds the servers, given in the listed order, ranked by the pool's order (R38.6.4b-R): the order is
-    /// drawn here, once. Returns the servers this build cannot use: the name a text may use for each (CRD ch.38
-    /// R38.6.9a) and the reason.
+    /// drawn here, once. Returns the servers this build cannot use, in the listed order whatever order was drawn:
+    /// the name a text may use for each (CRD ch.38 R38.6.9a) and the reason (status note of 2026-12-12 after
+    /// R38.6.4k-R, item (b)).
     pub(super) fn add_servers(&self, reqs: &[ElectrumRpcRequest]) -> Vec<(String, String)> {
         let listed: Vec<(usize, ElectrumRpcRequest)> = reqs.iter().cloned().enumerate().collect();
         let ordered = if self.measuring().is_some() {
@@ -1426,10 +1732,34 @@ impl PoolShared {
         } else {
             self.order.arrange(listed)
         };
-        ordered
+        let mut refused: Vec<(usize, String, String)> = ordered
             .into_iter()
-            .filter_map(|(position, req)| self.add_server_at(position, &req).err())
-            .collect()
+            .filter_map(|(position, req)| {
+                self.add_server_at(position, &req)
+                    .err()
+                    .map(|(label, reason)| (position, label, reason))
+            })
+            .collect();
+        refused.sort_by_key(|(position, _, _)| *position);
+        refused.into_iter().map(|(_, label, reason)| (label, reason)).collect()
+    }
+
+    /// The servers removed before any connection because their address, their transport or one of their settings
+    /// cannot be used (R38.6.4d item 3), in the listed order: the name a text may use for each (R38.6.9a) and the
+    /// reason.
+    fn refused_before_connection(&self) -> Vec<(String, String)> {
+        let mut refused: Vec<(usize, String, String)> = self
+            .servers
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .filter_map(|slot| {
+                let reason = slot.spec.as_ref().err()?;
+                Some((slot.listed_position, slot.label.clone(), reason.clone()))
+            })
+            .collect();
+        refused.sort_by_key(|(position, _, _)| *position);
+        refused.into_iter().map(|(_, label, reason)| (label, reason)).collect()
     }
 
     /// The servers in priority order.
@@ -1457,59 +1787,28 @@ impl PoolShared {
             .find(|slot| slot.addr == addr || slot.label == addr)
     }
 
-    /// The servers not removed from the pool, in priority order.
+    /// The servers a request may use, neither removed nor left out, in priority order.
     fn usable_slots(&self) -> Vec<Arc<ServerSlot>> {
-        self.slots().into_iter().filter(|slot| !slot.is_removed()).collect()
+        self.slots().into_iter().filter(|slot| slot.is_usable()).collect()
     }
 
     pub(super) fn usable_count(&self) -> usize { self.usable_slots().len() }
 
-    /// How many servers are free of a hold at `now`: not removed from the pool, and no hold running.
-    fn free_of_hold_count(&self, now: f64) -> usize {
-        self.slots()
-            .iter()
-            .filter(|slot| {
-                let state = slot.state();
-                state.removed.is_none() && state.hold.left(now).is_none()
-            })
-            .count()
-    }
-
-    /// The cap of a hold or of a suspension that starts at `now`: `doubling_cap` when at least
-    /// [`DOUBLING_HOLD_MIN_SERVERS`] usable servers of the pool are free of a hold at that moment, else `base`, so that
-    /// the hold or suspension has the base length however often the server refused or failed before. The count locks
-    /// the state of every slot, so the caller must not hold a slot's state lock.
-    fn cap_at(&self, now: f64, base: Duration, doubling_cap: Duration) -> Duration {
-        if self.free_of_hold_count(now) < DOUBLING_HOLD_MIN_SERVERS {
-            base
-        } else {
-            doubling_cap
-        }
-    }
-
-    /// The cap of a suspension that starts at `now` (see [`Self::cap_at`]): the suspension doubles with every further
-    /// failure only while at least three usable servers of the pool are free of a hold; a suspended server counts as
-    /// free. With fewer the pool cannot spare a server for longer, and the suspension has the base length. The rule is
-    /// judged anew at each start of a suspension, and the failures are counted either way.
-    fn suspension_cap_at(&self, now: f64) -> Duration {
-        self.cap_at(now, self.timings.suspension_base, self.timings.suspension_cap)
-    }
-
     /// Whether the server `addr` (as listed, or its label) is on hold after a resource refusal at this moment.
     pub(super) fn is_on_hold(&self, addr: &str) -> bool {
         self.slot_by_addr(addr)
-            .map_or(false, |slot| slot.hold_left(now_float()).is_some())
+            .map_or(false, |slot| slot.resource_hold_left(now_float()).is_some())
     }
 
-    /// Ends the hold of the server `addr` without waiting for it (tests).
+    /// Lets the hold of the server `addr`, whatever its reason, end now (tests).
     #[cfg(test)]
     pub(super) fn lapse_hold_for_test(&self, addr: &str) {
-        if let Some(slot) = self.slot_by_addr(addr) {
-            slot.state().hold.lapse();
+        if let Some(entry) = self.slot_by_addr(addr).as_ref().and_then(|slot| slot.health.as_ref()) {
+            entry.book.lapse_for_test(entry.node);
         }
     }
 
-    /// The addresses of the servers not removed from the pool, in priority order.
+    /// The addresses of the usable servers, in priority order.
     pub(super) fn usable_addrs(&self) -> Vec<String> {
         self.usable_slots().into_iter().map(|slot| slot.addr.clone()).collect()
     }
@@ -1664,18 +1963,19 @@ impl PoolShared {
             .map(|slot| {
                 let state = slot.state();
                 let now = now_float();
-                let suspended = state.suspension.is_suspended(now);
+                let health = slot.health(now);
                 ServerStateSnapshot {
                     addr: slot.addr.clone(),
                     rank: slot.rank(),
                     maintained: state.maintained,
-                    candidate: !state.maintained && state.removed.is_none(),
+                    candidate: !state.maintained && slot.is_usable(),
                     connected: state.session.as_ref().map_or(false, |session| !session.is_closed()),
                     removed: state.removed.is_some(),
-                    suspended_until: suspended.then_some(state.suspension.until()),
-                    suspension_level: state.suspension.failures(),
-                    hold_left: state.hold.left(now),
-                    hold_refusals: state.hold.refusals,
+                    suspended_until: health.filter(is_suspended).and_then(|health| health.hold_until),
+                    suspension_level: health.map_or(0, |health| health.row),
+                    retry_gap_until: slot.retry_gap_lapses_at(&state, &self.timings).filter(|at| now < *at),
+                    failed_at: state.failure_row.last_at,
+                    hold_left: health.and_then(|health| resource_hold_left(&health, now)),
                     smoothed_ms: state.quality.smoothed.value_ms(),
                     samples: state.quality.smoothed.samples(),
                     activation_ms: state.quality.activation_ms,
@@ -1693,11 +1993,11 @@ impl PoolShared {
     /// configured and negotiates the protocol version, all within the server's establishment bound
     /// (R38.6.4e item 1). A connection whose negotiation did not succeed is never returned.
     ///
-    /// The one place that opens a connection: a server on hold is not reached by any path. The attempt sends nothing,
-    /// does not lengthen the hold and does not count as a failed attempt for the suspension.
+    /// The one place that opens a connection: a server on hold after a resource refusal is not reached by any path. The
+    /// attempt sends nothing, does not lengthen the hold and is no failure of the server.
     async fn establish(self: &Arc<Self>, slot: &ServerSlot) -> Result<Arc<Session>, EstablishError> {
-        if let Some(left) = slot.hold_left(now_float()) {
-            return Err(EstablishError::Held(format!(
+        if let Some(left) = slot.resource_hold_left(now_float()) {
+            return Err(EstablishError::NotTried(format!(
                 "the server is on hold after a resource-limit refusal, for another {:.0} s",
                 left.ceil()
             )));
@@ -1705,7 +2005,7 @@ impl PoolShared {
         let spec = slot
             .spec
             .as_ref()
-            .map_err(|reason| EstablishError::Removed(reason.clone()))?;
+            .map_err(|reason| EstablishError::NotTried(reason.clone()))?;
         let session_id = self.next_session_id.fetch_add(1, AtomicOrdering::Relaxed);
         let weak = Arc::downgrade(self);
         let id = slot.id;
@@ -1713,10 +2013,31 @@ impl PoolShared {
             let weak = weak.clone();
             move |ended_id| {
                 if let Some(pool) = weak.upgrade() {
-                    pool.session_ended(id, ended_id)
+                    pool.session_ended(id, ended_id, SessionEnd::Failed(FailureReason::Unreachable));
                 }
             }
         });
+        // An attempt made while the server has failed twice or more in a row is quiet: its lines about connecting, the
+        // protocol version, a read or write error and the end of the connection are written at DEBUG, and a connection
+        // it opens tells once, at INFO, that the server is back when it has been open for `settled_after` (CRD ch.38,
+        // status note of 2026-12-12 before R38.6.4g, item (f)).
+        let failures = slot.health(now_float()).map_or(0, |health| health.row);
+        let quiet = (failures >= 2).then(|| {
+            let weak = weak.clone();
+            let label = slot.label.clone();
+            QuietStart {
+                quiet_for: self.timings.settled_after,
+                on_settled: Box::new(move || {
+                    if let Some(pool) = weak.upgrade() {
+                        info!(
+                            "{}: Electrum server {} is connected again after {} failures",
+                            pool.ticker, label, failures
+                        );
+                    }
+                }),
+            }
+        });
+        let quiet_lines = quiet.is_some();
         let on_header: HeaderNotified = Arc::new(move |height, source| {
             if let Some(pool) = weak.upgrade() {
                 pool.header_notified(id, session_id, height, source)
@@ -1730,6 +2051,7 @@ impl PoolShared {
                 self.timings.idle_cutoff,
                 on_end,
                 on_header,
+                quiet,
             )
             .await
             .map_err(|failure| {
@@ -1741,14 +2063,14 @@ impl PoolShared {
                 }
                 match failure.cert_refusal {
                     Some(refusal) => EstablishError::CertificateRefused(error, refusal),
-                    None => EstablishError::Recoverable(error),
+                    None => EstablishError::Failed(FailureReason::Unreachable, error),
                 }
             })?;
             let session = Arc::new(session);
             // The session is closed again unless the negotiation succeeds, also when this future is dropped.
             let guard = CloseOnDrop(Some(session.clone()));
             if let Some(client_name) = &self.client_name {
-                self.negotiate_version(slot, &session, client_name, slot.establish_timeout)
+                self.negotiate_version(slot, &session, client_name, slot.establish_timeout, quiet_lines)
                     .await?;
             }
             guard.defuse();
@@ -1756,20 +2078,25 @@ impl PoolShared {
         };
         match attempt.boxed().timeout(slot.establish_timeout).await {
             Ok(result) => result,
-            Err(_) => Err(EstablishError::Recoverable(format!(
-                "the connection was not established within {:.1} s",
-                slot.establish_timeout.as_secs_f64()
-            ))),
+            Err(_) => Err(EstablishError::Failed(
+                FailureReason::Timeout,
+                format!(
+                    "the connection was not established within {:.1} s",
+                    slot.establish_timeout.as_secs_f64()
+                ),
+            )),
         }
     }
 
-    /// `server.version` with the client's supported range (R38.6.4e item 1), over a connection being established.
+    /// `server.version` with the client's supported range (R38.6.4e item 1), over a connection being established. With
+    /// `quiet` the line naming the version is written at DEBUG (status note of 2026-12-12 before R38.6.4g, item (f)).
     async fn negotiate_version(
         &self,
         slot: &ServerSlot,
         session: &Session,
         client_name: &str,
         timeout: Duration,
+        quiet: bool,
     ) -> Result<(), EstablishError> {
         let versions: Vec<String> = self
             .protocol_version
@@ -1783,14 +2110,19 @@ impl PoolShared {
             method: "server.version".into(),
             params: vec![json::json!(client_name), json::json!(versions)],
         });
+        // The bound of the request can end it just before the one of the whole establishment does.
+        let started = now_float();
         let response = session
             .request(&request, timeout)
             .await
-            .map_err(EstablishError::Recoverable)?;
+            .map_err(|error| EstablishError::Failed(no_answer_reason(started, timeout), error))?;
+        // An answer that cannot be read is a failure the server comes back from by itself (R38.6.4e item 1); only a
+        // rejection of the versions leaves it out.
+        let unreadable = |what: String| EstablishError::Failed(FailureReason::ServerError, what);
         let single = match response {
             JsonRpcResponseEnum::Single(single) => single,
             JsonRpcResponseEnum::Batch(_) => {
-                return Err(EstablishError::Recoverable(
+                return Err(unreadable(
                     "the answer to server.version could not be read: a batch answer".to_owned(),
                 ))
             },
@@ -1798,46 +2130,52 @@ impl PoolShared {
         if !single.error.is_null() {
             return Err(self.version_error(slot, &single.error));
         }
-        let version: ElectrumProtocolVersion = json::from_value(single.result).map_err(|e| {
-            EstablishError::Recoverable(format!("the answer to server.version could not be read: {}", e))
-        })?;
+        let version: ElectrumProtocolVersion = json::from_value(single.result)
+            .map_err(|e| unreadable(format!("the answer to server.version could not be read: {}", e)))?;
         let actual: f32 = version.protocol_version.parse().map_err(|e| {
-            EstablishError::Recoverable(format!(
+            unreadable(format!(
                 "the protocol version {:?} the server answered could not be read: {}",
                 version.protocol_version, e
             ))
         })?;
         if !self.protocol_version.contains(&actual) {
-            return Err(EstablishError::Removed(format!(
+            return Err(EstablishError::Rejected(format!(
                 "the server answered the unsupported protocol version {}",
                 actual
             )));
         }
-        info!(
-            "{}: using protocol version {} for Electrum {}",
-            self.ticker,
-            actual,
-            session.addr()
-        );
+        if quiet {
+            debug!(
+                "{}: using protocol version {} for Electrum {}",
+                self.ticker,
+                actual,
+                session.addr()
+            );
+        } else {
+            info!(
+                "{}: using protocol version {} for Electrum {}",
+                self.ticker,
+                actual,
+                session.addr()
+            );
+        }
         Ok(())
     }
 
-    /// What an error answer to `server.version` does to the server (CRD ch.38 R38.6.4e item 1, R38.6.4d item 3). Only
-    /// the code of the error object decides, never its text:
-    /// - code 1, the rejection of the protocol versions offered: the server is removed;
-    /// - code -101, a resource refusal: the server is put on hold, and the establishment fails as recoverable;
-    /// - code -102, a busy answer, and every other error value: a recoverable failure with the usual suspension.
+    /// What an error answer to `server.version` does to the server (CRD ch.38 R38.6.4e item 1; status note of 2026-12-15
+    /// before R38.6.4g, items (c) and (d)). Only the code of the error object decides, never its text:
+    /// - code 1, the rejection of the protocol versions offered: the server is on hold and left out;
+    /// - code -101, a resource refusal: the server is on hold, and no path connects it meanwhile;
+    /// - code -102, a busy answer, and every other error value: a failure with the usual suspension.
     fn version_error(&self, slot: &ServerSlot, error: &Json) -> EstablishError {
         match error_code(error) {
-            Some(VERSION_REJECTED_CODE) => EstablishError::Removed(format!(
-                "the server rejected the protocol versions offered ({}..{}): {}",
+            Some(VERSION_REJECTED_CODE) => EstablishError::Rejected(format!(
+                "the server rejected the protocol versions offered ({}..{})",
                 self.protocol_version.start(),
-                self.protocol_version.end(),
-                error
+                self.protocol_version.end()
             )),
             Some(RESOURCE_REFUSAL_CODE) => {
-                self.start_hold(slot);
-                EstablishError::Recoverable(RESOURCE_LIMIT_REASON.to_owned())
+                EstablishError::Failed(FailureReason::SlowDown, RESOURCE_LIMIT_REASON.to_owned())
             },
             Some(SERVER_BUSY_CODE) => {
                 let now = now_float();
@@ -1855,39 +2193,21 @@ impl PoolShared {
                         self.ticker, slot.label
                     );
                 }
-                EstablishError::Recoverable(SERVER_BUSY_REASON.to_owned())
+                EstablishError::Failed(FailureReason::ServerError, SERVER_BUSY_REASON.to_owned())
             },
-            _ => EstablishError::Recoverable(format!("the server answered server.version with an error: {error}")),
-        }
-    }
-
-    /// Puts `slot` on hold after a resource refusal, when it is not on hold already, and logs the start of the hold.
-    /// With three or more usable servers of the pool free of a hold at this moment (`slot` is one of them: a refusal
-    /// during a running hold starts nothing) the hold doubles with every further refusal, up to the cap, and at least
-    /// two other servers are free when it starts. With fewer than three it has the base length however often the
-    /// server refused before, since the pool cannot spare a server for longer then. The refusal is counted either
-    /// way. The rule is judged anew at each start of a hold.
-    fn start_hold(&self, slot: &ServerSlot) {
-        let base = self.timings.resource_hold_base;
-        let now = now_float();
-        // Counted before the slot's state is locked: the count locks the state of every slot.
-        let cap = self.cap_at(now, base, self.timings.resource_hold_cap);
-        let started = slot.state().hold.on_refusal(now, base, cap);
-        if let Some(secs) = started {
-            warn!(
-                "{}: Electrum server {} refused the request: its resource limit for this client address is used up (excessive resource usage); it is not asked for {:.0} s",
-                self.ticker, slot.label, secs
-            );
+            _ => EstablishError::Failed(
+                FailureReason::ServerError,
+                format!("the server answered server.version with an error: {error}"),
+            ),
         }
     }
 
     /// What `response`, an answer of `slot` over `session`, says about the server's resource limit: a resource
     /// refusal in it (in any element of a batch answer) puts the server on hold and closes the session, which the
-    /// server closes too (CRD ch.38 R38.6.4d item 3). The server stays in the pool. Returns whether there was one. A
-    /// busy answer and an "internal error" answer (code -32603) change nothing here: neither is a served request. An
-    /// answer with none of the three (a result or an ordinary error answer in every element) means the server served
-    /// the request: when no hold runs, the doubling of its hold starts over. With `stored` the session is the slot's
-    /// own and its end is recorded; else the caller owns the session and releases it.
+    /// server closes too (status note of 2026-12-15 before R38.6.4g, item (c)). The refusal and the end of the session
+    /// are one failure, whichever is seen first. The server stays in the pool. Returns whether there was one; every other
+    /// answer changes nothing here. With `stored` the session is the slot's own and its end is recorded; else the caller
+    /// owns the session and releases it.
     fn note_resource_refusal(
         &self,
         slot: &ServerSlot,
@@ -1896,17 +2216,19 @@ impl PoolShared {
         stored: bool,
     ) -> bool {
         if !any_error(response, is_resource_refusal) {
-            if !any_error(response, is_busy_answer) && !any_error(response, is_internal_error_answer) {
-                slot.state().hold.on_served(now_float());
-            }
             return false;
         }
-        self.start_hold(slot);
-        if stored {
-            self.close_slot_session(slot, session);
-        } else {
-            session.close();
+        let refused = SessionEnd::Failed(FailureReason::SlowDown);
+        if !(stored && self.session_ended(slot.id, session.id(), refused)) {
+            // The session's own task has recorded its end already, or the session is not the slot's: the refusal is
+            // reported with the start of the same exchange, so it lengthens that failure's hold.
+            let now = now_float();
+            let age = session.age(now);
+            let settled = age >= self.timings.settled_after.as_secs_f64();
+            let counted = slot.count(&mut slot.state(), now - age, now, refused, settled, &self.timings);
+            self.log_counted(slot, counted, RESOURCE_LIMIT_REASON);
         }
+        session.close();
         true
     }
 
@@ -1919,14 +2241,16 @@ impl PoolShared {
         self: &Arc<Self>,
         slot: &Arc<ServerSlot>,
         opened: Option<&OpenedByCall>,
+        purpose: ConnectFor,
     ) -> Result<(Arc<Session>, bool), String> {
         if let Some(session) = slot.live_session() {
+            self.join_call_owners(slot, &session, opened);
             return Ok((session, false));
         }
         let (result_tx, result_rx) = futures::channel::oneshot::channel();
         let (pool, slot, opened) = (self.clone(), slot.clone(), opened.cloned());
         spawn(async move {
-            let result = pool.connect_server(&slot, opened.as_ref()).await;
+            let result = pool.connect_server(&slot, opened.as_ref(), purpose).await;
             // The caller may have stopped waiting.
             let _ = result_tx.send(result);
         });
@@ -1939,57 +2263,62 @@ impl PoolShared {
         self: &Arc<Self>,
         slot: &Arc<ServerSlot>,
         opened: Option<&OpenedByCall>,
+        purpose: ConnectFor,
     ) -> Result<(Arc<Session>, bool), String> {
         let _connecting = slot.connect_lock.lock().await;
-        if let Some(reason) = slot.removed_reason() {
-            return Err(format!("the server was removed from the pool: {}", reason));
+        let began = now_float();
+        if let Some(refused) = slot.refused_to(purpose, began) {
+            return Err(refused);
         }
         if let Some(session) = slot.live_session() {
+            self.join_call_owners(slot, &session, opened);
             return Ok((session, false));
         }
         match self.establish(slot).await {
             Ok(session) => {
                 {
+                    // An established connection does not start the count of failures in a row over; the connection
+                    // does when it has been open for `settled_after` (status note of 2026-12-12, item (a)).
+                    let now = now_float();
                     let mut state = slot.state();
+                    slot.note_connected(&mut state, now);
                     state.session = Some(session.clone());
+                    state.session_since = match purpose {
+                        ConnectFor::Activation(probe_began) => probe_began,
+                        ConnectFor::Pass | ConnectFor::Call => now,
+                    };
                     state.header_resolved = false;
-                    state.suspension.on_success();
-                    state.cert_refusals_warned.clear();
+                    // A connection opened for a call is owned by it (status note of 2026-12-14 before R38.6.4g,
+                    // item (c)).
+                    state.call_owners = opened.map(|_| (session.id(), 1));
                 }
                 if session.is_closed() {
-                    self.session_ended(slot.id, session.id());
+                    self.session_ended(slot.id, session.id(), SessionEnd::Failed(FailureReason::Unreachable));
                     return Err("the connection ended right after it was established".to_owned());
                 }
                 if let Some(opened) = opened {
-                    let mut opened = opened.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if opened.finished {
-                        drop(opened);
-                        self.release_one(slot, session.id());
-                    } else {
-                        opened.sessions.push((slot.clone(), session.id()));
-                    }
+                    self.register_opened(slot, session.id(), opened);
                 }
                 Ok((session, true))
             },
-            Err(error) => Err(self.note_establish_failure(slot, error)),
+            Err(error) => {
+                let began = match purpose {
+                    ConnectFor::Activation(probe_began) => probe_began,
+                    ConnectFor::Pass | ConnectFor::Call => began,
+                };
+                Err(self.note_establish_failure(slot, began, error))
+            },
         }
     }
 
-    /// Records a failed establishment: the server is removed or suspended (R38.6.4d items 1 and 3). Returns the
-    /// failure. The suspension doubles only while three usable servers are free of a hold
-    /// ([`Self::suspension_cap_at`]).
-    fn note_establish_failure(&self, slot: &ServerSlot, error: EstablishError) -> String {
-        match error {
-            EstablishError::Removed(reason) => {
-                warn!(
-                    "{}: Electrum server {} is removed from the pool: {}",
-                    self.ticker, slot.label, reason
-                );
-                slot.state().removed = Some(reason.clone());
-                reason
-            },
-            EstablishError::Held(text) => text,
-            EstablishError::Recoverable(error) => self.suspend_after_failure(slot, error),
+    /// Records the failure of an establishment that began at `began` and returns its text. The server is on hold after it
+    /// as CRD ch.64 R64.4 says, and left out when it rejected the protocol versions (status note of 2026-12-15 before
+    /// R38.6.4g, item (d)).
+    fn note_establish_failure(&self, slot: &ServerSlot, began: f64, error: EstablishError) -> String {
+        let (reason, error) = match error {
+            EstablishError::NotTried(text) => return text,
+            EstablishError::Failed(reason, error) => (reason, error),
+            EstablishError::Rejected(error) => (FailureReason::WrongKind, error),
             EstablishError::CertificateRefused(error, refusal) => {
                 // Once per server and kind (see [`CertRefusalsWarned`]), whichever path made the attempt. The line
                 // carries the fixed text of the kind and nothing of the TLS library's error.
@@ -2002,64 +2331,138 @@ impl PoolShared {
                         refusal.phrase()
                     );
                 }
-                self.suspend_after_failure(slot, error)
+                (FailureReason::Unreachable, error)
             },
-        }
-    }
-
-    /// Suspends `slot` after the recoverable failure `error` of an establishment and returns the failure.
-    fn suspend_after_failure(&self, slot: &ServerSlot, error: String) -> String {
+        };
+        let rejected = reason == FailureReason::WrongKind;
         let now = now_float();
-        // Counted before the slot's state is locked: the count locks the state of every slot.
-        let cap = self.suspension_cap_at(now);
-        let secs = slot
-            .state()
-            .suspension
-            .on_failure(now, self.timings.suspension_base, cap);
-        debug!(
-            "{}: Electrum server {} could not be connected ({}), suspended for {:.0} s",
-            self.ticker, slot.label, error, secs
-        );
+        let (counted, first_rejection) = {
+            let mut state = slot.state();
+            let counted = slot.count(&mut state, began, now, SessionEnd::Failed(reason), false, &self.timings);
+            if rejected {
+                state.rejection = error.clone();
+            }
+            let warned = state.failure_row.rejection_warned;
+            state.failure_row.rejection_warned |= rejected;
+            (counted, rejected && !warned)
+        };
+        if first_rejection {
+            warn!(
+                "{}: Electrum server {} is left out: {}; it is asked again after {:.0} s at the earliest",
+                self.ticker, slot.label, error, counted.secs
+            );
+        } else {
+            debug!(
+                "{}: Electrum server {} could not be connected ({}), on hold for {:.0} s",
+                self.ticker, slot.label, error, counted.secs
+            );
+        }
+        self.log_counted(slot, counted, &error);
+        // With no server left to ask, the next pass runs when the first of the holds ends.
+        if rejected && self.usable_count() == 0 {
+            self.trigger();
+        }
         error
     }
 
+    /// The WARN lines that a counted failure calls for; `last` is the text of the failure. The caller must not hold a
+    /// slot's state lock.
+    fn log_counted(&self, slot: &ServerSlot, counted: Counted, last: &str) {
+        if counted.resource_hold_began {
+            warn!(
+                "{}: Electrum server {} refused the request: its resource limit for this client address is used up (excessive resource usage); it is not asked for {:.0} s",
+                self.ticker, slot.label, counted.secs
+            );
+        }
+        if let Some(count) = counted.warn {
+            self.warn_keeps_failing(slot, count, last);
+        }
+    }
+
+    /// The WARN line saying that `slot` keeps failing, `count` times in a row so far, the last failure being `last`
+    /// (CRD ch.38, status note of 2026-12-12 before R38.6.4g, item (f)). It says so when the coin has no maintained
+    /// connection. The caller must not hold a slot's state lock.
+    fn warn_keeps_failing(&self, slot: &ServerSlot, count: u32, last: &str) {
+        let alone = if self.maintained_count() == 0 {
+            "; the coin has no connected server"
+        } else {
+            ""
+        };
+        warn!(
+            "{}: Electrum server {} keeps failing: {} failures in a row (last: {}){}",
+            self.ticker, slot.label, count, last, alone
+        );
+    }
+
     /// A connection ended, whatever the reason (a dropped transport, the idle cutoff, a close by this
-    /// client): the server leaves the maintained set and is suspended (R38.6.4d item 1; the suspension doubles only
-    /// while three usable servers are free of a hold, see [`Self::suspension_cap_at`]), the
+    /// client): the server leaves the maintained set and is suspended (R38.6.4d item 1), the
     /// subscriptions it carried are to be placed again (R38.6.4h), and a pass runs at once if the
-    /// maintained set fell below the floor (R38.6.4c item 1). Ending the same connection twice is harmless.
-    fn session_ended(&self, id: usize, session_id: u64) {
-        let Some(slot) = self.slot_by_id(id) else { return };
+    /// maintained set fell below the floor (R38.6.4c item 1). Returns whether the connection was the server's and its end
+    /// was not recorded yet; ending the same connection twice is harmless.
+    ///
+    /// The end is a failure in a row (status note of 2026-12-12 before R38.6.4g, item (a)). The row starts over first,
+    /// so that the end is the first failure of a new one, when the client closed a connection that did not fail
+    /// ([`SessionEnd::Released`], [`SessionEnd::Demoted`]) or when the connection had been open for `settled_after`.
+    /// A release does not suspend the server; a demotion and a failure do (status note of 2026-12-14 before R38.6.4g).
+    fn session_ended(&self, id: usize, session_id: u64, end: SessionEnd) -> bool {
+        let Some(slot) = self.slot_by_id(id) else {
+            return false;
+        };
         let now = now_float();
-        // Counted before the slot's state is locked: the count locks the state of every slot.
-        let cap = self.suspension_cap_at(now);
-        let was_maintained = {
+        let (was_maintained, age, counted) = {
             let mut state = slot.state();
-            if state.session.as_ref().map(|session| session.id()) != Some(session_id) {
-                return;
-            }
+            let Some(age) = state
+                .session
+                .as_ref()
+                .filter(|session| session.id() == session_id)
+                .map(|session| session.age(now))
+            else {
+                return false;
+            };
             let was_maintained = state.maintained;
             state.session = None;
             state.maintained = false;
-            state.suspension.on_failure(now, self.timings.suspension_base, cap);
-            was_maintained
+            state.demoted_open = false;
+            state.call_owners = None;
+            let settled = age >= self.timings.settled_after.as_secs_f64();
+            let since = state.session_since;
+            let counted = slot.count(&mut state, since, now, end, settled, &self.timings);
+            (was_maintained, age, counted)
         };
+        self.log_counted(&slot, counted, &ended_after(age));
         self.session_epoch.fetch_add(1, AtomicOrdering::Relaxed);
         self.request_resubscribe();
         if was_maintained {
             self.request_contract_resubscribe();
         }
+        // Below the floor the woken pass runs at once for the other servers and then times the next one by the gaps as
+        // they stand now; after an end that started the row over that is the first gap, not the long gap of the row
+        // before (status note of 2026-12-12 before R38.6.4g, items (c) and (d)).
         if self.maintained_count() < self.floor() {
             self.trigger();
         }
         // The set of connections that can go stale changed (R38.6.4l item 6).
         self.signal_measure();
+        true
     }
 
-    /// Closes the connection of a server that failed a request, which demotes and suspends it (R38.6.4f item 1).
-    fn close_slot_session(&self, slot: &ServerSlot, session: &Session) {
+    /// Closes the connection of a server, which takes it out of the maintained set: after a failed request (R38.6.4f
+    /// item 1) with `end` [`SessionEnd::Failed`], as a release with [`SessionEnd::Released`] or as a demotion with
+    /// [`SessionEnd::Demoted`]. A connection that had ended already when the client came to release it did not end by
+    /// the release: its end is a failure.
+    ///
+    /// The end is booked with the cause given here before the session is told to close. Once closed, the session's task
+    /// reports the end itself, as a failure; booked first, the end takes the session out of the slot, so that report
+    /// finds no session and counts nothing, however the two tasks are scheduled.
+    fn close_slot_session(&self, slot: &ServerSlot, session: &Session, end: SessionEnd) {
+        let end = match end {
+            SessionEnd::Released | SessionEnd::Demoted if session.is_closed() => {
+                SessionEnd::Failed(FailureReason::Unreachable)
+            },
+            end => end,
+        };
+        self.session_ended(slot.id, session.id(), end);
         session.close();
-        self.session_ended(slot.id, session.id());
     }
 
     /// Releases the connections a call opened to servers that are not maintained (R38.6.4f item 2, R38.6.4g).
@@ -2077,17 +2480,73 @@ impl PoolShared {
     #[cfg(test)]
     pub(super) fn release_opened_for_test(&self, opened: &OpenedByCall) { self.release_opened(opened); }
 
-    /// Closes the connection with the id `session_id` of `slot` unless the server is maintained.
+    /// Closes the connection with the id `session_id` of `slot` unless the server is maintained: a release, which starts
+    /// the count of failures in a row over (status note of 2026-12-12 before R38.6.4g, item (a)) and does not suspend
+    /// the server (status note of 2026-12-14 before R38.6.4g, item (a)). The connection of a server demoted while the
+    /// activation probe measured over it ends as the demotion it is, which suspends (item (b)).
+    ///
+    /// A connection opened for a call and used by further calls since is released by the last of them: an earlier
+    /// call's release only counts it off (status note of 2026-12-14 before R38.6.4g, item (c)). A release that names
+    /// a connection that has ended changes nothing.
     fn release_one(&self, slot: &Arc<ServerSlot>, session_id: u64) {
-        let session = {
-            let state = slot.state();
+        let (session, end) = {
+            let mut state = slot.state();
             if state.maintained {
                 return;
             }
-            state.session.clone().filter(|session| session.id() == session_id)
+            let Some(session) = state.session.clone().filter(|session| session.id() == session_id) else {
+                return;
+            };
+            if let Some((owned, count)) = state.call_owners.as_mut() {
+                if *owned == session_id && *count > 1 {
+                    *count -= 1;
+                    return;
+                }
+            }
+            state.call_owners = None;
+            let end = if std::mem::take(&mut state.demoted_open) {
+                SessionEnd::Demoted
+            } else {
+                SessionEnd::Released
+            };
+            (session, end)
         };
-        if let Some(session) = session {
-            self.close_slot_session(slot, &session);
+        self.close_slot_session(slot, &session, end);
+    }
+
+    /// Registers the connection `session_id` of `slot` as one the call of `opened` uses and releases; a call that has
+    /// ended already releases it at once. The slot's state is not locked here.
+    fn register_opened(&self, slot: &Arc<ServerSlot>, session_id: u64, opened: &OpenedByCall) {
+        let finished = {
+            let mut opened = opened.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !opened.finished {
+                opened.sessions.push((slot.clone(), session_id));
+            }
+            opened.finished
+        };
+        if finished {
+            self.release_one(slot, session_id);
+        }
+    }
+
+    /// A call that finds the connection of `slot` open uses it. When that connection was opened for a call and calls
+    /// still own it, this call becomes one of its owners and releases it in turn; any other open connection it only
+    /// uses (status note of 2026-12-14 before R38.6.4g, item (c)).
+    fn join_call_owners(&self, slot: &Arc<ServerSlot>, session: &Session, opened: Option<&OpenedByCall>) {
+        let Some(opened) = opened else { return };
+        let joined = {
+            let mut state = slot.state();
+            let maintained = state.maintained;
+            match state.call_owners.as_mut() {
+                Some((owned, count)) if *owned == session.id() && !maintained => {
+                    *count += 1;
+                    true
+                },
+                _ => false,
+            }
+        };
+        if joined {
+            self.register_opened(slot, session.id(), opened);
         }
     }
 
@@ -2114,6 +2573,9 @@ impl PoolShared {
                 joined = true;
             }
             state.maintained = true;
+            state.demoted_open = false;
+            // A maintained connection is not released by the calls that used it (R38.6.4g).
+            state.call_owners = None;
         }
         if joined {
             // The height it carries already is a report of a maintained connection from now on.
@@ -2130,12 +2592,14 @@ impl PoolShared {
                 let (demoted, measuring) = {
                     let mut state = lowest.state();
                     state.maintained = false;
+                    // The probe's release of the connection left open ends it as this demotion.
+                    state.demoted_open = state.probing && state.session.is_some();
                     (state.session.clone(), state.probing)
                 };
                 // The demoted server is no longer pinged nor asked; its connection is closed at once, unless the
                 // activation probe is still measuring over it: the probe releases it when the answer is in.
                 if let (Some(session), false) = (demoted, measuring) {
-                    self.close_slot_session(lowest, &session);
+                    self.close_slot_session(lowest, &session, SessionEnd::Demoted);
                 }
             }
         }
@@ -2156,7 +2620,8 @@ impl PoolShared {
         let (pool, slot, session) = (self.clone(), slot.clone(), session.clone());
         spawn(async move {
             let timeout = pool.timings.request;
-            pool.header_measurement(&slot, &session, true, timeout).await;
+            // A request that failed has closed the connection with its reason.
+            let _ = pool.header_measurement(&slot, &session, true, timeout).await;
         });
     }
 
@@ -2179,11 +2644,12 @@ impl PoolShared {
         maintained.len() < self.ceiling() || outranks_lowest
     }
 
-    /// The activation probe (CRD ch.38 R38.6.4k-R): connects every server of the pool in parallel, whatever
-    /// the ceiling and the suspensions, and returns as soon as one establishment succeeds. It fails when no
-    /// establishment succeeds before every attempt ended or the call budget *B* (R38.6.4j) is spent; the
-    /// failure names the coin and, for each server, its address and failure (R38.6.4i). The probe goes on in
-    /// the background until every attempt ended, offering each success to the maintained set.
+    /// The activation probe (CRD ch.38 R38.6.4k-R, status note of 2026-12-15 before R38.6.4g, item (f)): connects every
+    /// server of the pool in parallel, whatever the ceiling and the suspensions, in up to three rounds, and returns as
+    /// soon as one establishment succeeds. It fails when the last round is over and no attempt runs any more, when no
+    /// server is left to ask, or when the call budget *B* (R38.6.4j) is spent; the failure names the coin and, for each
+    /// server, its address and last failure (R38.6.4i). After a success the probe goes on in the background until every
+    /// running attempt ended, offering each success to the maintained set.
     pub(super) async fn activation_probe(self: &Arc<Self>) -> Result<(), String> {
         // R38.6.4o item 13: a short list is flagged whatever the tip checks say.
         let listed = self.usable_count();
@@ -2342,7 +2808,7 @@ impl PoolShared {
             now - noted < PENDING_MAX_AGE_LIMITS * limit
                 && [a, b]
                     .iter()
-                    .all(|id| self.slot_by_id(**id).map_or(false, |slot| !slot.is_removed()))
+                    .all(|id| self.slot_by_id(**id).map_or(false, |slot| slot.is_usable()))
         });
         for (a, b, at_height, _) in &state.pending {
             if let (Some(height_a), Some(height_b)) = (height_of(*a), height_of(*b)) {
@@ -2755,42 +3221,126 @@ impl PoolShared {
             Measured(Arc<ServerSlot>, Arc<Session>, Option<Measurement>),
         }
 
+        /// Where the rounds of the probe stand (CRD ch.64 R64.8 item 2).
+        enum Rounds {
+            /// The next round, the one of this number, begins at this time (seconds since the epoch).
+            Begins(usize, f64),
+            /// The round of this number runs until this time, or until the attempts begun in it have ended.
+            Runs(usize, f64, HashSet<usize>),
+            /// No further round begins.
+            Over,
+        }
+
         let mut first_tx = Some(first_tx);
-        let opened = OpenedByCall::default();
+        // The release runs also when the probe is dropped before it ends: a connection a step found open counts the
+        // probe as one of its owners (status note of 2026-12-14 before R38.6.4g, item (c)).
+        let release_guard = ReleaseOpenedOnDrop::new(&self);
+        let opened = release_guard.opened.clone();
         let mut failures = Failures::default();
         let budget = self.timings.call_budget;
         let measuring = self.measuring();
         let started = now_float();
-        let mut steps: FuturesUnordered<BoxFuture<'static, ProbeStep>> = self
-            .usable_slots()
+        // Every server that can be connected at all, also one that is left out: the rounds ask each of them again.
+        let servers: Vec<Arc<ServerSlot>> = self
+            .slots()
             .into_iter()
-            .map(|slot| {
-                let (pool, opened) = (self.clone(), opened.clone());
-                async move {
-                    // The probe connects whatever the suspensions; a server that was suspended is not eligible
-                    // in the round (R38.6.4l item 4, D38.6.4l.8).
-                    let was_suspended = slot.is_suspended(started);
-                    // Each attempt is bounded by its establishment bound, which the establishment itself
-                    // enforces, and by what remains of the call budget.
-                    let result = match pool
-                        .ensure_connected(&slot, Some(&opened))
-                        .boxed()
-                        .timeout(secs_left(deadline))
-                        .await
-                    {
-                        Ok(result) => result,
-                        Err(_) => Err(format!(
-                            "no connection within the call's time budget of {:.0} s",
-                            budget.as_secs_f64()
-                        )),
-                    };
-                    ProbeStep::Connected(slot, was_suspended, result)
-                }
-                .boxed()
-            })
+            .filter(|slot| slot.removed_reason().is_none())
             .collect();
+        let attempt = |slot: Arc<ServerSlot>| {
+            let (pool, opened) = (self.clone(), opened.clone());
+            async move {
+                // The probe connects whatever the suspensions; a server that was suspended is not eligible
+                // in the round (R38.6.4l item 4, D38.6.4l.8).
+                let was_suspended = slot.is_suspended(started);
+                // Each attempt is bounded by its establishment bound, which the establishment itself
+                // enforces, and by what remains of the call budget.
+                let result = match pool
+                    .ensure_connected(&slot, Some(&opened), ConnectFor::Activation(started))
+                    .boxed()
+                    .timeout(secs_left(deadline))
+                    .await
+                {
+                    Ok(result) => result,
+                    Err(_) => Err(format!(
+                        "no connection within the call's time budget of {:.0} s",
+                        budget.as_secs_f64()
+                    )),
+                };
+                ProbeStep::Connected(slot, was_suspended, result)
+            }
+            .boxed()
+        };
+        let mut steps: FuturesUnordered<BoxFuture<'static, ProbeStep>> = FuturesUnordered::new();
+        // The servers with a connection attempt running, whichever round began it.
+        let mut connecting: HashSet<usize> = HashSet::new();
+        let mut rounds = Rounds::Begins(1, started);
         let mut measurements = Vec::new();
-        while let Some(step) = steps.next().await {
+        loop {
+            let now = now_float();
+            let no_server_left = || servers.iter().all(|slot| slot.resource_hold_left(now).is_some());
+            let wake_at = match &rounds {
+                Rounds::Begins(round, _) if *round > 1 && connecting.is_empty() && no_server_left() => {
+                    rounds = Rounds::Over;
+                    continue;
+                },
+                Rounds::Begins(round, at) if now >= *at => {
+                    // A server whose attempt still runs is not asked a second time beside it, and a later round asks
+                    // none that is on hold after a resource refusal.
+                    let round = *round;
+                    let asked: Vec<Arc<ServerSlot>> = servers
+                        .iter()
+                        .filter(|slot| !connecting.contains(&slot.id))
+                        .filter(|slot| round == 1 || slot.resource_hold_left(now).is_none())
+                        .cloned()
+                        .collect();
+                    let ids: HashSet<usize> = asked.iter().map(|slot| slot.id).collect();
+                    connecting.extend(&ids);
+                    steps.extend(asked.into_iter().map(&attempt));
+                    rounds = Rounds::Runs(round, now + self.timings.probe_round.as_secs_f64(), ids);
+                    continue;
+                },
+                Rounds::Runs(round, until, attempts) if now >= *until || attempts.is_empty() => {
+                    let next_at = now + self.timings.probe_pause.as_secs_f64();
+                    rounds = if *round < PROBE_ROUNDS && next_at < deadline {
+                        Rounds::Begins(round + 1, next_at)
+                    } else {
+                        Rounds::Over
+                    };
+                    continue;
+                },
+                Rounds::Begins(_, at) | Rounds::Runs(_, at, _) => Some(*at),
+                Rounds::Over => None,
+            };
+            let step = match wake_at {
+                None => match steps.next().await {
+                    Some(step) => step,
+                    None => break,
+                },
+                // A pause between two rounds in which no attempt runs.
+                Some(at) if steps.is_empty() => {
+                    Timer::sleep(at - now).await;
+                    continue;
+                },
+                Some(at) => match select_future(steps.next(), Box::pin(Timer::sleep(at - now))).await {
+                    EitherFuture::Left((Some(step), _)) => step,
+                    _ => continue,
+                },
+            };
+            if let ProbeStep::Connected(slot, _, result) = &step {
+                connecting.remove(&slot.id);
+                if let Rounds::Runs(_, _, attempts) = &mut rounds {
+                    attempts.remove(&slot.id);
+                }
+                if let Ok((session, _)) = result {
+                    // The first success ends the wait: no further round begins, and what happens to the connection from
+                    // now on is an exchange of its own.
+                    rounds = Rounds::Over;
+                    let mut state = slot.state();
+                    if state.session.as_ref().map(|held| held.id()) == Some(session.id()) {
+                        state.session_since = now_float();
+                    }
+                }
+            }
             match step {
                 ProbeStep::Connected(slot, was_suspended, Ok((session, _))) => {
                     if measuring.is_some() {
@@ -2816,7 +3366,7 @@ impl PoolShared {
                                     .timeout(secs_left(deadline))
                                     .await
                                     .ok()
-                                    .flatten()
+                                    .and_then(Result::ok)
                                     .map(|answer| Measurement {
                                         id: slot.id,
                                         latency_ms: answer.latency_ms,
@@ -2851,17 +3401,29 @@ impl PoolShared {
         }
         drop(steps);
         // A connection that is established after this point is released at once.
-        self.release_opened(&opened);
+        drop(release_guard);
         if let Some(mode) = measuring {
             // The measured rank takes effect when the probe ends (R38.6.4l item 5, D38.6.4l.2).
             self.rank_activation_round(mode, measurements);
         }
         self.probe_ended.store(true, AtomicOrdering::SeqCst);
         if let Some(first_tx) = first_tx.take() {
+            // The servers removed before any connection follow the servers tried, in the listed order (status note
+            // of 2026-12-12 after R38.6.4k-R, item (c)); without such a server the text is as before.
+            let refused = self.refused_before_connection();
+            let not_used = if refused.is_empty() {
+                String::new()
+            } else {
+                let servers: Vec<String> = refused
+                    .iter()
+                    .map(|(label, reason)| format!("{label}: {reason}"))
+                    .collect();
+                format!("; not used ({}): {}", refused.len(), servers.join("; "))
+            };
             let _ = first_tx.send(Err(failures.describe_as(
                 &self.ticker,
                 "no Electrum server could be connected",
-                "",
+                &not_used,
             )));
         }
     }
@@ -2999,16 +3561,16 @@ impl PoolShared {
 
     /// The header request of a measurement or of a joining connection (R38.6.4l items 2 and 6, R38.6.4o item 3) over
     /// `session`, answered within `timeout`: the round trip in milliseconds, the height of the answered tip and the
-    /// header bytes the answer carried. `None` when the server did not answer or the answer has no height. A request
-    /// that fails closes a connection the slot holds (`stored`), as any failed request does (R38.6.4f item 1); the
-    /// caller releases a connection of its own.
+    /// header bytes the answer carried. Without a usable answer it gives the reason (CRD ch.64 R64.3), with which the
+    /// caller releases a connection of its own. A request that fails closes a connection the slot holds (`stored`), as
+    /// any failed request does (R38.6.4f item 1).
     async fn header_measurement(
         &self,
         slot: &ServerSlot,
         session: &Session,
         stored: bool,
         timeout: Duration,
-    ) -> Option<HeaderAnswer> {
+    ) -> Result<HeaderAnswer, FailureReason> {
         let request = JsonRpcRequestEnum::Single(JsonRpcRequest {
             jsonrpc: "2.0".into(),
             id: self.fresh_request_id(),
@@ -3020,17 +3582,19 @@ impl PoolShared {
             Ok(response) => response,
             Err(e) => {
                 debug!("{}: measuring {} failed: {}", self.ticker, slot.label, e);
+                let reason = no_answer_reason(started, timeout);
                 if stored {
-                    self.close_slot_session(slot, session);
+                    self.close_slot_session(slot, session, SessionEnd::Failed(reason));
                 }
                 slot.state().header_resolved = true;
-                return None;
+                return Err(reason);
             },
         };
         let latency_ms = (now_float() - started) * 1000.;
         if self.note_resource_refusal(slot, session, &response, stored) {
             slot.state().header_resolved = true;
-            return None;
+            // The refusal is counted already, and the connection has ended with it.
+            return Err(FailureReason::Unreachable);
         }
         let answer = match response {
             JsonRpcResponseEnum::Single(single) if single.error.is_null() => {
@@ -3057,7 +3621,7 @@ impl PoolShared {
         slot.state().header_resolved = true;
         self.note_same_height_differences();
         self.refresh_out_of_date();
-        answer
+        answer.ok_or(FailureReason::ServerError)
     }
 
     /// Records `sample_ms` as the first sample of the maintained connection `session_id` of `slot`, when it has none:
@@ -3386,6 +3950,16 @@ impl PoolShared {
     /// The height the connection of `slot` reports, if it has one.
     fn tip_height(slot: &ServerSlot) -> Option<u64> { slot.state().session.as_ref()?.headers().tip() }
 
+    /// The distinct heights the maintained connections report now, ascending.
+    pub(super) fn reported_tips(&self) -> Vec<u64> {
+        let heights: std::collections::BTreeSet<u64> = self
+            .maintained_slots()
+            .iter()
+            .filter_map(|slot| Self::tip_height(slot))
+            .collect();
+        heights.into_iter().collect()
+    }
+
     /// Takes the heights the maintained connections report at `now` into the record of first reports (R38.6.4o item
     /// 4, amendment of 2026-11-15). Called whenever a header answer or notification arrives and a connection joins.
     fn record_first_reports(&self, now: f64) {
@@ -3608,42 +4182,63 @@ impl PoolShared {
     /// release.
     async fn measure_connect(self: &Arc<Self>, slot: &Arc<ServerSlot>) -> Result<(Arc<Session>, bool), String> {
         let _connecting = slot.connect_lock.lock().await;
-        if let Some(reason) = slot.removed_reason() {
-            return Err(format!("the server was removed from the pool: {}", reason));
+        let began = now_float();
+        if let Some(refused) = slot.refused_to(ConnectFor::Call, began) {
+            return Err(refused);
         }
         if let Some(session) = slot.live_session() {
             return Ok((session, false));
         }
         match self.establish(slot).await {
             Ok(session) => {
-                {
-                    let mut state = slot.state();
-                    state.suspension.on_success();
-                    state.cert_refusals_warned.clear();
-                }
+                slot.note_connected(&mut slot.state(), now_float());
                 Ok((session, true))
             },
-            Err(error) => Err(self.note_establish_failure(slot, error)),
+            Err(error) => Err(self.note_establish_failure(slot, began, error)),
         }
     }
 
-    /// Releases a measuring connection: closed, and the server suspended (R38.6.4d item 1; the suspension doubles
-    /// only while three usable servers are free of a hold, see [`Self::suspension_cap_at`]).
-    fn release_measuring(&self, slot: &ServerSlot, session: &Session) {
-        session.close();
+    /// Releases a measuring connection. The release of a connection whose measurement was answered starts the count of
+    /// failures in a row over and is the first failure of a new row; the server is not suspended (status note of
+    /// 2026-12-14 before R38.6.4g, item (a)). A connection that had ended already, or over which the measuring request
+    /// got no usable answer (`failure` says why), is a further failure instead, unless it had been open for
+    /// `settled_after` (status note of 2026-12-12 before R38.6.4g, item (a)), and suspends the server (R38.6.4d item 1).
+    /// When the row starts over below the floor, the maintenance loop is woken, so that the next pass is timed by the
+    /// new row's first gap (item (d)).
+    ///
+    /// The measuring connection is not the slot's, so the end its task reports finds no session of the slot and counts
+    /// nothing: this release is the only place its end is counted. It is booked before the connection is closed, as in
+    /// [`Self::close_slot_session`].
+    fn release_measuring(&self, slot: &ServerSlot, session: &Session, failure: Option<FailureReason>) {
+        let ended_already = session.is_closed();
         let now = now_float();
-        // Counted before the slot's state is locked: the count locks the state of every slot.
-        let cap = self.suspension_cap_at(now);
-        let mut state = slot.state();
-        if state.session.is_none() {
-            state.suspension.on_failure(now, self.timings.suspension_base, cap);
+        let age = session.age(now);
+        let settled = age >= self.timings.settled_after.as_secs_f64();
+        let end = match failure {
+            Some(reason) => SessionEnd::Failed(reason),
+            None if ended_already => SessionEnd::Failed(FailureReason::Unreachable),
+            None => SessionEnd::Released,
+        };
+        let counted = {
+            let mut state = slot.state();
+            if state.session.is_some() {
+                None
+            } else {
+                Some(slot.count(&mut state, now - age, now, end, settled, &self.timings))
+            }
+        };
+        session.close();
+        let Some(counted) = counted else { return };
+        self.log_counted(slot, counted, &ended_after(age));
+        if (settled || end == SessionEnd::Released) && self.maintained_count() < self.floor() {
+            self.trigger();
         }
     }
 
-    /// A re-measure round (R38.6.4l items 2 and 7): every server that is not maintained, not suspended, not on hold
-    /// and not removed is connected and sent one header request, at most [`REMEASURE_IN_FLIGHT`] connection attempts
-    /// at a time (R38.6.4o item 8). The connections are released, but for the one that replaces the poor connection,
-    /// which joins the maintained set over the connection it was measured on.
+    /// A re-measure round (R38.6.4l items 2 and 7): every usable server that is not maintained and not on hold is
+    /// connected and sent one header request, at most [`REMEASURE_IN_FLIGHT`] connection attempts at a time (R38.6.4o
+    /// item 8). The connections are released, but for the one that replaces the poor connection, which joins the
+    /// maintained set over the connection it was measured on.
     pub(super) async fn run_remeasure_round(self: &Arc<Self>) {
         let Some(mode) = self.measuring() else { return };
         let started = now_float();
@@ -3659,7 +4254,12 @@ impl PoolShared {
         let candidates: Vec<Arc<ServerSlot>> = self
             .usable_slots()
             .into_iter()
-            .filter(|slot| !slot.is_maintained() && !slot.is_suspended(started) && slot.hold_left(started).is_none())
+            .filter(|slot| {
+                let held = slot
+                    .health(started)
+                    .map_or(true, |health| health.state == NodeState::OnHold);
+                !slot.is_maintained() && !held
+            })
             .collect();
         let mut attempts = futures::stream::iter(candidates)
             .map(|slot| {
@@ -3672,7 +4272,7 @@ impl PoolShared {
                                 "{}: Electrum server {} could not be measured: {}",
                                 pool.ticker, slot.label, e
                             );
-                            return (slot, None, None);
+                            return (slot, None);
                         },
                     };
                     let (session, owned) = connected;
@@ -3686,15 +4286,20 @@ impl PoolShared {
                             header: answer.header,
                             suspended: false,
                         });
-                    (slot, measured, Some((session, owned)))
+                    (slot, Some(((session, owned), measured)))
                 }
             })
             .buffer_unordered(REMEASURE_IN_FLIGHT);
         let mut measured = Vec::new();
         let mut connections = Vec::new();
-        while let Some((slot, measurement, connection)) = attempts.next().await {
+        while let Some((slot, outcome)) = attempts.next().await {
+            let Some((connection, measurement)) = outcome else {
+                continue;
+            };
+            // What became of the measuring request over the connection decides how its release is counted.
+            let failure = measurement.as_ref().err().copied();
             measured.extend(measurement);
-            connections.extend(connection.map(|connection| (slot, connection)));
+            connections.push((slot, connection, failure));
         }
         drop(attempts);
 
@@ -3734,11 +4339,11 @@ impl PoolShared {
         );
 
         let mut chosen = None;
-        for (slot, (session, owned)) in connections {
+        for (slot, (session, owned), failure) in connections {
             if owned && Some(slot.id) == replacement {
                 chosen = Some((slot, session));
             } else if owned {
-                self.release_measuring(&slot, &session);
+                self.release_measuring(&slot, &session, failure);
             }
         }
         if let (Some(poor), Some(replacement)) = (poor, replacement) {
@@ -3755,8 +4360,11 @@ impl PoolShared {
                 if let Some(session) = state.session.clone().filter(|session| !session.is_closed()) {
                     Some(session)
                 } else if let Some((_, session)) = &chosen {
+                    // The connection is kept, so nothing ended and nothing is counted (status note of 2026-12-12
+                    // before R38.6.4g, item (a)); the connected server is not suspended (item (g)).
+                    slot.note_connected(&mut state, now);
                     state.session = Some(session.clone());
-                    state.suspension.on_success();
+                    state.session_since = now - session.age(now);
                     Some(session.clone())
                 } else {
                     None
@@ -3793,7 +4401,8 @@ impl PoolShared {
         }
     }
 
-    /// Takes `slot` out of the maintained set and closes its connection (R38.6.4c item 5).
+    /// Takes `slot` out of the maintained set and closes its connection (R38.6.4c item 5): a demotion, which suspends
+    /// the server (status note of 2026-12-14 before R38.6.4g, item (b)).
     fn demote(&self, slot: &Arc<ServerSlot>) {
         let session = {
             let mut state = slot.state();
@@ -3804,7 +4413,7 @@ impl PoolShared {
             state.session.clone()
         };
         if let Some(session) = session {
-            self.close_slot_session(slot, &session);
+            self.close_slot_session(slot, &session, SessionEnd::Demoted);
         }
     }
 
@@ -3824,11 +4433,20 @@ impl PoolShared {
             let now = now_float();
             let maintained: Vec<usize> = self.maintained_slots().iter().map(|slot| slot.rank()).collect();
             let need = self.floor().saturating_sub(maintained.len());
-            // A server on hold is not a candidate, also when the pass would stay short of the floor without it.
+            // A server on hold after a resource refusal, or left out with its hold running, is not a candidate, also when
+            // the pass would stay short of the floor without it; nor is a server inside its retry gap (status note of
+            // 2026-12-12 before R38.6.4g, item (c)), so the count of the unsuspended candidates below is made on the
+            // servers outside their gap. A left-out server whose hold has ended is a candidate here and nowhere else
+            // (status note of 2026-12-15, item (d)).
             let candidates: Vec<Arc<ServerSlot>> = self
-                .usable_slots()
+                .slots()
                 .into_iter()
-                .filter(|slot| !slot.is_maintained() && !considered.contains(&slot.id) && slot.hold_left(now).is_none())
+                .filter(|slot| {
+                    slot.removed_reason().is_none()
+                        && !slot.is_maintained()
+                        && !considered.contains(&slot.id)
+                        && slot.connectable_at(now, &self.timings) <= now
+                })
                 .collect();
             let unsuspended: Vec<Arc<ServerSlot>> = candidates
                 .iter()
@@ -3850,21 +4468,37 @@ impl PoolShared {
                 break;
             }
             considered.insert(next.id);
-            match self.ensure_connected(&next, None).await {
+            match self.ensure_connected(&next, None, ConnectFor::Pass).await {
                 Ok((session, _)) => self.join_maintained(&next, &session),
                 Err(e) => debug!("{}: maintenance could not connect {}: {}", self.ticker, next.label, e),
             }
         }
     }
 
-    /// How long to wait for the next pass (R38.6.4c items 1 and 4).
+    /// How long to wait for the next pass (R38.6.4c items 1 and 4). Below the floor, with candidates left, the next pass
+    /// comes at the earliest moment at which one of them can be connected: when its retry gap lapses or, for a server
+    /// on hold after a resource refusal, when its hold ends; never sooner than `short_repass` and never later than
+    /// `maintenance_interval` (status note of 2026-12-12 before R38.6.4g, item (d)). With every server left out it is the
+    /// same for the left-out ones: the next pass runs when the first of their holds ends (status note of 2026-12-15,
+    /// item (d)).
     pub(super) fn next_pass_delay(&self) -> Duration {
         let usable = self.usable_count();
         let maintained = self.maintained_count();
         let candidates_remain = usable > maintained;
         let floor_reachable = self.floor() <= usable;
-        if maintained < self.floor() && candidates_remain && floor_reachable {
-            self.timings.short_repass
+        if (maintained < self.floor() && candidates_remain && floor_reachable) || usable == 0 {
+            let now = now_float();
+            let earliest = self
+                .slots()
+                .iter()
+                .filter(|slot| slot.removed_reason().is_none() && !slot.is_maintained())
+                .filter(|slot| usable == 0 || slot.is_usable())
+                .map(|slot| slot.connectable_at(now, &self.timings))
+                .fold(f64::INFINITY, f64::min);
+            let wait =
+                Duration::from_secs_f64((earliest - now).clamp(0., self.timings.maintenance_interval.as_secs_f64()));
+            wait.max(self.timings.short_repass)
+                .min(self.timings.maintenance_interval)
         } else {
             self.timings.maintenance_interval
         }
@@ -3898,7 +4532,7 @@ impl PoolShared {
 
     /// The server a wait for a transaction's confirmations polls (CRD ch.38 R38.6.4o item 6): the first
     /// maintained connection in priority order that is up to date; if none is, the first maintained connection; if
-    /// the set is empty, the first server of the rank that is not removed. The servers in `failed` (those that
+    /// the set is empty, the first usable server of the rank. The servers in `failed` (those that
     /// failed during this wait) are left out while another choice exists. The server is named by its configured
     /// address, which a directed request (R38.6.4g) takes. `None` when the pool has no usable server.
     pub(super) fn choose_wait_server(&self, failed: &[String]) -> Option<String> {
@@ -3935,6 +4569,47 @@ impl PoolShared {
             .or_else(|| maintained.iter().find(up_to_date))
             .map(|(slot, _)| slot.addr.clone())
     }
+
+    /// R38.6.4o item 6, status note of 2026-12-14, case (iii): the server a wait that polls `addr` continues on when
+    /// `addr` is not a maintained connection (the pool released or demoted it, its connection was lost, or it never
+    /// was one). The choice is the first up-to-date maintained connection (item 4) in priority order that is not in
+    /// `failed` (the servers that failed during this wait), else the first up-to-date one in `failed`. `None` when
+    /// `addr` is maintained or no maintained connection is up to date. With the tip checks off no connection is out of
+    /// date (item 11), so the choice is the first maintained connection not in `failed`. `addr` is not marked as
+    /// failed; the caller takes the chosen server off `failed`.
+    pub(super) fn wait_server_after_not_maintained(&self, addr: &str, failed: &[String]) -> Option<String> {
+        if self.slot_by_addr(addr).map_or(false, |slot| slot.is_maintained()) {
+            return None;
+        }
+        let maintained: Vec<(String, bool)> = self
+            .refresh_out_of_date()
+            .into_iter()
+            .map(|(slot, state)| (slot.addr.clone(), state.is_none()))
+            .collect();
+        first_up_to_date_wait_server(&maintained, failed)
+    }
+
+    /// Whether two or more maintained connections report a height and are up to date (R38.6.4o item 4) at this
+    /// moment: the agreed check during a confirmation wait is then left out (item 6, status note of 2026-12-14, case
+    /// (iv)). Always `false` with the tip checks off (item 11), so the check is asked each time. Nothing is logged or
+    /// changed.
+    pub(super) fn two_up_to_date_with_height(&self) -> bool {
+        if !self.tip_checks {
+            return false;
+        }
+        let maintained = self.maintained_slots();
+        let states = self.judge_out_of_date(&maintained, now_float());
+        maintained
+            .iter()
+            .zip(&states)
+            .filter(|(slot, state)| state.is_none() && Self::tip_height(slot).is_some())
+            .count()
+            >= 2
+    }
+
+    /// The interval of the agreed check during a confirmation wait (R38.6.4o item 6, status note of 2026-12-14, case
+    /// (iv)).
+    pub(super) fn wait_agreed_check_interval(&self) -> Duration { self.timings.wait_agreed_check }
 
     /// Logs one change of server of a confirmation wait (R38.6.4o item 6, status note of 2026-11-21): both servers
     /// named `host:port` (R38.6.9a) and the reason.
@@ -4005,6 +4680,7 @@ impl PoolShared {
             .map(|(rank, slot)| {
                 let position = maintained.iter().position(|member| member.id == slot.id);
                 let state = slot.state();
+                let health = slot.health(now);
                 let height = state
                     .session
                     .as_ref()
@@ -4022,7 +4698,8 @@ impl PoolShared {
                         .and_then(|state| state.as_ref())
                         .map(|state| state.kind().as_str()),
                     latency_ms: position.and_then(|_| state.quality.smoothed.value_ms()),
-                    suspended: state.suspension.is_suspended(now),
+                    suspended: health.map_or(false, |health| is_suspended(&health)),
+                    hold_reason: health.and_then(|health| hold_reason_name(&health)),
                     poor_demoted: state.quality.is_poor_demoted(now),
                     removed: state.removed.is_some(),
                 }
@@ -4066,7 +4743,8 @@ impl PoolShared {
                 Ok(response)
             },
             Err(e) => {
-                self.close_slot_session(slot, session);
+                let reason = no_answer_reason(started, timeout);
+                self.close_slot_session(slot, session, SessionEnd::Failed(reason));
                 Err(e)
             },
         }
@@ -4081,7 +4759,8 @@ impl PoolShared {
         opened: &OpenedByCall,
     ) -> Result<JsonRpcResponseEnum, String> {
         let started = now_float();
-        let (session, _) = match self.ensure_connected(slot, Some(opened)).boxed().timeout(round).await {
+        let connecting = self.ensure_connected(slot, Some(opened), ConnectFor::Call);
+        let (session, _) = match connecting.boxed().timeout(round).await {
             Ok(connected) => connected?,
             Err(_) => {
                 return Err(format!(
@@ -4109,10 +4788,14 @@ impl PoolShared {
         }
 
         let deadline = now_float() + budget.as_secs_f64();
-        let opened = OpenedByCall::default();
+        // The release runs also when the call is dropped before it returns: a connection the call found open counts
+        // it as one of its owners (status note of 2026-12-14 before R38.6.4g, item (c)).
+        let opened = ReleaseOpenedOnDrop::new(self);
         let mut failures = Failures::default();
-        let result = self.route_inner(&request, deadline, &opened, &mut failures).await;
-        self.release_opened(&opened);
+        let result = self
+            .route_inner(&request, deadline, &opened.opened, &mut failures)
+            .await;
+        drop(opened);
         match result {
             Some(answer) => Ok(answer),
             None => {
@@ -4121,7 +4804,15 @@ impl PoolShared {
                 } else {
                     String::new()
                 };
-                Err(failures.describe(&self.ticker, &note))
+                if !failures.0.is_empty() {
+                    return Err(failures.describe(&self.ticker, &note));
+                }
+                // No server was tried. The left-out ones are named with the reason (status note of 2026-12-15 before
+                // R38.6.4g, item (d)).
+                for slot in self.slots().iter().filter(|slot| slot.is_left_out()) {
+                    failures.record(&slot.label, slot.left_out_text());
+                }
+                Err(failures.describe_as(&self.ticker, "no Electrum server can be asked", &note))
             },
         }
     }
@@ -4187,6 +4878,19 @@ impl PoolShared {
         }
     }
 
+    /// `slots`, given in priority order, as the retry over all servers asks them (status note of 2026-12-15 before
+    /// R38.6.4g, item (e); CRD ch.64 R64.1 item 1): those without a hold, those whose hold has ended and that have not
+    /// been connected since, then those on hold by the end of their holds. A left-out server is not among them.
+    fn in_health_order(&self, slots: Vec<Arc<ServerSlot>>) -> Vec<Arc<ServerSlot>> {
+        let node_of = |slot: &Arc<ServerSlot>| slot.health.as_ref().map(|entry| entry.node);
+        let nodes: Vec<usize> = slots.iter().filter_map(&node_of).collect();
+        self.health
+            .order(&nodes, now_float())
+            .into_iter()
+            .filter_map(|next| slots.iter().find(|slot| node_of(slot) == Some(next.node)).cloned())
+            .collect()
+    }
+
     /// Which of `slots` are near (R38.6.4a item 6), from their smoothed latencies at this moment.
     fn near_flags(&self, slots: &[Arc<ServerSlot>]) -> Vec<bool> {
         let figures: Vec<Option<f64>> = slots
@@ -4246,8 +4950,9 @@ impl PoolShared {
             }
         }
 
-        // Item 2: every server of the pool in a sliding window of `width` attempts in flight; the servers not yet
-        // tried come first. As soon as an attempt ends without an answer, the next server starts (D38.6.4j.1), so one
+        // Item 2: every usable server of the pool in a sliding window of `width` attempts in flight; the servers not yet
+        // tried come first, a suspended one after the others (status note of 2026-12-15 before R38.6.4g, item (e)). As
+        // soon as an attempt ends without an answer, the next server starts (D38.6.4j.1), so one
         // attempt that is slow to fail never holds back a server that could answer. The budget of an attempt is
         // derived from the servers not yet started, this one included (R38.6.4j item 2).
         let usable: Vec<Arc<ServerSlot>> = self
@@ -4256,7 +4961,7 @@ impl PoolShared {
             .filter(|slot| !error_answered.contains(&slot.id))
             .collect();
         let (untried, retried): (Vec<_>, Vec<_>) = usable.into_iter().partition(|slot| !tried.contains(&slot.id));
-        let order: Vec<Arc<ServerSlot>> = untried.into_iter().chain(retried).collect();
+        let order: Vec<Arc<ServerSlot>> = self.in_health_order(untried).into_iter().chain(retried).collect();
         let mut next = 0;
         let mut in_flight = FuturesUnordered::new();
         loop {
@@ -4353,7 +5058,7 @@ impl PoolShared {
             .map(|slot| {
                 let maintained_answering = slot.is_maintained() && slot.live_session().is_some();
                 let state = slot.state();
-                let answering = state.hold.left(now).is_none()
+                let answering = slot.resource_hold_left(now).is_none()
                     && match state.last_answer {
                         Some(at) => now - at < READY_WINDOW_SECS || maintained_answering,
                         None => false,
@@ -4384,7 +5089,7 @@ impl PoolShared {
         let Some(slot) = self.slot_by_addr(addr) else {
             return false;
         };
-        if slot.is_removed() {
+        if !slot.is_usable() {
             return false;
         }
         let request = JsonRpcRequestEnum::Single(JsonRpcRequest {
@@ -4401,7 +5106,9 @@ impl PoolShared {
 
     /// Routes a request addressed to one named server (R38.6.4g). The version negotiation request never
     /// opens a connection; any other request opens the connection if it is closed and releases it
-    /// afterwards when the server is not maintained.
+    /// afterwards when the server is not maintained. The release runs also when the caller drops the request before
+    /// it returns (a confirmation wait drops the side of it that did not end the wait, CRD ch.38 R38.6.4o item 6,
+    /// status note of 2026-12-14, case (iv)), and then covers a connection established later (T38.6.4.17 (f)).
     pub(super) async fn route_directed(
         self: &Arc<Self>,
         request: JsonRpcRequestEnum,
@@ -4412,8 +5119,8 @@ impl PoolShared {
             return Err(format!("{}: unknown Electrum server {}", self.ticker, named));
         };
         let failure = |error: String| format!("{}: Electrum server {}: {}", self.ticker, slot.label, error);
-        if let Some(reason) = slot.removed_reason() {
-            return Err(failure(format!("the server was removed from the pool: {}", reason)));
+        if let Some(refused) = slot.refused_to(ConnectFor::Call, now_float()) {
+            return Err(failure(refused));
         }
         let negotiation = matches!(&request, JsonRpcRequestEnum::Single(single) if single.method == "server.version");
         if negotiation {
@@ -4426,13 +5133,15 @@ impl PoolShared {
                 .map(|response| (JsonRpcRemoteAddr(slot.label.clone()), response))
                 .map_err(failure);
         }
-        let opened = OpenedByCall::default();
+        let opened = ReleaseOpenedOnDrop::new(self);
         let result = async {
-            let (session, _) = self.ensure_connected(&slot, Some(&opened)).await?;
+            let (session, _) = self
+                .ensure_connected(&slot, Some(&opened.opened), ConnectFor::Call)
+                .await?;
             self.request_on(&slot, &session, &request, self.timings.request).await
         }
         .await;
-        self.release_opened(&opened);
+        drop(opened);
         result
             .map(|response| (JsonRpcRemoteAddr(slot.label.clone()), response))
             .map_err(failure)
@@ -4632,11 +5341,15 @@ mod budget_tests {
         assert_eq!(t.ping_interval, secs(30));
         assert_eq!(t.maintenance_interval, secs(300));
         assert_eq!(t.short_repass, secs(1));
-        assert_eq!(t.suspension_base, secs(20));
-        assert_eq!(t.suspension_cap, secs(12 * 3600));
+        // CRD ch.64 R64.4 and R64.5: 20 s doubling up to one hour, and 300 s after a resource refusal.
+        assert_eq!(t.holds.start, secs(20));
+        assert_eq!(t.holds.cap, secs(3600));
+        assert_eq!(t.holds.slow_down, secs(300));
         assert_eq!(t.call_budget, secs(60));
         assert_eq!(t.budget_reserve, secs(5));
         assert_eq!(t.round_floor, secs(5));
+        // CRD ch.64 R64.8: three rounds of at most 5 s, 2 s apart.
+        assert_eq!((PROBE_ROUNDS, t.probe_round, t.probe_pause), (3, secs(5), secs(2)));
         // R38.6.4l: the 5-minute round limit, the 15-minute mark, the 10-minute stale floor, the 300 ms
         // eligibility floor and the 1 s floor of P2.
         assert_eq!(t.remeasure_limit, secs(300));
@@ -4651,53 +5364,74 @@ mod budget_tests {
         assert_eq!(t.stuck_floor, secs(180));
         assert_eq!(t.latency_floor, Duration::from_millis(300));
         assert_eq!(t.slow_floor, secs(1));
+        // The status note of 2026-12-12 before R38.6.4g: the retry gap of 1 s doubling to 60 s, the 30 s after which a
+        // connection starts the row over, and the WARN line's wait of 300 s doubling to 3600 s.
+        assert_eq!(t.retry_gap_base, secs(1));
+        assert_eq!(t.retry_gap_cap, secs(60));
+        assert_eq!(t.settled_after, secs(30));
+        assert_eq!(t.keeps_failing_warn_gap, secs(300));
+        assert_eq!(t.keeps_failing_warn_cap, secs(3600));
         let options = ElectrumPoolOptions::default();
         assert_eq!(options.min_connected, 1);
         assert_eq!(options.max_connected, None);
     }
 
-    /// T38.6.4.4: 20 s, 40 s, 80 s ... up to the cap of 12 hours; a success resets the doubling.
+    /// T38.6.4.16 (a) and (c): the retry gap after the n-th failure of a row is 1, 2, 4, 8, 16, 32 and then 60 s,
+    /// counted from that failure; without a failure there is none.
     #[test]
-    fn suspension_doubles_up_to_the_cap_and_a_success_resets_it() {
-        let timings = ElectrumPoolTimings::default();
-        let mut suspension = Suspension::default();
-        let mut now = 1_000_000.;
-        assert!(!suspension.is_suspended(now));
-        let mut lengths = Vec::new();
-        for _ in 0..20 {
-            let secs = suspension.on_failure(now, timings.suspension_base, timings.suspension_cap);
-            assert!(suspension.is_suspended(now));
-            assert!(suspension.is_suspended(now + secs - 0.5));
-            assert!(!suspension.is_suspended(now + secs));
-            lengths.push(secs as u64);
-            // The clock stub jumps to the moment the suspension lapses.
-            now += secs;
+    fn t38_6_4_16_a_the_retry_gaps_double_from_one_second_to_sixty() {
+        let t = ElectrumPoolTimings::default();
+        let mut row = FailureRow::default();
+        assert_eq!(row.gap_lapses_at(0, t.retry_gap_base, t.retry_gap_cap), None);
+        let mut now = 1_000.;
+        let mut gaps = Vec::new();
+        for count in 1..=9u32 {
+            row.on_failure(now, count, t.keeps_failing_warn_gap, t.keeps_failing_warn_cap);
+            let lapses = row.gap_lapses_at(count, t.retry_gap_base, t.retry_gap_cap).unwrap();
+            gaps.push(lapses - now);
+            now = lapses;
         }
-        assert_eq!(&lengths[..5], &[20, 40, 80, 160, 320]);
-        assert!(lengths.iter().all(|secs| *secs <= 12 * 3600));
-        assert_eq!(*lengths.last().unwrap(), 12 * 3600, "the cap is reached and held");
-        assert!(lengths.windows(2).all(|pair| pair[0] <= pair[1]));
-
-        suspension.on_success();
-        assert!(!suspension.is_suspended(now));
-        assert_eq!(
-            suspension.on_failure(now, timings.suspension_base, timings.suspension_cap) as u64,
-            20,
-            "the next suspension is again 20 s"
-        );
+        assert_eq!(gaps, [1., 2., 4., 8., 16., 32., 60., 60., 60.]);
+        // Seven connections in the first 63 s (the first at 0 s), then one per 60 s.
+        assert_eq!(gaps[..6].iter().sum::<f64>(), 63.);
+        row.start_over();
+        assert_eq!(row.gap_lapses_at(0, t.retry_gap_base, t.retry_gap_cap), None);
     }
 
-    /// A huge number of failures does not overflow the doubling.
+    /// T38.6.4.16 (h): the WARN line saying that a server keeps failing comes at the third failure of a row, then at a
+    /// failure no sooner than 300 s after the last line, the wait doubling up to 3600 s; a new row starts over.
     #[test]
-    fn suspension_survives_a_very_long_failure_streak() {
-        let timings = ElectrumPoolTimings::default();
-        let mut suspension = Suspension::default();
-        for _ in 0..10_000 {
-            suspension.on_failure(0., timings.suspension_base, timings.suspension_cap);
+    fn t38_6_4_16_h_the_keeps_failing_line_waits_300_s_doubling_to_3600_s() {
+        let t = ElectrumPoolTimings::default();
+        let (gap, cap) = (t.keeps_failing_warn_gap, t.keeps_failing_warn_cap);
+        let mut row = FailureRow::default();
+        assert!(!row.on_failure(0., 1, gap, cap));
+        assert!(!row.on_failure(1., 2, gap, cap));
+        assert!(row.on_failure(3., 3, gap, cap));
+        // A failure every second from then on.
+        let mut lines = vec![3.];
+        for (count, second) in (4..).zip(4..14_000u32) {
+            if row.on_failure(second as f64, count, gap, cap) {
+                lines.push(second as f64);
+            }
         }
+        let waits: Vec<f64> = lines.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        assert_eq!(&waits[..6], &[300., 600., 1200., 2400., 3600., 3600.]);
+        // The row starts over: the next line comes at its third failure again.
+        row.start_over();
+        assert!(!row.on_failure(14_000., 1, gap, cap));
+        assert!(!row.on_failure(14_001., 2, gap, cap));
+        assert!(row.on_failure(14_002., 3, gap, cap));
+    }
+
+    /// T38.6.4o.31: in production the agreed check during a confirmation wait is asked every 5 minutes (CRD ch.38
+    /// R38.6.4o item 6, status note of 2026-12-14, case (iv)).
+    #[test]
+    fn t38_6_4o_31_the_agreed_check_interval_is_five_minutes() {
+        assert_eq!(WAIT_AGREED_CHECK_INTERVAL, Duration::from_secs(300));
         assert_eq!(
-            suspension.on_failure(0., timings.suspension_base, timings.suspension_cap) as u64,
-            12 * 3600
+            ElectrumPoolTimings::default().wait_agreed_check,
+            WAIT_AGREED_CHECK_INTERVAL
         );
     }
 }

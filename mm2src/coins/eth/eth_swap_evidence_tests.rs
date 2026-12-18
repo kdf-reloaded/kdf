@@ -13,6 +13,11 @@ use crate::{CanRefundHtlc, SwapEvidencePolicy};
 use common::block_on;
 use crypto::secret_hash_algo::SecretHashAlgo;
 
+// The log search of a node asked on its own (CRD ch.17 T17.8.14 to T17.8.18), over the fixtures of this file.
+#[path = "eth_agreed_spend_scan_tests.rs"] mod agreed_spend_scan;
+// Which nodes of the coin count (CRD ch.51 R100, status note of 2026-12-16), over the fixtures of this file.
+#[path = "eth_evidence_nodes_tests.rs"] mod evidence_nodes;
+
 const A: &str = "http://a.example:8545";
 /// A second port of the host of [`A`].
 const A2: &str = "http://a.example:9545";
@@ -65,6 +70,21 @@ struct Node {
     payment_event: Option<u64>,
     /// The transaction count the node reports for the payment's sender: the account's next unused nonce.
     sender_count: U256,
+    /// What the node answers when it is sent a transaction. A node without an answer must not be sent one.
+    send: Option<SendAnswer>,
+}
+
+/// What a node answers to `eth_sendRawTransaction`.
+#[derive(Clone, Copy)]
+enum SendAnswer {
+    /// The node accepts the transaction.
+    Accepts,
+    /// The node answers a JSON-RPC error with this message, under the code -32000.
+    Error(&'static str),
+    /// The node answers a JSON-RPC error with this code and this message.
+    ErrorCode(i64, &'static str),
+    /// The request to the node fails before an answer.
+    NoAnswer,
 }
 
 #[derive(Default)]
@@ -76,7 +96,14 @@ struct World {
     /// The host whose script the coin's failover provider follows. While `None`, the failover provider fails every
     /// request: no agreed read may reach it.
     failover: Mutex<Option<String>>,
+    /// The hosts that answer every `eth_getLogs` with the error -32005 "limit exceeded", whatever its range.
+    refuses_logs: Mutex<Vec<String>>,
+    /// Answers a request in place of the node's script when it returns a reply; the request is noted in `seen`
+    /// first.
+    hook: Mutex<Option<AnswerHook>>,
 }
+
+type AnswerHook = Arc<dyn Fn(&Call) -> Option<Reply> + Send + Sync>;
 
 fn event_topic(event: &str) -> String {
     let signature = match SWAP_CONTRACT.event(event) {
@@ -134,7 +161,7 @@ fn rpc_tx(tx: &SignedEthTx) -> Json {
 }
 
 /// The `eth_getBlockByNumber` result of an empty block with the given height and timestamp.
-fn rpc_block(number: u64, timestamp: u64) -> Json {
+pub(super) fn rpc_block(number: u64, timestamp: u64) -> Json {
     json!({
         "hash": format!("0x{}", "11".repeat(32)),
         "parentHash": format!("0x{}", "22".repeat(32)),
@@ -175,6 +202,10 @@ fn answer(world: &World, call: &Call) -> Reply {
         .lock()
         .unwrap()
         .push((call.host.clone(), call.method.clone(), params.clone()));
+    let hook = world.hook.lock().unwrap().clone();
+    if let Some(reply) = hook.and_then(|hook| hook(call)) {
+        return reply;
+    }
     let node = match world.nodes.lock().unwrap().get(&host) {
         Some(node) => node.clone(),
         None => panic!("no script for the node {}", host),
@@ -183,6 +214,25 @@ fn answer(world: &World, call: &Call) -> Reply {
         return Reply::Fail("connection refused".to_owned());
     }
     let payment = world.payment.lock().unwrap().clone().expect("the payment is set");
+    if call.method == "eth_sendRawTransaction" {
+        // Only the signed bytes of the payment are ever sent to a node.
+        let kept_bytes = format!("0x{}", hex::encode(rlp::encode(&payment)));
+        assert_eq!(
+            params[0],
+            json!(kept_bytes),
+            "other bytes than those of the payment were sent"
+        );
+        return match node.send {
+            Some(SendAnswer::Accepts) => {
+                let hash = json!(format!("{:#x}", payment.tx_hash())).to_string();
+                Reply::Body(result_body(&call.request, &hash))
+            },
+            Some(SendAnswer::Error(message)) => Reply::Body(error_body(&call.request, -32000, message)),
+            Some(SendAnswer::ErrorCode(code, message)) => Reply::Body(error_body(&call.request, code, message)),
+            Some(SendAnswer::NoAnswer) => Reply::Fail("connection refused".to_owned()),
+            None => panic!("the scripted node was sent a transaction"),
+        };
+    }
     let result = match call.method.as_str() {
         "eth_call" => {
             // The failover provider reads the state at `latest`; a directed read names the block.
@@ -229,6 +279,9 @@ fn answer(world: &World, call: &Call) -> Reply {
             None => Json::Null,
         },
         "eth_getLogs" => {
+            if world.refuses_logs.lock().unwrap().contains(&host) {
+                return Reply::Body(error_body(&call.request, -32005, "limit exceeded"));
+            }
             let filter = &params[0];
             let (from, to) = (block_of(&filter["fromBlock"]), block_of(&filter["toBlock"]));
             let asked_topic = filter["topics"][0].to_string();
@@ -273,7 +326,8 @@ fn answer(world: &World, call: &Call) -> Reply {
             assert_eq!(params[0], json!("latest"), "only the latest block is read");
             rpc_block(node.tip, node.timestamp)
         },
-        // The transaction count of the payment's sender, at the block a directed read names or at `latest`.
+        // The transaction count of the payment's sender, at the block a directed read names, at `latest`, or, for the
+        // look at the nonce before a second broadcast, at `pending`.
         "eth_getTransactionCount" => {
             let asked = params[0].as_str().unwrap().to_ascii_lowercase();
             assert_eq!(
@@ -281,13 +335,17 @@ fn answer(world: &World, call: &Call) -> Reply {
                 format!("{:#x}", payment.sender()),
                 "the count of another account was asked"
             );
-            if params[1] != json!("latest") && block_of(&params[1]) > node.tip {
+            let names_a_block = params[1] != json!("latest") && params[1] != json!("pending");
+            if names_a_block && block_of(&params[1]) > node.tip {
                 return Reply::Body(error_body(&call.request, -32000, "header not found"));
             }
             json!(format!("{:#x}", node.sender_count))
         },
         // The readiness probe before a swap starts.
         "eth_blockNumber" => json!(format!("{:#x}", node.tip)),
+        // The check of a node.
+        "eth_chainId" => json!("0x1"),
+        "web3_clientVersion" => json!("Geth/v1"),
         other => panic!("the scripted node does not serve `{other}`"),
     };
     Reply::Body(result_body(&call.request, &result.to_string()))
@@ -342,18 +400,15 @@ impl Fixture {
 
     fn new(coin_type: EthCoinType, urls: &[&str], policy: SwapEvidencePolicy, time_lock: u32) -> Fixture {
         let world = Arc::new(World::default());
-        let instances: Vec<Web3Instance> = urls
+        let instances = urls
             .iter()
             .map(|url| {
                 let world = world.clone();
                 let (web3, _) = stub_provider(&[*url], 10., move |call| answer(&world, call));
-                Web3Instance {
-                    url: (*url).to_owned(),
-                    web3,
-                    is_parity: false,
-                }
+                ((*url).to_owned(), web3)
             })
             .collect();
+        let instances = Web3Instance::list_for_test(instances);
         for url in urls {
             world.nodes.lock().unwrap().insert(host_of(url), Node {
                 down: false,
@@ -365,6 +420,7 @@ impl Fixture {
                 receipt: None,
                 payment_event: None,
                 sender_count: U256::zero(),
+                send: None,
             });
         }
         let failover_world = world.clone();
@@ -514,7 +570,10 @@ impl Fixture {
     fn forget_requests(&self) { self.world.seen.lock().unwrap().clear(); }
 
     /// Validates the payment as its receiver; `wait_until` 0 makes one attempt.
-    fn validate(&self, wait_until: u64) -> Result<(), String> {
+    fn validate(&self, wait_until: u64) -> Result<(), String> { self.validate_amount("1", wait_until) }
+
+    /// [`Fixture::validate`] with the expected `amount` given; the payment carries 1.
+    fn validate_amount(&self, amount: &str, wait_until: u64) -> Result<(), String> {
         let key_pair = KeyPair::from_secret_slice(&hex::decode(COIN_KEY).unwrap()).unwrap();
         let sender_pub = compressed_secp256k1_public(key_pair.public());
         block_on(
@@ -524,7 +583,7 @@ impl Fixture {
                     self.time_lock,
                     &sender_pub,
                     &secret_hash(),
-                    "1".parse::<BigDecimal>().unwrap(),
+                    amount.parse::<BigDecimal>().unwrap(),
                     self.coin.swap_contract_address,
                     wait_until,
                 )
@@ -742,6 +801,84 @@ fn payment_state_of_a_token_is_agreed_over_the_same_nodes() {
     assert_undetermined(&fx.validate(0).unwrap_err(), "the nodes disagree");
 }
 
+/// The nodes `urls` all show the payment as sent. While none of them returns its transaction, the validation is
+/// undetermined; once they return it, it validates; a returned transaction whose amount is not the expected one is
+/// refused at once (`amount_error`), and so is a contract state other than sent, transaction or not (CRD ch.51
+/// status notes of 2026-11-23 under R17 and R28, §51.6G R100 item 3).
+fn assert_a_missing_payment_transaction_is_read_again(fx: &Fixture, urls: &[&str], amount_error: &str) {
+    for url in urls {
+        fx.set(url, |node| node.knows_payment = false);
+    }
+    let err = fx.validate(0).unwrap_err();
+    assert!(is_undetermined(&err), "not marked undetermined: {err}");
+    assert!(err.contains(PAYMENT_TX_NOT_RETURNED), "{err}");
+    assert!(!err.contains("http://"), "a node is named by a URL: {err}");
+
+    // A second read that returns the transaction validates it.
+    for url in urls {
+        fx.set(url, |node| node.knows_payment = true);
+    }
+    fx.validate(0).unwrap();
+
+    // A returned transaction that does not match is refused at once.
+    let err = fx.validate_amount("2", 0).unwrap_err();
+    assert!(err.contains(amount_error), "{err}");
+    assert!(!is_undetermined(&err), "a mismatch is marked undetermined: {err}");
+
+    // A contract state other than sent is refused at once, with or without the transaction.
+    for url in urls {
+        fx.set(url, |node| {
+            node.states = vec![(90, REFUNDED)];
+            node.knows_payment = false;
+        });
+    }
+    let err = fx.validate(0).unwrap_err();
+    assert!(err.contains("Payment state is not PAYMENT_STATE_SENT, got 3"), "{err}");
+    assert!(!is_undetermined(&err), "{err}");
+}
+
+fn test_token() -> EthCoinType {
+    EthCoinType::Erc20 {
+        platform: "ETH".to_string(),
+        token_addr: Address::from_slice(&hex::decode("c0eb7aed740e1796992a08962c15661bdeb58003").unwrap()),
+    }
+}
+
+#[test]
+fn payment_transaction_not_returned_by_two_agreeing_nodes_is_read_again() {
+    let fx = Fixture::eth(&[A, B], listed(&[A, B]));
+    assert_a_missing_payment_transaction_is_read_again(&fx, &[A, B], "value is invalid");
+    fx.assert_failover_unused();
+
+    let fx = Fixture::new(test_token(), &[A, B], listed(&[A, B]), TIME_LOCK);
+    assert_a_missing_payment_transaction_is_read_again(&fx, &[A, B], "Payment tx value arg");
+    fx.assert_failover_unused();
+}
+
+#[test]
+fn payment_transaction_not_returned_by_the_trusted_node_is_read_again() {
+    let fx = Fixture::eth(&[A, B], trusting("b.example:8545", &[A, B]));
+    assert_a_missing_payment_transaction_is_read_again(&fx, &[B], "value is invalid");
+    assert!(fx.asked(A).is_empty(), "{:?}", fx.asked(A));
+    fx.assert_failover_unused();
+}
+
+#[test]
+fn payment_transaction_not_returned_by_the_single_node_without_a_policy_is_read_again() {
+    for coin_type in [EthCoinType::Eth, test_token()] {
+        let amount_error = match coin_type {
+            EthCoinType::Eth => "value is invalid",
+            _ => "Payment tx value arg",
+        };
+        let fx = Fixture::new(coin_type, &[A], SwapEvidencePolicy::NotAdopted, TIME_LOCK);
+        *fx.world.failover.lock().unwrap() = Some(host_of(A));
+        assert_a_missing_payment_transaction_is_read_again(&fx, &[A], amount_error);
+        // Every read went through the coin's failover provider.
+        assert!(fx.asked(A).is_empty(), "{:?}", fx.asked(A));
+        assert!(!fx.failover.calls().is_empty());
+    }
+}
+
 // ---- S: claimed, refunded or not spent ----
 
 #[test]
@@ -781,6 +918,53 @@ fn spend_state_two_differing_nodes_are_undetermined_and_a_new_agreeing_pair_deci
 
     fx.spent_on(B, REFUNDED, &refund);
     assert_eq!(fx.search(), Ok(refunded(&refund)));
+}
+
+impl Fixture {
+    /// The node `url` refuses every `eth_getLogs` from now on, a request of one block included.
+    fn refuse_logs(&self, url: &str) { self.world.refuses_logs.lock().unwrap().push(host_of(url)); }
+
+    /// The block range of every `eth_getLogs` the node `url` was asked, in arrival order.
+    fn log_ranges(&self, url: &str) -> Vec<(u64, u64)> {
+        let host = host_of(url);
+        self.world
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(seen_host, method, _)| *seen_host == host && method == "eth_getLogs")
+            .map(|(_, _, params)| (block_of(&params[0]["fromBlock"]), block_of(&params[0]["toBlock"])))
+            .collect()
+    }
+}
+
+/// A node that refuses `eth_getLogs` for every range, one block included, is a node without an answer: the next
+/// candidate is asked, and the two answering nodes decide. The coin's log window stays as it is, and the next read
+/// does not ask the refusing node for logs.
+#[test]
+fn spend_state_is_decided_past_a_node_that_refuses_every_log_range() {
+    let fx = Fixture::eth(&[A, B, C], listed(&[A, B, C]));
+    let refund = fx.refund(95);
+    for url in [A, B, C] {
+        fx.spent_on(url, REFUNDED, &refund);
+    }
+    fx.refuse_logs(A);
+    let window = fx.coin.logs_window();
+
+    assert_eq!(fx.search(), Ok(refunded(&refund)));
+    // The 21 blocks of the search are tried down to one block, and no further.
+    assert_eq!(fx.log_ranges(A), [(80, 100), (80, 89), (80, 84), (80, 81), (80, 80)]);
+    assert_eq!(fx.log_ranges(B), [(80, 100)]);
+    assert_eq!(fx.log_ranges(C), [(80, 100)]);
+    assert_eq!(fx.coin.logs_window(), window);
+
+    fx.forget_requests();
+    assert_eq!(fx.search(), Ok(refunded(&refund)));
+    assert_eq!(fx.log_ranges(A), []);
+    assert_eq!(fx.log_ranges(B), [(80, 100)]);
+    assert_eq!(fx.log_ranges(C), [(80, 100)]);
+    assert_eq!(fx.coin.logs_window(), window);
+    fx.assert_failover_unused();
 }
 
 #[test]
@@ -1094,7 +1278,7 @@ fn the_evm_family_answers_its_stored_policy() {
     assert_eq!(fx.coin.swap_evidence_policy(), two);
     assert_eq!(fx.coin.swap_evidence_refusal(), None);
 
-    // One probed node and no `swap_evidence_node`: an order and a swap start are refused with this text.
+    // One node and no `swap_evidence_node`: an order and a swap start are refused with this text.
     let fx = Fixture::eth(&[A], listed(&[A]));
     assert_eq!(
         fx.coin.swap_evidence_refusal().as_deref(),
@@ -1183,6 +1367,18 @@ fn probes_of(fx: &Fixture, host: &str) -> usize {
         .count()
 }
 
+/// Waits until `host` has been probed at least once. A check that finds two hosts answering returns without waiting
+/// for the others, whose first attempt then runs in the background.
+fn wait_for_first_probe(fx: &Fixture, host: &str) {
+    for _ in 0..1000 {
+        if probes_of(fx, host) >= 1 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(probes_of(fx, host) >= 1, "{host} was never probed");
+}
+
 fn set_down(fx: &Fixture, url: &str, down: bool) {
     fx.world.nodes.lock().unwrap().get_mut(&host_of(url)).unwrap().down = down;
 }
@@ -1198,6 +1394,8 @@ fn readiness_needs_two_answering_hosts_and_probes_once_per_window() {
     set_down(&fx, RC, true);
     assert_eq!(block_on(fx.coin.swap_evidence_ready()), Ok(()));
     assert_eq!(probes_of(&fx, "rdy-a.example"), 1);
+    // The check did not wait for the failed host, whose first attempt runs in the background.
+    wait_for_first_probe(&fx, "rdy-c.example");
     // The answers of the probes count for the window: nothing extra is sent.
     assert_eq!(block_on(fx.coin.swap_evidence_ready()), Ok(()));
     assert_eq!(
@@ -1263,11 +1461,7 @@ fn the_readiness_probe_bounds_its_own_exchange() {
     let (web3, sender) = stub_provider(&[PA], 30., |call| {
         Reply::Body(result_body(&call.request, &json!("0x64").to_string()))
     });
-    let instance = Web3Instance {
-        url: PA.to_owned(),
-        web3,
-        is_parity: false,
-    };
+    let instance = Web3Instance::for_test(PA, web3);
     assert!(block_on(
         instance.readiness_probe(crate::swap_evidence::READY_PROBE_TIMEOUT_SECS)
     ));
@@ -1343,6 +1537,45 @@ impl Fixture {
     }
 
     fn found(&self) -> Result<Option<TransactionEnum>, String> { Ok(Some(self.payment.clone().into())) }
+
+    /// The re-broadcast of `kept`, the transaction a failed send kept; `None` when the coin has no such op for it.
+    fn rebroadcast(&self, kept: &TransactionEnum) -> Option<crate::PaymentRebroadcast> {
+        block_on(self.coin.rebroadcast_payment_after_failed_send(
+            kept,
+            self.time_lock,
+            &secret_hash(),
+            &self.contract_arg(),
+        ))
+    }
+
+    /// [`Fixture::rebroadcast`] for the fixture's payment, a payment call the coin has the op for.
+    fn rebroadcast_payment(&self) -> crate::PaymentRebroadcast {
+        self.rebroadcast(&self.payment.clone().into())
+            .expect("the coin has the op for its payment call")
+    }
+
+    /// What each node of `answers` answers when it is sent a transaction.
+    fn sends_answer(&self, answers: &[(&str, SendAnswer)]) {
+        for (url, answer) in answers {
+            self.set(url, |node| node.send = Some(*answer));
+        }
+    }
+
+    /// The nonce the coin's record of accepted broadcasts holds for the coin's address.
+    fn recorded_nonce(&self) -> Option<U256> {
+        CoinsContext::from_ctx(&self._ctx)
+            .unwrap()
+            .evm_accepted_nonces
+            .recorded(&self.coin.nonce_chain(), self.coin.my_address)
+    }
+
+    /// The number of `eth_sendRawTransaction` requests the node `url` got.
+    fn sent_to(&self, url: &str) -> usize {
+        self.asked(url)
+            .iter()
+            .filter(|method| *method == "eth_sendRawTransaction")
+            .count()
+    }
 }
 
 /// Asserts that `answer` is an error with the undetermined mark and `reason` in its text: an answer that cannot
@@ -1733,6 +1966,247 @@ fn a_kept_transaction_that_is_not_the_payment_call_of_the_swap_has_no_read() {
     );
 }
 
+/// The swap machine acts on one answer of the read: no node returns the kept transaction and its nonce is unused.
+/// It is recognized on every path of the read, and no other answer that cannot decide is taken for it.
+#[test]
+fn only_the_answer_of_an_unused_nonce_is_recognized_as_such() {
+    use crate::swap_evidence::is_failed_send_nonce_unused;
+
+    let fx = Fixture::eth(&[A, B, C], listed(&[A, B, C]));
+    fx.not_in_contract(&[A, B, C]);
+    // The nodes return the transaction, and it is not mined.
+    let pending = fx.payment_after_failed_send().unwrap_err();
+    assert!(is_undetermined(&pending), "a pending transaction was decided");
+    assert!(
+        !is_failed_send_nonce_unused(&pending),
+        "a pending transaction was taken for one that no node returns"
+    );
+    fx.unknown_to(&[A, B, C]);
+    let unused = fx.payment_after_failed_send().unwrap_err();
+    assert!(
+        is_failed_send_nonce_unused(&unused),
+        "the answer of an unused nonce was not recognized"
+    );
+    // The nodes of the pair differ on the nonce.
+    fx.nonce_used_on(&[A], true);
+    let differing = fx.payment_after_failed_send().unwrap_err();
+    assert!(
+        !is_failed_send_nonce_unused(&differing),
+        "differing nodes were taken for an unused nonce"
+    );
+    // The pair shows the nonce as used, and another node returns the transaction.
+    fx.nonce_used_on(&[B], true);
+    fx.set(C, |node| node.knows_payment = true);
+    let held_elsewhere = fx.payment_after_failed_send().unwrap_err();
+    assert!(
+        !is_failed_send_nonce_unused(&held_elsewhere),
+        "a transaction that a node returns was taken for one that no node returns"
+    );
+
+    // The trusted node alone.
+    let fx = Fixture::eth(&[A, B], trusting("b.example:8545", &[A, B]));
+    fx.not_in_contract(&[B]);
+    fx.unknown_to(&[B]);
+    assert!(
+        is_failed_send_nonce_unused(&fx.payment_after_failed_send().unwrap_err()),
+        "the answer of an unused nonce of the trusted node was not recognized"
+    );
+    fx.set(B, |node| node.down = true);
+    assert!(
+        !is_failed_send_nonce_unused(&fx.payment_after_failed_send().unwrap_err()),
+        "a trusted node without an answer was taken for an unused nonce"
+    );
+
+    // Without a policy, through the failover provider.
+    let fx = Fixture::eth(&[A], SwapEvidencePolicy::NotAdopted);
+    fx.failover_follows(A);
+    fx.not_in_contract(&[A]);
+    fx.unknown_to(&[A]);
+    assert!(
+        is_failed_send_nonce_unused(&fx.payment_after_failed_send().unwrap_err()),
+        "the answer of an unused nonce of the failover provider was not recognized"
+    );
+}
+
+// ---- the re-broadcast of the transaction a failed send kept ----
+
+const NO_FUNDS: SendAnswer = SendAnswer::Error("insufficient funds for gas * price + value");
+
+#[test]
+fn a_rebroadcast_that_a_node_accepts_is_held_and_its_nonce_is_recorded() {
+    let fx = Fixture::eth(&[A, B, C], listed(&[A, B, C]));
+    fx.sends_answer(&[(A, NO_FUNDS), (B, SendAnswer::NoAnswer), (C, SendAnswer::Accepts)]);
+    assert_eq!(fx.recorded_nonce(), None);
+    assert_eq!(fx.rebroadcast_payment(), crate::PaymentRebroadcast::Held);
+    assert_eq!(fx.sent_to(C), 1);
+    assert_eq!(
+        fx.recorded_nonce(),
+        Some(fx.payment.nonce),
+        "the nonce of the transaction a node accepted is not recorded"
+    );
+    fx.assert_failover_unused();
+}
+
+#[test]
+fn a_rebroadcast_to_a_node_that_already_has_the_transaction_is_held() {
+    let fx = Fixture::eth(&[A, B, C], listed(&[A, B, C]));
+    fx.sends_answer(&[
+        (A, SendAnswer::NoAnswer),
+        (B, SendAnswer::Error("nonce too low")),
+        (C, SendAnswer::Error("already known")),
+    ]);
+    assert_eq!(fx.rebroadcast_payment(), crate::PaymentRebroadcast::Held);
+    assert_eq!(fx.recorded_nonce(), Some(fx.payment.nonce));
+    fx.assert_failover_unused();
+}
+
+#[test]
+fn a_rebroadcast_that_every_node_refuses_is_refused_and_records_no_nonce() {
+    let fx = Fixture::eth(&[A, B, C], listed(&[A, B, C]));
+    fx.sends_answer(&[
+        (A, NO_FUNDS),
+        (B, SendAnswer::Error("replacement transaction underpriced")),
+        (C, SendAnswer::Error("nonce too low")),
+    ]);
+    assert_eq!(fx.rebroadcast_payment(), crate::PaymentRebroadcast::Refused);
+    // Every node of the coin was sent the transaction, once, whatever the policy of the reads is.
+    for node in [A, B, C] {
+        assert_eq!(fx.sent_to(node), 1);
+    }
+    assert_eq!(
+        fx.recorded_nonce(),
+        None,
+        "a nonce is recorded although no node took the transaction"
+    );
+    fx.assert_failover_unused();
+}
+
+#[test]
+fn a_rebroadcast_that_not_every_node_answers_stays_open() {
+    let fx = Fixture::eth(&[A, B, C], trusting("b.example:8545", &[A, B, C]));
+    fx.sends_answer(&[(A, NO_FUNDS), (B, SendAnswer::NoAnswer), (C, NO_FUNDS)]);
+    assert_eq!(fx.rebroadcast_payment(), crate::PaymentRebroadcast::Open);
+    // A trusted node of the reads does not narrow the nodes of a broadcast.
+    for node in [A, B, C] {
+        assert_eq!(fx.sent_to(node), 1);
+    }
+    fx.sends_answer(&[
+        (A, SendAnswer::NoAnswer),
+        (B, SendAnswer::NoAnswer),
+        (C, SendAnswer::NoAnswer),
+    ]);
+    assert_eq!(fx.rebroadcast_payment(), crate::PaymentRebroadcast::Open);
+    assert_eq!(fx.recorded_nonce(), None);
+    fx.assert_failover_unused();
+}
+
+/// A re-broadcast of the kept payment to nodes that all answer a JSON-RPC error which says nothing about the
+/// transaction stays open: no node refused the transaction.
+#[test]
+fn a_rebroadcast_that_gets_no_answer_about_the_transaction_stays_open() {
+    const LIMIT: SendAnswer = SendAnswer::ErrorCode(-32005, "limit exceeded");
+    let fx = Fixture::eth(&[A, B, C], listed(&[A, B, C]));
+    fx.sends_answer(&[(A, LIMIT), (B, LIMIT), (C, LIMIT)]);
+    assert_eq!(fx.rebroadcast_payment(), crate::PaymentRebroadcast::Open);
+    for node in [A, B, C] {
+        assert_eq!(fx.sent_to(node), 1);
+    }
+    // One such node beside nodes that refuse the transaction leaves it open too.
+    fx.sends_answer(&[
+        (A, NO_FUNDS),
+        (B, SendAnswer::ErrorCode(-32603, "Internal error")),
+        (C, SendAnswer::Error("nonce too low")),
+    ]);
+    assert_eq!(fx.rebroadcast_payment(), crate::PaymentRebroadcast::Open);
+    fx.sends_answer(&[
+        (A, SendAnswer::Error("Too Many Requests")),
+        (B, SendAnswer::ErrorCode(429, "slow down")),
+        (C, NO_FUNDS),
+    ]);
+    assert_eq!(fx.rebroadcast_payment(), crate::PaymentRebroadcast::Open);
+    assert_eq!(
+        fx.recorded_nonce(),
+        None,
+        "a nonce is recorded although no node took the transaction"
+    );
+    fx.assert_failover_unused();
+}
+
+#[test]
+fn a_kept_transaction_that_is_not_the_payment_call_of_the_swap_is_not_broadcast_again() {
+    // No node has an answer to a sent transaction: a node that is sent one fails the test.
+    let fx = Fixture::eth(&[A, B], listed(&[A, B]));
+    let claim = fx.claim(&SECRET, 95).tx;
+    assert!(
+        fx.rebroadcast(&claim.into()).is_none(),
+        "a claim call was taken for the payment call"
+    );
+    let other_id = fx.coin.etomic_swap_id(TIME_LOCK + 1, &secret_hash());
+    let data = SWAP_CONTRACT
+        .function("ethPayment")
+        .unwrap()
+        .encode_input(&[
+            Token::FixedBytes(other_id),
+            Token::Address(fx.coin.my_address),
+            Token::FixedBytes(secret_hash()),
+            Token::Uint(U256::from(TIME_LOCK + 1)),
+        ])
+        .unwrap();
+    let other_payment = sign(&fx.coin, paid_wei(), data);
+    assert!(
+        fx.rebroadcast(&other_payment.into()).is_none(),
+        "the payment call of another swap was taken for this swap's"
+    );
+    let utxo = TransactionEnum::UtxoTx(crate::UtxoTx::default());
+    assert!(
+        fx.rebroadcast(&utxo).is_none(),
+        "a transaction of another family was taken for the payment call"
+    );
+    assert!(
+        fx.world.seen.lock().unwrap().is_empty(),
+        "a node was asked although the coin has no re-broadcast for the kept transaction"
+    );
+    assert_eq!(fx.recorded_nonce(), None);
+}
+
+#[test]
+fn a_rebroadcast_of_a_token_sends_its_payment_call_and_no_approval() {
+    let token_addr = Address::from_slice(&hex::decode("c0eb7aed740e1796992a08962c15661bdeb58003").unwrap());
+    let coin_type = EthCoinType::Erc20 {
+        platform: "ETH".to_string(),
+        token_addr,
+    };
+    let fx = Fixture::new(coin_type, &[A, B], listed(&[A, B]), TIME_LOCK);
+    let data = ERC20_CONTRACT
+        .function("approve")
+        .unwrap()
+        .encode_input(&[
+            Token::Address(fx.coin.swap_contract_address),
+            Token::Uint(U256::max_value()),
+        ])
+        .unwrap();
+    let approval = fx
+        .coin
+        .sign_tx_for_send(UnSignedEthTx {
+            nonce: next_nonce(),
+            value: 0.into(),
+            action: Action::Call(token_addr),
+            data,
+            gas: 100_000.into(),
+            gas_price: 1_000_000_000u64.into(),
+        })
+        .unwrap();
+    assert!(
+        fx.rebroadcast(&approval.into()).is_none(),
+        "the approval of a token was taken for the payment call"
+    );
+    assert!(fx.world.seen.lock().unwrap().is_empty(), "a node was sent the approval");
+
+    fx.sends_answer(&[(A, SendAnswer::Accepts), (B, SendAnswer::Accepts)]);
+    assert_eq!(fx.rebroadcast_payment(), crate::PaymentRebroadcast::Held);
+    assert_eq!(fx.recorded_nonce(), Some(fx.payment.nonce));
+}
+
 #[test]
 fn failed_send_of_a_token_reads_its_payment_call_and_no_approval() {
     let token_addr = Address::from_slice(&hex::decode("c0eb7aed740e1796992a08962c15661bdeb58003").unwrap());
@@ -1771,6 +2245,354 @@ fn failed_send_of_a_token_reads_its_payment_call_and_no_approval() {
         fx.sent_after_failed_send(&approval.into()).is_none(),
         "the approval of a token was taken for the payment call"
     );
+}
+
+// ---- the read and the re-broadcast of a kept transaction that is no payment call (CRD ch.51 §51.6M R141, R142
+// item 3; CRD ch.35, status note of 2026-12-13 after R35.1.12) ----
+
+use crate::KeptTransactionState;
+
+impl Fixture {
+    /// A claim call the coin's own address signed. From now on the nodes answer about it where they answered about
+    /// the payment: they return it by its hash, give its receipt, count its sender's transactions, and are sent its
+    /// bytes.
+    fn kept_claim(&self) -> SignedEthTx {
+        let claim = self.claim(&SECRET, 95).tx;
+        *self.world.payment.lock().unwrap() = Some(claim.clone());
+        claim
+    }
+
+    /// The read of the kept transaction `kept`, for which the coin has the read.
+    fn kept_state(&self, kept: &SignedEthTx) -> Result<KeptTransactionState, String> {
+        let read = self
+            .coin
+            .read_kept_transaction(&kept.clone().into())
+            .expect("the coin has the read for a transaction its own address signed");
+        block_on(read.compat())
+    }
+
+    /// The nodes `urls` report a transaction count of the signer above the nonce of `kept` (`used`) or equal to it.
+    fn nonce_of_kept_used_on(&self, urls: &[&str], kept: &SignedEthTx, used: bool) {
+        let count = if used { kept.nonce + 1 } else { kept.nonce };
+        for url in urls {
+            self.set(url, |node| node.sender_count = count);
+        }
+    }
+
+    /// The broadcast of the kept transaction `kept` once more; `None` when the coin has no such op for it.
+    fn rebroadcast_kept(&self, kept: &TransactionEnum) -> Option<crate::PaymentRebroadcast> {
+        let kind = crate::KeptTransactionKind::ClaimOrRefund;
+        block_on(self.coin.rebroadcast_kept_transaction(kept, kind))
+    }
+
+    /// Whether any node, or the failover provider, was asked for a state of the swap contract.
+    fn contract_was_asked(&self) -> bool {
+        let seen = self.world.seen.lock().unwrap();
+        seen.iter().any(|(_, method, _)| method == "eth_call")
+    }
+}
+
+/// Asserts that `answer` of the read of a kept transaction cannot decide: an error with the undetermined mark and
+/// `reason` in its text, which is not taken for the answer of an unused nonce.
+fn assert_kept_undetermined(answer: Result<KeptTransactionState, String>, reason: &str) {
+    let Err(text) = answer else {
+        panic!("an answer that cannot decide was given as a decided one");
+    };
+    assert!(is_undetermined(&text), "the error does not carry the undetermined mark");
+    assert!(text.contains(reason), "the error does not name its reason");
+    assert!(
+        !crate::swap_evidence::is_failed_send_nonce_unused(&text),
+        "another answer was taken for the one of an unused nonce"
+    );
+    assert!(!text.contains("http://"), "the error names a node by a URL");
+}
+
+/// Held: a node returns the kept transaction and it is not mined, also when one node alone returns it; or it is
+/// mined and succeeded. The read asks no state of the swap contract.
+#[test]
+fn a_kept_claim_that_a_node_returns_or_that_is_mined_and_succeeded_is_held() {
+    let fx = Fixture::eth(&[A, B, C], listed(&[A, B, C]));
+    let claim = fx.kept_claim();
+    assert_eq!(fx.kept_state(&claim), Ok(KeptTransactionState::Held));
+    // A node that is asked: its latest block, the transaction, then its receipt. A returned transaction is taken
+    // from one node, so the read may end before every node was asked all three.
+    let requests = [
+        "eth_getBlockByNumber",
+        "eth_getTransactionByHash",
+        "eth_getTransactionReceipt",
+    ];
+    let mut asked_in_full = 0;
+    for node in [A, B, C] {
+        let asked = fx.asked(node);
+        assert!(
+            asked.len() <= requests.len() && asked == requests[..asked.len()],
+            "a node was asked other requests than those of the read"
+        );
+        asked_in_full += usize::from(asked.len() == requests.len());
+    }
+    assert!(asked_in_full >= 1, "no node was asked the three requests of the read");
+
+    // One node of the pair alone returns it: a returned transaction is taken from one node.
+    fx.unknown_to(&[A, C]);
+    assert_eq!(fx.kept_state(&claim), Ok(KeptTransactionState::Held));
+
+    fx.set(A, |node| node.knows_payment = true);
+    fx.mined_on(&[A, B], true);
+    assert_eq!(fx.kept_state(&claim), Ok(KeptTransactionState::Held));
+    assert!(!fx.contract_was_asked(), "the read asked a state of the swap contract");
+    fx.assert_failover_unused();
+}
+
+/// Mined and failed is an answer of its own: the swap machine reads it by its step.
+#[test]
+fn a_kept_claim_that_is_mined_and_failed_is_answered_as_such() {
+    let fx = Fixture::eth(&[A, B, C], listed(&[A, B, C]));
+    let claim = fx.kept_claim();
+    fx.mined_on(&[A, B], false);
+    assert_eq!(fx.kept_state(&claim), Ok(KeptTransactionState::MinedFailed));
+    assert!(fx.asked(C).is_empty(), "a third node was asked");
+    assert!(!fx.contract_was_asked(), "the read asked a state of the swap contract");
+    fx.assert_failover_unused();
+}
+
+/// Gone: no node returns the kept transaction and the signer's count is above its nonce. Every node of the coin is
+/// asked for it once more; one that returns it leaves the answer undetermined.
+#[test]
+fn a_kept_claim_that_no_node_returns_with_its_nonce_used_is_gone() {
+    let fx = Fixture::eth(&[A, B, C], listed(&[A, B, C]));
+    let claim = fx.kept_claim();
+    fx.unknown_to(&[A, B]);
+    fx.nonce_of_kept_used_on(&[A, B], &claim, true);
+    // Node C, beside the pair, returns it.
+    assert_kept_undetermined(
+        fx.kept_state(&claim),
+        "another node of the coin returns the transaction of the failed send",
+    );
+    fx.unknown_to(&[C]);
+    assert_eq!(fx.kept_state(&claim), Ok(KeptTransactionState::Gone));
+    assert_eq!(
+        fx.asked(C),
+        ["eth_getTransactionByHash", "eth_getTransactionByHash"],
+        "the node beside the pair was not asked for the transaction once per read"
+    );
+    assert!(!fx.contract_was_asked(), "the read asked a state of the swap contract");
+    fx.assert_failover_unused();
+}
+
+/// Not taken: no node returns the kept transaction and its nonce is unused. The error is the one the swap machine
+/// recognizes.
+#[test]
+fn a_kept_claim_that_no_node_returns_with_its_nonce_unused_is_not_taken() {
+    use crate::swap_evidence::is_failed_send_nonce_unused;
+
+    let fx = Fixture::eth(&[A, B, C], listed(&[A, B, C]));
+    let claim = fx.kept_claim();
+    fx.unknown_to(&[A, B, C]);
+    // The signer's count is zero, and then the nonce itself: in both the transaction can still be mined.
+    for at_the_nonce in [false, true] {
+        if at_the_nonce {
+            fx.nonce_of_kept_used_on(&[A, B, C], &claim, false);
+        }
+        let text = fx.kept_state(&claim).unwrap_err();
+        assert!(is_undetermined(&text), "the error does not carry the undetermined mark");
+        assert!(
+            is_failed_send_nonce_unused(&text),
+            "the answer of an unused nonce was not recognized"
+        );
+        assert!(!text.contains("http://"), "the error names a node by a URL");
+    }
+    assert!(!fx.contract_was_asked(), "the read asked a state of the swap contract");
+    fx.assert_failover_unused();
+}
+
+/// Undetermined under agreed reads: the nodes of the pair disagree, or fewer than two answer.
+#[test]
+fn a_kept_claim_on_which_the_nodes_disagree_is_undetermined() {
+    let fx = Fixture::eth(&[A, B, C], listed(&[A, B, C]));
+    let claim = fx.kept_claim();
+    fx.unknown_to(&[A, B, C]);
+    // Node A shows the nonce as used, node B as unused.
+    fx.nonce_of_kept_used_on(&[A], &claim, true);
+    fx.nonce_of_kept_used_on(&[B], &claim, false);
+    assert_kept_undetermined(fx.kept_state(&claim), "the nodes disagree");
+    assert!(fx.asked(C).is_empty(), "a third node was asked to outvote the pair");
+
+    // Node A does not return the transaction; node B shows it mined and failed.
+    fx.set(B, |node| node.knows_payment = true);
+    fx.mined_on(&[B], false);
+    assert_kept_undetermined(fx.kept_state(&claim), "the nodes disagree");
+
+    fx.set(B, |node| node.down = true);
+    fx.set(C, |node| node.down = true);
+    assert_kept_undetermined(fx.kept_state(&claim), "fewer than two nodes answered");
+    fx.assert_failover_unused();
+}
+
+/// Without agreed reads the requests go once through the node failover, with the same answers; a read that fails
+/// is undetermined, and its error carries no text of the failed request.
+#[test]
+fn a_kept_claim_without_a_policy_is_read_through_the_failover_provider() {
+    let fx = Fixture::eth(&[A, B], SwapEvidencePolicy::NotAdopted);
+    let claim = fx.kept_claim();
+    fx.failover_follows(A);
+    assert_eq!(fx.kept_state(&claim), Ok(KeptTransactionState::Held));
+    fx.mined_on(&[A], true);
+    assert_eq!(fx.kept_state(&claim), Ok(KeptTransactionState::Held));
+    fx.mined_on(&[A], false);
+    assert_eq!(fx.kept_state(&claim), Ok(KeptTransactionState::MinedFailed));
+    assert!(
+        fx.asked(A).is_empty() && fx.asked(B).is_empty(),
+        "a node was asked beside the failover provider"
+    );
+
+    // The failover provider does not return the transaction: the signer's count at the latest block decides.
+    fx.set(A, |node| node.receipt = None);
+    fx.unknown_to(&[A]);
+    let unused = fx.kept_state(&claim).unwrap_err();
+    assert!(
+        crate::swap_evidence::is_failed_send_nonce_unused(&unused),
+        "the answer of an unused nonce was not recognized"
+    );
+    // The count shows the nonce as used: every node of the coin is asked once more, and node B returns it.
+    fx.nonce_of_kept_used_on(&[A], &claim, true);
+    assert_kept_undetermined(
+        fx.kept_state(&claim),
+        "another node of the coin returns the transaction of the failed send",
+    );
+    fx.unknown_to(&[B]);
+    assert_eq!(fx.kept_state(&claim), Ok(KeptTransactionState::Gone));
+    assert!(!fx.contract_was_asked(), "the read asked a state of the swap contract");
+
+    fx.set(A, |node| node.down = true);
+    let err = fx.kept_state(&claim).unwrap_err();
+    assert!(
+        !err.contains("connection refused"),
+        "the error carries the text of the failed request"
+    );
+    assert!(
+        err.starts_with("Undetermined what became of the kept transaction: "),
+        "the error does not start as an error of this read"
+    );
+    assert_kept_undetermined(Err(err), "the read of the transaction of the failed send failed");
+}
+
+/// A coin of the TRON family, a transaction of another coin family and a transaction another address signed: the
+/// coin has neither the read nor the broadcast, and no node is asked.
+#[test]
+fn a_tron_coin_another_family_and_another_signer_have_no_read_and_no_broadcast_of_a_kept_transaction() {
+    let mut fx = Fixture::eth(&[A, B], listed(&[A, B]));
+    let claim = fx.kept_claim();
+
+    let utxo = TransactionEnum::UtxoTx(crate::UtxoTx::default());
+    assert!(
+        fx.coin.read_kept_transaction(&utxo).is_none(),
+        "the coin has a read for a transaction of another family"
+    );
+    assert!(
+        fx.rebroadcast_kept(&utxo).is_none(),
+        "the coin broadcasts a transaction of another family"
+    );
+
+    let other_key = KeyPair::from_secret_slice(&[7u8; 32]).unwrap();
+    assert_ne!(other_key.address(), fx.coin.my_address);
+    let foreign: TransactionEnum = UnSignedEthTx {
+        nonce: next_nonce(),
+        value: 0.into(),
+        action: Action::Call(fx.coin.swap_contract_address),
+        data: claim.data.clone(),
+        gas: 200_000.into(),
+        gas_price: 1_000_000_000u64.into(),
+    }
+    .sign(other_key.secret(), fx.coin.chain_id)
+    .into();
+    assert!(
+        fx.coin.read_kept_transaction(&foreign).is_none(),
+        "the coin has a read for a transaction another address signed"
+    );
+    assert!(
+        fx.rebroadcast_kept(&foreign).is_none(),
+        "the coin broadcasts a transaction another address signed"
+    );
+
+    // The same coin as a coin of the TRON family, with the transaction its own address signed.
+    let own: TransactionEnum = claim.into();
+    assert!(
+        fx.coin.read_kept_transaction(&own).is_some(),
+        "the EVM coin has no read for a transaction its own address signed"
+    );
+    let token_addr = Address::from_slice(&hex::decode("c0eb7aed740e1796992a08962c15661bdeb58003").unwrap());
+    let tron_family = [EthCoinType::Tron, EthCoinType::Trc20 {
+        platform: "TRX".to_string(),
+        token_addr,
+    }];
+    for tron_type in tron_family {
+        Arc::get_mut(&mut fx.coin.0).expect("the coin is not shared").coin_type = tron_type;
+        assert!(
+            fx.coin.read_kept_transaction(&own).is_none(),
+            "a coin of the TRON family has the read"
+        );
+        assert!(
+            fx.rebroadcast_kept(&own).is_none(),
+            "a coin of the TRON family broadcasts a kept transaction"
+        );
+    }
+    assert!(
+        fx.world.seen.lock().unwrap().is_empty(),
+        "a node was asked although the coin has neither op for the kept transaction"
+    );
+    assert_eq!(fx.recorded_nonce(), None);
+}
+
+/// The broadcast of a kept transaction that is no payment call: held when a node takes it, and its nonce is
+/// recorded as that of an accepted broadcast.
+#[test]
+fn the_rebroadcast_of_a_kept_claim_that_a_node_takes_is_held_and_its_nonce_is_recorded() {
+    let fx = Fixture::eth(&[A, B, C], listed(&[A, B, C]));
+    let claim = fx.kept_claim();
+    fx.sends_answer(&[(A, NO_FUNDS), (B, SendAnswer::NoAnswer), (C, SendAnswer::Accepts)]);
+    assert_eq!(fx.recorded_nonce(), None);
+    assert_eq!(
+        fx.rebroadcast_kept(&claim.clone().into()),
+        Some(crate::PaymentRebroadcast::Held)
+    );
+    for node in [A, B, C] {
+        assert_eq!(fx.sent_to(node), 1);
+    }
+    assert_eq!(
+        fx.recorded_nonce(),
+        Some(claim.nonce),
+        "the nonce of the transaction a node accepted is not recorded"
+    );
+    fx.assert_failover_unused();
+}
+
+/// The same broadcast that every node refuses is refused, and one that not every node answers stays open; neither
+/// records a nonce.
+#[test]
+fn the_rebroadcast_of_a_kept_claim_that_no_node_takes_is_refused_or_open() {
+    let fx = Fixture::eth(&[A, B, C], listed(&[A, B, C]));
+    let claim: TransactionEnum = fx.kept_claim().into();
+    fx.sends_answer(&[
+        (A, NO_FUNDS),
+        (B, SendAnswer::Error("replacement transaction underpriced")),
+        (C, SendAnswer::Error("nonce too low")),
+    ]);
+    assert_eq!(fx.rebroadcast_kept(&claim), Some(crate::PaymentRebroadcast::Refused));
+    for node in [A, B, C] {
+        assert_eq!(fx.sent_to(node), 1);
+    }
+
+    fx.sends_answer(&[(A, NO_FUNDS), (B, SendAnswer::NoAnswer), (C, NO_FUNDS)]);
+    assert_eq!(fx.rebroadcast_kept(&claim), Some(crate::PaymentRebroadcast::Open));
+    for node in [A, B, C] {
+        assert_eq!(fx.sent_to(node), 2);
+    }
+    assert_eq!(
+        fx.recorded_nonce(),
+        None,
+        "a nonce is recorded although no node took the transaction"
+    );
+    fx.assert_failover_unused();
 }
 
 // ---- The reads of the version 2 coin methods (CRD ch.51 R100, ch.52 R18) ----
@@ -1956,6 +2778,27 @@ mod swap_v2_reads {
         assert_eq!(found.tx_hash(), spend.tx.tx_hash());
         assert!(fx.asked(C).is_empty(), "a third node was asked: {:?}", fx.asked(C));
         assert_eq!(fx.call_blocks(A), [100]);
+        fx.assert_failover_unused();
+    }
+
+    /// A node that refuses `eth_getLogs` for every range is a node without an answer in this read too: the two
+    /// answering nodes decide, and the coin's log window stays as it is.
+    #[test]
+    fn payment_spend_is_decided_past_a_node_that_refuses_every_log_range() {
+        let fx = v2_fixture(&[A, B, C], listed(&[A, B, C]));
+        let spend = spend_of_taker_payment(&fx, 95);
+        for url in [A, B, C] {
+            fx.spent_on(url, V2_MAKER_SPENT, &spend);
+        }
+        fx.refuse_logs(A);
+        let window = fx.coin.logs_window();
+
+        let found = find_spend(&fx, 60).expect("the spend is found");
+        assert_eq!(found.tx_hash(), spend.tx.tx_hash());
+        assert_eq!(fx.log_ranges(A), [(80, 100), (80, 89), (80, 84), (80, 81), (80, 80)]);
+        assert_eq!(fx.log_ranges(B), [(80, 100)]);
+        assert_eq!(fx.log_ranges(C), [(80, 100)]);
+        assert_eq!(fx.coin.logs_window(), window);
         fx.assert_failover_unused();
     }
 

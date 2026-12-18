@@ -400,6 +400,30 @@ keeps its shape (R39.5.4).
 > key match had a total bound or progress output, so there was no way to
 > tell which stage was waiting.
 
+> **Status note (2026-12-13, Reloaded-original, clean side; maintainer
+> decision of 2026-12-13).** One addition to the error of the bound. No
+> existing sentence is changed. If the stage was the search for a spend of
+> a payment on an EVM coin, and that search was reading the logs of nodes
+> asked on their own ([chapter 17](17-swap-v2-evm-path.md), status note of
+> 2026-12-13 after R17.8.3a), the error also says:
+>
+> - the low end of the search, and how many blocks lie between it and the
+>   tip;
+> - for each node the search has asked, named by host and port only: how
+>   many of those blocks it has scanned, and the kind of its last failure
+>   when it has one, one of the fixed kinds of that note;
+> - that the coin's nodes have to serve event logs back to the low end.
+>
+> The addition carries no text of a node, no URL and no credential. For
+> every other coin and stage the error is as before. A test with a short
+> bound shall show the addition for an EVM search, and that the error of a
+> shielded coin is unchanged.
+>
+> An error of the recovery that ends on a read undetermined under chapter
+> 51 R100 names the fix of that rule (a node on a second host, or
+> `swap_evidence_node`) once. Where the coin's own text of the undetermined
+> read already names it, the recovery adds no second one.
+
 T39.5.5 *Bounded recovery.* With a deliberately short bound, tests shall show
 that:
 
@@ -598,6 +622,11 @@ same gate and report a "too early" error naming the earliest permitted instant.
 > check, in the stage "checking whether the chain allows the refund yet"; the default answers `None`
 > without a read. The Native path (refused at activation in this release) reads its node's headers
 > through the same `get_current_mtp`; WASM, which cannot build a shielded swap, is unchanged.
+
+> **Status note (2026-12-12, as built).** The non-final classification moved to
+> one helper that the UTXO family uses as well (chapter 51, the status note of
+> 2026-12-12 under R88); the shielded coin's rule, its answer and the refund
+> deadline are unchanged.
 
 > **Divergence (informative).** Against the reference behavior of R39.5.12, three things
 > change: the refund of a shielded leg is broadcast once median time past, not only the wall
@@ -2573,6 +2602,10 @@ start height used.
 > `requested < sapling_activation_height`, and `actual` floors `requested` at
 > `sapling_activation_height`.
 >
+> **Status note (2026-12-13, Reloaded-original).** While a saved swap of the coin is not finished, a
+> start point that differs from the anchor is not applied and the local state is kept (R39.8.0be). In
+> that case `actual` is the anchor the wallet kept, not the floored request.
+>
 > **Status update (reloaded).** Implemented (convergence item #4). Reloaded now
 > emits `first_sync_block` **unconditionally** in the activation result. When no
 > `sync_params` start was supplied, `requested` falls back to the height the
@@ -3259,6 +3292,41 @@ account change allows; an unreadable sibling database with an unpaid unfinished 
 database readable, allows; a payment recorded in another account's database answers "sent" for the
 restarted swap, so no second payment is made.
 
+R39.8.0be **A changed start point waits while a swap of the coin is unfinished.** *(Reloaded-original,
+maintainer's decision of 2026-12-13; an exception to R39.8.0h.)* In Light mode, when an activation supplies
+a start point that would rewind or recreate existing local scan state (R39.8.0h), and a saved swap that is
+not finished has this coin on either side, the wallet database and the compact-block cache are left as they
+are. The activation goes on from the local state exactly as it does when the caller asks for the reuse of
+previous sync state (`skip_sync_params`).
+
+1. **Which swaps count.** Every saved swap that is not finished and has this coin as the coin it pays or
+   as the coin it receives, whatever it has already paid. They are read through the reader of item 5 of
+   R39.8.0bd, once per activation and before the first fetch. If the saved swaps cannot be read, the
+   activation is refused with the typed error of that item. A context in which no reader is registered
+   defers nothing. The reader returns legacy swaps; a shielded coin has no version-2 swaps.
+2. **When the rule applies.** Only to a request that R39.8.0h answers with a rewind: an explicit start
+   point that differs from the wallet's sync anchor while scanned state exists. A wallet with no scanned
+   state uses the requested start. An unchanged start point, an omitted one and `skip_sync_params` behave
+   as before, and so does a changed start point when no such swap exists.
+3. **Nothing is stored.** The request is not remembered. The changed start point is applied by the first
+   activation that supplies it while no swap of the coin is unfinished.
+4. **What the caller sees.** No new field and no new error. In the activation result, `first_sync_block`
+   reports the request in `requested` (with `is_pre_sapling` for it) and the sync anchor the wallet kept
+   in `actual`. The log carries one warning per activation with the ticker, the requested start, the
+   number of unfinished swaps, the start kept, and the statement that the new start applies at the first
+   activation without an unfinished swap of the coin.
+5. **Reason.** While a wallet is rebuilt the coin is not in use, so for the length of the rescan a swap
+   can neither pay, spend nor refund in it, and a later start point leaves out notes that a later step of
+   the swap may need. The wallet's record of its own sends is the subject of R39.11.26a.
+
+T39.8.0m *A changed start point with an unfinished swap (R39.8.0be).* Unit tests shall prove: with scanned
+state, a changed start point and one unfinished swap, the plan is the one `skip_sync_params` gives, no
+file is replaced and the deferral is reported; the same request with no unfinished swap resets as before;
+a start point that would not reset is unchanged by an unfinished swap; the count of unfinished swaps comes
+from the registered reader and is zero with no reader; the activation result reports the request as
+requested and the kept anchor as actual, for a later and for an earlier request. That the reader returns a
+swap with the coin on either side is covered by the tests of R39.8.0bd.
+
 R39.8.0y The public modern candidates form two coherent, non-interchangeable
 dependency generations as of the reference date:
 
@@ -3715,6 +3783,55 @@ and uses the wallet's last scanned height where it would otherwise use the tip.
 > and while no block arrived the view grew older than one poll period, which
 > R39.8.0aj forbids.
 
+> **Status note (2026-12-17, Reloaded-original, clean side).** *A time limit for the
+> mempool poll.* One addition to R39.8.0ai. No sentence above is changed.
+>
+> The poll of one endpoint ends 60 s after its `GetMempoolTx` request was sent at the
+> latest, whether its stream is silent or still sending by then. The connection and
+> the request keep their own limits as before. Such an end is a `timeout` failure of
+> that endpoint (status note of 2026-12-15 after R39.11.31, item (b)), and it is
+> handled as a stream that ends with an error: the wallet-owned outputs read until
+> then are the pending view of this pass, and no other endpoint is asked in that
+> pass. One debug line names the endpoint in the form of R39.11.29 and says that
+> the poll reached its limit.
+>
+> Without the limit, an endpoint that kept the stream open without ending it held the
+> pass for as long as it did, and with it every later pass of the background sync,
+> since a pass ends with this poll (R39.8.0aj1).
+
+> **Status note (2026-12-17, Reloaded-original, clean side; maintainer decision of
+> 2026-12-17).** *Which identifiers the poll passes in `Exclude`.* It makes the
+> "already-known transaction identifiers" of R39.8.0ai exact. No sentence above is
+> changed.
+>
+> 1. *What is known.* A transaction is known when an earlier poll of this coin, at
+>    any endpoint, received it, each of its outputs had fields of the full size, and
+>    none of them decrypted with the wallet's key. Its outputs cannot change, so it
+>    can never become a pending receipt. A transaction with an output that could not
+>    be read is not known, so that a damaged answer of one endpoint does not hide a
+>    receipt from the next poll.
+> 2. *What is never excluded.* A transaction with a pending receipt is never in the
+>    list. An endpoint leaves an excluded transaction out of its answer without a
+>    sign, so the node could not tell such a transaction from one that was dropped,
+>    and R39.8.0ah removes a receipt whose transaction does not reappear.
+> 3. *Form.* Each entry is the whole identifier in the byte order in which the
+>    endpoint sent it in `CompactTx.hash` (the internal order); the endpoint
+>    compares it after reversing it. An entry that does not have 32 bytes is not
+>    kept.
+> 4. *Bound.* The list keeps at most 1000 entries, in the order they were first
+>    received, and drops the oldest first. An entry for a transaction that has left
+>    the mempool is harmless (the endpoint ignores it), so nothing else removes
+>    entries. The list is held in memory only and starts empty when the coin is
+>    enabled.
+> 5. *Partial answers.* A transaction received before a poll ended early (its time
+>    limit, or a stream that ended with an error) is known in the same way.
+>
+> *Known limit.* Whether a transaction is known rests on the answer of one endpoint.
+> An answer whose outputs have the full size but wrong content, or that leaves an
+> output out, makes the transaction known, and its receipt is then not shown as
+> pending until the transaction is mined or its entry is dropped from the list. Only
+> the pending view is affected: the scan of the block counts the note as before.
+
 #### Tests
 
 T39.8.0f Background-sync tests shall prove that, after a Light activation
@@ -3776,6 +3893,24 @@ pass scripted, that:
 - a pass that scans refreshes only after its scan;
 - a pass that cannot read the tip refreshes with the wallet's scanned height
   (R39.8.0aj1).
+
+T39.8.0g2 *The time limit of the mempool poll (status note of 2026-12-17 after
+R39.8.0aj1).* Over a local endpoint whose stream sends one wallet-owned output and
+then stays open without ending it, and over one that sends nothing, the poll ends
+at its limit (shortened by the test), with the output read until then in the first
+case and an empty view in the second. The endpoint's exchange is recorded as a
+`timeout`, a second endpoint is not asked, and the debug line carries no path or
+key of the URL. A stream that ends before the limit gives all of its outputs, as before.
+
+T39.8.0g3 *The `Exclude` list (status note of 2026-12-17 on `Exclude`).* Over a
+local endpoint that records each request: the first poll sends an empty list; after
+a poll that received one transaction with a wallet-owned output and one without, the
+next request carries the identifier of the second one only, byte for byte as
+received, and the first one is still reported as pending; a transaction received
+before a poll reached its time limit, or before its stream ended with an error, is
+known as well; an identifier that is not 32 bytes long is not kept, nor is a
+transaction with an output whose fields are short; with more than 1000 known
+transactions the oldest one is dropped first.
 
 #### Deferred Work
 
@@ -3840,6 +3975,60 @@ converts that failure mode into an ordinary retryable error.
 The window this ordering opens -- between choosing notes and recording the
 broadcast, during which nothing marks them -- is closed by the serialization
 requirement of R39.8.0at, not by moving the record earlier.
+
+> **Status note (2026-12-13, Reloaded-original).** The send of a legacy swap's taker fee hands the built
+> transaction to the swap, which saves it before the broadcast (ch.51 R27a). The save runs inside the
+> serialized section of R39.8.0at and establishes nothing in the wallet: a save that fails, or a refused
+> broadcast, leaves every selected note free, as this rule requires. A broadcast of saved bytes builds and
+> signs nothing. Under the same section it asks the backend for the transaction, fails when the transaction
+> is not shown and its expiry height has passed, otherwise broadcasts, and then writes the records of an
+> accepted send (the addresses, the kept own send of R39.11.26a and the wallet database's record) and waits
+> for the confirmation as a first send does. Light mode only.
+
+> **Status note (2026-12-16, Reloaded-original; maintainer's decision of
+> 2026-12-15).** *Native mode.* The note of 2026-12-13 above holds for native
+> mode as well; its last sentence no longer applies. The differences:
+>
+> - the backend is the full node. It is asked for the transaction by its id,
+>   and the bytes are broadcast through it;
+> - of the records of an accepted send only the addresses are written. The
+>   kept own send and the wallet database's record belong to Light mode, and
+>   a broadcast of saved bytes does not open the wallet database;
+> - the height that the expiry is compared with is the full node's tip.
+>
+> *Known limits.* Nothing reserves the notes of a saved fee that never reached
+> the full node, so another send can spend them; the saved fee is then
+> refused and the stage fails. A mined fee that the full node does not show by
+> its id can end the stage with `TakerFeeSendFailed`. No second fee is signed
+> in either case.
+>
+> Nothing here can be reached while R39.11.1a refuses native mode.
+
+> **Status note (2026-12-17, Reloaded-original).** *The record of a
+> transaction the scan has already stored.* The wallet database's record of an
+> accepted send declares the transaction's outputs to the wallet as change and
+> stores them over the notes the database holds for the same outputs. When the
+> block scan has already stored the transaction from its block, each of those
+> notes carries the key scope the scan found it with, and the record's write
+> would replace it. The note is then rebuilt with another address, no longer
+> matches its commitment in the tree, and every build that takes it fails;
+> a later scan does not correct it, and the note stays in the balance.
+>
+> The record therefore reads, in the same write transaction of the wallet
+> database as its store, whether the transaction is held with a mined height:
+>
+> - when it is not, the record is written as before, and the notes it spends
+>   wait for its block (R39.8.0ao);
+> - when it is, the transaction is stored without its outputs to the wallet.
+>   The notes the scan stored stay as they are, the notes it spends stay
+>   marked as spent, a fee is filled in only where the row has none, and the
+>   mined height is kept. No note waits for its block.
+>
+> The case arises when the saved taker fee of the note of 2026-12-13 above is
+> broadcast again after a restart and its block is already scanned, and when
+> a block is mined and scanned between a send's broadcast and its record.
+> A mined height above the chain tip that the wallet database holds counts as
+> not mined.
 
 R39.8.0aq **Release.** The release in the normal case is the block scan: once the
 block containing the transaction is scanned into the shielded wallet database, the
@@ -4067,6 +4256,43 @@ for it, and a build shall not end a send because the file was held:
 > the second it started, with the error text of that tree call; which connection
 > held the file was not recorded.
 
+> **Status note (2026-12-17, Reloaded-original).** *A build while the scan
+> commits.* A pass of the scan commits the chain tip first and the scanned
+> blocks after it, and it may prune old checkpoints of the note commitment tree
+> or rewind the wallet. A build read the heights, the notes, the anchor's root
+> and the notes' paths in four separate reads, so such a commit could fall
+> between two of them: a note committed in between, an anchor pruned in
+> between or a rewind in between made the build fail, and a payment between
+> the two commits of a pass found nothing to spend.
+>
+> 1. *One state.* The four reads of a build are one write transaction, which
+>    waits for the file at its start under item 1. A commit of the scan falls
+>    before or after them, never between two of them. The proving runs after
+>    the transaction.
+> 2. *Still scanning.* A build whose selection does not cover the amount, while
+>    in the same transaction the wallet's chain tip is above its highest scanned
+>    block, fails with an error of its own,
+>    `GenTxError::ShieldedWalletStillScanning`, in place of the insufficient
+>    balance. It is repeated as item 4 repeats a busy build, with the same
+>    pause, budget and bound; one budget, counted from the first failure of
+>    either kind, covers both. When the budget or the bound ends, the error
+>    names the amount found, the amount required and the time waited, and says that
+>    the spendable balance may be higher once the scan is done. A withdrawal
+>    gets it as it gets the busy error.
+> 3. *Nothing else is repeated*, an anchor mismatch included. A shortfall while
+>    the scan has caught up fails at once, as before.
+> 4. *Native mode* does not build from the wallet database and is unchanged.
+>
+> Known limit: no test forces a commit between the reads of the former form,
+> because the next read starts at once and a test that does not rest on timing
+> cannot win the lock in between; item 1 rests on the four reads being inside
+> one transaction. A send whose amount an in-flight spend would cover later
+> still ends with the error when the budget ends.
+>
+> The readiness check of a swap start (chapter 51, status note of 2026-12-17
+> under R100) also treats a Light-mode coin as not ready while its scan is
+> behind.
+
 #### Tests
 
 T39.8.0h In-flight exclusion tests shall prove, for a Light-mode shielded coin:
@@ -4153,6 +4379,52 @@ the budget are installed with the values of R39.8.0ay.
 > refused at once on a connection opened the former way, and waits on a writing
 > connection. The cases that build a transaction need the Sapling parameter
 > files and say so and return where they are absent.
+
+T39.8.0n *The record of a transaction the scan has already stored (the status
+note of 2026-12-17 under R39.8.0ap).* Unit tests over a real wallet database,
+with real Sapling proofs, shall prove: that the change of a sent transaction
+whose own block is scanned before its record is written stays spendable, keeps
+the key scope the scan stored, and a send that takes it builds a transaction
+that verifies; that the same holds for a saved taker fee recorded again after
+its block was scanned, also after a restart, and for a withdrawal whose block
+is scanned before its record; that the history row of such a transaction keeps
+its fee and its mined height, and the note it spends stays spent; that no note
+waits for the block of such a transaction; that a transaction recorded before
+its scan, and a saved fee recorded again before its scan, are recorded and
+held as before; that the record holds the write lock from its read of the
+mined height to its store; and that the record is written when one block, only
+the chain tip, a pruning of the anchor or a rewind is committed before it.
+
+> **Coverage (2026-12-17).** Every case is covered, in the harness of T39.8.0h
+> (`z_note_lock_tests/record_after_scan.rs`, 14 tests).
+
+T39.8.0o *A build while the scan commits, and the wallet scan in the readiness
+check (the status note of 2026-12-17 under R39.8.0ay; chapter 51, the status
+note of that date under R100).* Unit tests over a real wallet database, with
+real Sapling proofs, shall prove, for a send and for a withdrawal: that a build
+succeeds when a note it needs, or one it does not need, is committed after its
+heights are read; when only the chain tip is committed after any of its reads;
+when the anchor is pruned or becomes the oldest kept checkpoint between any two
+of its reads; when the wallet is rewound or other blocks replace the anchor
+between them; and when one block is scanned after any of them. They shall
+prove that a payment made between the two commits of a pass succeeds after a
+second build; that a scan that outlasts the budget ends in the still-scanning
+error with its exact text and the time waited, nothing broadcast and nothing
+recorded, and that the payment succeeds once the scan is done; and that a
+shortfall without a scan fails at once. For the readiness check they shall
+prove that the margin is 3; that 4 blocks behind is not ready, and 0, 1 and 3
+behind and a tip below the scanned height are ready; that an unfinished first
+pass and a sync error make the coin not ready; that one log line is written per
+change and none per check; that the check answers while another connection
+holds the wallet database exclusively; that a coin on its own daemon has no
+wallet-scan condition; that orders pause and resume and `buy` is refused with
+the text of each kind; that a taker fee is not sent while the scan is behind;
+and that a running maker swap still sends its payment.
+
+> **Coverage (2026-12-17).** Every case is covered:
+> `z_note_lock_tests/send_during_scan.rs` (24 tests),
+> `z_note_lock_tests/scan_readiness.rs` (9 tests), and 8 tests in
+> `mm2_main` (order book, taker and maker swap).
 
 #### Deferred Work
 
@@ -8003,6 +8275,49 @@ its mined height.
 > it holds are not rewound when the chain reorganizes; an unmined record in it still falls back to the
 > servers after its expiry (the rule above), so no second payment results.
 
+R39.11.26a **The own-send record outlives every rebuild of the wallet database.** *(binding;
+Reloaded-original, maintainer's decision of 2026-12-13.)* A transaction that this wallet recorded as its
+own accepted broadcast shall keep answering "sent" to the already-sent question until the tip has passed
+its expiry height, across every operation that replaces, recreates or rewinds the wallet database, and
+across a restart after it. Among those operations are the rewind for a changed start point (R39.8.0h),
+the rebuild after a chain divergence, the reset of a stale empty checkpoint, the truncation after a chain
+reorganization, the upgrade of a wallet database of an earlier generation, and the setting aside of a
+wallet database that cannot be read.
+
+1. **Where it is kept.** When the backend accepts a broadcast of a Light-mode send, the transaction's
+   id, its expiry height and its bytes are written to the address-record file of the key (item 3 of
+   R39.8.0bd), which no rebuild replaces. The write happens with the address record and before the wallet
+   database's own record. A write that fails is logged and does not fail the send.
+2. **How it is read.** The already-sent question reads the wallet databases' record first (R39.11.26 and
+   its status note of 2026-11-18), then the kept transactions in the address-record file of every key of
+   the ticker, whichever key is active, then the servers. A kept transaction counts by the judgment of
+   R39.11.26 for an unmined record: an output of exactly the HTLC script, and not past its expiry height
+   against the fresh tip read. One that counts answers "sent" and the transaction is returned. A kept
+   transaction never answers "not sent"; when the kept transactions cannot be read, a warning is logged
+   and the question goes to the servers. The kept transactions are read also when the wallet databases'
+   record cannot be read. This narrows the sentence of R39.11.26 on a record that cannot be read: the
+   servers are asked only when no kept transaction counts. The judgment still takes the tip read, and
+   that read needs the endpoints admitted, which reads the consensus branch binding from the wallet
+   database. With a wallet database whose consensus branch binding cannot be read and no admission still
+   in force, the tip cannot be read and R39.11.26 applies as before.
+3. **When it is removed.** At the end of each scan pass, a kept transaction is removed once the height
+   the wallet database has scanned has passed its expiry height, mined or not. One with no expiry height
+   is removed once the wallet database shows it mined. The scanned height is never above the tip, so no
+   transaction that still answers is removed. Only the active key's file is cleaned.
+4. **Not covered.** The exclusion of in-flight notes (§39.8.0.7) is held in the wallet database and is
+   not carried across a rebuild.
+
+T39.11.w *The kept own-send record (R39.11.26a).* Tests with a scripted backend that holds no mined
+payment shall prove: after a send and the rewind for a changed start point, made through the call the
+activation uses, the already-sent question answers "sent" with the sent transaction; the same after the
+divergence rebuild, and after a new coin instance is opened over the same files; the kept transaction
+stops answering once the tip has passed its expiry height; it is removed once the scan has passed that
+height, and one with no expiry height once it is mined; with a wallet database whose record cannot be
+read, a kept transaction that counts answers "sent", and one past its expiry height leaves the question to
+the servers; with no admission in force and a consensus branch binding that cannot be read, a kept
+transaction is not judged and the question is not answered "sent". The first of these fails without the
+kept record.
+
 R39.11.27 **A fresh swap skips the already-sent question for a shielded coin's own
 payment.** *(binding; Reloaded-original, maintainer Decision AK of 2026-10-28;
 a divergence from R39.11.18's parity contract.)* When the paying coin is a shielded
@@ -8552,6 +8867,83 @@ less and less often, and a server that answers is back at once.
 > is offered. They are recorded in `docs/GLEEC_COMPATIBILITY.md` with "none --
 > no switch exists".
 
+> **Status note (2026-12-15, Reloaded-original; maintainer decisions of
+> 2026-12-15; no switch).** The endpoints follow
+> [chapter 64](64-node-health.md). The note amends R39.11.31 (a), (b), (e) and
+> (h) and the activation of §39.11.6 as follows; what it does not name stands.
+>
+> (a) *Lengths.* A suspension lasts as R64.4 binds: 20 s, doubling up to one
+> hour, where it went up to 12 hours, and it doubles only while at least three
+> endpoints are free (R64.4 item 3). With one or two endpoints it is always
+> 20 s. The two settings of R64.5 apply. Failures of calls that ran at the same
+> time are one failure (R64.4 item 2).
+>
+> (b) *Reasons.* Of the failures of R39.11.31(a), a connection that cannot be
+> made or breaks and `UNAVAILABLE` are `unreachable`; a time bound that passed
+> and `DEADLINE_EXCEEDED` are `timeout`; `CANCELLED` and `ABORTED` are
+> `server_error`; `RESOURCE_EXHAUSTED` is `slow_down`, so with the default
+> settings it gives at least 300 s. A suspended endpoint of any reason is still
+> asked when no other endpoint has answered (R39.11.31(d)). A connection that
+> breaks during a call counts as such also when the client library reports the
+> break with another status code, for example `UNKNOWN`: a status that the
+> client made itself is no answer of the endpoint. A history read that breaks
+> this way ends, and its window is not bisected (R39.11.4b(c) is about a
+> failure that the server reports).
+>
+> (c) *What ends a suspension.* R64.6 item 1: any answer, so a service-level
+> answer (R39.11.31(h)) now ends a suspension that is not `slow_down`. It still
+> never starts one. For the readiness check only a successful answer counts as
+> heard from, as before. A probe of the readiness check that fails suspends the
+> endpoint like any other attempt, and one that is answered ends its suspension.
+>
+> (d) *Admission is this family's check.* An endpoint that is not admitted is
+> left out (R64.2): no operation asks it. The cause of the mark is "not checked
+> yet", whatever the verdict was. Admission keeps its own verdict, its
+> texts and its rhythm of 300 s (item (g) names the one case in which it comes
+> earlier), and an excluded endpoint is not on hold for being excluded. It asks every configured endpoint, also one on a `slow_down`
+> hold, for the reason D39.11.k gives.
+>
+> (e) *Activation.* When no endpoint answered the admission at activation at
+> all, every failure being a transport-level one, the admission is evaluated
+> again 2 s after it ended: at most three evaluations, and none that would
+> begin later than 14 s after the first one began. Each keeps its own bounds,
+> so a slow endpoint has the time it had before; here this section departs from
+> the 5 s of R64.8 item 2. The failures of one endpoint in the whole wait are
+> one failure of its row. After the last one the activation fails with
+> `LightwalletdUnreachable` as before. An admission in which an endpoint
+> answered is not repeated, whatever its verdict. An operation after the
+> activation does not wait in this way.
+>
+> (f) *What stays, against chapter 64.* The order of attempts is the one of
+> R39.11.31(c) and (d): every endpoint that is not suspended in the configured
+> order, also one whose suspension has just ended, and then the suspended ones
+> in the configured order. This departs from R64.1 item 1 and R64.6 item 2. The
+> check of this family is the admission with its own rhythm, so without this a
+> preferred endpoint would come back to its place only with the next admission.
+> The readiness check never starts an admission and does not probe an endpoint
+> that is not admitted; this departs from R64.6 item 3.
+>
+> (g) *An early admission (decision of 2026-12-16).* The next use of the
+> endpoints evaluates the admission again before its 300 s are over when both
+> of these hold: the latest exchange with every admitted endpoint failed at
+> transport level (item (b)), and the last admission found at least one
+> configured endpoint unreachable. Without this, an endpoint that was down
+> during one admission stays unused for up to 300 s although every admitted
+> one has failed since. The rule binds every operation that asks the admitted
+> endpoints: the block download of an activation and of a later pass, the
+> mempool poll, HTLC detection and the agreed reads of chapter 51 R100. Any
+> answer of an admitted endpoint, a service-level one included, means that it
+> did not fail, also while it is on a `slow_down` hold. An endpoint excluded
+> for its verdict (R39.11.7a(a) to (d), (h), (j)) is not unreachable and gives
+> no reason for an early admission. The early admission is an ordinary one: it
+> asks every configured endpoint, and the vote, the binding of R39.11.7a(e) and
+> the rule of R39.11.7a(g) that no evaluation widens it are unchanged, so a
+> wallet without scanned blocks still needs two endpoints that agree. Uses that
+> find the admission due at the same time share one successful evaluation. 300 s
+> stays the longest age of an admission. An ordinary call that failed on every
+> admitted endpoint still makes the next use evaluate the admission, whatever
+> was left out (status update under R39.11.3).
+
 > **Status (2026-10-28).** Implemented. The lightwalletd backend names every
 > endpoint host-only; `BroadcastRejected` carries the endpoint and is logged
 > once at warn level; and an endpoint that fails at transport level is
@@ -8813,6 +9205,33 @@ against scripted endpoints A, B and C in that order:
 - the reported height stays monotonic and the fresh tip of R39.11.10a comes
   from the endpoint that answered;
 - a new backend starts with no endpoint suspended.
+
+T39.11.w An endpoint test shall prove the status note of 2026-12-15 after
+R39.11.31, with an injected clock:
+
+- with three endpoints free the suspensions of one double up to one hour; with
+  two endpoints each lasts 20 s;
+- `RESOURCE_EXHAUSTED` suspends for 300 s, and an answer during that time does
+  not end it; with every endpoint suspended the operation still asks it;
+- a service-level answer ends a suspension after a timeout and starts none;
+- two calls that run at the same time and both fail give one suspension of
+  20 s;
+- an activation whose only endpoint fails twice at transport level and then
+  answers succeeds with three evaluations; with an endpoint that always fails
+  it ends with `LightwalletdUnreachable` after three; with an endpoint that
+  answers and is excluded it ends after one;
+- item (g): an endpoint that was unreachable during the admission and is back
+  serves the next attempt of a block download, and the next agreed HTLC read,
+  after every admitted endpoint has failed, with no time passing on the clock
+  of the admission. No early evaluation happens when an admitted endpoint's
+  latest exchange was answered (also by a service-level answer, also during a
+  `slow_down` hold), when no endpoint was unreachable, or when the only
+  endpoints left out were excluded for their verdict. Two uses at the same time
+  give one evaluation. An endpoint that is back on another branch stays
+  excluded.
+
+The first clause of T39.11.v (the cap) and T39.11.v's clause on service-level
+answers assert the amended rule from 2026-12-15 on.
 
 #### Deferred Work
 
@@ -9867,4 +10286,54 @@ entries in its list cannot be told apart. Passing the position to the fallback c
   repository's code, on the published SQLite documentation of locking and of the
   busy handler, and on the published `rusqlite` and `zcash_client_sqlite` crates;
   no forbidden-class input, so it needs no Dirty Gate pass. No cleared sentence
+  is edited.
+- *Reloaded-original addition (2026-12-13) -- R39.8.0be with T39.8.0m and the status note of that date
+  under R39.8.0h; R39.11.26a with T39.11.w.* What an activation does with a changed start point while a
+  swap of the coin is unfinished, and where the record of the wallet's own sends is kept across a rebuild
+  of the wallet database. Both record the maintainer's decisions of 2026-12-13 and this repository's code;
+  no forbidden-class input, so it needs no Dirty Gate pass. No cleared sentence is edited.
+- *Reloaded-original addition (2026-12-13, PR #622) -- the status note of that date after
+  R39.8.0ap.* The taker fee of a legacy swap is saved by the swap before its broadcast. It describes this
+  repository's code and ch.51 R27a; no forbidden-class input, so it needs no Dirty Gate pass. No cleared
+  sentence is edited.
+- *Reloaded-original addition (2026-12-13, PR #624) -- the status note of
+  that date after R39.5.5.* What the error of the recovery's bound adds for
+  the spend search of an EVM coin. It rests on this repository's code; no
+  forbidden-class input, so it needs no Dirty Gate pass. No cleared sentence
+  is edited.
+- *Reloaded-original addition (2026-12-15) -- the status note of that date
+  after R39.11.31, with T39.11.w.* The endpoints follow chapter 64. It records
+  the maintainer's decisions of 2026-12-15 and, for item (g), of 2026-12-16,
+  and this repository's code; no
+  forbidden-class input, so it needs no Dirty Gate pass. No cleared sentence is
+  edited.
+- *Reloaded-original addition (2026-12-16, PR #637) -- the status note of
+  that date after R39.8.0ap.* The taker fee that is saved before its
+  broadcast, in native mode. It records the maintainer's decision of
+  2026-12-15 and rests on this repository's code and ch.51 R27a; no
+  forbidden-class input, so it needs no Dirty Gate pass. No cleared sentence
+  is edited.
+- *Reloaded-original addition (2026-12-17, PR #651) -- the status note of
+  that date after R39.8.0ap, with T39.8.0n.* The record of a sent transaction
+  that the block scan has already stored as mined. It rests on this
+  repository's code and on the published `zcash_client_sqlite` crate; no
+  forbidden-class input, so it needs no Dirty Gate pass. No cleared sentence
+  is edited.
+- *Reloaded-original addition (2026-12-17, PR #653) -- the status note of
+  that date after R39.8.0ay, with T39.8.0o.* A build while the scan commits:
+  one transaction for its reads, and the repeat while the wallet is still
+  scanning. It rests on this repository's code and on the published
+  `zcash_client_sqlite` crate; no forbidden-class input, so it needs no Dirty
+  Gate pass. No cleared sentence is edited.
+- *Reloaded-original addition (2026-12-17) -- the status note of that date
+  after R39.8.0aj1, with T39.8.0g2.* A time limit for the mempool poll. It
+  rests on this repository's code and the status note of 2026-12-15 after
+  R39.11.31; no forbidden-class input, so it needs no Dirty Gate pass. No
+  cleared sentence is edited.
+- *Reloaded-original addition (2026-12-17) -- the status note of that date
+  on `Exclude`, after R39.8.0aj1, with T39.8.0g3.* Which identifiers the
+  mempool poll passes in `Exclude`. It records the maintainer's decision of
+  2026-12-17 and rests on this repository's code and on the public,
+  MIT-licensed `lightwalletd` servers of Pirate Chain and Zcash; no
+  forbidden-class input, so it needs no Dirty Gate pass. No cleared sentence
   is edited.

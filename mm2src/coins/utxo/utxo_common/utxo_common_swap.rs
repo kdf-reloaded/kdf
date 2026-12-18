@@ -2,8 +2,11 @@
 
 use super::*;
 use crate::broadcast_watch::{hand_over_built, hand_over_outcome, is_electrum_refusal, outcome_of};
+use crate::saved_fee::{SaveFirst, SaveSignedFee, SavedTx};
+use crate::saved_payment::SwapPaymentArgs;
 use crate::swap_evidence::SwapEvidencePolicy;
-use crate::utxo::min_fee_retry::{raise_to_kept_rate, send_with_min_fee_retry, BuildFailure, BuiltSend, SendRate};
+use crate::utxo::min_fee_retry::{raise_to_kept_rate, send_with_min_fee_retry, BuildFailure, BuiltSend, InputCheck,
+                                 SendRate};
 use crate::utxo::rpc_clients::SpentOutputInfo;
 use crate::utxo::zip317::{self, Zip317Bytes};
 use crate::{SpendSafeAmountError, SwapKeyDisagreement};
@@ -186,6 +189,114 @@ where
     send_outputs_from_my_address(coin, outputs)
 }
 
+/// The taker DEX fee of [`send_taker_fee`], signed once and saved before it is broadcast (CRD ch.51 R27): the signed
+/// transaction is handed to `save`, and broadcast only once the swap has saved it. A save that fails broadcasts
+/// nothing. The standard UTXO coins, BCH and QTUM send their fee through it.
+pub async fn send_taker_fee_saved_first<T>(
+    coin: T,
+    dex_fee: &DexFee,
+    fee_pub_key: &[u8],
+    save: SaveSignedFee,
+) -> Result<TransactionEnum, TransactionErr>
+where
+    T: UtxoCommonOps + GetUtxoListOps,
+{
+    let fee_address = try_tx_s!(address_from_raw_pubkey(
+        fee_pub_key,
+        coin.as_ref().conf.pub_addr_prefix,
+        coin.as_ref().conf.pub_t_addr_prefix,
+        coin.as_ref().conf.checksum_type,
+        coin.as_ref().conf.bech32_hrp.clone(),
+        coin.addr_format().clone(),
+    ));
+    let outputs = try_tx_s!(generate_taker_fee_tx_outputs(&coin, dex_fee, &fee_address));
+    crate::utxo::send_outputs_from_my_address_saving(coin, outputs, Some(save))
+        .await
+        .map(TransactionEnum::from)
+}
+
+/// Broadcasts the taker fee a swap saved, again, and signs nothing (CRD ch.51 R27); see
+/// [`crate::utxo::broadcast_saved_utxo_fee`].
+pub async fn broadcast_saved_taker_fee<T>(coin: &T, tx_bytes: &[u8]) -> Result<TransactionEnum, TransactionErr>
+where
+    T: UtxoCommonOps + GetUtxoListOps,
+{
+    crate::utxo::broadcast_saved_utxo_fee(coin, tx_bytes)
+        .await
+        .map(TransactionEnum::from)
+}
+
+/// The maker or the taker payment of a legacy swap (the two are built the same way), signed and saved before it is
+/// broadcast: every signed version is handed to `save`, and broadcast only once the swap has saved it. In native mode
+/// the address of the payment's script is imported before the send, as in [`send_maker_payment`]. The standard UTXO
+/// coins, BCH and QTUM send their payments through it.
+pub async fn send_payment_saved_first<T>(
+    coin: T,
+    payment: &SwapPaymentArgs,
+    save: SaveSignedFee,
+) -> Result<TransactionEnum, TransactionErr>
+where
+    T: UtxoCommonOps + GetUtxoListOps,
+{
+    let SwapPaymentOutputsResult {
+        payment_address,
+        outputs,
+    } = try_tx_s!(generate_swap_payment_outputs(
+        &coin,
+        payment.time_lock,
+        &payment.my_pub,
+        &payment.other_pub,
+        &payment.secret_hash,
+        payment.amount.clone()
+    ));
+    if let UtxoRpcClientEnum::Native(client) = &coin.as_ref().rpc_client {
+        let address = try_tx_s!(payment_address.display_address());
+        client
+            .import_address(&address, &address, false)
+            .compat()
+            .await
+            .map_err(|e| TransactionErr::Plain(ERRL!("{}", e)))?;
+    }
+    crate::utxo::send_outputs_from_my_address_saved_first(coin, outputs, Some(SaveFirst::payment(save)))
+        .await
+        .map(TransactionEnum::from)
+}
+
+/// Broadcasts the payment a swap saved, again, and signs nothing; see [`crate::utxo::broadcast_saved_utxo_tx`].
+pub async fn broadcast_saved_payment<T>(coin: &T, tx_bytes: &[u8]) -> Result<TransactionEnum, TransactionErr>
+where
+    T: UtxoCommonOps + GetUtxoListOps,
+{
+    crate::utxo::broadcast_saved_utxo_tx(coin, tx_bytes, SavedTx::Payment)
+        .await
+        .map(TransactionEnum::from)
+}
+
+/// Whether the saved payment `tx_bytes` can no longer be mined, for a coin whose payment pays a payment script: the
+/// standard UTXO coins, QTUM, BCH and the SLP tokens (with their platform coin). A transaction that pays the payment
+/// script of this swap is a version of the payment, whatever else it holds.
+pub async fn is_saved_payment_dead(
+    coin: &UtxoCoinFields,
+    policy: &SwapEvidencePolicy,
+    tx_bytes: &[u8],
+    payment: &SwapPaymentArgs,
+) -> Result<bool, String> {
+    let redeem_script = payment_script(
+        payment.time_lock,
+        &payment.secret_hash,
+        &try_s!(Public::from_slice(&payment.my_pub)),
+        &try_s!(Public::from_slice(&payment.other_pub)),
+    );
+    let payment_output = Builder::build_p2sh(&dhash160(&redeem_script).into()).to_bytes();
+    crate::utxo::payment_dead::is_payment_dead(coin, policy, tx_bytes, payment.search_from_block, |spender| {
+        Ok(spender
+            .outputs
+            .iter()
+            .any(|output| output.script_pubkey == payment_output))
+    })
+    .await
+}
+
 /// Builds the transaction outputs for a taker fee payment.
 ///
 /// Returns 0 outputs for `NoFee`, 1 for `Standard`, or 2 for `WithBurn`.
@@ -344,9 +455,10 @@ macro_rules! try_build {
 }
 
 /// The legacy HTLC spend shared by the four sends below: the output pays the HTLC value minus the R38.6.6c fee to
-/// `my_address`, and a broadcast the backend refuses for a fee below the node's minimum is repeated once at a raised
+/// `my_address`, and a broadcast the backend refuses for a fee below the node's minimum is repeated at a raised
 /// rate (CRD ch.38 R38.6.6o). The kept rate and the retry rate replace the coin's rate in the R38.6.6c arithmetic of
-/// this send only; the retry also needs an output that stays at or above the coin's dust amount.
+/// this send only; the retry also needs an output that stays at or above the coin's dust amount. `check` is that of
+/// the payment for the two refunds and none for the two claims.
 #[allow(clippy::too_many_arguments)]
 async fn send_legacy_htlc_spend<T: UtxoCommonOps>(
     coin: &T,
@@ -357,11 +469,13 @@ async fn send_legacy_htlc_spend<T: UtxoCommonOps>(
     time_lock: u32,
     key_pair: &KeyPair,
     my_address: &Address,
+    check: InputCheck<'_>,
 ) -> Result<UtxoTx, TransactionErr> {
     let spend_bytes = p2sh_spend_to_p2pkh_bytes(script_data.len(), &redeem_script);
     let (transaction, _) = send_with_min_fee_retry(
         coin.as_ref(),
         true,
+        check,
         |rate| {
             let (prev_tx, redeem_script, script_data) = (prev_tx.clone(), redeem_script.clone(), script_data.clone());
             async move {
@@ -474,6 +588,7 @@ pub fn send_maker_spends_taker_payment<T: UtxoCommonOps>(
             time_lock,
             &key_pair,
             &my_address,
+            InputCheck::NotNeeded,
         )
         .await?;
         Ok(transaction.into())
@@ -534,6 +649,7 @@ pub fn send_taker_spends_maker_payment<T: UtxoCommonOps>(
             time_lock,
             &key_pair,
             &my_address,
+            InputCheck::NotNeeded,
         )
         .await?;
         Ok(transaction.into())
@@ -583,6 +699,7 @@ pub fn send_taker_refunds_payment<T: UtxoCommonOps>(
         &try_tx_fus!(Public::from_slice(maker_pub)),
     );
     let fut = async move {
+        let check = InputCheck::htlc_payment(coin.as_ref(), &redeem_script);
         let transaction = send_legacy_htlc_spend(
             &coin,
             prev_tx,
@@ -592,6 +709,7 @@ pub fn send_taker_refunds_payment<T: UtxoCommonOps>(
             time_lock,
             &key_pair,
             &my_address,
+            check,
         )
         .await?;
         Ok(transaction.into())
@@ -640,6 +758,7 @@ pub fn send_maker_refunds_payment<T: UtxoCommonOps>(
         &try_tx_fus!(Public::from_slice(taker_pub)),
     );
     let fut = async move {
+        let check = InputCheck::htlc_payment(coin.as_ref(), &redeem_script);
         let transaction = send_legacy_htlc_spend(
             &coin,
             prev_tx,
@@ -649,6 +768,7 @@ pub fn send_maker_refunds_payment<T: UtxoCommonOps>(
             time_lock,
             &key_pair,
             &my_address,
+            check,
         )
         .await?;
         Ok(transaction.into())
@@ -1695,6 +1815,33 @@ pub(crate) const MAX_REFUND_WAIT_SECS: u64 = 3600;
 /// Caps the remaining wait at [`MAX_REFUND_WAIT_SECS`].
 pub(crate) fn capped_refund_wait(remaining_secs: u64) -> CanRefundHtlc {
     CanRefundHtlc::HaveToWait(remaining_secs.min(MAX_REFUND_WAIT_SECS))
+}
+
+/// The marker a node's text carries when it rejects a transaction as not yet final.
+const NON_FINAL_MARKER: &str = "non-final";
+
+/// The characters of context kept before and after the marker when a rejection is quoted in a log line.
+const NON_FINAL_QUOTE_BEFORE: usize = 120;
+const NON_FINAL_QUOTE_AFTER: usize = 80;
+
+/// CRD ch.39 R39.5.13, applied to the UTXO family of ch.51 R88 item 3: the node's own text when
+/// `rejection`, the plain text of a refund broadcast failure, says the node rejected the transaction as
+/// non-final (the reject reason of a bitcoind-family node, zcashd included, whether the node answers
+/// directly or an Electrum or lightwalletd server relays it; matched case-insensitively); `None` for any
+/// other failure. The refund stages retry such a rejection through the refund gate until the leg's refund
+/// deadline. A rejection text can also carry the built transaction, so only the neighborhood of the
+/// marker is returned.
+pub fn non_final_rejection(rejection: &str) -> Option<String> {
+    let chars: Vec<char> = rejection.chars().collect();
+    let lower: Vec<char> = rejection.to_lowercase().chars().collect();
+    // Lower-casing can change the length of a text; position the marker in the lower-cased text only
+    // when the two are the same length, otherwise quote from the start.
+    let marker: Vec<char> = NON_FINAL_MARKER.chars().collect();
+    let at = lower.windows(marker.len()).position(|w| w == marker.as_slice())?;
+    let at = if lower.len() == chars.len() { at } else { 0 };
+    let from = at.saturating_sub(NON_FINAL_QUOTE_BEFORE);
+    let to = (at + marker.len() + NON_FINAL_QUOTE_AFTER).min(chars.len());
+    Some(chars[from..to].iter().collect())
 }
 
 /// Decides refund eligibility from the wall clock `now` (seconds), the HTLC `locktime`, and a lazily
@@ -3624,6 +3771,70 @@ mod refund_wait_tests {
             "ticker and kind are expected"
         );
         assert!(!text.contains("srv.example"), "no server name may be in the line");
+    }
+
+    /// A refund as raw hex, long enough that quoting all of it would flood a log line.
+    fn long_raw_refund_hex() -> String { "0400008085202f89".repeat(400) }
+
+    #[test]
+    fn a_non_final_rejection_of_a_coin_daemon_is_recognized_whatever_its_case() {
+        for text in [
+            "non-final (code 64)",
+            "64: non-final",
+            "JsonRpcError { request: \"sendrawtransaction\", error: Response(\"127.0.0.1:9332\", \
+             Object({\"code\": Number(-26), \"message\": String(\"non-final\")})) }",
+            "{\"result\":null,\"error\":{\"code\":-26,\"message\":\"non-final\"},\"id\":\"1\"}",
+            "rpc error: Non-Final (code 64)",
+            "NON-FINAL",
+        ] {
+            let quoted = non_final_rejection(text).unwrap_or_else(|| panic!("recognized: {text}"));
+            assert!(quoted.to_lowercase().contains("non-final"), "{quoted}");
+            assert!(
+                text.contains(quoted.as_str()),
+                "the node's own text is quoted: {quoted}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_non_final_rejection_relayed_by_an_electrum_server_is_recognized_and_quoted_around_the_marker() {
+        let raw = long_raw_refund_hex();
+        let text = format!(
+            "utxo_common_tx.rs:1] JsonRpcError {{ client_info: \"coin: RIN\", request: \
+             \"blockchain.transaction.broadcast\", error: Response(\"electrum1.example:50002\", \
+             Object({{\"code\": Number(1), \"message\": String(\"the transaction was rejected by network \
+             rules.\\n\\nnon-final (code 64)\\n[{raw}]\")}})) }} {raw}"
+        );
+        let quoted = non_final_rejection(&text).expect("recognized");
+        assert!(quoted.contains("non-final (code 64)"), "{quoted}");
+        assert!(quoted.contains("rejected by network"), "{quoted}");
+        assert!(
+            quoted.len() < 400,
+            "the built transaction is not quoted: {} bytes",
+            quoted.len()
+        );
+
+        let upper = text.replace("non-final", "Non-Final");
+        assert!(non_final_rejection(&upper).is_some(), "the case does not matter");
+    }
+
+    #[test]
+    fn a_rejection_that_is_not_non_final_is_not_recognized() {
+        let raw = long_raw_refund_hex();
+        for text in [
+            "bad-txns-inputs-missingorspent".to_owned(),
+            "{\"code\":-25,\"message\":\"bad-txns-inputs-missingorspent\"}".to_owned(),
+            "insufficient fee".to_owned(),
+            "min relay fee not met, 100 < 226 (code 66)".to_owned(),
+            "mandatory-script-verify-flag-failed (Script failed an OP_CHECKLOCKTIMEVERIFY operation) (code 16)"
+                .to_owned(),
+            "non-BIP68-final (code 64)".to_owned(),
+            format!("the transaction was rejected by network rules.\n\nbad-txns-inputs-missingorspent\n[{raw}]"),
+            "every server is unreachable".to_owned(),
+            String::new(),
+        ] {
+            assert_eq!(non_final_rejection(&text), None, "{text:.120}");
+        }
     }
 
     fn empty_tx() -> UtxoTx { UtxoTx::default() }

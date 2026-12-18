@@ -33,6 +33,26 @@ pub enum GenTxError {
         /// that was not repeated.
         waited_secs: u64,
     },
+    /// The build found too little to spend while the wallet database's chain tip was above its highest
+    /// scanned block: the scan of new blocks had not finished, and notes it holds back until then may cover
+    /// the amount (CRD ch.39, the note after R39.8.0ay). Nothing was broadcast or recorded.
+    #[display(
+        fmt = "Only {} {} was found spendable and at least {} is required; the wallet was still scanning new \
+               blocks, so the spendable balance may be higher once the scan is done (waited {} s)",
+        available,
+        coin,
+        required,
+        waited_secs
+    )]
+    ShieldedWalletStillScanning {
+        coin: String,
+        /// What the last build found spendable.
+        available: BigDecimal,
+        required: BigDecimal,
+        /// How long the build was repeated after its first such failure, in whole seconds; 0 for a build
+        /// that was not repeated.
+        waited_secs: u64,
+    },
     #[display(
         fmt = "Not enough {} to generate a tx: available {}, required at least {}",
         coin,
@@ -181,6 +201,7 @@ impl From<GenTxError> for WithdrawError {
             | GenTxError::NumConversion(_)
             | GenTxError::ShieldedWalletDb(_)
             | GenTxError::ShieldedWalletDbBusy { .. }
+            | GenTxError::ShieldedWalletStillScanning { .. }
             | GenTxError::TxReadError { .. } => WithdrawError::InternalError(gen_tx.to_string()),
             // Actionable by the user (upgrade), so it keeps its own message rather
             // than being flattened into an internal error.
@@ -206,6 +227,26 @@ pub enum SendOutputsErr {
         _0
     )]
     InFlightSpendWaitTimeout(u64),
+    /// The swap could not save the signed taker fee, so it was not broadcast (CRD ch.51 R27).
+    #[display(fmt = "the signed fee transaction was not saved, so it was not broadcast: {}", _0)]
+    SignedFeeNotSaved(String),
+    /// The saved taker fee could not be broadcast and the backend does not show it (CRD ch.51 R27).
+    #[display(
+        fmt = "the saved fee transaction could not be broadcast and is not on the chain: {}",
+        _0
+    )]
+    SavedFeeNotSent(String),
+    /// The saved taker fee is not on the chain and is past its expiry height: no block can take it any more
+    /// (CRD ch.51 R27).
+    #[display(
+        fmt = "the saved fee transaction is not on the chain and expired at height {}, before the next block {}",
+        expiry_height,
+        next_height
+    )]
+    SavedFeeExpired {
+        expiry_height: u32,
+        next_height: u32,
+    },
 }
 
 /// Failure to record a broadcast shielded transaction in the wallet database

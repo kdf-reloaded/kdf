@@ -22,6 +22,7 @@
 pub mod bch;
 pub mod bch_and_slp_tx_history;
 mod bchd_grpc;
+#[path = "utxo/chain_room.rs"] pub mod chain_room;
 #[allow(clippy::all, dead_code)]
 #[rustfmt::skip]
 #[path = "utxo/pb.rs"]
@@ -29,6 +30,7 @@ mod bchd_pb;
 pub mod header_layout_fallback;
 mod header_time_only;
 pub mod min_fee_retry;
+pub(crate) mod payment_dead;
 pub mod qtum;
 pub mod rpc_clients;
 pub mod slp;
@@ -74,7 +76,7 @@ pub use keys::{Address, AddressFormat as UtxoAddressFormat, AddressHashEnum, Key
                Type as ScriptType};
 #[cfg(not(target_arch = "wasm32"))]
 use lightning_invoice::Currency as LightningCurrency;
-use min_fee_retry::{send_with_min_fee_retry, BuildFailure, BuiltSend, SendRate};
+use min_fee_retry::{send_with_min_fee_retry, BuildFailure, BuiltSend, InputCheck, SendRate};
 use mm2_core::mm_ctx::MmArc;
 use mm2_err_handle::prelude::*;
 use mm2_metrics::MetricsArc;
@@ -107,8 +109,8 @@ use utxo_signer::{refuse_sighash_suffix_for_hardware_wallet, refuse_transaction_
                   TxProvider, TxProviderError, UtxoSignTxError, UtxoSignTxResult};
 
 use self::rpc_clients::{electrum_script_hash, ElectrumClient, ElectrumOwner, ElectrumRpcRequest, EstimateFeeMethod,
-                        EstimateFeeMode, NativeClient, UnspentInfo, UnspentMap, UtxoRpcClientEnum, UtxoRpcError,
-                        UtxoRpcFut, UtxoRpcResult};
+                        EstimateFeeMode, NativeClient, UnspentConfirmation, UnspentInfo, UnspentMap,
+                        UtxoRpcClientEnum, UtxoRpcError, UtxoRpcFut, UtxoRpcResult};
 use super::{big_decimal_from_sat_unsigned, BalanceError, BalanceFut, BalanceResult, CoinBalance, CoinsContext,
             DerivationMethod, FeeApproxStage, FoundSwapTxSpend, HistorySyncState, KmdRewardsDetails, MarketCoinOps,
             MmCoin, NumConversError, NumConversResult, PrivKeyActivationPolicy, PrivKeyNotAllowed, PrivKeyPolicy,
@@ -120,6 +122,8 @@ use crate::coin_balance::{EnableCoinScanPolicy, HDAddressBalanceScanner};
 use crate::hd_wallet::{HDAccountOps, HDAccountsMutex, HDAddress, HDWalletCoinOps, HDWalletOps, InvalidBip44ChainError};
 use crate::hd_wallet_storage::{HDAccountStorageItem, HDWalletCoinStorage, HDWalletStorageError, HDWalletStorageResult};
 use crate::rpc_command::get_my_address::PathToAddress;
+pub(crate) use crate::saved_fee::SIGNED_FEE_NOT_SAVED;
+use crate::saved_fee::{broadcast_then_look, tells_not_saved, SaveFirst, SaveSignedFee, SavedTx};
 use crate::utxo::tx_cache::UtxoVerboseCacheShared;
 use crate::utxo::utxo_block_header_storage::BlockHeaderStorageError;
 use crate::TransactionErr;
@@ -437,6 +441,9 @@ impl From<CachedUnspentInfo> for UnspentInfo {
             outpoint: cached.outpoint,
             value: cached.value,
             height: None,
+            // An output the record supplies belongs to a transaction this node broadcast and the backend has not
+            // listed yet; a listed copy of the same outpoint that the backend calls confirmed is kept instead.
+            confirmation: UnspentConfirmation::Unconfirmed,
         }
     }
 }
@@ -469,12 +476,17 @@ pub struct RecentlySpentOutPoints {
     input_to_output_map: HashMap<CachedUnspentInfo, HashSet<CachedUnspentInfo>>,
     /// Maps CachedUnspentInfo A to a set of CachedUnspentInfo that `were spent by` A
     output_to_input_map: HashMap<CachedUnspentInfo, HashSet<CachedUnspentInfo>>,
+    /// Maps an input to the transaction this node sent that spends it. The two maps above follow a chain of sends to
+    /// its last outputs and do not keep that id.
+    spenders: HashMap<OutPoint, H256>,
     /// Cache includes only outputs having script_pubkey == for_script_pubkey
     for_script_pubkey: Bytes,
     /// Withdraws built and signed by this node, keyed by the SHA-256 digest of the exact serialized transaction
     /// bytes the withdraw returned. They are not consulted by [`Self::replace_spent_outputs_with_cache`].
     pending_withdraws: HashMap<H256, PendingWithdraw>,
     pending_withdraw_seq: u64,
+    /// What the coin knows of the wallet's chain of unconfirmed transactions (`chain_room`).
+    chain: chain_room::ChainKnowledge,
 }
 
 impl RecentlySpentOutPoints {
@@ -482,9 +494,11 @@ impl RecentlySpentOutPoints {
         RecentlySpentOutPoints {
             input_to_output_map: HashMap::new(),
             output_to_input_map: HashMap::new(),
+            spenders: HashMap::new(),
             for_script_pubkey,
             pending_withdraws: HashMap::new(),
             pending_withdraw_seq: 0,
+            chain: Default::default(),
         }
     }
 
@@ -559,7 +573,10 @@ impl RecentlySpentOutPoints {
     }
 
     pub fn add_spent(&mut self, inputs: Vec<UnspentInfo>, spend_tx_hash: H256, outputs: Vec<TransactionOutput>) {
-        let inputs: HashSet<_> = inputs.into_iter().map(From::from).collect();
+        self.note_own_send();
+        let inputs: HashSet<CachedUnspentInfo> = inputs.into_iter().map(From::from).collect();
+        self.spenders
+            .extend(inputs.iter().map(|input| (input.outpoint, spend_tx_hash)));
         let to_replace: HashSet<_> = outputs
             .iter()
             .enumerate()
@@ -605,6 +622,9 @@ impl RecentlySpentOutPoints {
             self.input_to_output_map.insert(input, to_replace.clone());
         }
     }
+
+    /// The id of the transaction this node sent that spends `outpoint`, as far as the record knows.
+    pub(crate) fn spender_of(&self, outpoint: &OutPoint) -> Option<H256> { self.spenders.get(outpoint).copied() }
 
     /// Whether `unspent` is an output of a transaction this node built and signed, which the record entered after
     /// the backend accepted it: the outputs [`Self::replace_spent_outputs_with_cache`] supplies as replacements.
@@ -778,6 +798,10 @@ pub struct UtxoCoinConf {
     /// The switch `min_fee_retry` and the raised rate kept after an accepted retry (CRD ch.38 R38.6.6o
     /// items 8 and 9).
     pub min_fee_retry: min_fee_retry::MinFeeRetry,
+    /// The optional `unconfirmed_chain_limit` key: the node's limit of unconfirmed transactions in one chain,
+    /// [`chain_room::DEFAULT_UNCONFIRMED_CHAIN_LIMIT`] when the key is absent, `0` for no limit (no check of the
+    /// room of the wallet's chain of unconfirmed transactions, no measurement).
+    pub unconfirmed_chain_limit: u32,
 }
 
 impl UtxoCoinConf {
@@ -827,6 +851,9 @@ pub struct UtxoCoinFields {
     /// `true` when [`Self::recently_spent_outpoints`] is the shared record of the QTUM family. Its lock then replaces
     /// [`UTXO_LOCK`] for the builds of this coin (D38.6.4Q.4 status note, item 4).
     pub spent_record_is_shared: bool,
+    /// The places reserved by running swaps in the wallet's chain of unconfirmed transactions (`chain_room`). QTUM
+    /// and its QRC20 tokens share it as they share [`Self::recently_spent_outpoints`].
+    pub chain_places: Arc<chain_room::ChainPlaces>,
     pub tx_hash_algo: TxHashAlgo,
     /// The flag determines whether to use mature unspent outputs *only* to generate transactions.
     /// https://github.com/KomodoPlatform/atomicDEX-API/issues/1181
@@ -1188,12 +1215,19 @@ pub trait UtxoCommonOps:
         let pubkey = Public::Compressed(H264::from(extended_pubkey.public_key().serialize()));
         self.address_from_pubkey(&pubkey)
     }
+
+    /// The coins whose places this coin's ledger of chain places holds (`chain_room::LedgerScope`): a coin of its
+    /// own unless the coin says otherwise.
+    fn chain_ledger_scope(&self) -> chain_room::LedgerScope {
+        chain_room::LedgerScope::coin(&self.as_ref().conf.ticker)
+    }
 }
 
 #[async_trait]
 #[cfg_attr(test, mockable)]
 pub trait GetUtxoListOps {
-    /// Returns available unspents in ascending order
+    /// Returns available unspents in spending order ([`UnspentConfirmation`] order, ascending by value inside each
+    /// state)
     /// + `RecentlySpentOutPoints` MutexGuard for further interaction (e.g. to add new transaction to it).
     /// The function uses either [`GetUtxoListOps::get_all_unspent_ordered_list`] or [`GetUtxoListOps::get_mature_unspent_ordered_list`]
     /// depending on the coin configuration.
@@ -1202,7 +1236,8 @@ pub trait GetUtxoListOps {
         address: &Address,
     ) -> UtxoRpcResult<(Vec<UnspentInfo>, RecentlySpentOutPointsGuard<'_>)>;
 
-    /// Returns available unspents in ascending order
+    /// Returns available unspents in spending order ([`UnspentConfirmation`] order, ascending by value inside each
+    /// state)
     /// + `RecentlySpentOutPoints` MutexGuard for further interaction (e.g. to add new transaction to it).
     ///
     /// # Important
@@ -1214,7 +1249,8 @@ pub trait GetUtxoListOps {
         address: &Address,
     ) -> UtxoRpcResult<(Vec<UnspentInfo>, RecentlySpentOutPointsGuard<'_>)>;
 
-    /// Returns available mature and immature unspents in ascending order
+    /// Returns available mature and immature unspents in spending order ([`UnspentConfirmation`] order, ascending by
+    /// value inside each state)
     /// + `RecentlySpentOutPoints` MutexGuard for further interaction (e.g. to add new transaction to it).
     ///
     /// # Important
@@ -1230,7 +1266,8 @@ pub trait GetUtxoListOps {
 #[async_trait]
 #[cfg_attr(test, mockable)]
 pub trait GetUtxoMapOps {
-    /// Returns available unspents in ascending order for every given `addresses`
+    /// Returns available unspents in spending order ([`UnspentConfirmation`] order, ascending by value inside each
+    /// state) for every given `addresses`
     /// + `RecentlySpentOutPoints` MutexGuard for further interaction (e.g. to add new transaction to it).
     /// The function uses either [`GetUtxoMapOps::get_all_unspent_ordered_map`] or [`GetUtxoMapOps::get_mature_unspent_ordered_map`]
     /// depending on the coin configuration.
@@ -1239,7 +1276,8 @@ pub trait GetUtxoMapOps {
         addresses: Vec<Address>,
     ) -> UtxoRpcResult<(UnspentMap, RecentlySpentOutPointsGuard<'_>)>;
 
-    /// Returns available unspents in ascending order for every given `addresses`
+    /// Returns available unspents in spending order ([`UnspentConfirmation`] order, ascending by value inside each
+    /// state) for every given `addresses`
     /// + `RecentlySpentOutPoints` MutexGuard for further interaction (e.g. to add new transaction to it).
     ///
     /// # Important
@@ -1251,7 +1289,8 @@ pub trait GetUtxoMapOps {
         addresses: Vec<Address>,
     ) -> UtxoRpcResult<(UnspentMap, RecentlySpentOutPointsGuard<'_>)>;
 
-    /// Returns available mature and immature unspents in ascending order for every given `addresses`
+    /// Returns available mature and immature unspents in spending order ([`UnspentConfirmation`] order, ascending by
+    /// value inside each state) for every given `addresses`
     /// + `RecentlySpentOutPoints` MutexGuard for further interaction (e.g. to add new transaction to it).
     ///
     /// # Important
@@ -2422,11 +2461,37 @@ async fn send_outputs_from_my_address_impl<T>(
 where
     T: UtxoCommonOps + GetUtxoListOps,
 {
+    send_outputs_from_my_address_saving(coin, outputs, None).await
+}
+
+/// [`send_outputs_from_my_address_impl`] whose signed transaction, when `save` is given, is handed to `save` and
+/// broadcast only once it is saved (CRD ch.51 R27): the send of a taker fee.
+pub(crate) async fn send_outputs_from_my_address_saving<T>(
+    coin: T,
+    outputs: Vec<TransactionOutput>,
+    save: Option<SaveSignedFee>,
+) -> Result<UtxoTx, TransactionErr>
+where
+    T: UtxoCommonOps + GetUtxoListOps,
+{
+    send_outputs_from_my_address_saved_first(coin, outputs, save.map(SaveFirst::fee)).await
+}
+
+/// [`send_outputs_from_my_address_saving`] with a save that says what the transaction is: a taker fee or a swap
+/// payment.
+pub(crate) async fn send_outputs_from_my_address_saved_first<T>(
+    coin: T,
+    outputs: Vec<TransactionOutput>,
+    save: Option<SaveFirst>,
+) -> Result<UtxoTx, TransactionErr>
+where
+    T: UtxoCommonOps + GetUtxoListOps,
+{
     let sender = try_tx_s!(
         active_utxo_sender_address(coin.as_ref(), "UTXO Swap V2 wallet-funded transaction sender selection").await
     );
     let (unspents, recently_sent_txs) = try_tx_s!(coin.get_unspent_ordered_list(&sender.address).await);
-    generate_and_send_tx_from_sender(
+    generate_and_send_tx_from_sender_saving(
         &coin,
         sender,
         unspents,
@@ -2434,6 +2499,7 @@ where
         FeePolicy::SendExact,
         recently_sent_txs,
         outputs,
+        save,
     )
     .await
 }
@@ -2442,7 +2508,7 @@ where
 /// by V2 swap wallet-funded HTLC creation so HD/Trezor activation does not fall
 /// back to the Iguana address/keypair path.
 ///
-/// A broadcast the backend refuses for a fee below the node's minimum is repeated once at a raised rate
+/// A broadcast the backend refuses for a fee below the node's minimum is repeated at a raised rate
 /// (CRD ch.38 R38.6.6o). The unspents and the guard of the first attempt are used again: the refused transaction
 /// spent nothing.
 async fn generate_and_send_tx_from_sender<T>(
@@ -2451,15 +2517,58 @@ async fn generate_and_send_tx_from_sender<T>(
     unspents: Vec<UnspentInfo>,
     required_inputs: Option<Vec<UnspentInfo>>,
     fee_policy: FeePolicy,
-    mut recently_spent: RecentlySpentOutPointsGuard<'_>,
+    recently_spent: RecentlySpentOutPointsGuard<'_>,
     outputs: Vec<TransactionOutput>,
 ) -> Result<UtxoTx, TransactionErr>
 where
     T: UtxoCommonOps,
 {
+    generate_and_send_tx_from_sender_saving(
+        coin,
+        sender,
+        unspents,
+        required_inputs,
+        fee_policy,
+        recently_spent,
+        outputs,
+        None,
+    )
+    .await
+}
+
+/// [`generate_and_send_tx_from_sender`] with an optional `save` (CRD ch.51 R27). When it is given, every signed
+/// transaction is handed to `save` before its broadcast, and a save that fails broadcasts nothing; the broadcast
+/// then counts an "already known" answer as sent and, after any other error, asks the backend once more whether it
+/// shows the transaction. The retry at a raised rate after a refusal for a fee below the node's minimum hands its
+/// own transaction to `save` before its broadcast, so the record holds the bytes about to be broadcast. The inputs
+/// of every version are taken from the same list in the same order, so each spends the first input of all the earlier
+/// ones, and no two of them can both be mined. The check whether a saved payment is dead ([`payment_dead`]) relies on
+/// the shared first input: it looks at that input only, and a new payment is signed once it is spent.
+///
+/// The guard of the recently spent outputs is held from the listing to the entry of the accepted transaction, so no
+/// other send of the coin selects the same inputs meanwhile.
+#[allow(clippy::too_many_arguments)]
+async fn generate_and_send_tx_from_sender_saving<T>(
+    coin: &T,
+    sender: ActiveUtxoAddress,
+    unspents: Vec<UnspentInfo>,
+    required_inputs: Option<Vec<UnspentInfo>>,
+    fee_policy: FeePolicy,
+    mut recently_spent: RecentlySpentOutPointsGuard<'_>,
+    outputs: Vec<TransactionOutput>,
+    save: Option<SaveFirst>,
+) -> Result<UtxoTx, TransactionErr>
+where
+    T: UtxoCommonOps,
+{
+    let save_given = save.is_some();
     let (signed, spent_unspents) = send_with_min_fee_retry(
         coin.as_ref(),
         true,
+        InputCheck::Wallet {
+            address: &sender.address,
+            recently_spent: &recently_spent,
+        },
         |rate| {
             futures::FutureExt::map(
                 build_and_sign_from_sender(
@@ -2474,18 +2583,164 @@ where
                 |built| built.map_err(BuildFailure::Failed),
             )
         },
-        |tx| async move {
-            coin.broadcast_tx(&tx)
-                .await
-                .map(|_| ())
-                .map_err(|e| format!("{}:{}] {:?}", file!(), line!(), e))
+        |tx| {
+            let save = save.clone();
+            async move {
+                match save {
+                    Some(save) => save_then_broadcast(coin, &tx, save).await,
+                    None => coin
+                        .broadcast_tx(&tx)
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| format!("{}:{}] {:?}", file!(), line!(), e)),
+                }
+            }
         },
     )
-    .await?;
+    .await
+    .map_err(|err| plain_if_not_saved(err, save_given))?;
 
     recently_spent.add_spent(spent_unspents, signed.hash(), signed.outputs.clone());
 
     Ok(signed)
+}
+
+/// The error of a send that was given a save (`save_given`), as the caller reports it (CRD ch.51 R27a). The retry
+/// module keeps the transaction of a failed broadcast in its error; one that was not saved was not broadcast, so an
+/// error whose text says so ([`SavedTx::not_saved`]) becomes a plain error with the same text and carries no
+/// transaction. Every other error, and every error of a send without a save, stays as it is.
+pub(crate) fn plain_if_not_saved(err: TransactionErr, save_given: bool) -> TransactionErr {
+    match err {
+        TransactionErr::TxRecoverable(_, text) if save_given && tells_not_saved(&text) => TransactionErr::Plain(text),
+        other => other,
+    }
+}
+
+/// Hands `tx` to the save of `first` and broadcasts it only once it is saved (CRD ch.51 R27), through
+/// [`broadcast_then_look`].
+pub(crate) async fn save_then_broadcast<T>(coin: &T, tx: &UtxoTx, first: SaveFirst) -> Result<(), String>
+where
+    T: AsRef<UtxoCoinFields> + UtxoTxBroadcastOps,
+{
+    if let Err(e) = (first.save)(tx.tx_hex()).await {
+        return Err(format!("{}: {e}", first.what.not_saved()));
+    }
+    broadcast_then_look(
+        || async {
+            coin.broadcast_tx(tx)
+                .await
+                .map(|_| ())
+                .map_err(|e| format!("{}:{}] {:?}", file!(), line!(), e))
+        },
+        || utxo_tx_shown(coin.as_ref(), tx),
+    )
+    .await
+}
+
+/// Whether the coin's backend shows `tx`, waiting or mined, when asked for it by id (CRD ch.51 R27). A backend that
+/// cannot answer does not show it. A full node without a transaction index finds a waiting transaction only; a
+/// broadcast of a mined one is answered as already in the chain.
+async fn utxo_tx_shown(coin: &UtxoCoinFields, tx: &UtxoTx) -> bool {
+    coin.rpc_client
+        .get_transaction_bytes(&tx.hash().reversed().into())
+        .compat()
+        .await
+        .is_ok()
+}
+
+/// [`broadcast_saved_utxo_tx`] of the taker fee a swap saved.
+pub(crate) async fn broadcast_saved_utxo_fee<T>(coin: &T, tx_bytes: &[u8]) -> Result<UtxoTx, TransactionErr>
+where
+    T: UtxoCommonOps + GetUtxoListOps,
+{
+    broadcast_saved_utxo_tx(coin, tx_bytes, SavedTx::TakerFee).await
+}
+
+/// Broadcasts `tx_bytes`, the taker fee or the payment a swap saved, again (CRD ch.51 R27): nothing is signed. A
+/// transaction the backend shows counts as sent without a broadcast; otherwise the bytes are broadcast as they are,
+/// an "already known" answer counts as sent, and after any other error the backend is asked once more.
+///
+/// The guard of the recently spent outputs is held over the broadcast, and an accepted broadcast enters the inputs
+/// the listing shows as spent, so no other send of the coin selects them. A listing that fails leaves the entry out:
+/// the backend's own memory pool then keeps the inputs from being spent twice.
+pub(crate) async fn broadcast_saved_utxo_tx<T>(
+    coin: &T,
+    tx_bytes: &[u8],
+    what: SavedTx,
+) -> Result<UtxoTx, TransactionErr>
+where
+    T: UtxoCommonOps + GetUtxoListOps,
+{
+    let tx = saved_tx_from_bytes(coin.as_ref(), tx_bytes, what)?;
+    if utxo_tx_shown(coin.as_ref(), &tx).await {
+        return Ok(tx);
+    }
+    let context = match what {
+        SavedTx::TakerFee => "UTXO saved taker fee broadcast sender selection",
+        SavedTx::Payment => "UTXO saved payment broadcast sender selection",
+    };
+    let sender = try_tx_s!(active_utxo_sender_address(coin.as_ref(), context).await);
+    let listing = coin.get_unspent_ordered_list(&sender.address).await;
+    broadcast_listed_saved_tx(coin.as_ref(), &tx, what, listing, || async {
+        coin.as_ref()
+            .rpc_client
+            .send_raw_transaction(tx_bytes.to_vec().into())
+            .compat()
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("{:?}", e))
+    })
+    .await?;
+    Ok(tx)
+}
+
+/// The transaction of `tx_bytes`, the taker fee or the payment a swap saved. The error does not quote the bytes.
+fn saved_tx_from_bytes(coin: &UtxoCoinFields, tx_bytes: &[u8], what: SavedTx) -> Result<UtxoTx, TransactionErr> {
+    match try_tx_s!(utxo_common::tx_enum_from_bytes(coin, tx_bytes)) {
+        TransactionEnum::UtxoTx(tx) => Ok(tx),
+        _ => Err(TransactionErr::Plain(ERRL!(
+            "the saved {} is not a UTXO transaction",
+            what.name()
+        ))),
+    }
+}
+
+/// The part of a saved transaction's broadcast after the first look (CRD ch.51 R27a), shared by the UTXO coins and
+/// the SLP tokens: `send` broadcasts `tx` through [`broadcast_then_look`], and an accepted broadcast enters the
+/// inputs that `listing` shows as spent. The guard of `listing` is held until that entry; a listing that failed
+/// leaves the entry out, and the guard is then taken here.
+async fn broadcast_listed_saved_tx<'a, Broadcast, BroadcastFut>(
+    coin: &'a UtxoCoinFields,
+    tx: &UtxoTx,
+    what: SavedTx,
+    listing: UtxoRpcResult<(Vec<UnspentInfo>, RecentlySpentOutPointsGuard<'a>)>,
+    send: Broadcast,
+) -> Result<(), TransactionErr>
+where
+    Broadcast: FnOnce() -> BroadcastFut,
+    BroadcastFut: std::future::Future<Output = Result<(), String>>,
+{
+    let (listed, mut recently_spent) = match listing {
+        Ok((listed, guard)) => (listed, guard),
+        Err(e) => {
+            common::log::warn!(
+                "{}: the unspent outputs could not be listed before the saved {} broadcast: {}",
+                coin.conf.ticker,
+                what.name(),
+                e
+            );
+            (Vec::new(), coin.recently_spent_outpoints.lock().await)
+        },
+    };
+    try_tx_s!(broadcast_then_look(send, || utxo_tx_shown(coin, tx)).await);
+    let spent: Vec<UnspentInfo> = listed
+        .into_iter()
+        .filter(|unspent| tx.inputs.iter().any(|input| input.previous_output == unspent.outpoint))
+        .collect();
+    if !spent.is_empty() {
+        recently_spent.add_spent(spent, tx.hash(), tx.outputs.clone());
+    }
+    Ok(())
 }
 
 async fn build_and_sign_from_sender<T>(
@@ -2517,6 +2772,8 @@ where
             outpoint: input.previous_output,
             value: input.amount,
             height: None,
+            // Only the outpoint and the value of a spent input are kept by the record.
+            confirmation: UnspentConfirmation::NotKnown,
         })
         .collect();
 
@@ -2579,6 +2836,8 @@ where
             outpoint: input.previous_output,
             value: input.amount,
             height: None,
+            // Only the outpoint and the value of a spent input are kept by the record.
+            confirmation: UnspentConfirmation::NotKnown,
         })
         .collect();
 
@@ -2623,12 +2882,13 @@ where
         recently_spent,
         outputs,
         false,
+        None,
     )
     .await
 }
 
 /// As [`generate_and_send_tx`], and a broadcast the backend refuses for a fee below the node's minimum is repeated
-/// once at a raised rate (CRD ch.38 R38.6.6o). The SLP token sends use [`generate_and_send_tx`], which the rule
+/// at a raised rate (CRD ch.38 R38.6.6o). The SLP token sends use [`generate_and_send_tx`], which the rule
 /// does not cover.
 async fn generate_and_send_tx_with_min_fee_retry<T>(
     coin: &T,
@@ -2649,10 +2909,16 @@ where
         recently_spent,
         outputs,
         true,
+        None,
     )
     .await
 }
 
+/// The send of [`generate_and_send_tx`] and [`generate_and_send_tx_with_min_fee_retry`], with an optional `save`
+/// (CRD ch.51 R27a). When it is given, the signed transaction is handed to `save` before its broadcast, and a save
+/// that fails broadcasts nothing, enters nothing and answers a plain error. `recently_spent` is the guard of the
+/// listing the unspents come from; it is held until the accepted transaction is entered.
+#[allow(clippy::too_many_arguments)]
 async fn generate_and_send_tx_inner<T>(
     coin: &T,
     unspents: Vec<UnspentInfo>,
@@ -2661,10 +2927,12 @@ async fn generate_and_send_tx_inner<T>(
     mut recently_spent: RecentlySpentOutPointsGuard<'_>,
     outputs: Vec<TransactionOutput>,
     min_fee_retry: bool,
+    save: Option<SaveFirst>,
 ) -> Result<UtxoTx, TransactionErr>
 where
     T: AsRef<UtxoCoinFields> + UtxoTxGenerationOps + UtxoTxBroadcastOps,
 {
+    let save_given = save.is_some();
     let my_address = try_tx_s!(coin.as_ref().derivation_method.iguana_or_err());
     let key_pair = try_tx_s!(coin.as_ref().priv_key_policy.key_pair_or_err());
 
@@ -2673,6 +2941,10 @@ where
     let (signed, spent_unspents) = send_with_min_fee_retry(
         coin.as_ref(),
         min_fee_retry,
+        InputCheck::Wallet {
+            address: my_address,
+            recently_spent: &recently_spent,
+        },
         |rate| {
             futures::FutureExt::map(
                 build_and_sign_iguana(
@@ -2689,14 +2961,22 @@ where
                 |built| built.map_err(BuildFailure::Failed),
             )
         },
-        |tx| async move {
-            coin.broadcast_tx(&tx)
-                .await
-                .map(|_| ())
-                .map_err(|e| format!("{}:{}] {:?}", file!(), line!(), e))
+        |tx| {
+            let save = save.clone();
+            async move {
+                match save {
+                    Some(save) => save_then_broadcast(coin, &tx, save).await,
+                    None => coin
+                        .broadcast_tx(&tx)
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| format!("{}:{}] {:?}", file!(), line!(), e)),
+                }
+            }
         },
     )
-    .await?;
+    .await
+    .map_err(|err| plain_if_not_saved(err, save_given))?;
 
     recently_spent.add_spent(spent_unspents, signed.hash(), signed.outputs.clone());
 

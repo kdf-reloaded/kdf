@@ -2,24 +2,70 @@
 
 use super::swap::ClaimCheck;
 use super::*;
+use crate::saved_fee::SaveFirst;
+use crate::saved_payment::SwapPaymentArgs;
 use crate::{CanRefundHtlc, ClaimGasStep, LegacyClaimant};
 
 #[async_trait]
 impl SwapOps for Qrc20Coin {
     fn send_taker_fee(&self, dex_fee: &DexFee, fee_addr: &[u8], _uuid: &[u8]) -> TransactionFut {
-        let to_address = try_tx_fus!(self.contract_address_from_raw_pubkey(fee_addr));
-        let amount = try_tx_fus!(wei_from_big_decimal(
-            &dex_fee.total_spend_amount().to_decimal(),
-            self.utxo.decimals
-        ));
-        let transfer_output =
-            try_tx_fus!(self.transfer_output(to_address, amount, QRC20_GAS_LIMIT_DEFAULT, QRC20_GAS_PRICE_DEFAULT));
-        let outputs = vec![transfer_output];
+        let outputs = match self.taker_fee_outputs(dex_fee, fee_addr) {
+            Ok(outputs) => outputs,
+            Err(e) => return Box::new(futures01::future::err(e)),
+        };
 
         let selfi = self.clone();
         let fut = async move { selfi.send_contract_calls(outputs).await };
 
         Box::new(fut.boxed().compat())
+    }
+
+    /// The taker fee of `send_taker_fee`, saved before its broadcast (CRD ch.51 R27): the UTXO send's helper hands
+    /// every signed transaction to `save`, every repeat at a raised rate included, while the guard of the recently
+    /// spent outputs is held.
+    async fn send_taker_fee_saved_first(
+        &self,
+        dex_fee: &DexFee,
+        fee_addr: &[u8],
+        _uuid: &[u8],
+        save: crate::saved_fee::SaveSignedFee,
+    ) -> Option<Result<TransactionEnum, TransactionErr>> {
+        let outputs = match self.taker_fee_outputs(dex_fee, fee_addr) {
+            Ok(outputs) => outputs,
+            Err(e) => return Some(Err(e)),
+        };
+        Some(
+            self.send_contract_calls_saving(outputs, Some(SaveFirst::fee(save)))
+                .await,
+        )
+    }
+
+    /// Broadcasts the saved taker fee again and signs nothing (CRD ch.51 R27): the UTXO helper lists the coin's
+    /// unspent outputs through the same call, and so takes the same guard of the recently spent outputs, as the
+    /// coin's own send does.
+    async fn broadcast_saved_taker_fee(&self, tx_bytes: &[u8]) -> Option<Result<TransactionEnum, TransactionErr>> {
+        Some(crate::utxo::utxo_common::broadcast_saved_taker_fee(self, tx_bytes).await)
+    }
+
+    fn saves_payment_before_broadcast(&self) -> bool { crate::utxo::payment_dead::saves_payments(&self.utxo) }
+
+    /// The payment of `send_maker_payment` and `send_taker_payment`, saved before its broadcast, through the send of
+    /// the saved taker fee.
+    async fn send_payment_saved_first(
+        &self,
+        payment: &SwapPaymentArgs,
+        save: crate::saved_fee::SaveSignedFee,
+    ) -> Option<Result<TransactionEnum, TransactionErr>> {
+        Some(self.send_payment_saved_first_impl(payment, save).await)
+    }
+
+    /// The same bytes again, as [`SwapOps::broadcast_saved_taker_fee`] of this coin broadcasts them.
+    async fn broadcast_saved_payment(&self, tx_bytes: &[u8]) -> Option<Result<TransactionEnum, TransactionErr>> {
+        Some(crate::utxo::utxo_common::broadcast_saved_payment(self, tx_bytes).await)
+    }
+
+    async fn is_saved_payment_dead(&self, tx_bytes: &[u8], payment: &SwapPaymentArgs) -> Result<bool, String> {
+        self.is_saved_payment_dead_impl(tx_bytes, payment).await
     }
 
     fn send_maker_payment(

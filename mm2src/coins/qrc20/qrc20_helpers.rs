@@ -1,7 +1,10 @@
 // qrc20_helpers — Constructor, builder, internal methods, and UTXO trait implementations.
 
 use super::*;
-use crate::utxo::min_fee_retry::{send_with_min_fee_retry, BuildFailure, BuiltSend, SendRate};
+use crate::saved_fee::SaveFirst;
+use crate::utxo::min_fee_retry::{send_with_min_fee_retry, BuildFailure, BuiltSend, InputCheck, SendRate};
+use crate::utxo::rpc_clients::UnspentConfirmation;
+use crate::utxo::{plain_if_not_saved, save_then_broadcast};
 
 pub(crate) struct Qrc20CoinBuilder<'a> {
     ctx: &'a MmArc,
@@ -46,6 +49,9 @@ impl<'a> UtxoCoinBuilderCommonOps for Qrc20CoinBuilder<'a> {
     fn ticker(&self) -> &str { self.ticker }
 
     fn shared_electrum_platform(&self) -> Option<&str> { Some(self.platform.as_str()) }
+
+    /// A token's sends are QTUM transactions: the chain is the platform's, and so is its limit.
+    fn chain_limit_conf(&self) -> Option<Json> { Some(crate::coin_conf(self.ctx, &self.platform)) }
 
     async fn decimals(&self, rpc_client: &UtxoRpcClientEnum) -> UtxoCoinBuildResult<u8> {
         if let Some(d) = self.conf()["decimals"].as_u64() {
@@ -174,26 +180,71 @@ impl Qrc20Coin {
         Ok(rate_per_kb + gas_fee)
     }
 
+    /// The contract call that pays the taker fee: a transfer of the fee's total spend amount to the fee address.
+    pub(crate) fn taker_fee_outputs(
+        &self,
+        dex_fee: &DexFee,
+        fee_addr: &[u8],
+    ) -> Result<Vec<ContractCallOutput>, TransactionErr> {
+        let to_address = try_tx_s!(self.contract_address_from_raw_pubkey(fee_addr));
+        let amount = try_tx_s!(wei_from_big_decimal(
+            &dex_fee.total_spend_amount().to_decimal(),
+            self.utxo.decimals
+        ));
+        let transfer_output =
+            try_tx_s!(self.transfer_output(to_address, amount, QRC20_GAS_LIMIT_DEFAULT, QRC20_GAS_PRICE_DEFAULT));
+        Ok(vec![transfer_output])
+    }
+
     /// Generate and send a transaction with the specified UTXO outputs.
     ///
     /// The lock of the address, the shared recently-spent record's guard, is held from the listing through the
     /// broadcast and the entry (CRD ch.38 D38.6.4Q.4 status note, items 3 and 4). A broadcast the backend refused
     /// enters nothing. The process-wide `UTXO_LOCK` is not taken.
     ///
-    /// A broadcast the backend refuses for a fee below the node's minimum is repeated once with the
+    /// A broadcast the backend refuses for a fee below the node's minimum is repeated with the
     /// per-kilobyte part of the fee at a raised rate; the gas part is unchanged (CRD ch.38 R38.6.6o). The unspents
     /// and the guard of the first attempt are used again.
     pub async fn send_contract_calls(
         &self,
         outputs: Vec<ContractCallOutput>,
     ) -> Result<TransactionEnum, TransactionErr> {
+        self.send_contract_calls_saving(outputs, None).await
+    }
+
+    /// [`Qrc20Coin::send_contract_calls`] with an optional `save` (CRD ch.51 R27). When it is given, every signed
+    /// transaction is handed to `save` before its broadcast, through the UTXO send's own helper: a save that fails
+    /// broadcasts nothing and enters nothing, and the broadcast counts an "already known" answer as sent and, after
+    /// any other error, asks the backend once more whether it shows the transaction. Every version at a raised rate is
+    /// handed to `save` before its own broadcast, so the record holds the bytes about to be broadcast. The inputs of
+    /// every version are taken from the same list in the same order, so each spends the first input of all the earlier
+    /// ones, and no two of them can both be mined. The check whether a saved payment is dead
+    /// ([`crate::utxo::payment_dead`]) relies on the shared first input: it looks at that input only, and a new payment
+    /// is signed once it is spent.
+    ///
+    /// The guard of the recently spent outputs is held from the listing to the entry, as for the plain send.
+    pub(crate) async fn send_contract_calls_saving(
+        &self,
+        outputs: Vec<ContractCallOutput>,
+        save: Option<SaveFirst>,
+    ) -> Result<TransactionEnum, TransactionErr> {
+        let save_was_given = save.is_some();
         let (unspents, mut recently_spent) = self
             .qrc20_unspents()
             .await
             .map_err(|e| TransactionErr::Plain(ERRL!("{}", e)))?;
+        let my_address = self
+            .utxo
+            .derivation_method
+            .iguana_or_err()
+            .map_err(|e| TransactionErr::Plain(ERRL!("{}", e)))?;
         let (signed, spent) = send_with_min_fee_retry(
             &self.utxo,
             true,
+            InputCheck::Wallet {
+                address: my_address,
+                recently_spent: &recently_spent,
+            },
             |rate| {
                 let (unspents, outputs) = (unspents.clone(), outputs.clone());
                 async move {
@@ -208,38 +259,48 @@ impl Qrc20Coin {
                     })
                 }
             },
-            |tx| async move {
-                self.utxo
-                    .rpc_client
-                    .send_transaction(&tx)
-                    .compat()
-                    .await
-                    .map(|_| ())
-                    .map_err(|e| format!("{}:{}] {:?}", file!(), line!(), e))
+            |tx| {
+                let save = save.clone();
+                async move {
+                    match save {
+                        Some(save) => save_then_broadcast(self, &tx, save).await,
+                        None => self
+                            .utxo
+                            .rpc_client
+                            .send_transaction(&tx)
+                            .compat()
+                            .await
+                            .map(|_| ())
+                            .map_err(|e| format!("{}:{}] {:?}", file!(), line!(), e)),
+                    }
+                }
             },
         )
-        .await?;
+        .await
+        .map_err(|err| plain_if_not_saved(err, save_was_given))?;
         recently_spent.add_spent(spent, signed.hash(), signed.outputs.clone());
         Ok(signed.into())
     }
 
     /// Generate Qtum UTXO transaction with contract calls.
     ///
-    /// Returns the guard of the shared recently-spent record that the listing took. The caller holds it for as long
-    /// as the transaction is not yet entered: through the broadcast and the entry for a send, through the pending
-    /// entry for a withdraw.
+    /// Returns the listed unspents the transaction was built from, and the guard of the shared recently-spent record
+    /// that the listing took. The caller holds it for as long as the transaction is not yet entered: through the
+    /// broadcast and the entry for a send, through the pending entry for a withdraw.
     pub(crate) async fn generate_qrc20_transaction(
         &self,
         contract_outputs: Vec<ContractCallOutput>,
-    ) -> Result<(GenerateQrc20TxResult, RecentlySpentOutPointsGuard<'_>), MmError<Qrc20GenTxError>> {
+    ) -> Result<(GenerateQrc20TxResult, Vec<UnspentInfo>, RecentlySpentOutPointsGuard<'_>), MmError<Qrc20GenTxError>>
+    {
         let (unspents, recently_spent) = self.qrc20_unspents().await?;
         let (generated, _) = self
-            .build_qrc20_transaction(unspents, contract_outputs, SendRate::First { kept_rate: None })
+            .build_qrc20_transaction(unspents.clone(), contract_outputs, SendRate::First { kept_rate: None })
             .await?;
-        Ok((generated, recently_spent))
+        Ok((generated, unspents, recently_spent))
     }
 
-    /// The unspents of the coin's address in ascending order and the guard of the shared recently-spent record.
+    /// The unspents of the coin's address in spending order (confirmed first, then not known, then unconfirmed;
+    /// ascending by value in each group) and the guard of the shared recently-spent record.
     async fn qrc20_unspents(
         &self,
     ) -> Result<(Vec<UnspentInfo>, RecentlySpentOutPointsGuard<'_>), MmError<Qrc20GenTxError>> {
@@ -275,6 +336,8 @@ impl Qrc20Coin {
                 outpoint: input.previous_output,
                 value: input.amount,
                 height: None,
+                // Only the outpoint and the value of a spent input are kept by the record.
+                confirmation: UnspentConfirmation::NotKnown,
             })
             .collect();
 
@@ -401,6 +464,13 @@ impl GetUtxoListOps for Qrc20Coin {
 impl UtxoCommonOps for Qrc20Coin {
     async fn get_htlc_spend_fee(&self, tx_size: u64) -> UtxoRpcResult<u64> {
         utxo_common::get_htlc_spend_fee(self, tx_size).await
+    }
+
+    /// The tokens of one platform share one ledger. Whether QTUM shares it too depends on the address QTUM is
+    /// activated on, which the token does not know: a token's check counts QTUM's own start-up entries and leaves them
+    /// for QTUM's check to take.
+    fn chain_ledger_scope(&self) -> crate::utxo::chain_room::LedgerScope {
+        crate::utxo::chain_room::LedgerScope::token(&self.utxo.conf.ticker, &self.platform, false)
     }
 
     fn addresses_from_script(&self, script: &Script) -> Result<Vec<UtxoAddress>, String> {

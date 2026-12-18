@@ -1,11 +1,13 @@
 //! The hand-over of the covered send paths to a recovery attempt (CRD ch.51 R114).
 //!
-//! A recovery attempt of a legacy swap scopes a watcher around the future it runs ([`watch_broadcasts`]). The two
-//! covered send paths, the HTLC spend of a shielded coin and the legacy HTLC spend of the common UTXO path, hand the
-//! watcher each transaction they have built, before they ask a server to broadcast it ([`hand_over_built`]), and the
-//! outcome of that broadcast ([`hand_over_outcome`]). With no watcher scoped both calls do nothing, so the paths
-//! behave as before. The scope is a thread-local slot that is set around each poll of the scoped future: it follows
-//! the future from thread to thread, and it needs no runtime, so it works in a browser build as well.
+//! A recovery attempt of a legacy swap scopes a watcher around the future it runs ([`watch_broadcasts`]). The
+//! covered send paths hand the watcher each transaction they have built, before they ask a server to broadcast it
+//! ([`hand_over_built`]), and the outcome of that broadcast ([`hand_over_outcome`]). They are the HTLC spend of a
+//! shielded coin, the legacy HTLC spend of the common UTXO path, and the send of a transaction that an EVM coin or
+//! an ERC20 token signs (CRD ch.51 §51.6J, status note of 2026-12-14, item 1). With no watcher scoped both calls do
+//! nothing, so the paths behave as before. The scope is a thread-local slot that is set around each poll of the
+//! scoped future: it follows the future from thread to thread, and it needs no runtime, so it works in a browser
+//! build as well.
 
 use crate::utxo::rpc_clients::{UtxoRpcClientEnum, UtxoRpcClientOps, UtxoRpcError};
 use crate::TransactionEnum;
@@ -36,12 +38,18 @@ pub enum BroadcastOutcome {
 pub enum RecordedRebroadcast {
     Accepted,
     /// The server refused it. `known_to_server` tells whether a light-wallet server, asked afterwards by the
-    /// transaction's id, has it; it is `false` for every other server.
+    /// transaction's id, has it, and for an EVM coin or an ERC20 token whether the read of the transaction's state
+    /// after a refusal by every node answers that the coin's nodes hold it (CRD ch.51 §51.6J, status note of
+    /// 2026-12-14, item 4); it is `false` for every other server.
     Refused {
         text: String,
         known_to_server: bool,
     },
     Unknown(String),
+    /// Nothing was broadcast, and the outcome of the recorded transaction is not known; the reason. An EVM coin or an
+    /// ERC20 token answers it when the look at the nonce before the broadcast did not allow it: whether the nonce is
+    /// free is not known, or another transaction has it and the state of the recorded one could not be read.
+    NotMade(String),
 }
 
 /// The side of a recovery attempt that the covered send paths hand over to.

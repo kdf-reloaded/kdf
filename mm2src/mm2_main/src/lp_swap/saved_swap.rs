@@ -1,9 +1,11 @@
+use crate::mm2::lp_swap::display_amounts::DisplayDecimals;
 use crate::mm2::lp_swap::maker_swap::{MakerSavedSwap, MakerSwap, MakerSwapEvent};
 use crate::mm2::lp_swap::taker_swap::{TakerSavedSwap, TakerSwap, TakerSwapEvent};
 use crate::mm2::lp_swap::{MySwapInfo, RecoveredSwap, RecoveryStages, RECOVER_FUNDS_TOTAL_BOUND};
 use async_trait::async_trait;
 use coins::lp_coinfind;
 use coins::swap_evidence::strip_node_names;
+use common::mm_number::BigDecimal;
 use derive_more::Display;
 use mm2_core::mm_ctx::MmArc;
 use mm2_err_handle::prelude::*;
@@ -157,6 +159,55 @@ impl SavedSwap {
         Ok(loaded)
     }
 
+    /// Cuts the amounts of the record to the decimals of their coins, for the copy that an RPC answer shows (see
+    /// [`super::display_amounts`]): the top-level amounts, the amounts and fee descriptors of the start event. The
+    /// member `my_info` that the answers derive is computed from the cut copy. Event texts are not changed. The
+    /// decimals come from the active coin, then from the coins configuration, then the cap.
+    ///
+    /// The record is modified in place: callers must pass a copy, never the node's own stored record, and not the
+    /// copy that is published to the peers, stored in the statistics or read by the node itself.
+    pub(super) async fn round_for_display(&mut self, ctx: &MmArc) {
+        let mut tickers: Vec<String> = Vec::new();
+        match self {
+            SavedSwap::Maker(swap) => {
+                tickers.extend(swap.maker_coin.clone());
+                tickers.extend(swap.taker_coin.clone());
+                if let Some(first) = swap.events.first() {
+                    tickers.extend(first.event.display_tickers());
+                }
+            },
+            SavedSwap::Taker(swap) => {
+                tickers.extend(swap.maker_coin.clone());
+                tickers.extend(swap.taker_coin.clone());
+                if let Some(first) = swap.events.first() {
+                    tickers.extend(first.event.display_tickers());
+                }
+            },
+        }
+        let decimals = DisplayDecimals::resolve(ctx, tickers.iter().map(String::as_str)).await;
+        let top = |coin: &Option<String>, amount: &mut Option<BigDecimal>| {
+            if let Some(a) = amount.as_mut() {
+                *a = decimals.truncated(coin.as_deref().unwrap_or(""), a);
+            }
+        };
+        match self {
+            SavedSwap::Maker(swap) => {
+                top(&swap.maker_coin, &mut swap.maker_amount);
+                top(&swap.taker_coin, &mut swap.taker_amount);
+                if let Some(first) = swap.events.first_mut() {
+                    first.event.round_for_display(&decimals);
+                }
+            },
+            SavedSwap::Taker(swap) => {
+                top(&swap.maker_coin, &mut swap.maker_amount);
+                top(&swap.taker_coin, &mut swap.taker_amount);
+                if let Some(first) = swap.events.first_mut() {
+                    first.event.round_for_display(&decimals);
+                }
+            },
+        }
+    }
+
     /// Redacts the record for its two uses: the terminal swap-status report (CRD ch.51 R48, R50, R50A item 3) and
     /// the RPC answers that return a legacy swap record (CRD ch.51 §51.6I (status note of 2026-12-07); see
     /// [`SavedSwap::load_my_swap_secrets_hidden`]).
@@ -173,21 +224,42 @@ impl SavedSwap {
     /// `TakerSwapData::hide_secrets`, which the swap-status stream applies as well to the copy of a start event
     /// that it sends.
     ///
+    /// One more member is altered, in every event of the record that carries a swap error (CRD ch.51, the status
+    /// notes of 2026-12-14 after R50A, item 3, and in §51.6I, item 1): the member `failed_tx` keeps the id and holds
+    /// no bytes. The node sets the member in the three send-failure events of the role only; a record that was
+    /// imported can hold the key in another failure event, and the copy holds no bytes there either. The events are
+    /// named in one place per role, `MakerSwapEvent::hide_failed_tx_bytes` and
+    /// `TakerSwapEvent::hide_failed_tx_bytes`, which the swap-status stream applies as well to the copy of an event
+    /// that it sends. Every other member of those events is untouched.
+    ///
+    /// Outside the events, a taker record loses the signed fee transaction its fee step saved before the broadcast
+    /// (CRD ch.51 R27), and a record of either role loses the signed payment its payment step saved before the
+    /// broadcast: no RPC answer and no report carries them.
+    ///
     /// The record is modified in place: callers must pass a copy, never the node's own stored record.
     pub fn hide_secrets(&mut self) {
         match self {
             SavedSwap::Maker(swap) => {
+                swap.signed_payment = None;
                 if let Some(ref mut event) = swap.events.first_mut() {
                     if let MakerSwapEvent::Started(ref mut data) = event.event {
                         data.hide_secrets();
                     }
                 }
+                for saved in swap.events.iter_mut() {
+                    saved.event.hide_failed_tx_bytes();
+                }
             },
             SavedSwap::Taker(swap) => {
+                swap.signed_taker_fee = None;
+                swap.signed_payment = None;
                 if let Some(ref mut event) = swap.events.first_mut() {
                     if let TakerSwapEvent::Started(ref mut data) = event.event {
                         data.hide_secrets();
                     }
+                }
+                for saved in swap.events.iter_mut() {
+                    saved.event.hide_failed_tx_bytes();
                 }
             },
         };

@@ -36,7 +36,7 @@ use coins::swap_evidence::{is_mined_and_failed, is_undetermined};
 use coins::{MakerCoinSwapOpsV2, MmCoin, MmCoinEnum, ParseCoinAssocTypes, TakerCoinSwapOpsV2};
 use common::executor::{spawn, Timer};
 use common::log::log_crate::Level;
-use common::log::{error, info, warn};
+use common::log::{error, id_for_log, info, warn};
 use derive_more::Display;
 use mm2_core::mm_ctx::MmArc;
 use mm2_err_handle::prelude::*;
@@ -45,6 +45,7 @@ use rpc::v1::types::{Bytes as BytesJson, H256 as H256Json};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::chain_places::{hold_places_of_resumed_swap, SwapPlacesGuard};
 use super::evidence_wait::{funding_refund_cap_text, funding_refund_gate_cap_text, maker_refund_cap_text,
                            refund_cap_text, refund_gate_cap_text, Read, WaitLog};
 use super::nft_maker_swap_v2::{select_nft_swap_v2_post_maker_payment_restart_from_tx,
@@ -718,6 +719,30 @@ pub enum SwapStateMachineError {
     ReentrancyLock(String),
     #[display(fmt = "Recreate error: {}", _0)]
     Recreate(String),
+    /// The run ended because the node is stopping, and the event of the transition `event` was not saved. The swap
+    /// resumes at its last saved step at the next start. Not an error of the swap: the handler logs it as the stop
+    /// it is ([`SwapStateMachineError::is_node_stop`]).
+    #[display(
+        fmt = "the node is stopping, the event {} is not saved, the swap resumes at this step at the next start",
+        event
+    )]
+    StopEventNotSaved { event: &'static str },
+    /// The run ended because the node is stopping: the event of the last transition is saved, and the next state
+    /// does not run. The swap resumes from its saved record at the next start.
+    #[display(fmt = "the node is stopping, the swap stops before its next step")]
+    StopBeforeNextStep,
+}
+
+impl SwapStateMachineError {
+    /// Whether the error is the end of a run by the stop of the node, not a failure.
+    pub fn is_node_stop(&self) -> bool {
+        match self {
+            SwapStateMachineError::StopEventNotSaved { .. } | SwapStateMachineError::StopBeforeNextStep => true,
+            SwapStateMachineError::Storage(_)
+            | SwapStateMachineError::ReentrancyLock(_)
+            | SwapStateMachineError::Recreate(_) => false,
+        }
+    }
 }
 
 /// Errors when recreating a state machine from stored events.
@@ -1448,12 +1473,18 @@ pub(super) async fn swap_kickstart_coins<T: GetSwapCoins>(
             Ok(None) => {
                 info!(
                     "Can't kickstart the swap {} until the coin {} is activated",
-                    uuid, taker_coin_ticker,
+                    id_for_log(uuid),
+                    taker_coin_ticker,
                 );
                 Timer::sleep(5.).await;
             },
             Err(e) => {
-                error!("Error {} on {} find attempt for swap {}", e, taker_coin_ticker, uuid);
+                error!(
+                    "Error {} on {} find attempt for swap {}",
+                    e,
+                    taker_coin_ticker,
+                    id_for_log(uuid)
+                );
                 return None;
             },
         };
@@ -1466,12 +1497,18 @@ pub(super) async fn swap_kickstart_coins<T: GetSwapCoins>(
             Ok(None) => {
                 info!(
                     "Can't kickstart the swap {} until the coin {} is activated",
-                    uuid, maker_coin_ticker,
+                    id_for_log(uuid),
+                    maker_coin_ticker,
                 );
                 Timer::sleep(5.).await;
             },
             Err(e) => {
-                error!("Error {} on {} find attempt for swap {}", e, maker_coin_ticker, uuid);
+                error!(
+                    "Error {} on {} find attempt for swap {}",
+                    e,
+                    maker_coin_ticker,
+                    id_for_log(uuid)
+                );
                 return None;
             },
         };
@@ -1483,7 +1520,7 @@ pub(super) async fn swap_kickstart_coins<T: GetSwapCoins>(
 /// Generic V2 swap kickstart: recreates the state machine from stored events
 /// and resumes execution from the last persisted state.
 pub(super) async fn swap_kickstart_handler<
-    T: StorableStateMachine<RecreateCtx = SwapRecreateCtx<MakerCoin, TakerCoin>>,
+    T: StorableStateMachine<RecreateCtx = SwapRecreateCtx<MakerCoin, TakerCoin>, Error = MmError<SwapStateMachineError>>,
     MakerCoin: MmCoin + MakerCoinSwapOpsV2,
     TakerCoin: MmCoin + TakerCoinSwapOpsV2,
 >(
@@ -1493,8 +1530,7 @@ pub(super) async fn swap_kickstart_handler<
     maker_coin: MakerCoin,
     taker_coin: TakerCoin,
 ) where
-    <T::Storage as StateMachineStorage>::MachineId: Copy + std::fmt::Display,
-    T::Error: std::fmt::Display,
+    T::Storage: StateMachineStorage<MachineId = Uuid>,
     T::RecreateError: std::fmt::Display,
 {
     let recreate_context = SwapRecreateCtx { maker_coin, taker_coin };
@@ -1508,7 +1544,12 @@ pub(super) async fn swap_kickstart_handler<
     };
 
     if let Err(e) = state_machine.kickstart(state).await {
-        error!("Error {} on trying to run the swap {}", e, uuid);
+        // The end of a run by the stop of the node is not an error of the swap.
+        if e.get_inner().is_node_stop() {
+            info!("swap {}: {}", id_for_log(&uuid), e.get_inner());
+        } else {
+            error!("Error {} on trying to run the swap {}", e, id_for_log(&uuid));
+        }
     }
 }
 
@@ -1603,7 +1644,9 @@ fn intercept_nft_v2_maker_restart(
     };
     warn!(
         "NFT V2 {} swap {} restart is parked/refused before generic V2 restoration: {:?}",
-        role, uuid, decision
+        role,
+        id_for_log(&uuid),
+        decision
     );
     true
 }
@@ -1616,6 +1659,10 @@ pub(super) async fn swap_kickstart_handler_for_maker(
     uuid: Uuid,
 ) {
     if let Some((maker_coin, taker_coin)) = swap_kickstart_coins(&ctx, &swap_repr, &uuid).await {
+        // Every place a check entered for the swap, or the state machine takes, is released when this kick-start ends,
+        // whatever the end.
+        let _places_guard =
+            hold_places_of_resumed_swap(&ctx, uuid, &maker_coin, &taker_coin).then(|| SwapPlacesGuard::new(&ctx, uuid));
         if intercept_nft_v2_maker_restart(
             uuid,
             "maker",
@@ -1642,7 +1689,9 @@ pub(super) async fn swap_kickstart_handler_for_maker(
             _ => {
                 warn!(
                     "V2 kickstart for maker swap {} not supported for this coin pair ({}/{})",
-                    uuid, swap_repr.maker_coin, swap_repr.taker_coin,
+                    id_for_log(&uuid),
+                    swap_repr.maker_coin,
+                    swap_repr.taker_coin,
                 );
             },
         }
@@ -1657,6 +1706,10 @@ pub(super) async fn swap_kickstart_handler_for_taker(
     uuid: Uuid,
 ) {
     if let Some((maker_coin, taker_coin)) = swap_kickstart_coins(&ctx, &swap_repr, &uuid).await {
+        // Every place a check entered for the swap, or the state machine takes, is released when this kick-start ends,
+        // whatever the end.
+        let _places_guard =
+            hold_places_of_resumed_swap(&ctx, uuid, &maker_coin, &taker_coin).then(|| SwapPlacesGuard::new(&ctx, uuid));
         if intercept_nft_v2_maker_restart(
             uuid,
             "taker",
@@ -1683,7 +1736,9 @@ pub(super) async fn swap_kickstart_handler_for_taker(
             _ => {
                 warn!(
                     "V2 kickstart for taker swap {} not supported for this coin pair ({}/{})",
-                    uuid, swap_repr.maker_coin, swap_repr.taker_coin,
+                    id_for_log(&uuid),
+                    swap_repr.maker_coin,
+                    swap_repr.taker_coin,
                 );
             },
         }
@@ -4089,6 +4144,137 @@ mod tests {
             );
             assert!(tron_swap_skip_message(&ctx, &v2_maker_tron, "USDT-TRC20", "MARTY").is_some());
             assert!(tron_swap_skip_message(&ctx, &legacy_plain, "DOC", "MARTY").is_none());
+        }
+
+        /// How a kick-start of a version-two swap ends in the tests of the chain places.
+        #[derive(Clone, Copy, Debug)]
+        enum KickStartEnd {
+            /// The swap is an NFT swap: it is not resumed.
+            NftSwapParked,
+            /// The taker coin has no version-two kick-start.
+            UnsupportedPair,
+            /// The record holds no event, so the state machine cannot be recreated.
+            NotRecreated,
+            /// The swap's lock is held elsewhere.
+            Locked,
+            /// The run stops after the state machine took its places: the counterparty's key in the record is unusable.
+            StoppedAfterStart,
+        }
+
+        /// Kick-starts a version-two swap whose places a coin's check entered into the ledgers before, so that the
+        /// kick-start ends as `end` says, and returns what is reserved then on the maker and the taker coin.
+        /// `held_by_another_run` notes another run in this process as the holder of the places.
+        fn reserved_after_v2_kick_start(is_maker: bool, end: KickStartEnd, held_by_another_run: bool) -> (u64, u64) {
+            use crate::mm2::lp_swap::chain_places::chain_places_tests::{coins_with_entered_places,
+                                                                        node_with_swaps_dir, reserved};
+            let ctx = node_with_swaps_dir();
+            let conn = Connection::open_in_memory().unwrap();
+            let _ = ctx.sqlite_connection.pin(Arc::new(Mutex::new(conn)));
+            block_on(crate::mm2::database::init_and_migrate_db(&ctx)).unwrap();
+            let uuid = Uuid::new_v4();
+            let (maker_coin, taker_coin) = coins_with_entered_places(&ctx, uuid, is_maker);
+            if held_by_another_run {
+                assert!(hold_places_of_resumed_swap(&ctx, uuid, &maker_coin, &taker_coin));
+            }
+            let coins_ctx = coins::CoinsContext::from_ctx(&ctx).unwrap();
+            block_on(coins_ctx.add_coin(maker_coin.clone())).unwrap();
+            let active_taker_coin = match end {
+                KickStartEnd::UnsupportedPair => MmCoinEnum::Test(coins::TestCoin::new("T")),
+                _ => taker_coin.clone(),
+            };
+            block_on(coins_ctx.add_coin(active_taker_coin)).unwrap();
+            let _lock = match end {
+                KickStartEnd::Locked => block_on(SwapLock::lock(&ctx, uuid, 40.)).unwrap(),
+                _ => None,
+            };
+            let swap_version = match end {
+                KickStartEnd::NftSwapParked => NFT_SWAP_V2_VERSION,
+                _ => 2,
+            };
+            let has_events = !matches!(end, KickStartEnd::NotRecreated);
+            let other_pubkey = match end {
+                KickStartEnd::StoppedAfterStart => BytesJson::from(vec![0u8; 33]),
+                _ => BytesJson::from(vec![0x02; 33]),
+            };
+
+            let run = || {
+                if is_maker {
+                    let mut repr = sample_maker_repr(uuid);
+                    (repr.maker_coin, repr.taker_coin) = ("M".into(), "T".into());
+                    repr.swap_version = swap_version;
+                    repr.taker_p2p_pub = other_pubkey;
+                    if has_events {
+                        repr.events.push(MakerSwapEvent::Initialized {
+                            maker_coin_start_block: 1,
+                            taker_coin_start_block: 2,
+                            maker_payment_trade_fee: MmNumber::from("0.001"),
+                            taker_payment_spend_trade_fee: MmNumber::from("0.002"),
+                            taker_payment_spend_headroom: MmNumber::from("0.002"),
+                            maker_payment_trade_fee_reservable: Some(MmNumber::from("0.001")),
+                        });
+                    }
+                    let storage = MakerSwapStorage::new(ctx.clone());
+                    block_on(swap_kickstart_handler_for_maker(ctx.clone(), repr, storage, uuid));
+                } else {
+                    let mut repr = sample_taker_repr(uuid);
+                    (repr.maker_coin, repr.taker_coin) = ("M".into(), "T".into());
+                    repr.swap_version = swap_version;
+                    repr.maker_p2p_pub = other_pubkey;
+                    if has_events {
+                        repr.events.push(TakerSwapEvent::Initialized {
+                            maker_coin_start_block: 1,
+                            taker_coin_start_block: 2,
+                            taker_payment_fee: MmNumber::from("0.001"),
+                            maker_payment_spend_fee: MmNumber::from("0.002"),
+                            maker_payment_spend_headroom: MmNumber::from("0.002"),
+                            taker_payment_fee_reservable: Some(MmNumber::from("0.001")),
+                        });
+                    }
+                    let storage = TakerSwapStorage::new(ctx.clone());
+                    block_on(swap_kickstart_handler_for_taker(ctx.clone(), repr, storage, uuid));
+                }
+            };
+            // The start of a run with an unusable counterparty key panics after the state machine took its places and
+            // entered itself among the active swaps; its thread ends there, as in a node.
+            let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+            let started = matches!(end, KickStartEnd::StoppedAfterStart);
+            assert_eq!(ended.is_err(), started, "{end:?}");
+            let swap_ctx = crate::mm2::lp_swap::SwapsContext::from_ctx(&ctx).unwrap();
+            assert_eq!(!swap_ctx.active_swaps_v2_snapshot().is_empty(), started, "{end:?}");
+            (reserved(&maker_coin), reserved(&taker_coin))
+        }
+
+        /// Every end of the kick-start of a version-two swap releases the swap's places, those a coin's check entered
+        /// before the state machine took them included.
+        #[test]
+        fn a_v2_kick_start_releases_the_places_a_check_entered_whatever_its_end() {
+            for is_maker in [true, false] {
+                for end in [
+                    KickStartEnd::NftSwapParked,
+                    KickStartEnd::NotRecreated,
+                    KickStartEnd::Locked,
+                    KickStartEnd::StoppedAfterStart,
+                ] {
+                    assert_eq!(
+                        reserved_after_v2_kick_start(is_maker, end, false),
+                        (0, 0),
+                        "is_maker: {is_maker}, {end:?}"
+                    );
+                }
+                // The taker coin of this case is a coin without a ledger; the entry of the coin `T` is not its own.
+                assert_eq!(
+                    reserved_after_v2_kick_start(is_maker, KickStartEnd::UnsupportedPair, false).0,
+                    0,
+                    "is_maker: {is_maker}"
+                );
+            }
+        }
+
+        /// A kick-start that cannot take the lock because another run in this process has it releases nothing.
+        #[test]
+        fn a_v2_kick_start_leaves_the_places_another_run_holds() {
+            assert_eq!(reserved_after_v2_kick_start(true, KickStartEnd::Locked, true), (1, 1));
+            assert_eq!(reserved_after_v2_kick_start(false, KickStartEnd::Locked, true), (1, 2));
         }
 
         /// CRD ch.18 and ch.36 beta notes: a swap that has already started still completes or is recovered. Only

@@ -22,6 +22,9 @@ use uuid::Uuid;
 /// A record holds at most this many entries (R102 item 4).
 pub(super) const MAX_RECOVERY_ENTRIES: usize = 50;
 
+/// A record holds at most this many claim entries of the taker's own run ([`record_taker_claim_failure`]).
+pub(super) const MAX_TAKER_CLAIM_ENTRIES: usize = 5;
+
 /// Whether an attempt may have put a transaction on the network (R101 item 3, R115, R117).
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -96,6 +99,11 @@ pub(super) struct RecoveryEntry {
     pub(super) repeats: u32,
     #[serde(default)]
     pub(super) origin: RecoveryOrigin,
+    /// When the node saw the transaction of the entry confirmed, in milliseconds since the epoch: a claim that the
+    /// taker's confirm stage or the check of a finished swap found confirmed ([`record_confirmed_claim`]). Absent in
+    /// every other entry and in an entry written by an older build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) confirmed_at: Option<u64>,
 }
 
 impl RecoveryEntry {
@@ -122,6 +130,7 @@ impl RecoveryEntry {
             error: None,
             repeats: 1,
             origin: RecoveryOrigin::Recovery,
+            confirmed_at: None,
         };
         match answer {
             Ok(recovered) => {
@@ -171,6 +180,7 @@ impl RecoveryEntry {
             error: None,
             repeats: 1,
             origin: RecoveryOrigin::Recovery,
+            confirmed_at: None,
         }
     }
 
@@ -288,18 +298,30 @@ impl Drop for RecordLock {
 /// added under the merge and cap rules. A record that cannot be read or written is logged with one error line naming
 /// the uuid and the reason; the caller's answer does not change (R102 item 5).
 async fn write_entry(ctx: &MmArc, uuid: &Uuid, entry: RecoveryEntry, replaces: Option<RecoveryEntry>) {
-    let share = RecordLock::of(uuid);
-    let _guard = share.lock.lock().await;
-    let written = async {
-        let mut attempts = store::load(ctx, uuid).await?;
+    change_record(ctx, uuid, |attempts| {
         let place = replaces.and_then(|old| attempts.iter().rposition(|e| *e == old));
-        let recorded = match place {
+        match place {
             Some(place) => {
                 attempts[place] = entry.clone();
                 entry
             },
-            None => add_entry(&mut attempts, entry),
-        };
+            None => add_entry(attempts, entry),
+        }
+    })
+    .await
+}
+
+/// Reads the record of `uuid`, changes it with `change`, which answers the entry it wrote, and saves it, under the
+/// lock of the record. A failure is logged as [`write_entry`] says.
+async fn change_record<F>(ctx: &MmArc, uuid: &Uuid, change: F)
+where
+    F: FnOnce(&mut Vec<RecoveryEntry>) -> RecoveryEntry,
+{
+    let share = RecordLock::of(uuid);
+    let _guard = share.lock.lock().await;
+    let written = async {
+        let mut attempts = store::load(ctx, uuid).await?;
+        let recorded = change(&mut attempts);
         store::save(ctx, uuid, &attempts).await?;
         Ok::<_, String>(recorded)
     }
@@ -388,12 +410,17 @@ pub(super) async fn record_run_send_failure(
     let Some(tx) = kept_tx else {
         return;
     };
+    write_entry(ctx, uuid, entry_of_run(action, coin, &tx, event_text), None).await
+}
+
+/// The entry of a claim or a refund `tx` that the swap's own run could not send.
+fn entry_of_run(action: RecoveredSwapAction, coin: &str, tx: &TransactionEnum, text: &str) -> RecoveryEntry {
     let stage = match action {
         RecoveredSwapAction::SpentOtherPayment => RecoveryStage::SpendOtherPayment,
         RecoveredSwapAction::RefundedMyPayment => RecoveryStage::RefundMyPayment,
     };
     let at = now_ms();
-    let entry = RecoveryEntry {
+    RecoveryEntry {
         started_at: at,
         ended_at: at,
         stage: Some(stage),
@@ -403,11 +430,224 @@ pub(super) async fn record_run_send_failure(
         tx_hash: Some(tx.tx_hash()),
         tx_hex: Some(BytesJson::from(tx.tx_hex())),
         refused_before: Vec::new(),
-        error: Some(event_text.to_owned()),
+        error: Some(text.to_owned()),
         repeats: 1,
         origin: RecoveryOrigin::Swap,
+        confirmed_at: None,
+    }
+}
+
+/// Whether the entry is a claim of the swap's own run on `coin`.
+fn is_claim_of_run(entry: &RecoveryEntry, coin: &str) -> bool {
+    entry.origin == RecoveryOrigin::Swap
+        && entry.action == Some(RecoveredSwapAction::SpentOtherPayment)
+        && entry.coin.as_deref() == Some(coin)
+}
+
+/// [`record_run_send_failure`] for the claim of a taker, which is tried until it is in or the maker's refund is
+/// confirmed. Such a run can fail any number of times, so its entries do not grow with the tries: the same
+/// transaction as in the newest of them updates that entry, and the record holds at most [`MAX_TAKER_CLAIM_ENTRIES`]
+/// of them, the sixth taking the place of the oldest. An entry of another origin and an entry of a refund is never
+/// removed for that limit; the limit of the whole record ([`MAX_RECOVERY_ENTRIES`]) holds as for every entry.
+pub(super) async fn record_taker_claim_failure(
+    ctx: &MmArc,
+    uuid: &Uuid,
+    coin: &str,
+    kept_tx: Option<TransactionEnum>,
+    text: &str,
+) {
+    let Some(tx) = kept_tx else {
+        return;
     };
-    write_entry(ctx, uuid, entry, None).await
+    let entry = entry_of_run(RecoveredSwapAction::SpentOtherPayment, coin, &tx, text);
+    change_record(ctx, uuid, |attempts| add_taker_claim_entry(attempts, coin, entry)).await
+}
+
+/// Adds `entry`, a failed claim of a taker's own run on `coin`, under the rules of [`record_taker_claim_failure`],
+/// and returns the entry as the record holds it afterwards.
+fn add_taker_claim_entry(attempts: &mut Vec<RecoveryEntry>, coin: &str, entry: RecoveryEntry) -> RecoveryEntry {
+    let newest = attempts.iter_mut().rev().find(|held| is_claim_of_run(held, coin));
+    if let Some(newest) = newest.filter(|held| held.tx_hex == entry.tx_hex) {
+        newest.ended_at = entry.ended_at;
+        newest.error = entry.error;
+        newest.repeats = newest.repeats.saturating_add(1);
+        return newest.clone();
+    }
+    while attempts.iter().filter(|held| is_claim_of_run(held, coin)).count() >= MAX_TAKER_CLAIM_ENTRIES {
+        let Some(oldest) = attempts.iter().position(|held| is_claim_of_run(held, coin)) else {
+            break;
+        };
+        attempts.remove(oldest);
+    }
+    add_entry(attempts, entry)
+}
+
+/// Whether the entry is a claim on `coin`, whoever wrote it: the swap's own run or a call of `recover_funds_of_swap`.
+fn is_claim_on(entry: &RecoveryEntry, coin: &str) -> bool {
+    entry.action == Some(RecoveredSwapAction::SpentOtherPayment) && entry.coin.as_deref() == Some(coin)
+}
+
+/// The bytes of the newest claim on `coin` that the record of `uuid` holds, of any origin: a claim that the swap's own
+/// run could not send, or one that a call of `recover_funds_of_swap` built, which may still wait in a pool. A run asks
+/// about it before it signs a claim of its own.
+pub(super) async fn newest_kept_claim(ctx: &MmArc, uuid: &Uuid, coin: &str) -> Result<Option<Vec<u8>>, String> {
+    let attempts = store::load(ctx, uuid).await?;
+    Ok(attempts
+        .into_iter()
+        .rev()
+        .filter(|entry| is_claim_on(entry, coin))
+        .find_map(|entry| entry.tx_hex)
+        .map(|bytes| bytes.0))
+}
+
+/// The bytes of the newest claim on `coin` of the record of `uuid`, of any origin, that is another transaction than
+/// `recorded` and whose entry ended after `after` (milliseconds since the epoch). The confirm stage of a taker asks
+/// about it besides its recorded claim.
+pub(super) async fn newest_claim_after(
+    ctx: &MmArc,
+    uuid: &Uuid,
+    coin: &str,
+    recorded: &BytesJson,
+    after: u64,
+) -> Result<Option<Vec<u8>>, String> {
+    let attempts = store::load(ctx, uuid).await?;
+    Ok(attempts
+        .into_iter()
+        .rev()
+        .filter(|entry| is_claim_on(entry, coin) && entry.tx_hash.as_ref() != Some(recorded) && entry.ended_at > after)
+        .find_map(|entry| entry.tx_hex)
+        .map(|bytes| bytes.0))
+}
+
+/// Notes in the record of `uuid` that the claim `claim` on `coin` is confirmed, at `now` (milliseconds since the
+/// epoch): the transaction that really confirmed, which a wallet is shown as the money a failed swap got later
+/// ([`recovered_later_of`]).
+///
+/// The entry that holds the transaction is found by its hash and changed in one step under the lock of the record: it
+/// becomes `found`, with `confirmed_at`, and without `error`; its `origin` stays. Its `ended_at` stays when it was
+/// `accepted` or `found`, and becomes `now` otherwise. Without such an entry one of origin `swap` is added. A second
+/// write of the same claim changes nothing. A record that cannot be read or written is logged, as every write is.
+pub(super) async fn record_confirmed_claim(
+    ctx: &MmArc,
+    uuid: &Uuid,
+    coin: &str,
+    claim: &super::TransactionIdentifier,
+    now: u64,
+) {
+    change_record(ctx, uuid, |attempts| confirm_claim_entry(attempts, coin, claim, now)).await
+}
+
+/// The change of [`record_confirmed_claim`], and the entry as the record holds it afterwards.
+fn confirm_claim_entry(
+    attempts: &mut Vec<RecoveryEntry>,
+    coin: &str,
+    claim: &super::TransactionIdentifier,
+    now: u64,
+) -> RecoveryEntry {
+    let held = attempts
+        .iter_mut()
+        .rev()
+        .find(|entry| entry.tx_hash.as_ref() == Some(&claim.tx_hash));
+    if let Some(entry) = held {
+        if !matches!(entry.broadcast, RecoveryBroadcast::Accepted | RecoveryBroadcast::Found) {
+            entry.ended_at = now;
+        }
+        entry.broadcast = RecoveryBroadcast::Found;
+        entry.error = None;
+        entry.confirmed_at.get_or_insert(now);
+        return entry.clone();
+    }
+    let entry = RecoveryEntry {
+        started_at: now,
+        ended_at: now,
+        stage: Some(RecoveryStage::SpendOtherPayment),
+        broadcast: RecoveryBroadcast::Found,
+        action: Some(RecoveredSwapAction::SpentOtherPayment),
+        coin: Some(coin.to_owned()),
+        tx_hash: Some(claim.tx_hash.clone()),
+        tx_hex: Some(claim.tx_hex.clone()),
+        refused_before: Vec::new(),
+        error: None,
+        repeats: 1,
+        origin: RecoveryOrigin::Swap,
+        confirmed_at: Some(now),
+    };
+    add_entry(attempts, entry)
+}
+
+/// What a wallet is shown of a swap that ended as failed and got its money later: the member `recovered_later` of the
+/// answers that carry a legacy swap. It is computed when an answer is built and is never part of the saved swap. The
+/// times are in milliseconds since the epoch.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RecoveredLater {
+    pub action: RecoveredSwapAction,
+    pub coin: String,
+    pub tx_hash: BytesJson,
+    /// When the transaction was accepted or found.
+    pub timestamp: u64,
+    /// When the node saw it confirmed; absent when the node has not seen that.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirmed_at: Option<u64>,
+}
+
+/// The member `recovered_later` from the entries `attempts` of a swap that is finished and failed. With
+/// `without_claims` (a taker whose maker refunded its payment) no claim entry is taken. Of the other entries with an
+/// action, a coin and a transaction, the newest one with `confirmed_at` is taken, otherwise the newest `accepted` or
+/// `found` one; `None` when there is none.
+pub(super) fn recovered_later_of(attempts: &[RecoveryEntry], without_claims: bool) -> Option<RecoveredLater> {
+    let shown: Vec<&RecoveryEntry> = attempts
+        .iter()
+        .filter(|entry| !(without_claims && entry.action == Some(RecoveredSwapAction::SpentOtherPayment)))
+        .filter(|entry| entry.action.is_some() && entry.coin.is_some() && entry.tx_hash.is_some())
+        .collect();
+    let entry = shown
+        .iter()
+        .rev()
+        .find(|entry| entry.confirmed_at.is_some())
+        .or_else(|| {
+            shown
+                .iter()
+                .rev()
+                .find(|entry| matches!(entry.broadcast, RecoveryBroadcast::Accepted | RecoveryBroadcast::Found))
+        })?;
+    Some(RecoveredLater {
+        action: entry.action?,
+        coin: entry.coin.clone()?,
+        tx_hash: entry.tx_hash.clone()?,
+        timestamp: entry.ended_at,
+        confirmed_at: entry.confirmed_at,
+    })
+}
+
+/// The member `recovered_later` of an answer that carries `swap`, a legacy swap: present for a swap that is finished,
+/// that failed and whose recovery record holds such an entry ([`recovered_later_of`]). The record is read for such a
+/// swap only. A record that cannot be read gives no member and one log line; the answer is given all the same.
+pub(super) async fn recovered_later_for_answer(ctx: &MmArc, swap: &super::SavedSwap) -> Option<RecoveredLater> {
+    if !swap.is_finished() || swap.is_finished_and_success() {
+        return None;
+    }
+    let uuid = swap.uuid();
+    match store::load(ctx, uuid).await {
+        Ok(attempts) => recovered_later_of(&attempts, refunded_to_the_maker(swap)),
+        Err(reason) => {
+            log_error(format!(
+                "Swap {}: the recovery record could not be read, so the answer has no member recovered_later: {}",
+                uuid, reason
+            ));
+            None
+        },
+    }
+}
+
+/// Whether `swap` is a taker swap whose saved swap says that the maker refunded its payment.
+pub(super) fn refunded_to_the_maker(swap: &super::SavedSwap) -> bool {
+    match swap {
+        super::SavedSwap::Taker(taker) => taker
+            .maker_payment_settled
+            .as_ref()
+            .is_some_and(|settled| settled.result == super::MakerPaymentSettlement::Refunded),
+        super::SavedSwap::Maker(_) => false,
+    }
 }
 
 /// A transaction of the record that a repeated recovery can answer (R117 item 1).
@@ -620,6 +860,7 @@ mod tests {
             error: Some(text.to_owned()),
             repeats: 1,
             origin: RecoveryOrigin::Recovery,
+            confirmed_at: None,
         }
     }
 
@@ -637,6 +878,7 @@ mod tests {
             error: None,
             repeats: 1,
             origin: RecoveryOrigin::Recovery,
+            confirmed_at: None,
         }
     }
 
@@ -735,6 +977,7 @@ mod tests {
             error: Some("This swap is not recoverable".to_owned()),
             repeats: 1,
             origin: RecoveryOrigin::Recovery,
+            confirmed_at: None,
         });
 
         stages.send_failed(RecoveredSwapAction::RefundedMyPayment, "RIN", None);
@@ -863,6 +1106,140 @@ mod tests {
             ]
         );
         assert!(recorded_transactions(&[]).is_empty());
+    }
+
+    fn claim(byte: u8) -> super::super::TransactionIdentifier {
+        super::super::TransactionIdentifier {
+            tx_hex: BytesJson::from(vec![byte; 4]),
+            tx_hash: BytesJson::from(vec![byte; 32]),
+        }
+    }
+
+    fn claim_entry(at: u64, byte: u8, broadcast: RecoveryBroadcast, origin: RecoveryOrigin) -> RecoveryEntry {
+        let mut entry = refund(at, byte);
+        entry.stage = Some(RecoveryStage::SpendOtherPayment);
+        entry.action = Some(RecoveredSwapAction::SpentOtherPayment);
+        entry.broadcast = broadcast;
+        entry.origin = origin;
+        if broadcast != RecoveryBroadcast::Accepted {
+            entry.error = Some("the send failed".to_owned());
+        }
+        entry
+    }
+
+    /// A confirmed claim found among the entries: the entry becomes `found`, without `error`, with `confirmed_at`, and
+    /// keeps its origin. Its `ended_at` stays for an `accepted` or `found` entry and becomes the time of the find
+    /// otherwise. A second write of the same claim changes nothing.
+    #[test]
+    fn a_confirmed_claim_changes_its_entry_once() {
+        let cases = [
+            (RecoveryBroadcast::Accepted, RecoveryOrigin::Recovery, 10),
+            (RecoveryBroadcast::Found, RecoveryOrigin::Recovery, 10),
+            (RecoveryBroadcast::Unknown, RecoveryOrigin::Swap, 500),
+            (RecoveryBroadcast::Refused, RecoveryOrigin::Recovery, 500),
+            (RecoveryBroadcast::Sending, RecoveryOrigin::Recovery, 500),
+        ];
+        for (broadcast, origin, ended_at) in cases {
+            let mut attempts = vec![claim_entry(10, 7, broadcast, origin), refund(20, 8)];
+            let written = confirm_claim_entry(&mut attempts, "RIN", &claim(7), 500);
+            assert_eq!(attempts.len(), 2, "{broadcast:?}");
+            assert_eq!(written, attempts[0]);
+            let entry = &attempts[0];
+            assert_eq!(
+                (
+                    entry.broadcast,
+                    entry.error.clone(),
+                    entry.origin,
+                    entry.ended_at,
+                    entry.confirmed_at
+                ),
+                (RecoveryBroadcast::Found, None, origin, ended_at, Some(500)),
+                "{broadcast:?}"
+            );
+            let once = attempts.clone();
+            confirm_claim_entry(&mut attempts, "RIN", &claim(7), 900);
+            assert_eq!(attempts, once, "{broadcast:?}");
+        }
+    }
+
+    /// A confirmed claim that no entry holds is added as an entry of the swap's own run.
+    #[test]
+    fn a_confirmed_claim_without_an_entry_is_added() {
+        let mut attempts = vec![refund(20, 8)];
+        confirm_claim_entry(&mut attempts, "RIN", &claim(7), 500);
+        assert_eq!(attempts.len(), 2);
+        let added = &attempts[1];
+        assert_eq!(
+            (
+                added.broadcast,
+                added.action,
+                added.coin.as_deref(),
+                added.origin,
+                added.confirmed_at,
+                added.ended_at
+            ),
+            (
+                RecoveryBroadcast::Found,
+                Some(RecoveredSwapAction::SpentOtherPayment),
+                Some("RIN"),
+                RecoveryOrigin::Swap,
+                Some(500),
+                500
+            )
+        );
+        assert_eq!(added.tx_hash, Some(claim(7).tx_hash));
+    }
+
+    /// The entry shown as what a failed swap got later: the newest one with `confirmed_at`, otherwise the newest
+    /// `accepted` or `found` one; claims left out for a taker whose maker refunded its payment; the time is `ended_at`.
+    #[test]
+    fn the_entry_shown_as_recovered_later() {
+        let unknown = claim_entry(5, 1, RecoveryBroadcast::Unknown, RecoveryOrigin::Swap);
+        assert_eq!(recovered_later_of(std::slice::from_ref(&unknown), false), None);
+        assert_eq!(recovered_later_of(&[], false), None);
+
+        let mut confirmed = claim_entry(10, 2, RecoveryBroadcast::Found, RecoveryOrigin::Swap);
+        confirmed.confirmed_at = Some(15);
+        let accepted = claim_entry(20, 3, RecoveryBroadcast::Accepted, RecoveryOrigin::Recovery);
+        let attempts = vec![unknown, confirmed, accepted.clone(), refusal(30, 31, "x")];
+        assert_eq!(
+            recovered_later_of(&attempts, false),
+            Some(RecoveredLater {
+                action: RecoveredSwapAction::SpentOtherPayment,
+                coin: "RIN".to_owned(),
+                tx_hash: BytesJson::from(vec![2; 32]),
+                timestamp: 10,
+                confirmed_at: Some(15),
+            })
+        );
+        let without_confirmed = vec![accepted.clone(), refusal(30, 31, "x")];
+        let shown = recovered_later_of(&without_confirmed, false).unwrap();
+        assert_eq!(
+            (shown.tx_hash, shown.timestamp, shown.confirmed_at),
+            (BytesJson::from(vec![3; 32]), 20, None)
+        );
+        let serialized = serde_json::to_value(recovered_later_of(&without_confirmed, false)).unwrap();
+        assert!(serialized.get("confirmed_at").is_none(), "{serialized}");
+
+        // The maker refunded its payment: a claim is never shown, another action is.
+        let mut with_refund = attempts.clone();
+        with_refund.insert(0, refund(1, 9));
+        let shown = recovered_later_of(&with_refund, true).unwrap();
+        assert_eq!(shown.action, RecoveredSwapAction::RefundedMyPayment);
+        assert_eq!(recovered_later_of(&attempts, true), None);
+    }
+
+    /// An entry stored by an older build, without `confirmed_at`, loads without it, and an entry without it is written
+    /// without the member.
+    #[test]
+    fn an_entry_without_confirmed_at_loads() {
+        let stored = serde_json::to_value(refund(1, 2)).unwrap();
+        assert!(stored.get("confirmed_at").is_none());
+        let read: RecoveryEntry = serde_json::from_value(stored).unwrap();
+        assert_eq!(read.confirmed_at, None);
+        let mut confirmed = refund(1, 2);
+        confirmed.confirmed_at = Some(3);
+        assert_eq!(serde_json::to_value(&confirmed).unwrap()["confirmed_at"], 3);
     }
 
     /// T50, last sentence: two writes to the record of one swap that are started together both end up in it.

@@ -234,11 +234,12 @@ pub mod hd_wallet_storage;
 pub(crate) mod history_absence;
 #[cfg(not(target_arch = "wasm32"))] pub mod lightning;
 // R39.6.1: z_coin is available on WASM (with IndexedDB storage backend).
+#[cfg(test)] mod amount_display_tests;
 #[cfg(test)] mod coin_work_removal_tests;
-pub(crate) mod endpoint_suspension;
 #[cfg(test)] mod lp_coins_dependents_tests;
 pub mod my_tx_history_v2;
 pub mod nft;
+pub mod node_health;
 pub mod node_url;
 pub mod qrc20;
 pub mod request_fee_scope;
@@ -246,6 +247,8 @@ pub mod rpc_command;
 #[doc(hidden)]
 #[cfg(test)]
 mod rpc_response_tests;
+pub mod saved_fee;
+pub mod saved_payment;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod sql_tx_history_storage;
 #[doc(hidden)]
@@ -264,6 +267,9 @@ pub use solana::{solana_coin_from_conf_and_params, solana_coin_with_node_order, 
 pub mod siacoin;
 pub mod swap_evidence;
 pub use swap_evidence::{SwapEvidenceNodeNotInList, SwapEvidencePolicy};
+pub use utxo::chain_room::judge::{ChainRoomAsk, ChainRoomJudgement, ChainRoomState};
+pub use utxo::chain_room::{forget_unfinished_swap_places, note_unfinished_swap_places, unfinished_swap_places,
+                           ChainRoomRefusal, ChainRoomRequest, SwapKey};
 pub mod tendermint;
 #[cfg(target_arch = "wasm32")] pub mod tx_history_db;
 pub mod tx_history_streaming;

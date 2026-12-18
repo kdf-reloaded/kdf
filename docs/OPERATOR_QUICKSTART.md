@@ -1,6 +1,6 @@
 # Operator quickstart
 
-This guide takes a clean Linux host to a running KDF Reloaded node from the signed `v0.5.2-beta.1` release:
+This guide takes a clean Linux host to a running KDF Reloaded node from the signed `v0.5.3-beta.1` release:
 download and check the binary, write a minimal configuration, start the node, activate one UTXO coin and one EVM
 coin, and place and cancel an order. It names the settings that are new in 0.5.0 and says where the node keeps its
 logs and data.
@@ -31,7 +31,7 @@ All commands run in one directory, for example `~/kdf`.
 
 ```sh
 mkdir -p ~/kdf && cd ~/kdf
-TAG=v0.5.2-beta.1
+TAG=v0.5.3-beta.1
 BASE=https://github.com/kdf-reloaded/kdf/releases/download/$TAG
 curl -fLO "$BASE/kdf-$TAG-x86_64-unknown-linux-gnu"
 curl -fLO "$BASE/SHA256SUMS"
@@ -229,8 +229,8 @@ PASS='<your rpc_password>'
 curl -s $RPC --data "{\"userpass\":\"$PASS\",\"method\":\"version\"}"
 ```
 
-The answer looks like `{"result":"R0.5.2-beta.1-<hash>","datetime":"<build time>"}`: `R` marks KDF Reloaded,
-`0.5.2-beta.1` is the version and `<hash>` the source revision it was built from. Mention the whole `result` when
+The answer looks like `{"result":"R0.5.3-beta.1-<hash>","datetime":"<build time>"}`: `R` marks KDF Reloaded,
+`0.5.3-beta.1` is the version and `<hash>` the source revision it was built from. Mention the whole `result` when
 you report a problem.
 
 Check that the node reached the network:
@@ -315,10 +315,17 @@ wait until the new order has passed its checks.
 **A paused order.** When a coin of the pair cannot give the agreed chain reads right now (for example, fewer than
 two of its hosts answer), the order is still accepted and saved, but it is not announced to the network. The
 `setprice` answer then carries `"paused": true` and `"paused_reason"`, for example
-`"RIN: swap evidence not available (fewer than two hosts answering)"`. `my_orders` and `order_status` show
-`"paused": true` while the order is paused, and the log has one warning per order that starts paused. The order is
+`"RIN: swap evidence not available (fewer than two hosts answering)"`. `my_orders` and `order_status` show the same
+two members while the order is paused, and the log has one warning per order that starts paused. The order is
 announced again by the next order refresh once the coin's servers answer; nothing needs to be done. When an order
 is not paused, these members are absent.
+
+An order is also paused when too many of your wallet's transactions of a UTXO coin are waiting for a block. The
+reason is then, for example, `"RIN: too many of this wallet's transactions are waiting for a block (24 of 23); wait
+for the next block and try again"`. All orders of a pair are hidden only when none of them can be served. A large
+order can therefore be shown as paused in `my_orders` while a smaller one of the same pair is still served. Once an
+order of the pair can be served again, usually after the next block, the orders are announced again without your
+help. See [Unconfirmed chain limit](NETWORK_CONFIG.md#unconfirmed-chain-limit).
 
 A taker's `buy` or `sell` on such a coin is refused with the `error_type` `SwapEvidenceNotReady` and a text that
 names the coin and the reason; try again when its servers answer. When a server does not answer, the log names it:
@@ -342,11 +349,22 @@ Keep the node running until its swaps have finished: a swap needs the node for i
 as refund failed after a bounded wait, with a text that names the fix; after fixing the server list, run
 `recover_funds_of_swap` for it. `my_swap_recovery_status` shows, for one swap, what earlier recovery calls did:
 whether a transaction was sent, which one, or why not. It reads the node's own files only, so it also answers
-after a restart and before the coins are activated. With `"include_recovery_preview": true` and both coins
-activated it also looks at the chain and tells what a recovery of a legacy swap would do now (`would_send` or
-`would_refuse`), and sends nothing. When an earlier recovery call may already have sent its transaction and you
-did not get the answer, call `recover_funds_of_swap` with `"use_recorded_tx": true`: where it can, the node
-answers or broadcasts again the transaction it recorded, in place of building a new one.
+after a restart and before the coins are activated. It always gives the id of a claim transaction; the bytes of a
+claim are in the answer only when the request sets `"include_claim_bytes": true`. With
+`"include_recovery_preview": true` and both coins activated it also looks at the chain and tells what a recovery
+of a legacy swap would do now (`would_send` or `would_refuse`), and sends nothing. When an earlier recovery call
+may already have sent its transaction and you did not get the answer, call `recover_funds_of_swap` with
+`"use_recorded_tx": true`: where it can, the node answers or broadcasts again the transaction it recorded, in
+place of building a new one.
+
+When the claim of a taker cannot be sent, the node keeps trying until the claim is in or the maker's refund is
+confirmed, also after a restart. Leave the node running. From the third failed try on, the member `claim_retry` in the
+answers of `my_swap_status`, `my_recent_swaps` and `my_swap_recovery_status` shows how many tries failed, the kind of
+the last error and the time of the next try. To try at once, for example after you have fixed the server list, call
+`recover_funds_of_swap` for the swap: it starts a try and answers with its result.
+
+A taker swap that an older version ended without its claim is looked at again when the node starts and both coins are
+enabled; the log names each such swap. When the maker payment is still unspent, the swap goes on and claims it.
 
 ## 8. Logs and data
 

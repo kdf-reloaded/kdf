@@ -11,7 +11,7 @@ use crate::prelude::*;
 use async_trait::async_trait;
 use coins::coin_balance::{EnableCoinBalance, EnableCoinBalanceError, EnableCoinScanPolicy, HDWalletBalanceOps};
 use coins::eth::tron::{Network as TronNetwork, TronAddress, TronGaslessProviderRequest};
-use coins::eth::{eth_coin_from_params_with_global_hd, eth_coin_from_params_with_priv_key, EthCoin,
+use coins::eth::{eth_coin_from_params_with_global_hd, eth_coin_from_params_with_priv_key, EnableWait, EthCoin,
                  EthCoinActivationParams, EthCoinBuildError, GasStationPricePolicy, SwapGasFeePolicy, SwapV2Contracts,
                  ETH_DEFAULT_GAP_LIMIT};
 use coins::hd_pubkey::HDXPubExtractor;
@@ -669,6 +669,7 @@ fn activation_params(
         swap_gas_fee_policy,
         swap_gas_fee_policy_source,
         swap_evidence_node: request.swap_evidence_node.clone(),
+        enable_wait: enable_wait(),
     };
     // The rule of the coin config, which a TRON platform without swaps does not follow: it has no use for a swap
     // contract, so none is required and a given one is not checked. It is not bound either (`tron_swap_contracts`).
@@ -678,6 +679,17 @@ fn activation_params(
             .mm_err(ActivationErr::from)?;
     }
     Ok(params)
+}
+
+/// The bounds of the wait for the first usable node of an EVM platform (CRD ch.35, status note of 2026-12-16 after
+/// T35.47, item (i)). The tests of this crate do not wait out the time between two rounds.
+fn enable_wait() -> EnableWait {
+    let wait = EnableWait::default();
+    if cfg!(test) {
+        EnableWait { pause_s: 0.02, ..wait }
+    } else {
+        wait
+    }
 }
 
 /// The GasFree provider binding is valid for a TRON platform only: an EVM platform refuses a request that carries

@@ -1,6 +1,6 @@
 use super::*;
 use crate::utxo::rpc_clients::electrum_stub_server::{StubBehavior, StubServer};
-use crate::utxo::rpc_clients::UnspentInfo;
+use crate::utxo::rpc_clients::{UnspentConfirmation, UnspentInfo};
 use crate::utxo::utxo_tests::tqtum_test_servers;
 use crate::CanRefundHtlc;
 use crate::TxFeeDetails;
@@ -115,6 +115,7 @@ fn test_withdraw_impl_fee_details() {
             },
             value: 1000000000,
             height: Default::default(),
+            confirmation: UnspentConfirmation::NotKnown,
         }];
         MockResult::Return(Box::pin(futures::future::ok((unspents, cache))))
     });
@@ -1773,4 +1774,38 @@ fn qrc20_refund_gate_opens_when_the_qtum_mtp_is_past_the_lock_time() {
     let locktime = now_ms() / 1000 - 7200;
     let answer = qrc20_refund_gate_answer((locktime + 10) as u32, locktime);
     assert!(matches!(answer, CanRefundHtlc::CanRefundNow));
+}
+
+/// A QRC20 token's sends are QTUM transactions: its builder takes the limit of unconfirmed transactions in one chain
+/// from the platform's entry, not from its own.
+#[test]
+fn a_token_takes_the_unconfirmed_chain_limit_of_its_platform() {
+    let ctx = MmCtxBuilder::new()
+        .with_conf(json!({"coins": [{"coin": "QTUM", "unconfirmed_chain_limit": 7}]}))
+        .into_mm_arc();
+    let conf = json!({"coin": "QRC20", "unconfirmed_chain_limit": 40});
+    let params = Qrc20ActivationParams::from_legacy_req(&json!({
+        "method": "electrum",
+        "servers": [{"url": "electrum.example:10001"}],
+        "swap_contract_address": "0xba8b71f3544b93e2f681f996da519a98ace0107a",
+    }))
+    .unwrap();
+    let builder = |platform: &str| {
+        qrc20_helpers::Qrc20CoinBuilder::new(
+            &ctx,
+            "QRC20",
+            &conf,
+            &params,
+            &[1; 32],
+            platform.to_owned(),
+            H160::default(),
+        )
+        .chain_limit_conf()
+        .unwrap()
+    };
+    assert_eq!(builder("QTUM")["unconfirmed_chain_limit"], 7);
+    assert!(
+        builder("tQTUM").is_null(),
+        "a platform without an entry: the limit is the default"
+    );
 }

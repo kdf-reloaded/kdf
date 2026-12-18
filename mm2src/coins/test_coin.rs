@@ -1,6 +1,8 @@
 use super::{CoinBalance, HistorySyncState, MarketCoinOps, MmCoin, RawTransactionFut, RawTransactionRequest, SwapOps,
             TradeFee, TransactionEnum, TransactionFut};
+use crate::KeptTransactionState;
 use crate::LegacyClaimant;
+use crate::PaymentRebroadcast;
 use crate::SpendSafeAmountError;
 use crate::{BalanceFut, ClaimGasStep, DexFee, FeeApproxStage, FoundSwapTxSpend, HtlcPaymentCheck,
             NegotiateSwapContractAddrErr, SignatureResult, TradePreimageFut, TradePreimageResult, TradePreimageValue,
@@ -99,6 +101,48 @@ impl MarketCoinOps for TestCoin {
 #[allow(forgetting_references, forgetting_copy_types, invalid_reference_casting)]
 impl SwapOps for TestCoin {
     fn send_taker_fee(&self, _dex_fee: &DexFee, _fee_addr: &[u8], _uuid: &[u8]) -> TransactionFut { unimplemented!() }
+
+    async fn send_taker_fee_saved_first(
+        &self,
+        _dex_fee: &DexFee,
+        _fee_addr: &[u8],
+        _uuid: &[u8],
+        _save: crate::saved_fee::SaveSignedFee,
+    ) -> Option<Result<TransactionEnum, crate::TransactionErr>> {
+        None
+    }
+
+    async fn broadcast_saved_taker_fee(
+        &self,
+        _tx_bytes: &[u8],
+    ) -> Option<Result<TransactionEnum, crate::TransactionErr>> {
+        None
+    }
+
+    fn saves_payment_before_broadcast(&self) -> bool { false }
+
+    async fn send_payment_saved_first(
+        &self,
+        _payment: &crate::saved_payment::SwapPaymentArgs,
+        _save: crate::saved_fee::SaveSignedFee,
+    ) -> Option<Result<TransactionEnum, crate::TransactionErr>> {
+        None
+    }
+
+    async fn broadcast_saved_payment(
+        &self,
+        _tx_bytes: &[u8],
+    ) -> Option<Result<TransactionEnum, crate::TransactionErr>> {
+        None
+    }
+
+    async fn is_saved_payment_dead(
+        &self,
+        _tx_bytes: &[u8],
+        _payment: &crate::saved_payment::SwapPaymentArgs,
+    ) -> Result<bool, String> {
+        Ok(false)
+    }
 
     fn send_maker_payment(
         &self,
@@ -252,6 +296,34 @@ impl SwapOps for TestCoin {
         None
     }
 
+    // The trait default, listed so a test can mock it.
+    async fn rebroadcast_payment_after_failed_send(
+        &self,
+        kept_tx: &TransactionEnum,
+        time_lock: u32,
+        secret_hash: &[u8],
+        swap_contract_address: &Option<BytesJson>,
+    ) -> Option<PaymentRebroadcast> {
+        None
+    }
+
+    // The trait default, listed so a test can mock it.
+    fn read_kept_transaction(
+        &self,
+        kept_tx: &TransactionEnum,
+    ) -> Option<Box<dyn Future<Item = KeptTransactionState, Error = String> + Send>> {
+        None
+    }
+
+    // The trait default, listed so a test can mock it.
+    async fn rebroadcast_kept_transaction(
+        &self,
+        kept_tx: &TransactionEnum,
+        kind: crate::KeptTransactionKind,
+    ) -> Option<PaymentRebroadcast> {
+        None
+    }
+
     async fn search_for_swap_tx_spend_my(
         &self,
         time_lock: u32,
@@ -301,6 +373,16 @@ impl SwapOps for TestCoin {
     }
 
     fn htlc_detection_progress(
+        &self,
+        _time_lock: u32,
+        _first_pub: &[u8],
+        _second_pub: &[u8],
+        _secret_hash: &[u8],
+    ) -> Option<String> {
+        None
+    }
+
+    fn spend_search_progress(
         &self,
         _time_lock: u32,
         _first_pub: &[u8],
@@ -397,11 +479,34 @@ impl MmCoin for TestCoin {
 
     async fn swap_evidence_ready_for_pause(&self) -> Result<(), String> { self.swap_evidence_ready().await }
 
+    /// A test double has room in its chain of unconfirmed transactions; a test that needs another answer mocks this.
+    async fn unconfirmed_chain_room(&self, _request: crate::ChainRoomRequest) -> Result<(), crate::ChainRoomRefusal> {
+        Ok(())
+    }
+
+    async fn unconfirmed_chain_rooms(
+        &self,
+        asks: Vec<crate::ChainRoomAsk>,
+        _locked: BigDecimal,
+    ) -> crate::ChainRoomJudgement {
+        crate::ChainRoomJudgement::room_for_all(asks.len())
+    }
+
+    async fn unconfirmed_chain_changed(&self, _last: crate::ChainRoomState) -> bool { false }
+
+    fn reserve_chain_places(&self, _uuid: crate::SwapKey, _places: u32) {}
+
+    fn release_chain_place(&self, _uuid: &crate::SwapKey) {}
+
+    fn release_chain_places(&self, _uuid: &crate::SwapKey) {}
+
     fn get_raw_transaction(&self, _req: RawTransactionRequest) -> RawTransactionFut { unimplemented!() }
 
     fn withdraw(&self, req: WithdrawRequest) -> WithdrawFut { unimplemented!() }
 
-    fn decimals(&self) -> u8 { unimplemented!() }
+    // The refusals of the swap and order code show amounts at the coin's decimals; a test that does not mock
+    // `decimals` gets more places than any figure of those tests has, so that their shown figures are the exact ones.
+    fn decimals(&self) -> u8 { 64 }
 
     fn convert_to_address(&self, from: &str, to_address_format: Json) -> Result<String, String> { unimplemented!() }
 

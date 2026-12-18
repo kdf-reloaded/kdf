@@ -10,7 +10,7 @@ use super::get_my_address::PathToAddress;
 use crate::hd_wallet::{HDAccountsMap, HDAccountsMutex};
 use crate::hd_wallet_storage::HDWalletCoinStorage;
 use crate::utxo::qtum::QtumCoin;
-use crate::utxo::rpc_clients::{NativeClient, NativeClientImpl, UnspentInfo, UtxoRpcClientEnum};
+use crate::utxo::rpc_clients::{NativeClient, NativeClientImpl, UnspentConfirmation, UnspentInfo, UtxoRpcClientEnum};
 use crate::utxo::utxo_common::{address_from_pubkey, big_decimal_from_sat_unsigned, merge_utxo_loop};
 use crate::utxo::utxo_standard::UtxoStandardCoin;
 use crate::utxo::utxo_tests::{utxo_coin_fields_for_test, utxo_coin_from_fields};
@@ -155,6 +155,7 @@ fn unspent(hash: u8, index: u32) -> UnspentInfo {
         },
         value: VALUE,
         height: Default::default(),
+        confirmation: UnspentConfirmation::NotKnown,
     }
 }
 
@@ -396,6 +397,60 @@ fn r35b_fetch_utxos_under_the_trezor_policy_reads_without_a_device() {
     assert_eq!(requested.lock().unwrap().len(), 2);
 }
 
+/// `fetch_utxos` lists the outputs of an address by ascending value, though the unspent listing it reads puts the
+/// confirmed outputs first (CRD ch.38 R38.5B.4 step 3).
+#[test]
+fn fetch_utxos_lists_by_ascending_value_whatever_the_confirmation() {
+    use crate::utxo::rpc_clients::NativeUnspent;
+    let fields = hd_fields(default_path(), &[(0, 1, 0)]);
+    let native = |seed: u8, sat: u64, confirmations: u64| NativeUnspent {
+        txid: H256Json::from([seed; 32]),
+        vout: 0,
+        amount: big_decimal_from_sat_unsigned(sat, DECIMALS).into(),
+        confirmations,
+        spendable: true,
+        ..Default::default()
+    };
+    let answer = vec![
+        native(1, 300_000, 0),
+        native(2, 900_000, 5),
+        native(3, 100_000, 0),
+        native(4, 500_000, 1),
+        native(5, 200_000, 2),
+    ];
+    NativeClient::list_unspent_impl
+        .mock_safe(move |_, _, _, _| MockResult::Return(Box::new(futures01::future::ok(answer.clone()))));
+    let coin = utxo_coin_from_fields(fields);
+    let address = address_at(coin.as_ref(), 0, Bip44Chain::External, 0);
+
+    // The listing itself is in spending order: confirmed first.
+    let (listed, guard) = block_on(coin.get_unspent_ordered_list(&address)).unwrap();
+    drop(guard);
+    let listed: Vec<(u64, UnspentConfirmation)> = listed.iter().map(|u| (u.value, u.confirmation)).collect();
+    assert_eq!(listed, vec![
+        (200_000, UnspentConfirmation::Confirmed),
+        (500_000, UnspentConfirmation::Confirmed),
+        (900_000, UnspentConfirmation::Confirmed),
+        (100_000, UnspentConfirmation::Unconfirmed),
+        (300_000, UnspentConfirmation::Unconfirmed),
+    ]);
+
+    let ctx = ctx_with(coin);
+    let response = fetch(ctx, TICKER).unwrap_or_else(|e| panic!("{}", json::to_string(&e).unwrap()));
+
+    let values: Vec<Json> = response["addresses"][0]["utxos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|utxo| utxo["value"].clone())
+        .collect();
+    let expected: Vec<Json> = [100_000, 200_000, 300_000, 500_000, 900_000]
+        .into_iter()
+        .map(value_json)
+        .collect();
+    assert_eq!(values, expected);
+}
+
 // ------------------------------------------------------------------------------------------------------------
 // consolidate_utxos
 // ------------------------------------------------------------------------------------------------------------
@@ -449,6 +504,56 @@ fn t14b_consolidate_utxos_merges_the_enabled_address_only() {
         0,
         "broadcast: false must not send the transaction"
     );
+}
+
+/// `consolidate_utxos` merges the first `max_merge_at_once` outputs of the listing, which is in spending order
+/// (confirmed first, CRD ch.38 R38.5B.4 step 3), and its answer lists the merged outputs by ascending value.
+#[test]
+fn consolidate_utxos_merges_in_spending_order_and_answers_by_ascending_value() {
+    use crate::utxo::rpc_clients::NativeUnspent;
+    let fields = hd_fields(default_path(), &[(0, 1, 0)]);
+    let native = |seed: u8, sat: u64, confirmations: u64| NativeUnspent {
+        txid: H256Json::from([seed; 32]),
+        vout: 0,
+        amount: big_decimal_from_sat_unsigned(sat, DECIMALS).into(),
+        confirmations,
+        spendable: true,
+        ..Default::default()
+    };
+    let answer = vec![
+        native(1, 100_000, 0),
+        native(2, 900_000, 5),
+        native(3, 300_000, 0),
+        native(4, 500_000, 1),
+        native(5, 200_000, 2),
+    ];
+    NativeClient::list_unspent_impl
+        .mock_safe(move |_, _, _, _| MockResult::Return(Box::new(futures01::future::ok(answer.clone()))));
+    let outpoint = |seed: u8| OutPoint {
+        hash: H256Json::from([seed; 32]).reversed().into(),
+        index: 0,
+    };
+    let ctx = ctx_with(utxo_coin_from_fields(fields));
+
+    let response = consolidate(ctx, TICKER, 2, 4, false).unwrap_or_else(|e| panic!("{}", json::to_string(&e).unwrap()));
+
+    // The three confirmed outputs, then the smallest unconfirmed one; the unconfirmed 300_000 is left out though it
+    // is smaller than two of the confirmed ones.
+    let tx = built_tx(&response);
+    let inputs: Vec<OutPoint> = tx.inputs.iter().map(|input| input.previous_output).collect();
+    assert_eq!(inputs, vec![outpoint(5), outpoint(4), outpoint(2), outpoint(1)]);
+
+    let values: Vec<Json> = response["consolidated_utxos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|utxo| utxo["value"].clone())
+        .collect();
+    let expected: Vec<Json> = [100_000, 200_000, 500_000, 900_000]
+        .into_iter()
+        .map(value_json)
+        .collect();
+    assert_eq!(values, expected);
 }
 
 /// R35b `consolidate_utxos`, non-default path: the enabled address at `path_to_address` account 0, External, 1

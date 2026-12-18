@@ -282,11 +282,7 @@ fn evm_coin(
     let (ctx, coin) = eth_coin_for_test_with_providers(
         EthCoinType::Eth,
         web3,
-        vec![Web3Instance {
-            url: String::new(),
-            web3: single,
-            is_parity: false,
-        }],
+        vec![Web3Instance::for_test("", single)],
         None,
         mm2_net_config::SUPPORTED_NETIDS[0],
         18,

@@ -41,9 +41,12 @@ cfg_native! {
     use std::process::Command;
 }
 
-pub const MAKER_SUCCESS_EVENTS: [&str; 11] = [
+/// The names a maker swap status reports as `success_events`: every success event a maker swap can have, the same list
+/// as `MAKER_SUCCESS_EVENTS` of `mm2_main`. The events of one swap are [`MAKER_COMPLETED_SWAP_EVENTS`].
+pub const MAKER_SUCCESS_EVENTS: [&str; 14] = [
     "Started",
     "Negotiated",
+    "MakerPaymentInstructionsReceived",
     "TakerFeeValidated",
     "MakerPaymentSent",
     "TakerPaymentReceived",
@@ -52,9 +55,12 @@ pub const MAKER_SUCCESS_EVENTS: [&str; 11] = [
     "TakerPaymentSpent",
     "TakerPaymentSpendConfirmStarted",
     "TakerPaymentSpendConfirmed",
+    "MakerPaymentRefundStarted",
+    "MakerPaymentRefundFinished",
     "Finished",
 ];
 
+/// The names a maker swap status reports as `error_events`, the same list as `MAKER_ERROR_EVENTS` of `mm2_main`.
 pub const MAKER_ERROR_EVENTS: [&str; 13] = [
     "StartFailed",
     "NegotiateFailed",
@@ -71,20 +77,45 @@ pub const MAKER_ERROR_EVENTS: [&str; 13] = [
     "MakerPaymentRefundFailed",
 ];
 
-pub const TAKER_SUCCESS_EVENTS: [&str; 10] = [
+/// The events of a maker swap that went through, in the order they happen.
+pub const MAKER_COMPLETED_SWAP_EVENTS: [&str; 11] = [
+    "Started",
+    "Negotiated",
+    "TakerFeeValidated",
+    "MakerPaymentSent",
+    "TakerPaymentReceived",
+    "TakerPaymentWaitConfirmStarted",
+    "TakerPaymentValidatedAndConfirmed",
+    "TakerPaymentSpent",
+    "TakerPaymentSpendConfirmStarted",
+    "TakerPaymentSpendConfirmed",
+    "Finished",
+];
+
+/// The names a taker swap status reports as `success_events`: every success event a taker swap can have, the same list
+/// as `TAKER_SUCCESS_EVENTS` of `mm2_main`. The events of one swap are [`TAKER_COMPLETED_SWAP_EVENTS`].
+pub const TAKER_SUCCESS_EVENTS: [&str; 17] = [
     "Started",
     "Negotiated",
     "TakerFeeSent",
+    "TakerPaymentInstructionsReceived",
     "MakerPaymentReceived",
     "MakerPaymentWaitConfirmStarted",
     "MakerPaymentValidatedAndConfirmed",
     "TakerPaymentSent",
+    "WatcherMessageSent",
     "TakerPaymentSpent",
     "MakerPaymentSpent",
+    "MakerPaymentSpendConfirmed",
+    "MakerPaymentSpentByWatcher",
+    "TakerPaymentRefundStarted",
+    "TakerPaymentRefundFinished",
+    "TakerPaymentRefundedByWatcher",
     "Finished",
 ];
 
-pub const TAKER_ERROR_EVENTS: [&str; 13] = [
+/// The names a taker swap status reports as `error_events`, the same list as `TAKER_ERROR_EVENTS` of `mm2_main`.
+pub const TAKER_ERROR_EVENTS: [&str; 14] = [
     "StartFailed",
     "NegotiateFailed",
     "TakerFeeSendFailed",
@@ -95,9 +126,25 @@ pub const TAKER_ERROR_EVENTS: [&str; 13] = [
     "TakerPaymentDataSendFailed",
     "TakerPaymentWaitForSpendFailed",
     "MakerPaymentSpendFailed",
+    "MakerPaymentSpendConfirmFailed",
     "TakerPaymentWaitRefundStarted",
     "TakerPaymentRefunded",
     "TakerPaymentRefundFailed",
+];
+
+/// The events of a taker swap that went through without a watcher, in the order they happen.
+pub const TAKER_COMPLETED_SWAP_EVENTS: [&str; 11] = [
+    "Started",
+    "Negotiated",
+    "TakerFeeSent",
+    "MakerPaymentReceived",
+    "MakerPaymentWaitConfirmStarted",
+    "MakerPaymentValidatedAndConfirmed",
+    "TakerPaymentSent",
+    "TakerPaymentSpent",
+    "MakerPaymentSpent",
+    "MakerPaymentSpendConfirmed",
+    "Finished",
 ];
 
 /// Automatically kill a wrapped process.
@@ -1139,12 +1186,14 @@ pub fn find_metrics_in_json(
     })
 }
 
-/// Helper function requesting my swap status and checking it's events
+/// Requests the status of the swap `uuid` and checks the event names it reports (`expected_success_events`,
+/// `expected_error_events`), the events that happened (`expected_events`) and the amounts.
 pub async fn check_my_swap_status(
     mm: &MarketMakerIt,
     uuid: &str,
     expected_success_events: &[&str],
     expected_error_events: &[&str],
+    expected_events: &[&str],
     maker_amount: BigDecimal,
     taker_amount: BigDecimal,
 ) {
@@ -1172,7 +1221,7 @@ pub async fn check_my_swap_status(
     assert_eq!(taker_amount, actual_taker_amount);
     let actual_events = events_array.iter().map(|item| item["event"]["type"].as_str().unwrap());
     let actual_events: Vec<&str> = actual_events.collect();
-    assert_eq!(expected_success_events, actual_events.as_slice());
+    assert_eq!(expected_events, actual_events.as_slice());
 }
 
 pub async fn check_my_swap_status_amounts(
@@ -1191,7 +1240,12 @@ pub async fn check_my_swap_status_amounts(
         }))
         .await
         .unwrap();
-    assert!(response.0.is_success(), "!status of {}: {}", uuid, response.1);
+    assert!(
+        response.0.is_success(),
+        "!status of {}: {}",
+        log::id_for_log(&uuid),
+        response.1
+    );
     let status_response: Json = json::from_str(&response.1).unwrap();
 
     let events_array = status_response["result"]["events"].as_array().unwrap();

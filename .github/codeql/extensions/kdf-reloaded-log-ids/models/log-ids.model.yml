@@ -1,0 +1,11 @@
+# Swap and order UUIDs are public identifiers, but rust/cleartext-logging treats
+# every value whose name contains "uid" as sensitive. common::log::id_for_log
+# (mm2src/common/log.rs) is the one function whose return value is marked safe
+# to log. Only swap and order UUIDs may go through it, never a secret. Keep the
+# path below in step with the function if it is moved or renamed.
+extensions:
+  - addsTo:
+      pack: codeql/rust-all
+      extensible: barrierModel
+    data:
+      - ["common::log::id_for_log", "ReturnValue", "log-injection", "manual"]

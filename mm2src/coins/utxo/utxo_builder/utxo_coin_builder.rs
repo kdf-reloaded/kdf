@@ -1,7 +1,9 @@
 use crate::hd_wallet::{HDAccountsMap, HDAccountsMutex};
 use crate::hd_wallet_storage::{HDWalletCoinStorage, HDWalletStorageError, HDWalletStorageKeyPolicy};
+use crate::node_health::NodeHoldSettings;
 use crate::rpc_command::get_my_address::PathToAddress;
 use crate::swap_evidence::{swap_evidence_policy_from, SwapEvidenceNodeNotInList, SwapEvidencePolicy};
+use crate::utxo::chain_room::ChainPlaces;
 use crate::utxo::header_layout_fallback::HeaderReadPolicy;
 use crate::utxo::rpc_clients::electrum_client_registry::ClientKey;
 use crate::utxo::rpc_clients::electrum_pool::{electrum_block_interval, electrum_listed_order_for_spends,
@@ -116,13 +118,15 @@ pub enum UtxoCoinBuildError {
     /// A `swap_evidence_node` outside the coin's node list (CRD ch.51 R100 item 2).
     #[display(fmt = "{}", _0)]
     SwapEvidenceNodeNotInList(SwapEvidenceNodeNotInList),
-    #[display(
-        fmt = "No usable Electrum servers for {}: none are configured, or every configured server was rejected as \
-               unusable by this build (native builds cannot use 'ws'/'wss' servers).",
-        ticker
-    )]
+    /// No listed Electrum server can be used: the list is empty, or every listed server was removed before any
+    /// connection. The text names the coin and each refused server with its reason (CRD ch.38 status note of
+    /// 2026-12-12 after R38.6.4k-R, item (b)).
+    #[display(fmt = "{}", "no_usable_electrum_servers_text(ticker, refused)")]
     NoUsableElectrumServers {
         ticker: String,
+        /// The refused servers in the listed order, each named as CRD ch.38 R38.6.9a says, with its reason. Empty when
+        /// no server is listed.
+        refused: Vec<(String, String)>,
     },
     /// A Light-mode shielded coin needs at least one lightwalletd endpoint (CRD ch.39 R39.11.5).
     #[display(
@@ -164,6 +168,24 @@ pub enum UtxoCoinBuildError {
     CoinDoesntSupportTrezor,
     #[display(fmt = "Internal error: {}", _0)]
     Internal(String),
+}
+
+/// The text of [`UtxoCoinBuildError::NoUsableElectrumServers`]: the empty list, or every listed server refused, as
+/// `<server>: <reason>` joined by `; ` with the count in parentheses (CRD ch.38 status note of 2026-12-12 after
+/// R38.6.4k-R, item (b)).
+fn no_usable_electrum_servers_text(ticker: &str, refused: &[(String, String)]) -> String {
+    if refused.is_empty() {
+        return format!("No usable Electrum servers for {ticker}: none are listed.");
+    }
+    let servers: Vec<String> = refused
+        .iter()
+        .map(|(server, reason)| format!("{server}: {reason}"))
+        .collect();
+    format!(
+        "No usable Electrum servers for {ticker}: every listed server was refused ({}): {}",
+        refused.len(),
+        servers.join("; ")
+    )
 }
 
 impl From<UtxoConfError> for UtxoCoinBuildError {
@@ -228,6 +250,7 @@ pub trait UtxoFieldsWithIguanaPrivKeyBuilder: UtxoCoinBuilderCommonOps {
             .with_header_layout_fallback_families(header_layout_fallback_families(self.ctx()).mm_err(Into::into)?)
             .with_min_fee_retry_node_switch(min_fee_retry_node_switch(self.ctx()))
             .with_unrecognised_enum_policy(unrecognised_enum_policy(self.ctx()))
+            .with_chain_limit_conf(self.chain_limit_conf())
             .build()
             .mm_err(Into::into)?;
 
@@ -263,7 +286,8 @@ pub trait UtxoFieldsWithIguanaPrivKeyBuilder: UtxoCoinBuilderCommonOps {
         let check_utxo_maturity = self.check_utxo_maturity();
         let tx_cache = self.tx_cache();
         let block_headers_storage = self.block_headers_storage(HeaderReadPolicy::for_conf(&conf))?;
-        let (recently_spent_outpoints, spent_record_is_shared) = self.recently_spent_record(my_script_pubkey)?;
+        let (recently_spent_outpoints, spent_record_is_shared, chain_places) =
+            self.recently_spent_record(my_script_pubkey)?;
 
         let coin = UtxoCoinFields {
             conf,
@@ -279,6 +303,7 @@ pub trait UtxoFieldsWithIguanaPrivKeyBuilder: UtxoCoinBuilderCommonOps {
             block_headers_storage,
             recently_spent_outpoints,
             spent_record_is_shared,
+            chain_places,
             tx_fee,
             tx_hash_algo,
             check_utxo_maturity,
@@ -336,6 +361,7 @@ pub trait UtxoFieldsWithGlobalHDBuilder: UtxoCoinBuilderCommonOps + UtxoFieldsWi
             .with_header_layout_fallback_families(header_layout_fallback_families(self.ctx()).mm_err(Into::into)?)
             .with_min_fee_retry_node_switch(min_fee_retry_node_switch(self.ctx()))
             .with_unrecognised_enum_policy(unrecognised_enum_policy(self.ctx()))
+            .with_chain_limit_conf(self.chain_limit_conf())
             .build()
             .mm_err(Into::into)?;
 
@@ -406,7 +432,8 @@ pub trait UtxoFieldsWithGlobalHDBuilder: UtxoCoinBuilderCommonOps + UtxoFieldsWi
         let check_utxo_maturity = self.check_utxo_maturity();
         let tx_cache = self.tx_cache();
         let block_headers_storage = self.block_headers_storage(HeaderReadPolicy::for_conf(&conf))?;
-        let (recently_spent_outpoints, spent_record_is_shared) = self.recently_spent_record(my_script_pubkey)?;
+        let (recently_spent_outpoints, spent_record_is_shared, chain_places) =
+            self.recently_spent_record(my_script_pubkey)?;
 
         let coin = UtxoCoinFields {
             conf,
@@ -422,6 +449,7 @@ pub trait UtxoFieldsWithGlobalHDBuilder: UtxoCoinBuilderCommonOps + UtxoFieldsWi
             block_headers_storage,
             recently_spent_outpoints,
             spent_record_is_shared,
+            chain_places,
             tx_fee,
             tx_hash_algo,
             check_utxo_maturity,
@@ -439,6 +467,7 @@ pub trait UtxoFieldsWithHardwareWalletBuilder: UtxoCoinBuilderCommonOps {
             .with_header_layout_fallback_families(header_layout_fallback_families(self.ctx()).mm_err(Into::into)?)
             .with_min_fee_retry_node_switch(min_fee_retry_node_switch(self.ctx()))
             .with_unrecognised_enum_policy(unrecognised_enum_policy(self.ctx()))
+            .with_chain_limit_conf(self.chain_limit_conf())
             .build()
             .mm_err(Into::into)?;
 
@@ -484,7 +513,8 @@ pub trait UtxoFieldsWithHardwareWalletBuilder: UtxoCoinBuilderCommonOps {
         let check_utxo_maturity = self.check_utxo_maturity();
         let tx_cache = self.tx_cache();
         let block_headers_storage = self.block_headers_storage(HeaderReadPolicy::for_conf(&conf))?;
-        let (recently_spent_outpoints, spent_record_is_shared) = self.recently_spent_record(my_script_pubkey)?;
+        let (recently_spent_outpoints, spent_record_is_shared, chain_places) =
+            self.recently_spent_record(my_script_pubkey)?;
 
         let coin = UtxoCoinFields {
             conf,
@@ -500,6 +530,7 @@ pub trait UtxoFieldsWithHardwareWalletBuilder: UtxoCoinBuilderCommonOps {
             tx_cache,
             recently_spent_outpoints,
             spent_record_is_shared,
+            chain_places,
             tx_fee,
             tx_hash_algo,
             check_utxo_maturity,
@@ -571,6 +602,7 @@ pub(crate) async fn build_electrum_client(
     if servers.is_empty() {
         return MmError::err(UtxoCoinBuildError::NoUsableElectrumServers {
             ticker: ticker.to_owned(),
+            refused: Vec::new(),
         });
     }
 
@@ -579,12 +611,17 @@ pub(crate) async fn build_electrum_client(
     let client_name = args
         .negotiate_version
         .then(|| format!("{} GUI/MM2 {}", ctx.gui().unwrap_or("UNKNOWN"), ctx.mm_version()));
+    let timings = ElectrumPoolTimings {
+        // Checked when the node was launched (CRD ch.64 R64.5), so it does not fail here.
+        holds: NodeHoldSettings::from_conf(&ctx.conf).map_to_mm(|e| UtxoCoinBuildError::Internal(e.to_string()))?,
+        ..ElectrumPoolTimings::default()
+    };
     let mut client = ElectrumClientImpl::new(ticker.to_owned(), event_handlers);
     client.configure_pool(ElectrumPoolOptions {
         min_connected: min_connected.unwrap_or(1),
         max_connected,
         client_name,
-        timings: ElectrumPoolTimings::default(),
+        timings,
         order: electrum_server_order(ctx),
         spread_reads: electrum_spread_reads(ctx),
         listed_order_for_spends: electrum_listed_order_for_spends(coin_conf),
@@ -593,7 +630,9 @@ pub(crate) async fn build_electrum_client(
         block_interval: electrum_block_interval(coin_conf),
         tip_checks: electrum_tip_checks(ctx),
     });
-    for (server, e) in client.add_servers(&servers) {
+    // The refused servers come in the listed order (CRD ch.38 status note of 2026-12-12 after R38.6.4k-R, item (b)).
+    let refused = client.add_servers(&servers);
+    for (server, e) in &refused {
         // A server is named as `host:port` or by a placeholder, never by its configured string (CRD ch.38
         // R38.6.9a).
         log!("Error " (e) " using " (server) ". Address won't be used");
@@ -603,6 +642,7 @@ pub(crate) async fn build_electrum_client(
     if client.count_connections().await == 0 {
         return MmError::err(UtxoCoinBuildError::NoUsableElectrumServers {
             ticker: ticker.to_owned(),
+            refused,
         });
     }
 
@@ -856,6 +896,10 @@ pub trait UtxoCoinBuilderCommonOps {
     /// own.
     fn shared_electrum_platform(&self) -> Option<&str> { None }
 
+    /// The coin entry whose `unconfirmed_chain_limit` the coin takes when it is not the coin's own (see
+    /// `UtxoConfBuilder::with_chain_limit_conf`): `None` for a coin with a chain of its own.
+    fn chain_limit_conf(&self) -> Option<Json> { None }
+
     /// The swap-evidence policy of the coin being built (CRD ch.51 R100): over the Electrum server list, or
     /// [`SwapEvidencePolicy::OwnDaemon`] for the native mode. A `swap_evidence_node` outside the list is refused;
     /// in the native mode only the daemon's own address is accepted, and it is redundant.
@@ -899,7 +943,8 @@ pub trait UtxoCoinBuilderCommonOps {
         }
     }
 
-    /// The recently-spent record of the instance being built, and whether it is the shared record of the QTUM family.
+    /// The recently-spent record of the instance being built, whether it is the shared record of the QTUM family, and
+    /// the ledger of the places reserved in the chain of unconfirmed transactions, shared the same way.
     ///
     /// An instance of the QTUM family takes the live record of its platform and `my_script_pubkey` from the registry
     /// of the node's context, or starts it (CRD ch.38 D38.6.4Q.4 status note, items 1 and 2); every other coin gets a
@@ -907,15 +952,24 @@ pub trait UtxoCoinBuilderCommonOps {
     fn recently_spent_record(
         &self,
         my_script_pubkey: Bytes,
-    ) -> UtxoCoinBuildResult<(Arc<AsyncMutex<RecentlySpentOutPoints>>, bool)> {
+    ) -> UtxoCoinBuildResult<(Arc<AsyncMutex<RecentlySpentOutPoints>>, bool, Arc<ChainPlaces>)> {
+        let coins_ctx = CoinsContext::from_ctx(self.ctx()).map_to_mm(UtxoCoinBuildError::Internal)?;
         let Some(platform) = self.shared_electrum_platform() else {
             return Ok((
                 Arc::new(AsyncMutex::new(RecentlySpentOutPoints::new(my_script_pubkey))),
                 false,
+                Arc::new(ChainPlaces::with_pending(coins_ctx.pending_chain_places.clone())),
             ));
         };
-        let coins_ctx = CoinsContext::from_ctx(self.ctx()).map_to_mm(UtxoCoinBuildError::Internal)?;
-        Ok((coins_ctx.spent_records.get_or_insert(platform, my_script_pubkey), true))
+        let chain_places =
+            coins_ctx
+                .spent_records
+                .chain_places(platform, my_script_pubkey.clone(), &coins_ctx.pending_chain_places);
+        Ok((
+            coins_ctx.spent_records.get_or_insert(platform, my_script_pubkey),
+            true,
+            chain_places,
+        ))
     }
 
     async fn electrum_client(

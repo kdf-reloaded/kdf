@@ -62,6 +62,9 @@ const SLP_GENESIS: &str = "GENESIS";
 
 #[path = "slp/slp_coin_ops.rs"] mod slp_coin_ops;
 #[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "slp/slp_saved_fee_tests.rs"]
+mod slp_saved_fee_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "slp/slp_swap_evidence_tests.rs"]
 mod slp_swap_evidence_tests;
 
@@ -559,9 +562,9 @@ impl AsRef<UtxoCoinFields> for SlpToken {
 impl UtxoTxBroadcastOps for SlpToken {
     async fn broadcast_tx(&self, tx: &UtxoTx) -> Result<H256Json, MmError<BroadcastTxErr>> {
         let tx_bytes = serialize(tx);
-        check_slp_transaction(self.platform_coin.bchd_urls(), tx_bytes.clone().take())
+        slp_token_ops::slp_check_text(self.platform_coin.bchd_urls(), &tx_bytes)
             .await
-            .mm_err(|e| BroadcastTxErr::Other(e.to_string()))?;
+            .map_to_mm(BroadcastTxErr::Other)?;
 
         let hash = self
             .rpc()
@@ -1000,6 +1003,7 @@ mod slp_tests {
             TransactionErr::TxRecoverable(_tx, err) => err,
             TransactionErr::Plain(err) => err,
             TransactionErr::FeeCapBelowBaseFee { rejection, .. } => rejection.to_string(),
+            TransactionErr::BroadcastFailed { text, .. } => text,
         };
 
         println!("{:?}", err);
@@ -1141,7 +1145,7 @@ mod slp_tests {
         bch_inputs: &[u64],
         from: Option<crate::WithdrawFrom>,
     ) -> Result<SlpFeeWithdraw, MmError<WithdrawError>> {
-        use crate::utxo::rpc_clients::UnspentInfo;
+        use crate::utxo::rpc_clients::{UnspentConfirmation, UnspentInfo};
         use crate::utxo::VerboseTransactionFrom;
         use chain::TransactionInput;
         use mocktopus::mocking::*;
@@ -1205,6 +1209,7 @@ mod slp_tests {
                 outpoint: *outpoint,
                 value: *value,
                 height: Some(1),
+                confirmation: UnspentConfirmation::Confirmed,
             })
             .collect();
         unspents.extend(bch_inputs.iter().enumerate().map(|(i, value)| UnspentInfo {
@@ -1215,6 +1220,7 @@ mod slp_tests {
             },
             value: *value,
             height: Some(1),
+            confirmation: UnspentConfirmation::Confirmed,
         }));
         BchCoin::get_all_unspent_ordered_list.mock_safe(move |coin, _| {
             let cache = block_on(coin.as_ref().recently_spent_outpoints.lock());

@@ -174,8 +174,8 @@ impl<'a, T: AsRef<UtxoCoinFields> + UtxoTxGenerationOps> UtxoTxBuilder<'a, T> {
         self
     }
 
-    /// This function expects that utxos are sorted by amounts in ascending order
-    /// Consider sorting before calling this function
+    /// The inputs are taken in the given order until the outputs and the fee are covered, so pass them in the
+    /// order of the unspent listing (confirmed first, ascending by value in each group).
     pub fn add_available_inputs(mut self, inputs: impl IntoIterator<Item = UnspentInfo>) -> Self {
         self.available_inputs.extend(inputs);
         self
@@ -892,7 +892,7 @@ where
 }
 
 /// [`GetUtxoListOps::get_mature_unspent_ordered_list`] implementation.
-/// Returns available mature and immature unspents in ascending order
+/// Returns available mature and immature unspents in spending order (see `sort_dedup_unspents`)
 /// + `RecentlySpentOutPoints` MutexGuard for further interaction (e.g. to add new transaction to it).
 pub async fn get_mature_unspent_ordered_list<'a, T>(
     coin: &'a T,
@@ -908,7 +908,8 @@ where
 }
 
 /// [`GetUtxoMapOps::get_mature_unspent_ordered_map`] implementation.
-/// Returns available mature and immature unspents in ascending order for every given `addresses`
+/// Returns available mature and immature unspents in spending order (see `sort_dedup_unspents`) for every given
+/// `addresses`
 /// + `RecentlySpentOutPoints` MutexGuard for further interaction (e.g. to add new transaction to it).
 pub async fn get_mature_unspent_ordered_map<T>(
     coin: &T,
@@ -1110,7 +1111,7 @@ pub async fn get_verbose_transactions_from_cache_or_rpc(
 }
 
 /// [`GetUtxoListOps::get_unspent_ordered_list`] implementation.
-/// Returns available unspents in ascending order
+/// Returns available unspents in spending order (see `sort_dedup_unspents`)
 /// + `RecentlySpentOutPoints` MutexGuard for further interaction (e.g. to add new transaction to it).
 pub async fn get_unspent_ordered_list<'a, T>(
     coin: &'a T,
@@ -1130,7 +1131,8 @@ where
 }
 
 /// [`GetUtxoMapOps::get_unspent_ordered_map`] implementation.
-/// Returns available unspents in ascending order + `RecentlySpentOutPoints` MutexGuard for further interaction
+/// Returns available unspents in spending order (see `sort_dedup_unspents`)
+/// + `RecentlySpentOutPoints` MutexGuard for further interaction
 /// (e.g. to add new transaction to it).
 pub async fn get_unspent_ordered_map<T>(
     coin: &T,
@@ -1156,7 +1158,7 @@ where
 }
 
 /// [`GetUtxoListOps::get_all_unspent_ordered_list`] implementation.
-/// Returns available mature and immature unspents in ascending
+/// Returns available mature and immature unspents in spending order (see `sort_dedup_unspents`)
 /// + `RecentlySpentOutPoints` MutexGuard for further interaction (e.g. to add new transaction to it).
 pub async fn get_all_unspent_ordered_list<'a, T: UtxoCommonOps>(
     coin: &'a T,
@@ -1178,14 +1180,18 @@ pub async fn get_all_unspent_ordered_list<'a, T: UtxoCommonOps>(
         },
     };
 
-    let recently_spent = coin.as_ref().recently_spent_outpoints.lock().await;
+    let mut recently_spent = coin.as_ref().recently_spent_outpoints.lock().await;
+    recently_spent.note_listed(&unspents);
     let unordered_unspents = recently_spent.replace_spent_outputs_with_cache(unspents.into_iter().collect());
-    let ordered_unspents = sort_dedup_unspents(unordered_unspents);
+    let ordered_unspents = sort_dedup_unspents(unordered_unspents, |unspent| {
+        recently_spent.known_ancestor_count(unspent)
+    });
     Ok((ordered_unspents, recently_spent))
 }
 
 /// [`GetUtxoMapOps::get_all_unspent_ordered_map`] implementation.
-/// Returns available mature and immature unspents in ascending order for every given `addresses`
+/// Returns available mature and immature unspents in spending order (see `sort_dedup_unspents`) for every given
+/// `addresses`
 /// + `RecentlySpentOutPoints` MutexGuard for further interaction (e.g. to add new transaction to it).
 pub async fn get_all_unspent_ordered_map<T: UtxoCommonOps>(
     coin: &T,
@@ -1198,10 +1204,13 @@ pub async fn get_all_unspent_ordered_map<T: UtxoCommonOps>(
         .list_unspent_group(addresses, decimals)
         .compat()
         .await?;
-    let recently_spent = coin.as_ref().recently_spent_outpoints.lock().await;
+    let mut recently_spent = coin.as_ref().recently_spent_outpoints.lock().await;
+    recently_spent.note_listed(unspents_map.values().flatten());
     for (_address, unspents) in unspents_map.iter_mut() {
         let unordered_unspents = recently_spent.replace_spent_outputs_with_cache(unspents.iter().cloned().collect());
-        *unspents = sort_dedup_unspents(unordered_unspents);
+        *unspents = sort_dedup_unspents(unordered_unspents, |unspent| {
+            recently_spent.known_ancestor_count(unspent)
+        });
     }
     Ok((unspents_map, recently_spent))
 }
@@ -1713,22 +1722,33 @@ where
         .mm_err(From::from)
 }
 
-/// Sorts and deduplicates the given `unspents` in ascending order.
-fn sort_dedup_unspents<I>(unspents: I) -> Vec<UnspentInfo>
+/// Sorts the given `unspents` into spending order and deduplicates them by outpoint.
+///
+/// Confirmed outputs come first, then those whose state is not known, then unconfirmed ones (the order of
+/// [`UnspentConfirmation`](crate::utxo::rpc_clients::UnspentConfirmation)), each group by ascending value. The
+/// builder takes inputs in this order, so it spends an unconfirmed output only when the confirmed ones do not cover
+/// the outputs and the fee. Of an outpoint listed more than once, the best confirmed copy is kept.
+///
+/// Inside the unconfirmed group the shortest chain comes first: outputs whose number of unconfirmed ancestors
+/// `known_ancestors` gives come before the others, the smaller number first, and value orders the outputs with the
+/// same number. `known_ancestors` gives only what the coin already holds; it sends no request.
+fn sort_dedup_unspents<I>(unspents: I, known_ancestors: impl Fn(&UnspentInfo) -> Option<u64>) -> Vec<UnspentInfo>
 where
     I: IntoIterator<Item = UnspentInfo>,
 {
     unspents
         .into_iter()
-        // dedup just in case we add duplicates of same unspent out
-        .unique_by(|unspent| unspent.outpoint)
-        .sorted_unstable_by(|a, b| {
-            if a.value < b.value {
-                Ordering::Less
-            } else {
-                Ordering::Greater
-            }
+        .sorted_unstable_by_key(|unspent| {
+            let chain = match unspent.confirmation {
+                crate::utxo::rpc_clients::UnspentConfirmation::Unconfirmed => {
+                    known_ancestors(unspent).map_or((1, 0), |count| (0, count))
+                },
+                _ => (0, 0),
+            };
+            (unspent.confirmation, chain, unspent.value)
         })
+        // After the sort the first copy of an outpoint is its best confirmed one, and `unique_by` keeps the first.
+        .unique_by(|unspent| unspent.outpoint)
         .collect()
 }
 
@@ -1790,4 +1810,135 @@ fn test_tx_v_size() {
     let tx: UtxoTx = "010000000001023b7308e5ca5d02000b743441f7653c1110e07275b7ab0e983f489e92bfdd2b360100000000ffffffffd6c4f22e9b1090b2584a82cf4cb6f85595dd13c16ad065711a7585cc373ae2e50000000000ffffffff02947b2a00000000001600148474e72f396d44504cd30b1e7b992b65344240c609050700000000001600141b891309c8fe1338786fa3476d5d1a9718d43a0202483045022100bfae465fcd8d2636b2513f68618eb4996334c94d47e285cb538e3416eaf4521b02201b953f46ff21c8715a0997888445ca814dfdb834ef373a29e304bee8b32454d901210226bde3bca3fe7c91e4afb22c4bc58951c60b9bd73514081b6bd35f5c09b8c9a602483045022100ba48839f7becbf8f91266140f9727edd08974fcc18017661477af1d19603ed31022042fd35af1b393eeb818b420e3a5922079776cc73f006d26dd67be932e1b4f9000121034b6a54040ad2175e4c198370ac36b70d0b0ab515b59becf100c4cd310afbfd0c00000000".into();
     let v_size = tx_size_in_v_bytes(&UtxoAddressFormat::Segwit, &tx);
     assert_eq!(v_size, 209)
+}
+
+#[cfg(test)]
+mod spending_order_tests {
+    use super::*;
+    use crate::utxo::rpc_clients::UnspentConfirmation::{self, Confirmed, NotKnown, Unconfirmed};
+
+    fn unspent(seed: u8, value: u64, confirmation: UnspentConfirmation) -> UnspentInfo {
+        UnspentInfo {
+            outpoint: OutPoint {
+                hash: H256::from([seed; 32]),
+                index: 0,
+            },
+            value,
+            height: None,
+            confirmation,
+        }
+    }
+
+    fn summary(unspents: &[UnspentInfo]) -> Vec<(UnspentConfirmation, u64)> {
+        unspents.iter().map(|u| (u.confirmation, u.value)).collect()
+    }
+
+    /// Confirmed before not known before unconfirmed, ascending by value inside each group, whatever the values and
+    /// whatever the order they come in.
+    #[test]
+    fn confirmed_before_not_known_before_unconfirmed() {
+        let listed = vec![
+            unspent(1, 10, Unconfirmed),
+            unspent(2, 500, Confirmed),
+            unspent(3, 50, NotKnown),
+            unspent(4, 100, Confirmed),
+            unspent(5, 5, Unconfirmed),
+            unspent(6, 1_000, NotKnown),
+        ];
+        let expected = vec![
+            (Confirmed, 100),
+            (Confirmed, 500),
+            (NotKnown, 50),
+            (NotKnown, 1_000),
+            (Unconfirmed, 5),
+            (Unconfirmed, 10),
+        ];
+        for rotation in 0..listed.len() {
+            let mut input = listed.clone();
+            input.rotate_left(rotation);
+            assert_eq!(
+                summary(&sort_dedup_unspents(input.clone(), |_| None)),
+                expected,
+                "rotation {rotation}"
+            );
+            input.reverse();
+            assert_eq!(
+                summary(&sort_dedup_unspents(input, |_| None)),
+                expected,
+                "reversed rotation {rotation}"
+            );
+        }
+    }
+
+    /// An outpoint listed as confirmed and as unconfirmed counts once, as confirmed, whichever order it comes in;
+    /// one listed as not known and as unconfirmed counts once, as not known.
+    #[test]
+    fn a_duplicate_outpoint_keeps_its_best_confirmed_copy() {
+        let confirmed = unspent(7, 300, Confirmed);
+        let unconfirmed = unspent(7, 300, Unconfirmed);
+        let other = unspent(8, 1, Unconfirmed);
+        for input in [
+            vec![confirmed.clone(), unconfirmed.clone(), other.clone()],
+            vec![unconfirmed.clone(), confirmed.clone(), other.clone()],
+            vec![other.clone(), unconfirmed.clone(), confirmed.clone()],
+        ] {
+            assert_eq!(sort_dedup_unspents(input, |_| None), vec![
+                confirmed.clone(),
+                other.clone()
+            ]);
+        }
+        // Through a hash set, as the listing passes them: the two copies differ, so both reach the dedup.
+        let set: HashSet<UnspentInfo> = [unconfirmed.clone(), confirmed.clone()].into_iter().collect();
+        assert_eq!(set.len(), 2);
+        assert_eq!(sort_dedup_unspents(set, |_| None), vec![confirmed]);
+
+        let not_known = unspent(9, 40, NotKnown);
+        let unconfirmed = unspent(9, 40, Unconfirmed);
+        for input in [vec![not_known.clone(), unconfirmed.clone()], vec![
+            unconfirmed.clone(),
+            not_known.clone(),
+        ]] {
+            assert_eq!(sort_dedup_unspents(input, |_| None), vec![not_known.clone()]);
+        }
+    }
+
+    /// Inside the unconfirmed group the shortest chain comes first: outputs with a known number of unconfirmed
+    /// ancestors before the ones without, the smaller number first, value inside one number. The other groups keep
+    /// their order by value.
+    #[test]
+    fn the_shortest_chain_comes_first_among_unconfirmed_outputs() {
+        let listed = vec![
+            unspent(1, 10, Unconfirmed),  // 5 ancestors
+            unspent(2, 20, Unconfirmed),  // unknown
+            unspent(3, 30, Unconfirmed),  // 1 ancestor
+            unspent(4, 5, Unconfirmed),   // unknown
+            unspent(5, 40, Unconfirmed),  // 1 ancestor
+            unspent(6, 1_000, Confirmed), // not asked
+            unspent(7, 2, NotKnown),      // not asked
+        ];
+        let known = |u: &UnspentInfo| match u.outpoint.hash.as_slice()[0] {
+            1 => Some(5),
+            3 | 5 => Some(1),
+            6 | 7 => Some(9),
+            _ => None,
+        };
+        let expected = vec![
+            (Confirmed, 1_000),
+            (NotKnown, 2),
+            (Unconfirmed, 30),
+            (Unconfirmed, 40),
+            (Unconfirmed, 10),
+            (Unconfirmed, 5),
+            (Unconfirmed, 20),
+        ];
+        for rotation in 0..listed.len() {
+            let mut input = listed.clone();
+            input.rotate_left(rotation);
+            assert_eq!(
+                summary(&sort_dedup_unspents(input, known)),
+                expected,
+                "rotation {rotation}"
+            );
+        }
+    }
 }

@@ -71,6 +71,37 @@ impl ListTransactionsItem {
     pub fn is_conflicting(&self) -> bool { self.confirmations < 0 || !self.walletconflicts.is_empty() }
 }
 
+/// The part of the `getmempoolentry` answer the room check of the wallet's chain of unconfirmed transactions reads
+/// (`crate::utxo::chain_room`).
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct NativeMempoolEntry {
+    /// The number of the transaction's unconfirmed ancestors in the node's mempool, the transaction itself included.
+    /// `None` for a daemon that does not report it.
+    #[serde(default)]
+    pub ancestorcount: Option<u64>,
+}
+
+/// Whether `error`, the error of a `getmempoolentry` request, is the daemon's answer that the transaction is not in
+/// its mempool (JSON-RPC error code -5): a transaction this node sent that the daemon no longer holds was mined.
+pub(crate) fn is_not_in_mempool_error(error: &JsonRpcError) -> bool {
+    const NOT_FOUND_CODE: i64 = -5;
+    match &error.error {
+        JsonRpcErrorType::Response(_, answer) => answer["code"].as_i64() == Some(NOT_FOUND_CODE),
+        // A daemon that answers the error with an HTTP error status reaches the client as the text of
+        // `failed_answer_text`, which names the daemon's error code.
+        JsonRpcErrorType::Transport(text) => {
+            let marker = format!("daemon error code {NOT_FOUND_CODE}");
+            text.match_indices(&marker).any(|(at, _)| {
+                !text[at + marker.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(|next| next.is_ascii_digit())
+            })
+        },
+        _ => false,
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct ReceivedByAddressItem {
     #[serde(default)]
@@ -428,6 +459,7 @@ impl UtxoRpcClientOps for NativeClient {
                             },
                             value: sat_from_big_decimal(&unspent.amount.to_decimal(), decimals).mm_err(Into::into)?,
                             height: None,
+                            confirmation: UnspentConfirmation::from_confirmations(unspent.confirmations),
                         })
                     })
                     .collect();
@@ -466,6 +498,7 @@ impl UtxoRpcClientOps for NativeClient {
                             },
                             value: sat_from_big_decimal(&unspent.amount.to_decimal(), decimals).mm_err(Into::into)?,
                             height: None,
+                            confirmation: UnspentConfirmation::from_confirmations(unspent.confirmations),
                         };
                         Ok((orig_address, unspent_info))
                     })
@@ -485,8 +518,14 @@ impl UtxoRpcClientOps for NativeClient {
     }
 
     /// https://developer.bitcoin.org/reference/rpc/sendrawtransaction
+    /// The error does not hold the hex of `tx`.
     fn send_raw_transaction(&self, tx: BytesJson) -> UtxoRpcFut<H256Json> {
-        Box::new(rpc_func!(self, "sendrawtransaction", tx).map_to_mm_fut(UtxoRpcError::from))
+        let tx_bytes = tx.0.clone();
+        Box::new(
+            rpc_func!(self, "sendrawtransaction", tx)
+                .map_err(move |e| broadcast_error_without_tx(e, &tx_bytes))
+                .map_to_mm_fut(UtxoRpcError::from),
+        )
     }
 
     fn get_transaction_bytes(&self, txid: &H256Json) -> UtxoRpcFut<BytesJson> {
@@ -730,6 +769,11 @@ impl NativeClientImpl {
     /// https://developer.bitcoin.org/reference/rpc/getblockcount.html
     pub fn get_block_count(&self) -> RpcRes<u64> { rpc_func!(self, "getblockcount") }
 
+    /// https://developer.bitcoin.org/reference/rpc/getmempoolentry.html
+    pub fn get_mempool_entry(&self, txid: &H256Json) -> RpcRes<NativeMempoolEntry> {
+        rpc_func!(self, "getmempoolentry", txid)
+    }
+
     /// https://developer.bitcoin.org/reference/rpc/getrawtransaction.html
     /// Always returns verbose transaction
     fn get_raw_transaction_verbose(&self, txid: &H256Json) -> RpcRes<RpcTransaction> {
@@ -834,6 +878,21 @@ impl NativeClientImpl {
             target_confirmations,
             include_watch_only
         )
+    }
+
+    /// The ids of the wallet's transactions in a block of the active chain, from the block at height `from_block` on.
+    pub(crate) async fn wallet_transactions_mined_since(&self, from_block: u64) -> Result<Vec<H256Json>, String> {
+        // `listsinceblock` lists what came after the block it is given.
+        let before = try_s!(self.get_block_hash(from_block.saturating_sub(1)).compat().await);
+        let listed = try_s!(self.list_since_block(before).compat().await);
+        // A transaction with several outputs of the wallet is listed once for each.
+        let mined: std::collections::HashSet<H256Json> = listed
+            .transactions
+            .into_iter()
+            .filter(|tx| tx.confirmations >= 1)
+            .map(|tx| tx.txid)
+            .collect();
+        Ok(mined.into_iter().collect())
     }
 
     /// https://developer.bitcoin.org/reference/rpc/sendtoaddress.html

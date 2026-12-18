@@ -603,6 +603,39 @@ pub fn undetermined_reason_kind(err: &str) -> Option<&'static str> {
     )
 }
 
+/// The fixed reason of the read after a failed payment send
+/// ([`crate::SwapOps::check_if_my_payment_sent_after_failed_send`]) when no node returns the kept transaction and
+/// its nonce is unused. A coin gives it as the reason of [`undetermined`], without node labels.
+pub const FAILED_SEND_NONCE_UNUSED: &str =
+    "no node returns the transaction of the failed send, but its nonce is unused, so it can still be mined";
+
+/// Whether the error text of the read after a failed payment send says that no node returns the kept transaction
+/// and its nonce is unused: the marker of [`undetermined`] followed by [`FAILED_SEND_NONCE_UNUSED`]. The text may
+/// be wrapped (`file:line] `), and chain data may follow the reason. No text of a node is looked at.
+pub fn is_failed_send_nonce_unused(err: &str) -> bool {
+    err.find(UNDETERMINED_PREFIX)
+        .is_some_and(|at| err[at + UNDETERMINED_PREFIX.len()..].starts_with(FAILED_SEND_NONCE_UNUSED))
+}
+
+/// The fixed text that says a send signed nothing because the node is stopping: the wait for the nonce lock of the
+/// send ended with the stop of the node, so no nonce was read, nothing was signed and nothing was broadcast. It holds
+/// no character that the `{:?}` formatting of a text changes, so it stays in an error text that a swap formats into
+/// an abort reason.
+pub const SEND_STOPPED_BEFORE_SIGNING: &str = "the send signed nothing because the node is stopping";
+
+/// The error text of a send of `ticker` whose wait for the nonce lock ended because the node is stopping: the
+/// marker [`SEND_STOPPED_BEFORE_SIGNING`], the ticker and the stop of the node.
+pub fn send_stopped_before_signing_text(ticker: &str) -> String {
+    format!(
+        "{SEND_STOPPED_BEFORE_SIGNING}: {ticker} send, MM is stopping, aborting sign_and_send_transaction_impl in \
+         NONCE_LOCK"
+    )
+}
+
+/// Whether the error text of a send carries [`SEND_STOPPED_BEFORE_SIGNING`]. The text may be wrapped (`file:line] `)
+/// or formatted with `{:?}`.
+pub fn is_send_stopped_before_signing(err: &str) -> bool { err.contains(SEND_STOPPED_BEFORE_SIGNING) }
+
 impl Undetermined {
     /// The error text of this read: [`UNDETERMINED_PREFIX`], the reason, and what each node said, as
     /// `(label: summary; label: summary)`. A summary is the decision or the fixed error text of the node's `ask`,
@@ -1071,6 +1104,75 @@ mod tests {
             assert!(!kind.unwrap().contains("example"), "the phrase must carry no host");
         }
         assert_eq!(undetermined_reason_kind("x.rs:1] connection refused"), None);
+    }
+
+    /// The answer "no node returns the kept transaction and its nonce is unused" is recognized by the marker and
+    /// its fixed reason, wrapped or followed by chain data; the reason without the marker, another reason, and a
+    /// plain error are not.
+    #[test]
+    fn the_unused_nonce_of_a_failed_send_is_recognized_by_its_fixed_reason() {
+        let plain = undetermined(FAILED_SEND_NONCE_UNUSED, &[]);
+        let with_detail = undetermined(FAILED_SEND_NONCE_UNUSED, &["nonce 7, count 7"]);
+        for text in [plain.clone(), with_detail, format!("eth_swap_evidence.rs:10] {plain}")] {
+            assert!(
+                is_failed_send_nonce_unused(&text),
+                "the fixed reason after the marker is not recognized"
+            );
+            assert!(is_undetermined(&text), "the answer is not an undetermined one");
+        }
+        assert!(
+            !is_failed_send_nonce_unused(FAILED_SEND_NONCE_UNUSED),
+            "the reason without the marker is recognized"
+        );
+        for reason in UndeterminedReason::ALL {
+            assert!(
+                !is_failed_send_nonce_unused(&undetermined(reason.phrase(), &[])),
+                "another reason is recognized"
+            );
+        }
+        let other = undetermined("the transaction of the failed send is not mined", &[]);
+        assert!(!is_failed_send_nonce_unused(&other), "another reason is recognized");
+        assert!(
+            !is_failed_send_nonce_unused("connection refused"),
+            "a plain error is recognized"
+        );
+        assert!(!is_failed_send_nonce_unused(""), "an empty text is recognized");
+    }
+
+    /// The error text of a send that signed nothing because the node is stopping is recognized, plain, wrapped and
+    /// after the `{:?}` formatting that the swap states give it; a text without the marker is not, and the marker
+    /// is not part of any other fixed text of this module.
+    #[test]
+    fn the_stop_of_a_send_before_signing_is_recognized_by_its_marker() {
+        let text = send_stopped_before_signing_text("ETH");
+        assert!(
+            text.contains("ETH") && text.contains("MM is stopping"),
+            "the text lost its facts"
+        );
+        let wrapped = format!("eth_impl.rs:1:1] {text:?}");
+        let formatted = format!("{:?}", crate::TransactionErr::Plain(wrapped.clone()));
+        let in_reason = format!("Maker payment send failed: {formatted:?}");
+        for shown in [text.clone(), wrapped, formatted, in_reason] {
+            assert!(
+                is_send_stopped_before_signing(&shown),
+                "the marker is not recognized in a text of a send"
+            );
+        }
+        for other in [
+            "",
+            "connection refused",
+            "MM is stopping, aborting sign_and_send_transaction_impl in NONCE_LOCK",
+            FAILED_SEND_NONCE_UNUSED,
+        ] {
+            assert!(
+                !is_send_stopped_before_signing(other),
+                "a text without the marker is recognized"
+            );
+        }
+        assert!(
+            !is_send_stopped_before_signing(&undetermined(FAILED_SEND_NONCE_UNUSED, &[])),
+            "the unused nonce of a failed send carries the marker"
+        );
     }
 
     #[test]

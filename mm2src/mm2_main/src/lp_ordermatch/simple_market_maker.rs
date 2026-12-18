@@ -15,7 +15,7 @@ use crate::mm2::{lp_ordermatch::{cancel_order, create_maker_order,
 use coins::{lp_coinfind, GetNonZeroBalance};
 use common::Future01CompatExt;
 use common::{executor::{spawn, Timer},
-             log::{debug, error, info, warn},
+             log::{debug, error, id_for_log, info, warn},
              mm_number::MmNumber,
              HttpStatusCode, PagingOptions, StatusCode};
 use derive_more::Display;
@@ -437,8 +437,12 @@ async fn cancel_pending_orders(ctx: &MmArc, cfg_registry: &HashMap<String, Simpl
 
 async fn cancel_single_order(ctx: &MmArc, uuid: Uuid) {
     match cancel_order(ctx.clone(), CancelOrderReq { uuid }).await {
-        Ok(_) => info!("Order with uuid: {} successfully cancelled", uuid),
-        Err(err) => warn!("Couldn't cancel the order with uuid: {} - err: {}", uuid, err),
+        Ok(_) => info!("Order with uuid: {} successfully cancelled", id_for_log(&uuid)),
+        Err(err) => warn!(
+            "Couldn't cancel the order with uuid: {} - err: {}",
+            id_for_log(&uuid),
+            err
+        ),
     };
 }
 
@@ -597,7 +601,11 @@ async fn update_single_order(
     let resp = update_maker_order(ctx, req)
         .await
         .map_to_mm(OrderProcessingError::OrderUpdateError)?;
-    info!("Successfully update order for {} - uuid: {}", key_trade_pair, resp.uuid);
+    info!(
+        "Successfully update order for {} - uuid: {}",
+        key_trade_pair,
+        id_for_log(&resp.uuid)
+    );
     Ok(true)
 }
 
@@ -612,7 +620,7 @@ async fn execute_update_order(
         Err(err) => {
             error!(
                 "Order with uuid: {} for {} cannot be updated - {}",
-                order.uuid,
+                id_for_log(&order.uuid),
                 key_trade_pair.as_combination(),
                 err
             );
@@ -649,7 +657,11 @@ async fn create_single_order(
     let resp = create_maker_order(&ctx, req)
         .await
         .map_to_mm(OrderProcessingError::OrderUpdateError)?;
-    info!("Successfully placed order for {} - uuid: {}", key_trade_pair, resp.uuid);
+    info!(
+        "Successfully placed order for {} - uuid: {}",
+        key_trade_pair,
+        id_for_log(&resp.uuid)
+    );
     Ok(true)
 }
 

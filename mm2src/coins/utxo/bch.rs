@@ -522,6 +522,11 @@ impl UtxoCommonOps for BchCoin {
         utxo_common::get_htlc_spend_fee(self, tx_size).await
     }
 
+    /// The SLP tokens of BCH send from BCH's own address and keep their places in BCH's ledger.
+    fn chain_ledger_scope(&self) -> crate::utxo::chain_room::LedgerScope {
+        crate::utxo::chain_room::LedgerScope::platform(&self.as_ref().conf.ticker, true)
+    }
+
     fn addresses_from_script(&self, script: &Script) -> Result<Vec<Address>, String> {
         utxo_common::addresses_from_script(self, script)
     }
@@ -629,6 +634,48 @@ impl UtxoCommonOps for BchCoin {
 impl SwapOps for BchCoin {
     fn send_taker_fee(&self, dex_fee: &DexFee, fee_addr: &[u8], _uuid: &[u8]) -> TransactionFut {
         utxo_common::send_taker_fee(self.clone(), dex_fee, fee_addr)
+    }
+
+    async fn send_taker_fee_saved_first(
+        &self,
+        dex_fee: &DexFee,
+        fee_addr: &[u8],
+        _uuid: &[u8],
+        save: crate::saved_fee::SaveSignedFee,
+    ) -> Option<Result<TransactionEnum, TransactionErr>> {
+        Some(utxo_common::send_taker_fee_saved_first(self.clone(), dex_fee, fee_addr, save).await)
+    }
+
+    async fn broadcast_saved_taker_fee(&self, tx_bytes: &[u8]) -> Option<Result<TransactionEnum, TransactionErr>> {
+        Some(utxo_common::broadcast_saved_taker_fee(self, tx_bytes).await)
+    }
+
+    fn saves_payment_before_broadcast(&self) -> bool { crate::utxo::payment_dead::saves_payments(self.as_ref()) }
+
+    async fn send_payment_saved_first(
+        &self,
+        payment: &crate::saved_payment::SwapPaymentArgs,
+        save: crate::saved_fee::SaveSignedFee,
+    ) -> Option<Result<TransactionEnum, TransactionErr>> {
+        if !crate::utxo::payment_dead::saves_payments(self.as_ref()) {
+            return None;
+        }
+        Some(utxo_common::send_payment_saved_first(self.clone(), payment, save).await)
+    }
+
+    async fn broadcast_saved_payment(&self, tx_bytes: &[u8]) -> Option<Result<TransactionEnum, TransactionErr>> {
+        if !crate::utxo::payment_dead::saves_payments(self.as_ref()) {
+            return None;
+        }
+        Some(utxo_common::broadcast_saved_payment(self, tx_bytes).await)
+    }
+
+    async fn is_saved_payment_dead(
+        &self,
+        tx_bytes: &[u8],
+        payment: &crate::saved_payment::SwapPaymentArgs,
+    ) -> Result<bool, String> {
+        utxo_common::is_saved_payment_dead(self.as_ref(), &self.swap_evidence_policy(), tx_bytes, payment).await
     }
 
     fn send_maker_payment(
@@ -852,6 +899,12 @@ impl SwapOps for BchCoin {
         )
     }
 
+    /// CRD ch.39 R39.5.13 for the UTXO family of ch.51 R88 item 3: a refund the node rejected as non-final
+    /// goes back to the refund gate until the leg's refund deadline.
+    fn retriable_refund_rejection(&self, rejection: &str) -> Option<String> {
+        utxo_common::non_final_rejection(rejection)
+    }
+
     fn negotiate_swap_contract_addr(
         &self,
         _other_side_address: Option<&[u8]>,
@@ -1026,6 +1079,33 @@ impl MmCoin for BchCoin {
             crate::swap_evidence::ReadyMode::Pause,
         )
         .await
+    }
+
+    /// The room of the wallet's chain of unconfirmed transactions (`crate::utxo::chain_room`).
+    async fn unconfirmed_chain_room(&self, request: crate::ChainRoomRequest) -> Result<(), crate::ChainRoomRefusal> {
+        crate::utxo::chain_room::swap_chain_room(self, &self.chain_ledger_scope(), &request).await
+    }
+
+    async fn unconfirmed_chain_rooms(
+        &self,
+        asks: Vec<crate::ChainRoomAsk>,
+        locked: BigDecimal,
+    ) -> crate::ChainRoomJudgement {
+        crate::utxo::chain_room::judge::judge_chain_rooms(self, &self.chain_ledger_scope(), &asks, &locked).await
+    }
+
+    async fn unconfirmed_chain_changed(&self, last: crate::ChainRoomState) -> bool {
+        crate::utxo::chain_room::judge::chain_changed(&self.utxo_arc, &self.chain_ledger_scope(), &last).await
+    }
+
+    fn reserve_chain_places(&self, uuid: crate::SwapKey, places: u32) {
+        crate::utxo::chain_room::reserve_chain_places(&self.utxo_arc, self.ticker(), uuid, places)
+    }
+
+    fn release_chain_place(&self, uuid: &crate::SwapKey) { self.utxo_arc.chain_places.release_one(uuid, self.ticker()) }
+
+    fn release_chain_places(&self, uuid: &crate::SwapKey) {
+        self.utxo_arc.chain_places.release_all(uuid, self.ticker())
     }
 
     fn get_raw_transaction(&self, req: RawTransactionRequest) -> RawTransactionFut {
@@ -1225,6 +1305,71 @@ mod bch_tests {
         let storage = SqliteTxHistoryStorage::in_memory();
         block_on(storage.init(ticker)).unwrap();
         storage
+    }
+
+    /// The log lines about an output whose transaction cannot be read, or has no outputs, name the transaction by its
+    /// id and do not quote its bytes.
+    #[test]
+    fn the_log_lines_about_undetermined_outputs_name_the_transaction_by_its_id() {
+        use super::super::rpc_clients::UnspentConfirmation;
+        use crate::eth::alloy_compat::transport::test_support::{captured_log_lines_of_this_thread, install_log_capture};
+        use chain::{OutPoint, TransactionInput};
+        use mocktopus::mocking::{MockResult, Mockable};
+
+        let no_outputs = UtxoTx {
+            inputs: vec![TransactionInput {
+                previous_output: OutPoint::default(),
+                script_sig: vec![7; 40].into(),
+                sequence: 0,
+                script_witness: vec![],
+            }],
+            ..UtxoTx::default()
+        };
+        let id_of = |first: u8| {
+            let mut id = [0x11; 32];
+            id[0] = first;
+            H256Json::from(id)
+        };
+        let cases = [
+            ("Failed to deserialize prev_tx", id_of(1), vec![0xab; 40]),
+            ("Prev_tx", id_of(2), serialize(&no_outputs).take()),
+        ];
+        let listed: HashMap<H256Json, VerboseTransactionFrom> = cases
+            .iter()
+            .map(|(_, id, bytes)| {
+                let tx =
+                    json!({"hex": hex::encode(bytes), "txid": id, "version": 1, "locktime": 0, "vin": [], "vout": []});
+                (*id, VerboseTransactionFrom::Rpc(json::from_value(tx).unwrap()))
+            })
+            .collect();
+        let unspents: Vec<UnspentInfo> = cases
+            .iter()
+            .map(|(_, id, _)| UnspentInfo {
+                outpoint: OutPoint {
+                    hash: H256::from(id.0).reversed(),
+                    index: 1,
+                },
+                value: 1000,
+                height: Some(1),
+                confirmation: UnspentConfirmation::Confirmed,
+            })
+            .collect();
+        BchCoin::get_verbose_transactions_from_cache_or_rpc
+            .mock_safe(move |_, _| MockResult::Return(Box::new(futures01::future::ok(listed.clone()))));
+        let capturing = install_log_capture();
+
+        let sorted = block_on(bch_coin_without_network_for_test().utxos_into_bch_unspents(unspents.clone())).unwrap();
+
+        assert_eq!(sorted.undetermined, unspents);
+        let lines = captured_log_lines_of_this_thread();
+        for (start, id, bytes) in cases {
+            let named = format!("{start} {id:02x} ");
+            assert_eq!(
+                lines.iter().filter(|line| line.contains(&named)).count(),
+                usize::from(capturing)
+            );
+            assert!(!lines.iter().any(|line| line.contains(&hex::encode(&bytes))));
+        }
     }
 
     #[test]

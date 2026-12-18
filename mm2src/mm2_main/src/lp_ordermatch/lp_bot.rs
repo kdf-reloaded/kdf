@@ -4,7 +4,7 @@
 //
 
 use async_trait::async_trait;
-use common::log::info;
+use common::log::{id_for_log, info};
 use common::mm_number::MmNumber;
 use derive_more::Display;
 use futures::lock::Mutex as AsyncMutex;
@@ -241,7 +241,7 @@ impl TradingBotContext {
     async fn on_maker_swap_status_changed(&self, ctx: &MmArc, swap_infos: &MakerSwapStatusChanged) {
         let msg = format!(
             "[{}: {} ({}) <-> {} ({})] status changed: {}",
-            swap_infos.uuid,
+            id_for_log(&swap_infos.uuid),
             swap_infos.taker_coin,
             swap_infos.taker_amount.with_prec(PRECISION_FOR_NOTIFICATION),
             swap_infos.maker_coin,

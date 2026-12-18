@@ -18,7 +18,7 @@ use crate::mm2::lp_swap::SwapsContext;
 use coins::swap_evidence::is_undetermined;
 use coins::{lp_coinfind, MmCoinEnum};
 use common::executor::Timer;
-use common::log::{debug, error, info, warn};
+use common::log::{debug, error, id_for_log, info, warn};
 use common::now_ms;
 use common::state_machine::prelude::*;
 use futures::compat::Future01CompatExt;
@@ -222,13 +222,20 @@ impl State for ValidateTakerFee {
         for attempt in 1..=TAKER_FEE_VALIDATION_ATTEMPTS {
             match ctx.taker_coin.watcher_validate_taker_fee(input.clone()).compat().await {
                 Ok(()) => {
-                    info!("Watcher {}: taker fee validated (attempt {})", ctx.data.uuid, attempt);
+                    info!(
+                        "Watcher {}: taker fee validated (attempt {})",
+                        id_for_log(&ctx.data.uuid),
+                        attempt
+                    );
                     return Self::change_state(ValidateTakerPayment);
                 },
                 Err(e) => {
                     warn!(
                         "Watcher {}: taker fee validation attempt {}/{} failed: {}",
-                        ctx.data.uuid, attempt, TAKER_FEE_VALIDATION_ATTEMPTS, e
+                        id_for_log(&ctx.data.uuid),
+                        attempt,
+                        TAKER_FEE_VALIDATION_ATTEMPTS,
+                        e
                     );
                     if attempt < TAKER_FEE_VALIDATION_ATTEMPTS {
                         Timer::sleep(TAKER_FEE_VALIDATION_RETRY_SECS).await;
@@ -283,7 +290,7 @@ impl State for ValidateTakerPayment {
 
             match ctx.taker_coin.watcher_validate_taker_payment(input).compat().await {
                 Ok(()) => {
-                    info!("Watcher {}: taker payment validated", ctx.data.uuid);
+                    info!("Watcher {}: taker payment validated", id_for_log(&ctx.data.uuid));
                     return Self::change_state(WaitForTakerPaymentSpend);
                 },
                 Err(e) => {
@@ -324,7 +331,10 @@ impl State for WaitForTakerPaymentSpend {
                 .await
             {
                 Ok(Some(coins::FoundSwapTxSpend::Spent(spend_tx))) => {
-                    info!("Watcher {}: taker payment was spent, extracting secret", ctx.data.uuid);
+                    info!(
+                        "Watcher {}: taker payment was spent, extracting secret",
+                        id_for_log(&ctx.data.uuid)
+                    );
                     match spend_secret(&ctx.taker_coin, &ctx.data.secret_hash, &spend_tx.tx_hex()).await {
                         Ok(secret) => {
                             return Self::change_state(SpendMakerPayment { secret });
@@ -340,7 +350,10 @@ impl State for WaitForTakerPaymentSpend {
                     }
                 },
                 Ok(Some(coins::FoundSwapTxSpend::Refunded(_))) => {
-                    info!("Watcher {}: taker payment already refunded, stopping", ctx.data.uuid);
+                    info!(
+                        "Watcher {}: taker payment already refunded, stopping",
+                        id_for_log(&ctx.data.uuid)
+                    );
                     return Self::change_state(Stopped {
                         result: WatcherResult::CompletedNormally,
                     });
@@ -356,7 +369,8 @@ impl State for WaitForTakerPaymentSpend {
                     }
                     debug!(
                         "Watcher {}: taker payment not yet spent, checking again in {}s",
-                        ctx.data.uuid, search_interval
+                        id_for_log(&ctx.data.uuid),
+                        search_interval
                     );
                 },
                 Err(e) => {
@@ -393,7 +407,8 @@ impl State for SpendMakerPayment {
             Ok(txid) => {
                 info!(
                     "Watcher {}: maker payment spend broadcast successfully: {}",
-                    ctx.data.uuid, txid
+                    id_for_log(&ctx.data.uuid),
+                    txid
                 );
                 Self::change_state(Stopped {
                     result: WatcherResult::MakerPaymentSpent,
@@ -402,7 +417,8 @@ impl State for SpendMakerPayment {
             Err(e) => {
                 error!(
                     "Watcher {}: failed to broadcast maker payment spend: {}",
-                    ctx.data.uuid, e
+                    id_for_log(&ctx.data.uuid),
+                    e
                 );
                 Self::change_state(Stopped {
                     result: WatcherResult::StoppedOnError(format!("Maker payment spend broadcast failed: {}", e)),
@@ -427,7 +443,11 @@ impl State for RefundTakerPayment {
             match ctx.taker_coin.can_refund_htlc(locktime).compat().await {
                 Ok(coins::CanRefundHtlc::CanRefundNow) => break,
                 Ok(coins::CanRefundHtlc::HaveToWait(secs)) => {
-                    debug!("Watcher {}: waiting {}s before refund is possible", ctx.data.uuid, secs);
+                    debug!(
+                        "Watcher {}: waiting {}s before refund is possible",
+                        id_for_log(&ctx.data.uuid),
+                        secs
+                    );
                     Timer::sleep(secs as f64).await;
                 },
                 Err(e) => {
@@ -450,7 +470,8 @@ impl State for RefundTakerPayment {
             Ok(txid) => {
                 info!(
                     "Watcher {}: taker payment refund broadcast successfully: {}",
-                    ctx.data.uuid, txid
+                    id_for_log(&ctx.data.uuid),
+                    txid
                 );
                 Self::change_state(Stopped {
                     result: WatcherResult::TakerPaymentRefunded,
@@ -459,7 +480,8 @@ impl State for RefundTakerPayment {
             Err(e) => {
                 error!(
                     "Watcher {}: failed to broadcast taker payment refund: {}",
-                    ctx.data.uuid, e
+                    id_for_log(&ctx.data.uuid),
+                    e
                 );
                 Self::change_state(Stopped {
                     result: WatcherResult::StoppedOnError(format!("Taker payment refund broadcast failed: {}", e)),
@@ -477,16 +499,22 @@ impl LastState for Stopped {
     async fn on_changed(self: Box<Self>, ctx: &mut Self::Ctx) -> Self::Result {
         match &self.result {
             WatcherResult::MakerPaymentSpent => {
-                info!("Watcher {}: completed — maker payment spent", ctx.data.uuid);
+                info!(
+                    "Watcher {}: completed — maker payment spent",
+                    id_for_log(&ctx.data.uuid)
+                );
             },
             WatcherResult::TakerPaymentRefunded => {
-                info!("Watcher {}: completed — taker payment refunded", ctx.data.uuid);
+                info!(
+                    "Watcher {}: completed — taker payment refunded",
+                    id_for_log(&ctx.data.uuid)
+                );
             },
             WatcherResult::CompletedNormally => {
-                info!("Watcher {}: swap completed normally", ctx.data.uuid);
+                info!("Watcher {}: swap completed normally", id_for_log(&ctx.data.uuid));
             },
             WatcherResult::StoppedOnError(e) => {
-                warn!("Watcher {}: stopped with error: {}", ctx.data.uuid, e);
+                warn!("Watcher {}: stopped with error: {}", id_for_log(&ctx.data.uuid), e);
             },
         }
         self.result
@@ -561,11 +589,15 @@ async fn spawn_taker_swap_watcher(ctx: MmArc, data: TakerSwapWatcherData, verifi
     let taker_coin = match lp_coinfind(&ctx, &data.taker_coin).await {
         Ok(Some(c)) => c,
         Ok(None) => {
-            debug!("Watcher {}: taker coin {} not enabled, skipping", uuid, data.taker_coin);
+            debug!(
+                "Watcher {}: taker coin {} not enabled, skipping",
+                id_for_log(&uuid),
+                data.taker_coin
+            );
             return;
         },
         Err(e) => {
-            error!("Watcher {}: error finding taker coin: {}", uuid, e);
+            error!("Watcher {}: error finding taker coin: {}", id_for_log(&uuid), e);
             return;
         },
     };
@@ -573,11 +605,15 @@ async fn spawn_taker_swap_watcher(ctx: MmArc, data: TakerSwapWatcherData, verifi
     let maker_coin = match lp_coinfind(&ctx, &data.maker_coin).await {
         Ok(Some(c)) => c,
         Ok(None) => {
-            debug!("Watcher {}: maker coin {} not enabled, skipping", uuid, data.maker_coin);
+            debug!(
+                "Watcher {}: maker coin {} not enabled, skipping",
+                id_for_log(&uuid),
+                data.maker_coin
+            );
             return;
         },
         Err(e) => {
-            error!("Watcher {}: error finding maker coin: {}", uuid, e);
+            error!("Watcher {}: error finding maker coin: {}", id_for_log(&uuid), e);
             return;
         },
     };
@@ -586,7 +622,9 @@ async fn spawn_taker_swap_watcher(ctx: MmArc, data: TakerSwapWatcherData, verifi
     if !taker_coin.is_supported_by_watchers() || !maker_coin.is_supported_by_watchers() {
         debug!(
             "Watcher {}: coin pair {}/{} not supported by watchers",
-            uuid, data.taker_coin, data.maker_coin
+            id_for_log(&uuid),
+            data.taker_coin,
+            data.maker_coin
         );
         return;
     }
@@ -595,7 +633,7 @@ async fn spawn_taker_swap_watcher(ctx: MmArc, data: TakerSwapWatcherData, verifi
     let swap_ctx = match SwapsContext::from_ctx(&ctx) {
         Ok(sc) => sc,
         Err(e) => {
-            error!("Watcher {}: SwapsContext error: {}", uuid, e);
+            error!("Watcher {}: SwapsContext error: {}", id_for_log(&uuid), e);
             return;
         },
     };
@@ -603,14 +641,16 @@ async fn spawn_taker_swap_watcher(ctx: MmArc, data: TakerSwapWatcherData, verifi
     let _lock = match SwapWatcherLock::try_lock(swap_ctx, data.taker_fee_hash.clone()) {
         Some(l) => l,
         None => {
-            debug!("Watcher {}: already being watched, skipping", uuid);
+            debug!("Watcher {}: already being watched, skipping", id_for_log(&uuid));
             return;
         },
     };
 
     info!(
         "Watcher {}: starting watcher for {}/{} swap",
-        uuid, data.taker_coin, data.maker_coin
+        id_for_log(&uuid),
+        data.taker_coin,
+        data.maker_coin
     );
 
     let machine_ctx = WatcherStateMachineCtx {
@@ -625,7 +665,11 @@ async fn spawn_taker_swap_watcher(ctx: MmArc, data: TakerSwapWatcherData, verifi
     let machine = StateMachine::from_ctx(machine_ctx);
     let result = machine.run(ValidateTakerFee).await;
 
-    info!("Watcher {}: state machine finished with result: {:?}", uuid, result);
+    info!(
+        "Watcher {}: state machine finished with result: {:?}",
+        id_for_log(&uuid),
+        result
+    );
 }
 
 // ── Unit Tests ───────────────────────────────────────────────────────

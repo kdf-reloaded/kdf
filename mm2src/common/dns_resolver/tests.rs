@@ -24,9 +24,13 @@ fn parse(value: serde_json::Value) -> Result<DnsMode, DnsResolverConfError> { pa
 fn fixed(servers: &[&str]) -> DnsMode { DnsMode::Fixed(servers.iter().map(|s| s.parse().unwrap()).collect()) }
 
 #[test]
-fn absent_null_and_google_select_google_public_dns() {
-    assert_eq!(parse_dns_resolver(None).unwrap(), DnsMode::Google);
-    assert_eq!(parse(json!(null)).unwrap(), DnsMode::Google);
+fn absent_and_null_select_the_system_resolver() {
+    assert_eq!(parse_dns_resolver(None).unwrap(), DnsMode::System);
+    assert_eq!(parse(json!(null)).unwrap(), DnsMode::System);
+}
+
+#[test]
+fn google_selects_google_public_dns() {
     assert_eq!(parse(json!("google")).unwrap(), DnsMode::Google);
 }
 
@@ -93,6 +97,14 @@ fn every_other_value_is_refused_with_an_error_that_names_the_key_and_the_value()
             value,
             text
         );
+        // The list of accepted forms names "system" as the default and "google" without that remark.
+        assert!(
+            text.contains("\"system\" (the default, also an absent key or null)"),
+            "{}: {}",
+            value,
+            text
+        );
+        assert!(!text.contains("\"google\" (the default"), "{}: {}", value, text);
     }
 }
 
@@ -1031,7 +1043,11 @@ fn only_the_family_asked_for_is_returned() {
 
 #[test]
 fn the_system_mode_asks_the_operating_system() {
-    let installed = Installed::new(DnsMode::System, Backend::System, &Options::default());
+    let installed = Installed::new(
+        DnsMode::System,
+        Backend::System(SYSTEM_LOOKUPS.clone()),
+        &Options::default(),
+    );
     let found = block_on(installed.resolve("localhost", 80, DnsFamily::V4)).unwrap();
     assert!(
         found.contains(&SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 80)),
@@ -1186,4 +1202,536 @@ fn the_test_map_counts_the_lookups_and_the_failures_per_name_and_in_the_gauges()
     assert_eq!(guard.lookups_of("unlisted.test"), 0);
     let counted = gauges().unwrap();
     assert_eq!((counted.lookups, counted.failures), (3, 1));
+}
+
+// ---- the status note of 2026-12-14 to R45.6B.2: lookups through the operating system (T45.32 to T45.35) ----
+//
+// None of these tests asks the operating system: a stand-in takes the place of its call. Waiting for a state is done with
+// counters and generous deadlines, never with a sleep that has to be long enough.
+
+/// The error the standard library builds for a failed lookup with the `getaddrinfo` error `code` (see
+/// `is_temporary_failure`).
+#[cfg(unix)]
+fn gai_failure(code: libc::c_int) -> io::Error {
+    io::Error::other(format!(
+        "failed to lookup address information: {}",
+        gai_error_text(code)
+    ))
+}
+
+#[cfg(unix)]
+fn temporary_failure() -> io::Error { gai_failure(libc::EAI_AGAIN) }
+
+#[cfg(unix)]
+fn name_not_found() -> io::Error { gai_failure(libc::EAI_NONAME) }
+
+#[cfg(windows)]
+fn temporary_failure() -> io::Error { io::Error::from_raw_os_error(11002) }
+
+#[cfg(windows)]
+fn name_not_found() -> io::Error { io::Error::from_raw_os_error(11001) }
+
+type Respond = Box<dyn Fn(&str, usize) -> io::Result<Vec<SocketAddr>> + Send + Sync>;
+
+#[derive(Default)]
+struct StandInState {
+    in_progress: usize,
+    max_in_progress: usize,
+    returned: usize,
+    /// Every call in its order: the name, how many calls had returned when it was made, and when it was made.
+    calls: Vec<(String, usize, Instant)>,
+    /// Blocked calls return.
+    open: bool,
+    /// How many more blocked calls may return while the stand-in is not open.
+    may_return: usize,
+}
+
+/// The stand-in for the operating system's call.
+struct StandIn {
+    state: std::sync::Mutex<StandInState>,
+    changed: std::sync::Condvar,
+    /// Which names block until the test lets them return.
+    blocks: fn(&str) -> bool,
+    /// A call that finds more calls than this in progress fails at once with the temporary failure.
+    overload_above: Option<usize>,
+    /// The outcome of the call of a name, by the number of the call of that name (0 for the first).
+    respond: Respond,
+}
+
+impl StandIn {
+    fn new(blocks: fn(&str) -> bool, overload_above: Option<usize>, respond: Respond) -> Arc<StandIn> {
+        Arc::new(StandIn {
+            state: Default::default(),
+            changed: Default::default(),
+            blocks,
+            overload_above,
+            respond,
+        })
+    }
+
+    fn call(&self, name: &str) -> io::Result<Vec<SocketAddr>> {
+        let mut state = self.state.lock().unwrap();
+        let index = state.calls.iter().filter(|call| call.0 == name).count();
+        let returned = state.returned;
+        state.calls.push((name.to_owned(), returned, Instant::now()));
+        state.in_progress += 1;
+        state.max_in_progress = state.max_in_progress.max(state.in_progress);
+        self.changed.notify_all();
+        let overloaded = self.overload_above.is_some_and(|limit| state.in_progress > limit);
+        if (self.blocks)(name) && !overloaded {
+            while !state.open && state.may_return == 0 {
+                state = self.changed.wait(state).unwrap();
+            }
+            if !state.open {
+                state.may_return -= 1;
+            }
+        }
+        state.in_progress -= 1;
+        state.returned += 1;
+        self.changed.notify_all();
+        drop(state);
+        if overloaded {
+            Err(temporary_failure())
+        } else {
+            (self.respond)(name, index)
+        }
+    }
+
+    fn open(&self) {
+        self.state.lock().unwrap().open = true;
+        self.changed.notify_all();
+    }
+
+    fn let_one_return(&self) {
+        self.state.lock().unwrap().may_return += 1;
+        self.changed.notify_all();
+    }
+
+    fn in_progress(&self) -> usize { self.state.lock().unwrap().in_progress }
+
+    fn max_in_progress(&self) -> usize { self.state.lock().unwrap().max_in_progress }
+
+    fn calls(&self) -> usize { self.state.lock().unwrap().calls.len() }
+
+    fn calls_of(&self, name: &str) -> Vec<(usize, Instant)> {
+        let state = self.state.lock().unwrap();
+        state
+            .calls
+            .iter()
+            .filter(|call| call.0 == name)
+            .map(|call| (call.1, call.2))
+            .collect()
+    }
+
+    fn call_order(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .map(|call| call.0.clone())
+            .collect()
+    }
+}
+
+impl SystemLookups {
+    /// The places held (by a call, or by a lookup in its wait) and the lookups waiting for one.
+    fn turns_now(&self) -> (usize, usize) {
+        (
+            self.limit - self.places.available_permits(),
+            self.waiting.load(Ordering::SeqCst),
+        )
+    }
+
+    /// The lookups that wait for their turn or are in progress.
+    fn flights_in_work(&self) -> usize { self.flights.lock().len() }
+}
+
+fn lookups_with(limit: usize, retry_wait: Duration, stand_in: &Arc<StandIn>) -> Arc<SystemLookups> {
+    let stand_in = stand_in.clone();
+    Arc::new(SystemLookups::new(
+        limit,
+        retry_wait,
+        Arc::new(move |name: &str| stand_in.call(name)),
+    ))
+}
+
+const V4_ANSWER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 10);
+const V6_ANSWER: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x10);
+
+fn v4_at(port: u16) -> SocketAddr { SocketAddr::new(IpAddr::V4(V4_ANSWER), port) }
+
+fn v6_at(port: u16) -> SocketAddr { SocketAddr::new(IpAddr::V6(V6_ANSWER), port) }
+
+/// An IPv4 and an IPv6 address for every name, with the port 0, as the operating system's call returns them.
+fn both_families() -> Respond { Box::new(|_, _| Ok(vec![v4_at(0), v6_at(0)])) }
+
+fn every_name(_: &str) -> bool { true }
+
+fn no_name(_: &str) -> bool { false }
+
+/// Waits until `condition` holds; the deadline only catches a test that would otherwise hang.
+fn wait_until(what: &str, condition: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !condition() {
+        assert!(Instant::now() < deadline, "timed out waiting until {}", what);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+type LookupFuture = Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send>>;
+
+/// Starts a lookup and polls it once, so that it has joined, taken its turn or queued for one before the next statement.
+fn start(lookups: &Arc<SystemLookups>, name: &str, port: u16, family: DnsFamily) -> LookupFuture {
+    let lookups = lookups.clone();
+    let name = name.to_owned();
+    let mut future: LookupFuture = Box::pin(async move { lookups.lookup(&name, port, family).await });
+    let waker = futures::task::noop_waker();
+    assert!(
+        future.as_mut().poll(&mut Context::from_waker(&waker)).is_pending(),
+        "the lookup ended before the stand-in let it"
+    );
+    future
+}
+
+#[test]
+fn the_system_lookups_of_the_node_run_with_32_turns_and_a_wait_of_1_second() {
+    assert_eq!(SYSTEM_LOOKUPS.limit, 32);
+    assert_eq!(SYSTEM_LOOKUPS.retry_wait, Duration::from_secs(1));
+}
+
+// T45.32, the bound (item (b)).
+
+#[test]
+fn at_most_32_calls_are_in_progress_and_360_lookups_of_distinct_names_all_resolve() {
+    let stand_in = StandIn::new(every_name, None, both_families());
+    let lookups = lookups_with(32, Duration::from_millis(10), &stand_in);
+    let futures: Vec<LookupFuture> = (0..360)
+        .map(|n| start(&lookups, &format!("bound{}.test", n), 80, DnsFamily::Any))
+        .collect();
+    wait_until(
+        "32 calls are in progress and 328 lookups wait, or more than 32 calls are in progress",
+        || {
+            let in_progress = stand_in.in_progress();
+            (in_progress == 32 && lookups.turns_now() == (32, 328)) || in_progress > 32
+        },
+    );
+    assert_eq!(stand_in.in_progress(), 32);
+    assert_eq!(stand_in.calls(), 32);
+    stand_in.open();
+    for result in block_on(futures::future::join_all(futures)) {
+        assert_eq!(result.unwrap(), vec![v4_at(80), v6_at(80)]);
+    }
+    assert_eq!(stand_in.max_in_progress(), 32);
+    assert_eq!(stand_in.calls(), 360);
+    assert_eq!(lookups.turns_now(), (0, 0));
+    assert_eq!(lookups.flights_in_work(), 0);
+}
+
+#[test]
+fn with_a_stand_in_that_fails_temporarily_above_60_calls_all_360_lookups_resolve() {
+    let stand_in = StandIn::new(every_name, Some(60), both_families());
+    let lookups = lookups_with(32, Duration::from_millis(10), &stand_in);
+    let failed = Arc::new(AtomicUsize::new(0));
+    let tasks: Vec<_> = (0..360)
+        .map(|n| {
+            let (lookups, failed) = (lookups.clone(), failed.clone());
+            CORE.0.spawn(async move {
+                let result = lookups.lookup(&format!("busy{}.test", n), 80, DnsFamily::Any).await;
+                if result.is_err() {
+                    failed.fetch_add(1, Ordering::SeqCst);
+                }
+                result
+            })
+        })
+        .collect();
+    // Without the bound the stand-in fails the calls above 60 while 60 are held, and the lookups fail after their retry.
+    wait_until("all lookups have a turn or wait for one, or a lookup failed", || {
+        lookups.turns_now() == (32, 328) || failed.load(Ordering::SeqCst) > 0
+    });
+    stand_in.open();
+    for result in block_on(futures::future::join_all(tasks)) {
+        assert_eq!(result.unwrap().unwrap(), vec![v4_at(80), v6_at(80)]);
+    }
+    assert_eq!(failed.load(Ordering::SeqCst), 0);
+    assert_eq!(stand_in.calls(), 360, "no call failed, so none was retried");
+}
+
+#[test]
+fn a_call_whose_caller_stopped_waiting_keeps_its_turn_until_it_returns() {
+    let stand_in = StandIn::new(|name| name.starts_with("held"), None, both_families());
+    let lookups = lookups_with(32, Duration::from_millis(10), &stand_in);
+    let abandoned: Vec<LookupFuture> = (0..32)
+        .map(|n| start(&lookups, &format!("held{}.test", n), 80, DnsFamily::Any))
+        .collect();
+    wait_until("32 calls are in progress", || stand_in.in_progress() == 32);
+    drop(abandoned);
+    assert_eq!(lookups.turns_now(), (32, 0), "the calls keep their turns");
+    assert_eq!(lookups.flights_in_work(), 0, "no caller waits for them any longer");
+
+    let further = start(&lookups, "further.test", 80, DnsFamily::Any);
+    assert_eq!(lookups.turns_now(), (32, 1), "the further lookup waits for its turn");
+    assert!(stand_in.calls_of("further.test").is_empty());
+
+    stand_in.let_one_return();
+    assert_eq!(block_on(further).unwrap(), vec![v4_at(80), v6_at(80)]);
+    let calls = stand_in.calls_of("further.test");
+    assert_eq!(calls.len(), 1);
+    assert!(
+        calls[0].0 >= 1,
+        "the further call was made only after one of the 32 had returned"
+    );
+    stand_in.open();
+    wait_until("every turn is free", || lookups.turns_now() == (0, 0));
+}
+
+// T45.33, one lookup per name (items (c) and (d)).
+
+#[test]
+fn lookups_of_one_name_in_any_letter_case_and_with_a_trailing_dot_make_one_call_and_apply_their_own_port_and_family() {
+    let stand_in = StandIn::new(every_name, None, both_families());
+    let lookups = lookups_with(32, Duration::from_millis(10), &stand_in);
+    let futures = vec![
+        start(&lookups, "Join.Test", 80, DnsFamily::Any),
+        start(&lookups, "join.test.", 443, DnsFamily::V4),
+        start(&lookups, "JOIN.TEST.", 8080, DnsFamily::V6),
+        start(&lookups, "join.TEST", 1, DnsFamily::Any),
+    ];
+    assert_eq!(lookups.flights_in_work(), 1);
+    stand_in.open();
+    let results: Vec<Vec<SocketAddr>> = block_on(futures::future::join_all(futures))
+        .into_iter()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(results, vec![
+        vec![v4_at(80), v6_at(80)],
+        vec![v4_at(443)],
+        vec![v6_at(8080)],
+        vec![v4_at(1), v6_at(1)],
+    ]);
+    assert_eq!(stand_in.calls(), 1);
+    assert_eq!(lookups.flights_in_work(), 0, "no entry stays behind");
+
+    // Not a cache: a lookup after the end asks again.
+    assert_eq!(block_on(lookups.lookup("join.test", 80, DnsFamily::V4)).unwrap(), vec![
+        v4_at(80)
+    ]);
+    assert_eq!(stand_in.calls(), 2);
+}
+
+#[test]
+fn a_failure_is_received_by_every_joined_lookup() {
+    let stand_in = StandIn::new(every_name, None, Box::new(|_, _| Err(name_not_found())));
+    let lookups = lookups_with(32, Duration::from_millis(10), &stand_in);
+    let futures = vec![
+        start(&lookups, "missing.test", 80, DnsFamily::Any),
+        start(&lookups, "Missing.Test.", 443, DnsFamily::V4),
+        start(&lookups, "MISSING.TEST", 8080, DnsFamily::V6),
+    ];
+    stand_in.open();
+    let expected = name_not_found().to_string();
+    for result in block_on(futures::future::join_all(futures)) {
+        assert_eq!(result.unwrap_err().to_string(), expected);
+    }
+    assert_eq!(
+        stand_in.calls(),
+        1,
+        "one call, and a failure that is not temporary is not retried"
+    );
+    assert_eq!(lookups.flights_in_work(), 0);
+}
+
+#[test]
+fn when_one_of_two_callers_stops_waiting_the_other_still_receives_the_outcome() {
+    let stand_in = StandIn::new(every_name, None, both_families());
+    let lookups = lookups_with(32, Duration::from_millis(10), &stand_in);
+    let first = start(&lookups, "left.test", 80, DnsFamily::Any);
+    let second = start(&lookups, "left.test", 443, DnsFamily::V4);
+    drop(first);
+    stand_in.open();
+    assert_eq!(block_on(second).unwrap(), vec![v4_at(443)]);
+    assert_eq!(stand_in.calls(), 1);
+    assert_eq!(lookups.flights_in_work(), 0);
+}
+
+#[test]
+fn a_lookup_whose_only_caller_stopped_waiting_before_its_turn_makes_no_call() {
+    let stand_in = StandIn::new(every_name, None, both_families());
+    let lookups = lookups_with(1, Duration::from_millis(10), &stand_in);
+    let holder = start(&lookups, "hold.test", 80, DnsFamily::Any);
+    let abandoned = start(&lookups, "never.test", 80, DnsFamily::Any);
+    assert_eq!(lookups.turns_now(), (1, 1));
+    drop(abandoned);
+    assert_eq!(lookups.turns_now(), (1, 0), "it left the queue");
+    assert_eq!(lookups.flights_in_work(), 1, "only the lookup of hold.test is in work");
+    stand_in.open();
+    block_on(holder).unwrap();
+    block_on(lookups.lookup("after.test", 80, DnsFamily::Any)).unwrap();
+    assert!(stand_in.calls_of("never.test").is_empty());
+    assert_eq!(stand_in.call_order(), ["hold.test", "after.test"]);
+}
+
+// T45.34, the retry (items (e) and (g)).
+
+fn system_installed(lookups: &Arc<SystemLookups>) -> Installed {
+    Installed::new(DnsMode::System, Backend::System(lookups.clone()), &Options::default())
+}
+
+#[test]
+fn a_temporary_failure_followed_by_an_answer_resolves_after_two_calls_with_no_failure_counted() {
+    let stand_in = StandIn::new(
+        no_name,
+        None,
+        Box::new(|_, call| {
+            if call == 0 {
+                Err(temporary_failure())
+            } else {
+                Ok(vec![v4_at(0)])
+            }
+        }),
+    );
+    let wait = Duration::from_millis(50);
+    let installed = system_installed(&lookups_with(32, wait, &stand_in));
+    assert_eq!(
+        block_on(installed.resolve("retry.test", 80, DnsFamily::V4)).unwrap(),
+        vec![v4_at(80)]
+    );
+    let calls = stand_in.calls_of("retry.test");
+    assert_eq!(calls.len(), 2);
+    assert!(calls[1].1 - calls[0].1 >= wait, "the second call waited");
+    let gauges = installed.gauges();
+    assert_eq!((gauges.lookups, gauges.failures), (1, 0));
+    assert_eq!(installed.failure_warnings.load(Ordering::SeqCst), 0, "no WARN line");
+}
+
+#[test]
+fn two_temporary_failures_fail_the_lookup_after_two_calls_with_one_failure_counted_and_logged() {
+    let stand_in = StandIn::new(no_name, None, Box::new(|_, _| Err(temporary_failure())));
+    let installed = system_installed(&lookups_with(32, Duration::from_millis(10), &stand_in));
+    let error = block_on(installed.resolve("again.test", 80, DnsFamily::V4)).unwrap_err();
+    assert_eq!(error.to_string(), temporary_failure().to_string());
+    assert_eq!(stand_in.calls_of("again.test").len(), 2);
+    let gauges = installed.gauges();
+    assert_eq!((gauges.lookups, gauges.failures), (1, 1));
+    assert_eq!(installed.failure_warnings.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_failure_that_is_not_temporary_makes_one_call_and_no_retry() {
+    let stand_in = StandIn::new(no_name, None, Box::new(|_, _| Err(name_not_found())));
+    let installed = system_installed(&lookups_with(32, Duration::from_millis(10), &stand_in));
+    block_on(installed.resolve("nxdomain.test", 80, DnsFamily::V4)).unwrap_err();
+    assert_eq!(stand_in.calls_of("nxdomain.test").len(), 1);
+    let gauges = installed.gauges();
+    assert_eq!((gauges.lookups, gauges.failures), (1, 1));
+}
+
+#[test]
+fn with_every_place_held_by_a_lookup_in_its_wait_a_further_lookup_calls_only_after_a_wait_has_ended() {
+    // The first call of a lookup of a `w` name fails temporarily, the second answers. The calls of the `w` names block
+    // until the test opens the stand-in.
+    let stand_in = StandIn::new(
+        |name| name.starts_with('w'),
+        None,
+        Box::new(|name, call| {
+            if name.starts_with('w') && call == 0 {
+                Err(temporary_failure())
+            } else {
+                Ok(vec![v4_at(0)])
+            }
+        }),
+    );
+    let lookups = lookups_with(2, Duration::from_secs(2), &stand_in);
+    let spawn = |name: &'static str| {
+        let lookups = lookups.clone();
+        CORE.0
+            .spawn(async move { lookups.lookup(name, 80, DnsFamily::V4).await })
+    };
+    let first = spawn("w0.test");
+    let second = spawn("w1.test");
+    wait_until("both first calls are in progress", || stand_in.in_progress() == 2);
+    let further = spawn("further.test");
+    wait_until("the further lookup waits for a place", || lookups.turns_now() == (2, 1));
+    // The first calls fail temporarily, and both lookups go into their wait in their places.
+    stand_in.open();
+    for task in [first, second, further] {
+        assert_eq!(block_on(task).unwrap().unwrap(), vec![v4_at(80)]);
+    }
+    let order = stand_in.call_order();
+    assert_eq!(order.len(), 5, "{:?}", order);
+    let further_at = order.iter().position(|name| name == "further.test").unwrap();
+    let first_retry = (1..order.len()).find(|&at| order[..at].contains(&order[at])).unwrap();
+    assert!(
+        first_retry < further_at,
+        "the further call came only after a wait had ended and its second call was made: {:?}",
+        order
+    );
+    assert_eq!(lookups.turns_now(), (0, 0));
+}
+
+#[test]
+fn a_lookup_whose_only_caller_stops_waiting_during_the_wait_frees_its_place_and_makes_no_second_call() {
+    let stand_in = StandIn::new(
+        no_name,
+        None,
+        Box::new(|name, _| {
+            if name == "waits.test" {
+                Err(temporary_failure())
+            } else {
+                Ok(vec![v4_at(0)])
+            }
+        }),
+    );
+    // One place, and a wait that does not end during the test.
+    let lookups = lookups_with(1, Duration::from_secs(3600), &stand_in);
+    let waiting = {
+        let lookups = lookups.clone();
+        CORE.0
+            .spawn(async move { lookups.lookup("waits.test", 80, DnsFamily::Any).await })
+    };
+    wait_until("the lookup is in its wait", || {
+        lookups.in_wait.load(Ordering::SeqCst) == 1
+    });
+    assert_eq!(stand_in.calls_of("waits.test").len(), 1);
+    // In its wait the lookup keeps its place: a further lookup waits for it.
+    let further = start(&lookups, "other.test", 80, DnsFamily::Any);
+    assert_eq!(lookups.turns_now(), (1, 1));
+    assert!(stand_in.calls_of("other.test").is_empty());
+
+    // Its caller stops waiting: the place is freed at once and the lookup makes no second call (items (d), (e)).
+    waiting.abort();
+    assert!(block_on(waiting).unwrap_err().is_cancelled());
+    assert_eq!(block_on(further).unwrap(), vec![v4_at(80)]);
+    assert_eq!(stand_in.call_order(), ["waits.test", "other.test"]);
+    assert_eq!(lookups.in_wait.load(Ordering::SeqCst), 0);
+    assert_eq!(lookups.flights_in_work(), 0);
+    assert_eq!(lookups.turns_now(), (0, 0));
+}
+
+// T45.35, the temporary failure (item (f)).
+
+#[test]
+fn the_temporary_failure_of_the_system_lookup_is_known_and_the_other_failures_are_not() {
+    assert!(is_temporary_failure(&temporary_failure()));
+    assert!(!is_temporary_failure(&name_not_found()), "a name that does not exist");
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    assert!(
+        !is_temporary_failure(&gai_failure(libc::EAI_NODATA)),
+        "a name without an address"
+    );
+    #[cfg(windows)]
+    assert!(
+        !is_temporary_failure(&io::Error::from_raw_os_error(11004)),
+        "a name without an address"
+    );
+    #[cfg(unix)]
+    assert!(
+        !is_temporary_failure(&io::Error::from_raw_os_error(libc::EIO)),
+        "an input/output error"
+    );
+    #[cfg(windows)]
+    assert!(
+        !is_temporary_failure(&io::Error::from_raw_os_error(1117)),
+        "an input/output error"
+    );
 }

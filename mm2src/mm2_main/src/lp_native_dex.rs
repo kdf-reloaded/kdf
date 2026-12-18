@@ -161,6 +161,20 @@ pub enum MmInitError {
         found: i64,
         known: i64,
     },
+    /// The `.migration` file of the database directory holds a value above the highest one this build knows
+    /// (CRD ch.44 R44.9B.7).
+    #[display(
+        fmt = "The file {:?} in the database directory was written by a newer version: it holds the value {}, this \
+               build knows up to the value {}. Use that newer version.",
+        path,
+        found,
+        known
+    )]
+    DbDirMigrationNewerThanBuild {
+        path: PathBuf,
+        found: u64,
+        known: u64,
+    },
     #[display(fmt = "Swap kick start error: {}", _0)]
     SwapsKickStartError(String),
     #[display(fmt = "Order kick start error: {}", _0)]
@@ -312,6 +326,17 @@ fn validate_wc_session_persistence(conf: &json::Value) -> MmInitResult<()> {
     })
 }
 
+/// Refuses the launch when `node_hold_start_s` or `node_hold_cap_s` holds a value the hold of a coin's node cannot use
+/// (CRD ch.64 R64.5, ch.45 R45.7.1).
+fn validate_node_hold_settings(conf: &json::Value) -> MmInitResult<()> {
+    coins::node_health::NodeHoldSettings::from_conf(conf)
+        .map(|_| ())
+        .map_to_mm(|e| MmInitError::ErrorDeserializingConfig {
+            field: e.key.to_owned(),
+            error: e.to_string(),
+        })
+}
+
 fn startup_net_config(netid: u16) -> MmInitResult<&'static dyn NetConfig> {
     match net_config_for(netid) {
         Some(cfg) => Ok(cfg),
@@ -455,33 +480,55 @@ fn fix_directories(ctx: &MmCtx) -> MmInitResult<()> {
     Ok(())
 }
 
+/// The highest value of the `.migration` file in the database directory this build knows (CRD ch.44 R44.9B.5).
 #[cfg(not(target_arch = "wasm32"))]
-fn migrate_db(ctx: &MmArc) -> MmInitResult<()> {
-    let migration_num_path = ctx.dbdir().join(".migration");
-    let mut current_migration = match std::fs::read(&migration_num_path) {
-        Ok(bytes) => {
-            let mut num_bytes = [0; 8];
-            if bytes.len() == 8 {
-                num_bytes.clone_from_slice(&bytes);
-                u64::from_le_bytes(num_bytes)
-            } else {
-                0
-            }
+const HIGHEST_KNOWN_DBDIR_MIGRATION: u64 = 1;
+
+/// Reads the `.migration` file of the database directory and refuses a value above the highest known one
+/// (CRD ch.44 R44.9B.3, R44.9B.7). It never changes the file. A missing or unreadable file, or one that is not
+/// exactly 8 bytes long, counts as `0`.
+#[cfg(not(target_arch = "wasm32"))]
+fn check_dbdir_migration_file(dbdir: &std::path::Path) -> MmInitResult<u64> {
+    let path = dbdir.join(".migration");
+    let found = match std::fs::read(&path) {
+        Ok(bytes) => match <[u8; 8]>::try_from(bytes.as_slice()) {
+            Ok(num_bytes) => u64::from_le_bytes(num_bytes),
+            Err(_) => 0,
         },
         Err(_) => 0,
     };
-
-    if current_migration < 1 {
-        migration_1(ctx);
-        current_migration = 1;
+    if found > HIGHEST_KNOWN_DBDIR_MIGRATION {
+        return MmError::err(MmInitError::DbDirMigrationNewerThanBuild {
+            path,
+            found,
+            known: HIGHEST_KNOWN_DBDIR_MIGRATION,
+        });
     }
-    std::fs::write(&migration_num_path, current_migration.to_le_bytes())
-        .map_to_mm(|e| MmInitError::ErrorDbMigrating(e.to_string()))?;
-    Ok(())
+    Ok(found)
 }
 
+/// Writes the value back as 8 little-endian bytes, replacing the whole file (CRD ch.44 R44.9B.4).
 #[cfg(not(target_arch = "wasm32"))]
-fn migration_1(_ctx: &MmArc) {}
+fn write_dbdir_migration_file(dbdir: &std::path::Path, value: u64) -> MmInitResult<()> {
+    std::fs::write(dbdir.join(".migration"), value.to_le_bytes())
+        .map_to_mm(|e| MmInitError::ErrorDbMigrating(e.to_string()))
+}
+
+/// Runs after the `MM2.db` migrations (R44.9B.2); `found` comes from [`check_dbdir_migration_file`], which has
+/// already refused a value above the known one before those migrations ran. Writes the value taken back.
+#[cfg(not(target_arch = "wasm32"))]
+fn migrate_db(dbdir: &std::path::Path, found: u64) -> MmInitResult<()> {
+    let mut current_migration = found;
+    if current_migration < 1 {
+        migration_1();
+        current_migration = 1;
+    }
+    write_dbdir_migration_file(dbdir, current_migration)
+}
+
+/// The value-1 step: it changes nothing (CRD ch.44 R44.9B.4); the named place where a step would go.
+#[cfg(not(target_arch = "wasm32"))]
+fn migration_1() {}
 
 pub async fn lp_init_continue(ctx: MmArc) -> MmInitResult<()> {
     #[cfg(not(target_arch = "wasm32"))]
@@ -494,8 +541,11 @@ pub async fn lp_init_continue(ctx: MmArc) -> MmInitResult<()> {
         fix_directories(&ctx)?;
         ctx.init_sqlite_connection()
             .map_to_mm(MmInitError::ErrorSqliteInitializing)?;
+        // The refusal of a newer `.migration` file is decided before any `MM2.db` migration runs; the file is
+        // written after them (CRD ch.44 R44.9B.2, R44.9B.7).
+        let dbdir_migration = check_dbdir_migration_file(&ctx.dbdir())?;
         init_and_migrate_db(&ctx).await.map_to_mm(MmInitError::from)?;
-        migrate_db(&ctx)?;
+        migrate_db(&ctx.dbdir(), dbdir_migration)?;
     }
 
     init_ordermatch_context(&ctx).mm_err(Into::into)?;
@@ -541,6 +591,7 @@ pub async fn lp_init(ctx: MmArc) -> MmInitResult<()> {
 
     validate_netid_range(&ctx.conf)?;
     validate_wc_session_persistence(&ctx.conf)?;
+    validate_node_hold_settings(&ctx.conf)?;
     // The opt-in full key export is a deliberate security trade-off: say so in the log when it is on (CRD ch.07 R-K1).
     coins::rpc_command::get_private_keys::warn_if_insecure_key_export(&ctx);
     coins::utxo::utxo_builder::header_layout_fallback_families(&ctx).mm_err(|e| {
@@ -1060,13 +1111,146 @@ fn wss_certs(ctx: &MmArc) -> P2PResult<Option<WssCerts>> {
 #[cfg(test)]
 mod tests {
     use super::{default_seednodes, default_seednodes_from_strings, parse_passphrase_form, resolve_bootstrap_relays,
-                startup_net_config, validate_netid_range, validate_wc_session_persistence, MmInitError, P2PInitError,
-                PassphraseForm};
+                startup_net_config, validate_netid_range, validate_node_hold_settings,
+                validate_wc_session_persistence, MmInitError, P2PInitError, PassphraseForm};
     #[cfg(not(target_arch = "wasm32"))]
     use crate::mm2::lp_network::lp_network_ports;
     #[cfg(not(target_arch = "wasm32"))] use mm2_p2p::NetworkInfo;
     use mm2_p2p::RelayAddress;
     use serde_json::json;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn dbdir_for_test(tag: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "kdf-dbdir-migration-{}-{}-{}",
+            tag,
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The two production steps in the node's order: check before the `MM2.db` migrations, `migrate_db` after them.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn run_dbdir_file_steps(dbdir: &std::path::Path) -> super::MmInitResult<()> {
+        let found = super::check_dbdir_migration_file(dbdir)?;
+        super::migrate_db(dbdir, found)
+    }
+
+    /// CRD ch.44 T44.9B.1: an empty directory ends with the 8 bytes of the value 1.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn dbdir_migration_file_is_created_with_value_one() {
+        let dir = dbdir_for_test("fresh");
+        run_dbdir_file_steps(&dir).unwrap();
+        assert_eq!(std::fs::read(dir.join(".migration")).unwrap(), 1u64.to_le_bytes());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// CRD ch.44 T44.9B.2: files of the wrong length end as the 8-byte value 1.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn dbdir_migration_file_of_wrong_length_is_replaced_with_value_one() {
+        let cases: [&[u8]; 5] = [b"", &[1], &[1, 0, 0, 0, 0, 0, 0], &[1, 0, 0, 0, 0, 0, 0, 0, 0], b"1\n"];
+        for (i, content) in cases.iter().enumerate() {
+            let dir = dbdir_for_test(&format!("len{i}"));
+            std::fs::write(dir.join(".migration"), content).unwrap();
+            run_dbdir_file_steps(&dir).unwrap();
+            assert_eq!(
+                std::fs::read(dir.join(".migration")).unwrap(),
+                1u64.to_le_bytes(),
+                "case {i}"
+            );
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// An all-zero 8-byte file counts as 0 and ends as the value 1 (CRD ch.44 R44.9B.4 item 1).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn dbdir_migration_file_of_zero_is_replaced_with_value_one() {
+        let dir = dbdir_for_test("zero");
+        std::fs::write(dir.join(".migration"), 0u64.to_le_bytes()).unwrap();
+        run_dbdir_file_steps(&dir).unwrap();
+        assert_eq!(std::fs::read(dir.join(".migration")).unwrap(), 1u64.to_le_bytes());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// CRD ch.44 T44.9B.3: the 8-byte value 1 stays byte for byte.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn dbdir_migration_file_of_value_one_stays() {
+        let dir = dbdir_for_test("one");
+        std::fs::write(dir.join(".migration"), 1u64.to_le_bytes()).unwrap();
+        run_dbdir_file_steps(&dir).unwrap();
+        assert_eq!(std::fs::read(dir.join(".migration")).unwrap(), 1u64.to_le_bytes());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// CRD ch.44 T44.9B.4: a value above 1 refuses the start with an error naming both values and leaves the file
+    /// unchanged. The refusal comes from the read step alone, which runs before the `MM2.db` migrations; the
+    /// file is only written by the separate write step after them.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn dbdir_migration_file_above_known_value_is_refused_and_left_unchanged() {
+        for value in [2u64, u64::MAX] {
+            let dir = dbdir_for_test("newer");
+            std::fs::write(dir.join(".migration"), value.to_le_bytes()).unwrap();
+            let err = super::check_dbdir_migration_file(&dir).unwrap_err();
+            assert!(matches!(
+                err.get_inner(),
+                MmInitError::DbDirMigrationNewerThanBuild { path, found, known: 1 }
+                    if *found == value && path == &dir.join(".migration")
+            ));
+            let text = err.get_inner().to_string();
+            assert_eq!(
+                text,
+                format!(
+                    "The file {:?} in the database directory was written by a newer version: it holds the value {}, \
+                     this build knows up to the value 1. Use that newer version.",
+                    dir.join(".migration"),
+                    value
+                )
+            );
+            assert!(run_dbdir_file_steps(&dir).is_err());
+            assert_eq!(std::fs::read(dir.join(".migration")).unwrap(), value.to_le_bytes());
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// CRD ch.44 T44.9B.5: a write that cannot succeed (a directory at the file name) gives the database-migration
+    /// error and no panic.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn dbdir_migration_file_write_failure_is_an_error_not_a_panic() {
+        let dir = dbdir_for_test("dirname");
+        std::fs::create_dir(dir.join(".migration")).unwrap();
+        let err = run_dbdir_file_steps(&dir).unwrap_err();
+        assert!(matches!(err.get_inner(), MmInitError::ErrorDbMigrating(_)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// CRD ch.44 T44.9B.5: a read-only file holding the value 1 fails the start cleanly. Skipped when the tests run
+    /// as a user that can write read-only files anyway.
+    #[cfg(unix)]
+    #[test]
+    fn dbdir_migration_file_read_only_is_an_error_not_a_panic() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = dbdir_for_test("readonly");
+        let path = dir.join(".migration");
+        std::fs::write(&path, 1u64.to_le_bytes()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        if std::fs::OpenOptions::new().write(true).open(&path).is_ok() {
+            std::fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
+        let err = run_dbdir_file_steps(&dir).unwrap_err();
+        assert!(matches!(err.get_inner(), MmInitError::ErrorDbMigrating(_)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// A failed set-up of the encrypted P2P transport reaches the launch as a start-up error that names the cause.
     #[test]
@@ -1124,8 +1308,8 @@ mod tests {
         use common::dns_resolver::{installed_mode, startup_lines_logged, DnsMode};
         let _guard = common::dns_resolver::lock_resolver_for_test();
         let cases = [
-            (json!({}), DnsMode::Google),
-            (json!({ "dns_resolver": null }), DnsMode::Google),
+            (json!({}), DnsMode::System),
+            (json!({ "dns_resolver": null }), DnsMode::System),
             (json!({ "dns_resolver": "google" }), DnsMode::Google),
             (json!({ "dns_resolver": "system" }), DnsMode::System),
             (
@@ -1241,6 +1425,38 @@ mod tests {
             json!({ "wc_session_persistence": "none" }),
         ] {
             assert!(validate_wc_session_persistence(&conf).is_ok(), "{conf}");
+        }
+    }
+
+    /// CRD ch.64 T64.7 at the node's start-up: an invalid `node_hold_start_s` or `node_hold_cap_s` refuses the launch
+    /// with a configuration error that names the key; absent, `null` and valid values pass.
+    #[test]
+    fn t64_7_invalid_node_hold_settings_refuse_the_launch() {
+        for (conf, key) in [
+            (json!({ "node_hold_start_s": 0 }), "node_hold_start_s"),
+            (json!({ "node_hold_cap_s": -1 }), "node_hold_cap_s"),
+            (json!({ "node_hold_start_s": 1.5 }), "node_hold_start_s"),
+            (json!({ "node_hold_cap_s": "60" }), "node_hold_cap_s"),
+            (
+                json!({ "node_hold_start_s": 61, "node_hold_cap_s": 60 }),
+                "node_hold_start_s",
+            ),
+        ] {
+            let err = validate_node_hold_settings(&conf).unwrap_err();
+            assert!(
+                matches!(
+                    err.get_inner(),
+                    MmInitError::ErrorDeserializingConfig { field, error } if field == key && error.contains(key)
+                ),
+                "{conf}: {err:?}"
+            );
+        }
+        for conf in [
+            json!({}),
+            json!({ "node_hold_start_s": null, "node_hold_cap_s": null }),
+            json!({ "node_hold_start_s": 5, "node_hold_cap_s": 60 }),
+        ] {
+            assert!(validate_node_hold_settings(&conf).is_ok(), "{conf}");
         }
     }
 

@@ -72,9 +72,11 @@ use crate::mm2::lp_swap::{calc_max_maker_vol, check_balance_for_maker_swap, chec
 
 pub use best_orders::{best_orders_rpc, best_orders_rpc_v2};
 use maker_balance_watch::{start_maker_balance_watch, BalanceWatches};
-use my_orders_storage::{delete_my_maker_order, delete_my_taker_order, maker_restore_skips_cancelled,
-                        removal_recorded_in_history, save_my_new_maker_order, save_my_new_taker_order, MyActiveOrders,
-                        MyOrdersFilteringHistory, MyOrdersHistory, MyOrdersStorage};
+use my_orders_storage::{complete_conversion_in_history, delete_active_taker_order_with_retry, delete_my_maker_order,
+                        delete_my_taker_order, maker_restore_skips_cancelled, removal_recorded_in_history,
+                        replace_taker_record_by_maker_record, retry_leftover_deletions, save_conversion_in_history,
+                        save_my_new_maker_order, save_my_new_taker_order, ActiveRecord, MyActiveOrders,
+                        MyOrdersFilteringHistory, MyOrdersHistory, MyOrdersStorage, TakerConversions};
 use order_write_gate::{OrderWriteGate, PublishedState, RemovedMakerOrder};
 pub use orderbook_depth::{orderbook_depth_core, orderbook_depth_rpc};
 pub use orderbook_rpc::{orderbook_rpc, orderbook_rpc_v2};
@@ -155,8 +157,11 @@ mod ordermatch_trading;
 pub use ordermatch_trading::*;
 
 #[path = "lp_ordermatch/evidence_pause.rs"] mod evidence_pause;
-pub(crate) use evidence_pause::{converted_maker_order_starts_paused, new_maker_order_starts_paused, pair_not_ready,
-                                refresh_maker_evidence_pause, taker_refusal_text, EvidencePause};
+pub(crate) use evidence_pause::{converted_maker_order_starts_paused, new_maker_order_starts_paused, order_pair,
+                                pair_not_ready, refresh_maker_pauses, taker_refusal_text, EvidencePause, OwnOrder};
+#[path = "lp_ordermatch/chain_pause.rs"] mod chain_pause;
+#[cfg(test)] pub(crate) use chain_pause::locked_of;
+pub(crate) use chain_pause::{add_new_maker_order, pair_is_paused, paused_reason, refresh_chain_pause, ChainPause};
 
 pub const ORDERBOOK_PREFIX: TopicPrefix = "orbk";
 #[cfg(not(test))]
@@ -334,19 +339,23 @@ impl MakerOrdersContext {
     }
 
     /// Remove an order by UUID.  Returns the `Arc<AsyncMutex<MakerOrder>>` if it
-    /// was present.
+    /// was present, whether its own timeout has elapsed or not: an expired order
+    /// stays in the container until it is removed here or collected by
+    /// [`MakerOrdersContext::drop_expired`], whichever comes first.
     pub fn remove_order(&mut self, uuid: &Uuid) -> Option<Arc<AsyncMutex<MakerOrder>>> {
         self.remove_order_with_gate(uuid).map(|(order, _)| order)
     }
 
     /// Like [`MakerOrdersContext::remove_order`], and also returns the order's write gate, which is marked as
-    /// removed in the same step (see [`RemovedMakerOrder::take_out`]).
+    /// removed in the same step (see [`RemovedMakerOrder::take_out`]). An expired order that is still in the container
+    /// is returned like any other: the lookups no longer find it, but the caller may have found it before, and once it
+    /// has left the container nothing else would cancel it.
     pub(crate) fn remove_order_with_gate(
         &mut self,
         uuid: &Uuid,
     ) -> Option<(Arc<AsyncMutex<MakerOrder>>, Arc<OrderWriteGate>)> {
         self.sweep_write_gates();
-        let removed = self.orders.remove(uuid)?;
+        let removed = self.orders.remove_unchecked(uuid)?;
         if let Some(ticker) = self.order_tickers.remove(uuid) {
             self.decrement_ticker_count(&ticker);
         }
@@ -461,9 +470,16 @@ pub(crate) struct OrdermatchContext {
     /// The saved maker orders restored at startup whose coins' minimum trading volume has not been applied to them
     /// yet; the check waits until both coins of the order are active (the coins are not active at the restore).
     pub(crate) saved_floor_pending: PaMutex<HashSet<Uuid>>,
+    /// The taker orders whose conversion to a maker order waits for another attempt, and the records that such a
+    /// conversion or the end of a taker order has left behind. See [`TakerConversions`] for the rules.
+    pub(crate) taker_conversions: PaMutex<TakerConversions>,
     /// The coins whose swap evidence is not available now and the pairs of the own maker orders that are paused for
     /// them (maintainer decision of 2026-11-25/26 under CRD ch.51 R100).
     pub(crate) evidence_pause: PaMutex<EvidencePause>,
+    /// The last judgement of the room the own maker orders have in the wallet's chains of unconfirmed transactions, and
+    /// the pairs that are paused because none of their orders has room (maintainer decisions of 2026-12-14 and
+    /// 2026-12-15).
+    pub(crate) chain_pause: PaMutex<ChainPause>,
     #[cfg(target_arch = "wasm32")]
     ordermatch_db: ConstructibleDb<OrdermatchDb>,
 }
@@ -501,7 +517,9 @@ impl Default for OrdermatchContext {
             maker_outbox: Default::default(),
             untradable_orders: Default::default(),
             saved_floor_pending: Default::default(),
+            taker_conversions: Default::default(),
             evidence_pause: Default::default(),
+            chain_pause: Default::default(),
             orderbook_tickers: Default::default(),
             original_tickers: Default::default(),
         }
@@ -554,7 +572,9 @@ pub fn init_ordermatch_context(ctx: &MmArc) -> OrdermatchInitResult<()> {
         maker_outbox: Default::default(),
         untradable_orders: Default::default(),
         saved_floor_pending: Default::default(),
+        taker_conversions: Default::default(),
         evidence_pause: Default::default(),
+        chain_pause: Default::default(),
         orderbook_tickers,
         original_tickers,
         #[cfg(target_arch = "wasm32")]
@@ -593,7 +613,9 @@ impl OrdermatchContext {
                 maker_outbox: Default::default(),
                 untradable_orders: Default::default(),
                 saved_floor_pending: Default::default(),
+                taker_conversions: Default::default(),
                 evidence_pause: Default::default(),
+                chain_pause: Default::default(),
                 orderbook_tickers: Default::default(),
                 original_tickers: Default::default(),
             })
@@ -625,7 +647,9 @@ impl OrdermatchContext {
                 maker_outbox: Default::default(),
                 untradable_orders: Default::default(),
                 saved_floor_pending: Default::default(),
+                taker_conversions: Default::default(),
                 evidence_pause: Default::default(),
+                chain_pause: Default::default(),
                 orderbook_tickers: Default::default(),
                 original_tickers: Default::default(),
                 ordermatch_db: ConstructibleDb::new(&ctx2),

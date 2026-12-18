@@ -3,8 +3,9 @@ pub use crate::mm2::mm2_tests::structs::*;
 pub use common::mm_number::MmNumber;
 pub use common::{block_on, now_ms};
 pub use mm2_test_helpers::for_tests::{check_my_swap_status, check_recent_swaps, check_stats_swap_status,
-                                      enable_native, enable_native_bch, mm_dump, MarketMakerIt, MAKER_ERROR_EVENTS,
-                                      MAKER_SUCCESS_EVENTS, TAKER_ERROR_EVENTS, TAKER_SUCCESS_EVENTS};
+                                      enable_native, enable_native_bch, mm_dump, MarketMakerIt,
+                                      MAKER_COMPLETED_SWAP_EVENTS, MAKER_ERROR_EVENTS, MAKER_SUCCESS_EVENTS,
+                                      TAKER_COMPLETED_SWAP_EVENTS, TAKER_ERROR_EVENTS, TAKER_SUCCESS_EVENTS};
 pub use secp256k1::{PublicKey, SecretKey};
 pub use std::env;
 pub use std::thread;
@@ -93,14 +94,17 @@ const QTUM_WAIT_SECS_MIN: u64 = 90;
 /// How long, in seconds, the harness waits for a freshly deployed contract to show its code on the node.
 const CONTRACT_CODE_WAIT_SECS: u64 = 60;
 
-/// RPC calls only the harness needs, on top of what the product client offers: mining blocks on demand and
-/// reading a contract's account info. They run against the regtest node only.
+/// RPC calls only the harness needs, on top of what the product client offers: mining blocks on demand, reading a
+/// contract's account info and cutting the node off from its peer. They run against the regtest node only.
 trait QtumRegtestOps {
     /// https://developer.bitcoin.org/reference/rpc/generatetoaddress.html
     fn generate_to_address(&self, blocks: u32, address: &str) -> RpcRes<Vec<Json>>;
 
     /// https://docs.qtum.site/en/Qtum-RPC-API/#getaccountinfo; `contract` is the hex address without `0x`.
     fn get_account_info(&self, contract: &str) -> RpcRes<Json>;
+
+    /// https://developer.bitcoin.org/reference/rpc/setnetworkactive.html; returns the state after the call.
+    fn set_network_active(&self, active: bool) -> RpcRes<bool>;
 }
 
 impl QtumRegtestOps for NativeClient {
@@ -109,6 +113,8 @@ impl QtumRegtestOps for NativeClient {
     }
 
     fn get_account_info(&self, contract: &str) -> RpcRes<Json> { rpc_func!(self, "getaccountinfo", contract) }
+
+    fn set_network_active(&self, active: bool) -> RpcRes<bool> { rpc_func!(self, "setnetworkactive", active) }
 }
 
 /// Whether `ticker` is a coin of the QTUM regtest node (the platform coin or one of its two test tokens).
@@ -151,6 +157,31 @@ where
             }
         },
         Err(e) => log!({ "mine_qtum_block_for: getaddressesbylabel failed: {:?}", e }),
+    }
+}
+
+/// Cuts the QTUM regtest node off from the second node of its container, which mines a block every 2 s, and waits
+/// until no block comes any more. From then on the node has new blocks only from [`mine_qtum_block_for`]. Returns the
+/// height at which the chain stopped.
+///
+/// Only for a container that no other test uses: a node that is connected again takes the longer chain of the second
+/// node and drops its own blocks.
+pub fn stop_blocks_of_qtum_peer(client: &NativeClient) -> u64 {
+    /// Three times the second node's block interval.
+    const QUIET_SECS: u64 = 6;
+
+    let active = client.set_network_active(false).wait().expect("!setnetworkactive");
+    assert!(!active, "the QTUM regtest node is still connected to its peer");
+    let deadline = now_ms() / 1000 + QTUM_WAIT_SECS_MIN;
+    let mut height = client.get_block_count().wait().expect("!getblockcount");
+    loop {
+        thread::sleep(Duration::from_secs(QUIET_SECS));
+        let now = client.get_block_count().wait().expect("!getblockcount");
+        if now == height {
+            return height;
+        }
+        height = now;
+        assert!(now_ms() / 1000 < deadline, "the QTUM regtest node still gets blocks");
     }
 }
 
@@ -363,6 +394,35 @@ fn qrc20_coin_conf_item(ticker: &str) -> Json {
         "confpath":confpath,
         "network":"regtest",
         "protocol":{"type":"QRC20","protocol_data":{"platform":"QTUM","contract_address":contract_address}}})
+}
+
+/// The QTUM entry of the coins a node under test is started with. Its dust is the one of the public coins file and of
+/// the coin objects the harness builds, so the node and the harness agree on the least amounts of the coin.
+pub fn qtum_coin_conf_item() -> Json {
+    json!({
+        "coin":"QTUM",
+        "decimals":8,
+        "pubtype":120,
+        "p2shtype":110,
+        "wiftype":128,
+        "segwit":true,
+        "bech32_hrp":"qcrt",
+        "txfee":0,
+        "txfee_volatility_percent":0.1,
+        "dust":72800,
+        "mm2":1,
+        "mature_confirmations":500,
+        "network":"regtest",
+        "confpath":get_qtum_conf_path(),
+        "protocol":{"type":"UTXO"},
+    })
+}
+
+/// [`qtum_coin_conf_item`] with a segwit address as the wallet's own one.
+pub fn segwit_qtum_coin_conf_item() -> Json {
+    let mut conf = qtum_coin_conf_item();
+    conf["address_format"] = json!({"format":"segwit"});
+    conf
 }
 
 /// Build asset `UtxoStandardCoin` from ticker and privkey without filling the balance.
@@ -685,7 +745,11 @@ pub async fn enable_qrc20_native(mm: &MarketMakerIt, coin: &str) -> Json {
     json::from_str(&native.1).unwrap()
 }
 
-pub fn trade_base_rel((base, rel): (&str, &str)) {
+pub fn trade_base_rel(pair: (&str, &str)) { trade_base_rel_with_bchd(pair, &[]) }
+
+/// [`trade_base_rel`] with `bchd_urls` as the bchd nodes of the FORSLP coin on both sides. A swap of an SLP token needs
+/// at least one (CRD ch.51 R100).
+pub fn trade_base_rel_with_bchd((base, rel): (&str, &str), bchd_urls: &[&str]) {
     /// Generate a wallet with the random private key and fill the wallet with Qtum (required by gas_fee) and specified in `ticker` coin.
     fn generate_and_fill_priv_key(ticker: &str) -> [u8; 32] {
         let timeout = 30; // timeout if test takes more than 30 seconds to run
@@ -728,14 +792,14 @@ pub fn trade_base_rel((base, rel): (&str, &str)) {
     let bob_priv_key = generate_and_fill_priv_key(base);
     let alice_priv_key = generate_and_fill_priv_key(rel);
 
-    let confpath = get_qtum_conf_path();
+    let mut qtum_conf = segwit_qtum_coin_conf_item();
+    qtum_conf["required_confirmations"] = 0.into();
     let coins = json! ([
         qrc20_coin_conf_item("QICK"),
         qrc20_coin_conf_item("QORTY"),
         {"coin":"MYCOIN","asset":"MYCOIN","required_confirmations":0,"txversion":4,"overwintered":1,"txfee":1000,"protocol":{"type":"UTXO"}},
         {"coin":"MYCOIN1","asset":"MYCOIN1","required_confirmations":0,"txversion":4,"overwintered":1,"txfee":1000,"protocol":{"type":"UTXO"}},
-        {"coin":"QTUM","asset":"QTUM","required_confirmations":0,"decimals":8,"pubtype":120,"p2shtype":110,"wiftype":128,"segwit":true,"txfee":0,"txfee_volatility_percent":0.1,
-        "mm2":1,"network":"regtest","confpath":confpath,"protocol":{"type":"UTXO"},"bech32_hrp":"qcrt","address_format":{"format":"segwit"}},
+        qtum_conf,
         {"coin":"FORSLP","asset":"FORSLP","required_confirmations":0,"txversion":4,"overwintered":1,"txfee":1000,"protocol":{"type":"BCH","protocol_data":{"slp_prefix":"slptest"}}},
         {"coin":"ADEXSLP","protocol":{"type":"SLPTOKEN","protocol_data":{"decimals":8,"token_id":get_slp_token_id(),"platform":"FORSLP"}}}
     ]);
@@ -778,7 +842,7 @@ pub fn trade_base_rel((base, rel): (&str, &str)) {
     log!([block_on(enable_native(&mm_bob, "MYCOIN", &[]))]);
     log!([block_on(enable_native(&mm_bob, "MYCOIN1", &[]))]);
     log!([block_on(enable_native(&mm_bob, "QTUM", &[]))]);
-    log!([block_on(enable_native_bch(&mm_bob, "FORSLP", &[]))]);
+    log!([block_on(enable_native_bch(&mm_bob, "FORSLP", bchd_urls))]);
     log!([block_on(enable_native(&mm_bob, "ADEXSLP", &[]))]);
 
     log!([block_on(enable_qrc20_native(&mm_alice, "QICK"))]);
@@ -786,7 +850,7 @@ pub fn trade_base_rel((base, rel): (&str, &str)) {
     log!([block_on(enable_native(&mm_alice, "MYCOIN", &[]))]);
     log!([block_on(enable_native(&mm_alice, "MYCOIN1", &[]))]);
     log!([block_on(enable_native(&mm_alice, "QTUM", &[]))]);
-    log!([block_on(enable_native_bch(&mm_alice, "FORSLP", &[]))]);
+    log!([block_on(enable_native_bch(&mm_alice, "FORSLP", bchd_urls))]);
     log!([block_on(enable_native(&mm_alice, "ADEXSLP", &[]))]);
     let rc = block_on(mm_bob.rpc(&json! ({
         "userpass": mm_bob.userpass,
@@ -835,6 +899,7 @@ pub fn trade_base_rel((base, rel): (&str, &str)) {
         &uuid,
         &TAKER_SUCCESS_EVENTS,
         &TAKER_ERROR_EVENTS,
+        &TAKER_COMPLETED_SWAP_EVENTS,
         "2".parse().unwrap(),
         "2".parse().unwrap(),
     ));
@@ -845,6 +910,7 @@ pub fn trade_base_rel((base, rel): (&str, &str)) {
         &uuid,
         &MAKER_SUCCESS_EVENTS,
         &MAKER_ERROR_EVENTS,
+        &MAKER_COMPLETED_SWAP_EVENTS,
         "2".parse().unwrap(),
         "2".parse().unwrap(),
     ));
@@ -856,16 +922,16 @@ pub fn trade_base_rel((base, rel): (&str, &str)) {
     block_on(check_stats_swap_status(
         &mm_alice,
         &uuid,
-        &MAKER_SUCCESS_EVENTS,
-        &TAKER_SUCCESS_EVENTS,
+        &MAKER_COMPLETED_SWAP_EVENTS,
+        &TAKER_COMPLETED_SWAP_EVENTS,
     ));
 
     log!("Checking bob status..");
     block_on(check_stats_swap_status(
         &mm_bob,
         &uuid,
-        &MAKER_SUCCESS_EVENTS,
-        &TAKER_SUCCESS_EVENTS,
+        &MAKER_COMPLETED_SWAP_EVENTS,
+        &TAKER_COMPLETED_SWAP_EVENTS,
     ));
 
     log!("Checking alice recent swaps..");

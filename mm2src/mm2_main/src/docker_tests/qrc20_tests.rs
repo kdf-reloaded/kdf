@@ -1,9 +1,10 @@
 use crate::docker_tests::docker_tests_common::*;
 use crate::mm2::lp_swap::{dex_fee_amount, max_taker_vol_from_available};
+use chain::TransactionOutput;
 use coins::qrc20::rpc_clients::for_tests::Qrc20NativeWalletOps;
 use coins::utxo::qtum::{qtum_coin_with_priv_key, QtumCoin};
 use coins::utxo::rpc_clients::UtxoRpcClientEnum;
-use coins::utxo::utxo_common::big_decimal_from_sat;
+use coins::utxo::utxo_common::{big_decimal_from_sat, send_outputs_from_my_address};
 use coins::utxo::{UtxoActivationParams, UtxoCommonOps};
 use coins::{DexFee, FeeApproxStage, FoundSwapTxSpend, MarketCoinOps, MmCoin, SwapOps, TradePreimageValue,
             TransactionEnum, ValidatePaymentInput};
@@ -17,8 +18,12 @@ use kdf_crypto::dhash160;
 use mm2_core::mm_ctx::{MmArc, MmCtxBuilder};
 use mm2_net_config::net_config_or_panic;
 use rand::Rng;
+use script::Builder;
+use secp256k1::Secp256k1;
 use serde_json::{self as json, Value as Json};
 use std::convert::TryFrom;
+use std::net::TcpListener;
+use std::path::PathBuf;
 use std::process::Command;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
@@ -97,7 +102,16 @@ impl QtumDockerOps {
     }
 }
 
+/// The QTUM regtest node all the tests share. Its config path is the one [`get_qtum_conf_path`] gives.
 pub fn qtum_docker_node(docker: &Cli, port: u16) -> UtxoDockerNode<'_> {
+    let (node, conf_path) = start_qtum_docker_node(docker, port, "qtum-regtest");
+    set_qtum_conf_path(conf_path);
+    node
+}
+
+/// Starts a QTUM regtest node on `port` and copies its config to the directory `conf_dir` of the temporary directory.
+/// Returns the node and the path of the config.
+fn start_qtum_docker_node<'a>(docker: &'a Cli, port: u16, conf_dir: &str) -> (UtxoDockerNode<'a>, PathBuf) {
     let args = vec!["-p".into(), format!("127.0.0.1:{}:{}", port, port)];
     let image = GenericImage::new(qtum_regtest_docker_image())
         .with_args(args)
@@ -109,7 +123,7 @@ pub fn qtum_docker_node(docker: &Cli, port: u16) -> UtxoDockerNode<'_> {
     let container = docker.run(image);
 
     let name = "qtum";
-    let mut conf_path = temp_dir().join("qtum-regtest");
+    let mut conf_path = temp_dir().join(conf_dir);
     std::fs::create_dir_all(&conf_path).unwrap();
     conf_path.push(format!("{}.conf", name));
     Command::new("docker")
@@ -126,12 +140,12 @@ pub fn qtum_docker_node(docker: &Cli, port: u16) -> UtxoDockerNode<'_> {
         assert!(now_ms() < timeout, "Test timed out");
     }
 
-    set_qtum_conf_path(conf_path);
-    UtxoDockerNode {
+    let node = UtxoDockerNode {
         container,
         ticker: name.to_owned(),
         port,
-    }
+    };
+    (node, conf_path)
 }
 
 fn withdraw_and_send(mm: &MarketMakerIt, coin: &str, to: &str, amount: f64) {
@@ -856,11 +870,9 @@ fn test_check_balance_on_order_post_base_coin_locked() {
 ///
 /// Please note this function should be called before the Qtum balance is filled.
 fn test_get_max_taker_vol_and_trade_with_dynamic_trade_fee(coin: QtumCoin, priv_key: &[u8]) {
-    let confpath = get_qtum_conf_path();
     let coins = json! ([
         {"coin":"MYCOIN","asset":"MYCOIN","txversion":4,"overwintered":1,"txfee":1000,"protocol":{"type":"UTXO"}},
-        {"coin":"QTUM","decimals":8,"pubtype":120,"p2shtype":110,"wiftype":128,"segwit":true,"txfee":0,"txfee_volatility_percent":0.1,
-        "mm2":1,"mature_confirmations":500,"network":"regtest","confpath":confpath,"protocol":{"type":"UTXO"}},
+        qtum_coin_conf_item(),
     ]);
     let mut mm = MarketMakerIt::start(
         json! ({
@@ -1050,11 +1062,9 @@ fn test_trade_preimage_dynamic_fee_not_sufficient_balance() {
     let qtum_balance = MmNumber::from("0.5").to_decimal();
     let (_ctx, _coin, priv_key) = generate_qtum_coin_with_random_privkey("QTUM", qtum_balance.clone(), Some(0));
 
-    let confpath = get_qtum_conf_path();
     let coins = json! ([
         {"coin":"MYCOIN","asset":"MYCOIN","txversion":4,"overwintered":1,"txfee":1000,"protocol":{"type":"UTXO"}},
-        {"coin":"QTUM","decimals":8,"pubtype":120,"p2shtype":110,"wiftype":128,"segwit":true,"txfee":0,"txfee_volatility_percent":0.1,
-        "mm2":1,"mature_confirmations":500,"network":"regtest","confpath":confpath,"protocol":{"type":"UTXO"}},
+        qtum_coin_conf_item(),
     ]);
     let mut mm = MarketMakerIt::start(
         json! ({
@@ -1111,11 +1121,9 @@ fn test_trade_preimage_deduct_fee_from_output_failed() {
     let qtum_balance = MmNumber::from("0.00073").to_decimal();
     let (_ctx, _coin, priv_key) = generate_qtum_coin_with_random_privkey("QTUM", qtum_balance.clone(), Some(0));
 
-    let confpath = get_qtum_conf_path();
     let coins = json! ([
         {"coin":"MYCOIN","asset":"MYCOIN","txversion":4,"overwintered":1,"txfee":1000,"protocol":{"type":"UTXO"}},
-        {"coin":"QTUM","decimals":8,"pubtype":120,"p2shtype":110,"wiftype":128,"segwit":true,"txfee":0,"txfee_volatility_percent":0.1,
-        "mm2":1,"mature_confirmations":500,"network":"regtest","confpath":confpath,"protocol":{"type":"UTXO"}},
+        qtum_coin_conf_item(),
     ]);
     let mut mm = MarketMakerIt::start(
         json! ({
@@ -1171,11 +1179,7 @@ fn test_segwit_native_balance() {
     let (_ctx, _coin, priv_key) =
         generate_segwit_qtum_coin_with_random_privkey("QTUM", BigDecimal::try_from(0.5).unwrap(), Some(0));
 
-    let confpath = get_qtum_conf_path();
-    let coins = json! ([
-        {"coin":"QTUM","decimals":8,"pubtype":120,"p2shtype":110,"wiftype":128,"segwit":true,"txfee":0,"txfee_volatility_percent":0.1,
-        "mm2":1,"mature_confirmations":500,"network":"regtest","confpath":confpath,"protocol":{"type":"UTXO"},"bech32_hrp":"qcrt","address_format":{"format":"segwit"}},
-    ]);
+    let coins = json!([segwit_qtum_coin_conf_item()]);
     let mut mm = MarketMakerIt::start(
         json! ({
             "gui": "nogui",
@@ -1217,11 +1221,7 @@ fn test_withdraw_and_send_from_segwit() {
     let (_ctx, _coin, priv_key) =
         generate_segwit_qtum_coin_with_random_privkey("QTUM", BigDecimal::try_from(0.7).unwrap(), Some(0));
 
-    let confpath = get_qtum_conf_path();
-    let coins = json! ([
-        {"coin":"QTUM","decimals":8,"pubtype":120,"p2shtype":110,"wiftype":128,"segwit":true,"txfee":0,"txfee_volatility_percent":0.1,
-        "mm2":1,"mature_confirmations":500,"network":"regtest","confpath":confpath,"protocol":{"type":"UTXO"},"bech32_hrp":"qcrt","address_format":{"format":"segwit"}},
-    ]);
+    let coins = json!([segwit_qtum_coin_conf_item()]);
     let mut mm = MarketMakerIt::start(
         json! ({
             "gui": "nogui",
@@ -1265,11 +1265,7 @@ fn test_withdraw_and_send_legacy_to_segwit() {
     let (_ctx, _coin, priv_key) =
         generate_qtum_coin_with_random_privkey("QTUM", BigDecimal::try_from(0.7).unwrap(), Some(0));
 
-    let confpath = get_qtum_conf_path();
-    let coins = json! ([
-        {"coin":"QTUM","decimals":8,"pubtype":120,"p2shtype":110,"wiftype":128,"segwit":true,"txfee":0,"txfee_volatility_percent":0.1,
-        "mm2":1,"mature_confirmations":500,"network":"regtest","confpath":confpath,"protocol":{"type":"UTXO"},"bech32_hrp":"qcrt"},
-    ]);
+    let coins = json!([qtum_coin_conf_item()]);
     let mut mm = MarketMakerIt::start(
         json! ({
             "gui": "nogui",
@@ -1412,10 +1408,8 @@ fn segwit_address_in_the_orderbook() {
     let (_ctx, coin, priv_key) =
         generate_qtum_coin_with_random_privkey("QTUM", BigDecimal::try_from(0.5).unwrap(), Some(0));
 
-    let confpath = get_qtum_conf_path();
     let coins = json! ([
-        {"coin":"QTUM","decimals":8,"pubtype":120,"p2shtype":110,"wiftype":128,"segwit":true,"txfee":0,"txfee_volatility_percent":0.1,
-        "mm2":1,"mature_confirmations":500,"network":"regtest","confpath":confpath,"protocol":{"type":"UTXO"},"bech32_hrp":"qcrt"},
+        qtum_coin_conf_item(),
         {"coin":"MYCOIN","asset":"MYCOIN","txversion":4,"overwintered":1,"txfee":1000,"protocol":{"type":"UTXO"}},
     ]);
     let mut mm = MarketMakerIt::start(
@@ -1485,3 +1479,237 @@ fn test_trade_qrc20_utxo() { trade_base_rel(("QICK", "MYCOIN")); }
 #[test]
 #[ignore]
 fn test_trade_utxo_qrc20() { trade_base_rel(("MYCOIN", "QICK")); }
+
+/// The payment of a swap that the QTUM node refuses because it would be the 26th transaction of one unconfirmed chain
+/// is saved, waits, and is accepted as the same transaction after the next block; the swap goes through. `base` and
+/// `rel` are QTUM and MYCOIN in either order: with QTUM as `base` the maker's payment is the refused one, with QTUM as
+/// `rel` the taker's.
+///
+/// The test decides when a block comes, so it has a QTUM node of its own on `port`, cut off from the node that mines
+/// every 2 s. The coin entry switches off the node's own look at the chain (`unconfirmed_chain_limit` 0), so the swap
+/// starts and the refusal comes from the QTUM node.
+fn refused_payment_is_sent_again_after_a_block((base, rel): (&str, &str), port: u16) {
+    /// The transactions a QTUM node allows in one unconfirmed chain.
+    const CHAIN_LIMIT: usize = 25;
+
+    let maker_pays_qtum = base == "QTUM";
+    // The taker's fee is sent before the taker's payment and takes the last place of the chain.
+    let (role, unconfirmed) = if maker_pays_qtum {
+        ("maker", CHAIN_LIMIT)
+    } else {
+        ("taker", CHAIN_LIMIT - 1)
+    };
+
+    // A container whose port is taken does not start, and the wait for its log line would not say why.
+    if let Err(e) = TcpListener::bind(("127.0.0.1", port)) {
+        panic!("the port {} for the QTUM node of this test cannot be used: {}", port, e);
+    }
+    let docker = Cli::default();
+    let (_node, conf_path) = start_qtum_docker_node(&docker, port, &format!("qtum-regtest-{}", port));
+    let mut qtum_conf = segwit_qtum_coin_conf_item();
+    qtum_conf["confpath"] = json!(conf_path);
+    qtum_conf["required_confirmations"] = 0.into();
+    qtum_conf["unconfirmed_chain_limit"] = 0.into();
+    // A fixed rate above the least one of the node: no block comes that the fee estimator could learn from.
+    qtum_conf["txfee"] = 1_000_000.into();
+
+    let qtum_key = *SecretKey::new(&mut rand::thread_rng()).as_ref();
+    let ctx = MmCtxBuilder::new().into_mm_arc();
+    let params = UtxoActivationParams::from_legacy_req(&json!({"method": "enable"})).unwrap();
+    let coin = block_on(qtum_coin_with_priv_key(&ctx, "QTUM", &qtum_conf, &params, &qtum_key)).unwrap();
+    let qtum = QtumDockerOps { ctx, coin };
+    qtum.wait_ready(2);
+    let coin = &qtum.coin;
+    // One output, so that every later transaction of the wallet spends the change of the one before it.
+    fill_address(coin, &coin.my_address().unwrap(), 10.into(), 30);
+
+    let mycoin_key = *SecretKey::new(&mut rand::thread_rng()).as_ref();
+    let (_mycoin_ctx, mycoin) = utxo_coin_from_privkey("MYCOIN", &mycoin_key);
+    fill_address(&mycoin, &mycoin.my_address().unwrap(), 10.into(), 30);
+
+    let coins = json!([
+        {"coin":"MYCOIN","asset":"MYCOIN","required_confirmations":0,"txversion":4,"overwintered":1,"txfee":1000,"protocol":{"type":"UTXO"}},
+        qtum_conf,
+    ]);
+    let (bob_key, alice_key) = if maker_pays_qtum {
+        (qtum_key, mycoin_key)
+    } else {
+        (mycoin_key, qtum_key)
+    };
+    let mut mm_bob = MarketMakerIt::start(
+        json!({
+            "gui": "nogui",
+            "netid": 9000,
+            "dht": "on",  // Enable DHT without delay.
+            "passphrase": format!("0x{}", hex::encode(bob_key)),
+            "coins": coins,
+            "rpc_password": "pass",
+            "i_am_seed": true,
+        }),
+        "pass".to_string(),
+        None,
+    )
+    .unwrap();
+    let (_bob_dump_log, _bob_dump_dashboard) = mm_dump(&mm_bob.log_path);
+    block_on(mm_bob.wait_for_log(22., |log| log.contains(">>>>>>>>> DEX stats "))).unwrap();
+    let mut mm_alice = MarketMakerIt::start(
+        json!({
+            "gui": "nogui",
+            "netid": 9000,
+            "dht": "on",  // Enable DHT without delay.
+            "passphrase": format!("0x{}", hex::encode(alice_key)),
+            "coins": coins,
+            "rpc_password": "pass",
+            "seednodes": vec![format!("{}", mm_bob.ip)],
+        }),
+        "pass".to_string(),
+        None,
+    )
+    .unwrap();
+    let (_alice_dump_log, _alice_dump_dashboard) = mm_dump(&mm_alice.log_path);
+    block_on(mm_alice.wait_for_log(22., |log| log.contains(">>>>>>>>> DEX stats "))).unwrap();
+    for mm in [&mm_bob, &mm_alice] {
+        log!([block_on(enable_native(mm, "MYCOIN", &[]))]);
+        log!([block_on(enable_native(mm, "QTUM", &[]))]);
+    }
+
+    let height = stop_blocks_of_qtum_peer(qtum.native_client());
+    // The payee is no address of the node's wallet, so nothing but the swap adds to the chain.
+    let payee = PublicKey::from_secret_key(&Secp256k1::new(), &SecretKey::new(&mut rand::thread_rng()));
+    let payee_script = Builder::build_p2pkh(&dhash160(&payee.serialize()).into()).to_bytes();
+    for _ in 0..unconfirmed {
+        let output = TransactionOutput {
+            value: 1_000_000,
+            script_pubkey: payee_script.clone(),
+        };
+        send_outputs_from_my_address(coin.clone(), vec![output]).wait().unwrap();
+    }
+
+    let rc = block_on(mm_bob.rpc(&json!({
+        "userpass": mm_bob.userpass,
+        "method": "setprice",
+        "base": base,
+        "rel": rel,
+        "price": 1,
+        "volume": "3",
+    })))
+    .unwrap();
+    assert!(rc.0.is_success(), "!setprice: {}", rc.1);
+    thread::sleep(Duration::from_secs(1));
+    let rc = block_on(mm_alice.rpc(&json!({
+        "userpass": mm_alice.userpass,
+        "method": "buy",
+        "base": base,
+        "rel": rel,
+        "price": 1,
+        "volume": "2",
+    })))
+    .unwrap();
+    assert!(rc.0.is_success(), "!buy: {}", rc.1);
+    let buy_json: Json = json::from_str(&rc.1).unwrap();
+    let uuid = buy_json["result"]["uuid"].as_str().unwrap().to_owned();
+
+    let payer = if maker_pays_qtum { &mut mm_bob } else { &mut mm_alice };
+    let refused = format!("QTUM: the {} payment of swap", role);
+    let refused_why = "was refused because too many of this wallet's transactions are waiting for a block";
+    let accepted = "was sent again and accepted";
+    block_on(payer.wait_for_log(180., |log| {
+        log.lines()
+            .any(|line| line.contains(&refused) && line.contains(refused_why))
+    }))
+    .unwrap();
+    assert!(
+        !payer.log_as_utf8().unwrap().contains(accepted),
+        "sent again before a block"
+    );
+    let record = payer
+        .folder
+        .join("DB")
+        .join(hex::encode(rmd160_from_priv(qtum_key).as_slice()))
+        .join("SWAPS")
+        .join("MY")
+        .join(format!("{}.json", uuid));
+    let record: Json = json::from_slice(&std::fs::read(record).unwrap()).unwrap();
+    let signed_payment = record["signed_payment"]
+        .as_str()
+        .expect("the refused payment is saved")
+        .to_owned();
+    assert_eq!(
+        qtum.native_client().get_block_count().wait().unwrap(),
+        height,
+        "a block came that the test did not ask for"
+    );
+
+    mine_qtum_block_for(coin);
+    assert_eq!(qtum.native_client().get_block_count().wait().unwrap(), height + 1);
+    block_on(payer.wait_for_log(60., |log| {
+        log.lines()
+            .any(|line| line.contains(&refused) && line.contains(accepted))
+    }))
+    .unwrap();
+
+    let finished = format!("[swap uuid={}] Finished", uuid);
+    let deadline = now_ms() / 1000 + 600;
+    while ![&mm_bob, &mm_alice]
+        .iter()
+        .all(|mm| mm.log_as_utf8().unwrap().contains(&finished))
+    {
+        assert!(now_ms() / 1000 < deadline, "the swap did not finish");
+        // The rest of the swap can need confirmations, and this node has blocks only from here.
+        mine_qtum_block_for(coin);
+        thread::sleep(Duration::from_secs(2));
+    }
+    block_on(check_my_swap_status(
+        &mm_alice,
+        &uuid,
+        &TAKER_SUCCESS_EVENTS,
+        &TAKER_ERROR_EVENTS,
+        &TAKER_COMPLETED_SWAP_EVENTS,
+        2.into(),
+        2.into(),
+    ));
+    block_on(check_my_swap_status(
+        &mm_bob,
+        &uuid,
+        &MAKER_SUCCESS_EVENTS,
+        &MAKER_ERROR_EVENTS,
+        &MAKER_COMPLETED_SWAP_EVENTS,
+        2.into(),
+        2.into(),
+    ));
+
+    // The accepted payment is the refused one, byte for byte.
+    let (payer, sent_event) = if maker_pays_qtum {
+        (&mm_bob, "MakerPaymentSent")
+    } else {
+        (&mm_alice, "TakerPaymentSent")
+    };
+    let status = block_on(payer.rpc(&json!({
+        "userpass": payer.userpass,
+        "method": "my_swap_status",
+        "params": {"uuid": uuid},
+    })))
+    .unwrap();
+    assert!(status.0.is_success(), "!my_swap_status: {}", status.1);
+    let status: Json = json::from_str(&status.1).unwrap();
+    let sent = status["result"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["event"]["type"] == sent_event)
+        .expect("the payment is sent");
+    assert_eq!(sent["event"]["data"]["tx_hex"], signed_payment.as_str());
+
+    block_on(mm_bob.stop()).unwrap();
+    block_on(mm_alice.stop()).unwrap();
+}
+
+#[test]
+fn refused_maker_payment_is_sent_again_after_a_block() {
+    refused_payment_is_sent_again_after_a_block(("QTUM", "MYCOIN"), 9310);
+}
+
+#[test]
+fn refused_taker_payment_is_sent_again_after_a_block() {
+    refused_payment_is_sent_again_after_a_block(("MYCOIN", "QTUM"), 9320);
+}

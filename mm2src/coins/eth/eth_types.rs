@@ -444,7 +444,9 @@ pub struct EthCoinImpl {
     pub(crate) swap_contract_address: Address,
     pub(crate) fallback_swap_contract: Option<Address>,
     pub(crate) web3: super::alloy_compat::KdfProvider,
-    /// The separate provider instances kept to get nonce, will replace the web3 completely soon
+    /// The configured nodes, each with the provider that asks it on its own, in the order drawn at activation. A node
+    /// is here also while it is left out: which of them a path asks, [`super::nodes_to_ask`] says. Empty for a TRON
+    /// coin.
     pub(crate) web3_instances: Vec<Web3Instance>,
     /// The swap-evidence policy fixed at activation (CRD ch.51 R100). A token of the platform shares the platform's.
     pub(crate) swap_evidence: crate::SwapEvidencePolicy,
@@ -461,7 +463,8 @@ pub struct EthCoinImpl {
     /// the block range used for eth_getLogs
     pub(crate) logs_block_range: u64,
     /// The `eth_getLogs` window `W` in force, at most `logs_block_range`; it shrinks for the rest of the session
-    /// when a node refuses a range, and a token shares its platform's (CRD ch.17 R17.8.2).
+    /// to a smaller size that is answered after a node refused a range, and a token shares its platform's
+    /// (CRD ch.17 R17.8.2). The state also remembers the nodes that refuse a single block.
     pub(crate) logs_window: LogsWindow,
     /// HD wallet derivation method. Iguana when using a single key pair, HDWallet for BIP44 HD.
     pub derivation_method: DerivationMethod<Address, EthHDWallet>,
@@ -504,6 +507,9 @@ pub struct EthCoinImpl {
     /// The token was activated from an inline `protocol` instead of the coins config. Such a custom
     /// token is a wallet-only coin and has no coins-config entry to say so (CRD ch.35 R35.2.7).
     pub(crate) custom_token: bool,
+    /// The kept transactions for which this instance started a look, and the pace of these looks (CRD ch.35, status
+    /// note of 2026-12-14 after R35.1.12, item 2). Session state of the instance; a token has its own.
+    pub(crate) kept_send_looks: super::eth_look_after_send::KeptSendLooks,
 }
 
 // ─── V2 swap types ──────────────────────────────────────────────────────────
@@ -764,8 +770,10 @@ pub struct Web3Instance {
     /// The configured URL of the node, as the activation request gave it. It may carry a credential: name it
     /// host-only in any text.
     pub(crate) url: String,
+    /// Talks to this node alone.
     pub(crate) web3: super::alloy_compat::KdfProvider,
-    pub(crate) is_parity: bool,
+    /// The node in the set that the coin shares with its tokens: the health record and the nonce kind.
+    pub(crate) place: super::alloy_compat::node_set::NodePlace,
 }
 
 #[derive(Deserialize, Serialize)]
