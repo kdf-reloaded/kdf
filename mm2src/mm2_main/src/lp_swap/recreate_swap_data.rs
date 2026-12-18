@@ -297,6 +297,7 @@ async fn recreate_taker_swap(ctx: MmArc, maker_swap: MakerSavedSwap) -> Recreate
         signed_taker_fee: None,
         claim_retry: None,
         signed_payment: None,
+        maker_payment_settled: None,
     };
 
     let mut event_it = maker_swap.events.into_iter();

@@ -363,6 +363,9 @@ answers of `my_swap_status`, `my_recent_swaps` and `my_swap_recovery_status` sho
 the last error and the time of the next try. To try at once, for example after you have fixed the server list, call
 `recover_funds_of_swap` for the swap: it starts a try and answers with its result.
 
+A taker swap that an older version ended without its claim is looked at again when the node starts and both coins are
+enabled; the log names each such swap. When the maker payment is still unspent, the swap goes on and claims it.
+
 ## 8. Logs and data
 
 - **Log.** The node logs to its standard output. With `MM_LOG` set to a path that ends in `.log`, it writes the log

@@ -194,6 +194,11 @@ resume, if the log's last event yields no next stage, the swap is
 already finished and the runner MUST abandon the run without emitting
 any event.
 
+> **Status note (2026-12-18, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-15).** A finished legacy taker swap whose claim
+> failed can be opened again by the node: the status note of 2026-12-18 at
+> the end of §51.6M. No sentence above is changed.
+
 **R7.** *Resumption is a total function of the last event.* Every event
 type MUST map to exactly one resume stage, or to termination. The map is
 bound per role by R19 and R32. Two consequences are load-bearing: the
@@ -1434,6 +1439,11 @@ swap and is not a statement about the chain; it is not consulted by the call.
 > events: the second status note of 2026-12-17 at the end of §51.6M,
 > item 7. It is still no statement about the chain, and no call consults
 > it.
+
+> **Status note (2026-12-18, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-15).** The flag of a taker swap also rests on the
+> member `maker_payment_settled` of the saved swap: the status note of
+> 2026-12-18 at the end of §51.6M, item 8.
 
 **R77.** *Nothing refunds a completed swap automatically.* No part of the node
 refunds the maker payment of a completed swap on its own, at start-up or later.
@@ -2997,6 +3007,11 @@ restart.*
 > and an update of its own in the record, beside items 3 and 4 of R102:
 > the status note of 2026-12-17 at the end of §51.6M, item 9. No sentence
 > above is changed.
+
+> **Status note (2026-12-18, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-15).** An entry can hold `confirmed_at`, and a claim
+> that is final changes its entry, found by its transaction: the status note
+> of 2026-12-18 at the end of §51.6M, item 7. No sentence above is changed.
 
 **R103.** *An attempt runs to its end.* Once an attempt has begun it runs to
 its end, within the total bound of R39.5.5, and writes its entry whether or
@@ -4630,6 +4645,12 @@ R139.
 > the answer and the preview of the second status note of 2026-12-17 at
 > the end of §51.6M.
 
+> **Status note (2026-12-18, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-15).** A taker swap whose saved swap holds
+> `maker_payment_settled` is not recoverable, and a failed swap that got its
+> funds later has the answer member `recovered_later`: the status note of
+> 2026-12-18 at the end of §51.6M, items 7 and 8.
+
 **R136.** *Families (Reloaded-own).* Whether a claim can be mined and still
 fail depends on the coin family. A coin MUST give the marker of R128 item 3
 exactly for a transaction that is mined and has failed. It gives it from
@@ -5300,6 +5321,149 @@ without the read of R141, R145 excepted.
 >
 > No message between the two nodes changes and no event type is added. The
 > reference was not checked for this note. Test row T75.
+
+> **Status note (2026-12-18, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-15).** *Swaps that ended while the taker could not
+> claim are opened again.* It replaces the third known limit of item 12 of
+> the first status note of 2026-12-17 above. A legacy taker swap that ended
+> before that note, or that ended on a refund of the maker that the node
+> saw confirmed, is looked at again by the node, and claimed when the maker
+> payment is still unspent.
+>
+> 1. *Which saved swaps.* At start-up the node reads its saved swaps as R6
+>    states. A finished legacy taker swap is a candidate when all of these
+>    hold:
+>    - its events hold `TakerPaymentSpent` and no refund of the taker
+>      payment;
+>    - its last two events are `MakerPaymentSpendFailed` and `Finished`, and
+>      it holds no claim (`MakerPaymentSpent` or
+>      `MakerPaymentSpentByWatcher`); or its last two events are
+>      `MakerPaymentSpendConfirmFailed` and `Finished`, and it holds the
+>      claim;
+>    - the maker payment locktime is at most 30 days ago;
+>    - the saved swap holds no `maker_payment_settled` (item 5).
+>
+>    A swap that the start-up skips for its coin is skipped here too.
+>    Finding the candidates makes no read of a chain and needs no coin, so
+>    the start of the other swaps is not delayed.
+> 2. *Waiting for the coins.* A candidate waits until both of its coins are
+>    enabled. Its coins are not named by `coins_needed_for_kick_start`. One
+>    log line per candidate names the swap and the two coins. A candidate
+>    without its coins holds up no other one.
+> 3. *The check.* The node checks one candidate at a time in one background
+>    task. For one check it holds the swap lock (R5) and the guard of R104,
+>    and gives both back at its end. It reads the saved swap again, checks
+>    the conditions of item 1 again, checks that the wallet's keys fit the
+>    swap as a resume does, and looks at the maker payment (R137 item 1).
+>    When the lock is lost during the look, nothing is written. While a check
+>    runs, `recover_funds_of_swap` for that swap answers that an attempt is
+>    running (R104).
+> 4. *The outcomes.*
+>    - *Unspent:* the node removes the last event `Finished` from the saved
+>      swap in one write and hands the swap to the start of R6. By R7 it
+>      resumes at its claim: after `MakerPaymentSpendFailed` in the send
+>      stage, after `MakerPaymentSpendConfirmFailed` in the confirm stage
+>      with its recorded claim. From then on it claims by the first status
+>      note of 2026-12-17 above, and the call of the second status note of
+>      that date starts a try in it. Between the end of the check and the
+>      start of the run the call refuses the swap as not finished.
+>    - *Unspent, and worth no more than the normal claim fee and the dust
+>      limit of the coin:* one warning, and the swap stays as it is. The two
+>      are compared only when the claim fee is paid in the coin of the
+>      payment. A token payment is opened without the comparison.
+>    - *Spent or refunded, and final* (item 5 of the first status note of
+>      2026-12-17, for a spend as for a refund): the saved swap gets
+>      `maker_payment_settled` (item 5). No event is added or removed. A
+>      claim is first written to the recovery record (item 7).
+>    - *Keys that do not fit:* one warning, and the swap stays as it is.
+>    - *Spent or refunded and not final, no agreed answer, a lock or guard
+>      that another task holds, or a claim fee that cannot be read:* the swap
+>      stays as it is, and the node checks it again after 15 minutes while it
+>      runs. A candidate that waits holds neither the lock nor the guard.
+>
+>    A stop of the node before the write of an outcome leaves the finished
+>    swap, and the next start checks it again. A stop after the removal of
+>    `Finished` leaves a swap that is not finished, and the next start
+>    resumes it.
+> 5. *`maker_payment_settled`.* An optional member of the saved taker swap:
+>    `result` (`claimed` or `refunded`) and `at` (milliseconds since the
+>    epoch). It says that the end of the maker payment is final and that the
+>    node does not look at the swap again. Besides item 4, a taker run saves
+>    it with `refunded` in the same write as `MakerPaymentSpendFailed` or
+>    `MakerPaymentSpendConfirmFailed`, which a run writes only after the
+>    maker's refund is confirmed. A later `MakerPaymentSpent`,
+>    `MakerPaymentSpentByWatcher` or `MakerPaymentSpendConfirmed` removes
+>    it. `my_swap_status`, `my_recent_swaps` and `my_swap_recovery_status`
+>    show it as part of the saved swap. The report to the network and the
+>    node's own statistics do not hold it. It is no event, and a reader that
+>    does not know it ignores it.
+> 6. *The kept EVM claim.*
+>    - In the send stage the kept claim is the newest claim entry on the
+>      maker coin in the recovery record, of any origin, also one of
+>      `recover_funds_of_swap`. The limit of five entries of item 9 of the
+>      first status note of 2026-12-17 still counts the entries of the
+>      swap's own run only.
+>    - In the confirm stage the recorded claim stays the claim of the stage.
+>      A claim entry of the recovery record is asked about as well when it is
+>      another transaction and ended after the event that recorded the
+>      claim. Before every new signature, also before a resend of R130, the
+>      stage asks about it: while a node holds it, it becomes the claim of
+>      the stage and nothing is signed; while its state cannot be read,
+>      nothing is signed until the moment of item 6 of that note. A claim
+>      that is mined and failed becomes the claim of the stage too, the next
+>      read finds the failure, and its resend follows.
+>    - A claim that another address signed (`MakerPaymentSpentByWatcher`, or
+>      an entry made with another address of the wallet) is not judged by
+>      the nonces of this wallet's address. While a node holds it, nothing is
+>      signed; a claim that no node holds lets a new claim be signed after a
+>      look that finds the payment unspent.
+> 7. *`recovered_later`.* An optional member of the answers of
+>    `my_swap_status`, `my_recent_swaps` and `my_swap_recovery_status`. In
+>    the legacy answers it stands beside `recoverable`; in the versioned
+>    answers it is a member of the data of the swap. It tells a client that a
+>    swap that ended as failed got its funds later. It is computed when the
+>    answer is built and is no part of the saved swap.
+>    - Members: `action` (`SpentOtherPayment` or `RefundedMyPayment`, the
+>      names of R39.5.4), `coin`, `tx_hash`, `timestamp` (when the
+>      transaction was accepted or found) and `confirmed_at` (when the node
+>      saw it final); both times in milliseconds since the epoch.
+>      `confirmed_at` is absent when the node has not seen that.
+>    - Source: the recovery record. An entry gets the optional member
+>      `confirmed_at`. When the confirm stage of a swap that holds a failure
+>      event, or the check of item 4, finds a claim final, the node writes
+>      the transaction that is final: an entry with that transaction becomes
+>      `found` with `confirmed_at` and without `error`, and keeps its origin;
+>      otherwise an entry of origin `swap` is added. A second write of the
+>      same claim changes nothing. The entry is written before the event or
+>      the member that ends the swap.
+>    - Present for a finished legacy swap of either role whose `is_success`
+>      is false and whose record has such an entry; absent in every other
+>      case. The claim entries of a taker swap whose `maker_payment_settled`
+>      says `refunded` are not used. Of the rest the newest entry with
+>      `confirmed_at` is taken, otherwise the newest accepted or found one.
+>    - `active_swaps`, the answer of `recover_funds_of_swap` (R39.5.4), the
+>      report to the network, the statistics and the event stream do not
+>      hold it. When the recovery record cannot be read, `my_swap_status`
+>      and `my_recent_swaps` leave the member out, log one line and answer;
+>      `my_swap_recovery_status` answers as R102 item 6 states.
+> 8. *The flag.* `recoverable` of a taker swap is false while the saved swap
+>    holds `maker_payment_settled`. Without the member the rules of R135 and
+>    of item 7 of the second status note of 2026-12-17 hold.
+> 9. *Unchanged.* The failure event stays in the swap, so `is_success` stays
+>    false after a late claim. The run ends with its normal report, and the
+>    row of the swap in the statistics stays a failed one. The browser build
+>    behaves the same.
+> 10. *Known limits.*
+>     - A swap whose maker payment locktime passed more than 30 days before
+>       the start is not looked at.
+>     - `maker_payment_settled` records only what happened to the maker
+>       payment. When the maker's spend of the taker payment never got into
+>       the chain, the taker payment can be unspent, and `recoverable` is
+>       false for that swap although the text of its failure event names the
+>       unspent taker payment.
+>
+> No message between the two nodes changes and no event type is added. The
+> reference was not checked for this note. Test row T78.
 
 ## 51.7 Bound Message Contract
 
@@ -7500,6 +7664,41 @@ coin and clock:
     maker's swap are answered as before;
 11. a failed requested try leaves one entry in the recovery record.
 
+**T78.** *Swaps that ended while the taker could not claim (the status note
+of 2026-12-18 at the end of §51.6M).* With a scripted coin and clock:
+
+1. a reopened swap that is claimed has the whole list of events of a failed
+   swap that claimed, `is_success` false and `recoverable` false;
+2. each condition of item 1 broken once leaves the saved swap byte for byte
+   as it was;
+3. a final spend or refund saves the member, and the next start does not
+   look; one that is not final saves nothing and is looked at again in the
+   next round;
+4. a swap of the second ending whose claim is final is settled, and one
+   whose claim waits is opened in the confirm stage and writes its final
+   claim once;
+5. coins enabled late, a candidate without its coins beside one with them,
+   a payment worth less than the fee, a token payment, keys that do not
+   fit, a lock or guard held elsewhere and a lock lost during the look
+   answer as items 2 to 4 state;
+6. a stop during the check, and between the entry of item 7 and the member,
+   ends at the next start in one entry and the member, or in the resumed
+   swap;
+7. a call of `recover_funds_of_swap` during the check answers that an
+   attempt is running;
+8. a run that ends on the maker's confirmed refund saves the member in the
+   same write as the failure event; a run that claims after the failure
+   event removes it;
+9. the kept EVM claim of item 6: a claim of a call in the send stage, an
+   older and a newer entry in the confirm stage, and a claim of another
+   sender give no second signature while a node holds them;
+10. `recovered_later` is present in each answer that item 7 names, for both
+    roles, names the transaction that is final, holds one entry after a
+    repeated write, and is absent in `active_swaps`, in the report and in
+    the other cases of item 7; an unreadable recovery record leaves it out;
+11. a saved swap with the member, and a recovery record of an older build,
+    are read.
+
 ## 51.13 Deferred Work
 
 **D1.** *Migration of the legacy machines onto the chapter-14 runtime.*
@@ -8454,4 +8653,11 @@ reference rows alike.
   T57 that point at it, and the test row T75. Reloaded-original; they
   record the maintainer's decisions of 2026-12-15 and 2026-12-17 and rest on
   this repository's code. They take no reference input and no forbidden-class
+  input and change no sentence of the chapter.
+- *Clean-side addition of 2026-12-18 (PR #658):* the status note of that
+  date at the end of §51.6M (swaps that ended while the taker could not
+  claim are opened again), the notes of that date after R6, R76, R102 and
+  R135 that point at it, and the test row T78. Reloaded-original; they
+  record the maintainer's decisions of 2026-12-15 and rest on this
+  repository's code. They take no reference input and no forbidden-class
   input and change no sentence of the chapter.
