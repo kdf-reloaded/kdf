@@ -1,3 +1,4 @@
+use super::recovery_record::{recovered_later_for_answer, RecoveredLater};
 use super::recovery_status::RecoveryPreview;
 use super::*;
 #[cfg(not(target_arch = "wasm32"))]
@@ -258,14 +259,18 @@ struct MySwapStatusResponse<'a> {
     swap: &'a SavedSwap,
     my_info: Option<MySwapInfo>,
     recoverable: bool,
+    /// What a swap that ended as failed got later ([`recovered_later_for_answer`]); absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recovered_later: Option<RecoveredLater>,
 }
 
-impl<'a> From<&'a SavedSwap> for MySwapStatusResponse<'a> {
-    fn from(swap: &'a SavedSwap) -> MySwapStatusResponse<'a> {
+impl<'a> MySwapStatusResponse<'a> {
+    fn new(swap: &'a SavedSwap, recovered_later: Option<RecoveredLater>) -> MySwapStatusResponse<'a> {
         MySwapStatusResponse {
             swap,
             my_info: swap.get_my_info(),
             recoverable: swap.is_recoverable(),
+            recovered_later,
         }
     }
 }
@@ -281,8 +286,9 @@ pub async fn my_swap_status(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>, 
     };
     // The answer shows the amounts at the coins' decimals; the loaded copy is the answer's own.
     status.round_for_display(&ctx).await;
+    let recovered_later = recovered_later_for_answer(&ctx, &status).await;
 
-    let res_js = json!({ "result": MySwapStatusResponse::from(&status) });
+    let res_js = json!({ "result": MySwapStatusResponse::new(&status, recovered_later) });
     let res = try_s!(json::to_vec(&res_js));
     Ok(try_s!(Response::builder().body(res)))
 }
@@ -322,8 +328,8 @@ pub(crate) struct SwapStatus {
 
 /// Loads the node's own record of the swap and redacts it for the terminal report (CRD ch.51 R50A items 2-3).
 /// The stored record is not changed: only the loaded copy is redacted (secrets hidden, no node named in an error text).
-/// The copy of a taker record does not hold the member `claim_retry` either: the tries to send the claim are shown by
-/// the node's own RPC answers only.
+/// The copy of a taker record does not hold the members `claim_retry` and `maker_payment_settled` either: the tries to
+/// send the claim and how the maker payment was settled later are shown by the node's own RPC answers only.
 /// In the copy, the member `failed_tx` of every event that carries a swap error keeps the id and holds no bytes (CRD
 /// ch.51, status note of 2026-12-14 after R50A, item 3); the same copy is the one stored in the node's own statistics
 /// store.
@@ -334,6 +340,7 @@ async fn load_redacted_my_swap(ctx: &MmArc, uuid: Uuid) -> Result<SavedSwap, Str
     };
     if let SavedSwap::Taker(ref mut taker) = status {
         taker.claim_retry = None;
+        taker.maker_payment_settled = None;
     }
     status.strip_node_names();
     Ok(status)
@@ -478,11 +485,13 @@ fn recent_swap_or_log(uuid: &Uuid, loaded: SavedSwapResult<Option<SavedSwap>>) -
     }
 }
 
-fn swap_status_json(swap: &SavedSwap) -> Json { json::to_value(MySwapStatusResponse::from(swap)).unwrap() }
+fn swap_status_json(swap: &SavedSwap, recovered_later: Option<RecoveredLater>) -> Json {
+    json::to_value(MySwapStatusResponse::new(swap, recovered_later)).unwrap()
+}
 
 #[cfg(test)]
 fn recent_swap_status_json(uuid: &Uuid, loaded: SavedSwapResult<Option<SavedSwap>>) -> Option<Json> {
-    recent_swap_or_log(uuid, loaded).map(|swap| swap_status_json(&swap))
+    recent_swap_or_log(uuid, loaded).map(|swap| swap_status_json(&swap, None))
 }
 
 /// The typed list of recent swaps, used inside the node (the simple market maker). Its records are the redacted
@@ -535,7 +544,8 @@ pub async fn my_recent_swaps_rpc(ctx: MmArc, req: Json) -> Result<Response<Vec<u
             // The answer shows the amounts at the coins' decimals. The typed `my_recent_swaps` above is not cut:
             // the market maker computes prices from its amounts.
             swap.round_for_display(&ctx).await;
-            swaps.push(swap_status_json(&swap));
+            let recovered_later = recovered_later_for_answer(&ctx, &swap).await;
+            swaps.push(swap_status_json(&swap, recovered_later));
         }
     }
 
@@ -586,8 +596,18 @@ pub(crate) fn tron_swap_skip_message(ctx: &MmArc, uuid: &Uuid, maker_coin: &str,
 pub async fn swap_kick_starts(ctx: MmArc) -> Result<HashSet<String>, String> {
     let mut coins = HashSet::new();
     let swaps = try_s!(SavedSwap::load_all_my_swaps_from_db(&ctx).await);
+    let mut reopen = Vec::new();
     for swap in swaps {
         if swap.is_finished() {
+            // A finished taker swap whose maker payment may still be unclaimed is looked at once more in the
+            // background, when its coins are activated; its coins are not among those the start waits for. A TRON
+            // swap is left as it is.
+            if let Some(candidate) = super::taker_swap::reopen_candidate(&swap, now_ms() / 1000) {
+                let (maker, taker) = (&candidate.maker_coin, &candidate.taker_coin);
+                if tron_swap_skip_message(&ctx, swap.uuid(), maker, taker).is_none() {
+                    reopen.push(candidate);
+                }
+            }
             continue;
         }
 
@@ -639,6 +659,7 @@ pub async fn swap_kick_starts(ctx: MmArc) -> Result<HashSet<String>, String> {
             kickstart_thread_handler(ctx, swap, maker_coin_ticker, taker_coin_ticker).await
         });
     }
+    super::taker_swap::spawn_reopen_checks(ctx.clone(), reopen);
 
     // === V2 maker swaps ===
     #[cfg(not(target_arch = "wasm32"))]
@@ -767,6 +788,12 @@ pub(crate) fn hand_over_taker_swap_to_kick_start(
         "Handing the swap {} to the kick-start after its swap lock was lost",
         uuid
     );
+    spawn_taker_kick_start(ctx, uuid, maker_coin, taker_coin)
+}
+
+/// Spawns the ordinary kick-start of the taker swap `uuid`, which loads its saved record, takes its swap lock by R5 and
+/// resumes it, the way start-up spawns it.
+pub(crate) fn spawn_taker_kick_start(ctx: MmArc, uuid: Uuid, maker_coin: MmCoinEnum, taker_coin: MmCoinEnum) {
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::spawn(move || {
         common::block_on(run_taker_swap(
@@ -1746,6 +1773,10 @@ mod swap_status_answer_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "claim_retry_answer_tests.rs"]
 mod claim_retry_answer_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "recovered_later_answer_tests.rs"]
+mod recovered_later_answer_tests;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "redacted_copy_tests.rs"]

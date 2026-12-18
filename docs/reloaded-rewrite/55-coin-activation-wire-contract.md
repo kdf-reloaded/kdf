@@ -388,6 +388,41 @@ the short window in which that cleanup is still running the reference release
 answers `Internal`; an implementation that completes cleanup before answering
 the first `cancel`, and therefore answers `NoSuchTask` immediately, conforms.
 
+> **Status note (2026-12-17, Reloaded-original, clean side; maintainer decision of
+> 2026-12-17).** *A cancel of an activation wins whole or is refused.* It states how
+> Reloaded keeps R55.2.14 and [Chapter 48](48-platform-coin-task-activation.md)
+> R48.7.3 when a `cancel` meets an activation that is about to register its coin. It
+> binds the standalone-coin, platform-with-tokens, token and layer-2 task families.
+> No sentence above is changed, and no wire value is added.
+>
+> 1. *Completion step.* Right before a task registers its coin it takes its
+>    completion step. The step and `cancel` exclude each other: both are decided
+>    under the lock of the task registry.
+> 2. *A cancel before the step wins.* The step fails, the task registers nothing,
+>    and the task is not observable (R55.2.8 (d)).
+> 3. *A cancel after the step is refused* with `TaskFinished` (R55.2.15). The task
+>    then runs to its end, `Ok` or `Error`, and that result is read by `status` as
+>    usual. Until it is recorded, `status` may for a moment still report a progress
+>    value. The task waits for no network between the step and its end.
+> 4. *After the registration* nothing turns the result of the task into an error. A
+>    progress value that cannot be recorded is ignored.
+> 5. *A cancelled task does not run on.* When a cancelled task is woken, the cancel
+>    is looked at before the task. An activation that is cancelled while it waits for
+>    the lock of R55.1.12 therefore builds nothing.
+> 6. *Token record.* The tokens that a platform-with-tokens call, task or one-shot,
+>    wrote to the token record of the platform (chapter 43 R43.1F.3 item 6) are taken
+>    off it again when the call ends before its registration, also when the call is
+>    dropped and not only when it fails. Once the registration has succeeded they
+>    stay, whatever happens to the call afterwards.
+>
+> With items 1 to 3 the case of R55.2.14, R55.5.6, chapter 48 R48.11.7 and chapter
+> 35 R35.3A.7 that a
+> cancelled task has already registered its coin no longer occurs in these families,
+> so they have no step that deregisters it. `task::init_trezor` and
+> `task::create_new_account` keep their cleanup. The last sentence of the status note
+> after §55.2.6 (a caller "may still see the coin" after the first `cancel`) no longer
+> applies to coins.
+
 ### 55.2.5 Shared discriminants and vocabularies
 
 **R55.2.17** *Hardware-wallet error vocabulary.* The discriminant `HwError`
@@ -1429,6 +1464,24 @@ second proceeds and activates the coin. (c) A task activation and a legacy
 of two different tickers do not wait for each other. (e) Cancelling an
 activation that is still waiting registers nothing and deregisters nothing.
 
+**T55.22** *Cancel against completion (status note of 2026-12-17 after
+R55.2.16).* No case depends on time. For the task framework, with the task polled by
+hand: (a) a task that is cancelled while it is ready to run does not run on; (b) the
+completion step of a cancelled task fails; (c) after the completion step `cancel`
+answers the finished-task error, also when the progress value was changed in between
+and when the step was taken while a user action was awaited, and the result is
+readable. For each of the four task families: (d) a `cancel` issued by the task
+itself at the last point before its completion step succeeds, and no coin or token
+is registered. For the platform family: (e) a `cancel` issued right after the
+registration answers `TaskFinished`, the status ends as `Ok`, and the platform and
+its tokens are active.
+
+**T55.23** *Token record of a call that does not complete (the same note, item 6).*
+(a) The re-activation of a passive platform is cancelled while it assembles its
+answer: the token record is as before the call. (b) The same for a one-shot call
+that is dropped. (c) A call that is dropped after the registration succeeded leaves
+its tokens on the record.
+
 ## 55.13 Deferred Work
 
 **D55.1** *Task-status event streaming.* The reference release pushes every
@@ -1781,3 +1834,9 @@ R55.4.5 and the error body of R55.1.10.
   maintainer's decision of 2026-11-15 on the switch-on and add no reference
   content, so chapter 01 R38 is not engaged and no clearance above is
   widened. No cleared sentence was edited.
+- *Reloaded-original addition (2026-12-17) -- the status note of that date
+  after R55.2.16, with T55.22 and T55.23.* A cancel of an activation wins
+  whole or is refused, and the token record of a call that does not complete.
+  It records the maintainer's decision of 2026-12-17 and rests on this
+  repository's own code and on chapter 48 R48.7.3; no forbidden-class input,
+  so it needs no Dirty Gate pass. No cleared sentence is edited.

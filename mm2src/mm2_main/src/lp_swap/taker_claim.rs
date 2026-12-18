@@ -21,20 +21,23 @@ use crate::mm2::lp_swap::claim_retry::{after_kept_claim, claim_failure_kind, cla
                                        AfterKeptClaim, ClaimRetry, UnansweredLooks, QUICK_TRIES};
 use crate::mm2::lp_swap::evidence_wait::{Read, WaitLog};
 use crate::mm2::lp_swap::kept_send_follow::{ask_again, followed_send, wait_if_followed, with_wait_end, FollowedStep,
-                                            KeptSendEnd, KeptSendPacing, KEPT_SEND_PACING};
+                                            KeptSendEnd, KeptSendPacing, KEPT_SEND_PACING, STATE_NOT_READ};
 use crate::mm2::lp_swap::legacy_claim_wait::{claim_adopted_line, identifier, read_ended_line, rebroadcast_line,
                                              send_failed_claim_again, ClaimLook, ClaimWaitPacing, OwnClaim,
                                              CLAIM_WAIT_PACING};
-use crate::mm2::lp_swap::recovery_record::{newest_claim_of_run, record_taker_claim_failure};
+use crate::mm2::lp_swap::recovery_record::{newest_claim_after, newest_kept_claim, record_confirmed_claim,
+                                           record_taker_claim_failure};
 use crate::mm2::lp_swap::swap_v2_common::OWN_CLAIM_NOT_CONFIRMED_PHRASE;
 use crate::mm2::lp_swap::{broadcast_p2p_tx_msg, tx_helper_topic, SavedSwap, SavedSwapIo, TransactionIdentifier,
                           WAIT_CONFIRM_INTERVAL};
+use coins::eth::addr_from_str;
 use coins::swap_evidence::{is_mined_and_failed, is_send_stopped_before_signing, strip_node_names};
 use coins::utxo::min_fee_retry::parse_refusal;
-use coins::{TransactionEnum, TransactionErr};
+use coins::{RawTransactionError, RawTransactionRequest, TransactionEnum, TransactionErr};
 use common::custom_futures::FutureTimerExt;
 use common::log::id_for_log;
 use common::log::log_crate::Level;
+use common::now_ms;
 use futures::compat::Future01CompatExt;
 use rpc::v1::types::Bytes as BytesJson;
 use std::sync::atomic::Ordering;
@@ -207,6 +210,10 @@ struct ConfirmRun<'a> {
     /// Changed by [`ConfirmRun::set_claim`] only.
     claim: TransactionIdentifier,
     kept: Option<KeptClaim>,
+    /// A claim of the recovery record that is another transaction than the recorded one and newer than the event that
+    /// recorded it, such as one a call of `recover_funds_of_swap` sent: it is asked about before every new signature.
+    /// A node that holds it makes it the current claim; until then the recorded claim stays the stage's claim.
+    extra: Option<KeptClaim>,
     /// Whether the current claim can never be mined and no new one was sent yet.
     new_claim_due: bool,
     /// The resends of a claim that was mined and failed, in this run.
@@ -330,7 +337,7 @@ impl TakerSwap {
     /// Only one of the two can succeed; the other one costs its gas, never the payment.
     async fn resumed_send_run(&self, pace: Pace) -> SendRun {
         let shown = self.restored_claim_retry.clone();
-        let kept = match newest_claim_of_run(&self.ctx, &self.uuid, self.maker_coin.ticker()).await {
+        let kept = match newest_kept_claim(&self.ctx, &self.uuid, self.maker_coin.ticker()).await {
             // Bytes that the coin cannot read count as no kept claim.
             Ok(bytes) => bytes.and_then(|bytes| self.maker_coin.tx_enum_from_bytes(&bytes).ok()),
             Err(e) => {
@@ -666,15 +673,47 @@ impl TakerSwap {
         }
         let tx = claim.tx.clone();
         let step = FollowedStep::Claim;
-        let Some(end) = ask_again(&self.maker_coin, &tx, &self.uuid, "taker", step, pace.follow).await else {
-            *kept = None;
-            return BeforeSend::NoKeptClaim;
+        let end = match self.read_claim_of_another_sender(&tx).await {
+            Some(end) => end,
+            None => match ask_again(&self.maker_coin, &tx, &self.uuid, "taker", step, pace.follow).await {
+                Some(end) => end,
+                None => {
+                    *kept = None;
+                    return BeforeSend::NoKeptClaim;
+                },
+            },
         };
         match self.note_answer(kept, &end, pace) {
             AfterKeptClaim::Sent => BeforeSend::Held(Box::new(tx)),
             AfterKeptClaim::AskAgain => BeforeSend::AskAgain,
             AfterKeptClaim::Sign => BeforeSend::Sign,
         }
+    }
+
+    /// The answer about `tx`, an EVM claim that another address signed, such as the claim of a watcher or a claim of
+    /// the recovery record that the node made with another wallet; `None` for every other claim. The rules of the read
+    /// of a kept transaction are about the nonces of the node's own address, so they are not used: a node that
+    /// returns the claim holds it, and the stage waits for it; a claim that no node returns lets a new claim be
+    /// signed, after a look that finds the payment unspent. A read without an answer counts as an unread state.
+    async fn read_claim_of_another_sender(&self, tx: &TransactionEnum) -> Option<KeptSendEnd> {
+        let TransactionEnum::SignedEthTx(signed) = tx else {
+            return None;
+        };
+        let mine = self.maker_coin.my_address().ok().and_then(|a| addr_from_str(&a).ok())?;
+        if signed.sender() == mine {
+            return None;
+        }
+        let request = RawTransactionRequest {
+            coin: self.maker_coin.ticker().to_owned(),
+            tx_hash: format!("{:02x}", tx.tx_hash()),
+        };
+        Some(match self.maker_coin.get_raw_transaction(request).compat().await {
+            Ok(_) => KeptSendEnd::Held(Box::new(tx.clone())),
+            Err(e) => match e.into_inner() {
+                RawTransactionError::HashNotExist(_) => KeptSendEnd::NotHeld(None),
+                _ => KeptSendEnd::NotHeld(Some(STATE_NOT_READ)),
+            },
+        })
     }
 
     /// Waits until `until` on the clock of `pace`, and checks at least once a second whether the node is stopping and
@@ -766,14 +805,20 @@ impl TakerSwap {
     /// unconfirmed transactions too, so there the refund needs one confirmation. The look of every other coin reads
     /// the state of the chain, which is the answer already.
     async fn refund_is_confirmed(&self, refund: &TransactionEnum, pace: Pace) -> bool {
+        self.spend_of_maker_payment_is_final(refund, pace.now()).await
+    }
+
+    /// Whether `spend`, a spend of the maker payment that a look found (a claim or the maker's refund), is final, by
+    /// the rule of [`Self::refund_is_confirmed`]; `now` is the time of the look in seconds since the epoch.
+    pub(super) async fn spend_of_maker_payment_is_final(&self, spend: &TransactionEnum, now: u64) -> bool {
         if !self.maker_coin.claim_is_utxo_transaction() {
             return true;
         }
         let read = self.maker_coin.wait_for_confirmations(
-            &refund.tx_hex(),
+            &spend.tx_hex(),
             1,
             false,
-            pace.now() + REFUND_READ_SECS,
+            now + REFUND_READ_SECS,
             WAIT_CONFIRM_INTERVAL,
         );
         read.compat().await.is_ok()
@@ -872,9 +917,11 @@ impl TakerSwap {
         let lock = self.maker_payment_lock.load(Ordering::Relaxed);
         let interval = pace.claim.rebroadcast_interval_secs;
         let entered_at = pace.now();
+        let extra = self.newer_claim_of_the_record(&claim, pace).await;
         let mut run = ConfirmRun {
             stage: self.claim_requests.enter_confirm_stage(claim.tx_hash.clone()),
             kept: self.claim_to_ask_about(coin.tx_enum_from_bytes(&claim.tx_hex).ok()),
+            extra,
             claim,
             new_claim_due: false,
             resends: 0,
@@ -900,6 +947,9 @@ impl TakerSwap {
             let read = coin.wait_for_confirmations(hex, confirmations, false, read_until, WAIT_CONFIRM_INTERVAL);
             let error = match read.compat().await {
                 Ok(()) => {
+                    // The claim that really confirmed goes to the recovery record before the event that ends the
+                    // stage, so that a stop between the two leaves the entry.
+                    self.note_confirmed_claim_of_failed_swap(&run.claim, pace).await;
                     run.stage.finish(ClaimStage::Ending, Err(NoClaim::Finishing));
                     return Ok((Some(TakerSwapCommand::Finish), vec![
                         TakerSwapEvent::MakerPaymentSpendConfirmed,
@@ -944,6 +994,111 @@ impl TakerSwap {
             if let PauseEnd::Stopping = self.pause_until(next_read_at, || false, pace).await {
                 return Ok(confirm_stopped());
             }
+        }
+    }
+
+    /// The claim of the recovery record that the confirm stage asks about besides `recorded` ([`ConfirmRun::extra`]):
+    /// the newest claim entry on the maker coin, of any origin, that is another transaction and ended after the last
+    /// event of the saved swap that recorded a claim. A UTXO claim is never asked about ([`Self::claim_to_ask_about`]).
+    /// A saved swap or a recovery record that cannot be read gives none, with one warning; so does a swap without a
+    /// saved taker record, without a line.
+    async fn newer_claim_of_the_record(&self, recorded: &TransactionIdentifier, pace: Pace) -> Option<KeptClaim> {
+        if self.maker_coin.claim_is_utxo_transaction() {
+            return None;
+        }
+        let found = async {
+            let recorded_at = match SavedSwap::load_my_swap_from_db(&self.ctx, self.uuid).await {
+                Ok(Some(SavedSwap::Taker(saved))) => saved
+                    .events
+                    .iter()
+                    .rev()
+                    .find(|saved| {
+                        matches!(
+                            saved.event,
+                            TakerSwapEvent::MakerPaymentSpent(_) | TakerSwapEvent::MakerPaymentSpentByWatcher(_)
+                        )
+                    })
+                    .map_or(0, |saved| saved.timestamp),
+                // Without a saved taker record there is no claim of an earlier run to ask about.
+                Ok(_) => return Ok(None),
+                Err(e) => return ERR!("{}", e),
+            };
+            let ticker = self.maker_coin.ticker();
+            newest_claim_after(&self.ctx, &self.uuid, ticker, &recorded.tx_hash, recorded_at).await
+        };
+        match found.await {
+            Ok(bytes) => {
+                let tx = bytes.and_then(|bytes| self.maker_coin.tx_enum_from_bytes(&bytes).ok());
+                self.claim_to_ask_about(tx)
+            },
+            Err(e) => {
+                pace.report(
+                    Level::Warn,
+                    format!(
+                        "Swap {}: the recovery record could not be read, so no later claim is asked about: {}",
+                        id_for_log(&self.uuid),
+                        e
+                    ),
+                );
+                None
+            },
+        }
+    }
+
+    /// Writes `claim`, the claim the confirm stage found confirmed, to the recovery record when the saved swap holds a
+    /// failure event: the swap ends as failed, and a wallet is shown the money it got later. The saved events decide,
+    /// not what this run did, so a run that resumed such a swap writes it too. A record that cannot be read writes
+    /// nothing, with one warning.
+    async fn note_confirmed_claim_of_failed_swap(&self, claim: &TransactionIdentifier, pace: Pace) {
+        let failed = match SavedSwap::load_my_swap_from_db(&self.ctx, self.uuid).await {
+            Ok(Some(SavedSwap::Taker(saved))) => saved.events.iter().any(|saved| saved.event.is_error()),
+            Ok(_) => false,
+            Err(e) => {
+                pace.report(
+                    Level::Warn,
+                    format!(
+                        "Swap {}: the saved swap could not be read, so the confirmed claim is not written to the recovery record: {}",
+                        id_for_log(&self.uuid),
+                        e
+                    ),
+                );
+                false
+            },
+        };
+        if failed {
+            record_confirmed_claim(&self.ctx, &self.uuid, self.maker_coin.ticker(), claim, now_ms()).await;
+        }
+    }
+
+    /// Asks about the claim of the recovery record ([`ConfirmRun::extra`]) before a new claim is signed, and answers
+    /// whether nothing may be signed now. A node that holds it makes it the current claim, and the stage reads it from
+    /// then on; a claim that is mined and failed counts as held, so the next read finds the failure and the resend
+    /// follows. While its state cannot be read before the lead moment, nothing is signed and the stage keeps quiet
+    /// for one rebroadcast interval.
+    async fn later_claim_stops_signing(&self, run: &mut ConfirmRun<'_>, pace: Pace) -> bool {
+        match self.ask_about_kept_claim(&mut run.extra, pace).await {
+            BeforeSend::NoKeptClaim | BeforeSend::Sign => {
+                run.extra = None;
+                false
+            },
+            BeforeSend::Held(tx) => {
+                run.set_claim(identifier(&tx));
+                run.kept = run.extra.take();
+                run.new_claim_due = false;
+                let now = pace.now();
+                let lock = self.maker_payment_lock.load(Ordering::Relaxed);
+                run.next_look_at = not_past_the_lead(now, now + pace.claim.rebroadcast_interval_secs, lock);
+                pace.report(
+                    Level::Info,
+                    claim_adopted_line(&self.uuid, self.maker_coin.ticker(), &run.claim),
+                );
+                true
+            },
+            BeforeSend::AskAgain => {
+                self.say_claim_is_unread(&mut run.unread_claim_warned, &run.extra, pace);
+                run.quiet_until = pace.now() + pace.claim.rebroadcast_interval_secs;
+                true
+            },
         }
     }
 
@@ -1088,6 +1243,9 @@ impl TakerSwap {
     /// Sends the claim again that was mined and failed (R130): the first [`QUICK_TRIES`] resends of a run follow the
     /// reads, the later ones are an hour apart.
     async fn resend_failed_claim(&self, run: &mut ConfirmRun<'_>, pace: Pace) -> Option<StageEnd> {
+        if self.later_claim_stops_signing(run, pace).await {
+            return None;
+        }
         run.resends = run.resends.saturating_add(1);
         let sent = send_failed_claim_again(self, &run.claim, run.resends, pace.claim.report).await;
         let now = pace.now();
@@ -1142,6 +1300,9 @@ impl TakerSwap {
         let ticker = self.maker_coin.ticker();
         if self.ctx.is_stopping() {
             return Some(confirm_stopped());
+        }
+        if self.later_claim_stops_signing(run, pace).await {
+            return None;
         }
         match self.send_claim(None).compat().await {
             Ok(tx) => {

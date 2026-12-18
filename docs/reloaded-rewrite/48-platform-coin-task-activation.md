@@ -383,6 +383,11 @@ cancelled before it completes registers nothing. Cancellation that races
 completion shall resolve to one terminal outcome, not both: if the task
 completed first, `cancel` answers `TaskFinished` (R48.5.2).
 
+*Pointer (2026-12-17).* The moment from which a task counts as completed for this
+rule, and what a `cancel` before and after it does, is stated in chapter 55, status
+note of 2026-12-17 after R55.2.16. It applies to the token task of R48.11.7 as well.
+This pointer binds nothing of its own.
+
 ---
 
 ## 48.8 Acceptance checks (informative)
@@ -604,3 +609,6 @@ activation stays (Chapter 55 R55.2.14, R55.5.8).
   of its own; it travels with chapter 43 §43.1F for the KDF Dirty Gate.
   **KDF Dirty Gate: PASS on 2026-11-18, measure 0.02, no findings**, as recorded for §43.1F in chapter 43's
   provenance footer.
+- *Pointer added 2026-12-17 -- the note after R48.7.3.* Reloaded-original; it
+  names the status note of that date in chapter 55 and states no behavior of
+  its own. No forbidden-class input; it needs no Dirty Gate pass.
