@@ -10,6 +10,7 @@ pub(crate) fn complete_tx(unsigned: TransactionInputSigner, signed_inputs: Vec<T
     UtxoTx {
         inputs: signed_inputs,
         n_time: unsigned.n_time,
+        posv_time: unsigned.posv_time,
         outputs: unsigned.outputs.clone(),
         version: unsigned.version,
         overwintered: unsigned.overwintered,
