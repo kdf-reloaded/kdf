@@ -9,6 +9,7 @@ mod global_hd_ctx;
 mod hw_client;
 mod hw_ctx;
 pub mod hw_rpc_task;
+mod init_attempt;
 mod key_derivation;
 mod key_pair_ctx;
 pub mod legacy;
@@ -33,9 +34,11 @@ pub use bip44::{Bip44Chain, Bip44DerPathError, Bip44DerivationPath, Bip44PathToA
                 UnkownBip44ChainError, BIP44_PURPOSE};
 
 // Re-exports from crypto_ctx
+pub use crypto_ctx::{CryptoCtx, CryptoCtxError, CryptoInitError, CryptoInitResult, HwCtxInitAttempt, HwCtxInitError,
+                     KeyPairPolicy};
 #[cfg(target_arch = "wasm32")]
-pub use crypto_ctx::MetamaskCtxInitError;
-pub use crypto_ctx::{CryptoCtx, CryptoCtxError, CryptoInitError, CryptoInitResult, HwCtxInitError, KeyPairPolicy};
+pub use crypto_ctx::{MetamaskCtxInitAttempt, MetamaskCtxInitError};
+pub use init_attempt::{InitAttempt, InitAttemptAbandoned, InitAttemptId, InitializingAlready};
 
 // Re-exports from metamask_ctx (WASM only)
 #[cfg(target_arch = "wasm32")]
