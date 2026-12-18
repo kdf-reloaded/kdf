@@ -2143,7 +2143,7 @@ mod tests {
         }
     }
 
-    /// The chain time in the readiness check (maintainer decision of 2026-12-17 under CRD ch.51 R100, T75).
+    /// The chain time in the readiness check (maintainer decision of 2026-12-17 under CRD ch.51 R100, T76).
     mod chain_time {
         use super::*;
 

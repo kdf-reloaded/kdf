@@ -1,4 +1,4 @@
-//! The chain time in the readiness check before a swap (maintainer decision of 2026-12-17 under CRD ch.51 R100, T75),
+//! The chain time in the readiness check before a swap (maintainer decision of 2026-12-17 under CRD ch.51 R100, T76),
 //! over scripted Electrum servers and a scripted own daemon, and the median time past over the proof-of-node headers
 //! of CRD ch.37 R37.5.12. The checks run at a given time, so no test waits for the windows to pass.
 
@@ -126,7 +126,7 @@ fn the_median_over_proof_of_node_headers_needs_one_list_request() {
     }
 }
 
-// ---- CRD ch.51 T75 ----
+// ---- CRD ch.51 T76 ----
 
 /// The healthy case: one tip request and one header-list request to each of two hosts, none within the next five
 /// minutes, and the same two hosts asked after them.

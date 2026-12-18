@@ -2952,7 +2952,7 @@ paid for and then neither claimed nor refunded.
    failed and is then not needed is not asked again, so its "gives the chain time
    again" line can stay out.
 
-**T75.** *The chain time in the readiness check.* Over scripted servers: a coin
+**T76.** *The chain time in the readiness check.* Over scripted servers: a coin
 whose servers answer pings but serve headers no reader takes is not ready, its
 maker's orders pause, a `buy` is refused with the text of item 6, and a taker
 swap ends before its fee; the coin resumes when the headers can be read. With
@@ -8399,8 +8399,8 @@ reference rows alike.
   its tests are T39.8.0o in chapter 39. Reloaded-original; it takes no
   reference input and no forbidden-class input and changes no sentence of the
   chapter.
-- *Clean-side addition of 2026-12-17:* the second status note of that date under
-  R100 (the chain time in the readiness check) and T75. It records the
-  maintainer's decision of 2026-12-17 and rests on this repository's code.
+- *Clean-side addition of 2026-12-17 (PR #656):* the second status note of that
+  date under R100 (the chain time in the readiness check) and T76. It records
+  the maintainer's decision of 2026-12-17 and rests on this repository's code.
   Reloaded-original; it takes no reference input and no forbidden-class input
   and changes no sentence of the chapter.
