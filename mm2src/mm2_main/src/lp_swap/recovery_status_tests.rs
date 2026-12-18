@@ -200,6 +200,7 @@ fn entry(started_at: u64, broadcast: RecoveryBroadcast, error: Option<&str>) -> 
         error: error.map(str::to_owned),
         repeats: 1,
         origin: RecoveryOrigin::Recovery,
+        confirmed_at: None,
     }
 }
 

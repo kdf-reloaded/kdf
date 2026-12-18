@@ -156,6 +156,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
   Other unfinished swaps are refused as before. Detail: PR #654; CRD ch.51, second status note of 2026-12-17 at the
   end of §51.6M.
+- **The node opens swaps again that ended while the taker could not claim.** A legacy taker swap that ended after the
+  maker had taken the taker payment, but without the taker's claim of the maker payment, is looked at again when the
+  node starts and both coins are enabled. When the maker payment is still unspent, the swap goes on and the node claims
+  it by itself. This covers swaps that ended before the claim was tried until it is in, up to 30 days after the maker
+  payment's lock time. The log names each such swap at the start.
+  - The saved taker swap can hold the new member `maker_payment_settled` (`claimed` or `refunded`). The node then does
+    not look at the swap again, and `recoverable` is false.
+  - The answers of `my_swap_status`, `my_recent_swaps` and `my_swap_recovery_status` have the new optional member
+    `recovered_later` for a swap that ended as failed and got its funds later: the action, the coin, the transaction
+    and when it was sent and confirmed. The swap itself stays a failed one.
+
+  Detail: PR #658; CRD ch.51, status note of 2026-12-18 at the end of §51.6M.
 - **A failed send in a legacy swap names its transaction in the swap's events.** Six failure events of a legacy swap
   (`MakerPaymentTransactionFailed`, `TakerPaymentTransactionFailed`, `TakerPaymentSpendFailed`,
   `MakerPaymentSpendFailed`, `MakerPaymentRefundFailed`, `TakerPaymentRefundFailed`) gain the optional member
@@ -868,6 +880,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   claims until the claim is in or the maker's refund is confirmed, in PR #649.
 - [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 15 added and built:
   `recover_funds_of_swap` for a swap that is still claiming, in PR #654.
+- [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 16 added and built: swaps that
+  ended while the taker could not claim are opened again, in PR #658.
 
 ### Known limitations
 

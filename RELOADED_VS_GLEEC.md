@@ -1092,6 +1092,12 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   send of the claim (CRD ch.51 §51.6L, divergence note, item 5). No message between the peers changes, so no switch exists.
   Detail: PR #654; CRD ch.51, second status note of 2026-12-17 at the end of §51.6M.
 
+- **Finished swaps whose claim failed are opened again.** When the node starts, it looks again at a legacy taker swap
+  that ended without its claim of the maker payment, and claims the payment when it is still unspent. The answers of a
+  failed swap that got its funds later carry `recovered_later`. GLEEC KDF does not run a finished swap again (CRD ch.51
+  R6). No message between the peers changes, so no switch exists.
+  Detail: PR #658; CRD ch.51, status note of 2026-12-18 at the end of §51.6M.
+
 - **The nonce of a kept EVM transaction is looked at before the transaction is sent again.** Before a swap or a
   recovery sends the same signed bytes again, KDF Reloaded asks the nodes whether another transaction of the address
   has taken the nonce. If so, nothing is sent. When the nodes do not agree, a fee or a payment is not sent, and a
