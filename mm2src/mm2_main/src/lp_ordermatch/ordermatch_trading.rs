@@ -750,6 +750,48 @@ pub(crate) async fn broadcast_keep_alive_for_pub(
     }
 }
 
+/// When a round of a loop that runs every `interval` seconds starts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum RoundSchedule {
+    /// The round starts at `start`; the next one is due at `next_due`.
+    Start { start: f64, next_due: f64 },
+    /// The round is dropped; the next one is due at `next_due`.
+    Skip { next_due: f64 },
+}
+
+/// The keep-alive round due at `due`, when the loop can start it at `now` (maintainer decision of 2026-12-18): it is
+/// never skipped. A late round starts at once, the ticks missed meanwhile are not made up, and the next round is due
+/// one interval after this one's start. So two keep-alives are never closer than one interval: with a skip, one
+/// skipped round and one lost message would reach the three intervals after which peers drop an order.
+pub(crate) fn keep_alive_round(due: f64, now: f64, interval: f64) -> RoundSchedule {
+    let start = due.max(now);
+    RoundSchedule::Start {
+        start,
+        next_due: start + interval,
+    }
+}
+
+/// The check round due at `due`, when the loop can start it at `now`, that is after the previous round has ended
+/// (maintainer decision of 2026-12-18). A round at most half an interval late starts at once, and the next one is due
+/// one interval after its start; a round later than that is dropped, and the next one is due at the following tick.
+/// So the hosts of a slow coin are not asked again right after a long round, and a pause or a resume moves by at most
+/// one round.
+pub(crate) fn check_round(due: f64, now: f64, interval: f64) -> RoundSchedule {
+    if now - due > interval / 2. {
+        return RoundSchedule::Skip {
+            next_due: due + interval,
+        };
+    }
+    let start = due.max(now);
+    RoundSchedule::Start {
+        start,
+        next_due: start + interval,
+    }
+}
+
+/// Sends the keep-alives of the own maker orders every [`MIN_ORDER_KEEP_ALIVE_INTERVAL`] on its own clock, with the
+/// pause state the check loop ([`maker_pause_check_loop`]) last set; it never waits for a check. The first round is
+/// one interval after the start; should the first check round not have ended by then, it goes out on the empty state.
 pub async fn broadcast_maker_orders_keep_alive_loop(ctx: MmArc) {
     let crypto_ctx = match CryptoCtx::from_ctx(&ctx) {
         Ok(c) => c,
@@ -760,23 +802,55 @@ pub async fn broadcast_maker_orders_keep_alive_loop(ctx: MmArc) {
     };
     let persistent_pubsecp = crypto_ctx.mm2_internal_pubkey_hex();
 
+    let interval = MIN_ORDER_KEEP_ALIVE_INTERVAL as f64;
+    let mut due = common::now_float() + interval;
     while !ctx.is_stopping() {
-        Timer::sleep(MIN_ORDER_KEEP_ALIVE_INTERVAL as f64).await;
-        let ordermatch_ctx = OrdermatchContext::from_ctx(&ctx).expect("from_ctx failed");
-        broadcast_keep_alives_for_own_pubkeys(&ctx, &ordermatch_ctx, &persistent_pubsecp).await;
+        Timer::till(due).await;
+        match keep_alive_round(due, common::now_float(), interval) {
+            RoundSchedule::Start { next_due, .. } => {
+                let ordermatch_ctx = OrdermatchContext::from_ctx(&ctx).expect("from_ctx failed");
+                broadcast_keep_alives_for_own_pubkeys(&ctx, &ordermatch_ctx, &persistent_pubsecp).await;
+                due = next_due;
+            },
+            RoundSchedule::Skip { next_due } => due = next_due,
+        }
     }
 }
 
-/// The keep-alives of every pubkey of this node's maker orders: the per-order keys, then the persistent one.
-/// It serves the regular tick and the round after a relay joined the relay mesh (CRD ch.32 R-MP4).
+/// The check loop of the own maker orders (maintainer decision of 2026-12-18): every [`MIN_ORDER_KEEP_ALIVE_INTERVAL`]
+/// a round of [`refresh_maker_pauses`] judges the coins of the own maker orders and the room of the orders and sets
+/// the paused pairs the keep-alives read. The first round runs at once. The rounds run one after the other, never side
+/// by side, by the schedule of [`check_round`].
+pub async fn maker_pause_check_loop(ctx: MmArc) {
+    maker_pause_check_loop_every(ctx, MIN_ORDER_KEEP_ALIVE_INTERVAL as f64).await
+}
+
+/// [`maker_pause_check_loop`] with its interval in seconds.
+pub(crate) async fn maker_pause_check_loop_every(ctx: MmArc, interval: f64) {
+    let Ok(ordermatch_ctx) = OrdermatchContext::from_ctx(&ctx) else {
+        return;
+    };
+    let mut due = common::now_float();
+    while !ctx.is_stopping() {
+        Timer::till(due).await;
+        match check_round(due, common::now_float(), interval) {
+            RoundSchedule::Start { next_due, .. } => {
+                refresh_maker_pauses(&ctx, &ordermatch_ctx).await;
+                due = next_due;
+            },
+            RoundSchedule::Skip { next_due } => due = next_due,
+        }
+    }
+}
+
+/// The keep-alives of every pubkey of this node's maker orders: the per-order keys, then the persistent one, with the
+/// pause state the check loop last set. It runs no check and serves the regular tick and the round after a relay
+/// joined the relay mesh (CRD ch.32 R-MP4).
 pub(crate) async fn broadcast_keep_alives_for_own_pubkeys(
     ctx: &MmArc,
     ordermatch_ctx: &OrdermatchContext,
     persistent_pubsecp: &str,
 ) {
-    // The swap-evidence readiness of the coins of the own maker orders and the room of the orders in the wallet's
-    // chains of unconfirmed transactions: paused pairs and re-announcements.
-    refresh_maker_pauses(ctx, ordermatch_ctx).await;
     let my_orders = ordermatch_ctx.maker_orders_ctx.lock().clone_orders();
     for (_, order_mutex) in my_orders {
         let order = order_mutex.lock().await;
@@ -1388,7 +1462,7 @@ fn release_freed_heap() {
 fn release_freed_heap() {}
 
 /// Whether an own order of the coins `base` and `rel` in the order-book pair `alb_pair` is paused, for either cause: its
-/// pair is paused, or one of its coins is, which the next keep-alive pass turns into a pause of the pair. The locks of
+/// pair is paused, or one of its coins is, which the next check round turns into a pause of the pair. The locks of
 /// the two pauses are taken one after the other and released at once; call it without the lock of the own maker orders,
 /// which is taken after that of the chain pause elsewhere.
 fn own_order_is_paused(ordermatch_ctx: &OrdermatchContext, alb_pair: &str, base: &str, rel: &str) -> bool {
@@ -1455,7 +1529,7 @@ pub(crate) async fn reconcile_missing_own_maker_orders(ctx: &MmArc, ordermatch_c
         if ordermatch_ctx.order_is_untradable(ctx, "Maker", &uuid, &base, &rel) {
             continue;
         }
-        // A paused order is announced by the keep-alive loop once its coins are ready and an order of its pair has room
+        // A paused order is announced by the check loop once its coins are ready and an order of its pair has room
         // (maintainer decisions of 2026-11-25/26 under CRD ch.51 R100 and of 2026-12-15).
         if own_order_is_paused(ordermatch_ctx, &alb_pair, base.ticker(), rel.ticker()) {
             continue;
@@ -1700,8 +1774,8 @@ pub(crate) async fn handle_timed_out_taker_orders_with(
             }
             // A coin whose swap evidence is not available now: the order starts paused (maintainer decision of
             // 2026-11-25/26 under CRD ch.51 R100). Judged by the paused coins without a probe, since the taker orders
-            // stay locked here; the next keep-alive refresh judges the coins with one. Likewise for a pair that is
-            // paused now, for either cause (maintainer decision of 2026-12-15): the next refresh judges the order.
+            // stay locked here; the next check round judges the coins with one. Likewise for a pair that is
+            // paused now, for either cause (maintainer decision of 2026-12-15): the next round judges the order.
             if converted_maker_order_starts_paused(ordermatch_ctx, &maker_order)
                 || pair_is_paused(ordermatch_ctx, &order_pair(&maker_order))
             {
