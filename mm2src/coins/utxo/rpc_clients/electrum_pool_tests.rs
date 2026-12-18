@@ -5416,6 +5416,9 @@ fn t38_6_4o_23_the_wait_leaves_a_server_that_turns_out_of_date() {
             script_draw(&[], 0.5),
         );
         join_with_heights(&client, &[&a, &b]).await;
+        // A receives the request of the wait, does not answer it, and goes down while it is open. So the request itself
+        // fails in transport. Had A answered it, the wait could see first that A is not kept connected any more.
+        a.set_behavior(StubBehavior::BlackHoleRequests).await;
         let electrum = ElectrumClient(client.clone());
         let mut wait = Box::pin(wait_for_one_confirmation(&electrum));
         let mut observer = Box::pin(async {

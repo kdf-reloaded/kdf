@@ -29,7 +29,7 @@
 //! byte-identical `init` params and success results.
 
 use crate::context::CoinsActivationContext;
-use crate::platform_coin_with_tokens::{enable_platform_coin_with_tokens_for_task, requested_platform, rpc_task_error,
+use crate::platform_coin_with_tokens::{enable_platform_coin_with_tokens_for_task, requested_platform,
                                        EnablePlatformCoinWithTokensError, EnablePlatformCoinWithTokensReq,
                                        PlatformWithTokensActivationOps};
 use crate::prelude::CurrentBlock;
@@ -170,9 +170,11 @@ where
         let result = enable_platform_coin_with_tokens_for_task::<Platform>(self.ctx, task_handle, self.request).await?;
 
         if Platform::REPORTS_BALANCE_AND_FINISHING_PROGRESS {
+            // The platform is registered, so nothing turns the result into an error any more: a progress value that
+            // cannot be recorded is ignored (CRD ch.55, status note of 2026-12-17 after R55.2.16, item 4).
             task_handle
                 .update_in_progress_status(InitPlatformCoinWithTokensInProgressStatus::Finishing)
-                .mm_err(rpc_task_error)?;
+                .ok();
         }
         log::debug!(
             "Platform coin activation task finished at block {}",
@@ -268,10 +270,11 @@ where
 
 /// `task::enable_<platform>::cancel` — abort an in-flight activation (R48.1.5).
 ///
-/// Cancellation removes the task from its registry before the coin is
-/// registered (a cancelled `run` never reaches `lp_register_coin`/
-/// `add_platform_with_tokens`), so the platform coin is not left half-registered
-/// (R48.7.3).
+/// A cancelled task registers neither the platform nor a token: right before the
+/// registration the task takes its completion step, which fails once the task is
+/// cancelled. A `cancel` after that step is refused with `TaskFinished` and the
+/// activation completes, so the platform coin is never left half-registered
+/// (R48.7.3, ch. 55 status note of 2026-12-17 after R55.2.16).
 pub async fn cancel_init_platform_coin_with_tokens<Platform>(
     ctx: MmArc,
     req: RpcTaskStatusRequest,
