@@ -10,11 +10,9 @@
 use super::send_during_scan::HeldScan;
 use super::*;
 use crate::swap_evidence::SwapEvidencePolicy;
-use crate::utxo::rpc_clients::NativeClientImpl;
-use crate::utxo::utxo_tests::native_client_for_test;
+use crate::utxo::utxo_swap_evidence_tests::OwnDaemonStub;
 use crate::z_coin::{wallet_scan_change_line, wallet_scan_readiness, WalletScanState, WALLET_SCAN_READY_MARGIN};
 use common::block_on;
-use mocktopus::mocking::{MockResult, Mockable};
 
 /// The ticker of the coin of these tests, which no other test shares: the probe record of the readiness check
 /// is kept per ticker for the whole process.
@@ -281,7 +279,8 @@ fn a_coin_read_through_its_own_daemon_has_no_wallet_scan_condition() {
     let Some(fixture) = LightCoinFixture::new() else {
         return;
     };
-    let mut utxo = utxo_coin_fields_for_test(UtxoRpcClientEnum::Native(native_client_for_test()), None, false);
+    let daemon = OwnDaemonStub::start();
+    let mut utxo = utxo_coin_fields_for_test(daemon.client(), None, false);
     utxo.conf.ticker = "ARRRDAEMON".to_owned();
     utxo.swap_evidence = SwapEvidencePolicy::OwnDaemon;
     let coin = ZCoin {
@@ -292,7 +291,28 @@ fn a_coin_read_through_its_own_daemon_has_no_wallet_scan_condition() {
         .wallet_db_scan_complete
         .store(false, AtomicOrdering::Relaxed);
     coin.set_shielded_sync_error("the scan failed");
-    NativeClientImpl::get_block_count.mock_safe(|_| MockResult::Return(Box::new(futures01::future::ok(800u64))));
 
     assert_eq!(block_on(both_views(&coin)), [Ok(()), Ok(())]);
+}
+
+/// A coin read through the operator's own daemon builds its claims and refunds from the chain time of that daemon: it
+/// is not ready while the daemon answers and shows no block to read the time from.
+#[test]
+fn a_coin_read_through_its_own_daemon_needs_the_chain_time() {
+    let Some(fixture) = LightCoinFixture::new() else {
+        return;
+    };
+    let daemon = OwnDaemonStub::start();
+    daemon.set_readable(false);
+    let mut utxo = utxo_coin_fields_for_test(daemon.client(), None, false);
+    utxo.conf.ticker = "ARRRDAEMON2".to_owned();
+    utxo.swap_evidence = SwapEvidencePolicy::OwnDaemon;
+    let coin = ZCoin {
+        utxo_arc: UtxoArc::new(utxo),
+        z_fields: fixture.coin.z_fields.clone(),
+    };
+    assert_eq!(
+        block_on(coin.swap_evidence_ready()),
+        Err("ARRRDAEMON2: swap evidence not available (the chain time cannot be read)".to_owned())
+    );
 }

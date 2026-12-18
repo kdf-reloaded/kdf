@@ -75,6 +75,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 #### Swaps
 
+- **A UTXO coin starts a swap only when its chain time can be read.** A claim takes its lock time from the median
+  time past of the last blocks, and a refund waits for it. The readiness check before a swap now also reads that
+  value, from as many servers as a refund needs: two servers on different hosts, the trusted server, or the own
+  daemon. This applies to UTXO, BCH and QTUM coins, their QRC20 and SLP tokens, and shielded coins in native mode.
+  When the value cannot be read, a maker declines the request and pauses its orders with the coin, and a taker's
+  `buy` and `sell` are refused with "<ticker>: swap evidence not available (the chain time cannot be read); a claim
+  or refund of this coin could not be built now; try again later". A swap that is already running is not affected.
+  A read counts for 5 minutes, so a maker's healthy coin costs two servers one tip and one header request each
+  every 5 minutes. A server that fails is asked again after one minute, and the other servers are asked in the
+  meantime, so one slow server pauses nothing while enough others can be read. The log names such a server with
+  "gives no chain time". A swap start can now wait up to about 15 seconds, instead of 6, when no read counts.
+  Detail: PR #656; CRD ch.51, second status note of 2026-12-17 under R100.
 - **A taker with a fallback swap contract answers a maker contract it does not know with that fallback.** For an EVM
   or QRC20 coin of a legacy swap, when the maker names a swap contract that is neither the taker's primary nor its
   fallback, a taker whose coin has a fallback contract now sends its fallback in its negotiation answer instead of
@@ -432,6 +444,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 #### UTXO coins and Electrum
 
+- **FLUX claims and refunds work again, over Electrum and with a FLUX node.** Since block 2020000 the Flux chain's block
+  headers have version 100 and a new layout without a nonce, with the time at byte 100. No header reader took that
+  layout, so every read of the median time past over Electrum failed, and no claim or refund of FLUX could be built. A
+  swap could still start and pay. The standard header reader now takes the layout when a header's version is exactly
+  100. It decides header by header, so a list across the change is read too. No coins-file change is needed, and
+  existing coins files work unchanged. Exactly 100 cannot change the reading of another coin: a list of standard 80-byte
+  headers can never be read in this longer layout and is read as before, and in a survey of 122 coins with answering
+  servers only FLUX had this version. With a FLUX node (native mode) the read failed too: the node's answer for such a
+  block has no nonce, and the nonce was required. It is optional now. Detail: PR #656; CRD ch.37 §37.5.12.
 - **Enabling a coin whose Electrum servers were all refused now says which server was refused and why.** A server
   can be refused before the node connects to it: an `SSL` server given by an IP address instead of a host name, a
   `WS` or `WSS` server on a native build, an address that is not `host:port`, a malformed `spki_sha256`. When that

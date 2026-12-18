@@ -5157,6 +5157,20 @@ mod maker_swap_tests {
         assert_maker_payment_adopted(&result);
     }
 
+    /// A swap that runs is not touched by the readiness check (maintainer decision of 2026-12-17 under CRD ch.51
+    /// R100): while the chain time of its coin cannot be read, its maker payment is sent as before.
+    #[test]
+    fn a_running_swap_sends_its_maker_payment_while_the_chain_time_cannot_be_read() {
+        use coins::swap_evidence::{not_ready_text, NotReadyKind};
+        let unreadable = || -> Result<(), String> { Err(not_ready_text("COIN", NotReadyKind::ChainTimeUnreadable)) };
+        TestCoin::swap_evidence_ready.mock_safe(move |_| MockResult::Return(Box::pin(async move { unreadable() })));
+        TestCoin::swap_evidence_ready_for_pause
+            .mock_safe(move |_| MockResult::Return(Box::pin(async move { unreadable() })));
+        let (sends, _, result) = run_maker_payment_step_after_fee(Some(0));
+        assert_eq!(sends, 1);
+        assert_maker_payment_adopted(&result);
+    }
+
     /// A payment of the swap that is on chain is adopted whatever the time: the search comes first, and both
     /// bounds of a new send are far in the past here.
     #[test]

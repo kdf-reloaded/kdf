@@ -318,6 +318,14 @@ fn set_state(server: &StubServer, state: u8) {
     );
 }
 
+/// Makes the headers of the last eleven blocks of `server` readable: the second judgement of the readiness check.
+fn show_readable_chain(server: &StubServer) {
+    let mut header = vec![0u8; 80];
+    header[68..72].copy_from_slice(&TIME_LOCK.to_le_bytes());
+    let window = hex::encode(header).repeat(11);
+    server.set_result(HEADERS, json!({"count": 11, "hex": window, "max": 2016}));
+}
+
 fn set_tip(server: &StubServer, height: u64) { server.set_result(TIP, json!({"height": height, "hex": "00"})); }
 
 /// Makes `server` answer no swap read: every read starts with the tip.
@@ -1549,6 +1557,7 @@ fn the_qrc20_family_has_adopted_the_rule() {
 fn readiness_counts_only_the_hosts_that_serve_the_contract_history() {
     block_on(async {
         let hosts = Hosts::start(3).await;
+        hosts.servers.iter().for_each(show_readable_chain);
         hosts.servers[2].set_error(GET_HISTORY, "unknown method");
         let ctx = new_ctx();
         let coin = token_on(&ctx, "QRC20R", &hosts.urls(), None).await;
@@ -1569,11 +1578,42 @@ fn readiness_counts_only_the_hosts_that_serve_the_contract_history() {
     });
 }
 
+/// The chain time is read from every usable server, as the refund gate reads it: a server that never served the
+/// contract-event history stands in for a capable one whose headers cannot be read. With two such servers the token is
+/// not ready.
+#[test]
+fn readiness_takes_the_chain_time_from_a_server_without_the_contract_history() {
+    block_on(async {
+        for capable_readable in [true, false] {
+            let hosts = Hosts::start(3).await;
+            hosts.servers[2].set_error(GET_HISTORY, "unknown method");
+            show_readable_chain(&hosts.servers[2]);
+            if capable_readable {
+                show_readable_chain(hosts.a());
+            }
+            let ctx = new_ctx();
+            let coin = token_on(&ctx, "QRC20T", &hosts.urls(), None).await;
+            wait_for("two hosts that served the event history", || {
+                coin.swap_evidence_refusal().is_none()
+            })
+            .await;
+            let expected = if capable_readable {
+                Ok(())
+            } else {
+                Err("QRC20T: swap evidence not available (the chain time cannot be read)".to_owned())
+            };
+            assert_eq!(coin.swap_evidence_ready().await, expected);
+            assert_eq!(hosts.servers[2].requests(HEADERS), 1);
+        }
+    });
+}
+
 /// A trusted server: the token is ready while it answers, and not while it does not.
 #[test]
 fn readiness_of_a_trusting_token() {
     block_on(async {
         let (hosts, _ctx, coin) = trusting_token().await;
+        show_readable_chain(hosts.a());
         assert_eq!(coin.swap_evidence_ready().await, Ok(()));
         hosts.a().set_behavior(StubBehavior::Down).await;
         client_of(&coin).forget_readiness_answers();

@@ -5767,6 +5767,50 @@ mod taker_swap_tests {
         assert_eq!(FEES.load(Ordering::SeqCst), 0, "no fee was sent");
     }
 
+    /// A coin whose chain time cannot be read is not ready (maintainer decision of 2026-12-17 under CRD ch.51 R100):
+    /// the swap fails on the step that sends the fee, before the fee, with the text that names the claim and the refund.
+    #[test]
+    fn the_taker_fee_is_not_sent_while_the_chain_time_cannot_be_read() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static FEES: AtomicUsize = AtomicUsize::new(0);
+
+        let swap = taker_swap_with_coins("MAKERTIME", "TAKERTIME");
+        {
+            let mut data = swap.w();
+            data.data.started_at = now_ms() / 1000;
+            data.data.lock_duration = 7800;
+        }
+        TestCoin::swap_evidence_ready.mock_safe(|coin| {
+            let result = match coins::MarketCoinOps::ticker(coin) {
+                "MAKERTIME" => Err(coins::swap_evidence::not_ready_text(
+                    "MAKERTIME",
+                    coins::swap_evidence::NotReadyKind::ChainTimeUnreadable,
+                )),
+                _ => Ok(()),
+            };
+            MockResult::Return(Box::pin(async move { result }))
+        });
+        TestCoin::send_taker_fee.mock_safe(|_, _, _, _| {
+            FEES.fetch_add(1, Ordering::SeqCst);
+            MockResult::Return(Box::new(futures01::future::ok(eth_tx_for_test().into())))
+        });
+
+        let (command, events) = block_on(swap.send_taker_fee()).unwrap();
+        assert!(matches!(command, Some(TakerSwapCommand::Finish)));
+        match events.as_slice() {
+            [TakerSwapEvent::TakerFeeSendFailed(err)] => assert!(
+                err.error.ends_with(
+                    "MAKERTIME: swap evidence not available (the chain time cannot be read); a claim or refund of this \
+                     coin could not be built now; try again later"
+                ),
+                "{}",
+                err.error
+            ),
+            other => panic!("expected TakerFeeSendFailed, got {other:?}"),
+        }
+        assert_eq!(FEES.load(Ordering::SeqCst), 0, "no fee was sent");
+    }
+
     /// A Light-mode shielded coin whose wallet scan is more than the margin behind its tip is not ready (maintainer
     /// decision of 2026-12-17 under CRD ch.51 R100): the swap fails on the step that sends the fee, before the fee,
     /// with the coin's text.

@@ -170,7 +170,9 @@ fn is_wallet_scan_kind(not_ready: &str) -> bool {
 /// `"{ticker}: swap evidence not available ({kind}); the log names the host that is not answering; try again when the
 /// coin's servers answer"`. For the kinds of a Light-mode shielded coin's wallet scan ([`is_wallet_scan_kind`]) the
 /// servers are not the cause, and the advice is to wait for the scan: `"{ticker}: swap evidence not available
-/// ({kind}); try again when the coin's wallet scan has caught up"`. `not_ready` is the coin's text
+/// ({kind}); try again when the coin's wallet scan has caught up"`. When the chain time cannot be read the servers do
+/// answer, and the text says what is at stake: `"{ticker}: swap evidence not available ({kind}); a claim or refund of
+/// this coin could not be built now; try again later"`. `not_ready` is the coin's text
 /// (`coins::swap_evidence::not_ready_text` or `coins::z_coin::wallet_scan_readiness`), which ends with the phrase of
 /// its kind in parentheses.
 pub(crate) fn taker_refusal_text(not_ready: &str) -> String {
@@ -181,6 +183,11 @@ pub(crate) fn taker_refusal_text(not_ready: &str) -> String {
         format!("{not_ready}; the log names the host that is not answering; try again when the coin's servers answer")
     } else if is_wallet_scan_kind(not_ready) {
         format!("{not_ready}; try again when the coin's wallet scan has caught up")
+    } else if not_ready.ends_with(&format!(
+        "({})",
+        coins::swap_evidence::NotReadyKind::ChainTimeUnreadable.phrase()
+    )) {
+        format!("{not_ready}; a claim or refund of this coin could not be built now; try again later")
     } else {
         format!("{not_ready}; try again when the coin's servers answer")
     }

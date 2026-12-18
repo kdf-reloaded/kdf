@@ -8,7 +8,7 @@ use crate::utxo::qtum::QtumCoin;
 use crate::utxo::rpc_clients::electrum_stub_server::{StubBehavior, StubServer};
 use crate::utxo::utxo_common::{self, dhash160, evidence_nodes, payment_script, EvidenceNodes};
 use crate::utxo::utxo_standard::{utxo_standard_coin_with_priv_key, UtxoStandardCoin};
-use crate::utxo::utxo_tests::{electrum_client_for_test, utxo_coin_fields_for_test, utxo_coin_from_fields};
+use crate::utxo::utxo_tests::{electrum_client_for_test_with_conf, utxo_coin_fields_for_test, utxo_coin_from_fields};
 use crate::{CanRefundHtlc, FoundSwapTxSpend, MarketCoinOps, SwapOps, ValidatePaymentInput};
 use chain::{OutPoint, TransactionInput};
 use common::block_on;
@@ -164,13 +164,18 @@ pub(crate) async fn start_servers(count: usize) -> Vec<StubServer> {
 }
 
 pub(crate) fn adopted_fields(servers: &[&StubServer], field: Option<&str>) -> UtxoCoinFields {
+    adopted_fields_on(servers, field, json!({}))
+}
+
+/// [`adopted_fields`] on a node with the `MM2.json` of `conf`.
+fn adopted_fields_on(servers: &[&StubServer], field: Option<&str>, conf: Json) -> UtxoCoinFields {
     let addrs: Vec<String> = servers.iter().map(|server| server.addr()).collect();
     let addr_refs: Vec<&str> = addrs.iter().map(String::as_str).collect();
     // The client builder blocks on its own runtime, so it is built on a thread outside the test's runtime.
     let client = std::thread::scope(|scope| {
         scope
             .spawn(|| {
-                let client = electrum_client_for_test(&addr_refs);
+                let client = electrum_client_for_test_with_conf(&addr_refs, conf);
                 // A directed read to a server whose connection is still being set up fails in transport, so each
                 // server is asked once until it answers (an error answer is an answer too).
                 for addr in &addrs {
@@ -836,6 +841,9 @@ fn a_one_server_coin_is_refused_and_accepted_with_the_evidence_node() {
 
 // ---- The readiness check before a swap starts (maintainer decision of 2026-11-25/26 under R100) ----
 
+mod chain_time;
+pub(crate) use chain_time::OwnDaemonStub;
+
 mod readiness {
     use super::*;
     use crate::swap_evidence::{relax_single_host, NOT_READY_MARKER};
@@ -846,6 +854,13 @@ mod readiness {
         match &coin.as_ref().rpc_client {
             UtxoRpcClientEnum::Electrum(client) => client.clone(),
             _ => panic!("an Electrum coin"),
+        }
+    }
+
+    /// Every server shows a chain whose median time past can be read, the second judgement of the check.
+    fn show_readable_chain(servers: &[StubServer]) {
+        for server in servers {
+            show_chain(server, 800, TIME_LOCK);
         }
     }
 
@@ -876,6 +891,7 @@ mod readiness {
     fn two_of_three_hosts_answering_is_ready_one_is_not() {
         block_on(async {
             let servers = start_servers(3).await;
+            show_readable_chain(&servers);
             let coin = utxo_coin(&[&servers[0], &servers[1], &servers[2]], None);
             // Every server answered while the coin was built: the healthy case sends no probe.
             let before = pings(&servers);
@@ -959,6 +975,7 @@ mod readiness {
     fn a_trusted_server_up_and_down() {
         block_on(async {
             let servers = start_servers(2).await;
+            show_readable_chain(&servers);
             let trusted = servers[0].addr();
             let coin = utxo_coin(&[&servers[0], &servers[1]], Some(&trusted));
             assert_eq!(coin.swap_evidence_ready().await, Ok(()));
@@ -976,6 +993,7 @@ mod readiness {
     fn a_relaxed_single_host_coin_is_ready_only_while_its_host_answers() {
         block_on(async {
             let servers = start_servers(1).await;
+            show_readable_chain(&servers);
             let mut fields = adopted_fields(&[&servers[0]], None);
             let configured = vec![servers[0].addr()];
             let (policy, relaxed) = relax_single_host(fields.swap_evidence.clone(), None, &configured, true);
@@ -992,8 +1010,8 @@ mod readiness {
         });
     }
 
-    /// The own daemon: ready while it answers `getblockcount`; a coin with too few nodes is never ready; a family
-    /// that has not adopted R100 always is.
+    /// The own daemon: ready while it answers `getblockcount` and shows the chain time; a coin with too few nodes is
+    /// never ready; a family that has not adopted R100 always is.
     #[test]
     fn own_daemon_too_few_nodes_and_not_adopted() {
         block_on(async {
@@ -1009,8 +1027,8 @@ mod readiness {
             };
             let mut fields = native();
             fields.conf.ticker = "OWNUP".into();
-            NativeClientImpl::get_block_count
-                .mock_safe(|_| MockResult::Return(Box::new(futures01::future::ok(800u64))));
+            let readable = OwnDaemonStub::start();
+            fields.rpc_client = readable.client();
             assert_eq!(
                 utxo_common::swap_evidence_ready(&fields, &SwapEvidencePolicy::OwnDaemon, ReadyMode::Strict).await,
                 Ok(())
