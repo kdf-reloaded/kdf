@@ -533,6 +533,7 @@ pub async fn p2sh_spending_tx<T: UtxoCommonOps>(
         lock_time,
         version: coin.as_ref().conf.tx_version,
         n_time,
+        posv_time: coin.as_ref().conf.posv_time_now(),
         overwintered: coin.as_ref().conf.overwintered,
         inputs: vec![UnsignedTransactionInput {
             sequence,
@@ -575,6 +576,7 @@ pub async fn p2sh_spending_tx<T: UtxoCommonOps>(
     Ok(UtxoTx {
         version: unsigned.version,
         n_time: unsigned.n_time,
+        posv_time: unsigned.posv_time,
         overwintered: unsigned.overwintered,
         lock_time: unsigned.lock_time,
         inputs: vec![signed_input],

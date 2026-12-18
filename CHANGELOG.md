@@ -755,6 +755,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   which the node has found an incoming payment is never among them, so the payment stays shown as pending. Nothing
   needs to be done. Detail: PR #655; CRD ch.39, status note of 2026-12-17 on `Exclude`.
 
+### Fixed
+
+#### UTXO coins and Electrum
+
+- **A withdraw on RDD and POT builds a transaction the network accepts, and their history shows the chain's
+  transaction IDs.** These coins (marked `isPoSV` in the coins file) put a time field after the lock time of every
+  transaction of version 2 or later. KDF Reloaded did not read or write that field, so a withdraw built a transaction
+  the network rejected, and transactions in the history were shown with IDs that differ from the chain's. Balances
+  were correct. Both coins remain wallet-only. Detail: PR #611; CRD ch.38 R38.6.1.
+
 ### Tests
 
 - **The local `geth --dev` test harness no longer fails or hangs when tests run in parallel.** The harness picked
@@ -837,6 +847,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-8 built, in PR #596.
 - [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-4 built, in PR #600.
 - [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-3a built, in PR #602.
+- [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item B-6 built, in PR #611.
 - [`p2p-dialing-and-discovery`](docs/plans/p2p-dialing-and-discovery.md) — item P5: the default resolver is
   the system resolver, in PR #617.
 - [`p2p-dialing-and-discovery`](docs/plans/p2p-dialing-and-discovery.md) — item P5: lookups through the system
