@@ -94,7 +94,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   the pause state the last check set, and a late round is sent at once, never skipped. The checks run in their own round
   every 30 seconds: every coin at the same time, each for at most 10 seconds, beside the check of the
   unconfirmed-transaction chains. A round never runs beside another, and one that would start more than 15 seconds late
-  is skipped. A pause or a resume can come one round (30 seconds) later than before. Detail: PR #XXX; CRD ch.51, status
+  is skipped. A pause or a resume can come one round (30 seconds) later than before. Detail: PR #661; CRD ch.51, status
   note of 2026-12-18 under R100.
 - **A taker with a fallback swap contract answers a maker contract it does not know with that fallback.** For an EVM
   or QRC20 coin of a legacy swap, when the maker names a swap contract that is neither the taker's primary nor its
