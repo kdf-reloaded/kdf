@@ -1712,7 +1712,9 @@ never wait under item 2.
 > is not a second voice until it passes its check; as before, such a coin starts
 > no swap meanwhile. A nonce round that does not decide at the bound can end
 > without a reader that needs more than 12 s for an answer, which the 30 s of an
-> exchange allowed before.
+> exchange allowed before. A reader whose hold has ended, and whose check that a
+> round starts fails before the round asks it, is asked in that round as a reader on
+> hold, without a further check.
 >
 > T35.50 *The record (items (a), (b), (d), (e)).* Over scripted nodes: a node
 > that refuses connections when the coin is enabled is used after its hold, by
