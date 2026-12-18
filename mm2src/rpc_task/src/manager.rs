@@ -10,6 +10,7 @@ use mm2_err_handle::prelude::*;
 use mm2_rpc::mm_protocol::MmRpcResult;
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, Weak};
 
@@ -32,6 +33,16 @@ impl<Task: RpcTask> RpcTaskManager<Task> {
     /// Create new instance of `RpcTaskHandle` attached to the only one `RpcTask`.
     /// This function registers corresponding RPC task in the `RpcTaskManager` and returns the task id.
     pub fn spawn_rpc_task(this: &RpcTaskManagerShared<Task>, task: Task) -> RpcTaskResult<TaskId> {
+        let (task_id, fut) = Self::register_with_future(this, task)?;
+        spawn(fut);
+        Ok(task_id)
+    }
+
+    /// Registers the task and returns its id with the future that runs it to its end.
+    fn register_with_future(
+        this: &RpcTaskManagerShared<Task>,
+        task: Task,
+    ) -> RpcTaskResult<(TaskId, impl Future<Output = ()> + 'static)> {
         let initial_task_status = task.initial_status();
         let (task_id, task_abort_handler) = {
             let mut task_manager = this
@@ -48,11 +59,13 @@ impl<Task: RpcTask> RpcTaskManager<Task> {
         let fut = async move {
             debug!("Spawn RPC task '{}'", task_id);
             let task_fut = task.run(&task_handle);
-            let task_result = match select(task_fut, task_abort_handler).await {
-                // The task has finished.
-                Either::Left((task_result, _abort_handler)) => Some(task_result),
+            // The abort side is polled first: a task that is ready to run when it is cancelled does not run on (CRD
+            // ch.55, status note of 2026-12-17 after R55.2.16, item 5).
+            let task_result = match select(task_abort_handler, task_fut).await {
                 // The task has been aborted from outside.
-                Either::Right((_aborted, _task)) => None,
+                Either::Left((_aborted, _task)) => None,
+                // The task has finished.
+                Either::Right((task_result, _abort_handler)) => Some(task_result),
             };
             // We can't finish or abort the task in the match statement above since `task_handle` is borrowed here:
             // `task.run(&task_handle)`.
@@ -72,8 +85,7 @@ impl<Task: RpcTask> RpcTaskManager<Task> {
                 cleanup().await;
             }
         };
-        spawn(fut);
-        Ok(task_id)
+        Ok((task_id, fut))
     }
 
     /// Returns a task status if it exists, otherwise returns `None`.
@@ -106,21 +118,39 @@ impl<Task: RpcTask> RpcTaskManager<Task> {
 
     pub fn contains(&self, task_id: TaskId) -> bool { self.tasks.contains_key(&task_id) }
 
-    /// Cancel task if it's in progress.
+    /// Cancel task if it's in progress. A task that has taken its completion step
+    /// ([`RpcTaskHandle::begin_completion`]) is refused like a finished one, and goes on.
     pub fn cancel_task(&mut self, task_id: TaskId) -> RpcTaskResult<()> {
         match self.tasks.entry(task_id) {
             Entry::Occupied(entry) => match entry.get() {
-                TaskStatusExt::InProgress { .. } | TaskStatusExt::Awaiting { .. } => {
+                TaskStatusExt::InProgress { completing: false, .. }
+                | TaskStatusExt::Awaiting { completing: false, .. } => {
                     entry.remove();
                     Ok(())
                 },
-                TaskStatusExt::Ready(_) => MmError::err(RpcTaskError::UnexpectedTaskStatus {
+                TaskStatusExt::InProgress { completing: true, .. }
+                | TaskStatusExt::Awaiting { completing: true, .. }
+                | TaskStatusExt::Ready(_) => MmError::err(RpcTaskError::UnexpectedTaskStatus {
                     task_id,
                     actual: TaskStatusError::Finished,
                     expected: TaskStatusError::InProgress,
                 }),
             },
             Entry::Vacant(_) => MmError::err(RpcTaskError::NoSuchTask(task_id)),
+        }
+    }
+
+    /// See [`RpcTaskHandle::begin_completion`].
+    pub(crate) fn begin_completion(&mut self, task_id: TaskId) -> RpcTaskResult<()> {
+        match self.tasks.get_mut(&task_id) {
+            Some(TaskStatusExt::InProgress { completing, .. }) | Some(TaskStatusExt::Awaiting { completing, .. }) => {
+                *completing = true;
+                Ok(())
+            },
+            Some(TaskStatusExt::Ready(_)) => {
+                MmError::err(self.rpc_task_error_if_not_found(task_id, TaskStatusError::InProgress))
+            },
+            None => MmError::err(RpcTaskError::Canceled),
         }
     }
 
@@ -140,6 +170,7 @@ impl<Task: RpcTask> RpcTaskManager<Task> {
                 entry.insert(TaskStatusExt::InProgress {
                     status: task_initial_in_progress_status,
                     abort_handle,
+                    completing: false,
                 });
                 Ok((task_id, abort_handler))
             },
@@ -192,11 +223,22 @@ impl<Task: RpcTask> RpcTaskManager<Task> {
 
     fn update_in_progress_status(&mut self, task_id: TaskId, status: Task::InProgressStatus) -> RpcTaskResult<()> {
         match self.tasks.remove(&task_id) {
-            Some(TaskStatusExt::InProgress { abort_handle, .. })
-            | Some(TaskStatusExt::Awaiting { abort_handle, .. }) => {
+            Some(TaskStatusExt::InProgress {
+                abort_handle,
+                completing,
+                ..
+            })
+            | Some(TaskStatusExt::Awaiting {
+                abort_handle,
+                completing,
+                ..
+            }) => {
                 // Insert new in-progress status to the tasks container.
-                self.tasks
-                    .insert(task_id, TaskStatusExt::InProgress { status, abort_handle });
+                self.tasks.insert(task_id, TaskStatusExt::InProgress {
+                    status,
+                    abort_handle,
+                    completing,
+                });
                 Ok(())
             },
             Some(ready @ TaskStatusExt::Ready(_)) => {
@@ -222,6 +264,7 @@ impl<Task: RpcTask> RpcTaskManager<Task> {
             Some(TaskStatusExt::InProgress {
                 status: next_in_progress_status,
                 abort_handle,
+                completing,
             }) => {
                 // Insert new awaiting status to the tasks container.
                 self.tasks.insert(task_id, TaskStatusExt::Awaiting {
@@ -229,6 +272,7 @@ impl<Task: RpcTask> RpcTaskManager<Task> {
                     abort_handle,
                     action_sender,
                     next_in_progress_status,
+                    completing,
                 });
                 Ok(())
             },
@@ -248,6 +292,7 @@ impl<Task: RpcTask> RpcTaskManager<Task> {
                 action_sender,
                 abort_handle,
                 next_in_progress_status: status,
+                completing,
                 ..
             }) => {
                 let result = action_sender
@@ -255,8 +300,11 @@ impl<Task: RpcTask> RpcTaskManager<Task> {
                     // The task seems to be canceled/aborted for some reason.
                     .map_to_mm(|_user_action| RpcTaskError::Canceled);
                 // Insert new in-progress status to the tasks container.
-                self.tasks
-                    .insert(task_id, TaskStatusExt::InProgress { status, abort_handle });
+                self.tasks.insert(task_id, TaskStatusExt::InProgress {
+                    status,
+                    abort_handle,
+                    completing,
+                });
                 result
             },
             Some(unexpected) => {
@@ -275,12 +323,17 @@ enum TaskStatusExt<Task: RpcTaskTypes> {
     InProgress {
         status: Task::InProgressStatus,
         abort_handle: TaskAbortHandle,
+        /// Set by [`RpcTaskHandle::begin_completion`]: the task can no longer be cancelled. It outlives every
+        /// change of the status.
+        completing: bool,
     },
     Awaiting {
         status: Task::AwaitingStatus,
         action_sender: UserActionSender<Task::UserAction>,
         abort_handle: TaskAbortHandle,
         next_in_progress_status: Task::InProgressStatus,
+        /// As in [`TaskStatusExt::InProgress`].
+        completing: bool,
     },
     Ready(FinishedTaskResult<Task::Item, Task::Error>),
 }
@@ -290,8 +343,10 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
     use derive_more::Display;
+    use futures::FutureExt;
     use mm2_rpc::mm_protocol::MmRpcResult;
     use ser_error_derive::SerializeErrorType;
+    use std::sync::atomic::AtomicBool;
 
     #[allow(dead_code)]
     #[derive(Clone, Display, Serialize, SerializeErrorType)]
@@ -387,5 +442,184 @@ mod tests {
         let err = manager.cancel_task(task_id).unwrap_err().into_inner();
 
         assert!(matches!(err, RpcTaskError::NoSuchTask(id) if id == task_id));
+    }
+
+    type ScriptedBody = Box<dyn FnOnce(&RpcTaskHandle<ScriptedTask>) -> String + Send>;
+
+    /// A task that waits for `go` and then runs `body`.
+    struct ScriptedTask {
+        go: oneshot::Receiver<()>,
+        body: ScriptedBody,
+    }
+
+    impl RpcTaskTypes for ScriptedTask {
+        type Item = String;
+        type Error = DummyError;
+        type InProgressStatus = &'static str;
+        type AwaitingStatus = &'static str;
+        type UserAction = ();
+    }
+
+    #[async_trait]
+    impl RpcTask for ScriptedTask {
+        fn initial_status(&self) -> Self::InProgressStatus { "initial" }
+
+        async fn run(self, task_handle: &RpcTaskHandle<Self>) -> Result<Self::Item, MmError<Self::Error>> {
+            let _ = self.go.await;
+            Ok((self.body)(task_handle))
+        }
+    }
+
+    fn cancel(manager: &RpcTaskManagerShared<ScriptedTask>, task_id: TaskId) -> RpcTaskResult<()> {
+        manager.lock().unwrap().cancel_task(task_id)
+    }
+
+    /// T55.22 (a): the task is ready to run, for the first time or after a wait, when it is cancelled.
+    #[test]
+    fn t55_22_a_a_cancelled_task_that_is_ready_to_run_does_not_run_on() {
+        for started in [false, true] {
+            let manager = RpcTaskManager::new_shared();
+            let ran_on = Arc::new(AtomicBool::new(false));
+            let (go_tx, go) = oneshot::channel();
+            let body = {
+                let ran_on = ran_on.clone();
+                move |_: &RpcTaskHandle<ScriptedTask>| {
+                    ran_on.store(true, Ordering::SeqCst);
+                    "done".to_owned()
+                }
+            };
+            let task = ScriptedTask {
+                go,
+                body: Box::new(body),
+            };
+            let (task_id, fut) = RpcTaskManager::register_with_future(&manager, task).unwrap();
+            let mut fut = Box::pin(fut);
+            if started {
+                assert!(fut.as_mut().now_or_never().is_none(), "the task waits");
+            }
+            go_tx.send(()).unwrap();
+
+            cancel(&manager, task_id).unwrap();
+
+            assert!(fut.now_or_never().is_some(), "the cancelled task has ended");
+            assert!(
+                !ran_on.load(Ordering::SeqCst),
+                "the cancelled task ran on (started: {started})"
+            );
+            assert!(manager.lock().unwrap().task_status(task_id, false).is_none());
+        }
+    }
+
+    fn assert_refused_as_finished(answer: RpcTaskResult<()>, task_id: TaskId) {
+        match answer.map_err(MmError::into_inner) {
+            Err(RpcTaskError::UnexpectedTaskStatus {
+                task_id: refused,
+                actual: TaskStatusError::Finished,
+                expected: TaskStatusError::InProgress,
+            }) => assert_eq!(refused, task_id),
+            other => panic!("unexpected answer of the cancel: {:?}", other),
+        }
+    }
+
+    /// Runs a task with `body` to its end, polled by hand, and returns its manager and id.
+    fn run_scripted(
+        body: impl FnOnce(&RpcTaskHandle<ScriptedTask>) -> String + Send + 'static,
+    ) -> (RpcTaskManagerShared<ScriptedTask>, TaskId) {
+        let manager = RpcTaskManager::new_shared();
+        let (go_tx, go) = oneshot::channel();
+        go_tx.send(()).unwrap();
+        let task = ScriptedTask {
+            go,
+            body: Box::new(body),
+        };
+        let (task_id, fut) = RpcTaskManager::register_with_future(&manager, task).unwrap();
+        assert!(fut.now_or_never().is_some(), "the task has ended");
+        (manager, task_id)
+    }
+
+    fn cancel_by_handle(task_handle: &RpcTaskHandle<ScriptedTask>) -> RpcTaskResult<()> {
+        cancel(&task_handle.task_manager.upgrade().unwrap(), task_handle.task_id)
+    }
+
+    /// T55.22 (b).
+    #[test]
+    fn t55_22_b_the_completion_step_of_a_cancelled_task_fails() {
+        let (step_tx, step_rx) = std::sync::mpsc::channel();
+        let (manager, task_id) = run_scripted(move |task_handle| {
+            cancel_by_handle(task_handle).unwrap();
+            step_tx.send(task_handle.begin_completion()).unwrap();
+            "done".to_owned()
+        });
+
+        let step = step_rx.recv().unwrap().map_err(MmError::into_inner);
+        assert!(matches!(step, Err(RpcTaskError::Canceled)), "{:?}", step);
+        assert!(manager.lock().unwrap().task_status(task_id, false).is_none());
+    }
+
+    /// T55.22 (c): a cancel after the completion step, also after a change of the progress value.
+    #[test]
+    fn t55_22_c_a_cancel_after_the_completion_step_is_refused_and_the_result_is_readable() {
+        let (manager, task_id) = run_scripted(|task_handle| {
+            task_handle.begin_completion().unwrap();
+            assert_refused_as_finished(cancel_by_handle(task_handle), task_handle.task_id);
+            task_handle.update_in_progress_status("finishing").unwrap();
+            assert_refused_as_finished(cancel_by_handle(task_handle), task_handle.task_id);
+            "done".to_owned()
+        });
+
+        assert_refused_as_finished(cancel(&manager, task_id), task_id);
+        match manager.lock().unwrap().task_status(task_id, false) {
+            Some(RpcTaskStatus::Ok(result)) => assert_eq!(result, "done"),
+            _ => panic!("the result must be readable"),
+        };
+    }
+
+    /// T55.22 (c) with user actions: the completion step is taken before and while a user action is awaited, and it
+    /// outlives the action and a progress value that ends the wait.
+    #[test]
+    fn t55_22_c_the_completion_step_outlives_a_user_action() {
+        let await_action = |manager: &mut RpcTaskManager<DummyTask>, task_id| {
+            let (user_action_tx, user_action_rx) = oneshot::channel();
+            manager
+                .update_task_status(task_id, TaskStatus::UserActionRequired {
+                    awaiting_status: "awaiting",
+                    user_action_tx,
+                })
+                .unwrap();
+            user_action_rx
+        };
+
+        for step_while_awaiting in [false, true] {
+            for answered in [false, true] {
+                let mut manager = RpcTaskManager::<DummyTask>::default();
+                let (task_id, _abort_handler) = manager.register_task("initial").unwrap();
+                let _user_action_rx = if step_while_awaiting {
+                    let user_action_rx = await_action(&mut manager, task_id);
+                    manager.begin_completion(task_id).unwrap();
+                    user_action_rx
+                } else {
+                    manager.begin_completion(task_id).unwrap();
+                    await_action(&mut manager, task_id)
+                };
+                assert_refused_as_finished(manager.cancel_task(task_id), task_id);
+
+                if answered {
+                    manager.on_user_action(task_id, ()).unwrap();
+                } else {
+                    manager
+                        .update_task_status(task_id, TaskStatus::InProgress("finishing"))
+                        .unwrap();
+                }
+                assert_refused_as_finished(manager.cancel_task(task_id), task_id);
+
+                manager
+                    .update_task_status(task_id, TaskStatus::Ready(MmRpcResult::ok("done".to_owned())))
+                    .unwrap();
+                assert!(matches!(
+                    manager.task_status(task_id, false),
+                    Some(RpcTaskStatus::Ok(result)) if result == "done"
+                ));
+            }
+        }
     }
 }

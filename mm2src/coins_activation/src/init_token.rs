@@ -11,20 +11,18 @@ use crate::platform_coin_with_tokens::CustomTokenError;
 use crate::prelude::*;
 use crate::token::TokenProtocolParams;
 use async_trait::async_trait;
-use coins::{disable_coin, lp_coinfind, lp_coinfind_or_err, CoinProtocol, CoinsContext, MmCoinEnum};
-use common::{log, HttpStatusCode, StatusCode, SuccessResponse};
+use coins::{lp_coinfind, lp_coinfind_or_err, CoinProtocol, CoinsContext, MmCoinEnum};
+use common::{HttpStatusCode, StatusCode, SuccessResponse};
 use crypto::hw_rpc_task::{HwRpcTaskAwaitingStatus, HwRpcTaskUserAction};
 use derive_more::Display;
 use mm2_core::mm_ctx::MmArc;
 use mm2_err_handle::prelude::*;
 use rpc_task::rpc_common::{CancelRpcTaskError, InitRpcTaskResponse, RpcTaskStatusError, RpcTaskStatusRequest,
                            RpcTaskUserActionError, RpcTaskUserActionRequest};
-use rpc_task::{CancelCleanup, RpcTask, RpcTaskError, RpcTaskHandle, RpcTaskManager, RpcTaskManagerShared,
-               RpcTaskStatusAlias, RpcTaskTypes, TaskId};
+use rpc_task::{RpcTask, RpcTaskError, RpcTaskHandle, RpcTaskManager, RpcTaskManagerShared, RpcTaskStatusAlias,
+               RpcTaskTypes, TaskId};
 use ser_error_derive::SerializeErrorType;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::Duration;
 
 pub type InitTokenTaskManagerShared<Token> = RpcTaskManagerShared<InitTokenTask<Token>>;
@@ -166,9 +164,6 @@ pub trait InitTokenActivationOps: Into<MmCoinEnum> + Clone + Send + Sync + 'stat
 
     /// Records the registered token on its platform coin.
     fn register_token_info(platform_coin: &Self::PlatformCoin, token: &Self);
-
-    /// Forgets a token recorded by [`Self::register_token_info`].
-    fn unregister_token_info(platform_coin: &Self::PlatformCoin, ticker: &str);
 }
 
 #[derive(Debug, Deserialize)]
@@ -192,8 +187,6 @@ pub struct InitTokenTask<Token: InitTokenActivationOps> {
     request: Token::ActivationRequest,
     protocol_info: Token::ProtocolInfo,
     platform_coin: Token::PlatformCoin,
-    /// Set once this task has registered its token, so a cancellation knows the token is the task's to remove.
-    registered_by_task: Arc<AtomicBool>,
 }
 
 impl<Token: InitTokenActivationOps> RpcTaskTypes for InitTokenTask<Token> {
@@ -208,23 +201,6 @@ impl<Token: InitTokenActivationOps> RpcTaskTypes for InitTokenTask<Token> {
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 impl<Token: InitTokenActivationOps> RpcTask for InitTokenTask<Token> {
     fn initial_status(&self) -> Self::InProgressStatus { InitTokenInProgressStatus::ActivatingCoin }
-
-    fn cancel_cleanup(&self) -> Option<CancelCleanup> {
-        let ctx = self.ctx.clone();
-        let ticker = self.ticker.clone();
-        let platform_coin = self.platform_coin.clone();
-        let registered_by_task = self.registered_by_task.clone();
-        Some(Box::new(move || {
-            Box::pin(async move {
-                if registered_by_task.load(Ordering::SeqCst) {
-                    if let Err(error) = disable_coin(&ctx, &ticker).await {
-                        log::warn!("Cannot deregister '{}' of the cancelled activation: {}", ticker, error);
-                    }
-                    Token::unregister_token_info(&platform_coin, &ticker);
-                }
-            })
-        }))
-    }
 
     async fn run(self, task_handle: &RpcTaskHandle<Self>) -> Result<Self::Item, MmError<Self::Error>> {
         // R55.1.12 with D43.1F.2 (b): activations of one ticker run one at a time, and the lock of the token
@@ -264,12 +240,14 @@ impl<Token: InitTokenActivationOps> RpcTask for InitTokenTask<Token> {
             .mm_err(InitTokenError::from)?;
 
         // Registering is the last step (CRD R48.11.7): a concurrent registration of the same ticker ends the task.
+        // The completion step comes right before it: a cancel before the step wins and nothing is registered, a cancel
+        // after it is refused (CRD ch.55, status note of 2026-12-17 after R55.2.16).
         let coins_ctx = CoinsContext::from_ctx(&self.ctx).map_to_mm(InitTokenError::Internal)?;
+        task_handle.begin_completion().mm_err(InitTokenError::from)?;
         coins_ctx
             .add_token_with_work(self.protocol_info.platform_coin_ticker(), token.clone().into(), work)
             .await
             .mm_err(|e| InitTokenError::TokenIsAlreadyActivated { ticker: e.ticker })?;
-        self.registered_by_task.store(true, Ordering::SeqCst);
         Token::register_token_info(&self.platform_coin, &token);
 
         Ok(result)
@@ -313,7 +291,6 @@ where
         request: request.activation_params,
         protocol_info,
         platform_coin,
-        registered_by_task: Arc::new(AtomicBool::new(false)),
     };
     let task_manager = Token::rpc_task_manager(&coins_act_ctx);
     let task_id =
@@ -357,8 +334,8 @@ where
     Ok(SuccessResponse::new())
 }
 
-/// `task::<family>::cancel`: aborts the task; a token it had already registered is deregistered by the task
-/// framework once the cancelled task has stopped (CRD R48.11.7).
+/// `task::<family>::cancel`: aborts the task, which then registers nothing. A task that is already registering its
+/// token is refused with `TaskFinished` and completes (CRD R48.11.7, ch.55 status note of 2026-12-17 after R55.2.16).
 pub async fn cancel_init_token<Token>(
     ctx: MmArc,
     req: RpcTaskStatusRequest,

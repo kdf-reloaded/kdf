@@ -504,6 +504,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   sent unchanged.
   Detail: PR #604; CRD ch.43 §43.1G (D43.1G.1).
 
+#### Coin activation
+
+- **A cancelled activation no longer leaves its coin active.** The `cancel` of a task activation
+  (`task::enable_utxo::cancel`, `task::enable_eth::cancel`, `task::enable_erc20::cancel` and the others of the
+  standalone-coin, platform-with-tokens, token and layer-2 families) answered success also when the activation was
+  just registering its coin. A platform coin with its tokens (EVM, Tendermint) then stayed active. A standalone coin,
+  a token or a layer-2 coin was removed again shortly after the answer, so it was active for a moment. Now a cancel
+  either wins or is refused. Until right before the registration, the cancel stops the activation and nothing is
+  registered. From then on, `cancel` answers `TaskFinished` (HTTP 409), as for a finished task, and the activation
+  completes; `status` gives its result as usual. A cancelled re-activation of a passive platform leaves the
+  platform's token list as it was. A client that answers `TaskFinished` after a cancel by reading the status needs
+  nothing else. Detail: PR #N; CRD ch.55, status note of 2026-12-17 after R55.2.16.
+
 ### Changed
 
 #### Swaps

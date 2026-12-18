@@ -2403,6 +2403,13 @@ scope of the cleanup).
 > every target, with its own registry and the full contract of §35.3A; see
 > Chapter 48 §48.11 for the substrate's remaining limits.
 
+*Pointer (2026-12-17).* Under chapter 55, status note of 2026-12-17 after
+R55.2.16, a cancelled token task has not registered its token, and a `cancel`
+that comes once the task is registering it is refused with `TaskFinished`. The
+case of R35.3A.7 that the cancelled task had already registered the token
+therefore no longer occurs, and nothing is removed. This pointer binds nothing
+of its own.
+
 ---
 
 ## 35.4 `get_token_info` -- on-chain ERC-20 contract info
@@ -4064,3 +4071,7 @@ is decided together with this item.
   decisions of 2026-12-15 and 2026-12-16 and rests on chapter 64 and on this
   repository's code. It takes no forbidden-class input, so chapter 01 R38 is
   not engaged and no gate pass is required. No cleared sentence was edited.
+- *Pointer added 2026-12-17 -- the note after the Reloaded status of R35.3A.7.*
+  Reloaded-original; it names the status note of that date in chapter 55 and
+  states no behavior of its own. No forbidden-class input; it needs no Dirty
+  Gate pass. No cleared sentence was edited.
