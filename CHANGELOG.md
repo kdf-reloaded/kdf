@@ -790,6 +790,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   with an old list of event names, and a unit test now keeps that list equal to the node's. The two swap tests of an
   SLP token named no bchd node, which such a swap needs; they now start a small one that validates the tokens against
   the test chain. The node itself is unchanged. Detail: PR #641.
+- **An Electrum test of the confirmation wait no longer fails on a heavily loaded host.** The test let a server
+  answer the wait's request and then took the server down. Depending on what the wait saw first, it left the server
+  for one of two valid reasons, and the test expected one of them. The server now leaves the request open until it
+  goes down, so the reason is always the same. In 800 runs under pauses of the test process the test failed 29 times
+  before and never after. Test code only. Detail: PR #N.
 
 ### Plans touched
 
