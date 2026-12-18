@@ -30,6 +30,7 @@ use super::display_amounts::{display_decimals, display_truncated};
 use super::maker_swap::MakerSavedSwap;
 use super::maker_swap_v2::MakerSwapEvent;
 use super::my_swaps_storage::{MySwapsError, MySwapsOps, MySwapsStorage};
+use super::recovery_record::{recovered_later_for_answer, RecoveredLater};
 use super::taker_swap::TakerSavedSwap;
 use super::taker_swap_v2::TakerSwapEvent;
 use super::{active_swaps, active_swaps_using_coin, MySwapsFilter, SavedSwap, SavedSwapError, LEGACY_SWAP_TYPE,
@@ -381,10 +382,20 @@ async fn load_v2_swap_repr<R: DeserializeOwned>(
 #[derive(Serialize)]
 #[serde(tag = "swap_type", content = "swap_data")]
 pub(crate) enum SwapRpcData {
-    MakerV1(MakerSavedSwap),
-    TakerV1(TakerSavedSwap),
+    MakerV1(LegacySwapForRpc<MakerSavedSwap>),
+    TakerV1(LegacySwapForRpc<TakerSavedSwap>),
     MakerV2(MySwapForRpc<MakerSwapEvent>),
     TakerV2(MySwapForRpc<TakerSwapEvent>),
+}
+
+/// A legacy record as an answer carries it: its members, and `recovered_later` where the answer has it
+/// ([`recovered_later_for_answer`]).
+#[derive(Serialize)]
+pub(crate) struct LegacySwapForRpc<T> {
+    #[serde(flatten)]
+    pub(crate) swap: T,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) recovered_later: Option<RecoveredLater>,
 }
 
 /// Internal collector for "fetch one swap by uuid" failure modes.
@@ -416,8 +427,14 @@ impl From<SwapV2DbError> for FetchSwapErr {
 /// [`SwapRpcData`] variant.
 ///
 /// A legacy record is the redacted copy of [`SavedSwap::load_my_swap_secrets_hidden`] (CRD ch.51 §51.6I (status
-/// note of 2026-12-07); the set of fields is CRD ch.51 R50A item 3).
-async fn fetch_swap_data(ctx: &MmArc, uuid: Uuid, swap_type: u8) -> MmResult<Option<SwapRpcData>, FetchSwapErr> {
+/// note of 2026-12-07); the set of fields is CRD ch.51 R50A item 3). With `with_recovered_later` it carries the member
+/// `recovered_later` of a swap that ended as failed and got its money later; `active_swaps` asks without it.
+async fn fetch_swap_data(
+    ctx: &MmArc,
+    uuid: Uuid,
+    swap_type: u8,
+    with_recovered_later: bool,
+) -> MmResult<Option<SwapRpcData>, FetchSwapErr> {
     match swap_type {
         LEGACY_SWAP_TYPE => {
             let saved = SavedSwap::load_my_swap_secrets_hidden(ctx, uuid)
@@ -427,9 +444,13 @@ async fn fetch_swap_data(ctx: &MmArc, uuid: Uuid, swap_type: u8) -> MmResult<Opt
             // of the versioned form): the amounts are shown at the coins' decimals.
             let Some(mut swap) = saved else { return Ok(None) };
             swap.round_for_display(ctx).await;
+            let recovered_later = match with_recovered_later {
+                true => recovered_later_for_answer(ctx, &swap).await,
+                false => None,
+            };
             Ok(Some(match swap {
-                SavedSwap::Maker(m) => SwapRpcData::MakerV1(m),
-                SavedSwap::Taker(t) => SwapRpcData::TakerV1(t),
+                SavedSwap::Maker(swap) => SwapRpcData::MakerV1(LegacySwapForRpc { swap, recovered_later }),
+                SavedSwap::Taker(swap) => SwapRpcData::TakerV1(LegacySwapForRpc { swap, recovered_later }),
             }))
         },
         MAKER_SWAP_V2_TYPE => {
@@ -508,7 +529,7 @@ pub(crate) async fn my_swap_status_rpc(
         .mm_err(Into::into)?
         .or_mm_err(|| MySwapStatusError::NoSwapWithUuid(req.uuid))?;
 
-    fetch_swap_data(&ctx, req.uuid, swap_type)
+    fetch_swap_data(&ctx, req.uuid, swap_type, true)
         .await
         .mm_err(Into::into)?
         .or_mm_err(|| MySwapStatusError::NoSwapWithUuid(req.uuid))
@@ -581,7 +602,7 @@ pub(crate) async fn my_recent_swaps_rpc(
     // collapse the whole page, so failures are logged and dropped.
     let mut swaps = Vec::with_capacity(db_result.uuids_and_types.len());
     for (uuid, swap_type) in db_result.uuids_and_types.iter() {
-        match fetch_swap_data(&ctx, *uuid, *swap_type).await {
+        match fetch_swap_data(&ctx, *uuid, *swap_type, true).await {
             Ok(Some(data)) => swaps.push(data),
             Ok(None) => warn!("Swap {} data doesn't exist in DB", id_for_log(uuid)),
             Err(e) => error!("Error {} while trying to get swap {} data", e, id_for_log(uuid)),
@@ -648,7 +669,7 @@ pub(crate) async fn active_swaps_rpc(
     let statuses = if req.include_status {
         let mut acc = HashMap::with_capacity(uuids_with_types.len());
         for (uuid, swap_type) in uuids_with_types.iter() {
-            match fetch_swap_data(&ctx, *uuid, *swap_type).await {
+            match fetch_swap_data(&ctx, *uuid, *swap_type, false).await {
                 Ok(Some(data)) => {
                     acc.insert(*uuid, data);
                 },
