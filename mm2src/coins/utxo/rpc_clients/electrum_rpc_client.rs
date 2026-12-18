@@ -3,8 +3,8 @@ use super::electrum_client_registry::ReleaseNote;
 use super::electrum_pool::{call_budget_of_caller, ContractHistoryLists, ElectrumPoolOptions, ElectrumServersView,
                            PoolShared, ProbeEnd};
 use super::*;
-use crate::swap_evidence::{evidence_ready, node_name, HostReadiness, ReadinessProbes, ReadyMode, ReadyScope,
-                           SwapEvidencePolicy};
+use crate::swap_evidence::{chain_time_ready_at, evidence_ready, node_name, HostReadiness, ProbePurpose,
+                           ReadinessProbes, ReadyMode, ReadyRun, ReadyScope, SwapEvidencePolicy};
 use crate::utxo::header_layout_fallback::HeaderReadPolicy;
 use crate::utxo::header_time_only::read_window_times;
 #[cfg(not(target_arch = "wasm32"))]
@@ -587,6 +587,9 @@ pub struct ElectrumClientImpl {
     /// The readiness probes of the client's servers (maintainer decision of 2026-11-25/26 under CRD ch.51 R100),
     /// shared by every coin over the client.
     readiness_probes: ReadinessProbes,
+    /// The reads of the chain time of the client's servers for the readiness check (maintainer decision of 2026-12-17
+    /// under CRD ch.51 R100), shared by every coin over the client that reads the headers the same way.
+    chain_time_probes: ReadinessProbes,
 }
 
 /// A subscription a client remembers: the instances that remember it, and whether it is placed in the current session.
@@ -990,6 +993,62 @@ impl ElectrumClient {
                     async move { pool.probe_server(&addr, Duration::from_secs_f64(bound)).await }
                 }
             },
+        )
+        .await
+    }
+
+    /// The second judgement of the readiness check (maintainer decision of 2026-12-17 under CRD ch.51 R100): whether
+    /// the median time past over `count` blocks has been read under `headers`, the coin's own header reading, from as
+    /// many of this client's usable servers as a refund needs. It is read as the refund gate reads it
+    /// ([`Self::median_time_past_from`]). What the pool knows of a server only orders the servers asked: a ping
+    /// answer is no read. `reader` names the header reading and the block count; the coins over this client with the
+    /// same `reader` share their reads. `run` says who asks and with which settings, `now` is the time of the check.
+    /// The other parameters are those of [`Self::swap_evidence_ready`].
+    ///
+    /// # Errors
+    ///
+    /// The text of [`crate::swap_evidence::not_ready_text`], which names the coin and the kind only.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn chain_time_ready_at(
+        &self,
+        ticker: &str,
+        platform: &str,
+        policy: &SwapEvidencePolicy,
+        reader: &str,
+        count: NonZeroU64,
+        headers: &HeaderReadPolicy,
+        run: ReadyRun,
+        now: f64,
+    ) -> Result<(), String> {
+        let servers = self.pool.readiness_view(now);
+        chain_time_ready_at(
+            ticker,
+            policy,
+            &servers,
+            |server| node_name(&server.addr),
+            |server| server.answering,
+            &self.chain_time_probes,
+            ReadyScope { key: reader, platform },
+            run,
+            |server| {
+                let (client, addr, headers) = (self.clone(), server.addr.clone(), headers.clone());
+                move |_bound| {
+                    let (client, addr, headers) = (client.clone(), addr.clone(), headers.clone());
+                    async move {
+                        let read = client.median_time_past_from(&addr, count, &headers).await;
+                        if let Err(e) = &read {
+                            debug!(
+                                "swap evidence: the chain time of {} cannot be read from {}: {}",
+                                client.coin_ticker,
+                                node_name(&addr),
+                                e
+                            );
+                        }
+                        read.is_ok()
+                    }
+                }
+            },
+            now,
         )
         .await
     }
@@ -2470,6 +2529,7 @@ impl ElectrumClientImpl {
             retired_owners: StdMutex::new(HashSet::new()),
             release_note: std::sync::OnceLock::new(),
             readiness_probes: ReadinessProbes::default(),
+            chain_time_probes: ReadinessProbes::for_purpose(ProbePurpose::ChainTime),
         }
     }
 

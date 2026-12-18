@@ -13,6 +13,8 @@
 //!   wire into their swap reads.
 //! - [`evidence_ready`] with [`HostReadiness`], [`NotReadyKind`], [`ReadinessProbes`] — the readiness check before a
 //!   swap starts (maintainer decision of 2026-11-25/26), see the `readiness` submodule.
+//! - [`chain_time_ready_at`] — its second judgement, whether the median time past can be read (maintainer decision of
+//!   2026-12-17).
 //!
 //! # Invariants
 //!
@@ -24,12 +26,13 @@ use crate::node_url::electrum_host_port;
 use futures::stream::{FuturesUnordered, StreamExt};
 
 mod readiness;
-pub(crate) use readiness::evidence_ready_at;
+pub(crate) use readiness::{chain_time_ready_at, evidence_ready_at};
 pub use readiness::{evidence_ready, not_ready_text, readiness_settings, readiness_settings_from_conf,
-                    set_readiness_settings, shared_readiness_probes, HostReadiness, NotReadyKind, ProbeBound,
-                    ReadinessProbes, ReadinessSettings, ReadyMode, ReadyRun, ReadyScope, HOST_LOG_INTERVAL_KEY,
-                    NOT_READY_MARKER, OWN_DAEMON_LABEL, PROBE_ATTEMPTS_KEY, PROBE_TIMEOUT_KEY, READY_PROBE_ATTEMPTS,
-                    READY_PROBE_TIMEOUT_SECS, READY_WINDOW_SECS};
+                    set_readiness_settings, shared_chain_time_probes, shared_readiness_probes, HostReadiness,
+                    NotReadyKind, ProbeBound, ProbePurpose, ReadinessProbes, ReadinessSettings, ReadyMode, ReadyRun,
+                    ReadyScope, CHAIN_TIME_WINDOW_SECS, HOST_LOG_INTERVAL_KEY, NOT_READY_MARKER, OWN_DAEMON_LABEL,
+                    PROBE_ATTEMPTS_KEY, PROBE_TIMEOUT_KEY, READY_PROBE_ATTEMPTS, READY_PROBE_TIMEOUT_SECS,
+                    READY_WINDOW_SECS};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::future::Future;

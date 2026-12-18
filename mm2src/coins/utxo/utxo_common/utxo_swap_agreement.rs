@@ -3,8 +3,8 @@
 // R100, read as before (one node).
 
 use super::*;
-use crate::swap_evidence::{agree, agree_with_tips, node_name, Agreement, ReadyMode, SwapEvidencePolicy};
-use crate::utxo::header_layout_fallback::HeaderReadPolicy;
+use crate::swap_evidence::{agree, agree_with_tips, node_name, Agreement, ReadyMode, ReadyRun, SwapEvidencePolicy};
+use crate::utxo::header_layout_fallback::{HeaderLayoutFallback, HeaderReadPolicy};
 use crate::utxo::rpc_clients::{ElectrumClient, SpentOutputInfo};
 
 /// The servers of an Electrum client a read is agreed on, in the pool's own preference order.
@@ -36,7 +36,8 @@ pub(crate) fn evidence_nodes(coin: &UtxoCoinFields, policy: &SwapEvidencePolicy)
 /// Electrum-backed or daemon-backed UTXO, QTUM or BCH coin under its effective `policy`. Over Electrum the servers are
 /// judged by [`ElectrumClient::swap_evidence_ready`]; a coin read through the operator's own daemon is ready while the
 /// daemon answers `getblockcount` within the probe timeout (asked in a series of attempts, at most once per window).
-/// A coin whose family has not adopted R100 is ready. `mode` is who asks ([`ReadyMode`]).
+/// Then the chain time must be readable ([`chain_time_ready`]). A coin whose family has not adopted R100 is ready.
+/// `mode` is who asks ([`ReadyMode`]).
 ///
 /// # Errors
 ///
@@ -63,23 +64,136 @@ pub(crate) async fn swap_evidence_ready_as(
         return Ok(());
     }
     match &coin.rpc_client {
-        UtxoRpcClientEnum::Electrum(client) => client.swap_evidence_ready(ticker, platform, policy, false, mode).await,
+        UtxoRpcClientEnum::Electrum(client) => {
+            client
+                .swap_evidence_ready(ticker, platform, policy, false, mode)
+                .await?
+        },
         UtxoRpcClientEnum::Native(native) => {
-            // The daemon is the node the operator trusts (R100 item 6), whatever form the stored policy takes.
-            let policy = match policy {
-                SwapEvidencePolicy::Insufficient { .. } => policy.clone(),
-                _ => SwapEvidencePolicy::OwnDaemon,
-            };
             let native = native.clone();
-            own_daemon_ready(ticker, platform, &policy, mode, move |_bound| {
+            own_daemon_ready(ticker, platform, &native_policy(policy), mode, move |_bound| {
                 // The request is built here, not inside the future: the first attempt is built by the check itself.
                 let request = native.get_block_count().compat();
                 async move { request.await.is_ok() }
             })
-            .await
+            .await?
         },
         // A Light-mode ZHTLC coin judges its lightwalletd servers itself (`ZCoin::swap_evidence_ready`); no UTXO
         // coin is built over this backend.
+        #[cfg(not(target_arch = "wasm32"))]
+        UtxoRpcClientEnum::LightWalletD(_) => return Ok(()),
+    }
+    chain_time_ready(ticker, platform, coin, policy, mode).await
+}
+
+/// The policy a coin read through the operator's own daemon is judged under: the daemon is the node the operator
+/// trusts (R100 item 6), whatever form the stored policy takes.
+fn native_policy(policy: &SwapEvidencePolicy) -> SwapEvidencePolicy {
+    match policy {
+        SwapEvidencePolicy::Insufficient { .. } => policy.clone(),
+        _ => SwapEvidencePolicy::OwnDaemon,
+    }
+}
+
+/// The second judgement of the readiness check, after the first has passed (maintainer decision of 2026-12-17 under
+/// CRD ch.51 R100): the chain time (the median time past) of `coin`, which a claim takes its lock time from and a
+/// refund waits for, has been read from as many hosts as a refund needs. Over Electrum every usable server may be
+/// asked, each at its own tip with the coin's own header reader; the own daemon is asked as [`get_current_mtp`] asks it.
+/// The names are those of [`swap_evidence_ready_as`].
+///
+/// # Errors
+///
+/// The text of [`crate::swap_evidence::not_ready_text`], which names the coin and the kind only.
+pub(crate) async fn chain_time_ready(
+    ticker: &str,
+    platform: &str,
+    coin: &UtxoCoinFields,
+    policy: &SwapEvidencePolicy,
+    mode: ReadyMode,
+) -> Result<(), String> {
+    let run = ReadyRun::of_node(mode);
+    chain_time_ready_at(ticker, platform, coin, policy, run, common::now_float()).await
+}
+
+/// [`chain_time_ready`] at the time `now`, with the settings of `run`.
+pub(crate) async fn chain_time_ready_at(
+    ticker: &str,
+    platform: &str,
+    coin: &UtxoCoinFields,
+    policy: &SwapEvidencePolicy,
+    run: ReadyRun,
+    now: f64,
+) -> Result<(), String> {
+    let own_daemon = crate::swap_evidence::shared_chain_time_probes();
+    chain_time_ready_over(ticker, platform, coin, policy, own_daemon, run, now).await
+}
+
+/// [`chain_time_ready_at`] with the reads of an own daemon kept in `own_daemon_probes`, which the node shares by
+/// process (a test passes a record of its own: the record forgets what has expired at the time of a claim, so a check
+/// at a moved time would change what another check sees). An Electrum client keeps its own record.
+pub(crate) async fn chain_time_ready_over(
+    ticker: &str,
+    platform: &str,
+    coin: &UtxoCoinFields,
+    policy: &SwapEvidencePolicy,
+    own_daemon_probes: &crate::swap_evidence::ReadinessProbes,
+    run: ReadyRun,
+    now: f64,
+) -> Result<(), String> {
+    let count = coin.conf.mtp_block_count;
+    let headers = HeaderReadPolicy::for_conf(&coin.conf);
+    // Two coins can share one client and read its headers differently: each reading has its own record.
+    let fallback = HeaderLayoutFallback::for_conf(&coin.conf).is_some();
+    let reader = format!("{:?}, fallback {fallback}, {count} blocks", headers.layout());
+    match &coin.rpc_client {
+        UtxoRpcClientEnum::Electrum(client) => {
+            client
+                .chain_time_ready_at(ticker, platform, policy, &reader, count, &headers, run, now)
+                .await
+        },
+        UtxoRpcClientEnum::Native(native) => {
+            let native = native.clone();
+            crate::swap_evidence::chain_time_ready_at(
+                ticker,
+                &native_policy(policy),
+                &[crate::swap_evidence::OWN_DAEMON_LABEL],
+                |label| (*label).to_owned(),
+                |_| true,
+                own_daemon_probes,
+                crate::swap_evidence::ReadyScope {
+                    key: &format!("{platform}, {reader}"),
+                    platform,
+                },
+                run,
+                |_| {
+                    let (native, headers) = (native.clone(), headers.clone());
+                    move |_bound| {
+                        let (native, headers) = (native.clone(), headers.clone());
+                        // Built here, as the probe of the daemon above.
+                        let tip = native.get_block_count().compat();
+                        async move {
+                            let read = match tip.await {
+                                Ok(tip) => native
+                                    .get_median_time_past_with_policy(tip, count, headers)
+                                    .compat()
+                                    .await
+                                    .map_err(|e| e.to_string()),
+                                Err(e) => Err(e.to_string()),
+                            };
+                            if let Err(e) = &read {
+                                debug!(
+                                    "swap evidence: the chain time of {} cannot be read from the own daemon: {}",
+                                    native.coin_ticker, e
+                                );
+                            }
+                            read.is_ok()
+                        }
+                    }
+                },
+                now,
+            )
+            .await
+        },
         #[cfg(not(target_arch = "wasm32"))]
         UtxoRpcClientEnum::LightWalletD(_) => Ok(()),
     }

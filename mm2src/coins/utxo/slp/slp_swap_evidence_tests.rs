@@ -338,6 +338,7 @@ fn slp_token_readiness_follows_its_platform() {
 
     block_on(async {
         let servers = start_servers(2).await;
+        servers.iter().for_each(|server| show_chain(server, 800, TIME_LOCK));
         let bchd = ["https://plat-bchd1.example", "https://plat-bchd2.example"];
         let token = slp_token(adopted_fields(&[&servers[0], &servers[1]], None), &bchd);
         let scope = crate::utxo::bchd_grpc::bchd_readiness_scope(token.platform_coin.ticker());
@@ -354,6 +355,46 @@ fn slp_token_readiness_follows_its_platform() {
             token.swap_evidence_ready().await,
             Err("FUSD: swap evidence not available (fewer than two hosts answering)".to_owned())
         );
+    });
+}
+
+/// A token reads the chain time through its platform: the platform and its token share the reads (one header list per
+/// server for both), and with unreadable headers both are refused, each text naming its own coin.
+#[test]
+fn slp_token_shares_the_chain_time_reads_of_its_platform() {
+    use crate::swap_evidence::shared_readiness_probes;
+
+    const LIST_REQUEST: &str = "blockchain.block.headers";
+    block_on(async {
+        for readable in [true, false] {
+            let servers = start_servers(2).await;
+            if readable {
+                servers.iter().for_each(|server| show_chain(server, 800, TIME_LOCK));
+            }
+            let bchd = ["https://time-bchd1.example", "https://time-bchd2.example"];
+            let token = slp_token(adopted_fields(&[&servers[0], &servers[1]], None), &bchd);
+            let platform = token.platform_coin.ticker().to_owned();
+            let scope = crate::utxo::bchd_grpc::bchd_readiness_scope(&platform);
+            for url in bchd {
+                let host = crate::swap_evidence::node_name(url);
+                shared_readiness_probes().note_answer(&scope, &host, common::now_float());
+            }
+            let expected = |ticker: &str| {
+                if readable {
+                    return Ok(());
+                }
+                Err(format!(
+                    "{ticker}: swap evidence not available (the chain time cannot be read)"
+                ))
+            };
+            assert_eq!(token.swap_evidence_ready().await, expected("FUSD"));
+            assert_eq!(token.platform_coin.swap_evidence_ready().await, expected(&platform));
+            if readable {
+                for server in &servers {
+                    assert_eq!(server.requests(LIST_REQUEST), 1, "one read per server for both coins");
+                }
+            }
+        }
     });
 }
 

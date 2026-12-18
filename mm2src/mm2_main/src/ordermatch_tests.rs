@@ -8439,12 +8439,17 @@ mod tendermint_saved_orders {
         type Unready = Arc<Mutex<HashSet<String>>>;
 
         fn mock_readiness(unready: &[&str]) -> Unready {
+            mock_readiness_of(unready, NotReadyKind::TooFewHostsAnswering)
+        }
+
+        /// The coins of `unready` are not ready with `kind`.
+        fn mock_readiness_of(unready: &[&str], kind: NotReadyKind) -> Unready {
             let set: Unready = Arc::new(Mutex::new(unready.iter().map(|t| (*t).to_owned()).collect()));
             let shared = set.clone();
             TestCoin::swap_evidence_ready.mock_safe(move |coin| {
                 let ticker = coins::MarketCoinOps::ticker(coin).to_owned();
                 let result = match shared.lock().unwrap().contains(&ticker) {
-                    true => Err(not_ready_text(&ticker, NotReadyKind::TooFewHostsAnswering)),
+                    true => Err(not_ready_text(&ticker, kind)),
                     false => Ok(()),
                 };
                 MockResult::Return(Box::pin(async move { result }))
@@ -9237,6 +9242,87 @@ mod tendermint_saved_orders {
                 "REL: swap evidence not available (the own daemon is not answering); try again when the coin's servers \
                  answer"
             );
+        }
+
+        /// The text a taker gets while the chain time of a coin cannot be read says what is at stake, not that a
+        /// server is silent.
+        #[test]
+        fn the_taker_text_of_an_unreadable_chain_time_names_the_claim_and_the_refund() {
+            assert_eq!(
+                taker_refusal_text(&not_ready_text("REL", NotReadyKind::ChainTimeUnreadable)),
+                "REL: swap evidence not available (the chain time cannot be read); a claim or refund of this coin could \
+                 not be built now; try again later"
+            );
+        }
+
+        /// While the chain time of a coin cannot be read (maintainer decision of 2026-12-17 under CRD ch.51 R100), its
+        /// orders are paused and a request for such an order gets no answer; once it can be read, the orders are
+        /// announced again, with one line for each change.
+        #[test]
+        fn an_unreadable_chain_time_pauses_the_orders_until_it_can_be_read() {
+            let mut node = Restart::new(conf_with_a_wallet_only_test_coin());
+            node.activate(&TEST_COINS);
+            let unreadable = announceable("BASE", "REL");
+            let other = announceable("BASE", "OTHER");
+            for order in [&unreadable, &other] {
+                add_maker(&node, order);
+                maker_order_created_p2p_notify(node.ctx.clone(), order, vec![], vec![]);
+            }
+            let (octx, pubkey) = (node.octx(), pubkey(&node));
+            octx.wait_trie_ops_flushed();
+            node.published();
+            let unready = mock_readiness_of(&["REL"], NotReadyKind::ChainTimeUnreadable);
+            lp_connect_start_bob.mock_safe(|_, _, _| panic!("no swap starts from a request alone"));
+
+            block_on(broadcast_keep_alives_for_own_pubkeys(&node.ctx, &octx, &pubkey));
+            assert_eq!(keep_alive_pairs(&node.published()), vec!["BASE:OTHER"]);
+            let paused = "REL: swap evidence not available (the chain time cannot be read); its orders are paused";
+            assert_eq!(pause_lines(&node), vec![paused]);
+            block_on(process_taker_request(
+                node.ctx.clone(),
+                H256Json::default(),
+                request_for(&unreadable),
+            ));
+            assert_eq!(node.published().len(), 0, "the request is declined");
+            assert_eq!(node.maker_uuids().len(), 2, "a paused order stays");
+
+            unready.lock().unwrap().clear();
+            block_on(broadcast_keep_alives_for_own_pubkeys(&node.ctx, &octx, &pubkey));
+            octx.wait_trie_ops_flushed();
+            assert_eq!(announced(&node.published()), vec![unreadable.uuid], "announced again");
+            let resumed = "REL: swap evidence available again; its orders are resumed";
+            assert_eq!(pause_lines(&node), vec![paused, resumed]);
+        }
+
+        /// A taker's `buy` while the chain time of one of its coins cannot be read is refused with the text, before the
+        /// request is sent.
+        #[test]
+        fn buy_while_the_chain_time_cannot_be_read_is_refused_with_the_text() {
+            let node = Restart::new(conf_with_a_wallet_only_test_coin());
+            node.activate(&TEST_COINS);
+            let unready = mock_readiness_of(&["REL"], NotReadyKind::ChainTimeUnreadable);
+            let base = MmCoinEnum::Test(TestCoin::new("BASE"));
+            let rel = MmCoinEnum::Test(TestCoin::new("REL"));
+            let buy = || {
+                let input: AutoBuyInput = json::from_value(json::json!({
+                    "base": "BASE", "rel": "REL", "price": "1", "volume": "1", "method": "buy"
+                }))
+                .unwrap();
+                block_on(lp_auto_buy(&node.ctx, &base, &rel, input))
+            };
+            let error = buy().expect_err("refused");
+            assert!(
+                error.contains(
+                    "REL: swap evidence not available (the chain time cannot be read); a claim or refund of this coin \
+                     could not be built now; try again later"
+                ),
+                "{error}"
+            );
+            unready.lock().unwrap().clear();
+            // Whatever else the test node answers, it is not this refusal.
+            if let Err(error) = buy() {
+                assert!(!error.contains("swap evidence not available"), "{error}");
+            }
         }
 
         /// The wallet scan of a Light-mode shielded coin in the readiness check (maintainer decision of 2026-12-17

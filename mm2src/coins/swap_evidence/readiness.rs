@@ -8,12 +8,15 @@
 //! # Public exports
 //!
 //! - [`evidence_ready`] — the shared decision over a coin's nodes under its effective policy, in one [`ReadyMode`].
+//! - [`chain_time_ready_at`] — the second judgement of a UTXO, BCH or QTUM coin (maintainer decision of 2026-12-17): has
+//!   the median time past been read from as many hosts as a refund needs.
 //! - [`HostReadiness`], [`NotReadyKind`], [`not_ready_text`] — what a family knows of a node, and the one text of a
 //!   coin that is not ready.
-//! - [`ReadinessProbes`] — the record of the readiness probes, at most one series per host and [`READY_WINDOW_SECS`].
+//! - [`ReadinessProbes`] — the record of the readiness probes, at most one series per host and [`READY_WINDOW_SECS`],
+//!   for one [`ProbePurpose`].
 //! - [`ReadinessSettings`] — the operator's settings of the probes (`swap_evidence_probe_attempts`,
 //!   `swap_evidence_probe_timeout_s`, `swap_evidence_host_log_interval_s`).
-//! - [`READY_WINDOW_SECS`], [`READY_PROBE_TIMEOUT_SECS`].
+//! - [`READY_WINDOW_SECS`], [`CHAIN_TIME_WINDOW_SECS`], [`READY_PROBE_TIMEOUT_SECS`].
 //!
 //! # Invariants
 //!
@@ -41,6 +44,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// How long, in seconds, an answer of a host counts as recent for the readiness check; also the least gap between
 /// two readiness probe series of one host.
 pub const READY_WINDOW_SECS: f64 = 60.;
+
+/// How long, in seconds, a successful read of the chain time from a host counts ([`ProbePurpose::ChainTime`]). A failed
+/// one counts for [`READY_WINDOW_SECS`].
+pub const CHAIN_TIME_WINDOW_SECS: f64 = 300.;
 
 /// The default bound, in seconds, of one readiness probe attempt (`swap_evidence_probe_timeout_s`).
 pub const READY_PROBE_TIMEOUT_SECS: f64 = 5.;
@@ -75,6 +82,43 @@ impl<T: Send + 'static> ProbeBound for T {}
 pub trait ProbeBound: 'static {}
 #[cfg(target_arch = "wasm32")]
 impl<T: 'static> ProbeBound for T {}
+
+/// What the series of a [`ReadinessProbes`] ask of a host. It decides how long an outcome counts and how the host
+/// lines read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProbePurpose {
+    /// Whether the host answers at all.
+    #[default]
+    Answering,
+    /// Whether the chain time (the median time past) can be read from the host.
+    ChainTime,
+}
+
+impl ProbePurpose {
+    /// How long, in seconds, the outcome of a series that ended in `phase` counts.
+    fn window_secs(self, phase: Phase) -> f64 {
+        match (self, phase) {
+            (ProbePurpose::ChainTime, Phase::Answered) => CHAIN_TIME_WINDOW_SECS,
+            _ => READY_WINDOW_SECS,
+        }
+    }
+
+    /// What a host line says of a host whose series failed.
+    fn failed_phrase(self) -> &'static str {
+        match self {
+            ProbePurpose::Answering => "is not answering",
+            ProbePurpose::ChainTime => "gives no chain time",
+        }
+    }
+
+    /// What a host line says of such a host once an attempt succeeds.
+    fn recovered_phrase(self) -> &'static str {
+        match self {
+            ProbePurpose::Answering => "answers again",
+            ProbePurpose::ChainTime => "gives the chain time again",
+        }
+    }
+}
 
 /// For whom the readiness is judged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,6 +238,9 @@ pub enum NotReadyKind {
     TooFewContractHistoryHosts,
     /// A QRC20 token with a trusted node: that node has not served the contract-event history.
     TrustedNodeNoContractHistory,
+    /// The median time past could not be read from as many hosts as a refund needs, whatever the policy (maintainer
+    /// decision of 2026-12-17).
+    ChainTimeUnreadable,
 }
 
 impl NotReadyKind {
@@ -206,6 +253,7 @@ impl NotReadyKind {
             NotReadyKind::OwnDaemonSilent => "the own daemon is not answering",
             NotReadyKind::TooFewContractHistoryHosts => "fewer than two hosts serve the contract-event history",
             NotReadyKind::TrustedNodeNoContractHistory => "the trusted node does not serve the contract-event history",
+            NotReadyKind::ChainTimeUnreadable => "the chain time cannot be read",
         }
     }
 }
@@ -220,21 +268,23 @@ pub fn not_ready_text(ticker: &str, kind: NotReadyKind) -> String {
 pub const OWN_DAEMON_LABEL: &str = "own daemon";
 
 /// The INFO line of a host that does not answer: `"swap evidence: host {host[:port]} of {platform} is not answering
-/// ({n} coins affected)"`.
-fn silent_host_line(label: &str, platform: &str, coins: usize) -> String {
+/// ({n} coins affected)"`; `purpose` gives the verb ([`ProbePurpose::failed_phrase`]).
+fn silent_host_line(purpose: ProbePurpose, label: &str, platform: &str, coins: usize) -> String {
+    let failed = purpose.failed_phrase();
     if label == OWN_DAEMON_LABEL {
-        return format!("swap evidence: the own daemon of {platform} is not answering");
+        return format!("swap evidence: the own daemon of {platform} {failed}");
     }
     let noun = if coins == 1 { "coin" } else { "coins" };
-    format!("swap evidence: host {label} of {platform} is not answering ({coins} {noun} affected)")
+    format!("swap evidence: host {label} of {platform} {failed} ({coins} {noun} affected)")
 }
 
 /// The INFO line of a host logged as silent that answers again.
-fn answering_again_line(label: &str, platform: &str) -> String {
+fn answering_again_line(purpose: ProbePurpose, label: &str, platform: &str) -> String {
+    let recovered = purpose.recovered_phrase();
     if label == OWN_DAEMON_LABEL {
-        return format!("swap evidence: the own daemon of {platform} answers again");
+        return format!("swap evidence: the own daemon of {platform} {recovered}");
     }
-    format!("swap evidence: host {label} of {platform} answers again")
+    format!("swap evidence: host {label} of {platform} {recovered}")
 }
 
 /// Where a check records its probes and its host lines: the `key` groups the hosts that are probed once for all the
@@ -300,11 +350,12 @@ struct ProbeRecord {
 }
 
 impl ProbeRecord {
-    /// Whether the record no longer counts at `now`: a final one [`READY_WINDOW_SECS`] after the series ended, one
-    /// that has not ended (a lost task) once it is older than the longest a series can take.
-    fn expired(&self, now: f64) -> bool {
+    /// Whether the record no longer counts at `now`: a final one the window of its outcome
+    /// ([`ProbePurpose::window_secs`]) after the series ended, one that has not ended (a lost task) once it is older
+    /// than the longest a series can take.
+    fn expired(&self, now: f64, purpose: ProbePurpose) -> bool {
         if self.phase.is_final() {
-            now - self.ended_at >= READY_WINDOW_SECS
+            now - self.ended_at >= purpose.window_secs(self.phase)
         } else {
             now - self.at >= self.max_age
         }
@@ -334,6 +385,7 @@ struct ScopeLog {
 
 #[derive(Debug, Default)]
 struct ProbesInner {
+    purpose: ProbePurpose,
     records: Mutex<HashMap<String, ProbeRecord>>,
     logs: Mutex<HashMap<String, ScopeLog>>,
     /// The keys whose last series failed whole and that have not answered since: such a host does not count as
@@ -346,7 +398,8 @@ struct ProbesInner {
 
 /// The readiness probes of a set of nodes: when each key (a host, under a scope) was last probed and how that ended.
 /// A key is probed by at most one series per [`READY_WINDOW_SECS`]; a series that answered counts as an answer of the
-/// host for that long, one that failed as "not answering" for that long. Cloning shares the record.
+/// host for that long, one that failed as "not answering" for that long. With [`ProbePurpose::ChainTime`] an answer
+/// counts for [`CHAIN_TIME_WINDOW_SECS`]. Cloning shares the record.
 #[derive(Clone, Debug, Default)]
 pub struct ReadinessProbes {
     inner: Arc<ProbesInner>,
@@ -357,12 +410,25 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl ReadinessProbes {
+    /// An empty record for `purpose` (the default is [`ProbePurpose::Answering`]).
+    pub fn for_purpose(purpose: ProbePurpose) -> ReadinessProbes {
+        ReadinessProbes {
+            inner: Arc::new(ProbesInner {
+                purpose,
+                ..ProbesInner::default()
+            }),
+        }
+    }
+
+    /// Whether the last series of `key` failed whole and no answer came since.
+    fn last_series_failed(&self, key: &str) -> bool { lock(&self.inner.failed_since_answer).contains(key) }
+
     /// How a check in `mode` sees `key` at `now`; `None` when nothing recent is known of it.
     fn view(&self, key: &str, now: f64, mode: ReadyMode) -> Option<HostView> {
-        let sticky = lock(&self.inner.failed_since_answer).contains(key);
+        let sticky = self.last_series_failed(key);
         let records = lock(&self.inner.records);
         let record = records.get(key)?;
-        if record.expired(now) {
+        if record.expired(now, self.inner.purpose) {
             return None;
         }
         // What a failed attempt leaves: the host fails after the last one, and until then only a swap start doubts it.
@@ -389,15 +455,19 @@ impl ReadinessProbes {
 
     /// Claims a series of `key` at `now`: `true` when none was claimed within the window (and none still runs), which
     /// marks the key as being probed. Final records older than the window are dropped here.
-    fn claim(&self, key: &str, now: f64, settings: ReadinessSettings) -> bool {
+    fn claim(&self, key: &str, now: f64, settings: ReadinessSettings) -> bool { self.claim_at(key, now, now, settings) }
+
+    /// [`Self::claim`] by a check that judges at `now`, of a series that starts at `start`: the second round of a
+    /// check starts later than the check, and the age of a record counts from its own start.
+    fn claim_at(&self, key: &str, now: f64, start: f64, settings: ReadinessSettings) -> bool {
         let mut records = lock(&self.inner.records);
-        records.retain(|_, record| !record.expired(now));
+        records.retain(|_, record| !record.expired(now, self.inner.purpose));
         if records.contains_key(key) {
             return false;
         }
         records.insert(key.to_owned(), ProbeRecord {
-            at: now,
-            ended_at: now,
+            at: start,
+            ended_at: start,
             // Every attempt and every gap, and one more bound as a margin.
             max_age: f64::from(settings.attempts) * (settings.probe_timeout_s + settings.retry_gap_s)
                 + settings.probe_timeout_s,
@@ -520,7 +590,8 @@ impl ReadinessProbes {
             },
             Some((_, last)) if at - *last >= interval => {
                 *last = at;
-                let line = silent_host_line(label, &log.platform, log.coins.get(host).map_or(0, BTreeSet::len));
+                let coins = log.coins.get(host).map_or(0, BTreeSet::len);
+                let line = silent_host_line(self.inner.purpose, label, &log.platform, coins);
                 self.log_line(line);
             },
             Some(_) => {},
@@ -536,7 +607,7 @@ impl ReadinessProbes {
             return;
         };
         if let Some((label, _)) = log.silent.remove(host) {
-            self.log_line(answering_again_line(&label, &log.platform));
+            self.log_line(answering_again_line(self.inner.purpose, &label, &log.platform));
             self.log_silent_hosts(log, at);
         }
     }
@@ -546,6 +617,7 @@ impl ReadinessProbes {
         for (host, (label, last)) in log.silent.iter_mut() {
             *last = at;
             self.log_line(silent_host_line(
+                self.inner.purpose,
                 label,
                 &platform,
                 log.coins.get(host).map_or(0, BTreeSet::len),
@@ -565,7 +637,7 @@ impl ReadinessProbes {
 
     /// When the series of `key` ended, if it has (tests).
     #[cfg(test)]
-    fn records_ended_at(&self, key: &str) -> Option<f64> {
+    pub(crate) fn records_ended_at(&self, key: &str) -> Option<f64> {
         lock(&self.inner.records)
             .get(key)
             .filter(|r| r.phase.is_final())
@@ -591,6 +663,12 @@ fn probe_key(scope: &str, host: &str) -> String { format!("{scope}|{host}") }
 pub fn shared_readiness_probes() -> &'static ReadinessProbes {
     static SHARED: OnceLock<ReadinessProbes> = OnceLock::new();
     SHARED.get_or_init(ReadinessProbes::default)
+}
+
+/// [`shared_readiness_probes`] for the chain time of the own daemons.
+pub fn shared_chain_time_probes() -> &'static ReadinessProbes {
+    static SHARED: OnceLock<ReadinessProbes> = OnceLock::new();
+    SHARED.get_or_init(|| ReadinessProbes::for_purpose(ProbePurpose::ChainTime))
 }
 
 /// The series of attempts on one host: runs as a task of its own, so a check never waits for more than one attempt.
@@ -649,6 +727,94 @@ where
             Timer::sleep(self.settings.retry_gap_s).await;
         }
     }
+}
+
+/// The hosts a coin is judged over under its policy.
+struct JudgedHosts {
+    /// How many of them must count.
+    needed: usize,
+    /// The kind when fewer answer.
+    silent: NotReadyKind,
+    /// The hosts with the indexes of their nodes, in list order.
+    hosts: Vec<(String, Vec<usize>)>,
+}
+
+/// The hosts of the nodes `labels` that count under `policy`; `None` for a family that has not adopted R100.
+///
+/// # Errors
+///
+/// The [`not_ready_text`] of a coin with too few nodes.
+fn judged_hosts(ticker: &str, policy: &SwapEvidencePolicy, labels: &[String]) -> Result<Option<JudgedHosts>, String> {
+    let (needed, silent, candidates): (usize, NotReadyKind, Vec<usize>) = match policy {
+        SwapEvidencePolicy::NotAdopted => return Ok(None),
+        SwapEvidencePolicy::Insufficient { .. } => return Err(not_ready_text(ticker, NotReadyKind::TooFewNodes)),
+        SwapEvidencePolicy::TwoNodes { .. } => (2, NotReadyKind::TooFewHostsAnswering, (0..labels.len()).collect()),
+        SwapEvidencePolicy::Trusted { node } => {
+            let trusted = node_name(node);
+            (
+                1,
+                NotReadyKind::TrustedNodeSilent,
+                (0..labels.len())
+                    .filter(|index| node_name(&labels[*index]) == trusted)
+                    .collect(),
+            )
+        },
+        SwapEvidencePolicy::OwnDaemon => (1, NotReadyKind::OwnDaemonSilent, (0..labels.len()).collect()),
+    };
+
+    // The candidates by host, in list order.
+    let mut hosts: Vec<(String, Vec<usize>)> = Vec::new();
+    for index in candidates {
+        let host = host_of(&labels[index]);
+        match hosts.iter_mut().find(|(known_host, _)| *known_host == host) {
+            Some((_, members)) => members.push(index),
+            None => hosts.push((host, vec![index])),
+        }
+    }
+    Ok(Some(JudgedHosts { needed, silent, hosts }))
+}
+
+/// Starts the series the check has claimed at `claimed_at` for `host` of the scope, over its node `label`.
+fn start_series<G, Fut>(
+    probes: &ReadinessProbes,
+    scope: ReadyScope<'_>,
+    host: &str,
+    label: &str,
+    claimed_at: f64,
+    settings: ReadinessSettings,
+    attempt: G,
+) where
+    G: Fn(f64) -> Fut + ProbeBound,
+    Fut: Future<Output = bool> + ProbeBound,
+{
+    let series = Series {
+        probes: probes.clone(),
+        key: probe_key(scope.key, host),
+        scope_key: scope.key.to_owned(),
+        host: host.to_owned(),
+        label: if label == OWN_DAEMON_LABEL {
+            OWN_DAEMON_LABEL.to_owned()
+        } else {
+            node_name(label)
+        },
+        claimed_at,
+        settings,
+        first: Some(attempt(settings.probe_timeout_s)),
+        probe: attempt,
+    };
+    common::executor::spawn(series.run());
+}
+
+/// Waits for the running attempts `in_flight`: each a key and the number of its attempts that had ended.
+async fn wait_attempts(probes: &ReadinessProbes, in_flight: Vec<(String, u32)>, settings: ReadinessSettings) {
+    // The attempt is bounded by its own timer; the margin only keeps a lost task from holding the check.
+    let bound = settings.probe_timeout_s + 1.;
+    join_all(
+        in_flight
+            .iter()
+            .map(|(key, seen)| probes.wait_attempt(key, *seen, bound)),
+    )
+    .await;
 }
 
 /// Whether the coin `ticker` can start a swap now (`run.mode`) under its effective `policy`, over its `nodes`.
@@ -720,32 +886,9 @@ where
     Fut: Future<Output = bool> + ProbeBound,
 {
     let labels: Vec<String> = nodes.iter().map(&label).collect();
-    let (needed, kind, candidates): (usize, NotReadyKind, Vec<usize>) = match policy {
-        SwapEvidencePolicy::NotAdopted => return Ok(()),
-        SwapEvidencePolicy::Insufficient { .. } => return Err(not_ready_text(ticker, NotReadyKind::TooFewNodes)),
-        SwapEvidencePolicy::TwoNodes { .. } => (2, NotReadyKind::TooFewHostsAnswering, (0..nodes.len()).collect()),
-        SwapEvidencePolicy::Trusted { node } => {
-            let trusted = node_name(node);
-            (
-                1,
-                NotReadyKind::TrustedNodeSilent,
-                (0..nodes.len())
-                    .filter(|index| node_name(&labels[*index]) == trusted)
-                    .collect(),
-            )
-        },
-        SwapEvidencePolicy::OwnDaemon => (1, NotReadyKind::OwnDaemonSilent, (0..nodes.len()).collect()),
+    let Some(JudgedHosts { needed, silent, hosts }) = judged_hosts(ticker, policy, &labels)? else {
+        return Ok(());
     };
-
-    // The candidates by host, in list order.
-    let mut hosts: Vec<(String, Vec<usize>)> = Vec::new();
-    for index in candidates {
-        let host = host_of(&labels[index]);
-        match hosts.iter_mut().find(|(known_host, _)| *known_host == host) {
-            Some((_, members)) => members.push(index),
-            None => hosts.push((host, vec![index])),
-        }
-    }
     let key_of = |host: &str| probe_key(scope.key, host);
     let ReadyRun { mode, settings } = run;
 
@@ -806,23 +949,15 @@ where
             .find(|index| known(&nodes[**index]) == HostReadiness::Unknown)
             .copied()
             .unwrap_or(members[0]);
-        let attempt = probe(&nodes[member]);
-        let series = Series {
-            probes: probes.clone(),
-            key,
-            scope_key: scope.key.to_owned(),
-            host: host.clone(),
-            label: if labels[member] == OWN_DAEMON_LABEL {
-                OWN_DAEMON_LABEL.to_owned()
-            } else {
-                node_name(&labels[member])
-            },
-            claimed_at: now,
+        start_series(
+            probes,
+            scope,
+            host,
+            &labels[member],
+            now,
             settings,
-            first: Some(attempt(settings.probe_timeout_s)),
-            probe: attempt,
-        };
-        common::executor::spawn(series.run());
+            probe(&nodes[member]),
+        );
     }
 
     // The hosts whose attempt decides: the check waits for that attempt only, then judges again.
@@ -830,18 +965,155 @@ where
     if answering >= needed {
         return Ok(());
     }
-    // The attempt is bounded by its own timer; the margin only keeps a lost task from holding the check.
-    join_all(in_flight.iter().map(|(position, seen)| {
-        let key = key_of(&hosts[*position].0);
-        async move { probes.wait_attempt(&key, *seen, settings.probe_timeout_s + 1.).await }
-    }))
-    .await;
+    let in_flight = in_flight
+        .into_iter()
+        .map(|(position, seen)| (key_of(&hosts[position].0), seen))
+        .collect();
+    wait_attempts(probes, in_flight, settings).await;
     let (answering, _, _) = evaluate();
     if answering >= needed {
         Ok(())
     } else {
-        Err(not_ready_text(ticker, kind))
+        Err(not_ready_text(ticker, silent))
     }
+}
+
+/// Whether the chain time (the median time past) of the coin `ticker` can be read at `now` from as many hosts of its `nodes`
+/// as a refund needs under `policy` (maintainer decision of 2026-12-17 under CRD ch.51 R100): two distinct hosts, the
+/// trusted node, or the own daemon. It is asked after [`evidence_ready`] has passed.
+///
+/// `read(node)` gives the closure that reads the value from that node once; only its success counts, and the values
+/// are not compared. `probes` (a record of [`ProbePurpose::ChainTime`]) keeps a read that worked for
+/// [`CHAIN_TIME_WINDOW_SECS`] and a failed series for [`READY_WINDOW_SECS`]. `answering` is whether the family sees the
+/// node answering: it decides only who is asked first and never counts as a read.
+///
+/// The hosts nothing recent is known of are asked in at most two rounds: first as many as are missing, the answering
+/// ones first and the ones whose last series failed last; then, when that was not enough, all the others. When too few
+/// hosts without a failed last series are left for the first round, all are asked at once and there is no second
+/// round. A host another check is asking at this moment is waited for. The check waits for one attempt per round.
+///
+/// # Errors
+///
+/// The [`not_ready_text`] of the coin, with [`NotReadyKind::ChainTimeUnreadable`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn chain_time_ready_at<N, F, G, Fut>(
+    ticker: &str,
+    policy: &SwapEvidencePolicy,
+    nodes: &[N],
+    label: impl Fn(&N) -> String,
+    answering: impl Fn(&N) -> bool,
+    probes: &ReadinessProbes,
+    scope: ReadyScope<'_>,
+    run: ReadyRun,
+    read: F,
+    now: f64,
+) -> Result<(), String>
+where
+    F: Fn(&N) -> G,
+    G: Fn(f64) -> Fut + ProbeBound,
+    Fut: Future<Output = bool> + ProbeBound,
+{
+    let started = common::now_float();
+    let labels: Vec<String> = nodes.iter().map(&label).collect();
+    let Some(JudgedHosts { needed, hosts, .. }) = judged_hosts(ticker, policy, &labels)? else {
+        return Ok(());
+    };
+    let ReadyRun { mode, settings } = run;
+    for (host, _) in hosts.iter() {
+        probes.note_coin(scope, host, ticker);
+    }
+    let key_of = |position: usize| probe_key(scope.key, &hosts[position].0);
+    let failed_before: Vec<bool> = (0..hosts.len())
+        .map(|position| probes.last_series_failed(&key_of(position)))
+        .collect();
+
+    // How the hosts stand: how many count, the ones whose attempt runs, the ones nothing recent is known of.
+    let evaluate = || {
+        let mut counted = 0;
+        let mut in_flight: Vec<(usize, u32)> = Vec::new();
+        let mut unknown: Vec<usize> = Vec::new();
+        for position in 0..hosts.len() {
+            match probes.view(&key_of(position), now, mode) {
+                Some(HostView::Yes) => counted += 1,
+                Some(HostView::No) => {},
+                Some(HostView::InFlight { seen }) => in_flight.push((position, seen)),
+                None => unknown.push(position),
+            }
+        }
+        (counted, in_flight, unknown)
+    };
+    // Asks the hosts of one round, whose series start at `start`.
+    let ask = |round: &[usize], start: f64| {
+        for position in round {
+            let (host, members) = &hosts[*position];
+            if !probes.claim_at(&key_of(*position), now, start, settings) {
+                continue;
+            }
+            let member = members
+                .iter()
+                .find(|index| answering(&nodes[**index]))
+                .copied()
+                .unwrap_or(members[0]);
+            start_series(
+                probes,
+                scope,
+                host,
+                &labels[member],
+                start,
+                settings,
+                read(&nodes[member]),
+            );
+        }
+    };
+
+    let (counted, in_flight, mut round) = evaluate();
+    if counted >= needed {
+        return Ok(());
+    }
+    // A question of another check that still runs is as good as one of this check, unless its host failed before.
+    let awaited = in_flight
+        .iter()
+        .filter(|(position, _)| !failed_before[*position])
+        .count();
+    let missing = needed.saturating_sub(counted + awaited);
+    // `false` sorts first; equals keep the list order.
+    round.sort_by_cached_key(|position| {
+        let seen_answering = hosts[*position].1.iter().any(|index| answering(&nodes[*index]));
+        (failed_before[*position], !seen_answering)
+    });
+    let likely = round.iter().filter(|position| !failed_before[**position]).count();
+    let rest = if likely < missing {
+        Vec::new()
+    } else {
+        round.split_off(missing)
+    };
+
+    // Whether enough hosts count once the attempts that run now have ended.
+    let enough_after_wait = || async {
+        let (counted, in_flight, _) = evaluate();
+        if counted >= needed {
+            return true;
+        }
+        let in_flight = in_flight
+            .into_iter()
+            .map(|(position, seen)| (key_of(position), seen))
+            .collect();
+        wait_attempts(probes, in_flight, settings).await;
+        evaluate().0 >= needed
+    };
+
+    ask(&round, now);
+    if enough_after_wait().await {
+        return Ok(());
+    }
+    // The second round starts after the wait for the first one.
+    if !rest.is_empty() {
+        ask(&rest, now + (common::now_float() - started));
+        if enough_after_wait().await {
+            return Ok(());
+        }
+    }
+    Err(not_ready_text(ticker, NotReadyKind::ChainTimeUnreadable))
 }
 
 #[cfg(test)]
@@ -1862,11 +2134,500 @@ mod tests {
             NotReadyKind::OwnDaemonSilent,
             NotReadyKind::TooFewContractHistoryHosts,
             NotReadyKind::TrustedNodeNoContractHistory,
+            NotReadyKind::ChainTimeUnreadable,
         ] {
             let text = not_ready_text("KMD", kind);
             assert!(text.starts_with("KMD: swap evidence not available ("));
             assert!(!text.contains("://"), "{text}");
             assert_eq!(text.matches(':').count(), 1, "only the ticker's colon: {text}");
+        }
+    }
+
+    /// The chain time in the readiness check (maintainer decision of 2026-12-17 under CRD ch.51 R100, T75).
+    mod chain_time {
+        use super::*;
+
+        const UNREADABLE: &str = "T: swap evidence not available (the chain time cannot be read)";
+
+        fn probes() -> ReadinessProbes { ReadinessProbes::for_purpose(ProbePurpose::ChainTime) }
+
+        /// Runs the chain-time check of coin `ticker` over `nodes` at `now`; `Answering` is what the pool sees of a
+        /// node, and its script is how its reads end.
+        async fn judge(
+            ticker: &str,
+            policy: &SwapEvidencePolicy,
+            nodes: &[Node],
+            probes: &ReadinessProbes,
+            now: f64,
+            run: ReadyRun,
+            calls: &Calls,
+        ) -> Result<(), String> {
+            chain_time_ready_at(
+                ticker,
+                policy,
+                nodes,
+                |node| node.label.to_owned(),
+                |node| node.known == Answering,
+                probes,
+                ReadyScope {
+                    key: "T",
+                    platform: "T",
+                },
+                run,
+                |node: &Node| {
+                    let (node, calls) = (node.clone(), calls.clone());
+                    let attempts = AtomicUsize::new(0);
+                    move |_bound| {
+                        calls.lock().unwrap().push(node.label);
+                        let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                        let step = *node.script.get(attempt).or(node.script.last()).unwrap();
+                        let gate = node.gate.clone();
+                        async move {
+                            match step {
+                                Answer(answer) => answer,
+                                Held(opened, answer) => {
+                                    while gate.load(Ordering::SeqCst) < opened {
+                                        Timer::sleep_ms(2).await;
+                                    }
+                                    answer
+                                },
+                                Never => futures::future::pending().await,
+                                After(..) => unreachable!("not used by these tests"),
+                            }
+                        }
+                    }
+                },
+                now,
+            )
+            .await
+        }
+
+        /// The strict check of "T" at `now` with series of one attempt: its outcome and the nodes read, in order, once
+        /// every series has ended.
+        fn check(
+            policy: &SwapEvidencePolicy,
+            nodes: &[Node],
+            probes: &ReadinessProbes,
+            now: f64,
+        ) -> (Result<(), String>, Vec<&'static str>) {
+            let calls: Calls = Arc::default();
+            let run = held_run_of(ReadyMode::Strict, 1);
+            let outcome = block_on(judge("T", policy, nodes, probes, now, run, &calls));
+            block_on(settle(probes, nodes, now));
+            let asked = calls.lock().unwrap().clone();
+            (outcome, asked)
+        }
+
+        fn unreadable() -> Result<(), String> { Err(UNREADABLE.to_owned()) }
+
+        /// Marks `host` as one whose last series failed whole, with its record expired.
+        fn mark_failed_before(probes: &ReadinessProbes, host: &str) {
+            lock(&probes.inner.failed_since_answer).insert(probe_key("T", host));
+        }
+
+        /// Waits until `calls` holds `label`; fails the test when that does not happen within 10 s.
+        async fn until_asked(calls: &Calls, label: &str) {
+            for _ in 0..5000 {
+                if calls.lock().unwrap().contains(&label) {
+                    return;
+                }
+                Timer::sleep_ms(2).await;
+            }
+            panic!("{label} was not asked within 10 s");
+        }
+
+        /// A failed read counts for 60 s and one that worked for 300 s, each from the end of its series.
+        #[test]
+        fn a_failed_host_is_asked_again_after_60_s_and_a_read_one_after_300_s() {
+            let probes = probes();
+            let a = node("a.example:1", Answering, Some(true));
+            let down = [a.clone(), node("b.example:1", Answering, Some(false))];
+            assert_eq!(
+                check(&two_nodes(), &down, &probes, 1000.),
+                (unreadable(), vec!["a.example:1", "b.example:1"])
+            );
+            let read_a = probes.records_ended_at("T|a.example").unwrap();
+            let failed_b = probes.records_ended_at("T|b.example").unwrap();
+            assert_eq!(
+                check(&two_nodes(), &down, &probes, failed_b + 59.9),
+                (unreadable(), vec![]),
+                "a failed read counts for 60 s"
+            );
+            let up = [a, node("b.example:1", Answering, Some(true))];
+            assert_eq!(
+                check(&two_nodes(), &up, &probes, failed_b + 60.1),
+                (Ok(()), vec!["b.example:1"]),
+                "only the failed host is asked after 60 s"
+            );
+            assert_eq!(
+                check(&two_nodes(), &up, &probes, read_a + 299.9),
+                (Ok(()), vec![]),
+                "nothing is asked while two reads count"
+            );
+            assert_eq!(
+                check(&two_nodes(), &up, &probes, read_a + 300.1),
+                (Ok(()), vec!["a.example:1"]),
+                "a read counts for 300 s"
+            );
+        }
+
+        /// The healthy case reads from exactly as many hosts as are needed, the ones the pool sees answering first
+        /// and the ones whose last series failed last.
+        #[test]
+        fn as_many_hosts_as_needed_are_asked_in_the_order_of_their_rank() {
+            let probes = probes();
+            let nodes = [
+                node("a.example:1", Unknown, Some(true)),
+                node("b.example:1", Answering, Some(true)),
+                node("c.example:1", Answering, Some(true)),
+                node("d.example:1", Answering, Some(true)),
+            ];
+            assert_eq!(
+                check(&two_nodes(), &nodes, &probes, 1000.),
+                (Ok(()), vec!["b.example:1", "c.example:1"])
+            );
+            assert_eq!(check(&two_nodes(), &nodes, &probes, 1001.), (Ok(()), vec![]));
+
+            let probes = self::probes();
+            mark_failed_before(&probes, "b.example");
+            mark_failed_before(&probes, "c.example");
+            assert_eq!(
+                check(&two_nodes(), &nodes, &probes, 1000.),
+                (Ok(()), vec!["d.example:1", "a.example:1"])
+            );
+        }
+
+        /// What the pool knows of a host only orders the hosts: servers that answer a ping and cannot be read are
+        /// not ready, whatever the mode once their series has failed.
+        #[test]
+        fn a_ping_answer_is_no_read() {
+            let probes = probes();
+            let nodes = [
+                node("a.example:1", Answering, Some(false)),
+                node("b.example:1", Answering, Some(false)),
+            ];
+            assert_eq!(
+                check(&two_nodes(), &nodes, &probes, 1000.),
+                (unreadable(), vec!["a.example:1", "b.example:1"])
+            );
+            let calls: Calls = Arc::default();
+            let pause = held_run_of(ReadyMode::Pause, 1);
+            assert_eq!(
+                block_on(judge("T", &two_nodes(), &nodes, &probes, 1001., pause, &calls)),
+                unreadable()
+            );
+            assert!(calls.lock().unwrap().is_empty());
+        }
+
+        /// Three hosts of which one fails or never answers: the second round asks the third host and the coin is ready.
+        #[test]
+        fn the_second_round_makes_up_for_a_host_that_fails_or_never_answers() {
+            for (script, bound) in [(Answer(false), 30.), (Never, 2.)] {
+                let probes = probes();
+                let nodes = [
+                    scripted("a.example:1", &[script]),
+                    node("b.example:1", Unknown, Some(true)),
+                    node("c.example:1", Unknown, Some(true)),
+                ];
+                let calls: Calls = Arc::default();
+                let mut run = run_of(ReadyMode::Strict, 1);
+                run.settings.probe_timeout_s = bound;
+                assert_eq!(
+                    block_on(judge("T", &two_nodes(), &nodes, &probes, 1000., run, &calls)),
+                    Ok(())
+                );
+                assert_eq!(*calls.lock().unwrap(), vec![
+                    "a.example:1",
+                    "b.example:1",
+                    "c.example:1"
+                ]);
+            }
+        }
+
+        /// A maker's orders: a host counts until its last attempt has failed, and then another host is asked, so the
+        /// pause view never refuses.
+        #[test]
+        fn the_pause_counts_a_host_until_its_last_attempt_failed() {
+            let probes = probes();
+            let nodes = [
+                scripted("a.example:1", &[Answer(false), Held(1, false)]),
+                node("b.example:1", Unknown, Some(true)),
+                node("c.example:1", Unknown, Some(true)),
+            ];
+            let calls: Calls = Arc::default();
+            let pause = held_run_of(ReadyMode::Pause, 2);
+            let view = |now: f64| block_on(judge("T", &two_nodes(), &nodes, &probes, now, pause, &calls));
+            assert_eq!(view(1000.), Ok(()));
+            block_on(async {
+                for _ in 0..5000 {
+                    if probes.series_state("T|a.example").map(|state| state.0) == Some(1) {
+                        return;
+                    }
+                    Timer::sleep_ms(2).await;
+                }
+                panic!("the first attempt did not fail within 10 s");
+            });
+            // One failed attempt: a swap start does not count the host and reads from the third one.
+            assert!(
+                !calls.lock().unwrap().contains(&"c.example:1"),
+                "no other host is asked yet"
+            );
+            nodes[0].open_gate();
+            block_on(settle(&probes, &nodes, 1000.));
+            assert_eq!(probes.series_state("T|a.example"), Some((2, Phase::Failed)));
+            assert_eq!(view(1001.), Ok(()), "the third host stands in");
+            assert!(calls.lock().unwrap().contains(&"c.example:1"));
+        }
+
+        /// A swap start does not count a host whose first attempt failed, retries pending or not.
+        #[test]
+        fn a_swap_start_declines_after_one_failed_attempt() {
+            let probes = probes();
+            let nodes = [
+                node("a.example:1", Answering, Some(true)),
+                scripted("b.example:1", &[Answer(false), Held(1, true)]),
+            ];
+            let calls: Calls = Arc::default();
+            let strict = held_run_of(ReadyMode::Strict, 2);
+            assert_eq!(
+                block_on(judge("T", &two_nodes(), &nodes, &probes, 1000., strict, &calls)),
+                unreadable()
+            );
+            nodes[1].open_gate();
+            block_on(settle(&probes, &nodes, 1000.));
+            assert_eq!(
+                block_on(judge("T", &two_nodes(), &nodes, &probes, 1001., strict, &calls)),
+                Ok(())
+            );
+        }
+
+        /// When too few hosts without a failed last series are left, all are asked at once, so the check waits for
+        /// one attempt and not for two. The gates, not the clock, end the attempts.
+        #[test]
+        fn hosts_that_all_failed_before_are_judged_in_one_round() {
+            let three = || {
+                [
+                    scripted("a.example:1", &[Held(1, false)]),
+                    scripted("b.example:1", &[Held(1, false)]),
+                    scripted("c.example:1", &[Held(1, false)]),
+                ]
+            };
+            for failed_before in [vec!["a.example", "b.example", "c.example"], vec![
+                "a.example",
+                "b.example",
+            ]] {
+                let probes = probes();
+                for host in &failed_before {
+                    mark_failed_before(&probes, host);
+                }
+                let nodes = three();
+                let calls: Calls = Arc::default();
+                let policy = two_nodes();
+                for mode in [ReadyMode::Strict, ReadyMode::Pause] {
+                    let run = held_run_of(mode, 1);
+                    let outcome = block_on(async {
+                        let mut check = Box::pin(judge("T", &policy, &nodes, &probes, 1000., run, &calls));
+                        if mode == ReadyMode::Strict {
+                            assert!(futures::poll!(check.as_mut()).is_pending());
+                            let mut asked = calls.lock().unwrap().clone();
+                            asked.sort_unstable();
+                            assert_eq!(
+                                asked,
+                                vec!["a.example:1", "b.example:1", "c.example:1"],
+                                "all are asked before any attempt has ended"
+                            );
+                            nodes.iter().for_each(Node::open_gate);
+                        }
+                        check.await
+                    });
+                    assert_eq!(outcome, unreadable());
+                    assert_eq!(calls.lock().unwrap().len(), 3, "each host is asked once");
+                }
+            }
+        }
+
+        /// Two checks at the same moment (a token and its platform) share the questions: no host is asked twice and no
+        /// third host is asked.
+        #[test]
+        fn checks_at_the_same_moment_share_their_reads() {
+            let probes = probes();
+            let nodes = [
+                scripted("a.example:1", &[Held(1, true)]),
+                scripted("b.example:1", &[Held(1, true)]),
+                node("c.example:1", Unknown, Some(true)),
+            ];
+            let calls: Calls = Arc::default();
+            let policy = two_nodes();
+            let run = held_run_of(ReadyMode::Strict, 3);
+            let outcomes = block_on(async {
+                let mut both = Box::pin(futures::future::join(
+                    judge("T", &policy, &nodes, &probes, 1000., run, &calls),
+                    judge("TOKEN", &policy, &nodes, &probes, 1000., run, &calls),
+                ));
+                assert!(futures::poll!(both.as_mut()).is_pending());
+                assert_eq!(*calls.lock().unwrap(), vec!["a.example:1", "b.example:1"]);
+                nodes.iter().for_each(Node::open_gate);
+                both.await
+            });
+            assert_eq!(outcomes, (Ok(()), Ok(())));
+            assert_eq!(calls.lock().unwrap().len(), 2);
+        }
+
+        /// The series of the second round start at their own time: their records live their whole age from there, not
+        /// from the start of the check.
+        #[test]
+        fn the_second_round_has_its_own_start_time() {
+            let probes = probes();
+            let nodes = [
+                scripted("a.example:1", &[Held(1, false)]),
+                node("b.example:1", Unknown, Some(true)),
+                scripted("c.example:1", &[Held(1, true)]),
+            ];
+            let calls: Calls = Arc::default();
+            let policy = two_nodes();
+            let run = held_run_of(ReadyMode::Strict, 1);
+            let (outcome, started) = block_on(async {
+                futures::join!(judge("T", &policy, &nodes, &probes, 1000., run, &calls), async {
+                    Timer::sleep_ms(200).await;
+                    nodes[0].open_gate();
+                    until_asked(&calls, "c.example:1").await;
+                    let records = lock(&probes.inner.records);
+                    let (started, max_age) = records.get("T|c.example").map(|r| (r.at, r.max_age)).unwrap();
+                    drop(records);
+                    assert_eq!(
+                        probes.view("T|c.example", started + max_age - 0.01, ReadyMode::Strict),
+                        Some(HostView::InFlight { seen: 0 }),
+                        "the record is still young at the end of its own longest run"
+                    );
+                    nodes[2].open_gate();
+                    started
+                })
+            });
+            assert_eq!(outcome, Ok(()));
+            // The timer may fire a little early on the clock of the check.
+            assert!(
+                started >= 1000.15,
+                "the series of the second round started at {started}"
+            );
+        }
+
+        /// A read that counts when the check starts counts for the whole check, also when its 300 s end while the
+        /// check waits for another host.
+        #[test]
+        fn a_read_that_ages_out_between_the_rounds_still_counts() {
+            let probes = probes();
+            assert!(probes.claim("T|a.example", 1000., fast(1)));
+            probes.end_attempt("T|a.example", 1000., 1000., true);
+            let nodes = [
+                node("a.example:1", Unknown, Some(false)),
+                scripted("b.example:1", &[Held(1, false)]),
+                node("c.example:1", Unknown, Some(true)),
+            ];
+            let calls: Calls = Arc::default();
+            let policy = two_nodes();
+            let run = held_run_of(ReadyMode::Strict, 1);
+            let (outcome, ()) = block_on(async {
+                futures::join!(judge("T", &policy, &nodes, &probes, 1299.95, run, &calls), async {
+                    Timer::sleep_ms(200).await;
+                    nodes[1].open_gate();
+                })
+            });
+            assert_eq!(outcome, Ok(()));
+            assert_eq!(*calls.lock().unwrap(), vec!["b.example:1", "c.example:1"]);
+        }
+
+        /// A trusted node and an own daemon are each judged alone, with the one kind of every policy; two ports of one
+        /// host are one host, asked over the port that answers.
+        #[test]
+        fn every_policy_has_its_hosts_and_the_one_kind() {
+            let trusted = SwapEvidencePolicy::Trusted {
+                node: "b.example:1".to_owned(),
+            };
+            let one_down = [
+                node("a.example:1", Answering, Some(true)),
+                node("b.example:1", Answering, Some(false)),
+            ];
+            assert_eq!(
+                check(&trusted, &one_down, &probes(), 1000.),
+                (unreadable(), vec!["b.example:1"])
+            );
+            let other_down = [
+                node("a.example:1", Answering, Some(false)),
+                node("b.example:1", Answering, Some(true)),
+            ];
+            assert_eq!(
+                check(&trusted, &other_down, &probes(), 1000.),
+                (Ok(()), vec!["b.example:1"])
+            );
+
+            let daemon = |reads| [node(OWN_DAEMON_LABEL, Answering, Some(reads))];
+            let own = SwapEvidencePolicy::OwnDaemon;
+            assert_eq!(
+                check(&own, &daemon(false), &probes(), 1000.),
+                (unreadable(), vec![OWN_DAEMON_LABEL])
+            );
+            assert_eq!(
+                check(&own, &daemon(true), &probes(), 1000.),
+                (Ok(()), vec![OWN_DAEMON_LABEL])
+            );
+
+            let ports = [
+                node("a.example:1", Unknown, Some(true)),
+                node("a.example:2", Answering, Some(true)),
+            ];
+            assert_eq!(
+                check(&two_nodes(), &ports, &probes(), 1000.),
+                (unreadable(), vec!["a.example:2"])
+            );
+
+            assert_eq!(
+                check(&SwapEvidencePolicy::NotAdopted, &one_down, &probes(), 1000.),
+                (Ok(()), vec![])
+            );
+            assert_eq!(
+                check(
+                    &SwapEvidencePolicy::Insufficient { hosts: 1 },
+                    &one_down,
+                    &probes(),
+                    1000.
+                ),
+                (
+                    Err("T: swap evidence not available (fewer than two nodes listed)".to_owned()),
+                    vec![]
+                )
+            );
+        }
+
+        /// The host lines of this purpose, for a host and for the own daemon.
+        #[test]
+        fn the_host_lines_speak_of_the_chain_time() {
+            let probes = probes();
+            let down = [
+                node("a.example:1", Answering, Some(true)),
+                node("b.example:1", Answering, Some(false)),
+            ];
+            assert!(check(&two_nodes(), &down, &probes, 1000.).0.is_err());
+            let up = [
+                node("a.example:1", Answering, Some(true)),
+                node("b.example:1", Answering, Some(true)),
+            ];
+            let later = probes.records_ended_at("T|b.example").unwrap() + 60.1;
+            assert_eq!(check(&two_nodes(), &up, &probes, later).0, Ok(()));
+            assert_eq!(probes.lines(), vec![
+                "swap evidence: host b.example:1 of T gives no chain time (1 coin affected)".to_owned(),
+                "swap evidence: host b.example:1 of T gives the chain time again".to_owned(),
+            ]);
+
+            let probes = self::probes();
+            let own = SwapEvidencePolicy::OwnDaemon;
+            let daemon = |reads| [node(OWN_DAEMON_LABEL, Answering, Some(reads))];
+            assert!(check(&own, &daemon(false), &probes, 1000.).0.is_err());
+            let later = probes.records_ended_at("T|own daemon").unwrap() + 60.1;
+            assert_eq!(check(&own, &daemon(true), &probes, later).0, Ok(()));
+            assert_eq!(probes.lines(), vec![
+                "swap evidence: the own daemon of T gives no chain time".to_owned(),
+                "swap evidence: the own daemon of T gives the chain time again".to_owned(),
+            ]);
         }
     }
 }

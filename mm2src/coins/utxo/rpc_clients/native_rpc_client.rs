@@ -217,8 +217,8 @@ pub struct VerboseBlock {
     pub time: u32,
     /// Median block time in seconds since epoch (Jan 1 1970 GMT)
     pub mediantime: Option<u32>,
-    /// Block nonce
-    pub nonce: BlockNonce,
+    /// Block nonce. FLUX daemons leave it out for a proof-of-node block (version 100).
+    pub nonce: Option<BlockNonce>,
     /// Block nbits
     pub bits: String,
     /// Block difficulty

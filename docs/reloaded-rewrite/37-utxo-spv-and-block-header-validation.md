@@ -2014,6 +2014,86 @@ error, never another value.
 > headers of all four algorithms, and T37.5.11.4 for the four legacy claim and
 > refund rows; the version-two rows are not driven for Kerrigan.
 
+### 37.5.12 Proof-of-node headers (version 100)
+
+> **Status (2026-12-17, Reloaded-original, clean side; maintainer decision of
+> 2026-12-17).** Written from the chain's public source (Flux, MIT license:
+> `src/primitives/block.h` and `block.cpp` of the `fluxd` repository), from
+> public Electrum servers, and from this repository's code. The forbidden
+> corpus was not consulted, and the section makes no statement about the
+> reference. It adds one row to the families of R37.5.2 and one value to the
+> version-signalled families of R37.5.4, and changes no sentence above.
+
+The finding: the Flux chain (`FLUX`) changed its header at block 2020000. The
+new header has no nonce and no solution, and its time sits at byte 100. No
+reader of this chapter takes it, and the time-only read of R37.5.10 reads byte
+68, which is part of the Sapling root, so the range check rejects the window.
+Over Electrum the median time past then fails on every call, and no HTLC claim
+or refund of the coin can be built. Payments do not need it and are still sent.
+
+R37.5.12 **The layout.** A proof-of-node header is `version (4) + previous hash
+(32) + Merkle root (32) + final Sapling root (32) + time (4) + bits (4) +
+collateral outpoint (32-byte transaction id + 4-byte index) + block signature
+(compact-size length + bytes)`. Observed headers have 215 or 216 bytes. A
+signature longer than 4096 bytes is rejected, the bound the Qtum layout already
+uses.
+
+R37.5.12a **The signal.** The standard reader takes this layout when the
+header's version value is exactly 100, as it takes the Equihash-style layout for
+version 4. It is chosen header by header, so a list that crosses the change is
+read at its true boundaries. No coin-file key, no `chain_variant` value, no
+switch and no ticker takes part, so existing coin files work unchanged. The
+chain's own rule is "100 or above". Exactly 100 is used because a higher value
+says nothing about the family on another chain: every version-bits value
+(`0x20000000` and above) is higher too.
+
+R37.5.12b **Why it reaches no other coin.**
+
+- The std-80 re-reads of R37.5.6 stay: a list of exactly `count × 80` bytes, or
+  a lone header of exactly 80 bytes, that does not fit this layout is read as
+  std-80. The layout can never take such bytes by chance: it needs at least 145
+  bytes and every other layout of the standard reader at least 80, so a list of
+  `count × 80` bytes with a version-100 header in it is never consumed exactly
+  and always reaches the re-read. A standard chain on which a miner chooses
+  version 100 is read as before.
+- On a chain with longer headers, a header of version 100 was not read at its
+  true length before either.
+- The layout must consume the served bytes exactly (R37.5.6).
+- The families with a reader of their own (`"QTUM"`, `"LBC"`, `"PIVX"`,
+  `"KRGN"`, and the `header_layout` values) never take it. The parent header
+  inside an AuxPoW proof stays std-80 (R37.5.2b).
+- In a survey of public servers on 2026-12-17, 122 of 144 registry coins
+  answered at the tip and 122 of them at about 30 heights along the chain. Only
+  this chain had version 100.
+
+R37.5.12c **Identity and re-encoding.** The chain's block hash is the
+double-SHA256 of the header **without** the block signature, that is, of its
+first 144 bytes (confirmed on 20 consecutive header pairs). The header's
+identity hash shall be that value (R37.5.7). Re-encoding reproduces the served
+bytes, the signature included. Both follow from the layout the header was read
+with, not from its version value: a std-80 header of version 100 keeps its nonce
+and the hash over all 80 bytes.
+
+R37.5.12d **Median time past.** The times come from the parsed field
+(R37.5.9c), in step 1 of R37.5.10a. Steps 2 to 4 are unchanged and are no
+longer reached by this chain. SPV proofs and difficulty checks of these headers
+are not covered. In native mode the node's block answer for such a block has
+no nonce and no median time; the nonce is optional there, and the median time
+is computed from the block times.
+
+R37.5.12e **Tests.** (a) The eleven-header list ending at height 3221273 (2372
+bytes) gives eleven headers, the published times, and a chain of identity
+hashes. (b) The list from height 2019995 (2257 bytes: five version-4 headers of
+193 bytes, then six of version 100) does the same across the change. (c) One
+header on each side of the change is read alone and re-encodes to its bytes.
+(d) The median-time query over a scripted Electrum server returns the right
+value for (a) and (b) with one request for headers and no request for a single
+header. (e) Std-80 lists and lone headers with version 100, in one header or in
+all, are read as std-80, keep their nonce on re-encoding and hash over all 80
+bytes. (f) A cut list, a list with a spare byte and a signature length beyond
+4096 are rejected. (g) The families of R37.5.12b
+do not take the layout.
+
 ## 37.6 Use in swap confirmation & current MTP
 
 R37.6.1 The verified header chain shall back the SPV confirmation path used when
@@ -3422,3 +3502,10 @@ before the wait is deferred.
   contract-address negotiation, and the PoSV format and its key); on the
   candidate side, the added lines of the three chapters, none removed.
   *Method:* reading plus targeted searches. *Measure:* 0.00.
+- *Clean-side addition of 2026-12-17:* §37.5.12 (R37.5.12 to R37.5.12e),
+  proof-of-node headers. Reloaded-original, by the maintainer's decision of that
+  date. *Inputs:* the chain's published source (MIT license, the header
+  definition and its hash), public Electrum servers, a survey of header shapes
+  over the registry's coins, and this repository's header reader. The forbidden
+  corpus was not consulted. No cleared sentence is changed, and it needs no
+  Dirty Gate pass.
