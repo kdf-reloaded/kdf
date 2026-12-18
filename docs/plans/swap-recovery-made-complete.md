@@ -54,8 +54,11 @@ The parts are built in this order, each as its own PR into `dev` with its CRD te
     ch.51, status note of 2026-12-17 at the end of §51.6M. Added by the maintainer's decision of 2026-12-15. *Built
     in PR #649.*
 15. **The recovery call for a swap that is still claiming.** `recover_funds_of_swap` starts a try in the running swap
-    and answers with its result. CRD ch.51, second status note of 2026-12-17 at the end of §51.6M. *Built in PR #654.* A
-    further PR opens swaps again that ended before the rule of part 14.
+    and answers with its result. CRD ch.51, second status note of 2026-12-17 at the end of §51.6M. *Built in PR #654.*
+16. **Swaps opened again that ended while the taker could not claim.** When the node starts, it looks again at such a
+    swap and claims the maker payment when it is still unspent. The answers of a failed swap that got its funds later
+    carry `recovered_later`. CRD ch.51, status note of 2026-12-18 at the end of §51.6M. Added by the maintainer's
+    decision of 2026-12-15. *Built in PR #658.*
 
 ### EVM nonce handling
 

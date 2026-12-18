@@ -41,6 +41,19 @@ impl<Task: RpcTask> RpcTaskHandle<Task> {
         self.update_task_status(TaskStatus::InProgress(in_progress))
     }
 
+    /// The completion step of a task whose last action must not be undone by a cancel, such as the registration of a
+    /// coin (CRD ch.55, status note of 2026-12-17 after R55.2.16). The task takes it right before that action.
+    ///
+    /// The step and a cancel exclude each other. Once the step is taken a cancel is refused as if the task had
+    /// finished, so the task must not wait for a network, a device or the user from then on.
+    ///
+    /// # Errors
+    ///
+    /// [`RpcTaskError::Canceled`] if the task was cancelled: it must not perform the action.
+    pub fn begin_completion(&self) -> RpcTaskResult<()> {
+        self.lock_and_then(|mut task_manager| task_manager.begin_completion(self.task_id))
+    }
+
     pub async fn wait_for_user_action(
         &self,
         timeout: Duration,

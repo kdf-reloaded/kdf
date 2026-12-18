@@ -378,6 +378,7 @@ pub(crate) fn record(
             signed_taker_fee: None,
             claim_retry: None,
             signed_payment: Some(signed_payment().into()),
+            maker_payment_settled: None,
         }),
     }
 }

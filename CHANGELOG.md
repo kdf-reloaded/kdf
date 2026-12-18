@@ -168,6 +168,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
   Other unfinished swaps are refused as before. Detail: PR #654; CRD ch.51, second status note of 2026-12-17 at the
   end of §51.6M.
+- **The node opens swaps again that ended while the taker could not claim.** A legacy taker swap that ended after the
+  maker had taken the taker payment, but without the taker's claim of the maker payment, is looked at again when the
+  node starts and both coins are enabled. When the maker payment is still unspent, the swap goes on and the node claims
+  it by itself. This covers swaps that ended before the claim was tried until it is in, up to 30 days after the maker
+  payment's lock time. The log names each such swap at the start.
+  - The saved taker swap can hold the new member `maker_payment_settled` (`claimed` or `refunded`). The node then does
+    not look at the swap again, and `recoverable` is false.
+  - The answers of `my_swap_status`, `my_recent_swaps` and `my_swap_recovery_status` have the new optional member
+    `recovered_later` for a swap that ended as failed and got its funds later: the action, the coin, the transaction
+    and when it was sent and confirmed. The swap itself stays a failed one.
+
+  Detail: PR #658; CRD ch.51, status note of 2026-12-18 at the end of §51.6M.
 - **A failed send in a legacy swap names its transaction in the swap's events.** Six failure events of a legacy swap
   (`MakerPaymentTransactionFailed`, `TakerPaymentTransactionFailed`, `TakerPaymentSpendFailed`,
   `MakerPaymentSpendFailed`, `MakerPaymentRefundFailed`, `TakerPaymentRefundFailed`) gain the optional member
@@ -538,6 +550,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   sent unchanged.
   Detail: PR #604; CRD ch.43 §43.1G (D43.1G.1).
 
+#### Coin activation
+
+- **A cancelled activation no longer leaves its coin active.** The `cancel` of a task activation
+  (`task::enable_utxo::cancel`, `task::enable_eth::cancel`, `task::enable_erc20::cancel` and the others of the
+  standalone-coin, platform-with-tokens, token and layer-2 families) answered success also when the activation was
+  just registering its coin. A platform coin with its tokens (EVM, Tendermint) then stayed active. A standalone coin,
+  a token or a layer-2 coin was removed again shortly after the answer, so it was active for a moment. Now a cancel
+  either wins or is refused. Until right before the registration, the cancel stops the activation and nothing is
+  registered. From then on, `cancel` answers `TaskFinished` (HTTP 409), as for a finished task, and the activation
+  completes; `status` gives its result as usual. A cancelled re-activation of a passive platform leaves the
+  platform's token list as it was. A client that answers `TaskFinished` after a cancel by reading the status needs
+  nothing else. Detail: PR #657; CRD ch.55, status note of 2026-12-17 after R55.2.16.
+
 ### Changed
 
 #### Swaps
@@ -747,9 +772,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   Nothing needs to be done. Detail: PR #655; CRD ch.39, status note of 2026-12-17 after R39.8.0aj1.
 - **The node no longer asks a `lightwalletd` endpoint for mempool transactions it already knows are not for the
   wallet.** Each question for the mempool asked for all of it again. The node now names the transactions it has read
-  and that pay nothing to the wallet, at most the last 1000, and the endpoint can leave them out. An incoming payment
-  is never among them, so it stays shown as pending. Nothing needs to be done. Detail: PR #655; CRD ch.39, status
-  note of 2026-12-17 on `Exclude`.
+  and that pay nothing to the wallet, at most the last 1000, and the endpoint can leave them out. A transaction in
+  which the node has found an incoming payment is never among them, so the payment stays shown as pending. Nothing
+  needs to be done. Detail: PR #655; CRD ch.39, status note of 2026-12-17 on `Exclude`.
 
 ### Tests
 
@@ -822,6 +847,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   with an old list of event names, and a unit test now keeps that list equal to the node's. The two swap tests of an
   SLP token named no bchd node, which such a swap needs; they now start a small one that validates the tokens against
   the test chain. The node itself is unchanged. Detail: PR #641.
+- **An Electrum test of the confirmation wait no longer fails on a heavily loaded host.** The test let a server
+  answer the wait's request and then took the server down. Depending on what the wait saw first, it left the server
+  for one of two valid reasons, and the test expected one of them. The server now leaves the request open until it
+  goes down, so the reason is always the same. In 800 runs under pauses of the test process the test failed 29 times
+  before and never after. Test code only. Detail: PR #657.
 
 ### Plans touched
 
@@ -855,6 +885,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   claims until the claim is in or the maker's refund is confirmed, in PR #649.
 - [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 15 added and built:
   `recover_funds_of_swap` for a swap that is still claiming, in PR #654.
+- [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 16 added and built: swaps that
+  ended while the taker could not claim are opened again, in PR #658.
 
 ### Known limitations
 

@@ -7,7 +7,7 @@
 use super::claim_retry::ClaimRetry;
 use super::maker_swap::MakerSwapEvent as LegacyMakerEvent;
 use super::maker_swap_v2::{recoverable_maker_refund, MakerSwapEvent as MakerV2Event};
-use super::recovery_record::{load_attempts, RecoveryEntry};
+use super::recovery_record::{load_attempts, recovered_later_of, refunded_to_the_maker, RecoveredLater, RecoveryEntry};
 use super::swap_v2_common::RecoveryInFlight;
 use super::taker_swap::TakerSwapEvent as LegacyTakerEvent;
 use super::taker_swap_v2::{recoverable_taker_refund, TakerSwapEvent as TakerV2Event};
@@ -135,6 +135,10 @@ pub struct SwapRecoveryStatus {
     /// The tries to send the claim of a legacy taker swap, as the saved swap holds them; absent when it holds none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claim_retry: Option<ClaimRetry>,
+    /// What a legacy swap that ended as failed got later, from the entries of `attempts` ([`recovered_later_of`]);
+    /// absent for every other swap and when the record holds no such entry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovered_later: Option<RecoveredLater>,
     /// Only with `include_recovery_preview` (R116).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recovery_preview: Option<RecoveryPreview>,
@@ -253,6 +257,7 @@ async fn status_of_request(
                 recorded_by_swap: maker_v2_recorded(row.events(), maker_coin, taker_coin),
                 failed_sends: Vec::new(),
                 claim_retry: None,
+                recovered_later_without_claims: None,
             })
             .await;
         }
@@ -270,6 +275,7 @@ async fn status_of_request(
                 recorded_by_swap: taker_v2_recorded(row.events(), maker_coin, taker_coin),
                 failed_sends: Vec::new(),
                 claim_retry: None,
+                recovered_later_without_claims: None,
             })
             .await;
         }
@@ -294,6 +300,8 @@ async fn status_of_request(
             SavedSwap::Maker(_) => None,
             SavedSwap::Taker(saved) => saved.claim_retry.clone(),
         },
+        recovered_later_without_claims: (swap.is_finished() && !swap.is_finished_and_success())
+            .then(|| refunded_to_the_maker(&swap)),
     };
     let role = match swap {
         SavedSwap::Maker(_) => SwapRole::Maker,
@@ -327,6 +335,9 @@ struct StatusFacts {
     recorded_by_swap: Vec<RecordedTransaction>,
     failed_sends: Vec<FailedSend>,
     claim_retry: Option<ClaimRetry>,
+    /// For a legacy swap that is finished and failed: whether `recovered_later` leaves the claims out (a taker whose
+    /// maker refunded its payment). `None` gives no member.
+    recovered_later_without_claims: Option<bool>,
 }
 
 async fn status(
@@ -337,6 +348,9 @@ async fn status(
     facts: StatusFacts,
 ) -> Result<SwapRecoveryStatus, MmError<SwapRecoveryStatusError>> {
     let attempts = load_attempts(ctx, &uuid).await.map_err(internal)?;
+    let recovered_later = facts
+        .recovered_later_without_claims
+        .and_then(|without_claims| recovered_later_of(&attempts, without_claims));
     Ok(SwapRecoveryStatus {
         uuid,
         role,
@@ -349,6 +363,7 @@ async fn status(
         attempts,
         failed_sends: facts.failed_sends,
         claim_retry: facts.claim_retry,
+        recovered_later,
         recovery_preview: None,
     })
 }

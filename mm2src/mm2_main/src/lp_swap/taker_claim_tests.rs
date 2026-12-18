@@ -31,6 +31,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+#[path = "reopen_finished_tests.rs"] mod reopen;
 #[path = "taker_claim_request_tests.rs"] mod requests;
 
 const MINUTE: u64 = 60;
