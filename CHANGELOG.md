@@ -548,7 +548,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `task::connect_metamask::init` whose connection failed (no MetaMask, a refused request or signature) left the
   session marked as connecting, so every later `init` failed with `MetamaskInitializingAlready` until a `cancel` or
   a restart. A failed connection now leaves no session behind, and the next `init` starts cleanly.
-  Detail: PR #N; CRD ch.47, status note of 2026-12-18 after R47.4.3.
+  Detail: PR #660; CRD ch.47, status note of 2026-12-18 after R47.4.3.
 - **A cancel of one Trezor or MetaMask initialisation no longer resets another one.** The `cancel` of
   `task::init_trezor` cleaned the hardware-wallet context up only after the cancelled task had stopped, and could
   then reset an initialisation that another task had started in the meantime. The `cancel` of
@@ -556,7 +556,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   earlier connection. Now a cancel resets only what its own task started,
   and does so before it answers; a cancel of a task that had not started yet changes nothing. With `device_pubkey`,
   a Trezor that does not match is also no longer the ready context for a moment before the task fails with
-  `FoundUnexpectedDevice`. Detail: PR #N; CRD ch.55, status note of 2026-12-18 after R55.11.8.
+  `FoundUnexpectedDevice`. Detail: PR #660; CRD ch.55, status note of 2026-12-18 after R55.11.8.
 
 ### Changed
 
