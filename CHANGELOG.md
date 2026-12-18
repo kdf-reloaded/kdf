@@ -86,7 +86,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   every 5 minutes. A server that fails is asked again after one minute, and the other servers are asked in the
   meantime, so one slow server pauses nothing while enough others can be read. The log names such a server with
   "gives no chain time". A swap start can now wait up to about 15 seconds, instead of 6, when no read counts.
-  Detail: PR #XXX; CRD ch.51, second status note of 2026-12-17 under R100.
+  Detail: PR #656; CRD ch.51, second status note of 2026-12-17 under R100.
 - **A taker with a fallback swap contract answers a maker contract it does not know with that fallback.** For an EVM
   or QRC20 coin of a legacy swap, when the maker names a swap contract that is neither the taker's primary nor its
   fallback, a taker whose coin has a fallback contract now sends its fallback in its negotiation answer instead of
@@ -427,7 +427,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   existing coins files work unchanged. Exactly 100 cannot change the reading of another coin: a list of standard 80-byte
   headers can never be read in this longer layout and is read as before, and in a survey of 122 coins with answering
   servers only FLUX had this version. With a FLUX node (native mode) the read failed too: the node's answer for such a
-  block has no nonce, and the nonce was required. It is optional now. Detail: PR #XXX; CRD ch.37 §37.5.12.
+  block has no nonce, and the nonce was required. It is optional now. Detail: PR #656; CRD ch.37 §37.5.12.
 - **Enabling a coin whose Electrum servers were all refused now says which server was refused and why.** A server
   can be refused before the node connects to it: an `SSL` server given by an IP address instead of a host name, a
   `WS` or `WSS` server on a native build, an address that is not `host:port`, a malformed `spki_sha256`. When that
