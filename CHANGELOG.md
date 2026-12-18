@@ -168,6 +168,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     and when it was sent and confirmed. The swap itself stays a failed one.
 
   Detail: PR #658; CRD ch.51, status note of 2026-12-18 at the end of §51.6M.
+- **The taker refunds its payment when the maker took its own payment back and the taker payment is still unspent.**
+  When the taker had seen the maker's spend of the taker payment, but that spend never got into the chain, a swap that
+  ended on the maker's refund left the taker payment where it was. Now the swap goes on into its refund steps and
+  refunds the taker payment. Swaps that ended this way in older versions are refunded too, by the start-up check of
+  finished swaps, up to 30 days after the maker payment's lock time.
+  - `recoverable` is true for such a swap when its refund failed, and `recover_funds_of_swap` then refunds the taker
+    payment.
+
+  Detail: PR #659; CRD ch.51, second status note of 2026-12-18 at the end of §51.6M.
 - **A failed send in a legacy swap names its transaction in the swap's events.** Six failure events of a legacy swap
   (`MakerPaymentTransactionFailed`, `TakerPaymentTransactionFailed`, `TakerPaymentSpendFailed`,
   `MakerPaymentSpendFailed`, `MakerPaymentRefundFailed`, `TakerPaymentRefundFailed`) gain the optional member
@@ -866,6 +875,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `recover_funds_of_swap` for a swap that is still claiming, in PR #654.
 - [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 16 added and built: swaps that
   ended while the taker could not claim are opened again, in PR #658.
+- [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 17 added and built: the taker
+  refunds its payment when the maker's refund is confirmed and the taker payment is unspent, in PR #659.
 
 ### Known limitations
 
