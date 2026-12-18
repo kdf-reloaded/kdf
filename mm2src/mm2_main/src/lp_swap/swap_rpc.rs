@@ -891,6 +891,10 @@ struct RecoverFundsOptions {
 /// `recover_funds_of_swap`. One recovery of a swap runs at a time (CRD ch.51 R104), and each attempt writes one entry
 /// to the swap's recovery record before it answers (R101, R102). With `use_recorded_tx` a legacy swap's attempt can
 /// answer a recorded transaction (R117).
+///
+/// A legacy taker swap whose run still claims the maker payment is asked for a try: the run looks, signs and sends, the
+/// call waits and answers the claim or why there is none. Such a call builds and sends nothing itself and writes no
+/// entry; the run writes its own.
 pub async fn recover_funds_of_swap(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>, String> {
     use super::recovery_record::{load_attempts, recorded_attempt, recorded_transactions};
     use super::swap_v2_common::RecoveryInFlight;
@@ -917,13 +921,16 @@ pub async fn recover_funds_of_swap(ctx: MmArc, req: Json) -> Result<Response<Vec
             return Ok(try_s!(Response::builder().body(res)));
         }
     }
-    let swap = match SavedSwap::load_my_swap_from_db(&ctx, uuid).await {
-        Ok(Some(swap)) => swap,
-        Ok(None) => return ERR!("swap data is not found"),
-        Err(e) => return ERR!("{}", e),
-    };
-
+    // The order matters: the mark first, then whether the run claims now, and only then the saved record. A record that
+    // was read before the mark can be older than the end of the run, and it does not say whether the swap runs.
     let _in_flight = RecoveryInFlight::enter(uuid)?;
+    if let Some(answer) = answer_of_running_claim(&ctx, &uuid, options.use_recorded_tx, RECOVER_FUNDS_TOTAL_BOUND).await
+    {
+        let res = try_s!(json::to_vec(&recovered_swap_response(&answer?)));
+        return Ok(try_s!(Response::builder().body(res)));
+    }
+    let swap = load_legacy_swap(&ctx, uuid).await?;
+
     // R117 items 1 and 2: the recorded transactions; a record that cannot be read refuses the repeated recovery before
     // its first stage. Without the member the record is not read here (R102 item 6).
     let stages = match options.use_recorded_tx {
@@ -938,6 +945,75 @@ pub async fn recover_funds_of_swap(ctx: MmArc, req: Json) -> Result<Response<Vec
     Ok(try_s!(Response::builder().body(res)))
 }
 
+async fn load_legacy_swap(ctx: &MmArc, uuid: Uuid) -> Result<SavedSwap, String> {
+    match SavedSwap::load_my_swap_from_db(ctx, uuid).await {
+        Ok(Some(swap)) => Ok(swap),
+        Ok(None) => ERR!("swap data is not found"),
+        Err(e) => ERR!("{}", e),
+    }
+}
+
+/// The answer of `recover_funds_of_swap` for a swap whose run still claims: the end of the try that the call asked the
+/// run for, waited for at most `bound`, or the reason why no try follows. `None`: the swap does not run here, or its run
+/// is in no claim stage. The run goes on in every case, also when nobody waits for its try any more.
+pub(super) async fn answer_of_running_claim(
+    ctx: &MmArc,
+    uuid: &Uuid,
+    use_recorded_tx: bool,
+    bound: std::time::Duration,
+) -> Option<Result<RecoveredSwap, String>> {
+    use super::claim_request::{Asked, ClaimStage, NoClaim, RECORDED_TX_IS_WITH_THE_RUN};
+    use common::custom_futures::FutureTimerExt;
+
+    if use_recorded_tx {
+        let (ticker, stage) = ask_running_claim(ctx, uuid, |claim| claim.stage())?;
+        return match stage {
+            ClaimStage::NotInStage => None,
+            ClaimStage::Trying | ClaimStage::Pausing | ClaimStage::Confirming(_) => {
+                Some(Err(RECORDED_TX_IS_WITH_THE_RUN.to_owned()))
+            },
+            ClaimStage::Ending => Some(Err(NoClaim::Finishing.text(&ticker))),
+        };
+    }
+    let (ticker, asked) = ask_running_claim(ctx, uuid, |claim| claim.ask_for_try())?;
+    let end = match asked {
+        Asked::NotHere => return None,
+        Asked::Refused(refusal) => Err(refusal),
+        Asked::Waits(receiver) => match receiver.timeout(bound).await {
+            Ok(Ok(end)) => end,
+            Ok(Err(_closed)) => Err(NoClaim::Interrupted),
+            Err(_timeout) => Err(NoClaim::NoResultWithin(bound.as_secs())),
+        },
+    };
+    Some(match end {
+        Ok(transaction) => Ok(RecoveredSwap {
+            action: RecoveredSwapAction::SpentOtherPayment,
+            coin: ticker,
+            transaction,
+        }),
+        Err(NoClaim::Interrupted) if ctx.is_stopping() => Err(NoClaim::NodeStopping.text(&ticker)),
+        Err(reason) => Err(reason.text(&ticker)),
+    })
+}
+
+/// What the preview answers for a swap whose run still claims, from the state of the claim stage alone: no look is made,
+/// and the run does not learn of it. `None` as for [`answer_of_running_claim`].
+fn preview_of_running_claim(ctx: &MmArc, uuid: &Uuid) -> Option<RecoveryPreview> {
+    use super::claim_request::ClaimStage;
+
+    let (ticker, stage) = ask_running_claim(ctx, uuid, |claim| claim.stage())?;
+    match (stage.refusal(), stage) {
+        (Some(refusal), _) => Some(RecoveryPreview::WouldRefuse {
+            error: refusal.text(&ticker),
+        }),
+        (None, ClaimStage::NotInStage) => None,
+        (None, _) => Some(RecoveryPreview::WouldSend {
+            action: RecoveredSwapAction::SpentOtherPayment,
+            coin: ticker,
+        }),
+    }
+}
+
 /// The recovery of a legacy swap with the tracker `stages`, as `recover_funds_of_swap` answers it. The entry holds the
 /// text the call answers, so the error is given its `file:line] ` token here, before it is recorded; the recovery
 /// preview reads the same text (CRD ch.51 R116 item 1).
@@ -945,11 +1021,12 @@ async fn legacy_recovery(ctx: MmArc, swap: SavedSwap, stages: Arc<RecoveryStages
     swap.recover_funds_traced(ctx, stages).await.map_err(|e| ERRL!("{}", e))
 }
 
-/// The recovery preview of `my_swap_recovery_status` (CRD ch.51 R116): the recovery of the legacy swap `swap` as
+/// The recovery preview of `my_swap_recovery_status` (CRD ch.51 R116): the recovery of the legacy swap `uuid` as
 /// `recover_funds_of_swap` would run it now, up to the point where it would hand a claim or a refund to the coin. It
-/// counts as a running attempt (R104), builds and sends nothing and writes no entry. The error is the case that must
-/// not happen: the routine answered a success, so something was sent.
-pub(super) async fn recovery_preview(ctx: &MmArc, uuid: Uuid, swap: SavedSwap) -> Result<RecoveryPreview, String> {
+/// counts as a running attempt (R104), builds and sends nothing and writes no entry. It keeps the order of that call:
+/// the mark, then whether the run still claims, then the saved record. The error is the case that must not happen: the
+/// routine answered a success, so something was sent.
+pub(super) async fn recovery_preview(ctx: &MmArc, uuid: Uuid) -> Result<RecoveryPreview, String> {
     use super::recovery_record::{log_error, log_info};
     use super::swap_v2_common::RecoveryInFlight;
 
@@ -957,21 +1034,29 @@ pub(super) async fn recovery_preview(ctx: &MmArc, uuid: Uuid, swap: SavedSwap) -
         Err(text) => RecoveryPreview::WouldRefuse { error: text },
         Ok(_in_flight) => {
             log_info(format!("Swap {}: recovery preview started; nothing is sent", uuid));
-            let stages = Arc::new(RecoveryStages::preview_only());
-            let answer = legacy_recovery(ctx.clone(), swap, stages.clone()).await;
-            match (stages.would_send(), answer) {
-                (Some((action, coin)), _) => RecoveryPreview::WouldSend { action, coin },
-                (None, Err(text)) => RecoveryPreview::WouldRefuse { error: text },
-                (None, Ok(recovered)) => {
-                    let text = format!(
-                        "Swap {}: the recovery preview answered a sent transaction: {:?} on {}, transaction {:02x}",
-                        uuid,
-                        recovered.action,
-                        recovered.coin,
-                        recovered.transaction.tx_hash()
-                    );
-                    log_error(text.clone());
-                    return Err(text);
+            match preview_of_running_claim(ctx, &uuid) {
+                Some(check) => check,
+                None => {
+                    let stages = Arc::new(RecoveryStages::preview_only());
+                    let answer = match load_legacy_swap(ctx, uuid).await {
+                        Ok(swap) => legacy_recovery(ctx.clone(), swap, stages.clone()).await,
+                        Err(text) => Err(text),
+                    };
+                    match (stages.would_send(), answer) {
+                        (Some((action, coin)), _) => RecoveryPreview::WouldSend { action, coin },
+                        (None, Err(text)) => RecoveryPreview::WouldRefuse { error: text },
+                        (None, Ok(recovered)) => {
+                            let text = format!(
+                                "Swap {}: the recovery preview answered a sent transaction: {:?} on {}, transaction {:02x}",
+                                id_for_log(&uuid),
+                                recovered.action,
+                                recovered.coin,
+                                recovered.transaction.tx_hash()
+                            );
+                            log_error(text.clone());
+                            return Err(text);
+                        },
+                    }
                 },
             }
         },

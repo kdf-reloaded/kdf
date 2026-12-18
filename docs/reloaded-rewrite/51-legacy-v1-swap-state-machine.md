@@ -1428,6 +1428,13 @@ event to the log of the swap, change its status or its recoverable flag, or
 write the swap record. The recoverable flag is derived from the events of the
 swap and is not a statement about the chain; it is not consulted by the call.
 
+> **Status note (2026-12-17, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-15 and 2026-12-17).** The flag of a taker swap that
+> is still claiming rests on a member of the saved swap besides its
+> events: the second status note of 2026-12-17 at the end of §51.6M,
+> item 7. It is still no statement about the chain, and no call consults
+> it.
+
 **R77.** *Nothing refunds a completed swap automatically.* No part of the node
 refunds the maker payment of a completed swap on its own, at start-up or later.
 The guards that precede R75 stay as they are: the swap MUST be finished, and a
@@ -3687,6 +3694,11 @@ For a swap of version two a request with `include_recovery_preview` true is
 answered with an error whose text is "The recovery preview is not available
 for a swap of version two"; no part of the result is given.
 
+> **Status note (2026-12-17, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-15 and 2026-12-17).** For a legacy taker swap that
+> is still claiming, the preview makes no look at the chain: the second
+> status note of 2026-12-17 at the end of §51.6M, item 6.
+
 **R117.** *A repeated recovery can answer the recorded transaction.* The
 method `recover_funds_of_swap` takes the optional boolean member
 `use_recorded_tx` (maintainer decision of 2026-12-06: a member of the
@@ -4682,6 +4694,12 @@ R139.
    and is not listed. A claim the recovery sends appears in `attempts`.
 8. *No event.* R76 holds: the recovery writes no event.
 
+> **Status note (2026-12-17, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-15 and 2026-12-17).** Items 1, 3 and 6 of R135 hold
+> for a swap that is finished. A swap that is still claiming has the flag,
+> the answer and the preview of the second status note of 2026-12-17 at
+> the end of §51.6M.
+
 **R136.** *Families (Reloaded-own).* Whether a claim can be mined and still
 fail depends on the coin family. A coin MUST give the marker of R128 item 3
 exactly for a transaction that is mined and has failed. It gives it from
@@ -5282,6 +5300,76 @@ without the read of R141, R145 excepted.
 > No message between the two nodes changes and no event type is added. The
 > reference was not checked for this note beyond the record R145 names. Test
 > row T74.
+
+> **Status note (2026-12-17, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-15 and 2026-12-17).** *`recover_funds_of_swap` for
+> a swap that is still claiming.* It replaces item 11 of the first status
+> note of 2026-12-17 above for a legacy taker swap that runs and is in one
+> of its two claim stages. Every other swap that is not finished is refused
+> as before.
+>
+> 1. *One sender.* The call builds, signs and sends nothing. It asks the
+>    run of the swap for a try and waits for its end. Every claim comes from
+>    the run, one after the other.
+> 2. *What the call meets.*
+>    - The send stage waits between two tries: the pause ends within about a
+>      second and the try begins.
+>    - A try is running: the call waits for that one. No second try follows
+>      for it.
+>    - The claim is sent: an error that names the claim's id.
+>    - The stage has ended and the swap is finishing: an error that says to
+>      call again.
+> 3. *A requested try* follows items 2, 4, 5 and 6 of the note above: the
+>    look, the kept claim, the send. The kept claim is asked about in every
+>    requested try and in the planned try after it, however short the time
+>    since the last ask. Nothing is signed that the run would not sign by
+>    itself at that moment.
+> 4. *The run's own tries keep their times.* A requested try changes neither
+>    the moment of the next planned try nor the place in the pauses of
+>    item 3 of the note above. A requested try that ends after the planned
+>    moment takes the place of the planned one. `attempts` of `claim_retry`
+>    counts a requested try whose send failed, as it counts every other.
+>    After a restart the place in the pauses comes from `attempts`.
+> 5. *The answers.* Success has the members of R39.5.4, with
+>    `SpentOtherPayment`, the maker coin and the claim. A claim that the look
+>    finds in the chain, or that a node holds already, is a success too. An
+>    error says which of these cases it is:
+>    - the send failed, with the kind of the failure and the time of the
+>      next try;
+>    - the look had no agreed answer and nothing was sent, with the fix of
+>      the notes under R100 item 9;
+>    - the state of the kept claim could not be read and nothing was signed,
+>      with the time from which a new claim can be signed;
+>    - a refund by the maker is seen and not confirmed;
+>    - the maker's refund is confirmed;
+>    - no end of the try within the bound of R39.5.5. The run goes on, and
+>      the outcome is not known yet;
+>    - the node is stopping;
+>    - the run was interrupted. The node starts it again by itself.
+>
+>    No text holds a server address, URL, host, text of a node or raw
+>    transaction. A caller that goes away changes nothing for the run.
+> 6. *The other members and methods.*
+>    - The guard of R104 is taken before the saved swap is read and held
+>      while the call waits.
+>    - With `use_recorded_tx` the call is refused: the run handles its
+>      recorded claims itself (item 6 of the note above).
+>    - The preview of R116 answers `would_send` with `SpentOtherPayment` and
+>      the maker coin while the send stage waits or tries. It says that a
+>      call would start or join a try. It makes no look and wakes nothing. Once
+>      the claim is sent it answers `would_refuse` with the text of the call.
+>    - A failed try has the entry the run writes (item 9 of the note above).
+>      The call adds none.
+> 7. *The flag.* `recoverable` is also true for a taker swap that is not
+>    finished, holds `claim_retry` and holds no claim. The saved swap holds
+>    `claim_retry` from the third failed try on; a call works before that
+>    too. A swap with the flag that does not run at the moment, for example
+>    because a coin is not active, is refused by the call with the reason.
+> 8. *Known limit.* A call does not bring forward the resend of a claim that
+>    was mined and failed.
+>
+> No message between the two nodes changes and no event type is added. The
+> reference was not checked for this note. Test row T75.
 
 ## 51.7 Bound Message Contract
 
@@ -6997,6 +7085,10 @@ states. In particular:
    the normal limit when the record holds a claim, and the normal limit
    when it holds none.
 
+> **Status note (2026-12-17, clean side).** In item 1, a record that is not
+> finished, holds `claim_retry` and holds no claim has the flag as well
+> (T75).
+
 **T58.** *Families (R136).*
 
 1. An EVM coin's single-node read and agreed read each give the marker for
@@ -7450,6 +7542,33 @@ fails:
 13. `claim_retry` is in the answers of the four methods and not in the
     report to the network, and neither it nor the refusal of
     `recover_funds_of_swap` holds a text of a server.
+
+**T75.** *`recover_funds_of_swap` for a swap that is still claiming (the
+second status note of 2026-12-17 at the end of §51.6M).* With a scripted
+coin and clock:
+
+1. a call during a pause gives one look and one send, and its answer is the
+   claim the swap records;
+2. a call during a try waits for that try, and one send is made in total;
+3. a call that comes exactly when a pause ends is answered, in a thousand
+   repeats;
+4. ten calls in a row leave the planned try and the pause after it where
+   they would have been; a requested try that ends after the planned moment
+   is followed by the pause of the table;
+5. each error of item 5 has its text, and none holds a text of a server;
+6. a stop of the node and a lost swap lock while a call waits answer it at
+   once, each with its own text; a caller that goes away and the bound
+   leave the run as it is;
+7. a kept EVM claim is asked about in every requested try: one that a node
+   holds meanwhile is the answer, and one whose state cannot be read gives
+   no second signature in ten calls;
+8. the error for a sent claim names the current claim, also after each way
+   the confirm stage changes it;
+9. `use_recorded_tx`, the preview and `recoverable` answer as items 6 and 7
+   state; the preview wakes nothing;
+10. a swap in an earlier stage, one without its coins, a finished one and a
+    maker's swap are answered as before;
+11. a failed requested try leaves one entry in the recovery record.
 
 ## 51.13 Deferred Work
 
@@ -8399,6 +8518,13 @@ reference rows alike.
   its tests are T39.8.0o in chapter 39. Reloaded-original; it takes no
   reference input and no forbidden-class input and changes no sentence of the
   chapter.
+- *Clean-side addition of 2026-12-17 (PR #654):* the second status
+  note of that date at the end of §51.6M (`recover_funds_of_swap` for a swap
+  that is still claiming), the notes of that date after R76, R116, R135 and
+  T57 that point at it, and the test row T75. Reloaded-original; they
+  record the maintainer's decisions of 2026-12-15 and 2026-12-17 and rest on
+  this repository's code. They take no reference input and no forbidden-class
+  input and change no sentence of the chapter.
 - *Clean-side addition of 2026-12-17 (PR #656):* the second status note of that
   date under R100 (the chain time in the readiness check) and T76. It records
   the maintainer's decision of 2026-12-17 and rests on this repository's code.

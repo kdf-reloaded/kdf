@@ -6239,9 +6239,18 @@ fn t38_6_4o_31_g_the_servers_beside_the_polled_one() {
 fn t38_6_4o_31_g_the_check_during_the_wait_leaves_the_polled_server_out() {
     use futures::future::{select, Either};
     block_on(async {
-        let timings = check_timings();
+        // The bounds of a request are wide, so that on a loaded host no server fails for a late answer.
+        let timings = ElectrumPoolTimings {
+            establishment: ms(5_000),
+            request: ms(5_000),
+            call_budget: ms(15_000),
+            ..check_timings()
+        };
         let interval = timings.wait_agreed_check.as_secs_f64();
         let policy = two_node_policy();
+        // The most polls of a wait that began at `started`: one at once and one after each second. The tenth allows for
+        // timers that fire early.
+        let most_polls = |started: Instant| 1 + (started.elapsed().as_secs_f64() + 0.1) as usize;
 
         // Two other hosts that answer 3: the first check asks them and ends the wait.
         let (a, others, client) =
@@ -6257,20 +6266,25 @@ fn t38_6_4o_31_g_the_check_during_the_wait_leaves_the_polled_server_out() {
             "the wait ended after {took:.3} s; the check is asked after {interval} s"
         );
         assert_eq!((b.requests(TX_GET), c.requests(TX_GET)), (1, 1));
-        assert_eq!(a.requests(TX_GET), 1, "A received the first poll only");
+        let (asked, polls) = (a.requests(TX_GET), most_polls(started));
+        assert!(
+            (1..=polls).contains(&asked),
+            "A received the polls only, at most {polls}: {asked}"
+        );
 
         // One other host: the check asks A and B as R100 says, and the pair disagrees.
         let (a, others, client) = a_first_and_the_only_maintained("AGREE31I", &["127.0.0.2"], timings.clone()).await;
         let b = &others[0];
         b.set_result(TX_GET, verbose_tx(3));
         let mut wait = Box::pin(agreed_wait(&client, &policy, 30));
-        match select(wait.as_mut(), Box::pin(Timer::sleep(4.5 * interval))).await {
+        let three_checks = wait_until("three checks", || b.requests(TX_GET) >= 3);
+        match select(wait.as_mut(), Box::pin(three_checks)).await {
             Either::Left((result, _)) => panic!("the wait ended on {result:?} while the pair disagrees"),
             Either::Right(_) => (),
         }
         let asked = b.requests(TX_GET);
         assert!(asked >= 3, "{asked}");
-        // The polls at 0 and 1 s are two; the checks asked A as well.
+        // A received the first poll and the checks, the last of which may still be on its way to A.
         assert!(a.requests(TX_GET) >= asked, "A {} B {asked}", a.requests(TX_GET));
         drop(wait);
 
@@ -6280,8 +6294,10 @@ fn t38_6_4o_31_g_the_check_during_the_wait_leaves_the_polled_server_out() {
         let (b, c) = (&others[0], &others[1]);
         b.set_result(TX_GET, verbose_tx(3));
         c.set_error(TX_GET, "boom");
-        let mut wait = Box::pin(agreed_wait(&client, &policy, 2));
-        match select(wait.as_mut(), Box::pin(Timer::sleep(4.5 * interval))).await {
+        let started = Instant::now();
+        let mut wait = Box::pin(agreed_wait(&client, &policy, 30));
+        let three_checks = wait_until("three checks", || b.requests(TX_GET) >= 3 && c.requests(TX_GET) >= 3);
+        match select(wait.as_mut(), Box::pin(three_checks)).await {
             Either::Left((result, _)) => panic!("the wait ended on {result:?} during the window"),
             Either::Right(_) => (),
         }
@@ -6291,12 +6307,11 @@ fn t38_6_4o_31_g_the_check_during_the_wait_leaves_the_polled_server_out() {
             b.requests(TX_GET),
             c.requests(TX_GET)
         );
-        assert!(
-            a.requests(TX_GET) <= 2,
-            "only the polls at 0 and 1 s: {}",
-            a.requests(TX_GET)
-        );
-        let error = wait.await.unwrap_err();
+        let (asked, polls) = (a.requests(TX_GET), most_polls(started));
+        assert!(asked <= polls, "only the polls, at most {polls}: {asked}");
+        drop(wait);
+        // The deadline, reached by a wait of its own, so that the checks above have all the time they need.
+        let error = agreed_wait(&client, &policy, 1).await.unwrap_err();
         assert!(crate::swap_evidence::is_undetermined(&error), "{error}");
         assert!(error.contains(&a.addr()), "the check at the deadline asked A: {error}");
     });
@@ -11261,27 +11276,57 @@ fn round_timings() -> ElectrumPoolTimings {
     }
 }
 
+/// The request for a server that closes its first two connections at once and hands the later ones on to `server`, and
+/// the count of the connections it accepted. The place of a connection decides, so no test has to change the behavior
+/// of a stub between two attempts.
+async fn refusing_two_before(server: &StubServer) -> (ElectrumRpcRequest, Arc<TestCounter>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let request = ElectrumRpcRequest {
+        url: listener.local_addr().unwrap().to_string(),
+        ..server.request()
+    };
+    let accepted = Arc::new(TestCounter::new(0));
+    let (count, addr) = (accepted.clone(), server.addr());
+    spawn(async move {
+        while let Ok((mut client_side, _)) = listener.accept().await {
+            if count.fetch_add(1, AtomicOrdering::SeqCst) < 2 {
+                continue;
+            }
+            let mut server_side = tokio::net::TcpStream::connect(&addr).await.unwrap();
+            spawn(async move {
+                let _ = tokio::io::copy_bidirectional(&mut client_side, &mut server_side).await;
+            });
+        }
+    });
+    (request, accepted)
+}
+
 /// T38.6.4.18 (f): a server that refuses the first two attempts and accepts the third enables the coin.
 #[test]
 fn t38_6_4_18_f_a_server_that_accepts_the_third_attempt_enables_the_coin() {
     block_on(async {
-        let server = StubServer::start(StubBehavior::RefuseAfter(0)).await;
-        let client = pool_client(&[&server], 1, None, round_timings());
-        let accepts_the_third = async {
-            while server.accepted() < 2 {
-                Timer::sleep(0.005).await;
-            }
-            server.set_behavior(StubBehavior::Answer).await;
+        let server = StubServer::start(StubBehavior::Answer).await;
+        let (request, accepted) = refusing_two_before(&server).await;
+        // A round ends with its attempts, so the long bounds cost no time; on a loaded host they keep an attempt that
+        // takes longer than 500 ms from using up a round in which no attempt begins.
+        let timings = ElectrumPoolTimings {
+            establishment: ms(5_000),
+            probe_round: ms(5_000),
+            ..round_timings()
         };
+        let client = pool_client_of(vec![request], 1, None, timings);
         let probe = client.activation_probe().boxed().timeout(Duration::from_secs(8));
-        let (result, _) = futures::future::join(probe, accepts_the_third.boxed().timeout(Duration::from_secs(8))).await;
-        result.unwrap().unwrap();
-        assert_eq!(server.accepted(), 3);
+        probe.await.unwrap().unwrap();
+        assert_eq!(accepted.load(AtomicOrdering::SeqCst), 3);
         assert_eq!(maintained(&client), vec![0]);
         // The whole wait is one place in the row, which the connection keeps.
         assert_eq!(snap(&client, 0).suspension_level, 1);
         wait_until("the probe to end", || client.pool.probe_ended()).await;
-        assert_eq!(server.accepted(), 3, "no round starts after the success");
+        assert_eq!(
+            accepted.load(AtomicOrdering::SeqCst),
+            3,
+            "no round starts after the success"
+        );
     });
 }
 

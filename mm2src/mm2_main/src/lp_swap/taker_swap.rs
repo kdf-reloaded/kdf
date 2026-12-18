@@ -1,5 +1,6 @@
 use super::check_balance::{check_my_coin_balance_for_swap, CheckBalanceError, CheckBalanceResult,
                            TakerFeeAdditionalInfo};
+use super::claim_request::ClaimRequests;
 use super::claim_retry::{still_claiming_text, ClaimRetry};
 use super::display_amounts::DisplayDecimals;
 use super::evidence_wait::{clock_secs, non_final_retry_text, refund_cap_text, refund_gate_cap_text,
@@ -387,9 +388,18 @@ impl TakerSavedSwap {
     /// CRD ch.51 §51.6L R135 item 1: false for a record with a failure before the taker payment, a refund of the
     /// taker payment, or a confirmed claim, and for a record that holds a claim without
     /// `MakerPaymentSpendConfirmFailed`.
+    ///
+    /// Of the records that are not finished, it is true for one that holds `claim_retry` and no claim: the node still
+    /// tries to send the claim, and `recover_funds_of_swap` makes it try at once.
     pub fn is_recoverable(&self) -> bool {
         if !self.is_finished() {
-            return false;
+            let holds_a_claim = self.events.iter().any(|saved| {
+                matches!(
+                    saved.event,
+                    TakerSwapEvent::MakerPaymentSpent(_) | TakerSwapEvent::MakerPaymentSpentByWatcher(_)
+                )
+            });
+            return self.claim_retry.is_some() && !holds_a_claim;
         };
         let mut claim_recorded = false;
         let mut claim_confirm_failed = false;
@@ -850,6 +860,8 @@ pub struct TakerSwap {
     resumed_at_claim_step: AtomicBool,
     /// The state of the tries to send the claim as the record held it when the swap was restored from it.
     restored_claim_retry: Option<ClaimRetry>,
+    /// Where this run is with its claim of the maker payment, and the callers that asked it for a try.
+    claim_requests: ClaimRequests,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -1534,6 +1546,7 @@ impl TakerSwap {
             fee_step_resumes: AtomicBool::new(false),
             resumed_at_claim_step: AtomicBool::new(false),
             restored_claim_retry: None,
+            claim_requests: ClaimRequests::default(),
             mutable: RwLock::new(TakerSwapMut {
                 data: TakerSwapData::default(),
                 other_maker_coin_htlc_pub: H264::default(),
@@ -4033,6 +4046,8 @@ impl AtomicSwap for TakerSwap {
     fn maker_coin(&self) -> &str { self.maker_coin.ticker() }
 
     fn taker_coin(&self) -> &str { self.taker_coin.ticker() }
+
+    fn claim_requests(&self) -> Option<&ClaimRequests> { Some(&self.claim_requests) }
 }
 
 pub struct TakerSwapPreparedParams {
