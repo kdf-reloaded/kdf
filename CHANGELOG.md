@@ -726,9 +726,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   Nothing needs to be done. Detail: PR #655; CRD ch.39, status note of 2026-12-17 after R39.8.0aj1.
 - **The node no longer asks a `lightwalletd` endpoint for mempool transactions it already knows are not for the
   wallet.** Each question for the mempool asked for all of it again. The node now names the transactions it has read
-  and that pay nothing to the wallet, at most the last 1000, and the endpoint can leave them out. An incoming payment
-  is never among them, so it stays shown as pending. Nothing needs to be done. Detail: PR #655; CRD ch.39, status
-  note of 2026-12-17 on `Exclude`.
+  and that pay nothing to the wallet, at most the last 1000, and the endpoint can leave them out. A transaction in
+  which the node has found an incoming payment is never among them, so the payment stays shown as pending. Nothing
+  needs to be done. Detail: PR #655; CRD ch.39, status note of 2026-12-17 on `Exclude`.
 
 ### Tests
 
