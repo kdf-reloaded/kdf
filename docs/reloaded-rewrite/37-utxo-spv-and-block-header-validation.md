@@ -1192,6 +1192,11 @@ Implemented (part of R37.5.6 and part of R37.5.7):
     covered;
   - rejection of a list with trailing or missing bytes.
 
+> *Status note (2026-12-19, clean side).* The re-encoder described above no
+> longer exists: a header keeps and writes its served bytes, the header stores
+> keep them, and an AuxPoW header's hash covers only its 80-byte base
+> (§37.5.13, §37.9 D2 status note).
+
 ### 37.5.9 Reloaded-only header-layout selection (clean-room-original)
 
 > **Provenance (informative).** R37.5.9–R37.5.9e are clean-room-original
@@ -2094,6 +2099,85 @@ bytes. (f) A cut list, a list with a spare byte and a signature length beyond
 4096 are rejected. (g) The families of R37.5.12b
 do not take the layout.
 
+### 37.5.13 One reader per header layout (clean-room-original)
+
+> **Status (2026-12-19, Reloaded-original, clean side; maintainer decisions of
+> 2026-12-17 recorded in the plan `docs/plans/utxo-header-layouts.md`).**
+> Written from this repository's code and from a survey of public Electrum
+> servers. The forbidden corpus was not consulted, and the section makes no
+> statement about the reference. It changes no sentence above. It describes
+> how the readers of R37.5.2, R37.5.9 and R37.5.12 are arranged, and it
+> implements the identity rule of R37.5.7 for merged-mined and proof-of-node
+> headers.
+
+R37.5.13 **Structure.** Each header layout is read by its own reader behind one
+interface. A fixed table holds the layouts a coin entry can select; each
+layout gives the names it may be selected by, reads one header, and names the
+identity of a header it read. Every selection value of R37.5.1 and R37.5.9
+maps to one table entry. The default, for an entry without a key, is the
+detection of R37.5.4 and R37.5.6 unchanged: it picks a form by the version
+value (and by the time where R37.5.2 says so), and retries as std-80 headers
+when the served bytes are exactly 80 per header. Forms that the default and
+other layouts share (the Equihash, merged-mining, Firo, KawPoW and
+proof-of-node forms) are read in one place.
+
+R37.5.13a **Driver.** One driver reads single headers and lists for every
+layout. It gives each header its block height (the start height plus its
+position in the list), records the served bytes of each header, and rejects a
+list that does not end exactly at the end of the served bytes (R37.5.6). Every
+path that reads headers passes the height: the median-time read, header sync,
+SPV reads, the starting-header check, block timestamps, both header stores and
+the first-block read of the WalletConnect path. A layout may use the height;
+none of the existing ones needs it.
+
+R37.5.13b **What a header keeps.** A header keeps the bytes as served, the six
+fields every layout has (version, previous hash, Merkle root, time, bits and
+nonce), and the identity its layout named when it read it. The other parts of
+a layout (solution, merged-mining proof, extension fields, signatures) are
+read and checked by the layout and not kept. Writing a header gives the served
+bytes, so no layout needs a writer and no header is re-encoded. A header made
+from the six fields by hand has the whole-header identity.
+
+R37.5.13c **Identity.** The identity names the bytes that are double-SHA256
+hashed: the whole header; the first 80 bytes for a header read with a
+merged-mining proof, under any layout (R37.5.7); the first 144 bytes for a
+proof-of-node header (R37.5.12c); or "not known", which hashes the whole
+header as before (Kerrigan, R37.5.11). The SPV check of a header and of a
+header list hash the raw header with the identity its layout named, through
+the same function; the identity is passed in, never guessed from the bytes.
+The KawPoW, Firo and Verus forms keep the whole-header hash until their chain
+hashes are specified (the open `SPEC` item of §37.5.7).
+
+R37.5.13d **Stored headers.** The header stores keep the height and the served
+bytes. A lookup by hash reads the stored bytes again with the coin's layout
+and compares the hash, so the identity rule applies to rows stored before it
+without a migration (§37.9 D2, storage decision).
+
+R37.5.13e **Evidence.** (a) Before the old reader was removed, it and the new
+readers read the same public headers of 122 coins (the latest eleven headers
+and one tip header each, and up to 31 single headers along each chain) under
+each coin's selection and under every layout: 0 differences in count, served
+bytes, fields and hash. (b) Under the first-80-bytes rule every header of the
+merged-mined coins CDN, DINGO, DOGE, DOI, FLOP, MYDOGE, NMC, NYC, PEP, SHIC,
+SYS, TRC and TRMP (10 links each) and XMY (4 links) links to the one before it;
+under the whole-header hash none does. (c) For LCN, every block merged-mined,
+neither hash links its headers (0 of 10); its block hash is not a
+double-SHA256 of either range. It is wallet-only, and no check depends on its
+hash.
+
+R37.5.13f **Tests.** (a) Fixtures from that survey for every layout read to
+their published fields and hashes. (b) The driver gives each header its height
+and its served bytes, and rejects a cut list and a list with spare bytes. (c)
+std-80 headers with the versions `0x30000000`, `0x20001000`, `0x00010004` and
+with the merged-mining bit are read as std-80 by the default. (d) Names are
+unique across the table, and every selection value maps to the entry it mapped
+to before. (e) A merged-mined header hashes its first 80 bytes, with and
+without its proof, links by that hash, is found in the header store by it, and
+passes the SPV checks of a header and of a list. (f) A proof-of-node header
+passes the SPV check of a header and of a list, and keeps its 144-byte identity
+after it is stored and read back. (g) The other layout families keep their
+hash. (h) Setting one of the six fields changes neither the bytes nor the hash.
+
 ## 37.6 Use in swap confirmation & current MTP
 
 R37.6.1 The verified header chain shall back the SPV confirmation path used when
@@ -2574,6 +2658,14 @@ proof, and uses a double-SHA256 of the re-encoding for every family. None
 of those values crosses the wire, so the divergence is confined to the
 local header store and the local linkage checks and needs no
 compatibility switch — only the storage decision named above.
+
+> *Status note (2026-12-19, clean side; maintainer decisions of 2026-12-17).*
+> The served-bytes part of this item is built (§37.5.13): the header stores
+> keep served bytes, an AuxPoW header's identity covers its 80-byte base, and a
+> lookup by hash reads the stored bytes again with the coin's layout, so no
+> migration or re-sync is needed. The linkage rule of R37.5.6 and the
+> chain-defined hashes of the KawPoW, Firo and Verus families stay open. The
+> SPV list check links merged-mined and proof-of-node lists by their identity.
 
 **D3 — resolved 2026-10-25; see the closing block of this item.** *Chains
 the reference's value set cannot describe.* *(Added by the
@@ -3509,3 +3601,10 @@ before the wait is deferred.
   over the registry's coins, and this repository's header reader. The forbidden
   corpus was not consulted. No cleared sentence is changed, and it needs no
   Dirty Gate pass.
+- *Clean-side addition of 2026-12-19:* §37.5.13 (R37.5.13 to R37.5.13f), one
+  reader per header layout, the status note at the end of §37.5.8 and the
+  status note after §37.9 D2. Reloaded-original, by the maintainer's decisions
+  of 2026-12-17 recorded in `docs/plans/utxo-header-layouts.md`. *Inputs:* this
+  repository's code and a survey of public Electrum servers (public chain
+  headers of 122 coins). The forbidden corpus was not consulted. No cleared
+  sentence is changed, and it needs no Dirty Gate pass.
