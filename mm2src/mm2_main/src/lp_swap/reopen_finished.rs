@@ -25,7 +25,9 @@ use crate::mm2::lp_swap::swap_v2_common::RecoveryInFlight;
 use coins::TransactionEnum;
 use futures::future::BoxFuture;
 
-/// How far back the lock time of the maker payment may be for a finished swap to be looked at, in seconds.
+/// How far back the lock time of the maker payment may be for a finished swap to be looked at, in seconds. The
+/// watcher's wait for the secret of a spend whose read stays undetermined uses it too, counted from the taker
+/// payment's lock time (`swap_watcher.rs`, CRD ch.51 §51.6G R100 items 3 and 9).
 pub(crate) const REOPEN_LOOKBACK_SECS: u64 = 30 * 24 * 60 * 60;
 
 /// How the maker payment of a finished swap was settled, as the saved swap says it ([`MakerPaymentSettled`]).

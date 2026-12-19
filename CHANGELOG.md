@@ -229,6 +229,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   read answers and nothing is rebroadcast. A swap that this process started and that has not sent its payment does
   not ask, because its TRON swap id is new for each swap; a restored swap asks. Detail: PR #668; CRD ch.21 R21.11D.8
   and R21.11D.9; ch.39, status note of 2026-12-19 after R39.11.27.
+- **A swap waits when the secret cannot yet be read from the maker's spend.** When the taker has found the maker's
+  spend of its payment but the read of the secret from that spend is undetermined, because the nodes disagree or too
+  few answer, the swap no longer ends. It reads the secret again from the same spend every 10 seconds, with no time
+  limit, and claims once the secret is read. Short of that, the wait ends when the maker's refund of its own payment
+  is found final, since no claim can succeed then; the swap then ends with `TakerPaymentWaitForSpendFailed`. A node stop saves
+  no event, and the next start reads again. A watcher reads the secret again with a pause that doubles from its
+  search interval up to one hour, for at most 30 days after the taker payment's lock time, and then stops. Detail:
+  PR #674; CRD ch.51 §51.6G, status note of 2026-12-20 under R100.
 
 #### Start-up and configuration
 

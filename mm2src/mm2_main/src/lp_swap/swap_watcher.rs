@@ -12,8 +12,8 @@
 ///
 /// The watcher carries **precomputed** spend/refund transactions so it never
 /// needs the taker's private key.
-use crate::mm2::lp_swap::evidence_wait::{Read, WaitLog};
-use crate::mm2::lp_swap::taker_swap::spend_secret;
+use crate::mm2::lp_swap::evidence_wait::{clock_secs, watcher_secret_limit_text, Read, WaitLog};
+use crate::mm2::lp_swap::taker_swap::{spend_secret, REOPEN_LOOKBACK_SECS};
 use crate::mm2::lp_swap::SwapsContext;
 use coins::swap_evidence::is_undetermined;
 use coins::{lp_coinfind, MmCoinEnum};
@@ -22,9 +22,12 @@ use common::log::{debug, error, id_for_log, info, warn};
 use common::now_ms;
 use common::state_machine::prelude::*;
 use futures::compat::Future01CompatExt;
+use futures::future::BoxFuture;
+use futures::FutureExt;
 use mm2_core::mm_ctx::MmArc;
 use mm2_p2p::TopicPrefix;
 use serde::{Deserialize, Serialize};
+use std::future::Future;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -51,6 +54,9 @@ const SEARCH_INTERVAL_DEFAULT_SECS: f64 = 300.0;
 /// Factor applied to lock_duration to compute refund deadline.
 /// refund_start = swap_started_at + (lock_duration * REFUND_START_FACTOR)
 const REFUND_START_FACTOR: f64 = 1.5;
+
+/// The longest pause between two reads of the secret of a found spend while the read stays undetermined (seconds).
+const SECRET_REREAD_CAP_SECS: f64 = 3600.0;
 
 /// Duration (seconds) that a taker swap watcher lock stays active.
 const TAKER_SWAP_WATCHER_ENTRY_TIMEOUT_SECS: u64 = 21600; // 6 hours
@@ -142,6 +148,89 @@ impl WatcherStateMachineCtx {
     fn refund_start_time(&self) -> u64 {
         let factor = self.conf.refund_start_factor;
         self.data.swap_started_at + (factor * self.data.lock_duration as f64) as u64
+    }
+
+    /// Until when the watcher reads again the secret of a found spend whose read stays undetermined, in seconds
+    /// since the epoch (CRD ch.51 §51.6G R100 items 3 and 9). The spend is found, so the taker payment is the
+    /// maker's, and the watcher's claim of the maker payment can still help: also when the maker and the taker
+    /// are both offline for days, the maker cannot refund then.
+    fn secret_wait_limit(&self) -> u64 { secret_wait_limit(self.taker_locktime()) }
+}
+
+/// [`WatcherStateMachineCtx::secret_wait_limit`] from the taker payment's lock time.
+fn secret_wait_limit(taker_locktime: u64) -> u64 { taker_locktime.saturating_add(REOPEN_LOOKBACK_SECS) }
+
+/// The pause after the undetermined read number `round` (counted from 1) of the secret: `first_secs`, doubled
+/// with each round, and at most [`SECRET_REREAD_CAP_SECS`].
+fn secret_reread_pause_secs(first_secs: f64, round: u32) -> f64 {
+    let doublings = round.saturating_sub(1).min(32) as i32;
+    (first_secs * 2f64.powi(doublings)).min(SECRET_REREAD_CAP_SECS)
+}
+
+/// How the watcher's read of the secret of a found spend ended.
+#[derive(Debug, PartialEq)]
+enum SecretWait {
+    /// The secret, checked against the swap's hash.
+    Read(Vec<u8>),
+    /// An error that is not an undetermined read.
+    Failed(String),
+    /// The read stayed undetermined until the limit; the last error.
+    AtLimit(String),
+    /// The node is stopping.
+    Stopping,
+}
+
+/// The clock and the pauses of [`wait_for_secret`], which a test replaces.
+struct SecretWaitPace {
+    /// The pause after the first undetermined read.
+    first_pause_secs: f64,
+    now_secs: fn() -> u64,
+    sleep: fn(f64) -> BoxFuture<'static, ()>,
+}
+
+/// Reads the secret of a found spend with `read` until it is read, the read fails otherwise, the node is stopping
+/// (`is_stopping`), or `limit_secs` (seconds since the epoch) has passed with the read still undetermined (CRD
+/// ch.51 §51.6G R100 items 3 and 9). The pause between two reads doubles with each round up to
+/// [`SECRET_REREAD_CAP_SECS`], and never runs past the limit. The first undetermined read is logged at WARN, the
+/// later ones at DEBUG.
+async fn wait_for_secret<F, Fut>(
+    uuid: &Uuid,
+    ticker: &str,
+    limit_secs: u64,
+    pace: &SecretWaitPace,
+    is_stopping: impl Fn() -> bool,
+    mut read: F,
+) -> SecretWait
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<Vec<u8>, String>>,
+{
+    let mut log = WaitLog::new();
+    let mut round = 0u32;
+    loop {
+        let reason = match read().await {
+            Ok(secret) => return SecretWait::Read(secret),
+            Err(e) if is_undetermined(&e) => e,
+            Err(e) => return SecretWait::Failed(e),
+        };
+        if is_stopping() {
+            return SecretWait::Stopping;
+        }
+        let now = (pace.now_secs)();
+        if now >= limit_secs {
+            return SecretWait::AtLimit(reason);
+        }
+        round = round.saturating_add(1);
+        let (level, line) = log.next_line(ticker, Read::SpendSecret, &reason);
+        common::log::log_crate::log!(level, "Watcher {}: {}", id_for_log(uuid), line);
+        debug!(
+            "Watcher {}: the secret read on {}: {}",
+            id_for_log(uuid),
+            ticker,
+            reason
+        );
+        let pause = secret_reread_pause_secs(pace.first_pause_secs, round).min((limit_secs - now) as f64);
+        (pace.sleep)(pause).await;
     }
 }
 
@@ -335,19 +424,37 @@ impl State for WaitForTakerPaymentSpend {
                         "Watcher {}: taker payment was spent, extracting secret",
                         id_for_log(&ctx.data.uuid)
                     );
-                    match spend_secret(&ctx.taker_coin, &ctx.data.secret_hash, &spend_tx.tx_hex()).await {
-                        Ok(secret) => {
-                            return Self::change_state(SpendMakerPayment { secret });
+                    let spend_hex = spend_tx.tx_hex();
+                    let pace = SecretWaitPace {
+                        first_pause_secs: search_interval,
+                        now_secs: clock_secs,
+                        sleep: |secs| Timer::sleep(secs).boxed(),
+                    };
+                    let ended = wait_for_secret(
+                        &ctx.data.uuid,
+                        ctx.taker_coin.ticker(),
+                        ctx.secret_wait_limit(),
+                        &pace,
+                        || ctx.ctx.is_stopping(),
+                        || spend_secret(&ctx.taker_coin, &ctx.data.secret_hash, &spend_hex),
+                    )
+                    .await;
+                    let uuid = id_for_log(&ctx.data.uuid);
+                    let stopped = |text: String| {
+                        Self::change_state(Stopped {
+                            result: WatcherResult::StoppedOnError(format!("Watcher {}: {}", uuid, text)),
+                        })
+                    };
+                    return match ended {
+                        SecretWait::Read(secret) => Self::change_state(SpendMakerPayment { secret }),
+                        SecretWait::Failed(e) => stopped(format!("failed to extract secret: {e}")),
+                        SecretWait::AtLimit(reason) => {
+                            stopped(watcher_secret_limit_text(ctx.taker_coin.ticker(), &reason))
                         },
-                        Err(e) => {
-                            return Self::change_state(Stopped {
-                                result: WatcherResult::StoppedOnError(format!(
-                                    "Watcher {}: failed to extract secret: {}",
-                                    ctx.data.uuid, e
-                                )),
-                            });
+                        SecretWait::Stopping => {
+                            stopped("the node is stopping; the wait for the secret of the spend ends".to_owned())
                         },
-                    }
+                    };
                 },
                 Ok(Some(coins::FoundSwapTxSpend::Refunded(_))) => {
                     info!(
@@ -677,6 +784,124 @@ async fn spawn_taker_swap_watcher(ctx: MmArc, data: TakerSwapWatcherData, verifi
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+    use common::block_on;
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        static NOW: Cell<u64> = const { Cell::new(1_000_000) };
+        static PAUSES: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn test_now() -> u64 { NOW.with(Cell::get) }
+
+    /// A pause that moves the test clock on and is noted.
+    fn test_sleep(secs: f64) -> BoxFuture<'static, ()> {
+        NOW.with(|now| now.set(now.get() + secs as u64));
+        PAUSES.with(|pauses| pauses.borrow_mut().push(secs));
+        futures::future::ready(()).boxed()
+    }
+
+    fn pauses() -> Vec<f64> { PAUSES.with(|pauses| pauses.borrow().clone()) }
+
+    const TEST_PACE: SecretWaitPace = SecretWaitPace {
+        first_pause_secs: 300.,
+        now_secs: test_now,
+        sleep: test_sleep,
+    };
+
+    fn undetermined_read() -> String {
+        coins::swap_evidence::undetermined("the nodes differ", &["node-a.test", "node-b.test"])
+    }
+
+    /// Runs [`wait_for_secret`] on the test clock with `limit_secs` from now; the read answers `answer(n)` on its
+    /// call number `n` (from 0), and the node is stopping from the read number `stop_from` on. Returns the end and
+    /// the number of reads.
+    fn run_wait(limit_secs: u64, stop_from: u32, answer: impl Fn(u32) -> Result<Vec<u8>, String>) -> (SecretWait, u32) {
+        PAUSES.with(|pauses| pauses.borrow_mut().clear());
+        let reads = Cell::new(0u32);
+        let limit = test_now() + limit_secs;
+        let end = block_on(wait_for_secret(
+            &Uuid::nil(),
+            "BTC",
+            limit,
+            &TEST_PACE,
+            || reads.get() > stop_from,
+            || {
+                let n = reads.get();
+                reads.set(n + 1);
+                futures::future::ready(answer(n))
+            },
+        ));
+        (end, reads.get())
+    }
+
+    /// CRD ch.51 §51.6G R100 items 3 and 9: the pause between two reads of the secret doubles with each round and
+    /// holds at [`SECRET_REREAD_CAP_SECS`].
+    #[test]
+    fn r100_the_secret_reread_pause_doubles_and_holds_at_the_cap() {
+        let pauses: Vec<f64> = (1..=7).map(|round| secret_reread_pause_secs(300., round)).collect();
+        assert_eq!(pauses, [300., 600., 1200., 2400., 3600., 3600., 3600.]);
+        assert_eq!(SECRET_REREAD_CAP_SECS, 3600.);
+        assert_eq!(secret_reread_pause_secs(300., u32::MAX), SECRET_REREAD_CAP_SECS);
+        assert_eq!(secret_reread_pause_secs(7200., 1), SECRET_REREAD_CAP_SECS);
+    }
+
+    /// The watcher reads an undetermined secret again with doubling pauses, never past its limit, and stops at the
+    /// limit with the last error; the stop text names the read, the kind and the fix, and no node.
+    #[test]
+    fn r100_an_undetermined_secret_is_read_again_until_the_limit_and_the_watcher_stops_there() {
+        let (end, reads) = run_wait(10_000, u32::MAX, |_| Err(undetermined_read()));
+
+        assert_eq!(end, SecretWait::AtLimit(undetermined_read()));
+        assert_eq!(pauses(), [300., 600., 1200., 2400., 3600., 1900.]);
+        assert_eq!(reads, 7);
+
+        let text = watcher_secret_limit_text("BTC", &undetermined_read());
+        assert!(
+            text.contains("the read of the secret from the spend of the taker payment on BTC"),
+            "{text}"
+        );
+        assert!(text.contains("no two nodes agreed"), "{text}");
+        assert!(text.contains("`swap_evidence_node`"), "{text}");
+        assert!(!text.contains("node-a.test") && !text.contains("node-b.test"), "{text}");
+    }
+
+    /// The limit is the taker payment's lock time plus the look-back of a finished swap's claim (30 days).
+    #[test]
+    fn r100_the_limit_of_the_secret_wait_is_thirty_days_after_the_taker_lock_time() {
+        assert_eq!(REOPEN_LOOKBACK_SECS, 30 * 24 * 60 * 60);
+        assert_eq!(secret_wait_limit(1_700_007_500), 1_700_007_500 + 30 * 24 * 60 * 60);
+        assert_eq!(secret_wait_limit(u64::MAX), u64::MAX);
+    }
+
+    /// A secret that becomes readable after some undetermined rounds is used: the watcher goes on to its claim.
+    #[test]
+    fn r100_a_readable_secret_after_undetermined_rounds_leads_to_the_claim() {
+        let (end, reads) = run_wait(REOPEN_LOOKBACK_SECS, u32::MAX, |n| match n {
+            0..=2 => Err(undetermined_read()),
+            _ => Ok(vec![7; 32]),
+        });
+
+        assert_eq!(end, SecretWait::Read(vec![7; 32]));
+        assert_eq!(pauses(), [300., 600., 1200.]);
+        assert_eq!(reads, 4);
+    }
+
+    /// An error that is not an undetermined read ends the wait at once, as before; a stop of the node ends it
+    /// without a pause.
+    #[test]
+    fn r100_another_error_ends_the_secret_wait_at_once_and_a_stop_ends_it() {
+        let (end, reads) = run_wait(REOPEN_LOOKBACK_SECS, u32::MAX, |_| {
+            Err("no secret in the spend".to_owned())
+        });
+        assert_eq!(end, SecretWait::Failed("no secret in the spend".to_owned()));
+        assert_eq!((reads, pauses().len()), (1, 0));
+
+        let (end, reads) = run_wait(REOPEN_LOOKBACK_SECS, 1, |_| Err(undetermined_read()));
+        assert_eq!(end, SecretWait::Stopping);
+        assert_eq!(reads, 2);
+        assert_eq!(pauses(), [300.]);
+    }
 
     #[test]
     fn the_refund_starts_only_on_a_determined_not_spent_at_the_start_time() {

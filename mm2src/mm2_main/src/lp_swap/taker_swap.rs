@@ -4,7 +4,8 @@ use super::claim_request::ClaimRequests;
 use super::claim_retry::{still_claiming_text, ClaimRetry};
 use super::display_amounts::DisplayDecimals;
 use super::evidence_wait::{clock_secs, non_final_retry_text, refund_cap_text, refund_gate_cap_text,
-                           retry_while_undetermined, undetermined_refund_deadline, with_fix_hint, Read, WaitLog};
+                           retry_while_undetermined, secret_unread_maker_refunded_text, undetermined_refund_deadline,
+                           with_fix_hint, Read, WaitLog};
 use super::kept_send_follow::{followed_send, kept_refund_is_held, tx_of_the_failure_event, wait_if_followed,
                               with_wait_end, FollowedStep, KeptSendEnd, KeptSendPacing, KEPT_SEND_PACING};
 use super::legacy_claim_wait::{classify_claim_look, send_legacy_claim, ClaimLook, OwnClaim, CLAIM_WAIT_PACING};
@@ -155,7 +156,7 @@ pub const TAKER_ERROR_EVENTS: [&str; 14] = [
 
 #[path = "reopen_finished.rs"] mod reopen_finished;
 #[path = "taker_claim.rs"] mod taker_claim;
-pub(crate) use reopen_finished::{reopen_candidate, spawn_reopen_checks};
+pub(crate) use reopen_finished::{reopen_candidate, spawn_reopen_checks, REOPEN_LOOKBACK_SECS};
 pub use reopen_finished::{MakerPaymentSettled, MakerPaymentSettlement};
 
 pub fn stats_taker_swap_dir(ctx: &MmArc) -> PathBuf { ctx.dbdir().join("SWAPS").join("STATS").join("TAKER") }
@@ -2832,13 +2833,23 @@ impl TakerSwap {
             tx_hash,
         };
         let secret_hash = self.r().secret_hash.0.clone();
-        let secret = match spend_secret(&self.taker_coin, &secret_hash, &tx_ident.tx_hex.0).await {
-            Ok(bytes) => H256Json::from(bytes.as_slice()),
-            Err(e) => {
+        let secret = match self
+            .read_secret_of_found_spend(&secret_hash, &tx_ident.tx_hex.0, restart_secs)
+            .await
+        {
+            SecretOfSpend::Read(bytes) => H256Json::from(bytes.as_slice()),
+            SecretOfSpend::Failed(e) => {
                 return Ok((Some(TakerSwapCommand::Finish), vec![
                     TakerSwapEvent::TakerPaymentWaitForSpendFailed(ERRL!("{}", e).into()),
                 ]))
             },
+            SecretOfSpend::MakerRefunded(text) => {
+                return Ok((Some(TakerSwapCommand::Finish), vec![
+                    TakerSwapEvent::TakerPaymentWaitForSpendFailed(text.into()),
+                ]))
+            },
+            // No event: the next start runs this step again, finds the spend and reads the secret again.
+            SecretOfSpend::Stopping => return Ok((Some(TakerSwapCommand::WaitForTakerPaymentSpend), Vec::new())),
         };
 
         Ok((Some(TakerSwapCommand::SpendMakerPayment), vec![
@@ -2847,6 +2858,67 @@ impl TakerSwap {
                 secret,
             }),
         ]))
+    }
+
+    /// Reads the secret from `spend_tx`, the maker's spend of the taker payment that the search found (CRD ch.51
+    /// §51.6G R100 items 3 and 9). A read that is undetermined is repeated from the same spend every `pause_secs`,
+    /// with no end by time: the maker has spent the taker payment, so the maker payment is the taker's, and only the
+    /// secret lets it be claimed. The wait ends when the secret is read; when the read fails otherwise (a spend
+    /// without the swap's secret); when the node is stopping; or when, from the maker payment's lock time on, the
+    /// agreed look at the maker payment of the claim stage finds the maker's refund of it and that refund is final,
+    /// so that no claim can succeed any more.
+    async fn read_secret_of_found_spend(&self, secret_hash: &[u8], spend_tx: &[u8], pause_secs: f64) -> SecretOfSpend {
+        let uuid = id_for_log(&self.uuid);
+        let ticker = self.taker_coin.ticker();
+        let maker_ticker = self.maker_coin.ticker();
+        let mut secret_log = WaitLog::new();
+        let mut look_log = WaitLog::new();
+        let mut unconfirmed_refund_said = false;
+        loop {
+            let reason = match spend_secret(&self.taker_coin, secret_hash, spend_tx).await {
+                Ok(secret) => return SecretOfSpend::Read(secret),
+                Err(e) if is_undetermined(&e) => e,
+                Err(e) => return SecretOfSpend::Failed(e),
+            };
+            if self.ctx.is_stopping() {
+                return SecretOfSpend::Stopping;
+            }
+            let (level, line) = secret_log.next_line(ticker, Read::SpendSecret, &reason);
+            common::log::log_crate::log!(level, "Swap {}: {}", uuid, line);
+            debug!("Swap {}: the secret read on {}: {}", uuid, ticker, reason);
+            // The maker can refund its payment only from its lock time on.
+            if clock_secs() >= self.maker_payment_lock.load(Ordering::Relaxed) {
+                match self.look_at_claimed_payment(CLAIM_WAIT_PACING.look_bound_secs).await {
+                    ClaimLook::Refunded(refund) => {
+                        if self.spend_of_maker_payment_is_final(&refund, clock_secs()).await {
+                            let refund_hash = format!("{:02x}", refund.tx_hash());
+                            return SecretOfSpend::MakerRefunded(secret_unread_maker_refunded_text(
+                                ticker,
+                                maker_ticker,
+                                &refund_hash,
+                                &reason,
+                            ));
+                        }
+                        if !std::mem::replace(&mut unconfirmed_refund_said, true) {
+                            info!(
+                                "Swap {}: the maker's refund {:02x} of its {} payment is not confirmed; the secret is read again",
+                                uuid,
+                                refund.tx_hash(),
+                                maker_ticker
+                            );
+                        }
+                    },
+                    ClaimLook::Undetermined(look_reason) => {
+                        let look_reason = self.without_node_names(&look_reason);
+                        let (level, line) = look_log.next_line(maker_ticker, Read::MakerPaymentLook, &look_reason);
+                        common::log::log_crate::log!(level, "Swap {}: {}", uuid, line);
+                    },
+                    // Only a final refund of the maker ends the wait.
+                    ClaimLook::Spent(_) | ClaimLook::Nothing => (),
+                }
+            }
+            Timer::sleep(pause_secs).await;
+        }
     }
 
     async fn refund_taker_payment(&self) -> Result<(Option<TakerSwapCommand>, Vec<TakerSwapEvent>), String> {
@@ -4600,6 +4672,18 @@ impl OwnClaim for TakerSwap {
             &r.data.maker_coin_swap_contract_address,
         )
     }
+}
+
+/// How the taker's read of the secret from the spend of its payment ended (CRD ch.51 §51.6G R100 items 3 and 9).
+enum SecretOfSpend {
+    /// The secret, checked against the swap's hash.
+    Read(Vec<u8>),
+    /// An error that is not an undetermined read.
+    Failed(String),
+    /// The read stayed undetermined until the maker's refund of its payment was final: the text of the event.
+    MakerRefunded(String),
+    /// The node is stopping.
+    Stopping,
 }
 
 /// The secret of the swap read from the transaction that spent the taker payment (CRD ch.51 §51.6E R85, R86,
@@ -7528,6 +7612,40 @@ mod taker_swap_tests {
                  `swap_evidence_node`"
             )
         );
+    }
+
+    /// CRD ch.51 §51.6G R100 items 3 and 9, taker side: a recovery that finds the taker payment spent and whose
+    /// read of the secret from that spend is undetermined answers an error that keeps the core's marker and
+    /// the fix, and builds, signs and sends nothing.
+    #[test]
+    fn r100_recovery_on_an_undetermined_secret_read_answers_the_marker_and_builds_nothing() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SENDS: AtomicUsize = AtomicUsize::new(0);
+        let (taker_swap, _, _) = taker_swap_with_saved_htlc_key();
+        TestCoin::tx_enum_from_bytes.mock_safe(|_, _| MockResult::Return(Ok(eth_tx_for_test().into())));
+        TestCoin::search_for_swap_tx_spend_my.mock_safe(|_, _, _, _, _, _, _, _| {
+            MockResult::Return(Box::pin(futures::future::ready(Ok(Some(spent_by_the_maker())))))
+        });
+        TestCoin::extract_secret.mock_safe(|_, _, _| {
+            MockResult::Return(Err(coins::swap_evidence::undetermined("the nodes differ", &[
+                "node-a.test",
+                "node-b.test",
+            ])))
+        });
+        TestCoin::send_taker_spends_maker_payment.mock_safe(|_, _, _, _, _, _, _| {
+            SENDS.fetch_add(1, Ordering::SeqCst);
+            MockResult::Return(Box::new(futures01::future::ok(eth_tx_for_test().into())))
+        });
+        TestCoin::send_taker_refunds_payment.mock_safe(|_, _, _, _, _, _, _| {
+            SENDS.fetch_add(1, Ordering::SeqCst);
+            MockResult::Return(Box::new(futures01::future::ok(eth_tx_for_test().into())))
+        });
+
+        let err = block_on(taker_swap.recover_funds_within(std::time::Duration::from_secs(600))).unwrap_err();
+
+        assert!(coins::swap_evidence::is_undetermined(&err), "{err}");
+        assert!(err.contains("`swap_evidence_node`"), "{err}");
+        assert_eq!(SENDS.load(Ordering::SeqCst), 0, "nothing is built or sent");
     }
 
     /// R39.5.5 (T39.5.5 bullet 2), taker side: a refund that stalls names the refund stage and says the
@@ -12614,6 +12732,191 @@ mod taker_swap_tests {
                 matches!(events.as_slice(), [TakerSwapEvent::TakerPaymentWaitForSpendFailed(_)]),
                 "{events:?}"
             );
+        }
+
+        /// CRD ch.51 §51.6G R100 items 3 and 9: a read of the secret from the maker's spend that is undetermined
+        /// does not end the swap. The step reads again, and once the secret is read it goes on to claim the maker
+        /// payment as for a secret read at once.
+        #[test]
+        fn r100_an_undetermined_secret_read_waits_and_the_claim_follows_a_readable_secret() {
+            static READS: AtomicUsize = AtomicUsize::new(0);
+            let (taker_swap, _published) = taker_swap_awaiting_the_spend(3600);
+            taker_swap
+                .maker_payment_lock
+                .store(now_ms() / 1000 + 7200, Ordering::Relaxed);
+            TestCoin::wait_for_confirmations
+                .mock_safe(|_, _, _, _, _, _| MockResult::Return(Box::new(futures01::future::ok(()))));
+            TestCoin::wait_for_tx_spend.mock_safe(|_, _, _, _, _| MockResult::Return(spend_found_after(0.)));
+            TestCoin::extract_secret.mock_safe(|_, _, _| {
+                let answer = if READS.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err(coins::swap_evidence::undetermined("the nodes differ", &[
+                        "node-a.test",
+                        "node-b.test",
+                    ]))
+                } else {
+                    Ok(MAKER_SECRET.to_vec())
+                };
+                MockResult::Return(answer)
+            });
+
+            let (next, events) = block_on(taker_swap.wait_for_taker_payment_spend_paced(0.01)).unwrap();
+
+            assert_goes_on_to_spend_the_maker_payment(next, &events, &taker_swap);
+            assert_eq!(READS.load(Ordering::SeqCst), 2, "the secret is read again");
+        }
+
+        fn undetermined_secret_read() -> Result<Vec<u8>, String> {
+            Err(coins::swap_evidence::undetermined("the nodes differ", &[
+                "node-a.test",
+                "node-b.test",
+            ]))
+        }
+
+        fn found_refund_of_the_maker() -> Result<Option<FoundSwapTxSpend>, String> {
+            Ok(Some(FoundSwapTxSpend::Refunded(eth_tx_for_test().into())))
+        }
+
+        fn undetermined_look() -> Result<Option<FoundSwapTxSpend>, String> {
+            Err(coins::swap_evidence::undetermined("the nodes differ", &["node-a.test"]))
+        }
+
+        /// CRD ch.51 §51.6G R100 items 3 and 9: while the secret read stays undetermined, the wait has no end by
+        /// time; from the maker payment's lock time on, an agreed look at the maker payment that finds the maker's
+        /// refund of it, final, ends the wait, because no claim can succeed any more. An undetermined look keeps
+        /// the wait going. The step ends with `TakerPaymentWaitForSpendFailed` and the swap is finished.
+        #[test]
+        fn r100_an_undetermined_secret_read_ends_when_the_maker_refund_is_final_and_waits_on_an_undetermined_look() {
+            static READS: AtomicUsize = AtomicUsize::new(0);
+            static LOOKS: AtomicUsize = AtomicUsize::new(0);
+            let (taker_swap, _published) = taker_swap_awaiting_the_spend(3600);
+            taker_swap
+                .maker_payment_lock
+                .store(now_ms() / 1000 - 1, Ordering::Relaxed);
+            TestCoin::wait_for_confirmations
+                .mock_safe(|_, _, _, _, _, _| MockResult::Return(Box::new(futures01::future::ok(()))));
+            TestCoin::wait_for_tx_spend.mock_safe(|_, _, _, _, _| MockResult::Return(spend_found_after(0.)));
+            TestCoin::extract_secret.mock_safe(|_, _, _| {
+                READS.fetch_add(1, Ordering::SeqCst);
+                MockResult::Return(undetermined_secret_read())
+            });
+            TestCoin::search_for_swap_tx_spend_other.mock_safe(|_, _, _, _, _, _, _, _| {
+                let answer = match LOOKS.fetch_add(1, Ordering::SeqCst) {
+                    0 | 1 => undetermined_look(),
+                    _ => found_refund_of_the_maker(),
+                };
+                MockResult::Return(Box::pin(futures::future::ready(answer)))
+            });
+
+            let (next, events) = block_on(taker_swap.wait_for_taker_payment_spend_paced(0.01)).unwrap();
+
+            assert!(matches!(next, Some(TakerSwapCommand::Finish)), "{next:?}");
+            let text = match events.as_slice() {
+                [TakerSwapEvent::TakerPaymentWaitForSpendFailed(err)] => err.error.clone(),
+                other => panic!("expected the failed wait, got {other:?}"),
+            };
+            assert!(text.contains("the maker payment cannot be claimed"), "{text}");
+            assert!(text.contains("no two nodes agreed"), "{text}");
+            assert!(text.contains("`swap_evidence_node`"), "{text}");
+            assert!(!text.contains("node-a.test"), "{text}");
+            assert_eq!(
+                LOOKS.load(Ordering::SeqCst),
+                3,
+                "two undetermined looks, then the refund"
+            );
+            assert_eq!(
+                READS.load(Ordering::SeqCst),
+                3,
+                "one read of the secret before each look"
+            );
+        }
+
+        /// A refund of the maker that is not final does not end the wait: the secret is read again, and once it is
+        /// read the swap goes on to its claim. Before the maker payment's lock time nothing is looked at.
+        #[test]
+        fn r100_a_maker_refund_that_is_not_final_keeps_the_wait_and_no_look_comes_before_the_lock_time() {
+            static READS: AtomicUsize = AtomicUsize::new(0);
+            static LOOKS: AtomicUsize = AtomicUsize::new(0);
+            static CONFIRM_READS: AtomicUsize = AtomicUsize::new(0);
+            static WAIT_DROPPED: AtomicBool = AtomicBool::new(false);
+            for before_the_lock in [true, false] {
+                READS.store(0, Ordering::SeqCst);
+                LOOKS.store(0, Ordering::SeqCst);
+                CONFIRM_READS.store(0, Ordering::SeqCst);
+                let (taker_swap, _published) = taker_swap_awaiting_the_spend(3600);
+                let now = now_ms() / 1000;
+                let lock = if before_the_lock { now + 7200 } else { now - 1 };
+                taker_swap.maker_payment_lock.store(lock, Ordering::Relaxed);
+                TestCoin::claim_is_utxo_transaction.mock_safe(|_| MockResult::Return(true));
+                // The first read is the wait for the taker payment's confirmations; the later ones read the refund.
+                TestCoin::wait_for_confirmations.mock_safe(|_, _, _, _, _, _| {
+                    let answer: ConfirmFut = match CONFIRM_READS.fetch_add(1, Ordering::SeqCst) {
+                        0 => endless_confirmation_wait(&WAIT_DROPPED),
+                        _ => Box::new(futures01::future::err("not confirmed yet".to_owned())),
+                    };
+                    MockResult::Return(answer)
+                });
+                TestCoin::wait_for_tx_spend.mock_safe(|_, _, _, _, _| MockResult::Return(spend_found_after(0.)));
+                TestCoin::extract_secret.mock_safe(|_, _, _| {
+                    let answer = match READS.fetch_add(1, Ordering::SeqCst) {
+                        0..=2 => undetermined_secret_read(),
+                        _ => Ok(MAKER_SECRET.to_vec()),
+                    };
+                    MockResult::Return(answer)
+                });
+                TestCoin::search_for_swap_tx_spend_other.mock_safe(|_, _, _, _, _, _, _, _| {
+                    LOOKS.fetch_add(1, Ordering::SeqCst);
+                    MockResult::Return(Box::pin(futures::future::ready(found_refund_of_the_maker())))
+                });
+
+                let (next, events) = block_on(taker_swap.wait_for_taker_payment_spend_paced(0.01)).unwrap();
+
+                assert_goes_on_to_spend_the_maker_payment(next, &events, &taker_swap);
+                assert_eq!(READS.load(Ordering::SeqCst), 4, "{before_the_lock}");
+                let looks = if before_the_lock { 0 } else { 3 };
+                assert_eq!(LOOKS.load(Ordering::SeqCst), looks, "{before_the_lock}");
+            }
+        }
+
+        /// A stop of the node during the wait ends it without an event, so the record is unchanged; the next start
+        /// runs the step again, finds the spend, reads the secret and goes on to the claim.
+        #[test]
+        fn r100_a_stop_during_the_secret_wait_saves_no_event_and_the_next_start_claims() {
+            static READS: AtomicUsize = AtomicUsize::new(0);
+            let (taker_swap, _published) = taker_swap_awaiting_the_spend(3600);
+            taker_swap
+                .maker_payment_lock
+                .store(now_ms() / 1000 + 7200, Ordering::Relaxed);
+            TestCoin::wait_for_confirmations
+                .mock_safe(|_, _, _, _, _, _| MockResult::Return(Box::new(futures01::future::ok(()))));
+            TestCoin::wait_for_tx_spend.mock_safe(|_, _, _, _, _| MockResult::Return(spend_found_after(0.)));
+            let ctx = taker_swap.ctx.clone();
+            TestCoin::extract_secret.mock_safe(move |_, _, _| {
+                if READS.fetch_add(1, Ordering::SeqCst) == 1 {
+                    ctx.stop().unwrap();
+                }
+                MockResult::Return(undetermined_secret_read())
+            });
+
+            let (next, events) = block_on(taker_swap.wait_for_taker_payment_spend_paced(0.01)).unwrap();
+
+            assert!(
+                matches!(next, Some(TakerSwapCommand::WaitForTakerPaymentSpend)),
+                "{next:?}"
+            );
+            assert!(events.is_empty(), "{events:?}");
+            assert_eq!(READS.load(Ordering::SeqCst), 2);
+            let decision = taker_swap.decide_batch(&events, next.is_some(), true);
+            assert_eq!(decision.keep, 0);
+            assert!(matches!(
+                decision.end,
+                crate::mm2::lp_swap::swap_step_stop::RunEnd::BeforeNextStep
+            ));
+
+            // The next start: a node that is not stopping, the same step, a readable secret.
+            let (restarted, _published) = taker_swap_awaiting_the_spend(3600);
+            TestCoin::extract_secret.mock_safe(|_, _, _| MockResult::Return(Ok(MAKER_SECRET.to_vec())));
+            let (next, events) = block_on(restarted.wait_for_taker_payment_spend_paced(0.01)).unwrap();
+            assert_goes_on_to_spend_the_maker_payment(next, &events, &restarted);
         }
 
         /// A record an older version wrote with `TakerPaymentWaitConfirmFailed` still reads, resumes in the

@@ -3044,6 +3044,64 @@ keep-alive after the round; the check loop ends when the node stops.
 > confirmation read is shared by the legacy and the v2 swap path. No
 > sentence of R100 is changed.
 
+*Status note (2026-12-20, clean side; Reloaded-original; maintainer decisions
+of 2026-12-19). An undetermined read of the secret from a found spend.* It adds
+no condition to R100 and changes no sentence above. It applies items 3 and 9 to
+the read of the secret from the maker's spend of the taker payment, for every
+coin family. The secret itself is proven by its hash (R71), but a coin that
+reads it through its nodes, for example a TRON coin that reads it from an
+agreed receipt, can get an undetermined answer before it has the secret.
+
+1. *Taker.* When the taker has found the maker's spend of the taker payment and
+   the read of the secret from that spend is undetermined, the swap does not
+   end. It reads the secret again from the same spend every 10 seconds, without
+   searching for the spend again, and with no end by time: the maker holds the
+   taker payment, so the maker payment is the taker's, and only the secret lets
+   the taker claim it. Once the secret is read, the swap goes on to its claim
+   as for a secret read at once.
+2. *The end of the taker's wait.* From the lock time of the maker payment on,
+   each round also looks at the maker payment with the agreed look of the claim
+   stage. When that look finds the maker's refund of its payment and the refund
+   is final (one confirmation for a UTXO claim, the agreed look itself for
+   other coins), no claim can succeed. The swap then ends with
+   `TakerPaymentWaitForSpendFailed`. Its text names the read, the coin, the
+   refund's hash, that the maker payment cannot be claimed and how to fix the
+   undetermined read; it names no `recover_funds_of_swap`, since nothing is left
+   to recover. A look that is undetermined, a refund that is not final, a spend
+   or nothing found keeps the wait. Before the lock time no look is made.
+3. *Stop.* A node stop ends the taker's wait and saves no event; the next start
+   runs the step again, finds the spend and reads the secret again.
+4. *Watcher.* A watcher whose read of the secret from a found spend is
+   undetermined reads it again from the same spend. The first pause is the
+   watcher's search interval (300 seconds by default); it doubles with each
+   round up to 3600 seconds. The wait ends 30 days after the lock time of the
+   taker payment, the same look-back that the reopening of a finished taker
+   swap for its claim uses. The bound covers a maker and a taker that are both
+   offline for days: the maker cannot refund then, and a watcher's claim still
+   helps. At the bound the watcher stops, with a text that names the read, the
+   coin, the kind and the fix. A node stop ends the wait as well.
+5. *Other errors.* A read that fails for any other reason (for example a spend
+   without the swap's secret) ends the taker's step and the watcher as before.
+6. *Logs.* Each kind of wait writes one warning when its state changes and
+   debug lines after that, with the swap id. The coin's error text goes to the
+   debug lines only; no text that is kept or shown as a warning names a node.
+7. *Recovery.* A `recover_funds_of_swap` that finds the spend and whose read of
+   the secret is undetermined answers an error that keeps the undetermined
+   marker and the fix, and builds, signs and sends nothing.
+
+**T82.** *An undetermined read of the secret from a found spend.* With a
+scripted coin: a taker whose first read of the secret is undetermined reads it
+again and claims; a taker whose reads stay undetermined ends with
+`TakerPaymentWaitForSpendFailed` once an agreed look finds a final refund of
+the maker, after two undetermined looks, and its text names no node; a refund
+that is not final keeps the wait, and no look comes before the maker payment's
+lock time; a node stop during the wait saves no event, and the next start
+claims; a recovery on an undetermined read builds nothing. For the watcher: the
+pause doubles and holds at 3600 seconds; reads that stay undetermined stop the
+watcher at its bound, never past it; the bound is the taker lock time plus 30
+days; a secret read after undetermined rounds leads to the claim; another error
+ends the wait at once, and a node stop ends it.
+
 ## 51.6H Bound Recovery Record and Recovery Status
 
 > **Scope and provenance (2026-12-06).** Reloaded-original, clean side;
@@ -8794,3 +8852,8 @@ reference rows alike.
   record the maintainer's decisions of 2026-12-15 and rest on this
   repository's code. They take no reference input and no forbidden-class
   input and change no sentence of the chapter.
+- *Clean-side addition of 2026-12-20:* the status note of that date under
+  R100 (an undetermined read of the secret from a found spend) and the test
+  row T82. It records the maintainer's decisions of 2026-12-19 and rests on
+  this repository's code. Reloaded-original; it takes no reference input and
+  no forbidden-class input and changes no sentence of the chapter.

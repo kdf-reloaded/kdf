@@ -51,6 +51,8 @@ pub(crate) enum Read {
     TakerPaymentConfirmation,
     /// The read of the maker payment's confirmations (the taker of a version-two swap).
     MakerPaymentConfirmation,
+    /// The read of the secret from the spend of the taker payment that was found (the taker, the watcher).
+    SpendSecret,
 }
 
 impl Read {
@@ -65,6 +67,7 @@ impl Read {
             Read::TakerFundingSearch => "the search for the spend of the taker funding",
             Read::TakerPaymentConfirmation => "the confirmation of the taker payment",
             Read::MakerPaymentConfirmation => "the confirmation of the maker payment",
+            Read::SpendSecret => "the secret in the spend of the taker payment",
         }
     }
 
@@ -79,6 +82,7 @@ impl Read {
             Read::TakerFundingSearch => "the search for the spend of the taker funding",
             Read::TakerPaymentConfirmation => "the read of the confirmation of the taker payment",
             Read::MakerPaymentConfirmation => "the read of the confirmation of the maker payment",
+            Read::SpendSecret => "the read of the secret from the spend of the taker payment",
         }
     }
 
@@ -86,7 +90,9 @@ impl Read {
         match self {
             Read::Look | Read::MakerPaymentLook | Read::TakerFundingSearch => "the search failed or did not finish",
             Read::Gate | Read::TakerPaymentCheck | Read::MakerPaymentCheck => "the check failed",
-            Read::TakerPaymentConfirmation | Read::MakerPaymentConfirmation => "the read failed or did not finish",
+            Read::TakerPaymentConfirmation | Read::MakerPaymentConfirmation | Read::SpendSecret => {
+                "the read failed or did not finish"
+            },
         }
     }
 }
@@ -157,6 +163,48 @@ pub(crate) fn funding_refund_cap_text(ticker: &str, reason: &str) -> String {
 /// The same for the refund gate of the taker's funding.
 pub(crate) fn funding_refund_gate_cap_text(ticker: &str, reason: &str) -> String {
     cap_text(Read::Gate, ticker, reason, "taker funding")
+}
+
+/// The text of the event that ends the taker's wait for the secret of the maker's spend of the taker payment
+/// (`ticker`) once the maker's refund `refund_hash` of its payment (`maker_ticker`) is final: the claim of the maker
+/// payment cannot succeed any more. `reason` is the last error of the read; it only decides the kind and is not part
+/// of the text.
+pub(crate) fn secret_unread_maker_refunded_text(
+    ticker: &str,
+    maker_ticker: &str,
+    refund_hash: &str,
+    reason: &str,
+) -> String {
+    let read = Read::SpendSecret;
+    let fix = if is_undetermined(reason) {
+        format!("; {FIX_HINT}")
+    } else {
+        String::new()
+    };
+    format!(
+        "{} on {ticker} did not give a determined answer {} before the maker's refund {refund_hash} of its \
+         {maker_ticker} payment was final; the maker payment cannot be claimed{fix}",
+        read.capped_on(),
+        kind(read, reason)
+    )
+}
+
+/// The text with which a watcher stops when its read of the secret from the spend of the taker payment (`ticker`)
+/// stayed undetermined until its limit. `reason` is the last error of the read; it only decides the kind and is not
+/// part of the text.
+pub(crate) fn watcher_secret_limit_text(ticker: &str, reason: &str) -> String {
+    let read = Read::SpendSecret;
+    let fix = if is_undetermined(reason) {
+        format!("; {FIX_HINT}")
+    } else {
+        String::new()
+    };
+    format!(
+        "{} on {ticker} did not give a determined answer {} before the watcher's limit; the watcher does not claim \
+         the maker payment{fix}",
+        read.capped_on(),
+        kind(read, reason)
+    )
 }
 
 /// The error a manual recovery answers when a read its refund rests on gave no answer it may act on: the read,
