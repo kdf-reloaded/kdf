@@ -567,7 +567,8 @@ impl Qrc20Coin {
     /// platform's Electrum servers as [`ElectrumClient::swap_evidence_ready`] judges them, counting only the servers
     /// that have served the contract-event history while the capability rule applies (two such hosts answering under
     /// two nodes, the trusted server answering and capable under a trusted one). A token read through the operator's
-    /// own daemon is ready while the daemon answers.
+    /// own daemon is ready while the daemon answers. Then the chain time must be readable
+    /// ([`utxo_common::chain_time_ready`]).
     ///
     /// # Errors
     ///
@@ -587,7 +588,9 @@ impl Qrc20Coin {
                 let contract_history = self.capability_scope().is_some();
                 client
                     .swap_evidence_ready(&self.utxo.conf.ticker, &self.platform, &policy, contract_history, mode)
-                    .await
+                    .await?;
+                // The refund gate reads the chain time from every usable server, so this judgement asks them all.
+                utxo_common::chain_time_ready(&self.utxo.conf.ticker, &self.platform, &self.utxo, &policy, mode).await
             },
             _ => {
                 utxo_common::swap_evidence_ready_as(&self.utxo.conf.ticker, &self.platform, &self.utxo, &policy, mode)

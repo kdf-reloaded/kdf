@@ -82,7 +82,12 @@ const DOC_ELECTRUM_ADDRS: &[&str] = &[
 const TEST_COIN_DECIMALS: u8 = 8;
 
 pub fn electrum_client_for_test(servers: &[&str]) -> ElectrumClient {
-    let ctx = MmCtxBuilder::default().into_mm_arc();
+    electrum_client_for_test_with_conf(servers, json!({}))
+}
+
+/// [`electrum_client_for_test`] on a node with the `MM2.json` of `conf`.
+pub(crate) fn electrum_client_for_test_with_conf(servers: &[&str], conf: Json) -> ElectrumClient {
+    let ctx = MmCtxBuilder::default().with_conf(conf).into_mm_arc();
     let servers: Vec<_> = servers.iter().map(|server| json!({ "url": server })).collect();
     let req = json!({
         "method": "electrum",
@@ -176,6 +181,7 @@ pub(crate) fn utxo_coin_fields_for_test(
     UtxoCoinFields {
         conf: UtxoCoinConf {
             is_pos: false,
+            is_posv: false,
             requires_notarization: false.into(),
             overwintered: true,
             segwit: true,
@@ -2585,6 +2591,76 @@ fn test_get_median_time_past_from_native_does_not_have_median_in_get_block() {
         .wait()
         .unwrap();
     assert_eq!(1591173041, mtp);
+}
+
+/// A `getblock` answer for a proof-of-node block (version 100, the FLUX layout) has no `nonce`,
+/// `solution` or `mediantime`, and carries `type`, `collateral` and `blocksig` instead. It must
+/// deserialize, and the median time past over such blocks comes from their `time`.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn test_get_median_time_past_from_native_proof_of_node_blocks_without_nonce() {
+    use std::collections::HashMap;
+
+    const TIP: u64 = 2_500_010;
+    const BASE_TIME: u32 = 1_760_000_000;
+    // Offsets of `time` for heights TIP - 10 ..= TIP, deliberately out of order.
+    const TIME_OFFSETS: [u32; 11] = [0, 120, 60, 240, 180, 300, 420, 360, 480, 600, 540];
+
+    let blocks: Vec<VerboseBlock> = (0..11u64)
+        .map(|i| {
+            let height = TIP - 10 + i;
+            let answer = json!({
+                "hash": format!("{:064x}", height),
+                "confirmations": 11 - i as i64,
+                "size": 1563,
+                "height": height,
+                "version": 100,
+                "merkleroot": format!("{:064x}", height + 0x1000),
+                "tx": [format!("{:064x}", height + 0x1000)],
+                "time": BASE_TIME + TIME_OFFSETS[i as usize],
+                "bits": "1e0fffff",
+                "difficulty": 3456.789,
+                "chainwork": format!("{:064x}", 0xabcdef_u64 + height),
+                "type": "PON",
+                "collateral": format!("COutPoint({:064x}, 0)", height + 0x2000),
+                "blocksig": "3045022100aa0000000000000000000000000000000000000000000000000000000000000102200bb00000000000000000000000000000000000000000000000000000000000001",
+                "previousblockhash": format!("{:064x}", height - 1),
+                "finalsaplingroot": format!("{:064x}", 0),
+            });
+            json::from_value(answer).unwrap()
+        })
+        .collect();
+
+    for (block, offset) in blocks.iter().zip(TIME_OFFSETS) {
+        assert!(block.nonce.is_none());
+        assert_eq!(block.mediantime, None);
+        assert_eq!(block.time, BASE_TIME + offset);
+        assert_eq!(block.version, 100);
+    }
+
+    let mut block_hashes: HashMap<_, _> = blocks
+        .iter()
+        .map(|block| (block.height.unwrap() as u64, block.hash.clone()))
+        .collect();
+    let mut blocks: HashMap<_, _> = blocks.into_iter().map(|block| (block.hash.clone(), block)).collect();
+    let client = native_client_for_test();
+
+    NativeClientImpl::get_block_hash.mock_safe(move |_, block_num| {
+        let hash = block_hashes.remove(&block_num).unwrap();
+        MockResult::Return(Box::new(futures01::future::ok(hash)))
+    });
+
+    NativeClientImpl::get_block.mock_safe(move |_, block_hash| {
+        let block = blocks.remove(&block_hash).unwrap();
+        MockResult::Return(Box::new(futures01::future::ok(block)))
+    });
+
+    let mtp = client
+        .get_median_time_past(TIP, KMD_MTP_BLOCK_COUNT, CoinVariant::Standard)
+        .wait()
+        .unwrap();
+    // The sorted offsets are 0, 60, ..., 600; the middle one of eleven is 300.
+    assert_eq!(BASE_TIME + 300, mtp);
 }
 
 #[test]
@@ -16298,6 +16374,89 @@ mod swap_spend_by_consumed_input_tests {
         .unwrap();
         assert_eq!(info.input_index, 1);
         assert_eq!(info.spending_tx.inputs[1].previous_output.hash, payment.hash());
+    }
+}
+
+/// CRD ch.38 R38.6.1, status note of 2026-12-09: the PoSV layout of `isPoSV` coins.
+mod posv_build_tests {
+    use super::*;
+    use script::UnsignedTransactionInput;
+    use utxo_signer::with_key_pair::sign_tx;
+
+    const SEED: &str = "spice describe gravity federal blast come thank unfair canal monkey style afraid";
+
+    fn posv_fields(is_posv: bool, tx_version: i32) -> UtxoCoinFields {
+        let mut fields =
+            utxo_coin_fields_for_test(UtxoRpcClientEnum::Native(native_client_for_test()), Some(SEED), false);
+        fields.conf.ticker = "RDD".to_owned();
+        fields.conf.is_posv = is_posv;
+        fields.conf.tx_version = tx_version;
+        fields.conf.overwintered = false;
+        fields.conf.zcash = false;
+        fields.conf.version_group_id = 0;
+        fields.conf.consensus_branch_id = 0;
+        fields.conf.signature_version = SignatureVersion::Base;
+        fields.conf.fork_id = 0;
+        fields
+    }
+
+    /// A transaction built and signed for an `isPoSV` coin carries the current time after its lock time, reads
+    /// back with it, hashes over it, and its signature verifies against the preimage without it.
+    #[test]
+    fn a_posv_coin_builds_and_signs_with_the_time_after_the_lock_time() {
+        let fields = posv_fields(true, 2);
+        let key_pair = key_pair_from_seed(SEED).unwrap();
+        let my_script = Builder::build_p2pkh(&key_pair.public().address_hash().into());
+
+        let before = (now_ms() / 1000) as u32;
+        let mut unsigned = fields.transaction_preimage();
+        let after = (now_ms() / 1000) as u32;
+        let time = unsigned.posv_time.expect("a PoSV coin's preimage carries the time");
+        assert!(before <= time && time <= after, "{before} <= {time} <= {after}");
+        assert_eq!(unsigned.n_time, None);
+        unsigned.inputs.push(UnsignedTransactionInput {
+            previous_output: OutPoint {
+                hash: H256::from([0x44; 32]),
+                index: 1,
+            },
+            sequence: u32::MAX,
+            amount: 100_000,
+            witness: vec![],
+            script_pubkey: None,
+        });
+        unsigned.outputs.push(TransactionOutput {
+            value: 90_000,
+            script_pubkey: my_script.to_bytes(),
+        });
+
+        let signed = sign_tx(unsigned, &key_pair, my_script.clone(), SignatureVersion::Base, 0).unwrap();
+        assert_eq!(signed.posv_time, Some(time));
+        let bytes = serialize(&signed).to_vec();
+        let mut tail = signed.lock_time.to_le_bytes().to_vec();
+        tail.extend_from_slice(&time.to_le_bytes());
+        assert_eq!(&bytes[bytes.len() - 8..], tail.as_slice(), "lock time, then the time");
+        assert_eq!(signed.hash(), kdf_crypto::dhash256(&bytes));
+
+        let decoded: UtxoTx = deserialize(bytes.as_slice()).unwrap();
+        assert_eq!(decoded, signed);
+        assert_eq!(utxo_common::read_utxo_tx(&bytes).unwrap(), signed);
+
+        // The input-0 signature (P2PKH: signature push, then key push) verifies against the legacy digest.
+        let script_sig = Script::from(decoded.inputs[0].script_sig.to_vec());
+        let sig_with_type = script_sig.iter().next().unwrap().unwrap().data.unwrap().to_vec();
+        let der = &sig_with_type[..sig_with_type.len() - 1];
+        let digest = TransactionInputSigner::from_transaction(decoded, fields.conf.sighash_suffix)
+            .signature_hash(0, 100_000, &my_script, SignatureVersion::Base, 1)
+            .unwrap();
+        assert!(key_pair.public().verify(&digest, &der.to_vec().into()).unwrap());
+    }
+
+    /// Without `isPoSV`, or with a transaction version of 1, the built transaction has no PoSV time.
+    #[test]
+    fn no_posv_time_without_the_flag_or_for_version_one() {
+        assert_eq!(posv_fields(false, 2).transaction_preimage().posv_time, None);
+        assert_eq!(posv_fields(true, 1).transaction_preimage().posv_time, None);
+        assert_eq!(posv_fields(false, 2).conf.posv_time_now(), None);
     }
 }
 

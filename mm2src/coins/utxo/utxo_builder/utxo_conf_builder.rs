@@ -449,6 +449,7 @@ impl<'a> UtxoConfBuilder<'a> {
         let mature_confirmations = self.mature_confirmations();
 
         let is_pos = self.is_pos();
+        let is_posv = self.is_posv();
         let segwit = self.segwit();
         let force_min_relay_fee = self.conf["force_min_relay_fee"].as_bool().unwrap_or(false);
         let mtp_block_count = self.mtp_block_count();
@@ -472,6 +473,7 @@ impl<'a> UtxoConfBuilder<'a> {
         let conf = UtxoCoinConf {
             ticker: self.ticker.to_owned(),
             is_pos,
+            is_posv,
             requires_notarization,
             overwintered,
             pub_addr_prefix,
@@ -724,6 +726,9 @@ impl<'a> UtxoConfBuilder<'a> {
 
     fn is_pos(&self) -> bool { self.conf["isPoS"].as_u64() == Some(1) }
 
+    /// The `isPoSV` key, read like `isPoS` (CRD ch.38 R38.6.1, status note of 2026-12-09).
+    fn is_posv(&self) -> bool { self.conf["isPoSV"].as_u64() == Some(1) }
+
     fn segwit(&self) -> bool { self.conf["segwit"].as_bool().unwrap_or(false) }
 
     fn mtp_block_count(&self) -> NonZeroU64 {
@@ -867,6 +872,24 @@ mod tests {
             let err = build("RIN", json!({"coin": "RIN", "fee_estimate_cache_secs": bad.clone()})).unwrap_err();
             assert!(err.to_string().contains("fee_estimate_cache_secs"), "{bad}: {err}");
         }
+    }
+
+    /// CRD ch.38 R38.6.1, status note of 2026-12-09: `isPoSV: 1` gives the PoSV setting; without it, or with
+    /// another value, the setting is off. `isPoS` stays its own key.
+    #[test]
+    fn is_posv_follows_the_is_posv_key() {
+        let conf = build("RDD", json!({"coin": "RDD", "isPoSV": 1, "txversion": 2})).unwrap();
+        assert!(conf.is_posv);
+        assert!(!conf.is_pos);
+        for entry in [
+            json!({"coin": "RDD"}),
+            json!({"coin": "RDD", "isPoSV": 0}),
+            json!({"coin": "RDD", "isPoSV": true}),
+            json!({"coin": "RDD", "isPoS": 1}),
+        ] {
+            assert!(!build("RDD", entry.clone()).unwrap().is_posv, "{entry}");
+        }
+        assert!(build("PPC", json!({"coin": "PPC", "isPoS": 1})).unwrap().is_pos);
     }
 
     /// The limit of unconfirmed transactions in one chain is 25 for every UTXO coin entry that does not set

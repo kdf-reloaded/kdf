@@ -29,6 +29,9 @@ const QTUM_BLOCK_HEADER_VERSION: u32 = 536_870_912;
 const KAWPOW_VERSION: u32 = 805_306_368;
 /// Verus uses bit 16 of the version field to flag verus-blocks.
 const VERUS_VERSION_BIT: u32 = 0x0001_0000;
+/// Flux proof-of-node header (CRD ch.37 R37.5.12a). Exactly this value: the chain's own rule is "100 or above", but a
+/// higher value says nothing about the family on another chain (every version-bits value is higher too).
+const PROOF_OF_NODE_VERSION: u32 = 100;
 
 /// Wire-level union for the nonce field — Bitcoin uses `u32`, Equihash uses
 /// `H256`.
@@ -74,9 +77,11 @@ const MAX_MERKLE_BRANCH_HASHES: usize = 32;
 /// of this lineage allows a header larger than its block, and a `u8` list of this size is a trivial
 /// allocation. The aim is only to refuse the multi-gigabyte lengths a hostile server can request.
 const MAX_SOLUTION_BYTES: usize = 1 << 20;
-/// Upper bound on Qtum's `vch_block_sig_dlgt` in bytes: a compact signature (65 bytes) plus, for
-/// delegated staking, the delegation fee and delegation signature, i.e. about 130 bytes. 4096 leaves
-/// a wide margin for variable-length encodings.
+/// Upper bound in bytes on the block signature a header carries. Two layouts use it: Qtum's
+/// `vch_block_sig_dlgt`, a compact signature (65 bytes) plus, for delegated staking, the delegation fee
+/// and delegation signature, i.e. about 130 bytes; and the block signature of a proof-of-node header
+/// (CRD ch.37 R37.5.12), an encoded signature of about 70 bytes. 4096 leaves a wide margin for
+/// variable-length encodings.
 const MAX_BLOCK_SIG_DLGT_BYTES: usize = 4096;
 
 /// Bits 8 to 11 of a Kerrigan header's version select the mining algorithm and with it the layout
@@ -156,6 +161,16 @@ pub struct KerriganKawpow {
     pub mix_hash: H256,
 }
 
+/// Tail of a Flux proof-of-node header, after the bits: the collateral outpoint and the block signature
+/// (CRD ch.37 R37.5.12). The layout has no nonce. Definition: `src/primitives/block.h` of the public `fluxd`
+/// repository.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProofOfNode {
+    pub collateral: OutPoint,
+    /// Not part of the bytes the identity hash is taken over (R37.5.12c).
+    pub block_signature: Vec<u8>,
+}
+
 /// Firo MTP header tail.
 /// <https://github.com/firoorg/firo/blob/75f72d061eb793c39148c6d3f3eb5595159fdca0/src/primitives/block.h#L159>
 #[derive(Clone, Debug, Deserializable, PartialEq, Serializable)]
@@ -207,6 +222,10 @@ pub struct BlockHeader {
     /// Kerrigan KawPoW: the 44-byte trailer after the 32-bit nonce (CRD ch.37 R37.5.11). Set only by
     /// the `Kerrigan` layout, for headers whose version selects KawPoW.
     pub kerrigan_kawpow: Option<KerriganKawpow>,
+    /// Flux proof-of-node: the collateral outpoint and the block signature (CRD ch.37 R37.5.12). Set only for a
+    /// header read with that layout, whose nonce is then not on the wire and whose identity hash leaves the block
+    /// signature out. A std-80 header of the same version value does not carry it.
+    pub proof_of_node: Option<ProofOfNode>,
 }
 
 impl BlockHeader {
@@ -220,7 +239,21 @@ impl BlockHeader {
     /// X11 hash over the first 80 bytes (X11 and KawPoW headers) or the first 140 bytes (Equihash
     /// headers). That layout serves the median-time-past and block-timestamp reads, which take the time
     /// field only; nothing on those paths uses this value (CRD ch.37 R37.5.11, D37.5.11.2).
-    pub fn hash(&self) -> H256 { dhash256(&serialize(self)) }
+    ///
+    /// For a header read with the proof-of-node layout the hash is taken over the header without its block
+    /// signature, length byte included, that is, over the first 144 bytes (CRD ch.37 R37.5.12c).
+    pub fn hash(&self) -> H256 {
+        let bytes = serialize(self);
+        match &self.proof_of_node {
+            Some(tail) => {
+                // The signature is the last field written.
+                let mut signature = Stream::new();
+                signature.append_list(&tail.block_signature);
+                dhash256(&bytes[..bytes.len() - signature.out().len()])
+            },
+            None => dhash256(&bytes),
+        }
+    }
 
     pub fn is_prog_pow(&self) -> bool { self.version == MTP_POW_VERSION && self.time >= PROG_POW_SWITCH_TIME }
 
@@ -245,6 +278,9 @@ impl BlockHeader {
     /// BIP9 bit 28 produces the KAWPOW version value on standard headers. So
     /// when that inferred parse does not fit and exactly 80 bytes were served,
     /// the header is read with the standard 80-byte layout (CRD ch.37 R37.5.6).
+    /// The same holds for version 100, the proof-of-node layout (R37.5.12b): it
+    /// needs at least 145 bytes, so a standard header of that version is never
+    /// taken for one.
     ///
     /// # Errors
     ///
@@ -299,6 +335,10 @@ impl BlockHeader {
     /// early or leaves trailing bytes is rejected whole, never truncated. The
     /// standard-layout fallback of [`BlockHeader::from_served_bytes`] applies
     /// to the whole list when `bytes` is exactly `count` standard headers long.
+    /// The proof-of-node layout (version 100, CRD ch.37 R37.5.12) is chosen header
+    /// by header like the other inferred layouts, so a list that crosses the change
+    /// to it is read at its true boundaries; it can never consume a list of
+    /// standard headers exactly, so such a list always reaches the fallback.
     ///
     /// # Errors
     ///
@@ -428,7 +468,31 @@ impl BlockHeader {
             claim_trie_root: None,
             pivx_trailer: None,
             kerrigan_kawpow: None,
+            proof_of_node: None,
         }
+    }
+
+    /// Reads the rest of a proof-of-node header, after its version field was read: previous hash, Merkle root,
+    /// final Sapling root, time, compact bits, collateral outpoint and block signature (CRD ch.37 R37.5.12).
+    fn read_proof_of_node_after_version<T: io::Read>(
+        reader: &mut Reader<T>,
+        version: u32,
+    ) -> Result<Self, serialization::Error> {
+        let previous_header_hash = reader.read()?;
+        let merkle_root_hash = reader.read()?;
+        let final_sapling_root = reader.read()?;
+        let time = reader.read()?;
+        let bits = BlockHeaderBits::Compact(reader.read()?);
+        let tail = ProofOfNode {
+            collateral: reader.read()?,
+            block_signature: reader.read_list_max(MAX_BLOCK_SIG_DLGT_BYTES)?,
+        };
+        // The layout has no nonce: the field is not written back while `proof_of_node` is set.
+        let nonce = BlockHeaderNonce::U32(0);
+        let mut header = Self::plain(version, previous_header_hash, merkle_root_hash, time, bits, nonce);
+        header.hash_final_sapling_root = Some(final_sapling_root);
+        header.proof_of_node = Some(tail);
+        Ok(header)
     }
 
     /// Reads the 112-byte Riecoin layout: version, previous hash, Merkle root, 64-bit time, bits,
@@ -578,6 +642,7 @@ where
 #[cfg(test)] mod kerrigan_tests;
 #[cfg(test)] mod layout_tests;
 #[cfg(test)] mod pivx_lbc_tests;
+#[cfg(test)] mod proof_of_node_tests;
 
 impl From<&'static str> for BlockHeader {
     fn from(s: &'static str) -> Self {
@@ -611,8 +676,9 @@ impl Serializable for BlockHeader {
         // KAWPOW and ProgPoW emit the nonce in their dedicated trailers. Decide
         // on the trailer actually carried, not on the version value: a
         // standard header whose version equals one of those families' values
-        // still has its 4-byte nonce, including a nonce of zero.
-        if self.n_height.is_none() && self.prog_pow.is_none() {
+        // still has its 4-byte nonce, including a nonce of zero. The proof-of-node
+        // layout has no nonce at all.
+        if self.n_height.is_none() && self.prog_pow.is_none() && self.proof_of_node.is_none() {
             s.append(&self.nonce);
         }
         // The Kerrigan KawPoW trailer follows the 32-bit nonce, which that layout keeps.
@@ -655,6 +721,12 @@ impl Serializable for BlockHeader {
         if let Some(mix_hash) = &self.mix_hash {
             s.append(mix_hash);
         }
+        // Follows the bits, as none of the fields above belongs to this layout. The signature stays last: `hash`
+        // leaves it out.
+        if let Some(tail) = &self.proof_of_node {
+            s.append(&tail.collateral);
+            s.append_list(&tail.block_signature);
+        }
     }
 }
 
@@ -668,6 +740,9 @@ impl Deserializable for BlockHeader {
         let is_verus = (version ^ VERUS_VERSION_BIT) == 4;
         if is_verus {
             version ^= VERUS_VERSION_BIT;
+        }
+        if version == PROOF_OF_NODE_VERSION && !reader.coin_variant().is_qtum() {
+            return BlockHeader::read_proof_of_node_after_version(reader, version);
         }
 
         let previous_header_hash = reader.read()?;
@@ -758,6 +833,7 @@ impl Deserializable for BlockHeader {
             claim_trie_root: None,
             pivx_trailer: None,
             kerrigan_kawpow: None,
+            proof_of_node: None,
         })
     }
 }

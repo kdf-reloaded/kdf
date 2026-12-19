@@ -9,7 +9,7 @@
 //! # Public exports
 //!
 //! - [`ChainPause`] — the last judgement and the paused order-book pairs, kept in the `OrdermatchContext`.
-//! - [`refresh_chain_pause`] — the judgement, a step of the keep-alive loop.
+//! - [`refresh_chain_pause`] — the judgement, a step of the check loop.
 //! - [`add_new_maker_order`] — a new order with the judgement made for it.
 //! - [`pair_is_paused`], [`paused_reason`] — the answers for this pause and the evidence pause together.
 //!
@@ -29,7 +29,7 @@ use common::custom_futures::FutureTimerExt;
 use futures::future::join_all;
 use std::collections::BTreeMap;
 
-/// The longest the judgement of one coin may hold up the keep-alives. A coin that takes longer keeps its last
+/// The longest the judgement of one coin may hold up a round of the check loop. A coin that takes longer keeps its last
 /// judgement and is judged at the next pass.
 #[cfg(not(test))]
 const JUDGE_TIMEOUT_SECS: f64 = 10.;
@@ -62,7 +62,7 @@ pub(crate) struct ChainPause {
     orders: HashMap<Uuid, JudgedOrder>,
     /// The pairs none of whose judged orders has room, each with the refusal of the order that needs the least.
     paused_pairs: BTreeMap<AlbOrderedOrderbookPair, ChainRoomRefusal>,
-    /// The pairs that left the pause since the last pass of the keep-alive loop, which announces their orders again.
+    /// The pairs that left the pause since the last round of the check loop, which announces their orders again.
     left: HashSet<AlbOrderedOrderbookPair>,
     /// The INFO lines logged since the node started, in order.
     #[cfg(test)]

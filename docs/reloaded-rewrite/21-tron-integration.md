@@ -2414,6 +2414,34 @@ counterparty** a Reloaded TRON swap could be tested against today, and
 no released behavior to be wire-compatible with. Whatever Reloaded binds
 for TRON swaps is a Reloaded extension (D21.B3).
 
+*Status note (2026-12-19, Reloaded-original), the deployments of F21.B5
+as observed on that date.* A mainnet deployment of the contract of
+§21.11B.2 now exists. Both deployments below were read from public TRON
+nodes on 2026-12-19 (`/wallet/getcontract` and
+`/wallet/getcontractinfo`; chapter 01 R6). Their runtime code and their
+creation code are byte-equal to a reproduced build of the public source
+cited in §21.11B.6 (branch `feat/tron-v1-swap`, commit `9888569`, file
+`contracts_tron/EtomicSwapTron.sol`; tron-solc 0.8.26, optimizer on with
+10000 runs). One account created both
+(`TVziB7gsqiRdqyd6DRGxJSNJ13Qx6jowSg`, hex
+`41dbab48cc160df13a76b4dd3180255e64e0d6a61a`), and both set
+`consume_user_resource_percent` to 100, so a caller pays all energy of
+its own call.
+
+| Network | Deployed TRON V1 swap contract | Runtime code (sha256) |
+| --- | --- | --- |
+| Mainnet | `TGXVt3xLM4771cZii7uGMyWkhogSiykTUw` (hex wire form `4147ec27cfc859a630221f0de0f647309fed96f592`) | `bc0b35a2c2501f843f6498db6e001153f213e714485f8361b91e17d2e5ceb693` |
+| Nile (testnet) | `TTTzsLDg81qoUkiEbeHsKbXZ4rWi1uFpo3` (hex wire form `41bfec12aa6f266fc0010df10b9e5a9d49149a5c4e`) | the same |
+
+The source has no owner, no administrative function, no upgrade path and
+no self-destruct; the ABI of §21.11B.2 is its whole interface. So the
+creating account holds no power over a payment. What it can still change
+are settings of the deployment, such as the energy sharing, which
+decides who pays a call's energy; none of them changes what the code
+does. A caller's `fee_limit` is computed from the whole energy of its
+dry run (R21.11C.9), so it covers the call whatever the energy sharing
+is.
+
 ### 21.11B.2 The public Tron-VM V1 swap contract (dictated interop, conditional)
 
 The following is the interop surface of the contract of F21.B5. It is
@@ -2632,6 +2660,16 @@ tabled state.
 *Status note (2026-11-22), D21.B2 decided: (a).* Reloaded adopts the
 public MIT Tron-VM V1 contract of §21.11B.2, with Reloaded-operated
 deployments (maintainer decision of 2026-11-08).
+
+*Status note (2026-12-19, Reloaded-original), D21.B2 deployments.* By
+the maintainer's decision of 2026-12-19, Reloaded uses the existing
+public deployments of the contract on mainnet and on Nile (the status
+note after the table of F21.B5) instead of Reloaded-operated
+deployments, and makes no deployment of its own. The choice of contract,
+(a), is unchanged, and so is the binding of R21.B2: a deployment is
+named in the activation request. Swaps stay off; the check of a bound
+contract's code and the switch-on come with the TRON swap plan
+(`docs/plans/tron-swap-support.md`).
 
 **D21.B3 -- Interop scope.** Reloaded-to-Reloaded only (R21.B1), with the
 compatibility documents saying so; cross-implementation rows in the lab
@@ -3305,6 +3343,55 @@ refund, the search with both sources, its caps and its candidate rule, the
 secret check, and this node's spend and refund are tested in the TRON swap watch
 tests of the coin crate.
 
+**R21.11D.8 (readiness before a swap starts; added 2026-12-19).** A TRON coin
+answers the readiness check of chapter 51 R100 (the maintainer decision of
+2026-11-25/26) over its own node list, a token over its platform's. No node
+counts as known to answer; each gets a probe of its solidified head block
+(`/walletsolidity/getnowblock`), asked of that node alone and bounded by the
+probe bound, and a platform and its tokens share one probe per host and window.
+The coin is ready when the nodes that answer meet its policy: two distinct
+hosts, or `swap_evidence_node`. A swap asks the check once, before its taker fee
+is sent; no later step asks it, so a running swap claims and refunds whatever
+the answer.
+
+**R21.11D.9 (whether this node's payment was sent; added 2026-12-19).** By the
+maintainer decision of 2026-12-19:
+
+1. The answer comes from the `payments(id)` record read at each node's head, not
+   on solidified data, so that a payment in a block reads as sent. The agreement
+   is that of R21.11D.1: the nodes must agree on the state, on the stored
+   payment hash and, for an uninitialized record, on whether the gate of item 2
+   is open.
+2. "Not sent" is answered only when the agreed record is uninitialized and the
+   head block time is past the latest expiration a payment transaction of the
+   swap may carry, plus 30 seconds. A TRON transaction expires 60 seconds after
+   the time of the head block it was built on. Within one run of the process,
+   the latest expiration is that of the latest payment transaction the process
+   built for the swap id, recorded before its broadcast. Otherwise it is the
+   head block time of the first agreed read of the swap id in this run, plus 60
+   seconds. Before that the answer is undetermined (the error of the status note
+   after R21.11D.1), and the step waits.
+3. A record that holds another payment hash is a typed error. A record in state
+   1 or later answers "sent" with the payment transaction found among the
+   address's confirmed transactions; when that listing fails or does not show
+   it, the answer is undetermined.
+4. After a send that failed with its transaction kept, the same read answers.
+   Nothing is rebroadcast.
+5. A swap that this process started, whose log holds no payment event of this
+   role, does not ask. The swap id (R21.11C.2) is computed over a secret hash
+   that is new for each swap, so no payment of this swap exists unless this swap
+   sent it. A payment that another party made under the same id makes the send's
+   dry run revert, and nothing is broadcast (R21.11C.9). This is the rule of
+   chapter 39 R39.11.27 for shielded coins. A restored swap always asks.
+
+*Tests of R21.11D.8 and R21.11D.9.* The readiness check (two hosts, one host
+down, the trusted node, one probe per host for a platform and its token, the
+probe bound), the gate of item 2 (two agreeing hosts past the bound, a disputed
+or failed read, a payment that lands after the first uninitialized read, the
+bound after a restart and within a run), the read after a failed send and the
+skip of item 5 are tested in the TRON swap tests of the coin crate and in the
+swap tests of the main crate.
+
 ## 21.12 Baseline Verifications
 
 The following are verifiable from the baseline state defined in
@@ -3742,3 +3829,16 @@ V3. The address encoding, protobuf transaction/contract formats,
   decision of 2026-11-29, on `docs/COMPAT_SWITCHES.md` and on this
   repository's own code. What they say of the reference repeats those
   cleared rules and adds nothing to them. No cleared sentence was edited.
+- *Clean-context addition (2026-12-19, forbidden corpus not consulted):*
+  the status notes of this date after the table of F21.B5 and at D21.B2
+  are Reloaded-original. They rest on the maintainer's decision of
+  2026-12-19, on a reading of both deployments from public TRON nodes on
+  that date (chapter 01 R6), on a reproduced build of the public MIT
+  source cited in §21.11B.6 (chapter 01 R5, R14), and on the cleared
+  text of F21.B5, §21.11B.2, R21.B2 and D21.B2. No cleared sentence was
+  edited.
+- *Clean-context addition (2026-12-19, forbidden corpus not consulted):*
+  R21.11D.8 and R21.11D.9 are Reloaded-original. They rest on chapter 51 R100,
+  on chapter 39 R39.11.27, on §21.11C and §21.11D, on the maintainer decisions
+  of 2026-11-25/26 and 2026-12-19, on the public TRON node API (§21.9) and on
+  this repository's own code. No cleared sentence was edited.

@@ -5799,6 +5799,30 @@ mod taker_swap_tests {
         assert_eq!(searches, 1);
     }
 
+    /// CRD ch.39 R39.11.27 with ch.51 R100 and ch.21 §21.11D, taker: a coin whose payment id is new for each swap (a
+    /// TRON coin) sends the payment of a swap started in this process without the already-sent read, so nothing is
+    /// asked of a node before the first send.
+    #[test]
+    fn fresh_taker_swap_skips_the_already_sent_question_for_a_payment_id_new_per_swap() {
+        TestCoin::payment_id_is_new_per_swap.mock_safe(|_| MockResult::Return(true));
+        let (searches, sends, (command, events)) = run_taker_payment_step(true, false, false);
+        assert_eq!(searches, 0, "the already-sent read must not run");
+        assert_eq!(sends, 1);
+        assert!(matches!(command, Some(TakerSwapCommand::WaitForTakerPaymentSpend)));
+        assert!(matches!(events.as_slice(), [TakerSwapEvent::TakerPaymentSent(_)]));
+    }
+
+    /// The same coin asks the already-sent read in a swap restored from its saved log, and in a swap whose log holds
+    /// the payment event: the coin's read then answers under its own rules.
+    #[test]
+    fn taker_swap_restored_or_with_a_payment_event_asks_for_a_payment_id_new_per_swap() {
+        TestCoin::payment_id_is_new_per_swap.mock_safe(|_| MockResult::Return(true));
+        let (searches, sends, _) = run_taker_payment_step(false, false, false);
+        assert_eq!((searches, sends), (1, 1), "a restored swap must ask");
+        let (searches, _, _) = run_taker_payment_step(true, false, true);
+        assert_eq!(searches, 1, "a swap with a payment event must ask");
+    }
+
     /// A taker swap whose maker coin is `maker_ticker` and whose taker coin is `taker_ticker`, both test coins.
     fn taker_swap_with_coins(maker_ticker: &str, taker_ticker: &str) -> TakerSwap {
         let key_pair = key_pair_from_seed(SEED).unwrap();
@@ -5859,6 +5883,50 @@ mod taker_swap_tests {
                 err.error.ends_with(
                     "MAKERRDY: swap evidence not available (fewer than two hosts answering); the log names the host \
                      that is not answering; try again when the coin's servers answer"
+                ),
+                "{}",
+                err.error
+            ),
+            other => panic!("expected TakerFeeSendFailed, got {other:?}"),
+        }
+        assert_eq!(FEES.load(Ordering::SeqCst), 0, "no fee was sent");
+    }
+
+    /// A coin whose chain time cannot be read is not ready (maintainer decision of 2026-12-17 under CRD ch.51 R100):
+    /// the swap fails on the step that sends the fee, before the fee, with the text that names the claim and the refund.
+    #[test]
+    fn the_taker_fee_is_not_sent_while_the_chain_time_cannot_be_read() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static FEES: AtomicUsize = AtomicUsize::new(0);
+
+        let swap = taker_swap_with_coins("MAKERTIME", "TAKERTIME");
+        {
+            let mut data = swap.w();
+            data.data.started_at = now_ms() / 1000;
+            data.data.lock_duration = 7800;
+        }
+        TestCoin::swap_evidence_ready.mock_safe(|coin| {
+            let result = match coins::MarketCoinOps::ticker(coin) {
+                "MAKERTIME" => Err(coins::swap_evidence::not_ready_text(
+                    "MAKERTIME",
+                    coins::swap_evidence::NotReadyKind::ChainTimeUnreadable,
+                )),
+                _ => Ok(()),
+            };
+            MockResult::Return(Box::pin(async move { result }))
+        });
+        TestCoin::send_taker_fee.mock_safe(|_, _, _, _| {
+            FEES.fetch_add(1, Ordering::SeqCst);
+            MockResult::Return(Box::new(futures01::future::ok(eth_tx_for_test().into())))
+        });
+
+        let (command, events) = block_on(swap.send_taker_fee()).unwrap();
+        assert!(matches!(command, Some(TakerSwapCommand::Finish)));
+        match events.as_slice() {
+            [TakerSwapEvent::TakerFeeSendFailed(err)] => assert!(
+                err.error.ends_with(
+                    "MAKERTIME: swap evidence not available (the chain time cannot be read); a claim or refund of this \
+                     coin could not be built now; try again later"
                 ),
                 "{}",
                 err.error

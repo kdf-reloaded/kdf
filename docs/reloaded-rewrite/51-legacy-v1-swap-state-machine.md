@@ -2918,6 +2918,129 @@ status note of 2026-11-26, for a shielded coin in Light mode only.
    wallet database, so a scan that holds the file does not delay it.
 6. *Native mode* reads through the operator's own daemon and is unchanged.
 
+*Status note (2026-12-17, a second one; clean side; Reloaded-original;
+maintainer decision of 2026-12-17). The chain time in the readiness check.* It
+adds no condition to R100 and changes no sentence above. It adds to item 1 of
+the status note of 2026-11-26, for the UTXO, BCH and QTUM coins and their QRC20
+and SLP tokens, and for a shielded coin in native mode, whose refund gate reads
+the same value. A claim of these coins takes its lock time from the median time
+past, and a refund waits for it. When that value cannot be read, a swap could be
+paid for and then neither claimed nor refunded.
+
+1. *Ready.* Besides what the notes above ask, the median time past must have
+   been read from as many hosts as a refund needs: two distinct hosts, the
+   trusted node, or the own daemon. It is read as the refund gate reads it, from
+   a named server at its own tip, with the coin's own header reader. The values
+   are not compared: the check shows only that they can be read. A server that
+   answers a ping or another request does not count for that: only the read
+   itself does. A QRC20 token may use every usable server here, not only those
+   that serve the contract-event history, because its refund gate does the same.
+2. *Cost.* A read that worked counts for 5 minutes, a failed one for one minute.
+   After that the check asks only as many hosts as it needs, first those that
+   answered another request recently: for two hosts, one tip request and one
+   header request each. A maker's keep-alive loop does this for the coins of its
+   orders; a node without orders asks only at a swap start. A token shares the
+   reads of its platform.
+3. *A slow or broken server.* When one of the hosts asked fails, every other
+   host is asked in the same check, so one bad server pauses nothing while
+   enough others can be read. Hosts whose last series failed are asked last, and
+   when too few others are left, all are asked at once, so a coin that stays
+   unreadable costs each check one wait for an attempt, not two. A host fails as
+   under the status note of 2026-11-27: three attempts of 5 seconds, then again
+   after a minute. A swap start is declined at once, and a maker's orders pause
+   only after the last attempt. A coin with exactly two servers pauses when one
+   of them keeps failing, as it does today when one of them does not answer at
+   all.
+4. *No exception for a coin whose claim takes the clock.* The lock time of a
+   KMD claim comes from the clock, but its refund gate reads the median time
+   past like that of every other coin.
+5. *Native mode.* The own daemon is asked for the same value, which is a few
+   local calls. A shielded coin in Light mode takes its chain time from its
+   lightwalletd servers and is unchanged.
+6. *Texts.* The kind is "the chain time cannot be read". The refusal a taker
+   gets ends with "a claim or refund of this coin could not be built now; try
+   again later" in place of the advice about the servers. The host lines of the
+   status note of 2026-11-27 say "gives no chain time" in place of "is not
+   answering" for this cause, and "gives the chain time again" at its end. None
+   of them has the server's own text.
+7. *Where.* Everything else is as under the status notes of 2026-11-26 and
+   2026-11-27: a maker declines a request and pauses its orders, a taker
+   refuses `buy` and `sell`, and a taker swap ends before its fee is sent. A
+   swap that has sent its fee is not affected, and a maker still sends its
+   payment.
+8. *Known limits.* The check does not protect a swap that is already running
+   when the chain changes its header. A swap can also still start for up to 5
+   minutes after such a change, while a read counts; a shorter time would gain
+   little, since a swap that started earlier is just as exposed. A host that
+   failed and is then not needed is not asked again, so its "gives the chain time
+   again" line can stay out.
+
+**T76.** *The chain time in the readiness check.* Over scripted servers: a coin
+whose servers answer pings but serve headers no reader takes is not ready, its
+maker's orders pause, a `buy` is refused with the text of item 6, and a taker
+swap ends before its fee; the coin resumes when the headers can be read. With
+three servers of which one fails or never answers, the coin stays ready. Within
+5 minutes no further header is asked for, and two hosts are asked after that. A
+host that failed is asked again after one minute. Servers with a fresh ping
+answer and unreadable headers are not ready. A coin whose hosts all failed
+before is judged in one round. A shielded coin in native mode is checked too. A
+trusted node and an own daemon are each judged alone. A token and its platform
+share one read. A running swap sends its payment while the check fails. KMD is
+checked like every other coin.
+
+*Status note (2026-12-18, clean side; Reloaded-original; maintainer decisions
+of 2026-12-18). Keep-alives on their own clock; the pause checks in their own
+round.* It adds no condition to R100 and changes no sentence above. It changes
+when the maker's checks of item 2 of the status note of 2026-11-26, of item 2
+of the second status note of 2026-12-17 and of the chain-room pause (its item
+4) run, not what they judge.
+
+1. *Keep-alives.* The keep-alives of the own maker orders go out every 30
+   seconds on their own and use the pause state the last check round set; they
+   never wait for a check. A round that comes late, because the process was
+   held up, goes out at once; rounds missed meanwhile are not made up, and the
+   next one is due 30 seconds after the late one. A keep-alive round is never
+   skipped: peers drop an order after 90 seconds without one, and a skipped
+   round plus one lost message would reach that. The first keep-alive comes 30
+   seconds after the start, as before; should the first check round not have
+   ended by then, it goes out on the empty state. The round after a relay
+   joined the relay mesh also uses the stored state.
+2. *Check rounds.* A check round runs at the start and then every 30 seconds,
+   counted from the start of the previous one, and never beside another: when
+   a round runs longer, the next one waits for its end. If it can then start
+   no more than 15 seconds after its due time it starts at once; otherwise it
+   is dropped and the next one is due at the following tick. So rounds start
+   at least 30 seconds apart, and a pause or a resume moves by at most one
+   round.
+3. *Together.* A round judges every coin of the own orders at the same time,
+   and the chain-room check beside them. A coin's judgement that takes longer
+   than 10 seconds is dropped, and the coin keeps its state until the next
+   round; the questions to its hosts go on and count then. A coin found
+   unreadable is therefore paused at the latest one round later.
+4. *One step.* The results of a round and the pairs they pause are set in one
+   step, in the order of the tickers, one log line per change as before. A
+   new order that starts paused while a round runs stays paused after that
+   round, also when the round's snapshot of the orders does not hold it yet.
+5. *Precision of item 3 of the second status note of 2026-12-17.* "A swap start
+   is declined at once" means: after its first failed attempt.
+6. *Known limits.* An order whose coin resumes between the judgement of the new
+   order and its entry among the own orders is announced only by the next
+   maintenance pass. A pair paused for a new order stays paused while that
+   order's coin is paused, also when the order is cancelled meanwhile; other
+   orders of the same order-book pair (an alias ticker) then keep their pause
+   until the coin is ready.
+
+**T77.** *Keep-alives and check rounds.* With scripted coins whose judgement
+takes a set time, relative to the limit (shorter under test): three coins
+below the limit end a round in about the time of one; a coin above the limit
+keeps its state and stays among the coins the chain-room check and the
+re-announcement see; the log lines of a round come in ticker order whatever
+order the judgements end in; a keep-alive round runs, on the stored state and
+without a check, while a check round hangs; a check round longer than the
+interval is not joined by a second one; the schedule rules of items 1 and 2
+hold; a new order on a paused coin created while a round runs gets no
+keep-alive after the round; the check loop ends when the node stops.
+
 > **Status note (2026-11-27, Reloaded-original, clean side; maintainer
 > decision of 2026-11-27).** The confirmation wait of an EVM coin under
 > the agreed-reads policy is agreed by two nodes for every caller. The
@@ -8764,6 +8887,16 @@ reference rows alike.
   record the maintainer's decisions of 2026-12-15 and 2026-12-17 and rest on
   this repository's code. They take no reference input and no forbidden-class
   input and change no sentence of the chapter.
+- *Clean-side addition of 2026-12-17 (PR #656):* the second status note of that
+  date under R100 (the chain time in the readiness check) and T76. It records
+  the maintainer's decision of 2026-12-17 and rests on this repository's code.
+  Reloaded-original; it takes no reference input and no forbidden-class input
+  and changes no sentence of the chapter.
+- *Clean-side addition of 2026-12-18:* the status note of that date under R100
+  (keep-alives on their own clock; the pause checks in their own round) and
+  T77. It records the maintainer's decisions of 2026-12-18 and rests on this
+  repository's code. Reloaded-original; it takes no reference input and no
+  forbidden-class input and changes no sentence of the chapter.
 - *Clean-side addition of 2026-12-18 (PR #658):* the status note of that
   date at the end of §51.6M (swaps that ended while the taker could not
   claim are opened again), the notes of that date after R6, R76, R102 and

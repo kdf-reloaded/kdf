@@ -89,6 +89,7 @@ impl ElectrumBlockHeaderV12 {
             claim_trie_root: None,
             pivx_trailer: None,
             kerrigan_kawpow: None,
+            proof_of_node: None,
         }
     }
 

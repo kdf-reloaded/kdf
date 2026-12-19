@@ -8425,6 +8425,13 @@ mod tendermint_saved_orders {
             .add_order(order, Arc::new(AsyncMutex::new(order.clone())));
     }
 
+    /// A round of the check loop, then the keep-alives: what the two loops of a maker do in turn (maintainer
+    /// decision of 2026-12-18).
+    async fn check_round_then_keep_alives(ctx: &MmArc, octx: &OrdermatchContext, pubkey: &str) {
+        refresh_maker_pauses(ctx, octx).await;
+        broadcast_keep_alives_for_own_pubkeys(ctx, octx, pubkey).await;
+    }
+
     fn add_taker(node: &Restart, order: &TakerOrder) {
         block_on(node.octx().my_taker_orders.lock()).insert(order.request.uuid, order.clone());
     }
@@ -8439,12 +8446,17 @@ mod tendermint_saved_orders {
         type Unready = Arc<Mutex<HashSet<String>>>;
 
         fn mock_readiness(unready: &[&str]) -> Unready {
+            mock_readiness_of(unready, NotReadyKind::TooFewHostsAnswering)
+        }
+
+        /// The coins of `unready` are not ready with `kind`.
+        fn mock_readiness_of(unready: &[&str], kind: NotReadyKind) -> Unready {
             let set: Unready = Arc::new(Mutex::new(unready.iter().map(|t| (*t).to_owned()).collect()));
             let shared = set.clone();
             TestCoin::swap_evidence_ready.mock_safe(move |coin| {
                 let ticker = coins::MarketCoinOps::ticker(coin).to_owned();
                 let result = match shared.lock().unwrap().contains(&ticker) {
-                    true => Err(not_ready_text(&ticker, NotReadyKind::TooFewHostsAnswering)),
+                    true => Err(not_ready_text(&ticker, kind)),
                     false => Ok(()),
                 };
                 MockResult::Return(Box::pin(async move { result }))
@@ -8534,7 +8546,7 @@ mod tendermint_saved_orders {
             let pubkey = pubkey(&node);
 
             // The pause view: the host still counts, so no pause.
-            block_on(broadcast_keep_alives_for_own_pubkeys(&node.ctx, &octx, &pubkey));
+            block_on(check_round_then_keep_alives(&node.ctx, &octx, &pubkey));
             assert_eq!(keep_alive_pairs(&node.published()), vec!["BASE:REL"]);
             assert!(
                 pause_lines(&node).is_empty(),
@@ -8551,7 +8563,7 @@ mod tendermint_saved_orders {
 
             // After the last failed attempt the pause view follows.
             *pause_ready.lock().unwrap() = false;
-            block_on(broadcast_keep_alives_for_own_pubkeys(&node.ctx, &octx, &pubkey));
+            block_on(check_round_then_keep_alives(&node.ctx, &octx, &pubkey));
             assert!(keep_alive_pairs(&node.published()).is_empty());
             assert_eq!(pause_lines(&node), vec![
                 "REL: swap evidence not available (fewer than two hosts answering); its orders are paused".to_owned()
@@ -8576,13 +8588,13 @@ mod tendermint_saved_orders {
             let octx = node.octx();
             let pubkey = pubkey(&node);
 
-            block_on(broadcast_keep_alives_for_own_pubkeys(&node.ctx, &octx, &pubkey));
+            block_on(check_round_then_keep_alives(&node.ctx, &octx, &pubkey));
             assert_eq!(keep_alive_pairs(&node.published()), vec!["BASE:OTHER", "BASE:REL"]);
             assert!(pause_lines(&node).is_empty());
 
             unready.lock().unwrap().insert("REL".to_owned());
             for _ in 0..2 {
-                block_on(broadcast_keep_alives_for_own_pubkeys(&node.ctx, &octx, &pubkey));
+                block_on(check_round_then_keep_alives(&node.ctx, &octx, &pubkey));
                 let published = node.published();
                 assert_eq!(
                     keep_alive_pairs(&published),
@@ -8597,7 +8609,7 @@ mod tendermint_saved_orders {
             assert_eq!(node.maker_uuids().len(), 2, "a paused order stays");
 
             unready.lock().unwrap().clear();
-            block_on(broadcast_keep_alives_for_own_pubkeys(&node.ctx, &octx, &pubkey));
+            block_on(check_round_then_keep_alives(&node.ctx, &octx, &pubkey));
             node.octx().wait_trie_ops_flushed();
             let published = node.published();
             assert_eq!(
@@ -8610,6 +8622,7 @@ mod tendermint_saved_orders {
                 pause_lines(&node)[1],
                 "REL: swap evidence available again; its orders are resumed"
             );
+            // The keep-alive round alone, on the state the check round set.
             block_on(broadcast_keep_alives_for_own_pubkeys(&node.ctx, &octx, &pubkey));
             assert_eq!(keep_alive_pairs(&node.published()), vec!["BASE:OTHER", "BASE:REL"]);
             for line in pause_lines(&node) {
@@ -8643,12 +8656,12 @@ mod tendermint_saved_orders {
             let octx = node.octx();
             let pubkey = pubkey(&node);
 
-            block_on(broadcast_keep_alives_for_own_pubkeys(&node.ctx, &octx, &pubkey));
+            block_on(check_round_then_keep_alives(&node.ctx, &octx, &pubkey));
             assert_eq!(keep_alive_pairs(&node.published()), vec!["BASE:OTHER", "BASE:REL"]);
 
             // The alias is not ready: the pair it shares with the plain order is skipped for both orders.
             unready.lock().unwrap().insert("BASE-segwit".to_owned());
-            block_on(broadcast_keep_alives_for_own_pubkeys(&node.ctx, &octx, &pubkey));
+            block_on(check_round_then_keep_alives(&node.ctx, &octx, &pubkey));
             let published = node.published();
             assert_eq!(
                 keep_alive_pairs(&published),
@@ -8660,7 +8673,7 @@ mod tendermint_saved_orders {
 
             // Recovery: both orders of the pair are announced again, the other pair's order is not.
             unready.lock().unwrap().clear();
-            block_on(broadcast_keep_alives_for_own_pubkeys(&node.ctx, &octx, &pubkey));
+            block_on(check_round_then_keep_alives(&node.ctx, &octx, &pubkey));
             node.octx().wait_trie_ops_flushed();
             let announced_again: HashSet<Uuid> = announced(&node.published()).into_iter().collect();
             assert_eq!(announced_again, HashSet::from([plain.uuid, alias.uuid]));
@@ -8898,7 +8911,7 @@ mod tendermint_saved_orders {
             }
         }
 
-        /// The keep-alive loop clears a pause first and announces the orders of the pair afterwards. A maintenance
+        /// The check round clears a pause first and announces the orders of the pair afterwards. A maintenance
         /// pass that looks at the pause in between and reads the balance while the order is announced leaves the order
         /// alone: it is announced once in all, and not cancelled when the balance cannot be read.
         #[test]
@@ -8935,12 +8948,11 @@ mod tendermint_saved_orders {
                     }))
                 });
 
-                // The keep-alive loop up to the announcement, for which it waits for the order's lock.
+                // The check round up to the announcement, for which it waits for the order's lock.
                 let order_mutex = octx.maker_orders_ctx.lock().get_order(&order.uuid).unwrap();
                 let mut refresh = Box::pin(refresh_maker_pauses(&ctx, &octx));
-                assert!((&mut refresh).now_or_never().is_none(), "judges the base coin");
+                assert!((&mut refresh).now_or_never().is_none(), "judges the two coins");
                 let locked_order = order_mutex.try_lock().unwrap();
-                assert!((&mut refresh).now_or_never().is_none(), "judges the rel coin");
                 assert!((&mut refresh).now_or_never().is_none(), "waits for the order");
                 drop(locked_order);
                 assert!(!pair_is_paused(&octx, "BASE:REL"));
@@ -9239,6 +9251,87 @@ mod tendermint_saved_orders {
             );
         }
 
+        /// The text a taker gets while the chain time of a coin cannot be read says what is at stake, not that a
+        /// server is silent.
+        #[test]
+        fn the_taker_text_of_an_unreadable_chain_time_names_the_claim_and_the_refund() {
+            assert_eq!(
+                taker_refusal_text(&not_ready_text("REL", NotReadyKind::ChainTimeUnreadable)),
+                "REL: swap evidence not available (the chain time cannot be read); a claim or refund of this coin could \
+                 not be built now; try again later"
+            );
+        }
+
+        /// While the chain time of a coin cannot be read (maintainer decision of 2026-12-17 under CRD ch.51 R100), its
+        /// orders are paused and a request for such an order gets no answer; once it can be read, the orders are
+        /// announced again, with one line for each change.
+        #[test]
+        fn an_unreadable_chain_time_pauses_the_orders_until_it_can_be_read() {
+            let mut node = Restart::new(conf_with_a_wallet_only_test_coin());
+            node.activate(&TEST_COINS);
+            let unreadable = announceable("BASE", "REL");
+            let other = announceable("BASE", "OTHER");
+            for order in [&unreadable, &other] {
+                add_maker(&node, order);
+                maker_order_created_p2p_notify(node.ctx.clone(), order, vec![], vec![]);
+            }
+            let (octx, pubkey) = (node.octx(), pubkey(&node));
+            octx.wait_trie_ops_flushed();
+            node.published();
+            let unready = mock_readiness_of(&["REL"], NotReadyKind::ChainTimeUnreadable);
+            lp_connect_start_bob.mock_safe(|_, _, _| panic!("no swap starts from a request alone"));
+
+            block_on(check_round_then_keep_alives(&node.ctx, &octx, &pubkey));
+            assert_eq!(keep_alive_pairs(&node.published()), vec!["BASE:OTHER"]);
+            let paused = "REL: swap evidence not available (the chain time cannot be read); its orders are paused";
+            assert_eq!(pause_lines(&node), vec![paused]);
+            block_on(process_taker_request(
+                node.ctx.clone(),
+                H256Json::default(),
+                request_for(&unreadable),
+            ));
+            assert_eq!(node.published().len(), 0, "the request is declined");
+            assert_eq!(node.maker_uuids().len(), 2, "a paused order stays");
+
+            unready.lock().unwrap().clear();
+            block_on(check_round_then_keep_alives(&node.ctx, &octx, &pubkey));
+            octx.wait_trie_ops_flushed();
+            assert_eq!(announced(&node.published()), vec![unreadable.uuid], "announced again");
+            let resumed = "REL: swap evidence available again; its orders are resumed";
+            assert_eq!(pause_lines(&node), vec![paused, resumed]);
+        }
+
+        /// A taker's `buy` while the chain time of one of its coins cannot be read is refused with the text, before the
+        /// request is sent.
+        #[test]
+        fn buy_while_the_chain_time_cannot_be_read_is_refused_with_the_text() {
+            let node = Restart::new(conf_with_a_wallet_only_test_coin());
+            node.activate(&TEST_COINS);
+            let unready = mock_readiness_of(&["REL"], NotReadyKind::ChainTimeUnreadable);
+            let base = MmCoinEnum::Test(TestCoin::new("BASE"));
+            let rel = MmCoinEnum::Test(TestCoin::new("REL"));
+            let buy = || {
+                let input: AutoBuyInput = json::from_value(json::json!({
+                    "base": "BASE", "rel": "REL", "price": "1", "volume": "1", "method": "buy"
+                }))
+                .unwrap();
+                block_on(lp_auto_buy(&node.ctx, &base, &rel, input))
+            };
+            let error = buy().expect_err("refused");
+            assert!(
+                error.contains(
+                    "REL: swap evidence not available (the chain time cannot be read); a claim or refund of this coin \
+                     could not be built now; try again later"
+                ),
+                "{error}"
+            );
+            unready.lock().unwrap().clear();
+            // Whatever else the test node answers, it is not this refusal.
+            if let Err(error) = buy() {
+                assert!(!error.contains("swap evidence not available"), "{error}");
+            }
+        }
+
         /// The wallet scan of a Light-mode shielded coin in the readiness check (maintainer decision of 2026-12-17
         /// under CRD ch.51 R100): the coin answers with the text of `coins::z_coin::wallet_scan_readiness`, and the
         /// order side treats it as any other coin that is not ready.
@@ -9305,7 +9398,7 @@ mod tendermint_saved_orders {
             ) -> Vec<new_protocol::OrdermatchMessage> {
                 *scan.lock().unwrap() = state;
                 let (octx, pubkey) = (node.octx(), pubkey(node));
-                block_on(broadcast_keep_alives_for_own_pubkeys(&node.ctx, &octx, &pubkey));
+                block_on(check_round_then_keep_alives(&node.ctx, &octx, &pubkey));
                 octx.wait_trie_ops_flushed();
                 node.published()
             }
@@ -9333,7 +9426,7 @@ mod tendermint_saved_orders {
                 let pubkey = pubkey(&node);
 
                 *scan.lock().unwrap() = scan_at(110, 100);
-                block_on(broadcast_keep_alives_for_own_pubkeys(&node.ctx, &octx, &pubkey));
+                block_on(check_round_then_keep_alives(&node.ctx, &octx, &pubkey));
                 assert_eq!(keep_alive_pairs(&node.published()), vec!["BASE:OTHER"]);
                 assert_eq!(pause_lines(&node), vec![paused_line(10)]);
                 block_on(process_taker_request(
@@ -9345,7 +9438,7 @@ mod tendermint_saved_orders {
                 assert_eq!(node.maker_uuids().len(), 2, "a paused order stays");
 
                 *scan.lock().unwrap() = scan_at(110, 110);
-                block_on(broadcast_keep_alives_for_own_pubkeys(&node.ctx, &octx, &pubkey));
+                block_on(check_round_then_keep_alives(&node.ctx, &octx, &pubkey));
                 node.octx().wait_trie_ops_flushed();
                 assert_eq!(announced(&node.published()), vec![scanning.uuid], "announced again");
                 assert_eq!(pause_lines(&node), vec![paused_line(10), RESUMED_LINE.to_owned()]);
@@ -9605,11 +9698,11 @@ mod tendermint_saved_orders {
                 node.published();
             }
 
-            /// One pass of the keep-alive loop: the pairs with a keep-alive and the orders announced.
+            /// A check round, then the keep-alives: the pairs with a keep-alive and the orders announced.
             fn pass(node: &mut Restart) -> (Vec<String>, HashSet<Uuid>) {
                 let octx = node.octx();
                 let pubkey = pubkey(node);
-                block_on(broadcast_keep_alives_for_own_pubkeys(&node.ctx, &octx, &pubkey));
+                block_on(check_round_then_keep_alives(&node.ctx, &octx, &pubkey));
                 octx.wait_trie_ops_flushed();
                 let published = node.published();
                 let uuids = announced(&published);
@@ -9890,7 +9983,7 @@ mod tendermint_saved_orders {
             }
 
             /// The maintenance pass, which announces own orders that are absent from the order book, leaves the orders
-            /// of a paused pair to the keep-alive loop.
+            /// of a paused pair to the check loop.
             #[test]
             fn the_maintenance_pass_does_not_announce_an_order_of_a_paused_pair() {
                 let _reads = mock_balance("20");
@@ -10134,6 +10227,428 @@ mod tendermint_saved_orders {
                 let both = format!("{}; {}", text("BASE-segwit"), text("REL"));
                 assert_paused(&shown(&node, &alias.uuid), &both);
                 assert_paused(&shown(&node, &plain.uuid), &text("REL"));
+            }
+        }
+
+        /// T77 (CRD ch.51; maintainer decision of 2026-12-18): a round of the check loop judges the coins of the own
+        /// maker orders all at the same time, each for at most the limit, beside the chain-room pause, and records the
+        /// results in ticker order; the keep-alives go out on their own clock with the state the check loop last set.
+        /// The times are set relative to the test value of the limit.
+        ///
+        /// Row (d), two tokens of one platform judged in one round ask each host once, needs coins that share probe
+        /// records; the test coins of this scaffolding share none, so the row is not covered here.
+        mod t77_check_round {
+            use super::*;
+            use common::executor::Timer;
+            use futures::future::{join, select, Either};
+            use std::collections::HashMap;
+            use std::time::{Duration, Instant};
+
+            const LIMIT: f64 = PAUSE_JUDGE_TIMEOUT_SECS;
+
+            /// The judgements of each coin in turn, the last one repeated: after how many seconds, and ready or not. A
+            /// coin without an entry is ready at once.
+            type Script = Arc<Mutex<HashMap<String, Vec<(f64, bool)>>>>;
+
+            /// The judgements started: the coin and when.
+            type Judged = Arc<Mutex<Vec<(String, Instant)>>>;
+
+            fn set(script: &Script, ticker: &str, steps: &[(f64, bool)]) {
+                script.lock().unwrap().insert(ticker.to_owned(), steps.to_vec());
+            }
+
+            fn mock_judgements(script: &Script) -> Judged {
+                let judged: Judged = Default::default();
+                let (script, log) = (script.clone(), judged.clone());
+                TestCoin::swap_evidence_ready_for_pause.mock_safe(move |coin| {
+                    let ticker = coins::MarketCoinOps::ticker(coin).to_owned();
+                    let (secs, ready) = match script.lock().unwrap().get_mut(&ticker) {
+                        Some(steps) if steps.len() > 1 => steps.remove(0),
+                        Some(steps) => steps[0],
+                        None => (0., true),
+                    };
+                    log.lock().unwrap().push((ticker.clone(), Instant::now()));
+                    MockResult::Return(Box::pin(async move {
+                        Timer::sleep(secs).await;
+                        match ready {
+                            true => Ok(()),
+                            false => Err(not_ready_text(&ticker, NotReadyKind::TooFewHostsAnswering)),
+                        }
+                    }))
+                });
+                judged
+            }
+
+            /// The coins whose room the chain-room pause judged, in order; every coin has room, and is judged again
+            /// at every round.
+            fn mock_chain_rooms() -> Arc<Mutex<Vec<String>>> {
+                let judged: Arc<Mutex<Vec<String>>> = Default::default();
+                let log = judged.clone();
+                TestCoin::unconfirmed_chain_rooms.mock_safe(move |coin, asks: Vec<coins::ChainRoomAsk>, _| {
+                    log.lock().unwrap().push(coins::MarketCoinOps::ticker(coin).to_owned());
+                    let judgement = coins::ChainRoomJudgement {
+                        answers: vec![Ok(()); asks.len()],
+                        state: None,
+                    };
+                    MockResult::Return(Box::pin(async move { judgement }))
+                });
+                judged
+            }
+
+            fn node_of(tickers: &[&str]) -> Restart {
+                let conf: Vec<Json> = tickers.iter().map(|ticker| json::json!({ "coin": ticker })).collect();
+                let node = Restart::new(Json::Array(conf));
+                node.activate(tickers);
+                node
+            }
+
+            fn own(node: &mut Restart, orders: &[&MakerOrder]) {
+                for order in orders {
+                    add_maker(node, order);
+                    maker_order_created_p2p_notify(node.ctx.clone(), order, vec![], vec![]);
+                }
+                node.octx().wait_trie_ops_flushed();
+                node.published();
+            }
+
+            /// Runs one check round and returns how long it took, in seconds.
+            fn timed_round(node: &Restart) -> f64 {
+                let octx = node.octx();
+                let started = Instant::now();
+                block_on(refresh_maker_pauses(&node.ctx, &octx));
+                started.elapsed().as_secs_f64()
+            }
+
+            fn paused(ticker: &str) -> String {
+                format!("{ticker}: swap evidence not available (fewer than two hosts answering); its orders are paused")
+            }
+
+            fn resumed(ticker: &str) -> String {
+                format!("{ticker}: swap evidence available again; its orders are resumed")
+            }
+
+            /// (a) Three coins whose judgements each take half the limit end one round in about the time of one,
+            /// not of three.
+            #[test]
+            fn t77_a_three_coins_end_a_round_in_about_the_time_of_one() {
+                let mut node = node_of(&["A", "B", "C"]);
+                let script = Script::default();
+                for ticker in ["A", "B", "C"] {
+                    set(&script, ticker, &[(LIMIT / 2., true)]);
+                }
+                let judged = mock_judgements(&script);
+                own(&mut node, &[&announceable("A", "B"), &announceable("A", "C")]);
+
+                let took = timed_round(&node);
+                assert_eq!(judged.lock().unwrap().len(), 3);
+                // One judgement takes half the limit, three in a row one and a half.
+                assert!((0.45 * LIMIT..LIMIT).contains(&took), "the round took {took} s");
+            }
+
+            /// (b) A coin whose judgement takes longer than the limit keeps its state, paused or ready, and stays
+            /// among the coins the chain-room pause and the re-announcement see; the other coins are judged, and the
+            /// round ends at about the limit. At the next round a failure that comes in time pauses the coin.
+            #[test]
+            fn t77_b_a_coin_slower_than_the_limit_keeps_its_state_and_stays_among_the_coins() {
+                let mut node = node_of(&["A", "B", "C", "D"]);
+                let script = Script::default();
+                let _judged = mock_judgements(&script);
+                let chain_judged = mock_chain_rooms();
+                // B pays the order B/A, so the chain-room pause judges B for it.
+                let b_a = announceable("B", "A");
+                let d_b = announceable("D", "B");
+                let c_a = announceable("C", "A");
+                own(&mut node, &[&b_a, &d_b, &c_a]);
+                let octx = node.octx();
+
+                set(&script, "C", &[(0., false)]);
+                set(&script, "D", &[(0., false)]);
+                timed_round(&node);
+                assert_eq!(pause_lines(&node), vec![paused("C"), paused("D")]);
+                assert!(announced(&node.published()).is_empty());
+                chain_judged.lock().unwrap().clear();
+
+                // B, ready so far, and C, paused so far, take three times the limit; D is ready again at once.
+                set(&script, "B", &[(3. * LIMIT, false)]);
+                set(&script, "C", &[(3. * LIMIT, true)]);
+                set(&script, "D", &[(0., true)]);
+                let took = timed_round(&node);
+                assert!((0.9 * LIMIT..2. * LIMIT).contains(&took), "the round took {took} s");
+                assert_eq!(pause_lines(&node), vec![paused("C"), paused("D"), resumed("D")]);
+                assert!(octx.evidence_pause.lock().is_paused("C"), "C stays paused");
+                assert!(!octx.evidence_pause.lock().is_paused("B"), "B stays ready");
+                assert!(
+                    chain_judged.lock().unwrap().contains(&"B".to_owned()),
+                    "the chain-room pause sees B"
+                );
+                octx.wait_trie_ops_flushed();
+                assert_eq!(
+                    announced(&node.published()),
+                    vec![d_b.uuid],
+                    "the order of D, which resumed, and of B, which was not judged in time, is announced again"
+                );
+
+                set(&script, "B", &[(0., false)]);
+                set(&script, "C", &[(0., false)]);
+                timed_round(&node);
+                assert_eq!(pause_lines(&node).last(), Some(&paused("B")));
+            }
+
+            /// (c) The lines of a round come in ticker order, whatever the order in which the judgements end.
+            #[test]
+            fn t77_c_the_lines_of_a_round_come_in_ticker_order() {
+                let mut node = node_of(&["A", "B", "C"]);
+                let script = Script::default();
+                let _judged = mock_judgements(&script);
+                own(&mut node, &[&announceable("A", "B"), &announceable("A", "C")]);
+
+                // A ends last and C first.
+                for ready in [false, true] {
+                    set(&script, "A", &[(0.75 * LIMIT, ready)]);
+                    set(&script, "B", &[(0.5 * LIMIT, ready)]);
+                    set(&script, "C", &[(0.25 * LIMIT, ready)]);
+                    timed_round(&node);
+                }
+                let lines: Vec<String> = ["A", "B", "C"]
+                    .into_iter()
+                    .map(paused)
+                    .chain(["A", "B", "C"].into_iter().map(resumed))
+                    .collect();
+                assert_eq!(pause_lines(&node), lines);
+            }
+
+            /// (e) A keep-alive round runs while a check round hangs: it goes out at once on the stored state and
+            /// runs no check.
+            #[test]
+            fn t77_e_a_keep_alive_round_runs_while_a_check_round_hangs() {
+                let mut node = node_of(&["BASE", "REL", "OTHER"]);
+                let script = Script::default();
+                let judged = mock_judgements(&script);
+                own(&mut node, &[
+                    &announceable("BASE", "REL"),
+                    &announceable("BASE", "OTHER"),
+                ]);
+                let (octx, pubkey) = (node.octx(), pubkey(&node));
+                set(&script, "REL", &[(0., false)]);
+                timed_round(&node);
+                assert_eq!(pause_lines(&node), vec![paused("REL")]);
+
+                // Every judgement of the next check round takes three times the limit, and REL would be ready.
+                for ticker in ["BASE", "REL", "OTHER"] {
+                    set(&script, ticker, &[(3. * LIMIT, true)]);
+                }
+                let judged_before = judged.lock().unwrap().len();
+                let checking = async {
+                    refresh_maker_pauses(&node.ctx, &octx).await;
+                    Instant::now()
+                };
+                let keeping_alive = async {
+                    Timer::sleep(0.1 * LIMIT).await;
+                    let started = Instant::now();
+                    broadcast_keep_alives_for_own_pubkeys(&node.ctx, &octx, &pubkey).await;
+                    (started, Instant::now(), judged.lock().unwrap().len())
+                };
+                let (check_ended, (keep_alive_started, keep_alive_ended, judged_then)) =
+                    block_on(join(checking, keeping_alive));
+
+                assert!(
+                    keep_alive_ended < check_ended,
+                    "the keep-alives went out during the check round"
+                );
+                assert!(
+                    keep_alive_ended - keep_alive_started < Duration::from_secs_f64(0.5 * LIMIT),
+                    "the keep-alive round took {:?}",
+                    keep_alive_ended - keep_alive_started
+                );
+                assert_eq!(judged_then, judged_before + 3, "the keep-alive round judged no coin");
+                assert_eq!(
+                    keep_alive_pairs(&node.published()),
+                    vec!["BASE:OTHER"],
+                    "the stored state: REL is paused"
+                );
+            }
+
+            /// (f) A check round that takes longer than one interval is not joined by a second one: the rounds run
+            /// one after the other, and the round due while one runs is dropped when it would start more than half an
+            /// interval late.
+            #[test]
+            fn t77_f_a_check_round_longer_than_the_interval_is_not_joined_by_a_second() {
+                let mut node = node_of(&["A", "B"]);
+                let script = Script::default();
+                let judged = mock_judgements(&script);
+                own(&mut node, &[&announceable("A", "B")]);
+                // A round takes 0.8 of the limit, the interval is half of it.
+                set(&script, "A", &[(0.8 * LIMIT, true)]);
+                let interval = 0.5 * LIMIT;
+
+                let ctx = node.ctx.clone();
+                let stopper = std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs_f64(2.4 * LIMIT));
+                    ctx.stop().unwrap();
+                });
+                let started = Instant::now();
+                let check_loop = Box::pin(maker_pause_check_loop_every(node.ctx.clone(), interval));
+                let ended = block_on(select(check_loop, Box::pin(Timer::sleep(5. * LIMIT))));
+                stopper.join().unwrap();
+                assert!(matches!(ended, Either::Left(_)), "the check loop ended on the stop");
+
+                let starts: Vec<f64> = judged
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(ticker, _)| ticker == "A")
+                    .map(|(_, at)| at.duration_since(started).as_secs_f64())
+                    .collect();
+                assert!(starts.len() >= 2, "rounds started at {starts:?}");
+                // Each round starts after the previous one has ended, at the tick after the dropped one.
+                for pair in starts.windows(2) {
+                    assert!(pair[1] - pair[0] >= 0.9 * LIMIT, "rounds started at {starts:?}");
+                }
+            }
+
+            /// (g) The schedule rules. A keep-alive round is never skipped: a late one starts at once, and the next
+            /// one is due one interval after that start, so a late round is sent once only. A check round late by at
+            /// most half an interval starts at once; later, it is dropped and the next one is due at the following
+            /// tick.
+            #[test]
+            fn t77_g_the_schedule_rules() {
+                let interval = 30.;
+                assert_eq!(keep_alive_round(30., 29., interval), RoundSchedule::Start {
+                    start: 30.,
+                    next_due: 60.
+                });
+                for late in [0., 1., 15., 16., 29., 30., 61., 600.] {
+                    assert_eq!(
+                        keep_alive_round(30., 30. + late, interval),
+                        RoundSchedule::Start {
+                            start: 30. + late,
+                            next_due: 60. + late
+                        },
+                        "{late}"
+                    );
+                }
+                // Late by two ticks and more: the next round is due one interval after the late one, not at once.
+                assert_eq!(keep_alive_round(90., 95., interval), RoundSchedule::Start {
+                    start: 95.,
+                    next_due: 125.
+                });
+                assert_eq!(keep_alive_round(125., 95.1, interval), RoundSchedule::Start {
+                    start: 125.,
+                    next_due: 155.
+                });
+
+                assert_eq!(check_round(30., 29., interval), RoundSchedule::Start {
+                    start: 30.,
+                    next_due: 60.
+                });
+                assert_eq!(check_round(30., 45., interval), RoundSchedule::Start {
+                    start: 45.,
+                    next_due: 75.
+                });
+                assert_eq!(check_round(30., 45.5, interval), RoundSchedule::Skip { next_due: 60. });
+                assert_eq!(check_round(60., 45.5, interval), RoundSchedule::Start {
+                    start: 60.,
+                    next_due: 90.
+                });
+                // A round that ended 50 s after the due time: the two ticks are dropped, the third starts on time.
+                assert_eq!(check_round(30., 80., interval), RoundSchedule::Skip { next_due: 60. });
+                assert_eq!(check_round(60., 80., interval), RoundSchedule::Skip { next_due: 90. });
+                assert_eq!(check_round(90., 80., interval), RoundSchedule::Start {
+                    start: 90.,
+                    next_due: 120.
+                });
+            }
+
+            /// A check round that takes half the limit, during which the new order `new_order` of OTHER and REL is
+            /// judged, paused, as REL is not ready by its own judgement, and added to the own orders, after the round's
+            /// snapshot.
+            fn round_with_a_new_order(node: &Restart, new_order: &MakerOrder) {
+                let octx = node.octx();
+                let (other, rel) = (
+                    MmCoinEnum::Test(TestCoin::new("OTHER")),
+                    MmCoinEnum::Test(TestCoin::new("REL")),
+                );
+                let new_order_path = async {
+                    let not_ready = new_maker_order_starts_paused(&octx, new_order, &other, &rel).await;
+                    assert_eq!(not_ready, vec![not_ready_text(
+                        "REL",
+                        NotReadyKind::TooFewHostsAnswering
+                    )]);
+                    add_maker(node, new_order);
+                };
+                block_on(join(refresh_maker_pauses(&node.ctx, &octx), new_order_path));
+            }
+
+            /// (h) A new order on a paused coin, created while a check round runs, after its snapshot, gets no
+            /// keep-alive after the round ends: its pair, which an order of an alias ticker shares, stays paused. So it
+            /// does when the round finds the coin ready while the new order's own judgement did not; the next round
+            /// then announces the orders of the pair again.
+            #[test]
+            fn t77_h_a_new_order_paused_during_a_check_round_gets_no_keep_alive() {
+                let mut node = Restart::new(json::json!([
+                    { "coin": "BASE" }, { "coin": "REL" }, { "coin": "OTHER" },
+                    { "coin": "REL-segwit", "orderbook_ticker": "REL" }
+                ]));
+                node.activate(&["BASE", "REL", "OTHER", "REL-segwit"]);
+                let script = Script::default();
+                let _judged = mock_judgements(&script);
+                let alias = MakerOrder {
+                    rel_orderbook_ticker: Some("REL".to_owned()),
+                    ..announceable("OTHER", "REL-segwit")
+                };
+                own(&mut node, &[&announceable("BASE", "REL"), &alias]);
+                let (octx, pubkey) = (node.octx(), pubkey(&node));
+                set(&script, "REL", &[(0., false)]);
+                block_on(check_round_then_keep_alives(&node.ctx, &octx, &pubkey));
+                assert_eq!(keep_alive_pairs(&node.published()), vec!["OTHER:REL"]);
+
+                // REL is still not ready.
+                set(&script, "BASE", &[(0.5 * LIMIT, true)]);
+                let first = announceable("OTHER", "REL");
+                round_with_a_new_order(&node, &first);
+                assert!(pair_is_paused(&octx, "OTHER:REL"));
+                block_on(broadcast_keep_alives_for_own_pubkeys(&node.ctx, &octx, &pubkey));
+                assert!(keep_alive_pairs(&node.published()).is_empty(), "both pairs are paused");
+
+                // The round finds REL ready after half the limit; the new order's own judgement, at once, does not.
+                set(&script, "REL", &[(0.5 * LIMIT, true), (0., false)]);
+                let second = announceable("OTHER", "REL");
+                round_with_a_new_order(&node, &second);
+                assert_eq!(pause_lines(&node), vec![paused("REL"), resumed("REL")]);
+                assert!(pair_is_paused(&octx, "OTHER:REL"));
+                octx.wait_trie_ops_flushed();
+                node.published();
+                block_on(broadcast_keep_alives_for_own_pubkeys(&node.ctx, &octx, &pubkey));
+                assert_eq!(keep_alive_pairs(&node.published()), vec!["BASE:REL"]);
+
+                // The next round's snapshot holds both new orders: the pair leaves the pause and its orders are
+                // announced again.
+                set(&script, "REL", &[(0., true)]);
+                block_on(check_round_then_keep_alives(&node.ctx, &octx, &pubkey));
+                octx.wait_trie_ops_flushed();
+                let published = node.published();
+                let announced_again: HashSet<Uuid> = announced(&published).into_iter().collect();
+                assert_eq!(announced_again, HashSet::from([alias.uuid, first.uuid, second.uuid]));
+                block_on(broadcast_keep_alives_for_own_pubkeys(&node.ctx, &octx, &pubkey));
+                assert_eq!(keep_alive_pairs(&node.published()), vec!["BASE:REL", "OTHER:REL"]);
+            }
+
+            /// (i) The check loop ends when the node stops.
+            #[test]
+            fn t77_i_the_check_loop_ends_when_the_node_stops() {
+                let node = node_of(&["A"]);
+                let ctx = node.ctx.clone();
+                let stopper = std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(200));
+                    ctx.stop().unwrap();
+                });
+                let check_loop = Box::pin(maker_pause_check_loop(node.ctx.clone()));
+                let ended = block_on(select(check_loop, Box::pin(Timer::sleep(10.))));
+                stopper.join().unwrap();
+                assert!(
+                    matches!(ended, Either::Left(_)),
+                    "the check loop ended within 10 s of the stop"
+                );
             }
         }
     }

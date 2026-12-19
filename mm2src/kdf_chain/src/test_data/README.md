@@ -73,3 +73,18 @@ reversed) to its txid. They back CRD ch.38 T38.6.10.1 to T38.6.10.4.
 | `dash_2576220_v3_type0.hex` | DASH 2576220 | `0d9754c759a993b6ca598a2c6dae7935ffaeeceb77498da1e280437946b5ec8b` | 3 / 0 | 19 / 2 | none |
 | `krgn_191125_type10_sapling.hex` | Kerrigan 191125 | `6b99a0b216da1e96b2eacc0ed9db4993301342f45d21c3a3dfeafbfeadd2ad11` | 3 / 10 | 0 / 1 | 2356 bytes |
 | `dash_2576219_type6_qc.hex` | DASH 2576219 | `c28c2cf4b6aa304430b0c5ef53763fcd8398451307843e54f5618f4da87f6d07` | 3 / 6 | 0 / 0 | 341 bytes |
+
+## Flux proof-of-node fixtures (fetched 2026-12-17)
+
+Real Flux chain data, fetched on 2026-12-17 from public Flux Electrum servers of the coin registry with
+`blockchain.block.headers(start, 11)` and `blockchain.block.header(height)`. From height 2020000 the chain's
+headers have version 100 and the proof-of-node layout (CRD ch.37 R37.5.12): no nonce and no solution, a
+collateral outpoint and a length-prefixed block signature after the bits. Before that height they have the
+Equihash layout of version 4.
+
+| File | Chain heights | Header versions and sizes |
+|---|---|---|
+| `pon_3221263_x11_v100.hex` | 3221263..3221273 | 100; 11 headers, 2372 bytes, of 215 or 216 bytes each |
+| `pon_2019995_x11_v4_to_v100.hex` | 2019995..2020005 | 4 (5 headers of 193 bytes), then 100 (6 headers of 215 or 216 bytes); 2257 bytes |
+| `pon_2019999_lone_v4.hex` | 2019999 | 4, 193 bytes |
+| `pon_2020000_lone_v100.hex` | 2020000 | 100, 215 bytes |

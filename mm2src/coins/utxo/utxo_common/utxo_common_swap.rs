@@ -2701,6 +2701,7 @@ pub(crate) fn build_funding_spend_preimage_tx(
     Ok(TransactionInputSigner {
         version: fields.conf.tx_version,
         n_time,
+        posv_time: fields.conf.posv_time_now(),
         overwintered: fields.conf.overwintered,
         inputs: vec![UnsignedTransactionInput {
             sequence: SEQUENCE_FINAL,
@@ -3084,6 +3085,7 @@ pub(crate) fn build_taker_payment_spend_preimage_tx(
     Ok(TransactionInputSigner {
         version: fields.conf.tx_version,
         n_time,
+        posv_time: fields.conf.posv_time_now(),
         overwintered: fields.conf.overwintered,
         inputs: vec![UnsignedTransactionInput {
             sequence: SEQUENCE_FINAL,
