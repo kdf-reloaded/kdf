@@ -37,6 +37,34 @@ impl<Task: RpcTask> RpcTaskHandle<Task> {
         self.lock_and_then(|mut task_manager| task_manager.update_task_status(self.task_id, status))
     }
 
+    /// The id of this task, as `init` answered it. Task ids are unique within a process.
+    pub fn task_id(&self) -> TaskId { self.task_id }
+
+    /// Runs `action` under the lock of the task registry, only while this task is still registered there, that is,
+    /// has not been cancelled. A cancel handler that acts under the same lock right after its cancel succeeded
+    /// therefore sees the effect of `action` whole or not at all, and a task that is cancelled while it runs on can no
+    /// longer start what `action` starts (CRD ch.55, status note of 2026-12-18 after R55.11.8, item 1).
+    ///
+    /// `action` must not take the registry lock and should be short: every status read and cancel of the family waits
+    /// for it.
+    ///
+    /// # Errors
+    ///
+    /// [`RpcTaskError::Canceled`] if the task was cancelled; `action` is not run. [`RpcTaskError::Internal`] if the
+    /// registry is not available.
+    pub fn run_if_registered<F, T>(&self, action: F) -> RpcTaskResult<T>
+    where
+        F: FnOnce() -> T,
+    {
+        self.lock_and_then(|task_manager| {
+            if task_manager.contains(self.task_id) {
+                Ok(action())
+            } else {
+                MmError::err(RpcTaskError::Canceled)
+            }
+        })
+    }
+
     pub fn update_in_progress_status(&self, in_progress: Task::InProgressStatus) -> RpcTaskResult<()> {
         self.update_task_status(TaskStatus::InProgress(in_progress))
     }

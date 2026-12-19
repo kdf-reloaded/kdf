@@ -1350,6 +1350,39 @@ with `priv_key_policy` `Trezor` started before the context is initialised fails
 at status level with `CoinCreationError` `{ticker, error}` (R55.5.14); the
 public reference shows this case.
 
+> **Status note (2026-12-18, Reloaded-original, clean side).** *Each
+> initialisation attempt owns the hardware-wallet context state.* It states how
+> Reloaded keeps the last sentence of R55.11.6, R55.11.7 and the
+> `task::init_trezor` clause of R55.2.14 when an initialisation fails or is
+> cancelled. No sentence above is changed, and no wire value is added.
+>
+> 1. *Attempt.* A task's initialisation is one attempt, named by the task's id. It
+>    begins only while the task still exists, decided under the lock of the task
+>    registry; a task that is cancelled before its attempt begins never begins it.
+> 2. *Begin.* The attempt marks the context as initialising for itself. A ready
+>    context is replaced from then on, as before. While another attempt is
+>    initialising, the task fails with `HwContextInitializingAlready`.
+> 3. *Success.* The attempt makes its context ready only while the context is still
+>    marked as its own. With `device_pubkey`, the device is checked before that; a
+>    device that does not match never becomes the ready context, and the task ends
+>    with `FoundUnexpectedDevice`.
+> 4. *Failure or end.* An attempt that fails, or whose task ends in any other way
+>    before success, returns the context to not-initialised, but only while the
+>    context is still marked as its own.
+> 5. *Cancel.* A successful `cancel` returns the context of the cancelled task's own
+>    attempt to not-initialised before it answers, under the same lock as item 1.
+>    A cancel of a task whose attempt has not begun changes nothing, so a ready
+>    context of an earlier initialisation stays. A context of another attempt is
+>    never reset by it. There is no clean-up step after the cancelled task has
+>    stopped any more. A cancel can still succeed after the attempt made its
+>    context ready and before the task's result is recorded; nobody then reads
+>    that result, so the cancel returns that context to not-initialised too.
+>
+> The first item under "Remaining" of the Reloaded status below (the context
+> briefly ready for the wrong device) no longer applies. The same rules bind the
+> MetaMask session of [Chapter 47](47-metamask-integration.md), status note of
+> 2026-12-18 after R47.4.3. Test row T55.24.
+
 > **Reloaded status (informative).** Implemented on `fix/activation-api-parity`:
 > every request form, the device-object `Ok` details, the error set with
 > `HwError` and `UnexpectedUserAction`, the progress vocabulary, and `cancel`
@@ -1481,6 +1514,17 @@ its tokens are active.
 answer: the token record is as before the call. (b) The same for a one-shot call
 that is dropped. (c) A call that is dropped after the registration succeeded leaves
 its tokens on the record.
+
+**T55.24** *Initialisation attempts (status note of 2026-12-18 after R55.11.8, and
+chapter 47, status note of 2026-12-18 after R47.4.3).* No case depends on time.
+(a) A cancelled task whose attempt has not begun cannot begin it afterwards, and a
+ready context stays. (b) An attempt that fails or is dropped returns the context to
+not-initialised; a following attempt begins. (c) The cancel of a task whose attempt
+is initialising returns the context to not-initialised before it answers. (d) The
+end of an old attempt after a newer one began leaves the newer one as it is, and an
+attempt reset by a cancel never makes its context ready. (e) A device that does not
+match `device_pubkey` never becomes the ready context. (f) The same state rules for
+the MetaMask session, in a build where they can run.
 
 ## 55.13 Deferred Work
 
@@ -1840,3 +1884,8 @@ R55.4.5 and the error body of R55.1.10.
   It records the maintainer's decision of 2026-12-17 and rests on this
   repository's own code and on chapter 48 R48.7.3; no forbidden-class input,
   so it needs no Dirty Gate pass. No cleared sentence is edited.
+- *Reloaded-original addition (2026-12-18) -- the status note of that date
+  after R55.11.8, with T55.24.* Each initialisation attempt owns the
+  hardware-wallet context state. It rests on this repository's own code and on
+  chapter 47's note of the same date; no forbidden-class input, so it needs no
+  Dirty Gate pass. No cleared sentence is edited.

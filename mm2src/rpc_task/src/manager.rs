@@ -541,6 +541,50 @@ mod tests {
         cancel(&task_handle.task_manager.upgrade().unwrap(), task_handle.task_id)
     }
 
+    /// CRD ch.55, status note of 2026-12-18 after R55.11.8, item 1: a registered task runs the action under the
+    /// registry lock and gets its value; the handle names the task by the id `init` answered.
+    #[test]
+    fn run_if_registered_runs_the_action_of_a_registered_task() {
+        let (action_tx, action_rx) = std::sync::mpsc::channel();
+        let (manager, task_id) = run_scripted(move |task_handle| {
+            let id = task_handle.task_id();
+            let in_registry = task_handle.run_if_registered(|| {
+                // The registry lock is held: no other caller can take it now.
+                let manager = task_handle.task_manager.upgrade().unwrap();
+                let busy = manager.try_lock().is_err();
+                drop(manager);
+                busy
+            });
+            action_tx.send((id, in_registry.map_err(MmError::into_inner))).unwrap();
+            "done".to_owned()
+        });
+
+        let (id, in_registry) = action_rx.recv().unwrap();
+        assert_eq!(id, task_id);
+        assert!(matches!(in_registry, Ok(true)), "{:?}", in_registry);
+        assert!(manager.lock().unwrap().task_status(task_id, false).is_some());
+    }
+
+    /// T55.24 (a), the registry side: a task that is cancelled while it runs on can no longer run the action.
+    #[test]
+    fn t55_24_a_a_cancelled_task_does_not_run_the_action() {
+        let (action_tx, action_rx) = std::sync::mpsc::channel();
+        let (manager, task_id) = run_scripted(move |task_handle| {
+            cancel_by_handle(task_handle).unwrap();
+            let ran = Arc::new(AtomicBool::new(false));
+            let answer = task_handle.run_if_registered(|| ran.store(true, Ordering::SeqCst));
+            action_tx
+                .send((ran.load(Ordering::SeqCst), answer.map_err(MmError::into_inner)))
+                .unwrap();
+            "done".to_owned()
+        });
+
+        let (ran, answer) = action_rx.recv().unwrap();
+        assert!(!ran, "the action of a cancelled task ran");
+        assert!(matches!(answer, Err(RpcTaskError::Canceled)), "{:?}", answer);
+        assert!(manager.lock().unwrap().task_status(task_id, false).is_none());
+    }
+
     /// T55.22 (b).
     #[test]
     fn t55_22_b_the_completion_step_of_a_cancelled_task_fails() {
