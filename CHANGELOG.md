@@ -941,6 +941,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`forced-single-host-evidence`](docs/plans/forced-single-host-evidence.md) — new, planning: for a coin with one
   answering host, refunds that go out through one host (decided, built first), and a flag on orders and swaps
   with a mark in the order book (to be discussed).
+- [`tron-swap-support`](docs/plans/tron-swap-support.md) — note: the existing public deployments of the V1
+  contract are used, no own deployment, in PR #667.
 - [`hd-account-storage-on-path-change`](docs/plans/hd-account-storage-on-path-change.md) — option (B) chosen;
   P1 and P2 built, in PR #666; status in progress, P3 (the lab row) after the merge.
 
