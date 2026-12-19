@@ -39,8 +39,48 @@ const SELECT_ACCOUNTS_BY_WALLET_ID: &str =
     FROM hd_account
     WHERE coin=?1 AND mm2_rmd160=?2 AND hd_wallet_rmd160=?3;";
 
+/// The set-aside store: the rows of `hd_account` that the wallet's seed did not derive below the configured derivation
+/// path. Same columns as `hd_account`; at most one row per wallet, account index and account key.
+const CREATE_HD_ACCOUNT_SET_ASIDE_TABLE: &str = "CREATE TABLE IF NOT EXISTS hd_account_set_aside (
+    coin VARCHAR(255) NOT NULL,
+    mm2_rmd160 VARCHAR(255) NOT NULL,
+    hd_wallet_rmd160 VARCHAR(255) NOT NULL,
+    account_id INTEGER NOT NULL,
+    account_xpub VARCHAR(255) NOT NULL,
+    external_addresses_number INTEGER NOT NULL,
+    internal_addresses_number INTEGER NOT NULL
+);";
+
+const CREATE_HD_ACCOUNT_SET_ASIDE_KEY_INDEX: &str = "CREATE UNIQUE INDEX IF NOT EXISTS hd_account_set_aside_key
+    ON hd_account_set_aside (coin, mm2_rmd160, hd_wallet_rmd160, account_id, account_xpub);";
+
+const UPSERT_SET_ASIDE_ACCOUNT: &str = "INSERT INTO hd_account_set_aside
+    (coin, mm2_rmd160, hd_wallet_rmd160, account_id, account_xpub, external_addresses_number, internal_addresses_number)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+    ON CONFLICT (coin, mm2_rmd160, hd_wallet_rmd160, account_id, account_xpub) DO UPDATE SET
+    external_addresses_number=excluded.external_addresses_number,
+    internal_addresses_number=excluded.internal_addresses_number;";
+
+const DELETE_SET_ASIDE_ACCOUNT: &str = "DELETE FROM hd_account_set_aside
+    WHERE coin=?1 AND mm2_rmd160=?2 AND hd_wallet_rmd160=?3 AND account_id=?4 AND account_xpub=?5;";
+
+const SELECT_SET_ASIDE_ACCOUNTS_BY_WALLET_ID: &str =
+    "SELECT account_id, account_xpub, external_addresses_number, internal_addresses_number
+    FROM hd_account_set_aside
+    WHERE coin=?1 AND mm2_rmd160=?2 AND hd_wallet_rmd160=?3;";
+
+const DELETE_ACCOUNT_WITH_XPUB: &str = "DELETE FROM hd_account
+    WHERE coin=?1 AND mm2_rmd160=?2 AND hd_wallet_rmd160=?3 AND account_id=?4 AND account_xpub=?5;";
+
+const SELECT_ACCOUNT_IS_HELD: &str = "SELECT EXISTS (SELECT 1 FROM hd_account
+    WHERE coin=?1 AND mm2_rmd160=?2 AND hd_wallet_rmd160=?3 AND account_id=?4);";
+
 /// The max number of SQL query params.
 const PARAMS_CAPACITY: usize = 7;
+/// The leading params of [`HDAccountStorageItem::to_sql_params_with_wallet_id`] that name a wallet's account.
+const ACCOUNT_KEY_PARAMS: usize = 4;
+/// The leading params of [`HDAccountStorageItem::to_sql_params_with_wallet_id`] that name a set-aside row.
+const SET_ASIDE_KEY_PARAMS: usize = 5;
 
 impl From<SqlError> for HDWalletStorageError {
     fn from(e: SqlError) -> Self {
@@ -238,6 +278,81 @@ impl HDWalletStorageInternalOps for HDWalletSqliteStorage {
         })
         .await
     }
+
+    async fn load_set_aside_accounts(&self, wallet_id: HDWalletId) -> HDWalletStorageResult<Vec<HDAccountStorageItem>> {
+        let selfi = self.clone();
+        async_blocking(move || {
+            let conn_shared = selfi.get_shared_conn()?;
+            let conn = Self::lock_conn(&conn_shared)?;
+
+            let mut statement = conn.prepare(SELECT_SET_ASIDE_ACCOUNTS_BY_WALLET_ID)?;
+            let params = wallet_id.to_sql_params();
+            let rows = statement
+                .query_map(params_from_iter(params.iter()), |row: &Row<'_>| {
+                    HDAccountStorageItem::try_from(row)
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    async fn set_aside_account(
+        &self,
+        wallet_id: HDWalletId,
+        account: HDAccountStorageItem,
+    ) -> HDWalletStorageResult<()> {
+        let selfi = self.clone();
+        async_blocking(move || {
+            let conn_shared = selfi.get_shared_conn()?;
+            let mut conn = Self::lock_conn(&conn_shared)?;
+
+            let params = account.to_sql_params_with_wallet_id(wallet_id);
+            // One transaction: the row is written to the set-aside store before it is deleted from `hd_account`.
+            let transaction = conn.transaction()?;
+            transaction.execute(UPSERT_SET_ASIDE_ACCOUNT, params_from_iter(params.iter()))?;
+            transaction.execute(
+                DELETE_ACCOUNT_WITH_XPUB,
+                params_from_iter(params[..SET_ASIDE_KEY_PARAMS].iter()),
+            )?;
+            transaction.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn bring_back_account(
+        &self,
+        wallet_id: HDWalletId,
+        account: HDAccountStorageItem,
+    ) -> HDWalletStorageResult<bool> {
+        let selfi = self.clone();
+        async_blocking(move || {
+            let conn_shared = selfi.get_shared_conn()?;
+            let mut conn = Self::lock_conn(&conn_shared)?;
+
+            let params = account.to_sql_params_with_wallet_id(wallet_id);
+            // One transaction: the row is written to `hd_account` before it is deleted from the set-aside store.
+            let transaction = conn.transaction()?;
+            let is_held: bool = transaction.query_row(
+                SELECT_ACCOUNT_IS_HELD,
+                params_from_iter(params[..ACCOUNT_KEY_PARAMS].iter()),
+                |row| row.get(0),
+            )?;
+            if is_held {
+                // Nothing was written; dropping the transaction rolls it back.
+                return Ok(false);
+            }
+            transaction.execute(INSERT_ACCOUNT, params_from_iter(params.iter()))?;
+            transaction.execute(
+                DELETE_SET_ASIDE_ACCOUNT,
+                params_from_iter(params[..SET_ASIDE_KEY_PARAMS].iter()),
+            )?;
+            transaction.commit()?;
+            Ok(true)
+        })
+        .await
+    }
 }
 
 impl HDWalletSqliteStorage {
@@ -255,9 +370,10 @@ impl HDWalletSqliteStorage {
     async fn init_tables(&self) -> HDWalletStorageResult<()> {
         let conn_shared = self.get_shared_conn()?;
         let conn = Self::lock_conn(&conn_shared)?;
-        conn.execute(CREATE_HD_ACCOUNT_TABLE, [])
-            .map(|_| ())
-            .map_to_mm(HDWalletStorageError::from)
+        conn.execute(CREATE_HD_ACCOUNT_TABLE, [])?;
+        conn.execute(CREATE_HD_ACCOUNT_SET_ASIDE_TABLE, [])?;
+        conn.execute(CREATE_HD_ACCOUNT_SET_ASIDE_KEY_INDEX, [])?;
+        Ok(())
     }
 
     async fn update_addresses_number(

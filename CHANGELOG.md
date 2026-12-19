@@ -441,6 +441,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   it was enabled again. Now it does as soon as the second host answers. Detail: PR #647; CRD ch.51 R100,
   status note of 2026-12-16.
 
+#### HD wallets
+
+- **A coin whose `derivation_path` changes keeps its earlier HD accounts.** Under an HD login with the seed as the
+  key source, a coin whose `derivation_path` in the coins file changed between two sessions lost its stored
+  accounts at the next activation. They are now set aside with their address counters in a separate store of the
+  same login and are not loaded, and the coin starts at the new path as before. When the earlier path is configured
+  again, its accounts are loaded again with their counters. The WARN now names the configured derivation path and
+  says that the accounts are kept. A coin activated for a Trezor is not affected. This lifts the 0.4.0-beta.1
+  known limitation "Changing a coin's `derivation_path` makes it start as a new, empty HD wallet" for the earlier
+  accounts; the coin still starts empty at the new path. Detail: PR #666; CRD ch.05 §5.10B, status note of
+  2026-12-19.
+
 #### Code scanning
 
 - **Log lines that name a swap or order UUID no longer raise a cleartext-logging alert.** The UUIDs are public
@@ -926,6 +938,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — new, planning
   (0.6.0): a legacy swap's claim is confirmed at the swap's own count, the recovery of a finished swap looks at its
   claim again, and the fee of a pending claim is raised on EVM and UTXO coins, in four parts.
+- [`hd-account-storage-on-path-change`](docs/plans/hd-account-storage-on-path-change.md) — option (B) chosen;
+  P1 and P2 built, in PR #666; status in progress, P3 (the lab row) after the merge.
 
 ### Known limitations
 
@@ -933,6 +947,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   maker's refund is confirmed. When neither can happen, for example because the maker coin's network is gone, the
   swap stays in the list of active swaps and its coins count as used by a swap. No method ends such a swap yet.
   Detail: PR #649.
+- **HD accounts set aside after a change of `derivation_path` are kept until their path is configured again.** No
+  method lists them or deletes them. They hold only account keys and address counters, no private keys. Detail:
+  PR #666.
 
 ## [0.5.3-beta.1] — 2026-12-12
 

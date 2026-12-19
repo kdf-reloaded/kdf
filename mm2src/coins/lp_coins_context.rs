@@ -302,6 +302,8 @@ pub struct CoinsContext {
     #[cfg(target_arch = "wasm32")]
     pub(crate) hd_wallet_db: SharedDb<HDWalletDb>,
     #[cfg(target_arch = "wasm32")]
+    pub(crate) hd_wallet_set_aside_db: SharedDb<crate::hd_wallet_storage::HDWalletSetAsideDb>,
+    #[cfg(target_arch = "wasm32")]
     pub(crate) block_headers_storage_db: SharedDb<BlockHeaderStorageDb>,
 }
 #[derive(Debug)]
@@ -418,6 +420,8 @@ impl CoinsContext {
                 tx_history_db: ConstructibleDb::new_shared(ctx),
                 #[cfg(target_arch = "wasm32")]
                 hd_wallet_db: ConstructibleDb::new_shared(ctx),
+                #[cfg(target_arch = "wasm32")]
+                hd_wallet_set_aside_db: ConstructibleDb::new_shared(ctx),
                 #[cfg(target_arch = "wasm32")]
                 block_headers_storage_db: ConstructibleDb::new_shared(ctx),
             })

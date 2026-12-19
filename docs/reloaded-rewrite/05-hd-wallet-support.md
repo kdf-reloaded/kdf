@@ -1230,6 +1230,29 @@ at the anchor was `Iguana`, and the device was the only HD key source
 > WARN's wording ("the wallet's seed did not derive") is inaccurate: the
 > seed did derive the rows, at the previous path.
 
+> *Reloaded status (clean side, 2026-12-19; plan
+> `hd-account-storage-on-path-change`):* the check described in the
+> 2026-11-08 status above no longer deletes a row. A stored account of a
+> software-policy coin whose account extended public key differs from the
+> key the seed derives for its index below the configured derivation path
+> is set aside: it is moved, with its account key and address counters, to
+> a separate store of the same login (a separate table of the wallet
+> database, or a separate database in the browser build) and is not
+> loaded. The store holds at most one row per account index and account
+> key of a wallet. At each load, a set-aside account whose key the seed
+> derives for its index below the configured path, and whose index has no
+> stored account, is moved back and loaded with its counters. R55 (1)
+> holds as before: a row an earlier build stored for a `Trezor`-policy
+> coin under the software digest is set aside and never loaded, since no
+> path of the login's seed derives its key. After a change of
+> `derivation_path` the coin starts at the new path, as the 2026-11-11
+> status records; restoring the earlier path brings back the earlier
+> accounts with their counters. The account table, its columns and its
+> key are unchanged. The WARN names the configured derivation path and
+> says that the accounts are kept. A `Trezor`-policy coin does not use the
+> separate store. No sentence above is changed. Tests: `test_path_change_*`
+> and `test_r55_*` in `coins/hd_wallet_storage`.
+
 > **Code-quality finding (informative; this repository, 2026-11-08).**
 > *Trigger:* a contradiction between two things read side by side — the
 > reference's per-coin policy keying (R52) and the presence keying at six
