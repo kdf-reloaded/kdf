@@ -161,15 +161,21 @@ impl EthCoin {
     }
 
     /// The readiness check before a swap starts of a TRX or TRC20 coin (CRD ch.51 R100, maintainer decision of
-    /// 2026-11-25/26): the coin's TRON node list (a token's is its platform's) under its effective policy, which
-    /// handles the trusted node and a coin relaxed to its one host. TRON keeps no record of when a node last answered,
-    /// so every node is unknown and gets the probe of [`crate::eth::tron::swap::watch::solidified_head_answers`]: its
-    /// solidified head block, asked of that node alone and bounded by the probe bound, at most once per window per
+    /// 2026-11-25/26): the coin's TRON node list (a token's is its platform's) under its effective policy: two
+    /// distinct hosts that agree, or the trusted node (`swap_evidence_node`); with fewer than two distinct hosts and
+    /// no trusted node the coin is not ready. TRON keeps no record of when a node last answered, so every node is
+    /// unknown and gets the probe of [`crate::eth::tron::swap::watch::solidified_head_answers`]: its solidified head
+    /// block, asked of that node alone and bounded by the probe bound, at most once per window per
     /// host. The probes of a platform and its tokens share the scope `tron:<platform ticker>`.
+    ///
+    /// When the hosts are ready, the bound swap contract must be the reviewed build as well
+    /// ([`EthCoin::swap_contract_ready`], CRD ch.21 R21.B2); a coin whose hosts are not ready answers the hosts'
+    /// reason and reads no contract. A coin that binds no contract is not refused by that step.
     ///
     /// # Errors
     ///
-    /// The text of [`crate::swap_evidence::not_ready_text`], which names the coin and the kind only.
+    /// The text of [`crate::swap_evidence::not_ready_text`], which names the coin and the kind only, or the text of
+    /// [`EthCoin::swap_contract_ready`].
     async fn tron_evidence_ready(&self, mode: crate::swap_evidence::ReadyMode) -> Result<(), String> {
         use crate::eth::tron::swap::watch::solidified_head_answers;
         use crate::swap_evidence::{evidence_ready, not_ready_text, shared_readiness_probes, HostReadiness,
@@ -182,6 +188,7 @@ impl EthCoin {
         let policy = self.swap_evidence_policy();
         let scope = format!("tron:{}", self.platform_ticker());
         let nodes = api.node_urls();
+        // The hosts come first: a coin whose hosts are not ready answers that reason, and reads no contract.
         evidence_ready(
             self.ticker(),
             &policy,
@@ -208,7 +215,8 @@ impl EthCoin {
                 }
             },
         )
-        .await
+        .await?;
+        self.swap_contract_ready().await
     }
 }
 

@@ -229,6 +229,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   read answers and nothing is rebroadcast. A swap that this process started and that has not sent its payment does
   not ask, because its TRON swap id is new for each swap; a restored swap asks. Detail: PR #668; CRD ch.21 R21.11D.8
   and R21.11D.9; ch.39, status note of 2026-12-19 after R39.11.27.
+- **A TRON coin checks the code of its swap contract before it trades.** This prepares TRON swaps, which stay off in
+  this release; no TRON coin binds a contract yet. When a TRX coin or a TRC20 token is activated with
+  `swap_contract_address` (and `fallback_swap_contract`), the code of each contract is read from two nodes on
+  different hosts, or from the trusted node, and must be the reviewed build of the public TRON swap contract. The
+  activation never fails on it. Code that the nodes agree is something else refuses the coin's swaps for the life of
+  the process. While the code is not confirmed, because a node fails or the nodes disagree, the coin's new orders
+  and swap starts are not ready, and the readiness check reads it again. A swap that is already running is not
+  affected. Detail: PR #672; CRD ch.21, status note of 2026-12-19 at R21.B2.
 
 #### Start-up and configuration
 
