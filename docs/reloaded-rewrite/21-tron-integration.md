@@ -2414,6 +2414,34 @@ counterparty** a Reloaded TRON swap could be tested against today, and
 no released behavior to be wire-compatible with. Whatever Reloaded binds
 for TRON swaps is a Reloaded extension (D21.B3).
 
+*Status note (2026-12-19, Reloaded-original), the deployments of F21.B5
+as observed on that date.* A mainnet deployment of the contract of
+§21.11B.2 now exists. Both deployments below were read from public TRON
+nodes on 2026-12-19 (`/wallet/getcontract` and
+`/wallet/getcontractinfo`; chapter 01 R6). Their runtime code and their
+creation code are byte-equal to a reproduced build of the public source
+cited in §21.11B.6 (branch `feat/tron-v1-swap`, commit `9888569`, file
+`contracts_tron/EtomicSwapTron.sol`; tron-solc 0.8.26, optimizer on with
+10000 runs). One account created both
+(`TVziB7gsqiRdqyd6DRGxJSNJ13Qx6jowSg`, hex
+`41dbab48cc160df13a76b4dd3180255e64e0d6a61a`), and both set
+`consume_user_resource_percent` to 100, so a caller pays all energy of
+its own call.
+
+| Network | Deployed TRON V1 swap contract | Runtime code (sha256) |
+| --- | --- | --- |
+| Mainnet | `TGXVt3xLM4771cZii7uGMyWkhogSiykTUw` (hex wire form `4147ec27cfc859a630221f0de0f647309fed96f592`) | `bc0b35a2c2501f843f6498db6e001153f213e714485f8361b91e17d2e5ceb693` |
+| Nile (testnet) | `TTTzsLDg81qoUkiEbeHsKbXZ4rWi1uFpo3` (hex wire form `41bfec12aa6f266fc0010df10b9e5a9d49149a5c4e`) | the same |
+
+The source has no owner, no administrative function, no upgrade path and
+no self-destruct; the ABI of §21.11B.2 is its whole interface. So the
+creating account holds no power over a payment. What it can still change
+are settings of the deployment, such as the energy sharing, which
+decides who pays a call's energy; none of them changes what the code
+does. A caller's `fee_limit` is computed from the whole energy of its
+dry run (R21.11C.9), so it covers the call whatever the energy sharing
+is.
+
 ### 21.11B.2 The public Tron-VM V1 swap contract (dictated interop, conditional)
 
 The following is the interop surface of the contract of F21.B5. It is
@@ -2632,6 +2660,16 @@ tabled state.
 *Status note (2026-11-22), D21.B2 decided: (a).* Reloaded adopts the
 public MIT Tron-VM V1 contract of §21.11B.2, with Reloaded-operated
 deployments (maintainer decision of 2026-11-08).
+
+*Status note (2026-12-19, Reloaded-original), D21.B2 deployments.* By
+the maintainer's decision of 2026-12-19, Reloaded uses the existing
+public deployments of the contract on mainnet and on Nile (the status
+note after the table of F21.B5) instead of Reloaded-operated
+deployments, and makes no deployment of its own. The choice of contract,
+(a), is unchanged, and so is the binding of R21.B2: a deployment is
+named in the activation request. Swaps stay off; the check of a bound
+contract's code and the switch-on come with the TRON swap plan
+(`docs/plans/tron-swap-support.md`).
 
 **D21.B3 -- Interop scope.** Reloaded-to-Reloaded only (R21.B1), with the
 compatibility documents saying so; cross-implementation rows in the lab
@@ -3791,6 +3829,14 @@ V3. The address encoding, protobuf transaction/contract formats,
   decision of 2026-11-29, on `docs/COMPAT_SWITCHES.md` and on this
   repository's own code. What they say of the reference repeats those
   cleared rules and adds nothing to them. No cleared sentence was edited.
+- *Clean-context addition (2026-12-19, forbidden corpus not consulted):*
+  the status notes of this date after the table of F21.B5 and at D21.B2
+  are Reloaded-original. They rest on the maintainer's decision of
+  2026-12-19, on a reading of both deployments from public TRON nodes on
+  that date (chapter 01 R6), on a reproduced build of the public MIT
+  source cited in §21.11B.6 (chapter 01 R5, R14), and on the cleared
+  text of F21.B5, §21.11B.2, R21.B2 and D21.B2. No cleared sentence was
+  edited.
 - *Clean-context addition (2026-12-19, forbidden corpus not consulted):*
   R21.11D.8 and R21.11D.9 are Reloaded-original. They rest on chapter 51 R100,
   on chapter 39 R39.11.27, on §21.11C and §21.11D, on the maintainer decisions
