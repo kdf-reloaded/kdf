@@ -21,6 +21,8 @@
 pub(super) mod discovery;
 pub(super) mod evidence;
 
+pub(crate) use self::evidence::solidified_head_answers;
+
 use self::discovery::{find_consumer, Caps, Kind, DEFAULT_CAPS};
 use self::evidence::{agreed_chain_time, agreed_claim_read, agreed_payment, agreed_state, record_of};
 use super::send::TronSendError;

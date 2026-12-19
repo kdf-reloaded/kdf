@@ -1,6 +1,7 @@
 //! Evidence reads of the watch side (CRD ch.51 R100, ch.21 D21.B8): the solidified chain time and the solidified
 //! `payments(id)` record, asked of each distinct node of the coin's node list on its own, and the agreement of
-//! their answers.
+//! their answers. The already-sent read of our own payment (ch.21 §21.11D) asks the same agreement of `payments(id)`
+//! at each node's head, and the readiness probe asks one node for its solidified head block.
 //!
 //! # Invariants
 //!
@@ -22,6 +23,11 @@ use serde::Serialize;
 const SOLIDITY_NOW_BLOCK: &str = "/walletsolidity/getnowblock";
 /// The constant-contract call on solidified state.
 const SOLIDITY_TRIGGER: &str = "/walletsolidity/triggerconstantcontract";
+/// The head block of a node, solidified or not: the already-sent read of our own payment reads at the head, so a
+/// payment in the latest block reads as sent (CRD ch.21 §21.11D).
+const HEAD_NOW_BLOCK: &str = "/wallet/getnowblock";
+/// The constant-contract call on the state of the head block.
+const HEAD_TRIGGER: &str = "/wallet/triggerconstantcontract";
 
 #[derive(Serialize)]
 struct Empty {}
@@ -68,6 +74,51 @@ pub(in crate::eth::tron::swap) fn record_of(
         .ok_or_else(|| bad("the payments answer carries no result"))?;
     let bytes = hex::decode(first).map_err(|_| bad("the payments answer is not hex"))?;
     decode_payments_output(&bytes)
+}
+
+/// What one node answered at its head: the time of its head block, in milliseconds, and the payment record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::eth::tron::swap) struct HeadRead {
+    pub head_time_ms: i64,
+    pub record: PaymentRecord,
+}
+
+/// The read of one node at its head: the head block first, then `payments(id)`. The record is read on a head no
+/// older than the block whose time is returned, so a payment in a block up to that time shows in it.
+async fn read_node_at_head(
+    api: &TronApiClient,
+    index: usize,
+    owner: &TronAddress,
+    contract: &TronAddress,
+    id: &[u8; 32],
+) -> Result<HeadRead, TronSwapError> {
+    let head: GetNowBlockResponse = api
+        .post_to_node(index, HEAD_NOW_BLOCK, &Empty {}, check_head)
+        .await
+        .map_err(TronSwapError::Node)?;
+    let request = TriggerConstantDataRequest {
+        owner_address: owner.to_base58(),
+        contract_address: contract.to_base58(),
+        data: hex::encode(encode_payments_query(id)?),
+        call_value: 0,
+        visible: true,
+    };
+    let answer: TriggerConstantContractResponse = api
+        .post_to_node(index, HEAD_TRIGGER, &request, check_read)
+        .await
+        .map_err(TronSwapError::Node)?;
+    Ok(HeadRead {
+        head_time_ms: head.block_header.raw_data.timestamp,
+        record: record_of(&answer)?,
+    })
+}
+
+/// The readiness probe of one node (CRD ch.51 R100, the readiness check before a swap starts): its solidified head
+/// block, asked of the node `index` alone and bounded by `bound_s`, the probe bound the readiness check passes.
+pub(crate) async fn solidified_head_answers(api: &TronApiClient, index: usize, bound_s: f64) -> bool {
+    api.post_to_node_within::<_, GetNowBlockResponse>(index, SOLIDITY_NOW_BLOCK, &Empty {}, check_head, bound_s)
+        .await
+        .is_ok()
 }
 
 /// The read of one node: its solidified head time and its solidified `payments(id)`.
@@ -190,6 +241,38 @@ pub(in crate::eth::tron::swap) async fn agreed_state(
     )
     .await?;
     Ok(read.record.state)
+}
+
+/// The payment record of the swap `id` the nodes agree on at their heads, for the already-sent read of our own
+/// payment (CRD ch.51 R100, ch.21 §21.11D). The nodes must agree on the state and the stored payment hash, and on an
+/// uninitialized record also on `gate_open` of their head time: whether it is past the latest expiration a payment
+/// transaction of the swap may carry, plus the grace. The answer is the first agreeing node's.
+///
+/// # Errors
+///
+/// [`TronSwapError::Undetermined`], whose text carries the core's marker, when the nodes of the policy do not agree.
+pub(in crate::eth::tron::swap) async fn agreed_head_payment(
+    api: &TronApiClient,
+    policy: &SwapEvidencePolicy,
+    owner: &TronAddress,
+    contract: &TronAddress,
+    id: &[u8; 32],
+    gate_open: impl Fn(i64) -> bool,
+) -> Result<HeadRead, TronSwapError> {
+    agreed_answer(
+        api,
+        policy,
+        |index| read_node_at_head(api, index, owner, contract, id),
+        |read: &HeadRead| {
+            let uninitialized = read.record.state == PaymentState::Uninitialized;
+            (
+                read.record.state,
+                read.record.payment_hash,
+                uninitialized.then(|| gate_open(read.head_time_ms)),
+            )
+        },
+    )
+    .await
 }
 
 /// The solidified head time of one node, in seconds.

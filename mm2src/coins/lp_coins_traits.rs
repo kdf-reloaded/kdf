@@ -483,6 +483,15 @@ pub trait SwapOps {
     /// rules) can reproduce, and keeps asking.
     fn htlc_key_is_random_per_swap(&self) -> bool { false }
 
+    /// Whether the id under which this coin's swap contract keeps a payment is new for each swap by construction: it
+    /// is made of values that are new for each swap (for a TRON coin, SHA-256 of the lock time and the secret hash),
+    /// so no payment under it can exist unless the swap sent it. The swap layer uses this as it uses
+    /// [`SwapOps::htlc_key_is_random_per_swap`]: to skip the already-sent question in a swap this process started a
+    /// moment ago (CRD ch.39 R39.11.27, ch.51 R100, ch.21 §21.11D).
+    ///
+    /// The default is `false`: such a coin keeps asking.
+    fn payment_id_is_new_per_swap(&self) -> bool { false }
+
     /// Whether this coin's legacy claim and refund are sent by a send path that hands each built transaction and the
     /// outcome of its broadcast to a recovery attempt ([`crate::broadcast_watch`], CRD ch.51 R114). The default is
     /// `false`; the common UTXO path and the shielded coin's HTLC spend answer `true`, and so do an EVM coin and an
