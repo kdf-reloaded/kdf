@@ -26,7 +26,7 @@ use super::fee_limit::swap_call_fee_limit;
 use super::ids::{require_32_byte_hash, tron_payment_hash, tron_swap_id};
 use super::trigger::{dry_run_energy, read_swap_head, send_trigger, send_trigger_with};
 use super::tx::{call_of, TronSwapTx};
-use super::watch::evidence::agreed_head_payment;
+use super::watch::evidence::{agreed_head_payment, agreed_receipt, AgreedReceipt};
 use super::TronSwapError;
 use crate::eth::tron::api::{AccountListing, TronApiClient, TronApiError};
 use crate::eth::tron::balance::trc20_balance_units;
@@ -319,49 +319,33 @@ async fn approve_and_wait(
         .map_err(|e: TronSwapError| TronSendError::Approve(e.to_string()))
 }
 
-/// Waits until the receipt of `tx` reports `SUCCESS` and the transaction is at the coin's confirmation depth.
+/// Waits until the receipt of `tx` the nodes of the policy agree on reports `SUCCESS` and the transaction is at the
+/// coin's confirmation depth (CRD ch.51 R100, ch.21 R21.B5: the lower of the agreeing nodes' solidified heads).
 ///
 /// # Errors
 ///
-/// [`TronSwapError::Reverted`] with the receipt's result when it is not `SUCCESS`;
-/// [`TronSwapError::NotYetFinal`] when the transaction expired without entering a block, or did not reach the
-/// depth within the bound of the wait; [`TronSwapError::Node`] for a receipt without an execution result.
+/// [`TronSwapError::Reverted`] with the receipt's result when the nodes agree it is not `SUCCESS`, or that it
+/// carries no execution result; [`TronSwapError::NotYetFinal`] when the nodes agree the transaction expired without
+/// entering a block, or it did not reach the depth within the bound of the wait.
 async fn wait_for_success(coin: &EthCoin, tx: &TronSwapTx) -> Result<(), TronSwapError> {
     let api = tron_api(coin)?;
+    let policy = coin.swap_evidence_policy();
     let tx_hash = format!("{:x}", tx.txid());
     let required = coin.required_confirmations();
     for _ in 0..RECEIPT_POLL_MAX {
-        // A failed read is not an outcome of the approval: the next round asks again, within the bound.
-        let info = api.get_transaction_info_by_id(&tx_hash).await.ok();
-        let head = api.get_now_block().await.ok();
-        let included = info.and_then(|info| Some((info.block_number?, info.receipt?.result)));
-        match (included, head) {
-            (Some((block_number, result)), Some(head)) => {
-                match result.as_deref() {
-                    Some("SUCCESS") => {},
-                    Some(other) => {
-                        return Err(TronSwapError::Reverted {
-                            result: other.to_owned(),
-                        })
-                    },
-                    None => {
-                        return Err(TronSwapError::Node(TronApiError::InvalidResponse(
-                            "the receipt of a contract call carries no execution result".to_owned(),
-                        )))
-                    },
-                }
-                let confirmations = head.block_header.raw_data.number.saturating_sub(block_number) + 1;
-                if confirmations >= required {
-                    return Ok(());
-                }
-            },
-            (None, Some(head)) => {
+        // An undetermined read is not an outcome of the approval: the next round asks again, within the bound.
+        match agreed_receipt(api, &policy, &tx_hash, true, required).await {
+            Ok(AgreedReceipt::Deep { .. }) => return Ok(()),
+            Ok(AgreedReceipt::Failed { result }) => return Err(TronSwapError::Reverted { result }),
+            Ok(AgreedReceipt::NotInBlock) => {
                 let expired_at = tx.raw().expiration.saturating_add(EXPIRY_GRACE_MS);
-                if head.block_header.raw_data.timestamp > expired_at {
-                    return Err(TronSwapError::NotYetFinal);
+                if let Ok(head) = api.get_now_block().await {
+                    if head.block_header.raw_data.timestamp > expired_at {
+                        return Err(TronSwapError::NotYetFinal);
+                    }
                 }
             },
-            (_, None) => {},
+            Ok(AgreedReceipt::Shallow { .. }) | Err(_) => {},
         }
         Timer::sleep(RECEIPT_POLL_SEC).await;
     }

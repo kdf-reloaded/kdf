@@ -150,7 +150,8 @@ impl Chain {
             }
             let request: Json = serde_json::from_str(body).unwrap_or(Json::Null);
             match path {
-                "/wallet/getnowblock" => {
+                // The head block is solidified too: an approval in it is at depth 1.
+                "/wallet/getnowblock" | "/walletsolidity/getnowblock" => {
                     let head_ms = common::now_ms() as i64 + self.head_offset_ms;
                     let stamp = format!("\"timestamp\":{head_ms}");
                     let head = NOW_BLOCK_BODY.replace("\"timestamp\":1700000000000", &stamp);

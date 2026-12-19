@@ -2607,6 +2607,14 @@ receipt at `required_confirmations`, with the request over the config as
 for the EVM family; the refund gate and the spend search read solidified
 data in addition (§21.11D R21.11D.7).
 
+*Status note (2026-12-19, Reloaded-original), R21.B5 depth rule.* By the
+maintainer decisions of 2026-11-22 (confirmations on solidified data)
+and 2026-12-19 (agreed reads), a TRON transaction is at depth N when the
+nodes of the coin's evidence policy agree on its receipt, a success in
+block b, and the lower of their solidified head blocks h gives h − b + 1
+≥ N. Depth 1 therefore means solidified. The rule and the reads it
+applies to are R21.11D.10.
+
 **R21.B6 (secret-hash arm follows the contract).** If D21.B2 selects the
 Tron-VM contract of §21.11B.2, the TRON coin family MUST force the
 32-byte SHA-256 alternate of chapter 51 R71/R72 on whichever side it
@@ -3392,6 +3400,57 @@ bound after a restart and within a run), the read after a failed send and the
 skip of item 5 are tested in the TRON swap tests of the coin crate and in the
 swap tests of the main crate.
 
+**R21.11D.10 (the watch-side reads; added 2026-12-19).** By the
+maintainer decisions of 2026-11-22 and 2026-12-19:
+
+1. *Receipt and depth.* Each node of the coin's evidence policy is asked
+   for the receipt of the transaction and, for a success, for its
+   solidified head block; each node is asked on its own. The nodes must
+   agree on the receipt: in no block on each, the same success in the
+   same block, or the same failed result in the same block. An agreed
+   success in block b is at depth N when the lower solidified head h
+   gives h − b + 1 ≥ N (the status note of 2026-12-19 at R21.B5); before
+   that the wait goes on. A node that fails, or nodes that disagree,
+   make the answer undetermined (the error of the status note after
+   R21.11D.1). The rule serves the confirmation wait the swap asks of
+   the coin, the receipt wait of the validation of the counterparty's
+   payment, the wait for this node's claim and refund, and the approval
+   wait of R21.11C.10.
+2. *Mined and failed.* When the nodes agree that a transaction is mined
+   and did not succeed, a claim or refund of this node ends with an
+   error that starts with the text of chapter 51 for a transaction mined
+   but failed, the text the swap's mined-and-failed check recognizes. A
+   counterparty payment stays the typed refusal of the validation, and
+   an approval ends the step as R21.11C.10 says. A contract call whose
+   receipt carries no execution result counts as not succeeded.
+3. *Validation.* A read of the counterparty's payment transaction that
+   fails on every node is undetermined, and so is the receipt wait under
+   item 1. When the validation's poll window ends on an undetermined
+   attempt, its error stays undetermined. A field that differs and an
+   agreed failed receipt stay typed refusals.
+4. *The secret.* The secret is taken from the call data of the
+   counterparty's claim first, with no node asked. Otherwise the receipt
+   and its `ReceiverSpent` events are read under the agreement of item
+   1. A node that fails, a disputed receipt, or a claim in no block is
+   undetermined. An agreed failed receipt is a refusal. A success
+   without an event whose secret matches the secret hash is a mismatch.
+5. *The refund's state read.* When the agreed `payments(id)` state read
+   before a refund is undetermined, nothing is signed, and the error
+   says so. The coin answers it as a retriable refund rejection
+   (`retriable_refund_rejection`), so the refund step goes back through
+   the refund gate until the refund deadline. A refund that was
+   broadcast and whose confirmation is undetermined is not retried that
+   way.
+
+*Tests of R21.11D.10.* The depth on the lower solidified head, a host
+behind, a failing host and a disputed receipt, the trusted node, the
+validation's undetermined window and its refusals, the secret read (call
+data with no node request, a failing host, a disputed receipt, an agreed
+success with the event), the refund's undetermined state read and its
+retry, and a claim or refund mined and failed are tested in the TRON
+swap tests of the coin crate; the retry of the refund through the refund
+gate also in the swap tests of the main crate.
+
 ## 21.12 Baseline Verifications
 
 The following are verifiable from the baseline state defined in
@@ -3842,3 +3901,10 @@ V3. The address encoding, protobuf transaction/contract formats,
   on chapter 39 R39.11.27, on §21.11C and §21.11D, on the maintainer decisions
   of 2026-11-25/26 and 2026-12-19, on the public TRON node API (§21.9) and on
   this repository's own code. No cleared sentence was edited.
+- *Clean-context addition (2026-12-19, forbidden corpus not consulted):*
+  R21.11D.10 and the status note "R21.B5 depth rule" of this date are
+  Reloaded-original. They rest on chapter 51 R100, on §21.11C and
+  §21.11D, on R21.B5 and D21.B8 with their status notes, on the
+  maintainer decisions of 2026-11-22 and 2026-12-19, on the public TRON
+  node API (§21.9) and on this repository's own code. No cleared
+  sentence was edited.
