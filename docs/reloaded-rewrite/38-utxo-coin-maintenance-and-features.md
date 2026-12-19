@@ -1408,6 +1408,98 @@ It carries no compatibility switch, D38.5B.3.)
 > field behaviour is therefore parity, not drift. Whether Reloaded should
 > diverge is D38.5B.1--D38.5B.3.
 
+R38.5B.10 **A promoted withdraw entry expires after three block gaps.**
+(Reloaded-original; maintainer decisions of 2026-12-19. It replaces, for
+promoted withdraw entries only, the "no expiry" of D38.5B.2 and of R38.5B.9
+item 3. No peer observes it; it carries no switch, as D38.5B.3. Plan:
+`docs/plans/withdraw-entry-expiry-by-block-time.md` §1a.)
+
+1. *What expires.* Only an entry that R38.5B.9 item 2 promoted into the
+   record (a *withdraw entry*). An entry written by a swap-side send of
+   R38.5B.1 (a *swap entry*) keeps the lifetime of R38.5B.8 and never expires.
+   The pending entries of R38.5B.9 keep their ten minutes and 64 entries.
+2. *Age.* A withdraw entry's age is measured from the moment of its promotion,
+   on a monotonic clock of the process, not the wall clock. The ten minutes of
+   the pending entries are measured on the same monotonic clock. A step of the
+   system clock therefore ages no entry.
+3. *Period.* The period is `3 × gap`, clamped to at least 5 minutes and at
+   most 24 hours. The gap is the larger of:
+   - the *mean gap*, `(newest − oldest) / (n − 1)`, over the block times of
+     the `n = 11` blocks that end at the chain tip, sorted ascending (fewer
+     blocks near genesis: the ones that exist; fewer than two: no mean gap);
+   - the *time since the newest block*, `now − newest`, with `now` from the
+     wall clock, and zero when the newest block time is ahead of it.
+
+   While no block arrives, the second value grows, so a stalled chain or a
+   stalled server lengthens the period by itself: an entry promoted during a
+   stall does not expire before blocks arrive again or the 24 hours pass.
+   When no window is known (not read yet, or every read failed), the period is
+   24 hours. A step of the wall clock changes only the second value: forward,
+   it lengthens the period; backward, it can at most bring the period down to
+   `3 ×` the mean gap.
+4. *Expiry.* A withdraw entry is expired when its age is at least the period
+   computed at the time of the check, from the window known then. A window
+   measured after an entry's promotion therefore applies to that entry too.
+5. *Where the window comes from.* The same block times that the median time
+   past reads, through one function that both use: on Electrum, one header
+   request for the eleven heights up to the tip, read with the coin's header
+   read policy (ch.37 R37.5.10a); on a native node, the block time of each of
+   the eleven heights. The node holds, per coin, the tip height of the last
+   window read, its newest block time and its mean gap.
+6. *When the window is read.* Never on the listing path: the listing uses the
+   held window and makes no request. A check starts one refresh in the
+   background when none is running and none started in the last 60 seconds,
+   whether or not a window is held; the first check of a coin therefore
+   starts one at once, and a read that keeps failing costs at most one
+   request for the tip height per 60 seconds. The refresh asks the tip height
+   and reads the window only when that height differs from the height of the
+   last window attempt, so a failed read is retried only at a new tip. The
+   record holds the refresh's abort handle and the refresh holds only a weak
+   reference to the window state the record owns, so dropping the coin's record aborts a running
+   refresh; the record's lock is never held while the refresh is awaited. No refresh starts while the
+   record holds no withdraw entry. A held window that is older than the tip
+   only lengthens a period (its newest block time is older, so the time since
+   it is larger); it never shortens one.
+7. *When the check runs.* Each time the unspent listing of R38.5B.4 is built,
+   under the record's lock, before step 2 of R38.5B.4 (the transitive
+   replacement). No timer removes entries.
+8. *Removal, leaf first.* The record keeps, for each swap entry and withdraw
+   entry, the spending transaction's hash, the kind, the promotion time (for
+   a withdraw entry), the spent inputs and the own-script outputs. An expired
+   withdraw entry is removed only when no kept entry and no pending entry of
+   R38.5B.9 spends one of its own-script outputs; the check is repeated until
+   nothing changes. A pending entry counts here only by its inputs; it still
+   hides nothing and offers nothing (R38.5B.9 item 3), and its own ten minutes
+   bound how long it can hold a parent back. So an
+   input that a kept entry still spends through a chain is never listed again,
+   a parent goes only after its children, a withdraw entry that spends the
+   change of a swap entry can expire, and a withdraw entry whose change a swap
+   entry spent stays as long as that swap entry does. This satisfies the
+   condition of D38.5B.2 that dropping a middle link must not resurrect an
+   input the later link still spends.
+9. *Rebuild.* After a removal, the record's input-to-output and
+   output-to-input maps and its spender map are rebuilt from the kept entries,
+   in the order they were recorded, by the same map update that recording an
+   entry performs. The count of own sends that the chain-room check of the
+   coin keeps is not raised by the rebuild and not lowered by the removal. As
+   no kept entry spends an output of a removed one, the rebuilt record equals
+   the record that the kept entries alone would have produced.
+10. *What is left (informative).* The record only bridges the time until the
+    backend lists the transaction. After three block gaps, a backend that
+    still holds the transaction has, in practice, indexed it, so removing the
+    entry changes nothing for that backend; a transaction that left the
+    mempool is no longer listed, so its inputs come back and its change goes,
+    which is the purpose. After a switch to another server, with a server
+    that lists no unconfirmed transactions (some public servers do not), or
+    for a transaction that some nodes do not relay, the transaction can still
+    confirm after its entry is gone and a new send may spend the same inputs;
+    then one of the two own sends confirms or the new broadcast is refused.
+    No coins go anywhere the user did not sign for, but a withdraw reported as
+    sent can end up not confirming.
+11. *Unchanged.* Swap entries, the pending entries' bounds, the single-script
+    keying of R38.5B.8 (D38.5B.4), R38.5B.4--R38.5B.7, the coin families
+    listed in R38.5B.9 item 4, and every wire shape.
+
 D38.5B.1 *(Decided 2026-10-30, maintainer Decision BE: option (b), in the
 pending-entry form of R38.5B.9, which needs neither a parse of the broadcast
 transaction nor a lookup of the consumed outputs' values.)* **Should Reloaded
@@ -1440,6 +1532,13 @@ the transaction unknown after a bounded time, or after a fixed time-to-live.
 Any expiry must keep the transitive replacement of R38.5B.4 step 2 consistent
 (dropping a middle link of a chain must not resurrect an input the later link
 still spends).
+
+> **Status note (2026-12-19).** The maintainer decided on 2026-12-19 that a
+> promoted withdraw entry expires after three block gaps, with a floor of
+> 5 minutes and a ceiling of 24 hours, the time since the newest block
+> counting in the gap, and removal leaf first: R38.5B.10. Swap entries keep
+> the lifetime of R38.5B.8. The decision above stands for swap entries; for
+> withdraw entries R38.5B.10 replaces it.
 
 D38.5B.3 *(Decided 2026-10-30, maintainer Decision BE: unconditional, no
 switch.)* **Switch.** Whether a divergence
@@ -1518,6 +1617,54 @@ T38.5B.10 *An entry promoted into the record does not expire.* A test shall
 promote a withdraw's entry and assert that the listing still omits the
 input and offers the change after a period far beyond the pending lifetime
 (R38.5B.9 item 3, D38.5B.2).
+
+> **Status note (2026-12-19).** Since R38.5B.10, T38.5B.10 holds for a promoted
+> withdraw entry only while its age is below the period of R38.5B.10 item 3;
+> its test runs with a known window whose period is longer than the time the
+> test lets pass. A swap entry still never expires (T38.5B.13).
+
+T38.5B.11 *Mean gap and bounds.* Unit tests of the period function: the mean
+gap from unsorted times and from equal times; the floor of 5 minutes and the
+ceiling of 24 hours; the ceiling when no window is known; a newest block time
+ahead of the wall clock leaves the mean gap in force (R38.5B.10 item 3).
+
+T38.5B.12 *An expired withdraw entry is removed; a fresh one is kept.* With a
+known window, a promoted withdraw entry older than the period is removed at
+the next listing and its input is listed again, its change no longer offered;
+one younger than the period is kept (R38.5B.10 items 4 and 7).
+
+T38.5B.13 *A swap entry never expires.* A swap entry older than the ceiling
+of 24 hours is kept (R38.5B.10 item 1).
+
+T38.5B.14 *A stalled chain stretches the period.* An entry promoted while the
+time since the newest block grows is kept while no new block is known; with
+a window whose newest block is recent, the mean gap applies again (R38.5B.10
+item 3).
+
+T38.5B.15 *Leaf first.* In a chain of two withdraw entries, the child is
+removed first and the parent only once no kept entry spends its output; a
+withdraw entry that spends a swap entry's change expires; a withdraw entry
+whose change a swap entry spends is kept; an expired withdraw entry whose
+change a pending entry spends is kept until that pending entry is promoted
+or dropped (R38.5B.10 item 8).
+
+T38.5B.16 *Rebuild.* After a removal, the listing's replacement of a kept
+chain is unchanged, and the chain-room count of own sends is unchanged
+(R38.5B.10 item 9).
+
+T38.5B.17 *Clocks.* A step of the wall clock does not age an entry, and a
+backward step does not bring the period below `3 ×` the mean gap; the
+pending entries age on the monotonic clock too (R38.5B.10 items 2 and 3).
+
+T38.5B.18 *No request on the listing path, bounded refresh.* With a scripted
+Electrum server, building the listing sends no request; a check starts at
+most one refresh; a failed window read is not repeated at the same tip
+height; with reads that keep failing, repeated listings send at most one
+request for the tip height per 60 seconds; no refresh starts while the record holds no withdraw entry
+(R38.5B.10 item 6).
+
+T38.5B.19 *Native window.* On a native node the window is read from the
+block times of the eleven heights (R38.5B.10 item 5).
 
 ---
 
@@ -8156,3 +8303,9 @@ R38.8.6 **Tests (two-direction, observable).**
   forbidden-class input, so it needs no Dirty Gate pass. No cleared sentence is
   changed; the answer described in R38.6.4o item 10, also Reloaded-original,
   has the new field `hold_reason`.
+- *Clean-side addition of 2026-12-19:* R38.5B.10 (a promoted withdraw entry
+  expires after three block gaps, removal leaf first), the status note of that
+  date after D38.5B.2, the status note after T38.5B.10, and the tests
+  T38.5B.11 -- T38.5B.19. Reloaded-original; they record the maintainer's
+  decisions of 2026-12-19 and this repository's code; no reference input and
+  no forbidden-class input; no cleared sentence is changed.
