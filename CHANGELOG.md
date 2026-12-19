@@ -335,7 +335,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   headers and lists for all of them with each header's block height. Every coin reads its headers as before: the old
   and the new readers gave the same result for the public headers of 122 coins. A header now keeps and stores the
   bytes the server sent instead of a re-encoding of them; the two differ only for byte forms that no node produces,
-  and headers served in such a form no longer pass the checks. Detail: PR #XXX; CRD ch.37 §37.5.13.
+  and headers served in such a form no longer pass the checks. Detail: PR #669; CRD ch.37 §37.5.13.
 - **UTXO coins spend confirmed outputs first.** The inputs of a send were chosen by value only, smallest first, so a
   send could spend unconfirmed change while confirmed outputs would have covered it. Each send then added one more
   link to a chain of unconfirmed transactions, and nodes derived from Bitcoin Core refuse a transaction once that
@@ -476,7 +476,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   without its proof. The SPV checks of a header and of a header list used a second hash over the whole header, which
   also failed for every FLUX header of version 100; they now use the same hash as the header. Over the public headers
   of 14 merged-mined coins every header links to the one before it under the new hash. For LCN neither the old nor the
-  new hash links its headers; it is wallet-only and no check depends on its hash. Detail: PR #XXX; CRD ch.37
+  new hash links its headers; it is wallet-only and no check depends on its hash. Detail: PR #669; CRD ch.37
   §37.5.13.
 - **Enabling a coin whose Electrum servers were all refused now says which server was refused and why.** A server
   can be refused before the node connects to it: an `SSL` server given by an IP address instead of a host name, a
@@ -946,7 +946,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   answering host, refunds that go out through one host (decided, built first), and a flag on orders and swaps
   with a mark in the order book (to be discussed).
 - [`utxo-header-layouts`](docs/plans/utxo-header-layouts.md) — new (0.6.0): one file per UTXO header layout, in
-  steps L1 to L5; step L1 built, in PR #XXX.
+  steps L1 to L5; step L1 built, in PR #669.
 - [`utxo-header-family-selection`](docs/plans/utxo-header-family-selection.md) — replaced by `utxo-header-layouts`,
   which takes over its open steps.
 

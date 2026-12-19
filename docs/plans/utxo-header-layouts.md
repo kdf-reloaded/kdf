@@ -124,7 +124,7 @@ by double SHA-256. A linkage check for lists therefore needs its own per-coin se
 
 No change for any coin. Starts after the FLUX median-time fix (branch `fix/flux-median-time`) and takes its layout over.
 
-> **Built (2026-12-19), in PR #XXX.** The old and the new readers agreed on the survey headers of all 122 coins before
+> **Built (2026-12-19), in PR #669.** The old and the new readers agreed on the survey headers of all 122 coins before
 > the old reader was removed. One change is visible, as intended: a header read with a merged-mining proof is hashed
 > over its first 80 bytes, and the SPV checks of a header and of a list use the same hash as the header, which also
 > fixes them for FLUX version-100 headers. CRD ch.37 §37.5.13. Differences from the design above: `identity()` takes the
@@ -225,6 +225,7 @@ Still open there, and not solved by L1 to L5:
 | Electrum 1.4 header hash | defect: the hash of a header in the 1.4 form is the first 32 served bytes, not a double SHA-256. It reaches the best-block hash used by Lightning |
 | Server agreement on a block | the comparison of two servers' answers for one block uses the first 80 bytes. For Equihash and proof-of-node headers two blocks that differ only after byte 80 would look the same; comparing the identity hash would be exact |
 | Header fields | the six fields of a header are public. Setting one changes neither its bytes nor its hash (a test pins this); private fields with getters would make that impossible to miss |
+| SPV work check of merged-mined headers | with `difficulty_check` the SPV list check compares a merged-mined header's own hash with its target, but the work of such a block is in its parent block, so the check fails, before L1 as after it. Refuse `difficulty_check` for these coins or check the parent header |
 
 ## Tests
 
