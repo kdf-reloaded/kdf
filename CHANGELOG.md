@@ -453,8 +453,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     own for an hour; then one request of a single block tries it again. Requests that go to the coin's nodes in
     turn now ask it last for logs, where before they asked it on every read. An answer to a log request makes the
     node serve logs again. This replaces the ten-minute pause of a node that refused a single block. An answer that
-    says the blocks are pruned or too old is a plain failure. It never marks the node and never lowers its
-    request size.
+    says the blocks are pruned or too old, or that the node limits the rate or number of requests ("request rate
+    exceeded", "too many requests"), is a plain failure. It never marks the node and never lowers its request
+    size.
   - **One warning per node.** A node's first smaller range or its first refusal writes one WARN line in the log.
     Later changes of the same node are logged at INFO or DEBUG, and a node that serves logs again writes one INFO
     line. The transport's own line about a refusal of the range or of logs is now at DEBUG. Other errors keep
