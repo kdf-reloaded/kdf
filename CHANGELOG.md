@@ -461,7 +461,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     their WARN line.
 
   This applies to ETH, ERC20 tokens and the other EVM coins, and to the V1 and V2 swap reads. Nothing needs to be
-  done. Detail: PR #N; CRD ch.17, status note of 2026-12-19 after R17.8.2.
+  done. Detail: PR #671; CRD ch.17, status note of 2026-12-19 after R17.8.2.
 
 #### HD wallets
 
