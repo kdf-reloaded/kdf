@@ -463,6 +463,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   This applies to ETH, ERC20 tokens and the other EVM coins, and to the V1 and V2 swap reads. Nothing needs to be
   done. Detail: PR #N; CRD ch.17, status note of 2026-12-19 after R17.8.2.
 
+#### HD wallets
+
+- **A coin whose `derivation_path` changes keeps its earlier HD accounts.** Under an HD login with the seed as the
+  key source, a coin whose `derivation_path` in the coins file changed between two sessions lost its stored
+  accounts at the next activation. They are now set aside with their address counters in a separate store of the
+  same login and are not loaded, and the coin starts at the new path as before. When the earlier path is configured
+  again, its accounts are loaded again with their counters. The WARN now names the configured derivation path and
+  says that the accounts are kept. A coin activated for a Trezor is not affected. This lifts the 0.4.0-beta.1
+  known limitation "Changing a coin's `derivation_path` makes it start as a new, empty HD wallet" for the earlier
+  accounts; the coin still starts empty at the new path. Detail: PR #666; CRD ch.05 §5.10B, status note of
+  2026-12-19.
+
 #### Code scanning
 
 - **Log lines that name a swap or order UUID no longer raise a cleartext-logging alert.** The UUIDs are public
@@ -601,9 +613,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   session marked as connecting, so every later `init` failed with `MetamaskInitializingAlready` until a `cancel` or
   a restart. A failed connection now leaves no session behind, and the next `init` starts cleanly.
   Detail: PR #660; CRD ch.47, status note of 2026-12-18 after R47.4.3.
-- **A cancel of one Trezor or MetaMask initialisation no longer resets another one.** The `cancel` of
+- **A cancel of one Trezor or MetaMask initialization no longer resets another one.** The `cancel` of
   `task::init_trezor` cleaned the hardware-wallet context up only after the cancelled task had stopped, and could
-  then reset an initialisation that another task had started in the meantime. The `cancel` of
+  then reset an initialization that another task had started in the meantime. The `cancel` of
   `task::connect_metamask` always reset the session, also one that another task was connecting or a ready one of an
   earlier connection. Now a cancel resets only what its own task started,
   and does so before it answers; a cancel of a task that had not started yet changes nothing. With `device_pubkey`,
@@ -948,6 +960,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — new, planning
   (0.6.0): a legacy swap's claim is confirmed at the swap's own count, the recovery of a finished swap looks at its
   claim again, and the fee of a pending claim is raised on EVM and UTXO coins, in four parts.
+- [`forced-single-host-evidence`](docs/plans/forced-single-host-evidence.md) — new, planning: for a coin with one
+  answering host, refunds that go out through one host (decided, built first), and a flag on orders and swaps
+  with a mark in the order book (to be discussed).
+- [`tron-swap-support`](docs/plans/tron-swap-support.md) — note: the existing public deployments of the V1
+  contract are used, no own deployment, in PR #667.
+- [`hd-account-storage-on-path-change`](docs/plans/hd-account-storage-on-path-change.md) — option (B) chosen;
+  P1 and P2 built, in PR #666; status in progress, P3 (the lab row) after the merge.
 
 ### Known limitations
 
@@ -955,6 +974,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   maker's refund is confirmed. When neither can happen, for example because the maker coin's network is gone, the
   swap stays in the list of active swaps and its coins count as used by a swap. No method ends such a swap yet.
   Detail: PR #649.
+- **A pending incoming payment shows only if the `lightwalletd` server lists its mempool.** In Light mode (ARRR,
+  ZEC), the node shows an incoming payment that is not mined yet only when the endpoint it asks lists mempool
+  transactions. Some public servers list none; with such a server the payment shows once it is mined.
+  Detail: PR #655; CRD ch.39, status note of 2026-12-17 after R39.8.0aj1.
+- **HD accounts set aside after a change of `derivation_path` are kept until their path is configured again.** No
+  method lists them or deletes them. They hold only account keys and address counters, no private keys. Detail:
+  PR #666.
 
 ## [0.5.3-beta.1] — 2026-12-12
 

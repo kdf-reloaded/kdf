@@ -13,7 +13,12 @@ use mm2_err_handle::prelude::*;
 const DB_NAME: &str = "hd_wallet";
 const DB_VERSION: u32 = 1;
 
+/// A database of its own, so that the version of [`DB_NAME`] stays the one older builds open.
+const SET_ASIDE_DB_NAME: &str = "hd_wallet_set_aside";
+const SET_ASIDE_DB_VERSION: u32 = 1;
+
 pub type HDWalletDbLocked<'a> = DbLocked<'a, HDWalletDb>;
+pub type HDWalletSetAsideDbLocked<'a> = DbLocked<'a, HDWalletSetAsideDb>;
 
 impl From<DbTransactionError> for HDWalletStorageError {
     fn from(e: DbTransactionError) -> Self {
@@ -135,6 +140,34 @@ impl From<HDAccountTable> for HDAccountStorageItem {
     }
 }
 
+/// A row of the set-aside store: a row of [`HDAccountTable`] that the wallet's seed did not derive below the
+/// configured derivation path. The same fields; at most one row per wallet, account index and account key, by the
+/// unique multi-index `wallet_account_key` (`coin`, `mm2_rmd160`, `hd_wallet_rmd160`, `account_id`, `account_xpub`).
+/// The non-unique multi-index `wallet_id` (`coin`, `mm2_rmd160`, `hd_wallet_rmd160`) fetches a wallet's rows.
+#[derive(Deserialize, Serialize)]
+#[serde(transparent)]
+pub struct HDAccountSetAsideTable(HDAccountTable);
+
+impl TableSignature for HDAccountSetAsideTable {
+    fn table_name() -> &'static str { "hd_account_set_aside" }
+
+    fn on_upgrade_needed(upgrader: &DbUpgrader, old_version: u32, new_version: u32) -> OnUpgradeResult<()> {
+        match (old_version, new_version) {
+            (0, 1) => {
+                let table = upgrader.create_table(Self::table_name())?;
+                table.create_multi_index("wallet_id", &["coin", "mm2_rmd160", "hd_wallet_rmd160"], false)?;
+                table.create_multi_index(
+                    "wallet_account_key",
+                    &["coin", "mm2_rmd160", "hd_wallet_rmd160", "account_id", "account_xpub"],
+                    true,
+                )?;
+            },
+            _ => (),
+        }
+        Ok(())
+    }
+}
+
 pub struct HDWalletDb {
     pub(crate) inner: IndexedDb,
 }
@@ -153,9 +186,30 @@ impl DbInstance for HDWalletDb {
     }
 }
 
-/// The wrapper over the [`CoinsContext::hd_wallet_db`] weak pointer.
+/// The set-aside store of the HD accounts (see [`HDAccountSetAsideTable`]). One instance per context, like
+/// [`HDWalletDb`]: a database is open once per name in the process.
+pub struct HDWalletSetAsideDb {
+    inner: IndexedDb,
+}
+
+#[async_trait]
+impl DbInstance for HDWalletSetAsideDb {
+    fn db_name() -> &'static str { SET_ASIDE_DB_NAME }
+
+    async fn init(db_id: DbIdentifier) -> InitDbResult<Self> {
+        let inner = IndexedDbBuilder::new(db_id)
+            .with_version(SET_ASIDE_DB_VERSION)
+            .with_table::<HDAccountSetAsideTable>()
+            .build()
+            .await?;
+        Ok(HDWalletSetAsideDb { inner })
+    }
+}
+
+/// The wrapper over the [`CoinsContext::hd_wallet_db`] and [`CoinsContext::hd_wallet_set_aside_db`] weak pointers.
 pub struct HDWalletIndexedDbStorage {
     db: WeakDb<HDWalletDb>,
+    set_aside_db: WeakDb<HDWalletSetAsideDb>,
 }
 
 #[async_trait]
@@ -166,7 +220,8 @@ impl HDWalletStorageInternalOps for HDWalletIndexedDbStorage {
     {
         let coins_ctx = CoinsContext::from_ctx(ctx).map_to_mm(HDWalletStorageError::Internal)?;
         let db = SharedDb::downgrade(&coins_ctx.hd_wallet_db);
-        Ok(HDWalletIndexedDbStorage { db })
+        let set_aside_db = SharedDb::downgrade(&coins_ctx.hd_wallet_set_aside_db);
+        Ok(HDWalletIndexedDbStorage { db, set_aside_db })
     }
 
     async fn load_accounts(&self, wallet_id: HDWalletId) -> HDWalletStorageResult<Vec<HDAccountStorageItem>> {
@@ -302,6 +357,128 @@ impl HDWalletStorageInternalOps for HDWalletIndexedDbStorage {
 
         Ok(())
     }
+
+    async fn load_set_aside_accounts(&self, wallet_id: HDWalletId) -> HDWalletStorageResult<Vec<HDAccountStorageItem>> {
+        let shared_db = self.get_shared_set_aside_db()?;
+        let locked_db = Self::lock_set_aside_db(&shared_db).await?;
+
+        let transaction = locked_db.inner.transaction().await.map_mm_err()?;
+        let table = transaction.table::<HDAccountSetAsideTable>().await.map_mm_err()?;
+
+        let accounts = table
+            .open_cursor("wallet_id")
+            .await
+            .map_mm_err()?
+            .only("coin", wallet_id.coin)
+            .map_mm_err()?
+            .only("mm2_rmd160", wallet_id.mm2_rmd160)
+            .map_mm_err()?
+            .only("hd_wallet_rmd160", wallet_id.hd_wallet_rmd160)
+            .map_mm_err()?
+            .collect()
+            .await
+            .map_mm_err()?
+            .into_iter()
+            .map(|(_item_id, item)| HDAccountStorageItem::from(item.0))
+            .collect();
+        Ok(accounts)
+    }
+
+    async fn set_aside_account(
+        &self,
+        wallet_id: HDWalletId,
+        account: HDAccountStorageItem,
+    ) -> HDWalletStorageResult<()> {
+        // The write: a row with the same key is replaced, so that the newer counters win. It completes before the
+        // delete below starts; an interruption between the two leaves the row in both stores, never in neither.
+        {
+            let shared_db = self.get_shared_set_aside_db()?;
+            let locked_db = Self::lock_set_aside_db(&shared_db).await?;
+            let transaction = locked_db.inner.transaction().await.map_mm_err()?;
+            {
+                let table = transaction.table::<HDAccountSetAsideTable>().await.map_mm_err()?;
+                let row = HDAccountSetAsideTable(HDAccountTable::new(wallet_id.clone(), account.clone()));
+                match Self::find_set_aside_account(&table, &wallet_id, &account).await? {
+                    Some(item_id) => table.replace_item(item_id, &row).await.map_mm_err()?,
+                    None => table.add_item(&row).await.map_mm_err()?,
+                };
+            }
+            transaction.wait_for_complete().await.map_mm_err()?;
+        }
+
+        // The delete: the row of `hd_account` with that index and that key.
+        let shared_db = self.get_shared_db()?;
+        let locked_db = Self::lock_db(&shared_db).await?;
+        let transaction = locked_db.inner.transaction().await.map_mm_err()?;
+        let table = transaction.table::<HDAccountTable>().await.map_mm_err()?;
+        if let Some((item_id, stored)) = Self::find_account(&table, wallet_id, account.account_id).await? {
+            if stored.account_xpub == account.account_xpub {
+                table.delete_item(item_id).await.map_mm_err()?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn remove_set_aside_account(
+        &self,
+        wallet_id: HDWalletId,
+        account: HDAccountStorageItem,
+    ) -> HDWalletStorageResult<()> {
+        let shared_db = self.get_shared_set_aside_db()?;
+        let locked_db = Self::lock_set_aside_db(&shared_db).await?;
+        let transaction = locked_db.inner.transaction().await.map_mm_err()?;
+        let table = transaction.table::<HDAccountSetAsideTable>().await.map_mm_err()?;
+        if let Some(item_id) = Self::find_set_aside_account(&table, &wallet_id, &account).await? {
+            table.delete_item(item_id).await.map_mm_err()?;
+        }
+        Ok(())
+    }
+
+    async fn bring_back_account(
+        &self,
+        wallet_id: HDWalletId,
+        account: HDAccountStorageItem,
+    ) -> HDWalletStorageResult<bool> {
+        // The write. The unique multi-index `wallet_account_id` refuses a second row of an index; that refusal is a
+        // skip. It completes before the delete below starts.
+        {
+            let shared_db = self.get_shared_db()?;
+            let locked_db = Self::lock_db(&shared_db).await?;
+            let transaction = locked_db.inner.transaction().await.map_mm_err()?;
+            let added = {
+                let table = transaction.table::<HDAccountTable>().await.map_mm_err()?;
+                table
+                    .add_item(&HDAccountTable::new(wallet_id.clone(), account.clone()))
+                    .await
+            };
+            match added {
+                Ok(_item_id) => transaction.wait_for_complete().await.map_mm_err()?,
+                Err(refused) => {
+                    // The failed request aborted that transaction; a new one tells whether the index was held.
+                    drop(transaction);
+                    let transaction = locked_db.inner.transaction().await.map_mm_err()?;
+                    let table = transaction.table::<HDAccountTable>().await.map_mm_err()?;
+                    let is_held = Self::find_account(&table, wallet_id.clone(), account.account_id)
+                        .await?
+                        .is_some();
+                    if is_held {
+                        return Ok(false);
+                    }
+                    return Err(refused).map_mm_err();
+                },
+            }
+        }
+
+        // The delete: the set-aside row with that index and that key.
+        let shared_db = self.get_shared_set_aside_db()?;
+        let locked_db = Self::lock_set_aside_db(&shared_db).await?;
+        let transaction = locked_db.inner.transaction().await.map_mm_err()?;
+        let table = transaction.table::<HDAccountSetAsideTable>().await.map_mm_err()?;
+        if let Some(item_id) = Self::find_set_aside_account(&table, &wallet_id, &account).await? {
+            table.delete_item(item_id).await.map_mm_err()?;
+        }
+        Ok(true)
+    }
 }
 
 impl HDWalletIndexedDbStorage {
@@ -313,6 +490,52 @@ impl HDWalletIndexedDbStorage {
 
     async fn lock_db(db: &SharedDb<HDWalletDb>) -> HDWalletStorageResult<HDWalletDbLocked<'_>> {
         db.get_or_initialize().await.mm_err(HDWalletStorageError::from)
+    }
+
+    fn get_shared_set_aside_db(&self) -> HDWalletStorageResult<SharedDb<HDWalletSetAsideDb>> {
+        self.set_aside_db.upgrade().or_mm_err(|| {
+            HDWalletStorageError::Internal("'HDWalletIndexedDbStorage::set_aside_db' doesn't exist".to_owned())
+        })
+    }
+
+    async fn lock_set_aside_db(
+        db: &SharedDb<HDWalletSetAsideDb>,
+    ) -> HDWalletStorageResult<HDWalletSetAsideDbLocked<'_>> {
+        db.get_or_initialize().await.mm_err(HDWalletStorageError::from)
+    }
+
+    /// The set-aside row of the wallet with the index and the key of `account`.
+    async fn find_set_aside_account<'a>(
+        table: &DbTable<'a, HDAccountSetAsideTable>,
+        wallet_id: &HDWalletId,
+        account: &HDAccountStorageItem,
+    ) -> HDWalletStorageResult<Option<ItemId>> {
+        let rows = table
+            .open_cursor("wallet_account_key")
+            .await
+            .map_mm_err()?
+            .only("coin", wallet_id.coin.clone())
+            .map_mm_err()?
+            .only("mm2_rmd160", wallet_id.mm2_rmd160.clone())
+            .map_mm_err()?
+            .only("hd_wallet_rmd160", wallet_id.hd_wallet_rmd160.clone())
+            .map_mm_err()?
+            .only("account_id", account.account_id)
+            .map_mm_err()?
+            .only("account_xpub", account.account_xpub.clone())
+            .map_mm_err()?
+            .collect()
+            .await
+            .map_mm_err()?;
+
+        if rows.len() > 1 {
+            let error = DbTransactionError::MultipleItemsByUniqueIndex {
+                index: "wallet_account_key".to_owned(),
+                got_items: rows.len(),
+            };
+            return MmError::err(HDWalletStorageError::ErrorLoading(error.to_string()));
+        }
+        Ok(rows.into_iter().next().map(|(item_id, _row)| item_id))
     }
 
     async fn find_account<'a>(
@@ -385,4 +608,55 @@ pub(super) async fn get_all_storage_items(ctx: &MmArc) -> Vec<HDAccountStorageIt
         .into_iter()
         .map(|(_item_id, item)| HDAccountStorageItem::from(item))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mm2_core::mm_ctx::MmCtxBuilder;
+    use primitives::hash::H160;
+    use wasm_bindgen_test::*;
+
+    /// An older build still opens `hd_wallet` at version 1 with its one table after this build used both stores: the
+    /// set-aside rows live in a database of their own, and the version of `hd_wallet` is unchanged.
+    #[wasm_bindgen_test]
+    async fn test_an_older_build_still_opens_hd_wallet_at_version_1() {
+        assert_eq!(DB_VERSION, 1);
+        assert_ne!(HDWalletSetAsideDb::db_name(), HDWalletDb::db_name());
+
+        let ctx = MmCtxBuilder::new().with_test_db_namespace().into_mm_arc();
+        let storage = HDWalletIndexedDbStorage::init(&ctx).await.expect("!init");
+        let rmd160 = H160::from("0000000000000000000000000000000000000001");
+        let wallet_id = HDWalletId::new("DOC".to_owned(), &rmd160, &rmd160);
+        let account = HDAccountStorageItem {
+            account_id: 0,
+            account_xpub: "xpub6DEHSksajpRPM59RPw7Eg6PKdU7E2ehxJWtYdrfQ6JFmMGBsrR6jA78ANCLgzKYm4s5UqQ4ydLEYPbh3TRVvn5oAZVtWfi4qJLMntpZ8uGJ".to_owned(),
+            external_addresses_number: 1,
+            internal_addresses_number: 0,
+        };
+        storage
+            .upload_new_account(wallet_id.clone(), account.clone())
+            .await
+            .expect("!upload_new_account");
+        storage
+            .set_aside_account(wallet_id.clone(), account)
+            .await
+            .expect("!set_aside_account");
+        assert!(storage
+            .load_accounts(wallet_id)
+            .await
+            .expect("!load_accounts")
+            .is_empty());
+
+        // A database is open once per name in this process: this build closes its connections first.
+        let db_id = DbIdentifier::new::<HDWalletDb>(ctx.db_namespace, *ctx.rmd160());
+        drop(storage);
+        drop(ctx);
+        IndexedDbBuilder::new(db_id)
+            .with_version(1)
+            .with_table::<HDAccountTable>()
+            .build()
+            .await
+            .expect("an older build opens hd_wallet at version 1");
+    }
 }
