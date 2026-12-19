@@ -660,11 +660,7 @@ impl UtxoRpcClientOps for NativeClient {
             } else {
                 starting_block - count.get() + 1
             };
-            for block_n in from..starting_block {
-                let block_hash = selfi.get_block_hash(block_n).compat().await?;
-                let block_data = selfi.get_block(block_hash).compat().await?;
-                block_timestamps.push(block_data.time);
-            }
+            block_timestamps.extend(selfi.block_times(from..starting_block).await?);
             // can unwrap because count is non zero
             Ok(median(block_timestamps.as_mut_slice()).unwrap())
         };
@@ -721,6 +717,30 @@ impl NativeClient {
     pub async fn get_block_by_height(&self, height: u64) -> UtxoRpcResult<VerboseBlock> {
         let block_hash = self.get_block_hash(height).compat().await?;
         self.get_block(block_hash).compat().await
+    }
+
+    /// The block time of each height of `heights`, in that order.
+    async fn block_times(&self, heights: std::ops::Range<u64>) -> UtxoRpcResult<Vec<u32>> {
+        let mut times = Vec::new();
+        for height in heights {
+            let block_hash = self.get_block_hash(height).compat().await?;
+            times.push(self.get_block(block_hash).compat().await?.time);
+        }
+        Ok(times)
+    }
+
+    /// The block times of the window of `count` blocks that ends at `starting_block`, read block by block. The
+    /// median time past reads the same heights when the node gives no `mediantime`; the expiry of a withdraw entry
+    /// always reads them, because it needs the times and not their median (CRD ch.38 R38.5B.10 item 5).
+    pub(crate) fn window_block_times(&self, starting_block: u64, count: NonZeroU64) -> UtxoRpcFut<Vec<u32>> {
+        let from = if starting_block <= count.get() {
+            0
+        } else {
+            starting_block - count.get() + 1
+        };
+        let selfi = self.clone();
+        let fut = async move { selfi.block_times(from..starting_block.saturating_add(1)).await };
+        Box::new(fut.boxed().compat())
     }
 }
 

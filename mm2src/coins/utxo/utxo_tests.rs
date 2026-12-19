@@ -10546,7 +10546,9 @@ mod withdraw_recent_spent {
         assert_eq!(kept, [digest(2), digest(3)].into_iter().collect::<HashSet<_>>());
     }
 
-    /// T38.5B.10 (R38.5B.9 item 3, D38.5B.2): an entry promoted into the record does not expire.
+    /// T38.5B.10 (R38.5B.9 item 3, D38.5B.2), with its status note of 2026-12-19: an entry promoted into the record
+    /// does not expire while its age is below the period of R38.5B.10 item 3. The window held gives a period of 30
+    /// minutes, longer than the 20 minutes the test lets pass.
     #[test]
     fn promoted_entry_does_not_expire() {
         let own_script = Bytes::from(vec![5u8; 25]);
@@ -10571,10 +10573,18 @@ mod withdraw_recent_spent {
         record.note_pending_withdraw_at(1_000, &[1, 2, 3], vec![spent.clone()], tx_hash, outputs);
         assert!(record.promote_pending_withdraw_at(1_001, &[1, 2, 3]));
 
-        // Far beyond the pending lifetime, other entries come and go, and the record still holds the spend.
-        let much_later = 1_000 + 1_000 * TTL_MS;
+        // Twice the pending lifetime later, other entries come and go, the expiry check runs, and the record still
+        // holds the spend.
+        const WALL: u64 = 1_800_000_000;
+        record.withdraw_expiry.state().window = Some(withdraw_expiry::BlockWindow {
+            tip: 100,
+            newest: WALL,
+            mean_gap: Some(600),
+        });
+        let much_later = 1_001 + 2 * TTL_MS;
         record.note_pending_withdraw_at(much_later, &[4], vec![], H256::from([4; 32]), vec![]);
         assert!(!record.promote_pending_withdraw_at(much_later, &[1, 2, 3]));
+        assert!(!record.expire_withdraw_entries_at(much_later, WALL));
         let change = UnspentInfo {
             outpoint: OutPoint {
                 hash: tx_hash,
@@ -10587,6 +10597,155 @@ mod withdraw_recent_spent {
         };
         let replaced = record.replace_spent_outputs_with_cache([spent].into_iter().collect());
         assert_eq!(replaced, [change].into_iter().collect::<HashSet<_>>());
+    }
+
+    const TIP_READ: &str = "blockchain.headers.subscribe";
+    const WINDOW_READ: &str = "blockchain.block.headers";
+
+    /// A standard 80-byte header (hex) with the block time `time`.
+    fn header_with_time(time: u32) -> String {
+        let mut header = vec![0u8; 80];
+        header[0] = 4;
+        header[68..72].copy_from_slice(&time.to_le_bytes());
+        header[72..76].copy_from_slice(&[0xff, 0xff, 0x00, 0x1d]);
+        hex::encode(header)
+    }
+
+    /// Serves the tip `tip` and the headers of the eleven heights up to it, one minute apart and ending now.
+    fn serve_chain(server: &StubServer, tip: u64) {
+        let now = (now_ms() / 1000) as u32;
+        for (i, height) in (tip - 10..=tip).enumerate() {
+            server.set_chain_header(height, &header_with_time(now - 60 * (10 - i as u32)));
+        }
+        server.set_tip(tip);
+    }
+
+    /// Waits until `done` holds, at most 30 seconds.
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let started = Instant::now();
+        while !done() {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "timed out waiting: {}",
+                what
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn refresh_running(coin: &UtxoStandardCoin) -> bool {
+        block_on(coin.as_ref().recently_spent_outpoints.lock())
+            .withdraw_expiry
+            .state()
+            .running
+    }
+
+    fn held_window(coin: &UtxoStandardCoin) -> Option<withdraw_expiry::BlockWindow> {
+        block_on(coin.as_ref().recently_spent_outpoints.lock())
+            .withdraw_expiry
+            .window()
+    }
+
+    /// Stands for 60 seconds passing since the last refresh started, so that the test does not sleep.
+    fn forget_last_refresh_start(coin: &UtxoStandardCoin) {
+        block_on(coin.as_ref().recently_spent_outpoints.lock())
+            .withdraw_expiry
+            .state()
+            .started_ms = None;
+    }
+
+    /// One listing, then the wait for the refresh it may have started to end.
+    fn listing_and_refresh(coin: &UtxoStandardCoin) {
+        listing(coin);
+        wait_until("the refresh ends", || !refresh_running(coin));
+    }
+
+    /// T38.5B.18 (R38.5B.10 item 6): with a scripted Electrum server, building the listing sends no request of the
+    /// window and does not wait for one; a check starts at most one refresh; a failed window read is not repeated at
+    /// the same tip height; with reads that keep failing, repeated listings send at most one request for the tip
+    /// height per 60 seconds; no refresh starts while the record holds no withdraw entry.
+    #[test]
+    fn t38_5b_18_no_request_on_the_listing_path_and_a_bounded_refresh() {
+        let (coin, server) = coin_on_backend();
+        serve_chain(&server, 1_000);
+        let tips_at_start = count_requests(&server, TIP_READ);
+
+        // No withdraw entry: no refresh starts, whatever the number of listings.
+        listing(&coin);
+        listing(&coin);
+        assert!(block_on(coin.as_ref().recently_spent_outpoints.lock())
+            .withdraw_expiry
+            .state()
+            .started_ms
+            .is_none());
+        assert_eq!(count_requests(&server, TIP_READ), tips_at_start);
+        assert_eq!(count_requests(&server, WINDOW_READ), 0);
+
+        // A promoted withdraw entry. The tip request is held unanswered: the listing still returns, and a second
+        // listing starts no second refresh.
+        let details = legacy_withdraw(&coin);
+        broadcast_hex(&coin, &details).unwrap();
+        server.hold_replies(TIP_READ, true);
+        listing(&coin);
+        wait_until("the refresh asks the tip", || {
+            count_requests(&server, TIP_READ) == tips_at_start + 1
+        });
+        assert!(refresh_running(&coin));
+        listing(&coin);
+        forget_last_refresh_start(&coin);
+        listing(&coin);
+        assert_eq!(
+            count_requests(&server, TIP_READ),
+            tips_at_start + 1,
+            "one refresh at a time"
+        );
+        server.hold_replies(TIP_READ, false);
+        wait_until("the refresh ends", || !refresh_running(&coin));
+        assert_eq!(count_requests(&server, WINDOW_READ), 1);
+        let window = held_window(&coin).expect("the window was read");
+        assert_eq!(window.tip, 1_000);
+        assert_eq!(window.mean_gap, Some(60));
+
+        // The same tip: the tip is asked again, the window is not read again.
+        forget_last_refresh_start(&coin);
+        listing_and_refresh(&coin);
+        assert_eq!(count_requests(&server, TIP_READ), tips_at_start + 2);
+        assert_eq!(count_requests(&server, WINDOW_READ), 1);
+
+        // A new tip whose window read fails: tried once, kept window unchanged, not repeated at that tip.
+        server.set_error(WINDOW_READ, "headers unavailable");
+        server.set_tip(1_001);
+        forget_last_refresh_start(&coin);
+        listing_and_refresh(&coin);
+        assert_eq!(count_requests(&server, WINDOW_READ), 2);
+        assert_eq!(
+            held_window(&coin),
+            Some(window.clone()),
+            "a failed read keeps the window held"
+        );
+        forget_last_refresh_start(&coin);
+        listing_and_refresh(&coin);
+        assert_eq!(
+            count_requests(&server, WINDOW_READ),
+            2,
+            "a failed read is retried only at a new tip"
+        );
+
+        // Reads keep failing: within 60 seconds repeated listings ask the tip once at most.
+        let tips_before = count_requests(&server, TIP_READ);
+        for _ in 0..5 {
+            listing_and_refresh(&coin);
+        }
+        assert_eq!(
+            count_requests(&server, TIP_READ),
+            tips_before,
+            "none within 60 s of the last start"
+        );
+        forget_last_refresh_start(&coin);
+        for _ in 0..5 {
+            listing_and_refresh(&coin);
+        }
+        assert_eq!(count_requests(&server, TIP_READ), tips_before + 1, "one per 60 s");
     }
 }
 

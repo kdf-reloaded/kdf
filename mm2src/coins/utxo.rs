@@ -44,6 +44,7 @@ pub mod utxo_standard;
 pub mod utxo_standard_swap_v2;
 pub mod utxo_withdraw;
 pub mod wc_integration;
+pub(crate) mod withdraw_expiry;
 pub mod zip317;
 
 use async_trait::async_trait;
@@ -69,7 +70,7 @@ use futures::channel::mpsc;
 use futures::compat::Future01CompatExt;
 use futures::lock::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard};
 use futures01::Future;
-use header_layout_fallback::ChainVariant;
+use header_layout_fallback::{ChainVariant, HeaderReadPolicy};
 pub use kdf_crypto::{dhash160, sha256, ChecksumType};
 use keys::bytes::Bytes;
 pub use keys::{Address, AddressFormat as UtxoAddressFormat, AddressHashEnum, KeyPair, Private, Public, Secret,
@@ -468,6 +469,26 @@ struct PendingWithdraw {
     seq: u64,
 }
 
+/// Who entered a spend into the recently-spent record (CRD ch.38 R38.5B.10 item 1).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SpendKind {
+    /// A swap-side send of R38.5B.1: never expires.
+    Swap,
+    /// A withdraw promoted at its accepted broadcast (R38.5B.9 item 2), at `promoted_ms` on the monotonic clock.
+    Withdraw { promoted_ms: u64 },
+}
+
+/// One spend the record holds, kept so that the maps can be rebuilt without an expired withdraw entry (CRD ch.38
+/// R38.5B.10 items 8 and 9).
+struct RecordedSpend {
+    tx_hash: H256,
+    kind: SpendKind,
+    /// The inputs the transaction consumed.
+    inputs: HashSet<CachedUnspentInfo>,
+    /// The outputs of the transaction that pay to the record's script.
+    own_outputs: HashSet<CachedUnspentInfo>,
+}
+
 /// The cache of recently send transactions used to track the spent UTXOs and replace them with new outputs
 /// The daemon needs some time to update the listunspent list for address which makes it return already spent UTXOs
 /// This cache helps to prevent UTXO reuse in such cases
@@ -487,6 +508,11 @@ pub struct RecentlySpentOutPoints {
     pending_withdraw_seq: u64,
     /// What the coin knows of the wallet's chain of unconfirmed transactions (`chain_room`).
     chain: chain_room::ChainKnowledge,
+    /// The spends entered into the record, in the order they were recorded; the three maps above are built from
+    /// them.
+    spends: Vec<RecordedSpend>,
+    /// The block window that sets the lifetime of a withdraw entry, and its refresh (CRD ch.38 R38.5B.10).
+    withdraw_expiry: withdraw_expiry::WithdrawExpiry,
 }
 
 impl RecentlySpentOutPoints {
@@ -499,6 +525,8 @@ impl RecentlySpentOutPoints {
             pending_withdraws: HashMap::new(),
             pending_withdraw_seq: 0,
             chain: Default::default(),
+            spends: Vec::new(),
+            withdraw_expiry: Default::default(),
         }
     }
 
@@ -518,7 +546,7 @@ impl RecentlySpentOutPoints {
         tx_hash: H256,
         outputs: Vec<TransactionOutput>,
     ) {
-        self.note_pending_withdraw_at(now_ms(), tx_bytes, inputs, tx_hash, outputs)
+        self.note_pending_withdraw_at(withdraw_expiry::monotonic_ms(), tx_bytes, inputs, tx_hash, outputs)
     }
 
     /// [`Self::note_pending_withdraw`] with the clock given, so that tests need not sleep.
@@ -554,30 +582,47 @@ impl RecentlySpentOutPoints {
     }
 
     /// Called after the backend accepted the broadcast of `tx_bytes`. If they are exactly the bytes of a pending
-    /// withdraw entry that has not expired, the entry is removed and its spend is entered into the record
-    /// ([`Self::add_spent`]); otherwise nothing changes. Returns whether an entry was promoted.
+    /// withdraw entry that has not expired, the entry is removed and its spend is entered into the record as a
+    /// withdraw entry, by the same map update as [`Self::add_spent`]; otherwise nothing changes. Returns whether an
+    /// entry was promoted.
     pub fn promote_pending_withdraw(&mut self, tx_bytes: &[u8]) -> bool {
-        self.promote_pending_withdraw_at(now_ms(), tx_bytes)
+        self.promote_pending_withdraw_at(withdraw_expiry::monotonic_ms(), tx_bytes)
     }
 
-    /// [`Self::promote_pending_withdraw`] with the clock given, so that tests need not sleep.
+    /// [`Self::promote_pending_withdraw`] with the monotonic clock given, so that tests need not sleep. `now_ms` is
+    /// also the promotion time the entry's age is measured from (CRD ch.38 R38.5B.10 item 2).
     fn promote_pending_withdraw_at(&mut self, now_ms: u64, tx_bytes: &[u8]) -> bool {
         self.purge_pending_withdraws(now_ms);
         match self.pending_withdraws.remove(&sha256(tx_bytes)) {
             Some(pending) => {
-                self.add_spent(pending.inputs, pending.tx_hash, pending.outputs);
+                self.record_spend(
+                    SpendKind::Withdraw { promoted_ms: now_ms },
+                    pending.inputs,
+                    pending.tx_hash,
+                    pending.outputs,
+                );
                 true
             },
             None => false,
         }
     }
 
+    /// Enters a swap-side send (CRD ch.38 R38.5B.1). Such an entry never expires (R38.5B.10 item 1).
     pub fn add_spent(&mut self, inputs: Vec<UnspentInfo>, spend_tx_hash: H256, outputs: Vec<TransactionOutput>) {
+        self.record_spend(SpendKind::Swap, inputs, spend_tx_hash, outputs);
+    }
+
+    /// Enters a spend of the given kind: counts the own send, updates the maps and keeps the spend.
+    fn record_spend(
+        &mut self,
+        kind: SpendKind,
+        inputs: Vec<UnspentInfo>,
+        spend_tx_hash: H256,
+        outputs: Vec<TransactionOutput>,
+    ) {
         self.note_own_send();
         let inputs: HashSet<CachedUnspentInfo> = inputs.into_iter().map(From::from).collect();
-        self.spenders
-            .extend(inputs.iter().map(|input| (input.outpoint, spend_tx_hash)));
-        let to_replace: HashSet<_> = outputs
+        let own_outputs: HashSet<_> = outputs
             .iter()
             .enumerate()
             .filter_map(|(index, output)| {
@@ -594,17 +639,35 @@ impl RecentlySpentOutPoints {
                 }
             })
             .collect();
+        self.update_maps(&inputs, spend_tx_hash, &own_outputs);
+        self.spends.push(RecordedSpend {
+            tx_hash: spend_tx_hash,
+            kind,
+            inputs,
+            own_outputs,
+        });
+    }
 
+    /// The map update of recording a spend, without the count of own sends: the rebuild replays it (CRD ch.38
+    /// R38.5B.10 item 9).
+    fn update_maps(
+        &mut self,
+        inputs: &HashSet<CachedUnspentInfo>,
+        spend_tx_hash: H256,
+        to_replace: &HashSet<CachedUnspentInfo>,
+    ) {
+        self.spenders
+            .extend(inputs.iter().map(|input| (input.outpoint, spend_tx_hash)));
         let mut prev_inputs_spent = HashSet::new();
 
         // check if inputs are already in spending cached chain
-        for input in &inputs {
+        for input in inputs {
             if let Some(prev_inputs) = self.output_to_input_map.get(input) {
                 for prev_input in prev_inputs {
                     if let Some(outputs) = self.input_to_output_map.get_mut(prev_input) {
                         prev_inputs_spent.insert(prev_input.clone());
                         outputs.remove(input);
-                        for replace in &to_replace {
+                        for replace in to_replace {
                             outputs.insert(replace.clone());
                         }
                     }
@@ -612,15 +675,93 @@ impl RecentlySpentOutPoints {
             }
         }
 
-        prev_inputs_spent.extend(inputs.clone());
-        for output in &to_replace {
+        prev_inputs_spent.extend(inputs.iter().cloned());
+        for output in to_replace {
             self.output_to_input_map
                 .insert(output.clone(), prev_inputs_spent.clone());
         }
 
         for input in inputs {
-            self.input_to_output_map.insert(input, to_replace.clone());
+            self.input_to_output_map.insert(input.clone(), to_replace.clone());
         }
+    }
+
+    /// Whether the record holds a withdraw entry (CRD ch.38 R38.5B.10 item 6).
+    fn holds_withdraw_entry(&self) -> bool {
+        self.spends
+            .iter()
+            .any(|spend| matches!(spend.kind, SpendKind::Withdraw { .. }))
+    }
+
+    /// The expiry check of a listing (CRD ch.38 R38.5B.10 items 6 and 7), under the record's lock: removes the
+    /// expired withdraw entries and, while a withdraw entry is held, starts a refresh of the block window when one is
+    /// due. Makes no request itself and awaits nothing.
+    pub(crate) fn check_withdraw_expiry(&mut self, coin: &UtxoCoinFields) {
+        let mono_now_ms = withdraw_expiry::monotonic_ms();
+        self.expire_withdraw_entries_at(mono_now_ms, withdraw_expiry::wall_secs());
+        if self.holds_withdraw_entry() && self.withdraw_expiry.begin_refresh_at(mono_now_ms) {
+            self.withdraw_expiry
+                .spawn_refresh(coin.rpc_client.clone(), HeaderReadPolicy::for_conf(&coin.conf));
+        }
+    }
+
+    /// Removes the withdraw entries whose age at `mono_now_ms` is at least the period of the window held, leaf first
+    /// (CRD ch.38 R38.5B.10 items 3, 4 and 8), and rebuilds the maps when one was removed (item 9). An expired entry
+    /// stays while a kept entry, or a pending withdraw entry, spends one of its own-script outputs. Returns whether an
+    /// entry was removed.
+    fn expire_withdraw_entries_at(&mut self, mono_now_ms: u64, wall_now_secs: u64) -> bool {
+        if !self.holds_withdraw_entry() {
+            return false;
+        }
+        let period_secs = withdraw_expiry::expiry_period_secs(self.withdraw_expiry.window().as_ref(), wall_now_secs);
+        let period_ms = period_secs.saturating_mul(1000);
+        let expired = |spend: &RecordedSpend| match spend.kind {
+            SpendKind::Withdraw { promoted_ms } => mono_now_ms.saturating_sub(promoted_ms) >= period_ms,
+            SpendKind::Swap => false,
+        };
+        // A pending entry holds a parent back only within its own ten minutes.
+        self.purge_pending_withdraws(mono_now_ms);
+        let spent_by_pending: HashSet<OutPoint> = self
+            .pending_withdraws
+            .values()
+            .flat_map(|pending| pending.inputs.iter().map(|input| input.outpoint))
+            .collect();
+        let count_before = self.spends.len();
+        loop {
+            let spent_by_kept: HashSet<OutPoint> = self
+                .spends
+                .iter()
+                .flat_map(|spend| spend.inputs.iter().map(|input| input.outpoint))
+                .collect();
+            let count = self.spends.len();
+            self.spends.retain(|spend| {
+                !expired(spend)
+                    || spend.own_outputs.iter().any(|output| {
+                        spent_by_kept.contains(&output.outpoint) || spent_by_pending.contains(&output.outpoint)
+                    })
+            });
+            if self.spends.len() == count {
+                break;
+            }
+        }
+        if self.spends.len() == count_before {
+            return false;
+        }
+        self.rebuild_maps();
+        true
+    }
+
+    /// Rebuilds the two maps and the spender map from the kept spends, in the order they were recorded. The count of
+    /// own sends is left as it is (CRD ch.38 R38.5B.10 item 9).
+    fn rebuild_maps(&mut self) {
+        self.input_to_output_map.clear();
+        self.output_to_input_map.clear();
+        self.spenders.clear();
+        let spends = std::mem::take(&mut self.spends);
+        for spend in &spends {
+            self.update_maps(&spend.inputs, spend.tx_hash, &spend.own_outputs);
+        }
+        self.spends = spends;
     }
 
     /// The id of the transaction this node sent that spends `outpoint`, as far as the record knows.
