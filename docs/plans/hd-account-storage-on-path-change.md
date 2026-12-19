@@ -52,8 +52,9 @@ Each load of a software-policy coin runs two steps:
    WARN that names the configured path and says that the accounts are kept.
 2. Every set-aside account that the seed derives for its index at the configured path is moved back
    and loaded with its counters, unless its index already holds an account. One INFO names the
-   configured path. The step is skipped when a stored account cannot be read, so that the clearing
-   of unreadable rows never takes a set-aside account.
+   configured path. A set-aside row with the index and the account key of a stored account is a
+   stale copy and is deleted. The step is skipped when a stored account cannot be read, so that the
+   clearing of unreadable rows never takes a set-aside account.
 
 A row that an earlier build stored for a `Trezor`-policy coin under the software digest is set aside
 and never comes back, since the login's seed derives its key at no path. A `Trezor`-policy coin

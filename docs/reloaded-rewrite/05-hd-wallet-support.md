@@ -1241,10 +1241,12 @@ at the anchor was `Iguana`, and the device was the only HD key source
 > loaded. The store holds at most one row per account index and account
 > key of a wallet. At each load, a set-aside account whose key the seed
 > derives for its index below the configured path, and whose index has no
-> stored account, is moved back and loaded with its counters. R55 (1)
-> holds as before: a row an earlier build stored for a `Trezor`-policy
-> coin under the software digest is set aside and never loaded, since no
-> path of the login's seed derives its key. After a change of
+> stored account, is moved back and loaded with its counters; a set-aside
+> row with the index and the account key of a stored account is a stale
+> copy and is deleted at that load. R55 (1) holds as before: a row an
+> earlier build stored for a `Trezor`-policy coin under the software
+> digest is set aside and never loaded, since no path of the login's seed
+> derives its key. After a change of
 > `derivation_path` the coin starts at the new path, as the 2026-11-11
 > status records; restoring the earlier path brings back the earlier
 > accounts with their counters. The account table, its columns and its

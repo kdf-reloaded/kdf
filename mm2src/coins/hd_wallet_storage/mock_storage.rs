@@ -81,4 +81,12 @@ impl HDWalletStorageInternalOps for HDWalletMockStorage {
     ) -> HDWalletStorageResult<bool> {
         unimplemented!()
     }
+
+    async fn remove_set_aside_account(
+        &self,
+        _wallet_id: HDWalletId,
+        _account: HDAccountStorageItem,
+    ) -> HDWalletStorageResult<()> {
+        unimplemented!()
+    }
 }

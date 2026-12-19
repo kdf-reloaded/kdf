@@ -419,6 +419,21 @@ impl HDWalletStorageInternalOps for HDWalletIndexedDbStorage {
         Ok(())
     }
 
+    async fn remove_set_aside_account(
+        &self,
+        wallet_id: HDWalletId,
+        account: HDAccountStorageItem,
+    ) -> HDWalletStorageResult<()> {
+        let shared_db = self.get_shared_set_aside_db()?;
+        let locked_db = Self::lock_set_aside_db(&shared_db).await?;
+        let transaction = locked_db.inner.transaction().await.map_mm_err()?;
+        let table = transaction.table::<HDAccountSetAsideTable>().await.map_mm_err()?;
+        if let Some(item_id) = Self::find_set_aside_account(&table, &wallet_id, &account).await? {
+            table.delete_item(item_id).await.map_mm_err()?;
+        }
+        Ok(())
+    }
+
     async fn bring_back_account(
         &self,
         wallet_id: HDWalletId,

@@ -321,6 +321,27 @@ impl HDWalletStorageInternalOps for HDWalletSqliteStorage {
         .await
     }
 
+    async fn remove_set_aside_account(
+        &self,
+        wallet_id: HDWalletId,
+        account: HDAccountStorageItem,
+    ) -> HDWalletStorageResult<()> {
+        let selfi = self.clone();
+        async_blocking(move || {
+            let conn_shared = selfi.get_shared_conn()?;
+            let conn = Self::lock_conn(&conn_shared)?;
+
+            let params = account.to_sql_params_with_wallet_id(wallet_id);
+            conn.execute(
+                DELETE_SET_ASIDE_ACCOUNT,
+                params_from_iter(params[..SET_ASIDE_KEY_PARAMS].iter()),
+            )
+            .map(|_| ())
+            .map_to_mm(HDWalletStorageError::from)
+        })
+        .await
+    }
+
     async fn bring_back_account(
         &self,
         wallet_id: HDWalletId,

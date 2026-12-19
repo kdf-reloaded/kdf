@@ -158,6 +158,14 @@ pub trait HDWalletStorageInternalOps {
         wallet_id: HDWalletId,
         account: HDAccountStorageItem,
     ) -> HDWalletStorageResult<bool>;
+
+    /// Deletes the set-aside row of the wallet with the `account_id` and the `account_xpub` of `account`. A row the
+    /// store does not hold is not an error.
+    async fn remove_set_aside_account(
+        &self,
+        wallet_id: HDWalletId,
+        account: HDAccountStorageItem,
+    ) -> HDWalletStorageResult<()>;
 }
 
 #[async_trait]
@@ -420,8 +428,19 @@ impl HDWalletCoinStorage {
             return Ok(accounts);
         }
         let mut held_ids: BTreeSet<u32> = accounts.iter().map(|item| item.account_id).collect();
+        let held_keys: BTreeSet<(u32, String)> = accounts
+            .iter()
+            .map(|item| (item.account_id, item.account_xpub.clone()))
+            .collect();
         let mut brought_back_ids = Vec::new();
         for item in self.load_set_aside_accounts().await? {
+            if held_keys.contains(&(item.account_id, item.account_xpub.clone())) {
+                // A stale copy of a stored account (a move back interrupted between its write and its delete). Kept, it
+                // could come back with older counters once the stored row is gone.
+                self.remove_set_aside_account(item).await?;
+                continue;
+            }
+            // An index held by another key stays set aside.
             if held_ids.contains(&item.account_id) || !is_readable_as_the_loaders_read_it(&item) {
                 continue;
             }
@@ -510,6 +529,11 @@ impl HDWalletCoinStorage {
     async fn bring_back_account(&self, account: HDAccountStorageItem) -> HDWalletStorageResult<bool> {
         let wallet_id = self.wallet_id();
         self.inner.bring_back_account(wallet_id, account).await
+    }
+
+    async fn remove_set_aside_account(&self, account: HDAccountStorageItem) -> HDWalletStorageResult<()> {
+        let wallet_id = self.wallet_id();
+        self.inner.remove_set_aside_account(wallet_id, account).await
     }
 }
 
@@ -1393,9 +1417,8 @@ mod tests {
         assert!(stored_rows(&db).await.is_empty());
     }
 
-    /// Step (b) skips an index that the account table already holds: an interrupted move back left a stale copy in the
-    /// set-aside store. The account table keeps one row with its own counters, and the copy stays where it is. The
-    /// move itself refuses too; on IndexedDB that is the refusal of the unique index `wallet_account_id`.
+    /// A move back refuses an index that the account table already holds: it is a skip, not an error, and changes
+    /// nothing in either store. On IndexedDB that is the refusal of the unique index `wallet_account_id`.
     async fn test_bring_back_skips_an_index_the_account_table_holds_impl() {
         let master = master_of(SEED_MNEMONIC);
         let ctx = mm_ctx_with_custom_db();
@@ -1408,10 +1431,6 @@ mod tests {
             .expect("!set_aside_account");
         db.upload_new_account(x_0.clone()).await.expect("!upload");
 
-        assert_eq!(load_at(&db, &master, PATH_X).await, vec![x_0.clone()]);
-        assert_eq!(stored_rows(&db).await, vec![x_0.clone()]);
-        assert_eq!(set_aside_rows(&db).await, vec![x_0_stale.clone()]);
-
         let moved = db
             .bring_back_account(x_0_stale.clone())
             .await
@@ -1419,6 +1438,26 @@ mod tests {
         assert!(!moved);
         assert_eq!(stored_rows(&db).await, vec![x_0]);
         assert_eq!(set_aside_rows(&db).await, vec![x_0_stale]);
+    }
+
+    /// Step (b) deletes a set-aside row whose index and key the account table already holds: a stale copy, left by a
+    /// move back interrupted between its write and its delete. The account table keeps its own counters. A set-aside
+    /// row whose index is held by another key stays.
+    async fn test_a_stale_set_aside_copy_of_a_held_account_is_deleted_impl() {
+        let master = master_of(SEED_MNEMONIC);
+        let ctx = mm_ctx_with_custom_db();
+        let db = software_db(&ctx).await;
+
+        let x_0_stale = row_with_counters(&master, PATH_X, 0, 1, 0);
+        let x_0 = row_with_counters(&master, PATH_X, 0, 4, 2);
+        let y_0 = row_with_counters(&master, PATH_Y, 0, 3, 1);
+        db.set_aside_account(x_0_stale).await.expect("!set_aside_account");
+        db.set_aside_account(y_0.clone()).await.expect("!set_aside_account");
+        db.upload_new_account(x_0.clone()).await.expect("!upload");
+
+        assert_eq!(load_at(&db, &master, PATH_X).await, vec![x_0.clone()]);
+        assert_eq!(stored_rows(&db).await, vec![x_0]);
+        assert_eq!(set_aside_rows(&db).await, vec![y_0]);
     }
 
     /// The loaders clear the account table when a stored row cannot be read. A set-aside account that would come back
@@ -1527,6 +1566,18 @@ mod tests {
 
     #[cfg(target_arch = "wasm32")]
     #[wasm_bindgen_test]
+    async fn test_a_stale_set_aside_copy_of_a_held_account_is_deleted() {
+        test_a_stale_set_aside_copy_of_a_held_account_is_deleted_impl().await
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn test_a_stale_set_aside_copy_of_a_held_account_is_deleted() {
+        block_on(test_a_stale_set_aside_copy_of_a_held_account_is_deleted_impl())
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen_test]
     async fn test_an_unreadable_row_does_not_take_a_set_aside_account() {
         test_an_unreadable_row_does_not_take_a_set_aside_account_impl().await
     }
@@ -1576,24 +1627,49 @@ mod tests {
         block_on(test_two_coins_of_one_login_use_the_set_aside_store_impl())
     }
 
-    /// The set-aside store is per login: it opens under the context's own database identity, never under one name for
-    /// every login, so a second login sees none of the first one's set-aside rows, even for the same wallet id.
+    /// The set-aside store is per login: it opens under the context's database namespace and the login's digest, never
+    /// under one name for every login. The two logins here share the namespace and differ only by the digest, and
+    /// both storages use the same wallet id, so only the database identity can keep their rows apart.
     #[cfg(target_arch = "wasm32")]
     #[wasm_bindgen_test]
     async fn test_set_aside_rows_are_per_login() {
-        let master = master_of(SEED_MNEMONIC);
-        let first_login = mm_ctx_with_custom_db();
-        let second_login = mm_ctx_with_custom_db();
-        let first_db = software_db(&first_login).await;
-        let second_db = software_db(&second_login).await;
+        use common::log::LogState;
+        use mm2_core::DbNamespaceId;
 
+        let namespace = DbNamespaceId::for_test();
+        let login = |rmd160: H160| {
+            let mut ctx = mm2_core::mm_ctx::MmCtx::with_log_state(LogState::in_memory());
+            ctx.rmd160.pin(rmd160).unwrap();
+            ctx.db_namespace = namespace;
+            MmArc::new(ctx)
+        };
+        let first_login = login(H160::from("00000000000000000000000000000000000000a1"));
+        let second_login = login(H160::from("00000000000000000000000000000000000000a2"));
+        assert_ne!(first_login.rmd160(), second_login.rmd160());
+        let wallet_digest = H160::from("0000000000000000000000000000000000000001");
+        let first_db =
+            HDWalletCoinStorage::init_with_rmd160(&first_login, "DOC".to_owned(), wallet_digest, wallet_digest)
+                .await
+                .expect("!init: first login");
+        let second_db =
+            HDWalletCoinStorage::init_with_rmd160(&second_login, "DOC".to_owned(), wallet_digest, wallet_digest)
+                .await
+                .expect("!init: second login");
+        assert_eq!(first_db.wallet_id().mm2_rmd160, second_db.wallet_id().mm2_rmd160);
+
+        let master = master_of(SEED_MNEMONIC);
         let x_0 = row_with_counters(&master, PATH_X, 0, 1, 0);
+        let x_1 = row_with_counters(&master, PATH_X, 1, 2, 0);
         first_db
             .set_aside_account(x_0.clone())
             .await
             .expect("!set_aside_account");
+        second_db
+            .set_aside_account(x_1.clone())
+            .await
+            .expect("!set_aside_account");
         assert_eq!(set_aside_rows(&first_db).await, vec![x_0]);
-        assert!(set_aside_rows(&second_db).await.is_empty());
+        assert_eq!(set_aside_rows(&second_db).await, vec![x_1]);
     }
 
     /// An older build still opens the account table: its columns are unchanged and it has no index; the set-aside
