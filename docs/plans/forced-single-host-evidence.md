@@ -205,27 +205,35 @@ time has passed on the chain. That fee is spent by the person's own call.
    undetermined, as in section 2.
 
 **Sending, not concluding.** The relaxed read covers building and sending the
-refund. It does not cover the conclusion that the swap is refunded.
+refund. It does not cover the conclusion that the payment is refunded.
 
 - The refund is sent through any answering host.
-- The swap reaches its refunded and finished state only when the refund
-  transaction is seen confirmed under the normal rule: two agreeing hosts, the
-  trusted node, or the operator's own daemon.
-- Until then the swap's record shows a state such as "refund sent, not yet
+- A manual recovery writes no event to the saved swap. Its outcome is an
+  entry in the swap's recovery record (ch.51 §51.6H), which
+  `my_swap_recovery_status` answers. An entry of a refund sent this way says
+  so.
+- The entry counts as confirmed only when the refund transaction is seen
+  confirmed under the normal rule: two agreeing hosts, the trusted node, or
+  the operator's own daemon.
+- Until then the recovery status shows a state such as "refund sent, not yet
   independently confirmed", and the swap stays recoverable.
 - The node sends the refund again at intervals and keeps checking. A later
   call or a restart takes it up again.
 - A wallet can show "refund sent, waiting for confirmation" instead of success.
 
-The reason for the strict conclusion: a refunded mark that rests on one host's
+The reason for the strict conclusion: a success that rests on one host's
 answer could keep the user from trying again while the payment is still open
 to the counterparty's claim. A taker payment stays claimable with the secret
 after its lock time, until it is refunded.
 
 **Feasibility: high.** The call already reaches the refund through the R100
 reads, so the change is in the read that decides "agreed or undetermined" for
-a manual refund. The new part is the state between sending and conclusion.
-Today the call answers `RefundedMyPayment` as soon as the refund is broadcast.
+a manual refund. The recovery record already holds each attempt with its
+transaction, and a repeated call can send a recorded transaction again
+(ch.51 §51.6J). The new part is the state between sending and conclusion:
+the mark on the entry, the follow-up until the confirmation, and the answer
+of the call. Today the call answers `RefundedMyPayment` as soon as the refund
+is broadcast.
 
 **Open question: the same route for automatic refunds.** The refund that a
 swap sends by itself could take the same route: sent on the answer of one host
@@ -259,8 +267,8 @@ still refuses the call, as today.
 
 **Open points for this part.**
 
-- Whether the state between sending and conclusion needs a new swap event or
-  a status field, and how wallets display it.
+- How an entry of the recovery record marks the state between sending and
+  conclusion, what the call answers for it, and how wallets display it.
 - What ends that state for a coin that never gets a second answering host
   again.
 - How the open question above fits the swap-recovery-retry switch (plan
