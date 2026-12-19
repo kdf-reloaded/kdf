@@ -2982,6 +2982,59 @@ trusted node and an own daemon are each judged alone. A token and its platform
 share one read. A running swap sends its payment while the check fails. KMD is
 checked like every other coin.
 
+*Status note (2026-12-18, clean side; Reloaded-original; maintainer decisions
+of 2026-12-18). Keep-alives on their own clock; the pause checks in their own
+round.* It adds no condition to R100 and changes no sentence above. It changes
+when the maker's checks of item 2 of the status note of 2026-11-26, of item 2
+of the second status note of 2026-12-17 and of the chain-room pause (its item
+4) run, not what they judge.
+
+1. *Keep-alives.* The keep-alives of the own maker orders go out every 30
+   seconds on their own and use the pause state the last check round set; they
+   never wait for a check. A round that comes late, because the process was
+   held up, goes out at once; rounds missed meanwhile are not made up, and the
+   next one is due 30 seconds after the late one. A keep-alive round is never
+   skipped: peers drop an order after 90 seconds without one, and a skipped
+   round plus one lost message would reach that. The first keep-alive comes 30
+   seconds after the start, as before; should the first check round not have
+   ended by then, it goes out on the empty state. The round after a relay
+   joined the relay mesh also uses the stored state.
+2. *Check rounds.* A check round runs at the start and then every 30 seconds,
+   counted from the start of the previous one, and never beside another: when
+   a round runs longer, the next one waits for its end. If it can then start
+   no more than 15 seconds after its due time it starts at once; otherwise it
+   is dropped and the next one is due at the following tick. So rounds start
+   at least 30 seconds apart, and a pause or a resume moves by at most one
+   round.
+3. *Together.* A round judges every coin of the own orders at the same time,
+   and the chain-room check beside them. A coin's judgement that takes longer
+   than 10 seconds is dropped, and the coin keeps its state until the next
+   round; the questions to its hosts go on and count then. A coin found
+   unreadable is therefore paused at the latest one round later.
+4. *One step.* The results of a round and the pairs they pause are set in one
+   step, in the order of the tickers, one log line per change as before. A
+   new order that starts paused while a round runs stays paused after that
+   round, also when the round's snapshot of the orders does not hold it yet.
+5. *Precision of item 3 of the second status note of 2026-12-17.* "A swap start
+   is declined at once" means: after its first failed attempt.
+6. *Known limits.* An order whose coin resumes between the judgement of the new
+   order and its entry among the own orders is announced only by the next
+   maintenance pass. A pair paused for a new order stays paused while that
+   order's coin is paused, also when the order is cancelled meanwhile; other
+   orders of the same order-book pair (an alias ticker) then keep their pause
+   until the coin is ready.
+
+**T77.** *Keep-alives and check rounds.* With scripted coins whose judgement
+takes a set time, relative to the limit (shorter under test): three coins
+below the limit end a round in about the time of one; a coin above the limit
+keeps its state and stays among the coins the chain-room check and the
+re-announcement see; the log lines of a round come in ticker order whatever
+order the judgements end in; a keep-alive round runs, on the stored state and
+without a check, while a check round hangs; a check round longer than the
+interval is not joined by a second one; the schedule rules of items 1 and 2
+hold; a new order on a paused coin created while a round runs gets no
+keep-alive after the round; the check loop ends when the node stops.
+
 > **Status note (2026-11-27, Reloaded-original, clean side; maintainer
 > decision of 2026-11-27).** The confirmation wait of an EVM coin under
 > the agreed-reads policy is agreed by two nodes for every caller. The
@@ -8729,6 +8782,11 @@ reference rows alike.
   the maintainer's decision of 2026-12-17 and rests on this repository's code.
   Reloaded-original; it takes no reference input and no forbidden-class input
   and changes no sentence of the chapter.
+- *Clean-side addition of 2026-12-18:* the status note of that date under R100
+  (keep-alives on their own clock; the pause checks in their own round) and
+  T77. It records the maintainer's decisions of 2026-12-18 and rests on this
+  repository's code. Reloaded-original; it takes no reference input and no
+  forbidden-class input and changes no sentence of the chapter.
 - *Clean-side addition of 2026-12-18 (PR #658):* the status note of that
   date at the end of §51.6M (swaps that ended while the taker could not
   claim are opened again), the notes of that date after R6, R76, R102 and

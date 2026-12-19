@@ -11,8 +11,9 @@
 //! - [`EvidencePause`] — the paused coins and the paused order-book pairs of this node, kept in the
 //!   `OrdermatchContext`.
 //! - [`pair_not_ready`] — the text of the first coin of a pair that is not ready.
-//! - [`refresh_maker_pauses`] — the step of the keep-alive loop that judges the coins of the own maker orders, and the
+//! - [`refresh_maker_pauses`] — the round of the check loop that judges the coins of the own maker orders, and the
 //!   room of the orders (`chain_pause`), and announces again the orders that neither pause holds back any more.
+//! - [`PAUSE_JUDGE_TIMEOUT_SECS`] — the longest one coin's judgement may take in a round.
 //! - [`paused_line`], [`resumed_line`], [`taker_refusal_text`] — the user-visible texts.
 //!
 //! # Invariants
@@ -22,6 +23,16 @@
 //! - A paused order is never cancelled.
 
 use super::*;
+use common::custom_futures::FutureTimerExt;
+use futures::future::join_all;
+
+/// The longest the judgement of one coin may take in a round of the check loop (maintainer decision of 2026-12-18). A
+/// judgement that takes longer is dropped: the coin keeps its state until the next round, and the questions to its
+/// hosts, which run as their own tasks, go on and count then.
+#[cfg(not(test))]
+pub(crate) const PAUSE_JUDGE_TIMEOUT_SECS: f64 = 10.;
+#[cfg(test)]
+pub(crate) const PAUSE_JUDGE_TIMEOUT_SECS: f64 = 2.;
 
 /// The coins whose swap evidence is not available now and the order-book pairs whose keep-alives are skipped.
 #[derive(Debug, Default)]
@@ -31,12 +42,26 @@ pub(crate) struct EvidencePause {
     /// The order-book pairs of the own maker orders with a paused coin, each with the not-ready texts of its paused
     /// coins; their keep-alives are not sent.
     paused_pairs: HashMap<AlbOrderedOrderbookPair, Vec<String>>,
+    /// The pairs paused for a new order (`setprice`, a taker order that becomes a maker order), which the order
+    /// snapshot of a running check round may not hold; see [`EvidencePause::rebuild_paused_pairs`].
+    new_order_pairs: HashMap<AlbOrderedOrderbookPair, NewOrderPause>,
+    /// Counts the pauses of pairs for a new order; a check round reads it before its order snapshot.
+    generation: u64,
     /// The INFO lines logged since the node started, in order.
     #[cfg(test)]
     lines: Vec<String>,
     /// The WARN lines of the new orders that started paused, in order.
     #[cfg(test)]
     new_order_lines: Vec<String>,
+}
+
+/// The new orders that paused a pair.
+#[derive(Debug)]
+struct NewOrderPause {
+    /// The value of [`EvidencePause::generation`] at the last of these pauses.
+    generation: u64,
+    /// The base and the rel of each of these orders.
+    coins: Vec<(String, String)>,
 }
 
 /// How a coin's state changed.
@@ -72,10 +97,69 @@ impl EvidencePause {
     /// Whether the keep-alive of the order-book pair `alb_pair` is skipped.
     pub(crate) fn is_pair_paused(&self, alb_pair: &str) -> bool { self.paused_pairs.contains_key(alb_pair) }
 
-    /// Adds the order-book pair of an order of `base` and `rel` that starts paused.
+    /// Adds the order-book pair of a new order of `base` and `rel` that starts paused, and marks it for the check
+    /// round that runs meanwhile.
     fn pause_pair(&mut self, alb_pair: AlbOrderedOrderbookPair, base: &str, rel: &str) {
+        self.generation += 1;
+        let mark = self.new_order_pairs.entry(alb_pair.clone()).or_insert(NewOrderPause {
+            generation: 0,
+            coins: Vec::new(),
+        });
+        mark.generation = self.generation;
+        let coins = (base.to_owned(), rel.to_owned());
+        if !mark.coins.contains(&coins) {
+            mark.coins.push(coins);
+        }
+        self.add_paused_pair(alb_pair, base, rel);
+    }
+
+    /// Adds the order-book pair of an order of `base` and `rel` to the paused pairs.
+    fn add_paused_pair(&mut self, alb_pair: AlbOrderedOrderbookPair, base: &str, rel: &str) {
         let texts = self.texts_of(base, rel);
         note_texts(self.paused_pairs.entry(alb_pair).or_default(), texts);
+    }
+
+    /// Sets the paused pairs after a check round has recorded its judgements, and returns the paused pairs before.
+    /// A pair is paused when an order of the round's snapshot (`own_orders`) has a paused coin.
+    ///
+    /// A new order can be paused while the round runs: `pause_pair` is called when the order's coins are judged, for
+    /// `setprice` before the order is among the own orders, so the round's snapshot may not hold the order. Its pair is
+    /// kept by a mark of the new orders that paused it, while one of the coins of those orders is still paused, and in
+    /// any case when the mark is newer than the generation the round read before its snapshot (`snapshot_generation`):
+    /// then the snapshot may not hold the order, and the round's judgement of its coins may be older than the order's
+    /// own. The next round, whose snapshot holds the order, judges it like any other; its pair, paused before, is then
+    /// announced again when it leaves the pause.
+    fn rebuild_paused_pairs(
+        &mut self,
+        own_orders: &[OwnOrder],
+        snapshot_generation: u64,
+    ) -> HashMap<AlbOrderedOrderbookPair, Vec<String>> {
+        let before = std::mem::take(&mut self.paused_pairs);
+        for own in own_orders {
+            if self.is_paused(&own.base) || self.is_paused(&own.rel) {
+                self.add_paused_pair(own.alb_pair.clone(), &own.base, &own.rel);
+            }
+        }
+        for (alb_pair, mark) in std::mem::take(&mut self.new_order_pairs) {
+            let newer = mark.generation > snapshot_generation;
+            let coin_paused = mark
+                .coins
+                .iter()
+                .any(|(base, rel)| self.is_paused(base) || self.is_paused(rel));
+            if !newer && !coin_paused {
+                continue;
+            }
+            for (base, rel) in &mark.coins {
+                self.add_paused_pair(alb_pair.clone(), base, rel);
+            }
+            // A pair kept for a newer mark whose coins the round found ready keeps the texts it had.
+            let texts = self.paused_pairs.entry(alb_pair.clone()).or_default();
+            if texts.is_empty() {
+                note_texts(texts, before.get(&alb_pair).cloned().unwrap_or_default());
+            }
+            self.new_order_pairs.insert(alb_pair, mark);
+        }
+        before
     }
 
     /// The not-ready texts of those of the two coins that are paused, base first.
@@ -200,22 +284,10 @@ pub(crate) async fn pair_not_ready(first: &MmCoinEnum, second: &MmCoinEnum) -> O
     first.err().or_else(|| second.err())
 }
 
-/// Judges one coin and records its state: `Ok` or the coin's text, and the change.
-async fn judge(ordermatch_ctx: &OrdermatchContext, coin: &MmCoinEnum) -> (Result<(), String>, PauseChange) {
-    // The maker's pause: a host whose retries are pending still counts (CRD ch.51 R100, readiness retries).
-    let readiness = coin.swap_evidence_ready_for_pause().await;
-    let mut pause = ordermatch_ctx.evidence_pause.lock();
-    let change = match &readiness {
-        Ok(()) => pause.note_ready(coin.ticker()),
-        Err(not_ready) => pause.note_not_ready(coin.ticker(), not_ready),
-    };
-    (readiness, change)
-}
-
 /// Judges the coins of a new maker order (`setprice`; a taker order that becomes a maker order is judged by
 /// [`converted_maker_order_starts_paused`]): the not-ready texts of the coins that are not ready, base first (empty
 /// when the order does not start paused). A non-empty answer records the paused coin (with its INFO line at a change)
-/// and the order's pair. A coin that is ready is left to the keep-alive loop, which re-announces the other orders of a
+/// and the order's pair. A coin that is ready is left to the check loop, which re-announces the other orders of a
 /// coin that recovered.
 pub(crate) async fn new_maker_order_starts_paused(
     ordermatch_ctx: &OrdermatchContext,
@@ -243,7 +315,7 @@ pub(crate) async fn new_maker_order_starts_paused(
 
 /// Judges, without asking any node, whether the maker order a timed-out taker order becomes starts paused: `true`
 /// when one of its coins is paused now, which records the order's pair. It runs while the taker orders are locked, so
-/// it never waits on a probe; a coin that is not ready but not paused yet is judged by the next keep-alive refresh,
+/// it never waits on a probe; a coin that is not ready but not paused yet is judged by the next check round,
 /// which pauses the order's pair then, and a request for the order meanwhile is still declined by [`pair_not_ready`].
 pub(crate) fn converted_maker_order_starts_paused(ordermatch_ctx: &OrdermatchContext, order: &MakerOrder) -> bool {
     let mut pause = ordermatch_ctx.evidence_pause.lock();
@@ -269,13 +341,16 @@ pub(crate) struct OwnOrder {
     pub(crate) min_base_vol: MmNumber,
 }
 
-/// The step of the keep-alive loop before the keep-alives (maintainer decisions of 2026-11-25/26 and 2026-12-15):
-/// judges every coin of the own maker orders (a check that, in the healthy case, sends nothing) and the room of the
-/// orders in the wallet's chains of unconfirmed transactions ([`refresh_chain_pause`]), logs one INFO line per change,
-/// sets the order-book pairs whose keep-alives are skipped, and announces again in full the orders of a coin that is
-/// ready again and every order of a pair that is no longer paused, unless the order's pair is still paused for either
-/// cause. Orders whose coins are not active are left alone.
+/// A round of the check loop (maintainer decisions of 2026-11-25/26, 2026-12-15 and 2026-12-18; the keep-alives
+/// only read what it sets): judges every coin of the own maker orders (a check that, in the healthy case, sends
+/// nothing), all at the same time and each for at most [`PAUSE_JUDGE_TIMEOUT_SECS`], and beside them the room of the
+/// orders in the wallet's chains of unconfirmed transactions ([`refresh_chain_pause`]); logs one INFO line per change,
+/// in ticker order; sets the order-book pairs whose keep-alives are skipped; and announces again in full the orders of
+/// a coin that is ready again and every order of a pair that is no longer paused, unless the order's pair is still
+/// paused for either cause. Orders whose coins are not active are left alone.
 pub(crate) async fn refresh_maker_pauses(ctx: &MmArc, ordermatch_ctx: &OrdermatchContext) {
+    // Read before the snapshot: a pair paused for a new order after this is kept by the rebuild below.
+    let snapshot_generation = ordermatch_ctx.evidence_pause.lock().generation;
     // What each order needs, copied under its lock, which is released at once.
     let orders = ordermatch_ctx.maker_orders_ctx.lock().clone_orders();
     let mut tickers: BTreeSet<String> = BTreeSet::new();
@@ -294,39 +369,56 @@ pub(crate) async fn refresh_maker_pauses(ctx: &MmArc, ordermatch_ctx: &Ordermatc
         });
     }
 
+    // Every active coin is looked up first, outside any time limit, so that a coin whose judgement is dropped stays
+    // among the coins the chain-room pause and the re-announcement see. A coin that is not active is left out.
     let mut coins: HashMap<String, MmCoinEnum> = HashMap::new();
-    let mut resumed: HashSet<String> = HashSet::new();
-    for ticker in tickers {
-        let Ok(Some(coin)) = lp_coinfind(ctx, &ticker).await else {
-            continue;
-        };
-        if judge(ordermatch_ctx, &coin).await.1 == PauseChange::Resumed {
-            resumed.insert(ticker.clone());
+    for ticker in &tickers {
+        if let Ok(Some(coin)) = lp_coinfind(ctx, ticker).await {
+            coins.insert(ticker.clone(), coin);
         }
-        coins.insert(ticker, coin);
     }
 
-    let left_chain_pause = refresh_chain_pause(ctx, ordermatch_ctx, &own_orders, &coins).await;
+    // All coins at the same time, each for at most the limit, and the chain-room pause beside them. The maker's pause:
+    // a host whose retries are pending still counts (CRD ch.51 R100, readiness retries).
+    let judged: Vec<&String> = tickers.iter().filter(|ticker| coins.contains_key(*ticker)).collect();
+    let judgements = join_all(judged.iter().map(|ticker| {
+        coins[*ticker]
+            .swap_evidence_ready_for_pause()
+            .timeout_secs(PAUSE_JUDGE_TIMEOUT_SECS)
+    }));
+    let (judgements, left_chain_pause) = futures::join!(
+        judgements,
+        refresh_chain_pause(ctx, ordermatch_ctx, &own_orders, &coins)
+    );
 
     // An order is announced again when one of its coins resumed, and every order of a pair whose keep-alives were
     // skipped and no longer are: the pair is shared by the orders of every ticker with the same order-book ticker (a
     // coin and its alias), so an order whose own coins never paused lost its keep-alives too.
     let mut to_announce = Vec::new();
     {
+        // One hold of the lock for the results and the paused pairs, so that no keep-alive sees a coin paused and its
+        // pair not. The results are recorded in ticker order, whatever order the judgements ended in; a dropped
+        // judgement changes nothing.
         let mut pause = ordermatch_ctx.evidence_pause.lock();
-        let before = std::mem::take(&mut pause.paused_pairs);
-        for own in &own_orders {
-            if pause.is_paused(&own.base) || pause.is_paused(&own.rel) {
-                pause.pause_pair(own.alb_pair.clone(), &own.base, &own.rel);
+        let mut resumed: HashSet<&str> = HashSet::new();
+        for (ticker, judgement) in judged.into_iter().zip(judgements) {
+            let change = match judgement {
+                Ok(Ok(())) => pause.note_ready(ticker),
+                Ok(Err(not_ready)) => pause.note_not_ready(ticker, &not_ready),
+                Err(_dropped) => continue,
+            };
+            if change == PauseChange::Resumed {
+                resumed.insert(ticker);
             }
         }
+        let before = pause.rebuild_paused_pairs(&own_orders, snapshot_generation);
         let chain_pause = ordermatch_ctx.chain_pause.lock();
         for own in &own_orders {
             if pause.is_pair_paused(&own.alb_pair) || chain_pause.is_pair_paused(&own.alb_pair) {
                 continue;
             }
-            if resumed.contains(&own.base)
-                || resumed.contains(&own.rel)
+            if resumed.contains(own.base.as_str())
+                || resumed.contains(own.rel.as_str())
                 || before.contains_key(&own.alb_pair)
                 || left_chain_pause.contains(&own.alb_pair)
             {
