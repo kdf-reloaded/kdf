@@ -558,7 +558,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   refund because the payment is no longer in the sent state, the maker reads it once more. The refusal alone
   decides nothing. A finished swap with the empty refund shows it in `my_swap_status` and the other status
   answers. `recover_funds_of_swap` answers for it as for any refunded swap. This applies to ETH and ERC20 tokens.
-  Detail: PR #N; CRD ch.51, status note of 2026-12-19 after R118.
+  Detail: PR #670; CRD ch.51, status note of 2026-12-19 after R118.
 
 ### Fixed
 
@@ -961,7 +961,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   shown refunded by the contract and no node returns the refund's log, the refund event of the swap has an empty
   `tx_hex` and `tx_hash`. A client that needs the refund's transaction hash does not get it in this case. A swap
   contract that stores another payment hash than the one the node computes is never read this way. Its refunds
-  stay undetermined as before. V2 swaps are not covered. Detail: PR #N; CRD ch.51, status note of 2026-12-19 after
+  stay undetermined as before. V2 swaps are not covered. Detail: PR #670; CRD ch.51, status note of 2026-12-19 after
   R118.
 
 ## [0.5.3-beta.1] — 2026-12-12
