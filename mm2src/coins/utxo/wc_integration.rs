@@ -281,7 +281,7 @@ impl UtxoStandardCoin {
                     .await
                     .map_err(|e| WalletConnectError::Relay(format!("genesis header query failed: {e:?}")))?;
                 let policy = HeaderReadPolicy::for_conf(&self.as_ref().conf);
-                let header = policy.read_header(&header_bytes.0).map_err(|e| {
+                let header = policy.read_header(&header_bytes.0, 0).map_err(|e| {
                     WalletConnectError::InvalidResponse(format!(
                         "genesis header decode failed: {}",
                         e.reason(|e| format!("{e:?}"))

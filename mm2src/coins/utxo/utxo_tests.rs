@@ -7546,7 +7546,7 @@ mod header_layout_fallback_tests {
         bytes: &[u8],
         count: usize,
     ) -> Result<u32, FallbackReadError<serialization::Error>> {
-        let headers = HeaderReadPolicy::for_conf(conf).read_list(bytes, count)?;
+        let headers = HeaderReadPolicy::for_conf(conf).read_list(bytes, count, 0)?;
         let mut times: Vec<u32> = headers.into_iter().map(|h| h.time).collect();
         Ok(common::median(times.as_mut_slice()).unwrap())
     }
@@ -8910,7 +8910,9 @@ pub(crate) mod header_read_path_tests {
             for families in [None, Some(&[][..])] {
                 let conf = conf_from_protocol(protocol.clone(), families).unwrap();
                 assert!(
-                    HeaderReadPolicy::for_conf(&conf).read_list(&fx.list, fx.count).is_err(),
+                    HeaderReadPolicy::for_conf(&conf)
+                        .read_list(&fx.list, fx.count, 0)
+                        .is_err(),
                     "{protocol} {families:?}: the list read must yield no value"
                 );
                 let coin = coin_from_protocol(protocol.clone(), families);
@@ -8957,7 +8959,7 @@ pub(crate) mod header_read_path_tests {
         );
         // A window the Kerrigan layout refuses is refused by the list read: no layout of the cascade reads it.
         let policy = policy_of(&coin);
-        assert!(policy.read_list(&fx.list[..fx.list.len() - 1], fx.count).is_err());
+        assert!(policy.read_list(&fx.list[..fx.list.len() - 1], fx.count, 0).is_err());
         assert!(!logged(&coin));
     }
 
@@ -10849,7 +10851,7 @@ mod header_time_only_tests {
         let conf = conf_default();
         let policy = HeaderReadPolicy::for_conf(&conf);
         assert!(matches!(
-            policy.read_list(&bytes, 5),
+            policy.read_list(&bytes, 5, 0),
             Err(crate::utxo::header_layout_fallback::FallbackReadError::Ambiguous(_))
         ));
         assert_eq!(

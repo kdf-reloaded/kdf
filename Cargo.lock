@@ -4829,6 +4829,7 @@ dependencies = [
  "kdf_crypto",
  "kdf_primitives",
  "rustc-hex",
+ "serde_json",
 ]
 
 [[package]]

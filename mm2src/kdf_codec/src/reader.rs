@@ -137,6 +137,10 @@ impl<'a> Reader<&'a [u8]> {
             coin_variant,
         }
     }
+
+    /// How many bytes of the slice are not consumed yet, a byte held by [`Reader::is_finished`]'s
+    /// look-ahead included.
+    pub fn remaining_len(&self) -> usize { self.buffer.len() + usize::from(self.peeked.is_some()) }
 }
 
 impl<T> io::Read for Reader<T>
@@ -317,6 +321,19 @@ mod tests {
 
         let mut reader = Reader::from_read(bytes.as_slice());
         assert_eq!(reader.read_list_max::<u8>(usize::MAX), Err(Error::UnexpectedEnd));
+    }
+
+    #[test]
+    fn remaining_len_counts_the_look_ahead_byte() {
+        let bytes = [1u8, 2, 3, 4, 5];
+        let mut reader = Reader::new(&bytes);
+        assert_eq!(reader.remaining_len(), 5);
+        let _: u16 = reader.read().unwrap();
+        assert_eq!(reader.remaining_len(), 3);
+        assert!(!reader.is_finished());
+        assert_eq!(reader.remaining_len(), 3);
+        let _: u8 = reader.read().unwrap();
+        assert_eq!(reader.remaining_len(), 2);
     }
 
     #[test]

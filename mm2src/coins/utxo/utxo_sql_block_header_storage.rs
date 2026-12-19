@@ -223,13 +223,14 @@ impl SqliteBlockHeadersStorage {
                         reason: e.to_string(),
                     })
                 })?;
-                let header = selfi.1.read_header(&bytes).map_err(|e| {
+                let height = height.max(0) as u64;
+                let header = selfi.1.read_header(&bytes, height).map_err(|e| {
                     MmError::new(BlockHeaderStorageError::DecodeError {
                         ticker: ticker.clone(),
                         reason: e.reason(|e| e.to_string()),
                     })
                 })?;
-                headers.push((height.max(0) as u64, header));
+                headers.push((height, header));
             }
             Ok(headers)
         })
@@ -306,13 +307,13 @@ impl BlockHeaderStorageOps for SqliteBlockHeadersStorage {
                 ticker: for_coin.to_string(),
                 reason: e.to_string(),
             })?;
-            let header = self
-                .1
-                .read_header(&header_bytes)
-                .map_err(|e| BlockHeaderStorageError::DecodeError {
-                    ticker: for_coin.to_string(),
-                    reason: e.reason(|e| e.to_string()),
-                })?;
+            let header =
+                self.1
+                    .read_header(&header_bytes, height)
+                    .map_err(|e| BlockHeaderStorageError::DecodeError {
+                        ticker: for_coin.to_string(),
+                        reason: e.reason(|e| e.to_string()),
+                    })?;
             return Ok(Some(header));
         }
         Ok(None)

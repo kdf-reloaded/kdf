@@ -150,7 +150,7 @@ where
         None => {
             let bytes = client.blockchain_block_header(height).compat().await?;
             let policy = HeaderReadPolicy::for_conf(&coin.as_ref().conf);
-            let header = policy.read_header(&bytes.0).map_err(|e| match e {
+            let header = policy.read_header(&bytes.0, height).map_err(|e| match e {
                 FallbackReadError::Rejected(e) => GetBlockHeaderError::SerializationError(e),
                 FallbackReadError::Ambiguous(reason) => GetBlockHeaderError::InvalidResponse(reason),
             })?;
@@ -197,7 +197,7 @@ where
         None => {
             let bytes = client.blockchain_block_header(height).compat().await?;
             let policy = HeaderReadPolicy::for_conf(&coin.as_ref().conf);
-            policy.read_header(&bytes.0).map_to_mm(|e| match e {
+            policy.read_header(&bytes.0, height).map_to_mm(|e| match e {
                 FallbackReadError::Rejected(e) => GetBlockHeaderError::SerializationError(e),
                 FallbackReadError::Ambiguous(reason) => GetBlockHeaderError::InvalidResponse(reason),
             })
@@ -365,7 +365,7 @@ pub(crate) async fn verify_anchor_header(
         .await
         .map_err(|e| e.to_string())?;
     let header = policy
-        .read_header(&bytes.0)
+        .read_header(&bytes.0, anchor.height)
         .map_err(|e| e.reason(|e| format!("{:?}", e)))?;
     // The configured hash is in the displayed (big-endian) hex form; reverse it for comparison.
     let configured_hash = anchor

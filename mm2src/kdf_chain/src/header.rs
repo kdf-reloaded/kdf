@@ -1,9 +1,10 @@
 //! Block header model spanning every coin variant supported by KDF.
 //!
 //! The base layout is the 80-byte Bitcoin header (version, prev-hash, merkle
-//! root, time, bits, nonce). Every other field is an optional extension
-//! conditioned on `version` and — for Qtum — on the runtime coin variant
-//! threaded through the `Reader`.
+//! root, time, bits, nonce). Every other field is an optional extension that
+//! the coin's header layout reads (CRD ch.37 §37.5): the layouts live in
+//! [`layouts`], one file each, behind the [`layout::HeaderLayout`] interface,
+//! and [`driver`] reads single headers and lists through them.
 
 use crypto::dhash256;
 use hex::FromHex;
@@ -14,24 +15,15 @@ use primitives::U256;
 use serialization::{deserialize, serialize, CoinVariant, Deserializable, Reader, Serializable, Stream};
 use std::io;
 
-use crate::raw_header::MIN_RAW_HEADER_SIZE;
-use crate::transaction::{deserialize_tx, OutPoint, Transaction, TxType};
+use crate::transaction::{OutPoint, Transaction};
 
-// Multi-coin block-version magic numbers.
-/// AuxPoW (merged-mining) flag, bit 8 of the block version (CRD ch.37 R37.5.2). The chain ID
-/// sits in the upper 16 bits; the rest of the version is chain-specific and changes over time,
-/// so the flag is the only stable discriminator.
-const AUX_POW_VERSION_BIT: u32 = 0x0000_0100;
-const MTP_POW_VERSION: u32 = 0x2000_1000;
-const PROG_POW_SWITCH_TIME: u32 = 1_635_228_000;
-const QTUM_BLOCK_HEADER_VERSION: u32 = 536_870_912;
-/// Ravencoin KAWPOW.
-const KAWPOW_VERSION: u32 = 805_306_368;
-/// Verus uses bit 16 of the version field to flag verus-blocks.
-const VERUS_VERSION_BIT: u32 = 0x0001_0000;
-/// Flux proof-of-node header (CRD ch.37 R37.5.12a). Exactly this value: the chain's own rule is "100 or above", but a
-/// higher value says nothing about the family on another chain (every version-bits value is higher too).
-const PROOF_OF_NODE_VERSION: u32 = 100;
+mod driver;
+pub mod layout;
+pub mod layouts;
+
+pub use driver::{read_header, read_header_list};
+use layouts::equihash::VERUS_VERSION_BIT;
+use layouts::firo::{MTP_POW_VERSION, PROG_POW_SWITCH_TIME};
 
 /// Wire-level union for the nonce field — Bitcoin uses `u32`, Equihash uses
 /// `H256`.
@@ -72,32 +64,12 @@ impl Serializable for BlockHeaderBits {
 /// address; real branches are at most the depth of a block's transaction tree or of the
 /// merged-mining slot tree (a few tens of levels at the very most).
 const MAX_MERKLE_BRANCH_HASHES: usize = 32;
-/// Upper bound on a header's Equihash/Verus `solution` in bytes (1 MiB). The largest known real
-/// solutions are a few KiB (Equihash 200,9 is 1344 bytes; Verus adds merge-mining data); no chain
-/// of this lineage allows a header larger than its block, and a `u8` list of this size is a trivial
-/// allocation. The aim is only to refuse the multi-gigabyte lengths a hostile server can request.
-const MAX_SOLUTION_BYTES: usize = 1 << 20;
 /// Upper bound in bytes on the block signature a header carries. Two layouts use it: Qtum's
 /// `vch_block_sig_dlgt`, a compact signature (65 bytes) plus, for delegated staking, the delegation fee
 /// and delegation signature, i.e. about 130 bytes; and the block signature of a proof-of-node header
 /// (CRD ch.37 R37.5.12), an encoded signature of about 70 bytes. 4096 leaves a wide margin for
 /// variable-length encodings.
 const MAX_BLOCK_SIG_DLGT_BYTES: usize = 4096;
-
-/// Bits 8 to 11 of a Kerrigan header's version select the mining algorithm and with it the layout
-/// (CRD ch.37 R37.5.11).
-const KERRIGAN_ALGO_MASK: u32 = 0x0000_0F00;
-/// X11: the standard 80-byte header.
-const KERRIGAN_ALGO_X11: u32 = 0x0000;
-/// KawPoW: the standard 80 bytes with the 32-bit nonce kept, then a 44-byte trailer (124 bytes).
-const KERRIGAN_ALGO_KAWPOW: u32 = 0x0200;
-/// Equihash(200,9): the Equihash form with a 1344-byte solution.
-const KERRIGAN_ALGO_EQUIHASH_200_9: u32 = 0x0400;
-/// Equihash(192,7): the Equihash form with a 400-byte solution.
-const KERRIGAN_ALGO_EQUIHASH_192_7: u32 = 0x0600;
-/// Upper bound on a Kerrigan Equihash solution in bytes: the chain's own wire bound. No exact
-/// length is applied per algorithm.
-const KERRIGAN_MAX_SOLUTION_BYTES: usize = 1400;
 
 /// AuxPoW merkle proof branch (used by Doge/Syscoin merged mining).
 #[derive(Clone, Debug, PartialEq, Serializable)]
@@ -269,170 +241,32 @@ impl BlockHeader {
         }
     }
 
-    /// Parses one header from exactly the bytes a chain backend served for it.
-    ///
-    /// The layout is chosen as the [`Deserializable`] impl chooses it, and the
-    /// parse must consume `bytes` exactly. Outside the Qtum variant most
-    /// layouts are inferred from the version value alone, and one version value
-    /// can belong to more than one family: a chain whose blocks signal only
-    /// BIP9 bit 28 produces the KAWPOW version value on standard headers. So
-    /// when that inferred parse does not fit and exactly 80 bytes were served,
-    /// the header is read with the standard 80-byte layout (CRD ch.37 R37.5.6).
-    /// The same holds for version 100, the proof-of-node layout (R37.5.12b): it
-    /// needs at least 145 bytes, so a standard header of that version is never
-    /// taken for one.
+    /// Parses one header from exactly the bytes a chain backend served for it, with the layout of
+    /// `coin_variant` (see [`read_header`]). For the callers that still select by [`CoinVariant`]; leaves
+    /// together with that type. The height passed to the layout is 0: these callers do not know it, and
+    /// no layout reads the height yet.
     ///
     /// # Errors
     ///
-    /// Returns the codec error of the inferred parse when neither reading
-    /// consumes `bytes` exactly.
+    /// As [`read_header`].
     pub fn from_served_bytes(bytes: &[u8], coin_variant: CoinVariant) -> Result<Self, serialization::Error> {
-        // The layouts a coin selects by configuration (R37.5.9) are read by their own readers. Of
-        // them only the mixed layout infers anything per header, and only that one has the
-        // exactly-80-byte fallback; the Riecoin layout has a single fixed length.
-        match coin_variant {
-            CoinVariant::Riecoin => return read_all(bytes, coin_variant, BlockHeader::read_riecoin),
-            CoinVariant::KawpowAuxpowMixed => {
-                return match read_all(bytes, coin_variant, |reader| BlockHeader::read_mixed(reader, true)) {
-                    Err(_) if bytes.len() == MIN_RAW_HEADER_SIZE => {
-                        read_all(bytes, CoinVariant::Standard, BlockHeader::read_standard)
-                    },
-                    parsed => parsed,
-                };
-            },
-            // LBRY fixes its layout unconditionally: a header of any other length is malformed, so
-            // there is no std-80 re-read (R37.5.6).
-            CoinVariant::Lbc => return read_all(bytes, coin_variant, BlockHeader::read_lbc),
-            // Kerrigan takes each header's layout from its own version and has no fixed length, so a
-            // header that does not read exactly is malformed: there is no std-80 re-read (R37.5.11).
-            CoinVariant::Kerrigan => return read_all(bytes, coin_variant, BlockHeader::read_kerrigan),
-            // The trailing field is chosen by the header's own version, a within-family choice that
-            // the guard of R37.5.6 covers.
-            CoinVariant::Pivx => {
-                return match read_all(bytes, coin_variant, BlockHeader::read_pivx) {
-                    Err(_) if bytes.len() == MIN_RAW_HEADER_SIZE => {
-                        read_all(bytes, CoinVariant::Standard, BlockHeader::read_standard)
-                    },
-                    parsed => parsed,
-                };
-            },
-            CoinVariant::Standard | CoinVariant::Qtum => (),
-        }
-        let layout_inferred = !coin_variant.is_qtum();
-        match read_all(bytes, coin_variant, |reader| reader.read()) {
-            Err(_) if layout_inferred && bytes.len() == MIN_RAW_HEADER_SIZE => {
-                read_all(bytes, CoinVariant::Standard, BlockHeader::read_standard)
-            },
-            parsed => parsed,
-        }
+        read_header(layouts::for_variant(coin_variant), bytes, 0)
     }
 
-    /// Parses `count` consecutive headers from the concatenated bytes a chain
-    /// backend served for them (for example the `hex` of an Electrum
-    /// `blockchain.block.headers` response).
-    ///
-    /// The list must end exactly at the end of `bytes`; a list that runs out
-    /// early or leaves trailing bytes is rejected whole, never truncated. The
-    /// standard-layout fallback of [`BlockHeader::from_served_bytes`] applies
-    /// to the whole list when `bytes` is exactly `count` standard headers long.
-    /// The proof-of-node layout (version 100, CRD ch.37 R37.5.12) is chosen header
-    /// by header like the other inferred layouts, so a list that crosses the change
-    /// to it is read at its true boundaries; it can never consume a list of
-    /// standard headers exactly, so such a list always reaches the fallback.
+    /// Parses `count` consecutive headers from the concatenated bytes a chain backend served for them,
+    /// with the layout of `coin_variant` (see [`read_header_list`]). For the callers that still select
+    /// by [`CoinVariant`]; leaves together with that type. The start height passed to the layout is 0,
+    /// as in [`BlockHeader::from_served_bytes`].
     ///
     /// # Errors
     ///
-    /// Returns the codec error of the inferred parse when neither reading
-    /// yields exactly `count` headers ending at the end of `bytes`.
+    /// As [`read_header_list`].
     pub fn list_from_served_bytes(
         bytes: &[u8],
         count: usize,
         coin_variant: CoinVariant,
     ) -> Result<Vec<Self>, serialization::Error> {
-        match coin_variant {
-            CoinVariant::Riecoin => {
-                return read_all(bytes, coin_variant, |reader| {
-                    (0..count).map(|_| BlockHeader::read_riecoin(reader)).collect()
-                });
-            },
-            CoinVariant::KawpowAuxpowMixed => {
-                // Each header's layout, and so its length, comes from its own version field, so the
-                // list is read at its true boundaries. A merged-mined header is exactly 80 bytes
-                // here (the servers strip the proof, R37.5.9b).
-                let mixed = read_all(bytes, coin_variant, |reader| {
-                    (0..count).map(|_| BlockHeader::read_mixed(reader, false)).collect()
-                });
-                return match mixed {
-                    Err(_) if count.checked_mul(MIN_RAW_HEADER_SIZE) == Some(bytes.len()) => {
-                        read_all(bytes, CoinVariant::Standard, |reader| {
-                            (0..count).map(|_| BlockHeader::read_standard(reader)).collect()
-                        })
-                    },
-                    parsed => parsed,
-                };
-            },
-            CoinVariant::Lbc => {
-                return read_all(bytes, coin_variant, |reader| {
-                    (0..count).map(|_| BlockHeader::read_lbc(reader)).collect()
-                });
-            },
-            CoinVariant::Kerrigan => {
-                // Each header's layout, and so its length, comes from its own version field, so the
-                // list is read header by header at the true boundaries, and must end exactly at the
-                // end of `bytes` (R37.5.11.2). No std-80 re-read.
-                return read_all(bytes, coin_variant, |reader| {
-                    (0..count).map(|_| BlockHeader::read_kerrigan(reader)).collect()
-                });
-            },
-            CoinVariant::Pivx => {
-                // Each header's length comes from its own version field, so the list is read at its
-                // true boundaries.
-                let pivx = read_all(bytes, coin_variant, |reader| {
-                    (0..count).map(|_| BlockHeader::read_pivx(reader)).collect()
-                });
-                return match pivx {
-                    Err(_) if count.checked_mul(MIN_RAW_HEADER_SIZE) == Some(bytes.len()) => {
-                        read_all(bytes, CoinVariant::Standard, |reader| {
-                            (0..count).map(|_| BlockHeader::read_standard(reader)).collect()
-                        })
-                    },
-                    parsed => parsed,
-                };
-            },
-            CoinVariant::Standard | CoinVariant::Qtum => (),
-        }
-        let layout_inferred = !coin_variant.is_qtum();
-        match read_all(bytes, coin_variant, |reader| {
-            (0..count).map(|_| reader.read()).collect()
-        }) {
-            Err(_) if layout_inferred && count.checked_mul(MIN_RAW_HEADER_SIZE) == Some(bytes.len()) => {
-                read_all(bytes, CoinVariant::Standard, |reader| {
-                    (0..count).map(|_| BlockHeader::read_standard(reader)).collect()
-                })
-            },
-            parsed => parsed,
-        }
-    }
-
-    /// Reads the standard 80-byte layout, whatever the version value says.
-    fn read_standard<T: io::Read>(reader: &mut Reader<T>) -> Result<Self, serialization::Error> {
-        let version = reader.read()?;
-        Self::read_standard_after_version(reader, version)
-    }
-
-    /// The rest of the standard 80-byte layout, after its version field was read.
-    fn read_standard_after_version<T: io::Read>(
-        reader: &mut Reader<T>,
-        version: u32,
-    ) -> Result<Self, serialization::Error> {
-        Ok(Self::plain(
-            version,
-            reader.read()?,
-            reader.read()?,
-            reader.read()?,
-            BlockHeaderBits::Compact(reader.read()?),
-            BlockHeaderNonce::U32(reader.read()?),
-        ))
+        read_header_list(layouts::for_variant(coin_variant), bytes, count, 0)
     }
 
     /// A header with the six base fields and no extension.
@@ -471,176 +305,13 @@ impl BlockHeader {
             proof_of_node: None,
         }
     }
-
-    /// Reads the rest of a proof-of-node header, after its version field was read: previous hash, Merkle root,
-    /// final Sapling root, time, compact bits, collateral outpoint and block signature (CRD ch.37 R37.5.12).
-    fn read_proof_of_node_after_version<T: io::Read>(
-        reader: &mut Reader<T>,
-        version: u32,
-    ) -> Result<Self, serialization::Error> {
-        let previous_header_hash = reader.read()?;
-        let merkle_root_hash = reader.read()?;
-        let final_sapling_root = reader.read()?;
-        let time = reader.read()?;
-        let bits = BlockHeaderBits::Compact(reader.read()?);
-        let tail = ProofOfNode {
-            collateral: reader.read()?,
-            block_signature: reader.read_list_max(MAX_BLOCK_SIG_DLGT_BYTES)?,
-        };
-        // The layout has no nonce: the field is not written back while `proof_of_node` is set.
-        let nonce = BlockHeaderNonce::U32(0);
-        let mut header = Self::plain(version, previous_header_hash, merkle_root_hash, time, bits, nonce);
-        header.hash_final_sapling_root = Some(final_sapling_root);
-        header.proof_of_node = Some(tail);
-        Ok(header)
-    }
-
-    /// Reads the 112-byte Riecoin layout: version, previous hash, Merkle root, 64-bit time, bits,
-    /// 256-bit nonce (CRD ch.37 R37.5.9). A time above the 32-bit range is an error, never
-    /// truncated (R37.5.9c).
-    fn read_riecoin<T: io::Read>(reader: &mut Reader<T>) -> Result<Self, serialization::Error> {
-        let version = reader.read()?;
-        let previous_header_hash = reader.read()?;
-        let merkle_root_hash = reader.read()?;
-        let time: u64 = reader.read()?;
-        let time = u32::try_from(time)
-            .map_err(|_| serialization::Error::Custom(format!("header time {time} is above the 32-bit range")))?;
-        let bits = BlockHeaderBits::Compact(reader.read()?);
-        let nonce = BlockHeaderNonce::H256(reader.read()?);
-        let mut header = Self::plain(version, previous_header_hash, merkle_root_hash, time, bits, nonce);
-        header.wide_time = true;
-        Ok(header)
-    }
-
-    /// Reads the 112-byte LBRY layout: the claim-trie root follows the Merkle root, in every header
-    /// whatever its version value (CRD ch.37 R37.5.2, R37.5.5).
-    fn read_lbc<T: io::Read>(reader: &mut Reader<T>) -> Result<Self, serialization::Error> {
-        let version = reader.read()?;
-        let previous_header_hash = reader.read()?;
-        let merkle_root_hash = reader.read()?;
-        let claim_trie_root = reader.read()?;
-        let time = reader.read()?;
-        let bits = BlockHeaderBits::Compact(reader.read()?);
-        let nonce = BlockHeaderNonce::U32(reader.read()?);
-        let mut header = Self::plain(version, previous_header_hash, merkle_root_hash, time, bits, nonce);
-        header.claim_trie_root = Some(claim_trie_root);
-        Ok(header)
-    }
-
-    /// Reads one PIVX header: std-80, then a 32-byte field only for header versions 4, 5, 6 and 8 and
-    /// above; versions 7 and 3 and below are std-80 (CRD ch.37 R37.5.2, R37.5.5).
-    fn read_pivx<T: io::Read>(reader: &mut Reader<T>) -> Result<Self, serialization::Error> {
-        let version: u32 = reader.read()?;
-        let mut header = Self::read_standard_after_version(reader, version)?;
-        if matches!(version, 4..=6) || version >= 8 {
-            header.pivx_trailer = Some(reader.read()?);
-        }
-        Ok(header)
-    }
-
-    /// Reads one Kerrigan header: the layout follows bits 8 to 11 of the header's own version (CRD
-    /// ch.37 R37.5.11). X11 is the standard 80 bytes. KawPoW is the standard 80 bytes, the 32-bit
-    /// nonce included, then the 44-byte trailer. Both Equihash algorithms use one form: a 32-byte
-    /// reserved field between the Merkle root and the time, compact bits, a 256-bit nonce and a
-    /// length-prefixed solution of at most [`KERRIGAN_MAX_SOLUTION_BYTES`]. Any other value of the
-    /// algorithm bits is an error naming the version.
-    fn read_kerrigan<T: io::Read>(reader: &mut Reader<T>) -> Result<Self, serialization::Error> {
-        let version: u32 = reader.read()?;
-        let algorithm = version & KERRIGAN_ALGO_MASK;
-        match algorithm {
-            KERRIGAN_ALGO_X11 | KERRIGAN_ALGO_KAWPOW => {
-                let mut header = Self::read_standard_after_version(reader, version)?;
-                if algorithm == KERRIGAN_ALGO_KAWPOW {
-                    header.kerrigan_kawpow = Some(reader.read()?);
-                }
-                Ok(header)
-            },
-            KERRIGAN_ALGO_EQUIHASH_200_9 | KERRIGAN_ALGO_EQUIHASH_192_7 => {
-                let previous_header_hash = reader.read()?;
-                let merkle_root_hash = reader.read()?;
-                let reserved: H256 = reader.read()?;
-                let time = reader.read()?;
-                let bits = BlockHeaderBits::Compact(reader.read()?);
-                let nonce = BlockHeaderNonce::H256(reader.read()?);
-                let solution: Vec<u8> = reader.read_list_max(KERRIGAN_MAX_SOLUTION_BYTES)?;
-                let mut header = Self::plain(version, previous_header_hash, merkle_root_hash, time, bits, nonce);
-                header.hash_final_sapling_root = Some(reserved);
-                header.solution = Some(solution);
-                Ok(header)
-            },
-            other => Err(serialization::Error::Custom(format!(
-                "Kerrigan header version {version:#010x}: the algorithm bits (8 to 11) hold {:#x}, which the \
-                 chain does not use",
-                other >> 8
-            ))),
-        }
-    }
-
-    /// Reads one header of the mixed KawPoW/merged-mined layout, choosing by the header's own
-    /// version field (CRD ch.37 R37.5.9b): AuxPoW flag bit 8 set -> the standard 80 bytes; clear ->
-    /// the 120-byte KawPoW layout (height, 64-bit nonce and mix hash after the bits), whatever the
-    /// other version bits. With `allow_proof` (a lone header) a merged-mined header's AuxPoW proof
-    /// follows its 80 bytes when the server did not strip it; in a list it never does.
-    fn read_mixed<T: io::Read>(reader: &mut Reader<T>, allow_proof: bool) -> Result<Self, serialization::Error> {
-        let version: u32 = reader.read()?;
-        if version & AUX_POW_VERSION_BIT != 0 {
-            let mut header = Self::read_standard_after_version(reader, version)?;
-            if allow_proof && !reader.is_finished() {
-                header.aux_pow = Some(read_aux_pow(reader)?);
-            }
-            return Ok(header);
-        }
-        // Native header: the trailer carries the nonce, so there is no 32-bit nonce slot.
-        let previous_header_hash = reader.read()?;
-        let merkle_root_hash = reader.read()?;
-        let time = reader.read()?;
-        let bits = BlockHeaderBits::Compact(reader.read()?);
-        let mut header = Self::plain(
-            version,
-            previous_header_hash,
-            merkle_root_hash,
-            time,
-            bits,
-            BlockHeaderNonce::U32(0),
-        );
-        header.n_height = Some(reader.read()?);
-        header.n_nonce_u64 = Some(reader.read()?);
-        header.mix_hash = Some(reader.read()?);
-        Ok(header)
-    }
 }
 
-/// Reads an AuxPoW proof: parent coinbase, parent hash, the two merkle branches and the parent
-/// header, which is std-80 by definition (CRD ch.37 §37.5.4). The parent coinbase is always a
-/// standard Bitcoin (witness) tx. Reading the parent with the version-inferred layout would let a
-/// hostile server nest AuxPoW headers without limit and overflow the stack. The one reader of the
-/// proof layout, shared by the `Deserializable` impl and `read_mixed`.
-fn read_aux_pow<T: io::Read>(reader: &mut Reader<T>) -> Result<AuxPow, serialization::Error> {
-    Ok(AuxPow {
-        coinbase_tx: deserialize_tx(reader, TxType::StandardWithWitness)?,
-        parent_block_hash: reader.read()?,
-        coinbase_branch: reader.read()?,
-        blockchain_branch: reader.read()?,
-        parent_block_header: Box::new(BlockHeader::read_standard(reader)?),
-    })
-}
-
-/// Runs `read` over `bytes` and requires that it consumed every byte.
-fn read_all<'a, R, F>(bytes: &'a [u8], coin_variant: CoinVariant, read: F) -> Result<R, serialization::Error>
-where
-    F: FnOnce(&mut Reader<&'a [u8]>) -> Result<R, serialization::Error>,
-{
-    let mut reader = Reader::new_with_coin_variant(bytes, coin_variant);
-    let value = read(&mut reader)?;
-    if reader.is_finished() {
-        Ok(value)
-    } else {
-        Err(serialization::Error::UnreadData)
-    }
-}
-
+#[cfg(test)] mod equivalence_tests;
 #[cfg(test)] mod kerrigan_tests;
 #[cfg(test)] mod layout_tests;
+#[cfg(test)] mod layouts_tests;
+#[cfg(test)] mod legacy_for_equivalence;
 #[cfg(test)] mod pivx_lbc_tests;
 #[cfg(test)] mod proof_of_node_tests;
 
@@ -731,116 +402,26 @@ impl Serializable for BlockHeader {
 }
 
 impl Deserializable for BlockHeader {
+    /// Reads one header in the form its version value names, as the default layout does (and as the
+    /// Qtum layout does when the reader carries the Qtum variant), without the driver's retry as a
+    /// plain 80-byte header.
     fn deserialize<T: io::Read>(reader: &mut Reader<T>) -> Result<Self, serialization::Error>
     where
         Self: Sized,
     {
-        let mut version: u32 = reader.read()?;
-        // Verus quirk: real version after toggling bit 16 is exactly 4.
-        let is_verus = (version ^ VERUS_VERSION_BIT) == 4;
-        if is_verus {
-            version ^= VERUS_VERSION_BIT;
-        }
-        if version == PROOF_OF_NODE_VERSION && !reader.coin_variant().is_qtum() {
-            return BlockHeader::read_proof_of_node_after_version(reader, version);
-        }
-
-        let previous_header_hash = reader.read()?;
-        let merkle_root_hash = reader.read()?;
-
-        // Sapling chains (Equihash family) inject the final sapling root for v4.
-        let hash_final_sapling_root = if version == 4 { Some(reader.read()?) } else { None };
-        let time = reader.read()?;
-        let bits = if version == 4 {
-            BlockHeaderBits::U32(reader.read()?)
-        } else {
-            BlockHeaderBits::Compact(reader.read()?)
-        };
-        let nonce = if version == 4 {
-            BlockHeaderNonce::H256(reader.read()?)
-        } else if version == KAWPOW_VERSION || (version == MTP_POW_VERSION && time >= PROG_POW_SWITCH_TIME) {
-            // KAWPOW and ProgPoW carry the nonce in their dedicated trailer
-            // sections instead of the standard 4-byte slot.
-            BlockHeaderNonce::U32(0)
-        } else {
-            BlockHeaderNonce::U32(reader.read()?)
-        };
-        let solution = if version == 4 {
-            Some(reader.read_list_max(MAX_SOLUTION_BYTES)?)
-        } else {
-            None
-        };
-
-        let aux_pow = if version & AUX_POW_VERSION_BIT != 0 {
-            // The parent header inside is std-80 by definition (CRD ch.37 §37.5.4); see `read_aux_pow`.
-            Some(read_aux_pow(reader)?)
-        } else {
-            None
-        };
-
-        let prog_pow = if version == MTP_POW_VERSION && time >= PROG_POW_SWITCH_TIME {
-            Some(reader.read()?)
-        } else {
-            None
-        };
-        let mtp_pow = if version == MTP_POW_VERSION && time < PROG_POW_SWITCH_TIME && prog_pow.is_none() {
-            Some(reader.read()?)
-        } else {
-            None
-        };
-
-        // Qtum's PoS-stake fields share their version magic with several other
-        // chains, so they are gated on the runtime coin-variant hint.
-        let (hash_state_root, hash_utxo_root, prevout_stake, vch_block_sig_dlgt) =
-            if version == QTUM_BLOCK_HEADER_VERSION && reader.coin_variant().is_qtum() {
-                (
-                    Some(reader.read()?),
-                    Some(reader.read()?),
-                    Some(reader.read()?),
-                    Some(reader.read_list_max(MAX_BLOCK_SIG_DLGT_BYTES)?),
-                )
-            } else {
-                (None, None, None, None)
-            };
-
-        let (n_height, n_nonce_u64, mix_hash) = if version == KAWPOW_VERSION {
-            (Some(reader.read()?), Some(reader.read()?), Some(reader.read()?))
-        } else {
-            (None, None, None)
-        };
-
-        Ok(BlockHeader {
-            version,
-            previous_header_hash,
-            merkle_root_hash,
-            hash_final_sapling_root,
-            time,
-            bits,
-            nonce,
-            solution,
-            aux_pow,
-            prog_pow,
-            mtp_pow,
-            is_verus,
-            hash_state_root,
-            hash_utxo_root,
-            prevout_stake,
-            vch_block_sig_dlgt,
-            n_height,
-            n_nonce_u64,
-            mix_hash,
-            wide_time: false,
-            claim_trie_root: None,
-            pivx_trailer: None,
-            kerrigan_kawpow: None,
-            proof_of_node: None,
-        })
+        let qtum = reader.coin_variant().is_qtum();
+        layouts::detect::read_by_version(reader, qtum)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::layouts::auxpow::AUX_POW_VERSION_BIT;
+    use super::layouts::equihash::MAX_SOLUTION_BYTES;
+    use super::layouts::kawpow::KAWPOW_VERSION;
+    use super::layouts::qtum::QTUM_BLOCK_HEADER_VERSION;
     use super::*;
+    use crate::raw_header::MIN_RAW_HEADER_SIZE;
 
     /// Version value of a BIP9 block signalling only bit 28 (top bits `001`
     /// plus `1 << 28`), as mined on Bitcoin Core regtest while its test

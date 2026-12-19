@@ -4,7 +4,7 @@
 
 use super::header_time_only::TimeOnlyStep;
 use super::UtxoCoinConf;
-use chain::BlockHeader;
+use chain::{header_layouts, BlockHeader};
 use serialization::CoinVariant;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -276,21 +276,27 @@ impl HeaderReadPolicy {
         );
     }
 
-    /// Reads one header from exactly the bytes served for it.
-    pub fn read_header(&self, bytes: &[u8]) -> Result<BlockHeader, FallbackReadError<serialization::Error>> {
+    /// Reads one header, the block at `height`, from exactly the bytes served for it.
+    pub fn read_header(
+        &self,
+        bytes: &[u8],
+        height: u64,
+    ) -> Result<BlockHeader, FallbackReadError<serialization::Error>> {
         read_with_fallback(self.layout, self.fallback.as_ref(), |layout| {
-            BlockHeader::from_served_bytes(bytes, layout)
+            chain::read_header(header_layouts::for_variant(layout), bytes, height)
         })
     }
 
-    /// Reads `count` consecutive headers from exactly the bytes served for them.
+    /// Reads `count` consecutive headers, the first the block at `start_height`, from exactly the bytes
+    /// served for them.
     pub fn read_list(
         &self,
         bytes: &[u8],
         count: usize,
+        start_height: u64,
     ) -> Result<Vec<BlockHeader>, FallbackReadError<serialization::Error>> {
         read_with_fallback(self.layout, self.fallback.as_ref(), |layout| {
-            BlockHeader::list_from_served_bytes(bytes, count, layout)
+            chain::read_header_list(header_layouts::for_variant(layout), bytes, count, start_height)
         })
     }
 }

@@ -2103,7 +2103,7 @@ impl ElectrumClient {
                         }
                         let count = usize::try_from(headers.count)
                             .map_to_mm(|e| UtxoRpcError::InvalidResponse(e.to_string()))?;
-                        let block_headers = match policy.read_list(&headers.hex.0, count) {
+                        let block_headers = match policy.read_list(&headers.hex.0, count, from) {
                             Ok(headers) => headers,
                             Err(e) => {
                                 return MmError::err(UtxoRpcError::InvalidResponse(e.reason(|e| format!("{:?}", e))))
@@ -2500,7 +2500,7 @@ impl UtxoRpcClientOps for ElectrumClient {
     ) -> Result<u64, MmError<UtxoRpcError>> {
         let header_bytes = self.blockchain_block_header(height).compat().await?;
         let header = policy
-            .read_header(&header_bytes.0)
+            .read_header(&header_bytes.0, height)
             .map_to_mm(|e| UtxoRpcError::InvalidResponse(e.reason(|e| format!("{:?}", e))))?;
         Ok(header.time as u64)
     }

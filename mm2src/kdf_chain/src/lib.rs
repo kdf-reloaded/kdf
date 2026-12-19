@@ -20,7 +20,9 @@ pub mod constants {
 }
 
 pub use block::Block;
-pub use header::{BlockHeader, BlockHeaderBits, BlockHeaderNonce};
+pub use header::layout::{HeaderContext, HeaderIdentity, HeaderLayout};
+pub use header::layouts as header_layouts;
+pub use header::{read_header, read_header_list, BlockHeader, BlockHeaderBits, BlockHeaderNonce};
 pub use merkle::{merkle_node_hash, merkle_root};
 pub use primitives::{bytes, compact, hash, U256};
 pub use raw_header::{RawBlockHeader, RawHeaderError};
