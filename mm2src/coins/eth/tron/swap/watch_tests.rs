@@ -155,6 +155,8 @@ struct World {
     broadcast_result: String,
     broadcast_block: u64,
     broadcasts: Vec<TronSwapTx>,
+    /// The node refuses every broadcast (`result: false`).
+    broadcast_refused: bool,
     /// The `/v1/contracts/{address}/events` page, `None` for a node without an event service.
     events: Option<Json>,
     /// The dry run of a call that is going to be sent reverts.
@@ -182,6 +184,7 @@ impl World {
             broadcast_result: "SUCCESS".to_owned(),
             broadcast_block: 102,
             broadcasts: Vec::new(),
+            broadcast_refused: false,
             events: None,
             dry_run_reverts: false,
             balance: 1_000_000_000_000,
@@ -304,6 +307,9 @@ fn answer(world: &Mutex<World>, path: &str, body: &str) -> Reply {
             let Ok(tx) = TronSwapTx::from_bytes(&bytes) else {
                 return Reply::ok(&json!({ "result": false, "code": "BAD", "message": "bad" }).to_string());
             };
+            if w.broadcast_refused {
+                return Reply::ok(&json!({ "result": false, "code": "REFUSED", "message": "refused" }).to_string());
+            }
             let (block, result) = (w.broadcast_block, w.broadcast_result.clone());
             let info = info_json(&txid(&tx), block, &result, vec![]);
             w.infos.insert(txid(&tx), info);
@@ -1834,4 +1840,410 @@ fn the_refund_error_of_an_undetermined_read_carries_the_marker() {
     // A determined refusal: both nodes say the payment is spent.
     let (a, b) = (own_payment_node(0, &own, 2), own_payment_node(1, &own, 2));
     assert_not_marked(&refund(&[&a, &b]));
+}
+
+// ---- the already-sent read of our own payment (CRD ch.51 R100, ch.21 §21.11D) ------------------------------------
+
+/// The already-sent read of the test swap's own payment to the selected contract.
+fn already_sent(coin: &EthCoin) -> Result<Option<TransactionEnum>, String> {
+    use futures::compat::Future01CompatExt;
+    block_on(
+        crate::SwapOps::check_if_my_payment_sent(coin, LOCK_TIME, &[], &[], &secret_hash(), 0, &selected(&contract()))
+            .compat(),
+    )
+}
+
+/// Panics unless `answer` is an undetermined read: an error that carries the core's marker.
+fn assert_undetermined(answer: Result<Option<TransactionEnum>, String>) -> String {
+    match answer {
+        Err(text) => {
+            assert!(crate::swap_evidence::is_undetermined(&text), "{text}");
+            text
+        },
+        Ok(found) => panic!(
+            "expected an undetermined read, got a determined answer (payment found: {})",
+            found.is_some()
+        ),
+    }
+}
+
+/// One host that answers "uninitialized" while the other host of the policy does not answer is no agreement: the
+/// already-sent read is undetermined, with the core's marker, and never "not sent".
+#[test]
+fn one_uninitialized_answer_with_the_other_host_silent_is_undetermined() {
+    let a = Node::start(0, World::new().with_state([0; 32], u64::from(LOCK_TIME), 0));
+    // No payment record: the node fails the read of `payments(id)`.
+    let b = Node::start(1, World::new());
+    let (_ctx, coin) = coin_over(&[&a, &b], None, 1);
+    assert_undetermined(already_sent(&coin));
+}
+
+/// Sets the head block time of every node in `nodes` to `time_ms`.
+fn set_heads(nodes: &[&Node], time_ms: i64) {
+    for node in nodes {
+        node.edit(|w| w.head_time_ms = time_ms);
+    }
+}
+
+/// A node whose payment record of the test swap is in `state` (0: uninitialized), with no stored hash.
+fn record_node(index: u8, state: u8) -> Node {
+    Node::start(index, World::new().with_state([0; 32], u64::from(LOCK_TIME), state))
+}
+
+/// The head time every node of a fresh [`World`] reports.
+fn head_of(node: &Node) -> i64 { node.world.lock().unwrap().head_time_ms }
+
+/// Two hosts that agree the payment is uninitialized answer "not sent" only once their head time is past the bound
+/// plus the grace of 30 s. After a restart (no payment transaction built in this process) the bound is the agreed
+/// head time of the first agreed read plus 60 s: that read itself is undetermined.
+#[test]
+fn not_sent_needs_two_agreeing_hosts_past_the_first_read_bound_plus_the_grace() {
+    let (a, b) = (record_node(0, 0), record_node(1, 0));
+    let first = head_of(&a);
+    set_heads(&[&a, &b], first);
+    let (_ctx, coin) = coin_over(&[&a, &b], None, 1);
+
+    let text = assert_undetermined(already_sent(&coin));
+    assert!(text.contains("first agreed read"), "{text}");
+    // At the bound plus the grace, not past it: still undetermined.
+    set_heads(&[&a, &b], first + 60_000 + 30_000);
+    assert_undetermined(already_sent(&coin));
+    set_heads(&[&a, &b], first + 60_000 + 30_001);
+    assert_eq!(already_sent(&coin).map(|found| found.is_none()), Ok(true));
+}
+
+/// Two hosts that disagree on the record, or on whether their head is past the bound, leave the read undetermined;
+/// so does a host that fails, whatever the time.
+#[test]
+fn a_disputed_or_failed_read_is_undetermined_at_any_head_time() {
+    // The record differs.
+    let (a, b) = (record_node(0, 0), record_node(1, 1));
+    let (_ctx, coin) = coin_over(&[&a, &b], None, 1);
+    let first = head_of(&a);
+    assert_undetermined(already_sent(&coin));
+    set_heads(&[&a, &b], first + 1_000_000);
+    assert_undetermined(already_sent(&coin));
+
+    // Both uninitialized, one head past the bound plus the grace and the other not.
+    let (a, b) = (record_node(0, 0), record_node(1, 0));
+    let first = head_of(&a);
+    set_heads(&[&a, &b], first);
+    let (_ctx, coin) = coin_over(&[&a, &b], None, 1);
+    assert_undetermined(already_sent(&coin));
+    a.edit(|w| w.head_time_ms = first + 1_000_000);
+    b.edit(|w| w.head_time_ms = first + 60_000);
+    assert_undetermined(already_sent(&coin));
+
+    // One host fails the read of `payments(id)`.
+    let (a, b) = (record_node(0, 0), Node::start(1, World::new()));
+    let first = head_of(&a);
+    set_heads(&[&a, &b], first);
+    let (_ctx, coin) = coin_over(&[&a, &b], None, 1);
+    assert_undetermined(already_sent(&coin));
+    set_heads(&[&a, &b], first + 1_000_000);
+    assert_undetermined(already_sent(&coin));
+}
+
+/// A payment signed before a restart can enter a block after the first agreed "uninitialized" read, inside its
+/// expiration: no read before the bound plus the grace answers "not sent", and the read after it finds the payment
+/// in the record.
+#[test]
+fn a_payment_that_lands_after_the_first_uninitialized_read_is_never_not_sent() {
+    let (a, b) = (record_node(0, 0), record_node(1, 0));
+    let first = head_of(&a);
+    set_heads(&[&a, &b], first);
+    let (_ctx, coin) = coin_over(&[&a, &b], None, 1);
+    for later in [0, 3_000, 30_000, 59_000] {
+        set_heads(&[&a, &b], first + later);
+        assert_undetermined(already_sent(&coin));
+    }
+    // The payment enters the block after the last read, inside its expiration.
+    let me = me(&coin);
+    for node in [&a, &b] {
+        node.edit(|w| {
+            w.ordinary = Some(Rec {
+                hash: expected_hash(&me),
+                lock: u64::from(LOCK_TIME),
+                state: 1,
+            })
+        });
+    }
+    set_heads(&[&a, &b], first + 95_000);
+    // The node list serves no account listing, so the payment's transaction is not found: undetermined, not "not
+    // sent".
+    assert_undetermined(already_sent(&coin));
+}
+
+/// After a restart the bound counts from the agreed head time of the first agreed read of the swap id in the new
+/// process; a later read does not move it.
+#[test]
+fn after_a_restart_the_bound_counts_from_the_first_agreed_head_time() {
+    let (a, b) = (record_node(0, 0), record_node(1, 0));
+    let first = head_of(&a);
+    set_heads(&[&a, &b], first);
+    let (_ctx, earlier) = coin_over(&[&a, &b], None, 1);
+    assert_undetermined(already_sent(&earlier));
+
+    // The process starts again: the coin's record is empty.
+    let restart = first + 100_000;
+    set_heads(&[&a, &b], restart);
+    let (_ctx, coin) = coin_over(&[&a, &b], None, 1);
+    assert_undetermined(already_sent(&coin));
+    // Past the bound of the earlier process, not past the new one.
+    set_heads(&[&a, &b], restart + 50_000);
+    assert_undetermined(already_sent(&coin));
+    set_heads(&[&a, &b], restart + 90_000);
+    assert_undetermined(already_sent(&coin));
+    set_heads(&[&a, &b], restart + 90_001);
+    assert_eq!(already_sent(&coin).map(|found| found.is_none()), Ok(true));
+}
+
+/// Within a run the bound is the expiration of the latest payment transaction this process built, recorded before
+/// its broadcast; no first-read bound applies then.
+#[test]
+fn within_a_run_the_bound_is_the_expiration_of_the_latest_built_payment() {
+    let (a, b) = (record_node(0, 0), record_node(1, 0));
+    let (_ctx, coin) = coin_over(&[&a, &b], None, 1);
+    let built = send_own_payment(&coin).expect("the payment is sent");
+    let expiration = built.raw().expiration;
+
+    set_heads(&[&a, &b], expiration + 30_000);
+    assert_undetermined(already_sent(&coin));
+    set_heads(&[&a, &b], expiration + 30_001);
+    assert_eq!(already_sent(&coin).map(|found| found.is_none()), Ok(true));
+}
+
+/// The test swap's own payment of 5 TRX to the counterparty through the coin, to the selected contract.
+fn send_own_payment(coin: &EthCoin) -> Result<TronSwapTx, TransactionErr> {
+    use futures::compat::Future01CompatExt;
+    let tx = block_on(
+        crate::SwapOps::send_maker_payment(
+            coin,
+            LOCK_TIME,
+            &[],
+            &counterparty().0,
+            &secret_hash(),
+            amount(),
+            &selected(&contract()),
+        )
+        .compat(),
+    )?;
+    match tx {
+        TransactionEnum::TronTransaction(tx) => Ok(tx),
+        _ => panic!("a TRON coin sends a TRON transaction"),
+    }
+}
+
+/// After a failed send the read answers from the same agreed, gated read: undetermined until the agreed head is past
+/// the kept transaction's expiration plus the grace, then "not sent". Nothing is broadcast again, and a kept
+/// transaction that is not the swap's payment call has no read.
+#[test]
+fn after_a_failed_send_the_read_is_the_gated_agreed_read_and_nothing_is_rebroadcast() {
+    use futures::compat::Future01CompatExt;
+    let (a, b) = (record_node(0, 0), record_node(1, 0));
+    for node in [&a, &b] {
+        node.edit(|w| w.broadcast_refused = true);
+    }
+    let (_ctx, coin) = coin_over(&[&a, &b], None, 1);
+    let error = send_own_payment(&coin).expect_err("the broadcast is refused");
+    let kept = error.get_tx().expect("the signed payment is kept");
+    let TransactionEnum::TronTransaction(kept_tron) = &kept else {
+        panic!("a TRON coin keeps a TRON transaction");
+    };
+    let expiration = kept_tron.raw().expiration;
+    let read = || {
+        crate::SwapOps::check_if_my_payment_sent_after_failed_send(
+            &coin,
+            &kept,
+            LOCK_TIME,
+            &secret_hash(),
+            0,
+            &selected(&contract()),
+        )
+        .map(|read| block_on(read.compat()))
+    };
+
+    assert_undetermined(read().expect("a TRON payment has the read"));
+    set_heads(&[&a, &b], expiration + 30_000);
+    assert_undetermined(read().expect("a TRON payment has the read"));
+    set_heads(&[&a, &b], expiration + 30_001);
+    assert_eq!(
+        read()
+            .expect("a TRON payment has the read")
+            .map(|found| found.is_none()),
+        Ok(true)
+    );
+
+    let before = broadcast_count(&[&a, &b]);
+    let rebroadcast = block_on(crate::SwapOps::rebroadcast_payment_after_failed_send(
+        &coin,
+        &kept,
+        LOCK_TIME,
+        &secret_hash(),
+        &selected(&contract()),
+    ));
+    assert!(rebroadcast.is_none());
+    assert_eq!(broadcast_count(&[&a, &b]), before, "nothing is broadcast again");
+
+    // A kept transaction of another swap id is not this swap's payment call.
+    let other: TransactionEnum = call_tx(
+        &me(&coin),
+        &contract(),
+        &TronSwapCall::EthPayment {
+            id: [0x44; 32],
+            receiver: counterparty().1,
+            secret_hash: secret_hash(),
+            lock_time: u64::from(LOCK_TIME),
+        },
+        UNITS as i64,
+    )
+    .into();
+    assert!(crate::SwapOps::check_if_my_payment_sent_after_failed_send(
+        &coin,
+        &other,
+        LOCK_TIME,
+        &secret_hash(),
+        0,
+        &selected(&contract()),
+    )
+    .is_none());
+}
+
+// ---- the readiness check before a swap starts (CRD ch.51 R100) ---------------------------------------------------
+
+/// A TRX coin named `ticker` over the nodes, the node at `evidence` named as the evidence node when given. Each
+/// readiness test has its own ticker, so its probes are recorded under a scope of its own.
+fn platform_named(ticker: &str, nodes: &[&Node], evidence: Option<usize>) -> EthCoin {
+    let urls: Vec<String> = nodes.iter().map(|node| node.url()).collect();
+    let mut request = json!({ "urls": urls });
+    if let Some(index) = evidence {
+        request["swap_evidence_node"] = json!(urls[index]);
+    }
+    let mut key = [0u8; 32];
+    key[31] = 1;
+    block_on(tron_coin_from_conf_and_request_with_switch(
+        &strict_ctx(),
+        ticker,
+        &json!({}),
+        &request,
+        &key,
+        CoinProtocol::TRX { network: Network::Nile },
+        false,
+    ))
+    .expect("a TRX coin activates against stub nodes")
+}
+
+/// A TRC20 coin of the platform `platform` over the nodes.
+fn token_named(ticker: &str, platform: &str, nodes: &[&Node]) -> EthCoin {
+    let urls: Vec<String> = nodes.iter().map(|node| node.url()).collect();
+    let mut key = [0u8; 32];
+    key[31] = 1;
+    block_on(tron_coin_from_conf_and_request_with_switch(
+        &strict_ctx(),
+        ticker,
+        &json!({ "decimals": 6 }),
+        &json!({ "urls": urls }),
+        &key,
+        CoinProtocol::TRC20 {
+            platform: platform.to_owned(),
+            contract_address: crate::eth::tron::wallet_path_tests::TRC20_CONTRACT.to_owned(),
+        },
+        false,
+    ))
+    .expect("a TRC20 coin activates against stub nodes")
+}
+
+/// How many readiness probes (`/walletsolidity/getnowblock`) the node got so far.
+fn probes(node: &Node) -> usize {
+    node.stub
+        .requests()
+        .iter()
+        .filter(|(path, _)| path == "/walletsolidity/getnowblock")
+        .count()
+}
+
+fn ready(coin: &EthCoin) -> Result<(), String> { block_on(crate::MmCoin::swap_evidence_ready(coin)) }
+
+/// Two answering hosts: ready. Each host is probed once, and not again within the window.
+#[test]
+fn a_tron_coin_with_two_answering_hosts_is_ready_and_probes_once_per_window() {
+    let (a, b) = (Node::start(0, World::new()), Node::start(1, World::new()));
+    let coin = platform_named("TRXRDYA", &[&a, &b], None);
+    assert_eq!(ready(&coin), Ok(()));
+    assert_eq!((probes(&a), probes(&b)), (1, 1));
+    assert_eq!(ready(&coin), Ok(()));
+    assert_eq!((probes(&a), probes(&b)), (1, 1), "no probe again within the window");
+}
+
+/// One host down: not ready, with the core's kind and text, which name the coin and no host.
+#[test]
+fn a_tron_coin_with_one_host_down_is_not_ready() {
+    let (a, b) = (Node::start(0, World::new()), Node::start(1, World::new()));
+    b.edit(|w| w.solid_time_ms = None);
+    let coin = platform_named("TRXRDYB", &[&a, &b], None);
+    assert_eq!(
+        ready(&coin),
+        Err(crate::swap_evidence::not_ready_text(
+            "TRXRDYB",
+            crate::swap_evidence::NotReadyKind::TooFewHostsAnswering
+        ))
+    );
+}
+
+/// A trusted node: not ready while it does not answer, and the other node never stands in for it; ready while it
+/// answers, whatever the other node does.
+#[test]
+fn a_tron_coin_with_a_trusted_node_is_ready_only_while_that_node_answers() {
+    let (a, b) = (Node::start(0, World::new()), Node::start(1, World::new()));
+    b.edit(|w| w.solid_time_ms = None);
+    let coin = platform_named("TRXRDYC", &[&a, &b], Some(1));
+    assert_eq!(
+        ready(&coin),
+        Err(crate::swap_evidence::not_ready_text(
+            "TRXRDYC",
+            crate::swap_evidence::NotReadyKind::TrustedNodeSilent
+        ))
+    );
+    assert_eq!(probes(&a), 0, "another node never stands in for the trusted one");
+
+    let (a, b) = (Node::start(0, World::new()), Node::start(1, World::new()));
+    a.edit(|w| w.solid_time_ms = None);
+    let coin = platform_named("TRXRDYD", &[&a, &b], Some(1));
+    assert_eq!(ready(&coin), Ok(()));
+}
+
+/// A platform and its token share one probe per host per window: the token's check sends no probe of its own.
+#[test]
+fn a_tron_platform_and_its_token_share_one_probe_per_host() {
+    let (a, b) = (Node::start(0, World::new()), Node::start(1, World::new()));
+    let platform = platform_named("TRXRDYE", &[&a, &b], None);
+    let token = token_named("USDT-TRXRDYE", "TRXRDYE", &[&a, &b]);
+    assert_eq!(ready(&platform), Ok(()));
+    assert_eq!(ready(&token), Ok(()));
+    assert_eq!((probes(&a), probes(&b)), (1, 1));
+}
+
+/// The probe asks the node's solidified head block and is bounded by the probe bound it is given, not by the
+/// client's cutoff of 10 s.
+#[test]
+fn the_tron_readiness_probe_is_bounded_by_the_probe_bound() {
+    use crate::eth::tron::swap::watch::solidified_head_answers;
+    let answering = Node::start(0, World::new());
+    let api = TronApiClient::new("TRX", vec![TronNode::plain(answering.url())]);
+    assert!(block_on(solidified_head_answers(&api, 0, 2.)));
+    assert_eq!(probes(&answering), 1);
+
+    // A node that takes 3 s to answer.
+    let slow = StubNode::start(|_, _| {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        Reply::ok(&now_block(1, BLOCK_TIME_MS))
+    });
+    let api = TronApiClient::new("TRX", vec![TronNode::plain(slow.url())]);
+    let started = std::time::Instant::now();
+    assert!(!block_on(solidified_head_answers(&api, 0, 0.3)));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
 }

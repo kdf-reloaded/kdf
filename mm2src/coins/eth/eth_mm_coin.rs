@@ -89,7 +89,7 @@ impl MmCoin for EthCoin {
     fn swap_evidence_policy(&self) -> crate::SwapEvidencePolicy {
         use crate::swap_evidence::{effective_policy, SwapFamily};
         match self.coin_type {
-            // TRON keeps the trait default until its own lane adopts R100.
+            // TRON has adopted R100 (`R100_ADOPTED`): the policy stored at activation, over the TRON node list.
             EthCoinType::Tron | EthCoinType::Trc20 { .. } => effective_policy(SwapFamily::Tron, &self.swap_evidence),
             _ => effective_policy(SwapFamily::Evm, &self.swap_evidence),
         }

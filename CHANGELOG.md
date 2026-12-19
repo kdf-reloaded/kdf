@@ -219,6 +219,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   node holds (PR #629), once per transaction; the call does not wait for it. TRON coins are not covered. Without
   the member the call works as before. Detail: PR #630; CRD ch.51 §51.6J (status note of 2026-12-14 and its
   addition).
+- **TRON swap steps read the readiness and the own payment from agreeing nodes.** This prepares TRON swaps, which
+  stay off in this release; no order or swap reaches these steps yet. Before a swap with a TRX coin or a TRC20 token
+  starts, the readiness check now asks the solidified head block of each node of the platform, one probe per host
+  for a platform and its tokens; the coin is ready when nodes on two different hosts answer, or the trusted node.
+  The question whether the own payment was sent reads the contract's record at the head of each node, and the nodes
+  must agree. "Not sent" is answered only when the head block time has passed the latest expiration a payment
+  transaction of the swap may carry, plus 30 seconds; before that the step waits. After a send that failed, the same
+  read answers and nothing is rebroadcast. A swap that this process started and that has not sent its payment does
+  not ask, because its TRON swap id is new for each swap; a restored swap asks. Detail: PR #668; CRD ch.21 R21.11D.8
+  and R21.11D.9; ch.39, status note of 2026-12-19 after R39.11.27.
 
 #### Start-up and configuration
 
