@@ -938,6 +938,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — new, planning
   (0.6.0): a legacy swap's claim is confirmed at the swap's own count, the recovery of a finished swap looks at its
   claim again, and the fee of a pending claim is raised on EVM and UTXO coins, in four parts.
+- [`forced-single-host-evidence`](docs/plans/forced-single-host-evidence.md) — new, planning: for a coin with one
+  answering host, refunds that go out through one host (decided, built first), and a flag on orders and swaps
+  with a mark in the order book (to be discussed).
 - [`hd-account-storage-on-path-change`](docs/plans/hd-account-storage-on-path-change.md) — option (B) chosen;
   P1 and P2 built, in PR #666; status in progress, P3 (the lab row) after the merge.
 
