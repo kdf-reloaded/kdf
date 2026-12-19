@@ -45,7 +45,7 @@ use super::eth_swap_ops::{evm_refund_eligibility, secret_of_claim_call, secret_o
 use super::*;
 use crate::eth::abi::Contract;
 use crate::node_url::{host_only, scrub_node_url, UNNAMED_NODE};
-use crate::swap_evidence::{agree, agree_with_tips, node_name, Agreement, Undetermined, UndeterminedReason};
+use crate::swap_evidence::{agree, agree_with_tips_and_peers, node_name, Agreement, Undetermined, UndeterminedReason};
 use crate::{CanRefundHtlc, FindPaymentSpendError, KeptTransactionState, SwapEvidencePolicy};
 use common::log::{debug, warn};
 use std::future::Future as StdFuture;
@@ -614,6 +614,10 @@ pub(crate) enum SpendDecision {
     RefundedWithoutLog,
 }
 
+/// The equality is not transitive: `RefundedBy(a)` and `RefundedBy(b)` each equal `RefundedWithoutLog`, but not each
+/// other. That is fine for the agreement: it compares the answer it takes with each other answer of the attempt, and
+/// an attempt has at most two answers (a pair under two hosts, one answer under the trusted or own node), so two
+/// refunds with different transactions never meet through a third answer.
 impl PartialEq for SpendDecision {
     fn eq(&self, other: &Self) -> bool {
         use SpendDecision::*;
@@ -1003,10 +1007,12 @@ impl EthCoin {
     {
         self.agree_at_own_tips_noting(policy, with_rest, read, classify, proves_itself, |_| ())
             .await
+            .0
     }
 
     /// [`Self::agree_at_own_tips`] for a read that keeps the kind of a node's failure: `tip_not_read` is called
-    /// with each node whose latest block was not read.
+    /// with each node whose latest block was not read. It also returns the other answers that agreed with the one
+    /// taken ([`agree_with_tips_and_peers`]).
     async fn agree_at_own_tips_noting<T, D, R, Fut>(
         &self,
         policy: &SwapEvidencePolicy,
@@ -1015,7 +1021,7 @@ impl EthCoin {
         classify: impl Fn(&T) -> D,
         proves_itself: impl Fn(&T) -> bool,
         tip_not_read: impl Fn(&Web3Instance),
-    ) -> Agreement<AtTip<T>, AtHeight<D>>
+    ) -> (Agreement<AtTip<T>, AtHeight<D>>, Vec<AtTip<T>>)
     where
         D: PartialEq + fmt::Debug,
         R: Fn(Web3Instance, u64) -> Fut,
@@ -1024,7 +1030,7 @@ impl EthCoin {
         let instances = self.evidence_instances(policy, with_rest);
         let read = &read;
         let tip_not_read = &tip_not_read;
-        agree_with_tips(
+        agree_with_tips_and_peers(
             policy,
             &instances,
             |instance| instance.node_name(),
@@ -1236,7 +1242,8 @@ impl EthCoin {
     /// For the node's own payment a node whose read ends without an answer while the contract shows the payment as
     /// refunded at the confirmed block, with the stored payment hash of [`Self::own_stored_payment_hash`], answers a
     /// refund without a log (CRD ch.51, status note of 2026-12-19 after R118, items 1 and 2). When the agreed answer is
-    /// such a refund and a node of the attempt returned the refund's log, its transaction is the answer.
+    /// such a refund and another node that agreed with it returned the refund's log, that log's transaction is the
+    /// answer.
     async fn spend_read_once(
         &self,
         policy: &SwapEvidencePolicy,
@@ -1260,33 +1267,22 @@ impl EthCoin {
                 stored_hash,
                 confirmations: self.required_confirmations(),
             });
-        // The transaction of a refund log that a node of this attempt returned.
-        let logged_refund: Arc<std::sync::Mutex<Option<Box<SignedEthTx>>>> = Arc::new(std::sync::Mutex::new(None));
-        let noted_refund = logged_refund.clone();
-        let mut agreement = self
+        let (mut agreement, peers) = self
             .agree_at_own_tips_noting(
                 policy,
                 true,
                 move |node: Web3Instance, at: u64| {
-                    let (coin, key, secret_hash, noted_refund) =
-                        (coin.clone(), key.clone(), secret_hash.clone(), noted_refund.clone());
-                    assert_send_future(async move {
-                        let read = spend_read_on(
-                            coin,
-                            node,
-                            key,
-                            payment_hash,
-                            secret_hash,
-                            search_from_block,
-                            at,
-                            own_refund,
-                        )
-                        .await;
-                        if let Ok(SpendRead::Refunded { tx }) = &read {
-                            *noted_refund.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(tx.clone());
-                        }
-                        read
-                    })
+                    let (coin, key, secret_hash) = (coin.clone(), key.clone(), secret_hash.clone());
+                    assert_send_future(spend_read_on(
+                        coin,
+                        node,
+                        key,
+                        payment_hash,
+                        secret_hash,
+                        search_from_block,
+                        at,
+                        own_refund,
+                    ))
                 },
                 spend_decision,
                 |read| matches!(read, SpendRead::Claimed { proven: true, .. }),
@@ -1299,15 +1295,15 @@ impl EthCoin {
             )
             .await;
         // A refund without a log agrees with a refund of which a node returned the log; that log's transaction is the
-        // answer (item 2). Only the nodes that answered the agreed attempt can have returned one: a refund is never
-        // taken from the nodes asked only for a claim that proves itself.
+        // answer (item 2). It is taken only from the answers that agreed with the one taken: never from a node that
+        // was asked only for a claim that proves itself, nor from a node beside the trusted node.
         if let Agreement::Agreed { answer, .. } = &mut agreement {
             if matches!(answer.read, SpendRead::RefundedWithoutLog) {
-                if let Some(tx) = logged_refund
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .take()
-                {
+                let logged = peers.into_iter().find_map(|peer| match peer.read {
+                    SpendRead::Refunded { tx } => Some(tx),
+                    _ => None,
+                });
+                if let Some(tx) = logged {
                     answer.read = SpendRead::Refunded { tx };
                 }
             }

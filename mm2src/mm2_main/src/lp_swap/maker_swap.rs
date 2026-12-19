@@ -2011,28 +2011,30 @@ impl MakerSwap {
         let refund = match read {
             Ok(Ok(Some(FoundSwapTxSpend::Refunded(tx)))) => {
                 let tx_hash = tx.tx_hash();
-                log!({"Swap {}: the maker payment is already refunded in {:02x}", self.uuid, tx_hash});
+                log!({"Swap {}: the maker payment is already refunded in {:02x}", id_for_log(&self.uuid), tx_hash});
                 TransactionIdentifier {
                     tx_hex: tx.tx_hex().into(),
                     tx_hash,
                 }
             },
             Ok(Ok(Some(FoundSwapTxSpend::RefundedWithoutTx))) => {
-                log!({"Swap {}: the swap contract shows the maker payment refunded; no node returned the refund's transaction", self.uuid});
+                log!({"Swap {}: the swap contract shows the maker payment refunded; no node returned the refund's transaction", id_for_log(&self.uuid)});
                 TransactionIdentifier::empty()
             },
             Ok(Ok(_)) => return None,
             Ok(Err(e)) => {
                 debug!(
                     "Swap {}: the read of the maker payment before its refund: {}",
-                    self.uuid, e
+                    id_for_log(&self.uuid),
+                    e
                 );
                 return None;
             },
             Err(timeout) => {
                 debug!(
                     "Swap {}: the read of the maker payment before its refund did not finish: {}",
-                    self.uuid, timeout
+                    id_for_log(&self.uuid),
+                    timeout
                 );
                 return None;
             },

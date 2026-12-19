@@ -88,6 +88,27 @@ fn t81_the_trusted_node_answers_a_refund_without_a_log_alone() {
     fx.assert_failover_unused();
 }
 
+/// T81 item 6: the log's transaction is taken only from a node that agreed. The trusted node answers the refund
+/// without a log alone; a node beside it that would return the refund's log is not an agreeing node, so the answer
+/// stays a refund without its transaction (the swap's event carries the empty identifier).
+#[test]
+fn t81_a_log_beside_the_trusted_node_is_not_the_answer() {
+    let fx = Fixture::eth(&[A, B], trusting(A, &[A, B]));
+    refunded_without_log_on(&fx, A, REFUND_BLOCK, own_stored_hash(&fx));
+    let refund = fx.refund(REFUND_BLOCK);
+    fx.spent_on(B, REFUNDED, &refund);
+    fx.set(B, |node| node.stored_hash = own_stored_hash(&fx));
+
+    assert_eq!(fx.search(), Ok(Some(FoundSwapTxSpend::RefundedWithoutTx)));
+    // The trusted node's answer decides: the node beside it is not asked at all.
+    assert!(
+        fx.asked(B).is_empty(),
+        "the node beside the trusted node was asked: {:?}",
+        fx.asked(B)
+    );
+    fx.assert_failover_unused();
+}
+
 /// T81 item 5: a stored hash that does not match, such as that of a payment with the same id that another address
 /// sent, concludes nothing.
 #[test]

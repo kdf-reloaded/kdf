@@ -3282,7 +3282,7 @@ impl TakerSwap {
             // by this node and no agreeing node returned the refund's log. Nothing is sent, and the event carries the
             // empty transaction identifier of R14.
             Ok(Ok(Some(FoundSwapTxSpend::RefundedWithoutTx))) => {
-                log!({"Swap {}: the swap contract shows the taker payment refunded; no node returned the refund's transaction", self.uuid});
+                log!({"Swap {}: the swap contract shows the taker payment refunded; no node returned the refund's transaction", id_for_log(&self.uuid)});
                 return RefundChainLook::Outcome(Some(TakerSwapCommand::Finish), vec![
                     TakerSwapEvent::TakerPaymentRefunded(TransactionIdentifier::empty()),
                 ]);
