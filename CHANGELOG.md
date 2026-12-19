@@ -930,6 +930,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   maker's refund is confirmed. When neither can happen, for example because the maker coin's network is gone, the
   swap stays in the list of active swaps and its coins count as used by a swap. No method ends such a swap yet.
   Detail: PR #649.
+- **A pending incoming payment shows only if the `lightwalletd` server lists its mempool.** In Light mode (ARRR,
+  ZEC), the node shows an incoming payment that is not mined yet only when the endpoint it asks lists mempool
+  transactions. Some public servers list none; with such a server the payment shows once it is mined.
+  Detail: PR #655; CRD ch.39, status note of 2026-12-17 after R39.8.0aj1.
 
 ## [0.5.3-beta.1] — 2026-12-12
 
