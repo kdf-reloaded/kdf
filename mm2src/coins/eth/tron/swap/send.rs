@@ -325,7 +325,7 @@ async fn approve_and_wait(
 /// # Errors
 ///
 /// [`TronSwapError::Reverted`] with the receipt's result when the nodes agree it is not `SUCCESS`, or that it
-/// carries no execution result; [`TronSwapError::NotYetFinal`] when the nodes agree the transaction expired without
+/// carries no execution result, in a block their lower solidified head has reached; [`TronSwapError::NotYetFinal`] when the nodes agree the transaction expired without
 /// entering a block, or it did not reach the depth within the bound of the wait.
 async fn wait_for_success(coin: &EthCoin, tx: &TronSwapTx) -> Result<(), TronSwapError> {
     let api = tron_api(coin)?;
@@ -345,7 +345,8 @@ async fn wait_for_success(coin: &EthCoin, tx: &TronSwapTx) -> Result<(), TronSwa
                     }
                 }
             },
-            Ok(AgreedReceipt::Shallow { .. }) | Err(_) => {},
+            // A failure not yet solidified can still be replaced: it is "not yet", as a shallow success is.
+            Ok(AgreedReceipt::Shallow { .. } | AgreedReceipt::ShallowFailure { .. }) | Err(_) => {},
         }
         Timer::sleep(RECEIPT_POLL_SEC).await;
     }

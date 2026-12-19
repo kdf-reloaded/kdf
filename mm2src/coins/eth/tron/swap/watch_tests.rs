@@ -2448,7 +2448,7 @@ fn the_evidence_node_alone_decides_the_depth() {
 }
 
 /// CRD ch.51 R100, ch.21 R21.B5: a receipt both hosts agree is not a success ends the engine's confirmation wait as a
-/// mined and failed transaction, with the core's marker, so that a claim or refund of ours is not sent again.
+/// mined and failed transaction, with the core's marker, which the engine's `is_mined_and_failed` recognizes.
 #[test]
 fn an_agreed_failed_receipt_is_mined_and_failed_in_the_confirmation_wait() {
     let me = my_address_of_test_coin();
@@ -2463,6 +2463,42 @@ fn an_agreed_failed_receipt_is_mined_and_failed_in_the_confirmation_wait() {
     let text = error.to_string();
     assert!(crate::swap_evidence::is_mined_and_failed(&text), "{text}");
     assert!(!crate::swap_evidence::is_undetermined(&text), "{text}");
+}
+
+/// CRD ch.51 R100, ch.21 R21.B5: one depth rule for both outcomes. An agreed failure in a block above one host's
+/// solidified head can still be replaced: it is "not yet", neither mined and failed (our claim) nor `Reverted` (the
+/// counterparty's payment). Once both solidified heads reach the block, it is final.
+#[test]
+fn an_agreed_failure_above_one_solidified_head_is_not_yet_and_is_final_once_both_heads_pass_it() {
+    let me = my_address_of_test_coin();
+    // Our own claim, in the engine's confirmation wait.
+    let claim = call_tx(&me, &contract(), &spend_call(), 0);
+    let (a, b) = (
+        depth_node(0, &claim, 100, "REVERT", 102),
+        depth_node(1, &claim, 100, "REVERT", 99),
+    );
+    let (_ctx, coin) = coin_over(&[&a, &b], None, 1);
+    assert_not_yet(confirm(&coin, &claim, 1));
+    b.edit(|w| w.solid_number = Some(100));
+    let error = confirm(&coin, &claim, 1).expect_err("mined and failed");
+    assert!(matches!(error, TronSwapError::MinedAndFailed { .. }), "{error:?}");
+    // The counterparty's payment, in validation.
+    let payment = good_payment(&me);
+    let node = |index, solid| {
+        let mut world = World::new()
+            .with_state(expected_hash(&me), u64::from(LOCK_TIME), 1)
+            .with_tx(&payment, PAYMENT_BLOCK, "REVERT", vec![]);
+        world.solid_number = Some(solid);
+        Node::start(index, world)
+    };
+    let (a, b) = (node(0, PAYMENT_BLOCK + 2), node(1, PAYMENT_BLOCK - 1));
+    let (_ctx, coin) = coin_over(&[&a, &b], None, 1);
+    assert_not_yet(validate(&coin, &payment, &contract()));
+    b.edit(|w| w.solid_number = Some(PAYMENT_BLOCK));
+    assert!(matches!(
+        validate(&coin, &payment, &contract()),
+        Err(TronSwapError::Reverted { .. })
+    ));
 }
 
 // ---- validation of the counterparty's payment on the agreed reads (CRD ch.51 R100) -------------------------------

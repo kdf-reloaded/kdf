@@ -127,10 +127,10 @@ pub enum TronSwapError {
     /// so that the swap engine's [`crate::swap_evidence::is_undetermined`] recognizes it and waits (ch.51 R100
     /// item 9, ch.21 R21.11D.1), followed by the fix for the reason. The text names nodes as `host[:port]` only.
     Undetermined(String),
-    /// A transaction whose receipt the nodes of the policy agree is mined and not a success (CRD ch.51 R100, ch.21
-    /// R21.B5). Its text starts with the core's text, [`crate::swap_evidence::mined_and_failed`], so that the swap
-    /// engine's [`crate::swap_evidence::is_mined_and_failed`] recognizes it and does not send the claim or refund
-    /// again.
+    /// A transaction whose receipt the nodes of the policy agree is mined and not a success, in a block their lower
+    /// solidified head has reached (CRD ch.51 R100, ch.21 R21.B5). Its text starts with the core's text,
+    /// [`crate::swap_evidence::mined_and_failed`], so that the swap engine's
+    /// [`crate::swap_evidence::is_mined_and_failed`] recognizes it as mined and failed (CRD ch.51 R100).
     MinedAndFailed {
         /// The transaction id, in hex.
         txid: String,

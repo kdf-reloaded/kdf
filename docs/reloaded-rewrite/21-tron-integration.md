@@ -3404,25 +3404,27 @@ swap tests of the main crate.
 maintainer decisions of 2026-11-22 and 2026-12-19:
 
 1. *Receipt and depth.* Each node of the coin's evidence policy is asked
-   for the receipt of the transaction and, for a success, for its
-   solidified head block; each node is asked on its own. The nodes must
-   agree on the receipt: in no block on each, the same success in the
-   same block, or the same failed result in the same block. An agreed
-   success in block b is at depth N when the lower solidified head h
-   gives h − b + 1 ≥ N (the status note of 2026-12-19 at R21.B5); before
-   that the wait goes on. A node that fails, or nodes that disagree,
-   make the answer undetermined (the error of the status note after
-   R21.11D.1). The rule serves the confirmation wait the swap asks of
-   the coin, the receipt wait of the validation of the counterparty's
-   payment, the wait for this node's claim and refund, and the approval
-   wait of R21.11C.10.
+   for the receipt of the transaction and, for a receipt in a block, for
+   its solidified head block; each node is asked on its own. The nodes
+   must agree on the receipt: in no block on each, the same success in
+   the same block, or the same failed result in the same block. An
+   agreed receipt in block b counts when the lower solidified head h
+   gives h − b + 1 ≥ N for a success, and h ≥ b for a failure (the
+   status note of 2026-12-19 at R21.B5); before that the wait goes on. A
+   node that fails, or nodes that disagree, make the answer undetermined
+   (the error of the status note after R21.11D.1). The rule serves the
+   confirmation wait the swap asks of the coin, the receipt wait of the
+   validation of the counterparty's payment and of the DEX fee, the wait
+   for this node's claim and refund, and the approval wait of
+   R21.11C.10.
 2. *Mined and failed.* When the nodes agree that a transaction is mined
-   and did not succeed, a claim or refund of this node ends with an
-   error that starts with the text of chapter 51 for a transaction mined
-   but failed, the text the swap's mined-and-failed check recognizes. A
-   counterparty payment stays the typed refusal of the validation, and
-   an approval ends the step as R21.11C.10 says. A contract call whose
-   receipt carries no execution result counts as not succeeded.
+   and did not succeed, and its block is solidified under item 1, a
+   claim or refund of this node ends with an error that starts with the
+   text of chapter 51 for a transaction mined but failed, the text the
+   swap's mined-and-failed check recognizes. A counterparty payment
+   stays the typed refusal of the validation, and an approval ends the
+   step as R21.11C.10 says. A contract call whose receipt carries no
+   execution result counts as not succeeded.
 3. *Validation.* A read of the counterparty's payment transaction that
    fails on every node is undetermined, and so is the receipt wait under
    item 1. When the validation's poll window ends on an undetermined

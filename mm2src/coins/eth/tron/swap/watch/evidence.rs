@@ -393,11 +393,15 @@ pub(in crate::eth::tron::swap) enum AgreedReceipt {
     Shallow { block: u64 },
     /// The nodes agree on a success in `block`, at the depth asked.
     Deep { block: u64 },
-    /// The nodes agree the transaction was mined and did not succeed.
+    /// The nodes agree the transaction did not succeed in `block`, which is above the lower of their solidified
+    /// heads: the block can still be replaced, so the failure is not yet final.
+    ShallowFailure { block: u64 },
+    /// The nodes agree the transaction was mined and did not succeed, in a block at or below the lower of their
+    /// solidified heads.
     Failed { result: String },
 }
 
-/// Whether a success in `block` is at depth `confirmations` under the solidified head `head`: `head − block + 1 ≥
+/// Whether a receipt in `block` is at depth `confirmations` under the solidified head `head`: `head − block + 1 ≥
 /// confirmations`, and never while the block is above the head (it is not solidified then).
 fn at_depth(head: u64, block: u64, confirmations: u64) -> bool {
     head.checked_sub(block)
@@ -405,10 +409,12 @@ fn at_depth(head: u64, block: u64, confirmations: u64) -> bool {
 }
 
 /// The receipt of `txid` the nodes of the policy agree on, and its depth (CRD ch.51 R100, ch.21 R21.B5). Each node is
-/// asked for its receipt and, for a success, for its solidified head block. The nodes must agree on the receipt: the
+/// asked for its receipt and, for a receipt in a block, for its solidified head block. The nodes must agree on the receipt: the
 /// same success in the same block, the same failed result in the same block, or no block on both. The depth of an
 /// agreed success counts on the lower of the agreeing nodes' solidified heads, so one node that is behind holds the
-/// answer at [`AgreedReceipt::Shallow`]. `contract_call` says whether an execution result is required.
+/// answer at [`AgreedReceipt::Shallow`]. An agreed failure is final only once its block is at or below the same lower
+/// head (depth 1); until then the answer is [`AgreedReceipt::ShallowFailure`], which every caller reads as "not
+/// yet". `contract_call` says whether an execution result is required.
 ///
 /// # Errors
 ///
@@ -431,7 +437,7 @@ pub(in crate::eth::tron::swap) async fn agreed_receipt(
         policy,
         |index| async move {
             let receipt = receipt_of(&info_of_node(api, index, txid).await?, contract_call);
-            if let Receipt::Success { .. } = receipt {
+            if let Receipt::Success { .. } | Receipt::Failed { .. } = receipt {
                 let head = solidified_number_of_node(api, index).await?;
                 heads_ref.lock().unwrap_or_else(PoisonError::into_inner).push(head);
             }
@@ -440,17 +446,25 @@ pub(in crate::eth::tron::swap) async fn agreed_receipt(
         |receipt: &Receipt| receipt.clone(),
     )
     .await?;
+    let lower = heads
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .min()
+        .copied();
+    // One depth rule for both outcomes: a success counts at the depth asked, a failure once it is solidified.
+    let solidified_at = |block: u64, depth: u64| lower.is_some_and(|head| at_depth(head, block, depth));
     Ok(match receipt {
         Receipt::NotInBlock => AgreedReceipt::NotInBlock,
-        Receipt::Failed { result, .. } => AgreedReceipt::Failed { result },
+        Receipt::Failed { block, result } => {
+            if solidified_at(block, 1) {
+                AgreedReceipt::Failed { result }
+            } else {
+                AgreedReceipt::ShallowFailure { block }
+            }
+        },
         Receipt::Success { block } => {
-            let lower = heads
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .iter()
-                .min()
-                .copied();
-            if lower.is_some_and(|head| at_depth(head, block, confirmations)) {
+            if solidified_at(block, confirmations) {
                 AgreedReceipt::Deep { block }
             } else {
                 AgreedReceipt::Shallow { block }

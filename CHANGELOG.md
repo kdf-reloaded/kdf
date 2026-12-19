@@ -231,13 +231,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   and R21.11D.9; ch.39, status note of 2026-12-19 after R39.11.27.
 - **TRON swap steps that lead to a claim or refund read agreeing nodes.** This prepares TRON swaps, which stay off
   in this release; no order or swap reaches these steps yet. A TRON transaction now counts as confirmed only when
-  the nodes agree on its receipt, a success in the same block, and the lower of their solidified heads puts it at
-  the depth asked; one confirmation therefore means solidified. A node that fails or nodes that disagree make the
-  answer undetermined, and the swap waits: when it validates the counterparty's payment, waits for confirmations,
-  reads the secret from the counterparty's claim, or reads the payment state before a refund, which it then tries
-  again through the refund gate. A claim or refund that the nodes agree was mined and failed ends with the error
-  text the swap recognizes for such a transaction. A TRC20 token approval now waits for a solidified receipt.
-  Detail: PR #673; CRD ch.21 R21.11D.10, status note of 2026-12-19 at R21.B5.
+  the nodes agree on its receipt in the same block and the lower of their solidified heads puts it at the depth
+  asked; one confirmation therefore means solidified. A node that fails or nodes that disagree make the answer
+  undetermined, and the swap waits: when it validates the counterparty's payment, waits for confirmations, reads the
+  secret from the counterparty's claim, or reads the payment state before a refund, which it then tries again
+  through the refund gate. A claim or refund that the nodes agree was mined and failed ends with the error text the
+  swap recognizes for such a transaction. A TRC20 token approval and the validation of the DEX fee now wait for a
+  solidified receipt. Detail: PR #673; CRD ch.21 R21.11D.10, status note of 2026-12-19 at R21.B5.
 
 #### Start-up and configuration
 

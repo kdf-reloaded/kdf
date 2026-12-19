@@ -165,8 +165,8 @@ fn txid_of_bytes(bytes: &[u8]) -> Result<String, TronSwapError> {
 ///
 /// # Errors
 ///
-/// [`TronSwapError::Reverted`] for a receipt the nodes agree is not a success; [`TronSwapError::Undetermined`] when a
-/// node fails or the nodes disagree on the receipt.
+/// [`TronSwapError::Reverted`] for a receipt the nodes agree is not a success, in a block their lower solidified head
+/// has reached; [`TronSwapError::Undetermined`] when a node fails or the nodes disagree on the receipt.
 async fn receipt_block(
     api: &TronApiClient,
     policy: &SwapEvidencePolicy,
@@ -176,7 +176,7 @@ async fn receipt_block(
 ) -> Result<Option<u64>, TronSwapError> {
     match agreed_receipt(api, policy, txid, contract_call, confirmations).await? {
         AgreedReceipt::Deep { block } => Ok(Some(block)),
-        AgreedReceipt::NotInBlock | AgreedReceipt::Shallow { .. } => Ok(None),
+        AgreedReceipt::NotInBlock | AgreedReceipt::Shallow { .. } | AgreedReceipt::ShallowFailure { .. } => Ok(None),
         AgreedReceipt::Failed { result } => Err(TronSwapError::Reverted { result }),
     }
 }
@@ -198,7 +198,7 @@ pub(super) async fn wait_for_receipt(
 }
 
 /// A receipt of a transaction of ours that the nodes agree is not a success: the transaction is mined and failed
-/// (CRD ch.51 R100), and the error carries the core's marker so that the engine does not send it again.
+/// (CRD ch.51 R100), and the error carries the core's marker, which the engine's `is_mined_and_failed` recognizes.
 fn mined_and_failed_of(error: TronSwapError, txid: &str) -> TronSwapError {
     match error {
         TronSwapError::Reverted { result } => TronSwapError::MinedAndFailed {

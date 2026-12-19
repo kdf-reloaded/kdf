@@ -7778,6 +7778,51 @@ mod maker_swap_tests {
         assert_eq!(GATES.load(Ordering::SeqCst), 2, "the retry goes back through the gate");
     }
 
+    /// What a TRON coin does with a refund's error: the classification of the coins crate (CRD ch.51 R100).
+    fn mock_tron_refund_rejection_recognition() {
+        TestCoin::retriable_refund_rejection
+            .mock_safe(|_, text| MockResult::Return(coins::eth::tron::swap::watch::retriable_refund_rejection(text)));
+    }
+
+    /// The error of a TRON refund whose agreed payment state before it was undetermined: the core's text of the
+    /// undetermined read, then the refund's own words.
+    fn tron_refund_state_undetermined_text() -> &'static str {
+        let text = format!(
+            "{}; {}",
+            coins::swap_evidence::undetermined("the nodes disagree", &["node-a.example", "node-b.example"]),
+            coins::eth::tron::swap::watch::REFUND_STATE_UNDETERMINED
+        );
+        Box::leak(text.into_boxed_str())
+    }
+
+    /// CRD ch.51 R100, ch.39 R39.5.13: a TRON maker refund that signed nothing because the agreed payment state before
+    /// it was undetermined goes back through the refund gate, and the next refund that goes through refunds.
+    #[test]
+    fn a_tron_maker_refund_with_an_undetermined_state_read_is_retried_and_the_next_success_refunds() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SENDS: AtomicUsize = AtomicUsize::new(0);
+        static GATES: AtomicUsize = AtomicUsize::new(0);
+        let (maker_swap, mut published) = maker_swap_ready_to_refund(100);
+        mock_tron_refund_rejection_recognition();
+        mock_gate_open_counting(&GATES);
+        mock_refund_rejected_then_accepted(1, tron_refund_state_undetermined_text(), &SENDS);
+
+        let (next, events) = block_on(maker_swap.refund_maker_payment_retrying(0.01)).unwrap();
+
+        assert!(matches!(next, Some(MakerSwapCommand::Finish)));
+        assert!(
+            matches!(events.as_slice(), [MakerSwapEvent::MakerPaymentRefunded(_)]),
+            "{events:?}"
+        );
+        assert_eq!(SENDS.load(Ordering::SeqCst), 2, "one undetermined read and the refund");
+        assert_eq!(
+            published_count(&mut published),
+            1,
+            "only the refund that went through is published"
+        );
+        assert_eq!(GATES.load(Ordering::SeqCst), 2, "the retry goes back through the gate");
+    }
+
     #[test]
     fn a_utxo_family_non_final_rejection_still_given_at_the_refund_deadline_is_terminal() {
         use std::sync::atomic::{AtomicUsize, Ordering};
