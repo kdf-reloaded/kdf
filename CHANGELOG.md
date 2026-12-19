@@ -923,6 +923,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `recover_funds_of_swap` for a swap that is still claiming, in PR #654.
 - [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 16 added and built: swaps that
   ended while the taker could not claim are opened again, in PR #658.
+- [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — new, planning
+  (0.6.0): a legacy swap's claim is confirmed at the swap's own count, the recovery of a finished swap looks at its
+  claim again, and the fee of a pending claim is raised on EVM and UTXO coins, in four parts.
 
 ### Known limitations
 
