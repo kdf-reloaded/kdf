@@ -945,6 +945,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`forced-single-host-evidence`](docs/plans/forced-single-host-evidence.md) — new, planning: for a coin with one
   answering host, refunds that go out through one host (decided, built first), and a flag on orders and swaps
   with a mark in the order book (to be discussed).
+- [`tron-swap-support`](docs/plans/tron-swap-support.md) — note: the existing public deployments of the V1
+  contract are used, no own deployment, in PR #667.
 - [`utxo-header-layouts`](docs/plans/utxo-header-layouts.md) — new (0.6.0): one file per UTXO header layout, in
   steps L1 to L5; step L1 built, in PR #669.
 - [`utxo-header-family-selection`](docs/plans/utxo-header-family-selection.md) — replaced by `utxo-header-layouts`,
