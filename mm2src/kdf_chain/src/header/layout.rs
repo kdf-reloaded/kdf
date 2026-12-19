@@ -2,7 +2,7 @@
 //! `docs/plans/utxo-header-layouts.md`, *Design*). The [`super::driver`] reads single headers and
 //! lists through it; the layouts live in [`super::layouts`], one file each.
 
-use super::BlockHeader;
+use super::HeaderFields;
 use serialization::Reader;
 use std::fmt;
 
@@ -56,13 +56,15 @@ pub trait HeaderLayout: Sync + fmt::Debug {
     /// Every name a coin entry may use to select the layout, the preferred one first.
     fn names(&self) -> &'static [&'static str];
 
-    /// Reads one header from `reader`, which is positioned at the header's first byte.
+    /// Reads one header from `reader`, which is positioned at the header's first byte, and returns its six
+    /// fields. Whatever else the header carries is read and checked here, and not kept; the driver records
+    /// the bytes the header was served as.
     ///
     /// # Errors
     ///
     /// The codec error of the first field that cannot be read, or a [`serialization::Error::Custom`]
     /// for a value the layout refuses.
-    fn read(&self, reader: &mut Reader<&[u8]>, ctx: &HeaderContext) -> Result<BlockHeader, serialization::Error>;
+    fn read(&self, reader: &mut Reader<&[u8]>, ctx: &HeaderContext) -> Result<HeaderFields, serialization::Error>;
 
     /// Which bytes of `served`, the bytes of one header this layout read, its identity hash is taken
     /// over. Layouts that choose a form per header (by the version field) choose the identity the

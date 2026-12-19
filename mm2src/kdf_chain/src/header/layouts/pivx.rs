@@ -5,7 +5,8 @@
 
 use super::bitcoin;
 use crate::header::layout::{HeaderContext, HeaderIdentity, HeaderLayout};
-use crate::header::BlockHeader;
+use crate::header::HeaderFields;
+use primitives::hash::H256;
 use serialization::Reader;
 
 /// The PIVX layout.
@@ -15,13 +16,14 @@ pub(crate) struct Pivx;
 impl HeaderLayout for Pivx {
     fn names(&self) -> &'static [&'static str] { &["PIVX"] }
 
-    fn read(&self, reader: &mut Reader<&[u8]>, _ctx: &HeaderContext) -> Result<BlockHeader, serialization::Error> {
+    fn read(&self, reader: &mut Reader<&[u8]>, _ctx: &HeaderContext) -> Result<HeaderFields, serialization::Error> {
         let version: u32 = reader.read()?;
-        let mut header = bitcoin::read_after_version(reader, version)?;
+        let fields = bitcoin::read_after_version(reader, version)?;
         if matches!(version, 4..=6) || version >= 8 {
-            header.pivx_trailer = Some(reader.read()?);
+            // The zerocoin accumulator checkpoint (versions 4 to 6) or the final Sapling root (8 and above).
+            let _trailer: H256 = reader.read()?;
         }
-        Ok(header)
+        Ok(fields)
     }
 
     fn identity(&self, _served: &[u8]) -> HeaderIdentity { HeaderIdentity::WholeHeader }

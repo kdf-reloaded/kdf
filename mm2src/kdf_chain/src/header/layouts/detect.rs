@@ -11,7 +11,7 @@
 
 use super::{auxpow, bitcoin, equihash, firo, flux, kawpow, qtum};
 use crate::header::layout::{HeaderContext, HeaderIdentity, HeaderLayout};
-use crate::header::BlockHeader;
+use crate::header::HeaderFields;
 use serialization::Reader;
 use std::io;
 
@@ -22,7 +22,7 @@ pub(crate) struct Detect;
 impl HeaderLayout for Detect {
     fn names(&self) -> &'static [&'static str] { &["BTC", "PPC", "RICK", "MORTY", "RVN"] }
 
-    fn read(&self, reader: &mut Reader<&[u8]>, _ctx: &HeaderContext) -> Result<BlockHeader, serialization::Error> {
+    fn read(&self, reader: &mut Reader<&[u8]>, _ctx: &HeaderContext) -> Result<HeaderFields, serialization::Error> {
         read_by_version(reader, false)
     }
 
@@ -41,13 +41,13 @@ impl HeaderLayout for Detect {
 pub(crate) fn read_by_version<T: io::Read>(
     reader: &mut Reader<T>,
     qtum: bool,
-) -> Result<BlockHeader, serialization::Error> {
-    let (version, is_verus) = equihash::unmask_verus(reader.read()?);
+) -> Result<HeaderFields, serialization::Error> {
+    let version = equihash::unmask_verus(reader.read()?);
     if version == flux::PROOF_OF_NODE_VERSION && !qtum {
         return flux::read_after_version(reader, version);
     }
     if version == equihash::EQUIHASH_VERSION {
-        return equihash::read_after_version(reader, version, is_verus);
+        return equihash::read_after_version(reader, version);
     }
     if auxpow::has_flag(version) {
         return auxpow::read_after_version(reader, version);

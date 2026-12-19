@@ -5,7 +5,7 @@
 
 use super::bitcoin;
 use crate::header::layout::{HeaderContext, HeaderIdentity, HeaderLayout};
-use crate::header::{BlockHeader, BlockHeaderBits, BlockHeaderNonce};
+use crate::header::{BlockHeaderBits, BlockHeaderNonce, HeaderFields};
 use primitives::hash::H256;
 use serialization::Reader;
 
@@ -35,29 +35,36 @@ impl HeaderLayout for Kerrigan {
     /// Merkle root and the time, compact bits, a 256-bit nonce and a length-prefixed solution of at
     /// most [`KERRIGAN_MAX_SOLUTION_BYTES`]. Any other value of the algorithm bits is an error naming
     /// the version.
-    fn read(&self, reader: &mut Reader<&[u8]>, _ctx: &HeaderContext) -> Result<BlockHeader, serialization::Error> {
+    fn read(&self, reader: &mut Reader<&[u8]>, _ctx: &HeaderContext) -> Result<HeaderFields, serialization::Error> {
         let version: u32 = reader.read()?;
         let algorithm = version & KERRIGAN_ALGO_MASK;
         match algorithm {
             KERRIGAN_ALGO_X11 | KERRIGAN_ALGO_KAWPOW => {
-                let mut header = bitcoin::read_after_version(reader, version)?;
+                let fields = bitcoin::read_after_version(reader, version)?;
                 if algorithm == KERRIGAN_ALGO_KAWPOW {
-                    header.kerrigan_kawpow = Some(reader.read()?);
+                    // The trailer: block height, 64-bit nonce and mix hash.
+                    let _height: u32 = reader.read()?;
+                    let _nonce_64: u64 = reader.read()?;
+                    let _mix_hash: H256 = reader.read()?;
                 }
-                Ok(header)
+                Ok(fields)
             },
             KERRIGAN_ALGO_EQUIHASH_200_9 | KERRIGAN_ALGO_EQUIHASH_192_7 => {
                 let previous_header_hash = reader.read()?;
                 let merkle_root_hash = reader.read()?;
-                let reserved: H256 = reader.read()?;
+                let _reserved: H256 = reader.read()?;
                 let time = reader.read()?;
                 let bits = BlockHeaderBits::Compact(reader.read()?);
                 let nonce = BlockHeaderNonce::H256(reader.read()?);
-                let solution: Vec<u8> = reader.read_list_max(KERRIGAN_MAX_SOLUTION_BYTES)?;
-                let mut header = BlockHeader::plain(version, previous_header_hash, merkle_root_hash, time, bits, nonce);
-                header.hash_final_sapling_root = Some(reserved);
-                header.solution = Some(solution);
-                Ok(header)
+                let _solution: Vec<u8> = reader.read_list_max(KERRIGAN_MAX_SOLUTION_BYTES)?;
+                Ok(HeaderFields {
+                    version,
+                    previous_header_hash,
+                    merkle_root_hash,
+                    time,
+                    bits,
+                    nonce,
+                })
             },
             other => Err(serialization::Error::Custom(format!(
                 "Kerrigan header version {version:#010x}: the algorithm bits (8 to 11) hold {:#x}, which the \

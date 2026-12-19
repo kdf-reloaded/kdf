@@ -5,7 +5,9 @@
 
 use super::{bitcoin, detect};
 use crate::header::layout::{HeaderContext, HeaderIdentity, HeaderLayout};
-use crate::header::{BlockHeader, MAX_BLOCK_SIG_DLGT_BYTES};
+use crate::header::{HeaderFields, MAX_BLOCK_SIG_DLGT_BYTES};
+use crate::transaction::OutPoint;
+use primitives::hash::H256;
 use serialization::Reader;
 use std::io;
 
@@ -19,7 +21,7 @@ pub(crate) struct Qtum;
 impl HeaderLayout for Qtum {
     fn names(&self) -> &'static [&'static str] { &["QTUM"] }
 
-    fn read(&self, reader: &mut Reader<&[u8]>, _ctx: &HeaderContext) -> Result<BlockHeader, serialization::Error> {
+    fn read(&self, reader: &mut Reader<&[u8]>, _ctx: &HeaderContext) -> Result<HeaderFields, serialization::Error> {
         detect::read_by_version(reader, true)
     }
 
@@ -31,11 +33,11 @@ impl HeaderLayout for Qtum {
 pub(crate) fn read_after_version<T: io::Read>(
     reader: &mut Reader<T>,
     version: u32,
-) -> Result<BlockHeader, serialization::Error> {
-    let mut header = bitcoin::read_after_version(reader, version)?;
-    header.hash_state_root = Some(reader.read()?);
-    header.hash_utxo_root = Some(reader.read()?);
-    header.prevout_stake = Some(reader.read()?);
-    header.vch_block_sig_dlgt = Some(reader.read_list_max(MAX_BLOCK_SIG_DLGT_BYTES)?);
-    Ok(header)
+) -> Result<HeaderFields, serialization::Error> {
+    let fields = bitcoin::read_after_version(reader, version)?;
+    let _hash_state_root: H256 = reader.read()?;
+    let _hash_utxo_root: H256 = reader.read()?;
+    let _prevout_stake: OutPoint = reader.read()?;
+    let _vch_block_sig_dlgt: Vec<u8> = reader.read_list_max(MAX_BLOCK_SIG_DLGT_BYTES)?;
+    Ok(fields)
 }

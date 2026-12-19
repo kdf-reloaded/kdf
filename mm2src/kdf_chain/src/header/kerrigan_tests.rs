@@ -154,28 +154,28 @@ fn each_algorithm_fills_its_own_fields() {
     for header in &headers {
         match header.version & 0x0F00 {
             0x200 => {
-                // KawPoW: the 32-bit nonce is kept and the trailer is stored apart from the Ravencoin
-                // fields, which would make the serializer drop that nonce.
-                assert!(header.kerrigan_kawpow.is_some());
-                assert!(matches!(header.nonce, BlockHeaderNonce::U32(_)));
-                assert!(header.n_height.is_none() && header.n_nonce_u64.is_none() && header.mix_hash.is_none());
-                assert!(header.solution.is_none() && header.hash_final_sapling_root.is_none());
-                assert_eq!(header.raw().len(), 124);
+                // KawPoW: the 32-bit nonce is kept, unlike the Ravencoin form, and the 44-byte trailer
+                // follows it.
+                let raw = header.raw();
+                assert_eq!(raw.len(), 124);
+                assert_eq!(header.nonce, BlockHeaderNonce::U32(u32_at(&raw, 76)));
+                assert!(matches!(header.bits, BlockHeaderBits::Compact(_)));
             },
             0x400 | 0x600 => {
-                let solution = header.solution.as_ref().expect("the Equihash form carries a solution");
-                assert_eq!(
-                    solution.len(),
-                    if header.version & 0x0F00 == 0x400 { 1344 } else { 400 }
-                );
-                assert!(matches!(header.nonce, BlockHeaderNonce::H256(_)));
+                // The Equihash form: the reserved field, the time, compact bits, the 256-bit nonce and
+                // the solution after its three-byte length, which is the rest of the header.
+                let raw = header.raw();
+                let solution = if header.version & 0x0F00 == 0x400 { 1344 } else { 400 };
+                assert_eq!(raw[140], 0xfd);
+                assert_eq!(usize::from(u16::from_le_bytes([raw[141], raw[142]])), solution);
+                assert_eq!(raw.len(), 143 + solution);
+                assert_eq!(header.nonce, BlockHeaderNonce::H256(H256::from(&raw[108..140])));
                 assert!(matches!(header.bits, BlockHeaderBits::Compact(_)));
                 assert_eq!(
-                    header.hash_final_sapling_root,
-                    Some(H256::default()),
-                    "the reserved field is all zero on the chain and is kept"
+                    H256::from(&raw[68..100]),
+                    H256::default(),
+                    "the reserved field is all zero on the chain"
                 );
-                assert!(header.kerrigan_kawpow.is_none());
             },
             other => panic!("the window holds no header of algorithm bits {other:#x}"),
         }
@@ -231,19 +231,19 @@ fn the_kawpow_trailer_keeps_its_fields_after_the_32_bit_nonce() {
     let served = fixture(LONE_KAWPOW);
     let header = read_header(layouts::KERRIGAN, &served, 0).unwrap();
     assert!(matches!(header.nonce, BlockHeaderNonce::U32(n) if n == u32_at(&served, 76)));
-    let trailer = header.kerrigan_kawpow.expect("a KawPoW header carries the trailer");
-    assert_eq!(trailer.height, u32_at(&served, 80));
-    assert_eq!(trailer.height, 188_823, "the chain's own height field");
-    assert_eq!(trailer.nonce64, u64::from_le_bytes(served[84..92].try_into().unwrap()));
-    assert_eq!(&trailer.mix_hash[..], &served[92..124]);
+    // The trailer the layout read after the nonce: height, 64-bit nonce and mix hash, to the end.
+    let raw = header.raw();
+    assert_eq!(raw.len(), 80 + 4 + 8 + 32);
+    assert_eq!(u32_at(&raw, 80), 188_823, "the chain's own height field");
+    assert_eq!(&raw[..], &served[..]);
 }
 
 #[test]
 fn the_x11_header_is_the_standard_80_bytes_without_extension_fields() {
     let served = fixture(LONE_X11);
     let header = read_header(layouts::KERRIGAN, &served, 0).unwrap();
-    assert!(header.kerrigan_kawpow.is_none() && header.solution.is_none() && header.hash_final_sapling_root.is_none());
-    assert!(matches!(header.nonce, BlockHeaderNonce::U32(_)));
+    assert_eq!(header.raw().len(), 80);
+    assert!(matches!(header.nonce, BlockHeaderNonce::U32(n) if n == u32_at(&served, 76)));
 }
 
 #[test]
@@ -363,6 +363,24 @@ fn the_x11_header_reads_the_same_under_the_standard_reader() {
     let x11 = fixture(LONE_X11);
     let standard = read_header(layouts::DETECT, &x11, 0).unwrap();
     let kerrigan = read_header(layouts::KERRIGAN, &x11, 0).unwrap();
-    assert_eq!(standard, kerrigan);
-    assert!(standard.kerrigan_kawpow.is_none());
+    // The same fields and bytes; only the identity each layout names differs.
+    assert_eq!(
+        (
+            standard.version,
+            standard.previous_header_hash,
+            standard.merkle_root_hash
+        ),
+        (
+            kerrigan.version,
+            kerrigan.previous_header_hash,
+            kerrigan.merkle_root_hash
+        )
+    );
+    assert_eq!(
+        (standard.time, &standard.bits, &standard.nonce),
+        (kerrigan.time, &kerrigan.bits, &kerrigan.nonce)
+    );
+    assert_eq!(standard.raw(), kerrigan.raw());
+    assert_eq!(standard.raw().len(), 80);
+    assert_eq!(standard.hash(), kerrigan.hash());
 }

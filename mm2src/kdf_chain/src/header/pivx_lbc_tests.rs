@@ -82,7 +82,12 @@ fn pivx_every_era_window_reads_with_exact_sizes_and_bytes() {
                 "{name}: re-encoding reproduces the served bytes"
             );
             assert_eq!(header.time, time_of(piece, 68), "{name}");
-            assert_eq!(header.pivx_trailer.is_some(), piece.len() == 112, "{name}");
+            // The 32-byte field follows the version: 112 bytes for 4 to 6 and 8 and above.
+            assert_eq!(
+                matches!(header.version, 4..=6 | 8..),
+                header.raw().len() == 112,
+                "{name}"
+            );
             assert_eq!(
                 header.hash(),
                 dhash256(piece),
@@ -130,9 +135,10 @@ fn pivx_version_4_112_bytes_is_the_pivx_layout_not_equihash() {
     let first = &served[..112];
     assert_eq!(u32_at(first, 0), 4);
     let header = read_header(layouts::PIVX, first, 0).unwrap();
-    assert!(header.pivx_trailer.is_some());
-    assert!(header.solution.is_none() && header.hash_final_sapling_root.is_none());
-    assert!(matches!(header.nonce, BlockHeaderNonce::U32(_)));
+    // The standard 80 bytes with their time and 32-bit nonce, then the 32-byte field.
+    assert_eq!(header.raw().len(), 112);
+    assert_eq!(header.time, time_of(first, 68));
+    assert_eq!(header.nonce, BlockHeaderNonce::U32(u32_at(first, 76)));
     assert!(matches!(header.bits, BlockHeaderBits::Compact(_)));
     assert_eq!(&header.raw()[..], first);
     // The default reader (no chain_variant) still reads version 4 as Equihash and so rejects it,
@@ -184,12 +190,12 @@ fn pivx_structural_guard_rereads_exactly_80_byte_input_as_std_80() {
     let served = fixture(PIVX_FILES[2].1);
     let short = &served[..80];
     let header = read_header(layouts::PIVX, short, 0).unwrap();
-    assert!(header.pivx_trailer.is_none());
+    assert_eq!(header.raw().len(), 80);
     assert_eq!(&header.raw()[..], short);
     let eighty: Vec<u8> = served.chunks(112).flat_map(|c| c[..80].to_vec()).collect();
     assert_eq!(eighty.len(), 11 * 80);
     let headers = read_header_list(layouts::PIVX, &eighty, 11, 0).unwrap();
-    assert!(headers.iter().all(|h| h.pivx_trailer.is_none()));
+    assert!(headers.iter().all(|h| h.version == 4 && h.raw().len() == 80));
     assert_eq!(reencode(&headers), eighty);
     // 79 or 81 bytes get no re-read.
     assert!(read_header(layouts::PIVX, &served[..79], 0).is_err());
@@ -206,17 +212,14 @@ fn lbc_windows_read_unconditionally_at_112_bytes() {
         let headers = read_header_list(layouts::LBRY, &served, 11, 0).unwrap();
         for (header, piece) in headers.iter().zip(served.chunks(112)) {
             assert_eq!(header.version, 0x2000_0000);
-            assert!(header.claim_trie_root.is_some());
-            assert_eq!(
-                header.claim_trie_root.unwrap().as_slice(),
-                &piece[68..100],
-                "claim-trie root sits after the Merkle root"
-            );
+            // The claim-trie root sits after the Merkle root, so the time follows it at byte 100.
+            assert_eq!(header.merkle_root_hash.as_slice(), &piece[36..68]);
             assert_eq!(header.time, time_of(piece, 100));
+            assert_eq!(header.nonce, BlockHeaderNonce::U32(u32_at(piece, 108)));
             assert_eq!(&header.raw()[..], piece);
             assert_eq!(header.hash(), dhash256(piece));
-            // Not read as Qtum, AuxPoW, KawPoW or Firo by its version value.
-            assert!(header.hash_state_root.is_none() && header.aux_pow.is_none() && header.n_height.is_none());
+            // Not read as Qtum, AuxPoW, KawPoW or Firo by its version value: 112 bytes exactly.
+            assert_eq!(header.raw().len(), 112);
         }
         let one = read_header(layouts::LBRY, &served[..112], 0).unwrap();
         assert_eq!(&one.raw()[..], &served[..112]);
@@ -268,7 +271,11 @@ fn qtum_reads_the_real_runebase_lists_exactly() {
         assert_eq!(headers.iter().map(|h| h.time).collect::<Vec<_>>(), times);
         assert_eq!(reencode(&headers), served, "exact byte consumption and re-encoding");
         assert_eq!(median_of(headers.iter().map(|h| h.time).collect()), median_of(times));
-        assert!(headers.iter().all(|h| h.hash_state_root.is_some()));
+        // Read in the Qtum form: the standard 80 bytes, the two roots, the stake outpoint and the
+        // signature with its length.
+        assert!(headers
+            .iter()
+            .all(|h| h.version == 0x2000_0000 && h.raw().len() == size));
         let one = read_header(layouts::QTUM, pieces[0], 0).unwrap();
         assert_eq!(&one.raw()[..], pieces[0]);
         // Wrong count or a trailing byte is rejected whole.

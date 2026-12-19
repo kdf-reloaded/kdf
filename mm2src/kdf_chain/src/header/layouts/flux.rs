@@ -1,8 +1,10 @@
 //! The Flux proof-of-node form (CRD ch.37 R37.5.12): version 100, previous hash, Merkle root, final
 //! Sapling root, time, compact bits, the collateral outpoint and the block signature. It has no nonce.
 
-use crate::header::{BlockHeader, BlockHeaderBits, BlockHeaderNonce, ProofOfNode, MAX_BLOCK_SIG_DLGT_BYTES};
+use crate::header::{BlockHeaderBits, BlockHeaderNonce, HeaderFields, MAX_BLOCK_SIG_DLGT_BYTES};
 use crate::raw_header::MIN_RAW_HEADER_SIZE;
+use crate::transaction::OutPoint;
+use primitives::hash::H256;
 use serialization::Reader;
 use std::io;
 
@@ -11,26 +13,29 @@ use std::io;
 /// value is higher too).
 pub(crate) const PROOF_OF_NODE_VERSION: u32 = 100;
 
-/// The rest of a proof-of-node header after its version field.
+/// The rest of a proof-of-node header after its version field. The collateral outpoint and the block
+/// signature are read and not kept; the signature is not part of the bytes the identity hash is taken
+/// over (R37.5.12c).
 pub(crate) fn read_after_version<T: io::Read>(
     reader: &mut Reader<T>,
     version: u32,
-) -> Result<BlockHeader, serialization::Error> {
+) -> Result<HeaderFields, serialization::Error> {
     let previous_header_hash = reader.read()?;
     let merkle_root_hash = reader.read()?;
-    let final_sapling_root = reader.read()?;
+    let _final_sapling_root: H256 = reader.read()?;
     let time = reader.read()?;
     let bits = BlockHeaderBits::Compact(reader.read()?);
-    let tail = ProofOfNode {
-        collateral: reader.read()?,
-        block_signature: reader.read_list_max(MAX_BLOCK_SIG_DLGT_BYTES)?,
-    };
-    // The layout has no nonce: the field is not written back while `proof_of_node` is set.
-    let nonce = BlockHeaderNonce::U32(0);
-    let mut header = BlockHeader::plain(version, previous_header_hash, merkle_root_hash, time, bits, nonce);
-    header.hash_final_sapling_root = Some(final_sapling_root);
-    header.proof_of_node = Some(tail);
-    Ok(header)
+    let _collateral: OutPoint = reader.read()?;
+    let _block_signature: Vec<u8> = reader.read_list_max(MAX_BLOCK_SIG_DLGT_BYTES)?;
+    Ok(HeaderFields {
+        version,
+        previous_header_hash,
+        merkle_root_hash,
+        time,
+        bits,
+        // The layout has no nonce: the header's nonce reads as zero.
+        nonce: BlockHeaderNonce::U32(0),
+    })
 }
 
 /// Whether `served`, the bytes of one header read by a layout that recognises the proof-of-node form,

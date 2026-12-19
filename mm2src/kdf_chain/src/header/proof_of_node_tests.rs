@@ -54,9 +54,22 @@ fn assert_window(served: &[u8], sizes: [usize; 11], times: [u32; 11], v4_headers
     for (index, (header, piece)) in headers.iter().zip(split(served, &sizes)).enumerate() {
         let is_v4 = index < v4_headers;
         assert_eq!(header.version, if is_v4 { 4 } else { 100 }, "header {index}");
-        assert_eq!(header.proof_of_node.is_none(), is_v4, "header {index}");
-        assert_eq!(header.solution.is_some(), is_v4, "header {index}");
-        assert!(header.hash_final_sapling_root.is_some(), "header {index}");
+        // Version 4: the Equihash form, its solution after a one-byte length (52 bytes on this chain);
+        // version 100: the proof-of-node form, its signature after a one-byte length. Either is the rest
+        // of the header.
+        if is_v4 {
+            assert_eq!(usize::from(piece[140]), piece.len() - 141, "header {index}");
+            assert!(matches!(header.nonce, BlockHeaderNonce::H256(_)), "header {index}");
+        } else {
+            assert_eq!(usize::from(piece[144]), piece.len() - 145, "header {index}");
+            assert_eq!(header.nonce, BlockHeaderNonce::U32(0), "header {index}");
+        }
+        // Both forms have the 32-byte field before the time.
+        assert_eq!(
+            header.time,
+            u32::from_le_bytes(piece[100..104].try_into().unwrap()),
+            "header {index}"
+        );
         assert_eq!(&header.raw()[..], piece, "header {index} re-encodes to its bytes");
         assert_eq!(header.hash(), chain_hash(piece), "header {index}");
         if index > 0 {
@@ -108,27 +121,29 @@ fn a_lone_header_on_each_side_of_the_change_round_trips() {
     let last_v4 = read_header(layouts::DETECT, &before, 0).unwrap();
     let first_v100 = read_header(layouts::DETECT, &after, 0).unwrap();
     assert_eq!((last_v4.version, first_v100.version), (4, 100));
-    assert!(last_v4.proof_of_node.is_none());
+    assert!(matches!(last_v4.nonce, BlockHeaderNonce::H256(_)));
     assert_eq!(&last_v4.raw()[..], &before[..]);
     assert_eq!(&first_v100.raw()[..], &after[..]);
     assert_eq!(first_v100.previous_header_hash, last_v4.hash());
     assert_eq!(first_v100.hash(), chain_hash(&after));
 
-    // The fields sit where the layout puts them.
-    let tail = first_v100.proof_of_node.as_ref().expect("the proof-of-node tail");
-    assert_eq!(first_v100.hash_final_sapling_root, Some(H256::from(&after[68..100])));
+    // The fields sit where the layout puts them: the 32-byte field before the time, then the time and
+    // the bits; after them the collateral outpoint (bytes 108 to 144) and the signature with its
+    // one-byte length, which the layout reads to the end of the header.
+    assert_eq!(first_v100.merkle_root_hash, H256::from(&after[36..68]));
     assert_eq!(first_v100.time, u32::from_le_bytes(after[100..104].try_into().unwrap()));
     assert_eq!(
         first_v100.bits,
         BlockHeaderBits::Compact(Compact::new(u32::from_le_bytes(after[104..108].try_into().unwrap())))
     );
-    assert_eq!(tail.collateral.hash, H256::from(&after[108..140]));
-    assert_eq!(
-        tail.collateral.index,
-        u32::from_le_bytes(after[140..144].try_into().unwrap())
+    assert_eq!(first_v100.nonce, BlockHeaderNonce::U32(0), "the layout has no nonce");
+    assert_eq!(usize::from(after[144]), after.len() - 145);
+    let mut cut = after.clone();
+    cut.pop();
+    assert!(
+        read_header(layouts::DETECT, &cut, 0).is_err(),
+        "the signature is read whole"
     );
-    assert_eq!(usize::from(after[144]), tail.block_signature.len());
-    assert_eq!(tail.block_signature, &after[145..]);
 }
 
 /// A standard 80-byte header; `fill` is every byte of its previous hash and Merkle root.
@@ -142,8 +157,19 @@ fn std80(version: u32, fill: u8, time: u32, nonce: u32) -> Vec<u8> {
 }
 
 fn assert_std80(header: &BlockHeader, served: &[u8], nonce: u32) {
-    assert!(header.proof_of_node.is_none() && header.hash_final_sapling_root.is_none());
-    assert_eq!(header.nonce, BlockHeaderNonce::U32(nonce));
+    assert_std80_fields(
+        &HeaderFields {
+            version: header.version,
+            previous_header_hash: header.previous_header_hash,
+            merkle_root_hash: header.merkle_root_hash,
+            time: header.time,
+            bits: header.bits.clone(),
+            nonce: header.nonce.clone(),
+        },
+        served,
+        nonce,
+    );
+    assert_eq!(header.raw().len(), 80);
     assert_eq!(&header.raw()[..], served, "the nonce is written back");
     assert_eq!(header.hash(), dhash256(served), "the hash covers all 80 bytes");
 }
@@ -264,12 +290,17 @@ fn the_other_readers_do_not_take_the_layout() {
     merged.extend_from_slice(&[0; 2 * (1 + 4)]); // two empty Merkle branches
     merged.extend_from_slice(&std);
     let header = read_header(layouts::DETECT, &merged, 0).unwrap();
-    let parent = header
-        .aux_pow
-        .as_ref()
-        .expect("the AuxPoW proof")
-        .parent_block_header
-        .as_ref();
-    assert_std80(parent, &std, 9);
     assert_eq!(&header.raw()[..], &merged[..]);
+    let mut reader = serialization::Reader::new(&merged[80..]);
+    let parent = layouts::auxpow::read_proof(&mut reader).expect("the AuxPoW proof");
+    assert!(reader.is_finished(), "the proof ends with the parent's 80 bytes");
+    assert_std80_fields(&parent, &std, 9);
+}
+
+/// The fields of a standard 80-byte header read from `served`.
+fn assert_std80_fields(fields: &HeaderFields, served: &[u8], nonce: u32) {
+    assert_eq!(fields.version, u32::from_le_bytes(served[..4].try_into().unwrap()));
+    assert_eq!(fields.time, u32::from_le_bytes(served[68..72].try_into().unwrap()));
+    assert_eq!(fields.nonce, BlockHeaderNonce::U32(nonce));
+    assert!(matches!(fields.bits, BlockHeaderBits::Compact(_)));
 }

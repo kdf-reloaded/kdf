@@ -1,10 +1,10 @@
 //! Block header model spanning every coin variant supported by KDF.
 //!
-//! The base layout is the 80-byte Bitcoin header (version, prev-hash, merkle
-//! root, time, bits, nonce). Every other field is an optional extension that
-//! the coin's header layout reads (CRD ch.37 §37.5): the layouts live in
-//! [`layouts`], one file each, behind the [`layout::HeaderLayout`] interface,
-//! and [`driver`] reads single headers and lists through them.
+//! A header keeps the bytes it was served as and the six fields every chain has: version, previous
+//! hash, Merkle root, time, bits and nonce. Whatever else a header carries is read by the coin's
+//! header layout (CRD ch.37 §37.5) and not kept: the layouts live in [`layouts`], one file each,
+//! behind the [`layout::HeaderLayout`] interface, and [`driver`] reads single headers and lists
+//! through them. Writing a header writes the bytes it was served as.
 
 use crypto::dhash256;
 use hex::FromHex;
@@ -12,18 +12,14 @@ use primitives::bytes::Bytes;
 use primitives::compact::Compact;
 use primitives::hash::H256;
 use primitives::U256;
-use serialization::{serialize, Deserializable, Reader, Serializable, Stream};
-use std::io;
-
-use crate::transaction::{OutPoint, Transaction};
+use serialization::{Serializable, Stream};
 
 mod driver;
 pub mod layout;
 pub mod layouts;
 
 pub use driver::{read_header, read_header_list};
-use layouts::equihash::VERUS_VERSION_BIT;
-use layouts::firo::{MTP_POW_VERSION, PROG_POW_SWITCH_TIME};
+use layout::HeaderIdentity;
 
 /// Wire-level union for the nonce field — Bitcoin uses `u32`, Equihash uses
 /// `H256`.
@@ -59,11 +55,6 @@ impl Serializable for BlockHeaderBits {
     }
 }
 
-/// Upper bound on the number of hashes in an AuxPoW merkle branch. `branch_side_mask` is an `i32`
-/// holding one left/right bit per level, so a branch longer than 32 levels has levels the mask cannot
-/// address; real branches are at most the depth of a block's transaction tree or of the
-/// merged-mining slot tree (a few tens of levels at the very most).
-const MAX_MERKLE_BRANCH_HASHES: usize = 32;
 /// Upper bound in bytes on the block signature a header carries. Two layouts use it: Qtum's
 /// `vch_block_sig_dlgt`, a compact signature (65 bytes) plus, for delegated staking, the delegation fee
 /// and delegation signature, i.e. about 130 bytes; and the block signature of a proof-of-node header
@@ -71,140 +62,82 @@ const MAX_MERKLE_BRANCH_HASHES: usize = 32;
 /// variable-length encodings.
 const MAX_BLOCK_SIG_DLGT_BYTES: usize = 4096;
 
-/// AuxPoW merkle proof branch (used by Doge/Syscoin merged mining).
-#[derive(Clone, Debug, PartialEq, Serializable)]
-pub struct MerkleBranch {
-    branch_hashes: Vec<H256>,
-    branch_side_mask: i32,
-}
-
-// Hand-written rather than derived: the derive reads every `Vec` field unbounded (and `Block`'s
-// transaction list legitimately needs a far larger bound than a merkle branch).
-impl Deserializable for MerkleBranch {
-    fn deserialize<T: io::Read>(reader: &mut Reader<T>) -> Result<Self, serialization::Error>
-    where
-        Self: Sized,
-    {
-        Ok(MerkleBranch {
-            branch_hashes: reader.read_list_max(MAX_MERKLE_BRANCH_HASHES)?,
-            branch_side_mask: reader.read()?,
-        })
-    }
-}
-
-/// AuxPoW container — wraps the parent-chain coinbase plus merkle proofs
-/// linking it back into the auxiliary chain header.
-/// <https://en.bitcoin.it/wiki/Merged_mining_specification#Merged_mining_coinbase>
+/// The six fields a layout reads from every header, whatever else the header carries.
 #[derive(Clone, Debug, PartialEq)]
-pub struct AuxPow {
-    coinbase_tx: Transaction,
-    parent_block_hash: H256,
-    coinbase_branch: MerkleBranch,
-    blockchain_branch: MerkleBranch,
-    parent_block_header: Box<BlockHeader>,
+pub struct HeaderFields {
+    pub version: u32,
+    pub previous_header_hash: H256,
+    pub merkle_root_hash: H256,
+    pub time: u32,
+    pub bits: BlockHeaderBits,
+    pub nonce: BlockHeaderNonce,
 }
 
-impl Serializable for AuxPow {
-    fn serialize(&self, s: &mut Stream) {
-        s.append(&self.coinbase_tx);
-        s.append(&self.parent_block_hash);
-        s.append(&self.coinbase_branch);
-        s.append(&self.blockchain_branch);
-        s.append(self.parent_block_header.as_ref());
-    }
-}
-
-/// Firo ProgPoW header tail.
-/// <https://github.com/firoorg/firo/blob/904984eecdc15df5de19bd34c70fd989847a2f08/src/primitives/block.h#L197>
-#[derive(Clone, Debug, Deserializable, PartialEq, Serializable)]
-pub struct ProgPow {
-    n_height: u32,
-    n_nonce_64: u64,
-    mix_hash: H256,
-}
-
-/// Kerrigan KawPoW header tail: block height, 64-bit nonce and mix hash, written after the 32-bit
-/// nonce (CRD ch.37 R37.5.11). Kept apart from `n_height`, `n_nonce_u64` and `mix_hash` because the
-/// serializer omits the 32-bit nonce whenever `n_height` is set (the Ravencoin layout).
-#[derive(Clone, Debug, Deserializable, PartialEq, Serializable)]
-pub struct KerriganKawpow {
-    pub height: u32,
-    pub nonce64: u64,
-    pub mix_hash: H256,
-}
-
-/// Tail of a Flux proof-of-node header, after the bits: the collateral outpoint and the block signature
-/// (CRD ch.37 R37.5.12). The layout has no nonce. Definition: `src/primitives/block.h` of the public `fluxd`
-/// repository.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ProofOfNode {
-    pub collateral: OutPoint,
-    /// Not part of the bytes the identity hash is taken over (R37.5.12c).
-    pub block_signature: Vec<u8>,
-}
-
-/// Firo MTP header tail.
-/// <https://github.com/firoorg/firo/blob/75f72d061eb793c39148c6d3f3eb5595159fdca0/src/primitives/block.h#L159>
-#[derive(Clone, Debug, Deserializable, PartialEq, Serializable)]
-pub struct MtpPow {
-    n_version_mtp: i32,
-    mtp_hash_value: H256,
-    reserved_0: H256,
-    reserved_1: H256,
-}
-
-/// Universal block header. Only the first six fields are present on every
-/// chain; the rest are coin-specific extensions that the coin's header layout
-/// reads (see [`read_header`]).
+/// A block header: the six fields its layout read, and the bytes it was served as.
+///
+/// The fields are what the layout read from those bytes. Changing a field changes neither the bytes
+/// ([`BlockHeader::raw`], the serialization) nor the hash; a header with other fields is read from other
+/// bytes, or built with [`BlockHeader::from_fields`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct BlockHeader {
     pub version: u32,
     pub previous_header_hash: H256,
     pub merkle_root_hash: H256,
-    pub hash_final_sapling_root: Option<H256>,
     pub time: u32,
     pub bits: BlockHeaderBits,
     pub nonce: BlockHeaderNonce,
-    pub solution: Option<Vec<u8>>,
-    pub aux_pow: Option<AuxPow>,
-    pub prog_pow: Option<ProgPow>,
-    pub mtp_pow: Option<MtpPow>,
-    pub is_verus: bool,
-    /// Qtum: <https://github.com/qtumproject/qtum/blob/2792457a6a7b7922bc33ba934c3ed47a3ff66bf9/src/primitives/block.h#L30>
-    pub hash_state_root: Option<H256>,
-    pub hash_utxo_root: Option<H256>,
-    pub prevout_stake: Option<OutPoint>,
-    pub vch_block_sig_dlgt: Option<Vec<u8>>,
-    /// Ravencoin KAWPOW: <https://github.com/RavenProject/Ravencoin/blob/61c790447a5afe150d9892705ac421d595a2df60/src/primitives/block.h#L49>
-    pub n_height: Option<u32>,
-    pub n_nonce_u64: Option<u64>,
-    pub mix_hash: Option<H256>,
-    /// Riecoin: the time field is a 64-bit integer on the wire (`time` still holds the value, which
-    /// is checked to fit 32 bits when read). Set only by the `Riecoin` layout (CRD ch.37 R37.5.9).
-    pub wide_time: bool,
-    /// LBRY: the claim-trie root, between the Merkle root and the time (CRD ch.37 R37.5.2). Set only
-    /// by the `Lbc` layout.
-    pub claim_trie_root: Option<H256>,
-    /// PIVX: the 32-byte field after the nonce (zerocoin accumulator checkpoint for header versions
-    /// 4-6, final Sapling root for 8 and above; CRD ch.37 R37.5.2). Kept apart from
-    /// `hash_final_sapling_root`, which sits before the time in the Equihash layout. Set only by the
-    /// `Pivx` layout.
-    pub pivx_trailer: Option<H256>,
-    /// Kerrigan KawPoW: the 44-byte trailer after the 32-bit nonce (CRD ch.37 R37.5.11). Set only by
-    /// the `Kerrigan` layout, for headers whose version selects KawPoW.
-    pub kerrigan_kawpow: Option<KerriganKawpow>,
-    /// Flux proof-of-node: the collateral outpoint and the block signature (CRD ch.37 R37.5.12). Set only for a
-    /// header read with that layout, whose nonce is then not on the wire and whose identity hash leaves the block
-    /// signature out. A std-80 header of the same version value does not carry it.
-    pub proof_of_node: Option<ProofOfNode>,
+    /// The bytes the header was served as, exactly.
+    served: Bytes,
+    /// Which of the served bytes the layout that read the header names as its identity (CRD ch.37 R37.5.7,
+    /// R37.5.12c).
+    identity: HeaderIdentity,
 }
 
 impl BlockHeader {
-    /// Block hash = DSHA-256 over the canonical serialization.
+    /// A header that a layout read from `served`, with the identity that layout names for those bytes.
+    pub(crate) fn from_served(fields: HeaderFields, served: &[u8], identity: HeaderIdentity) -> Self {
+        let HeaderFields {
+            version,
+            previous_header_hash,
+            merkle_root_hash,
+            time,
+            bits,
+            nonce,
+        } = fields;
+        BlockHeader {
+            version,
+            previous_header_hash,
+            merkle_root_hash,
+            time,
+            bits,
+            nonce,
+            served: served.to_vec().into(),
+            identity,
+        }
+    }
+
+    /// A header built from its six fields, for a backend that serves the fields and not the bytes (the
+    /// Electrum protocol 1.2 header). Its bytes are the six fields in order: version, previous hash,
+    /// Merkle root, time, bits (4 bytes) and nonce (4 or 32 bytes); its hash is taken over all of them.
+    pub fn from_fields(fields: HeaderFields) -> Self {
+        let mut stream = Stream::new();
+        stream
+            .append(&fields.version)
+            .append(&fields.previous_header_hash)
+            .append(&fields.merkle_root_hash)
+            .append(&fields.time)
+            .append(&fields.bits)
+            .append(&fields.nonce);
+        let served = stream.out();
+        BlockHeader::from_served(fields, &served, HeaderIdentity::WholeHeader)
+    }
+
+    /// Block hash = DSHA-256 over the served bytes.
     ///
     /// The identity hash is a double-SHA256 of the full header bytes for every family and every PIVX
     /// header version, matching the reference (CRD ch.37 R37.5.7); the chain's own pre-version-4 Quark
-    /// hash is not used for identity.
+    /// hash is not used for identity. A merged-mined header is hashed whole as well, its merged-mining
+    /// proof included.
     ///
     /// For a header read with the `Kerrigan` layout this is not the chain's block identity, which is an
     /// X11 hash over the first 80 bytes (X11 and KawPoW headers) or the first 140 bytes (Equihash
@@ -214,21 +147,19 @@ impl BlockHeader {
     /// For a header read with the proof-of-node layout the hash is taken over the header without its block
     /// signature, length byte included, that is, over the first 144 bytes (CRD ch.37 R37.5.12c).
     pub fn hash(&self) -> H256 {
-        let bytes = serialize(self);
-        match &self.proof_of_node {
-            Some(tail) => {
-                // The signature is the last field written.
-                let mut signature = Stream::new();
-                signature.append_list(&tail.block_signature);
-                dhash256(&bytes[..bytes.len() - signature.out().len()])
-            },
-            None => dhash256(&bytes),
-        }
+        let identity = match self.identity {
+            // The 80-byte rule of R37.5.7 is not applied to this hash.
+            HeaderIdentity::MergedMiningBase => HeaderIdentity::WholeHeader,
+            identity => identity,
+        };
+        // `None` for a Kerrigan header, whose identity is not known: its hash is taken over the whole
+        // header, as above. A proof-of-node header is never shorter than its 144 hashed bytes, as the
+        // layout reads at least one byte (the signature length) after them.
+        dhash256(identity.hashed_bytes(&self.served).unwrap_or(&self.served))
     }
 
-    pub fn is_prog_pow(&self) -> bool { self.version == MTP_POW_VERSION && self.time >= PROG_POW_SWITCH_TIME }
-
-    pub fn raw(&self) -> Bytes { serialize(self) }
+    /// The bytes the header was served as.
+    pub fn raw(&self) -> Bytes { self.served.clone() }
 
     /// Decodes the difficulty target. The compact form may contain a value
     /// that overflows 256 bits; in that case `Err(target)` carries the raw
@@ -237,43 +168,6 @@ impl BlockHeader {
         match self.bits {
             BlockHeaderBits::Compact(compact) => compact.to_u256(),
             BlockHeaderBits::U32(nb) => Ok(U256::from(nb)),
-        }
-    }
-
-    /// A header with the six base fields and no extension.
-    fn plain(
-        version: u32,
-        previous_header_hash: H256,
-        merkle_root_hash: H256,
-        time: u32,
-        bits: BlockHeaderBits,
-        nonce: BlockHeaderNonce,
-    ) -> Self {
-        BlockHeader {
-            version,
-            previous_header_hash,
-            merkle_root_hash,
-            hash_final_sapling_root: None,
-            time,
-            bits,
-            nonce,
-            solution: None,
-            aux_pow: None,
-            prog_pow: None,
-            mtp_pow: None,
-            is_verus: false,
-            hash_state_root: None,
-            hash_utxo_root: None,
-            prevout_stake: None,
-            vch_block_sig_dlgt: None,
-            n_height: None,
-            n_nonce_u64: None,
-            mix_hash: None,
-            wide_time: false,
-            claim_trie_root: None,
-            pivx_trailer: None,
-            kerrigan_kawpow: None,
-            proof_of_node: None,
         }
     }
 }
@@ -297,93 +191,19 @@ impl From<&'static str> for BlockHeader {
 }
 
 impl Serializable for BlockHeader {
-    fn serialize(&self, s: &mut Stream) {
-        // Verus stores the version with bit 16 toggled on the wire.
-        if self.is_verus {
-            s.append(&(self.version ^ VERUS_VERSION_BIT));
-        } else {
-            s.append(&self.version);
-        }
-        s.append(&self.previous_header_hash);
-        s.append(&self.merkle_root_hash);
-        if let Some(root) = &self.claim_trie_root {
-            s.append(root);
-        }
-        if let Some(h) = &self.hash_final_sapling_root {
-            s.append(h);
-        }
-        if self.wide_time {
-            s.append(&u64::from(self.time));
-        } else {
-            s.append(&self.time);
-        }
-        s.append(&self.bits);
-        // KAWPOW and ProgPoW emit the nonce in their dedicated trailers. Decide
-        // on the trailer actually carried, not on the version value: a
-        // standard header whose version equals one of those families' values
-        // still has its 4-byte nonce, including a nonce of zero. The proof-of-node
-        // layout has no nonce at all.
-        if self.n_height.is_none() && self.prog_pow.is_none() && self.proof_of_node.is_none() {
-            s.append(&self.nonce);
-        }
-        // The Kerrigan KawPoW trailer follows the 32-bit nonce, which that layout keeps.
-        if let Some(trailer) = &self.kerrigan_kawpow {
-            s.append(trailer);
-        }
-        if let Some(field) = &self.pivx_trailer {
-            s.append(field);
-        }
-        if let Some(sol) = &self.solution {
-            s.append_list(sol);
-        }
-        if let Some(pow) = &self.aux_pow {
-            s.append(pow);
-        }
-        if let Some(pow) = &self.prog_pow {
-            s.append(pow);
-        }
-        if let Some(pow) = &self.mtp_pow {
-            s.append(pow);
-        }
-        if let Some(root) = &self.hash_state_root {
-            s.append(root);
-        }
-        if let Some(root) = &self.hash_utxo_root {
-            s.append(root);
-        }
-        if let Some(prevout) = &self.prevout_stake {
-            s.append(prevout);
-        }
-        if let Some(vec) = &self.vch_block_sig_dlgt {
-            s.append_list(vec);
-        }
-        if let Some(n_height) = &self.n_height {
-            s.append(n_height);
-        }
-        if let Some(n_nonce_u64) = &self.n_nonce_u64 {
-            s.append(n_nonce_u64);
-        }
-        if let Some(mix_hash) = &self.mix_hash {
-            s.append(mix_hash);
-        }
-        // Follows the bits, as none of the fields above belongs to this layout. The signature stays last: `hash`
-        // leaves it out.
-        if let Some(tail) = &self.proof_of_node {
-            s.append(&tail.collateral);
-            s.append_list(&tail.block_signature);
-        }
-    }
+    /// Writes the bytes the header was served as.
+    fn serialize(&self, s: &mut Stream) { s.append_slice(&self.served); }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::layouts::auxpow::AUX_POW_VERSION_BIT;
+    use super::layouts::auxpow::{self, AUX_POW_VERSION_BIT};
     use super::layouts::equihash::MAX_SOLUTION_BYTES;
     use super::layouts::kawpow::KAWPOW_VERSION;
     use super::layouts::qtum::QTUM_BLOCK_HEADER_VERSION;
     use super::*;
     use crate::raw_header::MIN_RAW_HEADER_SIZE;
-    use serialization::deserialize;
+    use serialization::Reader;
 
     /// Version value of a BIP9 block signalling only bit 28 (top bits `001`
     /// plus `1 << 28`), as mined on Bitcoin Core regtest while its test
@@ -438,7 +258,8 @@ mod tests {
     fn assert_standard_list(served: &[Vec<u8>], parsed: &[BlockHeader]) {
         assert_eq!(parsed.len(), served.len());
         for (i, (bytes, header)) in served.iter().zip(parsed).enumerate() {
-            assert!(header.n_height.is_none() && header.n_nonce_u64.is_none() && header.mix_hash.is_none());
+            // Read as 80 bytes, not as the 120-byte KawPoW form.
+            assert_eq!(header.raw().len(), MIN_RAW_HEADER_SIZE);
             assert_eq!(header.time, 1_700_000_000 + i as u32);
             let nonce = if i % 2 == 0 { 0 } else { i as u32 };
             assert_eq!(header.nonce, BlockHeaderNonce::U32(nonce));
@@ -484,7 +305,7 @@ mod tests {
         let header = read_header(layouts::DETECT, &served, 0).unwrap();
 
         assert_eq!(header.nonce, BlockHeaderNonce::U32(0));
-        assert!(header.n_height.is_none());
+        assert_eq!(header.raw().len(), MIN_RAW_HEADER_SIZE);
         assert_eq!(&header.raw()[..], &served[..]);
         assert_eq!(header.hash(), dhash256(&served));
         // A stored copy (the re-encoded bytes) reads back to the same header.
@@ -503,14 +324,26 @@ mod tests {
         let parsed = read_header_list(layouts::DETECT, &served.concat(), 2, 0).unwrap();
 
         assert_eq!(parsed.len(), 2);
-        assert_eq!(parsed[0].n_height, Some(2_000_000));
-        assert_eq!(parsed[0].n_nonce_u64, Some(0x0123_4567_89ab_cdef));
-        assert_eq!(parsed[0].mix_hash, Some(H256::from([0xc3; 32])));
-        assert_eq!(parsed[1].n_height, Some(2_000_001));
-        assert_eq!(parsed[1].n_nonce_u64, Some(0));
+        // Each header took its 120 bytes: the height, the 64-bit nonce and the mix hash after the bits.
+        let trailer = |header: &BlockHeader| -> (u32, u64, H256) {
+            let raw = header.raw();
+            (
+                u32::from_le_bytes(raw[76..80].try_into().unwrap()),
+                u64::from_le_bytes(raw[80..88].try_into().unwrap()),
+                H256::from(&raw[88..120]),
+            )
+        };
+        assert_eq!(
+            trailer(&parsed[0]),
+            (2_000_000, 0x0123_4567_89ab_cdef, H256::from([0xc3; 32]))
+        );
+        assert_eq!(trailer(&parsed[1]), (2_000_001, 0, H256::from([0xc3; 32])));
         assert_eq!(parsed[1].time, 1_700_000_060);
         for (bytes, header) in served.iter().zip(&parsed) {
             assert_eq!(header.version, KAWPOW_VERSION);
+            assert_eq!(header.raw().len(), 120);
+            // The trailer carries the nonce; the header's nonce reads as zero.
+            assert_eq!(header.nonce, BlockHeaderNonce::U32(0));
             assert_eq!(&header.raw()[..], &bytes[..]);
         }
         let single = read_header(layouts::DETECT, &served[1], 0).unwrap();
@@ -593,7 +426,9 @@ mod tests {
         let mut bytes = v4_header_with_solution_len(1344);
         bytes.extend_from_slice(&[0x55; 1344]);
         let header = read_header(layouts::DETECT, &bytes, 0).unwrap();
-        assert_eq!(header.solution.as_ref().map(Vec::len), Some(1344));
+        // The solution, after its three-byte length, is the rest of the header.
+        assert_eq!(header.raw().len(), 140 + 3 + 1344);
+        assert_eq!(&header.raw()[..], &bytes[..]);
     }
 
     #[test]
@@ -607,7 +442,7 @@ mod tests {
 
         let parsed = read_header_list(layouts::DETECT, &served, 2, 0).unwrap();
         assert_eq!(parsed.len(), 2);
-        assert!(parsed.iter().all(|h| h.solution.is_none()));
+        assert!(parsed.iter().all(|h| h.raw().len() == MIN_RAW_HEADER_SIZE));
         assert_eq!(parsed[0].version, 4);
     }
 
@@ -626,27 +461,6 @@ mod tests {
                 "signature length {len}"
             );
         }
-    }
-
-    #[test]
-    fn oversized_merkle_branch_is_an_error_not_a_panic() {
-        for len in [u64::MAX, u64::MAX / 2, MAX_MERKLE_BRANCH_HASHES as u64 + 1] {
-            assert_eq!(
-                deserialize::<_, MerkleBranch>(compact(len).as_slice()),
-                Err(serialization::Error::MalformedData),
-                "branch length {len}"
-            );
-        }
-    }
-
-    #[test]
-    fn merkle_branch_at_the_bound_round_trips() {
-        let branch = MerkleBranch {
-            branch_hashes: vec![H256::from([0x99; 32]); MAX_MERKLE_BRANCH_HASHES],
-            branch_side_mask: 5,
-        };
-        let bytes = serialize(&branch);
-        assert_eq!(deserialize::<_, MerkleBranch>(bytes.as_ref()), Ok(branch));
     }
 
     /// One AuxPoW-flagged header (std-80 base plus a minimal proof) whose parent header is `parent`.
@@ -678,9 +492,15 @@ mod tests {
         let parent = standard_header(DOGE_VERSION, H256::default(), 1_699_999_999, 7);
         let served = auxpow_header_around(&parent);
         let header = read_header(layouts::DETECT, &served, 0).unwrap();
-        let aux = header.aux_pow.expect("AuxPoW proof is parsed");
-        assert!(aux.parent_block_header.aux_pow.is_none());
-        assert_eq!(aux.parent_block_header.time, 1_699_999_999);
+        assert!(auxpow::carries_proof(&header.raw()));
+        assert_eq!(&header.raw()[..], &served[..]);
+        // The proof reader takes the parent as 80 bytes, and the proof ends with them.
+        let mut reader = Reader::new(&served[MIN_RAW_HEADER_SIZE..]);
+        let parent_fields = auxpow::read_proof(&mut reader).unwrap();
+        assert!(reader.is_finished());
+        assert_eq!(parent_fields.version, DOGE_VERSION);
+        assert_eq!(parent_fields.time, 1_699_999_999);
+        assert_eq!(parent_fields.nonce, BlockHeaderNonce::U32(7));
     }
 
     #[test]
@@ -722,7 +542,7 @@ mod tests {
         assert_eq!(served.len(), 1_218);
         let header = read_header(layouts::DETECT, &served, 0).unwrap();
         assert_eq!(header.version, 0x2010_0180);
-        assert!(header.aux_pow.is_some());
+        assert!(auxpow::carries_proof(&header.raw()));
         assert_eq!(&header.raw()[..], &served[..]);
     }
 
@@ -732,7 +552,9 @@ mod tests {
         assert_eq!(served.len(), 13_041);
         let headers = read_header_list(layouts::DETECT, &served, 11, 0).unwrap();
         assert_eq!(headers.len(), 11);
-        assert!(headers.iter().all(|h| h.version == 0x2010_0180 && h.aux_pow.is_some()));
+        assert!(headers
+            .iter()
+            .all(|h| h.version == 0x2010_0180 && auxpow::carries_proof(&h.raw())));
         let reencoded: Vec<u8> = headers.iter().flat_map(|h| h.raw().to_vec()).collect();
         assert_eq!(reencoded, served);
         // A list that stops short, or leaves trailing bytes, is still rejected whole.
@@ -746,7 +568,7 @@ mod tests {
         assert_eq!(served.len(), 961);
         let header = read_header(layouts::DETECT, &served, 0).unwrap();
         assert_eq!(header.version, 0x2010_0100);
-        assert!(header.aux_pow.is_some());
+        assert!(auxpow::carries_proof(&header.raw()));
         assert_eq!(&header.raw()[..], &served[..]);
     }
 
@@ -756,7 +578,7 @@ mod tests {
         assert_eq!(served.len(), 924);
         let header = read_header(layouts::DETECT, &served, 0).unwrap();
         assert_eq!(header.version, DOGE_VERSION);
-        assert!(header.aux_pow.is_some());
+        assert!(auxpow::carries_proof(&header.raw()));
         assert_eq!(&header.raw()[..], &served[..]);
     }
 
@@ -777,7 +599,7 @@ mod tests {
         let lens: Vec<usize> = headers.iter().map(|h| h.raw().len()).collect();
         assert_eq!(lens, [852, 80, 951, 80, 80, 887]);
         for h in &headers {
-            assert_eq!(h.aux_pow.is_some(), h.version & AUX_POW_VERSION_BIT != 0);
+            assert_eq!(auxpow::carries_proof(&h.raw()), h.version & AUX_POW_VERSION_BIT != 0);
         }
         let reencoded: Vec<u8> = headers.iter().flat_map(|h| h.raw().to_vec()).collect();
         assert_eq!(reencoded, served);
@@ -793,7 +615,7 @@ mod tests {
             assert_eq!(served.len(), 80, "{coin}");
             let header = read_header(layouts::DETECT, &served, 0).unwrap();
             assert_eq!(header.version & AUX_POW_VERSION_BIT, 0, "{coin}");
-            assert!(header.aux_pow.is_none(), "{coin}");
+            assert!(!auxpow::carries_proof(&header.raw()), "{coin}");
             assert_eq!(&header.raw()[..], &served[..], "{coin}");
             coins += 1;
         }
@@ -806,7 +628,7 @@ mod tests {
         // exact-80-byte fallback of R37.5.6 applies.
         let served = standard_header(0x2000_0100, H256::default(), 1_700_000_000, 5);
         let header = read_header(layouts::DETECT, &served, 0).unwrap();
-        assert!(header.aux_pow.is_none());
+        assert_eq!(header.raw().len(), MIN_RAW_HEADER_SIZE);
         assert_eq!(&header.raw()[..], &served[..]);
         let list: Vec<u8> = served.iter().chain(served.iter()).copied().collect();
         assert_eq!(read_header_list(layouts::DETECT, &list, 2, 0).unwrap().len(), 2);

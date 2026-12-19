@@ -5,7 +5,7 @@
 
 use super::layout::{HeaderContext, HeaderLayout};
 use super::layouts::bitcoin;
-use super::BlockHeader;
+use super::{BlockHeader, HeaderFields};
 use crate::raw_header::MIN_RAW_HEADER_SIZE;
 use serialization::Reader;
 
@@ -56,19 +56,22 @@ pub(crate) fn read_served<'a>(
     start_height: u64,
     in_list: bool,
 ) -> Result<Vec<ServedHeader<'a>>, serialization::Error> {
-    match read_exactly(bytes, count, start_height, in_list, |reader, ctx| {
+    match read_exactly(layout, bytes, count, start_height, in_list, |reader, ctx| {
         layout.read(reader, ctx)
     }) {
         Err(_) if layout.retries_as_plain() && count.checked_mul(MIN_RAW_HEADER_SIZE) == Some(bytes.len()) => {
-            read_exactly(bytes, count, start_height, in_list, |reader, _| bitcoin::read(reader))
+            read_exactly(layout, bytes, count, start_height, in_list, |reader, _| {
+                bitcoin::read(reader)
+            })
         },
         read => read,
     }
 }
 
 /// Reads `count` headers with `read`, one after the other, and requires that they end exactly at the
-/// end of `bytes`.
+/// end of `bytes`. Each header keeps the bytes it was read from and the identity `layout` names for them.
 fn read_exactly<'a, F>(
+    layout: &dyn HeaderLayout,
     bytes: &'a [u8],
     count: usize,
     start_height: u64,
@@ -76,7 +79,7 @@ fn read_exactly<'a, F>(
     mut read: F,
 ) -> Result<Vec<ServedHeader<'a>>, serialization::Error>
 where
-    F: FnMut(&mut Reader<&'a [u8]>, &HeaderContext) -> Result<BlockHeader, serialization::Error>,
+    F: FnMut(&mut Reader<&'a [u8]>, &HeaderContext) -> Result<HeaderFields, serialization::Error>,
 {
     let mut reader = Reader::new(bytes);
     let mut headers = Vec::new();
@@ -90,9 +93,13 @@ where
                 ))
             })?;
         let start = bytes.len() - reader.remaining_len();
-        let header = read(&mut reader, &HeaderContext { height, in_list })?;
+        let fields = read(&mut reader, &HeaderContext { height, in_list })?;
         let end = bytes.len() - reader.remaining_len();
-        headers.push((header, &bytes[start..end]));
+        let served = &bytes[start..end];
+        headers.push((
+            BlockHeader::from_served(fields, served, layout.identity(served)),
+            served,
+        ));
     }
     if reader.is_finished() {
         Ok(headers)

@@ -6,7 +6,7 @@
 
 use super::{auxpow, bitcoin, kawpow};
 use crate::header::layout::{HeaderContext, HeaderIdentity, HeaderLayout};
-use crate::header::BlockHeader;
+use crate::header::HeaderFields;
 use serialization::Reader;
 
 /// The mixed KawPoW and merged-mined layout.
@@ -16,14 +16,14 @@ pub(crate) struct KawpowAuxpowMixed;
 impl HeaderLayout for KawpowAuxpowMixed {
     fn names(&self) -> &'static [&'static str] { &["kawpow_auxpow_mixed"] }
 
-    fn read(&self, reader: &mut Reader<&[u8]>, ctx: &HeaderContext) -> Result<BlockHeader, serialization::Error> {
+    fn read(&self, reader: &mut Reader<&[u8]>, ctx: &HeaderContext) -> Result<HeaderFields, serialization::Error> {
         let version: u32 = reader.read()?;
         if auxpow::has_flag(version) {
-            let mut header = bitcoin::read_after_version(reader, version)?;
+            let fields = bitcoin::read_after_version(reader, version)?;
             if !ctx.in_list && !reader.is_finished() {
-                header.aux_pow = Some(auxpow::read_proof(reader)?);
+                auxpow::read_proof(reader)?;
             }
-            return Ok(header);
+            return Ok(fields);
         }
         kawpow::read_after_version(reader, version)
     }

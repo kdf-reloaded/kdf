@@ -8,8 +8,8 @@
 
 use super::driver::{read_served, ServedHeader};
 use super::layout::{HeaderContext, HeaderIdentity, HeaderLayout};
-use super::layouts::{self, bitcoin, LAYOUTS};
-use super::{read_header, read_header_list, BlockHeader, BlockHeaderBits, BlockHeaderNonce};
+use super::layouts::{self, auxpow, bitcoin, LAYOUTS};
+use super::{read_header, read_header_list, BlockHeader, BlockHeaderBits, BlockHeaderNonce, HeaderFields};
 use crypto::dhash256;
 use hex::FromHex;
 use primitives::hash::H256;
@@ -70,20 +70,23 @@ fn read_lone(layout: &dyn HeaderLayout, bytes: &[u8], height: u64, time_offset: 
     header
 }
 
-fn plain_fields_only(header: &BlockHeader) -> bool {
-    header.hash_final_sapling_root.is_none()
-        && header.solution.is_none()
-        && header.aux_pow.is_none()
-        && header.prog_pow.is_none()
-        && header.mtp_pow.is_none()
-        && !header.is_verus
-        && header.hash_state_root.is_none()
-        && header.n_height.is_none()
-        && !header.wide_time
-        && header.claim_trie_root.is_none()
-        && header.pivx_trailer.is_none()
-        && header.kerrigan_kawpow.is_none()
-        && header.proof_of_node.is_none()
+/// Whether `header` was read as a plain 80-byte header: 80 bytes, compact bits and a 32-bit nonce.
+fn read_as_plain(header: &BlockHeader) -> bool {
+    header.raw().len() == 80
+        && matches!(header.bits, BlockHeaderBits::Compact(_))
+        && matches!(header.nonce, BlockHeaderNonce::U32(_))
+}
+
+/// The six fields of `header`, as a layout returns them.
+fn fields_of(header: &BlockHeader) -> HeaderFields {
+    HeaderFields {
+        version: header.version,
+        previous_header_hash: header.previous_header_hash,
+        merkle_root_hash: header.merkle_root_hash,
+        time: header.time,
+        bits: header.bits.clone(),
+        nonce: header.nonce.clone(),
+    }
 }
 
 // ---- bitcoin.rs -------------------------------------------------------------------------------------
@@ -99,15 +102,14 @@ fn bitcoin_headers_are_80_bytes_without_extension() {
     let read = read_window(layouts::default_layout(), &bytes, 980_566, |_| TIME_AT_68, true);
     for (header, served) in &read {
         assert_eq!(served.len(), 80);
-        assert!(plain_fields_only(header));
-        assert!(matches!(header.nonce, BlockHeaderNonce::U32(_)));
+        assert!(read_as_plain(header));
     }
     let lone = fixture(BTC_LONE);
     let header = read_lone(layouts::default_layout(), &lone, 980_576, TIME_AT_68);
     assert_eq!(header, read[10].0);
     // The form itself, as the retry and the other layouts call it.
     let mut reader = Reader::new(lone.as_slice());
-    assert_eq!(bitcoin::read(&mut reader).unwrap(), header);
+    assert_eq!(bitcoin::read(&mut reader).unwrap(), fields_of(&header));
     assert!(reader.is_finished());
 }
 
@@ -126,13 +128,13 @@ fn merged_mined_headers_carry_their_proof_and_link_by_their_first_80_bytes() {
     let read = read_window(detect, &bytes, 6_502_665, |_| TIME_AT_68, true);
     for (header, served) in &read {
         assert!(served.len() > 80);
-        assert!(header.aux_pow.is_some());
+        assert!(auxpow::carries_proof(&header.raw()));
         assert_eq!(detect.identity(served), HeaderIdentity::MergedMiningBase);
         assert_eq!(identity_hash(detect, served), Some(dhash256(&served[..80])));
     }
     let lone = fixture(DOGE_LONE);
     let header = read_lone(detect, &lone, 6_502_675, TIME_AT_68);
-    assert!(header.aux_pow.is_some());
+    assert!(auxpow::carries_proof(&header.raw()));
     assert_eq!(detect.identity(&lone), HeaderIdentity::MergedMiningBase);
     // The Qtum layout reads the merged-mining form as the default does.
     assert_eq!(read_header(layout("QTUM"), &lone, 6_502_675).unwrap(), header);
@@ -154,7 +156,12 @@ fn the_driver_records_the_served_bytes_of_each_header() {
         assert_eq!(*served, &bytes[at..at + served.len()]);
         at += served.len();
         let identity = detect.identity(served);
-        assert_eq!(identity == HeaderIdentity::MergedMiningBase, header.aux_pow.is_some());
+        // The proof was read where the flag is set: such a header is longer than its 80-byte base.
+        assert_eq!(
+            identity == HeaderIdentity::MergedMiningBase,
+            header.version & 0x100 != 0
+        );
+        assert_eq!(identity == HeaderIdentity::MergedMiningBase, header.raw().len() > 80);
         if let Some((next, _)) = read.get(i + 1) {
             assert_eq!(next.previous_header_hash, identity_hash(detect, served).unwrap());
         }
@@ -175,20 +182,21 @@ fn equihash_headers_and_the_verus_version() {
     let detect = layouts::default_layout();
     let read = read_window(detect, &bytes, 5_234_056, |_| TIME_AT_100, true);
     for (header, served) in &read {
+        // 140 bytes, the solution's three-byte length (1344) and the solution.
         assert_eq!(served.len(), 1487);
+        assert_eq!(&served[140..143], &[0xfd, 0x40, 0x05]);
         assert_eq!(header.version, 4);
-        assert!(!header.is_verus);
-        assert_eq!(header.solution.as_ref().map(Vec::len), Some(1344));
-        assert!(header.hash_final_sapling_root.is_some());
+        assert_eq!(time_at(served, 0), 4, "not a Verus version");
         assert!(matches!(header.bits, BlockHeaderBits::U32(_)));
-        assert!(matches!(header.nonce, BlockHeaderNonce::H256(_)));
+        assert_eq!(header.nonce, BlockHeaderNonce::H256(H256::from(&served[108..140])));
         assert_eq!(detect.identity(served), HeaderIdentity::WholeHeader);
     }
     let lone = fixture(VRSC_LONE);
     let header = read_lone(detect, &lone, 4_368_849, TIME_AT_100);
+    // The version reads as 4; the bytes keep the Verus version as it was served.
     assert_eq!(header.version, 4);
-    assert!(header.is_verus);
     assert_eq!(time_at(&lone, 0), 0x0001_0004);
+    assert_eq!(time_at(&header.raw(), 0), 0x0001_0004);
 }
 
 // ---- firo.rs ----------------------------------------------------------------------------------------
@@ -204,15 +212,19 @@ fn firo_forms_follow_the_time_of_the_header() {
     let detect = layouts::default_layout();
     let read = read_window(detect, &bytes, 1_431_129, |_| TIME_AT_68, true);
     for (header, served) in &read {
+        // The ProgPoW form: 76 bytes and the 44-byte tail, which carries the nonce.
         assert_eq!(served.len(), 120);
-        assert!(header.prog_pow.is_some() && header.mtp_pow.is_none());
-        assert!(header.is_prog_pow());
+        assert_eq!(header.version, 0x2000_1000);
+        assert!(header.time >= layouts::firo::PROG_POW_SWITCH_TIME);
+        assert_eq!(header.nonce, BlockHeaderNonce::U32(0));
     }
     let lone = fixture(FIRO_MTP_LONE);
     let header = read_lone(detect, &lone, 408_896, TIME_AT_68);
+    // The MTP form: the standard 80 bytes, the 32-bit nonce included, and the 100-byte tail.
     assert_eq!(lone.len(), 180);
-    assert!(header.mtp_pow.is_some() && header.prog_pow.is_none());
-    assert!(!header.is_prog_pow());
+    assert_eq!(header.version, 0x2000_1000);
+    assert!(header.time < layouts::firo::PROG_POW_SWITCH_TIME);
+    assert_eq!(header.nonce, BlockHeaderNonce::U32(time_at(&lone, 76)));
 }
 
 // ---- flux.rs ----------------------------------------------------------------------------------------
@@ -230,7 +242,8 @@ fn proof_of_node_headers_link_by_their_bytes_before_the_signature() {
     let read = read_window(detect, &bytes, 3_221_263, |_| TIME_AT_100, true);
     for (header, served) in &read {
         assert_eq!(header.version, 100);
-        assert!(header.proof_of_node.is_some());
+        // The signature's one-byte length, then the signature: the rest of the header.
+        assert_eq!(usize::from(served[144]), served.len() - 145);
         assert_eq!(detect.identity(served), HeaderIdentity::WithoutBlockSignature);
         // Today's hash takes the same bytes.
         assert_eq!(identity_hash(detect, served), Some(header.hash()));
@@ -256,17 +269,19 @@ fn kawpow_headers_and_a_plain_header_of_the_same_version() {
     let rvn = layout("RVN");
     let read = read_window(rvn, &bytes, 4_672_784, |_| TIME_AT_68, false);
     for (i, (header, served)) in read.iter().enumerate() {
+        // The 120-byte form: the chain's own height field after the bits, then the 64-bit nonce and the
+        // mix hash.
         assert_eq!(served.len(), 120);
         assert_eq!(header.version, 0x3000_0000);
-        assert_eq!(header.n_height, Some(4_672_784 + i as u32));
-        assert!(header.n_nonce_u64.is_some() && header.mix_hash.is_some());
+        assert_eq!(time_at(served, 76), 4_672_784 + i as u32);
+        assert_eq!(header.nonce, BlockHeaderNonce::U32(0));
     }
     let lone = fixture(RVN_LONE);
     assert_eq!(read_lone(rvn, &lone, 4_672_794, TIME_AT_68), read[10].0);
     let plain = fixture(RVN_PLAIN_LONE);
     let header = read_lone(rvn, &plain, 1_168_198, TIME_AT_68);
     assert_eq!(header.version, 0x3000_0000);
-    assert!(plain_fields_only(&header));
+    assert!(read_as_plain(&header));
 }
 
 // ---- kerrigan.rs ------------------------------------------------------------------------------------
@@ -277,8 +292,9 @@ const KRGN_LIST: &str = include_str!("../test_data/survey_2026-12-17/kerrigan_kr
 /// KRGN 207301, public chain header, Electrum survey 2026-12-17.
 const KRGN_LONE: &str = include_str!("../test_data/survey_2026-12-17/kerrigan_krgn_207301_lone.hex");
 
+/// The Equihash form, the only one longer than 124 bytes, has the time behind its reserved field.
 fn kerrigan_time_offset(header: &BlockHeader) -> usize {
-    if header.solution.is_some() {
+    if header.raw().len() > 124 {
         TIME_AT_100
     } else {
         TIME_AT_68
@@ -294,7 +310,8 @@ fn kerrigan_forms_follow_the_algorithm_bits() {
     assert_eq!(sizes, [1487, 543, 1487, 124, 1487, 124, 124, 1487, 543, 543, 1487]);
     for (header, served) in &read {
         assert_eq!(krgn.identity(served), HeaderIdentity::NotKnown);
-        assert_eq!(header.kerrigan_kawpow.is_some(), served.len() == 124);
+        // The KawPoW algorithm (bits 8 to 11 hold 2) is the 124-byte form.
+        assert_eq!(header.version & 0x0F00 == 0x0200, served.len() == 124);
     }
     let lone = fixture(KRGN_LONE);
     assert_eq!(read_lone(krgn, &lone, 207_301, TIME_AT_100), read[10].0);
@@ -313,8 +330,10 @@ fn lbry_headers_carry_the_claim_trie_root() {
     let lbc = layout("LBC");
     let read = read_window(lbc, &bytes, 2_247_585, |_| TIME_AT_100, true);
     for (header, served) in &read {
+        // The claim-trie root between the Merkle root and the time.
         assert_eq!(served.len(), 112);
-        assert_eq!(header.claim_trie_root, Some(H256::from(&served[68..100])));
+        assert_eq!(header.merkle_root_hash, H256::from(&served[36..68]));
+        assert_eq!(header.time, time_at(served, TIME_AT_100));
     }
     let lone = fixture(LBC_LONE);
     assert_eq!(read_lone(lbc, &lone, 2_247_595, TIME_AT_100), read[10].0);
@@ -333,8 +352,10 @@ fn pivx_headers_carry_the_field_after_the_nonce() {
     let pivx = layout("PIVX");
     let read = read_window(pivx, &bytes, 5_716_904, |_| TIME_AT_68, true);
     for (header, served) in &read {
+        // The standard 80 bytes, the nonce included, then the 32-byte field.
         assert_eq!(served.len(), 112);
-        assert_eq!(header.pivx_trailer, Some(H256::from(&served[80..112])));
+        assert_eq!(header.version, 11);
+        assert_eq!(header.nonce, BlockHeaderNonce::U32(time_at(served, 76)));
     }
     let lone = fixture(PIVX_LONE);
     assert_eq!(read_lone(pivx, &lone, 5_716_914, TIME_AT_68), read[10].0);
@@ -352,9 +373,11 @@ fn qtum_headers_carry_the_stake_fields() {
     let bytes = fixture(QTUM_LIST);
     let qtum = layout("QTUM");
     let read = read_window(qtum, &bytes, 6_400_344, |_| TIME_AT_68, true);
-    for (header, _) in &read {
-        assert!(header.hash_state_root.is_some() && header.hash_utxo_root.is_some());
-        assert!(header.prevout_stake.is_some() && header.vch_block_sig_dlgt.is_some());
+    for (header, served) in &read {
+        // The standard 80 bytes, the state and UTXO roots, the stake outpoint, then the signature's
+        // one-byte length and the signature: the rest of the header.
+        assert_eq!(header.version, 0x2000_0000);
+        assert_eq!(usize::from(served[180]), served.len() - 181);
     }
     let lone = fixture(QTUM_LONE);
     assert_eq!(read_lone(qtum, &lone, 6_400_354, TIME_AT_68), read[10].0);
@@ -375,10 +398,10 @@ fn riecoin_headers_have_a_64_bit_time() {
     let ric = layout("riecoin");
     let read = read_window(ric, &bytes, 2_689_846, |_| TIME_AT_68, true);
     for (header, served) in &read {
+        // The 64-bit time, then the bits and the 256-bit nonce.
         assert_eq!(served.len(), 112);
-        assert!(header.wide_time);
         assert_eq!(&served[72..76], &[0, 0, 0, 0]);
-        assert!(matches!(header.nonce, BlockHeaderNonce::H256(_)));
+        assert_eq!(header.nonce, BlockHeaderNonce::H256(H256::from(&served[80..112])));
     }
     let lone = fixture(RIC_LONE);
     assert_eq!(read_lone(ric, &lone, 2_689_856, TIME_AT_68), read[10].0);
@@ -400,7 +423,8 @@ fn mixed_layout_reads_native_and_merged_mined_headers() {
     let read = read_window(mixed, &bytes, 2_190_139, |_| TIME_AT_68, false);
     for (header, served) in &read {
         assert_eq!(served.len(), 120);
-        assert!(header.n_height.is_some());
+        assert_eq!(header.version & 0x100, 0);
+        assert_eq!(header.nonce, BlockHeaderNonce::U32(0), "the trailer carries the nonce");
         assert_eq!(mixed.identity(served), HeaderIdentity::WholeHeader);
     }
     let lone = fixture(MEWC_LONE);
@@ -408,7 +432,7 @@ fn mixed_layout_reads_native_and_merged_mined_headers() {
     let merged = fixture(MEWC_MERGED_LONE);
     let header = read_lone(mixed, &merged, 1_955_490, TIME_AT_68);
     assert_ne!(header.version & layouts::auxpow::AUX_POW_VERSION_BIT, 0);
-    assert!(plain_fields_only(&header));
+    assert!(read_as_plain(&header));
     // Served without its proof: the 80 bytes are the whole header and its base alike.
     assert_eq!(mixed.identity(&merged), HeaderIdentity::WholeHeader);
 }
@@ -432,7 +456,7 @@ fn detect_reads_plain_headers_again_when_their_version_names_another_form() {
     for (header, served) in &read {
         assert_eq!(served.len(), 80);
         assert_ne!(header.version & layouts::auxpow::AUX_POW_VERSION_BIT, 0);
-        assert!(plain_fields_only(header));
+        assert!(read_as_plain(header));
         assert_eq!(detect.identity(served), HeaderIdentity::WholeHeader);
     }
     let lone = fixture(NAV_LONE);
@@ -440,7 +464,7 @@ fn detect_reads_plain_headers_again_when_their_version_names_another_form() {
     let bch = fixture(BCH_LONE);
     let header = read_lone(detect, &bch, 912_006, TIME_AT_68);
     assert_eq!(header.version, 0x3000_0000);
-    assert!(plain_fields_only(&header));
+    assert!(read_as_plain(&header));
 }
 
 // ---- special versions on plain headers --------------------------------------------------------------
@@ -474,7 +498,7 @@ fn special_versions_on_plain_headers_are_read_as_80_bytes() {
         let header = read_header(detect, &lone, 500).unwrap();
         assert_eq!(header.version, version, "{version:#x}");
         assert_eq!(header.nonce, BlockHeaderNonce::U32(7), "{version:#x}");
-        assert!(plain_fields_only(&header), "{version:#x}");
+        assert!(read_as_plain(&header), "{version:#x}");
         assert_eq!(&header.raw()[..], &lone[..], "{version:#x}");
 
         let mut prev = H256::default();
@@ -488,7 +512,7 @@ fn special_versions_on_plain_headers_are_read_as_80_bytes() {
         for (i, (header, served)) in read.iter().enumerate() {
             assert_eq!(served.len(), 80, "{version:#x}");
             assert_eq!(header.nonce, BlockHeaderNonce::U32(i as u32), "{version:#x}");
-            assert!(plain_fields_only(header), "{version:#x}");
+            assert!(read_as_plain(header), "{version:#x}");
             assert_eq!(&header.raw()[..], *served, "{version:#x}");
         }
     }
@@ -583,7 +607,7 @@ struct Recording(Mutex<Vec<HeaderContext>>);
 impl HeaderLayout for Recording {
     fn names(&self) -> &'static [&'static str] { &[] }
 
-    fn read(&self, reader: &mut Reader<&[u8]>, ctx: &HeaderContext) -> Result<BlockHeader, serialization::Error> {
+    fn read(&self, reader: &mut Reader<&[u8]>, ctx: &HeaderContext) -> Result<HeaderFields, serialization::Error> {
         self.0.lock().unwrap().push(*ctx);
         bitcoin::read(reader)
     }

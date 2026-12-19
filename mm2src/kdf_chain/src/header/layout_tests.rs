@@ -50,7 +50,10 @@ fn riecoin_list_of_eleven_parses_and_median_is_of_parsed_times() {
     assert_eq!(served.len(), 11 * 112);
     let headers = read_header_list(RIECOIN, &served, 11, 0).unwrap();
     assert_eq!(headers.len(), 11);
-    assert!(headers.iter().all(|h| h.version == 0x2000_0000 && h.wide_time));
+    // The time is 64 bits on the wire; its upper half is zero.
+    assert!(headers
+        .iter()
+        .all(|h| h.version == 0x2000_0000 && h.raw()[72..76] == [0; 4]));
     let times: Vec<u32> = headers.iter().map(|h| h.time).collect();
     let expected: Vec<u32> = (0..11).map(|i| time_at(&served, i * 112)).collect();
     assert_eq!(times, expected);
@@ -113,8 +116,9 @@ fn mixed_interleaved_list_parses_at_true_boundaries() {
     assert_eq!(lens(&headers), [120, 120, 120, 120, 120, 120, 120, 120, 80, 80, 120]);
     // The native/merged-mined split is the AuxPoW flag of each header's own version.
     for h in &headers {
-        assert_eq!(h.n_height.is_some(), h.version & 0x100 == 0, "{:#x}", h.version);
-        assert_eq!(h.aux_pow, None);
+        // Native: the 120-byte KawPoW form. Merged-mined: 80 bytes, no proof in a list.
+        let native = h.version & 0x100 == 0;
+        assert_eq!(h.raw().len(), if native { 120 } else { 80 }, "{:#x}", h.version);
     }
     assert_eq!(headers[0].version, 0x3009_0000);
     assert_eq!(headers[8].version, 0x3009_0100);
@@ -148,7 +152,7 @@ fn mixed_uniform_lists_parse() {
     let auxpow = fixture(MEWC_ALL_AUXPOW);
     let headers = read_header_list(MIXED, &auxpow, 6, 0).unwrap();
     assert_eq!(lens(&headers), vec![80; 6]);
-    assert!(headers.iter().all(|h| h.version & 0x100 != 0 && h.aux_pow.is_none()));
+    assert!(headers.iter().all(|h| h.version & 0x100 != 0 && h.raw().len() == 80));
     assert_eq!(reencode(&headers), auxpow);
 }
 
@@ -159,7 +163,8 @@ fn mixed_native_header_is_stored_as_120_bytes() {
     let header = read_header(MIXED, &served, 0).unwrap();
     assert_eq!(header.raw().len(), 120);
     assert_eq!(&header.raw()[..], &served[..]);
-    assert!(header.n_height.is_some() && header.n_nonce_u64.is_some() && header.mix_hash.is_some());
+    // The trailer carries the nonce; the header's nonce reads as zero.
+    assert_eq!(header.nonce, BlockHeaderNonce::U32(0));
     // Its identity hash is over the full served bytes (no chain hash is specified for this form).
     assert_eq!(header.hash(), H256::from(dhash256(&served).take()));
 }
@@ -169,7 +174,7 @@ fn mixed_stripped_auxpow_header_is_80_bytes() {
     let served = fixture(MEWC_LONE_AUXPOW);
     assert_eq!(served.len(), 80);
     let header = read_header(MIXED, &served, 0).unwrap();
-    assert_eq!(header.aux_pow, None);
+    assert_eq!(header.raw().len(), 80);
     assert_eq!(&header.raw()[..], &served[..]);
     assert_eq!(header.hash(), H256::from(dhash256(&served).take()));
 }
@@ -197,7 +202,7 @@ fn mixed_lone_auxpow_header_with_its_proof_is_read_as_std80_plus_proof() {
     served.extend_from_slice(&0i32.to_le_bytes());
     served.extend_from_slice(&base); // parent header, std-80
     let header = read_header(MIXED, &served, 0).unwrap();
-    assert!(header.aux_pow.is_some());
+    assert!(layouts::auxpow::carries_proof(&header.raw()));
     assert_eq!(&header.raw()[..], &served[..]);
     // In a list a flag-set header is exactly 80 bytes, so the same bytes are not a one-header list.
     assert!(read_header_list(MIXED, &served, 1, 0).is_err());

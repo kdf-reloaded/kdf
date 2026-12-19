@@ -416,6 +416,46 @@ mod electrum_responses {
         }"#;
         let header: ElectrumBlockHeaderV12 = json::from_str(json_str).unwrap();
         assert_eq!(header.version, 4);
+        // The six fields in order, the nonce as 32 bytes: 108 bytes, hashed whole. The hashes are taken
+        // in the byte order the JSON writes them.
+        let bytes = hex::decode(header.as_hex()).unwrap();
+        assert_eq!(bytes.len(), 4 + 32 + 32 + 4 + 4 + 32);
+        assert_eq!(&bytes[..4], &4u32.to_le_bytes());
+        assert_eq!(bytes[35], 0x01);
+        assert_eq!(&bytes[68..72], &1620000000u32.to_le_bytes());
+        assert_eq!(&bytes[72..76], &520617983u32.to_le_bytes());
+        assert_eq!(&bytes[106..108], &[0x07, 0xe8]);
+        assert_eq!(header.hash(), kdf_crypto::dhash256(&bytes).into());
+    }
+
+    #[test]
+    fn test_electrum_block_header_v12_bytes_and_hash_are_the_fields_in_order() {
+        // The fields of the Bitcoin genesis block. The bytes are the six fields in order, the hashes in the
+        // byte order the JSON writes them, and the hash is taken over all 80 of them.
+        let json_str = r#"{
+            "bits": 486604799,
+            "block_height": 0,
+            "merkle_root": "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b",
+            "nonce": 2083236893,
+            "prev_block_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+            "timestamp": 1231006505,
+            "version": 1
+        }"#;
+        let header: ElectrumBlockHeaderV12 = json::from_str(json_str).unwrap();
+        let expected = [
+            "01000000",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b",
+            "29ab5f49",
+            "ffff001d",
+            "1dac2b7c",
+        ]
+        .concat();
+        assert_eq!(header.as_hex(), expected);
+        assert_eq!(
+            header.hash(),
+            kdf_crypto::dhash256(&hex::decode(&expected).unwrap()).into()
+        );
     }
 
     #[test]

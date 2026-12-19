@@ -2,12 +2,12 @@
 //! time, compact bits and a 32-bit nonce. The base of most other layouts, the form of an AuxPoW parent
 //! header, and the form of the driver's retry (R37.5.6).
 
-use crate::header::{BlockHeader, BlockHeaderBits, BlockHeaderNonce};
+use crate::header::{BlockHeaderBits, BlockHeaderNonce, HeaderFields};
 use serialization::Reader;
 use std::io;
 
 /// Reads one standard 80-byte header, whatever its version value says.
-pub(crate) fn read<T: io::Read>(reader: &mut Reader<T>) -> Result<BlockHeader, serialization::Error> {
+pub(crate) fn read<T: io::Read>(reader: &mut Reader<T>) -> Result<HeaderFields, serialization::Error> {
     let version = reader.read()?;
     read_after_version(reader, version)
 }
@@ -16,13 +16,13 @@ pub(crate) fn read<T: io::Read>(reader: &mut Reader<T>) -> Result<BlockHeader, s
 pub(crate) fn read_after_version<T: io::Read>(
     reader: &mut Reader<T>,
     version: u32,
-) -> Result<BlockHeader, serialization::Error> {
-    Ok(BlockHeader::plain(
+) -> Result<HeaderFields, serialization::Error> {
+    Ok(HeaderFields {
         version,
-        reader.read()?,
-        reader.read()?,
-        reader.read()?,
-        BlockHeaderBits::Compact(reader.read()?),
-        BlockHeaderNonce::U32(reader.read()?),
-    ))
+        previous_header_hash: reader.read()?,
+        merkle_root_hash: reader.read()?,
+        time: reader.read()?,
+        bits: BlockHeaderBits::Compact(reader.read()?),
+        nonce: BlockHeaderNonce::U32(reader.read()?),
+    })
 }

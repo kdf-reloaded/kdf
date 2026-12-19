@@ -3,7 +3,8 @@
 //! of another length is malformed: there is no retry as a plain 80-byte header (R37.5.6).
 
 use crate::header::layout::{HeaderContext, HeaderIdentity, HeaderLayout};
-use crate::header::{BlockHeader, BlockHeaderBits, BlockHeaderNonce};
+use crate::header::{BlockHeaderBits, BlockHeaderNonce, HeaderFields};
+use primitives::hash::H256;
 use serialization::Reader;
 
 /// The LBRY layout.
@@ -13,17 +14,19 @@ pub(crate) struct Lbry;
 impl HeaderLayout for Lbry {
     fn names(&self) -> &'static [&'static str] { &["LBC"] }
 
-    fn read(&self, reader: &mut Reader<&[u8]>, _ctx: &HeaderContext) -> Result<BlockHeader, serialization::Error> {
+    fn read(&self, reader: &mut Reader<&[u8]>, _ctx: &HeaderContext) -> Result<HeaderFields, serialization::Error> {
         let version = reader.read()?;
         let previous_header_hash = reader.read()?;
         let merkle_root_hash = reader.read()?;
-        let claim_trie_root = reader.read()?;
-        let time = reader.read()?;
-        let bits = BlockHeaderBits::Compact(reader.read()?);
-        let nonce = BlockHeaderNonce::U32(reader.read()?);
-        let mut header = BlockHeader::plain(version, previous_header_hash, merkle_root_hash, time, bits, nonce);
-        header.claim_trie_root = Some(claim_trie_root);
-        Ok(header)
+        let _claim_trie_root: H256 = reader.read()?;
+        Ok(HeaderFields {
+            version,
+            previous_header_hash,
+            merkle_root_hash,
+            time: reader.read()?,
+            bits: BlockHeaderBits::Compact(reader.read()?),
+            nonce: BlockHeaderNonce::U32(reader.read()?),
+        })
     }
 
     fn identity(&self, _served: &[u8]) -> HeaderIdentity { HeaderIdentity::WholeHeader }
