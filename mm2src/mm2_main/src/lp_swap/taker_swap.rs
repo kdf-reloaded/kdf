@@ -10980,6 +10980,40 @@ mod taker_swap_tests {
             assert_eq!((confirmations, nota, every), (3, false, 15));
         }
 
+        /// Maintainer decision of 2026-12-18: a claim below the swap's maker-coin count is read again, and the stage
+        /// ends as confirmed only when the claim has the count.
+        #[test]
+        fn a_claim_below_the_maker_coin_count_does_not_end_the_stage() {
+            start_clock();
+            let swap = taker_swap_with_claim(&tx(1), clock());
+            swap.w().data.maker_payment_confirmations = 3;
+            script(Chain::default());
+            // The claim has one confirmation at the first two reads and three from the third on.
+            TestCoin::wait_for_confirmations.mock_safe(|_, tx, confirmations, nota, until, every| {
+                let reads = with_chain(|c| {
+                    c.read_args.push((tx.to_vec(), confirmations, nota, until, every));
+                    c.read_args.len()
+                });
+                let has = if reads <= 2 { 1 } else { 3 };
+                let answer = if confirmations <= has {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "Waited too long until {until} for transaction to be confirmed {confirmations} times"
+                    ))
+                };
+                MockResult::Return(Box::new(futures01::future::result(answer)))
+            });
+            let (next, events) = confirm(&swap);
+            assert!(matches!(next, Some(TakerSwapCommand::Finish)), "{next:?}");
+            assert!(
+                matches!(events.as_slice(), [TakerSwapEvent::MakerPaymentSpendConfirmed]),
+                "{events:?}"
+            );
+            let asked: Vec<u64> = with_chain(|c| c.read_args.iter().map(|args| args.1).collect());
+            assert_eq!(asked, [3, 3, 3]);
+        }
+
         /// T52 item 4: a claim that is not confirmed is read again, 15 seconds apart, and is never sent again.
         #[test]
         fn t52_4_a_claim_not_confirmed_is_read_again_and_never_sent_again() {

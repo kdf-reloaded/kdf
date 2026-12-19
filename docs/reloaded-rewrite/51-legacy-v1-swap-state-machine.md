@@ -1675,6 +1675,12 @@ dropped and the taker refunded) is not part of this rule.
 > failed claim does not spend it, or it finds the taker's refund, and the
 > refund goes on by item 2 as before. No sentence of R82 is changed.
 
+> **Status note (2026-12-19, Reloaded-original, clean side; maintainer's
+> decision of 2026-12-18).** Item 1 records the spend as confirmed only at
+> the swap's own confirmation count: the status note of 2026-12-19 at the
+> end of §51.6M (the claim's count). A spend with fewer confirmations is
+> held as item 3 states. The refund is held in both cases, as before.
+
 ## 51.6D Bound Manual Refund After a Lost Claim
 
 > **Status (Reloaded-original; 2026-11-12).** This rule records no claim about
@@ -4671,6 +4677,12 @@ The record keeps the one `TakerPaymentSpent` of the claim step, so R75, R82
 and R84 are not changed. R83 is not changed except for the exception of
 R139.
 
+> **Status note (2026-12-19, Reloaded-original, clean side; maintainer's
+> decision of 2026-12-18).** The maker reads its claim for the swap's
+> taker-coin confirmation setting, not for one confirmation: the status
+> note of 2026-12-19 at the end of §51.6M (the claim's count). No sentence
+> above is changed.
+
 **R134.** *Agreement of the confirmation reads (Reloaded-own; R100).*
 
 1. *Agreed reads.* The reads of R128 and R133 are the coin's confirmation
@@ -5587,6 +5599,55 @@ without the read of R141, R145 excepted.
 >
 > No message between the two nodes changes and no event type is added. The
 > reference was not checked for this note. Test row T78.
+
+> **Status note (2026-12-19, Reloaded-original, clean side; maintainer's
+> decision of 2026-12-18).** *A legacy swap's own claim is confirmed at the
+> swap's own count.* A swap records its own claim as confirmed only when
+> the claim has the swap's confirmation setting for the coin it claims: the
+> maker's claim of the taker payment at the taker-coin setting, the taker's
+> claim of the maker payment at the maker-coin setting.
+>
+> 1. *The maker's confirm stage (R133).* The stage reads the current claim
+>    for the taker-coin setting. A setting of zero needs no read, as
+>    before. A read that ends with fewer confirmations, also after a chain
+>    reorganization took some away, is not a failure and leads to no
+>    resend: the stage reads again until its cut-off, and at the cut-off
+>    item 3 of R133 applies. A claim that a look adopted is read for the
+>    same count.
+> 2. *The maker's look after the claim step (R82).* A spend of the taker
+>    payment by the maker's claim is recorded (`TakerPaymentSpent` when the
+>    record does not hold it, then `TakerPaymentSpendConfirmed`) only when
+>    it has the taker-coin setting, and at least one confirmation. With
+>    fewer it is a spend found but not confirmed (R82 item 3): the refund is
+>    held, the look is repeated, and at the deadline the failed-refund text
+>    says that the claim is found but not confirmed.
+> 3. *The taker's confirm stage (R128 item 1).* It already reads for the
+>    maker-coin setting; a test now pins it. Unchanged.
+> 4. *The check of finished swaps at start-up (item 4 of the status note of
+>    2026-12-18 above).* A found claim of the maker payment is final only
+>    with the maker-coin setting, and at least one confirmation. With a
+>    setting of one the check reads as before. With a higher setting it
+>    reads the claim's confirmations on every coin family, within the bound
+>    of its other reads. With fewer confirmations, or a read that fails,
+>    nothing is written, and the swap is checked again in the next round. A
+>    found refund is final as before.
+> 5. *Unchanged.* The looks that only decide whether a refund may go ahead
+>    (R31a, R82 for holding the refund, R83, R84) keep their one
+>    confirmation and record nothing as confirmed. No notarization is
+>    required. The rebuild of a maker record from the taker's record
+>    (`recreate_swap_data`) reads no chain and is not changed.
+> 6. *Impact.* A swap ends only when its claim has as many confirmations as
+>    the swap waits for on the payment it claims. On a coin with a setting
+>    above one, a swap shows as running for longer.
+> 7. *Known limit.* When the maker's look of item 2 reaches the refund
+>    deadline while its claim is mined but below the count, the swap ends
+>    with `MakerPaymentRefundFailed`, where before it recorded the claim as
+>    confirmed. Nothing later corrects that record: the maker has no check
+>    of finished swaps at start-up, so the swap stays shown as failed
+>    although its claim is in.
+>
+> No message between the two nodes changes and no event type is added. The
+> reference was not checked for this note. Test row T80.
 
 ## 51.7 Bound Message Contract
 
@@ -7822,6 +7883,26 @@ of 2026-12-18 at the end of §51.6M).* With a scripted coin and clock:
 11. a saved swap with the member, and a recovery record of an older build,
     are read.
 
+**T80.** *A legacy swap's own claim is confirmed at the swap's own count
+(the status note of 2026-12-19 at the end of §51.6M).* With a scripted coin
+and clock:
+
+1. the maker's confirm stage reads for the taker-coin setting (three, one
+   and zero); a claim that stays below the count is read until the cut-off
+   and ends as R133 item 3 states, without a look, a send, a broadcast or
+   a counted attempt;
+2. the maker's look after the claim step holds the refund for a spend below
+   the count and ends at the deadline with the found-but-not-confirmed
+   text, building no refund; a spend at the count, and a spend at one
+   confirmation with a setting of zero, record `TakerPaymentSpent` and
+   `TakerPaymentSpendConfirmed`;
+3. the taker's confirm stage ends as confirmed only when its read reaches
+   the maker-coin setting;
+4. the check at start-up writes nothing for a claim below the setting, on a
+   UTXO-based coin and on another coin, and writes the entry and the member
+   once the claim reaches it; with a setting of one it makes no
+   confirmation read on a coin that is not UTXO-based.
+
 ## 51.13 Deferred Work
 
 **D1.** *Migration of the legacy machines onto the chapter-14 runtime.*
@@ -8794,3 +8875,10 @@ reference rows alike.
   record the maintainer's decisions of 2026-12-15 and rest on this
   repository's code. They take no reference input and no forbidden-class
   input and change no sentence of the chapter.
+- *Clean-side addition of 2026-12-19 (PR #665):* the status note of that
+  date at the end of §51.6M (a legacy swap's own claim is confirmed at the
+  swap's own count), the notes of that date after R82 and R133 that point
+  at it, and the test row T80. Reloaded-original; they record the
+  maintainer's decision of 2026-12-18 and rest on this repository's code.
+  They take no reference input and no forbidden-class input and change no
+  sentence of the chapter.
