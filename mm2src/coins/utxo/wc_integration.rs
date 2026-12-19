@@ -34,7 +34,6 @@ use kdf_walletconnect::{Topic, WalletConnectCtx};
 use primitives::hash::H256;
 use rpc::v1::types::H256 as H256Json;
 use serde_json::{json, Map, Value};
-use serialization::CoinVariant;
 
 /// The CAIP-2 `bip122` reference is the leading 16 bytes (32 hex characters) of
 /// the genesis block hash in conventional big-endian display order; the
@@ -281,7 +280,7 @@ impl UtxoStandardCoin {
                     .await
                     .map_err(|e| WalletConnectError::Relay(format!("genesis header query failed: {e:?}")))?;
                 let policy = HeaderReadPolicy::for_conf(&self.as_ref().conf);
-                let header = policy.read_header(&header_bytes.0).map_err(|e| {
+                let header = policy.read_header(&header_bytes.0, 0).map_err(|e| {
                     WalletConnectError::InvalidResponse(format!(
                         "genesis header decode failed: {}",
                         e.reason(|e| format!("{e:?}"))
@@ -614,7 +613,7 @@ mod tests {
             |coin_under_test, fx| {
                 serve(&fx.lone, &fx.list, fx.count as u64);
                 let hash = common::block_on(coin_under_test.wc_genesis_display_hash()).map_err(|e| format!("{e:?}"))?;
-                let truth = BlockHeader::from_served_bytes(&fx.lone, fx.layout).unwrap();
+                let truth = chain::read_header(fx.layout, &fx.lone, 0).unwrap();
                 assert_eq!(hash, truth.hash().reversed());
                 Ok(fx.lone_time())
             },
@@ -633,7 +632,7 @@ mod tests {
             serve(&fx.lone, &fx.list, fx.count as u64);
             let coin = coin_from_protocol(protocol, families);
             let hash = common::block_on(coin.wc_genesis_display_hash()).map_err(|e| format!("{e:?}"))?;
-            let truth = BlockHeader::from_served_bytes(&fx.lone, fx.layout).unwrap();
+            let truth = chain::read_header(fx.layout, &fx.lone, 0).unwrap();
             assert_eq!(hash, truth.hash().reversed());
             Ok::<(), String>(())
         };

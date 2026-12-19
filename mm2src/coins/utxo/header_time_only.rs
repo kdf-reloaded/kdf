@@ -108,7 +108,7 @@ where
                 bytes.len()
             ));
         }
-        let time = match policy.read_header(&bytes) {
+        let time = match policy.read_header(&bytes, height) {
             Ok(header) => header.time,
             Err(_) => time_at(&bytes, 0),
         };
@@ -121,8 +121,8 @@ where
 /// served as `bytes` (R37.5.10a). `fetch(height)` returns the bytes of one header
 /// (`blockchain.block.header`); `now` is the node's wall clock in seconds; `label` is the coin ticker.
 ///
-/// Step 1 is `policy.read_list`; if it succeeds its times are returned as before. The steps 2 to 4 run
-/// only when it fails, and the failure is a typed transient error of the query.
+/// Step 1 is `policy.read_list` from height `from`; if it succeeds its times are returned as before. The
+/// steps 2 to 4 run only when it fails, and the failure is a typed transient error of the query.
 pub(crate) async fn read_window_times<F, Fut>(
     policy: &HeaderReadPolicy,
     label: &str,
@@ -137,7 +137,7 @@ where
     Fut: Future<Output = Result<Vec<u8>, MmError<UtxoRpcError>>>,
 {
     let invalid = |reason: String| MmError::new(UtxoRpcError::InvalidResponse(reason));
-    let split = match policy.read_list(bytes, count) {
+    let split = match policy.read_list(bytes, count, from) {
         Ok(headers) => return Ok(headers.into_iter().map(|header| header.time).collect()),
         // The ambiguity of R37.5.9e is not split: the individual read resolves it.
         Err(FallbackReadError::Ambiguous(_)) => None,
