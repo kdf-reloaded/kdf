@@ -90,6 +90,7 @@ impl<T: Clone> InitCell<T> {
     }
 
     /// Returns the context to not-initialised, whatever its state.
+    #[cfg(any(test, feature = "test-helpers"))]
     pub(crate) fn reset(&self) { *self.state.write() = InitState::NotInitialized; }
 
     /// Makes `value` the ready context without an attempt.

@@ -216,7 +216,10 @@ impl CryptoCtx {
     /// ready. A cancel handler calls it for the task it cancelled (item 5); a context of another attempt stays.
     pub fn abandon_hw_ctx_init(&self, attempt: InitAttemptId) { self.hw_ctx.abandon(attempt) }
 
-    /// Resets the hardware wallet context to uninitialized state.
+    /// Test helper: returns the hardware-wallet context to not-initialised, whatever attempt holds it. Production
+    /// code resets only the context of its own attempt, through [`Self::abandon_hw_ctx_init`] or the end of the
+    /// attempt (CRD ch.55, status note of 2026-12-18 after R55.11.8, item 5).
+    #[cfg(any(test, feature = "test-helpers"))]
     pub fn reset_hw_ctx(&self) { self.hw_ctx.reset() }
 
     /// Test helper: installs a Trezor hardware-wallet context without probing a physical device.
