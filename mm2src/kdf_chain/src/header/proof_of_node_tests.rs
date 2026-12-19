@@ -6,6 +6,7 @@
 //! chain, and the expected hashes are taken over the served bytes here, not by the code under test.
 
 use super::*;
+use crypto::dhash256;
 use hex::FromHex;
 
 /// Heights 3221263 to 3221273, every header of version 100.
@@ -49,14 +50,27 @@ fn chain_hash(bytes: &[u8]) -> H256 {
 
 /// Reads `served` as a list and checks sizes, times, re-encoding, hashes and the links between the headers.
 fn assert_window(served: &[u8], sizes: [usize; 11], times: [u32; 11], v4_headers: usize) {
-    let headers = BlockHeader::list_from_served_bytes(served, 11, CoinVariant::Standard).unwrap();
+    let headers = read_header_list(layouts::DETECT, served, 11, 0).unwrap();
     assert_eq!(headers.iter().map(|h| h.time).collect::<Vec<_>>(), times);
     for (index, (header, piece)) in headers.iter().zip(split(served, &sizes)).enumerate() {
         let is_v4 = index < v4_headers;
         assert_eq!(header.version, if is_v4 { 4 } else { 100 }, "header {index}");
-        assert_eq!(header.proof_of_node.is_none(), is_v4, "header {index}");
-        assert_eq!(header.solution.is_some(), is_v4, "header {index}");
-        assert!(header.hash_final_sapling_root.is_some(), "header {index}");
+        // Version 4: the Equihash form, its solution after a one-byte length (52 bytes on this chain);
+        // version 100: the proof-of-node form, its signature after a one-byte length. Either is the rest
+        // of the header.
+        if is_v4 {
+            assert_eq!(usize::from(piece[140]), piece.len() - 141, "header {index}");
+            assert!(matches!(header.nonce, BlockHeaderNonce::H256(_)), "header {index}");
+        } else {
+            assert_eq!(usize::from(piece[144]), piece.len() - 145, "header {index}");
+            assert_eq!(header.nonce, BlockHeaderNonce::U32(0), "header {index}");
+        }
+        // Both forms have the 32-byte field before the time.
+        assert_eq!(
+            header.time,
+            u32::from_le_bytes(piece[100..104].try_into().unwrap()),
+            "header {index}"
+        );
         assert_eq!(&header.raw()[..], piece, "header {index} re-encodes to its bytes");
         assert_eq!(header.hash(), chain_hash(piece), "header {index}");
         if index > 0 {
@@ -105,30 +119,32 @@ fn a_window_across_the_change_from_version_4_reads_at_its_true_boundaries() {
 #[test]
 fn a_lone_header_on_each_side_of_the_change_round_trips() {
     let (before, after) = (fixture(LONE_V4), fixture(LONE_V100));
-    let last_v4 = BlockHeader::from_served_bytes(&before, CoinVariant::Standard).unwrap();
-    let first_v100 = BlockHeader::from_served_bytes(&after, CoinVariant::Standard).unwrap();
+    let last_v4 = read_header(layouts::DETECT, &before, 0).unwrap();
+    let first_v100 = read_header(layouts::DETECT, &after, 0).unwrap();
     assert_eq!((last_v4.version, first_v100.version), (4, 100));
-    assert!(last_v4.proof_of_node.is_none());
+    assert!(matches!(last_v4.nonce, BlockHeaderNonce::H256(_)));
     assert_eq!(&last_v4.raw()[..], &before[..]);
     assert_eq!(&first_v100.raw()[..], &after[..]);
     assert_eq!(first_v100.previous_header_hash, last_v4.hash());
     assert_eq!(first_v100.hash(), chain_hash(&after));
 
-    // The fields sit where the layout puts them.
-    let tail = first_v100.proof_of_node.as_ref().expect("the proof-of-node tail");
-    assert_eq!(first_v100.hash_final_sapling_root, Some(H256::from(&after[68..100])));
+    // The fields sit where the layout puts them: the 32-byte field before the time, then the time and
+    // the bits; after them the collateral outpoint (bytes 108 to 144) and the signature with its
+    // one-byte length, which the layout reads to the end of the header.
+    assert_eq!(first_v100.merkle_root_hash, H256::from(&after[36..68]));
     assert_eq!(first_v100.time, u32::from_le_bytes(after[100..104].try_into().unwrap()));
     assert_eq!(
         first_v100.bits,
         BlockHeaderBits::Compact(Compact::new(u32::from_le_bytes(after[104..108].try_into().unwrap())))
     );
-    assert_eq!(tail.collateral.hash, H256::from(&after[108..140]));
-    assert_eq!(
-        tail.collateral.index,
-        u32::from_le_bytes(after[140..144].try_into().unwrap())
+    assert_eq!(first_v100.nonce, BlockHeaderNonce::U32(0), "the layout has no nonce");
+    assert_eq!(usize::from(after[144]), after.len() - 145);
+    let mut cut = after.clone();
+    cut.pop();
+    assert!(
+        read_header(layouts::DETECT, &cut, 0).is_err(),
+        "the signature is read whole"
     );
-    assert_eq!(usize::from(after[144]), tail.block_signature.len());
-    assert_eq!(tail.block_signature, &after[145..]);
 }
 
 /// A standard 80-byte header; `fill` is every byte of its previous hash and Merkle root.
@@ -142,8 +158,19 @@ fn std80(version: u32, fill: u8, time: u32, nonce: u32) -> Vec<u8> {
 }
 
 fn assert_std80(header: &BlockHeader, served: &[u8], nonce: u32) {
-    assert!(header.proof_of_node.is_none() && header.hash_final_sapling_root.is_none());
-    assert_eq!(header.nonce, BlockHeaderNonce::U32(nonce));
+    assert_std80_fields(
+        &HeaderFields {
+            version: header.version,
+            previous_header_hash: header.previous_header_hash,
+            merkle_root_hash: header.merkle_root_hash,
+            time: header.time,
+            bits: header.bits.clone(),
+            nonce: header.nonce.clone(),
+        },
+        served,
+        nonce,
+    );
+    assert_eq!(header.raw().len(), 80);
     assert_eq!(&header.raw()[..], served, "the nonce is written back");
     assert_eq!(header.hash(), dhash256(served), "the hash covers all 80 bytes");
 }
@@ -155,7 +182,7 @@ fn standard_headers_of_version_100_are_read_as_80_bytes() {
     for fill in 0..=u8::MAX {
         let nonce = 0x0100_0000 | u32::from(fill);
         let lone = std80(100, fill, 1_700_000_000, nonce);
-        let header = BlockHeader::from_served_bytes(&lone, CoinVariant::Standard).unwrap();
+        let header = read_header(layouts::DETECT, &lone, 0).unwrap();
         assert_std80(&header, &lone, nonce);
 
         for count in [1, 2, 3, 11usize] {
@@ -171,8 +198,7 @@ fn standard_headers_of_version_100_are_read_as_80_bytes() {
                         std80(version, fill, 1_700_000_000 + index as u32, index as u32)
                     })
                     .collect();
-                let headers =
-                    BlockHeader::list_from_served_bytes(&served.concat(), count, CoinVariant::Standard).unwrap();
+                let headers = read_header_list(layouts::DETECT, &served.concat(), count, 0).unwrap();
                 assert_eq!(headers.len(), count);
                 for (index, (header, bytes)) in headers.iter().zip(&served).enumerate() {
                     assert_eq!(header.time, 1_700_000_000 + index as u32);
@@ -191,15 +217,11 @@ fn only_the_version_value_100_selects_the_layout() {
         let mut served = fixture(LONE_V100);
         served[..4].copy_from_slice(&version.to_le_bytes());
         assert!(
-            BlockHeader::from_served_bytes(&served, CoinVariant::Standard).is_err(),
+            read_header(layouts::DETECT, &served, 0).is_err(),
             "version {version:#x}"
         );
         let std = std80(version, 0x11, 1_700_000_000, 7);
-        assert_std80(
-            &BlockHeader::from_served_bytes(&std, CoinVariant::Standard).unwrap(),
-            &std,
-            7,
-        );
+        assert_std80(&read_header(layouts::DETECT, &std, 0).unwrap(), &std, 7);
     }
 }
 
@@ -208,7 +230,7 @@ fn only_the_version_value_100_selects_the_layout() {
 fn a_cut_list_a_spare_byte_and_an_oversized_signature_are_rejected() {
     for hex in [WINDOW_V100, WINDOW_CROSSING] {
         let served = fixture(hex);
-        let read = |bytes: &[u8], count| BlockHeader::list_from_served_bytes(bytes, count, CoinVariant::Standard);
+        let read = |bytes: &[u8], count| read_header_list(layouts::DETECT, bytes, count, 0);
         assert!(read(&served[..served.len() - 1], 11).is_err(), "one byte short");
         assert!(read(&served[..served.len() - 215], 11).is_err(), "one header short");
         assert!(read(&served, 10).is_err(), "one header too many");
@@ -225,11 +247,11 @@ fn a_cut_list_a_spare_byte_and_an_oversized_signature_are_rejected() {
         bytes
     };
     let at_the_bound = with_signature(4096);
-    let header = BlockHeader::from_served_bytes(&at_the_bound, CoinVariant::Standard).unwrap();
+    let header = read_header(layouts::DETECT, &at_the_bound, 0).unwrap();
     assert_eq!(&header.raw()[..], &at_the_bound[..]);
     assert_eq!(header.hash(), dhash256(&at_the_bound[..HASHED_BYTES]));
     assert_eq!(
-        BlockHeader::from_served_bytes(&with_signature(4097), CoinVariant::Standard),
+        read_header(layouts::DETECT, &with_signature(4097), 0),
         Err(serialization::Error::MalformedData)
     );
 }
@@ -240,26 +262,19 @@ fn the_other_readers_do_not_take_the_layout() {
     let lone = fixture(LONE_V100);
     let window = fixture(WINDOW_V100);
     for variant in [
-        CoinVariant::Qtum,
-        CoinVariant::Riecoin,
-        CoinVariant::KawpowAuxpowMixed,
-        CoinVariant::Lbc,
-        CoinVariant::Pivx,
-        CoinVariant::Kerrigan,
+        layouts::QTUM,
+        layouts::RIECOIN,
+        layouts::KAWPOW_AUXPOW_MIXED,
+        layouts::LBRY,
+        layouts::PIVX,
+        layouts::KERRIGAN,
     ] {
-        assert!(BlockHeader::from_served_bytes(&lone, variant).is_err(), "{variant:?}");
-        assert!(
-            BlockHeader::list_from_served_bytes(&window, 11, variant).is_err(),
-            "{variant:?}"
-        );
+        assert!(read_header(variant, &lone, 0).is_err(), "{variant:?}");
+        assert!(read_header_list(variant, &window, 11, 0).is_err(), "{variant:?}");
     }
     // A Qtum-family header of version 100 is the standard 80 bytes, as before.
     let std = std80(100, 0x22, 1_700_000_000, 9);
-    assert_std80(
-        &BlockHeader::from_served_bytes(&std, CoinVariant::Qtum).unwrap(),
-        &std,
-        9,
-    );
+    assert_std80(&read_header(layouts::QTUM, &std, 0).unwrap(), &std, 9);
 
     // The parent of a merged-mined header: the proof ends with it, so a longer reading would fail.
     let mut merged = std80(0x0062_0104, 0x33, 1_700_000_001, 3);
@@ -275,13 +290,18 @@ fn the_other_readers_do_not_take_the_layout() {
     merged.extend_from_slice(&[0x12; 32]); // parent block hash
     merged.extend_from_slice(&[0; 2 * (1 + 4)]); // two empty Merkle branches
     merged.extend_from_slice(&std);
-    let header = BlockHeader::from_served_bytes(&merged, CoinVariant::Standard).unwrap();
-    let parent = header
-        .aux_pow
-        .as_ref()
-        .expect("the AuxPoW proof")
-        .parent_block_header
-        .as_ref();
-    assert_std80(parent, &std, 9);
+    let header = read_header(layouts::DETECT, &merged, 0).unwrap();
     assert_eq!(&header.raw()[..], &merged[..]);
+    let mut reader = serialization::Reader::new(&merged[80..]);
+    let parent = layouts::auxpow::read_proof(&mut reader).expect("the AuxPoW proof");
+    assert!(reader.is_finished(), "the proof ends with the parent's 80 bytes");
+    assert_std80_fields(&parent, &std, 9);
+}
+
+/// The fields of a standard 80-byte header read from `served`.
+fn assert_std80_fields(fields: &HeaderFields, served: &[u8], nonce: u32) {
+    assert_eq!(fields.version, u32::from_le_bytes(served[..4].try_into().unwrap()));
+    assert_eq!(fields.time, u32::from_le_bytes(served[68..72].try_into().unwrap()));
+    assert_eq!(fields.nonce, BlockHeaderNonce::U32(nonce));
+    assert!(matches!(fields.bits, BlockHeaderBits::Compact(_)));
 }

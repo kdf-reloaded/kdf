@@ -88,3 +88,34 @@ Equihash layout of version 4.
 | `pon_2019995_x11_v4_to_v100.hex` | 2019995..2020005 | 4 (5 headers of 193 bytes), then 100 (6 headers of 215 or 216 bytes); 2257 bytes |
 | `pon_2019999_lone_v4.hex` | 2019999 | 4, 193 bytes |
 | `pon_2020000_lone_v100.hex` | 2020000 | 100, 215 bytes |
+
+## Per-layout fixtures of the header survey (fetched 2026-12-17)
+
+Public chain headers from the Electrum survey of 2026-12-17: for each coin of the coins file, the latest 11
+headers (`blockchain.block.headers(tip - 10, 11)`, no checkpoint height), the tip
+(`blockchain.headers.subscribe`) and single headers spread over the chain's history
+(`blockchain.block.header(height)`), from the servers the coins file lists. In
+`survey_2026-12-17/`, the first word of a file name is the file of `header/layouts/` the fixture is for,
+then the coin, the first height and `x11` for a list or `lone` for a single header. The proof-of-node
+list of the same survey is `pon_3221263_x11_v100.hex` above.
+
+| File | Chain heights | Header versions and sizes |
+|---|---|---|
+| `bitcoin_btc_980566_x11.hex`, `bitcoin_btc_980576_lone.hex` | BTC 980566..980576 | 80 bytes each |
+| `auxpow_doge_6502665_x11.hex`, `auxpow_doge_6502675_lone.hex` | DOGE 6502665..6502675 | `0x00620104`, merged-mined with the proof, 645 to 893 bytes; 9139 bytes |
+| `equihash_kmd_5234056_x11.hex` | KMD 5234056..5234066 | 4, 1487 bytes each |
+| `equihash_vrsc_4368849_lone.hex` | VRSC 4368849 | served `0x00010004` (Verus), 1487 bytes |
+| `firo_firo_1431129_x11.hex` | FIRO 1431129..1431139 | `0x20001000`, ProgPoW, 120 bytes each |
+| `firo_firo_408896_lone.hex` | FIRO 408896 | `0x20001000`, MTP, 180 bytes |
+| `flux_flux_3221273_lone.hex` | FLUX 3221273 | 100, 215 bytes |
+| `kawpow_rvn_4672784_x11.hex`, `kawpow_rvn_4672794_lone.hex` | RVN 4672784..4672794 | `0x30000000`, 120 bytes each |
+| `kawpow_rvn_1168198_lone.hex` | RVN 1168198 | `0x30000000`, 80 bytes (before the chain's KawPoW switch) |
+| `kerrigan_krgn_207291_x11.hex`, `kerrigan_krgn_207301_lone.hex` | KRGN 207291..207301 | Equihash(200,9), Equihash(192,7) and KawPoW interleaved: 1487, 543 and 124 bytes; 9436 bytes |
+| `lbry_lbc_2247585_x11.hex`, `lbry_lbc_2247595_lone.hex` | LBC 2247585..2247595 | `0x20000000`, 112 bytes each |
+| `pivx_pivx_5716904_x11.hex`, `pivx_pivx_5716914_lone.hex` | PIVX 5716904..5716914 | 11, 112 bytes each |
+| `qtum_qtum_6400344_x11.hex`, `qtum_qtum_6400354_lone.hex` | QTUM 6400344..6400354 | `0x20000000`, 311 bytes (246 the last); 3356 bytes |
+| `riecoin_ric_2689846_x11.hex`, `riecoin_ric_2689856_lone.hex` | RIC 2689846..2689856 | `0x20000000`, 112 bytes each |
+| `kawpow_auxpow_mixed_mewc_2190139_x11.hex`, `kawpow_auxpow_mixed_mewc_2190149_lone.hex` | MEWC 2190139..2190149 | `0x30090000`, native, 120 bytes each |
+| `kawpow_auxpow_mixed_mewc_1955490_lone.hex` | MEWC 1955490 | `0x30090100`, merged-mined, served as 80 bytes without the proof |
+| `detect_nav_10970030_x11.hex`, `detect_nav_10970040_lone.hex` | NAV 10970030..10970040 | `0x7bf5ffff` (the merged-mining flag set), 80 bytes each |
+| `detect_bch_912006_lone.hex` | BCH 912006 | `0x30000000`, 80 bytes |

@@ -644,7 +644,7 @@ impl UtxoRpcClientOps for NativeClient {
         &self,
         starting_block: u64,
         count: NonZeroU64,
-        _coin_variant: CoinVariant,
+        _layout: &'static dyn HeaderLayout,
     ) -> UtxoRpcFut<u32> {
         let selfi = self.clone();
         let fut = async move {

@@ -4,14 +4,27 @@
 
 use super::header_time_only::TimeOnlyStep;
 use super::UtxoCoinConf;
-use chain::BlockHeader;
-use serialization::CoinVariant;
+use chain::{header_layouts, BlockHeader, HeaderLayout};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 /// The layouts tried, in order, after the standard read of a list or lone header fails exact
 /// consumption. The first one that parses with exact consumption wins.
-pub(crate) const FALLBACK_CASCADE: [CoinVariant; 2] = [CoinVariant::Riecoin, CoinVariant::KawpowAuxpowMixed];
+pub(crate) const FALLBACK_CASCADE: [&dyn HeaderLayout; 2] =
+    [header_layouts::RIECOIN, header_layouts::KAWPOW_AUXPOW_MIXED];
+
+/// The layouts the Reloaded-only `protocol.header_layout` key can select (CRD ch.37 R37.5.9); a value
+/// of the key is a name of one of them.
+const HEADER_LAYOUT_KEY_LAYOUTS: [&dyn HeaderLayout; 2] =
+    [header_layouts::RIECOIN, header_layouts::KAWPOW_AUXPOW_MIXED];
+
+/// The layout a `protocol.header_layout` value selects, or `None` for a value that is not one of the
+/// key's values. Exact and case-sensitive.
+pub(crate) fn header_layout_from_value(value: &str) -> Option<&'static dyn HeaderLayout> {
+    HEADER_LAYOUT_KEY_LAYOUTS
+        .into_iter()
+        .find(|layout| layout.names().contains(&value))
+}
 
 /// The value of a coin's `protocol.chain_variant` key (CRD ch.37 R37.5.1, R37.5.11): the closed set of
 /// nine header families. The nine spellings live in [`ChainVariant::name`] and nowhere else.
@@ -64,22 +77,22 @@ impl ChainVariant {
     /// The spellings, comma-separated, for error texts.
     pub fn names() -> String { Self::ALL.map(ChainVariant::name).join(", ") }
 
-    /// The reader this family selects.
+    /// The layout this family selects: the table entry its spelling names.
     ///
     /// `"QTUM"`, `"LBC"`, `"PIVX"` and `"KRGN"` have dedicated readers (R37.5.3, R37.5.5, R37.5.11). The
     /// exclusivity and thresholded rules of the remaining families (`"BTC"` reading standard-80 only,
     /// `"PPC"` suppressing the Equihash reading of version-4 headers, `"RICK"`/`"MORTY"` reading
     /// Equihash for every version) are plan step H4 and are not implemented: those families read the
-    /// standard reader, which keeps the version-signalled recognition of R37.5.4 (for `"RVN"` that
+    /// default layout, which keeps the version-signalled recognition of R37.5.4 (for `"RVN"` that
     /// includes the KawPoW trailer at version 0x30000000).
-    fn reader(self) -> CoinVariant {
+    fn reader(self) -> &'static dyn HeaderLayout {
         match self {
-            ChainVariant::Qtum => CoinVariant::Qtum,
-            ChainVariant::Lbc => CoinVariant::Lbc,
-            ChainVariant::Pivx => CoinVariant::Pivx,
-            ChainVariant::Krgn => CoinVariant::Kerrigan,
+            ChainVariant::Qtum => header_layouts::QTUM,
+            ChainVariant::Lbc => header_layouts::LBRY,
+            ChainVariant::Pivx => header_layouts::PIVX,
+            ChainVariant::Krgn => header_layouts::KERRIGAN,
             ChainVariant::Btc | ChainVariant::Ppc | ChainVariant::Rick | ChainVariant::Morty | ChainVariant::Rvn => {
-                CoinVariant::Standard
+                header_layouts::DETECT
             },
         }
     }
@@ -118,20 +131,13 @@ impl HeaderLayoutFallback {
         })
     }
 
-    /// Records that the fallback chose `layout`; logs once per coin per activation.
-    fn chosen(&self, layout: CoinVariant) {
+    /// Records that the fallback chose `layout`, one of [`FALLBACK_CASCADE`]; logs once per coin per
+    /// activation.
+    fn chosen(&self, layout: &dyn HeaderLayout) {
         if self.logged.swap(true, Ordering::Relaxed) {
             return;
         }
-        let name = match layout {
-            CoinVariant::Riecoin => "riecoin",
-            CoinVariant::KawpowAuxpowMixed => "kawpow_auxpow_mixed",
-            CoinVariant::Standard
-            | CoinVariant::Qtum
-            | CoinVariant::Lbc
-            | CoinVariant::Pivx
-            | CoinVariant::Kerrigan => return,
-        };
+        let name = layout_name(layout);
         common::log::info!(
             "{}: the standard header layout did not fit the served headers; read them with the '{}' layout \
              by structural fallback (header_layout_fallback_families). Pin it with \"header_layout\": \"{}\" \
@@ -154,26 +160,18 @@ pub enum FallbackReadError<E> {
     Ambiguous(String),
 }
 
-fn layout_name(layout: CoinVariant) -> &'static str {
-    match layout {
-        CoinVariant::Riecoin => "riecoin",
-        CoinVariant::KawpowAuxpowMixed => "kawpow_auxpow_mixed",
-        CoinVariant::Standard => "standard",
-        CoinVariant::Qtum => "qtum",
-        CoinVariant::Lbc => "lbc",
-        CoinVariant::Pivx => "pivx",
-        CoinVariant::Kerrigan => "kerrigan",
-    }
-}
+/// The name of a layout of [`FALLBACK_CASCADE`] in the texts of the fallback: its names, of which each
+/// of those layouts has one.
+fn layout_name(layout: &dyn HeaderLayout) -> String { layout.names().join("/") }
 
 /// Runs `read` with `standard` and, only when that fails, with every layout of [`FALLBACK_CASCADE`],
 /// accepting the result only if exactly one alternative consumed the bytes exactly. With `fallback`
 /// `None`, or when no alternative fits, the error of the standard read is returned; when two fit the
 /// read is [`FallbackReadError::Ambiguous`]. The fallback never runs when the standard read succeeded.
 pub(crate) fn read_with_fallback<T, E>(
-    standard: CoinVariant,
+    standard: &'static dyn HeaderLayout,
     fallback: Option<&HeaderLayoutFallback>,
-    read: impl Fn(CoinVariant) -> Result<T, E>,
+    read: impl Fn(&'static dyn HeaderLayout) -> Result<T, E>,
 ) -> Result<T, FallbackReadError<E>> {
     let original = match read(standard) {
         Ok(parsed) => return Ok(parsed),
@@ -182,7 +180,7 @@ pub(crate) fn read_with_fallback<T, E>(
     let Some(fallback) = fallback else {
         return Err(FallbackReadError::Rejected(original));
     };
-    let mut fits: Vec<(CoinVariant, T)> = FALLBACK_CASCADE
+    let mut fits: Vec<(&'static dyn HeaderLayout, T)> = FALLBACK_CASCADE
         .into_iter()
         .filter_map(|layout| read(layout).ok().map(|parsed| (layout, parsed)))
         .collect();
@@ -220,7 +218,7 @@ impl<E> FallbackReadError<E> {
 /// once-per-activation log flag.
 #[derive(Clone, Debug)]
 pub struct HeaderReadPolicy {
-    layout: CoinVariant,
+    layout: &'static dyn HeaderLayout,
     fallback: Option<HeaderLayoutFallback>,
     /// Set once a median-time-past list was read by size (CRD ch.37 R37.5.10e), so the info line is
     /// logged once per coin per activation.
@@ -246,7 +244,7 @@ impl HeaderReadPolicy {
     }
 
     /// Reads with `layout` only: no fallback.
-    pub(crate) fn with_layout(layout: CoinVariant) -> Self {
+    pub(crate) fn with_layout(layout: &'static dyn HeaderLayout) -> Self {
         HeaderReadPolicy {
             layout,
             fallback: None,
@@ -254,11 +252,11 @@ impl HeaderReadPolicy {
         }
     }
 
-    /// Reads with the standard layout only: no pinned layout, no fallback.
-    pub fn standard() -> Self { Self::with_layout(CoinVariant::Standard) }
+    /// Reads with the default layout only: no pinned layout, no fallback.
+    pub fn standard() -> Self { Self::with_layout(header_layouts::default_layout()) }
 
     /// The layout this policy reads first.
-    pub(crate) fn layout(&self) -> CoinVariant { self.layout }
+    pub(crate) fn layout(&self) -> &'static dyn HeaderLayout { self.layout }
 
     /// Records that the median-time-past list of `ticker` was read by step 2 or step 3 of CRD ch.37
     /// R37.5.10a; logs once per coin per activation, at `info` and no higher.
@@ -276,21 +274,27 @@ impl HeaderReadPolicy {
         );
     }
 
-    /// Reads one header from exactly the bytes served for it.
-    pub fn read_header(&self, bytes: &[u8]) -> Result<BlockHeader, FallbackReadError<serialization::Error>> {
+    /// Reads one header, the block at `height`, from exactly the bytes served for it.
+    pub fn read_header(
+        &self,
+        bytes: &[u8],
+        height: u64,
+    ) -> Result<BlockHeader, FallbackReadError<serialization::Error>> {
         read_with_fallback(self.layout, self.fallback.as_ref(), |layout| {
-            BlockHeader::from_served_bytes(bytes, layout)
+            chain::read_header(layout, bytes, height)
         })
     }
 
-    /// Reads `count` consecutive headers from exactly the bytes served for them.
+    /// Reads `count` consecutive headers, the first the block at `start_height`, from exactly the bytes
+    /// served for them.
     pub fn read_list(
         &self,
         bytes: &[u8],
         count: usize,
+        start_height: u64,
     ) -> Result<Vec<BlockHeader>, FallbackReadError<serialization::Error>> {
         read_with_fallback(self.layout, self.fallback.as_ref(), |layout| {
-            BlockHeader::list_from_served_bytes(bytes, count, layout)
+            chain::read_header_list(layout, bytes, count, start_height)
         })
     }
 }
