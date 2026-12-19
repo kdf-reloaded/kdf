@@ -9,6 +9,7 @@
 //!   (version `0x30090100`, flag set) stripped to 80 bytes, interleaved in the chain's own order.
 
 use super::*;
+use crypto::dhash256;
 use hex::FromHex;
 
 const RIC_LIST: &str = include_str!("../test_data/ric_2658945_x11_v20000000.hex");

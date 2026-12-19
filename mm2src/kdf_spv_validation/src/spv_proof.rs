@@ -37,7 +37,7 @@ pub struct SPVProof {
 /// Re-write with our own types based on `bitcoin_spv::std_types::SPVProof::validate`
 impl SPVProof {
     pub fn validate_block_header(&self) -> Result<(), SPVError> {
-        if self.confirming_header.hash() != self.raw_header.digest() {
+        if self.confirming_header.hash() != self.raw_header.digest(self.confirming_header.identity()) {
             return Err(SPVError::WrongDigest);
         }
         if self.confirming_header.merkle_root_hash != self.raw_header.extract_merkle_root() {
@@ -160,6 +160,45 @@ mod spv_proof_tests {
             proof.validate_block_header(),
             Err(SPVError::WrongDigest) // hash mismatch fires first since we changed a header field
         );
+    }
+
+    /// A proof whose confirming header is `hex` read with the default layout at `height`, and whose raw
+    /// header is the same bytes.
+    fn proof_of(hex: &str, height: u64) -> SPVProof {
+        let bytes: Vec<u8> = hex.trim().from_hex().unwrap();
+        SPVProof {
+            tx_id: Default::default(),
+            vin: vec![],
+            vout: vec![],
+            index: 0,
+            confirming_header: chain::read_header(chain::header_layouts::DETECT, &bytes, height).unwrap(),
+            raw_header: RawBlockHeader::new(bytes).unwrap(),
+            intermediate_nodes: vec![],
+        }
+    }
+
+    #[test]
+    fn test_validate_block_header_proof_of_node() {
+        // FLUX 3221273, public chain header, Electrum survey 2026-12-17: version 100, hashed over its
+        // first 144 bytes.
+        let proof = proof_of(
+            include_str!("../../kdf_chain/src/test_data/survey_2026-12-17/flux_flux_3221273_lone.hex"),
+            3_221_273,
+        );
+        assert_eq!(proof.confirming_header.version, 100);
+        proof.validate_block_header().unwrap();
+    }
+
+    #[test]
+    fn test_validate_block_header_merged_mined() {
+        // DOGE 6502675, public chain header, Electrum survey 2026-12-17: with its merged-mining proof,
+        // hashed over its first 80 bytes.
+        let proof = proof_of(
+            include_str!("../../kdf_chain/src/test_data/survey_2026-12-17/auxpow_doge_6502675_lone.hex"),
+            6_502_675,
+        );
+        assert!(proof.raw_header.as_bytes().len() > 80);
+        proof.validate_block_header().unwrap();
     }
 
     /// Adds one to the time of the Komodo header, a version-4 (Equihash) header whose time sits at bytes

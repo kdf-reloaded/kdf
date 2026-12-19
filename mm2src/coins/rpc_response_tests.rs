@@ -425,6 +425,8 @@ mod electrum_responses {
         assert_eq!(&bytes[68..72], &1620000000u32.to_le_bytes());
         assert_eq!(&bytes[72..76], &520617983u32.to_le_bytes());
         assert_eq!(&bytes[106..108], &[0x07, 0xe8]);
+        // Known wrong, carried over: the JSON hashes are not reversed. This pins today's value; it is not
+        // a reference for the block hash.
         assert_eq!(header.hash(), kdf_crypto::dhash256(&bytes).into());
     }
 
@@ -452,6 +454,8 @@ mod electrum_responses {
         ]
         .concat();
         assert_eq!(header.as_hex(), expected);
+        // Known wrong, carried over: the JSON hashes are not reversed. This pins today's value; it is not
+        // a reference for the block hash.
         assert_eq!(
             header.hash(),
             kdf_crypto::dhash256(&hex::decode(&expected).unwrap()).into()

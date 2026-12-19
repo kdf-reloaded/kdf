@@ -5,6 +5,7 @@
 //! of this file, or stated as constants read from the chain, not produced by the code under test.
 
 use super::*;
+use crypto::dhash256;
 use hex::FromHex;
 
 const WINDOW: &str = include_str!("../test_data/krgn_188818_mixed_sizes.hex");

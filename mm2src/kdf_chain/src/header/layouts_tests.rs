@@ -661,3 +661,147 @@ fn the_driver_rejects_lists_that_do_not_end_at_the_end_of_the_served_bytes() {
         );
     }
 }
+
+// ---- the identity hash ------------------------------------------------------------------------------
+
+/// Reads a list fixture with `layout` from `start` and returns its headers with their served bytes.
+fn read_list(layout: &dyn HeaderLayout, hex: &str, count: usize, start: u64) -> Vec<(BlockHeader, Vec<u8>)> {
+    let bytes = fixture(hex);
+    read_served(layout, &bytes, count, start, true)
+        .expect("the list reads")
+        .into_iter()
+        .map(|(header, served)| (header, served.to_vec()))
+        .collect()
+}
+
+/// Asserts that each header of `read` names the hash of its predecessor as its previous hash.
+fn assert_linked_by_hash(read: &[(BlockHeader, Vec<u8>)], coin: &str) {
+    for pair in read.windows(2) {
+        assert_eq!(pair[1].0.previous_header_hash, pair[0].0.hash(), "{coin}");
+    }
+}
+
+#[test]
+fn merged_mined_headers_hash_their_first_80_bytes_and_link_by_that_hash() {
+    let detect = layouts::default_layout();
+    // DOGE: every header of the list and the single header carry their proof.
+    let read = read_list(detect, DOGE_LIST, 11, 6_502_665);
+    for (header, served) in &read {
+        assert!(served.len() > 80);
+        assert_eq!(header.identity(), HeaderIdentity::MergedMiningBase);
+        assert_eq!(header.hash(), dhash256(&served[..80]));
+        assert_ne!(header.hash(), dhash256(served));
+    }
+    assert_linked_by_hash(&read, "DOGE");
+    let lone = fixture(DOGE_LONE);
+    // The same rule under every layout that reads the proof: the default, Qtum's and the mixed one.
+    for layout in [detect, layout("QTUM"), layout("kawpow_auxpow_mixed")] {
+        let header = read_header(layout, &lone, 6_502_675).unwrap();
+        assert_eq!(header.raw().len(), lone.len(), "{layout:?}");
+        assert_eq!(header.identity(), HeaderIdentity::MergedMiningBase, "{layout:?}");
+        assert_eq!(header.hash(), dhash256(&lone[..80]), "{layout:?}");
+        assert_eq!(header.hash(), read[10].0.hash(), "{layout:?}");
+    }
+    // XMY: merged mining decided per block; the plain and the merged-mined headers link alike.
+    let read = read_list(detect, XMY_MIXED, 6, 3_733_417);
+    for (header, served) in &read {
+        assert_eq!(header.hash(), dhash256(&served[..80]));
+    }
+    assert_linked_by_hash(&read, "XMY");
+}
+
+#[test]
+fn a_merged_mined_header_has_one_hash_with_and_without_its_proof() {
+    // The mixed layout reads the proof of a single header but never in a list, where servers strip it;
+    // either way the block's hash is the hash of the same 80 bytes.
+    let mixed = layout("kawpow_auxpow_mixed");
+    let lone = fixture(DOGE_LONE);
+    let with_proof = read_header(mixed, &lone, 6_502_675).unwrap();
+    let without_proof = read_header(mixed, &lone[..80], 6_502_675).unwrap();
+    assert_eq!(without_proof.identity(), HeaderIdentity::WholeHeader);
+    assert_eq!(with_proof.hash(), without_proof.hash());
+}
+
+#[test]
+fn raw_header_digest_follows_the_identity_the_caller_passes() {
+    let detect = layouts::default_layout();
+    let doge = read_header(detect, &fixture(DOGE_LONE), 6_502_675).unwrap();
+    let flux = read_header(detect, &fixture(FLUX_LONE), 3_221_273).unwrap();
+    let krgn = read_header(layout("KRGN"), &fixture(KRGN_LONE), 207_301).unwrap();
+    let btc = read_header(detect, &fixture(BTC_LONE), 980_576).unwrap();
+    for header in [&doge, &flux, &krgn, &btc] {
+        let raw = crate::RawBlockHeader::from(header.clone());
+        assert_eq!(raw.digest(header.identity()), header.hash(), "{header:?}");
+    }
+    // The identity comes from the caller, not from the bytes: the same bytes under another identity
+    // hash differently.
+    let raw = crate::RawBlockHeader::from(doge.clone());
+    assert_eq!(raw.digest(HeaderIdentity::WholeHeader), dhash256(&doge.raw()));
+    assert_ne!(raw.digest(HeaderIdentity::WholeHeader), doge.hash());
+    let raw = crate::RawBlockHeader::from(flux.clone());
+    assert_eq!(flux.identity(), HeaderIdentity::WithoutBlockSignature);
+    assert_eq!(raw.digest(flux.identity()), dhash256(&flux.raw()[..144]));
+    assert_ne!(raw.digest(HeaderIdentity::WholeHeader), flux.hash());
+}
+
+/// Every layout family other than merged mining keeps the hash it had before the merged-mining rule:
+/// the whole header (Kerrigan's "not known" included), the first 144 bytes of a proof-of-node header.
+/// Where the chain's block hash is that double SHA-256, the list links by it.
+#[test]
+fn the_other_layout_families_keep_their_hash() {
+    let detect = layouts::default_layout();
+    let whole: [(&str, &dyn HeaderLayout, &str, u64, bool); 11] = [
+        ("BTC", detect, BTC_LIST, 980_566, true),
+        ("KMD", detect, KMD_LIST, 5_234_056, true),
+        ("FIRO", detect, FIRO_LIST, 1_431_129, true),
+        ("NAV", detect, NAV_LIST, 10_970_030, true),
+        ("RVN", layout("RVN"), RVN_LIST, 4_672_784, false),
+        ("KRGN", layout("KRGN"), KRGN_LIST, 207_291, false),
+        ("LBC", layout("LBC"), LBC_LIST, 2_247_585, true),
+        ("PIVX", layout("PIVX"), PIVX_LIST, 5_716_904, true),
+        ("QTUM", layout("QTUM"), QTUM_LIST, 6_400_344, true),
+        ("RIC", layout("riecoin"), RIC_LIST, 2_689_846, true),
+        ("MEWC", layout("kawpow_auxpow_mixed"), MEWC_LIST, 2_190_139, false),
+    ];
+    for (coin, layout, hex, start, links) in whole {
+        let read = read_list(layout, hex, 11, start);
+        for (header, served) in &read {
+            assert_ne!(header.identity(), HeaderIdentity::MergedMiningBase, "{coin}");
+            assert_ne!(header.identity(), HeaderIdentity::WithoutBlockSignature, "{coin}");
+            assert_eq!(header.hash(), dhash256(served), "{coin}");
+        }
+        if links {
+            assert_linked_by_hash(&read, coin);
+        }
+    }
+    let read = read_list(detect, FLUX_LIST, 11, 3_221_263);
+    for (header, served) in &read {
+        assert_eq!(header.identity(), HeaderIdentity::WithoutBlockSignature);
+        assert_eq!(header.hash(), dhash256(&served[..144]));
+    }
+    assert_linked_by_hash(&read, "FLUX");
+}
+
+#[test]
+fn assigning_a_field_changes_neither_the_bytes_nor_the_hash() {
+    for (layout, hex, height) in [
+        (layouts::default_layout(), DOGE_LONE, 6_502_675),
+        (layouts::default_layout(), FLUX_LONE, 3_221_273),
+        (layouts::default_layout(), BTC_LONE, 980_576),
+    ] {
+        let served = fixture(hex);
+        let read = read_header(layout, &served, height).unwrap();
+        let mut header = read.clone();
+        header.version ^= 1;
+        header.previous_header_hash = H256::default();
+        header.merkle_root_hash = H256::default();
+        header.time += 1;
+        header.bits = BlockHeaderBits::U32(0);
+        header.nonce = BlockHeaderNonce::U32(1);
+        assert_eq!(&header.raw()[..], &served[..]);
+        assert_eq!(header.hash(), read.hash());
+        assert_eq!(header.identity(), read.identity());
+        // The fields are part of the comparison: the changed header is not the header read.
+        assert_ne!(header, read);
+    }
+}

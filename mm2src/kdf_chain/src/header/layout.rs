@@ -3,6 +3,8 @@
 //! lists through it; the layouts live in [`super::layouts`], one file each.
 
 use super::HeaderFields;
+use crypto::dhash256;
+use primitives::hash::H256;
 use serialization::Reader;
 use std::fmt;
 
@@ -48,6 +50,16 @@ impl HeaderIdentity {
             HeaderIdentity::NotKnown => None,
         }
     }
+
+    /// The identity hash of `served`, the bytes of one header: the double SHA-256 of the bytes this
+    /// identity names. The one rule behind both [`super::BlockHeader::hash`] and
+    /// [`crate::RawBlockHeader::digest`].
+    ///
+    /// For [`HeaderIdentity::NotKnown`] (Kerrigan) the hash is taken over the whole header; it is not the
+    /// chain's block identity (CRD ch.37 R37.5.11). When `served` is shorter than the rule needs, the
+    /// whole header is hashed too; a header a layout read is never shorter (a merged-mined header carries
+    /// its proof after the 80 bytes, a proof-of-node header its signature after the 144).
+    pub fn hash(self, served: &[u8]) -> H256 { dhash256(self.hashed_bytes(served).unwrap_or(served)) }
 }
 
 /// One block header layout. A coin's selection is a reference to one entry of the table

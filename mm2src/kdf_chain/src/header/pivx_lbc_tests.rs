@@ -6,6 +6,7 @@
 //! walkers of this file, not by the reader under test.
 
 use super::*;
+use crypto::dhash256;
 use hex::FromHex;
 
 const PIVX_FILES: [(&str, &str); 9] = [

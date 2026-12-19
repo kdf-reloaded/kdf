@@ -6,6 +6,7 @@
 //! chain, and the expected hashes are taken over the served bytes here, not by the code under test.
 
 use super::*;
+use crypto::dhash256;
 use hex::FromHex;
 
 /// Heights 3221263 to 3221273, every header of version 100.

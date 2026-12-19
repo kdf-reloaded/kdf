@@ -6,7 +6,6 @@
 //! behind the [`layout::HeaderLayout`] interface, and [`driver`] reads single headers and lists
 //! through them. Writing a header writes the bytes it was served as.
 
-use crypto::dhash256;
 use hex::FromHex;
 use primitives::bytes::Bytes;
 use primitives::compact::Compact;
@@ -132,31 +131,27 @@ impl BlockHeader {
         BlockHeader::from_served(fields, &served, HeaderIdentity::WholeHeader)
     }
 
-    /// Block hash = DSHA-256 over the served bytes.
+    /// Block hash: the double SHA-256 of the bytes the identity of the header's layout names
+    /// ([`HeaderIdentity::hash`]).
     ///
-    /// The identity hash is a double-SHA256 of the full header bytes for every family and every PIVX
-    /// header version, matching the reference (CRD ch.37 R37.5.7); the chain's own pre-version-4 Quark
-    /// hash is not used for identity. A merged-mined header is hashed whole as well, its merged-mining
-    /// proof included.
+    /// That is the whole header for every family and every PIVX header version (CRD ch.37 R37.5.7); the
+    /// chain's own pre-version-4 Quark hash is not used for identity. A header read with a merged-mining
+    /// proof is hashed over its first 80 bytes, its proof excluded: the chain's block hash (R37.5.7), under
+    /// every layout that reads one.
     ///
     /// For a header read with the `Kerrigan` layout this is not the chain's block identity, which is an
     /// X11 hash over the first 80 bytes (X11 and KawPoW headers) or the first 140 bytes (Equihash
     /// headers). That layout serves the median-time-past and block-timestamp reads, which take the time
-    /// field only; nothing on those paths uses this value (CRD ch.37 R37.5.11, D37.5.11.2).
+    /// field only; nothing on those paths uses this value (CRD ch.37 R37.5.11, D37.5.11.2). Its hash is
+    /// taken over the whole header.
     ///
     /// For a header read with the proof-of-node layout the hash is taken over the header without its block
     /// signature, length byte included, that is, over the first 144 bytes (CRD ch.37 R37.5.12c).
-    pub fn hash(&self) -> H256 {
-        let identity = match self.identity {
-            // The 80-byte rule of R37.5.7 is not applied to this hash.
-            HeaderIdentity::MergedMiningBase => HeaderIdentity::WholeHeader,
-            identity => identity,
-        };
-        // `None` for a Kerrigan header, whose identity is not known: its hash is taken over the whole
-        // header, as above. A proof-of-node header is never shorter than its 144 hashed bytes, as the
-        // layout reads at least one byte (the signature length) after them.
-        dhash256(identity.hashed_bytes(&self.served).unwrap_or(&self.served))
-    }
+    pub fn hash(&self) -> H256 { self.identity.hash(&self.served) }
+
+    /// Which of the served bytes the layout that read the header names as its identity. A caller that
+    /// hashes the header's bytes elsewhere ([`crate::RawBlockHeader::digest`]) passes it on.
+    pub fn identity(&self) -> HeaderIdentity { self.identity }
 
     /// The bytes the header was served as.
     pub fn raw(&self) -> Bytes { self.served.clone() }
@@ -203,6 +198,7 @@ mod tests {
     use super::layouts::qtum::QTUM_BLOCK_HEADER_VERSION;
     use super::*;
     use crate::raw_header::MIN_RAW_HEADER_SIZE;
+    use crypto::dhash256;
     use serialization::Reader;
 
     /// Version value of a BIP9 block signalling only bit 28 (top bits `001`

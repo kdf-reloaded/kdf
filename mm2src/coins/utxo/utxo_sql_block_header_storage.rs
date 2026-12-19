@@ -512,6 +512,63 @@ mod sql_block_headers_storage_tests {
         )
     }
 
+    /// Stores `hex`, one header of the block at `height`, in a store reading with the default layout (the
+    /// layout of the coins below, which have no layout key), and reads it back.
+    fn store_and_read_back(
+        for_coin: &str,
+        hex: &str,
+        height: u64,
+    ) -> (SqliteBlockHeadersStorage, BlockHeader, Vec<u8>) {
+        let storage = SqliteBlockHeadersStorage::in_memory_with_policy(HeaderReadPolicy::standard());
+        block_on(storage.init(for_coin)).unwrap();
+        let bytes = hex::decode(hex.trim()).unwrap();
+        let header = chain::read_header(chain::header_layouts::DETECT, &bytes, height).unwrap();
+        block_on(storage.add_block_headers_to_storage(for_coin, HashMap::from([(height, header)]))).unwrap();
+        let read = block_on(storage.get_block_header(for_coin, height)).unwrap().unwrap();
+        (storage, read, bytes)
+    }
+
+    #[test]
+    fn a_merged_mined_header_is_found_by_the_hash_of_its_first_80_bytes() {
+        // DOGE 6502675, public chain header, Electrum survey 2026-12-17, with its merged-mining proof.
+        let (storage, read, bytes) = store_and_read_back(
+            "DOGE",
+            include_str!("../../kdf_chain/src/test_data/survey_2026-12-17/auxpow_doge_6502675_lone.hex"),
+            6_502_675,
+        );
+        assert!(bytes.len() > 80);
+        assert_eq!(read.raw().as_ref(), &bytes[..]);
+        assert_eq!(read.identity(), chain::HeaderIdentity::MergedMiningBase);
+        let block_hash = kdf_crypto::dhash256(&bytes[..80]);
+        assert_eq!(read.hash(), block_hash);
+        assert_eq!(
+            block_on(storage.get_block_height_by_hash("DOGE", block_hash)).unwrap(),
+            Some(6_502_675)
+        );
+        assert_eq!(
+            block_on(storage.get_block_height_by_hash("DOGE", kdf_crypto::dhash256(&bytes))).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_stored_proof_of_node_header_keeps_its_144_byte_identity() {
+        // FLUX 3221273, public chain header, Electrum survey 2026-12-17: version 100.
+        let (storage, read, bytes) = store_and_read_back(
+            "FLUX",
+            include_str!("../../kdf_chain/src/test_data/survey_2026-12-17/flux_flux_3221273_lone.hex"),
+            3_221_273,
+        );
+        assert_eq!(read.version, 100);
+        assert_eq!(read.raw().as_ref(), &bytes[..]);
+        assert_eq!(read.identity(), chain::HeaderIdentity::WithoutBlockSignature);
+        assert_eq!(read.hash(), kdf_crypto::dhash256(&bytes[..144]));
+        assert_eq!(
+            block_on(storage.get_block_height_by_hash("FLUX", read.hash())).unwrap(),
+            Some(3_221_273)
+        );
+    }
+
     #[test]
     fn test_block_header_storage_contract_ops() {
         let for_coin = "contract";
