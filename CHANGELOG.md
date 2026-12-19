@@ -87,6 +87,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   meantime, so one slow server pauses nothing while enough others can be read. The log names such a server with
   "gives no chain time". A swap start can now wait up to about 15 seconds, instead of 6, when no read counts.
   Detail: PR #656; CRD ch.51, second status note of 2026-12-17 under R100.
+- **A maker's keep-alives no longer wait for the checks of its coins.** Before each keep-alive round, the node checked
+  every coin of its orders, one after another. A coin whose servers were slow or whose chain time could not be read took
+  up to about 12 seconds, so with several such coins the keep-alives could come more than 90 seconds apart, and peers
+  then dropped the orders, also those of healthy coins. The keep-alives now go out every 30 seconds on their own, with
+  the pause state the last check set, and a late round is sent at once, never skipped. The checks run in their own round
+  every 30 seconds: every coin at the same time, each for at most 10 seconds, beside the check of the
+  unconfirmed-transaction chains. A round never runs beside another, and one that would start more than 15 seconds late
+  is skipped. A pause or a resume can come one round (30 seconds) later than before. Detail: PR #661; CRD ch.51, status
+  note of 2026-12-18 under R100.
 - **A taker with a fallback swap contract answers a maker contract it does not know with that fallback.** For an EVM
   or QRC20 coin of a legacy swap, when the maker names a swap contract that is neither the taker's primary nor its
   fallback, a taker whose coin has a fallback contract now sends its fallback in its negotiation answer instead of

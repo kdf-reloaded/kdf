@@ -46,7 +46,7 @@ use crate::mm2::lp_message_service::{init_message_service, InitMessageServiceErr
 use crate::mm2::lp_network::{lp_network_ports, p2p_event_process_loop, subscribe_to_own_peer_healthcheck_topic,
                              NetIdError, P2PContext, RelayQueueSignal};
 use crate::mm2::lp_ordermatch::{broadcast_maker_orders_keep_alive_loop, clean_memory_loop, init_ordermatch_context,
-                                lp_ordermatch_loop, maker_outbox_loop, orders_kick_start,
+                                lp_ordermatch_loop, maker_outbox_loop, maker_pause_check_loop, orders_kick_start,
                                 BalanceUpdateOrdermatchHandler, OrdermatchInitError};
 use crate::mm2::lp_swap::unfinished_swaps_view::register_for_node as register_unfinished_swaps_view_for_node;
 use crate::mm2::lp_swap::{clear_running_swaps, swap_kick_starts};
@@ -567,6 +567,8 @@ pub async fn lp_init_continue(ctx: MmArc) -> MmInitResult<()> {
     spawn(lp_ordermatch_loop(ctx.clone()));
 
     spawn(broadcast_maker_orders_keep_alive_loop(ctx.clone()));
+    // The pause checks of the own maker orders run in their own loop, so a slow check never holds up a keep-alive.
+    spawn(maker_pause_check_loop(ctx.clone()));
     spawn(maker_outbox_loop(ctx.clone()));
 
     spawn(clean_memory_loop(ctx.weak()));

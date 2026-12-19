@@ -157,6 +157,8 @@ mod ordermatch_trading;
 pub use ordermatch_trading::*;
 
 #[path = "lp_ordermatch/evidence_pause.rs"] mod evidence_pause;
+#[cfg(test)]
+pub(crate) use evidence_pause::PAUSE_JUDGE_TIMEOUT_SECS;
 pub(crate) use evidence_pause::{converted_maker_order_starts_paused, new_maker_order_starts_paused, order_pair,
                                 pair_not_ready, refresh_maker_pauses, taker_refusal_text, EvidencePause, OwnOrder};
 #[path = "lp_ordermatch/chain_pause.rs"] mod chain_pause;
