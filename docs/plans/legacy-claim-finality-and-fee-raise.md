@@ -34,8 +34,12 @@ below: part 1 first, because parts 2 and 3 read "confirmed" as part 1 defines it
    - The count is read on the claim that the stage holds as its current claim, which is the claim a look adopted
      when a look found another spend with the swap's secret (R130 item 2). A reorganization that takes the claim
      below the count sends the stage back to waiting for it, not into a failure.
+   - The taker's check of finished swaps at start-up (PR #658) takes a found claim as final only at the same
+     count; with a setting of one it reads as before.
    - Impact: every swap end waits for as many confirmations of the claim as the swap waits for the payment it
      claims. On coins with a setting above one the swap shows as running for longer.
+   - Known limit: a maker that reaches its refund deadline while its claim is mined but below the count ends
+     with a failed refund, and the record is not corrected later. *Built in PR #665.*
 2. **The recovery of a finished swap looks at its claim again (both roles).** `recover_funds_of_swap` on a
    finished swap whose record holds the confirmed claim (`TakerPaymentSpendConfirmed` for the maker,
    `MakerPaymentSpendConfirmed` for the taker) no longer refuses before a look. It searches the payment the claim

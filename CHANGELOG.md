@@ -189,6 +189,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     and when it was sent and confirmed. The swap itself stays a failed one.
 
   Detail: PR #658; CRD ch.51, status note of 2026-12-18 at the end of §51.6M.
+- **A legacy swap's claim counts as confirmed only at the swap's own confirmation count.** The maker waits for as
+  many confirmations of its claim of the taker payment as the swap's setting for the taker coin asks for, not for
+  one. The taker already waited for the maker-coin setting. The same count applies when the maker finds its claim
+  before a refund, and when the node's check at start-up finds the taker's claim of a swap that ended as failed:
+  a claim below the count is not recorded as confirmed and is looked at again. A swap on a coin with a setting above
+  one shows as running for longer. Detail: PR #665; CRD ch.51, status note of 2026-12-19 at the end of §51.6M.
 - **A failed send in a legacy swap names its transaction in the swap's events.** Six failure events of a legacy swap
   (`MakerPaymentTransactionFailed`, `TakerPaymentTransactionFailed`, `TakerPaymentSpendFailed`,
   `MakerPaymentSpendFailed`, `MakerPaymentRefundFailed`, `TakerPaymentRefundFailed`) gain the optional member
@@ -926,6 +932,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — new, planning
   (0.6.0): a legacy swap's claim is confirmed at the swap's own count, the recovery of a finished swap looks at its
   claim again, and the fee of a pending claim is raised on EVM and UTXO coins, in four parts.
+- [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — part 1 built: a
+  legacy swap's claim is confirmed at the swap's own count, in PR #665.
 
 ### Known limitations
 
@@ -933,6 +941,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   maker's refund is confirmed. When neither can happen, for example because the maker coin's network is gone, the
   swap stays in the list of active swaps and its coins count as used by a swap. No method ends such a swap yet.
   Detail: PR #649.
+- **A maker swap can show as failed although its claim is in.** When the maker reaches its refund deadline while its
+  claim of the taker payment has fewer confirmations than the swap's setting, the swap ends with a failed refund and
+  stays shown as failed after the claim reaches the count. Detail: PR #665.
 
 ## [0.5.3-beta.1] — 2026-12-12
 
