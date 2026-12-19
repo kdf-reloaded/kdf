@@ -330,6 +330,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 #### UTXO coins and Electrum
 
+- **Each UTXO block header layout has its own reader.** The readers of all header layouts sat in one file and were
+  chosen in several places; each now has its own file behind one interface and one table, and one driver reads single
+  headers and lists for all of them with each header's block height. Every coin reads its headers as before: the old
+  and the new readers gave the same result for the public headers of 122 coins. A header now keeps and stores the
+  bytes the server sent instead of a re-encoding of them; the two differ only for byte forms that no node produces,
+  and headers served in such a form no longer pass the checks. Detail: PR #XXX; CRD ch.37 §37.5.13.
 - **UTXO coins spend confirmed outputs first.** The inputs of a send were chosen by value only, smallest first, so a
   send could spend unconfirmed change while confirmed outputs would have covered it. Each send then added one more
   link to a chain of unconfirmed transactions, and nodes derived from Bitcoin Core refuse a transaction once that
@@ -933,6 +939,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `recover_funds_of_swap` for a swap that is still claiming, in PR #654.
 - [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 16 added and built: swaps that
   ended while the taker could not claim are opened again, in PR #658.
+- [`utxo-header-layouts`](docs/plans/utxo-header-layouts.md) — new (0.6.0): one file per UTXO header layout, in
+  steps L1 to L5; step L1 built, in PR #XXX.
+- [`utxo-header-family-selection`](docs/plans/utxo-header-family-selection.md) — replaced by `utxo-header-layouts`,
+  which takes over its open steps.
 
 ### Known limitations
 

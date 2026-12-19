@@ -124,6 +124,13 @@ by double SHA-256. A linkage check for lists therefore needs its own per-coin se
 
 No change for any coin. Starts after the FLUX median-time fix (branch `fix/flux-median-time`) and takes its layout over.
 
+> **Built (2026-12-19), in PR #XXX.** The old and the new readers agreed on the survey headers of all 122 coins before
+> the old reader was removed. One change is visible, as intended: a header read with a merged-mining proof is hashed
+> over its first 80 bytes, and the SPV checks of a header and of a list use the same hash as the header, which also
+> fixes them for FLUX version-100 headers. CRD ch.37 §37.5.13. Differences from the design above: `identity()` takes the
+> served bytes, the interface has one more method for the retry as 80-byte headers, and a header keeps the identity
+> its layout named when it read it.
+
 - Split `kdf_chain/src/header.rs` into the driver, the trait and `layouts/`. Files: `bitcoin`, `auxpow`, `equihash`,
   `firo`, `flux`, `kawpow`, `kerrigan`, `lbry`, `pivx`, `qtum`, `riecoin`, `kawpow_auxpow_mixed`, and `detect`.
 - **`detect`** is today's default as it is: recognition by version, and the retry as 80-byte headers. It stays the default.
@@ -213,6 +220,11 @@ Still open there, and not solved by L1 to L5:
 | Header lists of Electrum protocol 1.6 | servers return each header separately, so a list needs no splitting. Worth adding to the driver later |
 | Header read of the Lightning code | always plain 80 bytes. Correct for Bitcoin; to be changed only if Lightning supports a coin with another layout |
 | Live BCA swap in the lab | one swap finished; the remaining cases wait since the chain stood still on 2026-11-05 |
+| LCN block hash | every block is merged-mined, and its headers link neither by the first-80-bytes hash nor by the whole-header hash. Wallet-only, so no check depends on it. Give it the identity "not known" once L2 has the keys |
+| Electrum 1.2 headers (JSON form) | defect: the hashes taken from the JSON are not reversed, so the bytes made from such a header, which go into the header stores, carry the previous hash and the Merkle root in the wrong byte order, and its hash is wrong. A Merkle proof or a linkage check against such a stored header would fail. The tests pin today's value and say so |
+| Electrum 1.4 header hash | defect: the hash of a header in the 1.4 form is the first 32 served bytes, not a double SHA-256. It reaches the best-block hash used by Lightning |
+| Server agreement on a block | the comparison of two servers' answers for one block uses the first 80 bytes. For Equihash and proof-of-node headers two blocks that differ only after byte 80 would look the same; comparing the identity hash would be exact |
+| Header fields | the six fields of a header are public. Setting one changes neither its bytes nor its hash (a test pins this); private fields with getters would make that impossible to miss |
 
 ## Tests
 
