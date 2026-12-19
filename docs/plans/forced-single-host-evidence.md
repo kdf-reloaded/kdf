@@ -1,11 +1,12 @@
 # Plan: forced single-host evidence for swaps
 
-**Status:** planning (to be discussed; nothing is decided, and no code may start before the discussion below ends) — **Last reviewed:** 2026-12-18
+**Status:** planning (the refund part of section 6 is decided; the flag and the order-book mark are to be discussed, and no code for them may start before that discussion ends) — **Last reviewed:** 2026-12-19
 
 > **To be discussed.** This plan is a design proposal for discussion with wallet
-> maintainers, market makers and the maintainer. Every part of it, including
-> whether to do it at all, is open. It changes the safety rule of CRD ch.51
-> R100, so it goes through a design review before any code.
+> maintainers, market makers and the maintainer. The refund part of section 6
+> was decided on 2026-12-19. Every other part of it, including whether to do
+> it at all, is open. It changes the safety rule of CRD ch.51 R100, so it
+> goes through a design review before any code.
 
 ## Summary
 
@@ -55,6 +56,9 @@ information. The wallet decides how the choice is offered (wallet-wide, per
 coin or per swap), which warnings are shown, and whether limits such as amount
 caps apply.
 
+**The first part.** Refunds through one host (section 6) need no flag. They
+were decided on 2026-12-19 and are built first.
+
 ## 1. Background: what one side can and cannot change
 
 R100 decides only which chain answers a node acts on. No message between the
@@ -101,8 +105,8 @@ Consequences:
    only a convenience. This one parameter covers all three wallet choices:
    per swap, per coin, wallet-wide.
 6. **Persistence.** The swap's saved record keeps the flag. A restart and the
-   recovery status follow the same rule as the running swap. Manual refunds
-   have their own rule, in section 6.
+   recovery status follow the same rule as the running swap. Refunds have
+   their own rule, in section 6.
 7. **Traceability.** Each forced read logs one WARN line naming the coin and
    the host. The swap status shows whether the swap ran forced and on which
    host.
@@ -175,6 +179,37 @@ nodes, which is open.
 
 ## 6. Manual refunds always go out through one host
 
+**Decided on 2026-12-19 (maintainer).** This section is decided and is the
+first work of the plan. The other sections stay open.
+
+1. *Scope of the first work.* Manual refunds through one host, as described
+   below, and automatic refunds through one host, but only after their normal
+   wait has run out.
+2. *Swap kinds.* Legacy swaps first. Swaps of version two follow in a second
+   PR.
+3. *Which reads.* A read on the way to the refund of the node's own payment
+   is taken on one answer only when fewer than two hosts answer. Hosts that
+   disagree, and tips that differ too much, leave the read undetermined. A
+   step that claims with the secret keeps two agreeing hosts.
+4. *The record.* No swap event is added, and the answer of
+   `recover_funds_of_swap` is unchanged. The entry of the recovery record
+   gains one optional member that says the refund was sent on one host's
+   answer. The entry gets `confirmed_at` only under the normal rule.
+5. *The follow-up.* While the node runs, a background check looks for the
+   refund every 15 minutes under the normal rule and sends it again when it
+   is not found. It is taken up again after a restart and ends 30 days after
+   the lock time.
+6. *Families.* Every coin family that follows R100, EVM included.
+7. *The node setting.* `swap_evidence_allow_single_host: false` does not keep
+   a coin out of this route. The documentation of the setting says so in one
+   sentence.
+8. *How an automatic refund ends the run.* The run ends with its
+   refund-failed event as today, and the event names the refund that was
+   sent. `recovered_later` shows the refund once it is confirmed under the
+   normal rule, and not before.
+9. *Status.* The PR that builds this part changes the status line of this
+   plan.
+
 **The case.** A swap ran with the normal rule. During the swap a coin lost its
 second host, the refund reads stayed undetermined, and the swap ended with its
 refund-failed event at its refund deadline (R100 item 9 and its status notes).
@@ -183,7 +218,7 @@ under R100, and an undetermined read builds no refund. The fix is to add a
 node on a second host or to set `swap_evidence_node` first. A wallet user can
 do neither.
 
-**Proposal.** A refund started by `recover_funds_of_swap`, on a swap that ran
+**The rule.** A refund started by `recover_funds_of_swap`, on a swap that ran
 without the flag, is built and sent on the answer of one host when fewer than
 two answer. This is fixed behavior: no parameter turns it on, and none turns
 it off. A coin with a trusted node or the operator's own daemon reads as
@@ -196,13 +231,19 @@ The counterparty is not affected. On an EVM chain such a refused refund is
 still mined and still costs its fee, for example one sent before the lock
 time has passed on the chain. That fee is spent by the person's own call.
 
-**Two built-in limits.** They are part of the behavior, not options.
+**Three built-in limits.** They are part of the behavior, not options.
 
 1. *Refunds only.* A step that reveals or uses the swap's secret keeps two
    agreeing hosts, also in a manual call. For the maker that is the claim of
    the taker payment.
 2. *Too few answers only.* Two hosts that answer differently leave the read
    undetermined, as in section 2.
+3. *Only toward the send, and only for the node's own payment.* One answer is
+   taken only where it lets the refund be built and sent. One answer that
+   would end the attempt with a conclusion about the payment (not sent,
+   already spent, already refunded) leaves the read undetermined, as today.
+   The maker's look at the taker payment before its refund (ch.51 §51.6A)
+   keeps two agreeing hosts, because it reads the counterparty's payment.
 
 **Sending, not concluding.** The relaxed read covers building and sending the
 refund. It does not cover the conclusion that the payment is refunded.
@@ -235,24 +276,30 @@ the mark on the entry, the follow-up until the confirmation, and the answer
 of the call. Today the call answers `RefundedMyPayment` as soon as the refund
 is broadcast.
 
-**Open question: the same route for automatic refunds.** The refund that a
-swap sends by itself could take the same route: sent on the answer of one host
-when fewer than two answer, and concluded only under the normal rule. This is
-not part of the proposal above. It is a question for the discussion.
+**Automatic refunds: the same route, after the normal wait.** The refund
+that a swap sends by itself keeps the normal rule for its normal wait. When
+that wait has run out, it takes the one-host route in place of the
+refund-failed ending at the refund deadline: sent on the answer of one host
+when fewer than two answer, and concluded only under the normal rule.
 
-- *Gain.* A refund whose reads cannot be agreed would usually complete on its
-  own, instead of ending with the refund-failed event and waiting for a manual
+- *Gain.* A refund whose reads cannot be agreed usually completes on its own,
+  instead of ending with the refund-failed event and waiting for a manual
   call.
 - *Cost.* On an EVM chain a refund that the contract rejects is still mined
   and still costs gas, for example a refund sent before the lock time has
   passed on the chain. A manual call spends that fee by a person's decision.
-  An automatic path would spend it unattended, and again at each repeat.
-- *A middle way.* The automatic path keeps the normal rule for its normal
-  wait and takes the one-host route only when that wait has run out, in place
-  of the refund-failed ending at the refund deadline.
+  An automatic path spends it unattended, and again at each repeat.
+- *Why only after the wait.* During its normal wait the swap can still get a
+  second answering host and refund under the normal rule, at no such cost.
+- *How the run ends.* The run adds no event for this. When the one-host
+  refund is accepted, the run still ends with its refund-failed event, whose
+  text names the sent transaction and says that it waits for a confirmation.
+  The entry of the recovery record and the follow-up carry the conclusion, as
+  for a manual refund. The answer member `recovered_later` leaves out an
+  entry that was sent on one host's answer and is not confirmed. A run that
+  gets no answer at all at that point ends as today.
 
-With an automatic one-host route, the manual call stays the fallback for
-swaps that are no longer running:
+The manual call stays the fallback for swaps that are no longer running:
 
 - swaps that ended without their funds back;
 - swaps that the node does not take up at start: older than the start-up
@@ -267,20 +314,16 @@ still refuses the call, as today.
 
 **Open points for this part.**
 
-- How an entry of the recovery record marks the state between sending and
-  conclusion, what the call answers for it, and how wallets display it.
-- What ends that state for a coin that never gets a second answering host
-  again.
-- How the open question above fits the swap-recovery-retry switch (plan
+- How wallets display the state between sending and conclusion.
+- How the automatic route fits the swap-recovery-retry switch (plan
   `swap-recovery-retry-switch`), which also repeats a recovery without a
   manual call.
-- Whether this part ships first. It needs no change to messages between nodes
-  and no compatibility check, so it can land before the order-book mark.
 
 ## 7. Proposed order of work
 
-1. Manual refunds through one host, with the state between sending and
-   conclusion (section 6): one PR.
+1. Refunds through one host (section 6, decided): manual refunds and
+   automatic refunds after their normal wait, with the state between sending
+   and conclusion. Legacy swaps in one PR, swaps of version two in a second.
 2. The flag on orders and swaps (section 2), with the saved record, the log
    line and the status fields: one PR.
 3. The order-book mark, the refuse setting and the answer fields (section 3),
@@ -292,7 +335,7 @@ lab rows.
 
 ## 8. Questions for the discussion
 
-1. Should Reloaded offer the flag at all, or only the manual-refund rule of
+1. Should Reloaded offer the flag at all, or only the refund rule of
    section 6?
 2. Is the parameter name `force_single_host_evidence` right?
 3. Should a maker's mark be visible to everyone, or only to takers who ask for
@@ -304,5 +347,3 @@ lab rows.
 7. Is the flag still needed next to the existing ways out named in the summary?
 8. May the order-book answer show the mark, although ch.59 D5 decided against
    a capability flag there?
-9. Should automatic refunds also go out through one host (section 6), and if
-   so, only after the normal wait has run out?

@@ -923,6 +923,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `recover_funds_of_swap` for a swap that is still claiming, in PR #654.
 - [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 16 added and built: swaps that
   ended while the taker could not claim are opened again, in PR #658.
+- [`forced-single-host-evidence`](docs/plans/forced-single-host-evidence.md) — new, planning: for a coin with one
+  answering host, refunds that go out through one host (decided, built first), and a flag on orders and swaps
+  with a mark in the order book (to be discussed).
 
 ### Known limitations
 
