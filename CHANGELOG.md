@@ -219,6 +219,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   node holds (PR #629), once per transaction; the call does not wait for it. TRON coins are not covered. Without
   the member the call works as before. Detail: PR #630; CRD ch.51 §51.6J (status note of 2026-12-14 and its
   addition).
+- **TRON swap steps read the readiness and the own payment from agreeing nodes.** This prepares TRON swaps, which
+  stay off in this release; no order or swap reaches these steps yet. Before a swap with a TRX coin or a TRC20 token
+  starts, the readiness check now asks the solidified head block of each node of the platform, one probe per host
+  for a platform and its tokens; the coin is ready when nodes on two different hosts answer, or the trusted node.
+  The question whether the own payment was sent reads the contract's record at the head of each node, and the nodes
+  must agree. "Not sent" is answered only when the head block time has passed the latest expiration a payment
+  transaction of the swap may carry, plus 30 seconds; before that the step waits. After a send that failed, the same
+  read answers and nothing is rebroadcast. A swap that this process started and that has not sent its payment does
+  not ask, because its TRON swap id is new for each swap; a restored swap asks. Detail: PR #668; CRD ch.21 R21.11D.8
+  and R21.11D.9; ch.39, status note of 2026-12-19 after R39.11.27.
 
 #### Start-up and configuration
 
@@ -446,6 +456,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   answered when the coin was enabled: a coin with two hosts, one of them down at that moment, started no swap until
   it was enabled again. Now it does as soon as the second host answers. Detail: PR #647; CRD ch.51 R100,
   status note of 2026-12-16.
+
+#### HD wallets
+
+- **A coin whose `derivation_path` changes keeps its earlier HD accounts.** Under an HD login with the seed as the
+  key source, a coin whose `derivation_path` in the coins file changed between two sessions lost its stored
+  accounts at the next activation. They are now set aside with their address counters in a separate store of the
+  same login and are not loaded, and the coin starts at the new path as before. When the earlier path is configured
+  again, its accounts are loaded again with their counters. The WARN now names the configured derivation path and
+  says that the accounts are kept. A coin activated for a Trezor is not affected. This lifts the 0.4.0-beta.1
+  known limitation "Changing a coin's `derivation_path` makes it start as a new, empty HD wallet" for the earlier
+  accounts; the coin still starts empty at the new path. Detail: PR #666; CRD ch.05 §5.10B, status note of
+  2026-12-19.
 
 #### Code scanning
 
@@ -947,6 +969,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   with a mark in the order book (to be discussed).
 - [`tron-swap-support`](docs/plans/tron-swap-support.md) — note: the existing public deployments of the V1
   contract are used, no own deployment, in PR #667.
+- [`hd-account-storage-on-path-change`](docs/plans/hd-account-storage-on-path-change.md) — option (B) chosen;
+  P1 and P2 built, in PR #666; status in progress, P3 (the lab row) after the merge.
 - [`utxo-header-layouts`](docs/plans/utxo-header-layouts.md) — new (0.6.0): one file per UTXO header layout, in
   steps L1 to L5; step L1 built, in PR #669.
 - [`utxo-header-family-selection`](docs/plans/utxo-header-family-selection.md) — replaced by `utxo-header-layouts`,
@@ -962,6 +986,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   ZEC), the node shows an incoming payment that is not mined yet only when the endpoint it asks lists mempool
   transactions. Some public servers list none; with such a server the payment shows once it is mined.
   Detail: PR #655; CRD ch.39, status note of 2026-12-17 after R39.8.0aj1.
+- **HD accounts set aside after a change of `derivation_path` are kept until their path is configured again.** No
+  method lists them or deletes them. They hold only account keys and address counters, no private keys. Detail:
+  PR #666.
 
 ## [0.5.3-beta.1] — 2026-12-12
 

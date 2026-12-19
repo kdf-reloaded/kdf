@@ -114,6 +114,23 @@ pub async fn send_trigger(
     call_value: i64,
     fee_limit_sun: u64,
 ) -> Result<TronSwapTx, TronSwapError> {
+    send_trigger_with(coin, contract, data, call_value, fee_limit_sun, |_| {}).await
+}
+
+/// [`send_trigger`] that hands the signed transaction to `before_broadcast` once, after signing and before the
+/// broadcast: the payment of a swap records its expiration there (CRD ch.51 R100, ch.21 §21.11D).
+///
+/// # Errors
+///
+/// As [`send_trigger`]; `before_broadcast` is not called when the call fails before it is signed.
+pub(super) async fn send_trigger_with(
+    coin: &EthCoin,
+    contract: &TronAddress,
+    data: Vec<u8>,
+    call_value: i64,
+    fee_limit_sun: u64,
+    before_broadcast: impl FnOnce(&TronSwapTx),
+) -> Result<TronSwapTx, TronSwapError> {
     if coin.signer.local_secret().is_none() {
         return Err(TronSwapError::NoLocalKey);
     }
@@ -150,6 +167,7 @@ pub async fn send_trigger(
         let (_, signature) = sign_transaction_raw(secret, &raw).map_err(TronSwapError::Signing)?;
         TronSwapTx::new(raw, signature)
     };
+    before_broadcast(&tx);
 
     let answer = match api.broadcast_hex(&hex::encode(tx.to_bytes())).await {
         Ok(answer) => answer,
