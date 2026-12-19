@@ -496,7 +496,8 @@ impl SwapOps for EthCoin {
         use crate::eth::alloy_compat::assert_send_future;
 
         // A TRON coin reads `payments(id)` of the selected contract under the 32-byte secret hash (CRD ch.21
-        // §21.11C); a failed read is an error and never "not sent".
+        // §21.11C) on two agreeing nodes, and answers "not sent" only past the latest expiration a payment
+        // transaction of the swap may carry (ch.51 R100, ch.21 §21.11D); every other answer is undetermined.
         if self.is_tron_family() {
             return tron_payment_sent(self, time_lock, secret_hash, swap_contract_address, None);
         }
@@ -517,8 +518,13 @@ impl SwapOps for EthCoin {
     }
 
     /// An EVM coin has this read for a kept transaction that is the payment call of the swap (CRD ch.51, status
-    /// note of 2026-11-28 after R29). A TRON coin, a transaction of another family, and a kept transaction that is
-    /// not that call (the approval of a token, after which no payment was signed) have none.
+    /// note of 2026-11-28 after R29). A transaction of another family, and a kept transaction that is not that call
+    /// (the approval of a token, after which no payment was signed) have none.
+    ///
+    /// A TRON coin has it for a kept TRON payment call of its own address for the swap: the answer is that of
+    /// [`SwapOps::check_if_my_payment_sent`], the agreed read with the expiry gate (CRD ch.51 R100, ch.21 §21.11D).
+    /// The send recorded the expiration of the kept transaction before its broadcast, so "not sent" is answered only
+    /// once the agreed head is past it plus the grace.
     ///
     /// The contract's state of the swap id decides first, as in [`SwapOps::check_if_my_payment_sent`]: with a
     /// payment in the contract the answer is the transaction the event search finds. With none, "not sent" is
@@ -536,7 +542,22 @@ impl SwapOps for EthCoin {
         use crate::eth::alloy_compat::assert_send_future;
 
         if self.is_tron_family() {
-            return None;
+            let TransactionEnum::TronTransaction(failed_tx) = failed_tx else {
+                return None;
+            };
+            let contract = TronAddress::from_evm_address(swap_contract_address.try_to_address().ok()?);
+            let secret_hash_32 = crate::eth::tron::swap::require_32_byte_hash(secret_hash).ok()?;
+            let id = crate::eth::tron::swap::tron_swap_id(time_lock, &secret_hash_32);
+            if !tron_send::is_own_payment_call(self, failed_tx, &contract, &id) {
+                return None;
+            }
+            return Some(tron_payment_sent(
+                self,
+                time_lock,
+                secret_hash,
+                swap_contract_address,
+                None,
+            ));
         }
         let TransactionEnum::SignedEthTx(failed_tx) = failed_tx else {
             return None;
@@ -561,8 +582,9 @@ impl SwapOps for EthCoin {
     }
 
     /// An EVM coin has this op for the kept transaction for which it has the read of
-    /// [`SwapOps::check_if_my_payment_sent_after_failed_send`]: the payment call of the swap. A TRON coin, a
-    /// transaction of another family and a kept transaction that is not that call have none.
+    /// [`SwapOps::check_if_my_payment_sent_after_failed_send`]: the payment call of the swap. A TRON coin (nothing is
+    /// broadcast again: the read answers from the agreed, gated read alone, CRD ch.21 §21.11D), a transaction of
+    /// another family and a kept transaction that is not that call have none.
     async fn rebroadcast_payment_after_failed_send(
         &self,
         kept_tx: &TransactionEnum,
@@ -742,6 +764,11 @@ impl SwapOps for EthCoin {
     ) -> Option<String> {
         self.agreed_spend_scan_progress(&self.etomic_swap_id(time_lock, secret_hash))
     }
+
+    /// A TRX or TRC20 coin keeps its payment under SHA-256 of the lock time and the secret hash, both new for each
+    /// swap, so a swap this process started has no payment before its first send (CRD ch.39 R39.11.27, ch.51 R100,
+    /// ch.21 §21.11D). An EVM coin keeps the default `false`.
+    fn payment_id_is_new_per_swap(&self) -> bool { self.is_tron_family() }
 
     fn extract_secret(&self, secret_hash: &[u8], spend_tx: &[u8]) -> Result<Vec<u8>, String> {
         if self.is_tron_family() {

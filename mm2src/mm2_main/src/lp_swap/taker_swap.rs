@@ -5723,6 +5723,30 @@ mod taker_swap_tests {
         assert_eq!(searches, 1);
     }
 
+    /// CRD ch.39 R39.11.27 with ch.51 R100 and ch.21 §21.11D, taker: a coin whose payment id is new for each swap (a
+    /// TRON coin) sends the payment of a swap started in this process without the already-sent read, so nothing is
+    /// asked of a node before the first send.
+    #[test]
+    fn fresh_taker_swap_skips_the_already_sent_question_for_a_payment_id_new_per_swap() {
+        TestCoin::payment_id_is_new_per_swap.mock_safe(|_| MockResult::Return(true));
+        let (searches, sends, (command, events)) = run_taker_payment_step(true, false, false);
+        assert_eq!(searches, 0, "the already-sent read must not run");
+        assert_eq!(sends, 1);
+        assert!(matches!(command, Some(TakerSwapCommand::WaitForTakerPaymentSpend)));
+        assert!(matches!(events.as_slice(), [TakerSwapEvent::TakerPaymentSent(_)]));
+    }
+
+    /// The same coin asks the already-sent read in a swap restored from its saved log, and in a swap whose log holds
+    /// the payment event: the coin's read then answers under its own rules.
+    #[test]
+    fn taker_swap_restored_or_with_a_payment_event_asks_for_a_payment_id_new_per_swap() {
+        TestCoin::payment_id_is_new_per_swap.mock_safe(|_| MockResult::Return(true));
+        let (searches, sends, _) = run_taker_payment_step(false, false, false);
+        assert_eq!((searches, sends), (1, 1), "a restored swap must ask");
+        let (searches, _, _) = run_taker_payment_step(true, false, true);
+        assert_eq!(searches, 1, "a swap with a payment event must ask");
+    }
+
     /// A taker swap whose maker coin is `maker_ticker` and whose taker coin is `taker_ticker`, both test coins.
     fn taker_swap_with_coins(maker_ticker: &str, taker_ticker: &str) -> TakerSwap {
         let key_pair = key_pair_from_seed(SEED).unwrap();

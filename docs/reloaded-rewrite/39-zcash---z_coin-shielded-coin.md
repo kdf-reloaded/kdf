@@ -8330,6 +8330,10 @@ fresh, so no payment to that script can exist unless this swap sent it, and a sw
 started in this process cannot have sent it before this step. A restored swap
 always asks the question. Every other coin keeps R39.11.18 unchanged.
 
+> **Status note (2026-12-19, Reloaded-original).** The skip of R39.11.27 also applies to a TRON coin, whose swap
+> id is new for each swap (chapter 21 R21.11D.9 item 5), by the maintainer's decision of that date. Every other
+> coin still keeps R39.11.18.
+
 R39.11.28 **A taker whose own payment is a Light-mode shielded coin is refused at
 start when no source can watch its payment.** *(binding; Reloaded-original,
 maintainer Decision AK of 2026-10-28.)* The spend watch (R39.11.21) is the taker's
@@ -10337,3 +10341,6 @@ entries in its list cannot be told apart. Passing the position to the fallback c
   MIT-licensed `lightwalletd` servers of Pirate Chain and Zcash; no
   forbidden-class input, so it needs no Dirty Gate pass. No cleared sentence
   is edited.
+- *Reloaded-original addition (2026-12-19) -- the status note of that date after R39.11.27.* The fresh-swap skip
+  also applies to a TRON coin. It records the maintainer's decision of that date and this repository's code; no
+  forbidden-class input, so it needs no Dirty Gate pass. No cleared sentence is edited.
