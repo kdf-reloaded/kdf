@@ -213,6 +213,30 @@ where
 // Request / Response types
 // ---------------------------------------------------------------------------
 
+/// `/wallet/getcontractinfo` response: the deployed runtime code of a contract and its energy settings. A node
+/// answers an address that holds no contract with an empty object, so every member may be absent.
+#[derive(Debug, Default, Deserialize)]
+pub struct ContractInfoResponse {
+    /// The runtime code, hex.
+    #[serde(default)]
+    pub runtimecode: Option<String>,
+    #[serde(default)]
+    pub smart_contract: Option<ContractEnergySettings>,
+    #[serde(default)]
+    pub consume_user_resource_percent: Option<i64>,
+    #[serde(default)]
+    pub origin_energy_limit: Option<i64>,
+}
+
+/// The energy settings of a contract, as the `smart_contract` member of a contract answer carries them.
+#[derive(Debug, Default, Deserialize)]
+pub struct ContractEnergySettings {
+    #[serde(default)]
+    pub consume_user_resource_percent: Option<i64>,
+    #[serde(default)]
+    pub origin_energy_limit: Option<i64>,
+}
+
 /// `/wallet/getnowblock` response. The node's keys are `blockID` and snake-case `block_header` (measured on the
 /// public Nile node); the unused keys (`transactions`, `witness_signature`, ...) are ignored.
 #[derive(Debug, Deserialize)]
@@ -949,6 +973,32 @@ impl TronApiClient {
     /// What this process knows of the payment transactions of the coin's swaps, for the already-sent read (CRD
     /// ch.51 R100, ch.21 §21.11D). Shared by the client and its clones, so a platform and its tokens keep one record.
     pub(crate) fn sent_payment_bounds(&self) -> &SentPaymentBounds { &self.inner.sent_payment_bounds }
+
+    /// The deployed code and energy settings of `contract` (`/wallet/getcontractinfo`), as the node `index` alone
+    /// answers them: no failover, bounded in time by the node cutoff. A contract the node does not know is an
+    /// answer with no code, not an error.
+    pub(crate) async fn get_contract_info_from_node(
+        &self,
+        index: usize,
+        contract: &TronAddress,
+    ) -> Result<ContractInfoResponse, TronApiError> {
+        #[derive(Serialize)]
+        struct ContractInfoRequest {
+            value: String,
+            visible: bool,
+        }
+        let request = ContractInfoRequest {
+            value: contract.to_base58(),
+            visible: true,
+        };
+        self.post_to_node(
+            index,
+            "/wallet/getcontractinfo",
+            &request,
+            |_: &ContractInfoResponse| Ok(()),
+        )
+        .await
+    }
 
     /// The transaction `tx_hash` as a node keeps it (`/wallet/gettransactionbyid`). An answer without a raw body (the
     /// node's empty object for a transaction it does not know) is a bad answer and moves on to the next node.

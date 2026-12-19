@@ -52,7 +52,7 @@ use sapling::zip32::{ExtendedFullViewingKey, ExtendedSpendingKey};
 use sapling::{CommitmentTree, IncrementalWitness, Node, Note, PaymentAddress};
 use script::{Builder as ScriptBuilder, Opcode, Script, TransactionInputSigner};
 use serde_json::{json, Value as Json};
-use serialization::{deserialize, CoinVariant};
+use serialization::deserialize;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering as AtomicOrdering};

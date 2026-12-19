@@ -417,12 +417,16 @@ impl TakerSavedSwap {
     /// Of the records that are not finished, it is true for one that holds `claim_retry` and no claim: the node still
     /// tries to send the claim, and `recover_funds_of_swap` makes it try at once.
     ///
-    /// A record that holds `maker_payment_settled` is not recoverable, whatever the result: the maker payment is
-    /// claimed or refunded, and a record that holds `TakerPaymentSpent` never leads the recovery to a refund of the
-    /// taker payment.
+    /// A record that holds `maker_payment_settled` with the result `claimed` is not recoverable: the maker payment is
+    /// claimed. With the result `refunded` the maker payment cannot be claimed any more, and the record is recoverable
+    /// only when its refund stage failed: it holds `TakerPaymentRefundFailed` and no refund of the taker payment. The
+    /// recovery then refunds the taker payment. A refund stage that ended on a spend of the taker payment wrote no
+    /// failure, so such a record is not recoverable.
     pub fn is_recoverable(&self) -> bool {
-        if self.maker_payment_settled.is_some() {
-            return false;
+        match self.maker_payment_settled.as_ref().map(|settled| settled.result) {
+            Some(MakerPaymentSettlement::Claimed) => return false,
+            Some(MakerPaymentSettlement::Refunded) => return self.taker_refund_failed_after_maker_refund(),
+            None => (),
         }
         if !self.is_finished() {
             let holds_a_claim = self.events.iter().any(|saved| {
@@ -455,6 +459,22 @@ impl TakerSavedSwap {
             }
         }
         !claim_recorded || claim_confirm_failed
+    }
+
+    /// Whether the record holds `TakerPaymentRefundFailed` and no refund of the taker payment, by the node or by a
+    /// watcher.
+    fn taker_refund_failed_after_maker_refund(&self) -> bool {
+        let mut refund_failed = false;
+        for saved in self.events.iter() {
+            match saved.event {
+                TakerSwapEvent::TakerPaymentRefunded(_) | TakerSwapEvent::TakerPaymentRefundedByWatcher(_) => {
+                    return false
+                },
+                TakerSwapEvent::TakerPaymentRefundFailed(_) => refund_failed = true,
+                _ => (),
+            }
+        }
+        refund_failed
     }
 
     pub fn swap_data(&self) -> Result<&TakerSwapData, String> {
@@ -868,6 +888,13 @@ pub struct TakerSwap {
     maker_payment_confirmed: AtomicBool,
     /// Whether the record holds `MakerPaymentSpendConfirmed` (CRD ch.51 §51.6L R132, R135 item 3).
     maker_payment_spend_confirmed: AtomicBool,
+    /// Whether the maker's refund of the maker payment is confirmed: a claim stage of this run ended on it, or the saved
+    /// swap holds `maker_payment_settled` with the result `refunded`. It is never derived from the failure events of
+    /// the claim stages, which records of older builds hold after a failed send. A swap with it set refunds its taker
+    /// payment in the refund stage instead of being handed back to the claim stages.
+    maker_payment_refunded: AtomicBool,
+    /// Whether the record holds `TakerPaymentRefundFailed`.
+    taker_payment_refund_failed: AtomicBool,
     errors: PaMutex<Vec<SwapError>>,
     finished_at: AtomicU64,
     mutable: RwLock<TakerSwapMut>,
@@ -1509,7 +1536,10 @@ impl TakerSwap {
             TakerSwapEvent::TakerPaymentRefunded(tx) => self.w().taker_payment_refund = Some(tx),
             TakerSwapEvent::TakerPaymentRefundFinished => (),
             TakerSwapEvent::TakerPaymentRefundedByWatcher(tx) => self.w().taker_payment_refund = Some(tx),
-            TakerSwapEvent::TakerPaymentRefundFailed(err) => self.errors.lock().push(err),
+            TakerSwapEvent::TakerPaymentRefundFailed(err) => {
+                self.taker_payment_refund_failed.store(true, Ordering::Relaxed);
+                self.errors.lock().push(err)
+            },
             TakerSwapEvent::Finished => self.finished_at.store(now_ms() / 1000, Ordering::Relaxed),
         }
     }
@@ -1567,6 +1597,8 @@ impl TakerSwap {
             my_order_uuid,
             maker_payment_confirmed: AtomicBool::new(false),
             maker_payment_spend_confirmed: AtomicBool::new(false),
+            maker_payment_refunded: AtomicBool::new(false),
+            taker_payment_refund_failed: AtomicBool::new(false),
             finished_at: AtomicU64::new(0),
             maker_payment_lock: AtomicU64::new(0),
             errors: PaMutex::new(Vec::new()),
@@ -2850,18 +2882,38 @@ impl TakerSwap {
     }
 
     async fn refund_taker_payment(&self) -> Result<(Option<TakerSwapCommand>, Vec<TakerSwapEvent>), String> {
+        self.refund_stage(REFUND_PACING).await
+    }
+
+    /// [`TakerSwap::refund_taker_payment`] with its waits given, so a test can shorten them.
+    async fn refund_stage(
+        &self,
+        pacing: RefundPacing,
+    ) -> Result<(Option<TakerSwapCommand>, Vec<TakerSwapEvent>), String> {
         // CRD ch.51 §51.6L R132: a taker payment the maker has spent is not refunded; the swap is handed over
         // without an event.
         if let Some(next) = self.refund_hand_over() {
             return Ok((Some(next), Vec::new()));
         }
-        self.refund_taker_payment_paced(REFUND_PACING).await
+        self.refund_taker_payment_paced(pacing).await
+    }
+
+    /// Whether the record holds the maker's spend of the taker payment and the maker's refund of the maker payment is
+    /// confirmed: that spend never got into the chain, and the taker payment may be refunded.
+    fn refunds_after_maker_refund(&self) -> bool {
+        self.maker_payment_refunded.load(Ordering::Relaxed) && self.r().taker_payment_spend.is_some()
     }
 
     /// CRD ch.51 §51.6L R132: where the refund stages hand over a swap whose record holds `TakerPaymentSpent`
     /// and no `MakerPaymentSpendConfirmed`: the confirm stage when a claim is recorded, else the claim stage of
     /// R137. `None` for every other swap, which goes on with the refund chain.
+    ///
+    /// A swap whose maker payment refund is confirmed is not handed over: the maker payment cannot be claimed any
+    /// more, and its refund stage runs with a real look at the taker payment.
     fn refund_hand_over(&self) -> Option<TakerSwapCommand> {
+        if self.refunds_after_maker_refund() {
+            return None;
+        }
         let r = self.r();
         if r.taker_payment_spend.is_none() || self.maker_payment_spend_confirmed.load(Ordering::Relaxed) {
             return None;
@@ -3209,6 +3261,19 @@ impl TakerSwap {
         ])
     }
 
+    /// The end of the refund stage of a swap whose maker payment refund is confirmed, when the look found the spend
+    /// `tx` of the taker payment: no event, one line, and the finish. The swap does not go back to the claim stage.
+    fn spend_ends_refund(&self, tx: &coins::TransactionEnum) -> RefundChainLook {
+        info!(
+            "Swap {}: the {} taker payment is spent by {:02x}, so it is not refunded; the maker's refund of the maker \
+             payment is confirmed, and the swap ends",
+            id_for_log(&self.uuid),
+            self.taker_coin.ticker(),
+            tx.tx_hash()
+        );
+        RefundChainLook::Outcome(Some(TakerSwapCommand::Finish), Vec::new())
+    }
+
     /// CRD ch.51 R31a: what the chain says about the taker payment while the swap is in its refund chain.
     ///
     /// A spend by the maker reveals the secret, so the swap goes on to spend the maker payment, exactly as
@@ -3226,8 +3291,16 @@ impl TakerSwap {
     /// extract or does not match, goes beyond or disagrees with the agreed read: the result is `Undetermined`
     /// whatever the coin's own search gave, and a later look whose own search agrees acts on it (R100 items 3
     /// and 8).
+    ///
+    /// A swap whose maker payment refund is confirmed while its record holds the maker's spend of the taker payment
+    /// ([`TakerSwap::refunds_after_maker_refund`]) looks as well, but a spend it finds ends the refund stage without an
+    /// event: the swap does not go back to the claim, whose payment the maker has refunded. Only a spend whose secret
+    /// proves itself ends the stage, from either search. A spend that the coin's own search finds but whose secret
+    /// cannot be read is treated as for any other swap: an undetermined error waits, any other error goes on with the
+    /// refund.
     async fn refund_outcome_from_chain(&self, timeout_secs: f64) -> RefundChainLook {
-        if self.r().taker_payment_spend.is_some() {
+        let after_maker_refund = self.refunds_after_maker_refund();
+        if self.r().taker_payment_spend.is_some() && !after_maker_refund {
             return RefundChainLook::NotSpent;
         }
         let Some(taker_payment) = self.r().taker_payment.as_ref().map(|tx| tx.tx_hex.0.clone()) else {
@@ -3256,7 +3329,10 @@ impl TakerSwap {
         let without_a_spend = match single {
             Ok(Ok(Some(FoundSwapTxSpend::Spent(tx)))) => {
                 let tx_hex = tx.tx_hex();
+                // After the maker's confirmed refund, only a spend whose secret proves itself ends the stage; the
+                // error cases are the same as for any other spend.
                 return match spend_secret(&self.taker_coin, &secret_hash, &tx_hex).await {
+                    Ok(_) if after_maker_refund => self.spend_ends_refund(&tx),
                     Ok(bytes) => self.claim_outcome(tx, H256Json::from(bytes.as_slice())),
                     Err(e) if is_undetermined(&e) => RefundChainLook::Undetermined(e),
                     Err(e) => {
@@ -3311,6 +3387,7 @@ impl TakerSwap {
         match on_every_server {
             Ok(Some(FoundSwapTxSpend::Spent(tx))) => {
                 match spend_secret(&self.taker_coin, &secret_hash, &tx.tx_hex()).await {
+                    Ok(_) if after_maker_refund => self.spend_ends_refund(&tx),
                     Ok(bytes) => self.claim_outcome(tx, H256Json::from(bytes.as_slice())),
                     Err(e) => {
                         debug!(
@@ -3409,6 +3486,16 @@ impl TakerSwap {
             data.p2p_privkey.map(SerializableSecp256k1Keypair::into_inner),
         );
         swap.restored_claim_retry = saved.claim_retry.take();
+        // Only the member says that the maker's refund is confirmed, never the failure events of the claim stages.
+        let maker_payment_refunded = matches!(
+            saved.maker_payment_settled,
+            Some(MakerPaymentSettled {
+                result: MakerPaymentSettlement::Refunded,
+                ..
+            })
+        );
+        swap.maker_payment_refunded
+            .store(maker_payment_refunded, Ordering::Relaxed);
         let command = saved.events.last().unwrap().get_command();
         for saved_event in saved.events {
             swap.apply_event(saved_event.event);
@@ -3748,7 +3835,14 @@ impl TakerSwap {
             },
         };
 
-        if self.r().taker_payment_spend.is_some() {
+        // The maker's refund of the maker payment is confirmed and the refund stage failed (the recoverable flag of such
+        // a record): the taker payment is refunded as for any taker refund, after a real look at it, and the maker
+        // payment is not claimed.
+        // A record with a refund of the taker payment was refused above.
+        let refunds_own_payment =
+            self.refunds_after_maker_refund() && self.taker_payment_refund_failed.load(Ordering::Relaxed);
+
+        if self.r().taker_payment_spend.is_some() && !refunds_own_payment {
             let maker_key = maker_payment_key!();
             check_maker_payment_is_not_spent!(maker_key);
             // has to do this because std::sync::RwLockReadGuard returned by r() is not Send,
@@ -3845,6 +3939,13 @@ impl TakerSwap {
 
         match taker_payment_spend {
             Some(spend) => match spend {
+                FoundSwapTxSpend::Spent(tx) if refunds_own_payment => ERR!(
+                    "The {} taker payment was spent by tx {:02x}, so it cannot be refunded; the maker's refund of the \
+                     maker payment is confirmed, and nothing was built (matched the {})",
+                    self.taker_coin.ticker(),
+                    tx.tx_hash(),
+                    taker_key.kind.label()
+                ),
                 FoundSwapTxSpend::Spent(tx) => {
                     let maker_key = maker_payment_key!();
                     check_maker_payment_is_not_spent!(maker_key);

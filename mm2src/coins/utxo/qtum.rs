@@ -32,7 +32,6 @@ use futures::{FutureExt, TryFutureExt};
 use keys::AddressHashEnum;
 use mm2_metrics::MetricsArc;
 use serde::Serialize;
-use serialization::CoinVariant;
 use utxo_signer::UtxoSignerOps;
 
 #[derive(Debug, Display)]

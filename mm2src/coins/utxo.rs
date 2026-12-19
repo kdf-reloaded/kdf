@@ -51,7 +51,7 @@ use bigdecimal::BigDecimal;
 #[cfg(not(target_arch = "wasm32"))]
 use bitcoin::network::constants::Network as BitcoinNetwork;
 pub use chain::Transaction as UtxoTx;
-use chain::{OutPoint, TransactionOutput, TxHashAlgo};
+use chain::{HeaderLayout, OutPoint, TransactionOutput, TxHashAlgo};
 #[cfg(not(target_arch = "wasm32"))]
 use common::first_char_to_upper;
 use common::jsonrpc_client::JsonRpcError;
@@ -86,7 +86,7 @@ use primitives::hash::{H256, H264};
 use rpc::v1::types::{Bytes as BytesJson, Transaction as RpcTransaction, H256 as H256Json};
 use script::{Builder, Opcode, Script, SignatureVersion, TransactionInputSigner};
 use serde_json::{self as json, Value as Json};
-use serialization::{serialize, serialize_with_flags, CoinVariant, SERIALIZE_TRANSACTION_WITNESS};
+use serialization::{serialize, serialize_with_flags, SERIALIZE_TRANSACTION_WITNESS};
 use spv_validation::helpers_validation::SPVError;
 use std::array::TryFromSliceError;
 use std::collections::{HashMap, HashSet};
@@ -777,14 +777,15 @@ pub struct UtxoCoinConf {
     /// Used in condition where the coin will validate spv proof or not
     pub enable_spv_proof: bool,
     /// Header layout selected by the Reloaded-only `protocol.header_layout` key (CRD ch.37
-    /// R37.5.9). `None` when the key is absent: header reads are then unchanged.
-    pub header_layout: Option<CoinVariant>,
+    /// R37.5.9), an entry of the layout table. `None` when the key is absent: header reads are then
+    /// unchanged.
+    pub header_layout: Option<&'static dyn HeaderLayout>,
     /// The `protocol.chain_variant` key (CRD ch.37 R37.5.1), read and validated at activation even
     /// when `header_layout` is present. `None` when the key is absent.
     pub chain_variant: Option<ChainVariant>,
     /// The reader of a coin that carries neither key: Qtum for the QTUM and QRC20 protocol types (a
-    /// documented divergence from R37.5.1 that the maintainer keeps), standard otherwise.
-    pub protocol_header_reader: CoinVariant,
+    /// documented divergence from R37.5.1 that the maintainer keeps), the default layout otherwise.
+    pub protocol_header_reader: &'static dyn HeaderLayout,
     /// The node switch `header_layout_fallback_families` (`MM2.json`, default `["BTC"]`): the coin
     /// families whose header-list reads may retry the Riecoin and mixed layouts when the standard
     /// read fails. Consulted only when `header_layout` is `None` (CRD ch.37 R37.5.9e).
