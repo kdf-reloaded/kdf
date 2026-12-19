@@ -10,8 +10,11 @@
 //! that such a node answered after its refusal becomes the window of that node and leaves `W` as it is, so one node
 //! with a low limit does not make the other nodes of the coin search in small windows. Such a node also keeps the
 //! size of its next request after a refusal across its reads, so a read that is dropped before a smaller request is
-//! answered does not start the descent again. A node that refuses a single block
-//! when it is asked on its own is not asked for logs on its own for [`SINGLE_BLOCK_SKIP_S`] at a time. The wait
+//! answered does not start the descent again. Each request of such a read is bounded by the per-node cutoff, and a
+//! request that the cutoff ends goes on in the background until the node's exchange bound, where a late refusal of
+//! its size still sets the node's next size (CRD ch.17, status note of 2026-12-19 after R17.8.2, items 1 and 2). For
+//! log reads a node is serving or refused (item 3): a refused node is not asked on its own until a try after
+//! [`REFUSED_RETRY_S`], and the failover path asks it for logs after every other node. The wait
 //! for one of the node's own V1 payments to be spent searches forward from a cursor and leaves at its deadline
 //! whatever the nodes answer. The search for the spend or the refund of a V1 payment scans from the tip downwards
 //! and remembers, per payment, the blocks it has scanned (R17.8.3a). The log search of a node that is asked on its
@@ -28,13 +31,16 @@
 //!   the event, the event they were scanned for, the node's receipt block of the payment, the range of its last
 //!   read and the kind of its last failure ([`NodeReadFailure`]). It lives in the [`LogsWindow`] state too.
 //!   [`SpendEvent`] names the event, [`NodeScanState`] is what the progress text reads of one record.
-//! - [`range_refusal`]: classifies a JSON-RPC error as a refusal of the range's size (R17.8.2).
+//! - [`range_refusal`]: classifies a JSON-RPC error as a refusal of the range's size (R17.8.2); `lookback_failure`
+//!   and `logs_refusal` classify the answers that say the blocks are too old and that the node does not serve
+//!   `eth_getLogs` (CRD ch.17, status note of 2026-12-19 after R17.8.2, items 3 and 4).
 //! - `EthCoinImpl::logs_window`, `EthCoinImpl::log_window_end`, `EthCoinImpl::logs_querier`: the current `W`,
 //!   the end of the window that starts at a block, and the owned handle that runs the bounded query
-//!   (`EthCoinImpl::logs_querier_on` over the provider of one node).
+//!   (`EthCoin::logs_querier_on` over the provider of one node).
 //! - `EthCoinImpl::node_logs_window`: the window of one node that is asked on its own.
-//! - [`SINGLE_BLOCK_REFUSED`], [`SINGLE_BLOCK_SKIP_S`]: the failure text of a read whose node refuses a single
-//!   block, and how long the direct log reads of such a node are skipped.
+//! - [`SINGLE_BLOCK_REFUSED`], [`LOGS_NOT_SERVED`], [`REFUSED_RETRY_S`]: the failure text of a read whose node
+//!   refuses a single block, the failure text of a read whose node does not serve logs, and how long a refused node
+//!   is not asked on its own.
 //! - `EthCoin::wait_for_payment_spend`: the V1 spend wait (R17.8.3).
 //!
 //! # Invariants
@@ -53,18 +59,33 @@
 //!   the transport gives the node, so a token shares it with its platform. It never grows, it is never below 1,
 //!   and it is read as at most `W`: a `W` that the failover path reduced bounds every node's window from then on.
 //!   A node without a window of its own asks at most `W`. The first reduction of a node's window in the session is
-//!   logged at WARN and every later one at INFO, in the transport's form of ticker, host and list position.
-//! - The nodes that refused a single block are remembered only for the reads that ask one node on its own
-//!   (`EthCoinImpl::logs_querier_on`). Such a node gets no log request of a direct read for
-//!   [`SINGLE_BLOCK_SKIP_S`] after its refusal. The first direct read after that asks it for one block, and one
-//!   read at a time does so. The failover path keeps no such memory.
+//!   logged at WARN, unless the node has had its WARN line already, and every later one at INFO, in the transport's
+//!   form of ticker, host and list position.
+//! - A node is refused for log reads after it refused the size of a request of one block, or answered that it does
+//!   not serve `eth_getLogs` (code -32601, or the method named with a phrase of `LOGS_REFUSAL_PHRASES`); on a direct
+//!   read and on the failover path alike. A refused node gets no log request of a direct read for
+//!   [`REFUSED_RETRY_S`] after its refusal; the first direct read after that asks it for one block, and one read at
+//!   a time does so. The failover path asks a refused node for logs after every other node; the order of every other
+//!   method is not touched. Any answered log request of the node, on the failover path or the try, makes it serving
+//!   again. A refusal of more than one block never makes a node refused, and neither does an answer that says the
+//!   blocks are pruned or too old: that is an ordinary failure, checked before the size phrases.
+//! - A node's first WARN line in the session about its log reads is its only one: the line of its first smaller
+//!   window or the line of its first refusal, whichever comes first. A later refusal is logged at DEBUG, a return to
+//!   serving at INFO.
+//! - Each request of a direct read is bounded by the per-node cutoff (`NODE_CUTOFF_S`), the read as a whole only by
+//!   its caller. A request that the cutoff ends goes on in the background until its exchange ends (the node's own
+//!   bound, 30 s after its start); at most one runs per node, and it ends when the coin instance that started it is
+//!   removed and when the node stops. Only its refusal of the size of more than one block is used: it sets the
+//!   node's next size.
 //! - The next size of a node is kept only for the reads that ask one node on its own. It is written when the node
 //!   refuses a range of more than one block, before the next request is sent, and it never changes `W`. A direct
 //!   read of the node asks at most that size while it is below the window of the node. It ends when a request that
 //!   covered at least that many blocks is answered (the size then becomes the window of the node when it is below
 //!   that window), when it is no longer below the window of the node, or when the node refuses a single block; it
 //!   has no time limit. An answered request that covered fewer blocks, because the rest of the range was shorter,
-//!   changes neither the next size nor the window of the node. The descent of the failover path lives in one query.
+//!   changes neither the next size nor the window of the node. The descent of the failover path lives in one query;
+//!   when the error the transport returns is that of a node that does not serve logs while another node of the same
+//!   request refused the size of more than one block, the descent goes on from that refusal.
 //! - The cursors of the spend wait and of the V2 search go back to their start at most once per minute, after a
 //!   poll that reached the tip without a result.
 //! - The spend wait checks its deadline on every iteration, after a failed query as after a successful one.
@@ -81,22 +102,26 @@
 //!   and scans the range again; the record stays, with the range of that read and that outcome as the kind of the
 //!   node's last failure.
 //! - The log lines name a node by host only: the all-failed error of the transport already carries the host-only
-//!   label of the node whose answer it renders (CRD ch.35 R35.1.14), and the lines about a skipped node are built
-//!   by the transport in its form of ticker, host and list position (R35.1.16).
-//! - The transport's WARN line of a node that answered `eth_getLogs` with a JSON-RPC error (CRD ch.35 R35.1.15) is
-//!   written once per descent of a node that is asked on its own: at WARN for a request that is sent while the node
-//!   has no next size, and at DEBUG, with the same text, for a request that is sent while the node has a next size
-//!   and for the request of one block that follows a skip. When a request whose line is written at DEBUG is
-//!   answered with a JSON-RPC error that is no refusal of the range, the read writes the line at WARN itself, with
-//!   the text of the transport, and returns the error. The failover path keeps the WARN line for every request.
+//!   label of the node whose answer it renders (CRD ch.35 R35.1.14), and the lines about a refused node are built
+//!   in the transport's form of ticker, host and list position (R35.1.16).
+//! - The transport's line of a node that answered `eth_getLogs` with a JSON-RPC error (CRD ch.35 R35.1.15) is
+//!   written at DEBUG for a refusal of the size and for a refusal of logs, on a direct read and on the failover path,
+//!   and at WARN for every other error.
 
-use super::alloy_compat::provider::{direct_node_line, provider_with_failures_noted};
+use super::alloy_compat::provider::{direct_node_line, provider_for_log_reads};
+use super::alloy_compat::transport::{LogReadNodes, NODE_CUTOFF_S};
 use super::alloy_compat::KdfProvider;
 use super::*;
-use alloy::rpc::json_rpc::RpcError;
+use crate::coin_work::CoinWork;
+use alloy::rpc::json_rpc::{ErrorPayload, RpcError};
+use alloy::transports::TransportResult;
 use common::log::{debug, info, warn};
+use futures::future::{abortable, AbortHandle, BoxFuture};
 use std::collections::HashMap;
+use std::future::Future as StdFuture;
+use std::pin::Pin;
 use std::sync::atomic::AtomicBool;
+use std::sync::{PoisonError, Weak};
 
 /// The JSON-RPC code a node answers when a request is too large (EIP-1474 "limit exceeded").
 const LIMIT_EXCEEDED_CODE: i64 = -32005;
@@ -104,13 +129,44 @@ const LIMIT_EXCEEDED_CODE: i64 = -32005;
 /// The phrases of an error message that name a block range or a limit (R17.8.2), lower case.
 const REFUSAL_PHRASES: [&str; 5] = ["range", "limit", "too large", "exceed", "more than"];
 
-/// How long, in seconds, the direct log reads of a node are skipped after the node refused `eth_getLogs` for a
-/// single block. The first direct read after that time asks the node for one block.
-pub(crate) const SINGLE_BLOCK_SKIP_S: u64 = 600;
+/// The JSON-RPC code of a method the node does not have ("method not found"): an answer to `eth_getLogs` with it
+/// says that the node does not serve logs (CRD ch.17, status note of 2026-12-19 after R17.8.2, item 3).
+const METHOD_NOT_FOUND_CODE: i64 = -32601;
 
-/// The failure text of a log read whose node refuses `eth_getLogs` for a single block. A read that is skipped fails
-/// with this text alone; a read whose request of one block was refused adds the node's answer.
+/// The name of the method as a lower-cased message names it.
+const LOGS_METHOD_LOWER: &str = "eth_getlogs";
+
+/// The phrases of an error message that, together with the name of the method, say that the node does not serve
+/// `eth_getLogs` (the same item), lower case.
+const LOGS_REFUSAL_PHRASES: [&str; 6] = [
+    "not found",
+    "does not exist",
+    "not supported",
+    "unsupported",
+    "disabled",
+    "not available",
+];
+
+/// The phrases of an error message that say that the blocks asked are pruned or too old (the same status note,
+/// item 4), lower case.
+const LOOKBACK_PHRASES: [&str; 5] = ["pruned", "missing trie node", "header not found", "too old", "ancient"];
+
+/// The word that, together with one of [`HISTORY_GONE_PHRASES`], says that the blocks asked are too old.
+const HISTORY_WORD: &str = "history";
+
+/// See [`HISTORY_WORD`].
+const HISTORY_GONE_PHRASES: [&str; 2] = ["not available", "unavailable"];
+
+/// How long, in seconds, a node stays refused for log reads after its refusal before a direct read tries it again
+/// with one block (CRD ch.17, status note of 2026-12-19 after R17.8.2, item 3).
+pub(crate) const REFUSED_RETRY_S: u64 = 3_600;
+
+/// The failure text of a log read whose request of one block a node refused for its size; the node's answer follows.
 pub(crate) const SINGLE_BLOCK_REFUSED: &str = "the node refuses eth_getLogs for a single block";
+
+/// The failure text of a log read of a node that does not serve `eth_getLogs`: a direct read of a refused node fails
+/// with this text alone, without a request; a read whose node answered that it does not serve logs adds that answer.
+pub(crate) const LOGS_NOT_SERVED: &str = "the node does not serve eth_getLogs";
 
 /// How many of the newest blocks of a poll the spend wait's cursor stays behind (CRD ch.17 R17.8.3). A reorganization
 /// can replace the tip block, or one of the newest few, with a block that carries the spend; the next poll scans
@@ -158,55 +214,81 @@ struct LogsWindowState {
     /// The time between two returns of a wait's cursor to its start, in milliseconds; 0 while it has the
     /// default `CURSOR_RESET_EVERY_MS`. Only a test sets it.
     cursor_reset_ms: AtomicU64,
-    /// The nodes that refused a single block when they were asked on their own, each under the name the transport
-    /// gives it (ticker of the node list, host, list position). A node stays here for the rest of the session, so
-    /// its first skip is warned about once. The lock is never held across an await.
-    refusing: Mutex<HashMap<String, RefusingNode>>,
-    /// The next size of each node that is asked on its own, under the name `refusing` knows it by: what the node's
-    /// next request asks at most after its refusals of a range of more than one block, the smallest size they
-    /// gave. It is written when a refusal is seen, so it outlives a read that is dropped before a smaller request
-    /// is answered. It has no time limit. The lock is never held across an await.
+    /// What the log reads know of each node that has been refused or has had its WARN line, under the name the
+    /// transport gives it (ticker of the node list, host, list position), on the failover path and when the node is
+    /// asked on its own (CRD ch.17, status note of 2026-12-19 after R17.8.2, items 3 and 5). A node stays here for
+    /// the rest of the session. The lock is never held across an await.
+    node_states: Mutex<HashMap<String, NodeLogState>>,
+    /// The next size of each node that is asked on its own, under the name `node_states` knows it by: what the
+    /// node's next request asks at most after its refusals of a range of more than one block, the smallest size
+    /// they gave. It is written when a refusal is seen, so it outlives a read that is dropped before a smaller
+    /// request is answered. It has no time limit. The lock is never held across an await.
     next_sizes: Mutex<HashMap<String, SmallerTry>>,
-    /// The window of each node that is asked on its own, under the name `refusing` knows it by (CRD ch.17, status
-    /// note of 2026-12-14 after R17.8.2, items 1 and 2): the smallest block count the node answered after a refusal
-    /// of a larger range. A node is here from the first reduction of its window on, for the rest of the session; a
-    /// node that is not here asks at most `W`. A value never grows and is never below 1; it is read as at most `W`.
-    /// The lock is never held across an await.
+    /// The window of each node that is asked on its own, under the name `node_states` knows it by (CRD ch.17,
+    /// status note of 2026-12-14 after R17.8.2, items 1 and 2): the smallest block count the node answered after a
+    /// refusal of a larger range. A node is here from the first reduction of its window on, for the rest of the
+    /// session; a node that is not here asks at most `W`. A value never grows and is never below 1; it is read as
+    /// at most `W`. The lock is never held across an await.
     node_windows: Mutex<HashMap<String, u64>>,
-    /// Seconds added to the clock that the skip of a refusing node reads. Only a test sets it.
+    /// The nodes whose cut request runs in the background, each with the id of that request (CRD ch.17, status
+    /// note of 2026-12-19 after R17.8.2, item 2): at most one per node. The lock is never held across an await.
+    background: Mutex<HashMap<String, u64>>,
+    /// The id of the next background request.
+    next_background_id: AtomicU64,
+    /// Seconds added to the clock that the refusal of a node reads. Only a test sets it.
     skip_clock_ahead_s: AtomicU64,
+    /// The cutoff of each request of a direct read, in place of [`NODE_CUTOFF_S`]. Only a test sets it.
+    #[cfg(test)]
+    request_cutoff: Mutex<Option<TestCutoff>>,
+    /// Told the name of the node whenever a background request has ended. Only a test sets it.
+    #[cfg(test)]
+    background_ended: Mutex<Option<futures::channel::mpsc::UnboundedSender<String>>>,
 }
 
-/// A node that refused `eth_getLogs` for a single block when it was asked on its own.
-#[derive(Debug)]
-struct RefusingNode {
-    /// When (UNIX seconds) the node last refused a single block; `None` since it answered the try that follows a
-    /// skip.
+/// The cutoff a test gives each request of a direct read: a future that ends when the test says so.
+#[cfg(test)]
+#[derive(Clone)]
+struct TestCutoff(Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>);
+
+#[cfg(test)]
+impl fmt::Debug for TestCutoff {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("TestCutoff") }
+}
+
+/// What the log reads know of one node (CRD ch.17, status note of 2026-12-19 after R17.8.2, items 3 and 5).
+#[derive(Debug, Default)]
+struct NodeLogState {
+    /// When (UNIX seconds) the node was last refused for log reads; `None` while it serves logs.
     refused_at: Option<u64>,
-    /// Whether a read is making the try that follows a skip.
+    /// Whether the node has been refused in this session.
+    ever_refused: bool,
+    /// Whether a direct read is making the try of the refused node.
     trying: bool,
+    /// Whether the node's one WARN line about its log reads has been written: the line of its first smaller window
+    /// or of its first refusal.
+    warned: bool,
 }
 
 /// What a log read of a node that is asked on its own does first.
 #[derive(Debug, PartialEq)]
 enum DirectRead {
-    /// The node is not skipped: the read asks it as usual.
+    /// The node serves logs: the read asks it as usual.
     Ask,
-    /// The node is skipped, or another read is trying it: the read fails without a request.
+    /// The node is refused, or another read is trying it: the read fails without a request.
     Skip,
-    /// The skip has run out: this read tries the node with a request of one block.
+    /// The node has been refused for [`REFUSED_RETRY_S`]: this read tries it with a request of one block.
     Try,
 }
 
-/// The try that follows a skip, while its request is under way. When it is dropped without an answer and without
-/// a refusal (the read was cancelled, or its request failed in another way), the node stays skipped and the next
+/// The try of a refused node, while its request is under way. When it is dropped without an answer and without
+/// a refusal (the read was cancelled, or its request failed in another way), the node stays refused and the next
 /// direct read tries it.
-struct SkipTry {
+struct RefusedTry {
     window: LogsWindow,
     node: String,
 }
 
-impl Drop for SkipTry {
+impl Drop for RefusedTry {
     fn drop(&mut self) { self.window.end_try(&self.node); }
 }
 
@@ -708,17 +790,17 @@ impl LogsWindow {
     #[cfg(test)]
     pub(crate) fn node_remembered_payments(&self) -> usize { self.with_node_scans(|scans| scans.payments.len()) }
 
-    fn with_refusing<R>(&self, f: impl FnOnce(&mut HashMap<String, RefusingNode>) -> R) -> R {
-        let mut refusing = self.0.refusing.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        f(&mut refusing)
+    fn with_node_states<R>(&self, f: impl FnOnce(&mut HashMap<String, NodeLogState>) -> R) -> R {
+        let mut states = self.0.node_states.lock().unwrap_or_else(PoisonError::into_inner);
+        f(&mut states)
     }
 
-    /// The clock the skip of a refusing node reads, in UNIX seconds.
+    /// The clock the refusal of a node reads, in UNIX seconds.
     fn skip_clock_s(&self) -> u64 {
         (now_ms() / 1000).saturating_add(self.0.skip_clock_ahead_s.load(AtomicOrdering::SeqCst))
     }
 
-    /// Moves the clock of the skip forward by `seconds` (tests).
+    /// Moves the clock of the refusal forward by `seconds` (tests).
     #[cfg(test)]
     pub(crate) fn advance_skip_clock(&self, seconds: u64) {
         self.0.skip_clock_ahead_s.fetch_add(seconds, AtomicOrdering::SeqCst);
@@ -728,13 +810,13 @@ impl LogsWindow {
     /// it reports the outcome or calls [`Self::end_try`].
     fn begin_direct_read(&self, node: &str) -> DirectRead {
         let now = self.skip_clock_s();
-        self.with_refusing(|refusing| match refusing.get_mut(node) {
-            Some(RefusingNode { trying: true, .. }) => DirectRead::Skip,
-            Some(RefusingNode {
+        self.with_node_states(|states| match states.get_mut(node) {
+            Some(NodeLogState {
                 refused_at: Some(refused_at),
                 trying,
+                ..
             }) => {
-                if now.saturating_sub(*refused_at) < SINGLE_BLOCK_SKIP_S {
+                if *trying || now.saturating_sub(*refused_at) < REFUSED_RETRY_S {
                     DirectRead::Skip
                 } else {
                     *trying = true;
@@ -745,42 +827,136 @@ impl LogsWindow {
         })
     }
 
-    /// Remembers that `node` refused a single block now: its direct log reads are skipped from this time on.
-    /// `true` when it is the node's first such refusal of the session.
-    fn note_single_block_refusal(&self, node: &str) -> bool {
+    /// Whether `node` is refused for log reads (CRD ch.17, status note of 2026-12-19 after R17.8.2, item 3).
+    fn is_refused(&self, node: &str) -> bool {
+        self.with_node_states(|states| states.get(node).is_some_and(|state| state.refused_at.is_some()))
+    }
+
+    /// Makes `node` refused for log reads from now on, for a direct read or on the failover path (the same status
+    /// note, item 3), and writes the line of the refusal (item 5): at WARN the first time in the session, unless the
+    /// node has had its one WARN line already, else at DEBUG. `answer` is the node's answer without the node's name.
+    fn refuse_node(&self, node: &str, answer: &str) {
         let now = self.skip_clock_s();
-        self.with_refusing(|refusing| {
-            let refused = RefusingNode {
-                refused_at: Some(now),
-                trying: false,
-            };
-            refusing.insert(node.to_owned(), refused).is_none()
+        let warn = self.with_node_states(|states| {
+            let state = states.entry(node.to_owned()).or_default();
+            let warn = !state.ever_refused && !state.warned;
+            state.refused_at = Some(now);
+            state.ever_refused = true;
+            state.trying = false;
+            state.warned |= warn;
+            warn
+        });
+        if warn {
+            warn!("{}", refused_line(node, answer));
+        } else {
+            debug!("{}", refused_again_line(node, answer));
+        }
+    }
+
+    /// `node` answered a log request: on the failover path, or the try of a direct read. A refused node serves logs
+    /// again, which is logged at INFO (the same status note, items 3 and 5); a node that serves logs stays as it is.
+    fn serves_again(&self, node: &str) {
+        let was_refused = self.with_node_states(|states| match states.get_mut(node) {
+            Some(state) if state.refused_at.is_some() => {
+                state.refused_at = None;
+                state.trying = false;
+                true
+            },
+            _ => false,
+        });
+        if was_refused {
+            info!("{}", serves_again_line(node));
+        }
+    }
+
+    /// Ends the try of `node`; whether the node is refused does not change.
+    fn end_try(&self, node: &str) {
+        self.with_node_states(|states| {
+            if let Some(state) = states.get_mut(node) {
+                state.trying = false;
+            }
+        });
+    }
+
+    /// Whether the line of the first reduction of the window of `node` is its one WARN line (the same status note,
+    /// item 5): `true`, and from now on `false`, unless the node has had its WARN line already.
+    fn take_warning(&self, node: &str) -> bool {
+        self.with_node_states(|states| {
+            let state = states.entry(node.to_owned()).or_default();
+            !std::mem::replace(&mut state.warned, true)
         })
     }
 
-    /// `node` answered the try that follows a skip: it is no longer skipped.
-    fn note_try_answered(&self, node: &str) {
-        self.with_refusing(|refusing| {
-            if let Some(refused) = refusing.get_mut(node) {
-                refused.refused_at = None;
-                refused.trying = false;
-            }
-        });
-    }
-
-    /// Ends the try of `node`; whether the node is skipped does not change.
-    fn end_try(&self, node: &str) {
-        self.with_refusing(|refusing| {
-            if let Some(refused) = refusing.get_mut(node) {
-                refused.trying = false;
-            }
-        });
-    }
-
-    /// Whether the direct log reads of `node` are skipped or wait for a try (tests).
+    /// Whether `node` is refused (tests).
     #[cfg(test)]
-    fn is_refusing(&self, node: &str) -> bool {
-        self.with_refusing(|refusing| refusing.get(node).is_some_and(|refused| refused.refused_at.is_some()))
+    fn is_refusing(&self, node: &str) -> bool { self.is_refused(node) }
+
+    /// The cutoff of one request of a direct read: [`NODE_CUTOFF_S`] (CRD ch.17, status note of 2026-12-19 after
+    /// R17.8.2, item 1), or the cutoff a test gives.
+    fn request_cutoff(&self) -> BoxFuture<'static, ()> {
+        #[cfg(test)]
+        {
+            let given = self
+                .0
+                .request_cutoff
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(TestCutoff(cutoff)) = given {
+                return cutoff();
+            }
+        }
+        Box::pin(Timer::sleep(NODE_CUTOFF_S))
+    }
+
+    /// Gives every request of a direct read the cutoff `cutoff` makes (tests).
+    #[cfg(test)]
+    fn set_request_cutoff(&self, cutoff: impl Fn() -> BoxFuture<'static, ()> + Send + Sync + 'static) {
+        *self.0.request_cutoff.lock().unwrap_or_else(PoisonError::into_inner) = Some(TestCutoff(Arc::new(cutoff)));
+    }
+
+    /// The ends of the background requests from now on, each as the name of its node (tests).
+    #[cfg(test)]
+    fn background_ends(&self) -> futures::channel::mpsc::UnboundedReceiver<String> {
+        let (sender, receiver) = futures::channel::mpsc::unbounded();
+        *self.0.background_ended.lock().unwrap_or_else(PoisonError::into_inner) = Some(sender);
+        receiver
+    }
+
+    /// Whether a background request of `node` runs (tests).
+    #[cfg(test)]
+    fn has_background(&self, node: &str) -> bool {
+        self.0
+            .background
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(node)
+    }
+
+    /// A background request of `node` is to start (CRD ch.17, status note of 2026-12-19 after R17.8.2, item 2): its
+    /// id, or `None` when one of `node` runs already.
+    fn begin_background(&self, node: &str) -> Option<u64> {
+        let mut background = self.0.background.lock().unwrap_or_else(PoisonError::into_inner);
+        if background.contains_key(node) {
+            return None;
+        }
+        let id = self.0.next_background_id.fetch_add(1, AtomicOrdering::SeqCst);
+        background.insert(node.to_owned(), id);
+        Some(id)
+    }
+
+    /// The background request `id` of `node` has ended.
+    fn end_background(&self, node: &str, id: u64) {
+        {
+            let mut background = self.0.background.lock().unwrap_or_else(PoisonError::into_inner);
+            if background.get(node) == Some(&id) {
+                background.remove(node);
+            }
+        }
+        #[cfg(test)]
+        if let Some(ended) = &*self.0.background_ended.lock().unwrap_or_else(PoisonError::into_inner) {
+            ended.unbounded_send(node.to_owned()).ok();
+        }
     }
 
     fn with_next_sizes<R>(&self, f: impl FnOnce(&mut HashMap<String, SmallerTry>) -> R) -> R {
@@ -892,6 +1068,135 @@ pub(crate) fn range_refusal(code: i64, message: &str) -> Option<RangeRefusal> {
     })
 }
 
+/// Whether a JSON-RPC error message says that the blocks asked are pruned or too old (CRD ch.17, status note of
+/// 2026-12-19 after R17.8.2, item 4): it names "pruned", "missing trie node", "header not found", "too old" or
+/// "ancient", or the word "history" together with "not available" or "unavailable". Such an answer is an ordinary
+/// failure of its request. It is checked before [`range_refusal`], so a message that also names a range is no
+/// refusal of the size, and before [`logs_refusal`].
+pub(crate) fn lookback_failure(message: &str) -> bool {
+    let lower = without_node_suffix(message).to_lowercase();
+    LOOKBACK_PHRASES.iter().any(|phrase| lower.contains(phrase))
+        || (lower.contains(HISTORY_WORD) && HISTORY_GONE_PHRASES.iter().any(|phrase| lower.contains(phrase)))
+}
+
+/// Whether a JSON-RPC error answered to `eth_getLogs` says that the node does not serve that method (CRD ch.17,
+/// status note of 2026-12-19 after R17.8.2, item 3): its code is -32601, or its message names the method together
+/// with "not found", "does not exist", "not supported", "unsupported", "disabled" or "not available".
+pub(crate) fn logs_refusal(code: i64, message: &str) -> bool {
+    let lower = without_node_suffix(message).to_lowercase();
+    code == METHOD_NOT_FOUND_CODE
+        || (lower.contains(LOGS_METHOD_LOWER) && LOGS_REFUSAL_PHRASES.iter().any(|phrase| lower.contains(phrase)))
+}
+
+/// What a JSON-RPC error answered to `eth_getLogs` says, in the order the classes are checked.
+#[derive(Debug, PartialEq)]
+enum LogsError {
+    /// The blocks asked are pruned or too old ([`lookback_failure`]): an ordinary failure.
+    Lookback,
+    /// A refusal of the request's size ([`range_refusal`]).
+    Size(RangeRefusal),
+    /// The node does not serve `eth_getLogs` ([`logs_refusal`]).
+    NotServed,
+    /// Any other error: an ordinary failure.
+    Other,
+}
+
+fn classify_logs_error(code: i64, message: &str) -> LogsError {
+    if lookback_failure(message) {
+        return LogsError::Lookback;
+    }
+    if let Some(refusal) = range_refusal(code, message) {
+        return LogsError::Size(refusal);
+    }
+    if logs_refusal(code, message) {
+        return LogsError::NotServed;
+    }
+    LogsError::Other
+}
+
+impl LogsError {
+    /// Whether the answer makes its node refused for log reads, when the request covered `covered` blocks (CRD ch.17,
+    /// status note of 2026-12-19 after R17.8.2, items 3 and 4): a refusal of logs, or a refusal of the size of one
+    /// block. A refusal of the size of more than one block only lowers the node's size.
+    fn refuses_node(&self, covered: u64) -> bool {
+        match self {
+            LogsError::NotServed => true,
+            LogsError::Size(_) => covered <= 1,
+            LogsError::Lookback | LogsError::Other => false,
+        }
+    }
+}
+
+/// The size a request tries after `refusal` of a request of `covered` blocks (the status note of 2026-12-11 after
+/// R17.8.2, item 1): the block count the refusal names when that is below `covered`, otherwise half of `covered`.
+fn size_after(refusal: &RangeRefusal, covered: u64) -> u64 {
+    match refusal.named_blocks {
+        Some(named) if named < covered => named,
+        _ => covered / 2,
+    }
+}
+
+/// What the `eth_getLogs` request of a log read tells the transport that carries it, and learns from it (CRD ch.17,
+/// status note of 2026-12-19 after R17.8.2, items 3 and 5).
+#[derive(Debug)]
+struct LogRequest {
+    window: LogsWindow,
+    /// How many blocks the request covers.
+    covered: u64,
+    /// Whether the request goes over the failover path, where the answers of the nodes change their state. A read
+    /// of one node on its own handles the answer of its node itself.
+    failover: bool,
+    /// On the failover path, the smallest size that a refusal of the size of more than one block gave in this
+    /// request, whichever node's error the transport returns. The lock is never held across an await.
+    size_refused: Mutex<Option<SmallerTry>>,
+}
+
+impl LogRequest {
+    fn new(window: &LogsWindow, covered: u64, failover: bool) -> LogRequest {
+        LogRequest {
+            window: window.clone(),
+            covered,
+            failover,
+            size_refused: Mutex::new(None),
+        }
+    }
+
+    /// The smallest size a node gave on the failover path in this request by refusing the size of more than one
+    /// block, with that refusal.
+    fn take_size_refused(&self) -> Option<SmallerTry> {
+        self.size_refused.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+}
+
+impl LogReadNodes for LogRequest {
+    fn is_refused(&self, node: &str) -> bool { self.failover && self.window.is_refused(node) }
+
+    fn answered(&self, node: &str) {
+        if self.failover {
+            self.window.serves_again(node);
+        }
+    }
+
+    fn error_answered(&self, node: &str, code: i64, message: &str) -> bool {
+        let error = classify_logs_error(code, message);
+        if self.failover && error.refuses_node(self.covered) {
+            let answer = format!("error {}: {}", code, without_node_suffix(message));
+            self.window.refuse_node(node, &answer);
+        }
+        if let (true, LogsError::Size(refusal)) = (self.failover && self.covered > 1, &error) {
+            let blocks = size_after(refusal, self.covered);
+            let mut kept = self.size_refused.lock().unwrap_or_else(PoisonError::into_inner);
+            if kept.as_ref().is_none_or(|kept| blocks < kept.blocks) {
+                *kept = Some(SmallerTry {
+                    blocks,
+                    answer: format!("error {}: {}", code, without_node_suffix(message)),
+                });
+            }
+        }
+        matches!(error, LogsError::Size(_) | LogsError::NotServed)
+    }
+}
+
 /// The transport renders the node an error came from as a trailing ` (node <host>)`; the host is the node's, not
 /// part of its answer, and must not take part in the classification.
 fn without_node_suffix(message: &str) -> &str {
@@ -951,12 +1256,15 @@ impl EthCoinImpl {
             self.ticker.clone(),
         )
     }
+}
 
-    /// Like [`Self::logs_querier`] over `provider`, the provider of one node addressed on its own: its queries
+impl EthCoin {
+    /// Like [`EthCoinImpl::logs_querier`] over `provider`, the provider of one node addressed on its own: its queries
     /// ask at most the window of that node, which is at most the coin's window `W`, and never change `W` (CRD
-    /// ch.17, status note of 2026-12-14 after R17.8.2, items 1 and 4); a node that refused a single block is skipped
-    /// as the coin's window state remembers it, and the node's window and its next size after a refusal of a larger
-    /// range are kept there.
+    /// ch.17, status note of 2026-12-14 after R17.8.2, items 1 and 4); a refused node is skipped as the coin's window
+    /// state remembers it, and the node's window and its next size after a refusal of a larger range are kept there.
+    /// A request that the per-node cutoff ends goes on in the background as work of this coin instance (the status
+    /// note of 2026-12-19 after R17.8.2, item 2).
     pub(crate) fn logs_querier_on(&self, provider: KdfProvider) -> LogsQuerier {
         LogsQuerier::direct(
             provider,
@@ -964,6 +1272,10 @@ impl EthCoinImpl {
             self.logs_block_range,
             self.ticker.clone(),
         )
+        .with_owner(BackgroundOwner {
+            ctx: self.ctx.clone(),
+            coin: OwnerCoin::Instance(Arc::downgrade(&self.0)),
+        })
     }
 }
 
@@ -981,9 +1293,96 @@ pub(crate) struct LogsQuerier {
     window: LogsWindow,
     cap: u64,
     ticker: String,
-    /// The name of the node in the window state's memory of refusing nodes, for a querier over the provider of one
-    /// node addressed on its own; `None` on the failover path, which keeps no such memory.
+    /// The name of the node in the window state, for a querier over the provider of one node addressed on its own;
+    /// `None` on the failover path.
     node: Option<String>,
+    /// Where a request of a querier over one node's provider that the cutoff ends is registered as background work;
+    /// `None`: it runs unregistered, until its exchange ends.
+    owner: Option<BackgroundOwner>,
+}
+
+/// Where the background request of a direct read is registered, so that it ends when the coin instance that started
+/// it is removed and when the node stops (CRD ch.17, status note of 2026-12-19 after R17.8.2, item 2).
+#[derive(Clone)]
+pub(crate) struct BackgroundOwner {
+    /// The node, whose stop ends the request.
+    ctx: MmWeak,
+    coin: OwnerCoin,
+}
+
+/// The coin instance whose removal ends a background request.
+#[derive(Clone)]
+enum OwnerCoin {
+    /// The instance that cut the request; the request is work of the instance while it is the registered instance
+    /// of its ticker.
+    Instance(Weak<EthCoinImpl>),
+    /// The work of an instance that a test gives.
+    #[cfg(test)]
+    Work(Arc<CoinWork>),
+}
+
+/// Where a background request is registered while it runs: it is released from there when it has ended.
+struct Registration {
+    work: Arc<CoinWork>,
+    ctx: MmWeak,
+}
+
+impl BackgroundOwner {
+    /// Registers the background request `handle` with the work of its coin instance and with the node, so that the
+    /// removal of the instance and the stop of the node abort it. `None` when the request is not to run: the node
+    /// is gone or stopping, or the instance is not the registered instance of its ticker (it was removed).
+    async fn register(&self, handle: &AbortHandle) -> Option<Registration> {
+        let work = match &self.coin {
+            OwnerCoin::Instance(coin) => {
+                let coin = EthCoin(coin.upgrade()?);
+                super::eth_look_after_send::registered_work(&self.ctx, &coin).await?
+            },
+            #[cfg(test)]
+            OwnerCoin::Work(work) => work.clone(),
+        };
+        let ctx = MmArc::from_weak(&self.ctx)?;
+        if ctx.is_stopping() {
+            return None;
+        }
+        work.add(handle.clone());
+        ctx.abort_handlers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(handle.clone());
+        // A stop that drained the handlers before this one was added does not abort it: it is aborted here.
+        if ctx.is_stopping() {
+            handle.abort();
+        }
+        Some(Registration {
+            work,
+            ctx: self.ctx.clone(),
+        })
+    }
+}
+
+impl Registration {
+    /// Releases the handle of a background request that has ended, from the work of its instance and from the node.
+    fn release(&self, handle: &AbortHandle) {
+        self.work.release(handle);
+        if let Some(ctx) = MmArc::from_weak(&self.ctx) {
+            // `release` has aborted the handle; an aborted handle has nothing left to end.
+            ctx.abort_handlers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|kept| !kept.is_aborted());
+        }
+    }
+}
+
+/// The request of a direct read, as it goes on in the background after the cutoff.
+type LogsRequest = Pin<Box<dyn StdFuture<Output = TransportResult<Vec<Log>>> + Send>>;
+
+/// How one request of a direct read ended.
+enum DirectEnd {
+    /// The node answered, or the exchange failed.
+    Ended(TransportResult<Vec<Log>>),
+    /// The per-node cutoff ended the request for this read; it goes on in the background.
+    Cut,
 }
 
 /// The size a query tries after a refusal, until a request is answered. On the failover path it lives in one
@@ -1032,55 +1431,69 @@ fn later_node_window_line(provider: &KdfProvider, window: u64, was: u64, answer:
     direct_node_line(provider, "", &after)
 }
 
-/// The WARN line of a JSON-RPC error that is no refusal of the range, which the node of `provider`, asked on its
-/// own, answered to a request that follows a refusal of that node:
-/// `[<ticker>] EVM RPC <host> (node <i> of <n>) answered eth_getLogs with error <code>: <message>`, the text the
-/// transport writes for the same answer (CRD ch.35 R35.1.15). `message` is the message of the answer without the
-/// node's name. `None` when the provider has no node to name.
-fn other_error_line(provider: &KdfProvider, code: i64, message: &str) -> Option<String> {
-    let after = format!(" answered eth_getLogs with error {}: {}", code, message);
-    direct_node_line(provider, "EVM RPC ", &after)
-}
-
-/// The WARN line of the first time in a session that the node of `provider` refuses a single block:
-/// `[<ticker>] <host> (node <i> of <n>) refuses eth_getLogs ...: <answer>`. `None` when the provider has no node
-/// to name.
-fn first_skip_line(provider: &KdfProvider, answer: &str) -> Option<String> {
-    let after = format!(
-        " refuses eth_getLogs for a single block; its log reads are skipped for {} minutes at a time and tried again \
-         after each: {}",
-        SINGLE_BLOCK_SKIP_S / 60,
-        answer
-    );
-    direct_node_line(provider, "", &after)
-}
-
-/// The DEBUG line of every later time the node of `provider` refuses a single block.
-fn repeated_skip_line(provider: &KdfProvider, answer: &str) -> Option<String> {
-    let after = format!(
-        " refuses eth_getLogs for a single block again; its log reads are skipped for another {} minutes: {}",
-        SINGLE_BLOCK_SKIP_S / 60,
-        answer
-    );
-    direct_node_line(provider, "", &after)
-}
-
-/// A provider over the node of `provider`, which is asked on its own, for the requests of a log read that follow a
-/// refusal of that node: the same node and the same bound, and its transport writes the line of a JSON-RPC error
-/// of the node (CRD ch.35 R35.1.15) at DEBUG instead of WARN, with the same text. The failures that transport
-/// notes are not read. When such an error is no refusal of the range, the read writes the line at WARN itself
-/// ([`other_error_line`]). `provider` itself when it is not backed by the transport of the EVM nodes.
-fn provider_of_later_requests(provider: &KdfProvider) -> KdfProvider {
-    provider_with_failures_noted(provider).map_or_else(|| provider.clone(), |(later, _)| later)
-}
-
-/// The INFO line of a skipped node of `provider` that answered its try.
-fn serves_again_line(provider: &KdfProvider) -> Option<String> {
-    direct_node_line(
-        provider,
-        "",
-        " answered eth_getLogs for a single block; its log reads are no longer skipped",
+/// The line of the first refusal of `node` in a session, written at WARN unless the node has had its one WARN line
+/// already (CRD ch.17, status note of 2026-12-19 after R17.8.2, items 3 and 5): `[<ticker>] <host> (node <i> of
+/// <n>) does not serve eth_getLogs; ...: <answer>`. `node` is the node's name in the window state, `answer` the
+/// node's answer without the node's name.
+fn refused_line(node: &str, answer: &str) -> String {
+    format!(
+        "{node} does not serve eth_getLogs; it is asked for logs after the other nodes, and on its own again after {} \
+         minutes: {answer}",
+        REFUSED_RETRY_S / 60
     )
+}
+
+/// The DEBUG line of every later refusal of `node` (the same items).
+fn refused_again_line(node: &str, answer: &str) -> String {
+    format!(
+        "{node} does not serve eth_getLogs again; it stays refused for another {} minutes: {answer}",
+        REFUSED_RETRY_S / 60
+    )
+}
+
+/// The INFO line of a refused `node` that answered a log request and serves logs again (the same items).
+fn serves_again_line(node: &str) -> String { format!("{node} answered eth_getLogs; it serves log reads again") }
+
+/// Keeps the size the refusal `payload` (whose class is `refusal`) of a request of `covered` blocks gives as the
+/// next size of `node`, the node of `provider`, which is asked on its own (CRD ch.17, status note of 2026-12-11
+/// after R17.8.2, items 1 and 6), with its DEBUG line. The answer is that size.
+fn keep_next_size(
+    window: &LogsWindow,
+    node: &str,
+    provider: &KdfProvider,
+    covered: u64,
+    payload: &ErrorPayload,
+    refusal: &RangeRefusal,
+) -> u64 {
+    let blocks = size_after(refusal, covered);
+    window.set_next_size(node, SmallerTry {
+        blocks,
+        answer: format!("error {}: {}", payload.code, payload.message),
+    });
+    let answer = format!("error {}: {}", payload.code, without_node_suffix(&payload.message));
+    if let Some(line) = next_size_line(provider, covered, blocks, &answer) {
+        debug!("{}", line);
+    }
+    blocks
+}
+
+/// What the end of a background request of `node` may change (CRD ch.17, status note of 2026-12-19 after R17.8.2,
+/// item 2): a refusal of the size of more than one block sets the node's next size. Any other end changes nothing.
+fn note_late_end(
+    window: &LogsWindow,
+    node: &str,
+    provider: &KdfProvider,
+    covered: u64,
+    end: TransportResult<Vec<Log>>,
+) {
+    let Err(RpcError::ErrorResp(payload)) = end else {
+        return;
+    };
+    if let LogsError::Size(refusal) = classify_logs_error(payload.code, &payload.message) {
+        if covered > 1 {
+            keep_next_size(window, node, provider, covered, &payload, &refusal);
+        }
+    }
 }
 
 impl LogsQuerier {
@@ -1092,12 +1505,14 @@ impl LogsQuerier {
             cap,
             ticker,
             node: None,
+            owner: None,
         }
     }
 
     /// A querier over the provider of one node addressed on its own. The node is remembered under the name the
     /// transport gives it (the ticker of the node list, the host and the list position), which a token and its
-    /// platform have in common.
+    /// platform have in common. A request that the per-node cutoff ends goes on in the background unregistered,
+    /// until its exchange ends, unless [`Self::with_owner`] gives it an owner.
     fn direct(provider: KdfProvider, window: LogsWindow, cap: u64, ticker: String) -> LogsQuerier {
         let node = direct_node_line(&provider, "", "");
         LogsQuerier {
@@ -1106,7 +1521,14 @@ impl LogsQuerier {
             cap,
             ticker,
             node,
+            owner: None,
         }
+    }
+
+    /// This querier, whose background requests are registered with `owner`.
+    fn with_owner(mut self, owner: BackgroundOwner) -> LogsQuerier {
+        self.owner = Some(owner);
+        self
     }
 
     /// The logs of `address` whose first topic is `topic`, from block `from` to block `to`, both inclusive
@@ -1117,12 +1539,13 @@ impl LogsQuerier {
     /// A window that a node refuses for its size is tried again at once with a smaller range: at most the block
     /// count the refusal names when that is below the refused range, else at most half of the refused range. On
     /// the failover path the size that is answered becomes `W` when it is below `W` (R17.8.2). Any other failure
-    /// is returned.
+    /// is returned; an answer that says the blocks asked are pruned or too old ([`lookback_failure`]) is such a
+    /// failure, whatever else it names (the status note of 2026-12-19 after R17.8.2, item 4).
     ///
-    /// A querier over one node's provider never changes `W` (the same status note, item 4). It keeps that smaller
-    /// size in the coin's window state, as the node's next size, from the moment the refusal is seen, so the
-    /// descent goes on in the next read when this one is dropped before a smaller request is answered (the caller
-    /// bounds the read as a whole), and the size that is answered becomes the window of the node (items 1 to 3):
+    /// A querier over one node's provider never changes `W` (the status note of 2026-12-14, item 4). It keeps that
+    /// smaller size in the coin's window state, as the node's next size, from the moment the refusal is seen, so the
+    /// descent goes on in the next read when this one ends before a smaller request is answered, and the size that
+    /// is answered becomes the window of the node (items 1 to 3):
     ///
     /// - while the node has a next size below its window, a request asks at most that size; a next size at or above
     ///   the window of the node is removed, and the request asks that window;
@@ -1133,32 +1556,41 @@ impl LogsQuerier {
     ///   answered request that covered fewer blocks, because the rest of the range was shorter, changes neither;
     /// - a refusal of one block removes the next size.
     ///
-    /// The next size has no time limit, and the window of a node holds for the coin session. A querier over the
-    /// failover provider keeps the smaller size for this call only.
+    /// Each request of a querier over one node's provider is bounded by the per-node cutoff [`NODE_CUTOFF_S`]; the
+    /// read as a whole is bounded only by its caller (the status note of 2026-12-19 after R17.8.2, item 1). A
+    /// request that the cutoff ends fails the read, and goes on in the background until its exchange ends, at most
+    /// [`DIRECT_NODE_TIMEOUT_S`](super::alloy_compat::transport::DIRECT_NODE_TIMEOUT_S) after its start: at most one
+    /// per node, ended when the coin instance is removed or the node stops. When the node then refuses the size of
+    /// more than one block, the size that refusal gives becomes the node's next size; any other end changes nothing
+    /// (item 2).
     ///
-    /// The transport's line of a node that answered with a JSON-RPC error (CRD ch.35 R35.1.15) is written at WARN
-    /// for a request of a querier over one node's provider that is sent while the node has no next size: the first
-    /// refused request of a descent. For a request that is sent while the node has a next size, and for the request
-    /// of one block that follows a skip, the line is written at DEBUG with the same text. When such a request is
-    /// answered with a JSON-RPC error that is no refusal of the range, the read writes one WARN line with that text
-    /// before it returns the error; the node's next size and its skip stay as they are. Every request of a
-    /// querier over the failover provider keeps the WARN line.
+    /// A node is refused for log reads after it refused the size of a request of one block, or answered that it does
+    /// not serve `eth_getLogs` ([`logs_refusal`]), on either path (item 3). A read of one node on its own fails
+    /// without a request while its node is refused, and after [`REFUSED_RETRY_S`] it asks the node for one block
+    /// first, one read at a time; an answer makes the node serve logs again, a refusal keeps it refused for another
+    /// [`REFUSED_RETRY_S`]. The failover path asks refused nodes after the others, and a node that answers there
+    /// serves logs again.
+    ///
+    /// The transport's line of a node that answered with a refusal of the size or of `eth_getLogs` (CRD ch.35
+    /// R35.1.15) is written at DEBUG, on both paths; the line of any other JSON-RPC error stays at WARN. A node has
+    /// one WARN line about its log reads in the session: the line of its first smaller window or of its first
+    /// refusal, whichever comes first; the later lines of the kind are written at INFO (window) or DEBUG (refusal),
+    /// and the line of a refused node that serves logs again at INFO (item 5).
     ///
     /// # Errors
     ///
-    /// A request failed, or a request of one block was refused; the text then carries
-    /// [`SINGLE_BLOCK_REFUSED`] and `W` is unchanged. A querier over one node's provider remembers that refusal:
-    /// for [`SINGLE_BLOCK_SKIP_S`] its reads fail with that text without a request, and the first read after that
-    /// time asks the node for one block before it searches the rest of its range.
+    /// A request failed, the cutoff ended a request of one node's provider, a request of one block was refused (the
+    /// text then carries [`SINGLE_BLOCK_REFUSED`]), the node does not serve `eth_getLogs`, or the node of a querier
+    /// over one node's provider is refused (both [`LOGS_NOT_SERVED`]). `W` is unchanged by any of them.
     pub(crate) async fn get_logs(self, topic: H256, address: Address, from: u64, to: u64) -> Result<Vec<Log>, String> {
         use crate::eth::alloy_compat::assert_send_future;
         use alloy::providers::Provider;
 
-        let mut skip_try = match &self.node {
+        let mut refused_try = match &self.node {
             Some(node) => match self.window.begin_direct_read(node) {
                 DirectRead::Ask => None,
-                DirectRead::Skip => return Err(ERRL!("{}", SINGLE_BLOCK_REFUSED)),
-                DirectRead::Try => Some(SkipTry {
+                DirectRead::Skip => return Err(ERRL!("{}", LOGS_NOT_SERVED)),
+                DirectRead::Try => Some(RefusedTry {
                     window: self.window.clone(),
                     node: node.clone(),
                 }),
@@ -1172,36 +1604,30 @@ impl LogsQuerier {
                 effective_window(&self.window, self.cap)
             );
         }
+        // The provider of the requests of a direct read: its transport writes the line of a refusal at DEBUG and
+        // changes no node state; the read handles the answer of its node itself.
+        let direct_provider = self.node.as_ref().map(|_| {
+            let reads = Arc::new(LogRequest::new(&self.window, 0, false));
+            provider_for_log_reads(&self.provider, reads).unwrap_or_else(|| self.provider.clone())
+        });
         let mut logs = Vec::new();
         let mut start = from;
         // The descent of the failover path, which lives in this query. A node that is asked on its own keeps its
         // descent in the window state instead.
         let mut smaller: Option<SmallerTry> = None;
-        // The provider of the requests of a direct read that follow a refusal, made when the first of them is sent.
-        let mut later_requests: Option<KdfProvider> = None;
         while start <= to {
             let window = effective_window(&self.window, self.cap);
-            // `follows_refusal`: the request of a direct read is sent while its node has a next size, or it is the
-            // try that follows a skip.
-            let (size, follows_refusal) = match (&skip_try, &self.node, &smaller) {
-                // The try that follows a skip asks for the first block of the range only.
-                (Some(_), _, _) => (1, true),
+            let size = match (&refused_try, &self.node, &smaller) {
+                // The try of a refused node asks for the first block of the range only.
+                (Some(_), _, _) => 1,
                 // A direct read asks at most the window of its node, and starts from the next size the node has when
                 // that is below it.
                 (None, Some(node), _) => {
                     let of_node = self.window.node_window(node, window);
-                    match self.window.next_size(node, of_node) {
-                        Some(next) => (next, true),
-                        None => (of_node, false),
-                    }
+                    self.window.next_size(node, of_node).unwrap_or(of_node)
                 },
-                (None, None, Some(smaller)) => (smaller.blocks.min(window), false),
-                (None, None, None) => (window, false),
-            };
-            let provider = if follows_refusal {
-                &*later_requests.get_or_insert_with(|| provider_of_later_requests(&self.provider))
-            } else {
-                &self.provider
+                (None, None, Some(smaller)) => smaller.blocks.min(window),
+                (None, None, None) => window,
             };
             let end = to.min(start.saturating_add(size - 1));
             // How many blocks the request covers.
@@ -1212,11 +1638,31 @@ impl LogsQuerier {
                 .to_block(BlockNumber::Number(end))
                 .address(vec![address])
                 .build();
-            match assert_send_future(provider.client().request::<_, Vec<Log>>("eth_getLogs", (filter,))).await {
+            // The request of the failover path, which learns the refusals of the size of every node it asks.
+            let mut on_failover: Option<Arc<LogRequest>> = None;
+            let outcome = match (&self.node, &direct_provider) {
+                (Some(node), Some(provider)) => {
+                    let request: LogsRequest = Box::pin(assert_send_future(
+                        provider.client().request::<_, Vec<Log>>("eth_getLogs", (filter,)),
+                    ));
+                    match self.direct_request(node, provider, request, covered).await {
+                        DirectEnd::Ended(outcome) => outcome,
+                        DirectEnd::Cut => return Err(format!("no answer to eth_getLogs within {} s", NODE_CUTOFF_S)),
+                    }
+                },
+                _ => {
+                    let reads = on_failover.insert(Arc::new(LogRequest::new(&self.window, covered, true)));
+                    let provider =
+                        provider_for_log_reads(&self.provider, reads.clone()).unwrap_or_else(|| self.provider.clone());
+                    assert_send_future(provider.client().request::<_, Vec<Log>>("eth_getLogs", (filter,))).await
+                },
+            };
+            match outcome {
                 Ok(mut chunk) => {
                     logs.append(&mut chunk);
-                    if let Some(answered) = skip_try.take() {
-                        self.serves_again(&answered.node);
+                    if let Some(answered) = refused_try.take() {
+                        self.window.serves_again(&answered.node);
+                        self.window.forget_next_size(&answered.node);
                     } else if let Some(node) = &self.node {
                         // A request that covered fewer blocks than the node's next size, because the rest of the
                         // range was shorter, accepts nothing and leaves the next size. The size that is accepted
@@ -1233,51 +1679,41 @@ impl LogsQuerier {
                     }
                 },
                 Err(e) => {
-                    let refusal = match &e {
-                        RpcError::ErrorResp(payload) => {
-                            range_refusal(payload.code, &payload.message).map(|refusal| (refusal, payload))
-                        },
-                        _ => None,
-                    };
-                    let Some((refusal, payload)) = refusal else {
-                        // The transport of the requests that follow a refusal wrote its line of this answer at
-                        // DEBUG, and no line of a refusal follows: the read writes the line at WARN.
-                        if let (true, RpcError::ErrorResp(payload)) = (follows_refusal, &e) {
-                            let message = without_node_suffix(&payload.message);
-                            if let Some(line) = other_error_line(&self.provider, payload.code, message) {
-                                warn!("{}", line);
-                            }
-                        }
+                    let RpcError::ErrorResp(payload) = &e else {
                         return Err(ERRL!("{}", e));
                     };
-                    if covered <= 1 {
-                        // A refusal of one block is not about the size: `W` stays, and the failure is returned.
-                        if let Some(node) = &self.node {
-                            self.window.forget_next_size(node);
-                            let answer = format!("error {}: {}", payload.code, without_node_suffix(&payload.message));
-                            self.skip_node(node, &answer);
-                        }
-                        return Err(ERRL!("{}: {}", SINGLE_BLOCK_REFUSED, e));
-                    }
-                    let blocks = match refusal.named_blocks {
-                        Some(named) if named < covered => named,
-                        _ => covered / 2,
-                    };
-                    let next = SmallerTry {
-                        blocks,
-                        answer: format!("error {}: {}", payload.code, payload.message),
-                    };
-                    match &self.node {
-                        // Written before the next request is sent: a read that is dropped after this refusal
-                        // leaves the next size to the read that follows.
-                        Some(node) => {
-                            self.window.set_next_size(node, next);
-                            let answer = format!("error {}: {}", payload.code, without_node_suffix(&payload.message));
-                            if let Some(line) = next_size_line(&self.provider, covered, blocks, &answer) {
-                                debug!("{}", line);
+                    match classify_logs_error(payload.code, &payload.message) {
+                        LogsError::Lookback | LogsError::Other => return Err(ERRL!("{}", e)),
+                        LogsError::NotServed => {
+                            // On the failover path the error of a node that does not serve logs says nothing about
+                            // the range. The refused nodes are asked last, so it is often the error the transport
+                            // returns; when another node of the same request refused the size, the descent goes on
+                            // from that refusal.
+                            if let Some(next) = on_failover.as_ref().and_then(|reads| reads.take_size_refused()) {
+                                smaller = Some(next);
+                                continue;
                             }
+                            self.refuse_own_node(payload);
+                            return Err(ERRL!("{}: {}", LOGS_NOT_SERVED, e));
                         },
-                        None => smaller = Some(next),
+                        // A refusal of one block is not about the size: `W` stays, and the failure is returned.
+                        LogsError::Size(_) if covered <= 1 => {
+                            self.refuse_own_node(payload);
+                            return Err(ERRL!("{}: {}", SINGLE_BLOCK_REFUSED, e));
+                        },
+                        LogsError::Size(refusal) => match &self.node {
+                            // Written before the next request is sent: a read that ends after this refusal leaves
+                            // the next size to the read that follows.
+                            Some(node) => {
+                                keep_next_size(&self.window, node, &self.provider, covered, payload, &refusal);
+                            },
+                            None => {
+                                smaller = Some(SmallerTry {
+                                    blocks: size_after(&refusal, covered),
+                                    answer: format!("error {}: {}", payload.code, payload.message),
+                                })
+                            },
+                        },
                     }
                 },
             }
@@ -1285,11 +1721,85 @@ impl LogsQuerier {
         Ok(logs)
     }
 
+    /// Runs `request`, a request of `covered` blocks of a direct read of `node` over `provider`, until it ends or
+    /// the per-node cutoff ends it for this read (CRD ch.17, status note of 2026-12-19 after R17.8.2, item 1). A cut
+    /// request goes on in the background (item 2).
+    async fn direct_request(
+        &self,
+        node: &str,
+        provider: &KdfProvider,
+        request: LogsRequest,
+        covered: u64,
+    ) -> DirectEnd {
+        match select(request, self.window.request_cutoff()).await {
+            Either::Left((outcome, _)) => DirectEnd::Ended(outcome),
+            Either::Right(((), request)) => {
+                self.keep_in_background(node, provider.clone(), request, covered);
+                DirectEnd::Cut
+            },
+        }
+    }
+
+    /// Lets `request`, the cut request of `covered` blocks of `node` over `provider`, go on in the background (CRD
+    /// ch.17, status note of 2026-12-19 after R17.8.2, item 2): when no other background request of `node` runs,
+    /// as work of the coin instance and of the node when this querier has an owner, else unregistered. It ends with
+    /// its exchange, at most [`DIRECT_NODE_TIMEOUT_S`](super::alloy_compat::transport::DIRECT_NODE_TIMEOUT_S) after
+    /// its start, and earlier when the instance is removed or the node stops. A request that is not kept is dropped;
+    /// the exchange under it ends by itself.
+    fn keep_in_background(&self, node: &str, provider: KdfProvider, request: LogsRequest, covered: u64) {
+        let Some(id) = self.window.begin_background(node) else {
+            return;
+        };
+        let (task, handle) = {
+            let window = self.window.clone();
+            let node = node.to_owned();
+            abortable(async move {
+                let end = request.await;
+                note_late_end(&window, &node, &provider, covered, end);
+            })
+        };
+        let owner = self.owner.clone();
+        let window = self.window.clone();
+        let node = node.to_owned();
+        common::executor::spawn(async move {
+            let registration = match &owner {
+                Some(owner) => match owner.register(&handle).await {
+                    Some(registration) => Some(registration),
+                    None => {
+                        // The request ends before its end is noted.
+                        drop(task);
+                        window.end_background(&node, id);
+                        return;
+                    },
+                },
+                None => None,
+            };
+            // `Err`: the instance was removed or the node stopped.
+            task.await.ok();
+            if let Some(registration) = registration {
+                registration.release(&handle);
+            }
+            window.end_background(&node, id);
+        });
+    }
+
+    /// The node of this querier, which is asked on its own, refused its log reads with `payload` (CRD ch.17, status
+    /// note of 2026-12-19 after R17.8.2, item 3): it is refused from now on and has no next size. On the failover
+    /// path the transport has made the node refused already.
+    fn refuse_own_node(&self, payload: &ErrorPayload) {
+        if let Some(node) = &self.node {
+            self.window.forget_next_size(node);
+            let answer = format!("error {}: {}", payload.code, without_node_suffix(&payload.message));
+            self.window.refuse_node(node, &answer);
+        }
+    }
+
     /// Makes `accepted`, the block count of a request that `node`, the node of this querier, answered after its
     /// refusal of a larger range, the window of that node when it is below the window the node has, or below `W`
     /// when the node has none (CRD ch.17, status note of 2026-12-14 after R17.8.2, items 1 to 3). `W` stays as it
-    /// is, and no line about `W` is written. The reduction is logged at WARN the first time in the session and at
-    /// INFO afterwards (item 6). `answer` is that refusal as the transport rendered it.
+    /// is, and no line about `W` is written. The first reduction is logged at WARN unless the node has had its one
+    /// WARN line already (the status note of 2026-12-19 after R17.8.2, item 5), every other at INFO. `answer` is
+    /// that refusal as the transport rendered it.
     fn accept_for_node(&self, node: &str, accepted: u64, answer: &str) {
         let w = effective_window(&self.window, self.cap);
         let Some((was, first)) = self.window.lower_node_window(node, accepted, w) else {
@@ -1297,7 +1807,7 @@ impl LogsQuerier {
         };
         // The line names the node in front, so the refusal comes without the node's name.
         let answer = without_node_suffix(answer);
-        if first {
+        if first && self.window.take_warning(node) {
             if let Some(line) = first_node_window_line(&self.provider, accepted, answer) {
                 warn!("{}", line);
             }
@@ -1340,28 +1850,6 @@ impl LogsQuerier {
                 "[{}] a node refused the eth_getLogs block range; the window is now {} blocks for this session: {}",
                 self.ticker, accepted, answer
             );
-        }
-    }
-
-    /// Remembers that `node`, the node of this querier, refused a single block, and writes the line of the skip:
-    /// at WARN the first time in the session, at DEBUG afterwards. `answer` is the refusal without the node's name.
-    fn skip_node(&self, node: &str, answer: &str) {
-        if self.window.note_single_block_refusal(node) {
-            if let Some(line) = first_skip_line(&self.provider, answer) {
-                warn!("{}", line);
-            }
-        } else if let Some(line) = repeated_skip_line(&self.provider, answer) {
-            debug!("{}", line);
-        }
-    }
-
-    /// `node`, the node of this querier, answered the try that follows a skip: it is no longer skipped, and it
-    /// has no next size.
-    fn serves_again(&self, node: &str) {
-        self.window.note_try_answered(node);
-        self.window.forget_next_size(node);
-        if let Some(line) = serves_again_line(&self.provider) {
-            info!("{}", line);
         }
     }
 }
@@ -1765,9 +2253,9 @@ mod tests {
         assert!(range_refusal(-32602, "block range too large (node http://a.example)").is_some());
     }
 
-    /// The window after a refusal and the skip of a node that refuses a single block. Every node is played by the
-    /// stub sender of the transport tests, so nothing reaches a network and the clock of the skip is moved by the
-    /// test.
+    /// The window after a refusal, the refused nodes, and the cutoff of each request of a direct read. Every node
+    /// is played by the stub sender of the transport tests, so nothing reaches a network; the clock of the refused
+    /// time is moved by the test, and the cutoff of a request ends when the test says so.
     mod refusing_nodes {
         use super::*;
         use crate::eth::alloy_compat::provider::provider_from_transport;
@@ -1775,9 +2263,13 @@ mod tests {
                                                                 result_body, stub_transport_of_nodes, Call, Reply};
         use crate::node_url::listed_nodes;
         use common::block_on;
+        use futures::channel::oneshot;
         use futures::future::{join, poll_fn, select, Either};
+        use futures::StreamExt;
+        use mm2_core::mm_ctx::MmCtxBuilder;
         use serde_json::{json, Value as Json};
-        use std::task::Poll;
+        use std::collections::VecDeque;
+        use std::task::{Poll, Waker};
 
         const A: &str = "http://a.example:8545";
         const B: &str = "http://b.example:8545";
@@ -1830,6 +2322,69 @@ mod tests {
             /// The place in `asked` from which on a request is answered with this JSON-RPC error, as
             /// `(place, code, message)`, whatever its node's script says. `None`: no request is.
             other_error_from: Mutex<Option<(usize, i64, &'static str)>>,
+            /// While `true`, the reply to every request is held until the test releases it ([`Nodes::release_held`]).
+            hold: Mutex<bool>,
+            /// The held replies, each with the channel it goes out on, in arrival order.
+            held: Mutex<Vec<(oneshot::Sender<Reply>, Reply)>>,
+            /// While set, every reply goes out when the clock of [`Pace`] has moved on by one answer.
+            pace: Mutex<Option<Arc<Pace>>>,
+        }
+
+        /// A clock of the test that moves only when a node answers: each answer takes [`Pace::step_ms`]. Nothing waits
+        /// for real time.
+        struct Pace {
+            now_ms: AtomicU64,
+            step_ms: u64,
+            /// The replies that have not gone out yet, each with the channel it goes out on.
+            queue: Mutex<VecDeque<(oneshot::Sender<Reply>, Reply)>>,
+            /// The reply whose time has come on the clock: it goes out at the next turn of [`Pace::drive`], so the
+            /// read sees the clock move before it sees the answer.
+            due: Mutex<Option<(oneshot::Sender<Reply>, Reply)>>,
+            /// The task of [`Pace::drive`], woken when a reply is queued.
+            waker: Mutex<Option<Waker>>,
+        }
+
+        impl Pace {
+            fn now_ms(&self) -> u64 { self.now_ms.load(AtomicOrdering::SeqCst) }
+
+            fn queue(&self, sender: oneshot::Sender<Reply>, reply: Reply) {
+                self.queue.lock().unwrap().push_back((sender, reply));
+                if let Some(waker) = self.waker.lock().unwrap().take() {
+                    waker.wake();
+                }
+            }
+
+            /// Sends the queued replies one at a time, each after the clock has moved on by [`Pace::step_ms`]: one
+            /// turn moves the clock, the next sends the reply. It never ends.
+            async fn drive(&self) {
+                poll_fn(|cx| {
+                    *self.waker.lock().unwrap() = Some(cx.waker().clone());
+                    let due = self.due.lock().unwrap().take();
+                    if let Some((sender, reply)) = due {
+                        sender.send(reply).ok();
+                        cx.waker().wake_by_ref();
+                    } else if let Some(next) = self.queue.lock().unwrap().pop_front() {
+                        self.now_ms.fetch_add(self.step_ms, AtomicOrdering::SeqCst);
+                        *self.due.lock().unwrap() = Some(next);
+                        cx.waker().wake_by_ref();
+                    }
+                    Poll::<()>::Pending
+                })
+                .await
+            }
+
+            /// A cutoff of [`NODE_CUTOFF_S`] on this clock, from now on.
+            fn cutoff(self: &Arc<Self>) -> BoxFuture<'static, ()> {
+                let (pace, start) = (self.clone(), self.now_ms());
+                let after_ms = (NODE_CUTOFF_S * 1000.) as u64;
+                Box::pin(poll_fn(move |_| {
+                    if pace.now_ms().saturating_sub(start) >= after_ms {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                }))
+            }
         }
 
         /// The stub nodes of one coin: a provider of each node on its own, a failover provider over all of them,
@@ -1864,7 +2419,25 @@ mod tests {
             })
         }
 
+        /// The reply of a node to `call`: as its script says, held while the test holds the replies, and paced while
+        /// a [`Pace`] is set.
         fn answer(world: &World, window: &LogsWindow, cap: u64, call: &Call) -> Reply {
+            let reply = scripted_answer(world, window, cap, call);
+            if *world.hold.lock().unwrap() {
+                let (sender, sent) = oneshot::channel();
+                world.held.lock().unwrap().push((sender, reply));
+                return Reply::When(sent);
+            }
+            let pace = world.pace.lock().unwrap().clone();
+            if let Some(pace) = pace {
+                let (sender, sent) = oneshot::channel();
+                pace.queue(sender, reply);
+                return Reply::When(sent);
+            }
+            reply
+        }
+
+        fn scripted_answer(world: &World, window: &LogsWindow, cap: u64, call: &Call) -> Reply {
             assert_eq!(call.method, "eth_getLogs", "only logs are asked");
             let filter = &call.request["params"][0];
             let (from, to) = (block_of(&filter["fromBlock"]), block_of(&filter["toBlock"]));
@@ -2049,6 +2622,55 @@ mod tests {
             fn sizes(&self) -> Vec<u64> { self.asked().iter().map(|asked| asked.to - asked.from + 1).collect() }
 
             fn forget_asked(&self) { self.world.asked.lock().unwrap().clear(); }
+
+            /// The hosts of the requests, in arrival order.
+            fn hosts(&self) -> Vec<String> { self.asked().into_iter().map(|asked| asked.host).collect() }
+
+            /// From now on every answer takes `step_ms` on a clock of the test, and every request of a direct read
+            /// has the cutoff [`NODE_CUTOFF_S`] on that clock.
+            fn paced(&self, step_ms: u64) -> Arc<Pace> {
+                let pace = Arc::new(Pace {
+                    now_ms: AtomicU64::new(0),
+                    step_ms,
+                    queue: Mutex::new(VecDeque::new()),
+                    due: Mutex::new(None),
+                    waker: Mutex::new(None),
+                });
+                *self.world.pace.lock().unwrap() = Some(pace.clone());
+                let cutoff = pace.clone();
+                self.window.set_request_cutoff(move || cutoff.cutoff());
+                pace
+            }
+
+            /// A direct log read of node `index` over the blocks `from` to `to` while the answers are paced by
+            /// `pace`.
+            fn paced_read_on(&self, pace: &Pace, index: usize, from: u64, to: u64) -> Result<Vec<Log>, String> {
+                let read = Box::pin(self.querier_on(index).get_logs(H256::zero(), Address::zero(), from, to));
+                match block_on(select(read, Box::pin(pace.drive()))) {
+                    Either::Left((result, _)) => result,
+                    Either::Right(_) => panic!("the pace of the answers ended"),
+                }
+            }
+
+            /// From now on the cutoff ends every request of a direct read that is not answered at once.
+            fn cut_every_open_request(&self) {
+                self.window.set_request_cutoff(|| Box::pin(futures::future::ready(())));
+            }
+
+            /// From now on the cutoff ends no request.
+            fn cut_no_request(&self) { self.window.set_request_cutoff(|| Box::pin(futures::future::pending())); }
+
+            /// Holds the reply to every request from now on (`true`), or answers at once (`false`).
+            fn hold_replies(&self, hold: bool) { *self.world.hold.lock().unwrap() = hold; }
+
+            /// Sends the held replies, oldest first. The answer says, for each, whether its request was still
+            /// waiting for it.
+            fn release_held(&self) -> Vec<bool> {
+                let held: Vec<_> = self.world.held.lock().unwrap().drain(..).collect();
+                held.into_iter()
+                    .map(|(sender, reply)| sender.send(reply).is_ok())
+                    .collect()
+            }
         }
 
         /// The blocks of `logs`, in the order they were returned.
@@ -2071,6 +2693,15 @@ mod tests {
             let text = result.expect_err("the read fails");
             assert!(text.contains(SINGLE_BLOCK_REFUSED), "the failure is not the fixed text");
             text
+        }
+
+        /// Asserts that a direct read failed without a request because its node is refused, or is being tried.
+        fn assert_skipped(result: Result<Vec<Log>, String>) {
+            let text = result.expect_err("the read fails");
+            assert!(
+                text.ends_with(LOGS_NOT_SERVED),
+                "a read that is skipped does not fail with the fixed text alone"
+            );
         }
 
         #[test]
@@ -2158,13 +2789,9 @@ mod tests {
 
             // The next direct read of the node makes no request, whichever coin of the platform asks.
             nodes.forget_asked();
-            let text = assert_single_block_refusal(nodes.read_on(0, 5_000, 5_999));
-            assert!(
-                text.ends_with(SINGLE_BLOCK_REFUSED),
-                "a skipped read has no answer to add"
-            );
+            assert_skipped(nodes.read_on(0, 5_000, 5_999));
             let token = nodes.querier_of("GLR3-TOKEN", 0);
-            assert_single_block_refusal(block_on(token.get_logs(H256::zero(), Address::zero(), 7_000, 7_099)));
+            assert_skipped(block_on(token.get_logs(H256::zero(), Address::zero(), 7_000, 7_099)));
             assert_eq!(nodes.asked(), []);
 
             // Another node of the coin searches with the unchanged window.
@@ -2193,8 +2820,8 @@ mod tests {
 
             // Within the time no request is made, although the node would answer by now.
             nodes.set(A, |node| node.accepts = ANY_RANGE);
-            nodes.window.advance_skip_clock(SINGLE_BLOCK_SKIP_S - 1);
-            assert_single_block_refusal(nodes.read_on(0, 5_000, 7_499));
+            nodes.window.advance_skip_clock(REFUSED_RETRY_S - 1);
+            assert_skipped(nodes.read_on(0, 5_000, 7_499));
             assert_eq!(nodes.asked(), []);
 
             // After the time the first request covers the first block of the range only. The node answers it, so
@@ -2224,7 +2851,7 @@ mod tests {
             assert_single_block_refusal(nodes.read_on(0, 5_000, 5_999));
             nodes.forget_asked();
 
-            nodes.window.advance_skip_clock(SINGLE_BLOCK_SKIP_S);
+            nodes.window.advance_skip_clock(REFUSED_RETRY_S);
             let text = assert_single_block_refusal(nodes.read_on(0, 5_000, 5_999));
             assert!(
                 text.contains("limit exceeded"),
@@ -2235,8 +2862,8 @@ mod tests {
 
             // The time counts from the refused try, not from the first refusal.
             nodes.forget_asked();
-            nodes.window.advance_skip_clock(SINGLE_BLOCK_SKIP_S - 1);
-            assert_single_block_refusal(nodes.read_on(0, 5_000, 5_999));
+            nodes.window.advance_skip_clock(REFUSED_RETRY_S - 1);
+            assert_skipped(nodes.read_on(0, 5_000, 5_999));
             assert_eq!(nodes.asked(), []);
             nodes.window.advance_skip_clock(1);
             assert_single_block_refusal(nodes.read_on(0, 5_000, 5_999));
@@ -2249,7 +2876,7 @@ mod tests {
             nodes.set(A, |node| node.accepts = 0);
             assert_single_block_refusal(nodes.read_on(0, 5_000, 5_099));
             nodes.forget_asked();
-            nodes.window.advance_skip_clock(SINGLE_BLOCK_SKIP_S);
+            nodes.window.advance_skip_clock(REFUSED_RETRY_S);
             nodes.set(A, |node| {
                 node.accepts = ANY_RANGE;
                 node.answers_after = 0.3;
@@ -2268,7 +2895,7 @@ mod tests {
                 (result, nodes.ranges())
             };
             let (tried, (during, asked_by_then)) = block_on(join(trying, meanwhile));
-            assert_single_block_refusal(during);
+            assert_skipped(during);
             assert_eq!(asked_by_then, [(5_000, 5_000)]);
             assert_eq!(blocks_of(&tried.unwrap()), logged_blocks(5_000, 5_099));
             assert_eq!(nodes.ranges(), [(5_000, 5_000), (5_001, 5_099)]);
@@ -2279,7 +2906,7 @@ mod tests {
             let nodes = nodes("GLR6B", &[A]);
             nodes.set(A, |node| node.accepts = 0);
             assert_single_block_refusal(nodes.read_on(0, 5_000, 5_099));
-            nodes.window.advance_skip_clock(SINGLE_BLOCK_SKIP_S);
+            nodes.window.advance_skip_clock(REFUSED_RETRY_S);
 
             // The read that makes the try is dropped while the node has not answered.
             nodes.forget_asked();
@@ -2320,37 +2947,37 @@ mod tests {
         }
 
         #[test]
-        fn the_skip_is_warned_about_once_per_node_and_every_return_is_logged() {
+        fn a_refusal_is_warned_about_once_per_node_and_every_return_is_logged() {
             let capturing = install_log_capture();
             let nodes = nodes("GLR7", &[A, B, C]);
             let answer = "error -32005: limit exceeded";
+            let node = nodes.name_of(1);
             assert_eq!(
-                first_skip_line(&nodes.direct[1], answer).unwrap(),
-                "[GLR7] http://b.example:8545 (node 2 of 3) refuses eth_getLogs for a single block; its log reads are \
-                 skipped for 10 minutes at a time and tried again after each: error -32005: limit exceeded"
+                refused_line(&node, answer),
+                "[GLR7] http://b.example:8545 (node 2 of 3) does not serve eth_getLogs; it is asked for logs after the \
+                 other nodes, and on its own again after 60 minutes: error -32005: limit exceeded"
             );
             assert_eq!(
-                repeated_skip_line(&nodes.direct[1], answer).unwrap(),
-                "[GLR7] http://b.example:8545 (node 2 of 3) refuses eth_getLogs for a single block again; its log \
-                 reads are skipped for another 10 minutes: error -32005: limit exceeded"
+                refused_again_line(&node, answer),
+                "[GLR7] http://b.example:8545 (node 2 of 3) does not serve eth_getLogs again; it stays refused for \
+                 another 60 minutes: error -32005: limit exceeded"
             );
             assert_eq!(
-                serves_again_line(&nodes.direct[1]).unwrap(),
-                "[GLR7] http://b.example:8545 (node 2 of 3) answered eth_getLogs for a single block; its log reads are \
-                 no longer skipped"
+                serves_again_line(&node),
+                "[GLR7] http://b.example:8545 (node 2 of 3) answered eth_getLogs; it serves log reads again"
             );
 
             // Node B: a first refusal, a refused try, a return, a second refusal and a second return.
             nodes.set(B, |node| node.accepts = 0);
             assert_single_block_refusal(nodes.read_on(1, 5_000, 5_099));
-            nodes.window.advance_skip_clock(SINGLE_BLOCK_SKIP_S);
+            nodes.window.advance_skip_clock(REFUSED_RETRY_S);
             assert_single_block_refusal(nodes.read_on(1, 5_000, 5_099));
-            nodes.window.advance_skip_clock(SINGLE_BLOCK_SKIP_S);
+            nodes.window.advance_skip_clock(REFUSED_RETRY_S);
             nodes.set(B, |node| node.accepts = ANY_RANGE);
             nodes.read_on(1, 5_000, 5_099).unwrap();
             nodes.set(B, |node| node.accepts = 0);
             assert_single_block_refusal(nodes.read_on(1, 5_000, 5_099));
-            nodes.window.advance_skip_clock(SINGLE_BLOCK_SKIP_S);
+            nodes.window.advance_skip_clock(REFUSED_RETRY_S);
             nodes.set(B, |node| node.accepts = ANY_RANGE);
             nodes.read_on(1, 5_000, 5_099).unwrap();
             // Node C refuses once.
@@ -2366,25 +2993,25 @@ mod tests {
                 };
                 let node_b = "http://b.example:8545 (node 2 of 3)";
                 let node_c = "http://c.example:8545 (node 3 of 3)";
-                let first = |node: &str| format!("{node} refuses eth_getLogs for a single block; ");
-                let again = |node: &str| format!("{node} refuses eth_getLogs for a single block again; ");
-                let returned = |node: &str| format!("{node} answered eth_getLogs for a single block; ");
+                let first = |node: &str| format!("{node} does not serve eth_getLogs; ");
+                let again = |node: &str| format!("{node} does not serve eth_getLogs again; ");
+                let returned = |node: &str| format!("{node} answered eth_getLogs; it serves log reads again");
                 assert_eq!(count("WARN", &first(node_b)), 1);
                 assert_eq!(count("DEBUG", &again(node_b)), 2);
                 assert_eq!(count("WARN", &again(node_b)), 0);
                 assert_eq!(count("INFO", &returned(node_b)), 2);
                 assert_eq!(count("WARN", &first(node_c)), 1);
                 assert_eq!(count("INFO", &returned(node_c)), 0);
-                // The line of the skip names the node once: the node's answer comes without its name.
+                // The line of the refusal names the node once: the node's answer comes without its name.
                 let warned: Vec<String> = captured_log_lines()
                     .into_iter()
-                    .filter(|line| line.contains(&first(node_b)))
+                    .filter(|line| line.contains("[GLR7] ") && line.contains(&first(node_b)))
                     .collect();
                 assert!(
                     warned
                         .iter()
                         .all(|line| line.ends_with(": error -32005: limit exceeded")),
-                    "the line of the skip does not end with the node's answer"
+                    "the line of the refusal does not end with the node's answer"
                 );
             }
         }
@@ -2404,12 +3031,18 @@ mod tests {
             assert_eq!(nodes.sizes(), both);
             assert_eq!(nodes.window(), CAP);
 
-            // The failover path remembers no node: the next read asks again, and so does a direct read.
-            assert!(nodes.window.with_refusing(|refusing| refusing.is_empty()));
+            // The failover path makes both nodes refused, by their refusals of one block (CRD ch.17, status note of
+            // 2026-12-19 after R17.8.2, item 3). Its next read still asks both, each last among the refused ones,
+            // and a direct read of either is skipped.
+            assert!(nodes.window.is_refusing(&nodes.name_of(0)));
+            assert!(nodes.window.is_refusing(&nodes.name_of(1)));
             nodes.forget_asked();
             assert_single_block_refusal(nodes.read(5_000, 5_999));
             assert_eq!(nodes.sizes(), both);
             assert_eq!(nodes.window(), CAP);
+            nodes.forget_asked();
+            assert_skipped(nodes.read_on(0, 5_000, 5_999));
+            assert_eq!(nodes.asked(), []);
         }
 
         // ---- The next size of a node that is asked on its own: the descent outlives a read that is cut ----
@@ -2503,16 +3136,12 @@ mod tests {
 
             // The node is skipped as after a descent within one read.
             nodes.forget_asked();
-            let text = assert_single_block_refusal(nodes.read_on(0, 5_000, 5_999));
-            assert!(
-                text.ends_with(SINGLE_BLOCK_REFUSED),
-                "a skipped read has no answer to add"
-            );
+            assert_skipped(nodes.read_on(0, 5_000, 5_999));
             assert_eq!(nodes.asked(), []);
 
             // The try after the skip is answered: the node serves again and has no next size.
             nodes.set(A, |node| node.accepts = ANY_RANGE);
-            nodes.window.advance_skip_clock(SINGLE_BLOCK_SKIP_S);
+            nodes.window.advance_skip_clock(REFUSED_RETRY_S);
             nodes.read_on(0, 5_000, 5_999).unwrap();
             assert_eq!(nodes.ranges(), [(5_000, 5_000), (5_001, 5_999)]);
             assert_eq!(nodes.next_size_of(0), None);
@@ -3125,14 +3754,14 @@ mod tests {
         }
 
         #[test]
-        fn the_transport_warns_once_about_a_node_that_refuses_every_range() {
+        fn the_transport_writes_the_refusals_of_a_node_that_refuses_every_range_at_debug() {
             let capturing = install_log_capture();
             let nodes = nodes("GLR17", &[A]);
             nodes.set(A, |node| node.accepts = 0);
             assert_single_block_refusal(nodes.read_on(0, 5_000, 5_999));
             assert_eq!(nodes.sizes(), DESCENT);
             // The try after the skip time is refused too.
-            nodes.window.advance_skip_clock(SINGLE_BLOCK_SKIP_S);
+            nodes.window.advance_skip_clock(REFUSED_RETRY_S);
             assert_single_block_refusal(nodes.read_on(0, 5_000, 5_999));
             assert_eq!(nodes.sizes().len(), DESCENT.len() + 1);
             assert_eq!(nodes.sizes().last(), Some(&1));
@@ -3143,23 +3772,22 @@ mod tests {
             let text =
                 "[GLR17] EVM RPC http://a.example:8545 (node 1 of 1) answered eth_getLogs with error -32005: limit \
                         exceeded";
-            let at_warn = format!("WARN {text}");
             let at_debug = format!("DEBUG {text}");
             let lines = error_lines_of("GLR17");
-            // The request of 1000 blocks at WARN, the nine requests after it and the try at DEBUG with the same text.
+            // Every refused request, the try included, at DEBUG (CRD ch.17, status note of 2026-12-19 after R17.8.2,
+            // item 5).
             assert_eq!(lines.len(), DESCENT.len() + 1);
-            assert_eq!(lines[0], at_warn);
             assert!(
-                lines[1..].iter().all(|line| *line == at_debug),
-                "a request that follows a refusal is not logged at DEBUG with the text of the WARN line"
+                lines.iter().all(|line| *line == at_debug),
+                "a refusal of the size is not logged at DEBUG by the transport"
             );
-            // The WARN lines of the node: the first refused request, then the skip. The refused try adds none.
-            let skip = first_skip_line(&nodes.direct[0], "error -32005: limit exceeded").unwrap();
-            assert_eq!(warn_lines_of("GLR17"), [at_warn, format!("WARN {skip}")]);
+            // The one WARN line of the node is the line of its refusal. The refused try adds none.
+            let refused = refused_line(&nodes.name_of(0), "error -32005: limit exceeded");
+            assert_eq!(warn_lines_of("GLR17"), [format!("WARN {refused}")]);
         }
 
         #[test]
-        fn the_transport_does_not_warn_about_a_later_read_of_a_node_that_has_a_next_size() {
+        fn the_transport_does_not_warn_about_a_refusal_of_the_size_of_a_node_asked_on_its_own() {
             let capturing = install_log_capture();
             let nodes = nodes("GLR18", &[A]);
             nodes.set(A, |node| node.accepts = 100);
@@ -3181,7 +3809,7 @@ mod tests {
                         exceeded";
             let at_debug = format!("DEBUG {text}");
             assert_eq!(error_lines_of("GLR18"), [
-                format!("WARN {text}"),
+                at_debug.clone(),
                 at_debug.clone(),
                 at_debug.clone(),
                 at_debug
@@ -3189,10 +3817,10 @@ mod tests {
         }
 
         #[test]
-        fn the_transport_warns_about_a_node_without_a_next_size_and_on_the_failover_path() {
+        fn the_transport_warns_about_another_error_and_not_about_a_refusal_on_the_failover_path() {
             let capturing = install_log_capture();
-            // A node that has no next size answers an error that is not a refusal of the range: every read asks the
-            // whole window and is warned about.
+            // A node answers an error that is not a refusal of the range: every read asks the whole window and is
+            // warned about.
             let nodes = nodes("GLR19", &[A]);
             nodes.set(A, |node| {
                 node.accepts = 0;
@@ -3226,12 +3854,18 @@ mod tests {
             let lines = error_lines_of("GLR19F");
             assert_eq!(lines.len(), requests);
             assert!(
-                lines.iter().all(|line| line.starts_with("WARN [GLR19F] EVM RPC ")),
-                "a line of the failover path is not written at WARN"
+                lines.iter().all(|line| line.starts_with("DEBUG [GLR19F] EVM RPC ")),
+                "a refusal on the failover path is not written at DEBUG"
             );
+            // The WARN lines of the failover path: the refusal of each node, which made it refused.
+            let answer = "error -32005: limit exceeded";
+            assert_eq!(warn_lines_of("GLR19F"), [
+                format!("WARN {}", refused_line(&refusing.name_of(0), answer)),
+                format!("WARN {}", refused_line(&refusing.name_of(1), answer)),
+            ]);
         }
 
-        // ---- Another JSON-RPC error on a request that follows a refusal: the read writes the WARN line ----
+        // ---- Another JSON-RPC error on a request that follows a refusal: the transport's WARN line ----
 
         /// The text of the line that says that node `node` of `ticker` answered `eth_getLogs` with `error`.
         fn error_text(ticker: &str, node: &str, error: &str) -> String {
@@ -3239,14 +3873,9 @@ mod tests {
         }
 
         #[test]
-        fn another_error_of_a_node_that_has_a_next_size_is_warned_about_by_the_read() {
+        fn another_error_of_a_node_that_has_a_next_size_is_warned_about_by_the_transport() {
             let capturing = install_log_capture();
             let nodes = nodes("GLR20", &[A, B]);
-            assert_eq!(
-                other_error_line(&nodes.direct[1], -32000, "header not found").unwrap(),
-                "[GLR20] EVM RPC http://b.example:8545 (node 2 of 2) answered eth_getLogs with error -32000: header \
-                 not found"
-            );
 
             // Node A refuses 1000 blocks, which gives it a next size, and answers every request after that one with
             // an error that is no refusal of the range.
@@ -3277,21 +3906,15 @@ mod tests {
             let node = "http://a.example:8545 (node 1 of 2)";
             let refused = error_text("GLR20", node, "-32005: limit exceeded");
             let other = error_text("GLR20", node, "-32000: header not found");
-            let (other_at_debug, other_at_warn) = (format!("DEBUG {other}"), format!("WARN {other}"));
-            // Each answer with the other error has the transport's line at DEBUG and one line of the read at WARN,
-            // with the same text.
+            let other_at_warn = format!("WARN {other}");
+            // The refusal has the transport's line at DEBUG, each answer with the other error the transport's line at
+            // WARN, and the read adds no line.
             assert_eq!(error_lines_of("GLR20"), [
-                format!("WARN {refused}"),
-                other_at_debug.clone(),
+                format!("DEBUG {refused}"),
                 other_at_warn.clone(),
-                other_at_debug,
                 other_at_warn.clone(),
             ]);
-            assert_eq!(warn_lines_of("GLR20"), [
-                format!("WARN {refused}"),
-                other_at_warn.clone(),
-                other_at_warn
-            ]);
+            assert_eq!(warn_lines_of("GLR20"), [other_at_warn.clone(), other_at_warn]);
         }
 
         #[test]
@@ -3315,11 +3938,11 @@ mod tests {
                 return;
             }
 
-            // Both lines carry the message as the node sent it, with the URL in its host-only form.
+            // The line carries the message as the node sent it, with the URL in its host-only form.
             let node = "http://k.example:8545 (node 1 of 1)";
             let other = error_text("GLR21", node, "-32000: no access to http://k.example:8545 (node 7)");
             let lines = error_lines_of("GLR21");
-            assert_eq!(lines[1..], [format!("DEBUG {other}"), format!("WARN {other}")]);
+            assert_eq!(lines[1..], [format!("WARN {other}")]);
             assert!(
                 captured_log_lines()
                     .iter()
@@ -3330,7 +3953,7 @@ mod tests {
         }
 
         #[test]
-        fn another_error_on_the_try_after_a_skip_is_warned_about_and_the_node_stays_skipped() {
+        fn another_error_on_the_try_of_a_refused_node_is_warned_about_and_the_node_stays_refused() {
             let capturing = install_log_capture();
             let nodes = nodes("GLR22", &[A]);
             nodes.set(A, |node| node.accepts = 0);
@@ -3338,9 +3961,9 @@ mod tests {
             assert_eq!(nodes.sizes(), [100, 50, 25, 12, 6, 3, 1]);
             assert_eq!(nodes.next_size_of(0), None);
 
-            // The try after the skip time is answered with an error that is no refusal of the range.
+            // The try after the refused time is answered with an error that is no refusal.
             nodes.forget_asked();
-            nodes.window.advance_skip_clock(SINGLE_BLOCK_SKIP_S);
+            nodes.window.advance_skip_clock(REFUSED_RETRY_S);
             nodes.set(A, |node| {
                 node.code = -32000;
                 node.message = "header not found";
@@ -3359,8 +3982,8 @@ mod tests {
             assert_eq!(nodes.next_size_of(0), None);
             assert_eq!(nodes.window(), CAP);
 
-            // The time of the skip did not start again: the next read makes the try at once, and the node that
-            // answers it is no longer skipped.
+            // The refused time did not start again: the next read makes the try at once, and the node that answers
+            // it is no longer refused.
             nodes.forget_asked();
             nodes.set(A, |node| node.accepts = ANY_RANGE);
             nodes.read_on(0, 5_000, 5_099).unwrap();
@@ -3374,24 +3997,21 @@ mod tests {
             let refused = error_text("GLR22", node, "-32005: limit exceeded");
             let other = error_text("GLR22", node, "-32000: header not found");
             let lines = error_lines_of("GLR22");
-            // The seven requests of the descent, then the try: the transport's line at DEBUG and the line of the
-            // read at WARN.
-            assert_eq!(lines.len(), 9);
-            assert_eq!(lines[7..], [format!("DEBUG {other}"), format!("WARN {other}")]);
-            // The WARN lines of the node: the first refused request, the skip, and the other error of the try.
-            let skip = first_skip_line(&nodes.direct[0], "error -32005: limit exceeded").unwrap();
+            // The seven refused requests of the descent at DEBUG, then the try with the transport's line at WARN.
+            assert_eq!(lines.len(), 8);
+            assert!(lines[..7].iter().all(|line| *line == format!("DEBUG {refused}")));
+            assert_eq!(lines[7], format!("WARN {other}"));
+            // The WARN lines of the node: its refusal, and the other error of the try.
+            let refusal = refused_line(&nodes.name_of(0), "error -32005: limit exceeded");
             assert_eq!(warn_lines_of("GLR22"), [
-                format!("WARN {refused}"),
-                format!("WARN {skip}"),
+                format!("WARN {refusal}"),
                 format!("WARN {other}")
             ]);
-            let skipped_again = captured_log_lines()
+            let refused_again = captured_log_lines()
                 .iter()
-                .filter(|line| {
-                    line.contains("[GLR22] ") && line.contains(" refuses eth_getLogs for a single block again")
-                })
+                .filter(|line| line.contains("[GLR22] ") && line.contains(" does not serve eth_getLogs again"))
                 .count();
-            assert_eq!(skipped_again, 0, "the other error of the try is logged as a refusal");
+            assert_eq!(refused_again, 0, "the other error of the try is logged as a refusal");
         }
 
         #[test]
@@ -3420,15 +4040,18 @@ mod tests {
                 "http://b.example:8545 (node 2 of 2)",
             );
             let at_warn = |node: &str, error: &str| format!("WARN {}", error_text("GLR23", node, error));
-            // One line per request, each written by the transport at WARN.
-            let lines = [
-                at_warn(node_a, "-32005: limit exceeded"),
-                at_warn(node_b, "-32005: limit exceeded"),
+            let at_debug = |node: &str, error: &str| format!("DEBUG {}", error_text("GLR23", node, error));
+            // One line per request, each written by the transport: the refusals at DEBUG, the other errors at WARN.
+            assert_eq!(error_lines_of("GLR23"), [
+                at_debug(node_a, "-32005: limit exceeded"),
+                at_debug(node_b, "-32005: limit exceeded"),
                 at_warn(node_a, "-32000: header not found"),
                 at_warn(node_b, "-32000: header not found"),
-            ];
-            assert_eq!(error_lines_of("GLR23"), lines);
-            assert_eq!(warn_lines_of("GLR23"), lines);
+            ]);
+            assert_eq!(warn_lines_of("GLR23"), [
+                at_warn(node_a, "-32000: header not found"),
+                at_warn(node_b, "-32000: header not found"),
+            ]);
         }
 
         #[test]
@@ -3483,5 +4106,572 @@ mod tests {
                 assert_eq!(about_w, 0, "a line about a change of the coin's window is written");
             }
         }
+
+        // ---- CRD ch.17, status note of 2026-12-19 after R17.8.2: the cutoff of each request, the late refusal,
+        // the refused nodes and the lines (T17.8.20 to T17.8.24) ----
+
+        /// The node of `ticker` at `url`, as the window state and the lines name it.
+        fn node_line(ticker: &str, url: &str, place: usize, of: usize) -> String {
+            format!("[{ticker}] {url} (node {place} of {of})")
+        }
+
+        /// T17.8.20: each request of a direct read has its own cutoff. Every answer of the node takes 3 s on the
+        /// clock of the test, inside the cutoff of 10 s; the read takes 33 s in all and is not cut.
+        #[test]
+        fn t17_8_20_each_request_of_a_direct_read_has_its_own_cutoff() {
+            let nodes = nodes("GLT20", &[A]);
+            nodes.set(A, |node| limit(node, 100, "eth_getLogs is limited to 100 blocks"));
+            let pace = nodes.paced(3_000);
+            let logs = nodes
+                .paced_read_on(&pace, 0, 0, 999)
+                .expect("a read whose every request is answered within the cutoff is not cut");
+            let mut sizes = vec![1000];
+            sizes.extend([100; 10]);
+            assert_eq!(nodes.sizes(), sizes);
+            assert_eq!(pace.now_ms(), 11 * 3_000);
+            assert!(
+                pace.now_ms() > (NODE_CUTOFF_S * 1000.) as u64,
+                "the read as a whole is not longer than the cutoff"
+            );
+            assert_eq!(blocks_of(&logs), logged_blocks(0, 999));
+            assert_eq!(nodes.node_window_of(0), 100);
+            assert_eq!(nodes.window(), CAP);
+            assert_eq!(nodes.next_size_of(0), None);
+        }
+
+        /// T17.8.20, the other side: an answer that takes longer than the cutoff ends the read with the cut, and
+        /// writes no next size.
+        #[test]
+        fn t17_8_20_a_request_that_takes_longer_than_the_cutoff_is_cut() {
+            let nodes = nodes("GLT20B", &[A]);
+            let pace = nodes.paced(11_000);
+            let text = nodes
+                .paced_read_on(&pace, 0, 0, 999)
+                .expect_err("the cutoff ends the read");
+            assert!(
+                text.contains(&format!("no answer to eth_getLogs within {} s", NODE_CUTOFF_S)),
+                "the failure is not the cut: {text}"
+            );
+            assert_eq!(nodes.sizes(), [1000]);
+            assert_eq!(nodes.next_size_of(0), None);
+            assert!(!nodes.window.is_refusing(&nodes.name_of(0)));
+        }
+
+        /// T17.8.21, first row: a refusal that arrives after the cutoff ended its request sets the next size, and
+        /// the next read asks at most that size.
+        #[test]
+        fn t17_8_21_a_refusal_that_arrives_after_the_cutoff_sets_the_next_size() {
+            let nodes = nodes("GLT21", &[A]);
+            nodes.set(A, |node| node.accepts = 100);
+            let mut ends = nodes.window.background_ends();
+            nodes.cut_every_open_request();
+            nodes.hold_replies(true);
+            let text = nodes.read_on(0, 0, 999).expect_err("the cutoff ends the read");
+            assert!(
+                text.contains("no answer to eth_getLogs within "),
+                "the failure is not the cut: {text}"
+            );
+            assert_eq!(nodes.sizes(), [1000]);
+            assert!(nodes.window.has_background(&nodes.name_of(0)));
+            assert_eq!(nodes.next_size_of(0), None);
+
+            // The refusal of 1000 blocks arrives.
+            assert_eq!(nodes.release_held(), [true]);
+            assert_eq!(block_on(ends.next()), Some(nodes.name_of(0)));
+            assert!(!nodes.window.has_background(&nodes.name_of(0)));
+            assert_eq!(nodes.next_size_of(0), Some(500));
+            assert!(!nodes.window.is_refusing(&nodes.name_of(0)));
+            assert_eq!(nodes.window(), CAP);
+
+            // The next read starts from that size.
+            nodes.hold_replies(false);
+            nodes.cut_no_request();
+            nodes.forget_asked();
+            let logs = nodes.read_on(0, 0, 999).unwrap();
+            assert_eq!(nodes.sizes()[..4], [500, 250, 125, 62]);
+            assert_eq!(blocks_of(&logs), logged_blocks(0, 999));
+            assert_eq!(nodes.node_window_of(0), 62);
+            assert_eq!(nodes.next_size_of(0), None);
+        }
+
+        /// T17.8.21, second row: a late answer that is no refusal of the size of more than one block changes
+        /// nothing: neither an answer, nor a refusal of logs, nor a refusal of one block.
+        #[test]
+        fn t17_8_21_a_late_answer_that_is_no_refusal_of_the_size_changes_nothing() {
+            let nodes = nodes("GLT21B", &[A]);
+            let mut ends = nodes.window.background_ends();
+            nodes.cut_every_open_request();
+            nodes.hold_replies(true);
+            let mut late = |range: (u64, u64)| {
+                nodes.forget_asked();
+                nodes
+                    .read_on(0, range.0, range.1)
+                    .expect_err("the cutoff ends the read");
+                assert_eq!(nodes.ranges(), [range]);
+                assert_eq!(nodes.release_held(), [true]);
+                assert_eq!(block_on(ends.next()), Some(nodes.name_of(0)));
+                assert_eq!(nodes.next_size_of(0), None);
+                assert_eq!(nodes.node_window_of(0), CAP);
+                assert!(!nodes.window.is_refusing(&nodes.name_of(0)));
+                assert_eq!(nodes.window(), CAP);
+            };
+            // The node answers the range.
+            late((0, 999));
+            // The node answers that it does not serve eth_getLogs.
+            nodes.set(A, |node| {
+                node.accepts = 0;
+                node.code = METHOD_NOT_FOUND_CODE;
+                node.message = "Method not found";
+            });
+            late((0, 999));
+            // The node refuses one block.
+            nodes.set(A, |node| {
+                node.code = LIMIT_EXCEEDED_CODE;
+                node.message = "limit exceeded";
+            });
+            late((5_000, 5_000));
+        }
+
+        /// T17.8.21, third row: a second cut request of a node starts no second background request while the first
+        /// one runs; the second request is dropped.
+        #[test]
+        fn t17_8_21_a_node_has_at_most_one_background_request() {
+            let nodes = nodes("GLT21C", &[A]);
+            nodes.set(A, |node| node.accepts = 100);
+            let mut ends = nodes.window.background_ends();
+            nodes.cut_every_open_request();
+            nodes.hold_replies(true);
+            nodes.read_on(0, 0, 999).expect_err("the cutoff ends the first read");
+            nodes.read_on(0, 0, 999).expect_err("the cutoff ends the second read");
+            assert_eq!(nodes.sizes(), [1000, 1000]);
+            // Only the first request still waits for its answer; the refusal of the second is not heard.
+            assert_eq!(nodes.release_held(), [true, false]);
+            assert_eq!(block_on(ends.next()), Some(nodes.name_of(0)));
+            assert!(!nodes.window.has_background(&nodes.name_of(0)));
+            assert_eq!(nodes.next_size_of(0), Some(500));
+            assert!(ends.try_recv().is_err(), "a second background request has ended");
+
+            // With the first one ended, the next cut request runs in the background again.
+            nodes.read_on(0, 0, 999).expect_err("the cutoff ends the third read");
+            assert!(nodes.window.has_background(&nodes.name_of(0)));
+            assert_eq!(nodes.release_held(), [true]);
+            assert_eq!(block_on(ends.next()), Some(nodes.name_of(0)));
+        }
+
+        /// T17.8.21, last row: removing the coin instance ends the background request, and so does the stop of the
+        /// node.
+        #[test]
+        fn t17_8_21_the_removal_of_the_instance_and_the_stop_of_the_node_end_a_background_request() {
+            let nodes = nodes("GLT21D", &[A]);
+            nodes.set(A, |node| node.accepts = 100);
+            let mut ends = nodes.window.background_ends();
+            nodes.cut_every_open_request();
+            nodes.hold_replies(true);
+            let ctx = MmCtxBuilder::new().into_mm_arc();
+            let owned_read = |work: &Arc<CoinWork>| {
+                let owner = BackgroundOwner {
+                    ctx: ctx.weak(),
+                    coin: OwnerCoin::Work(work.clone()),
+                };
+                let querier = nodes.querier_on(0).with_owner(owner);
+                block_on(querier.get_logs(H256::zero(), Address::zero(), 0, 999)).expect_err("the cutoff ends the read")
+            };
+
+            // The instance is removed: its work is aborted.
+            let work = CoinWork::new();
+            owned_read(&work);
+            assert!(
+                nodes.window.has_background(&nodes.name_of(0)),
+                "the cut request was not kept"
+            );
+            work.abort_all();
+            assert_eq!(block_on(ends.next()), Some(nodes.name_of(0)));
+            assert!(!nodes.window.has_background(&nodes.name_of(0)));
+            assert_eq!(nodes.release_held(), [false], "the request goes on after the removal");
+            assert_eq!(nodes.next_size_of(0), None);
+
+            // The node stops.
+            let work = CoinWork::new();
+            owned_read(&work);
+            assert!(
+                nodes.window.has_background(&nodes.name_of(0)),
+                "the cut request was not kept"
+            );
+            ctx.stop().unwrap();
+            assert_eq!(block_on(ends.next()), Some(nodes.name_of(0)));
+            assert_eq!(nodes.release_held(), [false], "the request goes on after the stop");
+            assert_eq!(nodes.next_size_of(0), None);
+            assert!(work.is_empty(), "the ended request left its handle with the instance");
+            assert!(
+                ctx.abort_handlers.lock().unwrap().is_empty(),
+                "the ended request left its handle with the node"
+            );
+        }
+
+        /// The node that answers -32601 "Method not found".
+        fn method_not_found(node: &mut Script) {
+            node.accepts = 0;
+            node.code = METHOD_NOT_FOUND_CODE;
+            node.message = "Method not found";
+        }
+
+        /// T17.8.22, first row: what makes a node refused.
+        #[test]
+        fn t17_8_22_what_makes_a_node_refused() {
+            let nodes = nodes("GLT22", &[A, B, C]);
+            nodes.set(A, method_not_found);
+            nodes.set(B, |node| {
+                node.accepts = 0;
+                node.code = -32000;
+                node.message = "the method eth_getLogs does not exist/is not available";
+            });
+            nodes.set(C, |node| node.accepts = 0);
+            for index in [0, 1] {
+                nodes.forget_asked();
+                let text = nodes.read_on(index, 0, 999).expect_err("the read fails");
+                assert!(
+                    text.contains(LOGS_NOT_SERVED),
+                    "the failure is not the fixed text: {text}"
+                );
+                // No descent: the answer is not about the size.
+                assert_eq!(nodes.sizes(), [1000]);
+                assert!(nodes.window.is_refusing(&nodes.name_of(index)));
+            }
+            nodes.forget_asked();
+            assert_single_block_refusal(nodes.read_on(2, 0, 999));
+            assert_eq!(nodes.sizes(), DESCENT);
+            assert!(nodes.window.is_refusing(&nodes.name_of(2)));
+            assert_eq!(nodes.window(), CAP);
+
+            // The same answers make a node refused on the failover path.
+            let nodes = self::nodes("GLT22F", &[A, B, C]);
+            nodes.set(A, method_not_found);
+            nodes.set(B, |node| {
+                node.accepts = 0;
+                node.code = -32000;
+                node.message = "eth_getLogs is disabled on this node";
+            });
+            nodes.set(C, |node| node.accepts = 0);
+            // Node C refuses every size; the refused nodes A and B, asked after it from the second request on, do
+            // not end its descent.
+            let text = nodes.read(0, 999).expect_err("the read fails");
+            assert!(text.contains(LOGS_NOT_SERVED), "{text}");
+            let sizes: Vec<u64> = nodes
+                .asked()
+                .iter()
+                .filter(|asked| asked.host == host_of(C))
+                .map(|asked| asked.to - asked.from + 1)
+                .collect();
+            assert_eq!(sizes, DESCENT);
+            for index in 0..3 {
+                assert!(nodes.window.is_refusing(&nodes.name_of(index)));
+            }
+            assert_eq!(nodes.window(), CAP);
+            // Without a phrase or a size refusal of one block, an error is no refusal of logs.
+            let nodes = self::nodes("GLT22N", &[A]);
+            nodes.set(A, |node| {
+                node.accepts = 0;
+                node.code = -32000;
+                node.message = "eth_getLogs failed: internal error";
+            });
+            nodes.read_on(0, 0, 999).expect_err("the read fails");
+            assert!(!nodes.window.is_refusing(&nodes.name_of(0)));
+        }
+
+        /// T17.8.22, second row: a read of a refused node on its own fails without a request, and the failover path
+        /// asks the refused node after the others.
+        #[test]
+        fn t17_8_22_a_refused_node_is_skipped_on_its_own_and_asked_last_on_the_failover_path() {
+            let nodes = nodes("GLT22R", &[A, B, C]);
+            nodes.set(A, method_not_found);
+            nodes.read_on(0, 0, 999).expect_err("the read fails");
+            assert!(nodes.window.is_refusing(&nodes.name_of(0)));
+            nodes.set(A, |node| node.accepts = ANY_RANGE);
+
+            // On its own: no request.
+            nodes.forget_asked();
+            assert_skipped(nodes.read_on(0, 0, 999));
+            assert_eq!(nodes.asked(), []);
+
+            // The failover path asks node B first, which answers.
+            nodes.read(0, 999).unwrap();
+            assert_eq!(nodes.hosts(), [host_of(B)]);
+            assert!(nodes.window.is_refusing(&nodes.name_of(0)));
+
+            // While the other nodes fail, the refused node is asked last, and its answer makes it serve again.
+            nodes.forget_asked();
+            nodes.set(B, |node| node.down = true);
+            nodes.set(C, |node| node.down = true);
+            let logs = nodes.read(0, 999).expect("the refused node is asked last");
+            assert_eq!(nodes.hosts(), [host_of(B), host_of(C), host_of(A)]);
+            assert_eq!(blocks_of(&logs), logged_blocks(0, 999));
+            assert!(!nodes.window.is_refusing(&nodes.name_of(0)));
+            nodes.forget_asked();
+            nodes.read_on(0, 0, 999).unwrap();
+            assert_eq!(nodes.ranges(), [(0, 999)]);
+        }
+
+        /// T17.8.22, third row: after one hour a read asks the refused node for one block; an answer makes it serve
+        /// again and the read goes on, a refusal keeps it refused for another hour.
+        #[test]
+        fn t17_8_22_a_refused_node_is_tried_with_one_block_after_one_hour() {
+            let nodes = nodes("GLT22H", &[A]);
+            nodes.set(A, method_not_found);
+            nodes.read_on(0, 5_000, 5_999).expect_err("the read fails");
+            nodes.forget_asked();
+            nodes.window.advance_skip_clock(REFUSED_RETRY_S - 1);
+            assert_skipped(nodes.read_on(0, 5_000, 5_999));
+            assert_eq!(nodes.asked(), []);
+
+            // The try is refused: another hour.
+            nodes.window.advance_skip_clock(1);
+            let text = nodes.read_on(0, 5_000, 5_999).expect_err("the try is refused");
+            assert!(
+                text.contains(LOGS_NOT_SERVED),
+                "the failure is not the fixed text: {text}"
+            );
+            assert!(
+                text.contains("Method not found"),
+                "the node's answer is not in the failure: {text}"
+            );
+            assert_eq!(nodes.ranges(), [(5_000, 5_000)]);
+            nodes.forget_asked();
+            nodes.window.advance_skip_clock(REFUSED_RETRY_S - 1);
+            assert_skipped(nodes.read_on(0, 5_000, 5_999));
+            assert_eq!(nodes.asked(), []);
+
+            // The try is answered: the node serves again, and the read goes on with the rest of its range.
+            nodes.set(A, |node| node.accepts = ANY_RANGE);
+            nodes.window.advance_skip_clock(1);
+            let logs = nodes.read_on(0, 5_000, 5_999).unwrap();
+            assert_eq!(nodes.ranges(), [(5_000, 5_000), (5_001, 5_999)]);
+            assert_eq!(blocks_of(&logs), logged_blocks(5_000, 5_999));
+            assert!(!nodes.window.is_refusing(&nodes.name_of(0)));
+        }
+
+        /// T17.8.22, last row: a token sees the state of its platform's node, and the other way round.
+        #[test]
+        fn t17_8_22_a_token_shares_the_state_of_its_platforms_node() {
+            let nodes = nodes("GLT22T", &[A, B]);
+            let read_of_token = |index: usize| {
+                let token = nodes.querier_of("GLT22T-TOKEN", index);
+                block_on(token.get_logs(H256::zero(), Address::zero(), 0, 999))
+            };
+            nodes.set(A, method_not_found);
+            nodes.read_on(0, 0, 999).expect_err("the read fails");
+            nodes.forget_asked();
+            assert_skipped(read_of_token(0));
+            assert_eq!(nodes.asked(), []);
+
+            nodes.set(B, method_not_found);
+            read_of_token(1).expect_err("the read fails");
+            nodes.forget_asked();
+            assert_skipped(nodes.read_on(1, 0, 999));
+            assert_eq!(nodes.asked(), []);
+        }
+
+        /// T17.8.23: a refusal of the size of more than one block never makes a node refused, and an answer that
+        /// says the blocks are pruned or too old is an ordinary failure.
+        #[test]
+        fn t17_8_23_what_never_makes_a_node_refused() {
+            let nodes = nodes("GLT23", &[A]);
+            nodes.set(A, |node| node.accepts = 500);
+            nodes.read_on(0, 0, 999).unwrap();
+            assert_eq!(nodes.sizes(), [1000, 500, 500]);
+            assert_eq!(nodes.node_window_of(0), 500);
+            assert!(!nodes.window.is_refusing(&nodes.name_of(0)));
+
+            // Each of these answers names the blocks as pruned or too old; some of them name a range or have the
+            // code of a size refusal as well.
+            let lookback: [(i64, &'static str); 5] = [
+                (-32000, "block 5000 is pruned"),
+                (-32000, "missing trie node 0ab1 (path ) for the block range"),
+                (LIMIT_EXCEEDED_CODE, "header not found"),
+                (-32000, "history for this block range is not available"),
+                (-32602, "requested blocks are too old for this limit"),
+            ];
+            for (place, (code, message)) in lookback.into_iter().enumerate() {
+                let nodes = self::nodes(&format!("GLT23L{place}"), &[A]);
+                nodes.set(A, |node| {
+                    node.accepts = 0;
+                    node.code = code;
+                    node.message = message;
+                });
+                // A request of one block.
+                let text = nodes.read_on(0, 5_000, 5_000).expect_err("the read fails");
+                assert!(
+                    text.contains(message),
+                    "the node's answer is not in the failure: {text}"
+                );
+                assert!(
+                    !text.contains(SINGLE_BLOCK_REFUSED) && !text.contains(LOGS_NOT_SERVED),
+                    "{text}"
+                );
+                assert!(!nodes.window.is_refusing(&nodes.name_of(0)), "{message}");
+                // A request of the whole window: no smaller request follows.
+                nodes.forget_asked();
+                nodes.read_on(0, 0, 999).expect_err("the read fails");
+                assert_eq!(nodes.sizes(), [1000], "{message}");
+                assert_eq!(nodes.next_size_of(0), None, "{message}");
+                assert_eq!(nodes.node_window_of(0), CAP, "{message}");
+                // The failover path.
+                nodes.read(5_000, 5_000).expect_err("the read fails");
+                nodes.read(0, 999).expect_err("the read fails");
+                assert!(!nodes.window.is_refusing(&nodes.name_of(0)), "{message}");
+                assert_eq!(nodes.window(), CAP, "{message}");
+            }
+        }
+
+        /// T17.8.24, first row: a node with a range limit, asked on its own, writes one WARN line, the line of its
+        /// window; the transport writes its refusals at DEBUG.
+        #[test]
+        fn t17_8_24_a_node_with_a_range_limit_writes_one_warn_line() {
+            let capturing = install_log_capture();
+            let nodes = nodes("GLT24A", &[A]);
+            nodes.set(A, |node| limit(node, 100, "eth_getLogs is limited to 100 blocks"));
+            nodes.read_on(0, 0, 999).unwrap();
+            nodes.read_on(0, 1_000, 1_999).unwrap();
+            assert_eq!(nodes.node_window_of(0), 100);
+            if !capturing {
+                return;
+            }
+            let window = first_node_window_line(
+                &nodes.direct[0],
+                100,
+                "error -32602: eth_getLogs is limited to 100 blocks",
+            )
+            .unwrap();
+            assert_eq!(warn_lines_of("GLT24A"), [format!("WARN {window}")]);
+            let lines = error_lines_of("GLT24A");
+            assert_eq!(lines.len(), 1);
+            assert!(lines.iter().all(|line| line.starts_with("DEBUG ")), "{lines:?}");
+        }
+
+        /// T17.8.24, second row: a node that refuses every range writes one WARN line, the line of its refusal.
+        #[test]
+        fn t17_8_24_a_node_that_refuses_every_range_writes_one_warn_line() {
+            let capturing = install_log_capture();
+            let nodes = nodes("GLT24B", &[A]);
+            nodes.set(A, |node| node.accepts = 0);
+            assert_single_block_refusal(nodes.read_on(0, 0, 999));
+            nodes.window.advance_skip_clock(REFUSED_RETRY_S);
+            assert_single_block_refusal(nodes.read_on(0, 0, 999));
+            if !capturing {
+                return;
+            }
+            let refused = refused_line(&node_line("GLT24B", A, 1, 1), "error -32005: limit exceeded");
+            assert_eq!(warn_lines_of("GLT24B"), [format!("WARN {refused}")]);
+            let again = refused_again_line(&node_line("GLT24B", A, 1, 1), "error -32005: limit exceeded");
+            let written = captured_log_lines()
+                .into_iter()
+                .filter(|line| *line == format!("DEBUG {again}"))
+                .count();
+            assert_eq!(written, 1);
+        }
+
+        /// T17.8.24, third row: a descent on the failover path writes only the WARN line of the first reduction of
+        /// `W`.
+        #[test]
+        fn t17_8_24_a_descent_on_the_failover_path_writes_only_the_warn_line_of_w() {
+            let capturing = install_log_capture();
+            let nodes = nodes("GLT24C", &[A, B]);
+            nodes.set(A, |node| node.accepts = 100);
+            nodes.set(B, |node| node.accepts = 100);
+            nodes.read(0, 999).unwrap();
+            assert_eq!(nodes.window(), 62);
+            if !capturing {
+                return;
+            }
+            let warned = warn_lines_of("GLT24C");
+            assert_eq!(warned.len(), 1, "{warned:?}");
+            assert!(
+                warned[0]
+                    .starts_with("WARN [GLT24C] a node refused the eth_getLogs block range; the window is now 62 "),
+                "{warned:?}"
+            );
+            assert!(error_lines_of("GLT24C").iter().all(|line| line.starts_with("DEBUG ")));
+        }
+
+        /// T17.8.24, last row: an error that is no refusal still writes the transport's WARN line.
+        #[test]
+        fn t17_8_24_another_error_writes_the_warn_line_of_the_transport() {
+            let capturing = install_log_capture();
+            let nodes = nodes("GLT24D", &[A]);
+            nodes.set(A, |node| {
+                node.accepts = 0;
+                node.code = -32000;
+                node.message = "internal error";
+            });
+            nodes.read_on(0, 0, 999).expect_err("the read fails");
+            if !capturing {
+                return;
+            }
+            let line = format!(
+                "WARN {}",
+                error_text(
+                    "GLT24D",
+                    "http://a.example:8545 (node 1 of 1)",
+                    "-32000: internal error"
+                )
+            );
+            assert_eq!(warn_lines_of("GLT24D"), [line]);
+        }
+    }
+
+    #[test]
+    fn a_lookback_answer_is_checked_before_a_size_refusal_and_a_refusal_of_logs() {
+        for message in [
+            "pruned",
+            "missing trie node",
+            "header not found",
+            "block is too old",
+            "ancient block",
+            "History is not available",
+            "history unavailable for this range",
+        ] {
+            assert!(lookback_failure(message), "{message}");
+            assert_eq!(classify_logs_error(LIMIT_EXCEEDED_CODE, message), LogsError::Lookback);
+            assert_eq!(classify_logs_error(METHOD_NOT_FOUND_CODE, message), LogsError::Lookback);
+        }
+        // "history" alone, or "not available" alone, is no lookback answer.
+        assert!(!lookback_failure("history"));
+        assert!(!lookback_failure("eth_getLogs is not available"));
+        assert!(!lookback_failure("pruning is off (node http://pruned.example)"));
+    }
+
+    #[test]
+    fn a_refusal_of_logs_needs_the_code_or_the_method_with_a_phrase() {
+        assert!(logs_refusal(METHOD_NOT_FOUND_CODE, "Method not found"));
+        for phrase in [
+            "not found",
+            "does not exist",
+            "not supported",
+            "unsupported",
+            "disabled",
+            "not available",
+        ] {
+            assert!(
+                logs_refusal(-32000, &format!("the method eth_getLogs {phrase}")),
+                "{phrase}"
+            );
+            assert!(logs_refusal(-32000, &format!("ETH_GETLOGS {phrase}")), "{phrase}");
+            assert!(!logs_refusal(-32000, &format!("the method {phrase}")), "{phrase}");
+        }
+        assert!(!logs_refusal(-32000, "eth_getLogs failed"));
+        // The node's name the transport appends takes no part.
+        assert!(!logs_refusal(
+            -32000,
+            "internal error (node http://eth_getlogs-disabled.example)"
+        ));
+        // A size refusal comes before a refusal of logs.
+        assert!(matches!(
+            classify_logs_error(-32000, "eth_getLogs is not supported for more than 100 blocks"),
+            LogsError::Size(_)
+        ));
+        assert_eq!(
+            classify_logs_error(-32000, "eth_getLogs is not supported"),
+            LogsError::NotServed
+        );
+        assert_eq!(classify_logs_error(-32000, "internal error"), LogsError::Other);
     }
 }

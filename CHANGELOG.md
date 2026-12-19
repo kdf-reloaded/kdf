@@ -440,6 +440,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   answered when the coin was enabled: a coin with two hosts, one of them down at that moment, started no swap until
   it was enabled again. Now it does as soon as the second host answers. Detail: PR #647; CRD ch.51 R100,
   status note of 2026-12-16.
+- **The event-log reads of swaps learn the limits of slow EVM nodes and leave out nodes that serve no logs.** These
+  reads look for a swap payment's claim or refund in the `eth_getLogs` answers of each node. Three changes:
+  - **A time limit per request.** When one node is asked on its own, each request now has its own limit of 10
+    seconds. Before, one limit of 10 seconds covered all the requests for one range. A node that took longer than
+    that to refuse a range never got a smaller range, so every read failed the same way. A request that reaches
+    the limit now goes on in the background, up to 30 seconds from its start. A refusal of the range that comes in
+    that time sets the size of the node's next request. At most one such request runs per node.
+  - **Nodes that serve no logs.** A node is now marked as not serving logs when it answers `eth_getLogs` with
+    "method not found" (code -32601), or names the method as not found, not supported, disabled or not available.
+    The same applies, as before, to a node that refuses a single block. Such a node is not asked for logs on its
+    own for an hour; then one request of a single block tries it again. Requests that go to the coin's nodes in
+    turn now ask it last for logs, where before they asked it on every read. An answer to a log request makes the
+    node serve logs again. This replaces the ten-minute pause of a node that refused a single block. An answer that
+    says the blocks are pruned or too old is a plain failure. It never marks the node and never lowers its
+    request size.
+  - **One warning per node.** A node's first smaller range or its first refusal writes one WARN line in the log.
+    Later changes of the same node are logged at INFO or DEBUG, and a node that serves logs again writes one INFO
+    line. The transport's own line about a refusal of the range or of logs is now at DEBUG. Other errors keep
+    their WARN line.
+
+  This applies to ETH, ERC20 tokens and the other EVM coins, and to the V1 and V2 swap reads. Nothing needs to be
+  done. Detail: PR #N; CRD ch.17, status note of 2026-12-19 after R17.8.2.
 
 #### Code scanning
 

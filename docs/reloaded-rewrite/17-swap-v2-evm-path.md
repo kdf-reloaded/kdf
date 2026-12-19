@@ -614,6 +614,93 @@ shrinking would hide that.
 > so no switch exists. The reference's behavior on this point was not
 > checked.
 
+> **Status note (2026-12-19, Reloaded-original, clean side; maintainer
+> request of 2026-12-19).** *Log reads that converge and remember.* Public
+> nodes showed three gaps. A node that refuses a range slowly never kept a
+> smaller size, because one time bound covered every request of a window. A
+> node that does not serve `eth_getLogs` at all was asked again on every read
+> of the failover path. And a node's first descent wrote more than one WARN
+> line. Where this note differs from the notes of 2026-12-11 and 2026-12-14
+> above, this note holds. No existing sentence is changed.
+>
+> 1. *A time bound per request.* A read of one node bounds each request it
+>    sends by the per-node cutoff of [chapter 35](35-evm-v2-activation-rpcs.md)
+>    §35.1.F (10 s), and no longer bounds all the requests for one window
+>    together. The read as a whole stays bounded by its caller.
+> 2. *A refusal that comes late.* A request that the cutoff ends for its read
+>    goes on until the node's own exchange timeout of chapter 35 (30 s after
+>    its start). If it then ends with a refusal of the size of more than one
+>    block, it sets the node's next size by item 1 of the note of 2026-12-11.
+>    Any other ending, an answer included, changes nothing. At most one such
+>    request runs per node. It ends when the coin is deactivated or the node
+>    is stopped. A request of a coin instance that is not the active one of
+>    its ticker is not kept.
+> 3. *Logs not served.* For log reads, a node is either *serving* or
+>    *refused*. Every node starts as serving; a token shares the state with
+>    its platform. A node becomes refused when:
+>    - it refuses the size of a request of one block (R17.8.2); or
+>    - it answers `eth_getLogs` with JSON-RPC code -32601; or
+>    - its message names the method together with "not found", "does not
+>      exist", "not supported", "unsupported", "disabled" or "not available".
+>
+>    This replaces item 3 of the note of 2026-12-11, its 600 s included:
+>    - A read that asks a refused node on its own fails without a request.
+>      In an agreed read, that node counts as a node without an answer.
+>    - The failover path asks a refused node for logs only after every node
+>      that serves logs, and before the nodes that node health asks last
+>      (chapter 35). For the other methods, its place in the list does not
+>      change.
+>    - The failover path returns the error of the last node it asked. When
+>      that is a refusal of logs while another node of the same request
+>      refused the size of more than one block, the descent goes on from the
+>      smallest size such a refusal gave.
+>    - One hour after the refusal, the first read that asks the node on its
+>      own asks it for the first block of its range only, one read at a time.
+>      An answer makes the node serving again, and the read goes on with the
+>      rest of its range. A refusal keeps the node refused for another hour.
+>      Any other ending leaves the node refused, and the next read tries
+>      again.
+>    - An answered log request of the failover path also makes a refused
+>      node serving.
+> 4. *What never makes a node refused.* A refusal of the size of more than
+>    one block only lowers the node's size, as before.
+>
+>    An answer whose message says that the blocks asked are pruned or too old
+>    is no refusal of the size and does not make the node refused. It is an
+>    ordinary failure of that request. Such a message names one of
+>    "pruned", "missing trie node", "header not found", "too old" or
+>    "ancient", or the word "history" together with "not available" or
+>    "unavailable". This phrase set is checked before the size phrases of
+>    R17.8.2.
+> 5. *Log lines.* All lines are in the form of chapter 35 R35.1.16.
+>    - *One WARN at the first descent.* A node's first descent in the coin
+>      session writes exactly one WARN line. That is the line of its first
+>      smaller window (item 6 of the note of 2026-12-14), or the line of its
+>      refusal when the node becomes refused first. No later window or
+>      refusal of the node in the session writes a WARN line.
+>    - *The transport's line.* Its own error line (chapter 35 R35.1.15) is
+>      written at DEBUG for every answer that is a refusal of the size or a
+>      refusal of logs, both for a node asked on its own and on the failover
+>      path.
+>    - *Changes of `W`.* On the failover path, the WARN line of the first
+>      reduction of `W` (R17.8.2) is the only WARN line of a descent.
+>    - *A refused node.* It writes one INFO line when it serves logs again. A
+>      later refusal of the same node is logged at DEBUG.
+>    - *Other errors.* An error that is no refusal keeps the transport's WARN
+>      line.
+> 6. *Kept as it was.* These stay unchanged:
+>    - the code and the size phrases of R17.8.2;
+>    - the next size and the window of a node, apart from item 2;
+>    - `W` and its bounds, R17.8.1, R17.8.3 and R17.8.3a;
+>    - the form of every request.
+>
+> The agreed spend read of a V2 payment asks each node on its own through
+> the same reads, so items 1 to 5 hold for it too. The other V2 log reads go
+> over the failover path, which asks refused nodes last. A log line is not
+> peer-visible and no request to a node changes its form, so no switch
+> exists. The reference's behavior on these points was not checked. Test
+> rows T17.8.20 to T17.8.25.
+
 **R17.8.3. The wait for a payment's spend.** While a node waits for one of its
 own V1 payments to be spent, it searches forward from a cursor.
 - The cursor starts at the block of the payment's receipt when that is known,
@@ -1258,6 +1345,55 @@ names that limit (the status note of 2026-12-14 after R17.8.2):
 - the first reduction of a node writes one WARN line and a later one an
   INFO line.
 
+**T17.8.20. A time bound per request** (the status note of 2026-12-19 after
+R17.8.2, item 1). A scripted node refuses ranges above 100 blocks. Each of
+its requests is answered inside the per-node cutoff, but all of them
+together take longer than the cutoff. One read of a window of 1,000 blocks
+ends with the node's window at 100. The test runs without real waits: a
+time source or a cutoff that the test controls.
+
+**T17.8.21. A refusal that comes late** (item 2). A scripted node refuses
+a range only after the read's cutoff has ended its request:
+- once the refusal arrives, the node's next size is set, and the next read
+  asks at most that size;
+- a late answer that is no refusal of the size changes nothing;
+- a second cut request of the same node starts no second background
+  request while the first one runs;
+- deactivating the coin ends the background request.
+
+**T17.8.22. Logs not served** (item 3):
+- *What makes a node refused.* Each of these makes the node refused:
+  - code -32601;
+  - a message such as "the method eth_getLogs does not exist/is not
+    available";
+  - a refusal of the size of one block.
+- *Reads of a refused node.* A read of that node on its own fails without a
+  request. On the failover path, a log read asks the other nodes first and
+  the refused node last.
+- *After one hour.* A read asks the refused node for one block. An answer
+  makes it serving again and the read goes on with the rest of its range.
+  A refusal keeps it refused for another hour.
+- *A token.* It sees the state of its platform's node.
+
+**T17.8.23. What never makes a node refused** (item 4). A refusal of 500
+blocks lowers the node's size and leaves it serving. An answer to a request
+of one block that says the block is pruned or missing trie node is an
+ordinary failure. It neither makes the node refused nor shrinks a size.
+
+**T17.8.24. One WARN at the first descent** (item 5):
+- A node with a range limit, asked on its own, writes exactly one WARN line
+  from its first refusal to its first answered smaller window. The
+  transport's lines are at DEBUG.
+- A node that refuses every range writes exactly one WARN line, the line
+  of its refusal.
+- On the failover path, a descent writes only the WARN line of the first
+  reduction of `W`.
+- An error that is no refusal still writes the transport's WARN line.
+
+**T17.8.25. A running read keeps its nodes.** A node that becomes refused
+while an agreed read is running is skipped by the reads that follow. The
+read that is running goes on with the other nodes, as before.
+
 ---
 
 ## 17.13 Out of scope / known limitations
@@ -1478,4 +1614,11 @@ The chapter relies on one baseline-state claim:
   Written by a session that never read the forbidden corpus, from this
   repository's own code. The reference's behavior on this point was not
   checked. It takes no forbidden-class input, so chapter 01 R38 is not
+  engaged and no gate pass is required. No cleared sentence was edited.
+- *Clean-side addition (2026-12-19) -- the status note of 2026-12-19 after
+  R17.8.2 and T17.8.20 to T17.8.25.* Reloaded-original. It records the
+  maintainer's request of 2026-12-19 on log reads that converge and
+  remember. Written by a session that never read the forbidden corpus, from
+  this repository's own code. The reference's behavior on these points was
+  not checked. It takes no forbidden-class input, so chapter 01 R38 is not
   engaged and no gate pass is required. No cleared sentence was edited.
