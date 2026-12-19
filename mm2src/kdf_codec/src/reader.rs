@@ -1,5 +1,5 @@
 //! Read side of the codec: [`Reader`], [`Deserializable`], the `Error`
-//! type, the `CoinVariant` dispatch hint, and the [`deserialize`] helpers.
+//! type, and the [`deserialize`] helpers.
 //!
 //! KDF-original.
 
@@ -64,79 +64,17 @@ pub trait Deserializable {
         T: io::Read;
 }
 
-/// Coin-family dispatch hint carried by the [`Reader`]. Lets the
-/// `Transaction` and `BlockHeader` deserializers reach for Qtum-specific
-/// fields when the input came from a Qtum chain. New variants are added
-/// as Phase B reaches additional coins.
-///
-/// `Riecoin` and `KawpowAuxpowMixed` are the two header layouts a coin selects through the
-/// Reloaded-only `protocol.header_layout` key (CRD ch.37 R37.5.9); they are never
-/// inferred from a version value. `Lbc`, `Pivx` and `Kerrigan` are the readers of the `"LBC"`,
-/// `"PIVX"` and `"KRGN"` values of `chain_variant` (R37.5.2, R37.5.5, R37.5.11); no `header_layout`
-/// value names them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CoinVariant {
-    Standard,
-    Qtum,
-    /// 112-byte Riecoin header: 64-bit time, 256-bit nonce.
-    Riecoin,
-    /// Per-header choice by the AuxPoW flag: set -> std-80, clear -> 120-byte KawPoW.
-    KawpowAuxpowMixed,
-    /// 112-byte LBRY header: claim-trie root after the Merkle root, in every header.
-    Lbc,
-    /// PIVX: std-80, plus a 32-byte field after the nonce for header versions 4-6 and 8 and above.
-    Pivx,
-    /// Kerrigan: the layout of each header follows the mining algorithm in bits 8 to 11 of its own
-    /// version (CRD ch.37 R37.5.11): 0 is the standard 80 bytes, 2 is KawPoW (the standard 80 bytes
-    /// with the 32-bit nonce kept, then height, 64-bit nonce and mix hash, 124 bytes), 4 and 6 are the
-    /// Equihash form (a 32-byte reserved field before the time, a 256-bit nonce and a length-prefixed
-    /// solution); any other value is an error.
-    Kerrigan,
-}
-
-impl CoinVariant {
-    pub fn is_qtum(&self) -> bool { matches!(self, CoinVariant::Qtum) }
-
-    /// The layout a `header_layout` coin-configuration value names, or `None` for an
-    /// unrecognized value. The one place the key's value spellings are defined.
-    pub fn from_header_layout(value: &str) -> Option<Self> {
-        match value {
-            "riecoin" => Some(CoinVariant::Riecoin),
-            "kawpow_auxpow_mixed" => Some(CoinVariant::KawpowAuxpowMixed),
-            _ => None,
-        }
-    }
-}
-
 /// Stateful reader over an arbitrary `io::Read`. Keeps a one-byte
-/// look-ahead used by `is_finished`, plus the `CoinVariant` dispatch
-/// hint (default `Standard`).
+/// look-ahead used by `is_finished`.
 #[derive(Debug)]
 pub struct Reader<T> {
     buffer: T,
     peeked: Option<u8>,
-    coin_variant: CoinVariant,
 }
 
 impl<'a> Reader<&'a [u8]> {
-    /// Construct a reader over a borrowed byte slice (variant defaults
-    /// to `Standard`).
-    pub fn new(buffer: &'a [u8]) -> Self {
-        Reader {
-            buffer,
-            peeked: None,
-            coin_variant: CoinVariant::Standard,
-        }
-    }
-
-    /// Construct a reader with an explicit coin variant.
-    pub fn new_with_coin_variant(buffer: &'a [u8], coin_variant: CoinVariant) -> Self {
-        Reader {
-            buffer,
-            peeked: None,
-            coin_variant,
-        }
-    }
+    /// Construct a reader over a borrowed byte slice.
+    pub fn new(buffer: &'a [u8]) -> Self { Reader { buffer, peeked: None } }
 
     /// How many bytes of the slice are not consumed yet, a byte held by [`Reader::is_finished`]'s
     /// look-ahead included.
@@ -174,7 +112,6 @@ where
         Reader {
             buffer: read,
             peeked: None,
-            coin_variant: CoinVariant::Standard,
         }
     }
 
@@ -257,9 +194,6 @@ where
             Err(_) => true,
         }
     }
-
-    /// Borrow the active coin variant.
-    pub fn coin_variant(&self) -> &CoinVariant { &self.coin_variant }
 }
 
 /// Iterator that lazily decodes a homogeneous stream of `T` until the

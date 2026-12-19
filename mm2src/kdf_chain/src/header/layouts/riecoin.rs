@@ -6,6 +6,7 @@ use crate::header::{BlockHeader, BlockHeaderBits, BlockHeaderNonce};
 use serialization::Reader;
 
 /// The Riecoin layout.
+#[derive(Debug)]
 pub(crate) struct Riecoin;
 
 impl HeaderLayout for Riecoin {

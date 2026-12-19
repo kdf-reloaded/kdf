@@ -13,6 +13,7 @@ use std::io;
 pub(crate) const QTUM_BLOCK_HEADER_VERSION: u32 = 0x2000_0000;
 
 /// The Qtum layout.
+#[derive(Debug)]
 pub(crate) struct Qtum;
 
 impl HeaderLayout for Qtum {

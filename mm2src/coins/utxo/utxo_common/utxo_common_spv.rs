@@ -535,7 +535,7 @@ mod reorg_tests {
 
     fn template_header() -> BlockHeader {
         let bytes = hex::decode(TEMPLATE_HEADER_HEX).unwrap();
-        deserialize(bytes.as_slice()).unwrap()
+        chain::read_header(chain::header_layouts::DETECT, &bytes, 0).unwrap()
     }
 
     fn header_with(prev: H256, nonce: u32) -> BlockHeader {

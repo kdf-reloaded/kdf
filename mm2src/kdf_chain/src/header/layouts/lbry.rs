@@ -7,6 +7,7 @@ use crate::header::{BlockHeader, BlockHeaderBits, BlockHeaderNonce};
 use serialization::Reader;
 
 /// The LBRY layout.
+#[derive(Debug)]
 pub(crate) struct Lbry;
 
 impl HeaderLayout for Lbry {

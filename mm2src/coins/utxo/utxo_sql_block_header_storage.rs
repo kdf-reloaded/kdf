@@ -447,7 +447,6 @@ mod sql_block_headers_storage_tests {
     use crate::utxo::rpc_clients::ElectrumBlockHeaderV14;
     use common::block_on;
     use primitives::hash::H256;
-    use serialization::deserialize;
 
     #[test]
     fn test_init_collection() {
@@ -521,7 +520,7 @@ mod sql_block_headers_storage_tests {
 
         let hex = "0000002076d41d3e4b0bfd4c0d3b30aa69fdff3ed35d85829efd04000000000000000000b386498b583390959d9bac72346986e3015e83ac0b54bc7747a11a494ac35c94bb3ce65a53fb45177f7e311c";
         let bytes = hex::decode(hex).unwrap();
-        let header: BlockHeader = deserialize(bytes.as_slice()).unwrap();
+        let header: BlockHeader = chain::read_header(chain::header_layouts::DETECT, &bytes, 0).unwrap();
         let bits = block_header_bits_u32(&header);
 
         // Empty store.

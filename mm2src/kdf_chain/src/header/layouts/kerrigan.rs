@@ -24,6 +24,7 @@ const KERRIGAN_ALGO_EQUIHASH_192_7: u32 = 0x0600;
 const KERRIGAN_MAX_SOLUTION_BYTES: usize = 1400;
 
 /// The Kerrigan layout.
+#[derive(Debug)]
 pub(crate) struct Kerrigan;
 
 impl HeaderLayout for Kerrigan {

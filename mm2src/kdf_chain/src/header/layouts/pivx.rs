@@ -9,6 +9,7 @@ use crate::header::BlockHeader;
 use serialization::Reader;
 
 /// The PIVX layout.
+#[derive(Debug)]
 pub(crate) struct Pivx;
 
 impl HeaderLayout for Pivx {

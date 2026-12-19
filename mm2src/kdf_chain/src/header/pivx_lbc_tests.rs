@@ -73,7 +73,7 @@ fn pivx_every_era_window_reads_with_exact_sizes_and_bytes() {
         let served = fixture(hex);
         let pieces = split(&served, pivx_size);
         assert_eq!(pieces.len(), 11, "{name}");
-        let headers = BlockHeader::list_from_served_bytes(&served, 11, CoinVariant::Pivx).unwrap();
+        let headers = read_header_list(layouts::PIVX, &served, 11, 0).unwrap();
         assert_eq!(headers.len(), 11, "{name}");
         for (header, piece) in headers.iter().zip(&pieces) {
             assert_eq!(
@@ -91,7 +91,7 @@ fn pivx_every_era_window_reads_with_exact_sizes_and_bytes() {
         }
         // Each header alone, too.
         for piece in &pieces {
-            let one = BlockHeader::from_served_bytes(piece, CoinVariant::Pivx).unwrap();
+            let one = read_header(layouts::PIVX, piece, 0).unwrap();
             assert_eq!(&one.raw()[..], *piece, "{name}");
         }
     }
@@ -115,7 +115,7 @@ fn pivx_boundary_windows_have_the_expected_size_mix() {
 fn pivx_tip_window_median_is_the_median_of_the_eleven_times() {
     let served = fixture(PIVX_FILES[8].1);
     let times: Vec<u32> = split(&served, pivx_size).iter().map(|p| time_of(p, 68)).collect();
-    let parsed: Vec<u32> = BlockHeader::list_from_served_bytes(&served, 11, CoinVariant::Pivx)
+    let parsed: Vec<u32> = read_header_list(layouts::PIVX, &served, 11, 0)
         .unwrap()
         .iter()
         .map(|h| h.time)
@@ -129,7 +129,7 @@ fn pivx_version_4_112_bytes_is_the_pivx_layout_not_equihash() {
     let served = fixture(PIVX_FILES[2].1);
     let first = &served[..112];
     assert_eq!(u32_at(first, 0), 4);
-    let header = BlockHeader::from_served_bytes(first, CoinVariant::Pivx).unwrap();
+    let header = read_header(layouts::PIVX, first, 0).unwrap();
     assert!(header.pivx_trailer.is_some());
     assert!(header.solution.is_none() && header.hash_final_sapling_root.is_none());
     assert!(matches!(header.nonce, BlockHeaderNonce::U32(_)));
@@ -137,8 +137,8 @@ fn pivx_version_4_112_bytes_is_the_pivx_layout_not_equihash() {
     assert_eq!(&header.raw()[..], first);
     // The default reader (no chain_variant) still reads version 4 as Equihash and so rejects it,
     // exactly as before.
-    assert!(BlockHeader::from_served_bytes(first, CoinVariant::Standard).is_err());
-    assert!(BlockHeader::list_from_served_bytes(&served, 11, CoinVariant::Standard).is_err());
+    assert!(read_header(layouts::DETECT, first, 0).is_err());
+    assert!(read_header_list(layouts::DETECT, &served, 11, 0).is_err());
 }
 
 #[test]
@@ -148,36 +148,32 @@ fn the_default_reader_is_unchanged_on_pivx_bytes() {
     for (name, ok) in [("v3", true), ("v7", true), ("v4", false), ("v5", false), ("tip", false)] {
         let hex = PIVX_FILES.iter().find(|(n, _)| *n == name).unwrap().1;
         let served = fixture(hex);
-        assert_eq!(
-            BlockHeader::list_from_served_bytes(&served, 11, CoinVariant::Standard).is_ok(),
-            ok,
-            "{name}"
-        );
+        assert_eq!(read_header_list(layouts::DETECT, &served, 11, 0).is_ok(), ok, "{name}");
     }
 }
 
 #[test]
 fn pivx_rejects_malformed_lists_and_headers() {
     let served = fixture(PIVX_FILES[7].1); // 11 x 112
-    let pivx = CoinVariant::Pivx;
+    let pivx = layouts::PIVX;
     let mut trailing = served.clone();
     trailing.push(0);
-    assert!(BlockHeader::list_from_served_bytes(&trailing, 11, pivx).is_err());
-    assert!(BlockHeader::list_from_served_bytes(&served[..served.len() - 1], 11, pivx).is_err());
+    assert!(read_header_list(pivx, &trailing, 11, 0).is_err());
+    assert!(read_header_list(pivx, &served[..served.len() - 1], 11, 0).is_err());
     // One header short: bytes of 10, count 11, and the reverse.
-    assert!(BlockHeader::list_from_served_bytes(&served[..10 * 112], 11, pivx).is_err());
-    assert!(BlockHeader::list_from_served_bytes(&served, 10, pivx).is_err());
-    assert!(BlockHeader::list_from_served_bytes(&served, 12, pivx).is_err());
-    assert!(BlockHeader::list_from_served_bytes(&[], 11, pivx).is_err());
+    assert!(read_header_list(pivx, &served[..10 * 112], 11, 0).is_err());
+    assert!(read_header_list(pivx, &served, 10, 0).is_err());
+    assert!(read_header_list(pivx, &served, 12, 0).is_err());
+    assert!(read_header_list(pivx, &[], 11, 0).is_err());
     // A version-7 header served with 112 bytes is not std-80 and is not 80 bytes: rejected.
     let v7 = fixture(PIVX_FILES[5].1);
     let mut padded = v7[..80].to_vec();
     padded.extend_from_slice(&[0u8; 32]);
-    assert!(BlockHeader::from_served_bytes(&padded, pivx).is_err());
+    assert!(read_header(pivx, &padded, 0).is_err());
     // A 112-byte header cut to 100 bytes.
-    assert!(BlockHeader::from_served_bytes(&served[..100], pivx).is_err());
+    assert!(read_header(pivx, &served[..100], 0).is_err());
     // Trailing byte on a lone header.
-    assert!(BlockHeader::from_served_bytes(&served[..113], pivx).is_err());
+    assert!(read_header(pivx, &served[..113], 0).is_err());
 }
 
 #[test]
@@ -187,17 +183,17 @@ fn pivx_structural_guard_rereads_exactly_80_byte_input_as_std_80() {
     // re-read with every header as std-80.
     let served = fixture(PIVX_FILES[2].1);
     let short = &served[..80];
-    let header = BlockHeader::from_served_bytes(short, CoinVariant::Pivx).unwrap();
+    let header = read_header(layouts::PIVX, short, 0).unwrap();
     assert!(header.pivx_trailer.is_none());
     assert_eq!(&header.raw()[..], short);
     let eighty: Vec<u8> = served.chunks(112).flat_map(|c| c[..80].to_vec()).collect();
     assert_eq!(eighty.len(), 11 * 80);
-    let headers = BlockHeader::list_from_served_bytes(&eighty, 11, CoinVariant::Pivx).unwrap();
+    let headers = read_header_list(layouts::PIVX, &eighty, 11, 0).unwrap();
     assert!(headers.iter().all(|h| h.pivx_trailer.is_none()));
     assert_eq!(reencode(&headers), eighty);
     // 79 or 81 bytes get no re-read.
-    assert!(BlockHeader::from_served_bytes(&served[..79], CoinVariant::Pivx).is_err());
-    assert!(BlockHeader::from_served_bytes(&served[..81], CoinVariant::Pivx).is_err());
+    assert!(read_header(layouts::PIVX, &served[..79], 0).is_err());
+    assert!(read_header(layouts::PIVX, &served[..81], 0).is_err());
 }
 
 fn reencode(headers: &[BlockHeader]) -> Vec<u8> { headers.iter().flat_map(|h| h.raw().to_vec()).collect() }
@@ -207,7 +203,7 @@ fn lbc_windows_read_unconditionally_at_112_bytes() {
     for hex in LBC_FILES {
         let served = fixture(hex);
         assert_eq!(served.len(), 11 * 112);
-        let headers = BlockHeader::list_from_served_bytes(&served, 11, CoinVariant::Lbc).unwrap();
+        let headers = read_header_list(layouts::LBRY, &served, 11, 0).unwrap();
         for (header, piece) in headers.iter().zip(served.chunks(112)) {
             assert_eq!(header.version, 0x2000_0000);
             assert!(header.claim_trie_root.is_some());
@@ -222,7 +218,7 @@ fn lbc_windows_read_unconditionally_at_112_bytes() {
             // Not read as Qtum, AuxPoW, KawPoW or Firo by its version value.
             assert!(header.hash_state_root.is_none() && header.aux_pow.is_none() && header.n_height.is_none());
         }
-        let one = BlockHeader::from_served_bytes(&served[..112], CoinVariant::Lbc).unwrap();
+        let one = read_header(layouts::LBRY, &served[..112], 0).unwrap();
         assert_eq!(&one.raw()[..], &served[..112]);
     }
 }
@@ -231,7 +227,7 @@ fn lbc_windows_read_unconditionally_at_112_bytes() {
 fn lbc_tip_window_median_is_the_median_of_the_eleven_times() {
     let served = fixture(LBC_FILES[3]);
     let times: Vec<u32> = served.chunks(112).map(|p| time_of(p, 100)).collect();
-    let parsed: Vec<u32> = BlockHeader::list_from_served_bytes(&served, 11, CoinVariant::Lbc)
+    let parsed: Vec<u32> = read_header_list(layouts::LBRY, &served, 11, 0)
         .unwrap()
         .iter()
         .map(|h| h.time)
@@ -244,18 +240,18 @@ fn lbc_tip_window_median_is_the_median_of_the_eleven_times() {
 fn lbc_has_no_std_80_reread_and_rejects_malformed_input() {
     // R37.5.6: the guard does not apply to a layout the family fixes unconditionally.
     let served = fixture(LBC_FILES[0]);
-    let lbc = CoinVariant::Lbc;
+    let lbc = layouts::LBRY;
     let eighty: Vec<u8> = served.chunks(112).flat_map(|c| c[..80].to_vec()).collect();
-    assert!(BlockHeader::list_from_served_bytes(&eighty, 11, lbc).is_err());
-    assert!(BlockHeader::from_served_bytes(&served[..80], lbc).is_err());
+    assert!(read_header_list(lbc, &eighty, 11, 0).is_err());
+    assert!(read_header(lbc, &served[..80], 0).is_err());
     let mut trailing = served.clone();
     trailing.push(0);
-    assert!(BlockHeader::list_from_served_bytes(&trailing, 11, lbc).is_err());
-    assert!(BlockHeader::list_from_served_bytes(&served[..served.len() - 1], 11, lbc).is_err());
-    assert!(BlockHeader::list_from_served_bytes(&served[..10 * 112], 11, lbc).is_err());
-    assert!(BlockHeader::list_from_served_bytes(&served, 10, lbc).is_err());
-    assert!(BlockHeader::list_from_served_bytes(&served, 12, lbc).is_err());
-    assert!(BlockHeader::from_served_bytes(&served[..113], lbc).is_err());
+    assert!(read_header_list(lbc, &trailing, 11, 0).is_err());
+    assert!(read_header_list(lbc, &served[..served.len() - 1], 11, 0).is_err());
+    assert!(read_header_list(lbc, &served[..10 * 112], 11, 0).is_err());
+    assert!(read_header_list(lbc, &served, 10, 0).is_err());
+    assert!(read_header_list(lbc, &served, 12, 0).is_err());
+    assert!(read_header(lbc, &served[..113], 0).is_err());
 }
 
 #[test]
@@ -266,19 +262,19 @@ fn qtum_reads_the_real_runebase_lists_exactly() {
         let pieces = split(&served, qtum_size);
         assert_eq!(pieces.len(), 11);
         assert!(pieces.iter().all(|p| p.len() == size));
-        let headers = BlockHeader::list_from_served_bytes(&served, 11, CoinVariant::Qtum)
+        let headers = read_header_list(layouts::QTUM, &served, 11, 0)
             .unwrap_or_else(|e| panic!("the Qtum reader rejects the Runebase list (tip={tip}): {e:?}"));
         let times: Vec<u32> = pieces.iter().map(|p| time_of(p, 68)).collect();
         assert_eq!(headers.iter().map(|h| h.time).collect::<Vec<_>>(), times);
         assert_eq!(reencode(&headers), served, "exact byte consumption and re-encoding");
         assert_eq!(median_of(headers.iter().map(|h| h.time).collect()), median_of(times));
         assert!(headers.iter().all(|h| h.hash_state_root.is_some()));
-        let one = BlockHeader::from_served_bytes(pieces[0], CoinVariant::Qtum).unwrap();
+        let one = read_header(layouts::QTUM, pieces[0], 0).unwrap();
         assert_eq!(&one.raw()[..], pieces[0]);
         // Wrong count or a trailing byte is rejected whole.
-        assert!(BlockHeader::list_from_served_bytes(&served, 10, CoinVariant::Qtum).is_err());
+        assert!(read_header_list(layouts::QTUM, &served, 10, 0).is_err());
         let mut trailing = served.clone();
         trailing.push(0);
-        assert!(BlockHeader::list_from_served_bytes(&trailing, 11, CoinVariant::Qtum).is_err());
+        assert!(read_header_list(layouts::QTUM, &trailing, 11, 0).is_err());
     }
 }

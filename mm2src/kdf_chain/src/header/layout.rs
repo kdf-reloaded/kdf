@@ -4,6 +4,7 @@
 
 use super::BlockHeader;
 use serialization::Reader;
+use std::fmt;
 
 /// What a layout knows about the header it reads, besides its bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,8 +50,9 @@ impl HeaderIdentity {
     }
 }
 
-/// One block header layout.
-pub trait HeaderLayout: Sync {
+/// One block header layout. A coin's selection is a reference to one entry of the table
+/// [`super::layouts::LAYOUTS`]; its `Debug` form names the layout.
+pub trait HeaderLayout: Sync + fmt::Debug {
     /// Every name a coin entry may use to select the layout, the preferred one first.
     fn names(&self) -> &'static [&'static str];
 
@@ -71,3 +73,11 @@ pub trait HeaderLayout: Sync {
     /// read them exactly and the served bytes are exactly 80 per header (CRD ch.37 R37.5.6).
     fn retries_as_plain(&self) -> bool { false }
 }
+
+/// Two layouts are the same entry of the table when they have the same names: each name belongs to
+/// one entry only.
+impl PartialEq for dyn HeaderLayout {
+    fn eq(&self, other: &Self) -> bool { self.names() == other.names() }
+}
+
+impl Eq for dyn HeaderLayout {}

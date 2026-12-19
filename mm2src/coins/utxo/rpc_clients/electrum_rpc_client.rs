@@ -2433,9 +2433,9 @@ impl UtxoRpcClientOps for ElectrumClient {
         &self,
         starting_block: u64,
         count: NonZeroU64,
-        coin_variant: CoinVariant,
+        layout: &'static dyn HeaderLayout,
     ) -> UtxoRpcFut<u32> {
-        self.get_median_time_past_with_policy(starting_block, count, HeaderReadPolicy::with_layout(coin_variant))
+        self.get_median_time_past_with_policy(starting_block, count, HeaderReadPolicy::with_layout(layout))
     }
 
     fn get_median_time_past_with_policy(

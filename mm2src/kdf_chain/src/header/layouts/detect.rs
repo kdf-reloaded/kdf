@@ -16,6 +16,7 @@ use serialization::Reader;
 use std::io;
 
 /// The default layout.
+#[derive(Debug)]
 pub(crate) struct Detect;
 
 impl HeaderLayout for Detect {

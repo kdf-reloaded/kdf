@@ -40,7 +40,6 @@ use mm2_core::mm_ctx::MmArc;
 use mm2_err_handle::prelude::*;
 use primitives::hash::H256;
 use serde_json::{self as json, Value as Json};
-use serialization::CoinVariant;
 use std::sync::{Arc, Mutex, Weak};
 
 cfg_native! {

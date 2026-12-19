@@ -10,6 +10,7 @@ use crate::header::BlockHeader;
 use serialization::Reader;
 
 /// The mixed KawPoW and merged-mined layout.
+#[derive(Debug)]
 pub(crate) struct KawpowAuxpowMixed;
 
 impl HeaderLayout for KawpowAuxpowMixed {

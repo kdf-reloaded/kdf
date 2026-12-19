@@ -13,7 +13,7 @@ use super::{read_header, read_header_list, BlockHeader, BlockHeaderBits, BlockHe
 use crypto::dhash256;
 use hex::FromHex;
 use primitives::hash::H256;
-use serialization::{CoinVariant, Reader};
+use serialization::Reader;
 use std::sync::Mutex;
 
 fn fixture(hex: &str) -> Vec<u8> { hex.trim().from_hex().expect("fixture is valid hex") }
@@ -496,20 +496,20 @@ fn special_versions_on_plain_headers_are_read_as_80_bytes() {
 
 // ---- the table --------------------------------------------------------------------------------------
 
-/// The selection values that exist today (CRD ch.37 R37.5.1, R37.5.9, R37.5.11) and the reader each
-/// selects.
-const TODAYS_VALUES: [(&str, CoinVariant); 11] = [
-    ("BTC", CoinVariant::Standard),
-    ("QTUM", CoinVariant::Qtum),
-    ("LBC", CoinVariant::Lbc),
-    ("PPC", CoinVariant::Standard),
-    ("RICK", CoinVariant::Standard),
-    ("MORTY", CoinVariant::Standard),
-    ("RVN", CoinVariant::Standard),
-    ("PIVX", CoinVariant::Pivx),
-    ("KRGN", CoinVariant::Kerrigan),
-    ("riecoin", CoinVariant::Riecoin),
-    ("kawpow_auxpow_mixed", CoinVariant::KawpowAuxpowMixed),
+/// The selection values that exist today (CRD ch.37 R37.5.1, R37.5.9, R37.5.11) and the table entry
+/// each selects.
+const TODAYS_VALUES: [(&str, &dyn HeaderLayout); 11] = [
+    ("BTC", layouts::DETECT),
+    ("QTUM", layouts::QTUM),
+    ("LBC", layouts::LBRY),
+    ("PPC", layouts::DETECT),
+    ("RICK", layouts::DETECT),
+    ("MORTY", layouts::DETECT),
+    ("RVN", layouts::DETECT),
+    ("PIVX", layouts::PIVX),
+    ("KRGN", layouts::KERRIGAN),
+    ("riecoin", layouts::RIECOIN),
+    ("kawpow_auxpow_mixed", layouts::KAWPOW_AUXPOW_MIXED),
 ];
 
 #[test]
@@ -528,13 +528,28 @@ fn every_name_is_unique_across_the_table() {
 #[test]
 fn todays_selection_values_map_to_the_entries_they_map_to_now() {
     // An entry is known by its names, which are unique.
-    for (value, variant) in TODAYS_VALUES {
-        assert_eq!(layout(value).names(), layouts::for_variant(variant).names(), "{value}");
+    for (value, entry) in TODAYS_VALUES {
+        assert_eq!(layout(value).names(), entry.names(), "{value}");
     }
-    assert_eq!(
-        layouts::default_layout().names(),
-        layouts::for_variant(CoinVariant::Standard).names()
-    );
+    assert_eq!(layouts::default_layout().names(), layouts::DETECT.names());
+    // Every named entry is in the table, once.
+    let named = [
+        layouts::DETECT,
+        layouts::QTUM,
+        layouts::LBRY,
+        layouts::PIVX,
+        layouts::KERRIGAN,
+        layouts::RIECOIN,
+        layouts::KAWPOW_AUXPOW_MIXED,
+    ];
+    assert_eq!(named.len(), LAYOUTS.len());
+    for entry in named {
+        assert_eq!(
+            LAYOUTS.iter().filter(|layout| layout.names() == entry.names()).count(),
+            1,
+            "{entry:?}"
+        );
+    }
     // No other name, and the comparison is exact.
     let mut names: Vec<&str> = LAYOUTS
         .iter()
@@ -562,6 +577,7 @@ fn the_retry_as_plain_headers_belongs_to_detect_pivx_and_the_mixed_layout() {
 // ---- the driver -------------------------------------------------------------------------------------
 
 /// A layout that reads standard headers and records the context of every read.
+#[derive(Debug)]
 struct Recording(Mutex<Vec<HeaderContext>>);
 
 impl HeaderLayout for Recording {

@@ -20,7 +20,3 @@ crypto = { package = "kdf_crypto", path = "../kdf_crypto" }
 primitives = { package = "kdf_primitives", path = "../kdf_primitives" }
 serialization = { package = "kdf_codec", path = "../kdf_codec" }
 serialization_derive = { package = "kdf_codec_derive", path = "../kdf_codec_derive" }
-
-[dev-dependencies]
-# Reads the header survey of the ignored equivalence test (header/equivalence_tests.rs).
-serde_json = "1.0"

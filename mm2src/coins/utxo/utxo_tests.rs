@@ -25,6 +25,7 @@ use crate::{CoinBalance, CommonSwapOpsV2, ParseCoinAssocTypes, PrivKeyBuildPolic
             SwapOps, TradePreimageValue, TxFeeDetails};
 use crate::{DexFee, ValidateFeeArgs};
 use bigdecimal::{BigDecimal, Signed};
+use chain::{header_layouts, HeaderLayout};
 use chain::{OutPoint, TransactionInput};
 use common::executor::Timer;
 use common::{block_on, now_ms, OrdRange, PagingOptionsEnum};
@@ -35,7 +36,7 @@ use mm2_core::mm_ctx::MmCtxBuilder;
 use mm2_number::MmNumber;
 use mocktopus::mocking::*;
 use rpc::v1::types::H256 as H256Json;
-use serialization::{deserialize, CoinVariant};
+use serialization::deserialize;
 use std::convert::TryFrom;
 use std::iter;
 use std::mem::discriminant;
@@ -216,7 +217,7 @@ pub(crate) fn utxo_coin_fields_for_test(
             enable_spv_proof: false,
             header_layout: None,
             chain_variant: None,
-            protocol_header_reader: CoinVariant::Standard,
+            protocol_header_reader: header_layouts::DETECT,
             header_layout_fallback_families: vec!["BTC".to_owned()],
             header_layout_fallback_logged: Default::default(),
             header_time_only_logged: Default::default(),
@@ -2497,7 +2498,7 @@ fn test_get_median_time_past_from_electrum_kmd() {
     ]);
 
     let mtp = client
-        .get_median_time_past(1773390, KMD_MTP_BLOCK_COUNT, CoinVariant::Standard)
+        .get_median_time_past(1773390, KMD_MTP_BLOCK_COUNT, header_layouts::DETECT)
         .wait()
         .unwrap();
     // the MTP is block time of 1773385 in this case
@@ -2514,7 +2515,7 @@ fn test_get_median_time_past_from_electrum_btc() {
     ]);
 
     let mtp = client
-        .get_median_time_past(632858, KMD_MTP_BLOCK_COUNT, CoinVariant::Standard)
+        .get_median_time_past(632858, KMD_MTP_BLOCK_COUNT, header_layouts::DETECT)
         .wait()
         .unwrap();
     assert_eq!(1591173041, mtp);
@@ -2541,7 +2542,7 @@ fn test_get_median_time_past_from_native_has_median_in_get_block() {
     });
 
     let mtp = client
-        .get_median_time_past(632858, KMD_MTP_BLOCK_COUNT, CoinVariant::Standard)
+        .get_median_time_past(632858, KMD_MTP_BLOCK_COUNT, header_layouts::DETECT)
         .wait()
         .unwrap();
     assert_eq!(1591173041, mtp);
@@ -2587,7 +2588,7 @@ fn test_get_median_time_past_from_native_does_not_have_median_in_get_block() {
     });
 
     let mtp = client
-        .get_median_time_past(632858, KMD_MTP_BLOCK_COUNT, CoinVariant::Standard)
+        .get_median_time_past(632858, KMD_MTP_BLOCK_COUNT, header_layouts::DETECT)
         .wait()
         .unwrap();
     assert_eq!(1591173041, mtp);
@@ -2656,7 +2657,7 @@ fn test_get_median_time_past_from_native_proof_of_node_blocks_without_nonce() {
     });
 
     let mtp = client
-        .get_median_time_past(TIP, KMD_MTP_BLOCK_COUNT, CoinVariant::Standard)
+        .get_median_time_past(TIP, KMD_MTP_BLOCK_COUNT, header_layouts::DETECT)
         .wait()
         .unwrap();
     // The sorted offsets are 0, 60, ..., 600; the middle one of eleven is 300.
@@ -4501,7 +4502,7 @@ fn doge_mtp() {
         "electrum3.cipig.net:10060",
     ]);
     let mtp = electrum
-        .get_median_time_past(3631820, NonZeroU64::new(11).unwrap(), CoinVariant::Standard)
+        .get_median_time_past(3631820, NonZeroU64::new(11).unwrap(), header_layouts::DETECT)
         .wait()
         .unwrap();
     assert_eq!(mtp, 1614849084);
@@ -4516,7 +4517,7 @@ fn firo_mtp() {
         "electrumx03.firo.org:50001",
     ]);
     let mtp = electrum
-        .get_median_time_past(356730, NonZeroU64::new(11).unwrap(), CoinVariant::Standard)
+        .get_median_time_past(356730, NonZeroU64::new(11).unwrap(), header_layouts::DETECT)
         .wait()
         .unwrap();
     assert_eq!(mtp, 1616492629);
@@ -4527,7 +4528,7 @@ fn firo_mtp() {
 fn verus_mtp() {
     let electrum = electrum_client_for_test(&["el0.verus.io:17485", "el1.verus.io:17485", "el2.verus.io:17485"]);
     let mtp = electrum
-        .get_median_time_past(1480113, NonZeroU64::new(11).unwrap(), CoinVariant::Standard)
+        .get_median_time_past(1480113, NonZeroU64::new(11).unwrap(), header_layouts::DETECT)
         .wait()
         .unwrap();
     assert_eq!(mtp, 1618579909);
@@ -4542,7 +4543,7 @@ fn sys_mtp() {
         "electrum3.cipig.net:10064",
     ]);
     let mtp = electrum
-        .get_median_time_past(1006678, NonZeroU64::new(11).unwrap(), CoinVariant::Standard)
+        .get_median_time_past(1006678, NonZeroU64::new(11).unwrap(), header_layouts::DETECT)
         .wait()
         .unwrap();
     assert_eq!(mtp, 1620019628);
@@ -4557,7 +4558,7 @@ fn btc_mtp() {
         "electrum3.cipig.net:10000",
     ]);
     let mtp = electrum
-        .get_median_time_past(681659, NonZeroU64::new(11).unwrap(), CoinVariant::Standard)
+        .get_median_time_past(681659, NonZeroU64::new(11).unwrap(), header_layouts::DETECT)
         .wait()
         .unwrap();
     assert_eq!(mtp, 1620019527);
@@ -4572,7 +4573,7 @@ fn rvn_mtp() {
         "electrum3.cipig.net:10051",
     ]);
     let mtp = electrum
-        .get_median_time_past(1968120, NonZeroU64::new(11).unwrap(), CoinVariant::Standard)
+        .get_median_time_past(1968120, NonZeroU64::new(11).unwrap(), header_layouts::DETECT)
         .wait()
         .unwrap();
     assert_eq!(mtp, 1633946264);
@@ -4587,7 +4588,7 @@ fn qtum_mtp() {
         "electrum3.cipig.net:10050",
     ]);
     let mtp = electrum
-        .get_median_time_past(681659, NonZeroU64::new(11).unwrap(), CoinVariant::Qtum)
+        .get_median_time_past(681659, NonZeroU64::new(11).unwrap(), header_layouts::QTUM)
         .wait()
         .unwrap();
     assert_eq!(mtp, 1598854128);
@@ -4602,7 +4603,7 @@ fn zer_mtp() {
         "electrum3.cipig.net:10065",
     ]);
     let mtp = electrum
-        .get_median_time_past(1130915, NonZeroU64::new(11).unwrap(), CoinVariant::Standard)
+        .get_median_time_past(1130915, NonZeroU64::new(11).unwrap(), header_layouts::DETECT)
         .wait()
         .unwrap();
     assert_eq!(mtp, 1623240214);
@@ -7450,14 +7451,14 @@ fn header_layout_absent_has_no_effect() {
     let conf = conf_with_header_layout(json!({ "type": "UTXO", "chain_variant": "BTC" })).unwrap();
     assert_eq!(conf.header_layout, None);
     // No header_layout key: the family's reader governs, here "BTC" (the standard reader).
-    assert_eq!(HeaderReadPolicy::for_conf(&conf).layout(), CoinVariant::Standard);
+    assert_eq!(HeaderReadPolicy::for_conf(&conf).layout(), header_layouts::DETECT);
 }
 
 #[test]
 fn header_layout_values_are_read_beside_type_and_win_over_the_default() {
     for (value, expected) in [
-        ("riecoin", CoinVariant::Riecoin),
-        ("kawpow_auxpow_mixed", CoinVariant::KawpowAuxpowMixed),
+        ("riecoin", header_layouts::RIECOIN),
+        ("kawpow_auxpow_mixed", header_layouts::KAWPOW_AUXPOW_MIXED),
     ] {
         let conf =
             conf_with_header_layout(json!({ "type": "UTXO", "chain_variant": "BTC", "header_layout": value })).unwrap();
@@ -7486,6 +7487,39 @@ fn header_layout_unknown_value_fails_the_coin_build_naming_the_ticker() {
 }
 
 #[test]
+fn header_layout_takes_no_other_name_of_the_layout_table() {
+    // The key's values stay the two of R37.5.9: the names of the other table entries are refused.
+    for other in ["BTC", "QTUM", "LBC", "PPC", "RICK", "MORTY", "RVN", "PIVX", "KRGN"] {
+        assert!(header_layouts::by_name(other).is_some(), "{other}");
+        let err = conf_with_header_layout(json!({ "type": "UTXO", "header_layout": other }))
+            .expect_err("a chain_variant spelling is not a header_layout value");
+        assert!(
+            matches!(err.into_inner(), UtxoConfError::InvalidHeaderLayout { .. }),
+            "{other}"
+        );
+    }
+}
+
+#[test]
+fn every_chain_variant_selects_the_table_entry_its_spelling_names() {
+    use crate::utxo::header_layout_fallback::ChainVariant;
+    for variant in ChainVariant::ALL {
+        let conf = conf_with_header_layout(json!({ "type": "UTXO", "chain_variant": variant.name() })).unwrap();
+        assert_eq!(
+            Some(HeaderReadPolicy::for_conf(&conf).layout()),
+            header_layouts::by_name(variant.name()),
+            "{}",
+            variant.name()
+        );
+    }
+    // Without a key: the default layout, Qtum for the QTUM protocol type.
+    let conf = conf_with_header_layout(json!({ "type": "UTXO" })).unwrap();
+    assert_eq!(HeaderReadPolicy::for_conf(&conf).layout(), header_layouts::DETECT);
+    let conf = conf_with_header_layout(json!({ "type": "QTUM" })).unwrap();
+    assert_eq!(HeaderReadPolicy::for_conf(&conf).layout(), header_layouts::QTUM);
+}
+
+#[test]
 fn header_layout_does_not_change_how_the_protocol_object_parses() {
     let with = json!({ "type": "UTXO", "header_layout": "riecoin" });
     let without = json!({ "type": "UTXO" });
@@ -7502,11 +7536,11 @@ fn header_layout_ric_entry_yields_the_median_of_the_served_list() {
     let hex = include_str!("../../kdf_chain/src/test_data/ric_2658945_x11_v20000000.hex");
     let served = hex::decode(hex.trim()).unwrap();
     let variant = HeaderReadPolicy::for_conf(&conf).layout();
-    let headers = chain::BlockHeader::list_from_served_bytes(&served, 11, variant).unwrap();
+    let headers = chain::read_header_list(variant, &served, 11, 0).unwrap();
     let mut times: Vec<u32> = headers.into_iter().map(|h| h.time).collect();
     assert_eq!(common::median(times.as_mut_slice()), Some(1_792_892_599));
     // Without the key the same list is rejected: the pre-fix behavior.
-    assert!(chain::BlockHeader::list_from_served_bytes(&served, 11, CoinVariant::Standard).is_err());
+    assert!(chain::read_header_list(header_layouts::DETECT, &served, 11, 0).is_err());
 }
 
 // ---- node switch header_layout_fallback_families (CRD ch.37 R37.5.9e) -------------------------
@@ -7551,8 +7585,8 @@ mod header_layout_fallback_tests {
         Ok(common::median(times.as_mut_slice()).unwrap())
     }
 
-    fn keyed_median(layout: CoinVariant, bytes: &[u8], count: usize) -> u32 {
-        let mut times: Vec<u32> = chain::BlockHeader::list_from_served_bytes(bytes, count, layout)
+    fn keyed_median(layout: &'static dyn HeaderLayout, bytes: &[u8], count: usize) -> u32 {
+        let mut times: Vec<u32> = chain::read_header_list(layout, bytes, count, 0)
             .unwrap()
             .into_iter()
             .map(|h| h.time)
@@ -7610,13 +7644,13 @@ mod header_layout_fallback_tests {
         assert_eq!(list_times(&conf, &ric, 11).unwrap(), 1_792_892_599);
         assert_eq!(
             list_times(&conf, &ric, 11).unwrap(),
-            keyed_median(CoinVariant::Riecoin, &ric, 11)
+            keyed_median(header_layouts::RIECOIN, &ric, 11)
         );
         for (hex, count) in [(MEWC_MIXED, 11), (MEWC_TAIL, 3), (MEWC_ALL_NATIVE, 11)] {
             let bytes = served(hex);
             assert_eq!(
                 list_times(&conf, &bytes, count).unwrap(),
-                keyed_median(CoinVariant::KawpowAuxpowMixed, &bytes, count),
+                keyed_median(header_layouts::KAWPOW_AUXPOW_MIXED, &bytes, count),
                 "{count}"
             );
         }
@@ -7629,9 +7663,9 @@ mod header_layout_fallback_tests {
         let fallback = HeaderLayoutFallback::for_conf(&conf);
         for hex in [RIC_LONE, MEWC_LONE_NATIVE] {
             let bytes = served(hex);
-            assert!(chain::BlockHeader::from_served_bytes(&bytes, CoinVariant::Standard).is_err());
-            let header = read_with_fallback(CoinVariant::Standard, fallback.as_ref(), |layout| {
-                chain::BlockHeader::from_served_bytes(&bytes, layout)
+            assert!(chain::read_header(header_layouts::DETECT, &bytes, 0).is_err());
+            let header = read_with_fallback(header_layouts::DETECT, fallback.as_ref(), |layout| {
+                chain::read_header(layout, &bytes, 0)
             })
             .unwrap();
             assert_eq!(header.time, u32::from_le_bytes(bytes[68..72].try_into().unwrap()));
@@ -7671,11 +7705,11 @@ mod header_layout_fallback_tests {
         // Count how often the cascade runs a non-standard layout.
         let probes = std::cell::Cell::new(0);
         let fallback = HeaderLayoutFallback::for_conf(&conf);
-        let headers = read_with_fallback(CoinVariant::Standard, fallback.as_ref(), |layout| {
-            if layout != CoinVariant::Standard {
+        let headers = read_with_fallback(header_layouts::DETECT, fallback.as_ref(), |layout| {
+            if layout != header_layouts::DETECT {
                 probes.set(probes.get() + 1);
             }
-            chain::BlockHeader::list_from_served_bytes(&bytes, 6, layout)
+            chain::read_header_list(layout, &bytes, 6, 0)
         })
         .unwrap();
         assert_eq!(headers.len(), 6);
@@ -7709,7 +7743,7 @@ mod header_layout_fallback_tests {
         let conf = conf(json!({}), json!({ "type": "UTXO" })).unwrap();
         let mut bytes = served(RIC_LIST);
         bytes.push(0);
-        let original = chain::BlockHeader::list_from_served_bytes(&bytes, 11, CoinVariant::Standard).unwrap_err();
+        let original = chain::read_header_list(header_layouts::DETECT, &bytes, 11, 0).unwrap_err();
         let err = list_times(&conf, &bytes, 11).unwrap_err();
         assert!(matches!(&err, FallbackReadError::Rejected(e) if format!("{e:?}") == format!("{original:?}")));
         assert!(!conf.header_layout_fallback_logged.load(Ordering::Relaxed));
@@ -7723,9 +7757,9 @@ mod header_layout_fallback_tests {
         let mut bytes = vec![0u8; 560];
         bytes[481] = 0x01; // version of the 5th mixed header at 480: bit 8 set
         let conf = conf(json!({}), json!({ "type": "UTXO" })).unwrap();
-        assert!(chain::BlockHeader::list_from_served_bytes(&bytes, 5, CoinVariant::Riecoin).is_ok());
-        assert!(chain::BlockHeader::list_from_served_bytes(&bytes, 5, CoinVariant::KawpowAuxpowMixed).is_ok());
-        assert!(chain::BlockHeader::list_from_served_bytes(&bytes, 5, CoinVariant::Standard).is_err());
+        assert!(chain::read_header_list(header_layouts::RIECOIN, &bytes, 5, 0).is_ok());
+        assert!(chain::read_header_list(header_layouts::KAWPOW_AUXPOW_MIXED, &bytes, 5, 0).is_ok());
+        assert!(chain::read_header_list(header_layouts::DETECT, &bytes, 5, 0).is_err());
         match list_times(&conf, &bytes, 5) {
             Err(FallbackReadError::Ambiguous(reason)) => {
                 assert!(
@@ -8091,7 +8125,7 @@ pub(crate) mod header_read_path_tests {
 
     /// One served chain section: a lone header and a list, both in the layout `layout`.
     pub(crate) struct Fixture {
-        pub(crate) layout: CoinVariant,
+        pub(crate) layout: &'static dyn HeaderLayout,
         pub(crate) lone: Vec<u8>,
         pub(crate) list: Vec<u8>,
         pub(crate) count: usize,
@@ -8102,7 +8136,7 @@ pub(crate) mod header_read_path_tests {
     impl Fixture {
         pub(crate) fn riecoin() -> Self {
             Fixture {
-                layout: CoinVariant::Riecoin,
+                layout: header_layouts::RIECOIN,
                 lone: served(RIC_LONE),
                 list: served(RIC_LIST),
                 count: 11,
@@ -8112,7 +8146,7 @@ pub(crate) mod header_read_path_tests {
 
         pub(crate) fn mewc() -> Self {
             Fixture {
-                layout: CoinVariant::KawpowAuxpowMixed,
+                layout: header_layouts::KAWPOW_AUXPOW_MIXED,
                 lone: served(MEWC_LONE_NATIVE),
                 list: served(MEWC_MIXED),
                 count: 11,
@@ -8143,7 +8177,7 @@ pub(crate) mod header_read_path_tests {
                 })
                 .collect();
             Fixture {
-                layout: CoinVariant::Qtum,
+                layout: header_layouts::QTUM,
                 lone: headers[0].clone(),
                 list: headers.concat(),
                 count: 11,
@@ -8162,7 +8196,7 @@ pub(crate) mod header_read_path_tests {
                 header[..4].copy_from_slice(&0x3000_0000u32.to_le_bytes());
             }
             Fixture {
-                layout: CoinVariant::Standard,
+                layout: header_layouts::DETECT,
                 lone: list[..120].to_vec(),
                 count: 11,
                 list,
@@ -8173,7 +8207,7 @@ pub(crate) mod header_read_path_tests {
         pub(crate) fn standard() -> Self {
             let list = served(MEWC_ALL_AUXPOW);
             Fixture {
-                layout: CoinVariant::Standard,
+                layout: header_layouts::DETECT,
                 lone: list[..80].to_vec(),
                 count: 6,
                 list,
@@ -8186,7 +8220,7 @@ pub(crate) mod header_read_path_tests {
             let list = served(hex);
             let lone = split_by(&list, pivx_size)[0].to_vec();
             Fixture {
-                layout: CoinVariant::Pivx,
+                layout: header_layouts::PIVX,
                 lone,
                 count: 11,
                 list,
@@ -8198,7 +8232,7 @@ pub(crate) mod header_read_path_tests {
         pub(crate) fn lbc(hex: &str) -> Self {
             let list = served(hex);
             Fixture {
-                layout: CoinVariant::Lbc,
+                layout: header_layouts::LBRY,
                 lone: list[..112].to_vec(),
                 count: 11,
                 list,
@@ -8211,7 +8245,7 @@ pub(crate) mod header_read_path_tests {
         /// sits at byte 100.
         pub(crate) fn kerrigan() -> Self {
             Fixture {
-                layout: CoinVariant::Kerrigan,
+                layout: header_layouts::KERRIGAN,
                 lone: served(KRGN_LONE_EQUIHASH_200_9),
                 list: served(KRGN_WINDOW),
                 count: 11,
@@ -8224,7 +8258,7 @@ pub(crate) mod header_read_path_tests {
             let list = served(hex);
             let lone = split_by(&list, qtum_size)[0].to_vec();
             Fixture {
-                layout: CoinVariant::Qtum,
+                layout: header_layouts::QTUM,
                 lone,
                 count: 11,
                 list,
@@ -8249,7 +8283,7 @@ pub(crate) mod header_read_path_tests {
         /// The median the median-time-past path derives from the whole list, stated from the parse
         /// under the fixture's true layout.
         pub(crate) fn median(&self) -> u64 {
-            let mut times: Vec<u32> = chain::BlockHeader::list_from_served_bytes(&self.list, self.count, self.layout)
+            let mut times: Vec<u32> = chain::read_header_list(self.layout, &self.list, self.count, 0)
                 .unwrap()
                 .into_iter()
                 .map(|h| h.time)
@@ -8261,7 +8295,7 @@ pub(crate) mod header_read_path_tests {
     #[derive(Clone, Copy)]
     pub(crate) enum Setup {
         /// `protocol.header_layout` set.
-        Pinned(CoinVariant),
+        Pinned(&'static dyn HeaderLayout),
         /// No key, the default node switch.
         Default,
         /// No key, `header_layout_fallback_families: []`.
@@ -8384,7 +8418,7 @@ pub(crate) mod header_read_path_tests {
         for fx in [&ric, &mewc] {
             let coin = coin(Setup::Off);
             if by_size {
-                if fx.layout == CoinVariant::Riecoin {
+                if fx.layout == header_layouts::RIECOIN {
                     assert_eq!(read(&coin, fx), Ok(expected(fx)), "switch off {:?}", fx.layout);
                 }
             } else {
@@ -8394,10 +8428,13 @@ pub(crate) mod header_read_path_tests {
         }
         // (d) a pinned coin whose layout does not fit is rejected without the fallback (the median
         // path again reads the times by size).
-        for (pinned, fx) in [(CoinVariant::Riecoin, &mewc), (CoinVariant::KawpowAuxpowMixed, &ric)] {
+        for (pinned, fx) in [
+            (header_layouts::RIECOIN, &mewc),
+            (header_layouts::KAWPOW_AUXPOW_MIXED, &ric),
+        ] {
             let coin = coin(Setup::Pinned(pinned));
             if by_size {
-                if fx.layout == CoinVariant::Riecoin {
+                if fx.layout == header_layouts::RIECOIN {
                     assert_eq!(read(&coin, fx), Ok(expected(fx)), "pinned {pinned:?} {:?}", fx.layout);
                 }
             } else {
@@ -8467,7 +8504,7 @@ pub(crate) mod header_read_path_tests {
     fn path_verify_anchor_header(coin: &UtxoStandardCoin, fx: &Fixture) -> Result<u64, String> {
         serve(&fx.lone, &fx.list, fx.count as u64);
         // The anchor states what the true layout parses the served header to.
-        let truth = chain::BlockHeader::from_served_bytes(&fx.lone, fx.layout).unwrap();
+        let truth = chain::read_header(fx.layout, &fx.lone, 0).unwrap();
         let bits = match truth.bits {
             chain::BlockHeaderBits::Compact(compact) => u32::from(compact),
             chain::BlockHeaderBits::U32(bits) => bits,
@@ -8498,7 +8535,7 @@ pub(crate) mod header_read_path_tests {
         let storage = coin.as_ref().block_headers_storage.as_ref().unwrap();
         // The headers are stored the way the sync loop stores them: `header.raw()` of the parse
         // under the true layout of the chain.
-        let headers = chain::BlockHeader::list_from_served_bytes(&fx.list, fx.count, fx.layout).unwrap();
+        let headers = chain::read_header_list(fx.layout, &fx.list, fx.count, 0).unwrap();
         let registry: HashMap<u64, chain::BlockHeader> =
             headers.iter().cloned().zip(100u64..).map(|(h, n)| (n, h)).collect();
         block_on(storage.add_block_headers_to_storage(TICKER, registry)).map_err(describe)?;
@@ -8545,7 +8582,7 @@ pub(crate) mod header_read_path_tests {
 
     #[test]
     fn retrieve_last_headers_rejects_a_count_mismatch() {
-        for setup in [Setup::Pinned(CoinVariant::Riecoin), Setup::Default] {
+        for setup in [Setup::Pinned(header_layouts::RIECOIN), Setup::Default] {
             let coin = coin(setup);
             let fx = Fixture::riecoin();
             let limit = NonZeroU64::new(11).unwrap();
@@ -8572,7 +8609,7 @@ pub(crate) mod header_read_path_tests {
 
     #[test]
     fn the_standard_get_block_timestamp_is_unchanged() {
-        let coin = coin(Setup::Pinned(CoinVariant::Riecoin));
+        let coin = coin(Setup::Pinned(header_layouts::RIECOIN));
         let (ric, std80) = (Fixture::riecoin(), Fixture::standard());
         serve(&ric.lone, &ric.list, 11);
         assert!(block_on(coin.as_ref().rpc_client.get_block_timestamp(77)).is_err());
@@ -8608,10 +8645,8 @@ pub(crate) mod header_read_path_tests {
     fn the_store_keeps_112_120_and_80_byte_headers() {
         let coin = coin(Setup::Default);
         let storage = coin.as_ref().block_headers_storage.as_ref().unwrap();
-        let ric = chain::BlockHeader::from_served_bytes(&Fixture::riecoin().lone, CoinVariant::Riecoin).unwrap();
-        let mixed =
-            chain::BlockHeader::list_from_served_bytes(&Fixture::mewc().list, 11, CoinVariant::KawpowAuxpowMixed)
-                .unwrap();
+        let ric = chain::read_header(header_layouts::RIECOIN, &Fixture::riecoin().lone, 0).unwrap();
+        let mixed = chain::read_header_list(header_layouts::KAWPOW_AUXPOW_MIXED, &Fixture::mewc().list, 11, 0).unwrap();
         let native = mixed.iter().find(|h| h.raw().len() == 120).unwrap().clone();
         let merged = mixed.iter().find(|h| h.raw().len() == 80).unwrap().clone();
         assert_eq!(ric.raw().len(), 112);
@@ -8878,7 +8913,7 @@ pub(crate) mod header_read_path_tests {
     fn krgn_chain_variant_reads_the_mixed_window_to_the_chains_median() {
         let fx = Fixture::kerrigan();
         let coin = coin_from_protocol(utxo(json!("KRGN")), None);
-        assert_eq!(policy_of(&coin).layout(), CoinVariant::Kerrigan);
+        assert_eq!(policy_of(&coin).layout(), header_layouts::KERRIGAN);
         assert_eq!(fx.median(), KRGN_WINDOW_MEDIAN);
         assert_eq!(path_median(&coin, &fx), Ok(KRGN_WINDOW_MEDIAN));
         // The layout of step 1 read it: neither the structural fallback nor the time-only steps ran.
@@ -8949,7 +8984,10 @@ pub(crate) mod header_read_path_tests {
     fn a_krgn_coin_in_the_fallback_switch_reads_its_own_layout_and_the_cascade_is_unchanged() {
         use crate::utxo::header_layout_fallback::FALLBACK_CASCADE;
 
-        assert_eq!(FALLBACK_CASCADE, [CoinVariant::Riecoin, CoinVariant::KawpowAuxpowMixed]);
+        assert_eq!(FALLBACK_CASCADE, [
+            header_layouts::RIECOIN,
+            header_layouts::KAWPOW_AUXPOW_MIXED
+        ]);
         let fx = Fixture::kerrigan();
         let coin = coin_from_protocol(utxo(json!("KRGN")), Some(&["KRGN"]));
         assert_eq!(path_median(&coin, &fx), Ok(KRGN_WINDOW_MEDIAN));
@@ -9049,7 +9087,7 @@ pub(crate) mod header_read_path_tests {
             let coin = coin_from_protocol(utxo(json!(variant)), None);
             let storage = coin.as_ref().block_headers_storage.as_ref().unwrap();
             let pieces = split_by(&fx.list, size);
-            let headers = chain::BlockHeader::list_from_served_bytes(&fx.list, 11, fx.layout).unwrap();
+            let headers = chain::read_header_list(fx.layout, &fx.list, 11, 0).unwrap();
             let registry: HashMap<u64, chain::BlockHeader> = (100u64..).zip(headers.iter().cloned()).collect();
             block_on(storage.add_block_headers_to_storage(TICKER, registry)).unwrap();
             for (height, piece) in (100u64..).zip(&pieces) {
@@ -9204,9 +9242,9 @@ pub(crate) mod header_read_path_tests {
                 "the family is the chain_variant value"
             );
             let expected = if variant == "PIVX" {
-                CoinVariant::Pivx
+                header_layouts::PIVX
             } else {
-                CoinVariant::Lbc
+                header_layouts::LBRY
             };
             assert_eq!(HeaderReadPolicy::for_conf(&conf).layout(), expected);
         }
@@ -9283,9 +9321,8 @@ pub(crate) mod header_read_path_tests {
     fn a_keyless_btc_coin_rereads_stored_112_and_120_byte_headers_through_the_conf() {
         let coin = coin_from_protocol(utxo(json!("BTC")), None);
         let storage = coin.as_ref().block_headers_storage.as_ref().unwrap();
-        let ric = chain::BlockHeader::from_served_bytes(&Fixture::riecoin().lone, CoinVariant::Riecoin).unwrap();
-        let native =
-            chain::BlockHeader::from_served_bytes(&Fixture::mewc().lone, CoinVariant::KawpowAuxpowMixed).unwrap();
+        let ric = chain::read_header(header_layouts::RIECOIN, &Fixture::riecoin().lone, 0).unwrap();
+        let native = chain::read_header(header_layouts::KAWPOW_AUXPOW_MIXED, &Fixture::mewc().lone, 0).unwrap();
         assert_eq!((ric.raw().len(), native.raw().len()), (112, 120));
         let registry: HashMap<u64, chain::BlockHeader> = [(1, ric.clone()), (2, native.clone())].into_iter().collect();
         block_on(storage.add_block_headers_to_storage(TICKER, registry)).unwrap();
@@ -9297,7 +9334,7 @@ pub(crate) mod header_read_path_tests {
         // With the switch off the same rows are unreadable.
         let off = coin_from_protocol(utxo(json!("BTC")), Some(&[]));
         let storage = off.as_ref().block_headers_storage.as_ref().unwrap();
-        let ric = chain::BlockHeader::from_served_bytes(&Fixture::riecoin().lone, CoinVariant::Riecoin).unwrap();
+        let ric = chain::read_header(header_layouts::RIECOIN, &Fixture::riecoin().lone, 0).unwrap();
         block_on(storage.add_block_headers_to_storage(TICKER, [(1u64, ric)].into_iter().collect())).unwrap();
         assert!(block_on(storage.get_block_header(TICKER, 1)).is_err());
     }
@@ -10970,7 +11007,7 @@ mod header_time_only_tests {
     #[test]
     fn with_the_switch_off_a_riecoin_list_is_read_by_the_split_and_by_step_1_otherwise() {
         let ric = served(RIC_LIST);
-        let expected: Vec<u32> = chain::BlockHeader::list_from_served_bytes(&ric, 11, CoinVariant::Riecoin)
+        let expected: Vec<u32> = chain::read_header_list(header_layouts::RIECOIN, &ric, 11, 0)
             .unwrap()
             .into_iter()
             .map(|h| h.time)
@@ -10991,7 +11028,7 @@ mod header_time_only_tests {
     #[test]
     fn with_the_switch_off_an_interleaved_meowcoin_window_is_read_header_by_header() {
         let mixed = served(MEWC_MIXED);
-        let headers = chain::BlockHeader::list_from_served_bytes(&mixed, 11, CoinVariant::KawpowAuxpowMixed).unwrap();
+        let headers = chain::read_header_list(header_layouts::KAWPOW_AUXPOW_MIXED, &mixed, 11, 0).unwrap();
         let expected: Vec<u32> = headers.iter().map(|h| h.time).collect();
         let singles: Vec<Vec<u8>> = headers.iter().map(|h| h.raw().to_vec()).collect();
         assert_eq!(singles.concat(), mixed);

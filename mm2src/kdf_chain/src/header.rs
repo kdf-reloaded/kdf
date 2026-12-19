@@ -12,7 +12,7 @@ use primitives::bytes::Bytes;
 use primitives::compact::Compact;
 use primitives::hash::H256;
 use primitives::U256;
-use serialization::{deserialize, serialize, CoinVariant, Deserializable, Reader, Serializable, Stream};
+use serialization::{serialize, Deserializable, Reader, Serializable, Stream};
 use std::io;
 
 use crate::transaction::{OutPoint, Transaction};
@@ -154,9 +154,8 @@ pub struct MtpPow {
 }
 
 /// Universal block header. Only the first six fields are present on every
-/// chain; the rest are coin-specific extensions populated by the
-/// `Deserializable` impl based on `version` (and, for Qtum, the
-/// `Reader::coin_variant()` hint).
+/// chain; the rest are coin-specific extensions that the coin's header layout
+/// reads (see [`read_header`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct BlockHeader {
     pub version: u32,
@@ -241,34 +240,6 @@ impl BlockHeader {
         }
     }
 
-    /// Parses one header from exactly the bytes a chain backend served for it, with the layout of
-    /// `coin_variant` (see [`read_header`]). For the callers that still select by [`CoinVariant`]; leaves
-    /// together with that type. The height passed to the layout is 0: these callers do not know it, and
-    /// no layout reads the height yet.
-    ///
-    /// # Errors
-    ///
-    /// As [`read_header`].
-    pub fn from_served_bytes(bytes: &[u8], coin_variant: CoinVariant) -> Result<Self, serialization::Error> {
-        read_header(layouts::for_variant(coin_variant), bytes, 0)
-    }
-
-    /// Parses `count` consecutive headers from the concatenated bytes a chain backend served for them,
-    /// with the layout of `coin_variant` (see [`read_header_list`]). For the callers that still select
-    /// by [`CoinVariant`]; leaves together with that type. The start height passed to the layout is 0,
-    /// as in [`BlockHeader::from_served_bytes`].
-    ///
-    /// # Errors
-    ///
-    /// As [`read_header_list`].
-    pub fn list_from_served_bytes(
-        bytes: &[u8],
-        count: usize,
-        coin_variant: CoinVariant,
-    ) -> Result<Vec<Self>, serialization::Error> {
-        read_header_list(layouts::for_variant(coin_variant), bytes, count, 0)
-    }
-
     /// A header with the six base fields and no extension.
     fn plain(
         version: u32,
@@ -307,18 +278,21 @@ impl BlockHeader {
     }
 }
 
-#[cfg(test)] mod equivalence_tests;
 #[cfg(test)] mod kerrigan_tests;
 #[cfg(test)] mod layout_tests;
 #[cfg(test)] mod layouts_tests;
-#[cfg(test)] mod legacy_for_equivalence;
 #[cfg(test)] mod pivx_lbc_tests;
 #[cfg(test)] mod proof_of_node_tests;
 
 impl From<&'static str> for BlockHeader {
+    /// Reads one header from a hex constant with the default layout.
+    ///
+    /// # Panics
+    ///
+    /// When `s` is not hex or the default layout does not read it exactly.
     fn from(s: &'static str) -> Self {
         let bytes: Vec<u8> = s.from_hex().expect("valid hex");
-        deserialize(bytes.as_slice()).expect("valid header hex")
+        read_header(layouts::default_layout(), &bytes, 0).expect("valid header hex")
     }
 }
 
@@ -401,19 +375,6 @@ impl Serializable for BlockHeader {
     }
 }
 
-impl Deserializable for BlockHeader {
-    /// Reads one header in the form its version value names, as the default layout does (and as the
-    /// Qtum layout does when the reader carries the Qtum variant), without the driver's retry as a
-    /// plain 80-byte header.
-    fn deserialize<T: io::Read>(reader: &mut Reader<T>) -> Result<Self, serialization::Error>
-    where
-        Self: Sized,
-    {
-        let qtum = reader.coin_variant().is_qtum();
-        layouts::detect::read_by_version(reader, qtum)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::layouts::auxpow::AUX_POW_VERSION_BIT;
@@ -422,6 +383,7 @@ mod tests {
     use super::layouts::qtum::QTUM_BLOCK_HEADER_VERSION;
     use super::*;
     use crate::raw_header::MIN_RAW_HEADER_SIZE;
+    use serialization::deserialize;
 
     /// Version value of a BIP9 block signalling only bit 28 (top bits `001`
     /// plus `1 << 28`), as mined on Bitcoin Core regtest while its test
@@ -496,7 +458,7 @@ mod tests {
         let served = standard_chain(&[BIT28_VERSION; 11]);
         let hex = served.concat();
 
-        let parsed = BlockHeader::list_from_served_bytes(&hex, served.len(), CoinVariant::Standard).unwrap();
+        let parsed = read_header_list(layouts::DETECT, &hex, served.len(), 0).unwrap();
 
         assert_standard_list(&served, &parsed);
         assert!(parsed.iter().all(|header| header.version == BIT28_VERSION));
@@ -510,8 +472,7 @@ mod tests {
         versions.extend([0x2000_0000; 3]);
         let served = standard_chain(&versions);
 
-        let parsed =
-            BlockHeader::list_from_served_bytes(&served.concat(), served.len(), CoinVariant::Standard).unwrap();
+        let parsed = read_header_list(layouts::DETECT, &served.concat(), served.len(), 0).unwrap();
 
         assert_standard_list(&served, &parsed);
     }
@@ -520,17 +481,14 @@ mod tests {
     fn bit28_standard_header_with_zero_nonce_round_trips() {
         let served = standard_header(BIT28_VERSION, H256::default(), 1_700_000_000, 0);
 
-        let header = BlockHeader::from_served_bytes(&served, CoinVariant::Standard).unwrap();
+        let header = read_header(layouts::DETECT, &served, 0).unwrap();
 
         assert_eq!(header.nonce, BlockHeaderNonce::U32(0));
         assert!(header.n_height.is_none());
         assert_eq!(&header.raw()[..], &served[..]);
         assert_eq!(header.hash(), dhash256(&served));
         // A stored copy (the re-encoded bytes) reads back to the same header.
-        assert_eq!(
-            BlockHeader::from_served_bytes(&header.raw(), CoinVariant::Standard).unwrap(),
-            header
-        );
+        assert_eq!(read_header(layouts::DETECT, &header.raw(), 0).unwrap(), header);
     }
 
     #[test]
@@ -542,7 +500,7 @@ mod tests {
         let second = kawpow_header(dhash256(&first), 1_700_000_060, 2_000_001, 0);
         let served = [first, second];
 
-        let parsed = BlockHeader::list_from_served_bytes(&served.concat(), 2, CoinVariant::Standard).unwrap();
+        let parsed = read_header_list(layouts::DETECT, &served.concat(), 2, 0).unwrap();
 
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].n_height, Some(2_000_000));
@@ -555,7 +513,7 @@ mod tests {
             assert_eq!(header.version, KAWPOW_VERSION);
             assert_eq!(&header.raw()[..], &bytes[..]);
         }
-        let single = BlockHeader::from_served_bytes(&served[1], CoinVariant::Standard).unwrap();
+        let single = read_header(layouts::DETECT, &served[1], 0).unwrap();
         assert_eq!(single, parsed[1]);
     }
 
@@ -566,10 +524,10 @@ mod tests {
         hex.push(0);
 
         assert_eq!(
-            BlockHeader::list_from_served_bytes(&hex, 2, CoinVariant::Standard),
+            read_header_list(layouts::DETECT, &hex, 2, 0),
             Err(serialization::Error::UnreadData)
         );
-        assert!(BlockHeader::list_from_served_bytes(&hex[..hex.len() - 2], 2, CoinVariant::Standard).is_err());
+        assert!(read_header_list(layouts::DETECT, &hex[..hex.len() - 2], 2, 0).is_err());
     }
 
     // ---- length bounds on lists read from header bytes ----------------------------------------
@@ -613,7 +571,7 @@ mod tests {
         for len in [u64::MAX, u64::MAX / 2, 1 << 40, MAX_SOLUTION_BYTES as u64 + 1] {
             let bytes = v4_header_with_solution_len(len);
             assert_eq!(
-                BlockHeader::from_served_bytes(&bytes, CoinVariant::Standard),
+                read_header(layouts::DETECT, &bytes, 0),
                 Err(serialization::Error::MalformedData),
                 "solution length {len}"
             );
@@ -625,7 +583,7 @@ mod tests {
         // The bound itself passes the length check; here the data then runs out.
         let bytes = v4_header_with_solution_len(MAX_SOLUTION_BYTES as u64);
         assert_eq!(
-            BlockHeader::from_served_bytes(&bytes, CoinVariant::Standard),
+            read_header(layouts::DETECT, &bytes, 0),
             Err(serialization::Error::UnexpectedEnd)
         );
     }
@@ -634,7 +592,7 @@ mod tests {
     fn equihash_solution_of_real_size_round_trips() {
         let mut bytes = v4_header_with_solution_len(1344);
         bytes.extend_from_slice(&[0x55; 1344]);
-        let header = BlockHeader::from_served_bytes(&bytes, CoinVariant::Standard).unwrap();
+        let header = read_header(layouts::DETECT, &bytes, 0).unwrap();
         assert_eq!(header.solution.as_ref().map(Vec::len), Some(1344));
     }
 
@@ -647,7 +605,7 @@ mod tests {
         second[36..68].fill(0xff);
         served.extend_from_slice(&second);
 
-        let parsed = BlockHeader::list_from_served_bytes(&served, 2, CoinVariant::Standard).unwrap();
+        let parsed = read_header_list(layouts::DETECT, &served, 2, 0).unwrap();
         assert_eq!(parsed.len(), 2);
         assert!(parsed.iter().all(|h| h.solution.is_none()));
         assert_eq!(parsed[0].version, 4);
@@ -663,7 +621,7 @@ mod tests {
             let mut with_len = bytes.clone();
             with_len.extend_from_slice(&compact(len));
             assert_eq!(
-                BlockHeader::from_served_bytes(&with_len, CoinVariant::Qtum),
+                read_header(layouts::QTUM, &with_len, 0),
                 Err(serialization::Error::MalformedData),
                 "signature length {len}"
             );
@@ -719,7 +677,7 @@ mod tests {
         // A parent whose version value collides with the AuxPoW flag is still just 80 bytes.
         let parent = standard_header(DOGE_VERSION, H256::default(), 1_699_999_999, 7);
         let served = auxpow_header_around(&parent);
-        let header = BlockHeader::from_served_bytes(&served, CoinVariant::Standard).unwrap();
+        let header = read_header(layouts::DETECT, &served, 0).unwrap();
         let aux = header.aux_pow.expect("AuxPoW proof is parsed");
         assert!(aux.parent_block_header.aux_pow.is_none());
         assert_eq!(aux.parent_block_header.time, 1_699_999_999);
@@ -732,7 +690,7 @@ mod tests {
         let level = auxpow_header_around(&[]);
         let mut served = level.repeat(20_000);
         served.extend_from_slice(&standard_header(0x2000_0000, H256::default(), 1_700_000_000, 0));
-        assert!(BlockHeader::from_served_bytes(&served, CoinVariant::Standard).is_err());
+        assert!(read_header(layouts::DETECT, &served, 0).is_err());
     }
 
     /// Parses a hex fixture from `test_data/`, recorded from a public Electrum server.
@@ -762,7 +720,7 @@ mod tests {
     fn sys_current_header_is_auxpow_by_flag_bit() {
         let served = fixture(SYS_CURRENT);
         assert_eq!(served.len(), 1_218);
-        let header = BlockHeader::from_served_bytes(&served, CoinVariant::Standard).unwrap();
+        let header = read_header(layouts::DETECT, &served, 0).unwrap();
         assert_eq!(header.version, 0x2010_0180);
         assert!(header.aux_pow.is_some());
         assert_eq!(&header.raw()[..], &served[..]);
@@ -772,21 +730,21 @@ mod tests {
     fn sys_current_list_of_eleven_parses_through_the_mtp_path() {
         let served = fixture(SYS_CURRENT_LIST);
         assert_eq!(served.len(), 13_041);
-        let headers = BlockHeader::list_from_served_bytes(&served, 11, CoinVariant::Standard).unwrap();
+        let headers = read_header_list(layouts::DETECT, &served, 11, 0).unwrap();
         assert_eq!(headers.len(), 11);
         assert!(headers.iter().all(|h| h.version == 0x2010_0180 && h.aux_pow.is_some()));
         let reencoded: Vec<u8> = headers.iter().flat_map(|h| h.raw().to_vec()).collect();
         assert_eq!(reencoded, served);
         // A list that stops short, or leaves trailing bytes, is still rejected whole.
-        assert!(BlockHeader::list_from_served_bytes(&served, 10, CoinVariant::Standard).is_err());
-        assert!(BlockHeader::list_from_served_bytes(&served, 12, CoinVariant::Standard).is_err());
+        assert!(read_header_list(layouts::DETECT, &served, 10, 0).is_err());
+        assert!(read_header_list(layouts::DETECT, &served, 12, 0).is_err());
     }
 
     #[test]
     fn sys_older_era_header_still_parses() {
         let served = fixture(SYS_OLDER_ERA);
         assert_eq!(served.len(), 961);
-        let header = BlockHeader::from_served_bytes(&served, CoinVariant::Standard).unwrap();
+        let header = read_header(layouts::DETECT, &served, 0).unwrap();
         assert_eq!(header.version, 0x2010_0100);
         assert!(header.aux_pow.is_some());
         assert_eq!(&header.raw()[..], &served[..]);
@@ -796,7 +754,7 @@ mod tests {
     fn doge_control_header_still_parses() {
         let served = fixture(DOGE_CONTROL);
         assert_eq!(served.len(), 924);
-        let header = BlockHeader::from_served_bytes(&served, CoinVariant::Standard).unwrap();
+        let header = read_header(layouts::DETECT, &served, 0).unwrap();
         assert_eq!(header.version, DOGE_VERSION);
         assert!(header.aux_pow.is_some());
         assert_eq!(&header.raw()[..], &served[..]);
@@ -806,7 +764,7 @@ mod tests {
     fn xmy_multi_algo_list_decides_auxpow_per_block() {
         let served = fixture(XMY_MIXED);
         assert_eq!(served.len(), 2_930);
-        let headers = BlockHeader::list_from_served_bytes(&served, 6, CoinVariant::Standard).unwrap();
+        let headers = read_header_list(layouts::DETECT, &served, 6, 0).unwrap();
         let versions: Vec<u32> = headers.iter().map(|h| h.version).collect();
         assert_eq!(versions, [
             0x205a_0300,
@@ -833,7 +791,7 @@ mod tests {
             let (coin, _height, hex) = (parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap());
             let served = fixture(hex);
             assert_eq!(served.len(), 80, "{coin}");
-            let header = BlockHeader::from_served_bytes(&served, CoinVariant::Standard).unwrap();
+            let header = read_header(layouts::DETECT, &served, 0).unwrap();
             assert_eq!(header.version & AUX_POW_VERSION_BIT, 0, "{coin}");
             assert!(header.aux_pow.is_none(), "{coin}");
             assert_eq!(&header.raw()[..], &served[..], "{coin}");
@@ -847,15 +805,10 @@ mod tests {
         // A BIP9-style chain may signal deployment bit 8; the proof then fails to parse and the
         // exact-80-byte fallback of R37.5.6 applies.
         let served = standard_header(0x2000_0100, H256::default(), 1_700_000_000, 5);
-        let header = BlockHeader::from_served_bytes(&served, CoinVariant::Standard).unwrap();
+        let header = read_header(layouts::DETECT, &served, 0).unwrap();
         assert!(header.aux_pow.is_none());
         assert_eq!(&header.raw()[..], &served[..]);
         let list: Vec<u8> = served.iter().chain(served.iter()).copied().collect();
-        assert_eq!(
-            BlockHeader::list_from_served_bytes(&list, 2, CoinVariant::Standard)
-                .unwrap()
-                .len(),
-            2
-        );
+        assert_eq!(read_header_list(layouts::DETECT, &list, 2, 0).unwrap().len(), 2);
     }
 }
