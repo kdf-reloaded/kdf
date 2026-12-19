@@ -594,9 +594,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   session marked as connecting, so every later `init` failed with `MetamaskInitializingAlready` until a `cancel` or
   a restart. A failed connection now leaves no session behind, and the next `init` starts cleanly.
   Detail: PR #660; CRD ch.47, status note of 2026-12-18 after R47.4.3.
-- **A cancel of one Trezor or MetaMask initialisation no longer resets another one.** The `cancel` of
+- **A cancel of one Trezor or MetaMask initialization no longer resets another one.** The `cancel` of
   `task::init_trezor` cleaned the hardware-wallet context up only after the cancelled task had stopped, and could
-  then reset an initialisation that another task had started in the meantime. The `cancel` of
+  then reset an initialization that another task had started in the meantime. The `cancel` of
   `task::connect_metamask` always reset the session, also one that another task was connecting or a ready one of an
   earlier connection. Now a cancel resets only what its own task started,
   and does so before it answers; a cancel of a task that had not started yet changes nothing. With `device_pubkey`,
@@ -941,6 +941,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — new, planning
   (0.6.0): a legacy swap's claim is confirmed at the swap's own count, the recovery of a finished swap looks at its
   claim again, and the fee of a pending claim is raised on EVM and UTXO coins, in four parts.
+- [`forced-single-host-evidence`](docs/plans/forced-single-host-evidence.md) — new, planning: for a coin with one
+  answering host, refunds that go out through one host (decided, built first), and a flag on orders and swaps
+  with a mark in the order book (to be discussed).
+- [`tron-swap-support`](docs/plans/tron-swap-support.md) — note: the existing public deployments of the V1
+  contract are used, no own deployment, in PR #667.
 
 ### Known limitations
 
@@ -948,6 +953,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   maker's refund is confirmed. When neither can happen, for example because the maker coin's network is gone, the
   swap stays in the list of active swaps and its coins count as used by a swap. No method ends such a swap yet.
   Detail: PR #649.
+- **A pending incoming payment shows only if the `lightwalletd` server lists its mempool.** In Light mode (ARRR,
+  ZEC), the node shows an incoming payment that is not mined yet only when the endpoint it asks lists mempool
+  transactions. Some public servers list none; with such a server the payment shows once it is mined.
+  Detail: PR #655; CRD ch.39, status note of 2026-12-17 after R39.8.0aj1.
 - **An EVM refund read from the swap contract has no transaction hash.** When a legacy swap's own EVM payment is
   shown refunded by the contract and no node returns the refund's log, the refund event of the swap has an empty
   `tx_hex` and `tx_hash`. A client that needs the refund's transaction hash does not get it in this case. A swap
