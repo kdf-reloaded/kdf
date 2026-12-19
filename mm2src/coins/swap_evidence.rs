@@ -606,6 +606,16 @@ pub fn undetermined_reason_kind(err: &str) -> Option<&'static str> {
     )
 }
 
+/// The words of the error of an EVM refund that was not sent because a node showed the payment in another state than
+/// sent (`eth_impl`'s refund of a legacy payment): the marker [`is_not_in_sent_state`] matches.
+pub const NOT_IN_SENT_STATE: &str = "state is not PAYMENT_STATE_SENT";
+
+/// Whether the error text of a refund send says that the payment is no longer in the sent state. The text may be
+/// wrapped (`file:line] `) or formatted with `{:?}`. Such a refusal comes from one node and decides nothing on its
+/// own: it only starts the agreed read of the maker's own payment (CRD ch.51, status note of 2026-12-19 after R118,
+/// item 4).
+pub fn is_not_in_sent_state(err: &str) -> bool { err.contains(NOT_IN_SENT_STATE) }
+
 /// The fixed reason of the read after a failed payment send
 /// ([`crate::SwapOps::check_if_my_payment_sent_after_failed_send`]) when no node returns the kept transaction and
 /// its nonce is unused. A coin gives it as the reason of [`undetermined`], without node labels.

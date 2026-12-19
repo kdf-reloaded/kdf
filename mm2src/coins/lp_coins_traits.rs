@@ -490,6 +490,14 @@ pub trait SwapOps {
     /// 2026-12-14, items 1 and 3). A coin of the TRON family answers `false` (item 5 of that note).
     fn legacy_htlc_spend_is_covered(&self) -> bool { false }
 
+    /// Whether the maker's refund step of a legacy swap reads its own payment with
+    /// [`SwapOps::search_for_swap_tx_spend_my`] once before it sends the refund, and once more after a send that was
+    /// refused because the payment is no longer in the sent state ([`crate::swap_evidence::is_not_in_sent_state`]).
+    /// A read that finds the payment refunded ends the step with the refund event and nothing is sent (CRD ch.51,
+    /// status note of 2026-12-19 after R118, item 4). The default is `false`; an EVM coin and an ERC20 token answer
+    /// `true`, a coin of the TRON family `false`.
+    fn reads_own_refund_before_refund_send(&self) -> bool { false }
+
     /// Broadcasts the recorded bytes `tx_hex` of a legacy claim or refund again, builds nothing, and tells the outcome
     /// (CRD ch.51 R117 item 4). Asked of a covered coin only ([`SwapOps::legacy_htlc_spend_is_covered`]); the default
     /// sends nothing and answers that the outcome is not known.

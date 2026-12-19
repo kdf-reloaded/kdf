@@ -544,6 +544,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   An error of `recover_funds_of_swap` that ended on an undetermined read named the fix twice, once in the coin's
   words and once in the swap's; it now names it once, on every coin family. Detail: PR #624; CRD ch.17, status
   note of 2026-12-13 after R17.8.3a; ch.39, status note of 2026-12-13 after R39.5.5.
+- **A legacy swap whose own EVM payment is already refunded ends as refunded, even when no node returns the
+  refund's log.** When the swap contract showed the payment as refunded but none of the coin's nodes returned
+  the `SenderRefunded` log, for example because the nodes keep no logs that old, the read of the refund stayed
+  undetermined. The swap could then neither finish nor send a refund, because the contract refuses a second one.
+  Now the node also reads the contract's own record of the payment, at the block its required confirmations
+  below the tip. When the state there is refunded and the stored payment hash equals the hash the node computes
+  from its own payment, the payment is refunded. Only the payment's sender can refund it, so the read is safe.
+  The read follows the coin's swap-evidence policy, so with two hosts both must agree. The swap then ends with
+  its usual refund event (`TakerPaymentRefunded` or `MakerPaymentRefunded`). The event carries an empty `tx_hex`
+  and `tx_hash` when no node returned the refund's transaction, and that transaction when one did. Nothing is
+  sent. Before it sends its refund, an EVM maker now reads its payment this way once. When a node refuses the
+  refund because the payment is no longer in the sent state, the maker reads it once more. The refusal alone
+  decides nothing. A finished swap with the empty refund shows it in `my_swap_status` and the other status
+  answers. `recover_funds_of_swap` answers for it as for any refunded swap. This applies to ETH and ERC20 tokens.
+  Detail: PR #N; CRD ch.51, status note of 2026-12-19 after R118.
 
 ### Fixed
 
@@ -933,6 +948,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   maker's refund is confirmed. When neither can happen, for example because the maker coin's network is gone, the
   swap stays in the list of active swaps and its coins count as used by a swap. No method ends such a swap yet.
   Detail: PR #649.
+- **An EVM refund read from the swap contract has no transaction hash.** When a legacy swap's own EVM payment is
+  shown refunded by the contract and no node returns the refund's log, the refund event of the swap has an empty
+  `tx_hex` and `tx_hash`. A client that needs the refund's transaction hash does not get it in this case. A swap
+  contract that stores another payment hash than the one the node computes is never read this way. Its refunds
+  stay undetermined as before. V2 swaps are not covered. Detail: PR #N; CRD ch.51, status note of 2026-12-19 after
+  R118.
 
 ## [0.5.3-beta.1] — 2026-12-12
 

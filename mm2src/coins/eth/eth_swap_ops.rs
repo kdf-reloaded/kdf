@@ -642,6 +642,11 @@ impl SwapOps for EthCoin {
     /// the TRON family are sent by another path, which hands nothing over.
     fn legacy_htlc_spend_is_covered(&self) -> bool { !self.is_tron_family() }
 
+    /// CRD ch.51, status note of 2026-12-19 after R118, item 4: the swap contract of an EVM coin or an ERC20 token can
+    /// show the maker's own payment as refunded while no node returns the refund's log, so the maker reads it before
+    /// it sends a refund. A coin of the TRON family reads its swaps through its own operations.
+    fn reads_own_refund_before_refund_send(&self) -> bool { !self.is_tron_family() }
+
     /// CRD ch.51 §51.6J, status note of 2026-12-14, item 4: the recorded bytes go to every node of the coin, nothing
     /// is signed, and a refusal by every node is followed by the read of the state of the transaction
     /// ([`EthCoin::rebroadcast_recorded`]). `known_to_server` of a refusal is `true` when that read answers that
