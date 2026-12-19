@@ -7,7 +7,8 @@
 //!
 //! - The code is asked of each node of the coin's list on its own ([`TronApiClient::get_contract_info_from_node`],
 //!   no failover) and counts only through the core's agreement ([`crate::swap_evidence::agree`]) under the coin's
-//!   evidence policy: two distinct hosts, or the one trusted node.
+//!   evidence policy: two distinct hosts, or the one trusted node (`swap_evidence_node`), or the one host of a coin
+//!   relaxed by `swap_evidence_allow_single_host`, which counts as the trusted node.
 //! - Per contract address there are three outcomes. [`ContractOutcome::Verified`] and [`ContractOutcome::Differs`]
 //!   are kept for the life of the process, shared by a platform, its tokens and a later activation of the same
 //!   address, and are never read again. [`ContractOutcome::NotConfirmed`] keeps nothing: the next readiness call

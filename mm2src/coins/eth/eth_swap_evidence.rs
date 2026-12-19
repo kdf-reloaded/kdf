@@ -162,10 +162,11 @@ impl EthCoin {
 
     /// The readiness check before a swap starts of a TRX or TRC20 coin (CRD ch.51 R100, maintainer decision of
     /// 2026-11-25/26): the coin's TRON node list (a token's is its platform's) under its effective policy: two
-    /// distinct hosts that agree, or the trusted node (`swap_evidence_node`); with fewer than two distinct hosts and
-    /// no trusted node the coin is not ready. TRON keeps no record of when a node last answered, so every node is
-    /// unknown and gets the probe of [`crate::eth::tron::swap::watch::solidified_head_answers`]: its solidified head
-    /// block, asked of that node alone and bounded by the probe bound, at most once per window per
+    /// distinct hosts that agree; the trusted node (`swap_evidence_node`); or the one host of a coin relaxed by
+    /// `swap_evidence_allow_single_host`, which counts as the trusted node. Otherwise, with fewer than two distinct
+    /// hosts, the coin is not ready. TRON keeps no record of when a node last answered, so every node is unknown and
+    /// gets the probe of [`crate::eth::tron::swap::watch::solidified_head_answers`]: its solidified head block,
+    /// asked of that node alone and bounded by the probe bound, at most once per
     /// host. The probes of a platform and its tokens share the scope `tron:<platform ticker>`.
     ///
     /// When the hosts are ready, the bound swap contract must be the reviewed build as well

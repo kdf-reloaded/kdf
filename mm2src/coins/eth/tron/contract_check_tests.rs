@@ -245,14 +245,28 @@ fn a_trusted_node_counts_alone() {
     assert_eq!(b.reads(), 0, "the other host is not asked");
 }
 
-/// R21.B2: a coin with a single host and no trusted node cannot confirm the contract.
+/// R21.B2: with `swap_evidence_allow_single_host` off (as `ctx()` sets it), a coin with a single host and no trusted
+/// node cannot confirm the contract.
 #[test]
-fn one_host_without_a_trusted_node_does_not_confirm() {
+fn one_host_with_the_single_host_switch_off_does_not_confirm() {
     let byte = 0x48;
     review(byte);
     let a = Node::new(2, Code::Is(REVIEWED_CODE));
     let coin = activate(&[&a], byte);
     assert!(ready(&coin).unwrap_err().contains("not ready"));
+}
+
+/// R21.B2: with the default config (`swap_evidence_allow_single_host` left at true) the one host of a coin counts as
+/// the trusted node, so its answer alone verifies the contract.
+#[test]
+fn one_host_with_the_default_config_counts_as_the_trusted_node() {
+    let byte = 0x54;
+    review(byte);
+    let a = Node::new(2, Code::Is(REVIEWED_CODE));
+    let default_ctx = MmCtxBuilder::new().with_conf(json!({})).into_mm_arc();
+    let coin = activate_as("TRXSOLO", &default_ctx, &json!({}), &[&a], byte, json!({}));
+    assert_eq!(ready(&coin), Ok(()));
+    assert_eq!(a.reads(), 1, "read once at activation, then kept");
 }
 
 /// R21.B2: the fallback contract is checked the same way, and one that differs refuses the coin's swaps.

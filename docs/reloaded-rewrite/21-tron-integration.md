@@ -2545,9 +2545,10 @@ build of the public source in the status note after the table of F21.B5.
    swap contract and of the fallback contract is read with
    `/wallet/getcontractinfo` from each node of the coin's list on its
    own. It counts through the agreement of R21.11D.1 under the coin's
-   evidence policy: two distinct hosts that agree, or the trusted node.
-   The activation never fails on the outcome; the wallet works whatever
-   it is.
+   evidence policy: two distinct hosts that agree, the trusted node, or
+   the one host of a coin relaxed by `swap_evidence_allow_single_host`,
+   which counts as the trusted node. The activation never fails on the
+   outcome; the wallet works whatever it is.
 2. The nodes agree on the reviewed code: the contract is verified. They
    agree on other code, or on none: the coin's swaps are refused
    ("<ticker>: swaps are refused: the code of the swap contract
@@ -2571,6 +2572,8 @@ build of the public source in the status note after the table of F21.B5.
 6. The energy settings that the same answer carries
    (`consume_user_resource_percent`, `origin_energy_limit`) are logged
    at the debug level and decide nothing.
+7. An agreed answer of no code is kept as refused like other code, so a
+   contract deployed at that address later is used only after a restart.
 
 A wallet-only coin binds no contract and reads nothing; while
 `TRON_SWAPS_AVAILABLE` is `false` this is every TRON coin, so no code is
