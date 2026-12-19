@@ -189,6 +189,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     and when it was sent and confirmed. The swap itself stays a failed one.
 
   Detail: PR #658; CRD ch.51, status note of 2026-12-18 at the end of §51.6M.
+- **The taker refunds its payment when the maker took its own payment back and the taker payment is still unspent.**
+  When the taker had seen the maker's spend of the taker payment, but that spend never got into the chain, a swap that
+  ended on the maker's refund left the taker payment where it was. Now the swap goes on into its refund steps and
+  refunds the taker payment. Swaps that ended this way in older versions are refunded too, by the start-up check of
+  finished swaps, up to 30 days after the maker payment's lock time.
+  - `recoverable` is true for such a swap when its refund failed, and `recover_funds_of_swap` then refunds the taker
+    payment.
+
+  Detail: PR #659; CRD ch.51, second status note of 2026-12-18 at the end of §51.6M.
 - **A legacy swap's claim counts as confirmed only at the swap's own confirmation count.** The maker waits for as
   many confirmations of its claim of the taker payment as the swap's setting for the taker coin asks for, not for
   one. The taker already waited for the maker-coin setting. The same count applies when the maker finds its claim
@@ -225,6 +234,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   node holds (PR #629), once per transaction; the call does not wait for it. TRON coins are not covered. Without
   the member the call works as before. Detail: PR #630; CRD ch.51 §51.6J (status note of 2026-12-14 and its
   addition).
+- **TRON swap steps read the readiness and the own payment from agreeing nodes.** This prepares TRON swaps, which
+  stay off in this release; no order or swap reaches these steps yet. Before a swap with a TRX coin or a TRC20 token
+  starts, the readiness check now asks the solidified head block of each node of the platform, one probe per host
+  for a platform and its tokens; the coin is ready when nodes on two different hosts answer, or the trusted node.
+  The question whether the own payment was sent reads the contract's record at the head of each node, and the nodes
+  must agree. "Not sent" is answered only when the head block time has passed the latest expiration a payment
+  transaction of the swap may carry, plus 30 seconds; before that the step waits. After a send that failed, the same
+  read answers and nothing is rebroadcast. A swap that this process started and that has not sent its payment does
+  not ask, because its TRON swap id is new for each swap; a restored swap asks. Detail: PR #668; CRD ch.21 R21.11D.8
+  and R21.11D.9; ch.39, status note of 2026-12-19 after R39.11.27.
+- **A TRON coin checks the code of its swap contract before it trades.** This prepares TRON swaps, which stay off in
+  this release; no TRON coin binds a contract yet. When a TRX coin or a TRC20 token is activated with
+  `swap_contract_address` (and `fallback_swap_contract`), the code of each contract is read from two nodes on
+  different hosts, or from the trusted node, and must be the reviewed build of the public TRON swap contract. The
+  activation never fails on it. Code that the nodes agree is something else refuses the coin's swaps for the life of
+  the process. While the code is not confirmed, because a node fails or the nodes disagree, the coin's new orders
+  and swap starts are not ready, and the readiness check reads it again. A swap that is already running is not
+  affected. Detail: PR #672; CRD ch.21, status note of 2026-12-19 at R21.B2.
 
 #### Start-up and configuration
 
@@ -336,6 +363,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 #### UTXO coins and Electrum
 
+- **Each UTXO block header layout has its own reader.** The readers of all header layouts sat in one file and were
+  chosen in several places; each now has its own file behind one interface and one table, and one driver reads single
+  headers and lists for all of them with each header's block height. Every coin reads its headers as before: the old
+  and the new readers gave the same result for the public headers of 122 coins. A header now keeps and stores the
+  bytes the server sent instead of a re-encoding of them; the two differ only for byte forms that no node produces,
+  and headers served in such a form no longer pass the checks. Detail: PR #669; CRD ch.37 §37.5.13.
 - **UTXO coins spend confirmed outputs first.** The inputs of a send were chosen by value only, smallest first, so a
   send could spend unconfirmed change while confirmed outputs would have covered it. Each send then added one more
   link to a chain of unconfirmed transactions, and nodes derived from Bitcoin Core refuse a transaction once that
@@ -447,6 +480,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   it was enabled again. Now it does as soon as the second host answers. Detail: PR #647; CRD ch.51 R100,
   status note of 2026-12-16.
 
+#### HD wallets
+
+- **A coin whose `derivation_path` changes keeps its earlier HD accounts.** Under an HD login with the seed as the
+  key source, a coin whose `derivation_path` in the coins file changed between two sessions lost its stored
+  accounts at the next activation. They are now set aside with their address counters in a separate store of the
+  same login and are not loaded, and the coin starts at the new path as before. When the earlier path is configured
+  again, its accounts are loaded again with their counters. The WARN now names the configured derivation path and
+  says that the accounts are kept. A coin activated for a Trezor is not affected. This lifts the 0.4.0-beta.1
+  known limitation "Changing a coin's `derivation_path` makes it start as a new, empty HD wallet" for the earlier
+  accounts; the coin still starts empty at the new path. Detail: PR #666; CRD ch.05 §5.10B, status note of
+  2026-12-19.
+
 #### Code scanning
 
 - **Log lines that name a swap or order UUID no longer raise a cleartext-logging alert.** The UUIDs are public
@@ -468,6 +513,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   headers can never be read in this longer layout and is read as before, and in a survey of 122 coins with answering
   servers only FLUX had this version. With a FLUX node (native mode) the read failed too: the node's answer for such a
   block has no nonce, and the nonce was required. It is optional now. Detail: PR #656; CRD ch.37 §37.5.12.
+- **Merged-mined coins and FLUX get their real block hash in header checks.** A merged-mined header (DOGE, NMC,
+  SYS and the other coins whose blocks carry a merged-mining proof) was hashed over the whole header, proof included,
+  instead of over its first 80 bytes, so its hash was not the chain's block hash. A configured SPV starting header
+  given by its real hash never matched, a header could not be found in the header store by its real hash, and a list
+  of such headers did not link. They are now hashed over their first 80 bytes; one block keeps one hash with or
+  without its proof. The SPV checks of a header and of a header list used a second hash over the whole header, which
+  also failed for every FLUX header of version 100; they now use the same hash as the header. Over the public headers
+  of 14 merged-mined coins every header links to the one before it under the new hash. For LCN neither the old nor the
+  new hash links its headers; it is wallet-only and no check depends on its hash. Detail: PR #669; CRD ch.37
+  §37.5.13.
 - **Enabling a coin whose Electrum servers were all refused now says which server was refused and why.** A server
   can be refused before the node connects to it: an `SSL` server given by an IP address instead of a host name, a
   `WS` or `WSS` server on a native build, an address that is not `host:port`, a malformed `spki_sha256`. When that
@@ -585,9 +640,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   session marked as connecting, so every later `init` failed with `MetamaskInitializingAlready` until a `cancel` or
   a restart. A failed connection now leaves no session behind, and the next `init` starts cleanly.
   Detail: PR #660; CRD ch.47, status note of 2026-12-18 after R47.4.3.
-- **A cancel of one Trezor or MetaMask initialisation no longer resets another one.** The `cancel` of
+- **A cancel of one Trezor or MetaMask initialization no longer resets another one.** The `cancel` of
   `task::init_trezor` cleaned the hardware-wallet context up only after the cancelled task had stopped, and could
-  then reset an initialisation that another task had started in the meantime. The `cancel` of
+  then reset an initialization that another task had started in the meantime. The `cancel` of
   `task::connect_metamask` always reset the session, also one that another task was connecting or a ready one of an
   earlier connection. Now a cancel resets only what its own task started,
   and does so before it answers; a cancel of a task that had not started yet changes nothing. With `device_pubkey`,
@@ -932,6 +987,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — new, planning
   (0.6.0): a legacy swap's claim is confirmed at the swap's own count, the recovery of a finished swap looks at its
   claim again, and the fee of a pending claim is raised on EVM and UTXO coins, in four parts.
+- [`forced-single-host-evidence`](docs/plans/forced-single-host-evidence.md) — new, planning: for a coin with one
+  answering host, refunds that go out through one host (decided, built first), and a flag on orders and swaps
+  with a mark in the order book (to be discussed).
+- [`tron-swap-support`](docs/plans/tron-swap-support.md) — note: the existing public deployments of the V1
+  contract are used, no own deployment, in PR #667.
+- [`hd-account-storage-on-path-change`](docs/plans/hd-account-storage-on-path-change.md) — option (B) chosen;
+  P1 and P2 built, in PR #666; status in progress, P3 (the lab row) after the merge.
+- [`utxo-header-layouts`](docs/plans/utxo-header-layouts.md) — new (0.6.0): one file per UTXO header layout, in
+  steps L1 to L5; step L1 built, in PR #669.
+- [`utxo-header-family-selection`](docs/plans/utxo-header-family-selection.md) — replaced by `utxo-header-layouts`,
+  which takes over its open steps.
+- [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 17 added and built: the taker
+  refunds its payment when the maker's refund is confirmed and the taker payment is unspent, in PR #659.
 - [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — part 1 built: a
   legacy swap's claim is confirmed at the swap's own count, in PR #665.
 
@@ -941,6 +1009,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   maker's refund is confirmed. When neither can happen, for example because the maker coin's network is gone, the
   swap stays in the list of active swaps and its coins count as used by a swap. No method ends such a swap yet.
   Detail: PR #649.
+- **A pending incoming payment shows only if the `lightwalletd` server lists its mempool.** In Light mode (ARRR,
+  ZEC), the node shows an incoming payment that is not mined yet only when the endpoint it asks lists mempool
+  transactions. Some public servers list none; with such a server the payment shows once it is mined.
+  Detail: PR #655; CRD ch.39, status note of 2026-12-17 after R39.8.0aj1.
+- **HD accounts set aside after a change of `derivation_path` are kept until their path is configured again.** No
+  method lists them or deletes them. They hold only account keys and address counters, no private keys. Detail:
+  PR #666.
 - **A maker swap can show as failed although its claim is in.** When the maker reaches its refund deadline while its
   claim of the taker payment has fewer confirmations than the swap's setting, the swap ends with a failed refund and
   stays shown as failed after the claim reaches the count. Detail: PR #665.

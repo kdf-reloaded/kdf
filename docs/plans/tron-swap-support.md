@@ -31,6 +31,14 @@
 > item 3 of "Revival sequence" below describe as open is therefore done, in
 > the code and in the CRD.
 
+> **Note (2026-12-19).** By the maintainer's decision of 2026-12-19 TRON swaps
+> use the existing public deployments of the V1 contract, mainnet
+> `TGXVt3xLM4771cZii7uGMyWkhogSiykTUw` and Nile
+> `TTTzsLDg81qoUkiEbeHsKbXZ4rWi1uFpo3`; no deployment of Reloaded's own is made.
+> Both deployments carry the code of the reviewed build (CRD ch.21, the status
+> notes of that date after the table of F21.B5 and at D21.B2). The switch-on is
+> planned for 0.6.0, Reloaded-to-Reloaded only.
+
 ## Relation to the TRON work (2026-11-08)
 
 TRON swaps are being built for 0.4.0 as a series of new PRs, from CRD ch.21 §21.11B and the maintainer decisions of

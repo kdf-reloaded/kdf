@@ -5,6 +5,7 @@
 //! of this file, or stated as constants read from the chain, not produced by the code under test.
 
 use super::*;
+use crypto::dhash256;
 use hex::FromHex;
 
 const WINDOW: &str = include_str!("../test_data/krgn_188818_mixed_sizes.hex");
@@ -88,7 +89,7 @@ fn the_window_reads_header_by_header_at_the_true_boundaries() {
     assert_eq!(served.len(), 8492);
     let pieces = split(&served);
     assert_eq!(pieces.iter().map(|p| p.len()).collect::<Vec<_>>(), WINDOW_SIZES);
-    let headers = BlockHeader::list_from_served_bytes(&served, 11, CoinVariant::Kerrigan).unwrap();
+    let headers = read_header_list(layouts::KERRIGAN, &served, 11, 0).unwrap();
     assert_eq!(headers.len(), 11);
     for (index, (header, piece)) in headers.iter().zip(&pieces).enumerate() {
         assert_eq!(
@@ -119,7 +120,7 @@ fn the_window_of_all_four_sizes_reads_at_the_true_boundaries() {
     let sizes = [124, 124, 1487, 80, 543, 543, 543, 124, 543, 1487, 1487];
     let pieces = split(&served);
     assert_eq!(pieces.iter().map(|p| p.len()).collect::<Vec<_>>(), sizes);
-    let headers = BlockHeader::list_from_served_bytes(&served, 11, CoinVariant::Kerrigan).unwrap();
+    let headers = read_header_list(layouts::KERRIGAN, &served, 11, 0).unwrap();
     assert_eq!(headers.len(), 11);
     for (index, (header, piece)) in headers.iter().zip(&pieces).enumerate() {
         let bits = (header.version & 0x0F00) as usize;
@@ -144,38 +145,38 @@ fn the_window_of_all_four_sizes_reads_at_the_true_boundaries() {
     }
     assert_eq!(reencode(&headers), served);
     // The list read consumes the bytes exactly: one more header is not there to be read.
-    assert!(BlockHeader::list_from_served_bytes(&served, 12, CoinVariant::Kerrigan).is_err());
+    assert!(read_header_list(layouts::KERRIGAN, &served, 12, 0).is_err());
 }
 
 #[test]
 fn each_algorithm_fills_its_own_fields() {
     let served = fixture(WINDOW);
-    let headers = BlockHeader::list_from_served_bytes(&served, 11, CoinVariant::Kerrigan).unwrap();
+    let headers = read_header_list(layouts::KERRIGAN, &served, 11, 0).unwrap();
     for header in &headers {
         match header.version & 0x0F00 {
             0x200 => {
-                // KawPoW: the 32-bit nonce is kept and the trailer is stored apart from the Ravencoin
-                // fields, which would make the serializer drop that nonce.
-                assert!(header.kerrigan_kawpow.is_some());
-                assert!(matches!(header.nonce, BlockHeaderNonce::U32(_)));
-                assert!(header.n_height.is_none() && header.n_nonce_u64.is_none() && header.mix_hash.is_none());
-                assert!(header.solution.is_none() && header.hash_final_sapling_root.is_none());
-                assert_eq!(header.raw().len(), 124);
+                // KawPoW: the 32-bit nonce is kept, unlike the Ravencoin form, and the 44-byte trailer
+                // follows it.
+                let raw = header.raw();
+                assert_eq!(raw.len(), 124);
+                assert_eq!(header.nonce, BlockHeaderNonce::U32(u32_at(&raw, 76)));
+                assert!(matches!(header.bits, BlockHeaderBits::Compact(_)));
             },
             0x400 | 0x600 => {
-                let solution = header.solution.as_ref().expect("the Equihash form carries a solution");
-                assert_eq!(
-                    solution.len(),
-                    if header.version & 0x0F00 == 0x400 { 1344 } else { 400 }
-                );
-                assert!(matches!(header.nonce, BlockHeaderNonce::H256(_)));
+                // The Equihash form: the reserved field, the time, compact bits, the 256-bit nonce and
+                // the solution after its three-byte length, which is the rest of the header.
+                let raw = header.raw();
+                let solution = if header.version & 0x0F00 == 0x400 { 1344 } else { 400 };
+                assert_eq!(raw[140], 0xfd);
+                assert_eq!(usize::from(u16::from_le_bytes([raw[141], raw[142]])), solution);
+                assert_eq!(raw.len(), 143 + solution);
+                assert_eq!(header.nonce, BlockHeaderNonce::H256(H256::from(&raw[108..140])));
                 assert!(matches!(header.bits, BlockHeaderBits::Compact(_)));
                 assert_eq!(
-                    header.hash_final_sapling_root,
-                    Some(H256::default()),
-                    "the reserved field is all zero on the chain and is kept"
+                    H256::from(&raw[68..100]),
+                    H256::default(),
+                    "the reserved field is all zero on the chain"
                 );
-                assert!(header.kerrigan_kawpow.is_none());
             },
             other => panic!("the window holds no header of algorithm bits {other:#x}"),
         }
@@ -208,7 +209,7 @@ fn lone_headers_parse_their_time_and_reserialize_byte_identically() {
     for (name, hex, size, version, time, offset) in cases {
         let served = fixture(hex);
         assert_eq!(served.len(), size, "{name}");
-        let header = BlockHeader::from_served_bytes(&served, CoinVariant::Kerrigan).unwrap();
+        let header = read_header(layouts::KERRIGAN, &served, 0).unwrap();
         assert_eq!(header.version, version, "{name}");
         assert_eq!(header.time, time, "{name}");
         assert_eq!(u32_at(&served, offset), time, "{name}: the time sits at byte {offset}");
@@ -229,21 +230,21 @@ fn lone_headers_parse_their_time_and_reserialize_byte_identically() {
 #[test]
 fn the_kawpow_trailer_keeps_its_fields_after_the_32_bit_nonce() {
     let served = fixture(LONE_KAWPOW);
-    let header = BlockHeader::from_served_bytes(&served, CoinVariant::Kerrigan).unwrap();
+    let header = read_header(layouts::KERRIGAN, &served, 0).unwrap();
     assert!(matches!(header.nonce, BlockHeaderNonce::U32(n) if n == u32_at(&served, 76)));
-    let trailer = header.kerrigan_kawpow.expect("a KawPoW header carries the trailer");
-    assert_eq!(trailer.height, u32_at(&served, 80));
-    assert_eq!(trailer.height, 188_823, "the chain's own height field");
-    assert_eq!(trailer.nonce64, u64::from_le_bytes(served[84..92].try_into().unwrap()));
-    assert_eq!(&trailer.mix_hash[..], &served[92..124]);
+    // The trailer the layout read after the nonce: height, 64-bit nonce and mix hash, to the end.
+    let raw = header.raw();
+    assert_eq!(raw.len(), 80 + 4 + 8 + 32);
+    assert_eq!(u32_at(&raw, 80), 188_823, "the chain's own height field");
+    assert_eq!(&raw[..], &served[..]);
 }
 
 #[test]
 fn the_x11_header_is_the_standard_80_bytes_without_extension_fields() {
     let served = fixture(LONE_X11);
-    let header = BlockHeader::from_served_bytes(&served, CoinVariant::Kerrigan).unwrap();
-    assert!(header.kerrigan_kawpow.is_none() && header.solution.is_none() && header.hash_final_sapling_root.is_none());
-    assert!(matches!(header.nonce, BlockHeaderNonce::U32(_)));
+    let header = read_header(layouts::KERRIGAN, &served, 0).unwrap();
+    assert_eq!(header.raw().len(), 80);
+    assert!(matches!(header.nonce, BlockHeaderNonce::U32(n) if n == u32_at(&served, 76)));
 }
 
 #[test]
@@ -251,15 +252,15 @@ fn the_window_is_refused_by_every_reader_that_is_not_kerrigan() {
     // T37.5.11.5: without the Kerrigan layout the list read yields no value.
     let served = fixture(WINDOW);
     for variant in [
-        CoinVariant::Standard,
-        CoinVariant::Qtum,
-        CoinVariant::Riecoin,
-        CoinVariant::KawpowAuxpowMixed,
-        CoinVariant::Lbc,
-        CoinVariant::Pivx,
+        layouts::DETECT,
+        layouts::QTUM,
+        layouts::RIECOIN,
+        layouts::KAWPOW_AUXPOW_MIXED,
+        layouts::LBRY,
+        layouts::PIVX,
     ] {
         assert!(
-            BlockHeader::list_from_served_bytes(&served, 11, variant).is_err(),
+            read_header_list(variant, &served, 11, 0).is_err(),
             "{variant:?} must not read the Kerrigan window"
         );
     }
@@ -271,20 +272,20 @@ fn versions_with_an_unused_algorithm_value_are_refused_naming_the_version() {
     for bits in [1u32, 3, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15] {
         let patched = with_algorithm_bits(&x11, bits);
         let version = u32_at(&patched, 0);
-        let text = custom_text(BlockHeader::from_served_bytes(&patched, CoinVariant::Kerrigan).unwrap_err());
+        let text = custom_text(read_header(layouts::KERRIGAN, &patched, 0).unwrap_err());
         assert!(text.contains(&format!("{version:#010x}")), "bits {bits}: {text}");
         // The same version inside a list is refused too.
         let mut window = fixture(WINDOW);
         let at = WINDOW_SIZES[..5].iter().sum::<usize>();
         window[at..at + 4].copy_from_slice(&version.to_le_bytes());
         assert!(
-            BlockHeader::list_from_served_bytes(&window, 11, CoinVariant::Kerrigan).is_err(),
+            read_header_list(layouts::KERRIGAN, &window, 11, 0).is_err(),
             "bits {bits} inside a list"
         );
     }
     // The algorithm the bytes were mined with is read, and KawPoW needs its 44-byte trailer.
-    assert!(BlockHeader::from_served_bytes(&with_algorithm_bits(&x11, 0), CoinVariant::Kerrigan).is_ok());
-    assert!(BlockHeader::from_served_bytes(&with_algorithm_bits(&x11, 2), CoinVariant::Kerrigan).is_err());
+    assert!(read_header(layouts::KERRIGAN, &with_algorithm_bits(&x11, 0), 0).is_ok());
+    assert!(read_header(layouts::KERRIGAN, &with_algorithm_bits(&x11, 2), 0).is_err());
 }
 
 #[test]
@@ -303,7 +304,7 @@ fn an_equihash_solution_longer_than_1400_bytes_is_refused() {
         };
         header.extend_from_slice(&prefix);
         header.extend(std::iter::repeat_n(0x7e, length));
-        let read = BlockHeader::from_served_bytes(&header, CoinVariant::Kerrigan);
+        let read = read_header(layouts::KERRIGAN, &header, 0);
         assert_eq!(read.is_ok(), ok, "solution length {length}");
         if let Ok(read) = read {
             assert_eq!(&read.raw()[..], &header[..], "solution length {length}");
@@ -312,57 +313,75 @@ fn an_equihash_solution_longer_than_1400_bytes_is_refused() {
     // A length within the bound with no bytes behind it runs off the end.
     let mut cut = equihash[..140].to_vec();
     cut.extend_from_slice(&[0xfd, 0x78, 0x05]);
-    assert!(BlockHeader::from_served_bytes(&cut, CoinVariant::Kerrigan).is_err());
+    assert!(read_header(layouts::KERRIGAN, &cut, 0).is_err());
 }
 
 #[test]
 fn a_list_that_is_short_long_or_miscounted_is_refused_whole() {
     let served = fixture(WINDOW);
-    let kerrigan = CoinVariant::Kerrigan;
-    assert!(BlockHeader::list_from_served_bytes(&served[..served.len() - 1], 11, kerrigan).is_err());
+    let kerrigan = layouts::KERRIGAN;
+    assert!(read_header_list(kerrigan, &served[..served.len() - 1], 11, 0).is_err());
     let mut long = served.clone();
     long.push(0);
-    assert!(BlockHeader::list_from_served_bytes(&long, 11, kerrigan).is_err());
-    assert!(BlockHeader::list_from_served_bytes(&served, 10, kerrigan).is_err());
-    assert!(BlockHeader::list_from_served_bytes(&served, 12, kerrigan).is_err());
-    assert!(BlockHeader::list_from_served_bytes(&[], 11, kerrigan).is_err());
+    assert!(read_header_list(kerrigan, &long, 11, 0).is_err());
+    assert!(read_header_list(kerrigan, &served, 10, 0).is_err());
+    assert!(read_header_list(kerrigan, &served, 12, 0).is_err());
+    assert!(read_header_list(kerrigan, &[], 11, 0).is_err());
     // Ten headers read alone from the first ten pieces.
     let ten = &served[..served.len() - WINDOW_SIZES[10]];
-    assert!(BlockHeader::list_from_served_bytes(ten, 10, kerrigan).is_ok());
-    assert!(BlockHeader::list_from_served_bytes(ten, 11, kerrigan).is_err());
+    assert!(read_header_list(kerrigan, ten, 10, 0).is_ok());
+    assert!(read_header_list(kerrigan, ten, 11, 0).is_err());
 }
 
 #[test]
 fn a_lone_header_that_is_cut_or_padded_is_refused() {
-    let kerrigan = CoinVariant::Kerrigan;
+    let kerrigan = layouts::KERRIGAN;
     let equihash = fixture(LONE_EQUIHASH_200_9);
     // An Equihash header served as 80 bytes (the standard length) is not re-read as a standard header.
-    assert!(BlockHeader::from_served_bytes(&equihash[..80], kerrigan).is_err());
-    assert!(BlockHeader::from_served_bytes(&equihash[..equihash.len() - 1], kerrigan).is_err());
-    assert!(BlockHeader::from_served_bytes(&equihash[..140], kerrigan).is_err());
+    assert!(read_header(kerrigan, &equihash[..80], 0).is_err());
+    assert!(read_header(kerrigan, &equihash[..equihash.len() - 1], 0).is_err());
+    assert!(read_header(kerrigan, &equihash[..140], 0).is_err());
     let mut padded = equihash.clone();
     padded.push(0);
-    assert!(BlockHeader::from_served_bytes(&padded, kerrigan).is_err());
+    assert!(read_header(kerrigan, &padded, 0).is_err());
     // KawPoW at the 120-byte Ravencoin length, and one byte over.
     let kawpow = fixture(LONE_KAWPOW);
-    assert!(BlockHeader::from_served_bytes(&kawpow[..120], kerrigan).is_err());
+    assert!(read_header(kerrigan, &kawpow[..120], 0).is_err());
     let mut padded = kawpow.clone();
     padded.push(0);
-    assert!(BlockHeader::from_served_bytes(&padded, kerrigan).is_err());
+    assert!(read_header(kerrigan, &padded, 0).is_err());
     // X11 at 79 and 81 bytes.
     let x11 = fixture(LONE_X11);
-    assert!(BlockHeader::from_served_bytes(&x11[..79], kerrigan).is_err());
+    assert!(read_header(kerrigan, &x11[..79], 0).is_err());
     let mut padded = x11.clone();
     padded.push(0);
-    assert!(BlockHeader::from_served_bytes(&padded, kerrigan).is_err());
+    assert!(read_header(kerrigan, &padded, 0).is_err());
 }
 
 #[test]
 fn the_x11_header_reads_the_same_under_the_standard_reader() {
     // The X11 header is an ordinary 80-byte header for the standard reader too.
     let x11 = fixture(LONE_X11);
-    let standard = BlockHeader::from_served_bytes(&x11, CoinVariant::Standard).unwrap();
-    let kerrigan = BlockHeader::from_served_bytes(&x11, CoinVariant::Kerrigan).unwrap();
-    assert_eq!(standard, kerrigan);
-    assert!(standard.kerrigan_kawpow.is_none());
+    let standard = read_header(layouts::DETECT, &x11, 0).unwrap();
+    let kerrigan = read_header(layouts::KERRIGAN, &x11, 0).unwrap();
+    // The same fields and bytes; only the identity each layout names differs.
+    assert_eq!(
+        (
+            standard.version,
+            standard.previous_header_hash,
+            standard.merkle_root_hash
+        ),
+        (
+            kerrigan.version,
+            kerrigan.previous_header_hash,
+            kerrigan.merkle_root_hash
+        )
+    );
+    assert_eq!(
+        (standard.time, &standard.bits, &standard.nonce),
+        (kerrigan.time, &kerrigan.bits, &kerrigan.nonce)
+    );
+    assert_eq!(standard.raw(), kerrigan.raw());
+    assert_eq!(standard.raw().len(), 80);
+    assert_eq!(standard.hash(), kerrigan.hash());
 }

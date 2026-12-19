@@ -1,9 +1,10 @@
-use crate::utxo::header_layout_fallback::ChainVariant;
+use crate::utxo::header_layout_fallback::{header_layout_from_value, ChainVariant};
 use crate::utxo::min_fee_retry::{min_fee_retry_enabled, MinFeeRetry, MIN_FEE_RETRY_KEY};
 use crate::utxo::rpc_clients::EstimateFeeMode;
 use crate::utxo::{parse_hex_encoded_u32, UtxoCoinConf, DEFAULT_DYNAMIC_FEE_VOLATILITY_PERCENT, KMD_MTP_BLOCK_COUNT,
                   MATURE_CONFIRMATIONS_DEFAULT};
 use crate::UtxoActivationParams;
+use chain::{header_layouts, HeaderLayout};
 use common::log::warn;
 use crypto::trezor::utxo::TrezorUtxoCoin;
 use crypto::{Bip32Error, ChildNumber};
@@ -15,7 +16,6 @@ use mm2_core::mm_ctx::MmArc;
 use mm2_err_handle::prelude::*;
 use script::SignatureVersion;
 use serde_json::{self as json, Value as Json};
-use serialization::CoinVariant;
 use std::num::NonZeroU64;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -774,13 +774,13 @@ impl<'a> UtxoConfBuilder<'a> {
     ///
     /// Precedence (R37.5.9a): the layout read here governs the coin's header reads over the family
     /// `chain_variant` pins; `chain_variant` is still read and validated beside it.
-    fn header_layout(&self) -> UtxoConfResult<Option<CoinVariant>> {
+    fn header_layout(&self) -> UtxoConfResult<Option<&'static dyn HeaderLayout>> {
         let Some(value) = self.conf["protocol"].get("header_layout") else {
             return Ok(None);
         };
         value
             .as_str()
-            .and_then(CoinVariant::from_header_layout)
+            .and_then(header_layout_from_value)
             .map(Some)
             .or_mm_err(|| UtxoConfError::InvalidHeaderLayout {
                 ticker: self.ticker.to_owned(),
@@ -807,12 +807,12 @@ impl<'a> UtxoConfBuilder<'a> {
     }
 
     /// The reader of a coin with neither header key: Qtum for the QTUM and QRC20 protocol types,
-    /// standard otherwise. A documented divergence from R37.5.1, which maps an absent key to the
-    /// default family for every protocol type; the maintainer keeps it.
-    fn protocol_header_reader(&self) -> CoinVariant {
+    /// the default layout otherwise. A documented divergence from R37.5.1, which maps an absent key to
+    /// the default family for every protocol type; the maintainer keeps it.
+    fn protocol_header_reader(&self) -> &'static dyn HeaderLayout {
         match self.conf["protocol"]["type"].as_str() {
-            Some("QTUM") | Some("QRC20") => CoinVariant::Qtum,
-            _ => CoinVariant::Standard,
+            Some("QTUM") | Some("QRC20") => header_layouts::QTUM,
+            _ => header_layouts::default_layout(),
         }
     }
 }

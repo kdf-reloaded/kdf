@@ -439,7 +439,14 @@ async fn build_tron_coin(
         custom_token: false,
         kept_send_looks: Default::default(),
     };
-    Ok(EthCoin(Arc::new(coin)))
+    let coin = EthCoin(Arc::new(coin));
+    // CRD ch.21 R21.B2: read the code of the bound swap contracts. Each read is bounded by the per-node cutoff, so
+    // the activation waits at most one agreement round per contract, and a contract that is not confirmed does not
+    // fail it: the wallet works, and swaps wait until the readiness check confirms the contract.
+    if swap_contracts.is_some() {
+        coin.check_swap_contracts_at_activation().await;
+    }
+    Ok(coin)
 }
 
 impl EthCoin {

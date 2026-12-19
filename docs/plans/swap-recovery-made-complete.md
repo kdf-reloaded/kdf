@@ -59,6 +59,9 @@ The parts are built in this order, each as its own PR into `dev` with its CRD te
     swap and claims the maker payment when it is still unspent. The answers of a failed swap that got its funds later
     carry `recovered_later`. CRD ch.51, status note of 2026-12-18 at the end of §51.6M. Added by the maintainer's
     decision of 2026-12-15. *Built in PR #658.*
+17. **The taker's own missing refund.** When the maker's refund is confirmed and the taker payment is still unspent,
+    the swap refunds the taker payment; finished swaps of older versions too. CRD ch.51, second status note of
+    2026-12-18 at the end of §51.6M. Added by the maintainer's decisions of 2026-12-18. *Built in PR #659.*
 
 ### EVM nonce handling
 

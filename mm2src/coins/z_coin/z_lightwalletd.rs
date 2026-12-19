@@ -42,7 +42,7 @@ use crate::utxo::rpc_clients::{BlockHashOrHeight, EstimateFeeMethod, EstimateFee
                                UtxoRpcFut, UtxoRpcResult};
 use async_trait::async_trait;
 use bigdecimal::BigDecimal;
-use chain::{OutPoint, Transaction as UtxoTx};
+use chain::{HeaderLayout, OutPoint, Transaction as UtxoTx};
 use common::jsonrpc_client::{JsonRpcError, JsonRpcErrorType, JsonRpcRequest, JsonRpcRequestEnum, RpcRes};
 use common::median;
 use derive_more::Display;
@@ -56,7 +56,7 @@ use mm2_err_handle::prelude::*;
 use parking_lot::Mutex;
 use prost_14::Message as _;
 use rpc::v1::types::{Bytes as BytesJson, Transaction as RpcTransaction, H256 as H256Json};
-use serialization::{serialize, CoinVariant};
+use serialization::serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::error::Error as StdError;
@@ -3181,7 +3181,7 @@ impl UtxoRpcClientOps for LightwalletdClient {
         &self,
         starting_block: u64,
         count: NonZeroU64,
-        _coin_variant: CoinVariant,
+        _layout: &'static dyn HeaderLayout,
     ) -> UtxoRpcFut<u32> {
         let this = self.clone();
         let fut = async move {
