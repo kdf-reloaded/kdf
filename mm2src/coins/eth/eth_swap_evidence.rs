@@ -22,7 +22,8 @@
 //!
 //! # Invariants
 //!
-//! - A directed read asks one node, never fails over, and gives up after the per-node cutoff of the failover path.
+//! - A directed read asks one node, never fails over, and gives up after the per-node cutoff of the failover path. A
+//!   log read applies that cutoff to each of its requests (`eth_logs_window`).
 //! - The payment-state read and the spend read ask each node at its own latest block, and every answer carries that
 //!   block's height and timestamp. Two answers whose tip timestamps are more than [`MAX_TIP_GAP_SECS`] apart leave
 //!   the attempt undetermined.
@@ -373,7 +374,8 @@ impl Web3Instance {
     }
 
     /// The logs of `address` with the first topic `topic` in blocks `from` to `to`, both inclusive, as this node
-    /// reports them. `querier` must be a querier over this node's provider.
+    /// reports them. `querier` must be a querier over this node's provider; each of its requests gives up after the
+    /// per-node cutoff.
     pub(crate) async fn swap_logs(
         &self,
         querier: LogsQuerier,
@@ -382,7 +384,12 @@ impl Web3Instance {
         from: u64,
         to: u64,
     ) -> Result<Vec<Log>, String> {
-        within_node_cutoff(&self.url, "eth_getLogs", querier.get_logs(topic, address, from, to)).await
+        // The read bounds each of its requests by the per-node cutoff itself, not the read as a whole (CRD ch.17,
+        // status note of 2026-12-19 after R17.8.2, item 1).
+        querier
+            .get_logs(topic, address, from, to)
+            .await
+            .map_err(|e| format!("eth_getLogs failed: {}", node_error_text(&self.url, &e)))
     }
 
     /// The timestamp of block `block` of this node, or of its latest block (`eth_getBlockByNumber`).

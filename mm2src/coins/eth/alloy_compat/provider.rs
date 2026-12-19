@@ -21,6 +21,7 @@
 //! - `provider_without_check_first` — a provider that sends to a node whose hold has ended without its check.
 //! - [`provider_with_own_node_order`] — a copy of a provider's node order.
 //! - `direct_node_line` — the R35.1.16 log line for the node of a direct provider.
+//! - `provider_for_log_reads` — a provider for the `eth_getLogs` request of a log read.
 //!
 //! # Invariants
 //!
@@ -37,7 +38,7 @@ use alloy::providers::{Provider, RootProvider};
 use alloy::rpc::client::RpcClient;
 
 use crate::eth::alloy_compat::node_set::NodeSet;
-use crate::eth::alloy_compat::transport::{AlloyTransport, FailureNotes};
+use crate::eth::alloy_compat::transport::{AlloyTransport, FailureNotes, LogReadNodes};
 use crate::node_url::ListedNode;
 use crate::RpcTransportEventHandlerShared;
 use std::sync::Arc;
@@ -107,6 +108,13 @@ pub(crate) fn provider_with_failures_noted(provider: &KdfProvider) -> Option<(Kd
     let transport = alloy_transport_of(provider)?;
     let (transport, notes) = transport.with_failures_noted();
     Some((provider_from_transport(transport), notes))
+}
+
+/// A provider over the same nodes as `provider` for the `eth_getLogs` request of the log read `reads` (see
+/// [`AlloyTransport::for_log_reads`]). `None` when the provider is not backed by an [`AlloyTransport`].
+pub(crate) fn provider_for_log_reads(provider: &KdfProvider, reads: Arc<dyn LogReadNodes>) -> Option<KdfProvider> {
+    let transport = alloy_transport_of(provider)?;
+    Some(provider_from_transport(transport.for_log_reads(reads)))
 }
 
 /// A log line that names the node of a provider that talks to one node on its own, in the form of CRD ch.35

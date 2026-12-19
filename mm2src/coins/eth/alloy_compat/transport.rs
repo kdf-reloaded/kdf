@@ -27,6 +27,7 @@
 //!   `tower::Service<RequestPacket>` and therefore blanket-implements [`alloy::transports::Transport`].
 //! - [`NODE_CUTOFF_S`] / [`DIRECT_NODE_TIMEOUT_S`] — the point at which the failover path moves on to the next
 //!   node, and the bound of one exchange.
+//! - `LogReadNodes` — what the `eth_getLogs` request of a log read tells a transport made by `for_log_reads`.
 //!
 //! # Invariants
 //!
@@ -44,6 +45,11 @@
 //!   ` (node <i> of <n>)` right after the host (R35.1.16); `<i>` is the position the coin's activation request
 //!   gave the node, which each [`Node`] carries, so a single-node (direct) transport reports the node's place in
 //!   the coin's list and a copy made by `with_own_order` reports the same places.
+//! - **Log reads.** A transport made by [`AlloyTransport::for_log_reads`] carries the `eth_getLogs` requests of a
+//!   log read (CRD ch.17, status note of 2026-12-19 after R17.8.2, items 3 and 5). It shares the node order of the
+//!   transport it was made from, asks the nodes that are refused for log reads after the others, tells the log read
+//!   of every answer and every JSON-RPC error, and writes its line of a refusal at DEBUG. The order of every other
+//!   request is not touched.
 //! - **`Send + Sync + Clone + 'static`.** Required by the alloy [`Transport`] blanket impl. Internal state is
 //!   `Arc`-shared so cloning the transport shares the node order.
 
@@ -96,8 +102,9 @@ struct Inner {
     /// The nodes of one set in the order of the set, or one node of it, or nodes that are in no set.
     nodes: Vec<Node>,
     /// Indices into `nodes`: the coin's own order (CRD ch.35 R35.1.9), from which the next request makes its own by the
-    /// record of the nodes. Never held across an `.await`.
-    order: Mutex<Vec<usize>>,
+    /// record of the nodes. Never held across an `.await`. A transport made by [`AlloyTransport::for_log_reads`] shares
+    /// it with the transport it was made from; every other derived transport has a copy of its own.
+    order: Arc<Mutex<Vec<usize>>>,
     wire: Wire,
     /// Seconds after which the request moves on to the next node.
     cutoff_s: f64,
@@ -110,6 +117,25 @@ struct Inner {
     /// Whether a node whose hold has ended gets its check before the request (R64.6 item 2). `false` only for a
     /// transport made by [`AlloyTransport::without_check_first`].
     check_first: bool,
+    /// `Some` for a transport made by [`AlloyTransport::for_log_reads`]: the log read whose `eth_getLogs` request it
+    /// carries.
+    log_reads: Option<Arc<dyn LogReadNodes>>,
+}
+
+/// What the `eth_getLogs` request of a log read tells the transport that carries it, and learns from it (CRD ch.17,
+/// status note of 2026-12-19 after R17.8.2, items 3 and 5). A node is named as its log lines name it, without words
+/// around: `[<ticker>] <host> (node <i> of <n>)` (CRD ch.35 R35.1.16).
+pub(crate) trait LogReadNodes: fmt::Debug + Send + Sync {
+    /// Whether `node` is refused for log reads: the request asks it after every other node.
+    fn is_refused(&self, node: &str) -> bool;
+
+    /// `node` answered the request.
+    fn answered(&self, node: &str);
+
+    /// `node` answered the request with the JSON-RPC error `code` and `message` (the message scrubbed of the node's
+    /// URL). `true` when the answer is a refusal of the request's size or of logs: the transport then writes its line
+    /// of the answer (CRD ch.35 R35.1.15) at DEBUG instead of WARN, with the same text.
+    fn error_answered(&self, node: &str, code: i64, message: &str) -> bool;
 }
 
 /// What a request goes out with, whichever node it goes to.
@@ -173,6 +199,9 @@ impl Node {
 
     /// A log line that names this node in the R35.1.14 / R35.1.16 form.
     fn line(&self, before: &str, after: &str) -> String { self.slot.line(before, &self.label, after) }
+
+    /// The name of this node for a log read ([`LogReadNodes`]): its line without words around.
+    fn log_read_name(&self) -> String { self.line("", "") }
 }
 
 /// The HTTP answer of a node, whatever its status.
@@ -271,7 +300,7 @@ impl AlloyTransport {
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
-        let order = Mutex::new((0..nodes.len()).collect());
+        let order = Arc::new(Mutex::new((0..nodes.len()).collect()));
         let exchange_bound_s = exchange_bound(cutoff_s, nodes.len());
         Ok(Self {
             inner: Arc::new(Inner {
@@ -282,6 +311,7 @@ impl AlloyTransport {
                 exchange_bound_s,
                 noted_failures: None,
                 check_first: true,
+                log_reads: None,
             }),
         })
     }
@@ -290,12 +320,13 @@ impl AlloyTransport {
     fn derived(&self, change: impl FnOnce(&mut Inner)) -> Self {
         let mut inner = Inner {
             nodes: self.inner.nodes.clone(),
-            order: Mutex::new(self.inner.current_order()),
+            order: Arc::new(Mutex::new(self.inner.current_order())),
             wire: self.inner.wire.clone(),
             cutoff_s: self.inner.cutoff_s,
             exchange_bound_s: self.inner.exchange_bound_s,
             noted_failures: self.inner.noted_failures.clone(),
             check_first: self.inner.check_first,
+            log_reads: self.inner.log_reads.clone(),
         };
         change(&mut inner);
         Self { inner: Arc::new(inner) }
@@ -317,14 +348,22 @@ impl AlloyTransport {
     /// A transport over the same nodes, from this transport's current order, whose node failures are noted for the
     /// caller, with the notes. The caller writes the log line of each failure itself, so this transport logs a
     /// node's JSON-RPC error at DEBUG instead of the WARN line of CRD ch.35 R35.1.15, with the same text; a failure
-    /// is then not warned about twice. The signed-transaction broadcast of R35.1.12 uses it. The log reads of a
-    /// node that is asked on its own use it, without reading the notes, for the `eth_getLogs` requests that follow
-    /// a refusal of the node: the first refused request of a descent has the WARN line, the requests after it have
-    /// the line at DEBUG. When such a request is answered with a JSON-RPC error that is no refusal of the range, the
-    /// log read writes the line at WARN itself, with the same text.
+    /// is then not warned about twice. The signed-transaction broadcast of R35.1.12 uses it.
     pub(crate) fn with_failures_noted(&self) -> (Self, FailureNotes) {
         let notes = FailureNotes::default();
         (self.derived(|inner| inner.noted_failures = Some(notes.clone())), notes)
+    }
+
+    /// A transport over the same nodes for the `eth_getLogs` request of the log read `reads` (CRD ch.17, status note
+    /// of 2026-12-19 after R17.8.2, items 3 and 5). It shares this transport's node order, so the node that answers
+    /// is the first node of the coin's next request as before. The nodes `reads` names as refused are asked after
+    /// every other node; every answer and every JSON-RPC error of a node is told to `reads`, and the line of an error
+    /// that `reads` calls a refusal is written at DEBUG instead of WARN.
+    pub(crate) fn for_log_reads(&self, reads: Arc<dyn LogReadNodes>) -> Self {
+        self.derived(|inner| {
+            inner.order = self.inner.order.clone();
+            inner.log_reads = Some(reads);
+        })
     }
 
     /// A transport over the same nodes, from this transport's current order, that sends to a node whose hold has ended
@@ -598,6 +637,9 @@ impl<'a> Walk<'a> {
                 if asking != Some(position) {
                     debug!("{}", late_answer_line(node, self.method));
                 }
+                if let Some(reads) = &self.inner.log_reads {
+                    reads.answered(&node.log_read_name());
+                }
                 // In the coin's own order: the answering node first, the nodes after it behind it, the nodes before
                 // it last in their previous relative order.
                 let mut rotated = self.base.to_vec();
@@ -608,6 +650,14 @@ impl<'a> Walk<'a> {
                 Some(packet)
             },
             Err(failure) => {
+                // A refusal that a log read is told of has its line at DEBUG (CRD ch.17, status note of 2026-12-19
+                // after R17.8.2, item 5).
+                let refusal_of_log_read = match (&self.inner.log_reads, &failure) {
+                    (Some(reads), NodeFailure::JsonRpc { payload, .. }) => {
+                        reads.error_answered(&node.log_read_name(), payload.code, &node.scrub(&payload.message))
+                    },
+                    _ => false,
+                };
                 if let Some(notes) = &self.inner.noted_failures {
                     // The caller writes the line of this failure, so it is noted and logged here at DEBUG only.
                     let line = match &failure {
@@ -621,7 +671,11 @@ impl<'a> Walk<'a> {
                         self.inner.cutoff_s,
                     ));
                 } else if let NodeFailure::JsonRpc { payload, .. } = &failure {
-                    warn!("{}", answered_with_error_line(node, self.method, payload));
+                    if refusal_of_log_read {
+                        debug!("{}", answered_with_error_line(node, self.method, payload));
+                    } else {
+                        warn!("{}", answered_with_error_line(node, self.method, payload));
+                    }
                 } else {
                     debug!(
                         "{}",
@@ -712,6 +766,15 @@ async fn send_packet(inner: Arc<Inner>, req: RequestPacket) -> Result<ResponsePa
                 Gate::Shut(failure) => walk.pass_over(index, failure),
             }
         }
+    }
+    // The `eth_getLogs` request of a log read asks the nodes that are refused for log reads after every other node,
+    // each group in its order (CRD ch.17, status note of 2026-12-19 after R17.8.2, item 3).
+    if let Some(reads) = &inner.log_reads {
+        let (serving, refused): (VecDeque<_>, VecDeque<_>) = to_ask
+            .into_iter()
+            .partition(|(index, _)| !reads.is_refused(&inner.nodes[*index].log_read_name()));
+        to_ask = serving;
+        to_ask.extend(refused);
     }
     loop {
         // The next node of the request, and the outcome of its check where that came first.
