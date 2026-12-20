@@ -950,7 +950,11 @@ impl TakerSwap {
         match searched {
             Ok(Ok(None)) => TakerPaymentLook::Unspent,
             Ok(Ok(Some(FoundSwapTxSpend::Spent(_)))) => TakerPaymentLook::Spent,
-            Ok(Ok(Some(FoundSwapTxSpend::Refunded(_)))) => TakerPaymentLook::Refunded,
+            // A refund that the chain shows without its transaction is a refund in the chain as well (CRD ch.51, the
+            // status note of 2026-12-19 after R118, item 5).
+            Ok(Ok(Some(FoundSwapTxSpend::Refunded(_) | FoundSwapTxSpend::RefundedWithoutTx))) => {
+                TakerPaymentLook::Refunded
+            },
             Ok(Err(_)) | Err(_) => TakerPaymentLook::NoAnswer,
         }
     }

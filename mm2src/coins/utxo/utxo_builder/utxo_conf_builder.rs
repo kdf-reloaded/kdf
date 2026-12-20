@@ -1,4 +1,4 @@
-use crate::utxo::header_layout_fallback::{header_layout_from_value, ChainVariant};
+use crate::utxo::header_layout_fallback::{header_layout_from_value, ChainVariant, HeaderKeys, HeaderReadPolicy};
 use crate::utxo::min_fee_retry::{min_fee_retry_enabled, MinFeeRetry, MIN_FEE_RETRY_KEY};
 use crate::utxo::rpc_clients::EstimateFeeMode;
 use crate::utxo::{parse_hex_encoded_u32, UtxoCoinConf, DEFAULT_DYNAMIC_FEE_VOLATILITY_PERCENT, KMD_MTP_BLOCK_COUNT,
@@ -804,6 +804,28 @@ impl<'a> UtxoConfBuilder<'a> {
                 ticker: self.ticker.to_owned(),
                 value: value.to_string(),
             })
+    }
+
+    /// The header read policy that this entry's header keys and the node switch select, with log flags of its own.
+    /// Reads no other key of the entry. For a coin that reads the chain of another entry: a QRC20 token reads its
+    /// platform's when it refreshes the block window of the record it shares (CRD ch.38 R38.5B.10 item 5).
+    ///
+    /// # Errors
+    ///
+    /// The entry's `protocol.header_layout` or `protocol.chain_variant` holds a value outside its closed set.
+    pub(crate) fn header_read_policy(&self) -> UtxoConfResult<HeaderReadPolicy> {
+        let keys = HeaderKeys {
+            ticker: self.ticker,
+            header_layout: self.header_layout()?,
+            chain_variant: self.chain_variant()?,
+            protocol_header_reader: self.protocol_header_reader(),
+            fallback_families: &self.header_layout_fallback_families,
+        };
+        Ok(HeaderReadPolicy::for_keys(
+            &keys,
+            Default::default(),
+            Default::default(),
+        ))
     }
 
     /// The reader of a coin with neither header key: Qtum for the QTUM and QRC20 protocol types,
