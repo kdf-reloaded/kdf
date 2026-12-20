@@ -143,7 +143,7 @@ No change for any coin. Starts after the FLUX median-time fix (branch `fix/flux-
 
 ### L2. Names and keys (v0.6.0)
 
-> **Built (2026-12-20), in PR #XXX.** CRD ch.37 §37.5.14. On the survey headers of the 22 entries whose `chain_variant` is `BTC`,
+> **Built (2026-12-20), in PR #681.** CRD ch.37 §37.5.14. On the survey headers of the 22 entries whose `chain_variant` is `BTC`,
 > `PPC` or `RVN`, the old and the new policy read the same headers with the same fields, bytes and hash; only the
 > reason of a refusal changed where both refuse (BCA and SHC, which need their new values, the EVR genesis and two
 > old XNA headers). The new names read every complete survey header of the coins assigned to them, except those EVR
