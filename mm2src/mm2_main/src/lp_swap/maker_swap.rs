@@ -5,9 +5,10 @@ use super::evidence_wait::{clock_secs, maker_refund_cap_text, maker_refund_gate_
                            retry_while_undetermined, undetermined_refund_deadline, with_fix_hint, Read, WaitLog};
 use super::kept_send_follow::{followed_send, kept_refund_is_held, tx_of_the_failure_event, wait_if_followed,
                               with_wait_end, FollowedStep, KeptSendEnd, KeptSendPacing, KEPT_SEND_PACING};
-use super::legacy_claim_wait::{classify_claim_look, maker_claim_ended_at_once_text, send_legacy_claim,
-                               wait_for_own_claim, ClaimLook, ClaimWait, ClaimWaitEnd, ClaimWaitPacing, OwnClaim,
-                               CLAIM_WAIT_PACING};
+use super::legacy_claim_wait::{broadcast_recorded_claim, classify_claim_look, maker_claim_ended_at_once_text,
+                               recheck_confirmed_claim, secret_of_claim_again, send_legacy_claim, wait_for_own_claim,
+                               ClaimLook, ClaimRecheck, ClaimWait, ClaimWaitEnd, ClaimWaitPacing, OwnClaim,
+                               RecheckTexts, RecordedClaimSent, CLAIM_WAIT_PACING};
 use super::payment_retry::{PaymentRole, SavedPayment};
 use super::pubkey_banning::ban_pubkey_on_failed_swap;
 use super::recovery_record::record_run_send_failure;
@@ -394,6 +395,15 @@ impl OwnClaim for MakerSwap {
             &r.data.taker_coin_swap_contract_address,
         )
     }
+}
+
+/// The claim of the taker payment that the recovery sends again after its look found the payment unspent (plan
+/// `legacy-claim-finality-and-fee-raise`, part 2).
+struct ClaimAgain {
+    /// The swap's secret, checked against its secret hash.
+    secret: Vec<u8>,
+    /// On a coin whose claim is a UTXO-based transaction: the recorded claim, whose bytes are broadcast first.
+    recorded_bytes: Option<TransactionIdentifier>,
 }
 
 /// A spend or refund of the taker payment that was found is accepted only with `confirmations` confirmations,
@@ -1989,6 +1999,62 @@ impl MakerSwap {
         }
     }
 
+    /// The look of the recovery of a record that holds its confirmed claim (plan `legacy-claim-finality-and-fee-raise`,
+    /// part 2), see [`recheck_confirmed_claim`]: the claim found counts at the swap's own taker-coin count, at least
+    /// one, and the taker's refund with one confirmation, as CRD ch.51 R83 reads it; each read is bounded as R83's are.
+    async fn recheck_confirmed_claim(
+        &self,
+        secret_hash: &[u8],
+        stages: &RecoveryStages,
+    ) -> Result<ClaimRecheck, String> {
+        let (taker_payment, detection, confirmations) = {
+            let r = self.r();
+            (
+                r.taker_payment.as_ref().map(|tx| tx.tx_hex.0.clone()),
+                HtlcDetectionParams {
+                    time_lock: self.taker_payment_lock.load(Ordering::Relaxed) as u32,
+                    first_pub: r.other_taker_coin_htlc_pub.to_vec(),
+                    second_pub: r.my_taker_coin_htlc_pub.to_vec(),
+                    secret_hash: secret_hash.to_vec(),
+                },
+                std::cmp::max(1, r.data.taker_payment_confirmations),
+            )
+        };
+        stages.enter(
+            RecoveryStage::SearchSpend,
+            &self.taker_coin,
+            taker_payment.as_deref(),
+            Some(detection),
+        );
+        let bound_secs = NON_FINAL_REFUND_RETRY_SECS.ceil() as u64;
+        recheck_confirmed_claim(
+            self,
+            RecheckTexts {
+                confirmed: "Taker payment spend transaction has been sent and confirmed",
+                payment: "taker payment",
+                counterparty: "taker",
+            },
+            |claim| async move { confirm_found_spend(&self.taker_coin, &claim, confirmations, bound_secs).await },
+            |refund| async move { confirm_found_spend(&self.taker_coin, &refund, 1, bound_secs).await },
+        )
+        .await
+    }
+
+    /// What the claim that the recovery sends again after its look needs (plan part 2): the swap's secret, and on a coin
+    /// whose claim is a UTXO-based transaction the recorded claim, whose bytes are broadcast first.
+    async fn claim_again(&self, secret_hash: &[u8]) -> Result<ClaimAgain, String> {
+        let (own, recorded) = {
+            let r = self.r();
+            (r.data.secret.0, r.taker_payment_spend.clone())
+        };
+        let Some(recorded) = recorded else {
+            return ERR!("The recorded claim of the taker payment is not known; nothing was built");
+        };
+        let secret = secret_of_claim_again(&self.taker_coin, secret_hash, &own, &recorded.tx_hex).await?;
+        let recorded_bytes = self.taker_coin.claim_is_utxo_transaction().then_some(recorded);
+        Ok(ClaimAgain { secret, recorded_bytes })
+    }
+
     /// The read of the maker's own payment on a coin that reads it before its refund is sent (CRD ch.51, status note
     /// of 2026-12-19 after R118, item 4; [`coins::SwapOps::reads_own_refund_before_refund_send`]): the agreed spend
     /// read of the maker payment, bounded to [`OWN_REFUND_READ_SECS`]. A payment the read shows refunded ends the step
@@ -2536,6 +2602,7 @@ impl MakerSwap {
             secret_hash: &[u8],
             stages: &RecoveryStages,
             step: Option<ClaimGasStep>,
+            again: Option<ClaimAgain>,
         ) -> Result<RecoveredSwap, String> {
             let taker_payment_hex = &selfi
                 .r()
@@ -2562,7 +2629,10 @@ impl MakerSwap {
             let taker_coin_start_block = selfi.r().data.taker_coin_start_block;
             let taker_coin_swap_contract_address = selfi.r().data.taker_coin_swap_contract_address.clone();
 
-            let secret = selfi.r().data.secret.0;
+            let secret = match &again {
+                Some(again) => again.secret.clone(),
+                None => selfi.r().data.secret.0.to_vec(),
+            };
 
             // The HTLC key that rebuilds the taker payment's script: the swap's own key, else the persistent
             // key (CRD ch.39 R39.5.4).
@@ -2582,65 +2652,68 @@ impl MakerSwap {
             .await?;
             let taker_coin_htlc_priv = taker_key.keypair.private().secret;
 
-            // check if the taker payment is not spent yet
-            stages.enter(
-                RecoveryStage::SearchSpend,
-                &selfi.taker_coin,
-                Some(taker_payment_hex),
-                Some(HtlcDetectionParams {
-                    time_lock: timelock,
-                    first_pub: other_taker_coin_htlc_pub.to_vec(),
-                    second_pub: taker_key.pubkey.to_vec(),
-                    secret_hash: secret_hash.to_vec(),
-                }),
-            );
-            match selfi
-                .taker_coin
-                .search_for_swap_tx_spend_other(
-                    timelock,
-                    taker_key.pubkey.as_slice(),
-                    other_taker_coin_htlc_pub.as_slice(),
-                    secret_hash,
-                    taker_payment_hex,
-                    taker_coin_start_block,
-                    &taker_coin_swap_contract_address,
-                )
-                .await
-            {
-                Ok(Some(FoundSwapTxSpend::Spent(tx))) => {
-                    // CRD ch.51 R117 item 3: a found spend that is a recorded transaction is answered.
-                    if let Some(answer) = stages.answer_found(&selfi.uuid, &selfi.taker_coin, &tx) {
-                        return answer;
-                    }
-                    return ERR!(
-                        "Taker payment was already spent by {} tx {:02x} (matched the {})",
-                        selfi.taker_coin.ticker(),
-                        tx.tx_hash(),
-                        taker_key.kind.label()
-                    );
-                },
-                Ok(Some(FoundSwapTxSpend::Refunded(tx))) => {
-                    if let Some(answer) = stages.answer_found(&selfi.uuid, &selfi.taker_coin, &tx) {
-                        return answer;
-                    }
-                    return ERR!(
-                        "Taker payment was already refunded by {} tx {:02x} (matched the {})",
-                        selfi.taker_coin.ticker(),
-                        tx.tx_hash(),
-                        taker_key.kind.label()
-                    );
-                },
-                // Only the sender's own read answers it (CRD ch.51, status note of 2026-12-19 after R118); the taker
-                // payment is the other side's.
-                Ok(Some(FoundSwapTxSpend::RefundedWithoutTx)) => {
-                    return ERR!(
-                        "Taker payment was already refunded on {} (matched the {})",
-                        selfi.taker_coin.ticker(),
-                        taker_key.kind.label()
-                    );
-                },
-                Err(e) => return ERR!("Error {} when trying to find taker payment spend", e),
-                Ok(None) => (), // payment is not spent, continue
+            // check if the taker payment is not spent yet; a claim sent again was preceded by the look that found
+            // it unspent
+            if again.is_none() {
+                stages.enter(
+                    RecoveryStage::SearchSpend,
+                    &selfi.taker_coin,
+                    Some(taker_payment_hex),
+                    Some(HtlcDetectionParams {
+                        time_lock: timelock,
+                        first_pub: other_taker_coin_htlc_pub.to_vec(),
+                        second_pub: taker_key.pubkey.to_vec(),
+                        secret_hash: secret_hash.to_vec(),
+                    }),
+                );
+                match selfi
+                    .taker_coin
+                    .search_for_swap_tx_spend_other(
+                        timelock,
+                        taker_key.pubkey.as_slice(),
+                        other_taker_coin_htlc_pub.as_slice(),
+                        secret_hash,
+                        taker_payment_hex,
+                        taker_coin_start_block,
+                        &taker_coin_swap_contract_address,
+                    )
+                    .await
+                {
+                    Ok(Some(FoundSwapTxSpend::Spent(tx))) => {
+                        // CRD ch.51 R117 item 3: a found spend that is a recorded transaction is answered.
+                        if let Some(answer) = stages.answer_found(&selfi.uuid, &selfi.taker_coin, &tx) {
+                            return answer;
+                        }
+                        return ERR!(
+                            "Taker payment was already spent by {} tx {:02x} (matched the {})",
+                            selfi.taker_coin.ticker(),
+                            tx.tx_hash(),
+                            taker_key.kind.label()
+                        );
+                    },
+                    Ok(Some(FoundSwapTxSpend::Refunded(tx))) => {
+                        if let Some(answer) = stages.answer_found(&selfi.uuid, &selfi.taker_coin, &tx) {
+                            return answer;
+                        }
+                        return ERR!(
+                            "Taker payment was already refunded by {} tx {:02x} (matched the {})",
+                            selfi.taker_coin.ticker(),
+                            tx.tx_hash(),
+                            taker_key.kind.label()
+                        );
+                    },
+                    // Only the sender's own read answers it (CRD ch.51, status note of 2026-12-19 after R118); the
+                    // taker payment is the other side's.
+                    Ok(Some(FoundSwapTxSpend::RefundedWithoutTx)) => {
+                        return ERR!(
+                            "Taker payment was already refunded on {} (matched the {})",
+                            selfi.taker_coin.ticker(),
+                            taker_key.kind.label()
+                        );
+                    },
+                    Err(e) => return ERR!("Error {} when trying to find taker payment spend", e),
+                    Ok(None) => (), // payment is not spent, continue
+                }
             }
 
             stages.enter(
@@ -2661,6 +2734,35 @@ impl MakerSwap {
                 .await
             {
                 return answer;
+            }
+            // A claim sent again on a coin whose claim is a UTXO-based transaction broadcasts the recorded bytes first.
+            if let Some(recorded) = again.as_ref().and_then(|again| again.recorded_bytes.as_ref()) {
+                let ticker = selfi.taker_coin.ticker();
+                match broadcast_recorded_claim(&selfi.taker_coin, recorded).await {
+                    RecordedClaimSent::Taken(transaction) => {
+                        return Ok(RecoveredSwap {
+                            action: RecoveredSwapAction::SpentOtherPayment,
+                            coin: ticker.to_string(),
+                            transaction: *transaction,
+                        })
+                    },
+                    RecordedClaimSent::InputSpent(text) => {
+                        return ERR!(
+                            "The {} node refused the recorded claim {:02x} of the taker payment: its input is spent, \
+                             missing or in conflict on that node ({}); nothing was built, call again later",
+                            ticker,
+                            recorded.tx_hash,
+                            text
+                        )
+                    },
+                    RecordedClaimSent::BuildAnew(text) => info!(
+                        "Swap {}: the recorded claim {:02x} of the {} taker payment was not taken ({}); a new claim is built",
+                        id_for_log(&selfi.uuid),
+                        recorded.tx_hash,
+                        ticker,
+                        text
+                    ),
+                }
             }
             let transaction = send_legacy_claim(
                 &selfi.taker_coin,
@@ -2698,16 +2800,27 @@ impl MakerSwap {
             return ERR!("Maker payment is refunded, swap is not recoverable");
         }
 
-        if self.r().taker_payment_spend.is_some() && self.r().taker_payment_spend_confirmed {
-            return ERR!("Taker payment spend transaction has been sent and confirmed");
-        }
-
         let secret_hash = self
             .r()
             .data
             .secret_hash
             .clone()
             .unwrap_or_else(|| dhash160(&self.r().data.secret.0).take().to_vec().into());
+
+        // A record that holds its confirmed claim looks at the taker payment first (plan
+        // `legacy-claim-finality-and-fee-raise`, part 2): the claim found at the swap's count is refused as before,
+        // an unspent taker payment gets the claim again, and the taker's confirmed refund lets the maker payment be
+        // refunded as by CRD ch.51 R83 item 1. A refusal changes nothing (R76).
+        let mut taker_refund_shown = false;
+        if self.r().taker_payment_spend.is_some() && self.r().taker_payment_spend_confirmed {
+            match self.recheck_confirmed_claim(&secret_hash.0, stages).await? {
+                ClaimRecheck::SendAgain => {
+                    let again = self.claim_again(&secret_hash.0).await?;
+                    return try_spend_taker_payment(self, &secret_hash.0, stages, None, Some(again)).await;
+                },
+                ClaimRecheck::RefundOwnPayment => taker_refund_shown = true,
+            }
+        }
 
         // have to do this because std::sync::RwLockReadGuard returned by r() is not Send,
         // so it can't be used across await
@@ -2814,7 +2927,7 @@ impl MakerSwap {
             Ok(Some(FoundSwapTxSpend::Spent(_))) => {
                 log!("Warning: MakerPayment spent, but TakerPayment is not yet. Trying to spend TakerPayment");
                 Ok(try_s!(
-                    try_spend_taker_payment(self, &secret_hash.0, stages, None).await
+                    try_spend_taker_payment(self, &secret_hash.0, stages, None, None).await
                 ))
             },
             Ok(Some(FoundSwapTxSpend::Refunded(tx))) => {
@@ -2839,11 +2952,21 @@ impl MakerSwap {
             ),
             Err(e) => ERR!("Error {} when trying to find maker payment spend", e),
             Ok(None) => {
+                // The look of a record with its confirmed claim found the taker's refund confirmed (plan part 2);
+                // the maker payment is refunded as by CRD ch.51 R83 item 1.
+                if taker_refund_shown {
+                    info!(
+                        "Swap {}: the taker payment on {} was refunded by the taker after the confirmed claim; the maker payment on {} is refunded",
+                        id_for_log(&self.uuid),
+                        self.taker_coin.ticker(),
+                        self.maker_coin.ticker()
+                    );
+                }
                 // CRD ch.51 R75 item 2: the record holds the sent spend of the taker payment (a confirmed one
-                // was refused above), so the unspent maker payment is not refunded, whatever its refund time.
+                // was looked at above), so the unspent maker payment is not refunded, whatever its refund time.
                 // CRD ch.51 R83: the taker payment is looked at first; the maker payment is refunded only when the
                 // taker's refund of the taker payment is found with a confirmation. A refusal changes nothing (R76).
-                if self.r().taker_payment_spend.is_some() {
+                else if self.r().taker_payment_spend.is_some() {
                     let taker_ticker = self.taker_coin.ticker();
                     match self.look_at_taker_payment_for_recovery(&secret_hash.0, stages).await {
                         TakerPaymentOutcome::RefundedByTaker(_) => info!(
@@ -2879,8 +3002,14 @@ impl MakerSwap {
                             // CRD ch.51 §51.6L R139: a recorded claim that was mined and failed is sent again, at
                             // the capped gas limit, instead of the refusal of R83 item 4.
                             if self.recorded_claim_is_mined_and_failed().await {
-                                return try_spend_taker_payment(self, &secret_hash.0, stages, Some(ClaimGasStep::CAP))
-                                    .await;
+                                return try_spend_taker_payment(
+                                    self,
+                                    &secret_hash.0,
+                                    stages,
+                                    Some(ClaimGasStep::CAP),
+                                    None,
+                                )
+                                .await;
                             }
                             return ERR!(
                                 "Taker payment spend transaction has been sent, the maker payment belongs to the taker and is not refunded; the taker payment is still unspent on {}, repeat the call once the taker has refunded",
@@ -6849,10 +6978,24 @@ mod maker_swap_tests {
             ))))))
         });
 
-        static mut SEARCH_FOR_SWAP_TX_SPEND_OTHER_CALLED: bool = false;
+        // The look of the confirmed claim (plan `legacy-claim-finality-and-fee-raise`, part 2) finds the claim with
+        // the swap's secret, at the swap's count.
+        static SEARCH_FOR_SWAP_TX_SPEND_OTHER_CALLS: AtomicUsize = AtomicUsize::new(0);
         TestCoin::search_for_swap_tx_spend_other.mock_safe(|_, _, _, _, _, _, _, _| {
-            unsafe { SEARCH_FOR_SWAP_TX_SPEND_OTHER_CALLED = true }
-            MockResult::Return(Box::pin(futures::future::ready(Ok(None))))
+            SEARCH_FOR_SWAP_TX_SPEND_OTHER_CALLS.fetch_add(1, Ordering::SeqCst);
+            MockResult::Return(Box::pin(futures::future::ready(Ok(Some(FoundSwapTxSpend::Spent(
+                eth_tx_for_test().into(),
+            ))))))
+        });
+        TestCoin::extract_secret_from_spend.mock_safe(|_, _, _| {
+            let secret = hex::decode("68e659c506d57d94369ca520158d641ea997b0db39fdafb1e59b07867ad4be9d").unwrap();
+            MockResult::Return(Box::pin(futures::future::ready(Ok(secret))))
+        });
+        static READS: AtomicUsize = AtomicUsize::new(0);
+        TestCoin::wait_for_confirmations.mock_safe(|_, _, confirmations, _, _, _| {
+            assert_eq!(confirmations, 2, "the swap's taker-coin count");
+            READS.fetch_add(1, Ordering::SeqCst);
+            MockResult::Return(Box::new(futures01::future::ok(())))
         });
 
         static mut SEND_MAKER_REFUNDS_PAYMENT_CALLED: bool = false;
@@ -6871,15 +7014,19 @@ mod maker_swap_tests {
         )
         .unwrap();
         let err = block_on(maker_swap.recover_funds()).unwrap_err();
-        assert!(err.contains("Taker payment spend transaction has been sent and confirmed"));
+        assert!(
+            err.contains("Taker payment spend transaction has been sent and confirmed"),
+            "{err}"
+        );
         assert!(unsafe { !SEARCH_FOR_SWAP_TX_SPEND_MY_CALLED });
-        assert!(unsafe { !SEARCH_FOR_SWAP_TX_SPEND_OTHER_CALLED });
+        assert_eq!(SEARCH_FOR_SWAP_TX_SPEND_OTHER_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(READS.load(Ordering::SeqCst), 1);
         assert!(unsafe { !SEND_MAKER_REFUNDS_PAYMENT_CALLED });
     }
 
     /// A finished maker swap whose record holds the spend of the taker payment (`TakerPaymentSpent`) and not
     /// its confirmation (CRD ch.51 §51.6A, a swap with a sent spend).
-    const SAVED_WITH_SENT_TAKER_PAYMENT_SPEND: &str = r#"{"error_events":["StartFailed","NegotiateFailed","TakerFeeValidateFailed","MakerPaymentTransactionFailed","MakerPaymentDataSendFailed","TakerPaymentValidateFailed","TakerPaymentSpendFailed","TakerPaymentSpendConfirmFailed","MakerPaymentRefunded","MakerPaymentRefundFailed"],"events":[{"event":{"data":{"lock_duration":7800,"maker_amount":"1","maker_coin":"BEER","maker_coin_start_block":154892,"maker_payment_confirmations":1,"maker_payment_lock":1563444026,"my_persistent_pub":"02631dcf1d4b1b693aa8c2751afc68e4794b1e5996566cfc701a663f8b7bbbe640","secret":"e1c9bd12a83f810813dc078ac398069b63d56bf1e94657def995c43cd1975302","started_at":1563428426,"taker":"031d4256c4bc9f99ac88bf3dba21773132281f65f9bf23a59928bce08961e2f3","taker_amount":"1","taker_coin":"ETOMIC","taker_coin_start_block":150282,"taker_payment_confirmations":1,"uuid":"983ce732-62a8-4a44-b4ac-7e4271adc977"},"type":"Started"},"timestamp":1563428426510},{"event":{"data":{"taker_payment_locktime":1563436226,"taker_pubkey":"02031d4256c4bc9f99ac88bf3dba21773132281f65f9bf23a59928bce08961e2f3"},"type":"Negotiated"},"timestamp":1563428466880},{"event":{"data":{"tx_hash":"32f5bec2106dd3778dc32e3d856398ed0fa10b71c688672906a4fa0345cc4135","tx_hex":"0400008085202f89015ba9c8f0aec5b409bc824bcddc1a5a40148d4bd065c10169249e44ec44d62db2010000006a473044022050a213db7486e34871b9e7ef850845d55e0d53431350c16fa14fb60b81b1858302204f1042761f84e5f8d22948358b3c4103861adf5293d1d9e7f58f3b7491470b19012102031d4256c4bc9f99ac88bf3dba21773132281f65f9bf23a59928bce08961e2f3ffffffff02bcf60100000000001976a914ca1e04745e8ca0c60d8c5881531d51bec470743f88ac764d12ac010000001976a91405aab5342166f8594baf17a7d9bef5d56744332788ac8806305d000000000000000000000000000000"},"type":"TakerFeeValidated"},"timestamp":1563428507723},{"event":{"data":{"tx_hash":"1619d10a51925d2f3d0ef92d81cb6449b77d5dbe1f3ef5e7ae6c8bc19080cb5a","tx_hex":"0400008085202f890176ead03820bc0c4e92dba39b5d7e7a1e176b165f6cfc7a5e2c000ed62e8a8134010000006b48304502210086ca9a6ea5e787f4c3001c4ddb7b2f4732d8bb2642e9e43d0f39df4b736a4aa402206dbd17753f728d70c9631b6c2d1bba125745a5bc9be6112febf0e0c8ada786b1012102631dcf1d4b1b693aa8c2751afc68e4794b1e5996566cfc701a663f8b7bbbe640ffffffff0200e1f5050000000017a91410503cfea67f03f025c5e1eeb18524464adf77ee877f360c18c00000001976a91464ae8510aac9546d5e7704e31ce177451386455588ac9b06305d000000000000000000000000000000"},"type":"MakerPaymentSent"},"timestamp":1563428512925},{"event":{"data":{"tx_hash":"ee8b904efdee0d3bf0215d14a236489cde0b0efa92f7fa49faaa5fd97ed38ac0","tx_hex":"0400008085202f89013541cc4503faa406296788c6710ba10fed9863853d2ec38d77d36d10c2bef532010000006b483045022100a32e290d3a047ad75a512f9fd581c561c5153aa1b6be2b36915a9dd452cd0d4102204d1838b3cd15698ab424d15651d50983f0196e59b0b34abaad9cb792c97b527a012102031d4256c4bc9f99ac88bf3dba21773132281f65f9bf23a59928bce08961e2f3ffffffff0200e1f5050000000017a91424fc6f967eaa2751adbeb42a97c3497fbd9ddcce878e681ca6010000001976a91405aab5342166f8594baf17a7d9bef5d56744332788acbf06305d000000000000000000000000000000"},"type":"TakerPaymentReceived"},"timestamp":1563428664418},{"event":{"type":"TakerPaymentWaitConfirmStarted"},"timestamp":1563428664420},{"event":{"type":"TakerPaymentValidatedAndConfirmed"},"timestamp":1563428664824},{"event":{"data":{"tx_hash":"8b48d7452a2a1c6b1128aa83ab946e5a624037c5327b527b18c3dcadb404f139","tx_hex":"0400008085202f8901c08ad37ed95faafa49faf792fa0e0bde9c4836a2145d21f03b0deefd4e908bee00000000d747304402206ac1f2b5b856b86585b4d2147309e3a7ef9dd4c35ffd85a49c409a4acd11602902204be03e2114888fae460eaf99675bae0c834ff80be8531a5bd30ee14baf0a52e30120e1c9bd12a83f810813dc078ac398069b63d56bf1e94657def995c43cd1975302004c6b6304c224305db1752102031d4256c4bc9f99ac88bf3dba21773132281f65f9bf23a59928bce08961e2f3ac6782012088a9143501575fb9a12a689bb94adad33cc78c13b0688c882102631dcf1d4b1b693aa8c2751afc68e4794b1e5996566cfc701a663f8b7bbbe640ac68ffffffff0118ddf505000000001976a91464ae8510aac9546d5e7704e31ce177451386455588ac28f92f5d000000000000000000000000000000"},"type":"TakerPaymentSpent"},"timestamp":1563428666150},{"event":{"type":"Finished"},"timestamp":1563428666152}],"my_info":{"my_amount":"1","my_coin":"BEER","other_amount":"1","other_coin":"ETOMIC","started_at":1563428426},"success_events":["Started","Negotiated","TakerFeeValidated","MakerPaymentSent","TakerPaymentReceived","TakerPaymentWaitConfirmStarted","TakerPaymentValidatedAndConfirmed","TakerPaymentSpent","TakerPaymentSpendConfirmStarted","TakerPaymentSpendConfirmed","Finished"],"type":"Maker","uuid":"983ce732-62a8-4a44-b4ac-7e4271adc977"}"#;
+    pub(super) const SAVED_WITH_SENT_TAKER_PAYMENT_SPEND: &str = r#"{"error_events":["StartFailed","NegotiateFailed","TakerFeeValidateFailed","MakerPaymentTransactionFailed","MakerPaymentDataSendFailed","TakerPaymentValidateFailed","TakerPaymentSpendFailed","TakerPaymentSpendConfirmFailed","MakerPaymentRefunded","MakerPaymentRefundFailed"],"events":[{"event":{"data":{"lock_duration":7800,"maker_amount":"1","maker_coin":"BEER","maker_coin_start_block":154892,"maker_payment_confirmations":1,"maker_payment_lock":1563444026,"my_persistent_pub":"02631dcf1d4b1b693aa8c2751afc68e4794b1e5996566cfc701a663f8b7bbbe640","secret":"e1c9bd12a83f810813dc078ac398069b63d56bf1e94657def995c43cd1975302","started_at":1563428426,"taker":"031d4256c4bc9f99ac88bf3dba21773132281f65f9bf23a59928bce08961e2f3","taker_amount":"1","taker_coin":"ETOMIC","taker_coin_start_block":150282,"taker_payment_confirmations":1,"uuid":"983ce732-62a8-4a44-b4ac-7e4271adc977"},"type":"Started"},"timestamp":1563428426510},{"event":{"data":{"taker_payment_locktime":1563436226,"taker_pubkey":"02031d4256c4bc9f99ac88bf3dba21773132281f65f9bf23a59928bce08961e2f3"},"type":"Negotiated"},"timestamp":1563428466880},{"event":{"data":{"tx_hash":"32f5bec2106dd3778dc32e3d856398ed0fa10b71c688672906a4fa0345cc4135","tx_hex":"0400008085202f89015ba9c8f0aec5b409bc824bcddc1a5a40148d4bd065c10169249e44ec44d62db2010000006a473044022050a213db7486e34871b9e7ef850845d55e0d53431350c16fa14fb60b81b1858302204f1042761f84e5f8d22948358b3c4103861adf5293d1d9e7f58f3b7491470b19012102031d4256c4bc9f99ac88bf3dba21773132281f65f9bf23a59928bce08961e2f3ffffffff02bcf60100000000001976a914ca1e04745e8ca0c60d8c5881531d51bec470743f88ac764d12ac010000001976a91405aab5342166f8594baf17a7d9bef5d56744332788ac8806305d000000000000000000000000000000"},"type":"TakerFeeValidated"},"timestamp":1563428507723},{"event":{"data":{"tx_hash":"1619d10a51925d2f3d0ef92d81cb6449b77d5dbe1f3ef5e7ae6c8bc19080cb5a","tx_hex":"0400008085202f890176ead03820bc0c4e92dba39b5d7e7a1e176b165f6cfc7a5e2c000ed62e8a8134010000006b48304502210086ca9a6ea5e787f4c3001c4ddb7b2f4732d8bb2642e9e43d0f39df4b736a4aa402206dbd17753f728d70c9631b6c2d1bba125745a5bc9be6112febf0e0c8ada786b1012102631dcf1d4b1b693aa8c2751afc68e4794b1e5996566cfc701a663f8b7bbbe640ffffffff0200e1f5050000000017a91410503cfea67f03f025c5e1eeb18524464adf77ee877f360c18c00000001976a91464ae8510aac9546d5e7704e31ce177451386455588ac9b06305d000000000000000000000000000000"},"type":"MakerPaymentSent"},"timestamp":1563428512925},{"event":{"data":{"tx_hash":"ee8b904efdee0d3bf0215d14a236489cde0b0efa92f7fa49faaa5fd97ed38ac0","tx_hex":"0400008085202f89013541cc4503faa406296788c6710ba10fed9863853d2ec38d77d36d10c2bef532010000006b483045022100a32e290d3a047ad75a512f9fd581c561c5153aa1b6be2b36915a9dd452cd0d4102204d1838b3cd15698ab424d15651d50983f0196e59b0b34abaad9cb792c97b527a012102031d4256c4bc9f99ac88bf3dba21773132281f65f9bf23a59928bce08961e2f3ffffffff0200e1f5050000000017a91424fc6f967eaa2751adbeb42a97c3497fbd9ddcce878e681ca6010000001976a91405aab5342166f8594baf17a7d9bef5d56744332788acbf06305d000000000000000000000000000000"},"type":"TakerPaymentReceived"},"timestamp":1563428664418},{"event":{"type":"TakerPaymentWaitConfirmStarted"},"timestamp":1563428664420},{"event":{"type":"TakerPaymentValidatedAndConfirmed"},"timestamp":1563428664824},{"event":{"data":{"tx_hash":"8b48d7452a2a1c6b1128aa83ab946e5a624037c5327b527b18c3dcadb404f139","tx_hex":"0400008085202f8901c08ad37ed95faafa49faf792fa0e0bde9c4836a2145d21f03b0deefd4e908bee00000000d747304402206ac1f2b5b856b86585b4d2147309e3a7ef9dd4c35ffd85a49c409a4acd11602902204be03e2114888fae460eaf99675bae0c834ff80be8531a5bd30ee14baf0a52e30120e1c9bd12a83f810813dc078ac398069b63d56bf1e94657def995c43cd1975302004c6b6304c224305db1752102031d4256c4bc9f99ac88bf3dba21773132281f65f9bf23a59928bce08961e2f3ac6782012088a9143501575fb9a12a689bb94adad33cc78c13b0688c882102631dcf1d4b1b693aa8c2751afc68e4794b1e5996566cfc701a663f8b7bbbe640ac68ffffffff0118ddf505000000001976a91464ae8510aac9546d5e7704e31ce177451386455588ac28f92f5d000000000000000000000000000000"},"type":"TakerPaymentSpent"},"timestamp":1563428666150},{"event":{"type":"Finished"},"timestamp":1563428666152}],"my_info":{"my_amount":"1","my_coin":"BEER","other_amount":"1","other_coin":"ETOMIC","started_at":1563428426},"success_events":["Started","Negotiated","TakerFeeValidated","MakerPaymentSent","TakerPaymentReceived","TakerPaymentWaitConfirmStarted","TakerPaymentValidatedAndConfirmed","TakerPaymentSpent","TakerPaymentSpendConfirmStarted","TakerPaymentSpendConfirmed","Finished"],"type":"Maker","uuid":"983ce732-62a8-4a44-b4ac-7e4271adc977"}"#;
 
     fn maker_swap_with_sent_taker_payment_spend() -> MakerSwap {
         let maker_saved_swap: MakerSavedSwap = json::from_str(SAVED_WITH_SENT_TAKER_PAYMENT_SPEND).unwrap();
@@ -7181,19 +7328,29 @@ mod maker_swap_tests {
         assert_record_unchanged_by_refusal(&maker_swap);
     }
 
-    /// R75 item 1 is unchanged: a completed swap refuses before any look at either chain.
+    /// A completed swap whose claim is found with the swap's secret at the swap's count refuses as before, after
+    /// one look at the taker payment and one read of the claim (plan `legacy-claim-finality-and-fee-raise`, part 2).
     #[test]
-    fn test_recover_funds_lost_claim_completed_swap_refuses_without_looking_at_the_chain() {
+    fn test_recover_funds_lost_claim_completed_swap_refuses_after_finding_its_claim() {
         static SEARCHES: AtomicUsize = AtomicUsize::new(0);
+        static CHECKS: AtomicUsize = AtomicUsize::new(0);
         let maker_swap = maker_swap_with_sent_taker_payment_spend();
         maker_swap.w().taker_payment_spend_confirmed = true;
-        mock_taker_payment_search(|| Ok(None), &SEARCHES);
+        mock_taker_payment_search(
+            || Ok(Some(FoundSwapTxSpend::Spent(eth_tx_for_test().into()))),
+            &SEARCHES,
+        );
+        let secret = maker_swap.r().data.secret.0.to_vec();
+        TestCoin::extract_secret_from_spend
+            .mock_safe(move |_, _, _| MockResult::Return(Box::pin(futures::future::ready(Ok(secret.clone())))));
+        mock_spend_confirmation(|| Ok(()), &CHECKS);
         let err = block_on(maker_swap.recover_funds()).expect_err("Expected an error");
         assert!(
             err.contains("Taker payment spend transaction has been sent and confirmed"),
             "{err}"
         );
-        assert_eq!(SEARCHES.load(Ordering::SeqCst), 0);
+        assert_eq!(SEARCHES.load(Ordering::SeqCst), 1);
+        assert_eq!(CHECKS.load(Ordering::SeqCst), 1);
     }
 
     /// The look at the taker payment comes first; the refund-time check after it is as before.
@@ -11033,3 +11190,7 @@ mod maker_derived_htlc_key_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "maker_hd_coin_swap_key_tests.rs"]
 mod maker_hd_coin_swap_key_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "claim_recheck_maker_tests.rs"]
+mod claim_recheck_maker_tests;
