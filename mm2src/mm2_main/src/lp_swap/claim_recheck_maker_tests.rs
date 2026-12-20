@@ -1,0 +1,633 @@
+//! The recovery of a finished maker swap whose record holds its confirmed claim of the taker payment looks at that
+//! claim again (plan `legacy-claim-finality-and-fee-raise`, part 2). The stub coin answers from the scripted chain of
+//! the claim stage; a test mocks `claim_is_utxo_transaction` for a coin whose claim is a UTXO-based transaction.
+
+use super::maker_swap_tests::{eth_tx_for_test, SAVED_WITH_SENT_TAKER_PAYMENT_SPEND};
+use super::*;
+use crate::mm2::lp_swap::legacy_claim_wait::scripted::{ops, script, tx, unsure, with_chain, Chain, Look, SECRET};
+use crate::mm2::lp_swap::my_swaps_dir;
+use crate::mm2::lp_swap::recovery_record::{load_attempts, recorded_attempt, RecordedTx, RecoveryBroadcast};
+use coins::broadcast_watch::{watch_broadcasts, BroadcastOutcome, BroadcastWatcher, RecordedRebroadcast};
+use coins::eth::signed_eth_tx_from_bytes;
+use coins::{MarketCoinOps, MmCoin, SwapOps, TestCoin, TransactionEnum};
+use common::block_on;
+use crypto::privkey::key_pair_from_seed;
+use mm2_core::mm_ctx::MmCtxBuilder;
+use mocktopus::mocking::*;
+use std::sync::atomic::AtomicUsize;
+
+const SEED: &str = "spice describe gravity federal blast come thank unfair canal monkey style afraid";
+const CONFIRMED: &str = "Taker payment spend transaction has been sent and confirmed";
+const NOT_CONFIRMED_YET: &str = "is found and not confirmed yet";
+const UNDETERMINED: &str = "could not be determined";
+
+/// The maker's claim of the taker payment as the record holds it.
+fn recorded_claim() -> TransactionEnum { eth_tx_for_test().into() }
+
+/// The finished maker record whose claim of the taker payment is confirmed, with the secret of the scripted chain.
+fn confirmed_record() -> MakerSavedSwap {
+    let mut saved: MakerSavedSwap = json::from_str(SAVED_WITH_SENT_TAKER_PAYMENT_SPEND).unwrap();
+    let finished = saved.events.pop().expect("the record ends with its finish");
+    for saved_event in saved.events.iter_mut() {
+        match &mut saved_event.event {
+            MakerSwapEvent::Started(data) => {
+                data.secret = H256Json::from(SECRET.as_slice());
+                data.secret_hash = None;
+            },
+            MakerSwapEvent::TakerPaymentSpent(claim) => *claim = ident_of(&recorded_claim()),
+            _ => (),
+        }
+    }
+    for event in [
+        MakerSwapEvent::TakerPaymentSpendConfirmStarted,
+        MakerSwapEvent::TakerPaymentSpendConfirmed,
+    ] {
+        saved.events.push(MakerSavedEvent {
+            timestamp: finished.timestamp,
+            event,
+        });
+    }
+    saved.events.push(finished);
+    saved
+}
+
+/// A copy of the record `saved`.
+fn copy(saved: &MakerSavedSwap) -> MakerSavedSwap { json::from_value(json::to_value(saved).unwrap()).unwrap() }
+
+fn ident_of(tx: &TransactionEnum) -> TransactionIdentifier {
+    TransactionIdentifier {
+        tx_hex: tx.tx_hex().into(),
+        tx_hash: tx.tx_hash(),
+    }
+}
+
+/// The swap of `saved` on a node of its own, whose records are kept in a new temporary directory; the record is saved
+/// there. Returns the swap, the record as saved and the directory.
+fn swap_of(saved: MakerSavedSwap) -> (MakerSwap, MakerSavedSwap, std::path::PathBuf) {
+    let dbdir = std::env::temp_dir().join(format!("kdf-claim-recheck-{}", Uuid::new_v4()));
+    let ctx = MmCtxBuilder::default()
+        .with_conf(json!({ "netid": 8762, "dbdir": dbdir.to_string_lossy() }))
+        .with_secp256k1_key_pair(key_pair_from_seed(SEED).unwrap())
+        .into_mm_arc();
+    let (tx_sender, rx) = futures::channel::mpsc::channel(10);
+    crate::mm2::lp_network::P2PContext::new(tx_sender).store_to_mm_arc(&ctx);
+    Box::leak(Box::new(rx));
+    TestCoin::ticker.mock_safe(|_| MockResult::Return("ticker"));
+    TestCoin::swap_contract_address.mock_safe(|_| MockResult::Return(None));
+    let saved = crate::mm2::lp_swap::recorded_by_maker(saved, &ctx);
+    std::fs::create_dir_all(my_swaps_dir(&ctx)).unwrap();
+    block_on(SavedSwap::Maker(copy(&saved)).save_to_db(&ctx)).unwrap();
+    let (swap, _) = MakerSwap::load_from_saved(
+        ctx,
+        MmCoinEnum::Test(TestCoin::default()),
+        MmCoinEnum::Test(TestCoin::default()),
+        copy(&saved),
+    )
+    .unwrap();
+    (swap, saved, dbdir)
+}
+
+fn confirmed_swap() -> (MakerSwap, MakerSavedSwap, std::path::PathBuf) {
+    let (swap, saved, dbdir) = swap_of(confirmed_record());
+    assert!(swap.r().taker_payment_spend_confirmed);
+    assert!(!saved.is_recoverable(), "the flag of such a record is false");
+    (swap, saved, dbdir)
+}
+
+/// The record of `swap` is as it was saved and its flag stays false: the recovery writes no event.
+fn assert_record_unchanged(swap: &MakerSwap, saved: &MakerSavedSwap, dbdir: std::path::PathBuf) {
+    let now = match block_on(SavedSwap::load_my_swap_from_db(&swap.ctx, swap.uuid)).unwrap() {
+        Some(SavedSwap::Maker(now)) => now,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(now.events, saved.events);
+    assert!(!now.is_recoverable());
+    assert!(swap.r().taker_payment_spend_confirmed);
+    assert!(swap.r().maker_payment_refund.is_none());
+    std::fs::remove_dir_all(dbdir).ok();
+}
+
+/// The taker coin reads the transactions it recorded.
+fn mock_tx_reading() {
+    TestCoin::tx_enum_from_bytes
+        .mock_safe(|_, bytes| MockResult::Return(signed_eth_tx_from_bytes(bytes).map(TransactionEnum::from)));
+}
+
+/// A found claim has `count` confirmations: a read for more ends without them.
+fn claim_has(count: u64) {
+    TestCoin::wait_for_confirmations.mock_safe(move |_, tx, confirmations, nota, until, every| {
+        let answer = with_chain(|c| {
+            c.ops.push("read".to_owned());
+            c.read_args.push((tx.to_vec(), confirmations, nota, until, every));
+            match confirmations <= count {
+                true => Ok(()),
+                false => Err(format!(
+                    "Waited too long until {until} for {confirmations} confirmations"
+                )),
+            }
+        });
+        MockResult::Return(Box::new(futures01::future::result(answer)))
+    });
+}
+
+/// The refund of the maker payment and its gate are counted; the maker payment is unspent.
+fn count_refunds(refunds: &'static AtomicUsize) {
+    TestCoin::search_for_swap_tx_spend_my
+        .mock_safe(|_, _, _, _, _, _, _, _| MockResult::Return(Box::pin(futures::future::ready(Ok(None)))));
+    TestCoin::send_maker_refunds_payment.mock_safe(move |_, _, _, _, _, _, _| {
+        refunds.fetch_add(1, Ordering::SeqCst);
+        MockResult::Return(Box::new(futures01::future::ok(tx(77))))
+    });
+}
+
+/// A watcher of the hand-overs of the covered send paths (R114, R115): it notes each built transaction and each outcome.
+#[derive(Default)]
+struct HandOvers(std::sync::Mutex<Vec<String>>);
+
+impl BroadcastWatcher for HandOvers {
+    fn built(&self, tx: TransactionEnum) -> futures::future::BoxFuture<'static, ()> {
+        self.0.lock().unwrap().push(format!("built {:02x}", tx.tx_hash()));
+        Box::pin(futures::future::ready(()))
+    }
+
+    fn outcome(&self, outcome: BroadcastOutcome) { self.0.lock().unwrap().push(format!("{outcome:?}")); }
+}
+
+/// The error of a broadcast that ended on the way to the node: not a refusal for the fee, not an answer that the node
+/// holds the bytes, not one that their input is spent, missing or in conflict.
+const TRANSPORT_ERROR: &str = "node.example:443: the connection was closed before the answer arrived";
+
+fn sent_steps() -> Vec<Option<ClaimGasStep>> { with_chain(|c| c.sent_steps.clone()) }
+
+fn broadcasts() -> Vec<Vec<u8>> { with_chain(|c| c.broadcasts.clone()) }
+
+fn recover(swap: &MakerSwap) -> Result<RecoveredSwap, String> { block_on(swap.recover_funds()) }
+
+/// The preview of `swap`: what it would send, and its error.
+fn preview(swap: &MakerSwap) -> (Option<(RecoveredSwapAction, String)>, Result<RecoveredSwap, String>) {
+    let stages = Arc::new(RecoveryStages::preview_only());
+    let answer = block_on(swap.recover_funds_traced(RECOVER_FUNDS_TOTAL_BOUND, stages.clone()));
+    (stages.would_send(), answer)
+}
+
+/// One recorded attempt of `swap`'s recovery with the recorded transactions `recorded`: the answer and the entries.
+fn attempt(
+    swap: &MakerSwap,
+    recorded: Vec<RecordedTx>,
+) -> (
+    Result<RecoveredSwap, String>,
+    Vec<crate::mm2::lp_swap::recovery_record::RecoveryEntry>,
+) {
+    let answer = block_on(recorded_attempt(
+        &swap.ctx,
+        swap.uuid,
+        RecoveryStages::for_legacy(recorded),
+        |stages| swap.recover_funds_traced(RECOVER_FUNDS_TOTAL_BOUND, stages),
+    ));
+    (answer, block_on(load_attempts(&swap.ctx, &swap.uuid)).unwrap())
+}
+
+/// The claim found with the swap's secret at the swap's own taker-coin count is refused as before, after the look and
+/// the read at that count; nothing is built.
+#[test]
+fn a_claim_found_at_the_swaps_count_is_refused_as_before() {
+    static REFUNDS: AtomicUsize = AtomicUsize::new(0);
+    let (swap, saved, dbdir) = confirmed_swap();
+    swap.w().data.taker_payment_confirmations = 3;
+    script(Chain {
+        looks: [Look::Spent(tx(5))].into(),
+        ..Default::default()
+    });
+    claim_has(3);
+    count_refunds(&REFUNDS);
+    let err = recover(&swap).unwrap_err();
+    assert!(err.contains(CONFIRMED), "{err}");
+    assert_eq!(ops(), ["look", "read"]);
+    assert_eq!(
+        with_chain(|c| c.read_args[0].1),
+        3,
+        "the read asks for the swap's count"
+    );
+    assert_eq!(with_chain(|c| c.read_args[0].0.clone()), tx(5).tx_hex());
+    assert!(sent_steps().is_empty() && broadcasts().is_empty());
+    assert_eq!(REFUNDS.load(Ordering::SeqCst), 0);
+    assert_record_unchanged(&swap, &saved, dbdir);
+}
+
+/// A claim found below the swap's count, as after a reorganization, or whose read fails, is refused with its own text;
+/// nothing is built.
+#[test]
+fn a_claim_found_below_the_swaps_count_is_refused_as_not_confirmed_yet() {
+    for count in [1, 0] {
+        let (swap, saved, dbdir) = confirmed_swap();
+        swap.w().data.taker_payment_confirmations = 3;
+        script(Chain {
+            looks: [Look::Spent(tx(5))].into(),
+            ..Default::default()
+        });
+        claim_has(count);
+        let err = recover(&swap).unwrap_err();
+        assert!(err.contains(NOT_CONFIRMED_YET), "{err}");
+        assert!(err.contains(&format!("{:02x}", tx(5).tx_hash())), "{err}");
+        assert!(!err.contains(CONFIRMED), "{err}");
+        assert!(sent_steps().is_empty() && broadcasts().is_empty());
+        assert_record_unchanged(&swap, &saved, dbdir);
+    }
+}
+
+/// An unspent taker payment, agreed, gets a new claim through the ordinary send on a coin whose claim is not a
+/// UTXO-based transaction (EVM): normal gas, no second search, no event.
+#[test]
+fn an_unspent_taker_payment_gets_a_new_claim_on_an_evm_coin() {
+    let (swap, saved, dbdir) = confirmed_swap();
+    script(Chain {
+        looks: [Look::Nothing].into(),
+        ..Default::default()
+    });
+    let recovered = recover(&swap).unwrap();
+    assert_eq!(recovered.action, RecoveredSwapAction::SpentOtherPayment);
+    assert_eq!(recovered.coin, "ticker");
+    assert_eq!(recovered.transaction, tx(1001));
+    assert_eq!(ops(), ["look", "send None"]);
+    assert_eq!(sent_steps(), [None]);
+    assert!(broadcasts().is_empty());
+    assert_record_unchanged(&swap, &saved, dbdir);
+}
+
+/// On a coin whose claim is a UTXO-based transaction the recorded bytes are broadcast first; when a node takes them,
+/// or answers that it holds them already, the answer is that claim and nothing is built.
+#[test]
+fn an_unspent_taker_payment_gets_the_recorded_bytes_on_a_utxo_coin() {
+    for already_known in [false, true] {
+        let (swap, saved, dbdir) = confirmed_swap();
+        TestCoin::claim_is_utxo_transaction.mock_safe(|_| MockResult::Return(true));
+        mock_tx_reading();
+        script(Chain {
+            looks: [Look::Nothing].into(),
+            broadcast_refused: already_known,
+            ..Default::default()
+        });
+        let recovered = recover(&swap).unwrap();
+        assert_eq!(recovered.action, RecoveredSwapAction::SpentOtherPayment);
+        assert_eq!(recovered.transaction, recorded_claim());
+        assert_eq!(ops(), ["look", "broadcast"]);
+        assert_eq!(broadcasts(), [recorded_claim().tx_hex()]);
+        assert!(sent_steps().is_empty(), "nothing is built");
+        assert_record_unchanged(&swap, &saved, dbdir);
+    }
+}
+
+/// Recorded bytes refused for their fee, or that cannot be read, are followed by a new claim through the ordinary send.
+#[test]
+fn recorded_bytes_refused_for_their_fee_are_followed_by_a_new_claim() {
+    let (swap, saved, dbdir) = confirmed_swap();
+    TestCoin::claim_is_utxo_transaction.mock_safe(|_| MockResult::Return(true));
+    mock_tx_reading();
+    script(Chain {
+        looks: [Look::Nothing].into(),
+        broadcast_refusal: Some("node.example: min relay fee not met, 200 < 1000 (code 66)".to_owned()),
+        ..Default::default()
+    });
+    let recovered = recover(&swap).unwrap();
+    assert_eq!(recovered.transaction, tx(1001));
+    assert_eq!(ops(), ["look", "broadcast", "send None"]);
+    assert_record_unchanged(&swap, &saved, dbdir);
+
+    // Bytes the coin cannot read are not broadcast; a new claim is built.
+    let (swap, saved, dbdir) = confirmed_swap();
+    TestCoin::claim_is_utxo_transaction.mock_safe(|_| MockResult::Return(true));
+    TestCoin::tx_enum_from_bytes.mock_safe(|_, _| MockResult::Return(Err("unreadable bytes".into())));
+    script(Chain {
+        looks: [Look::Nothing].into(),
+        ..Default::default()
+    });
+    let recovered = recover(&swap).unwrap();
+    assert_eq!(recovered.transaction, tx(1001));
+    assert_eq!(ops(), ["look", "send None"]);
+    assert_record_unchanged(&swap, &saved, dbdir);
+}
+
+/// A broadcast of the recorded bytes that fails on the way to the node is handed over to the recovery record with the
+/// outcome unknown; a new claim is then built and sent once, and the answer is that new claim.
+#[test]
+fn recorded_bytes_lost_on_the_way_are_unknown_and_a_new_claim_is_sent() {
+    let (swap, saved, dbdir) = confirmed_swap();
+    TestCoin::claim_is_utxo_transaction.mock_safe(|_| MockResult::Return(true));
+    mock_tx_reading();
+    script(Chain {
+        looks: [Look::Nothing].into(),
+        broadcast_refusal: Some(TRANSPORT_ERROR.to_owned()),
+        ..Default::default()
+    });
+    let hand_overs = Arc::new(HandOvers::default());
+    let recovered = block_on(watch_broadcasts(hand_overs.clone(), swap.recover_funds())).unwrap();
+    assert_eq!(recovered.action, RecoveredSwapAction::SpentOtherPayment);
+    assert_eq!(recovered.transaction, tx(1001), "the answer is the new claim");
+    assert_eq!(broadcasts(), [recorded_claim().tx_hex()]);
+    assert_eq!(sent_steps(), [None], "one new claim, at the normal limit");
+    assert_eq!(ops().last().map(String::as_str), Some("send None"));
+    let hand_overs = hand_overs.0.lock().unwrap().clone();
+    assert_eq!(hand_overs.len(), 2, "{hand_overs:?}");
+    assert_eq!(hand_overs[0], format!("built {:02x}", recorded_claim().tx_hash()));
+    assert!(hand_overs[1].starts_with("Unknown("), "{hand_overs:?}");
+    assert!(hand_overs[1].contains("the connection was closed"), "{hand_overs:?}");
+    assert_record_unchanged(&swap, &saved, dbdir);
+}
+
+/// Recorded bytes refused with an error that their input is spent, missing or in conflict on the node: the call refuses,
+/// builds nothing, and its entry does not record a send that was taken.
+#[test]
+fn recorded_bytes_refused_as_spent_are_refused_and_nothing_is_built() {
+    for refusal in [
+        "node.example: bad-txns-inputs-missingorspent (code 16)",
+        "the transaction was rejected by network rules.\n\ntxn-mempool-conflict",
+        "Missing inputs",
+    ] {
+        let (swap, saved, dbdir) = confirmed_swap();
+        TestCoin::claim_is_utxo_transaction.mock_safe(|_| MockResult::Return(true));
+        mock_tx_reading();
+        script(Chain {
+            looks: [Look::Nothing].into(),
+            broadcast_refusal: Some(refusal.to_owned()),
+            ..Default::default()
+        });
+        let (answer, entries) = attempt(&swap, Vec::new());
+        let err = answer.unwrap_err();
+        assert!(
+            err.contains("its input is spent, missing or in conflict on that node"),
+            "{err}"
+        );
+        assert!(!err.contains("another spend"), "{err}");
+        assert!(err.contains("nothing was built"), "{err}");
+        assert_eq!(ops(), ["look", "broadcast"]);
+        assert!(sent_steps().is_empty(), "nothing is built");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].broadcast, RecoveryBroadcast::Refused, "{refusal}");
+        assert_record_unchanged(&swap, &saved, dbdir);
+    }
+}
+
+/// The taker's refund of the taker payment found with a confirmation: the maker payment is refunded under its existing
+/// checks. Without the confirmation the call refuses and nothing is built.
+#[test]
+fn the_takers_refund_refunds_the_maker_payment_only_when_confirmed() {
+    static REFUNDS: AtomicUsize = AtomicUsize::new(0);
+    let (swap, saved, dbdir) = confirmed_swap();
+    script(Chain {
+        looks: [Look::Refunded(tx(9))].into(),
+        reads: [Ok(())].into(),
+        ..Default::default()
+    });
+    count_refunds(&REFUNDS);
+    let recovered = recover(&swap).unwrap();
+    assert_eq!(recovered.action, RecoveredSwapAction::RefundedMyPayment);
+    assert_eq!(REFUNDS.load(Ordering::SeqCst), 1);
+    assert_eq!(ops(), ["look", "read"], "the taker payment is looked at once");
+    assert_eq!(
+        with_chain(|c| c.read_args[0].clone().1),
+        1,
+        "one confirmation, as R83 reads it"
+    );
+    assert_eq!(with_chain(|c| c.read_args[0].0.clone()), tx(9).tx_hex());
+    assert!(sent_steps().is_empty());
+    assert_record_unchanged(&swap, &saved, dbdir);
+
+    let (swap, saved, dbdir) = confirmed_swap();
+    script(Chain {
+        looks: [Look::Refunded(tx(9))].into(),
+        ..Default::default()
+    });
+    count_refunds(&REFUNDS);
+    let err = recover(&swap).unwrap_err();
+    assert!(err.contains("The taker's refund"), "{err}");
+    assert!(err.contains(NOT_CONFIRMED_YET), "{err}");
+    assert_eq!(REFUNDS.load(Ordering::SeqCst), 1, "no second refund");
+    assert!(sent_steps().is_empty());
+    assert_record_unchanged(&swap, &saved, dbdir);
+}
+
+/// A look without an agreed answer, or one that finds a spend without the swap's secret, refuses; nothing is built.
+#[test]
+fn an_undetermined_look_or_a_spend_without_the_secret_is_refused() {
+    let (swap, saved, dbdir) = confirmed_swap();
+    TestCoin::claim_is_utxo_transaction.mock_safe(|_| MockResult::Return(true));
+    script(Chain {
+        looks: [Look::Unanswered].into(),
+        ..Default::default()
+    });
+    let err = recover(&swap).unwrap_err();
+    assert!(err.contains(UNDETERMINED), "{err}");
+    assert_eq!(ops(), ["look"]);
+    assert!(sent_steps().is_empty() && broadcasts().is_empty());
+    assert_record_unchanged(&swap, &saved, dbdir);
+
+    let (swap, saved, dbdir) = confirmed_swap();
+    script(Chain {
+        looks: [Look::Spent(tx(5))].into(),
+        ..Default::default()
+    });
+    TestCoin::extract_secret_from_spend
+        .mock_safe(|_, _, _| MockResult::Return(Box::pin(futures::future::ready(Ok(vec![8; 32])))));
+    let err = recover(&swap).unwrap_err();
+    assert!(err.contains(UNDETERMINED), "{err}");
+    assert!(err.contains("does not carry the swap's secret"), "{err}");
+    assert_eq!(ops(), ["look"], "nothing is read or sent");
+    assert!(sent_steps().is_empty() && broadcasts().is_empty());
+    assert_record_unchanged(&swap, &saved, dbdir);
+}
+
+/// The preview answers each row as the call does, and sends, broadcasts and refunds nothing.
+#[test]
+fn the_preview_answers_each_row_as_the_call_does() {
+    static REFUNDS: AtomicUsize = AtomicUsize::new(0);
+    let rows: Vec<(Chain, bool, Option<RecoveredSwapAction>, &str)> = vec![
+        (
+            Chain {
+                looks: [Look::Spent(tx(5))].into(),
+                reads: [Ok(())].into(),
+                ..Default::default()
+            },
+            false,
+            None,
+            CONFIRMED,
+        ),
+        (
+            Chain {
+                looks: [Look::Spent(tx(5))].into(),
+                reads: [unsure()].into(),
+                ..Default::default()
+            },
+            false,
+            None,
+            NOT_CONFIRMED_YET,
+        ),
+        (
+            Chain {
+                looks: [Look::Nothing].into(),
+                ..Default::default()
+            },
+            false,
+            Some(RecoveredSwapAction::SpentOtherPayment),
+            "",
+        ),
+        (
+            Chain {
+                looks: [Look::Nothing].into(),
+                ..Default::default()
+            },
+            true,
+            Some(RecoveredSwapAction::SpentOtherPayment),
+            "",
+        ),
+        (
+            Chain {
+                looks: [Look::Refunded(tx(9))].into(),
+                reads: [Ok(())].into(),
+                ..Default::default()
+            },
+            false,
+            Some(RecoveredSwapAction::RefundedMyPayment),
+            "",
+        ),
+        (
+            Chain {
+                looks: [Look::Refunded(tx(9))].into(),
+                ..Default::default()
+            },
+            false,
+            None,
+            NOT_CONFIRMED_YET,
+        ),
+        (
+            Chain {
+                looks: [Look::Unanswered].into(),
+                ..Default::default()
+            },
+            false,
+            None,
+            UNDETERMINED,
+        ),
+    ];
+    for (chain, utxo, would_send, refusal) in rows {
+        let (swap, saved, dbdir) = confirmed_swap();
+        TestCoin::claim_is_utxo_transaction.mock_safe(move |_| MockResult::Return(utxo));
+        mock_tx_reading();
+        script(chain);
+        count_refunds(&REFUNDS);
+        let (sends, answer) = preview(&swap);
+        assert_eq!(
+            sends,
+            would_send.map(|action| (action, "ticker".to_owned())),
+            "{answer:?}"
+        );
+        if would_send.is_none() {
+            let err = answer.unwrap_err();
+            assert!(err.contains(refusal), "{err}");
+        }
+        assert!(sent_steps().is_empty() && broadcasts().is_empty(), "{:?}", ops());
+        assert_eq!(REFUNDS.load(Ordering::SeqCst), 0);
+        assert_record_unchanged(&swap, &saved, dbdir);
+    }
+}
+
+/// A second call after a claim that was taken and never mined, whose look again finds the taker payment unspent,
+/// broadcasts or sends again; with the recorded transactions of the record it broadcasts the recorded claim again and
+/// answers it only for that broadcast.
+#[test]
+fn a_second_call_after_an_unmined_claim_puts_a_claim_on_the_chain_again() {
+    // EVM: each call sends a new claim.
+    let (swap, saved, dbdir) = confirmed_swap();
+    let mut first = None;
+    for call in 1..=2 {
+        script(Chain {
+            looks: [Look::Nothing].into(),
+            ..Default::default()
+        });
+        let (answer, entries) = attempt(&swap, Vec::new());
+        assert_eq!(
+            answer.as_ref().map(|r| r.transaction.clone()),
+            Ok(tx(1001)),
+            "call {call}"
+        );
+        assert_eq!(sent_steps(), [None], "call {call} sends");
+        assert_eq!(entries.len(), call);
+        first.get_or_insert(entries[0].clone());
+    }
+    assert_record_unchanged(&swap, &saved, dbdir);
+
+    // UTXO: each call broadcasts the recorded bytes.
+    let (swap, saved, dbdir) = confirmed_swap();
+    TestCoin::claim_is_utxo_transaction.mock_safe(|_| MockResult::Return(true));
+    mock_tx_reading();
+    for call in 1..=2 {
+        script(Chain {
+            looks: [Look::Nothing].into(),
+            ..Default::default()
+        });
+        let (answer, _) = attempt(&swap, Vec::new());
+        assert!(answer.is_ok(), "call {call}: {answer:?}");
+        assert_eq!(broadcasts(), [recorded_claim().tx_hex()], "call {call} broadcasts");
+    }
+    assert_record_unchanged(&swap, &saved, dbdir);
+
+    // With the recorded transactions: the recorded claim of the first call is broadcast again before it is answered.
+    static REBROADCASTS: AtomicUsize = AtomicUsize::new(0);
+    let (swap, saved, dbdir) = confirmed_swap();
+    TestCoin::claim_is_utxo_transaction.mock_safe(|_| MockResult::Return(false));
+    mock_tx_reading();
+    script(Chain {
+        looks: [Look::Nothing].into(),
+        ..Default::default()
+    });
+    TestCoin::rebroadcast_recorded_spend.mock_safe(|_, _| {
+        REBROADCASTS.fetch_add(1, Ordering::SeqCst);
+        MockResult::Return(Box::pin(futures::future::ready(RecordedRebroadcast::Accepted)))
+    });
+    let recorded = RecordedTx {
+        action: RecoveredSwapAction::SpentOtherPayment,
+        coin: "ticker".to_owned(),
+        tx_hash: recorded_claim().tx_hash(),
+        tx_hex: recorded_claim().tx_hex().into(),
+        refused: false,
+    };
+    let (answer, _) = attempt(&swap, vec![recorded]);
+    assert_eq!(answer.map(|r| r.transaction), Ok(recorded_claim()));
+    assert_eq!(
+        REBROADCASTS.load(Ordering::SeqCst),
+        1,
+        "the recorded claim is broadcast again"
+    );
+    assert_eq!(ops(), ["look"]);
+    assert_record_unchanged(&swap, &saved, dbdir);
+}
+
+/// A record without a confirmed claim answers as before: the sent claim, an unspent maker payment and an unspent taker
+/// payment are refused by R83 item 4.
+#[test]
+fn a_record_without_a_confirmed_claim_answers_as_before() {
+    static REFUNDS: AtomicUsize = AtomicUsize::new(0);
+    let mut record = confirmed_record();
+    record.events.retain(|saved_event| {
+        !matches!(
+            saved_event.event,
+            MakerSwapEvent::TakerPaymentSpendConfirmed | MakerSwapEvent::TakerPaymentSpendConfirmStarted
+        )
+    });
+    let (swap, saved, dbdir) = swap_of(record);
+    assert!(!swap.r().taker_payment_spend_confirmed);
+    script(Chain::default());
+    count_refunds(&REFUNDS);
+    let err = recover(&swap).unwrap_err();
+    assert!(err.contains("the taker payment is still unspent"), "{err}");
+    assert!(err.contains("repeat the call"), "{err}");
+    assert!(sent_steps().is_empty() && broadcasts().is_empty());
+    assert_eq!(REFUNDS.load(Ordering::SeqCst), 0);
+    // R83's look at the taker payment, and R139's read of the recorded claim.
+    assert_eq!(ops(), ["look", "read"]);
+    let now = match block_on(SavedSwap::load_my_swap_from_db(&swap.ctx, swap.uuid)).unwrap() {
+        Some(SavedSwap::Maker(now)) => now,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(now.events, saved.events);
+    std::fs::remove_dir_all(dbdir).ok();
+}
