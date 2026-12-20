@@ -620,6 +620,17 @@ pub fn is_failed_send_nonce_unused(err: &str) -> bool {
         .is_some_and(|at| err[at + UNDETERMINED_PREFIX.len()..].starts_with(FAILED_SEND_NONCE_UNUSED))
 }
 
+/// The start of the error text of a node whose read showed a payment claimed or refunded, but whose read of the
+/// spending transaction then failed. Such a node answers against the send of a refund, and is not silent: inside a
+/// relaxing scope, [`agree_toward_send`] never takes a single answer toward the send beside it.
+pub(crate) const SHOWN_SPENT: &str = "the node shows the payment spent, but its read of the spend failed: ";
+
+/// The error text `error` of a node that showed the payment spent, behind [`SHOWN_SPENT`].
+pub(crate) fn shown_spent(error: &str) -> String { format!("{SHOWN_SPENT}{error}") }
+
+/// Whether the error text of a node's read carries [`SHOWN_SPENT`].
+pub(crate) fn is_shown_spent(error: &str) -> bool { error.contains(SHOWN_SPENT) }
+
 /// The fixed text that says a send signed nothing because the node is stopping: the wait for the nonce lock of the
 /// send ended with the stop of the node, so no nonce was read, nothing was signed and nothing was broadcast. It holds
 /// no character that the `{:?}` formatting of a text changes, so it stays in an error text that a swap formats into
@@ -784,7 +795,8 @@ where
 /// [`agree_with_tips`] for a read of a refund of the node's own payment. `toward_send` is `true` for a decision that
 /// leads toward the send of the refund. Inside a relaxing scope of [`crate::one_host_refund`], under a `TwoNodes` or
 /// an `Insufficient` policy, a read that got exactly one answer, with no answer against it, takes that answer when
-/// `toward_send` holds for its decision; the scope counts it. Every other read decides as [`agree_with_tips`].
+/// `toward_send` holds for its decision; the scope counts it. A node whose error carries [`SHOWN_SPENT`] is an answer
+/// against it: the read is then undetermined as a disagreement. Every other read decides as [`agree_with_tips`].
 pub async fn agree_toward_send<N, A, K, F, Fut>(
     policy: &SwapEvidencePolicy,
     nodes: &[N],
@@ -930,6 +942,8 @@ where
         in_flight.push(ask_one(index));
     }
     let mut answers: Vec<(usize, A, K, Option<u64>)> = Vec::new();
+    // Whether a node that did not answer showed the payment spent (see [`SHOWN_SPENT`]).
+    let mut spent_shown = false;
     while let Some(asked) = in_flight.next().await {
         match asked {
             Asked::Answer {
@@ -948,6 +962,7 @@ where
                 }
             },
             Asked::Failed { index, error } => {
+                spent_shown |= is_shown_spent(&error);
                 per_node.push((index, labels[index].clone(), format!("no answer: {error}")));
                 if let Some(index) = next.next() {
                     in_flight.push(ask_one(index));
@@ -965,6 +980,13 @@ where
             ([(_, _, decision, _)], Some(toward_send)) => relax && toward_send(decision),
             _ => false,
         };
+        // A node that showed the payment spent answered against the send: the single answer is not taken.
+        if single_toward_send && spent_shown {
+            return finish(
+                UndeterminedReason::Disagree,
+                if insufficient { Vec::new() } else { per_node },
+            );
+        }
         if single_toward_send {
             crate::one_host_refund::note_single_answer();
             let (_, answer, decision, _) = answers.remove(0);

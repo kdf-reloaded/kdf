@@ -1361,6 +1361,41 @@ fn t83_two_nodes_that_differ_are_not_relaxed() {
     assert_eq!(singles, 0);
 }
 
+/// A node whose contract state shows the own payment refunded or claimed, and whose log read then fails, answered
+/// against the refund: the "not spent" of the other node is not taken in a relaxing scope. A node that is silent
+/// from the start leaves that "not spent" as the one answer.
+#[test]
+fn t83_a_node_that_shows_the_payment_spent_and_fails_its_log_read_is_not_silent() {
+    for state in [REFUNDED, SPENT] {
+        let fx = Fixture::eth(&[A, B], listed(&[A, B]));
+        let spend = if state == REFUNDED {
+            fx.refund(95)
+        } else {
+            fx.claim(&OTHER_SECRET, 95)
+        };
+        fx.spent_on(A, state, &spend);
+        fx.refuse_logs(A);
+        let (found, singles) = relaxed(fx.own_search());
+        assert!(
+            matches!(&found, Err(e) if is_undetermined(e) && e.contains("disagree")),
+            "state {state}: {found:?}"
+        );
+        assert_eq!(singles, 0, "state {state}");
+        // Outside the scope the read ends as before: too few answers.
+        let found = block_on(fx.own_search());
+        assert!(
+            matches!(&found, Err(e) if is_undetermined(e) && e.contains("fewer than two")),
+            "state {state}: {found:?}"
+        );
+    }
+
+    let fx = Fixture::eth(&[A, B], listed(&[A, B]));
+    fx.set(A, |node| node.down = true);
+    let (found, singles) = relaxed(fx.own_search());
+    assert_eq!(found, Ok(None));
+    assert_eq!(singles, 1);
+}
+
 // ---- The error form the swap engine recognizes ----
 
 #[test]

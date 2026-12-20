@@ -36,7 +36,10 @@ fn add_the_coin(node: &Node) {
 
 /// A node whose taker swap ended after its refund failed, with a taker payment whose lock time is `age` seconds before
 /// the clock. The stub coin is not enabled yet.
-fn finished_without_the_coin(age: u64) -> Node {
+fn finished_without_the_coin(age: u64) -> Node { finished_without_the_coin_at_count(age, None) }
+
+/// [`finished_without_the_coin`], with the swap's own confirmation count of both coins set to `count` when given.
+fn finished_without_the_coin_at_count(age: u64, count: Option<u64>) -> Node {
     start_clock();
     let node = Node::new(clock())
         .after(TakerSwapEvent::TakerPaymentRefundFailed(
@@ -48,6 +51,10 @@ fn finished_without_the_coin(age: u64) -> Node {
         data.taker_payment_lock = clock() - age;
         // The stub coin stands for the coin of the taker payment.
         data.taker_coin = "ticker".to_owned();
+        if let Some(count) = count {
+            data.taker_payment_confirmations = count;
+            data.maker_payment_confirmations = count;
+        }
     }
     block_on(SavedSwap::Taker(saved).save_to_db(&node.ctx)).unwrap();
     node
@@ -165,6 +172,37 @@ fn t83_the_followup_confirms_a_refund_only_once_it_is_confirmed() {
     block_on(follow_up.round(&node.ctx));
     assert!(!follow_up.follows(&node.uuid), "a confirmed refund is still followed");
     assert_eq!(built.get(), 0);
+}
+
+/// A refund sent on one host's answer is confirmed by the rule of a found refund, not by the swap's own confirmation
+/// count: on a UTXO-based coin at one confirmation, on any other coin on the agreed read of the chain state without a
+/// confirmation read. The swap asks for three confirmations of both coins, and the refund has one.
+#[test]
+fn t83_the_followup_confirms_a_refund_at_one_confirmation_whatever_the_swaps_count() {
+    for utxo in [true, false] {
+        let node = finished_without_the_coin_at_count(HOUR, Some(3));
+        add_the_coin(&node);
+        sent_on_one_host(&node);
+        TestCoin::claim_is_utxo_transaction.mock_safe(move |_| MockResult::Return(utxo));
+        let asked = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let noted = asked.clone();
+        TestCoin::wait_for_confirmations.mock_safe(move |_, _, confirmations, _, _, _| {
+            noted.borrow_mut().push(confirmations);
+            let answer = if confirmations <= 1 { Ok(()) } else { pending() };
+            MockResult::Return(Box::new(futures01::future::result(answer)))
+        });
+        own_payment_counted(refunded_by_my_refund);
+        let mut follow_up = FollowUp::new(pace(), Vec::new());
+
+        block_on(follow_up.round(&node.ctx));
+
+        assert!(
+            the_refund_entry(&node).confirmed_at.is_some(),
+            "the refund waits for the swap's own count"
+        );
+        let expected: Vec<u64> = if utxo { vec![1] } else { Vec::new() };
+        assert_eq!(*asked.borrow(), expected, "utxo {utxo}");
+    }
 }
 
 #[test]

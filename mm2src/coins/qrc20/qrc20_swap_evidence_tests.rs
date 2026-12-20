@@ -929,6 +929,38 @@ fn t83_a_single_answer_of_spent_or_refunded_is_not_taken() {
     });
 }
 
+/// A host whose contract state shows the own payment refunded or claimed, and whose event history then holds no
+/// such transaction, answered against the refund: the "not spent" of the other host is not taken in a relaxing
+/// scope. A host that is silent from the start leaves that "not spent" as the one answer.
+#[test]
+fn t83_a_host_that_shows_the_payment_spent_without_its_transaction_is_not_silent() {
+    block_on(async {
+        for state in [REFUNDED, SPENT] {
+            let (hosts, _ctx, coin) = two_host_token().await;
+            let payment = payment_tx(&coin, counterparty());
+            serve_payment(hosts.a(), &payment, me(&coin), state);
+            list_in_history(hosts.a(), &[]);
+            serve_payment(hosts.b(), &payment, me(&coin), SENT);
+            let (found, singles) = relaxed(search(&coin, &payment)).await;
+            assert_undetermined(&found.unwrap_err(), "the nodes disagree");
+            assert_eq!(singles, 0, "state {state}");
+            // Outside the scope the read ends as before: too few answers.
+            assert_undetermined(
+                &search(&coin, &payment).await.unwrap_err(),
+                "fewer than two nodes answered",
+            );
+        }
+
+        let (hosts, _ctx, coin) = two_host_token().await;
+        let payment = payment_tx(&coin, counterparty());
+        serve_payment(hosts.b(), &payment, me(&coin), SENT);
+        silence(hosts.a());
+        let (found, singles) = relaxed(search(&coin, &payment)).await;
+        assert_eq!(found, Ok(None));
+        assert_eq!(singles, 1);
+    });
+}
+
 // ---- The trusted host and the operator's own daemon ----
 
 #[test]

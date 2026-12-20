@@ -27,7 +27,7 @@
 //! an HTLC address is exactly where its spend lives.
 
 use super::*;
-use crate::swap_evidence::SwapEvidencePolicy;
+use crate::swap_evidence::{shown_spent, SwapEvidencePolicy};
 use kdf_crypto::dhash160;
 use kdf_crypto::ChecksumType;
 use keys::hash::H160;
@@ -1158,9 +1158,14 @@ impl LightwalletdBackend {
         let forms = self.form_evidence(server, hash, from, to, log).await;
         self.mark_if_no_address_index(server, &forms);
         self.note_encodings(server, &forms);
-        let outcome = decide_spend(output, funding, &forms).map_err(|e| e.to_string())?;
+        // An endpoint that shows a spend it does not deliver, or one it delivers unreadable, answered against the
+        // send of a refund and is not silent (see `SHOWN_SPENT`).
+        let outcome = decide_spend(output, funding, &forms).map_err(|e| match e {
+            HtlcIndexError::SpenderNotDelivered => shown_spent(&e.to_string()),
+            other => other.to_string(),
+        })?;
         let decision =
-            SpendDecision::of(&outcome).ok_or_else(|| "the spending transaction cannot be read".to_owned())?;
+            SpendDecision::of(&outcome).ok_or_else(|| shown_spent("the spending transaction cannot be read"))?;
         let proves_itself = matches!(&outcome, SpendOutcome::Spent(spend) if found_spend_proves_itself(spend, &hash));
         Ok(EndpointSpend {
             outcome,

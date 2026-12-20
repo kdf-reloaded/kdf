@@ -46,7 +46,8 @@ use super::eth_swap_ops::{evm_refund_eligibility, secret_of_claim_call, secret_o
 use super::*;
 use crate::eth::abi::Contract;
 use crate::node_url::{host_only, scrub_node_url, UNNAMED_NODE};
-use crate::swap_evidence::{agree_toward_send, agree_with_tips, node_name, Agreement, Undetermined, UndeterminedReason};
+use crate::swap_evidence::{agree_toward_send, agree_with_tips, node_name, shown_spent, Agreement, Undetermined,
+                           UndeterminedReason};
 use crate::{CanRefundHtlc, FindPaymentSpendError, KeptTransactionState, SwapEvidencePolicy};
 use common::log::{debug, warn};
 use std::future::Future as StdFuture;
@@ -672,7 +673,8 @@ impl<D: fmt::Debug> fmt::Debug for AtHeight<D> {
 /// A request failed; what the node answered before stays recorded. Or the logs hold no event in the whole range
 /// while the state names one; the scanned blocks and the receipt block of the node's record are then cleared, so
 /// the next read reads the receipt again and scans the range again, and the record keeps the range of this read and
-/// that outcome as the kind of its last failure.
+/// that outcome as the kind of its last failure. Every error after a state that names a claim or a refund carries
+/// [`crate::swap_evidence::SHOWN_SPENT`]: the node answered against the send of a refund.
 async fn spend_read_on(
     coin: EthCoin,
     node: Web3Instance,
@@ -740,7 +742,8 @@ async fn spend_read_on(
             Ok(logs) => logs,
             Err(e) => {
                 failed(NodeReadFailure::LogRequest);
-                return Err(e);
+                // The state named a claim or a refund: the node is not silent (see `SHOWN_SPENT`).
+                return Err(shown_spent(&e));
             },
         };
         if let Some(log) = logs.into_iter().find(|log| log.data.0.get(..32) == Some(id)) {
@@ -764,11 +767,11 @@ async fn spend_read_on(
         // so the scanned blocks and the receipt block are cleared and the next read reads the receipt and scans
         // the range again; the record stays.
         scans.note_node_range_without_event(&name, &key, floor, upto);
-        return Err(format!(
+        return Err(shown_spent(&format!(
             "the swap contract reports the payment as {} at block {upto}, but no {event} log of it is in blocks \
              {floor} to {upto}",
             if claimed { "claimed" } else { "refunded" }
-        ));
+        )));
     };
     let read = async {
         let Some(spend_hash) = log.transaction_hash else {
@@ -794,7 +797,7 @@ async fn spend_read_on(
         Ok(_) => scans.clear_node_failure(&name, &key),
         Err(_) => failed(NodeReadFailure::EventTransaction),
     }
-    read
+    read.map_err(|e| shown_spent(&e))
 }
 
 /// The progress text of the log search of nodes asked on their own (CRD ch.39, status note of 2026-12-13 after

@@ -1639,6 +1639,38 @@ async fn r100_one_answering_endpoint_is_undetermined_never_not_spent() {
     assert!(evidence_text(&error).contains("fewer than two"), "{error:?}");
 }
 
+/// T83: an endpoint whose index shows the funding, lists no unspent output and delivers no spend shows a spend it
+/// does not deliver: it answered against the refund, and the "not spent" of the other endpoint is not taken in a
+/// relaxing scope. An endpoint that fails from the start leaves that "not spent" as the one answer.
+#[tokio::test]
+async fn t83_an_endpoint_that_shows_a_spend_it_does_not_deliver_is_not_silent() {
+    async fn relaxed<T>(read: impl std::future::Future<Output = T>) -> (T, usize) {
+        let scope = crate::one_host_refund::OneHostScope::relaxing();
+        let outcome = crate::one_host_refund::within(scope.clone(), read).await;
+        (outcome, scope.single_answers())
+    }
+    let transport = Arc::new(Scripted::default());
+    transport.serve("a", funded_endpoint());
+    transport.serve("b", unspent_endpoint());
+    let backend = agreeing_backend(&transport, &["a", "b"], two_nodes());
+
+    let (found, singles) = relaxed(backend.detect_own_output_spend(&output(), FUNDING_HEIGHT, &LOG)).await;
+    let error = found.expect_err("a single not spent beside a shown spend");
+    assert!(error.is_disagreement(), "{error:?}");
+    assert_eq!(singles, 0);
+    // Outside the scope the read ends as before: too few answers.
+    let error = backend
+        .detect_own_output_spend(&output(), FUNDING_HEIGHT, &LOG)
+        .await
+        .unwrap_err();
+    assert!(evidence_text(&error).contains("fewer than two"), "{error:?}");
+
+    transport.serve("a", Endpoint::default());
+    let (found, singles) = relaxed(backend.detect_own_output_spend(&output(), FUNDING_HEIGHT, &LOG)).await;
+    assert!(matches!(found, Ok(SpendOutcome::NotSpent(_))), "{found:?}");
+    assert_eq!(singles, 1);
+}
+
 /// R100 item 7: two entries on one host (two ports) are one node.
 #[tokio::test]
 async fn r100_two_entries_on_one_host_count_as_one_node() {

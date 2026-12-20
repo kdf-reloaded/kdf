@@ -3,7 +3,8 @@
 // R100, read as before (one node).
 
 use super::*;
-use crate::swap_evidence::{agree, agree_toward_send, node_name, Agreement, ReadyMode, ReadyRun, SwapEvidencePolicy};
+use crate::swap_evidence::{agree, agree_toward_send, is_shown_spent, node_name, shown_spent, Agreement, ReadyMode,
+                           ReadyRun, SwapEvidencePolicy};
 use crate::utxo::header_layout_fallback::{HeaderLayoutFallback, HeaderReadPolicy};
 use crate::utxo::rpc_clients::{ElectrumClient, SpentOutputInfo};
 
@@ -355,7 +356,15 @@ pub(crate) async fn agreed_spend(
                 client
                     .find_output_spend_from(&addr, payment.tx_hash, &payment.spent_script_pubkey, output_index)
                     .await
-                    .map_err(|e| ask_error("the search for a spend", &node_name(&addr), e))
+                    .map_err(|e| {
+                        let text = ask_error("the search for a spend", &node_name(&addr), &e);
+                        // A server that showed a spend stays an answer against the send of a refund.
+                        if is_shown_spent(&e) {
+                            shown_spent(&text)
+                        } else {
+                            text
+                        }
+                    })
             }
         },
         |spend| spend_decision(spend, tx_hash_algo),

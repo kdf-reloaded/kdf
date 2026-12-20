@@ -39,7 +39,7 @@ use super::swap::{bound_swap_event_output, find_swap_contract_call_with_swap_id,
 use super::*;
 use crate::swap_evidence::NotReadyKind;
 use crate::swap_evidence::{agree_toward_send, agree_with_tips, distinct_hosts, effective_policy, insufficient_refusal,
-                           node_name, Agreement, SwapFamily, Undetermined, UndeterminedReason};
+                           node_name, shown_spent, Agreement, SwapFamily, Undetermined, UndeterminedReason};
 use crate::utxo::rpc_clients::electrum_pool::{is_resource_refusal, ProbeEnd, ProbeFailure};
 use crate::SwapEvidencePolicy;
 use common::custom_futures::FutureTimerExt;
@@ -1028,9 +1028,12 @@ impl Qrc20Coin {
             true => (ExpectedSwapEvent::ReceiverSpent { secret_hash }, details.receiver),
             false => (ExpectedSwapEvent::SenderRefunded, details.sender),
         };
+        // From here on the state named a claim or a refund: an error of the server carries `SHOWN_SPENT`, as the
+        // server answered against the send of a refund and is not silent.
         let candidates = self
             .swap_event_candidates_from(client, server, expected.topic(), caller, from_block)
-            .await?;
+            .await
+            .map_err(|e| shown_spent(&e))?;
         let found = candidates.into_iter().find(|(candidate, receipts)| {
             holds_swap_call(candidate, &expected, &details.swap_id)
                 && bound_swap_event_output(
@@ -1045,14 +1048,14 @@ impl Qrc20Coin {
         match (found, claimed) {
             (Some((tx, _)), true) => Ok(SpendRead::Claimed(tx)),
             (Some((tx, _)), false) => Ok(SpendRead::Refunded(tx)),
-            (None, true) => Err(format!(
+            (None, true) => Err(shown_spent(&format!(
                 "the swap contract reports the payment as claimed, but no claim with the swap's secret is in the \
                  event history from block {from_block}"
-            )),
-            (None, false) => Err(format!(
+            ))),
+            (None, false) => Err(shown_spent(&format!(
                 "the swap contract reports the payment as refunded, but no refund of it is in the event history from \
                  block {from_block}"
-            )),
+            ))),
         }
     }
 

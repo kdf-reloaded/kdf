@@ -474,6 +474,8 @@ pub(in crate::eth::tron::swap) async fn agreed_receipt(
             Ok(receipt)
         },
         |receipt: &Receipt| receipt.clone(),
+        // A receipt concludes (a confirmed or a failed transaction): it is never taken from one host's answer.
+        None,
     )
     .await?;
     let lower = heads
@@ -529,6 +531,7 @@ where
             Ok((receipt_of(&info, contract_call), facts(&info)))
         },
         |answer: &(Receipt, K)| answer.clone(),
+        None,
     )
     .await
 }

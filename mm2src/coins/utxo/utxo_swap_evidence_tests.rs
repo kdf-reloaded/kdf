@@ -517,6 +517,39 @@ fn t83_a_single_answer_away_from_the_refund_is_not_taken() {
     });
 }
 
+/// T83: a server whose history shows a second transaction of the payment's script, and whose read of it then fails,
+/// answered against the refund: the "not spent" of the other server is not taken in a relaxing scope. A server that
+/// is silent from the start leaves that "not spent" as the one answer.
+#[test]
+fn t83_a_server_that_shows_a_spend_and_fails_to_deliver_it_is_not_silent() {
+    block_on(async {
+        let servers = start_servers(2).await;
+        let swap = Swap::new();
+        show_history(&servers[0], &swap, Some(&swap.spend(None)));
+        servers[0].set_error("blockchain.transaction.get", "the transaction is not served");
+        show_history(&servers[1], &swap, None);
+        let coin = utxo_coin(&[&servers[0], &servers[1]], None);
+
+        let (found, singles) = relaxed(search_spend(&coin, &swap)).await;
+        assert!(
+            matches!(&found, Err(error) if is_undetermined(error) && error.contains("disagree")),
+            "{found:?}"
+        );
+        assert_eq!(singles, 0);
+        // Outside the scope the read ends as before: too few answers.
+        let found = search_spend(&coin, &swap).await;
+        assert!(
+            matches!(&found, Err(error) if is_undetermined(error) && error.contains("fewer than two")),
+            "{found:?}"
+        );
+
+        servers[0].set_behavior(StubBehavior::Down).await;
+        let (found, singles) = relaxed(search_spend(&coin, &swap)).await;
+        assert!(matches!(found, Ok(None)), "{found:?}");
+        assert_eq!(singles, 1);
+    });
+}
+
 /// The wait for the spend (no secret hash in its signature): the taken spend, or the error of the wait, for a
 /// payment of `swap`, with a deadline of `wait_secs` from now.
 async fn wait_for_spend<C: MarketCoinOps>(coin: &C, swap: &Swap, wait_secs: u64) -> Result<UtxoTx, String> {

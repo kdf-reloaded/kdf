@@ -854,6 +854,21 @@ fn t83_one_answering_node_opens_the_gate_and_reads_the_own_payment_only_in_a_rel
     let spent = payment_node(0, &payment, &me, 2);
     let (_ctx, coin) = coin_over(&[&spent, &silent], None, 1);
     assert!(matches!(search_of(&coin, true), Err(TronSwapError::Undetermined(_))));
+
+    // The receipt that confirms a transaction concludes: one host alone confirms nothing in a relaxing scope too.
+    let (answering, down) = (payment_node(0, &payment, &me, 1), payment_node(1, &payment, &me, 1));
+    down.edit(|w| w.down = true);
+    let (_ctx, coin) = coin_over(&[&answering, &down], None, 1);
+    let wait_until = common::now_ms() / 1000 + 1;
+    let confirmed = relaxed(super::watch::wait_for_confirmations(
+        &coin,
+        &payment.to_bytes(),
+        1,
+        wait_until,
+        1,
+    ));
+    let text = confirmed.expect_err("one host alone confirms a receipt").to_string();
+    assert!(crate::swap_evidence::is_undetermined(&text), "{text}");
 }
 
 /// A node that holds our own payment (to the counterparty) in `PAYMENT_BLOCK` and says `state` for it.
