@@ -10,6 +10,8 @@
 //! plain mutex, touched only when an instance is built, and never held across an await.
 
 use super::chain_room::{ChainPlaces, PendingChainPlaces};
+use super::header_layout_fallback::HeaderReadPolicy;
+use super::withdraw_expiry::WithdrawExpiry;
 use super::RecentlySpentOutPoints;
 use futures::lock::Mutex as AsyncMutex;
 use keys::bytes::Bytes;
@@ -35,8 +37,10 @@ struct SpentRecordKey {
 }
 
 impl SpentRecordRegistry {
-    /// The live record of the key, or a new one bound to `script`. The entries nobody holds are dropped.
-    pub(crate) fn get_or_insert(&self, platform: &str, script: Bytes) -> SharedRecord {
+    /// The live record of the key, or a new one bound to `script` whose block window (CRD ch.38 R38.5B.10 item 5) is
+    /// read with `policy`, the header read policy of `platform`'s chain. A live record keeps the policy it was made
+    /// with. The entries nobody holds are dropped.
+    pub(crate) fn get_or_insert(&self, platform: &str, script: Bytes, policy: HeaderReadPolicy) -> SharedRecord {
         let key = SpentRecordKey {
             platform: platform.to_owned(),
             script,
@@ -50,7 +54,9 @@ impl SpentRecordRegistry {
         {
             return record;
         }
-        let record = Arc::new(AsyncMutex::new(RecentlySpentOutPoints::new(key.script.clone())));
+        let mut record = RecentlySpentOutPoints::new(key.script.clone());
+        record.withdraw_expiry = WithdrawExpiry::shared(policy);
+        let record = Arc::new(AsyncMutex::new(record));
         records.push((key, Arc::downgrade(&record)));
         record
     }
@@ -99,17 +105,17 @@ mod tests {
     #[test]
     fn one_record_per_platform_and_script() {
         let registry = SpentRecordRegistry::default();
-        let qtum = registry.get_or_insert("QTUM", script(1));
-        let token = registry.get_or_insert("QTUM", script(1));
+        let qtum = registry.get_or_insert("QTUM", script(1), HeaderReadPolicy::standard());
+        let token = registry.get_or_insert("QTUM", script(1), HeaderReadPolicy::standard());
         assert!(Arc::ptr_eq(&qtum, &token), "same platform and script: one record");
 
-        let other_address = registry.get_or_insert("QTUM", script(2));
+        let other_address = registry.get_or_insert("QTUM", script(2), HeaderReadPolicy::standard());
         assert!(!Arc::ptr_eq(&qtum, &other_address), "another script: another record");
 
-        let other_platform = registry.get_or_insert("tQTUM", script(1));
+        let other_platform = registry.get_or_insert("tQTUM", script(1), HeaderReadPolicy::standard());
         assert!(!Arc::ptr_eq(&qtum, &other_platform), "another platform: another record");
 
-        let empty = registry.get_or_insert("QTUM", Bytes::new());
+        let empty = registry.get_or_insert("QTUM", Bytes::new(), HeaderReadPolicy::standard());
         assert!(
             !Arc::ptr_eq(&qtum, &empty),
             "the empty (Trezor) script keeps its own record"
@@ -125,10 +131,10 @@ mod tests {
     fn hd_enabled_address_and_internal_key_address_get_two_records_and_an_iguana_qtum_shares_the_tokens() {
         let registry = SpentRecordRegistry::default();
         let (hd_enabled_address, internal_key_address) = (script(10), script(20));
-        let qtum_hd = registry.get_or_insert("QTUM", hd_enabled_address);
-        let token_a = registry.get_or_insert("QTUM", internal_key_address.clone());
-        let token_b = registry.get_or_insert("QTUM", internal_key_address.clone());
-        let qtum_iguana = registry.get_or_insert("QTUM", internal_key_address);
+        let qtum_hd = registry.get_or_insert("QTUM", hd_enabled_address, HeaderReadPolicy::standard());
+        let token_a = registry.get_or_insert("QTUM", internal_key_address.clone(), HeaderReadPolicy::standard());
+        let token_b = registry.get_or_insert("QTUM", internal_key_address.clone(), HeaderReadPolicy::standard());
+        let qtum_iguana = registry.get_or_insert("QTUM", internal_key_address, HeaderReadPolicy::standard());
         assert!(!Arc::ptr_eq(&qtum_hd, &token_a));
         assert!(Arc::ptr_eq(&token_a, &token_b));
         assert!(Arc::ptr_eq(&token_a, &qtum_iguana));
@@ -157,17 +163,44 @@ mod tests {
         );
     }
 
+    /// A new record reads its block window with the platform's policy it was made with; an instance that joins the live
+    /// record later does not replace it (CRD ch.38 R38.5B.10 item 5).
+    #[test]
+    fn a_live_record_keeps_the_platform_policy_it_was_made_with() {
+        use chain::header_layouts;
+
+        let registry = SpentRecordRegistry::default();
+        let first = registry.get_or_insert("QTUM", script(1), HeaderReadPolicy::with_layout(header_layouts::QTUM));
+        let joined = registry.get_or_insert(
+            "QTUM",
+            script(1),
+            HeaderReadPolicy::with_layout(header_layouts::RIECOIN),
+        );
+        assert!(Arc::ptr_eq(&first, &joined));
+        // A token's entry that pins another layout does not change what the record reads with.
+        let params = crate::UtxoActivationParams::from_legacy_req(&serde_json::json!({ "method": "enable" })).unwrap();
+        let token_entry = serde_json::json!({"coin": "TKN", "protocol": {"type": "QRC20", "header_layout": "riecoin"}});
+        let token_conf = crate::utxo::utxo_builder::UtxoConfBuilder::new(&token_entry, &params, "TKN")
+            .build()
+            .unwrap();
+        let record = common::block_on(joined.lock());
+        assert_eq!(
+            record.withdraw_expiry.read_policy(&token_conf).layout(),
+            header_layouts::QTUM
+        );
+    }
+
     #[test]
     fn the_last_holder_ends_the_record() {
         let registry = SpentRecordRegistry::default();
-        let first = registry.get_or_insert("QTUM", script(1));
-        let second = registry.get_or_insert("QTUM", script(1));
+        let first = registry.get_or_insert("QTUM", script(1), HeaderReadPolicy::standard());
+        let second = registry.get_or_insert("QTUM", script(1), HeaderReadPolicy::standard());
         drop(first);
         assert_eq!(registry.live_records(), 1, "one holder is left");
         drop(second);
         assert_eq!(registry.live_records(), 0, "the last holder ended the record");
         // Enabling again starts empty and bound to the script.
-        let fresh = registry.get_or_insert("QTUM", script(1));
+        let fresh = registry.get_or_insert("QTUM", script(1), HeaderReadPolicy::standard());
         assert_eq!(registry.live_records(), 1);
         drop(fresh);
     }

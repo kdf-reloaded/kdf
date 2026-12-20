@@ -426,6 +426,10 @@ impl SwapOps for TestCoin {
     /// Not covered unless a test mocks it, so that a test can stand in for a covered coin (CRD ch.51 R114).
     fn legacy_htlc_spend_is_covered(&self) -> bool { false }
 
+    /// No read before the maker's refund unless a test mocks it, so that a test can stand in for an EVM coin (CRD
+    /// ch.51, status note of 2026-12-19 after R118, item 4).
+    fn reads_own_refund_before_refund_send(&self) -> bool { false }
+
     async fn rebroadcast_recorded_spend(&self, tx_hex: &[u8]) -> crate::broadcast_watch::RecordedRebroadcast {
         crate::broadcast_watch::RecordedRebroadcast::Unknown("the test coin broadcasts nothing unless mocked".into())
     }

@@ -820,6 +820,9 @@ enum SpendDecision {
     Unspent,
     Claimed(String),
     Refunded(String),
+    /// Refunded with no transaction named; a Sia read never answers it (CRD ch.51, status note of 2026-12-19 after
+    /// R118, which covers EVM coins only).
+    RefundedWithoutTx,
 }
 
 fn spend_decision(found: &Option<FoundSwapTxSpend>) -> SpendDecision {
@@ -831,6 +834,7 @@ fn spend_decision(found: &Option<FoundSwapTxSpend>) -> SpendDecision {
         None => SpendDecision::Unspent,
         Some(FoundSwapTxSpend::Spent(tx)) => SpendDecision::Claimed(id(tx)),
         Some(FoundSwapTxSpend::Refunded(tx)) => SpendDecision::Refunded(id(tx)),
+        Some(FoundSwapTxSpend::RefundedWithoutTx) => SpendDecision::RefundedWithoutTx,
     }
 }
 

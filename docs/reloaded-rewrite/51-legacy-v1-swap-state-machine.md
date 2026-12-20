@@ -4162,6 +4162,83 @@ Writes to the record of one swap do not overlap, whoever makes them.
 > §51.6M. The maker's claim and both refunds keep R118 as written and
 > as the note above extends it.
 
+> **Status note (2026-12-19, Reloaded-original, clean side; maintainer
+> decisions of 2026-12-19).** *An EVM refund that the contract shows
+> without a log.* The swap contract of an EVM coin can show a node's own
+> V1 payment as refunded while no node returns the `SenderRefunded` log of
+> that refund. For example, the refund is older than any node keeps logs.
+> Until now the read of R100 was then undetermined. The taker waited until
+> its cap and ended with `TakerPaymentRefundFailed`. The maker sent its
+> refund again; the contract refused it, and the step ended with
+> `MakerPaymentRefundFailed`. No existing sentence is changed.
+>
+> 1. *When the contract decides.* A refund step of an EVM coin or token
+>    ends as refunded when an agreed read of R100 finds both of these for
+>    the swap's own payment:
+>    - The contract's payment state is refunded (3).
+>    - The stored payment hash of the contract equals the hash that this
+>      node computes from the swap's own values: the receiver, the sender
+>      (this node's address), the secret hash, the token address (zero for
+>      the coin itself) and the amount. The contract computes it in the
+>      same way.
+>
+>    Only the payment's sender can refund it, so the two together show a
+>    refund of this node's own payment. The state and the hash are read
+>    at a confirmed block: the coin's required confirmations below each
+>    node's tip, at least one block, never at the tip.
+> 2. *An agreed read.* This read is one of the agreed reads of R100: two
+>    hosts, the trusted node or the own daemon as R100 states. It is not
+>    one of the reads that one host may answer alone. The one-host
+>    refund route of the plan `docs/plans/forced-single-host-evidence.md`
+>    does not apply to it either. A wrong answer of that route only sends
+>    a refund that the chain refuses. A wrong answer of this read would
+>    send no refund at all. A node that finds
+>    the `SenderRefunded` log agrees with a node that finds only the
+>    state and the hash; the transaction of the log is then used.
+> 3. *The event.* The step ends with the refund event it ends with today
+>    (`TakerPaymentRefunded`, `MakerPaymentRefunded`). When no agreeing
+>    node returned the log, the event carries the empty transaction
+>    identifier of R14: empty transaction bytes and an empty hash. No new
+>    event is added.
+> 4. *The maker.* Before it sends its refund, the maker runs the read of
+>    item 1 once. If the read concludes, the maker sends nothing.
+>    - A refund that the coin's own check before the send refuses,
+>      because a node shows the payment no longer in the sent state, only
+>      starts that read once more. It never concludes on its own.
+>    - Any other refusal, such as a node's failed fee estimate, leaves the
+>      step as it is today, apart from the one read before the send.
+>    - A read that does not conclude leaves the step as it is today.
+> 5. *Readers of the refund's transaction.* No reader acts on an empty
+>    identifier:
+>    - no step waits for confirmations of the swap's own refund, so no
+>      wait ever takes the empty identifier;
+>    - `recover_funds_of_swap` and the repeated recovery of R117, which
+>      answer as for a refunded swap and never look up, sign or broadcast
+>      a refund for it;
+>    - `my_swap_status`, `my_recent_swaps` and the other status answers,
+>      which show the event with an empty `tx_hex` and `tx_hash`, as R14
+>      does for the fee;
+>    - the look at the taker payment of the claim stages and of the check
+>      of finished swaps (the second status note of 2026-12-18 at the end
+>      of §51.6M), which counts this answer as a refund in the chain, the
+>      same as a refund with a transaction. The refund step it leads to
+>      then ends as item 3 states.
+> 6. *Proof first.* A test against the swap contract that the test suite
+>    deploys shows the two things item 1 rests on: a refund by any
+>    address other than the payment's sender is refused, and the stored
+>    hash equals this node's computation. The computation follows that
+>    contract. On 2026-12-19, reads of `payments(id)` on the swap contract
+>    that the coins file names for BNB returned this computation for
+>    eight public payments, two of the coin itself and six of tokens.
+> 7. *Known limits.*
+>    - A swap contract that computes its stored hash in another way never
+>      matches. Its refunds stay with today's undetermined read.
+>    - V2 swaps are not part of this note.
+>    - A client that needs the refund's transaction hash does not get it
+>      in this case.
+>
+> Test row T81.
+
 ## 51.6K Bound Lock Duration of a Coin Pair and Its Slow-Coin Factors
 
 > **Status (2026-12-08; KDF Spec Reader; decision LJV).** This section
@@ -8114,6 +8191,39 @@ and clock:
    once the claim reaches it; with a setting of one it makes no
    confirmation read on a coin that is not UTXO-based.
 
+**T81.** *An EVM refund that the contract shows without a log (the status
+note of 2026-12-19 after R118).*
+1. *The contract.* Against the swap contract the test suite deploys:
+   - a refund by an address other than the payment's sender is refused;
+   - the stored payment hash equals this node's computation, for the coin
+     itself and for a token.
+2. *The taker.* Over scripted nodes on two hosts, both nodes answer state
+   3 and the matching hash at the confirmed block, and neither returns the
+   log. The taker's refund step ends with `TakerPaymentRefunded` and the
+   empty identifier, and sends nothing.
+3. *The maker.* The same for the maker: it sends nothing and ends with
+   `MakerPaymentRefunded` and the empty identifier.
+4. *A refusal of the maker's send.* "Not in the sent state" from one node
+   starts the read; with only that node answering, the step ends as
+   today.
+5. *Nothing concludes in these cases:*
+   - a hash that does not match, such as a payment of another sender with
+     the same id;
+   - state 3 at the tip, but not yet at the confirmed block;
+   - only one host answering under a two-host policy.
+6. *A log on one node.* When one node returns the log and the other
+   answers only the state and the hash, the event carries the log's
+   transaction.
+7. *Readers of the empty identifier.* After the empty event:
+   - no confirmation wait is asked;
+   - `recover_funds_of_swap` answers as for a refunded swap and sends
+     nothing;
+   - `my_swap_status` shows an empty `tx_hex` and `tx_hash`;
+   - a saved swap with the event is read again after a restart.
+8. *The look of the claim stages.* An answer of a refund without a log
+   is a refund in the chain for the look at the taker payment, as a
+   refund with a transaction is.
+
 ## 51.13 Deferred Work
 
 **D1.** *Migration of the legacy machines onto the chapter-14 runtime.*
@@ -9100,6 +9210,12 @@ reference rows alike.
   maintainer's decision of 2026-12-18 and rest on this repository's code.
   They take no reference input and no forbidden-class input and change no
   sentence of the chapter.
+- *Clean-side addition of 2026-12-19 (PR #670):* the status note of that
+  date after R118 (an EVM refund that the contract shows without a log)
+  and the test row T81. Reloaded-original; it records the maintainer's
+  decisions of 2026-12-19 and rests on this repository's code and on the
+  swap contract the test suite deploys. It takes no reference input and no
+  forbidden-class input and changes no sentence of the chapter.
 - *Clean-side addition of 2026-12-20 (PR #675):* the status note of that
   date under R100 (an undetermined read of the secret from a found spend),
   the note of that date after R128 item 4 that points at it, and the test row
