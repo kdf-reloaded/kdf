@@ -3101,7 +3101,7 @@ agreed receipt, can get an undetermined answer before it has the secret.
    the secret is undetermined answers an error that keeps the undetermined
    marker and the fix, and builds, signs and sends nothing.
 
-**T82.** *An undetermined read of the secret from a found spend.* With a
+**T85.** *An undetermined read of the secret from a found spend.* With a
 scripted coin: a taker whose first read of the secret is undetermined reads it
 again and claims; a taker whose reads stay undetermined ends with
 `TakerPaymentWaitForSpendFailed` once an agreed look finds a final refund of
@@ -9059,6 +9059,6 @@ reference rows alike.
   sentence of the chapter.
 - *Clean-side addition of 2026-12-20 (PR #674):* the status note of that
   date under R100 (an undetermined read of the secret from a found spend) and
-  the test row T82. It records the maintainer's decisions of 2026-12-19 and
+  the test row T85. It records the maintainer's decisions of 2026-12-19 and
   rests on this repository's code. Reloaded-original; it takes no reference
   input and no forbidden-class input and changes no sentence of the chapter.
