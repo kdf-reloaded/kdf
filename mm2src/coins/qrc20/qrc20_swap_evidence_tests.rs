@@ -412,7 +412,7 @@ fn enum_txid(tx: &TransactionEnum) -> String {
 /// transaction that did it.
 async fn search(coin: &Qrc20Coin, payment: &UtxoTx) -> Result<Option<(&'static str, String)>, String> {
     let found = coin
-        .search_for_swap_tx_spend(TIME_LOCK, secret_hash(), payment.clone(), 0)
+        .search_for_swap_tx_spend(TIME_LOCK, secret_hash(), payment.clone(), 0, true)
         .await?;
     Ok(found.map(|found| match found {
         FoundSwapTxSpend::Spent(tx) => ("claimed", enum_txid(&tx)),
@@ -862,6 +862,70 @@ fn refund_gate_stays_closed_while_the_capability_is_missing() {
         }
         let error = refund_gate_error(&coin, locktime).await;
         assert_undetermined(&error, "fewer than two nodes answered");
+    });
+}
+
+// ---- T83: a refund sent on one host's answer ----
+
+/// `read` in a relaxing scope, with the number of reads that took a single answer.
+async fn relaxed<T>(read: impl std::future::Future<Output = T>) -> (T, usize) {
+    let scope = crate::one_host_refund::OneHostScope::relaxing();
+    let outcome = crate::one_host_refund::within(scope.clone(), read).await;
+    (outcome, scope.single_answers())
+}
+
+#[test]
+fn t83_one_answering_host_opens_the_gate_and_reads_the_own_payment_in_a_relaxing_scope() {
+    block_on(async {
+        let (hosts, _ctx, coin) = two_host_token().await;
+        let locktime = now() - 7200;
+        serve_mtp(hosts.a(), (locktime + 10) as u32);
+        let payment = payment_tx(&coin, counterparty());
+        serve_payment(hosts.a(), &payment, me(&coin), SENT);
+        silence(hosts.b());
+
+        assert_undetermined(
+            &refund_gate_error(&coin, locktime).await,
+            "fewer than two nodes answered",
+        );
+        let (gate, singles) = relaxed(refund_gate(&coin, locktime)).await;
+        assert!(matches!(gate, Ok(CanRefundHtlc::CanRefundNow)));
+        assert_eq!(singles, 1);
+
+        assert_undetermined(
+            &search(&coin, &payment).await.unwrap_err(),
+            "fewer than two nodes answered",
+        );
+        let (found, singles) = relaxed(search(&coin, &payment)).await;
+        assert_eq!(found, Ok(None));
+        assert_eq!(singles, 1);
+
+        // The counterparty's side of a payment is never relaxed.
+        let other = coin.search_for_swap_tx_spend(TIME_LOCK, secret_hash(), payment.clone(), 0, false);
+        let (found, singles) = relaxed(other).await;
+        assert_undetermined(&found.unwrap_err(), "fewer than two nodes answered");
+        assert_eq!(singles, 0);
+    });
+}
+
+#[test]
+fn t83_a_single_answer_of_spent_or_refunded_is_not_taken() {
+    block_on(async {
+        let (hosts, _ctx, coin) = two_host_token().await;
+        let payment = payment_tx(&coin, counterparty());
+        serve_payment(hosts.a(), &payment, me(&coin), SENT);
+        silence(hosts.b());
+        serve_refund(hosts.a(), &refund_tx(&coin, me(&coin)));
+        let (found, singles) = relaxed(search(&coin, &payment)).await;
+        assert_undetermined(&found.unwrap_err(), "fewer than two nodes answered");
+        assert_eq!(singles, 0);
+
+        // A gate whose one answering host is not past the lock stays undetermined.
+        let locktime = now() - 7200;
+        serve_mtp(hosts.a(), (locktime - 10) as u32);
+        let (gate, singles) = relaxed(refund_gate(&coin, locktime)).await;
+        assert!(matches!(gate, Err(error) if is_undetermined(&error)));
+        assert_eq!(singles, 0);
     });
 }
 

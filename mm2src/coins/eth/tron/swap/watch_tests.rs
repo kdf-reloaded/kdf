@@ -773,6 +773,52 @@ fn a_single_answering_node_leaves_the_step_waiting() {
     assert!(gate(&coin).is_err());
 }
 
+/// T83 (CRD ch.51 §51.6G, status note of 2026-12-19): inside a relaxing scope the refund gate and the search of the
+/// own payment take one answering node's answer toward the refund: past the lock, and still locked. Before the lock,
+/// a spent payment, and the search of the counterparty's payment stay undetermined.
+#[test]
+fn t83_one_answering_node_opens_the_gate_and_reads_the_own_payment_only_in_a_relaxing_scope() {
+    use crate::one_host_refund::{within, OneHostScope};
+    fn relaxed<F: std::future::Future>(read: F) -> F::Output { block_on(within(OneHostScope::relaxing(), read)) }
+    let lock = i64::from(LOCK_TIME);
+
+    let (a, b) = (gate_node(0, lock + 5, 1), gate_node(1, lock + 5, 1));
+    b.edit(|w| w.solid_time_ms = None);
+    let (_ctx, coin) = coin_over(&[&a, &b], None, 1);
+    assert!(gate(&coin).is_err());
+    let open = relaxed(tron_can_refund_htlc(&coin, u64::from(LOCK_TIME)));
+    assert!(matches!(open, Ok(CanRefundHtlc::CanRefundNow)));
+    // A coin with a single node asks it.
+    let (_ctx, coin) = coin_over(&[&a], None, 1);
+    let open = relaxed(tron_can_refund_htlc(&coin, u64::from(LOCK_TIME)));
+    assert!(matches!(open, Ok(CanRefundHtlc::CanRefundNow)));
+    // One node before the lock: not a wait taken from one node.
+    let early = gate_node(0, lock - 5, 1);
+    let (_ctx, coin) = coin_over(&[&early, &b], None, 1);
+    let shut = relaxed(tron_can_refund_htlc(&coin, u64::from(LOCK_TIME)));
+    assert!(matches!(shut, Err(TronSwapError::Undetermined(_))));
+
+    let me = my_address_of_test_coin();
+    let payment = good_payment(&me);
+    let search_of = |coin: &EthCoin, own_payment: bool| {
+        relaxed(search_for_spend_with(
+            coin,
+            &payment.to_bytes(),
+            &selected(&contract()),
+            CAPS,
+            own_payment,
+        ))
+    };
+    let (locked, silent) = (payment_node(0, &payment, &me, 1), payment_node(1, &payment, &me, 1));
+    silent.edit(|w| w.solid_time_ms = None);
+    let (_ctx, coin) = coin_over(&[&locked, &silent], None, 1);
+    assert!(matches!(search_of(&coin, true), Ok(None)));
+    assert!(matches!(search_of(&coin, false), Err(TronSwapError::Undetermined(_))));
+    let spent = payment_node(0, &payment, &me, 2);
+    let (_ctx, coin) = coin_over(&[&spent, &silent], None, 1);
+    assert!(matches!(search_of(&coin, true), Err(TronSwapError::Undetermined(_))));
+}
+
 /// A node that holds our own payment (to the counterparty) in `PAYMENT_BLOCK` and says `state` for it.
 fn own_payment_node(index: u8, own: &TronSwapTx, state: u8) -> Node {
     Node::start(
@@ -954,6 +1000,7 @@ fn search(coin: &EthCoin, payment: &TronSwapTx, caps: Caps) -> Result<Option<Fou
         &payment.to_bytes(),
         &selected(&contract()),
         caps,
+        false,
     ))
 }
 

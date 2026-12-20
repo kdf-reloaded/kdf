@@ -8,9 +8,10 @@ use super::evidence_wait::{clock_secs, non_final_retry_text, refund_cap_text, re
 use super::kept_send_follow::{followed_send, kept_refund_is_held, tx_of_the_failure_event, wait_if_followed,
                               with_wait_end, FollowedStep, KeptSendEnd, KeptSendPacing, KEPT_SEND_PACING};
 use super::legacy_claim_wait::{classify_claim_look, send_legacy_claim, ClaimLook, OwnClaim, CLAIM_WAIT_PACING};
+use super::one_host_followup::{one_host_refund_text, OneHostTry};
 use super::payment_retry::{without_signed_bytes, PaymentRole, SavedPayment};
 use super::pubkey_banning::ban_pubkey_on_failed_swap;
-use super::recovery_record::{record_run_send_failure, record_taker_claim_failure};
+use super::recovery_record::{record_run_refund_failure, record_run_refund_on_one_host, record_taker_claim_failure};
 use super::resumed_payment::{ask_after_failed_send, ask_already_sent_resumed, failed_send_undetermined_at_cap_text,
                              not_sent_after_bound_text, undetermined_at_cap_text, FailedSendStep, FailedSendWait,
                              PaymentQuestion, ResumedPaymentAnswer, ResumedPaymentPacing, RESUMED_PAYMENT_PACING};
@@ -32,6 +33,7 @@ use crate::mm2::lp_ordermatch::{check_pre_trade_spend_safety, swap_key_mismatch,
                                 OrderConfirmationsSettings, TakerAction, TakerOrderBuilder};
 use crate::mm2::lp_swap::{broadcast_p2p_tx_msg, retried_refund_rejection, tx_helper_topic, NON_FINAL_REFUND_RETRY_SECS};
 use crate::mm2::MM_VERSION;
+use coins::one_host_refund::within;
 use coins::request_fee_scope::with_request_fee_scope;
 use coins::saved_payment::SwapPaymentArgs;
 use coins::swap_evidence::is_undetermined;
@@ -157,6 +159,7 @@ pub const TAKER_ERROR_EVENTS: [&str; 14] = [
 #[path = "taker_claim.rs"] mod taker_claim;
 pub(crate) use reopen_finished::{reopen_candidate, spawn_reopen_checks};
 pub use reopen_finished::{MakerPaymentSettled, MakerPaymentSettlement};
+pub(crate) use taker_claim::spend_is_final;
 
 pub fn stats_taker_swap_dir(ctx: &MmArc) -> PathBuf { ctx.dbdir().join("SWAPS").join("STATS").join("TAKER") }
 
@@ -1435,6 +1438,41 @@ impl TakerSwap {
     fn r(&self) -> RwLockReadGuard<'_, TakerSwapMut> { self.mutable.read().unwrap() }
 
     fn wait_refund_until(&self) -> u64 { self.r().data.taker_payment_lock + 3700 }
+
+    /// The lock time of the taker payment, in seconds since the epoch.
+    pub(super) fn own_payment_lock(&self) -> u64 { self.r().data.taker_payment_lock }
+
+    /// The coin's search for a spend or a refund of the taker payment, made with the swap's own keys, for the
+    /// follow-up of a refund sent on one host's answer (CRD ch.51 §51.6G, status note of 2026-12-19, item 10). An
+    /// error when the swap holds no taker payment.
+    pub(super) async fn own_payment_spend(&self) -> Result<Option<FoundSwapTxSpend>, String> {
+        let (lock, my_pub, other_pub, secret_hash, payment, start_block, contract) = {
+            let r = self.r();
+            let Some(payment) = r.taker_payment.as_ref() else {
+                return ERR!("the swap holds no taker payment");
+            };
+            (
+                r.data.taker_payment_lock,
+                r.my_taker_coin_htlc_pub,
+                r.other_taker_coin_htlc_pub,
+                r.secret_hash.0.clone(),
+                payment.tx_hex.0.clone(),
+                r.data.taker_coin_start_block,
+                r.data.taker_coin_swap_contract_address.clone(),
+            )
+        };
+        self.taker_coin
+            .search_for_swap_tx_spend_my(
+                lock as u32,
+                my_pub.as_slice(),
+                other_pub.as_slice(),
+                &secret_hash,
+                &payment,
+                start_block,
+                &contract,
+            )
+            .await
+    }
 
     fn apply_event(&self, event: TakerSwapEvent) {
         match event {
@@ -2959,10 +2997,13 @@ impl TakerSwap {
         let mut gate_log = WaitLog::new();
         // In memory for this run of the step: a restart counts a fresh hour.
         let mut first_could_act: Option<u64> = None;
+        // CRD ch.51 §51.6G, status note of 2026-12-19: the scope of the gate reads and the looks, and the one more
+        // attempt on one host's answer at the cap.
+        let mut one_host = OneHostTry::new();
         // CRD ch.51 R31a item 1: a payment the maker has already spent, or that is already refunded, ends the
         // refund chain before it starts.
         if let Some(outcome) = self
-            .settled_refund_look(pacing, &mut wait_log, &mut first_could_act)
+            .settled_refund_look(pacing, &mut wait_log, &mut first_could_act, &mut one_host)
             .await
         {
             return Ok(outcome);
@@ -2978,7 +3019,11 @@ impl TakerSwap {
         // The refund, and whether its transaction-helper message is still to be sent.
         let (transaction, announce) = loop {
             loop {
-                match self.taker_coin.can_refund_htlc(locktime).compat().await {
+                let gate = within(
+                    one_host.scope_for_read(),
+                    self.taker_coin.can_refund_htlc(locktime).compat(),
+                );
+                match gate.await {
                     Ok(CanRefundHtlc::CanRefundNow) => {
                         first_could_act.get_or_insert((pacing.now_secs)());
                         break;
@@ -2995,7 +3040,7 @@ impl TakerSwap {
                         }
                         last_chain_look_ms = now_ms();
                         if let Some(outcome) = self
-                            .settled_refund_look(pacing, &mut wait_log, &mut first_could_act)
+                            .settled_refund_look(pacing, &mut wait_log, &mut first_could_act, &mut one_host)
                             .await
                         {
                             return Ok(outcome);
@@ -3013,6 +3058,10 @@ impl TakerSwap {
                             if undetermined_refund_deadline(self.wait_refund_until(), first_could_act)
                                 .is_some_and(|deadline| now >= deadline)
                             {
+                                // One more attempt, in which a read toward the send may take one host's answer.
+                                if one_host.start_at_cap() {
+                                    continue;
+                                }
                                 return Ok((Some(TakerSwapCommand::Finish), vec![
                                     TakerSwapEvent::TakerPaymentRefundFailed(
                                         ERRL!("{}", refund_gate_cap_text(self.taker_coin.ticker(), &e)).into(),
@@ -3031,7 +3080,7 @@ impl TakerSwap {
             // CRD ch.51 §51.6G R100 item 3: the refund is sent only after a look that found the payment not
             // spent.
             if let Some(outcome) = self
-                .settled_refund_look(pacing, &mut wait_log, &mut first_could_act)
+                .settled_refund_look(pacing, &mut wait_log, &mut first_could_act, &mut one_host)
                 .await
             {
                 return Ok(outcome);
@@ -3046,7 +3095,8 @@ impl TakerSwap {
                 &self.r().data.taker_coin_swap_contract_address,
             );
 
-            match refund_fut.compat().await {
+            // The send's own reads toward the refund are read in the same scope as the gate.
+            match within(one_host.scope_for_read(), refund_fut.compat()).await {
                 Ok(t) => break (t, true),
                 Err(err) => {
                     let rejection = err.get_plain_text_format();
@@ -3102,13 +3152,13 @@ impl TakerSwap {
                     // entry of R118 is written, and the step goes round its loop for one new send. The gate and the
                     // look at the taker payment are made again there.
                     if let (true, None, Some(kept)) = (nonce_used, &sent_again_for, err.get_tx()) {
-                        record_run_send_failure(
+                        record_run_refund_failure(
                             &self.ctx,
                             &self.uuid,
-                            RecoveredSwapAction::RefundedMyPayment,
                             self.taker_coin.ticker(),
                             err.get_tx(),
                             &text,
+                            one_host.took_single(&self.uuid, self.taker_coin.ticker()),
                         )
                         .await;
                         info!(
@@ -3125,19 +3175,19 @@ impl TakerSwap {
                     // that spent the payment is the usual cause. After a followed send the look comes after the
                     // wait (§51.6M R144).
                     if let Some((next, events)) = self
-                        .settled_refund_look(pacing, &mut wait_log, &mut first_could_act)
+                        .settled_refund_look(pacing, &mut wait_log, &mut first_could_act, &mut one_host)
                         .await
                     {
                         // CRD ch.51 R118: a look that ends at its cap ends the step with the refund not sent, so the
                         // transaction the error kept is recorded. A spend or a refund that was found needs no entry.
                         if let [TakerSwapEvent::TakerPaymentRefundFailed(failure)] = events.as_slice() {
-                            record_run_send_failure(
+                            record_run_refund_failure(
                                 &self.ctx,
                                 &self.uuid,
-                                RecoveredSwapAction::RefundedMyPayment,
                                 self.taker_coin.ticker(),
                                 err.get_tx(),
                                 &failure.error,
+                                one_host.took_single(&self.uuid, self.taker_coin.ticker()),
                             )
                             .await;
                         }
@@ -3165,13 +3215,13 @@ impl TakerSwap {
                     }
 
                     // CRD ch.51 R118: a refund the run could not send is recorded with the transaction the error kept.
-                    record_run_send_failure(
+                    record_run_refund_failure(
                         &self.ctx,
                         &self.uuid,
-                        RecoveredSwapAction::RefundedMyPayment,
                         self.taker_coin.ticker(),
                         err.get_tx(),
                         &text,
+                        one_host.took_single(&self.uuid, self.taker_coin.ticker()),
                     )
                     .await;
                     // CRD ch.51, status note of 2026-12-14 after R105: the event holds the transaction the error kept.
@@ -3197,6 +3247,15 @@ impl TakerSwap {
 
         let tx_hash = transaction.tx_hash();
         log!({"Taker refund tx hash {:02x}", tx_hash });
+        // CRD ch.51 §51.6G, status note of 2026-12-19, item 8: a refund sent on one host's answer is recorded and
+        // ends the step with its failure event, which names it.
+        if one_host.took_single(&self.uuid, self.taker_coin.ticker()) {
+            record_run_refund_on_one_host(&self.ctx, &self.uuid, self.taker_coin.ticker(), &transaction).await;
+            let text = one_host_refund_text(self.taker_coin.ticker(), &tx_hash);
+            return Ok((Some(TakerSwapCommand::Finish), vec![
+                TakerSwapEvent::TakerPaymentRefundFailed(ERRL!("{}", text).into()),
+            ]));
+        }
         let tx_ident = TransactionIdentifier {
             tx_hex: transaction.tx_hex().into(),
             tx_hash,
@@ -3213,14 +3272,23 @@ impl TakerSwap {
     /// was found. While the look is undetermined the step waits (`pacing.non_final_retry_secs` between looks) and
     /// neither refunds nor ends; at `undetermined_refund_deadline` it ends with `TakerPaymentRefundFailed` naming
     /// the cause and the fix. An undetermined look at or after the lock time starts the hour if none has started.
+    ///
+    /// Each look is read in the scope of `one_host`. At the cap, a look that waited only because too few hosts
+    /// answered is made once more, in which a read toward the send may take one host's answer (CRD ch.51 §51.6G,
+    /// status note of 2026-12-19).
     async fn settled_refund_look(
         &self,
         pacing: RefundPacing,
         wait_log: &mut WaitLog,
         first_could_act: &mut Option<u64>,
+        one_host: &mut OneHostTry,
     ) -> Option<(Option<TakerSwapCommand>, Vec<TakerSwapEvent>)> {
         loop {
-            match self.refund_outcome_from_chain(pacing.chain_look_timeout_secs).await {
+            let look = within(
+                one_host.scope_for_read(),
+                self.refund_outcome_from_chain(pacing.chain_look_timeout_secs),
+            );
+            match look.await {
                 RefundChainLook::NotSpent => return None,
                 RefundChainLook::Outcome(command, events) => return Some((command, events)),
                 RefundChainLook::Undetermined(reason) => {
@@ -3232,6 +3300,9 @@ impl TakerSwap {
                     if undetermined_refund_deadline(self.wait_refund_until(), *first_could_act)
                         .is_some_and(|deadline| now >= deadline)
                     {
+                        if one_host.start_at_cap() {
+                            continue;
+                        }
                         return Some((Some(TakerSwapCommand::Finish), vec![
                             TakerSwapEvent::TakerPaymentRefundFailed(
                                 ERRL!("{}", refund_cap_text(self.taker_coin.ticker(), &reason)).into(),
@@ -10042,6 +10113,207 @@ mod taker_swap_tests {
         // The first answer (at 1000 s) starts the hour; the fifth is the first at or past 1000 + 3700 s.
         assert_eq!(GATES.load(Ordering::SeqCst), 5);
         assert_eq!(test_clock(), start + 5 * UNDETERMINED_ANSWER_SECS);
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // CRD ch.51 §51.6G, status note of 2026-12-19, T83: one more attempt on one host's answer at the cap.
+    // ---------------------------------------------------------------------------------------------
+
+    use crate::mm2::lp_swap::one_host_followup::read_of_two_hosts;
+
+    /// A read of two hosts that say `answers`, as [`read_of_two_hosts`]; an undetermined answer takes
+    /// [`UNDETERMINED_ANSWER_SECS`] on the test clock.
+    async fn timed_read_of_two_hosts(answers: [Option<bool>; 2]) -> Result<bool, String> {
+        let read = read_of_two_hosts(answers).await;
+        if read.is_err() {
+            advance_test_clock(UNDETERMINED_ANSWER_SECS);
+        }
+        read
+    }
+
+    /// The refund gate read from two hosts that say `answers` (past the lock or not).
+    fn mock_gate_of_two_hosts(answers: [Option<bool>; 2], gates: &'static std::sync::atomic::AtomicUsize) {
+        use futures::{FutureExt, TryFutureExt};
+        TestCoin::can_refund_htlc.mock_safe(move |_, _| {
+            gates.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let read = async move {
+                timed_read_of_two_hosts(answers).await.map(|past| match past {
+                    true => CanRefundHtlc::CanRefundNow,
+                    false => CanRefundHtlc::HaveToWait(1),
+                })
+            };
+            MockResult::Return(Box::new(read.boxed().compat()))
+        });
+    }
+
+    /// The look at the taker payment read from two hosts that say `answers` ("not spent" or not); an answer of two
+    /// hosts that is not "not spent" is a refund found.
+    fn mock_look_of_two_hosts(answers: [Option<bool>; 2], looks: &'static std::sync::atomic::AtomicUsize) {
+        TestCoin::search_for_swap_tx_spend_my.mock_safe(move |_, _, _, _, _, _, _, _| {
+            looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let look = async move {
+                timed_read_of_two_hosts(answers).await.map(|not_spent| match not_spent {
+                    true => None,
+                    false => Some(already_refunded()),
+                })
+            };
+            MockResult::Return(Box::pin(look))
+        });
+    }
+
+    /// The refund step of a taker swap with a record of its own, after `mock` has set its reads. Returns the swap,
+    /// what follows the step, its events and the entries of the record.
+    fn taker_refund_step(
+        mock: impl FnOnce(),
+        sends: &'static std::sync::atomic::AtomicUsize,
+    ) -> (
+        TakerSwap,
+        Option<TakerSwapCommand>,
+        Vec<TakerSwapEvent>,
+        Vec<RecoveryEntry>,
+    ) {
+        let (mut taker_swap, _published) = taker_swap_ready_to_refund(100);
+        let dbdir = recovery_stage_two::with_a_record_of_its_own(&mut taker_swap);
+        start_test_clock();
+        mock();
+        mock_refund_rejected_then_accepted(0, NON_FINAL_TEXT, sends);
+        let (next, events) = block_on(taker_swap.refund_taker_payment_paced(cap_pacing())).unwrap();
+        let entries = recovery_stage_two::entries_of(&taker_swap);
+        std::fs::remove_dir_all(dbdir).ok();
+        (taker_swap, next, events, entries)
+    }
+
+    fn assert_sent_on_one_host(
+        taker_swap: &TakerSwap,
+        events: &[TakerSwapEvent],
+        entries: &[RecoveryEntry],
+        sends: &std::sync::atomic::AtomicUsize,
+    ) {
+        use crate::mm2::lp_swap::recovery_record::RecoveryOrigin;
+        let refund: coins::TransactionEnum = eth_tx_for_test().into();
+        let [TakerSwapEvent::TakerPaymentRefundFailed(failure)] = events else {
+            panic!("the step did not end with the refund failure");
+        };
+        assert!(
+            failure.error.contains("was sent on one host's answer"),
+            "{}",
+            failure.error
+        );
+        assert!(
+            failure.error.ends_with(&format!("{:02x}", refund.tx_hash())),
+            "{}",
+            failure.error
+        );
+        assert_eq!(sends.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let [entry] = entries else {
+            panic!("the record does not hold exactly one entry");
+        };
+        assert!(entry.sent_on_one_host);
+        assert_eq!(entry.origin, RecoveryOrigin::Swap);
+        assert_eq!(entry.broadcast, RecoveryBroadcast::Accepted);
+        assert_eq!(entry.action, Some(RecoveredSwapAction::RefundedMyPayment));
+        assert_eq!(entry.confirmed_at, None);
+        assert!(entry.tx_hash == Some(refund.tx_hash()), "not the hash of the refund");
+        assert_eq!(
+            crate::mm2::lp_swap::recovery_record::recovered_later_of(entries, false),
+            None
+        );
+        let warnings = logged_lines_naming(&taker_swap.uuid)
+            .into_iter()
+            .filter(|line| line.contains("took the answer of one host"))
+            .count();
+        assert_eq!(warnings, 1);
+    }
+
+    /// T83: the gate waited only because one of two hosts answered; at its cap it is read once more on one host's
+    /// answer and the refund goes out, recorded with the member and named by the failure event.
+    #[test]
+    fn t83_the_taker_refund_step_sends_on_one_hosts_gate_answer_at_its_cap() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static GATES: AtomicUsize = AtomicUsize::new(0);
+        static SENDS: AtomicUsize = AtomicUsize::new(0);
+
+        let (taker_swap, next, events, entries) =
+            taker_refund_step(|| mock_gate_of_two_hosts([Some(true), None], &GATES), &SENDS);
+
+        assert!(matches!(next, Some(TakerSwapCommand::Finish)));
+        assert_eq!(
+            GATES.load(Ordering::SeqCst),
+            6,
+            "five reads up to the cap and the one more"
+        );
+        assert_sent_on_one_host(&taker_swap, &events, &entries, &SENDS);
+    }
+
+    /// T83: the look at the own payment waited only because one of two hosts answered; at its cap the look is made
+    /// once more on one host's "not spent", and the refund goes out as on the gate's answer.
+    #[test]
+    fn t83_the_taker_refund_step_sends_on_one_hosts_look_at_its_cap() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static GATES: AtomicUsize = AtomicUsize::new(0);
+        static LOOKS: AtomicUsize = AtomicUsize::new(0);
+        static SENDS: AtomicUsize = AtomicUsize::new(0);
+
+        let (taker_swap, _, events, entries) = taker_refund_step(
+            || {
+                mock_gate_of_two_hosts([Some(true), Some(true)], &GATES);
+                mock_look_of_two_hosts([Some(true), None], &LOOKS);
+            },
+            &SENDS,
+        );
+
+        assert!(LOOKS.load(Ordering::SeqCst) > 1);
+        assert_sent_on_one_host(&taker_swap, &events, &entries, &SENDS);
+    }
+
+    /// T83: a look whose one answering host shows a refund, and a gate whose hosts differ, end the step at the cap as
+    /// before, without a refund and without an entry. Reads that all agree refund as before, without the member.
+    #[test]
+    fn t83_the_taker_refund_step_ends_as_before_unless_one_host_answers_toward_the_refund() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static GATES: AtomicUsize = AtomicUsize::new(0);
+        static LOOKS: AtomicUsize = AtomicUsize::new(0);
+        static SENDS: AtomicUsize = AtomicUsize::new(0);
+        static DIFFERING_GATES: AtomicUsize = AtomicUsize::new(0);
+        static DIFFERING_SENDS: AtomicUsize = AtomicUsize::new(0);
+        static AGREED_GATES: AtomicUsize = AtomicUsize::new(0);
+        static AGREED_LOOKS: AtomicUsize = AtomicUsize::new(0);
+        static AGREED_SENDS: AtomicUsize = AtomicUsize::new(0);
+
+        let (_, _, events, entries) = taker_refund_step(
+            || {
+                mock_gate_of_two_hosts([Some(true), Some(true)], &GATES);
+                mock_look_of_two_hosts([Some(false), None], &LOOKS);
+            },
+            &SENDS,
+        );
+        assert!(is_refund_failed(&events), "{events:?}");
+        assert_eq!(SENDS.load(Ordering::SeqCst), 0);
+        assert!(entries.is_empty());
+
+        let (_, _, events, entries) = taker_refund_step(
+            || mock_gate_of_two_hosts([Some(true), Some(false)], &DIFFERING_GATES),
+            &DIFFERING_SENDS,
+        );
+        assert!(is_refund_failed(&events), "{events:?}");
+        assert_eq!(DIFFERING_GATES.load(Ordering::SeqCst), 5);
+        assert_eq!(DIFFERING_SENDS.load(Ordering::SeqCst), 0);
+        assert!(entries.is_empty());
+
+        // Every read agrees: the refund goes out as before, without the member.
+        let (_, _, events, entries) = taker_refund_step(
+            || {
+                mock_gate_of_two_hosts([Some(true), Some(true)], &AGREED_GATES);
+                mock_look_of_two_hosts([Some(true), Some(true)], &AGREED_LOOKS);
+            },
+            &AGREED_SENDS,
+        );
+        assert!(
+            matches!(events.as_slice(), [TakerSwapEvent::TakerPaymentRefunded(_)]),
+            "{events:?}"
+        );
+        assert_eq!(AGREED_SENDS.load(Ordering::SeqCst), 1);
+        assert!(entries.is_empty());
     }
 
     /// A gate that opens after `wait_refund_until()` with a look that stays undetermined does not end the step

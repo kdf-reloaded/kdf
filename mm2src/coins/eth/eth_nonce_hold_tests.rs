@@ -1271,3 +1271,30 @@ fn t35_56_a_kept_fee_and_payment_wait_for_the_second_host() {
     assert_eq!(world.broadcast_again(Payment), PaymentRebroadcast::Refused);
     assert_eq!(world.asked(RAW_TX), hosts(&[A, A, B, B]));
 }
+
+/// T83, the rebroadcast of the follow-up of a refund sent on one host's answer: two listed hosts of which one has been
+/// down since the coin was enabled, and a list too short for the two-node rule with its one host. A kept transaction
+/// that the answering host does not return, with its nonce unused, reads as "nonce unused" only inside a relaxing
+/// scope: one answering host is then enough to send its recorded bytes again.
+#[test]
+fn t83_one_answering_host_that_does_not_know_a_kept_transaction_is_enough_in_a_relaxing_scope() {
+    use crate::one_host_refund::{within, OneHostScope};
+    let two_listed = World::under(SwapEvidencePolicy::TwoNodes { hosts: hosts(&[A, B]) }, &[A, B]);
+    two_listed.leave_out(B);
+    let too_short = World::under(SwapEvidencePolicy::Insufficient { hosts: 1 }, &[A]);
+    for (case, world) in [("two listed", &two_listed), ("too short", &too_short)] {
+        let kept = world.own_tx(5);
+        let outside = block_on(world.coin.kept_transaction_read(KeptSend::of(&kept))).unwrap_err();
+        assert!(is_undetermined(&outside), "{case}");
+        assert!(!is_failed_send_nonce_unused(&outside), "{case}");
+
+        let scope = OneHostScope::relaxing();
+        let relaxed = block_on(within(
+            scope.clone(),
+            world.coin.kept_transaction_read(KeptSend::of(&kept)),
+        ))
+        .unwrap_err();
+        assert!(is_failed_send_nonce_unused(&relaxed), "{case}");
+        assert_eq!(scope.single_answers(), 1, "{case}");
+    }
+}

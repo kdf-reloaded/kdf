@@ -114,6 +114,7 @@ pub(crate) use dex_fee::{compute_dex_fee_v2_with_taker_pubkey_from_coin, dex_fee
 #[path = "lp_swap/maker_swap_v2.rs"] pub mod maker_swap_v2;
 #[path = "lp_swap/max_maker_vol_rpc.rs"] mod max_maker_vol_rpc;
 #[path = "lp_swap/my_swaps_storage.rs"] mod my_swaps_storage;
+#[path = "lp_swap/one_host_followup.rs"] mod one_host_followup;
 #[path = "lp_swap/payment_retry.rs"] mod payment_retry;
 #[path = "lp_swap/pubkey_banning.rs"] mod pubkey_banning;
 #[path = "lp_swap/recovery_bound.rs"] mod recovery_bound;
@@ -412,6 +413,9 @@ struct SwapsContext {
     /// Deduplication map for taker swap watchers. Key = taker_fee_hash, value = expiry timestamp.
     /// Prevents multiple watchers from running for the same swap simultaneously.
     pub taker_swap_watchers: PaMutex<WatcherEntryMap>,
+    /// The swaps whose recovery record got a refund sent on one host's answer since the follow-up of such refunds
+    /// last looked (`one_host_followup`).
+    one_host_refunds: Mutex<HashSet<Uuid>>,
     #[cfg(target_arch = "wasm32")]
     swap_db: ConstructibleDb<SwapDb>,
     /// The database of the recovery records (CRD ch.51 R102 item 2), apart from the swap database.
@@ -447,6 +451,7 @@ impl SwapsContext {
                 locked_amounts_v2: Mutex::new(HashMap::new()),
                 chain_place_holders: Mutex::new(HashMap::new()),
                 taker_swap_watchers: PaMutex::new(HashMap::new()),
+                one_host_refunds: Mutex::new(HashSet::new()),
                 #[cfg(target_arch = "wasm32")]
                 swap_db: ConstructibleDb::new(ctx),
                 #[cfg(target_arch = "wasm32")]

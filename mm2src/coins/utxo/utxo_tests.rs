@@ -16364,6 +16364,7 @@ mod swap_spend_by_consumed_input_tests {
             },
             0,
             0,
+            false,
         ))
     }
 

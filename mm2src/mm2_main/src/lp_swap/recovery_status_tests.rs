@@ -201,6 +201,7 @@ fn entry(started_at: u64, broadcast: RecoveryBroadcast, error: Option<&str>) -> 
         repeats: 1,
         origin: RecoveryOrigin::Recovery,
         confirmed_at: None,
+        sent_on_one_host: false,
     }
 }
 
@@ -580,6 +581,31 @@ fn a_sending_entry_is_answered_as_it_is_stored() {
     let body = node.legacy_status(json!({ "uuid": uuid })).unwrap();
     assert_eq!(body["result"]["attempts"][0]["broadcast"], "sending");
     assert_eq!(body["result"]["attempts"][0]["origin"], "recovery");
+}
+
+/// T83 (CRD ch.51 §51.6G, status note of 2026-12-19, item 6): the status method shows `sent_on_one_host` in
+/// `attempts` on the entry of a refund sent on one host's answer, and no such member on any other entry.
+#[test]
+fn t83_the_status_method_shows_a_refund_sent_on_one_hosts_answer() {
+    let node = Node::new();
+    let uuid = node.save_legacy(Role::Maker);
+    let before = entry(10, RecoveryBroadcast::None, Some("Too early to refund"));
+    let mut refund = entry(20, RecoveryBroadcast::Accepted, None);
+    refund.stage = Some(RecoveryStage::RefundMyPayment);
+    refund.action = Some(RecoveredSwapAction::RefundedMyPayment);
+    refund.coin = Some("RIN".to_owned());
+    refund.tx_hash = Some(BytesJson::from(vec![0x0d; 32]));
+    refund.tx_hex = Some(BytesJson::from(vec![0x0a; 4]));
+    refund.sent_on_one_host = true;
+    block_on(record_attempt(&node.ctx, &uuid, before.clone()));
+    block_on(record_attempt(&node.ctx, &uuid, refund.clone()));
+
+    assert_eq!(node.status(&uuid).unwrap().attempts, vec![before, refund]);
+    let body = node.legacy_status(json!({ "uuid": uuid })).unwrap();
+    let attempts = &body["result"]["attempts"];
+    assert!(attempts[0].get("sent_on_one_host").is_none(), "{attempts}");
+    assert_eq!(attempts[1]["sent_on_one_host"], true);
+    assert_eq!(attempts[1]["broadcast"], "accepted");
 }
 
 /// CRD ch.51 T48 through the status method, legacy maker: without the member, and with it false, there is no

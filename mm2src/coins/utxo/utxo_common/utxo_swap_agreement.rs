@@ -3,7 +3,7 @@
 // R100, read as before (one node).
 
 use super::*;
-use crate::swap_evidence::{agree, agree_with_tips, node_name, Agreement, ReadyMode, ReadyRun, SwapEvidencePolicy};
+use crate::swap_evidence::{agree, agree_toward_send, node_name, Agreement, ReadyMode, ReadyRun, SwapEvidencePolicy};
 use crate::utxo::header_layout_fallback::{HeaderLayoutFallback, HeaderReadPolicy};
 use crate::utxo::rpc_clients::{ElectrumClient, SpentOutputInfo};
 
@@ -333,7 +333,8 @@ fn claim_proves_itself_from_payment(
 }
 
 /// The spend of the output `output_index` of the payment, agreed on the servers under `policy`. `secret_hash` is
-/// given for the reads that serve the secret.
+/// given for the reads that serve the secret. `own_payment` is `true` for the node's own payment: no spend then
+/// leads toward the send of its refund (see [`agree_toward_send`]).
 pub(crate) async fn agreed_spend(
     tx_hash_algo: TxHashAlgo,
     policy: &SwapEvidencePolicy,
@@ -341,9 +342,10 @@ pub(crate) async fn agreed_spend(
     payment: &PaymentOutputs,
     output_index: usize,
     secret_hash: Option<&[u8]>,
+    own_payment: bool,
 ) -> Result<Option<SpentOutputInfo>, String> {
     let client = &servers.client;
-    let agreement = agree(
+    let agreement = agree_toward_send(
         policy,
         &servers.nodes,
         |addr| node_name(addr),
@@ -363,6 +365,9 @@ pub(crate) async fn agreed_spend(
             // Not known (the wait for the spend): the claim proves itself from the payment alone.
             None => claim_proves_itself_from_payment(spend, payment, output_index),
         },
+        |_| None,
+        0,
+        |decision| own_payment && *decision == SpendDecision::NotSpent,
     )
     .await;
     match agreement {
@@ -426,7 +431,16 @@ pub(crate) async fn agreed_spend_with_proof_sweep(
     output_index: usize,
     secret_hash: &[u8],
 ) -> Result<Option<SpentOutputInfo>, String> {
-    let pair = agreed_spend(tx_hash_algo, policy, servers, payment, output_index, Some(secret_hash)).await;
+    let pair = agreed_spend(
+        tx_hash_algo,
+        policy,
+        servers,
+        payment,
+        output_index,
+        Some(secret_hash),
+        true,
+    )
+    .await;
     if matches!(&pair, Ok(spend) if spend_proves_itself(spend, Some(secret_hash))) {
         return pair;
     }
@@ -488,14 +502,15 @@ pub(crate) async fn agreed_payment_bytes(
     }
 }
 
-/// The first transaction paying `script_hash` (hex), agreed on the servers: the decision is its id, or none.
+/// The first transaction paying `script_hash` (hex), agreed on the servers: the decision is its id, or none. A sent
+/// payment leads toward the send of its refund (see [`agree_toward_send`]).
 pub(crate) async fn agreed_payment_sent(
     policy: &SwapEvidencePolicy,
     servers: &EvidenceNodes,
     script_hash: &str,
 ) -> Result<Option<(H256Json, BytesJson)>, String> {
     let client = &servers.client;
-    let agreement = agree(
+    let agreement = agree_toward_send(
         policy,
         &servers.nodes,
         |addr| node_name(addr),
@@ -510,6 +525,9 @@ pub(crate) async fn agreed_payment_sent(
         },
         |found: &Option<(H256Json, BytesJson)>| found.as_ref().map(|(txid, _)| *txid),
         |_| false,
+        |_| None,
+        0,
+        |decision| decision.is_some(),
     )
     .await;
     match agreement {
@@ -560,7 +578,8 @@ pub(crate) async fn agreed_confirmed(
 
 /// The median time past agreed on the servers, each read at its server's own tip; two tips more than
 /// [`servers.tip_gap`] apart are undetermined. The decision of a node is `is_past(mtp)`; the answer is the
-/// first agreeing node's tip and median time past.
+/// first agreeing node's tip and median time past. A time past the lock leads toward the send of the refund (see
+/// [`agree_toward_send`]).
 pub(crate) async fn agreed_mtp(
     coin: &UtxoCoinFields,
     policy: &SwapEvidencePolicy,
@@ -571,7 +590,7 @@ pub(crate) async fn agreed_mtp(
     let header_policy = HeaderReadPolicy::for_conf(&coin.conf);
     let header_policy = &header_policy;
     let count = coin.conf.mtp_block_count;
-    let agreement = agree_with_tips(
+    let agreement = agree_toward_send(
         policy,
         &servers.nodes,
         |addr| node_name(addr),
@@ -588,6 +607,7 @@ pub(crate) async fn agreed_mtp(
         |_| false,
         |read| Some(read.tip),
         servers.tip_gap,
+        |past| *past,
     )
     .await;
     match agreement {

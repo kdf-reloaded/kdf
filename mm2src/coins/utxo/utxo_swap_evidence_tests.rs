@@ -438,6 +438,85 @@ fn spend_a_claim_with_the_matching_secret_on_one_server_is_taken() {
     });
 }
 
+/// `read` in a relaxing scope, with the number of reads that took a single answer.
+async fn relaxed<T>(read: impl std::future::Future<Output = T>) -> (T, usize) {
+    let scope = crate::one_host_refund::OneHostScope::relaxing();
+    let outcome = crate::one_host_refund::within(scope.clone(), read).await;
+    (outcome, scope.single_answers())
+}
+
+/// T83: with one of two servers answering, the reads toward the refund of the own payment take its answer in a
+/// relaxing scope only, and the look at the other side's payment never does.
+#[test]
+fn t83_one_answering_server_is_taken_toward_the_refund_only() {
+    block_on(async {
+        let servers = start_servers(2).await;
+        let swap = Swap::new();
+        show_history(&servers[0], &swap, None);
+        show_history(&servers[1], &swap, None);
+        show_chain(&servers[0], 30, TIME_LOCK + 5_000);
+        show_chain(&servers[1], 30, TIME_LOCK + 5_000);
+        let coin = utxo_coin(&[&servers[0], &servers[1]], None);
+        servers[1].set_behavior(StubBehavior::Down).await;
+
+        assert!(search_spend(&coin, &swap).await.is_err());
+        let (found, singles) = relaxed(search_spend(&coin, &swap)).await;
+        assert!(matches!(found, Ok(None)), "{found:?}");
+        assert_eq!(singles, 1);
+
+        let (found, singles) = relaxed(search_spend_at_htlc_output(&coin, &swap, false)).await;
+        assert!(matches!(&found, Err(error) if is_undetermined(error)), "{found:?}");
+        assert_eq!(singles, 0);
+
+        assert!(can_refund(&coin).await.is_err());
+        let (gate, singles) = relaxed(can_refund(&coin)).await;
+        assert_eq!(gate, Ok(true));
+        assert_eq!(singles, 1);
+
+        let sent = coin
+            .check_if_my_payment_sent(TIME_LOCK, &swap.my_pub, &swap.other_pub, &swap.secret_hash, 0, &None)
+            .compat();
+        let (sent, singles) = relaxed(sent).await;
+        assert!(matches!(sent, Ok(Some(_))), "{sent:?}");
+        assert_eq!(singles, 1);
+    });
+}
+
+/// T83: a single answer of "refunded", of "claimed" without a proof, of "not past the lock" or of "not sent" is not
+/// taken in a relaxing scope.
+#[test]
+fn t83_a_single_answer_away_from_the_refund_is_not_taken() {
+    block_on(async {
+        let servers = start_servers(2).await;
+        let swap = Swap::new();
+        show_history(&servers[0], &swap, Some(&swap.spend(None)));
+        show_history(&servers[1], &swap, None);
+        show_chain(&servers[0], 30, TIME_LOCK - 5_000);
+        let coin = utxo_coin(&[&servers[0], &servers[1]], None);
+        servers[1].set_behavior(StubBehavior::Down).await;
+
+        let (found, singles) = relaxed(search_spend(&coin, &swap)).await;
+        assert!(matches!(&found, Err(error) if is_undetermined(error)), "{found:?}");
+        assert_eq!(singles, 0);
+        show_history(&servers[0], &swap, Some(&swap.spend(Some([9; 32]))));
+        let (found, singles) = relaxed(search_spend(&coin, &swap)).await;
+        assert!(matches!(&found, Err(error) if is_undetermined(error)), "{found:?}");
+        assert_eq!(singles, 0);
+
+        let (gate, singles) = relaxed(can_refund(&coin)).await;
+        assert!(matches!(&gate, Err(error) if is_undetermined(error)), "{gate:?}");
+        assert_eq!(singles, 0);
+
+        servers[0].set_result("blockchain.scripthash.get_history", json!([]));
+        let sent = coin
+            .check_if_my_payment_sent(TIME_LOCK, &swap.my_pub, &swap.other_pub, &swap.secret_hash, 0, &None)
+            .compat();
+        let (sent, singles) = relaxed(sent).await;
+        assert!(matches!(&sent, Err(error) if is_undetermined(error)), "{sent:?}");
+        assert_eq!(singles, 0);
+    });
+}
+
 /// The wait for the spend (no secret hash in its signature): the taken spend, or the error of the wait, for a
 /// payment of `swap`, with a deadline of `wait_secs` from now.
 async fn wait_for_spend<C: MarketCoinOps>(coin: &C, swap: &Swap, wait_secs: u64) -> Result<UtxoTx, String> {

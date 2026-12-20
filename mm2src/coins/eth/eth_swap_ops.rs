@@ -719,12 +719,12 @@ impl SwapOps for EthCoin {
         swap_contract_address: &Option<BytesJson>,
     ) -> Result<Option<FoundSwapTxSpend>, String> {
         if self.is_tron_family() {
-            return tron_watch::search_for_spend(self, tx, swap_contract_address)
+            return tron_watch::search_for_spend(self, tx, swap_contract_address, true)
                 .await
                 .map_err(|e| e.to_string());
         }
         let swap_contract_address = try_s!(swap_contract_address.try_to_address());
-        self.search_for_swap_tx_spend(tx, swap_contract_address, search_from_block)
+        self.search_for_own_swap_tx_spend(tx, swap_contract_address, search_from_block)
             .await
     }
 
@@ -739,7 +739,7 @@ impl SwapOps for EthCoin {
         swap_contract_address: &Option<BytesJson>,
     ) -> Result<Option<FoundSwapTxSpend>, String> {
         if self.is_tron_family() {
-            return tron_watch::search_for_spend(self, tx, swap_contract_address)
+            return tron_watch::search_for_spend(self, tx, swap_contract_address, false)
                 .await
                 .map_err(|e| e.to_string());
         }

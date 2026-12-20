@@ -384,12 +384,15 @@ impl Qrc20Coin {
         Ok(())
     }
 
+    /// The spend of the payment `tx`. `own_payment` is set for the node's own payment, whose "not spent" leads toward
+    /// the send of its refund.
     pub async fn search_for_swap_tx_spend(
         &self,
         time_lock: u32,
         secret_hash: Vec<u8>,
         tx: UtxoTx,
         search_from_block: u64,
+        own_payment: bool,
     ) -> Result<Option<FoundSwapTxSpend>, String> {
         // CRD ch.51 §51.6G R100: under an adopted swap-evidence policy the decision is read from single servers, each
         // at its own tip; "not spent" then needs two agreeing servers, or the trusted one.
@@ -404,6 +407,7 @@ impl Qrc20Coin {
                     Some(&expected_swap_id),
                     &secret_hash,
                     search_from_block,
+                    own_payment,
                 )
                 .await;
         }

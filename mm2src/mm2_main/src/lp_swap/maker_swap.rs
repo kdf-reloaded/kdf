@@ -8,9 +8,10 @@ use super::kept_send_follow::{followed_send, kept_refund_is_held, tx_of_the_fail
 use super::legacy_claim_wait::{classify_claim_look, maker_claim_ended_at_once_text, send_legacy_claim,
                                wait_for_own_claim, ClaimLook, ClaimWait, ClaimWaitEnd, ClaimWaitPacing, OwnClaim,
                                CLAIM_WAIT_PACING};
+use super::one_host_followup::{one_host_refund_text, OneHostTry};
 use super::payment_retry::{PaymentRole, SavedPayment};
 use super::pubkey_banning::ban_pubkey_on_failed_swap;
-use super::recovery_record::record_run_send_failure;
+use super::recovery_record::{record_run_refund_failure, record_run_refund_on_one_host, record_run_send_failure};
 use super::resumed_payment::{ask_after_failed_send, ask_already_sent_resumed, failed_send_undetermined_at_cap_text,
                              no_node_took_it_text, not_sent_after_bound_text, undetermined_at_cap_text,
                              FailedSendStep, FailedSendWait, PaymentQuestion, ResumedPaymentAnswer,
@@ -34,6 +35,7 @@ use crate::mm2::lp_ordermatch::{check_pre_trade_spend_safety, raised_default_for
                                 MakerOrderBuilder, OrderConfirmationsSettings};
 use crate::mm2::lp_swap::{broadcast_p2p_tx_msg, retried_refund_rejection, tx_helper_topic, NON_FINAL_REFUND_RETRY_SECS};
 use crate::mm2::MM_VERSION;
+use coins::one_host_refund::within;
 use coins::saved_payment::SwapPaymentArgs;
 use coins::swap_evidence::{is_mined_and_failed, is_undetermined};
 use coins::{CanRefundHtlc, ClaimGasStep, DexFee, FeeApproxStage, FoundSwapTxSpend, LegacyClaimant, MmCoinEnum,
@@ -492,6 +494,47 @@ impl MakerSwap {
     }
 
     fn wait_refund_until(&self) -> u64 { self.r().data.maker_payment_lock + 3700 }
+
+    /// The lock time of the maker payment, in seconds since the epoch.
+    pub(super) fn own_payment_lock(&self) -> u64 { self.r().data.maker_payment_lock }
+
+    /// The coin's search for a spend or a refund of the maker payment, made with the swap's own keys, for the
+    /// follow-up of a refund sent on one host's answer (CRD ch.51 §51.6G, status note of 2026-12-19, item 10). An
+    /// error when the swap holds no maker payment.
+    pub(super) async fn own_payment_spend(&self) -> Result<Option<FoundSwapTxSpend>, String> {
+        let (lock, my_pub, other_pub, secret_hash, payment, start_block, contract) = {
+            let r = self.r();
+            let Some(payment) = r.maker_payment.as_ref() else {
+                return ERR!("the swap holds no maker payment");
+            };
+            let secret_hash = r
+                .data
+                .secret_hash
+                .clone()
+                .map(|h| h.0)
+                .unwrap_or_else(|| dhash160(&r.data.secret.0).take().to_vec());
+            (
+                r.data.maker_payment_lock,
+                r.my_maker_coin_htlc_pub,
+                r.other_maker_coin_htlc_pub,
+                secret_hash,
+                payment.tx_hex.0.clone(),
+                r.data.maker_coin_start_block,
+                r.data.maker_coin_swap_contract_address.clone(),
+            )
+        };
+        self.maker_coin
+            .search_for_swap_tx_spend_my(
+                lock as u32,
+                my_pub.as_slice(),
+                other_pub.as_slice(),
+                &secret_hash,
+                &payment,
+                start_block,
+                &contract,
+            )
+            .await
+    }
 
     fn apply_event(&self, event: MakerSwapEvent) {
         match event {
@@ -2033,10 +2076,17 @@ impl MakerSwap {
         // The refund whose nonce another transaction used, once the step goes round for its one new send. In memory
         // for this run of the step.
         let mut sent_again_for: Option<TransactionEnum> = None;
+        // CRD ch.51 §51.6G, status note of 2026-12-19: the scope of the gate reads, and the one more attempt on one
+        // host's answer at the cap. The look at the taker payment is never read inside it.
+        let mut one_host = OneHostTry::new();
         // The refund, and whether its transaction-helper message is still to be sent.
         let (transaction, announce) = loop {
             loop {
-                match self.maker_coin.can_refund_htlc(locktime).compat().await {
+                let gate = within(
+                    one_host.scope_for_read(),
+                    self.maker_coin.can_refund_htlc(locktime).compat(),
+                );
+                match gate.await {
                     Ok(CanRefundHtlc::CanRefundNow) => {
                         first_could_act.get_or_insert(now_secs());
                         break;
@@ -2056,6 +2106,10 @@ impl MakerSwap {
                             if undetermined_refund_deadline(self.wait_refund_until(), first_could_act)
                                 .is_some_and(|deadline| now >= deadline)
                             {
+                                // One more attempt, in which a read toward the send may take one host's answer.
+                                if one_host.start_at_cap() {
+                                    continue;
+                                }
                                 return Ok((Some(MakerSwapCommand::Finish), vec![
                                     MakerSwapEvent::MakerPaymentRefundFailed(
                                         ERRL!("{}", maker_refund_gate_cap_text(self.maker_coin.ticker(), &e)).into(),
@@ -2166,7 +2220,8 @@ impl MakerSwap {
                 &self.r().data.maker_coin_swap_contract_address,
             );
 
-            match spend_fut.compat().await {
+            // The send's own reads toward the refund are read in the same scope as the gate.
+            match within(one_host.scope_for_read(), spend_fut.compat()).await {
                 Ok(t) => break (t, true),
                 Err(err) => {
                     let rejection = err.get_plain_text_format();
@@ -2217,13 +2272,13 @@ impl MakerSwap {
                     let text = with_wait_end(ERRL!("!maker_coin.send_maker_refunds_payment: {}", rejection), wait_end);
                     // CRD ch.51 R118: a refund the run could not send is recorded with the transaction the error kept.
                     // For a refund that is sent once more, the entry is written before the new send.
-                    record_run_send_failure(
+                    record_run_refund_failure(
                         &self.ctx,
                         &self.uuid,
-                        RecoveredSwapAction::RefundedMyPayment,
                         self.maker_coin.ticker(),
                         err.get_tx(),
                         &text,
+                        one_host.took_single(&self.uuid, self.maker_coin.ticker()),
                     )
                     .await;
                     if let (true, None, Some(kept)) = (nonce_used, &sent_again_for, err.get_tx()) {
@@ -2259,6 +2314,15 @@ impl MakerSwap {
 
         let tx_hash = transaction.tx_hash();
         log!({ "Maker payment refund tx {:02x}", tx_hash });
+        // CRD ch.51 §51.6G, status note of 2026-12-19, item 8: a refund sent on one host's answer is recorded and
+        // ends the step with its failure event, which names it.
+        if one_host.took_single(&self.uuid, self.maker_coin.ticker()) {
+            record_run_refund_on_one_host(&self.ctx, &self.uuid, self.maker_coin.ticker(), &transaction).await;
+            let text = one_host_refund_text(self.maker_coin.ticker(), &tx_hash);
+            return Ok((Some(MakerSwapCommand::Finish), vec![
+                MakerSwapEvent::MakerPaymentRefundFailed(ERRL!("{}", text).into()),
+            ]));
+        }
         let tx_ident = TransactionIdentifier {
             tx_hex: transaction.tx_hex().into(),
             tx_hash,
@@ -8303,6 +8367,182 @@ mod maker_swap_tests {
         );
         assert_eq!(GATES.load(Ordering::SeqCst), 3);
         assert_eq!(SENDS.load(Ordering::SeqCst), 1);
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // CRD ch.51 §51.6G, status note of 2026-12-19, T83: one more attempt on one host's answer at the cap.
+    // ---------------------------------------------------------------------------------------------
+
+    use crate::mm2::lp_swap::one_host_followup::read_of_two_hosts;
+
+    /// The refund gate read from two hosts that say `answers` (past the lock or not). An undetermined answer takes
+    /// [`UNDETERMINED_ANSWER_SECS`] on the test clock.
+    fn mock_gate_of_two_hosts(answers: [Option<bool>; 2], gates: &'static AtomicUsize) {
+        use futures::{FutureExt, TryFutureExt};
+        TestCoin::can_refund_htlc.mock_safe(move |_, _| {
+            gates.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let read = async move {
+                let past = read_of_two_hosts(answers).await;
+                if past.is_err() {
+                    advance_test_clock();
+                }
+                past.map(|past| match past {
+                    true => CanRefundHtlc::CanRefundNow,
+                    false => CanRefundHtlc::HaveToWait(1),
+                })
+            };
+            MockResult::Return(Box::new(read.boxed().compat()))
+        });
+    }
+
+    /// The refund step of a maker swap past its refund deadline, with a record of its own, whose gate reads two hosts
+    /// that say `answers`. Returns the swap, what follows the step, its events, the number of gate reads and of sends,
+    /// and the entries of the record.
+    fn maker_refund_step_with_gate(
+        answers: [Option<bool>; 2],
+        gates: &'static AtomicUsize,
+        sends: &'static AtomicUsize,
+    ) -> (
+        MakerSwap,
+        Option<MakerSwapCommand>,
+        Vec<MakerSwapEvent>,
+        Vec<RecoveryEntry>,
+    ) {
+        let (mut maker_swap, _published) = maker_swap_ready_to_refund(3_701);
+        recovery_stage_two::with_a_record_of_its_own(&mut maker_swap);
+        start_test_clock();
+        mock_gate_of_two_hosts(answers, gates);
+        mock_refund_counting(sends);
+        let (next, events) = block_on(maker_swap.refund_maker_payment_paced(0.01, test_clock)).unwrap();
+        let entries = block_on(load_attempts(&maker_swap.ctx, &maker_swap.uuid)).unwrap();
+        (maker_swap, next, events, entries)
+    }
+
+    /// T83: a gate whose reads waited only because one of two hosts answered is read once more at its cap, now on
+    /// one host's answer. The refund goes out, the step ends with its failure event naming the refund, the record
+    /// holds the refund with the member, and one warning is logged.
+    #[test]
+    fn t83_the_maker_refund_step_sends_on_one_hosts_answer_at_its_cap() {
+        use crate::mm2::lp_swap::recovery_record::RecoveryOrigin;
+        use std::sync::atomic::Ordering;
+        static GATES: AtomicUsize = AtomicUsize::new(0);
+        static SENDS: AtomicUsize = AtomicUsize::new(0);
+
+        let (maker_swap, next, events, entries) = maker_refund_step_with_gate([Some(true), None], &GATES, &SENDS);
+
+        assert!(matches!(next, Some(MakerSwapCommand::Finish)));
+        let refund: TransactionEnum = eth_tx_for_test().into();
+        let text = refund_failed_text(&events);
+        assert!(text.contains("was sent on one host's answer"), "{text}");
+        assert!(text.ends_with(&format!("{:02x}", refund.tx_hash())), "{text}");
+        assert_eq!(
+            GATES.load(Ordering::SeqCst),
+            6,
+            "five reads up to the cap and the one more"
+        );
+        assert_eq!(SENDS.load(Ordering::SeqCst), 1);
+        let [entry] = entries.as_slice() else {
+            panic!("the record does not hold exactly one entry");
+        };
+        assert!(entry.sent_on_one_host);
+        assert_eq!(entry.origin, RecoveryOrigin::Swap);
+        assert_eq!(entry.broadcast, RecoveryBroadcast::Accepted);
+        assert_eq!(entry.action, Some(RecoveredSwapAction::RefundedMyPayment));
+        assert_eq!(entry.confirmed_at, None);
+        assert!(entry.tx_hash == Some(refund.tx_hash()), "not the hash of the refund");
+        assert_eq!(
+            crate::mm2::lp_swap::recovery_record::recovered_later_of(&entries, false),
+            None
+        );
+        let warnings = logged_lines_naming(&maker_swap.uuid)
+            .into_iter()
+            .filter(|line| line.contains("took the answer of one host"))
+            .count();
+        assert_eq!(warnings, 1);
+    }
+
+    /// T83: two hosts that differ, and hosts of which none answers, end the step at its cap as before: no refund on
+    /// one host's answer and no entry. A read whose two hosts agree refunds as before, without the member.
+    #[test]
+    fn t83_the_maker_refund_step_ends_as_before_unless_one_host_answers_toward_the_refund() {
+        use std::sync::atomic::Ordering;
+        static GATES: AtomicUsize = AtomicUsize::new(0);
+        static SENDS: AtomicUsize = AtomicUsize::new(0);
+        static NO_ANSWER_GATES: AtomicUsize = AtomicUsize::new(0);
+        static NO_ANSWER_SENDS: AtomicUsize = AtomicUsize::new(0);
+        static AWAY_GATES: AtomicUsize = AtomicUsize::new(0);
+        static AWAY_SENDS: AtomicUsize = AtomicUsize::new(0);
+        static AGREED_GATES: AtomicUsize = AtomicUsize::new(0);
+        static AGREED_SENDS: AtomicUsize = AtomicUsize::new(0);
+
+        let (_, _, events, entries) = maker_refund_step_with_gate([Some(true), Some(false)], &GATES, &SENDS);
+        assert!(refund_failed_text(&events).contains("the refundability check on ticker"));
+        assert_eq!(GATES.load(Ordering::SeqCst), 5, "no read after the cap");
+        assert_eq!(SENDS.load(Ordering::SeqCst), 0);
+        assert!(entries.is_empty());
+
+        // No host answers: the one more attempt gets no answer either and sends nothing.
+        let (_, _, events, entries) = maker_refund_step_with_gate([None, None], &NO_ANSWER_GATES, &NO_ANSWER_SENDS);
+        assert!(refund_failed_text(&events).contains("the refundability check on ticker"));
+        assert_eq!(NO_ANSWER_GATES.load(Ordering::SeqCst), 6);
+        assert_eq!(NO_ANSWER_SENDS.load(Ordering::SeqCst), 0);
+        assert!(entries.is_empty());
+
+        // The one answering host says the lock time has not passed.
+        let (_, _, events, entries) = maker_refund_step_with_gate([Some(false), None], &AWAY_GATES, &AWAY_SENDS);
+        assert!(refund_failed_text(&events).contains("the refundability check on ticker"));
+        assert_eq!(AWAY_GATES.load(Ordering::SeqCst), 6);
+        assert_eq!(AWAY_SENDS.load(Ordering::SeqCst), 0);
+        assert!(entries.is_empty());
+
+        let (_, _, events, entries) =
+            maker_refund_step_with_gate([Some(true), Some(true)], &AGREED_GATES, &AGREED_SENDS);
+        assert!(
+            matches!(events.as_slice(), [MakerSwapEvent::MakerPaymentRefunded(_)]),
+            "{events:?}"
+        );
+        assert_eq!(AGREED_SENDS.load(Ordering::SeqCst), 1);
+        assert!(entries.is_empty());
+    }
+
+    /// T83: the maker's look at the taker payment is never read on one host's answer, also in the one more attempt
+    /// of its gate: the step ends at the cap of the look and sends nothing.
+    #[test]
+    fn t83_the_makers_look_at_the_taker_payment_is_not_relaxed() {
+        use std::sync::atomic::Ordering;
+        static GATES: AtomicUsize = AtomicUsize::new(0);
+        static SEARCHES: AtomicUsize = AtomicUsize::new(0);
+        static SENDS: AtomicUsize = AtomicUsize::new(0);
+        let (mut maker_swap, _published) = maker_swap_after_the_claim_step(3_701, vec![spend_failed_event()]);
+        recovery_stage_two::with_a_record_of_its_own(&mut maker_swap);
+        start_test_clock();
+        mock_gate_of_two_hosts([Some(true), None], &GATES);
+        // The look is made as a coin that marked "not spent" toward the send would make it.
+        TestCoin::search_for_swap_tx_spend_other.mock_safe(|_, _, _, _, _, _, _, _| {
+            SEARCHES.fetch_add(1, Ordering::SeqCst);
+            let look = async {
+                let not_spent = read_of_two_hosts([Some(true), None]).await;
+                if not_spent.is_err() {
+                    advance_test_clock();
+                }
+                not_spent.map(|_| None)
+            };
+            MockResult::Return(Box::pin(look))
+        });
+        mock_refund_counting(&SENDS);
+
+        let (_, events) = block_on(maker_swap.refund_maker_payment_paced(0.01, test_clock)).unwrap();
+
+        let text = refund_failed_text(&events);
+        assert!(
+            text.contains("the look for a spend or refund of the taker payment on ticker"),
+            "{text}"
+        );
+        assert_eq!(GATES.load(Ordering::SeqCst), 6);
+        assert_eq!(SEARCHES.load(Ordering::SeqCst), 1);
+        assert_eq!(SENDS.load(Ordering::SeqCst), 0);
+        let entries = block_on(load_attempts(&maker_swap.ctx, &maker_swap.uuid)).unwrap();
+        assert!(entries.is_empty());
     }
 
     /// A maker swap at the step that validates the taker payment, whose deadline is `deadline_in_secs` from now.

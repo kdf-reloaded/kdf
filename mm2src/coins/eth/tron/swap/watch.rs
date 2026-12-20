@@ -729,6 +729,7 @@ pub(super) async fn refund_payment_with(
         &my_address(coin),
         &selected,
         &facts.id,
+        true,
     )
     .await
     .map_err(plain)?;
@@ -866,12 +867,16 @@ async fn ordinary_state(
 ///
 /// Undetermined evidence, a source that is down or capped, and a state that says spent with the consuming
 /// transaction not (yet) found are errors, never "not spent".
+///
+/// For the node's own payment (`own_payment`) "still locked" leads toward the send of its refund (see
+/// [`crate::swap_evidence::agree_toward_send`]).
 pub async fn search_for_spend(
     coin: &EthCoin,
     payment_tx: &[u8],
     swap_contract: &Option<BytesJson>,
+    own_payment: bool,
 ) -> Result<Option<FoundSwapTxSpend>, TronSwapError> {
-    search_for_spend_with(coin, payment_tx, swap_contract, DEFAULT_CAPS).await
+    search_for_spend_with(coin, payment_tx, swap_contract, DEFAULT_CAPS, own_payment).await
 }
 
 pub(super) async fn search_for_spend_with(
@@ -879,12 +884,14 @@ pub(super) async fn search_for_spend_with(
     payment_tx: &[u8],
     swap_contract: &Option<BytesJson>,
     caps: Caps,
+    own_payment: bool,
 ) -> Result<Option<FoundSwapTxSpend>, TronSwapError> {
     let api = tron_api(coin)?;
     let selected = selected_contract(swap_contract)?;
     let context = payment_context(&api, payment_tx, &selected).await?;
     let id = context.facts.id;
-    let kind = match agreed_state(&api, &coin.swap_evidence_policy(), &my_address(coin), &selected, &id).await? {
+    let policy = coin.swap_evidence_policy();
+    let kind = match agreed_state(&api, &policy, &my_address(coin), &selected, &id, own_payment).await? {
         PaymentState::PaymentSent => return Ok(None),
         PaymentState::Uninitialized => return Err(mismatch("payment state")),
         PaymentState::ReceiverSpent => Kind::Spend,

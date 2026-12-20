@@ -175,7 +175,9 @@ fn undetermined(why: Undetermined) -> TronSwapError {
 }
 
 /// The answer the nodes of the policy agree on, by the decision `classify` reduces each answer to (CRD ch.51 R100
-/// item 1: each answer on its own satisfies the step's condition). `ask` reads the node at an index.
+/// item 1: each answer on its own satisfies the step's condition). `ask` reads the node at an index. `toward_send`,
+/// when given, is `true` for a decision that leads toward the send of a refund of the node's own payment (see
+/// [`swap_evidence::agree_toward_send`]).
 ///
 /// # Errors
 ///
@@ -185,6 +187,7 @@ async fn agreed_answer<A, K, Fut>(
     policy: &SwapEvidencePolicy,
     ask: impl Fn(usize) -> Fut,
     classify: impl Fn(&A) -> K,
+    toward_send: Option<&(dyn Fn(&K) -> bool + Sync)>,
 ) -> Result<A, TronSwapError>
 where
     K: PartialEq + std::fmt::Debug,
@@ -201,7 +204,24 @@ where
         }
     };
     // A solidified read never proves itself.
-    match swap_evidence::agree(policy, &nodes, |url: &String| node_name(url), ask, classify, |_| false).await {
+    let agreement = match toward_send {
+        Some(toward_send) => {
+            swap_evidence::agree_toward_send(
+                policy,
+                &nodes,
+                |url: &String| node_name(url),
+                ask,
+                classify,
+                |_| false,
+                |_| None,
+                0,
+                toward_send,
+            )
+            .await
+        },
+        None => swap_evidence::agree(policy, &nodes, |url: &String| node_name(url), ask, classify, |_| false).await,
+    };
+    match agreement {
         Agreement::Agreed { answer, .. } => Ok(answer),
         Agreement::Undetermined(why) => Err(undetermined(why)),
     }
@@ -220,24 +240,29 @@ pub(in crate::eth::tron::swap) async fn agreed_payment(
         policy,
         |index| read_node(api, index, owner, contract, id),
         |read: &SolidifiedRead| (read.record.state, read.record.payment_hash, read.record.lock_time),
+        None,
     )
     .await?;
     Ok(read.record)
 }
 
-/// The payment state the nodes agree on.
+/// The payment state the nodes agree on. For the node's own payment (`own_payment`) `PaymentSent` leads toward the
+/// send of its refund (see [`swap_evidence::agree_toward_send`]).
 pub(in crate::eth::tron::swap) async fn agreed_state(
     api: &TronApiClient,
     policy: &SwapEvidencePolicy,
     owner: &TronAddress,
     contract: &TronAddress,
     id: &[u8; 32],
+    own_payment: bool,
 ) -> Result<PaymentState, TronSwapError> {
+    let sent = |state: &PaymentState| *state == PaymentState::PaymentSent;
     let read = agreed_answer(
         api,
         policy,
         |index| read_node(api, index, owner, contract, id),
         |read: &SolidifiedRead| read.record.state,
+        own_payment.then_some(&sent as &(dyn Fn(&PaymentState) -> bool + Sync)),
     )
     .await?;
     Ok(read.record.state)
@@ -246,7 +271,8 @@ pub(in crate::eth::tron::swap) async fn agreed_state(
 /// The payment record of the swap `id` the nodes agree on at their heads, for the already-sent read of our own
 /// payment (CRD ch.51 R100, ch.21 §21.11D). The nodes must agree on the state and the stored payment hash, and on an
 /// uninitialized record also on `gate_open` of their head time: whether it is past the latest expiration a payment
-/// transaction of the swap may carry, plus the grace. The answer is the first agreeing node's.
+/// transaction of the swap may carry, plus the grace. The answer is the first agreeing node's. A payment held as
+/// `PaymentSent` leads toward the send of its refund (see [`swap_evidence::agree_toward_send`]).
 ///
 /// # Errors
 ///
@@ -271,6 +297,7 @@ pub(in crate::eth::tron::swap) async fn agreed_head_payment(
                 uninitialized.then(|| gate_open(read.head_time_ms)),
             )
         },
+        Some(&|decision: &(PaymentState, [u8; 32], Option<bool>)| decision.0 == PaymentState::PaymentSent),
     )
     .await
 }
@@ -289,7 +316,8 @@ async fn head_time_of_node(api: &TronApiClient, index: usize) -> Result<u64, Tro
 }
 
 /// The solidified head time, in seconds, of the nodes that agree on whether it is at or past `lock_time` (the
-/// refund gate's read: CRD ch.51 R88, R100 item 1).
+/// refund gate's read: CRD ch.51 R88, R100 item 1). A time at or past the lock leads toward the send of the refund
+/// (see [`swap_evidence::agree_toward_send`]).
 pub(in crate::eth::tron::swap) async fn agreed_chain_time(
     api: &TronApiClient,
     policy: &SwapEvidencePolicy,
@@ -300,6 +328,7 @@ pub(in crate::eth::tron::swap) async fn agreed_chain_time(
         policy,
         |index| head_time_of_node(api, index),
         |time: &u64| *time >= lock_time,
+        Some(&|past: &bool| *past),
     )
     .await
 }
@@ -324,6 +353,7 @@ pub(in crate::eth::tron::swap) async fn agreed_claim_read(
                 read.chain_time_s.saturating_add(REVEALING_CLAIM_LOCK_MARGIN_SECS) < read.record.lock_time,
             )
         },
+        None,
     )
     .await
 }
