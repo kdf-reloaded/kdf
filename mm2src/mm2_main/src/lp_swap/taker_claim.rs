@@ -843,6 +843,25 @@ impl TakerSwap {
         read.compat().await.is_ok()
     }
 
+    /// Whether `claim`, a claim of the maker payment that a look found, is final for the swap: it needs the swap's own
+    /// maker-coin confirmation count, at least one. At a count of one this is [`Self::spend_of_maker_payment_is_final`];
+    /// above one the claim's confirmations are read on every coin, within the same bound. `now` is the time of the
+    /// look in seconds since the epoch.
+    pub(super) async fn claim_of_maker_payment_is_final(&self, claim: &TransactionEnum, now: u64) -> bool {
+        let confirmations = std::cmp::max(1, self.r().data.maker_payment_confirmations);
+        if confirmations == 1 {
+            return self.spend_of_maker_payment_is_final(claim, now).await;
+        }
+        let read = self.maker_coin.wait_for_confirmations(
+            &claim.tx_hex(),
+            confirmations,
+            false,
+            now + REFUND_READ_SECS,
+            WAIT_CONFIRM_INTERVAL,
+        );
+        read.compat().await.is_ok()
+    }
+
     fn say_unconfirmed_refund(&self, refund: &TransactionEnum, looks: u32, pace: Pace) {
         let level = if looks <= 1 { Level::Info } else { Level::Debug };
         pace.report(
