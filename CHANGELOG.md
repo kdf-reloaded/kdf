@@ -269,6 +269,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   through the refund gate. A claim or refund that the nodes agree was mined and failed ends with the error text the
   swap recognizes for such a transaction. A TRC20 token approval and the validation of the DEX fee now wait for a
   solidified receipt. Detail: PR #673; CRD ch.21 R21.11D.10, status note of 2026-12-19 at R21.B5.
+- **A swap waits when the secret cannot yet be read from the maker's spend.** When the taker has found the maker's
+  spend of its payment but the read of the secret from that spend is undetermined, because the nodes disagree or too
+  few answer, the swap no longer ends. It reads the secret again from the same spend, with a pause that doubles from
+  10 seconds up to 10 minutes and no time limit, and claims once the secret is read. Each round also looks at the
+  maker payment: a watcher's claim found there is recorded (`MakerPaymentSpentByWatcher`) and confirmed, and nothing
+  is sent; a final refund by the maker of its own payment ends the swap with `TakerPaymentWaitForSpendFailed`, since
+  no claim can succeed then. A node stop saves no event, and the next start reads again. A watcher reads the secret
+  again with a pause that doubles from its search interval up to one hour, for at most 30 days after the taker
+  payment's lock time, and then stops; it renews its entry meanwhile, so that no second watcher starts for the same
+  swap. Detail: PR #675; CRD ch.51 §51.6G, status note of 2026-12-20 under R100, and the note after R128 item 4.
 
 #### Start-up and configuration
 
@@ -642,6 +652,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   it by its id. Two warnings of BCH about an output whose transaction cannot be read also name that transaction by
   its id. A script that reads the transaction from such a text needs another source, such as the swap's recovery
   record. Detail: PR #650; CRD ch.51 (status note of 2026-12-17 after R27a).
+- **A withdraw that never confirms no longer hides coins until the coin is disabled.** After a withdraw of a UTXO
+  coin was broadcast, its inputs stayed out of the coin's spendable list, and its change stayed in, until the coin was
+  disabled or the node restarted, even when the transaction left the mempool unconfirmed. Such an entry now expires
+  after three block gaps of the chain, measured over the last eleven blocks: at least 5 minutes, at most 24 hours,
+  and 24 hours while the block times cannot be read. While no new block arrives, the time since the last one counts
+  as the gap, so a stalled chain or server keeps the entry longer. An entry goes only after every later send that
+  spends its change. Swap sends keep their entries as before. With a server that lists no unconfirmed
+  transactions, or after a switch to another server, a withdraw still waiting in the mempool can have its inputs
+  offered again after its entry expires; a second send of them then fails or one of the two sends confirms. Detail:
+  PR #674; CRD ch.38 R38.5B.10.
 
 #### EVM coins and ERC20 tokens
 
@@ -658,6 +678,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   An error of `recover_funds_of_swap` that ended on an undetermined read named the fix twice, once in the coin's
   words and once in the swap's; it now names it once, on every coin family. Detail: PR #624; CRD ch.17, status
   note of 2026-12-13 after R17.8.3a; ch.39, status note of 2026-12-13 after R39.5.5.
+- **A legacy swap whose own EVM payment is already refunded ends as refunded, even when no node returns the
+  refund's log.** When the swap contract showed the payment as refunded but none of the coin's nodes returned
+  the `SenderRefunded` log, for example because the nodes keep no logs that old, the read of the refund stayed
+  undetermined. The swap could then neither finish nor send a refund, because the contract refuses a second one.
+  Now the node also reads the contract's own record of the payment, at the block its required confirmations
+  below the tip. When the state there is refunded and the stored payment hash equals the hash the node computes
+  from its own payment, the payment is refunded. Only the payment's sender can refund it, so the read is safe.
+  The read follows the coin's swap-evidence policy, so with two hosts both must agree. The swap then ends with
+  its usual refund event (`TakerPaymentRefunded` or `MakerPaymentRefunded`). The event carries an empty `tx_hex`
+  and `tx_hash` when no node returned the refund's transaction, and that transaction when one did. Nothing is
+  sent. Before it sends its refund, an EVM maker now reads its payment this way once. When a node refuses the
+  refund because the payment is no longer in the sent state, the maker reads it once more. The refusal alone
+  decides nothing. A finished swap with the empty refund shows it in `my_swap_status` and the other status
+  answers. `recover_funds_of_swap` answers for it as for any refunded swap. This applies to ETH and ERC20 tokens.
+  Detail: PR #670; CRD ch.51, status note of 2026-12-19 after R118.
 
 ### Fixed
 
@@ -1055,6 +1090,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   refunds its payment when the maker's refund is confirmed and the taker payment is unspent, in PR #659.
 - [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — part 1 built: a
   legacy swap's claim is confirmed at the swap's own count, in PR #665.
+- [`withdraw-entry-expiry-by-block-time`](docs/plans/withdraw-entry-expiry-by-block-time.md) — design §1a added and
+  item 1 built: a withdraw's entry expires after three block gaps, in PR #674.
 
 ### Known limitations
 
@@ -1072,6 +1109,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **A maker swap can show as failed although its claim is in.** When the maker reaches its refund deadline while its
   claim of the taker payment has fewer confirmations than the swap's setting, the swap ends with a failed refund and
   stays shown as failed after the claim reaches the count. Detail: PR #665.
+- **An EVM refund read from the swap contract has no transaction hash.** When a legacy swap's own EVM payment is
+  shown refunded by the contract and no node returns the refund's log, the refund event of the swap has an empty
+  `tx_hex` and `tx_hash`. A client that needs the refund's transaction hash does not get it in this case. A swap
+  contract that stores another payment hash than the one the node computes is never read this way. Its refunds
+  stay undetermined as before. V2 swaps are not covered. Detail: PR #670; CRD ch.51, status note of 2026-12-19 after
+  R118.
 
 ## [0.5.3-beta.1] — 2026-12-12
 

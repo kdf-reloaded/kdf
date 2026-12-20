@@ -2,9 +2,11 @@
 
 use super::*;
 use crate::saved_fee::SaveFirst;
+use crate::utxo::header_layout_fallback::HeaderReadPolicy;
 use crate::utxo::min_fee_retry::{send_with_min_fee_retry, BuildFailure, BuiltSend, InputCheck, SendRate};
 use crate::utxo::rpc_clients::UnspentConfirmation;
-use crate::utxo::{plain_if_not_saved, save_then_broadcast};
+use crate::utxo::utxo_builder::UtxoConfBuilder;
+use crate::utxo::{plain_if_not_saved, save_then_broadcast, UtxoCoinConf};
 
 pub(crate) struct Qrc20CoinBuilder<'a> {
     ctx: &'a MmArc,
@@ -52,6 +54,34 @@ impl<'a> UtxoCoinBuilderCommonOps for Qrc20CoinBuilder<'a> {
 
     /// A token's sends are QTUM transactions: the chain is the platform's, and so is its limit.
     fn chain_limit_conf(&self) -> Option<Json> { Some(crate::coin_conf(self.ctx, &self.platform)) }
+
+    /// The record a token shares is the record of its platform's chain, so its block window is read with the header
+    /// read policy of the platform's entry, which the token's own entry need not match (CRD ch.38 R38.5B.10 item 5).
+    /// With no entry for the platform, the token's own entry is the one description of that chain the node has. A
+    /// platform entry whose header keys are invalid is not one either: the token reads with its own entry, logs one
+    /// warning and activates as before.
+    fn spent_record_read_policy(&self, own: &UtxoCoinConf) -> UtxoCoinBuildResult<HeaderReadPolicy> {
+        let platform_conf = crate::coin_conf(self.ctx, &self.platform);
+        if platform_conf.is_null() {
+            return Ok(HeaderReadPolicy::for_conf(own));
+        }
+        let platform_policy = UtxoConfBuilder::new(&platform_conf, self.activation_params(), &self.platform)
+            .with_header_layout_fallback_families(own.header_layout_fallback_families.clone())
+            .header_read_policy();
+        match platform_policy {
+            Ok(policy) => Ok(policy),
+            Err(e) => {
+                common::log::warn!(
+                    "{}: the header keys of the platform entry {} are invalid ({}); the block window of the shared \
+                     recently-spent record is read with the token's own entry",
+                    self.ticker,
+                    self.platform,
+                    e
+                );
+                Ok(HeaderReadPolicy::for_conf(own))
+            },
+        }
+    }
 
     async fn decimals(&self, rpc_client: &UtxoRpcClientEnum) -> UtxoCoinBuildResult<u8> {
         if let Some(d) = self.conf()["decimals"].as_u64() {

@@ -2262,6 +2262,28 @@ fn a_spent_taker_payment_at_the_first_look_ends_the_swap_as_before() {
     }
 }
 
+/// CRD ch.51 T81 item 8: a refund that the chain shows without its transaction is a refund in the chain for the look at
+/// the taker payment, as a refund with a transaction is.
+#[test]
+fn t81_a_refund_without_its_transaction_is_a_refund_for_the_look_at_the_taker_payment() {
+    let answers: [OwnAnswer; 2] = [
+        || Ok(Some(FoundSwapTxSpend::Refunded(tx(MY_REFUND)))),
+        || Ok(Some(FoundSwapTxSpend::RefundedWithoutTx)),
+    ];
+    for answer in answers {
+        start_clock();
+        let node = Node::new(clock());
+        own_payment(answer);
+        let (swap, _) = node.load();
+        assert_eq!(
+            block_on(swap.look_at_taker_payment(5.)),
+            super::taker_claim::TakerPaymentLook::Refunded,
+            "{:?}",
+            answer()
+        );
+    }
+}
+
 /// A spend found by the look right before the refund is sent ends the refund stage: no event, nothing sent, and the
 /// swap is not recoverable.
 #[test]

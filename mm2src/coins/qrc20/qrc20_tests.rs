@@ -1809,3 +1809,76 @@ fn a_token_takes_the_unconfirmed_chain_limit_of_its_platform() {
         "a platform without an entry: the limit is the default"
     );
 }
+
+/// The record a token shares belongs to its platform's chain: the token's builder gives it the header read policy of
+/// the platform's entry, which the token's own entry need not match (CRD ch.38 R38.5B.10 item 5). With no entry for
+/// the platform, the token's own entry is the one description of that chain.
+#[test]
+fn a_token_gives_its_shared_record_the_header_read_policy_of_its_platform() {
+    use crate::utxo::header_layout_fallback::HeaderReadPolicy;
+    use crate::utxo::utxo_builder::UtxoConfBuilder;
+    use chain::header_layouts;
+
+    let ctx = MmCtxBuilder::new()
+        .with_conf(json!({"coins": [
+            {"coin": "QTUM", "protocol": {"type": "QTUM", "chain_variant": "QTUM"}},
+            {"coin": "pQTUM", "protocol": {"type": "QTUM", "header_layout": "riecoin"}},
+            {"coin": "bQTUM", "protocol": {"type": "QTUM", "header_layout": "no-such-layout"}},
+            {"coin": "vQTUM", "protocol": {"type": "QTUM", "chain_variant": "NOPE"}},
+        ]}))
+        .into_mm_arc();
+    // The token's entry has neither key: the Qtum reader by its protocol type, and the family BTC, which the default
+    // switch lets fall back.
+    let conf = json!({"coin": "QRC20", "protocol": {"type": "QRC20", "protocol_data": {"platform": "QTUM"}}});
+    let params = Qrc20ActivationParams::from_legacy_req(&json!({
+        "method": "electrum",
+        "servers": [{"url": "electrum.example:10001"}],
+        "swap_contract_address": "0xba8b71f3544b93e2f681f996da519a98ace0107a",
+    }))
+    .unwrap();
+    let own = UtxoConfBuilder::new(&conf, &params.utxo_params, "QRC20")
+        .build()
+        .unwrap();
+    let token_policy = HeaderReadPolicy::for_conf(&own);
+    assert_eq!(token_policy.layout(), header_layouts::QTUM);
+    assert!(token_policy.falls_back());
+
+    let policy = |platform: &str| {
+        qrc20_helpers::Qrc20CoinBuilder::new(
+            &ctx,
+            "QRC20",
+            &conf,
+            &params,
+            &[1; 32],
+            platform.to_owned(),
+            H160::default(),
+        )
+        .spent_record_read_policy(&own)
+        .unwrap()
+    };
+    // The platform's family is QTUM, outside the default switch: the same reader, but no fallback.
+    let qtum = policy("QTUM");
+    assert_eq!(qtum.layout(), header_layouts::QTUM);
+    assert!(!qtum.falls_back(), "the platform's policy, not the token's");
+    // A platform entry that pins a layout: that layout.
+    let pinned = policy("pQTUM");
+    assert_eq!(pinned.layout(), header_layouts::RIECOIN);
+    assert!(!pinned.falls_back());
+    // A platform without an entry: the token's own.
+    let unlisted = policy("tQTUM");
+    assert_eq!(unlisted.layout(), header_layouts::QTUM);
+    assert!(unlisted.falls_back());
+    // A platform entry with an invalid header key: the token's own, and the token's build does not fail.
+    for invalid in ["bQTUM", "vQTUM"] {
+        let entry = crate::coin_conf(&ctx, invalid);
+        assert!(
+            UtxoConfBuilder::new(&entry, &params.utxo_params, invalid)
+                .header_read_policy()
+                .is_err(),
+            "{invalid}: the platform's header keys are invalid"
+        );
+        let fallen_back = policy(invalid);
+        assert_eq!(fallen_back.layout(), header_layouts::QTUM, "{invalid}");
+        assert!(fallen_back.falls_back(), "{invalid}");
+    }
+}

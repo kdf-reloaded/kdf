@@ -46,7 +46,7 @@ use super::eth_swap_ops::{evm_refund_eligibility, secret_of_claim_call, secret_o
 use super::*;
 use crate::eth::abi::Contract;
 use crate::node_url::{host_only, scrub_node_url, UNNAMED_NODE};
-use crate::swap_evidence::{agree, agree_with_tips, node_name, Agreement, Undetermined, UndeterminedReason};
+use crate::swap_evidence::{agree, agree_with_tips_and_peers, node_name, Agreement, Undetermined, UndeterminedReason};
 use crate::{CanRefundHtlc, FindPaymentSpendError, KeptTransactionState, SwapEvidencePolicy};
 use common::log::{debug, warn};
 use std::future::Future as StdFuture;
@@ -311,6 +311,52 @@ impl Web3Instance {
         let decoded = function.decode_output(&bytes.0).map_err(|e| e.to_string())?;
         match decoded.get(2) {
             Some(Token::Uint(state)) => Ok(*state),
+            other => Err(format!("the payment state must be a uint, got {:?}", other)),
+        }
+    }
+
+    /// The stored payment hash and the state of the legacy swap contract's payment `id` at `block`, as this node
+    /// reports them: the first and the third value of `payments(id)` (CRD ch.51, status note of 2026-12-19 after
+    /// R118, item 1).
+    pub(crate) async fn payment_record_at(
+        &self,
+        from: Address,
+        swap_contract_address: Address,
+        id: &[u8],
+        block: u64,
+    ) -> Result<([u8; 20], U256), String> {
+        use alloy::providers::Provider;
+
+        let function = SWAP_CONTRACT.function("payments").map_err(|e| e.to_string())?;
+        let data = function
+            .encode_input(&[Token::FixedBytes(id.to_vec())])
+            .map_err(|e| e.to_string())?;
+        let request = CallRequest {
+            from: Some(from),
+            to: swap_contract_address,
+            gas: None,
+            gas_price: None,
+            max_fee_per_gas: None,
+            max_priority_fee_per_gas: None,
+            value: None,
+            data: Some(data.into()),
+        };
+        let call = self
+            .web3
+            .client()
+            .request::<_, Bytes>("eth_call", (request, BlockNumber::Number(block)));
+        let bytes = within_node_cutoff(&self.url, "eth_call", call).await?;
+        let decoded = function.decode_output(&bytes.0).map_err(|e| e.to_string())?;
+        let stored_hash = match decoded.first() {
+            Some(Token::FixedBytes(hash)) if hash.len() == 20 => {
+                let mut stored = [0u8; 20];
+                stored.copy_from_slice(hash);
+                stored
+            },
+            other => return Err(format!("the stored payment hash must be bytes20, got {:?}", other)),
+        };
+        match decoded.get(2) {
+            Some(Token::Uint(state)) => Ok((stored_hash, *state)),
             other => Err(format!("the payment state must be a uint, got {:?}", other)),
         }
     }
@@ -613,6 +659,30 @@ fn payment_decision(read: &PaymentRead) -> PaymentDecision {
     PaymentDecision { state: read.state, tx }
 }
 
+/// The payment hash the legacy swap contract stores for a payment (CRD ch.51, status note of 2026-12-19 after R118,
+/// item 1): `ripemd160` over the receiver, the sender, the 20 bytes of the secret hash, the token address (zero for
+/// the coin itself) and the amount as 32 big-endian bytes, packed without padding, as the contract's `ethPayment`
+/// and `erc20Payment` compute it.
+pub(crate) fn legacy_stored_payment_hash(
+    receiver: Address,
+    sender: Address,
+    secret_hash: &[u8; 20],
+    token: Address,
+    amount: U256,
+) -> [u8; 20] {
+    let mut packed = Vec::with_capacity(20 * 4 + 32);
+    packed.extend_from_slice(receiver.as_bytes());
+    packed.extend_from_slice(sender.as_bytes());
+    packed.extend_from_slice(secret_hash);
+    packed.extend_from_slice(token.as_bytes());
+    let mut amount_bytes = [0u8; 32];
+    amount.to_big_endian(&mut amount_bytes);
+    packed.extend_from_slice(&amount_bytes);
+    let mut stored = [0u8; 20];
+    stored.copy_from_slice(kdf_crypto::ripemd160(&packed).as_slice());
+    stored
+}
+
 /// Whether a payment is claimed, refunded or not spent, as one node shows it at one block.
 #[derive(Debug)]
 pub(crate) enum SpendRead {
@@ -623,14 +693,38 @@ pub(crate) enum SpendRead {
     Claimed { tx: Box<SignedEthTx>, proven: bool },
     /// The sender refunded the payment in `tx`.
     Refunded { tx: Box<SignedEthTx> },
+    /// The node's own payment is refunded, and the node returned no log of the refund: at the confirmed block the
+    /// contract's state is refunded and its stored payment hash is the one this node computes (CRD ch.51, status
+    /// note of 2026-12-19 after R118, item 1).
+    RefundedWithoutLog,
 }
 
 /// What two spend reads are compared on.
-#[derive(Debug, PartialEq)]
+///
+/// Two refunds agree when both name the same transaction, and a refund without a log agrees with every refund (CRD
+/// ch.51, status note of 2026-12-19 after R118, item 2). Every other pair agrees only when it is the same.
+#[derive(Debug)]
 pub(crate) enum SpendDecision {
     NotSpent,
     ClaimedBy(H256),
     RefundedBy(H256),
+    RefundedWithoutLog,
+}
+
+/// The equality is not transitive: `RefundedBy(a)` and `RefundedBy(b)` each equal `RefundedWithoutLog`, but not each
+/// other. That is fine for the agreement: it compares the answer it takes with each other answer of the attempt, and
+/// an attempt has at most two answers (a pair under two hosts, one answer under the trusted or own node), so two
+/// refunds with different transactions never meet through a third answer.
+impl PartialEq for SpendDecision {
+    fn eq(&self, other: &Self) -> bool {
+        use SpendDecision::*;
+        match (self, other) {
+            (NotSpent, NotSpent) => true,
+            (ClaimedBy(a), ClaimedBy(b)) | (RefundedBy(a), RefundedBy(b)) => a == b,
+            (RefundedBy(_) | RefundedWithoutLog, RefundedBy(_) | RefundedWithoutLog) => true,
+            _ => false,
+        }
+    }
 }
 
 fn spend_decision(read: &SpendRead) -> SpendDecision {
@@ -638,6 +732,43 @@ fn spend_decision(read: &SpendRead) -> SpendDecision {
         SpendRead::NotSpent => SpendDecision::NotSpent,
         SpendRead::Claimed { tx, .. } => SpendDecision::ClaimedBy(tx.tx_hash()),
         SpendRead::Refunded { tx } => SpendDecision::RefundedBy(tx.tx_hash()),
+        SpendRead::RefundedWithoutLog => SpendDecision::RefundedWithoutLog,
+    }
+}
+
+/// What a node's spend read needs to answer a refund without a log (CRD ch.51, status note of 2026-12-19 after
+/// R118, items 1 and 2): the payment hash the contract stores for the node's own payment, and the coin's required
+/// confirmations.
+#[derive(Clone, Copy)]
+struct OwnRefundCheck {
+    stored_hash: [u8; 20],
+    confirmations: u64,
+}
+
+/// Whether the node shows the node's own payment `id` as refunded at the confirmed block below `upto`, its own
+/// latest block: the coin's required confirmations below it, at least one block (CRD ch.51, status note of
+/// 2026-12-19 after R118, item 1). The contract's state there must be refunded and its stored payment hash must be
+/// `check.stored_hash`. A read that fails is no answer.
+async fn refunded_at_confirmed_block(
+    coin: &EthCoin,
+    node: &Web3Instance,
+    key: &PaymentKey,
+    upto: u64,
+    check: OwnRefundCheck,
+) -> bool {
+    let Some(confirmed) = upto.checked_sub(check.confirmations.max(1)) else {
+        return false;
+    };
+    match node.payment_record_at(coin.my_address, key.0, &key.1, confirmed).await {
+        Ok((stored_hash, state)) => state == U256::from(_PAYMENT_STATE_REFUNDED) && stored_hash == check.stored_hash,
+        Err(e) => {
+            debug!(
+                "[{}] the payment record at the confirmed block {confirmed} of {} was not read: {e}",
+                coin.ticker(),
+                node.node_name()
+            );
+            false
+        },
     }
 }
 
@@ -696,12 +827,18 @@ impl<D: fmt::Debug> fmt::Debug for AtHeight<D> {
 /// - The kind of a failed request, and a whole range scanned without the event, is kept with the record as the
 ///   node's last failure, and a read that ends without a failure clears it.
 ///
+/// With `own_refund`, the node's own payment whose state names the refund while its log search ends without the
+/// refund's transaction is a refund without a log when the contract shows it refunded at the confirmed block with the
+/// stored payment hash of `own_refund` ([`refunded_at_confirmed_block`]; CRD ch.51, status note of 2026-12-19 after
+/// R118, item 1). The record of the log search is kept as the search left it.
+///
 /// # Errors
 ///
 /// A request failed; what the node answered before stays recorded. Or the logs hold no event in the whole range
 /// while the state names one; the scanned blocks and the receipt block of the node's record are then cleared, so
 /// the next read reads the receipt again and scans the range again, and the record keeps the range of this read and
 /// that outcome as the kind of its last failure.
+#[allow(clippy::too_many_arguments)]
 async fn spend_read_on(
     coin: EthCoin,
     node: Web3Instance,
@@ -710,6 +847,7 @@ async fn spend_read_on(
     secret_hash: Vec<u8>,
     search_from_block: u64,
     upto: u64,
+    own_refund: Option<OwnRefundCheck>,
 ) -> Result<SpendRead, String> {
     let (swap_contract_address, id) = (key.0, key.1.as_slice());
     let scans = coin.logs_window.clone();
@@ -737,6 +875,50 @@ async fn spend_read_on(
         failed(NodeReadFailure::PaymentState);
         return Err(format!("unknown payment state {state}"));
     };
+    let by_log = spend_read_by_log_on(
+        coin.clone(),
+        node.clone(),
+        key.clone(),
+        payment_hash,
+        secret_hash,
+        search_from_block,
+        upto,
+        searched,
+    )
+    .await;
+    match (by_log, own_refund) {
+        (Err(e), Some(check)) if searched == SpendEvent::Refund => {
+            if refunded_at_confirmed_block(&coin, &node, &key, upto, check).await {
+                Ok(SpendRead::RefundedWithoutLog)
+            } else {
+                Err(e)
+            }
+        },
+        (by_log, _) => by_log,
+    }
+}
+
+/// The part of [`spend_read_on`] after the contract's state at `upto` named `searched`: the node's logs are searched
+/// for that event, and its transaction is the answer.
+///
+/// # Errors
+///
+/// As [`spend_read_on`].
+#[allow(clippy::too_many_arguments)]
+async fn spend_read_by_log_on(
+    coin: EthCoin,
+    node: Web3Instance,
+    key: PaymentKey,
+    payment_hash: H256,
+    secret_hash: Vec<u8>,
+    search_from_block: u64,
+    upto: u64,
+    searched: SpendEvent,
+) -> Result<SpendRead, String> {
+    let (swap_contract_address, id) = (key.0, key.1.as_slice());
+    let scans = coin.logs_window.clone();
+    let name = node.scan_name();
+    let failed = |failure: NodeReadFailure| scans.note_node_failure(&name, &key, search_from_block, failure);
     let claimed = searched == SpendEvent::Claim;
     let event = if claimed { "ReceiverSpent" } else { "SenderRefunded" };
     let topic = SWAP_CONTRACT.event(event).map_err(|e| e.to_string())?.signature();
@@ -922,10 +1104,12 @@ impl EthCoin {
     {
         self.agree_at_own_tips_noting(policy, with_rest, read, classify, proves_itself, |_| ())
             .await
+            .0
     }
 
     /// [`Self::agree_at_own_tips`] for a read that keeps the kind of a node's failure: `tip_not_read` is called
-    /// with each node whose latest block was not read.
+    /// with each node whose latest block was not read. It also returns the other answers that agreed with the one
+    /// taken ([`agree_with_tips_and_peers`]).
     async fn agree_at_own_tips_noting<T, D, R, Fut>(
         &self,
         policy: &SwapEvidencePolicy,
@@ -934,7 +1118,7 @@ impl EthCoin {
         classify: impl Fn(&T) -> D,
         proves_itself: impl Fn(&T) -> bool,
         tip_not_read: impl Fn(&Web3Instance),
-    ) -> Agreement<AtTip<T>, AtHeight<D>>
+    ) -> (Agreement<AtTip<T>, AtHeight<D>>, Vec<AtTip<T>>)
     where
         D: PartialEq + fmt::Debug,
         R: Fn(Web3Instance, u64) -> Fut,
@@ -943,7 +1127,7 @@ impl EthCoin {
         let instances = self.evidence_instances(policy, with_rest);
         let read = &read;
         let tip_not_read = &tip_not_read;
-        agree_with_tips(
+        agree_with_tips_and_peers(
             policy,
             &instances,
             |instance| instance.node_name(),
@@ -1099,7 +1283,64 @@ impl EthCoin {
         }
     }
 
+    /// The payment hash the swap contract stores for `payment_tx` when this node sent it, computed as the contract
+    /// computes it ([`legacy_stored_payment_hash`]) from the swap's own values: the receiver, the secret hash and the
+    /// amount of the payment call, this node's address as the sender, and the coin's token address, zero for the coin
+    /// itself (CRD ch.51, status note of 2026-12-19 after R118, item 1). `None` for a payment another address sent.
+    ///
+    /// # Errors
+    ///
+    /// The payment's call input does not decode as the coin's payment call.
+    pub(crate) fn own_stored_payment_hash(&self, payment_tx: &SignedEthTx) -> Result<Option<[u8; 20]>, String> {
+        if payment_tx.sender() != self.my_address {
+            return Ok(None);
+        }
+        // The positions of the receiver, the secret hash and the amount in the payment call; the amount of the coin
+        // itself is the value of the transaction.
+        let (function, receiver_index, secret_index, amount_index, token) = match self.coin_type {
+            EthCoinType::Eth => ("ethPayment", 1, 2, None, Address::zero()),
+            EthCoinType::Erc20 { token_addr, .. } => ("erc20Payment", 3, 4, Some(1), token_addr),
+            EthCoinType::Tron | EthCoinType::Trc20 { .. } => {
+                return Err("a TRON coin has no legacy EVM payment call".to_owned())
+            },
+        };
+        let function = SWAP_CONTRACT.function(function).map_err(|e| e.to_string())?;
+        let Some(args) = payment_tx.data.get(4..) else {
+            return Err("the payment's call input is shorter than a selector".to_owned());
+        };
+        let decoded = function.decode_input(args).map_err(|e| e.to_string())?;
+        let receiver = match decoded.get(receiver_index) {
+            Some(Token::Address(receiver)) => *receiver,
+            other => return Err(format!("the payment's receiver argument is {:?}", other)),
+        };
+        let secret_hash: [u8; 20] = match decoded.get(secret_index) {
+            Some(Token::FixedBytes(secret_hash)) => secret_hash
+                .as_slice()
+                .try_into()
+                .map_err(|_| format!("the payment's secret hash argument has {} bytes", secret_hash.len()))?,
+            other => return Err(format!("the payment's secret hash argument is {:?}", other)),
+        };
+        let amount = match amount_index.map(|index| decoded.get(index)) {
+            None => payment_tx.value,
+            Some(Some(Token::Uint(amount))) => *amount,
+            Some(other) => return Err(format!("the payment's amount argument is {:?}", other)),
+        };
+        Ok(Some(legacy_stored_payment_hash(
+            receiver,
+            self.my_address,
+            &secret_hash,
+            token,
+            amount,
+        )))
+    }
+
     /// One attempt of the spend read of payment `id`.
+    ///
+    /// For the node's own payment a node whose read ends without an answer while the contract shows the payment as
+    /// refunded at the confirmed block, with the stored payment hash of [`Self::own_stored_payment_hash`], answers a
+    /// refund without a log (CRD ch.51, status note of 2026-12-19 after R118, items 1 and 2). When the agreed answer is
+    /// such a refund and another node that agreed with it returned the refund's log, that log's transaction is the
+    /// answer.
     async fn spend_read_once(
         &self,
         policy: &SwapEvidencePolicy,
@@ -1117,19 +1358,27 @@ impl EthCoin {
         // an `Insufficient` policy too: `agree` then asks the coin's nodes for such a claim only and ignores every
         // other answer, so "not spent" and a claim without the secret stay undetermined.
         let (scans, failed_key) = (self.logs_window.clone(), key.clone());
-        Ok(self
+        let own_refund = self
+            .own_stored_payment_hash(payment_tx)?
+            .map(|stored_hash| OwnRefundCheck {
+                stored_hash,
+                confirmations: self.required_confirmations(),
+            });
+        let (mut agreement, peers) = self
             .agree_at_own_tips_noting(
                 policy,
                 true,
                 move |node: Web3Instance, at: u64| {
+                    let (coin, key, secret_hash) = (coin.clone(), key.clone(), secret_hash.clone());
                     assert_send_future(spend_read_on(
-                        coin.clone(),
+                        coin,
                         node,
-                        key.clone(),
+                        key,
                         payment_hash,
-                        secret_hash.clone(),
+                        secret_hash,
                         search_from_block,
                         at,
+                        own_refund,
                     ))
                 },
                 spend_decision,
@@ -1141,7 +1390,22 @@ impl EthCoin {
                     scans.note_node_failure(&node.scan_name(), &failed_key, search_from_block, failure)
                 },
             )
-            .await)
+            .await;
+        // A refund without a log agrees with a refund of which a node returned the log; that log's transaction is the
+        // answer (item 2). It is taken only from the answers that agreed with the one taken: never from a node that
+        // was asked only for a claim that proves itself, nor from a node beside the trusted node.
+        if let Agreement::Agreed { answer, .. } = &mut agreement {
+            if matches!(answer.read, SpendRead::RefundedWithoutLog) {
+                let logged = peers.into_iter().find_map(|peer| match peer.read {
+                    SpendRead::Refunded { tx } => Some(tx),
+                    _ => None,
+                });
+                if let Some(tx) = logged {
+                    answer.read = SpendRead::Refunded { tx };
+                }
+            }
+        }
+        Ok(agreement)
     }
 
     /// What the log search for the spend of the payment with the swap id `id` has done on the nodes it asked on
@@ -1189,6 +1453,7 @@ impl EthCoin {
                 SpendRead::NotSpent => None,
                 SpendRead::Claimed { tx, .. } => Some(FoundSwapTxSpend::Spent(TransactionEnum::from(*tx))),
                 SpendRead::Refunded { tx } => Some(FoundSwapTxSpend::Refunded(TransactionEnum::from(*tx))),
+                SpendRead::RefundedWithoutLog => Some(FoundSwapTxSpend::RefundedWithoutTx),
             }),
             Agreement::Undetermined(undetermined) => {
                 let subject = format!("payment {}", hex::encode(id));

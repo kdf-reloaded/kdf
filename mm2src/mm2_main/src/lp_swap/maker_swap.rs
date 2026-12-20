@@ -35,7 +35,7 @@ use crate::mm2::lp_ordermatch::{check_pre_trade_spend_safety, raised_default_for
 use crate::mm2::lp_swap::{broadcast_p2p_tx_msg, retried_refund_rejection, tx_helper_topic, NON_FINAL_REFUND_RETRY_SECS};
 use crate::mm2::MM_VERSION;
 use coins::saved_payment::SwapPaymentArgs;
-use coins::swap_evidence::{is_mined_and_failed, is_undetermined};
+use coins::swap_evidence::{is_mined_and_failed, is_not_in_sent_state, is_undetermined};
 use coins::{CanRefundHtlc, ClaimGasStep, DexFee, FeeApproxStage, FoundSwapTxSpend, LegacyClaimant, MmCoinEnum,
             PaymentInstructions, TradeFee, TradePreimageValue, TransactionEnum, TransactionErr, TransactionFut,
             ValidateFeeArgs, ValidatePaymentInput};
@@ -317,6 +317,11 @@ fn classify_taker_payment_search(result: Result<Option<FoundSwapTxSpend>, String
     match result {
         Ok(Some(FoundSwapTxSpend::Spent(tx))) => TakerPaymentOutcome::SpentByUs(Box::new(tx)),
         Ok(Some(FoundSwapTxSpend::Refunded(tx))) => TakerPaymentOutcome::RefundedByTaker(Box::new(tx)),
+        // Only the sender's own read answers it (CRD ch.51, status note of 2026-12-19 after R118); a refund whose
+        // transaction is not known is not acted on here.
+        Ok(Some(FoundSwapTxSpend::RefundedWithoutTx)) => {
+            TakerPaymentOutcome::Undetermined("the taker payment is shown refunded without its transaction".to_owned())
+        },
         Ok(None) => TakerPaymentOutcome::Unspent,
         Err(e) => TakerPaymentOutcome::Undetermined(e),
     }
@@ -456,6 +461,10 @@ pub struct MakerSwap {
 /// send, and broadcasts a kept payment transaction no more, later than this many seconds after it validated the
 /// taker fee.
 const TAKER_WAIT_FOR_MAKER_PAYMENT_SECS: u64 = 600;
+
+/// The bound of one read of the maker's own payment before its refund (CRD ch.51, status note of 2026-12-19 after
+/// R118, item 4), the bound of one look of the taker's refund chain (R31a).
+const OWN_REFUND_READ_SECS: f64 = 120.;
 
 /// After a maker payment send that ended with an error, and after the bound of
 /// [`TAKER_WAIT_FOR_MAKER_PAYMENT_SECS`]: this many asks in a row that answer that no node returns the kept
@@ -1980,6 +1989,68 @@ impl MakerSwap {
         }
     }
 
+    /// The read of the maker's own payment on a coin that reads it before its refund is sent (CRD ch.51, status note
+    /// of 2026-12-19 after R118, item 4; [`coins::SwapOps::reads_own_refund_before_refund_send`]): the agreed spend
+    /// read of the maker payment, bounded to [`OWN_REFUND_READ_SECS`]. A payment the read shows refunded ends the step
+    /// with `MakerPaymentRefunded`, carrying the transaction of the refund's log or, when no agreeing node returned it,
+    /// the empty transaction identifier of R14. `None` for every other outcome: the step goes on as before.
+    async fn own_refund_on_chain(&self, secret_hash: &[u8]) -> Option<Vec<MakerSwapEvent>> {
+        if !self.maker_coin.reads_own_refund_before_refund_send() {
+            return None;
+        }
+        let maker_payment = self.r().maker_payment.as_ref()?.tx_hex.0.clone();
+        let maker_payment_lock = self.r().data.maker_payment_lock as u32;
+        let my_maker_coin_htlc_pub = self.r().my_maker_coin_htlc_pub;
+        let other_maker_coin_htlc_pub = self.r().other_maker_coin_htlc_pub;
+        let maker_coin_start_block = self.r().data.maker_coin_start_block;
+        let swap_contract_address = self.r().data.maker_coin_swap_contract_address.clone();
+        let read = self
+            .maker_coin
+            .search_for_swap_tx_spend_my(
+                maker_payment_lock,
+                my_maker_coin_htlc_pub.as_slice(),
+                other_maker_coin_htlc_pub.as_slice(),
+                secret_hash,
+                &maker_payment,
+                maker_coin_start_block,
+                &swap_contract_address,
+            )
+            .timeout_secs(OWN_REFUND_READ_SECS)
+            .await;
+        let refund = match read {
+            Ok(Ok(Some(FoundSwapTxSpend::Refunded(tx)))) => {
+                let tx_hash = tx.tx_hash();
+                log!({"Swap {}: the maker payment is already refunded in {:02x}", id_for_log(&self.uuid), tx_hash});
+                TransactionIdentifier {
+                    tx_hex: tx.tx_hex().into(),
+                    tx_hash,
+                }
+            },
+            Ok(Ok(Some(FoundSwapTxSpend::RefundedWithoutTx))) => {
+                log!({"Swap {}: the swap contract shows the maker payment refunded; no node returned the refund's transaction", id_for_log(&self.uuid)});
+                TransactionIdentifier::empty()
+            },
+            Ok(Ok(_)) => return None,
+            Ok(Err(e)) => {
+                debug!(
+                    "Swap {}: the read of the maker payment before its refund: {}",
+                    id_for_log(&self.uuid),
+                    e
+                );
+                return None;
+            },
+            Err(timeout) => {
+                debug!(
+                    "Swap {}: the read of the maker payment before its refund did not finish: {}",
+                    id_for_log(&self.uuid),
+                    timeout
+                );
+                return None;
+            },
+        };
+        Some(vec![MakerSwapEvent::MakerPaymentRefunded(refund)])
+    }
+
     async fn refund_maker_payment(&self) -> Result<(Option<MakerSwapCommand>, Vec<MakerSwapEvent>), String> {
         self.refund_maker_payment_retrying(NON_FINAL_REFUND_RETRY_SECS).await
     }
@@ -2042,6 +2113,9 @@ impl MakerSwap {
         // The refund whose nonce another transaction used, once the step goes round for its one new send. In memory
         // for this run of the step.
         let mut sent_again_for: Option<TransactionEnum> = None;
+        // Whether the read of the maker's own payment before the first send was made (CRD ch.51, status note of
+        // 2026-12-19 after R118, item 4). In memory for this run of the step.
+        let mut own_refund_read = false;
         // The refund, and whether its transaction-helper message is still to be sent.
         let (transaction, announce) = loop {
             loop {
@@ -2166,6 +2240,14 @@ impl MakerSwap {
                 .clone()
                 .map(|h| h.0)
                 .unwrap_or_else(|| dhash160(&self.r().data.secret.0).take().to_vec());
+            // CRD ch.51, status note of 2026-12-19 after R118, item 4: once in the step, before the first send, the
+            // maker's own payment is read; a refund it shows ends the step and nothing is sent.
+            if !own_refund_read {
+                own_refund_read = true;
+                if let Some(events) = self.own_refund_on_chain(&secret_hash).await {
+                    return Ok((Some(MakerSwapCommand::Finish), events));
+                }
+            }
             let spend_fut = self.maker_coin.send_maker_refunds_payment(
                 &self.r().maker_payment.clone().unwrap().tx_hex,
                 self.r().data.maker_payment_lock as u32,
@@ -2194,6 +2276,15 @@ impl MakerSwap {
                         );
                         Timer::sleep(non_final_retry_secs).await;
                         continue;
+                    }
+
+                    // CRD ch.51, status note of 2026-12-19 after R118, item 4: a refusal because the payment is no
+                    // longer in the sent state comes from one node and concludes nothing on its own. It starts the read
+                    // of the maker's own payment; a read that does not conclude leaves the step as before.
+                    if self.maker_coin.reads_own_refund_before_refund_send() && is_not_in_sent_state(&rejection) {
+                        if let Some(events) = self.own_refund_on_chain(&secret_hash).await {
+                            return Ok((Some(MakerSwapCommand::Finish), events));
+                        }
                     }
 
                     // CRD ch.51 §51.6M R140, R142, R144: a send that kept its transaction is followed on a coin
@@ -2539,6 +2630,15 @@ impl MakerSwap {
                         taker_key.kind.label()
                     );
                 },
+                // Only the sender's own read answers it (CRD ch.51, status note of 2026-12-19 after R118); the taker
+                // payment is the other side's.
+                Ok(Some(FoundSwapTxSpend::RefundedWithoutTx)) => {
+                    return ERR!(
+                        "Taker payment was already refunded on {} (matched the {})",
+                        selfi.taker_coin.ticker(),
+                        taker_key.kind.label()
+                    );
+                },
                 Err(e) => return ERR!("Error {} when trying to find taker payment spend", e),
                 Ok(None) => (), // payment is not spent, continue
             }
@@ -2729,6 +2829,14 @@ impl MakerSwap {
                     maker_key.kind.label()
                 )
             },
+            // CRD ch.51, status note of 2026-12-19 after R118, item 5: the contract shows the refund and no node
+            // returned its transaction; answered as a refunded swap, nothing is looked up, signed or sent.
+            Ok(Some(FoundSwapTxSpend::RefundedWithoutTx)) => ERR!(
+                "Maker payment was already refunded on {}; the swap contract shows the refund and no node returned its \
+                 transaction (matched the {})",
+                self.maker_coin.ticker(),
+                maker_key.kind.label()
+            ),
             Err(e) => ERR!("Error {} when trying to find maker payment spend", e),
             Ok(None) => {
                 // CRD ch.51 R75 item 2: the record holds the sent spend of the taker payment (a confirmed one
@@ -7869,6 +7977,258 @@ mod maker_swap_tests {
             "the step ends when its clock reaches the deadline"
         );
         assert_eq!(published_count(&mut published), 0, "no rejected refund is published");
+    }
+
+    /// A node's refusal of the maker's refund because the payment is no longer in the sent state (CRD ch.51, status
+    /// note of 2026-12-19 after R118, item 4), as the EVM coin's precheck gives it.
+    const NOT_IN_SENT_STATE_TEXT: &str =
+        "Payment 0x0000000000000000000000000000000000000000000000000000000000000001 state is not \
+         PAYMENT_STATE_SENT, got 3";
+
+    /// One scripted answer of the read of the maker's own payment.
+    type OwnRefundRead = fn() -> Result<Option<FoundSwapTxSpend>, String>;
+
+    /// A maker coin that reads its own payment before the refund is sent (CRD ch.51, status note of 2026-12-19 after
+    /// R118, item 4), as an EVM coin does. Its read answers `answers[n]` at the n-th read and the last entry after
+    /// that; every read is counted.
+    fn mock_own_refund_read(answers: &'static [OwnRefundRead], reads: &'static std::sync::atomic::AtomicUsize) {
+        TestCoin::reads_own_refund_before_refund_send.mock_safe(|_| MockResult::Return(true));
+        TestCoin::search_for_swap_tx_spend_my.mock_safe(move |_, _, _, _, _, _, _, _| {
+            let read = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let answer = answers[read.min(answers.len() - 1)]();
+            MockResult::Return(Box::pin(futures::future::ready(answer)))
+        });
+    }
+
+    fn read_refunded_without_its_tx() -> Result<Option<FoundSwapTxSpend>, String> {
+        Ok(Some(FoundSwapTxSpend::RefundedWithoutTx))
+    }
+
+    fn read_refunded_by_its_log() -> Result<Option<FoundSwapTxSpend>, String> {
+        Ok(Some(FoundSwapTxSpend::Refunded(eth_tx_for_test().into())))
+    }
+
+    fn read_undetermined() -> Result<Option<FoundSwapTxSpend>, String> {
+        Err("undetermined: only one host answered under a two-host policy".to_owned())
+    }
+
+    fn read_unspent() -> Result<Option<FoundSwapTxSpend>, String> { Ok(None) }
+
+    /// Counts the confirmation waits the swap asks of its coins; each ends at once.
+    fn mock_confirmation_waits_counting(waits: &'static std::sync::atomic::AtomicUsize) {
+        TestCoin::wait_for_confirmations.mock_safe(move |_, _, _, _, _, _| {
+            waits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            MockResult::Return(Box::new(futures01::future::ok(())))
+        });
+    }
+
+    /// T81 item 3 and item 7 (the confirmation wait): the read before the maker's refund agrees that the maker payment
+    /// is refunded and no node returned the refund's transaction. The step ends with `MakerPaymentRefunded` and the
+    /// empty transaction identifier of R14; it sends and publishes nothing, and no confirmation wait takes the empty
+    /// identifier.
+    #[test]
+    fn t81_the_maker_ends_refunded_with_the_empty_identifier_and_sends_nothing() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static READS: AtomicUsize = AtomicUsize::new(0);
+        static SENDS: AtomicUsize = AtomicUsize::new(0);
+        static WAITS: AtomicUsize = AtomicUsize::new(0);
+        static ANSWERS: [OwnRefundRead; 1] = [read_refunded_without_its_tx];
+        let (maker_swap, mut published) = maker_swap_ready_to_refund(100);
+        mock_own_refund_read(&ANSWERS, &READS);
+        mock_refund_rejected_then_accepted(0, NOT_IN_SENT_STATE_TEXT, &SENDS);
+        mock_confirmation_waits_counting(&WAITS);
+
+        let (next, events) = block_on(maker_swap.refund_maker_payment_retrying(0.01)).unwrap();
+
+        assert!(matches!(next, Some(MakerSwapCommand::Finish)), "{next:?}");
+        match events.as_slice() {
+            [MakerSwapEvent::MakerPaymentRefunded(refund)] => assert_eq!(*refund, TransactionIdentifier::empty()),
+            other => panic!("expected the refund event with the empty identifier, got {other:?}"),
+        }
+        assert_eq!(READS.load(Ordering::SeqCst), 1);
+        assert_eq!(SENDS.load(Ordering::SeqCst), 0, "no refund is sent");
+        assert_eq!(published_count(&mut published), 0);
+        maker_swap.apply_event(events[0].clone());
+        assert_eq!(
+            maker_swap.r().maker_payment_refund,
+            Some(TransactionIdentifier::empty())
+        );
+        assert_eq!(
+            WAITS.load(Ordering::SeqCst),
+            0,
+            "no confirmation wait takes the empty identifier"
+        );
+    }
+
+    /// T81 item 6 for the maker: a node that agreed returned the refund's log; the event carries its transaction.
+    #[test]
+    fn t81_the_maker_carries_the_refund_of_the_log_when_a_node_returned_it() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static READS: AtomicUsize = AtomicUsize::new(0);
+        static SENDS: AtomicUsize = AtomicUsize::new(0);
+        static ANSWERS: [OwnRefundRead; 1] = [read_refunded_by_its_log];
+        let (maker_swap, mut published) = maker_swap_ready_to_refund(100);
+        mock_own_refund_read(&ANSWERS, &READS);
+        mock_refund_rejected_then_accepted(0, NOT_IN_SENT_STATE_TEXT, &SENDS);
+
+        let (next, events) = block_on(maker_swap.refund_maker_payment_retrying(0.01)).unwrap();
+
+        assert!(matches!(next, Some(MakerSwapCommand::Finish)), "{next:?}");
+        let refund: TransactionEnum = eth_tx_for_test().into();
+        let expected = TransactionIdentifier {
+            tx_hex: refund.tx_hex().into(),
+            tx_hash: refund.tx_hash(),
+        };
+        match events.as_slice() {
+            [MakerSwapEvent::MakerPaymentRefunded(found)] => assert_eq!(*found, expected),
+            other => panic!("expected the refund event with the log's transaction, got {other:?}"),
+        }
+        assert_eq!(SENDS.load(Ordering::SeqCst), 0, "no refund is sent");
+        assert_eq!(published_count(&mut published), 0);
+    }
+
+    /// T81 item 4: the read before the send does not conclude; a node refuses the send because the payment is not in
+    /// the sent state. The refusal only starts the read again; that read does not conclude either, so the step ends
+    /// as before, with `MakerPaymentRefundFailed`.
+    #[test]
+    fn t81_a_not_in_sent_state_refusal_alone_concludes_nothing() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static READS: AtomicUsize = AtomicUsize::new(0);
+        static SENDS: AtomicUsize = AtomicUsize::new(0);
+        static ANSWERS: [OwnRefundRead; 1] = [read_undetermined];
+        let (maker_swap, mut published) = maker_swap_ready_to_refund(100);
+        mock_own_refund_read(&ANSWERS, &READS);
+        mock_refund_rejected_then_accepted(usize::MAX, NOT_IN_SENT_STATE_TEXT, &SENDS);
+
+        let (next, events) = block_on(maker_swap.refund_maker_payment_retrying(0.01)).unwrap();
+
+        assert!(matches!(next, Some(MakerSwapCommand::Finish)), "{next:?}");
+        assert!(is_refund_failed(&events), "{events:?}");
+        assert_eq!(SENDS.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            READS.load(Ordering::SeqCst),
+            2,
+            "the read before the send and the read the refusal started"
+        );
+        assert_eq!(published_count(&mut published), 0);
+    }
+
+    /// T81 item 4: the read before the send finds the payment unspent; the refusal of the send starts the read again,
+    /// and that read concludes: the step ends as refunded with the empty identifier after the one refused send.
+    #[test]
+    fn t81_the_read_a_refusal_started_concludes_the_refund() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static READS: AtomicUsize = AtomicUsize::new(0);
+        static SENDS: AtomicUsize = AtomicUsize::new(0);
+        static ANSWERS: [OwnRefundRead; 2] = [read_unspent, read_refunded_without_its_tx];
+        let (maker_swap, mut published) = maker_swap_ready_to_refund(100);
+        mock_own_refund_read(&ANSWERS, &READS);
+        mock_refund_rejected_then_accepted(usize::MAX, NOT_IN_SENT_STATE_TEXT, &SENDS);
+
+        let (_, events) = block_on(maker_swap.refund_maker_payment_retrying(0.01)).unwrap();
+
+        match events.as_slice() {
+            [MakerSwapEvent::MakerPaymentRefunded(refund)] => assert_eq!(*refund, TransactionIdentifier::empty()),
+            other => panic!("expected the refund event with the empty identifier, got {other:?}"),
+        }
+        assert_eq!(SENDS.load(Ordering::SeqCst), 1);
+        assert_eq!(READS.load(Ordering::SeqCst), 2);
+        assert_eq!(published_count(&mut published), 0);
+    }
+
+    /// A coin that does not read its own payment before the refund (every coin outside the EVM family) neither reads
+    /// before the send nor after a refusal of that text; the step is as before.
+    #[test]
+    fn t81_a_coin_without_the_read_keeps_the_step_as_before() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static READS: AtomicUsize = AtomicUsize::new(0);
+        static SENDS: AtomicUsize = AtomicUsize::new(0);
+        let (maker_swap, mut published) = maker_swap_ready_to_refund(100);
+        TestCoin::search_for_swap_tx_spend_my.mock_safe(|_, _, _, _, _, _, _, _| {
+            READS.fetch_add(1, Ordering::SeqCst);
+            MockResult::Return(Box::pin(futures::future::ready(read_refunded_without_its_tx())))
+        });
+        mock_refund_rejected_then_accepted(usize::MAX, NOT_IN_SENT_STATE_TEXT, &SENDS);
+
+        let (_, events) = block_on(maker_swap.refund_maker_payment_retrying(0.01)).unwrap();
+
+        assert!(is_refund_failed(&events), "{events:?}");
+        assert_eq!(SENDS.load(Ordering::SeqCst), 1);
+        assert_eq!(READS.load(Ordering::SeqCst), 0);
+        assert_eq!(published_count(&mut published), 0);
+    }
+
+    /// T81 item 7: a saved maker swap whose refund event carries the empty identifier. `my_swap_status` shows the
+    /// event with an empty `tx_hex` and `tx_hash`; the swap is read again as after a restart; `recover_funds_of_swap`
+    /// answers as for a refunded swap and looks up, builds and sends nothing.
+    #[test]
+    fn t81_a_saved_maker_swap_with_the_empty_refund_is_shown_read_again_and_not_recovered() {
+        use crate::mm2::lp_swap::my_swaps_dir;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEARCHES: AtomicUsize = AtomicUsize::new(0);
+        static SENDS: AtomicUsize = AtomicUsize::new(0);
+        static WAITS: AtomicUsize = AtomicUsize::new(0);
+        let dbdir = std::env::temp_dir().join(format!("kdf-t81-maker-{}", Uuid::new_v4()));
+        let key_pair =
+            key_pair_from_seed("spice describe gravity federal blast come thank unfair canal monkey style afraid")
+                .unwrap();
+        let ctx = MmCtxBuilder::default()
+            .with_conf(json!({ "netid": 8762, "dbdir": dbdir.to_string_lossy() }))
+            .with_secp256k1_key_pair(key_pair)
+            .into_mm_arc();
+        std::fs::create_dir_all(my_swaps_dir(&ctx)).unwrap();
+        let mut saved: MakerSavedSwap = json::from_str(MAKER_SAVED_PAYMENT_ERRORED_BUT_SENT).unwrap();
+        let finished = saved.events.pop().unwrap();
+        assert!(matches!(finished.event, MakerSwapEvent::Finished));
+        saved.events.push(MakerSavedEvent {
+            timestamp: finished.timestamp,
+            event: MakerSwapEvent::MakerPaymentRefunded(TransactionIdentifier::empty()),
+        });
+        saved.events.push(finished);
+        let saved = crate::mm2::lp_swap::recorded_by_maker(saved, &ctx);
+        let uuid = saved.uuid;
+        block_on(SavedSwap::Maker(saved).save_to_db(&ctx)).unwrap();
+
+        let answer = block_on(crate::mm2::lp_swap::my_swap_status(
+            ctx.clone(),
+            json!({ "params": { "uuid": uuid } }),
+        ))
+        .unwrap();
+        let body: json::Value = json::from_slice(answer.body()).unwrap();
+        let refund = body["result"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["event"]["type"] == "MakerPaymentRefunded")
+            .unwrap_or_else(|| panic!("no refund event in {body}"));
+        assert_eq!(refund["event"]["data"], json!({ "tx_hex": "", "tx_hash": "" }));
+
+        TestCoin::ticker.mock_safe(|_| MockResult::Return("ticker"));
+        TestCoin::swap_contract_address.mock_safe(|_| MockResult::Return(None));
+        TestCoin::search_for_swap_tx_spend_my.mock_safe(|_, _, _, _, _, _, _, _| {
+            SEARCHES.fetch_add(1, Ordering::SeqCst);
+            MockResult::Return(Box::pin(futures::future::ready(Ok(None))))
+        });
+        mock_refund_rejected_then_accepted(0, NOT_IN_SENT_STATE_TEXT, &SENDS);
+        mock_confirmation_waits_counting(&WAITS);
+        let (swap, _) = block_on(MakerSwap::load_from_db_by_uuid(
+            ctx.clone(),
+            MmCoinEnum::Test(TestCoin::default()),
+            MmCoinEnum::Test(TestCoin::default()),
+            &uuid,
+        ))
+        .unwrap();
+        assert_eq!(swap.r().maker_payment_refund, Some(TransactionIdentifier::empty()));
+
+        let err = block_on(swap.recover_funds()).expect_err("a refunded swap is not recovered");
+        assert!(err.contains("Maker payment is refunded"), "{err}");
+        assert_eq!(SEARCHES.load(Ordering::SeqCst), 0, "nothing is looked up");
+        assert_eq!(SENDS.load(Ordering::SeqCst), 0, "nothing is built or sent");
+        assert_eq!(
+            WAITS.load(Ordering::SeqCst),
+            0,
+            "no confirmation wait takes the empty identifier"
+        );
     }
 
     /// T39.5.f: `recover_funds_of_swap` before the gate opens reports "too early", names the chain time it

@@ -291,6 +291,28 @@ impl Clone for UtxoRpcClientEnum {
 }
 
 impl UtxoRpcClientEnum {
+    /// The block times of the window of `count` blocks that ends at `starting_block`: the read the median time past
+    /// makes, shared with the expiry of a withdraw entry (CRD ch.38 R38.5B.10 item 5).
+    ///
+    /// # Errors
+    ///
+    /// The backend's error, or `Internal` for the lightwalletd backend, which serves no such read.
+    pub(crate) fn window_block_times(
+        &self,
+        starting_block: u64,
+        count: NonZeroU64,
+        policy: HeaderReadPolicy,
+    ) -> UtxoRpcFut<Vec<u32>> {
+        match self {
+            UtxoRpcClientEnum::Native(client) => client.window_block_times(starting_block, count),
+            UtxoRpcClientEnum::Electrum(client) => client.window_block_times(starting_block, count, policy),
+            #[cfg(not(target_arch = "wasm32"))]
+            UtxoRpcClientEnum::LightWalletD(_) => Box::new(futures01::future::err(MmError::new(
+                UtxoRpcError::Internal("the lightwalletd backend reads no block window".to_owned()),
+            ))),
+        }
+    }
+
     pub fn wait_for_confirmations(
         &self,
         tx_hash: H256Json,
