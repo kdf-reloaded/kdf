@@ -23,6 +23,9 @@ pub(crate) enum Reply {
     FailAfter(f64, String),
     /// An answer with this HTTP status, this `Retry-After` and this body.
     Http(u16, Option<&'static str>, String),
+    /// The reply the test sends on this channel, when it sends it; the node never answers when the sender is
+    /// dropped. A test that plays a node this way decides when the answer comes, without a clock.
+    When(futures::channel::oneshot::Receiver<Reply>),
 }
 
 /// One request as a stub node saw it.
@@ -99,29 +102,37 @@ impl NodeSender for StubSender {
             .unwrap()
             .push((call.host.clone(), call.method.clone()));
         self.bounds.lock().unwrap().push(bound_s);
-        let reply = (self.handler)(&call);
-        let ok = |body: String| Ok(NodeAnswer::new(http::StatusCode::OK, None, body.into_bytes()));
-        Box::pin(async move {
-            match reply {
-                Reply::Body(body) => ok(body),
-                Reply::Fail(text) => Err(text),
-                Reply::Hang => futures::future::pending().await,
-                Reply::BodyAfter(seconds, body) => {
-                    Timer::sleep(seconds).await;
-                    ok(body)
-                },
-                Reply::FailAfter(seconds, text) => {
-                    Timer::sleep(seconds).await;
-                    Err(text)
-                },
-                Reply::Http(status, retry_after, body) => Ok(NodeAnswer::new(
-                    http::StatusCode::from_u16(status).unwrap(),
-                    retry_after.map(str::to_owned),
-                    body.into_bytes(),
-                )),
-            }
-        })
+        Box::pin(play((self.handler)(&call)))
     }
+}
+
+/// What a stub node does with `reply`.
+fn play(reply: Reply) -> futures::future::BoxFuture<'static, Result<NodeAnswer, String>> {
+    let ok = |body: String| Ok(NodeAnswer::new(http::StatusCode::OK, None, body.into_bytes()));
+    Box::pin(async move {
+        match reply {
+            Reply::Body(body) => ok(body),
+            Reply::Fail(text) => Err(text),
+            Reply::Hang => futures::future::pending().await,
+            Reply::BodyAfter(seconds, body) => {
+                Timer::sleep(seconds).await;
+                ok(body)
+            },
+            Reply::FailAfter(seconds, text) => {
+                Timer::sleep(seconds).await;
+                Err(text)
+            },
+            Reply::Http(status, retry_after, body) => Ok(NodeAnswer::new(
+                http::StatusCode::from_u16(status).unwrap(),
+                retry_after.map(str::to_owned),
+                body.into_bytes(),
+            )),
+            Reply::When(sent) => match sent.await {
+                Ok(reply) => play(reply).await,
+                Err(_) => futures::future::pending().await,
+            },
+        }
+    })
 }
 
 /// A JSON-RPC success body for `request` whose `result` text is exactly `result_text`.

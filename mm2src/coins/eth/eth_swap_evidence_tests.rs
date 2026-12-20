@@ -985,6 +985,43 @@ fn spend_state_is_decided_past_a_node_that_refuses_every_log_range() {
     fx.assert_failover_unused();
 }
 
+/// CRD ch.17 T17.8.25: a node that becomes refused while an agreed read is running (it answers that it does not serve
+/// `eth_getLogs`) is a node without an answer for that read, which goes on with the other nodes and is decided by
+/// them. The reads that follow do not ask it for logs.
+#[test]
+fn t17_8_25_a_node_refused_during_an_agreed_read_is_skipped_by_the_reads_that_follow() {
+    let fx = Fixture::eth(&[A, B, C], listed(&[A, B, C]));
+    let refund = fx.refund(95);
+    for url in [A, B, C] {
+        fx.spent_on(url, REFUNDED, &refund);
+    }
+    let refusing = host_of(A);
+    *fx.world.hook.lock().unwrap() = Some(Arc::new(move |call: &Call| {
+        (call.host == refusing && call.method == "eth_getLogs").then(|| {
+            Reply::Body(error_body(
+                &call.request,
+                -32601,
+                "the method eth_getLogs does not exist/is not available",
+            ))
+        })
+    }));
+    let window = fx.coin.logs_window();
+
+    assert_eq!(fx.search(), Ok(refunded(&refund)));
+    // One request of node A, without a smaller one: the answer is not about the size.
+    assert_eq!(fx.log_ranges(A), [(80, 100)]);
+    assert_eq!(fx.log_ranges(B), [(80, 100)]);
+    assert_eq!(fx.log_ranges(C), [(80, 100)]);
+
+    fx.forget_requests();
+    assert_eq!(fx.search(), Ok(refunded(&refund)));
+    assert_eq!(fx.log_ranges(A), []);
+    assert_eq!(fx.log_ranges(B), [(80, 100)]);
+    assert_eq!(fx.log_ranges(C), [(80, 100)]);
+    assert_eq!(fx.coin.logs_window(), window);
+    fx.assert_failover_unused();
+}
+
 #[test]
 fn spend_state_one_answering_node_never_reads_as_not_spent() {
     let fx = Fixture::eth(&[A, B, C], listed(&[A, B, C]));
