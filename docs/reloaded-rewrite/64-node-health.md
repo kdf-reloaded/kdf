@@ -302,6 +302,13 @@ start above the cap refuses the launch with an error that names the key. (R64.5)
 
 **T64.8** *Enable wait.* The family tests of chapters 35, 38 and 39 cover R64.8.
 
+**T64.9** *`node_status`.* For an EVM platform with three scripted nodes in
+different states, the answer lists them in configured order with the fields of
+item 2 of the status note of 2026-12-19 after D64.3. A token answers its
+platform's record. No answer holds the path or query of a node URL that
+carries a key. A UTXO coin answers `FamilyNotSupported`, and an unknown ticker
+answers `NoSuchCoin`.
+
 ## 64.8 Deferred Work
 
 **D64.1** *Families still to adopt this chapter:* TRON, Tendermint, Solana, Sia
@@ -314,6 +321,41 @@ where it comes from is open with the maintainer.
 
 **D64.3** *Status answers.* Only `electrum_servers` shows the reason of a hold
 (chapter 38). A status answer for the other families is not part of this work.
+
+> **Status note (2026-12-19, Reloaded-original, clean side; maintainer
+> decision of 2026-12-19).** *`node_status`.* D64.3 is lifted for the EVM
+> family. Electrum keeps `electrum_servers`; adding it to this method is left
+> for later. No existing sentence is changed.
+>
+> 1. *Request.* `node_status`, mmrpc 2.0, with the param `coin` (a ticker).
+>    It is read-only and changes nothing.
+> 2. *Answer.* `family` (`"evm"`), `coin`, `platform` (the platform's ticker;
+>    for a platform, its own), `swap_depth_blocks` (*D* of chapter 35, status
+>    note of 2026-12-19 after T35.56, or `null` while unknown), `able_hosts`
+>    (the count of chapter 51, status note of 2026-12-19 on hosts that can read
+>    the swap history), and `nodes`, a list in the order of the configured
+>    list. Each element of `nodes` holds:
+>    - *Identity:* `name`, the host-only label of R35.1.14: scheme, host and
+>      port, never a path, a query or a key; and `position`, counted from 1.
+>    - *Health:* `hold` (`null`, or `{reason, until}` with the failure reason
+>      of R64.3, or `"set_aside"` for a node set aside without one, and a Unix
+>      time in seconds).
+>    - *Logs:* `logs` (`"serving"` or `"refused"`), `logs_refused_at` (a Unix
+>      time, or `null`) and `window` (the node's window in blocks, or `null`
+>      while it has none).
+>    - *Reads:* `lookback` (`{"state": "unknown"}`,
+>      `{"state": "reaches", "depth": d}` or `{"state": "short", "depth": d}`),
+>      `contract_call` (`"unknown"`, `"works"` or `"failed"`) and `fee_calls`
+>      (an object from method name to the same three values).
+>    - *Summary:* `last_probe` (a Unix time, or `null`) and `able` (a boolean).
+> 3. *Errors.* A ticker that is not active answers `NoSuchCoin`. An active
+>    coin of another family answers `FamilyNotSupported`, with the coin's
+>    ticker. Both use the mmrpc 2.0 error envelope (`error_type`,
+>    `error_data`), as `electrum_servers` does.
+> 4. *Tokens.* A token answers its platform's record, with its own `coin` and
+>    its platform's `platform`.
+>
+> No answer holds a URL, a key or a node's own error text. Test row T64.9.
 
 ## 64.9 Baseline Verifications
 
@@ -336,3 +378,8 @@ sentences of those chapters it amends is listed in their status notes.
   specifications).
 - *Sibling-allowlist consultations:* none.
 - *Forbidden corpus:* not consulted.
+- *Clean-side addition of 2026-12-19:* the status note after D64.3
+  (`node_status` for the EVM family) and the test row T64.9.
+  Reloaded-original; it records the maintainer's decision of 2026-12-19 and
+  rests on chapters 35 and 51 and on this repository's code. The forbidden
+  corpus was not consulted, and no sentence of the chapter was changed.

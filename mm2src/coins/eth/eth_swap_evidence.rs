@@ -116,21 +116,50 @@ impl EthCoin {
     /// series of attempts, at most once per window per host (one probe for a platform and all its tokens). A TRON
     /// coin, whose swaps are off, is ready. `mode` is who asks ([`crate::swap_evidence::ReadyMode`]).
     ///
+    /// Of the nodes, only those that are able for swap reads count (CRD ch.51, status note of 2026-12-19 on hosts that
+    /// can read the swap history; ch.35, status note of 2026-12-19 after T35.56, item 5): a coin listed with two or more
+    /// hosts is not ready while fewer than two hosts have an able node, and a coin with a trusted node while that node
+    /// is not able. This gates the start of a swap only; the reads of a running swap never look at it.
+    ///
     /// # Errors
     ///
     /// The text of [`crate::swap_evidence::not_ready_text`], which names the coin and the kind only.
     pub(crate) async fn evidence_ready(&self, mode: crate::swap_evidence::ReadyMode) -> Result<(), String> {
-        use crate::swap_evidence::{evidence_ready, shared_readiness_probes, HostReadiness, ReadyScope,
-                                   READY_WINDOW_SECS};
+        use super::eth_node_capability::{hosts_with_able_node, trusted_node_is_able};
+        use crate::swap_evidence::{evidence_ready, not_ready_text, shared_readiness_probes, HostReadiness,
+                                   NotReadyKind, ReadyScope, READY_WINDOW_SECS};
 
         if self.is_tron_family() {
             return Ok(());
         }
         let policy = self.swap_evidence_policy();
+        // Only the hosts with a node that is able for swap reads count (CRD ch.51, status note of 2026-12-19 on hosts
+        // that can read the swap history). A coin listed with two or more hosts needs two of them, whatever the
+        // single-host setting says; a trusted node must be able itself.
+        let counts_able = matches!(
+            policy,
+            SwapEvidencePolicy::TwoNodes { .. } | SwapEvidencePolicy::Trusted { .. }
+        );
+        let able = |instance: &Web3Instance| self.node_is_able(instance);
+        match &policy {
+            SwapEvidencePolicy::TwoNodes { .. } if hosts_with_able_node(&self.web3_instances, able).len() < 2 => {
+                return Err(not_ready_text(self.ticker(), NotReadyKind::TooFewHostsReadSwapHistory));
+            },
+            SwapEvidencePolicy::Trusted { node } if !trusted_node_is_able(&self.web3_instances, node, able) => {
+                return Err(not_ready_text(
+                    self.ticker(),
+                    NotReadyKind::TrustedNodeCannotReadSwapHistory,
+                ));
+            },
+            _ => (),
+        }
         let scope = format!("evm:{}", self.platform_ticker());
         // Of two entries of one host the probe takes the first that is not known to answer, so the left-out ones are
         // last.
-        let nodes = with_the_rest(nodes_to_ask(&self.web3_instances), &self.web3_instances, |_| true);
+        let mut nodes = with_the_rest(nodes_to_ask(&self.web3_instances), &self.web3_instances, |_| true);
+        if counts_able {
+            nodes.retain(able);
+        }
         evidence_ready(
             self.ticker(),
             &policy,

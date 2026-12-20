@@ -269,6 +269,16 @@ struct NodeLogState {
     warned: bool,
 }
 
+/// The logs state of one node: serving, or refused since `refused_at` (UNIX seconds).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NodeLogsState {
+    pub(crate) refused_at: Option<u64>,
+}
+
+impl NodeLogsState {
+    pub(crate) fn is_refused(&self) -> bool { self.refused_at.is_some() }
+}
+
 /// What a log read of a node that is asked on its own does first.
 #[derive(Debug, PartialEq)]
 enum DirectRead {
@@ -832,6 +842,25 @@ impl LogsWindow {
         self.with_node_states(|states| states.get(node).is_some_and(|state| state.refused_at.is_some()))
     }
 
+    /// The logs state of `node`, serving or refused since a time (CRD ch.17, status note of 2026-12-19 after R17.8.2,
+    /// item 3), as the record of what a node can do for a swap reads it (CRD ch.35, status note of 2026-12-19 after
+    /// T35.56, item 1).
+    pub(crate) fn logs_state(&self, node: &str) -> NodeLogsState {
+        NodeLogsState {
+            refused_at: self.with_node_states(|states| states.get(node).and_then(|state| state.refused_at)),
+        }
+    }
+
+    /// The window of `node` while the window of the coin is `w`, when the node has one of its own (CRD ch.17, status
+    /// note of 2026-12-14 after R17.8.2, items 1 and 2): read as at most `w`. `None` while it has none.
+    pub(crate) fn own_node_window(&self, node: &str, w: u64) -> Option<u64> {
+        self.with_node_windows(|windows| windows.get(node).map(|own| (*own).min(w)))
+    }
+
+    /// Makes `node` refused for log reads as an answer of it would (tests).
+    #[cfg(test)]
+    pub(crate) fn refuse_node_for_test(&self, node: &str) { self.refuse_node(node, "error -32601: method not found"); }
+
     /// Makes `node` refused for log reads from now on, for a direct read or on the failover path (the same status
     /// note, item 3), and writes the line of the refusal (item 5): at WARN the first time in the session, unless the
     /// node has had its one WARN line already, else at DEBUG. `answer` is the node's answer without the node's name.
@@ -1272,10 +1301,7 @@ impl EthCoin {
             self.logs_block_range,
             self.ticker.clone(),
         )
-        .with_owner(BackgroundOwner {
-            ctx: self.ctx.clone(),
-            coin: OwnerCoin::Instance(Arc::downgrade(&self.0)),
-        })
+        .with_owner(BackgroundOwner::of(self))
     }
 }
 
@@ -1322,16 +1348,34 @@ enum OwnerCoin {
 }
 
 /// Where a background request is registered while it runs: it is released from there when it has ended.
-struct Registration {
+pub(crate) struct Registration {
     work: Arc<CoinWork>,
     ctx: MmWeak,
 }
 
 impl BackgroundOwner {
+    /// The owner of work of `coin`: the work ends when the instance is removed and when the node stops. The probe of
+    /// what each node can do for a swap is such work too (CRD ch.35, status note of 2026-12-19 after T35.56, item 3).
+    pub(crate) fn of(coin: &EthCoin) -> BackgroundOwner {
+        BackgroundOwner {
+            ctx: coin.ctx.clone(),
+            coin: OwnerCoin::Instance(Arc::downgrade(&coin.0)),
+        }
+    }
+
+    /// The owner of work registered with `work`, in place of a registered instance, on the node `ctx` (tests).
+    #[cfg(test)]
+    pub(crate) fn of_work(ctx: MmWeak, work: Arc<CoinWork>) -> BackgroundOwner {
+        BackgroundOwner {
+            ctx,
+            coin: OwnerCoin::Work(work),
+        }
+    }
+
     /// Registers the background request `handle` with the work of its coin instance and with the node, so that the
     /// removal of the instance and the stop of the node abort it. `None` when the request is not to run: the node
     /// is gone or stopping, or the instance is not the registered instance of its ticker (it was removed).
-    async fn register(&self, handle: &AbortHandle) -> Option<Registration> {
+    pub(crate) async fn register(&self, handle: &AbortHandle) -> Option<Registration> {
         let work = match &self.coin {
             OwnerCoin::Instance(coin) => {
                 let coin = EthCoin(coin.upgrade()?);
@@ -1362,7 +1406,7 @@ impl BackgroundOwner {
 
 impl Registration {
     /// Releases the handle of a background request that has ended, from the work of its instance and from the node.
-    fn release(&self, handle: &AbortHandle) {
+    pub(crate) fn release(&self, handle: &AbortHandle) {
         self.work.release(handle);
         if let Some(ctx) = MmArc::from_weak(&self.ctx) {
             // `release` has aborted the handle; an aborted handle has nothing left to end.

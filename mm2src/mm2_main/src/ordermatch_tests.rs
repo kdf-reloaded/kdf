@@ -9251,6 +9251,22 @@ mod tendermint_saved_orders {
             );
         }
 
+        /// T82: a taker refused because too few hosts can read the swap history, or because the trusted node cannot,
+        /// gets the kind's text and is told to try again when the servers answer; no host is named.
+        #[test]
+        fn t82_the_taker_text_of_hosts_that_cannot_read_the_swap_history() {
+            assert_eq!(
+                taker_refusal_text(&not_ready_text("REL", NotReadyKind::TooFewHostsReadSwapHistory)),
+                "REL: swap evidence not available (fewer than two hosts can read the swap history); try again when \
+                 the coin's servers answer"
+            );
+            assert_eq!(
+                taker_refusal_text(&not_ready_text("REL", NotReadyKind::TrustedNodeCannotReadSwapHistory)),
+                "REL: swap evidence not available (the trusted node cannot read the swap history); try again when the \
+                 coin's servers answer"
+            );
+        }
+
         /// The text a taker gets while the chain time of a coin cannot be read says what is at stake, not that a
         /// server is silent.
         #[test]

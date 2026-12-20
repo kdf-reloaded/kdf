@@ -20,6 +20,8 @@
 //!    ([`super::node_set`]). Nodes that are in no set are asked in the coin's order and nothing is reported.
 //! 5. Every outbound request and inbound response fires the `RpcTransportEventHandler` callbacks so the
 //!    metrics layer keeps counting bytes per coin.
+//! 6. Every answer of a node of a set is told to the set's record of what the node can do for a swap (CRD ch.35,
+//!    status note of 2026-12-19 after T35.56, item 4), without a request of its own.
 //!
 //! # Public exports
 //!
@@ -584,8 +586,35 @@ fn start_exchange<'a>(
             Some(report),
         )
         .await;
+        learn_from_answer(node, method, is_batch, body, &judged.outcome);
         (position, judged.outcome)
     })
+}
+
+/// Tells the record of what `node` can do for a swap what its answer to the request `method` showed (CRD ch.35, status
+/// note of 2026-12-19 after T35.56, item 4): a result, or a JSON-RPC error. An exchange that ended without an answer
+/// teaches nothing, and neither does a batch or a node whose set is not kept.
+fn learn_from_answer(
+    node: &Node,
+    method: &str,
+    is_batch: bool,
+    body: &[u8],
+    outcome: &Result<ResponsePacket, NodeFailure>,
+) {
+    use crate::eth::eth_node_capability::AnswerSeen;
+
+    let Some(place) = node.place.as_ref().filter(|_| !is_batch) else {
+        return;
+    };
+    let answer = match outcome {
+        Ok(ResponsePacket::Single(response)) => match response.payload.as_success() {
+            Some(result) => AnswerSeen::Result(result.get()),
+            None => return,
+        },
+        Err(NodeFailure::JsonRpc { payload, .. }) => AnswerSeen::Error(&payload.message),
+        _ => return,
+    };
+    place.set().capabilities().learn(place.index(), method, body, answer);
 }
 
 /// What one request knows about the nodes it has asked.
