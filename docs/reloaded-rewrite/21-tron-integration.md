@@ -2732,6 +2732,17 @@ R21.B3 holds for a TRON coin whose coins-config entry says
    the cost of its fee. The maker's wait for its own claim of a TRON taker
    payment ends at its deadline, as for an EVM coin, and needs no such
    rule.
+9. A recovery (`recover_funds_of_swap`, and the recheck of a finished
+   swap's claim) that finds a TRON claim or refund an earlier recovery
+   call recorded does not broadcast it again. It reads the
+   transaction's expiration from the recorded bytes. Once the
+   expiration, the grace of 30 seconds and the solidification lag of 60
+   seconds have passed, the recorded transaction can no longer land, and
+   the recovery goes on to its new send after its own agreed look.
+   Before that, the call sends nothing and answers that the recorded
+   transaction may still be mined and to call the recovery again in a
+   few minutes. Bytes that are not a TRON transaction are answered as
+   unknown, with a text that says nothing was sent.
 
 R21.B1 still holds: the counterparty of a TRON swap is a KDF Reloaded
 node of this tree or later. Neither reference release has a TRON swap,

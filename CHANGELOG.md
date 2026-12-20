@@ -309,9 +309,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   under two host names. The counterparty must run KDF Reloaded from this release on. GLEEC KDF has no TRON swap,
   and earlier KDF Reloaded releases keep every TRON coin wallet-only. A TRON claim that the chain no longer has is
   signed again once the nodes agree the payment is unspent and 150 seconds have passed: a TRON transaction expires
-  after 60 seconds, and the nodes' solidified state, which the swap reads, trails the newest block by about a minute. The error of an EVM operation refused for a
-  TRON coin now reads "The EVM operation (<name>) is not available for TRON coins". Detail: PR #679; CRD ch.21
-  R21.B1 to R21.B3, status notes of 2026-12-20.
+  after 60 seconds, and the nodes' solidified state, which the swap reads, trails the newest block by about a minute.
+  A recovery that finds a TRON transaction an earlier recovery call recorded sends a new one once the recorded one
+  has expired by the same bound. Before that it answers to call it again later. Nothing is broadcast again. The
+  error of an EVM operation refused for a TRON coin now reads "The EVM operation (<name>) is not available for TRON
+  coins". Detail: PR #679; CRD ch.21 R21.B1 to R21.B3, status notes of 2026-12-20.
 
 #### Start-up and configuration
 

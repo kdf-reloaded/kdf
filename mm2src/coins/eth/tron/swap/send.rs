@@ -90,6 +90,14 @@ pub(crate) const SOLIDIFICATION_LAG_SECS: u64 = 60;
 /// and not seen is gone.
 pub(crate) const CLAIM_EXPIRY_BOUND_SECS: u64 =
     DEFAULT_EXPIRATION_SEC + (EXPIRY_GRACE_MS / 1000) as u64 + SOLIDIFICATION_LAG_SECS;
+/// Whether a recorded TRON transaction (a claim or a refund an earlier call sent) can no longer land and, had it been
+/// mined in its window, would already be solidified: `now_ms` is at least its `expiration_ms` plus the grace and the
+/// solidification lag, all in milliseconds. A recovery then goes on with a new transaction.
+pub(crate) fn recorded_transaction_has_lapsed(expiration_ms: i64, now_ms: i64) -> bool {
+    // The same three parts as [`CLAIM_EXPIRY_BOUND_SECS`]; the expiration already carries the lifetime.
+    let lag_ms = EXPIRY_GRACE_MS.saturating_add(SOLIDIFICATION_LAG_SECS as i64 * 1000);
+    now_ms >= expiration_ms.saturating_add(lag_ms)
+}
 /// The lifetime of a TRON transaction, counted from the time of the head block it was built on, in milliseconds.
 const TX_LIFETIME_MS: i64 = DEFAULT_EXPIRATION_SEC as i64 * 1000;
 /// The most pages of the account's transaction listing the own-payment question reads.
