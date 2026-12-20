@@ -1034,7 +1034,44 @@ fn the_secret_of_the_event_is_taken_from_the_agreed_receipt_and_checked_against_
     ));
 }
 
-// ---- discovery (A6) ----------------------------------------------------------------------------------------------
+/// T83 with T85 (CRD ch.51 §51.6G, status notes of 2026-12-19 and 2026-12-20): the read of the secret from a found
+/// spend concludes, so inside a relaxing scope one answering host gives no secret either. The read is undetermined,
+/// which keeps the wait for the secret, and the scope counts no single answer.
+#[test]
+fn t83_one_answering_host_gives_no_secret_from_a_found_spend_in_a_relaxing_scope() {
+    use crate::one_host_refund::{within, OneHostScope};
+    let me = my_address_of_test_coin();
+    // The call carries another secret, so the secret can only come from the receipt's event.
+    let call = TronSwapCall::ReceiverSpend {
+        id: pay_id(),
+        amount: U256::from(UNITS),
+        secret: [0x01; 32],
+        token: None,
+        sender: counterparty().1,
+    };
+    let spend = call_tx(&me, &contract(), &call, 0);
+    let with_logs = |index: u8| {
+        Node::start(
+            index,
+            World::new().with_tx(&spend, 101, "SUCCESS", vec![spent_log(&contract(), pay_id(), SECRET)]),
+        )
+    };
+    let (answering, down) = (with_logs(0), with_logs(1));
+    down.edit(|w| w.down = true);
+    let (_ctx, coin) = coin_over(&[&answering, &down], None, 1);
+    let scope = OneHostScope::relaxing();
+    let read = block_on(within(
+        scope.clone(),
+        extract_secret_from_spend(&coin, &secret_hash(), &spend.to_bytes()),
+    ));
+    match read {
+        Err(TronSwapError::Undetermined(text)) => assert!(crate::swap_evidence::is_undetermined(&text), "{text}"),
+        other => panic!("expected an undetermined read, got {other:?}"),
+    }
+    assert_eq!(scope.single_answers(), 0, "one host's answer was counted");
+}
+
+// ---- discovery (A6)----------------------------------------------------------------------------------------------
 
 /// A node whose chain has the payment in block 100, the spend candidate `spend` in block 101 and a head of 102.
 fn discovery_node(index: u8, me: &TronAddress, payment: &TronSwapTx, candidates: &[(&TronSwapTx, &str, Json)]) -> Node {
