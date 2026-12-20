@@ -3,6 +3,10 @@
 //! their answers. The already-sent read of our own payment (ch.21 §21.11D) asks the same agreement of `payments(id)`
 //! at each node's head, and the readiness probe asks one node for its solidified head block.
 //!
+//! The receipt of a transaction is read the same way (CRD ch.51 R100, ch.21 R21.B5): each node's receipt, and for a
+//! success that node's solidified head block. A transaction is at depth N when the nodes agree on its receipt, a
+//! success in block b, and the lower of their solidified heads h gives h − b + 1 ≥ N; depth 1 means solidified.
+//!
 //! # Invariants
 //!
 //! - An answer is the answer of one named node: no failover stands in for a node that does not answer.
@@ -11,13 +15,14 @@
 //!   node and the "fewer than two answers" outcome are the engine's. No error is ever mapped to a state.
 
 use super::REVEALING_CLAIM_LOCK_MARGIN_SECS;
-use crate::eth::tron::api::{GetNowBlockResponse, TriggerConstantContractResponse, TriggerConstantDataRequest,
-                            TronApiClient, TronApiError};
+use crate::eth::tron::api::{GetNowBlockResponse, TransactionInfoResponse, TriggerConstantContractResponse,
+                            TriggerConstantDataRequest, TronApiClient, TronApiError, TxByIdRequest};
 use crate::eth::tron::swap::{decode_payments_output, encode_payments_query, PaymentRecord, PaymentState, TronSwapError};
 use crate::eth::tron::TronAddress;
 use crate::swap_evidence::{self, node_name, Agreement, SwapEvidencePolicy, Undetermined, UndeterminedReason};
 use common::log::debug;
 use serde::Serialize;
+use std::sync::{Mutex, PoisonError};
 
 /// The solidified head block of a node (CRD ch.21 D21.B8: only blocks the super-representative majority confirmed).
 const SOLIDITY_NOW_BLOCK: &str = "/walletsolidity/getnowblock";
@@ -28,6 +33,8 @@ const SOLIDITY_TRIGGER: &str = "/walletsolidity/triggerconstantcontract";
 const HEAD_NOW_BLOCK: &str = "/wallet/getnowblock";
 /// The constant-contract call on the state of the head block.
 const HEAD_TRIGGER: &str = "/wallet/triggerconstantcontract";
+/// The receipt of a transaction: its block and its execution result.
+const TX_INFO: &str = "/wallet/gettransactioninfobyid";
 
 #[derive(Serialize)]
 struct Empty {}
@@ -324,6 +331,174 @@ pub(in crate::eth::tron::swap) async fn agreed_claim_read(
                 read.chain_time_s.saturating_add(REVEALING_CLAIM_LOCK_MARGIN_SECS) < read.record.lock_time,
             )
         },
+    )
+    .await
+}
+
+/// What one node holds of the receipt of a transaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::eth::tron::swap) enum Receipt {
+    /// The node has the transaction in no block.
+    NotInBlock,
+    /// In `block`, executed with success.
+    Success { block: u64 },
+    /// In `block`, and its execution did not succeed: the result as the node names it.
+    Failed { block: u64, result: String },
+}
+
+/// The receipt `info` describes. `contract_call` says whether an execution result is required: a contract call
+/// whose receipt carries none did not succeed.
+fn receipt_of(info: &TransactionInfoResponse, contract_call: bool) -> Receipt {
+    let Some(block) = info.block_number else {
+        return Receipt::NotInBlock;
+    };
+    match info.receipt.as_ref().and_then(|receipt| receipt.result.as_deref()) {
+        Some("SUCCESS") => Receipt::Success { block },
+        Some(other) => Receipt::Failed {
+            block,
+            result: other.to_owned(),
+        },
+        None if contract_call => Receipt::Failed {
+            block,
+            result: "the receipt carries no execution result".to_owned(),
+        },
+        None => Receipt::Success { block },
+    }
+}
+
+/// The receipt of `txid` as the node `index` alone holds it.
+async fn info_of_node(api: &TronApiClient, index: usize, txid: &str) -> Result<TransactionInfoResponse, TronSwapError> {
+    let request = TxByIdRequest { value: txid.to_owned() };
+    api.post_to_node(index, TX_INFO, &request, |_| Ok(()))
+        .await
+        .map_err(TronSwapError::Node)
+}
+
+/// The number of the solidified head block of the node `index`.
+async fn solidified_number_of_node(api: &TronApiClient, index: usize) -> Result<u64, TronSwapError> {
+    let head: GetNowBlockResponse = api
+        .post_to_node(index, SOLIDITY_NOW_BLOCK, &Empty {}, check_head)
+        .await
+        .map_err(TronSwapError::Node)?;
+    Ok(head.block_header.raw_data.number)
+}
+
+/// What the agreed receipt of a transaction says (CRD ch.51 R100, ch.21 R21.B5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::eth::tron::swap) enum AgreedReceipt {
+    /// The nodes agree the transaction is in no block.
+    NotInBlock,
+    /// The nodes agree on a success in `block`, which the lower of their solidified heads does not yet put at the
+    /// depth asked.
+    Shallow { block: u64 },
+    /// The nodes agree on a success in `block`, at the depth asked.
+    Deep { block: u64 },
+    /// The nodes agree the transaction did not succeed in `block`, which is above the lower of their solidified
+    /// heads: the block can still be replaced, so the failure is not yet final.
+    ShallowFailure { block: u64 },
+    /// The nodes agree the transaction was mined and did not succeed, in a block at or below the lower of their
+    /// solidified heads.
+    Failed { result: String },
+}
+
+/// Whether a receipt in `block` is at depth `confirmations` under the solidified head `head`: `head − block + 1 ≥
+/// confirmations`, and never while the block is above the head (it is not solidified then).
+fn at_depth(head: u64, block: u64, confirmations: u64) -> bool {
+    head.checked_sub(block)
+        .is_some_and(|below| below.saturating_add(1) >= confirmations)
+}
+
+/// The receipt of `txid` the nodes of the policy agree on, and its depth (CRD ch.51 R100, ch.21 R21.B5). Each node is
+/// asked for its receipt and, for a receipt in a block, for its solidified head block. The nodes must agree on the receipt: the
+/// same success in the same block, the same failed result in the same block, or no block on both. The depth of an
+/// agreed success counts on the lower of the agreeing nodes' solidified heads, so one node that is behind holds the
+/// answer at [`AgreedReceipt::Shallow`]. An agreed failure is final only once its block is at or below the same lower
+/// head (depth 1); until then the answer is [`AgreedReceipt::ShallowFailure`], which every caller reads as "not
+/// yet". `contract_call` says whether an execution result is required.
+///
+/// # Errors
+///
+/// [`TronSwapError::Undetermined`], whose text carries the core's marker, when a node fails or the nodes disagree on
+/// the receipt.
+pub(in crate::eth::tron::swap) async fn agreed_receipt(
+    api: &TronApiClient,
+    policy: &SwapEvidencePolicy,
+    txid: &str,
+    contract_call: bool,
+    confirmations: u64,
+) -> Result<AgreedReceipt, TronSwapError> {
+    // The solidified head of every node whose answer `agree` counted. `agree` hands back one answer, and the depth
+    // counts on the lower head of the agreeing nodes. A head is kept only with a complete answer: in an agreed read
+    // the complete answers are exactly the ones the agreement compared.
+    let heads: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    let heads_ref = &heads;
+    let receipt = agreed_answer(
+        api,
+        policy,
+        |index| async move {
+            let receipt = receipt_of(&info_of_node(api, index, txid).await?, contract_call);
+            if let Receipt::Success { .. } | Receipt::Failed { .. } = receipt {
+                let head = solidified_number_of_node(api, index).await?;
+                heads_ref.lock().unwrap_or_else(PoisonError::into_inner).push(head);
+            }
+            Ok(receipt)
+        },
+        |receipt: &Receipt| receipt.clone(),
+    )
+    .await?;
+    let lower = heads
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .min()
+        .copied();
+    // One depth rule for both outcomes: a success counts at the depth asked, a failure once it is solidified.
+    let solidified_at = |block: u64, depth: u64| lower.is_some_and(|head| at_depth(head, block, depth));
+    Ok(match receipt {
+        Receipt::NotInBlock => AgreedReceipt::NotInBlock,
+        Receipt::Failed { block, result } => {
+            if solidified_at(block, 1) {
+                AgreedReceipt::Failed { result }
+            } else {
+                AgreedReceipt::ShallowFailure { block }
+            }
+        },
+        Receipt::Success { block } => {
+            if solidified_at(block, confirmations) {
+                AgreedReceipt::Deep { block }
+            } else {
+                AgreedReceipt::Shallow { block }
+            }
+        },
+    })
+}
+
+/// The receipt of `txid` the nodes of the policy agree on, with the facts `facts` reads from each node's receipt
+/// (CRD ch.51 R100): the nodes must agree on both. The facts are compared by value and printed only through their
+/// `Debug` form, which must carry no secret.
+///
+/// # Errors
+///
+/// [`TronSwapError::Undetermined`], whose text carries the core's marker, when a node fails or the nodes disagree.
+pub(in crate::eth::tron::swap) async fn agreed_receipt_facts<K>(
+    api: &TronApiClient,
+    policy: &SwapEvidencePolicy,
+    txid: &str,
+    contract_call: bool,
+    facts: impl Fn(&TransactionInfoResponse) -> K,
+) -> Result<(Receipt, K), TronSwapError>
+where
+    K: Clone + PartialEq + std::fmt::Debug,
+{
+    let facts = &facts;
+    agreed_answer(
+        api,
+        policy,
+        |index| async move {
+            let info = info_of_node(api, index, txid).await?;
+            Ok((receipt_of(&info, contract_call), facts(&info)))
+        },
+        |answer: &(Receipt, K)| answer.clone(),
     )
     .await
 }

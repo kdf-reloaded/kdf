@@ -167,6 +167,12 @@ struct World {
     /// The token's `basisPointsRate()` and `maximumFee()`; `None` is a token without that getter (the call reverts).
     rate: Option<u64>,
     maximum: Option<u64>,
+    /// The host does not answer: every endpoint answers HTTP 500.
+    down: bool,
+    /// The number of the solidified head block, when it is not the head block's.
+    solid_number: Option<u64>,
+    /// The nodes a broadcast transaction reaches too, as the network carries it to them.
+    relay: Vec<std::sync::Weak<Mutex<World>>>,
 }
 
 impl World {
@@ -191,6 +197,9 @@ impl World {
             balance_down: false,
             rate: None,
             maximum: None,
+            down: false,
+            solid_number: None,
+            relay: Vec::new(),
         }
     }
 
@@ -274,6 +283,9 @@ fn answer(world: &Mutex<World>, path: &str, body: &str) -> Reply {
         .is_some_and(|data| data.starts_with("0716326d"));
     let selector_of = |signature: &str| hex::encode(&keccak256(signature.as_bytes()).as_slice()[..4]);
     let data = request["data"].as_str().unwrap_or("");
+    if w.down {
+        return Reply::status(500, "down");
+    }
     match path {
         "/wallet/triggerconstantcontract" if data.starts_with(&selector_of("basisPointsRate()")) => {
             setting_reply(w.rate)
@@ -281,7 +293,7 @@ fn answer(world: &Mutex<World>, path: &str, body: &str) -> Reply {
         "/wallet/triggerconstantcontract" if data.starts_with(&selector_of("maximumFee()")) => setting_reply(w.maximum),
         "/wallet/getnowblock" => Reply::ok(&now_block(w.head_number, w.head_time_ms)),
         "/walletsolidity/getnowblock" => match w.solid_time_ms {
-            Some(time) => Reply::ok(&now_block(w.head_number, time)),
+            Some(time) => Reply::ok(&now_block(w.solid_number.unwrap_or(w.head_number), time)),
             None => Reply::status(500, "down"),
         },
         "/wallet/triggerconstantcontract" if payments_call => payments_reply(w.ordinary),
@@ -315,6 +327,15 @@ fn answer(world: &Mutex<World>, path: &str, body: &str) -> Reply {
             w.infos.insert(txid(&tx), info);
             w.txs.insert(txid(&tx), tx.clone());
             w.broadcasts.push(tx.clone());
+            let relay = w.relay.clone();
+            drop(w);
+            // The other nodes hold the transaction too, each with the receipt its own chain gives it.
+            for peer in relay.iter().filter_map(std::sync::Weak::upgrade) {
+                let mut p = peer.lock().unwrap_or_else(|e| e.into_inner());
+                let info = info_json(&txid(&tx), p.broadcast_block, &p.broadcast_result.clone(), vec![]);
+                p.infos.insert(txid(&tx), info);
+                p.txs.insert(txid(&tx), tx.clone());
+            }
             Reply::ok(&json!({ "result": true, "txid": txid(&tx) }).to_string())
         },
         "/wallet/gettransactionbyid" => match w.txs.get(request["value"].as_str().unwrap_or("")) {
@@ -366,6 +387,18 @@ impl Node {
     fn url(&self) -> String { self.stub.url() }
 
     fn edit(&self, edit: impl FnOnce(&mut World)) { edit(&mut self.world.lock().unwrap_or_else(|e| e.into_inner())) }
+}
+
+/// Links the nodes into one network: a transaction broadcast to one of them reaches the others.
+fn link(nodes: &[&Node]) {
+    for node in nodes {
+        let others: Vec<_> = nodes
+            .iter()
+            .filter(|other| !Arc::ptr_eq(&other.world, &node.world))
+            .map(|other| Arc::downgrade(&other.world))
+            .collect();
+        node.edit(|w| w.relay = others);
+    }
 }
 
 /// A TRX coin over the nodes, the node at `evidence` named as the evidence node when given.
@@ -420,9 +453,12 @@ fn payment_node(index: u8, payment: &TronSwapTx, me: &TronAddress, state: u8) ->
     Node::start(index, world)
 }
 
-/// Two nodes that agree the payment is `PaymentSent` and far from its lock time: what the revealing claim needs.
+/// Two linked nodes that agree the payment is `PaymentSent` and far from its lock time: what the revealing claim
+/// needs.
 fn claim_nodes(payment: &TronSwapTx, me: &TronAddress) -> (Node, Node) {
-    (payment_node(0, payment, me, 1), payment_node(1, payment, me, 1))
+    let (a, b) = (payment_node(0, payment, me, 1), payment_node(1, payment, me, 1));
+    link(&[&a, &b]);
+    (a, b)
 }
 
 fn broadcast_count(nodes: &[&Node]) -> usize {
@@ -672,7 +708,8 @@ fn the_dex_fee_is_a_transfer_to_the_fee_address() {
     let fee = fee_tx(&fee_to, 1_000_000);
     let node = Node::start(0, World::new().with_tx(&fee, 101, "SUCCESS", vec![]));
     let _ = &me;
-    let (_ctx, coin) = coin_over(&[&node], None, 1);
+    // The node is the evidence node: its receipt alone decides (CRD ch.51 R100).
+    let (_ctx, coin) = coin_over(&[&node], Some(0), 1);
     let amount = BigDecimal::from_str("1").unwrap();
     let run = |tx: &TronSwapTx, amount: &BigDecimal, min_block: u64| {
         block_on(validate_fee_with(
@@ -903,8 +940,10 @@ fn a_secret_is_used_only_when_its_hash_matches() {
     assert!(extract_secret(&secret_hash(), &refund.to_bytes()).is_err());
 }
 
+/// CRD ch.51 R86, R100: the secret of the event is read from the receipt the two hosts agree on, and checked against
+/// the hash.
 #[test]
-fn the_secret_of_the_event_is_taken_from_one_answer_and_checked_against_the_hash() {
+fn the_secret_of_the_event_is_taken_from_the_agreed_receipt_and_checked_against_the_hash() {
     let me = my_address_of_test_coin();
     // A spend whose call carries another secret than the event: only the event's value can match.
     let call = TronSwapCall::ReceiverSpend {
@@ -915,19 +954,23 @@ fn the_secret_of_the_event_is_taken_from_one_answer_and_checked_against_the_hash
         sender: counterparty().1,
     };
     let spend = call_tx(&me, &contract(), &call, 0);
-    let with_logs = |secret: [u8; 32]| {
+    let with_logs = |index: u8, secret: [u8; 32]| {
         Node::start(
-            0,
+            index,
             World::new().with_tx(&spend, 101, "SUCCESS", vec![spent_log(&contract(), pay_id(), secret)]),
         )
     };
-    let good = with_logs(SECRET);
-    let (_ctx, coin) = coin_over(&[&good], None, 1);
+    let (a, b) = (with_logs(0, SECRET), with_logs(1, SECRET));
+    let (_ctx, coin) = coin_over(&[&a, &b], None, 1);
     let secret = block_on(extract_secret_from_spend(&coin, &secret_hash(), &spend.to_bytes())).unwrap();
     assert_eq!(secret, SECRET.to_vec());
-    let bad = with_logs([0x02; 32]);
-    let (_ctx, coin) = coin_over(&[&bad], None, 1);
-    assert!(block_on(extract_secret_from_spend(&coin, &secret_hash(), &spend.to_bytes())).is_err());
+    // An agreed success whose event carries another value: no secret.
+    let (a, b) = (with_logs(0, [0x02; 32]), with_logs(1, [0x02; 32]));
+    let (_ctx, coin) = coin_over(&[&a, &b], None, 1);
+    assert!(matches!(
+        block_on(extract_secret_from_spend(&coin, &secret_hash(), &spend.to_bytes())),
+        Err(TronSwapError::Mismatch { field: "secret" })
+    ));
 }
 
 // ---- discovery (A6) ----------------------------------------------------------------------------------------------
@@ -1302,8 +1345,10 @@ fn a_secret_that_does_not_open_the_hash_is_never_sent() {
     assert!(node.world.lock().unwrap().broadcasts.is_empty());
 }
 
+/// CRD ch.51 R100, ch.21 R21.B5: a receipt of our spend that both hosts agree is not a success is a mined and
+/// failed transaction: the error carries the core's marker, and the transaction is kept.
 #[test]
-fn a_reverted_receipt_of_our_spend_is_reverted_and_keeps_the_transaction() {
+fn an_agreed_failed_receipt_of_our_spend_is_mined_and_failed_and_keeps_the_transaction() {
     let me = my_address_of_test_coin();
     let payment = good_payment(&me);
     let (a, b) = claim_nodes(&payment, &me);
@@ -1312,8 +1357,14 @@ fn a_reverted_receipt_of_our_spend_is_reverted_and_keeps_the_transaction() {
     }
     let (_ctx, coin) = coin_over(&[&a, &b], None, 1);
     let failure = reveal(&coin, &payment).expect_err("a reverted spend");
-    assert!(matches!(failure.error, TronSwapError::Reverted { .. }));
-    assert!(failure.tx.is_some());
+    let sent = failure.tx.clone().expect("the transaction is kept");
+    match &failure.error {
+        TronSwapError::MinedAndFailed { txid: failed, .. } => assert_eq!(*failed, txid(&sent)),
+        other => panic!("expected a mined and failed spend, got {other:?}"),
+    }
+    let text = TransactionErr::from(failure).get_plain_text_format();
+    assert!(crate::swap_evidence::is_mined_and_failed(&text), "{text}");
+    assert!(text.contains(&txid(&sent)), "{text}");
 }
 
 #[test]
@@ -1333,6 +1384,7 @@ fn our_refund_goes_to_the_selected_contract_with_our_own_payment() {
     let me = my_address_of_test_coin();
     let own = own_payment(&me);
     let (a, b) = (own_payment_node(0, &own, 1), own_payment_node(1, &own, 1));
+    link(&[&a, &b]);
     let (_ctx, coin) = coin_over(&[&a, &b], None, 1);
     let tx = block_on(refund_payment_with(
         &coin,
@@ -1348,6 +1400,8 @@ fn our_refund_goes_to_the_selected_contract_with_our_own_payment() {
 }
 
 // ---- the claim whose secret is public (taker claims the maker payment) -----------------------------------------
+
+// One node, named as the evidence node, so that its receipt alone confirms the claim (CRD ch.51 R100).
 
 fn public_claim(coin: &EthCoin, payment: &TronSwapTx) -> Result<TronSwapTx, super::watch::OwnStepFailure> {
     block_on(spend_payment_with(
@@ -1366,7 +1420,7 @@ fn a_public_secret_claim_is_sent_despite_a_reverting_dry_run_with_the_fallback_f
     let payment = good_payment(&me);
     let node = payment_node(0, &payment, &me, 1);
     node.edit(|w| w.dry_run_reverts = true);
-    let (_ctx, coin) = coin_over(&[&node], None, 1);
+    let (_ctx, coin) = coin_over(&[&node], Some(0), 1);
     let tx = public_claim(&coin, &payment).expect("the claim is sent anyway");
     assert_eq!(tx.raw().fee_limit, PUBLIC_SECRET_CLAIM_FALLBACK_FEE_LIMIT_SUN as i64);
     let sent = node.world.lock().unwrap().broadcasts.clone();
@@ -1386,7 +1440,7 @@ fn a_public_secret_claim_has_no_time_gate() {
     node.edit(|w| {
         w.solid_time_ms = Some((i64::from(LOCK_TIME) + 100_000) * 1000);
     });
-    let (_ctx, coin) = coin_over(&[&node], None, 1);
+    let (_ctx, coin) = coin_over(&[&node], Some(0), 1);
     public_claim(&coin, &payment).expect("sent past the lock time");
 }
 
@@ -1409,7 +1463,7 @@ fn a_failed_state_read_does_not_block_a_public_secret_claim() {
     let payment = good_payment(&me);
     let node = payment_node(0, &payment, &me, 1);
     node.edit(|w| w.ordinary = None);
-    let (_ctx, coin) = coin_over(&[&node], None, 1);
+    let (_ctx, coin) = coin_over(&[&node], Some(0), 1);
     public_claim(&coin, &payment).expect("sent although the read failed");
 }
 
@@ -2246,4 +2300,402 @@ fn the_tron_readiness_probe_is_bounded_by_the_probe_bound() {
         "{:?}",
         started.elapsed()
     );
+}
+
+// ---- the agreed depth of a receipt (CRD ch.51 R100, ch.21 R21.B5) -------------------------------------------------
+
+/// The engine's confirmation wait of `tx` at depth `confirmations`, with a window of about one second and one read
+/// a second.
+fn confirm(coin: &EthCoin, tx: &TronSwapTx, confirmations: u64) -> Result<(), TronSwapError> {
+    let wait_until = common::now_ms() / 1000 + 1;
+    block_on(super::watch::wait_for_confirmations(
+        coin,
+        &tx.to_bytes(),
+        confirmations,
+        wait_until,
+        1,
+    ))
+}
+
+/// CRD ch.51 R100, ch.21 R21.B5: a transaction is confirmed only on the receipt and the solidified head of both
+/// hosts of the policy. One host's receipt and head, while the other host does not answer, confirm nothing: the
+/// answer is undetermined, with the core's marker.
+#[test]
+fn one_host_alone_confirms_nothing_while_the_other_host_does_not_answer() {
+    let me = my_address_of_test_coin();
+    let payment = good_payment(&me);
+    let (a, b) = (payment_node(0, &payment, &me, 1), payment_node(1, &payment, &me, 1));
+    b.edit(|w| w.down = true);
+    let (_ctx, coin) = coin_over(&[&a, &b], None, 1);
+    let text = confirm(&coin, &payment, 1)
+        .expect_err("one host alone confirms nothing")
+        .to_string();
+    assert!(crate::swap_evidence::is_undetermined(&text), "{text}");
+}
+
+/// A node that holds `tx` in `block` with the receipt result `result`, and whose solidified head is `solid`.
+fn depth_node(index: u8, tx: &TronSwapTx, block: u64, result: &str, solid: u64) -> Node {
+    let mut world = World::new().with_tx(tx, block, result, vec![]);
+    world.solid_number = Some(solid);
+    Node::start(index, world)
+}
+
+/// Panics unless `result` is "not yet": the window ended on an agreed read that is not deep enough, unmarked.
+fn assert_not_yet(result: Result<(), TronSwapError>) {
+    match result {
+        Err(TronSwapError::NotYetFinal) => {},
+        other => panic!("expected not yet, got {other:?}"),
+    }
+}
+
+/// CRD ch.51 R100, ch.21 R21.B5: two hosts agree on the receipt in block b, and the transaction is at depth N once the
+/// lower of their solidified heads h gives h − b + 1 ≥ N.
+#[test]
+fn the_depth_counts_on_the_lower_of_the_two_solidified_heads() {
+    let me = my_address_of_test_coin();
+    let payment = good_payment(&me);
+    let (a, b) = (
+        depth_node(0, &payment, 100, "SUCCESS", 103),
+        depth_node(1, &payment, 100, "SUCCESS", 101),
+    );
+    let (_ctx, coin) = coin_over(&[&a, &b], None, 1);
+    confirm(&coin, &payment, 2).expect("the lower head 101 puts block 100 at depth 2");
+    assert_not_yet(confirm(&coin, &payment, 3));
+}
+
+/// CRD ch.51 R100, ch.21 R21.B5: depth 1 means solidified on both hosts; one host's solidified head past the block
+/// and the other's below it is "not yet", not undetermined.
+#[test]
+fn one_solidified_head_past_the_block_and_the_other_below_it_is_not_yet() {
+    let me = my_address_of_test_coin();
+    let payment = good_payment(&me);
+    let (a, b) = (
+        depth_node(0, &payment, 100, "SUCCESS", 102),
+        depth_node(1, &payment, 100, "SUCCESS", 99),
+    );
+    let (_ctx, coin) = coin_over(&[&a, &b], None, 1);
+    assert_not_yet(confirm(&coin, &payment, 1));
+}
+
+/// CRD ch.51 R100: a host whose solidified head cannot be read leaves the depth undetermined, with the marker.
+#[test]
+fn a_host_whose_solidified_head_fails_leaves_the_depth_undetermined() {
+    let me = my_address_of_test_coin();
+    let payment = good_payment(&me);
+    let (a, b) = (
+        depth_node(0, &payment, 100, "SUCCESS", 102),
+        depth_node(1, &payment, 100, "SUCCESS", 102),
+    );
+    b.edit(|w| w.solid_time_ms = None);
+    let (_ctx, coin) = coin_over(&[&a, &b], None, 1);
+    assert_marked(&confirm(&coin, &payment, 1).expect_err("undetermined").to_string(), &[
+        &a, &b,
+    ]);
+    // One host that does not answer at all.
+    b.edit(|w| {
+        w.solid_time_ms = Some(BLOCK_TIME_MS);
+        w.down = true;
+    });
+    assert_marked(&confirm(&coin, &payment, 1).expect_err("undetermined").to_string(), &[
+        &a, &b,
+    ]);
+}
+
+/// CRD ch.51 R100, ch.21 R21.B5: hosts that disagree on the receipt (its block, its result, or one has it and the
+/// other not) leave the depth undetermined, with the marker, whatever their heads.
+#[test]
+fn hosts_that_disagree_on_the_receipt_leave_the_depth_undetermined() {
+    let me = my_address_of_test_coin();
+    let payment = good_payment(&me);
+    let cases = [
+        ("another block", depth_node(1, &payment, 101, "SUCCESS", 110)),
+        ("another result", depth_node(1, &payment, 100, "REVERT", 110)),
+        ("no receipt", {
+            let mut world = World::new();
+            world.solid_number = Some(110);
+            Node::start(1, world)
+        }),
+    ];
+    for (case, b) in cases {
+        let a = depth_node(0, &payment, 100, "SUCCESS", 110);
+        let (_ctx, coin) = coin_over(&[&a, &b], None, 1);
+        let text = confirm(&coin, &payment, 1).expect_err(case).to_string();
+        assert_marked(&text, &[&a, &b]);
+    }
+}
+
+/// CRD ch.51 R100: under the trusted-node policy that node alone decides the depth, and another node never stands in
+/// for it.
+#[test]
+fn the_evidence_node_alone_decides_the_depth() {
+    let me = my_address_of_test_coin();
+    let payment = good_payment(&me);
+    let a = depth_node(0, &payment, 100, "SUCCESS", 102);
+    let b = Node::start(1, World::new());
+    b.edit(|w| w.down = true);
+    let (_ctx, coin) = coin_over(&[&a, &b], Some(0), 1);
+    confirm(&coin, &payment, 1).expect("the evidence node's receipt and head confirm");
+    // The other node disagrees: it is not asked to outvote the evidence node.
+    b.edit(|w| w.down = false);
+    confirm(&coin, &payment, 1).expect("the evidence node alone decides");
+    // The evidence node does not answer: the other node, which holds the receipt, does not stand in for it.
+    let b = depth_node(1, &payment, 100, "SUCCESS", 102);
+    a.edit(|w| w.down = true);
+    let (_ctx, coin) = coin_over(&[&a, &b], Some(0), 1);
+    assert_trusted_silent(&confirm(&coin, &payment, 1).expect_err("undetermined").to_string(), &[
+        &a, &b,
+    ]);
+}
+
+/// CRD ch.51 R100, ch.21 R21.B5: a receipt both hosts agree is not a success ends the engine's confirmation wait as a
+/// mined and failed transaction, with the core's marker, which the engine's `is_mined_and_failed` recognizes.
+#[test]
+fn an_agreed_failed_receipt_is_mined_and_failed_in_the_confirmation_wait() {
+    let me = my_address_of_test_coin();
+    let claim = call_tx(&me, &contract(), &spend_call(), 0);
+    let (a, b) = (
+        depth_node(0, &claim, 100, "REVERT", 102),
+        depth_node(1, &claim, 100, "REVERT", 102),
+    );
+    let (_ctx, coin) = coin_over(&[&a, &b], None, 1);
+    let error = confirm(&coin, &claim, 1).expect_err("mined and failed");
+    assert!(matches!(error, TronSwapError::MinedAndFailed { .. }), "{error:?}");
+    let text = error.to_string();
+    assert!(crate::swap_evidence::is_mined_and_failed(&text), "{text}");
+    assert!(!crate::swap_evidence::is_undetermined(&text), "{text}");
+}
+
+/// CRD ch.51 R100, ch.21 R21.B5: one depth rule for both outcomes. An agreed failure in a block above one host's
+/// solidified head can still be replaced: it is "not yet", neither mined and failed (our claim) nor `Reverted` (the
+/// counterparty's payment). Once both solidified heads reach the block, it is final.
+#[test]
+fn an_agreed_failure_above_one_solidified_head_is_not_yet_and_is_final_once_both_heads_pass_it() {
+    let me = my_address_of_test_coin();
+    // Our own claim, in the engine's confirmation wait.
+    let claim = call_tx(&me, &contract(), &spend_call(), 0);
+    let (a, b) = (
+        depth_node(0, &claim, 100, "REVERT", 102),
+        depth_node(1, &claim, 100, "REVERT", 99),
+    );
+    let (_ctx, coin) = coin_over(&[&a, &b], None, 1);
+    assert_not_yet(confirm(&coin, &claim, 1));
+    b.edit(|w| w.solid_number = Some(100));
+    let error = confirm(&coin, &claim, 1).expect_err("mined and failed");
+    assert!(matches!(error, TronSwapError::MinedAndFailed { .. }), "{error:?}");
+    // The counterparty's payment, in validation.
+    let payment = good_payment(&me);
+    let node = |index, solid| {
+        let mut world = World::new()
+            .with_state(expected_hash(&me), u64::from(LOCK_TIME), 1)
+            .with_tx(&payment, PAYMENT_BLOCK, "REVERT", vec![]);
+        world.solid_number = Some(solid);
+        Node::start(index, world)
+    };
+    let (a, b) = (node(0, PAYMENT_BLOCK + 2), node(1, PAYMENT_BLOCK - 1));
+    let (_ctx, coin) = coin_over(&[&a, &b], None, 1);
+    assert_not_yet(validate(&coin, &payment, &contract()));
+    b.edit(|w| w.solid_number = Some(PAYMENT_BLOCK));
+    assert!(matches!(
+        validate(&coin, &payment, &contract()),
+        Err(TronSwapError::Reverted { .. })
+    ));
+}
+
+// ---- validation of the counterparty's payment on the agreed reads (CRD ch.51 R100) -------------------------------
+
+/// CRD ch.51 R100: a read of the payment transaction that fails on every node ends the validation window as an
+/// undetermined read, with the core's marker, never as a plain node error.
+#[test]
+fn a_failed_read_of_the_payment_transaction_ends_the_validation_undetermined() {
+    let me = my_address_of_test_coin();
+    let payment = good_payment(&me);
+    let (a, b) = (payment_node(0, &payment, &me, 1), payment_node(1, &payment, &me, 1));
+    let (_ctx, coin) = coin_over(&[&a, &b], None, 1);
+    for node in [&a, &b] {
+        node.edit(|w| w.down = true);
+    }
+    let error = validate(&coin, &payment, &contract()).expect_err("undetermined");
+    assert!(matches!(error, TronSwapError::Undetermined(_)), "{error:?}");
+    let text = error.to_string();
+    assert!(text.starts_with(crate::swap_evidence::UNDETERMINED_PREFIX), "{text}");
+    for node in [&a, &b] {
+        assert!(!text.contains(&node.url()), "{text}");
+    }
+}
+
+/// CRD ch.51 R100: a host that fails in the receipt wait of the validation ends its window undetermined, with the
+/// core's marker.
+#[test]
+fn a_host_that_fails_in_the_receipt_wait_ends_the_validation_undetermined() {
+    let me = my_address_of_test_coin();
+    let payment = good_payment(&me);
+    let (a, b) = (payment_node(0, &payment, &me, 1), payment_node(1, &payment, &me, 1));
+    b.edit(|w| w.down = true);
+    let (_ctx, coin) = coin_over(&[&a, &b], None, 1);
+    assert_marked(
+        &validate(&coin, &payment, &contract())
+            .expect_err("undetermined")
+            .to_string(),
+        &[&a, &b],
+    );
+}
+
+// ---- the secret read on the agreed receipt (CRD ch.51 R86, R100) --------------------------------------------------
+
+/// A spend whose call carries another value than the secret, so that the secret is read from the receipt's event.
+fn spend_without_the_secret_in_its_call(me: &TronAddress) -> TronSwapTx {
+    call_tx(
+        me,
+        &contract(),
+        &TronSwapCall::ReceiverSpend {
+            id: pay_id(),
+            amount: U256::from(UNITS),
+            secret: [0x01; 32],
+            token: None,
+            sender: counterparty().1,
+        },
+        0,
+    )
+}
+
+fn spend_node(index: u8, spend: &TronSwapTx, block: u64, result: &str, secret: [u8; 32]) -> Node {
+    Node::start(
+        index,
+        World::new().with_tx(spend, block, result, vec![spent_log(&contract(), pay_id(), secret)]),
+    )
+}
+
+fn secret_of(coin: &EthCoin, spend: &TronSwapTx) -> Result<Vec<u8>, TronSwapError> {
+    block_on(extract_secret_from_spend(coin, &secret_hash(), &spend.to_bytes()))
+}
+
+/// CRD ch.51 R100: a host that fails on the receipt of the spend leaves the secret read undetermined, with the marker.
+#[test]
+fn a_host_that_fails_on_the_spend_receipt_leaves_the_secret_undetermined() {
+    let me = my_address_of_test_coin();
+    let spend = spend_without_the_secret_in_its_call(&me);
+    let (a, b) = (
+        spend_node(0, &spend, 101, "SUCCESS", SECRET),
+        spend_node(1, &spend, 101, "SUCCESS", SECRET),
+    );
+    b.edit(|w| w.down = true);
+    let (_ctx, coin) = coin_over(&[&a, &b], None, 1);
+    assert_marked(&secret_of(&coin, &spend).expect_err("undetermined").to_string(), &[
+        &a, &b,
+    ]);
+}
+
+/// CRD ch.51 R100: hosts that dispute the receipt of the spend (its block, or its events) leave the secret read
+/// undetermined, and the error carries no secret.
+#[test]
+fn a_disputed_spend_receipt_leaves_the_secret_undetermined_and_shows_no_secret() {
+    let me = my_address_of_test_coin();
+    let spend = spend_without_the_secret_in_its_call(&me);
+    for b in [
+        spend_node(1, &spend, 102, "SUCCESS", SECRET),
+        spend_node(1, &spend, 101, "SUCCESS", [0x02; 32]),
+    ] {
+        let a = spend_node(0, &spend, 101, "SUCCESS", SECRET);
+        let (_ctx, coin) = coin_over(&[&a, &b], None, 1);
+        let text = secret_of(&coin, &spend).expect_err("undetermined").to_string();
+        assert_marked(&text, &[&a, &b]);
+        assert!(!text.contains(&hex::encode(SECRET)), "the error shows the secret");
+        assert!(
+            !text.contains(&hex::encode([0x02u8; 32])),
+            "the error shows an event's value"
+        );
+    }
+}
+
+/// CRD ch.51 R86, R100: an agreed receipt that is not a success stays `Reverted`.
+#[test]
+fn an_agreed_failed_spend_receipt_gives_no_secret() {
+    let me = my_address_of_test_coin();
+    let spend = spend_without_the_secret_in_its_call(&me);
+    let (a, b) = (
+        spend_node(0, &spend, 101, "REVERT", SECRET),
+        spend_node(1, &spend, 101, "REVERT", SECRET),
+    );
+    let (_ctx, coin) = coin_over(&[&a, &b], None, 1);
+    assert!(matches!(secret_of(&coin, &spend), Err(TronSwapError::Reverted { .. })));
+}
+
+/// CRD ch.51 R86: a secret in the call data of the spend is read without a node.
+#[test]
+fn the_secret_in_the_call_data_is_read_without_a_node_request() {
+    let me = my_address_of_test_coin();
+    let spend = the_spend(&me);
+    let (a, b) = (
+        spend_node(0, &spend, 101, "SUCCESS", SECRET),
+        spend_node(1, &spend, 101, "SUCCESS", SECRET),
+    );
+    let (_ctx, coin) = coin_over(&[&a, &b], None, 1);
+    let before = (a.stub.requests().len(), b.stub.requests().len());
+    assert_eq!(secret_of(&coin, &spend).unwrap(), SECRET.to_vec());
+    assert_eq!((a.stub.requests().len(), b.stub.requests().len()), before);
+}
+
+// ---- the refund: an undetermined state read is tried again; a mined and failed refund is not --------------------
+
+fn refund_text(coin: &EthCoin, own: &TronSwapTx) -> (String, bool) {
+    let failure = block_on(refund_payment_with(
+        coin,
+        &own.to_bytes(),
+        &secret_hash(),
+        &selected(&contract()),
+        FAST,
+    ))
+    .expect_err("no refund");
+    let kept = failure.tx.is_some();
+    (TransactionErr::from(failure).get_plain_text_format(), kept)
+}
+
+/// CRD ch.51 R100, ch.39 R39.5.13: a refund whose agreed payment state before it is undetermined signs nothing, and
+/// its error is a rejection the coin retries: the refund step goes back through the refund gate. A determined
+/// refusal and an undetermined confirmation of a refund that was broadcast are not retried.
+#[test]
+fn an_undetermined_state_read_before_the_refund_is_retried_through_the_refund_gate() {
+    use crate::SwapOps;
+    let me = my_address_of_test_coin();
+    let own = own_payment(&me);
+    // The hosts disagree on the state: nothing is signed, and the refund step tries again.
+    let (a, b) = (own_payment_node(0, &own, 1), own_payment_node(1, &own, 2));
+    let (_ctx, coin) = coin_over(&[&a, &b], None, 1);
+    let (text, kept) = refund_text(&coin, &own);
+    assert!(!kept);
+    assert_eq!(broadcast_count(&[&a, &b]), 0);
+    assert_eq!(coin.retriable_refund_rejection(&text), Some(text.clone()));
+    // The hosts agree the payment is spent: terminal.
+    let (a, b) = (own_payment_node(0, &own, 2), own_payment_node(1, &own, 2));
+    let (_ctx, coin) = coin_over(&[&a, &b], None, 1);
+    let (text, _) = refund_text(&coin, &own);
+    assert_eq!(coin.retriable_refund_rejection(&text), None);
+    // The refund was broadcast and the hosts disagree on its receipt: undetermined, the refund is kept, and the step
+    // does not send another one.
+    let (a, b) = (own_payment_node(0, &own, 1), own_payment_node(1, &own, 1));
+    link(&[&a, &b]);
+    b.edit(|w| w.broadcast_block = 101);
+    let (_ctx, coin) = coin_over(&[&a, &b], None, 1);
+    let (text, kept) = refund_text(&coin, &own);
+    assert!(kept);
+    assert!(crate::swap_evidence::is_undetermined(&text), "{text}");
+    assert_eq!(coin.retriable_refund_rejection(&text), None);
+}
+
+/// CRD ch.51 R100, ch.21 R21.B5: a refund whose receipt both hosts agree is not a success is mined and failed, with
+/// the core's marker, and the refund is kept.
+#[test]
+fn an_agreed_failed_receipt_of_our_refund_is_mined_and_failed() {
+    let me = my_address_of_test_coin();
+    let own = own_payment(&me);
+    let (a, b) = (own_payment_node(0, &own, 1), own_payment_node(1, &own, 1));
+    link(&[&a, &b]);
+    for node in [&a, &b] {
+        node.edit(|w| w.broadcast_result = "REVERT".to_owned());
+    }
+    let (_ctx, coin) = coin_over(&[&a, &b], None, 1);
+    let (text, kept) = refund_text(&coin, &own);
+    assert!(kept);
+    assert!(crate::swap_evidence::is_mined_and_failed(&text), "{text}");
+    assert_eq!(crate::SwapOps::retriable_refund_rejection(&coin, &text), None);
 }
