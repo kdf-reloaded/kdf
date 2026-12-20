@@ -1434,6 +1434,13 @@ refund it.
 > record that holds no sent spend because the claim call failed is not covered by
 > item 2, and the manual recovery looks at the taker payment first.
 
+> **Status note (2026-12-20, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-18 and 2026-12-19).** Item 1, and the sentence of R83
+> that keeps it, no longer refuse before a look: the call looks at the taker
+> payment first, by the status note of 2026-12-20 at the end of §51.6M (the
+> recovery looks at the confirmed claim again). A claim found at the swap's
+> count is refused with the text of item 1. No sentence above is changed.
+
 **R76.** *The refusal changes nothing.* A refusal of R75 MUST NOT append an
 event to the log of the swap, change its status or its recoverable flag, or
 write the swap record. The recoverable flag is derived from the events of the
@@ -5008,6 +5015,13 @@ R139.
 > and its recovery refund the taker payment, by the second status note of
 > 2026-12-18 at the end of §51.6M, item 5.
 
+> **Status note (2026-12-20, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-18 and 2026-12-19).** Item 3 no longer refuses
+> before a look: the call looks at the maker payment first, by the status
+> note of 2026-12-20 at the end of §51.6M (the recovery looks at the
+> confirmed claim again). A claim found at the swap's count is refused with
+> the text of item 3. No sentence above is changed.
+
 **R136.** *Families (Reloaded-own).* Whether a claim can be mined and still
 fail depends on the coin family. A coin MUST give the marker of R128 item 3
 exactly for a transaction that is mined and has failed. It gives it from
@@ -5937,6 +5951,77 @@ without the read of R141, R145 excepted.
 >
 > No message between the two nodes changes and no event type is added. The
 > reference was not checked for this note. Test row T80.
+
+> **Status note (2026-12-20, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-18 and 2026-12-19).** *The recovery of a finished
+> swap looks at its confirmed claim again.* `recover_funds_of_swap` no
+> longer refuses a legacy swap whose record holds its own confirmed claim
+> before a look at the chain: the maker's record with the spend of the
+> taker payment and its confirmation (R75 item 1), the taker's record with
+> `MakerPaymentSpendConfirmed` (R135 item 3). A claim recorded as
+> confirmed can be gone later, after a chain reorganization or on a record
+> rebuilt without a chain read. Every other record is answered as before.
+>
+> 1. *The look.* The call looks at the payment the claim spends (the maker:
+>    the taker payment; the taker: the maker payment) with the look of the
+>    claim stages (R134), bounded at 120 s. A spend counts as the claim
+>    only when it carries the swap's secret. It answers:
+>    - the claim found with the swap's own count (the status note of
+>      2026-12-19 above): the call refuses with the text of before;
+>    - the claim found below the count, or its read fails: the call refuses
+>      with a text that the claim is found and not confirmed yet;
+>    - nothing found, as an agreed answer: the claim is sent again (item 2);
+>    - the counterparty's refund of that payment, final: the node's own
+>      payment may be refunded (item 3); found but not final: the call
+>      refuses;
+>    - a spend without the swap's secret, a refund shown without its
+>      transaction (the status note of 2026-12-19 after R118), a look that
+>      fails or cannot decide: the call refuses with a text that the state
+>      of the payment could not be determined.
+>
+>    A refusal builds nothing and changes nothing (R76).
+> 2. *The claim sent again* (`SpentOtherPayment`, on the coin of the
+>    claimed payment). Its secret is the swap's own when it matches the
+>    swap's secret hash, otherwise the one the recorded claim carries; a
+>    maker record rebuilt from the taker's record holds no secret of its
+>    own. Without either the call refuses. On a coin whose claim is a
+>    UTXO-based transaction the recorded claim's bytes are broadcast first:
+>    - taken, or a node that answers that it holds them already: the answer
+>      names that transaction;
+>    - refused because an input is spent, missing or in conflict on that
+>      node: the call refuses, and a later call looks again;
+>    - refused for any other reason, such as the fee, or bytes that cannot
+>      be read: a new claim is built.
+>
+>    On the other coins a new claim is built. A new claim is the ordinary
+>    send, with the normal gas limit, not the capped one of R135 item 4.
+>    R114 to R118 apply to the broadcast of the recorded bytes and to the
+>    new claim: the record is written before the broadcast, the preview
+>    (R116) stops there with `would_send`, and a failed send is recorded.
+>    After a look that found nothing, R117 item 3 answers only for the
+>    broadcast of this call: a recorded claim that never got into the chain
+>    is broadcast again or replaced, never only named.
+> 3. *The own payment refunded.* The maker's look counts the taker's refund
+>    with one confirmation, as R83 reads it; the maker payment is then
+>    refunded as R83 item 1 states. The taker's look counts the maker's
+>    refund by the rule of the claim stages (item 5 of the first status note
+>    of 2026-12-17 above); the taker payment is then refunded by the refund
+>    of the second status note of 2026-12-18 above, item 5, on the finding
+>    of this look alone: the member `maker_payment_settled` and the event
+>    `TakerPaymentRefundFailed` are not needed. That refund looks at the
+>    taker payment first and refuses on a spend that carries the swap's
+>    secret.
+> 4. *The preview.* With `include_recovery_preview` (R116) each case of
+>    item 1 gives the answer of the call, and nothing is sent.
+> 5. *Unchanged.* No event is written, and the flag of such a record stays
+>    false: it is derived from the record and a look needs a chain. The
+>    call keeps the mark of a running recovery (R104); the check of
+>    finished swaps at start-up takes the same mark and selects other
+>    records. The run of a swap, its events and swaps of the second
+>    protocol version are not changed.
+>
+> No message between the two nodes changes and no event type is added. The
+> reference was not checked for this note. Test row T84.
 
 ## 51.7 Bound Message Contract
 
@@ -8266,6 +8351,33 @@ scripted EVM nodes on three hosts:
 - *A running swap:* a swap that is running when the count drops below two
   goes on to its end. Its reads still ask every node.
 
+**T84.** *The recovery looks at a confirmed claim again (the status note of
+2026-12-20 at the end of §51.6M).* With a scripted coin and clock, for both
+roles:
+
+1. a claim found at the swap's count is refused with the text of before,
+   after one look and one read; below the count it is refused as not
+   confirmed yet;
+2. nothing found: on an EVM coin a new claim is sent; on a UTXO-based coin
+   the recorded bytes are broadcast and answered, also when the node holds
+   them already; bytes refused for their fee, unreadable, or whose
+   broadcast failed on the way (an unknown outcome) are followed by a new
+   claim; bytes refused as spent, missing or in conflict are refused, with
+   nothing built;
+3. the counterparty's refund is refused until it is final, and then the
+   own payment is refunded; the taker's record with
+   `MakerPaymentSpendConfirmed` only, without the member and the failed
+   refund, refunds when its taker payment is unspent and refuses when it is
+   spent with the secret;
+4. a look that cannot decide, and a spend without the secret, are refused;
+5. the preview answers each case as the call does;
+6. a second call after a claim that was taken but never mined broadcasts or
+   sends again;
+7. a maker record rebuilt from the taker's record looks at its claim and
+   claims with the secret read from the recorded claim;
+8. a record without a confirmed claim is answered as before; each test
+   leaves the saved events and the flag unchanged.
+
 ## 51.13 Deferred Work
 
 **D1.** *Migration of the legacy machines onto the chapter-14 runtime.*
@@ -9270,3 +9382,10 @@ reference rows alike.
   T85. They record the maintainer's decisions of 2026-12-19 and rest on this
   repository's code. Reloaded-original; they take no reference input and no
   forbidden-class input and change no sentence of the chapter.
+- *Clean-side addition of 2026-12-20 (PR #676):* the status note of that
+  date at the end of §51.6M (the recovery of a finished swap looks at its
+  confirmed claim again), the notes of that date after R75 and R135 that
+  point at it, and the test row T84. Reloaded-original; they record the
+  maintainer's decisions of 2026-12-18 and 2026-12-19 and rest on this
+  repository's code. They take no reference input and no forbidden-class
+  input and change no sentence of the chapter.

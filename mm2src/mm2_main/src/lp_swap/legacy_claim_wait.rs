@@ -9,12 +9,16 @@
 //! `taker_claim.rs` and shares the look, the claim and the resend of a failed claim with the maker's.
 
 use super::evidence_wait::clock_secs;
+use super::payment_retry::without_signed_bytes;
 use super::recovery_record::record_run_send_failure;
 use super::swap_v2_common::log_own_claim_line;
 use super::taker_swap::spend_secret;
 use super::{RecoveredSwapAction, TransactionIdentifier, WAIT_CONFIRM_INTERVAL};
 use async_trait::async_trait;
+use coins::broadcast_watch::{hand_over_built, hand_over_outcome, BroadcastOutcome};
+use coins::saved_fee::answer_means_already_known;
 use coins::swap_evidence::is_mined_and_failed;
+use coins::utxo::min_fee_retry::parse_refusal;
 use coins::{ClaimGasStep, FoundSwapTxSpend, LegacyClaimant, MmCoinEnum, TransactionEnum, TransactionErr,
             TransactionFut};
 use common::executor::Timer;
@@ -26,6 +30,7 @@ use futures::FutureExt;
 use mm2_core::mm_ctx::MmArc;
 use rpc::v1::types::Bytes as BytesJson;
 use std::fmt::Display;
+use std::future::Future;
 use uuid::Uuid;
 
 /// How many resend attempts one run of a claim stage makes (R130 item 4); the taker goes on after them at a slower
@@ -446,6 +451,168 @@ pub(super) fn maker_claim_ended_at_once_text(ticker: &str, end: &ClaimWaitEnd) -
             refund_hash, claim.tx_hash
         )),
         ClaimWaitEnd::Confirmed | ClaimWaitEnd::AtDeadline { .. } => None,
+    }
+}
+
+/// What the recovery of a finished swap whose record holds its own confirmed claim does after its look at the claimed
+/// payment ([`recheck_confirmed_claim`]); every other answer of the look is a refusal.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum ClaimRecheck {
+    /// Nothing spent the claimed payment, as an agreed answer: the claim is sent again.
+    SendAgain,
+    /// The counterparty's refund of the claimed payment is final: the node's own payment may be refunded.
+    RefundOwnPayment,
+}
+
+/// The words of the refusals of [`recheck_confirmed_claim`] for one role.
+pub(super) struct RecheckTexts {
+    /// The refusal of a claim found at the swap's count: the text the recovery gave such a record before it looked.
+    pub(super) confirmed: &'static str,
+    /// The payment the claim spends.
+    pub(super) payment: &'static str,
+    /// The party that can refund that payment.
+    pub(super) counterparty: &'static str,
+}
+
+/// The look of the recovery of a finished swap whose record holds its own confirmed claim: the spend search of the
+/// claimed payment, bounded as the looks of the claim stage are, and agreed as they are (R134). A spend counts only
+/// when it carries the swap's secret, and then only when `claim_is_final` reads it at the swap's count; a refund counts
+/// only when `refund_is_final` reads it final. Both reads give the reason when they do not. Every answer other than
+/// the two of [`ClaimRecheck`] is the refusal of the call; nothing is built before it.
+pub(super) async fn recheck_confirmed_claim<C, ClaimRead, ClaimFut, RefundRead, RefundFut>(
+    party: &C,
+    texts: RecheckTexts,
+    claim_is_final: ClaimRead,
+    refund_is_final: RefundRead,
+) -> Result<ClaimRecheck, String>
+where
+    C: OwnClaim + ?Sized,
+    ClaimRead: FnOnce(TransactionEnum) -> ClaimFut,
+    ClaimFut: Future<Output = Result<(), String>>,
+    RefundRead: FnOnce(TransactionEnum) -> RefundFut,
+    RefundFut: Future<Output = Result<(), String>>,
+{
+    let ticker = party.claim_coin().ticker();
+    match party.look_at_claimed_payment(CLAIM_WAIT_PACING.look_bound_secs).await {
+        ClaimLook::Spent(claim) => {
+            let hash = claim.tx_hash();
+            match claim_is_final(claim).await {
+                Ok(()) => ERR!("{}", texts.confirmed),
+                Err(reason) => ERR!(
+                    "The {} claim {:02x} of the {} is found and not confirmed yet ({}); nothing was built",
+                    ticker,
+                    hash,
+                    texts.payment,
+                    reason
+                ),
+            }
+        },
+        ClaimLook::Refunded(refund) => {
+            let hash = refund.tx_hash();
+            match refund_is_final(refund).await {
+                Ok(()) => Ok(ClaimRecheck::RefundOwnPayment),
+                Err(reason) => ERR!(
+                    "The {}'s refund {:02x} of the {} on {} is found and not confirmed yet ({}); nothing was built",
+                    texts.counterparty,
+                    hash,
+                    texts.payment,
+                    ticker,
+                    reason
+                ),
+            }
+        },
+        ClaimLook::Nothing => Ok(ClaimRecheck::SendAgain),
+        ClaimLook::Undetermined(reason) => ERR!(
+            "The state of the {} on {} could not be determined ({}); nothing was built",
+            texts.payment,
+            ticker,
+            reason
+        ),
+    }
+}
+
+/// The secret of a claim that the recovery sends again: the swap's own `own` when it is the secret of `secret_hash`,
+/// otherwise the one that the recorded claim `recorded` carries. A record rebuilt from the counterparty's record holds
+/// no secret of its own. Without either the claim is not built.
+pub(super) async fn secret_of_claim_again(
+    coin: &MmCoinEnum,
+    secret_hash: &[u8],
+    own: &[u8],
+    recorded: &[u8],
+) -> Result<Vec<u8>, String> {
+    if let Ok(secret) = crypto::secret_hash_algo::ensure_secret_matches_hash(own.to_vec(), secret_hash) {
+        return Ok(secret);
+    }
+    spend_secret(coin, secret_hash, recorded).await.map_err(|e| {
+        ERRL!(
+            "The swap's secret is not known: the record holds none, and the recorded claim does not give it ({}); \
+             nothing was built",
+            e
+        )
+    })
+}
+
+/// The node answers that refuse a transaction because an input it spends is spent or missing, or because a
+/// conflicting transaction in the node's memory pool spends it.
+const INPUT_SPENT_OR_IN_CONFLICT: [&str; 5] = [
+    "missingorspent",
+    "missing inputs",
+    "already spent",
+    "conflict",
+    "rejecting replacement",
+];
+
+/// Whether `text`, the error of a broadcast, says that an input of the transaction is spent, missing or in conflict on
+/// the node that answered.
+pub(super) fn refused_as_input_spent(text: &str) -> bool {
+    let lowered = text.to_ascii_lowercase();
+    INPUT_SPENT_OR_IN_CONFLICT.iter().any(|phrase| lowered.contains(phrase))
+}
+
+/// How the broadcast of the recorded claim's bytes by the recovery ended ([`broadcast_recorded_claim`]).
+pub(super) enum RecordedClaimSent {
+    /// A node took the bytes, or answered that it holds them already.
+    Taken(Box<TransactionEnum>),
+    /// A node refused the bytes with an error that says their input is spent, missing or in conflict on that node. The
+    /// node gives the same errors when it does not know the payment, so the cause is not known. The text is the error
+    /// of the broadcast.
+    InputSpent(String),
+    /// The bytes could not be read, or the broadcast failed for any other reason, such as the claim's fee or its bytes:
+    /// a new claim is built. The text says why.
+    BuildAnew(String),
+}
+
+/// Broadcasts the bytes of the recorded claim `claim` on `coin`, a coin whose claim is a UTXO-based transaction, for
+/// the recovery of a finished swap whose look found the claimed payment unspent. The bytes are handed over to the
+/// recovery record before the broadcast and the outcome after it, as a covered send path does (R114, R115).
+pub(super) async fn broadcast_recorded_claim(coin: &MmCoinEnum, claim: &TransactionIdentifier) -> RecordedClaimSent {
+    let tx = match coin.tx_enum_from_bytes(&claim.tx_hex) {
+        Ok(tx) => tx,
+        Err(e) => return RecordedClaimSent::BuildAnew(format!("the recorded claim cannot be read: {e}")),
+    };
+    hand_over_built(|| tx.clone()).await;
+    let error = match coin.send_raw_tx_bytes(&claim.tx_hex).compat().await {
+        Ok(_) => None,
+        Err(text) if answer_means_already_known(&text) => None,
+        Err(text) => Some(without_signed_bytes(text, &claim.tx_hex, "<recorded claim>")),
+    };
+    match error {
+        None => {
+            hand_over_outcome(|| BroadcastOutcome::Accepted);
+            RecordedClaimSent::Taken(Box::new(tx))
+        },
+        Some(text) if refused_as_input_spent(&text) => {
+            hand_over_outcome(|| BroadcastOutcome::Refused(text.clone()));
+            RecordedClaimSent::InputSpent(text)
+        },
+        // A refusal for the fee is told as one; any other failure leaves the outcome of the broadcast unknown.
+        Some(text) => {
+            hand_over_outcome(|| match parse_refusal(&text) {
+                Some(_) => BroadcastOutcome::Refused(text.clone()),
+                None => BroadcastOutcome::Unknown(text.clone()),
+            });
+            RecordedClaimSent::BuildAnew(text)
+        },
     }
 }
 
