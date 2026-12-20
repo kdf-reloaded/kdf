@@ -1381,7 +1381,10 @@ fn t83_two_nodes_that_differ_are_not_relaxed() {
 
 /// A node whose contract state shows the own payment refunded or claimed, and whose log read then fails, answered
 /// against the refund: the "not spent" of the other node is not taken in a relaxing scope. A node that is silent
-/// from the start leaves that "not spent" as the one answer.
+/// from the start leaves that "not spent" as the one answer. Here the node's stored payment hash is not the one of the
+/// own payment, so a refund is not answered without its log and the node's read stays an error; the answer of a refund
+/// without a log is tested with the other reads of that answer
+/// (`t83_a_refund_without_a_log_beside_a_single_not_spent_is_undetermined`).
 #[test]
 fn t83_a_node_that_shows_the_payment_spent_and_fails_its_log_read_is_not_silent() {
     for state in [REFUNDED, SPENT] {

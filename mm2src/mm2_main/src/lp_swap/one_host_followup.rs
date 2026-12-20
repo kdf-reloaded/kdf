@@ -404,17 +404,14 @@ impl FollowUp {
                 if !spend_is_final(coin, spend, (self.pace.now_secs)()).await {
                     return;
                 }
-                let identifier = TransactionIdentifier {
-                    tx_hex: refund.tx_hex.clone(),
-                    tx_hash: refund.tx_hash.clone(),
-                };
-                record_confirmed_refund(ctx, &uuid, ticker, &identifier, now_ms()).await;
-                log_info(format!(
-                    "Swap {}: the refund {:02x} on {}, sent on one host's answer, is confirmed",
-                    id_for_log(&uuid),
-                    refund.tx_hash,
-                    ticker
-                ));
+                confirm_refund(ctx, uuid, ticker, refund, "").await;
+            },
+            // An agreed read of the swap contract shows the own payment refunded, and no node returned the refund's
+            // transaction (CRD ch.51, status note of 2026-12-19 after R118). Only the payment's sender can refund it,
+            // so this confirms the entry; nothing is sent again.
+            Ok(Some(FoundSwapTxSpend::RefundedWithoutTx)) => {
+                let how = "; the swap contract shows the own payment refunded";
+                confirm_refund(ctx, uuid, ticker, refund, how).await;
             },
             Ok(Some(FoundSwapTxSpend::Refunded(spend) | FoundSwapTxSpend::Spent(spend))) => {
                 self.left_alone.insert((uuid, refund.tx_hash.clone()));
@@ -502,4 +499,20 @@ impl FollowUp {
             outcome
         ));
     }
+}
+
+/// Sets `confirmed_at` on the entry of `refund` and logs the confirmation; `how` is added to the line.
+async fn confirm_refund(ctx: &MmArc, uuid: Uuid, ticker: &str, refund: &RecordedTx, how: &str) {
+    let identifier = TransactionIdentifier {
+        tx_hex: refund.tx_hex.clone(),
+        tx_hash: refund.tx_hash.clone(),
+    };
+    record_confirmed_refund(ctx, &uuid, ticker, &identifier, now_ms()).await;
+    log_info(format!(
+        "Swap {}: the refund {:02x} on {}, sent on one host's answer, is confirmed{}",
+        id_for_log(&uuid),
+        refund.tx_hash,
+        ticker,
+        how
+    ));
 }

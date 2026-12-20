@@ -205,6 +205,43 @@ fn t83_the_followup_confirms_a_refund_at_one_confirmation_whatever_the_swaps_cou
     }
 }
 
+/// CRD ch.51 §51.6G, status note of 2026-12-19, item 9: an agreed read of the swap contract that shows the own payment
+/// refunded without the refund's transaction confirms the entry, since only the payment's sender can refund it. The
+/// entry gets `confirmed_at` and `recovered_later` shows it; nothing is read for a confirmation, sent again or built,
+/// and no warning is logged.
+#[test]
+fn t83_the_followup_confirms_a_refund_the_contract_shows_without_its_transaction() {
+    let node = finished(HOUR);
+    sent_on_one_host(&node);
+    own_payment_counted(|| Ok(Some(FoundSwapTxSpend::RefundedWithoutTx)));
+    let confirmation_reads: &'static AtomicUsize = Box::leak(Box::default());
+    TestCoin::wait_for_confirmations.mock_safe(move |_, _, _, _, _, _| {
+        confirmation_reads.fetch_add(1, Ordering::SeqCst);
+        MockResult::Return(Box::new(futures01::future::result(pending())))
+    });
+    let rebroadcasts = rebroadcasts_counted(true);
+    let built = refunds_built();
+    let mut follow_up = FollowUp::new(pace(), Vec::new());
+
+    block_on(follow_up.round(&node.ctx));
+
+    let entry = the_refund_entry(&node);
+    assert!(
+        entry.confirmed_at.is_some(),
+        "the refund shown by the contract is not confirmed"
+    );
+    let shown = recovered_later_of(&node.entries(), false).expect("the confirmed refund is shown");
+    assert_eq!(shown.action, RecoveredSwapAction::RefundedMyPayment);
+    assert!(shown.tx_hash == tx(MY_REFUND).tx_hash(), "not the hash of the refund");
+    assert_eq!(confirmation_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(rebroadcasts.load(Ordering::SeqCst), 0);
+    assert_eq!(built.get(), 0);
+    assert_eq!(warnings_with(&node, "recover_funds_of_swap"), 0);
+    assert_eq!(warnings_with(&node, "check it by hand"), 0);
+    block_on(follow_up.round(&node.ctx));
+    assert!(!follow_up.follows(&node.uuid), "a confirmed refund is still followed");
+}
+
 #[test]
 fn t83_a_search_without_an_answer_confirms_nothing() {
     let node = finished(HOUR);

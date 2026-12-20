@@ -13,6 +13,10 @@
 //! The scope is a thread-local slot that is set around each poll of the scoped future and restored to its previous
 //! value after the poll. It follows the future from thread to thread and needs no runtime, so it works in a browser
 //! build as well. A task spawned from the scoped future does not see it.
+//!
+//! Warning: because the scope is thread-local and set per poll, no in-flight deduplication and no cache of agreement
+//! results may ever be shared across tasks. Otherwise a result read under the relaxed rule could reach a waiter that
+//! needs the normal rule.
 
 use crate::swap_evidence::UndeterminedReason;
 use std::cell::RefCell;
