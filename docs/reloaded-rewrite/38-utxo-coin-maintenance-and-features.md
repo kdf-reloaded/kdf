@@ -1500,6 +1500,19 @@ item 3. No peer observes it; it carries no switch, as D38.5B.3. Plan:
     keying of R38.5B.8 (D38.5B.4), R38.5B.4--R38.5B.7, the coin families
     listed in R38.5B.9 item 4, and every wire shape.
 
+> **Status note (2026-12-20), code review of PR #674.** Two additions to
+> item 6:
+>
+> - One refresh, the tip request and the window read together, is cut off
+>   after 60 seconds. A refresh that is cut off ends like a failed read: the
+>   held window is kept, and a later check can start the next refresh.
+> - QTUM and its QRC20 tokens share one record (§38.6.4Q). The refresh of a
+>   shared record always reads with the header read policy of the platform's
+>   coins entry, whichever coin built the listing. When the node has no entry
+>   for the platform, or the platform's entry gives no valid policy, the
+>   token's own entry is used, with a warning in the second case; the token
+>   activates as before.
+
 D38.5B.1 *(Decided 2026-10-30, maintainer Decision BE: option (b), in the
 pending-entry form of R38.5B.9, which needs neither a parse of the broadcast
 transaction nor a lookup of the consumed outputs' values.)* **Should Reloaded
@@ -8309,3 +8322,8 @@ R38.8.6 **Tests (two-direction, observable).**
   T38.5B.11 -- T38.5B.19. Reloaded-original; they record the maintainer's
   decisions of 2026-12-19 and this repository's code; no reference input and
   no forbidden-class input; no cleared sentence is changed.
+- *Clean-side addition of 2026-12-20 (PR #674):* the status note of that date
+  after R38.5B.10 item 11 (a cutoff of the refresh, and the read policy of a
+  record shared by QTUM and its tokens). Reloaded-original; it records the
+  code review of PR #674 and this repository's code; no reference input and no
+  forbidden-class input; no cleared sentence is changed.

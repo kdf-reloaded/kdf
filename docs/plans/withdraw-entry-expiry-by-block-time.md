@@ -183,6 +183,17 @@ after D38.5B.2 and its test row; no cleared sentence is changed.
 3. The time recorded is the promotion time.
 4. Removal is leaf first, as described under *Chain rule*.
 
+**Carried over (code review of 2026-12-20).**
+
+- On a native node the window read asks the full block of each of the eleven heights,
+  with its transaction list, as the median-time read does; a header-only request would
+  be lighter.
+- The record now also keeps a list of its spends, so a swap send's entry takes about
+  twice the memory it took before; swap entries still live as long as the coin, as
+  before.
+- On a host that sleeps, the monotonic clock may stop during the sleep, so an entry
+  lives longer by that time; this errs on the side of keeping it.
+
 ## 2. Key the record by address script (HD coins)
 
 The record is keyed to the coin's single address (R38.5B.8). For a hierarchical
