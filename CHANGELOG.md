@@ -204,6 +204,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   before a refund, and when the node's check at start-up finds the taker's claim of a swap that ended as failed:
   a claim below the count is not recorded as confirmed and is looked at again. A swap on a coin with a setting above
   one shows as running for longer. Detail: PR #665; CRD ch.51, status note of 2026-12-19 at the end of §51.6M.
+- **The recovery of a finished legacy swap looks at its confirmed claim again.** `recover_funds_of_swap` no longer
+  refuses a swap whose record holds its own confirmed claim before it looks at the chain. A claim found with the
+  swap's confirmation count is refused as before. When the claimed payment is unspent, for example after a chain
+  reorganization removed the claim, the claim is sent again: on a UTXO-based coin the recorded claim is broadcast
+  first, and a new claim is built when a node does not take it for its fee or its bytes. When the counterparty's
+  refund of that payment is final, the node's own payment is refunded. Every other finding is refused and nothing
+  is built. The recovery preview answers the same; `recoverable` stays false for such a swap.
+  Detail: PR #676; CRD ch.51, status note of 2026-12-20 at the end of §51.6M.
 - **A failed send in a legacy swap names its transaction in the swap's events.** Six failure events of a legacy swap
   (`MakerPaymentTransactionFailed`, `TakerPaymentTransactionFailed`, `TakerPaymentSpendFailed`,
   `MakerPaymentSpendFailed`, `MakerPaymentRefundFailed`, `TakerPaymentRefundFailed`) gain the optional member
@@ -1011,6 +1019,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   refunds its payment when the maker's refund is confirmed and the taker payment is unspent, in PR #659.
 - [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — part 1 built: a
   legacy swap's claim is confirmed at the swap's own count, in PR #665.
+- [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — part 2 built: the
+  recovery of a finished swap looks at its confirmed claim again, in PR #676.
 
 ### Known limitations
 
