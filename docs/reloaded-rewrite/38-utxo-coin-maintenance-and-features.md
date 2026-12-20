@@ -8303,7 +8303,7 @@ R38.8.6 **Tests (two-direction, observable).**
   forbidden-class input, so it needs no Dirty Gate pass. No cleared sentence is
   changed; the answer described in R38.6.4o item 10, also Reloaded-original,
   has the new field `hold_reason`.
-- *Clean-side addition of 2026-12-19:* R38.5B.10 (a promoted withdraw entry
+- *Clean-side addition of 2026-12-19 (PR #674):* R38.5B.10 (a promoted withdraw entry
   expires after three block gaps, removal leaf first), the status note of that
   date after D38.5B.2, the status note after T38.5B.10, and the tests
   T38.5B.11 -- T38.5B.19. Reloaded-original; they record the maintainer's

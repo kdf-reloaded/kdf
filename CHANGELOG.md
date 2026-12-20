@@ -592,7 +592,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   spends its change. Swap sends keep their entries as before. With a server that lists no unconfirmed
   transactions, or after a switch to another server, a withdraw still waiting in the mempool can have its inputs
   offered again after its entry expires; a second send of them then fails or one of the two sends confirms. Detail:
-  PR #XXX; CRD ch.38 R38.5B.10.
+  PR #674; CRD ch.38 R38.5B.10.
 
 #### EVM coins and ERC20 tokens
 
@@ -1005,7 +1005,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 17 added and built: the taker
   refunds its payment when the maker's refund is confirmed and the taker payment is unspent, in PR #659.
 - [`withdraw-entry-expiry-by-block-time`](docs/plans/withdraw-entry-expiry-by-block-time.md) — design §1a added and
-  item 1 built: a withdraw's entry expires after three block gaps, in PR #XXX.
+  item 1 built: a withdraw's entry expires after three block gaps, in PR #674.
 
 ### Known limitations
 

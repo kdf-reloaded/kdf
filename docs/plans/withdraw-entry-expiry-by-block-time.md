@@ -55,6 +55,9 @@ implementation like R38.5B.9.
 
 ### 1a. Design (2026-12-19, for review)
 
+> **Built (2026-12-20), in PR #674**, as CRD ch.38 R38.5B.10 with the tests T38.5B.11 to
+> T38.5B.19.
+
 The maintainer decided on 2026-12-19 to build item 1 for 0.6.0, after step L1 of
 [utxo-header-layouts.md](utxo-header-layouts.md), whose header reader it uses.
 
