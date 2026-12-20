@@ -9057,7 +9057,7 @@ reference rows alike.
   maintainer's decision of 2026-12-18 and rest on this repository's code.
   They take no reference input and no forbidden-class input and change no
   sentence of the chapter.
-- *Clean-side addition of 2026-12-20 (PR #674):* the status note of that
+- *Clean-side addition of 2026-12-20 (PR #675):* the status note of that
   date under R100 (an undetermined read of the secret from a found spend) and
   the test row T85. It records the maintainer's decisions of 2026-12-19 and
   rests on this repository's code. Reloaded-original; it takes no reference

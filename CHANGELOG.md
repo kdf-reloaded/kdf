@@ -268,7 +268,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   is found final, since no claim can succeed then; the swap then ends with `TakerPaymentWaitForSpendFailed`. A node stop saves
   no event, and the next start reads again. A watcher reads the secret again with a pause that doubles from its
   search interval up to one hour, for at most 30 days after the taker payment's lock time, and then stops. Detail:
-  PR #674; CRD ch.51 §51.6G, status note of 2026-12-20 under R100.
+  PR #675; CRD ch.51 §51.6G, status note of 2026-12-20 under R100.
 
 #### Start-up and configuration
 
