@@ -9085,6 +9085,51 @@ mod taker_swap_tests {
         assert_eq!(published_count(&mut published), 0, "no rejected refund is published");
     }
 
+    /// What a TRON coin does with a refund's error: the classification of the coins crate (CRD ch.51 R100).
+    fn mock_tron_refund_rejection_recognition() {
+        TestCoin::retriable_refund_rejection
+            .mock_safe(|_, text| MockResult::Return(coins::eth::tron::swap::watch::retriable_refund_rejection(text)));
+    }
+
+    /// The error of a TRON refund whose agreed payment state before it was undetermined: the core's text of the
+    /// undetermined read, then the refund's own words.
+    fn tron_refund_state_undetermined_text() -> &'static str {
+        let text = format!(
+            "{}; {}",
+            coins::swap_evidence::undetermined("the nodes disagree", &["node-a.example", "node-b.example"]),
+            coins::eth::tron::swap::watch::REFUND_STATE_UNDETERMINED
+        );
+        Box::leak(text.into_boxed_str())
+    }
+
+    /// CRD ch.51 R100, ch.39 R39.5.13: a TRON refund that signed nothing because the agreed payment state before it was
+    /// undetermined goes back through the refund gate, and the next refund that goes through refunds.
+    #[test]
+    fn a_tron_refund_with_an_undetermined_state_read_is_retried_and_the_next_success_refunds() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SENDS: AtomicUsize = AtomicUsize::new(0);
+        static GATES: AtomicUsize = AtomicUsize::new(0);
+        let (taker_swap, mut published) = taker_swap_ready_to_refund(100);
+        mock_tron_refund_rejection_recognition();
+        mock_gate_open_counting(&GATES);
+        mock_refund_rejected_then_accepted(1, tron_refund_state_undetermined_text(), &SENDS);
+
+        let (next, events) = block_on(taker_swap.refund_taker_payment_paced(fast_pacing())).unwrap();
+
+        assert!(matches!(next, Some(TakerSwapCommand::Finish)));
+        assert!(
+            matches!(events.as_slice(), [TakerSwapEvent::TakerPaymentRefunded(_)]),
+            "{events:?}"
+        );
+        assert_eq!(SENDS.load(Ordering::SeqCst), 2, "one undetermined read and the refund");
+        assert_eq!(
+            published_count(&mut published),
+            1,
+            "only the refund that went through is published"
+        );
+        assert_eq!(GATES.load(Ordering::SeqCst), 2, "the retry goes back through the gate");
+    }
+
     const MAKER_SECRET: [u8; 32] = [7; 32];
 
     fn spent_by_the_maker() -> FoundSwapTxSpend { FoundSwapTxSpend::Spent(eth_tx_for_test().into()) }
@@ -11103,6 +11148,40 @@ mod taker_swap_tests {
             confirm(&swap);
             let (_, confirmations, nota, _, every) = with_chain(|c| c.read_args[0].clone());
             assert_eq!((confirmations, nota, every), (3, false, 15));
+        }
+
+        /// Maintainer decision of 2026-12-18: a claim below the swap's maker-coin count is read again, and the stage
+        /// ends as confirmed only when the claim has the count.
+        #[test]
+        fn a_claim_below_the_maker_coin_count_does_not_end_the_stage() {
+            start_clock();
+            let swap = taker_swap_with_claim(&tx(1), clock());
+            swap.w().data.maker_payment_confirmations = 3;
+            script(Chain::default());
+            // The claim has one confirmation at the first two reads and three from the third on.
+            TestCoin::wait_for_confirmations.mock_safe(|_, tx, confirmations, nota, until, every| {
+                let reads = with_chain(|c| {
+                    c.read_args.push((tx.to_vec(), confirmations, nota, until, every));
+                    c.read_args.len()
+                });
+                let has = if reads <= 2 { 1 } else { 3 };
+                let answer = if confirmations <= has {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "Waited too long until {until} for transaction to be confirmed {confirmations} times"
+                    ))
+                };
+                MockResult::Return(Box::new(futures01::future::result(answer)))
+            });
+            let (next, events) = confirm(&swap);
+            assert!(matches!(next, Some(TakerSwapCommand::Finish)), "{next:?}");
+            assert!(
+                matches!(events.as_slice(), [TakerSwapEvent::MakerPaymentSpendConfirmed]),
+                "{events:?}"
+            );
+            let asked: Vec<u64> = with_chain(|c| c.read_args.iter().map(|args| args.1).collect());
+            assert_eq!(asked, [3, 3, 3]);
         }
 
         /// T52 item 4: a claim that is not confirmed is read again, 15 seconds apart, and is never sent again.

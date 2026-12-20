@@ -445,7 +445,7 @@ async fn look_and_settle(
             CheckEnd::Reopened(Box::new(coins))
         },
         ClaimLook::Spent(claim) => {
-            if !swap.spend_of_maker_payment_is_final(&claim, (pace.now_secs)()).await || ctx.is_stopping() {
+            if !swap.claim_of_maker_payment_is_final(&claim, (pace.now_secs)()).await || ctx.is_stopping() {
                 return CheckEnd::Again;
             }
             record_confirmed_claim(ctx, &uuid, &ticker, &identifier(&claim), now_ms()).await;
