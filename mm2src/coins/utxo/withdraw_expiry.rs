@@ -14,17 +14,20 @@
 //! - The listing path never makes a request: it reads the held window and at most starts a refresh it does not
 //!   await.
 //! - One refresh runs at a time, and none starts within 60 seconds of the last start. A refresh reads the window only
-//!   at a tip height it has not attempted yet.
+//!   at a tip height it has not attempted yet, and ends after 60 seconds at most, as a failed read when cut off.
 //! - The refresh holds only a weak reference to the state, and the state holds the refresh's abort handle: dropping
 //!   the record (with the coin) ends the refresh.
 
 use super::header_layout_fallback::HeaderReadPolicy;
 use super::rpc_clients::UtxoRpcClientEnum;
+use super::UtxoCoinConf;
+use common::custom_futures::FutureTimerExt;
 use futures::compat::Future01CompatExt;
 use futures::future::{abortable, AbortHandle};
 use futures::FutureExt;
 use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::Duration;
 
 /// The multiple of the gap that a withdraw entry lives (R38.5B.10 item 3).
 const GAP_MULTIPLE: u64 = 3;
@@ -34,6 +37,9 @@ pub(crate) const PERIOD_FLOOR_SECS: u64 = 5 * 60;
 pub(crate) const PERIOD_CEILING_SECS: u64 = 24 * 60 * 60;
 /// No refresh starts within this time of the last start (R38.5B.10 item 6).
 pub(crate) const REFRESH_INTERVAL_MS: u64 = 60_000;
+/// One refresh, the tip request and the window read together, ends after this time at most: a request that never
+/// answers must not keep the refresh running, which would start no later one.
+pub(crate) const REFRESH_CUTOFF: Duration = Duration::from_secs(60);
 /// The blocks of the window: the same eleven the median time past reads (R38.5B.10 item 5).
 pub(crate) const WINDOW_BLOCKS: NonZeroU64 = match NonZeroU64::new(11) {
     Some(count) => count,
@@ -138,6 +144,10 @@ pub(crate) struct WithdrawExpiry {
     /// The handle of the last refresh started; replacing or dropping it aborts that refresh (a finished one is not
     /// affected).
     refresh: Option<AbortOnDrop>,
+    /// The header read policy of the chain the record belongs to, held by a record that coins of one platform share
+    /// (QTUM and its QRC20 tokens): the platform's, whichever coin's listing starts the refresh. `None` for a record
+    /// that one coin owns, whose listings read with that coin's own policy.
+    read_policy: Option<HeaderReadPolicy>,
 }
 
 fn lock(state: &Mutex<WindowState>) -> MutexGuard<'_, WindowState> {
@@ -145,6 +155,23 @@ fn lock(state: &Mutex<WindowState>) -> MutexGuard<'_, WindowState> {
 }
 
 impl WithdrawExpiry {
+    /// The state of a record that coins of one platform share, whose window is read with `policy`, the platform's.
+    pub(crate) fn shared(policy: HeaderReadPolicy) -> Self {
+        WithdrawExpiry {
+            read_policy: Some(policy),
+            ..Default::default()
+        }
+    }
+
+    /// The policy a refresh reads the window with: the platform's for a shared record, else the policy of `owner`,
+    /// the configuration of the coin that owns the record.
+    pub(crate) fn read_policy(&self, owner: &UtxoCoinConf) -> HeaderReadPolicy {
+        match &self.read_policy {
+            Some(platform) => platform.clone(),
+            None => HeaderReadPolicy::for_conf(owner),
+        }
+    }
+
     /// The state shared with the refresh. The lock is never held across an await.
     pub(crate) fn state(&self) -> MutexGuard<'_, WindowState> { lock(&self.state) }
 
@@ -174,32 +201,25 @@ impl WithdrawExpiry {
     }
 }
 
-/// One refresh (R38.5B.10 item 6): asks the tip height and, at a tip not attempted yet, reads the window that ends
-/// there. A failed read keeps the window held before. Ends quietly when the record is gone.
+/// One refresh (R38.5B.10 item 6), ended after [`REFRESH_CUTOFF`] at most.
 async fn refresh_window(state: Weak<Mutex<WindowState>>, rpc: UtxoRpcClientEnum, policy: HeaderReadPolicy) {
-    let read = match rpc.get_block_count().compat().await {
-        Ok(tip) => {
-            let fresh_tip = match state.upgrade() {
-                Some(state) => {
-                    let mut state = lock(&state);
-                    let fresh = state.attempted_tip != Some(tip);
-                    state.attempted_tip = Some(tip);
-                    fresh
-                },
-                None => return,
-            };
-            if fresh_tip {
-                rpc.window_block_times(tip, WINDOW_BLOCKS, policy)
-                    .compat()
-                    .await
-                    .ok()
-                    .and_then(|times| BlockWindow::from_times(tip, &times))
-            } else {
-                None
-            }
-        },
-        Err(_) => None,
-    };
+    refresh_window_within(state, rpc, policy, REFRESH_CUTOFF).await
+}
+
+/// One refresh: asks the tip height and, at a tip not attempted yet, reads the window that ends there, both within
+/// `cutoff`. A failed read, or one cut off, keeps the window held before; either way the refresh is no longer running.
+/// Ends quietly when the record is gone.
+async fn refresh_window_within(
+    state: Weak<Mutex<WindowState>>,
+    rpc: UtxoRpcClientEnum,
+    policy: HeaderReadPolicy,
+    cutoff: Duration,
+) {
+    let read = Box::pin(read_window(&state, &rpc, policy))
+        .timeout(cutoff)
+        .await
+        .ok()
+        .flatten();
     if let Some(state) = state.upgrade() {
         let mut state = lock(&state);
         if let Some(window) = read {
@@ -207,6 +227,28 @@ async fn refresh_window(state: Weak<Mutex<WindowState>>, rpc: UtxoRpcClientEnum,
         }
         state.running = false;
     }
+}
+
+/// Asks the tip height and, at a tip not attempted yet, reads the window that ends there; `None` when either request
+/// fails, the tip was attempted before, or the record is gone.
+async fn read_window(
+    state: &Weak<Mutex<WindowState>>,
+    rpc: &UtxoRpcClientEnum,
+    policy: HeaderReadPolicy,
+) -> Option<BlockWindow> {
+    let tip = rpc.get_block_count().compat().await.ok()?;
+    let fresh_tip = {
+        let state = state.upgrade()?;
+        let mut state = lock(&state);
+        let fresh = state.attempted_tip != Some(tip);
+        state.attempted_tip = Some(tip);
+        fresh
+    };
+    if !fresh_tip {
+        return None;
+    }
+    let times = rpc.window_block_times(tip, WINDOW_BLOCKS, policy).compat().await.ok()?;
+    BlockWindow::from_times(tip, &times)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

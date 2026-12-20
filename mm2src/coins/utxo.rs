@@ -700,8 +700,10 @@ impl RecentlySpentOutPoints {
         let mono_now_ms = withdraw_expiry::monotonic_ms();
         self.expire_withdraw_entries_at(mono_now_ms, withdraw_expiry::wall_secs());
         if self.holds_withdraw_entry() && self.withdraw_expiry.begin_refresh_at(mono_now_ms) {
-            self.withdraw_expiry
-                .spawn_refresh(coin.rpc_client.clone(), HeaderReadPolicy::for_conf(&coin.conf));
+            // A record that QTUM and its QRC20 tokens share holds the platform's policy, which a token's entry need
+            // not match; it is the chain of the record that the window is read from.
+            let policy = self.withdraw_expiry.read_policy(&coin.conf);
+            self.withdraw_expiry.spawn_refresh(coin.rpc_client.clone(), policy);
         }
     }
 

@@ -467,3 +467,75 @@ fn t38_5b_19_native_window_is_read_from_the_block_times() {
     assert_eq!(window.newest, u64::from(BASE + 600));
     assert_eq!(window.mean_gap, Some(60));
 }
+
+/// A refresh whose request never answers ends at the cutoff like a failed read: the held window is kept, `running` is
+/// cleared, and a later check starts a refresh again (R38.5B.10 item 6).
+#[test]
+fn a_refresh_whose_request_never_answers_ends_at_the_cutoff() {
+    NativeClientImpl::get_block_count.mock_safe(|_| MockResult::Return(Box::new(futures01::future::empty())));
+    let expiry = WithdrawExpiry::default();
+    let held = window(600, WALL);
+    expiry.state().window = held.clone();
+    assert!(expiry.begin_refresh_at(1_000));
+
+    let client = crate::utxo::rpc_clients::UtxoRpcClientEnum::Native(native_client_for_test());
+    let cutoff = std::time::Duration::from_millis(200);
+    let started = std::time::Instant::now();
+    common::block_on(refresh_window_within(
+        std::sync::Arc::downgrade(&expiry.state),
+        client,
+        HeaderReadPolicy::standard(),
+        cutoff,
+    ));
+    assert!(started.elapsed() >= cutoff, "it waited for the cutoff");
+
+    let state = expiry.state();
+    assert!(!state.running, "the cut-off refresh is no longer running");
+    assert_eq!(state.window, held, "the held window is kept");
+    assert_eq!(state.attempted_tip, None, "no tip was answered");
+    drop(state);
+    assert!(
+        !expiry.begin_refresh_at(1_000 + REFRESH_INTERVAL_MS - 1),
+        "still no start within 60 seconds of the last"
+    );
+    assert!(
+        expiry.begin_refresh_at(1_000 + REFRESH_INTERVAL_MS),
+        "a later check starts one again"
+    );
+}
+
+/// The cutoff of one refresh is 60 seconds, the tip request and the window read together (R38.5B.10 item 6).
+#[test]
+fn the_refresh_cutoff_is_sixty_seconds() {
+    assert_eq!(REFRESH_CUTOFF, std::time::Duration::from_secs(60));
+}
+
+/// A shared record reads its window with the platform's policy, given when it was made; a record one coin owns reads
+/// with that coin's own (R38.5B.10 item 5).
+#[test]
+fn a_shared_record_reads_with_the_platform_policy() {
+    let platform = HeaderReadPolicy::with_layout(chain::header_layouts::QTUM);
+    let token_conf = crate::utxo::utxo_builder::UtxoConfBuilder::new(
+        &json!({"coin": "TKN", "protocol": {"type": "QRC20", "header_layout": "riecoin"}}),
+        &serde_json::from_value(json!({"mode": {"rpc": "Native"}})).unwrap(),
+        "TKN",
+    )
+    .build()
+    .unwrap();
+    assert_eq!(
+        HeaderReadPolicy::for_conf(&token_conf).layout(),
+        chain::header_layouts::RIECOIN
+    );
+
+    let shared = WithdrawExpiry::shared(platform);
+    assert_eq!(
+        shared.read_policy(&token_conf).layout(),
+        chain::header_layouts::QTUM,
+        "the platform's, whichever coin's listing asks"
+    );
+    assert_eq!(
+        WithdrawExpiry::default().read_policy(&token_conf).layout(),
+        chain::header_layouts::RIECOIN,
+        "an owned record reads with its owner's"
+    );
+}
