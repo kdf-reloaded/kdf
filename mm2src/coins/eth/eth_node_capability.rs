@@ -136,6 +136,10 @@ struct Entry {
     contract_failure_told: bool,
     /// The fee methods whose failure has had its INFO line in this session.
     fee_failures_told: BTreeSet<&'static str>,
+    /// The block time, in seconds, the node's last probe that could read it measured (item 2).
+    block_time: Option<f64>,
+    /// The highest tip the node itself has reported (item 4).
+    tip: Option<u64>,
 }
 
 impl Default for Entry {
@@ -150,6 +154,8 @@ impl Default for Entry {
             short_within: false,
             contract_failure_told: false,
             fee_failures_told: BTreeSet::new(),
+            block_time: None,
+            tip: None,
         }
     }
 }
@@ -172,10 +178,8 @@ impl Entry {
 /// What the whole set knows.
 #[derive(Debug, Default)]
 struct SetState {
-    /// The swap depth *D*, once a probe has measured the block time.
+    /// The swap depth *D*, from the block times the nodes have measured; `None` while none has.
     depth: Option<u64>,
-    /// The highest tip a node of the set has reported.
-    tip: Option<u64>,
     /// The swap contracts of the coins of the set, lower-case `0x` hex.
     swap_contracts: Vec<String>,
 }
@@ -209,23 +213,61 @@ impl NodeCapabilities {
         }
     }
 
-    /// The swap depth *D*; `None` while no probe has measured the block time.
+    /// The swap depth *D*; `None` while no node has measured its block time.
     pub(crate) fn depth(&self) -> Option<u64> { self.state.lock().depth }
 
-    /// A probe measured *D* (item 2). The lines of item 6 follow the new depth.
+    /// Sets *D* without a measurement (tests). The next measured block time recomputes it from the entries.
+    #[cfg(test)]
     pub(crate) fn set_depth(&self, depth: u64) {
         self.state.lock().depth = Some(depth);
+        self.depth_changed();
+    }
+
+    /// The probe of the node `index` measured the block time `block_time_s` (item 2). The entry keeps it, and *D* is
+    /// recomputed from the median of the block times the nodes have measured; with an even number of them, from the
+    /// smaller of the two middle values, so that *D* errs toward the deeper side. The lines of item 6 follow the new
+    /// depth. A block time that is not a positive number is no measurement: nothing changes, and the answer is `false`.
+    pub(crate) fn measured_block_time(&self, index: usize, block_time_s: f64) -> bool {
+        if swap_depth(block_time_s, DEFAULT_SWAP_LOCK_S).is_none() {
+            return false;
+        }
+        {
+            let mut entries = self.entries.lock();
+            let Some(entry) = entries.get_mut(index) else {
+                return false;
+            };
+            entry.block_time = Some(block_time_s);
+            let mut times: Vec<f64> = entries.iter().filter_map(|entry| entry.block_time).collect();
+            times.sort_by(f64::total_cmp);
+            // The middle value of an odd count, the smaller middle value of an even one.
+            if let Some(median) = times.get(times.len().saturating_sub(1) / 2) {
+                // Written while the entries are locked, so that two measurements cannot leave their depths out of
+                // order.
+                self.state.lock().depth = swap_depth(*median, DEFAULT_SWAP_LOCK_S);
+            }
+        }
+        self.depth_changed();
+        true
+    }
+
+    /// The lines of item 6 follow a new *D*.
+    fn depth_changed(&self) {
         for index in 0..self.names.len() {
             self.change(index, |_| ());
         }
     }
 
-    /// The highest tip a node of the set has reported.
-    pub(crate) fn tip(&self) -> Option<u64> { self.state.lock().tip }
+    /// The highest tip the node `index` itself has reported (tests).
+    #[cfg(test)]
+    pub(crate) fn tip_of(&self, index: usize) -> Option<u64> {
+        self.entries.lock().get(index).and_then(|entry| entry.tip)
+    }
 
-    fn note_tip(&self, tip: u64) {
-        let mut state = self.state.lock();
-        state.tip = Some(state.tip.map_or(tip, |known| known.max(tip)));
+    /// The node `index` reported the tip `tip`.
+    fn note_tip(&self, index: usize, tip: u64) {
+        if let Some(entry) = self.entries.lock().get_mut(index) {
+            entry.tip = Some(entry.tip.map_or(tip, |known| known.max(tip)));
+        }
     }
 
     /// The swap contracts of a coin of the set, whose answered `eth_call` sets "works" (item 4).
@@ -396,7 +438,7 @@ impl NodeCapabilities {
             "eth_blockNumber" => {
                 if let AnswerSeen::Result(result) = answer {
                     if let Some(tip) = serde_json::from_str::<Json>(result).ok().as_ref().and_then(hex_number) {
-                        self.note_tip(tip);
+                        self.note_tip(index, tip);
                     }
                 }
             },
@@ -404,12 +446,12 @@ impl NodeCapabilities {
                 if let (AnswerSeen::Result(result), Some("latest")) = (answer, params[0].as_str()) {
                     let block = serde_json::from_str::<Json>(result).ok();
                     if let Some(tip) = block.as_ref().and_then(|block| hex_number(&block["number"])) {
-                        self.note_tip(tip);
+                        self.note_tip(index, tip);
                     }
                 }
             },
             "eth_getLogs" => {
-                let depth = hex_number(&params[0]["fromBlock"]).and_then(|from| self.depth_of(from));
+                let depth = hex_number(&params[0]["fromBlock"]).and_then(|from| self.depth_of(index, from));
                 self.learn_depth(index, depth, &answer);
             },
             // `eth_call`: only "works" for an answered call of a swap contract.
@@ -423,8 +465,8 @@ impl NodeCapabilities {
         }
     }
 
-    /// A log read at `depth` blocks below the tip; a read at the tip itself (`0`) or at an unknown depth teaches
-    /// nothing.
+    /// A log read at `depth` blocks below the node's own tip; a read at the tip itself (`0`) or at an unknown depth
+    /// teaches nothing.
     fn learn_depth(&self, index: usize, depth: Option<u64>, answer: &AnswerSeen<'_>) {
         let Some(depth) = depth.filter(|depth| *depth > 0) else {
             return;
@@ -436,8 +478,12 @@ impl NodeCapabilities {
         }
     }
 
-    /// How many blocks `block` lies below the highest tip of the set; `None` while no tip is known.
-    fn depth_of(&self, block: u64) -> Option<u64> { self.tip().map(|tip| tip.saturating_sub(block)) }
+    /// How many blocks `block` lies below the highest tip the node `index` itself has reported; `None` while it has
+    /// reported none. A tip another node reports does not count.
+    fn depth_of(&self, index: usize, block: u64) -> Option<u64> {
+        let tip = self.entries.lock().get(index)?.tip?;
+        Some(tip.saturating_sub(block))
+    }
 }
 
 /// A JSON-RPC quantity (`"0x..."`) as a number.
@@ -756,7 +802,7 @@ impl EthCoin {
             },
             _ => None,
         };
-        let mut depth = None;
+        let mut measured = false;
         if let Some((number, time)) = tip.filter(|(number, _)| *number >= BLOCK_TIME_SPAN) {
             let older = within(
                 clock,
@@ -767,13 +813,12 @@ impl EthCoin {
             if let Some(Ok(Some(old))) = older {
                 if let Some(old_time) = hex_number(&old["timestamp"]) {
                     let block_time = time.saturating_sub(old_time) as f64 / BLOCK_TIME_SPAN as f64;
-                    depth = swap_depth(block_time, DEFAULT_SWAP_LOCK_S);
+                    measured = capabilities.measured_block_time(index, block_time);
                 }
             }
         }
-        if let Some(depth) = depth {
-            capabilities.set_depth(depth);
-        }
+        // *D* of the set; no deep request when this probe could not read the block time.
+        let depth = if measured { capabilities.depth() } else { None };
 
         // The swap contract's payment state for the zero id.
         let contract = self.swap_contract_address;

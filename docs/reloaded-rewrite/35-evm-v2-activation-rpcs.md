@@ -1820,6 +1820,8 @@ never wait under item 2.
 >    - *Fee calls:* unknown, works or failed, for each fee method the coin
 >      uses.
 >    - *The last probe:* the time it ended.
+>    - *Block time and tip:* the block time the node's last probe measured
+>      (item 2), and the highest tip the node itself has reported.
 >
 >    The hold of chapter 64 is read from the node-health record and is not
 >    copied.
@@ -1831,8 +1833,17 @@ never wait under item 2.
 >      with `BTC`, `BCH`, `BTG` or `SBTC`. The settings form is the one used
 >      between nodes (R120). The factor 12 of a lightning taker coin is not
 >      counted.
->    - The block time is measured by the probe. It reads the timestamps of the
->      newest block and of the block 1,000 below it.
+>    - The block time is measured by each node's probe. It reads the
+>      timestamps of the node's newest block and of the block 1,000 below it.
+>    - *D* uses the median of the block times the nodes have measured. With an
+>      even number of them, it uses the smaller of the two middle values, so
+>      that *D* errs toward the deeper side. One node with wrong timestamps
+>      cannot move *D* on its own while three or more nodes have measured;
+>      with two, the shorter block time decides; with one, its block time.
+>    - A block time of 0 or less counts as not read. The node keeps the block
+>      time it measured last.
+>    - A probe that has read the block time asks at the set's *D*, not at the
+>      *D* of its own block time alone.
 >    - When the block time cannot be read, the probe does not ask at depth,
 >      and the lookback stays as it is.
 >    - When the tip is below *D*, the probe does not ask at depth either, and
@@ -1864,8 +1875,10 @@ never wait under item 2.
 >      A state read (`eth_call`, a balance, a nonce or code at a past block)
 >      teaches nothing about the lookback: a node that keeps only recent
 >      state still serves the logs a swap reads. The depth is counted from
->      the highest tip the node set has seen; a read at the tip teaches
->      nothing.
+>      the highest tip the answering node itself has reported, in an answer
+>      to `eth_blockNumber` or to a read of the newest block; a tip another
+>      node reports does not move it. While the node has reported no tip, a
+>      log read teaches nothing, and a read at the tip teaches nothing.
 >    - *Contract call:* an answered `eth_call` of the swap contract sets
 >      "works".
 >    - *Logs and window:* chapter 17's note sets them.
@@ -1906,13 +1919,16 @@ never wait under item 2.
 > *D* of 5,212 blocks. A node that answers the deep log request reaches *D*.
 > A node that fails it with "missing trie node" is short and not able. When
 > the block time cannot be read, there is no deep request and the lookback
-> stays unknown.
+> stays unknown. Three nodes that measure 12 s, 12 s and 1 s give the *D* of
+> 12 s; two nodes that measure 12 s and 3 s give the *D* of 3 s.
 >
 > T35.59 *Learning.* A swap log read answered at depth *d* raises "reaches"
 > to *d*. A log read that fails with a lookback phrase sets "short". A state
 > read at a past block that fails with "missing trie node" changes nothing.
 > An answered `eth_call` sets "works". A failed swap `eth_call` changes
-> nothing.
+> nothing. A log read is counted from the answering node's own tip: a higher
+> tip that another node reports raises no "reaches" and moves no short, and a
+> read from a node that has reported no tip changes nothing.
 >
 > T35.60 *Able.* Serving and unknown is able; serving and reaching *D* is
 > able. Refused is not able; short at *D* or below is not able. A held node

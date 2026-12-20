@@ -12,7 +12,7 @@ use super::alloy_compat::transport::test_support::{captured_log_lines_of_this_th
 use super::alloy_compat::transport::NODE_CUTOFF_S;
 use super::alloy_compat::KdfProvider;
 use super::eth_logs_window::BackgroundOwner;
-use super::eth_node_capability::{EntryView, NodeCapabilities, ProbeClock, AFTER_HOLD_DELAY_S, FEE_METHODS,
+use super::eth_node_capability::{AnswerSeen, EntryView, NodeCapabilities, ProbeClock, AFTER_HOLD_DELAY_S, FEE_METHODS,
                                  PROBE_EVERY_S, PROBE_NODE_BOUND_S};
 use super::eth_tests::eth_coin_for_test_with_providers;
 use super::*;
@@ -581,7 +581,111 @@ fn t35_58_no_deep_request_without_a_block_time() {
     assert_eq!(platform.view(A).fee_calls, works_everywhere());
 }
 
+/// The record of the nodes a, b and c, outside any coin.
+fn record_of_three() -> NodeCapabilities { NodeCapabilities::new(vec!["a".to_owned(), "b".to_owned(), "c".to_owned()]) }
+
+/// T35.58: *D* is the swap depth of the median of the block times the nodes have measured; with an even number of
+/// them, of the smaller middle value. A node's next measurement replaces its own and moves *D* by the same rule.
+#[test]
+fn t35_58_the_swap_depth_is_that_of_the_median_block_time() {
+    // 12 s, 12 s and then 1 s: the median is 12 s, whichever node measured last.
+    let caps = record_of_three();
+    assert!(caps.measured_block_time(0, 12.));
+    assert!(caps.measured_block_time(1, 12.));
+    assert!(caps.measured_block_time(2, 1.));
+    assert_eq!(caps.depth(), Some(D));
+    // The next probe of a measures 1 s: the median of 1 s, 12 s and 1 s is 1 s, 2 * 31,200 / 1 + 12.
+    assert!(caps.measured_block_time(0, 1.));
+    assert_eq!(caps.depth(), Some(62_412));
+    // A probe that cannot read a block time keeps the node's last one, and D with it.
+    assert!(!caps.measured_block_time(1, 0.));
+    assert!(!caps.measured_block_time(1, f64::NAN));
+    assert_eq!(caps.depth(), Some(62_412));
+
+    // Two nodes of 12 s and 3 s: the smaller middle value, 3 s, decides, 2 * 31,200 / 3 + 12; in either order.
+    for (first, second) in [(12., 3.), (3., 12.)] {
+        let caps = record_of_three();
+        assert!(caps.measured_block_time(0, first));
+        assert!(caps.measured_block_time(1, second));
+        assert_eq!(caps.depth(), Some(20_812), "{first} s, then {second} s");
+    }
+}
+
+/// T35.58: the probe of each node measures that node's block time, and D follows their median.
+#[test]
+fn t35_58_the_probes_give_the_depth_of_the_median_block_time() {
+    let block_time = |block_time_s| Script {
+        block_time_s,
+        ..Script::default()
+    };
+    let platform = Platform::new(&[A, B, C], &[block_time(12), block_time(12), block_time(1)]);
+    let clock = TestClock::new();
+    assert!(platform.start(&clock));
+    wait_for_probes(&clock, 3);
+    assert_eq!(platform.capabilities().depth(), Some(D));
+
+    let platform = Platform::new(&[A, B], &[block_time(12), block_time(3)]);
+    let clock = TestClock::new();
+    assert!(platform.start(&clock));
+    wait_for_probes(&clock, 2);
+    assert_eq!(platform.capabilities().depth(), Some(20_812));
+}
+
 // ---- T35.59 Learning ----
+
+/// The JSON body of a request `method` with `params`.
+fn body_of(method: &str, params: Json) -> Vec<u8> {
+    json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params })
+        .to_string()
+        .into_bytes()
+}
+
+/// T35.59: a log read is counted from the answering node's own tip. A higher tip another node reports moves neither
+/// "reaches" nor a short, and a read on a node that has reported no tip changes nothing.
+#[test]
+fn t35_59_a_log_read_counts_from_the_answering_nodes_own_tip() {
+    let caps = record_of_three();
+    let (a, b, c) = (0, 1, 2);
+    // a reports the tip 10,000; b reports 20,000, from a read of the newest block.
+    caps.learn(
+        a,
+        "eth_blockNumber",
+        &body_of("eth_blockNumber", json!([])),
+        AnswerSeen::Result("\"0x2710\""),
+    );
+    caps.learn(
+        b,
+        "eth_getBlockByNumber",
+        &body_of("eth_getBlockByNumber", json!(["latest", false])),
+        AnswerSeen::Result(&json!({ "number": "0x4e20" }).to_string()),
+    );
+    assert_eq!(
+        (caps.tip_of(a), caps.tip_of(b), caps.tip_of(c)),
+        (Some(10_000), Some(20_000), None)
+    );
+
+    let logs_from = |from: u64| body_of("eth_getLogs", json!([{ "fromBlock": at(from), "toBlock": "latest" }]));
+    // An answered log read on a from block 9,000: 1,000 below a's tip, not 11,000 below b's.
+    caps.learn(a, "eth_getLogs", &logs_from(9_000), AnswerSeen::Result("[]"));
+    assert_eq!(caps.lookback(a), Lookback::Reaches { depth: 1_000 });
+    // A lookback failure on a from block 9,000: short at 1,000.
+    caps.learn(
+        a,
+        "eth_getLogs",
+        &logs_from(9_000),
+        AnswerSeen::Error("missing trie node 0x1234 (path )"),
+    );
+    assert_eq!(caps.lookback(a), Lookback::Short { depth: 1_000 });
+    // c has reported no tip: neither an answer nor a lookback failure teaches anything.
+    caps.learn(c, "eth_getLogs", &logs_from(9_000), AnswerSeen::Result("[]"));
+    caps.learn(
+        c,
+        "eth_getLogs",
+        &logs_from(9_000),
+        AnswerSeen::Error("missing trie node 0x1234 (path )"),
+    );
+    assert_eq!(caps.lookback(c), Lookback::Unknown);
+}
 
 /// Sends `method` with `params` through `provider`, as a swap read would.
 fn read(provider: &KdfProvider, method: &'static str, params: Json) -> Result<Json, String> {
@@ -610,7 +714,7 @@ fn t35_59_every_answer_teaches_the_record() {
 
     // The tip, from a read of the newest block.
     read(&a, "eth_blockNumber", json!([])).unwrap();
-    assert_eq!(caps.tip(), Some(TIP));
+    assert_eq!(caps.tip_of(platform.index_of(A)), Some(TIP));
     assert_eq!(
         platform.view(A).lookback,
         Lookback::Unknown,
