@@ -85,7 +85,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   the added member `"sent_on_one_host": true`, and `recovered_later` names it only after that confirmation. A
   background check every 15 minutes looks for the confirmation, sends the recorded transaction again where the coin
   allows it, and stops 30 days after the payment's lock time. This applies with `swap_evidence_allow_single_host`
-  `true` or `false`. Version-two swaps follow. Detail: PR #N; CRD ch.51 §51.6G, status note of 2026-12-19.
+  `true` or `false`. Version-two swaps follow. Detail: PR #678; CRD ch.51 §51.6G, status note of 2026-12-19.
 - **A UTXO coin starts a swap only when its chain time can be read.** A claim takes its lock time from the median
   time past of the last blocks, and a refund waits for it. The readiness check before a swap now also reads that
   value, from as many servers as a refund needs: two servers on different hosts, the trusted server, or the own
@@ -1034,7 +1034,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   answering host, refunds that go out through one host (decided, built first), and a flag on orders and swaps
   with a mark in the order book (to be discussed).
 - [`forced-single-host-evidence`](docs/plans/forced-single-host-evidence.md) — section 6: refunds of the own
-  payment on one host's answer built for legacy swaps, in PR #N.
+  payment on one host's answer built for legacy swaps, in PR #678.
 - [`tron-swap-support`](docs/plans/tron-swap-support.md) — note: the existing public deployments of the V1
   contract are used, no own deployment, in PR #667.
 - [`hd-account-storage-on-path-change`](docs/plans/hd-account-storage-on-path-change.md) — option (B) chosen;
@@ -1054,7 +1054,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   and QRC20 refunds but never sends them again. On an EVM chain a refund that the contract refused was mined and
   failed, and is not sent again. A manual refund paid to the node's persistent key cannot be checked; the node
   writes one warning after four failed checks in a row. After the confirmation, `my_swap_recovery_status` still
-  shows the swap as `recoverable`. Detail: PR #N.
+  shows the swap as `recoverable`. Detail: PR #678.
 - **A taker swap whose claim can never be sent stays unfinished.** The node keeps trying until the claim is in or the
   maker's refund is confirmed. When neither can happen, for example because the maker coin's network is gone, the
   swap stays in the list of active swaps and its coins count as used by a swap. No method ends such a swap yet.

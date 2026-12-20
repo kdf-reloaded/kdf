@@ -9175,7 +9175,7 @@ reference rows alike.
   maintainer's decision of 2026-12-18 and rest on this repository's code.
   They take no reference input and no forbidden-class input and change no
   sentence of the chapter.
-- *Clean-side addition of 2026-12-19 (one-host refunds):* the status note of
+- *Clean-side addition of 2026-12-19 (PR #678):* the status note of
   that date at the end of §51.6G (a refund sent on one host's answer), the
   notes of that date at the end of §51.6D and after R102 that point at it,
   and the test row T83. Reloaded-original; they record the maintainer's
