@@ -87,6 +87,11 @@ pub(super) async fn classify_claim_look<E: Display>(
             Err(e) => ClaimLook::Undetermined(format!("the spend found does not carry the swap's secret: {e}")),
         },
         Ok(Ok(Some(FoundSwapTxSpend::Refunded(tx)))) => ClaimLook::Refunded(tx),
+        // Only the sender's own read answers it (CRD ch.51, status note of 2026-12-19 after R118); a refund whose
+        // transaction is not known is not acted on here.
+        Ok(Ok(Some(FoundSwapTxSpend::RefundedWithoutTx))) => {
+            ClaimLook::Undetermined("the payment is shown refunded without its transaction".to_owned())
+        },
         Ok(Ok(None)) => ClaimLook::Nothing,
         Ok(Err(e)) => ClaimLook::Undetermined(e),
         Err(timeout) => ClaimLook::Undetermined(format!("the look did not finish: {timeout}")),

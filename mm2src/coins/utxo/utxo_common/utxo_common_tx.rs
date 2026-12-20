@@ -1181,6 +1181,8 @@ pub async fn get_all_unspent_ordered_list<'a, T: UtxoCommonOps>(
     };
 
     let mut recently_spent = coin.as_ref().recently_spent_outpoints.lock().await;
+    // The expiry of withdraw entries runs before the replacement and makes no request (CRD ch.38 R38.5B.10 item 7).
+    recently_spent.check_withdraw_expiry(coin.as_ref());
     recently_spent.note_listed(&unspents);
     let unordered_unspents = recently_spent.replace_spent_outputs_with_cache(unspents.into_iter().collect());
     let ordered_unspents = sort_dedup_unspents(unordered_unspents, |unspent| {
@@ -1205,6 +1207,8 @@ pub async fn get_all_unspent_ordered_map<T: UtxoCommonOps>(
         .compat()
         .await?;
     let mut recently_spent = coin.as_ref().recently_spent_outpoints.lock().await;
+    // The expiry of withdraw entries runs before the replacement and makes no request (CRD ch.38 R38.5B.10 item 7).
+    recently_spent.check_withdraw_expiry(coin.as_ref());
     recently_spent.note_listed(unspents_map.values().flatten());
     for (_address, unspents) in unspents_map.iter_mut() {
         let unordered_unspents = recently_spent.replace_spent_outputs_with_cache(unspents.iter().cloned().collect());

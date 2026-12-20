@@ -1597,6 +1597,18 @@ pub struct TransactionIdentifier {
     tx_hash: BytesJson,
 }
 
+impl TransactionIdentifier {
+    /// The empty transaction identifier of CRD ch.51 R14: empty transaction bytes and an empty hash. A refund event
+    /// carries it when the swap contract shows the refund and no node returned its transaction (CRD ch.51, status
+    /// note of 2026-12-19 after R118, item 3).
+    pub(crate) fn empty() -> TransactionIdentifier {
+        TransactionIdentifier {
+            tx_hex: Vec::new().into(),
+            tx_hash: Vec::new().into(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod ironwood_freeze_margin_tests {
     use super::*;

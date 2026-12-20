@@ -454,6 +454,10 @@ impl RecentlySpentOutPoints {
     /// Notes an own send entered into the record: the backend's answers about the chain are asked again.
     pub(crate) fn note_own_send(&mut self) { self.chain.own_sends = self.chain.own_sends.wrapping_add(1); }
 
+    /// The number of own sends entered, for tests of the record's expiry (CRD ch.38 R38.5B.10 item 9).
+    #[cfg(test)]
+    pub(crate) fn own_send_count(&self) -> u64 { self.chain.own_sends }
+
     /// Notes the outputs the backend listed, before the record replaces the spent ones.
     pub(crate) fn note_listed<'a>(&mut self, listed: impl IntoIterator<Item = &'a UnspentInfo>) {
         self.chain.listed = listed

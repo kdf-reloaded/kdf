@@ -308,6 +308,11 @@ pub type TransactionFut = Box<dyn Future<Item = TransactionEnum, Error = Transac
 pub enum FoundSwapTxSpend {
     Spent(TransactionEnum),
     Refunded(TransactionEnum),
+    /// The node's own legacy payment is refunded, and no node that agreed returned the refund's transaction (CRD
+    /// ch.51, status note of 2026-12-19 after R118). Only an EVM coin or an ERC20 token answers it, from the swap
+    /// contract's state and stored payment hash at a confirmed block; a swap records it with the empty transaction
+    /// identifier of R14.
+    RefundedWithoutTx,
 }
 pub enum CanRefundHtlc {
     CanRefundNow,

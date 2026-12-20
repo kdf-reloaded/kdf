@@ -1100,6 +1100,59 @@ impl WaitPolledServer {
     }
 }
 
+impl ElectrumClient {
+    /// The block times of the window of `count` blocks that ends at `starting_block`, in the order served: one
+    /// `blockchain.block.headers` request read under `policy` (CRD ch.37 R37.5.10a). The median time past and the
+    /// expiry of a withdraw entry both read it (CRD ch.38 R38.5B.10 item 5). The result is never empty.
+    pub(crate) fn window_block_times(
+        &self,
+        starting_block: u64,
+        count: NonZeroU64,
+        policy: HeaderReadPolicy,
+    ) -> UtxoRpcFut<Vec<u32>> {
+        let from = if starting_block <= count.get() {
+            0
+        } else {
+            starting_block - count.get() + 1
+        };
+        let selfi = self.clone();
+        let fut = async move {
+            let res = selfi
+                .blockchain_block_headers(from, count)
+                .compat()
+                .await
+                .map_to_mm(UtxoRpcError::from)?;
+            if res.count == 0 {
+                return MmError::err(UtxoRpcError::InvalidResponse("Server returned zero count".to_owned()));
+            }
+            let count = usize::try_from(res.count).map_to_mm(|e| UtxoRpcError::InvalidResponse(e.to_string()))?;
+            // Step 1 is the layout-aware read of the policy; steps 2 to 4 (CRD ch.37 R37.5.10a) run only when
+            // it fails.
+            read_window_times(
+                &policy,
+                &selfi.coin_ticker,
+                &res.hex.0,
+                count,
+                from,
+                now_ms() / 1000,
+                |height| {
+                    let client = selfi.clone();
+                    async move {
+                        client
+                            .blockchain_block_header(height)
+                            .compat()
+                            .await
+                            .map(|bytes| bytes.0)
+                            .map_to_mm(UtxoRpcError::from)
+                    }
+                },
+            )
+            .await
+        };
+        Box::new(fut.boxed().compat())
+    }
+}
+
 /// Read-only requests addressed to one named server (CRD ch.38 R38.6.4g): the request opens the server's
 /// connection if it is closed and releases it afterwards when the server is not maintained, and it is
 /// answered by that server or fails naming it. Used where the answer of a particular server is the
@@ -2450,45 +2503,10 @@ impl UtxoRpcClientOps for ElectrumClient {
         count: NonZeroU64,
         policy: HeaderReadPolicy,
     ) -> UtxoRpcFut<u32> {
-        let from = if starting_block <= count.get() {
-            0
-        } else {
-            starting_block - count.get() + 1
-        };
-        let selfi = self.clone();
+        let window = self.window_block_times(starting_block, count, policy);
         let fut = async move {
-            let res = selfi
-                .blockchain_block_headers(from, count)
-                .compat()
-                .await
-                .map_to_mm(UtxoRpcError::from)?;
-            if res.count == 0 {
-                return MmError::err(UtxoRpcError::InvalidResponse("Server returned zero count".to_owned()));
-            }
-            let count = usize::try_from(res.count).map_to_mm(|e| UtxoRpcError::InvalidResponse(e.to_string()))?;
-            // Step 1 is the layout-aware read of the policy; steps 2 to 4 (CRD ch.37 R37.5.10a) run only when
-            // it fails.
-            let mut timestamps = read_window_times(
-                &policy,
-                &selfi.coin_ticker,
-                &res.hex.0,
-                count,
-                from,
-                now_ms() / 1000,
-                |height| {
-                    let client = selfi.clone();
-                    async move {
-                        client
-                            .blockchain_block_header(height)
-                            .compat()
-                            .await
-                            .map(|bytes| bytes.0)
-                            .map_to_mm(UtxoRpcError::from)
-                    }
-                },
-            )
-            .await?;
-            // can unwrap because count is non zero
+            let mut timestamps = window.compat().await?;
+            // can unwrap because the window read returns at least one time
             Ok(median(timestamps.as_mut_slice()).unwrap())
         };
         Box::new(fut.boxed().compat())

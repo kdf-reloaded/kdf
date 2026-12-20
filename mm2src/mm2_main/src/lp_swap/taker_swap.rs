@@ -3560,6 +3560,15 @@ impl TakerSwap {
                     }),
                 ]);
             },
+            // CRD ch.51, status note of 2026-12-19 after R118, item 3: the contract shows the taker payment refunded
+            // by this node and no agreeing node returned the refund's log. Nothing is sent, and the event carries the
+            // empty transaction identifier of R14.
+            Ok(Ok(Some(FoundSwapTxSpend::RefundedWithoutTx))) => {
+                log!({"Swap {}: the swap contract shows the taker payment refunded; no node returned the refund's transaction", id_for_log(&self.uuid)});
+                return RefundChainLook::Outcome(Some(TakerSwapCommand::Finish), vec![
+                    TakerSwapEvent::TakerPaymentRefunded(TransactionIdentifier::empty()),
+                ]);
+            },
             Ok(Err(e)) => {
                 debug!(
                     "Swap {}: could not look for a spend of the taker payment: {}",
@@ -3607,7 +3616,7 @@ impl TakerSwap {
                     },
                 }
             },
-            Ok(Some(FoundSwapTxSpend::Refunded(_))) => {
+            Ok(Some(FoundSwapTxSpend::Refunded(_) | FoundSwapTxSpend::RefundedWithoutTx)) => {
                 debug!(
                     "Swap {}: one server shows a refund of the taker payment; it is acted on only when the coin's own search agrees",
                     self.uuid
@@ -3997,6 +4006,15 @@ impl TakerSwap {
                             $maker_key.kind.label()
                         );
                     },
+                    // Only the sender's own read answers it (CRD ch.51, status note of 2026-12-19 after R118); the
+                    // maker payment is the other side's.
+                    Ok(Some(FoundSwapTxSpend::RefundedWithoutTx)) => {
+                        return ERR!(
+                            "Maker payment was already refunded on {} (matched the {})",
+                            self.maker_coin.ticker(),
+                            $maker_key.kind.label()
+                        );
+                    },
                     Err(e) => return ERR!("Error {} when trying to find maker payment spend", e),
                     Ok(None) => (), // payment is not spent, continue
                 }
@@ -4228,6 +4246,13 @@ impl TakerSwap {
                         taker_key.kind.label()
                     )
                 },
+                // CRD ch.51, status note of 2026-12-19 after R118, item 5: the contract shows the refund and no node
+                // returned its transaction; answered as a refunded swap, nothing is looked up, signed or sent.
+                FoundSwapTxSpend::RefundedWithoutTx => ERR!(
+                    "Taker payment has been refunded already; the swap contract shows the refund and no node returned \
+                     its transaction (matched the {})",
+                    taker_key.kind.label()
+                ),
             },
             None => {
                 if now_ms() / 1000 < self.r().data.taker_payment_lock + 3700 {
@@ -9684,6 +9709,128 @@ mod taker_swap_tests {
         );
         assert_eq!(SENDS.load(Ordering::SeqCst), 0);
         assert_eq!(published_count(&mut published), 0);
+    }
+
+    /// The agreed read of a payment that the swap contract shows refunded by this node while no agreeing node returned
+    /// the refund's transaction (CRD ch.51, status note of 2026-12-19 after R118).
+    fn refunded_without_its_tx() -> FoundSwapTxSpend { FoundSwapTxSpend::RefundedWithoutTx }
+
+    /// Counts the confirmation waits the swap asks of its coins; each ends at once.
+    fn mock_confirmation_waits_counting(waits: &'static std::sync::atomic::AtomicUsize) {
+        TestCoin::wait_for_confirmations.mock_safe(move |_, _, _, _, _, _| {
+            waits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            MockResult::Return(Box::new(futures01::future::ok(())))
+        });
+    }
+
+    /// T81 item 2 and item 7 (the confirmation wait): the read agrees that the taker payment is refunded and no node
+    /// returned the refund's transaction. The refund step ends with `TakerPaymentRefunded` and the empty transaction
+    /// identifier of R14; it builds, sends and publishes nothing, and no confirmation wait takes the empty identifier.
+    #[test]
+    fn t81_the_taker_ends_refunded_with_the_empty_identifier_and_sends_nothing() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEARCHES: AtomicUsize = AtomicUsize::new(0);
+        static GATES: AtomicUsize = AtomicUsize::new(0);
+        static SENDS: AtomicUsize = AtomicUsize::new(0);
+        static WAITS: AtomicUsize = AtomicUsize::new(0);
+        let (taker_swap, mut published) = taker_swap_ready_to_refund(100);
+        mock_chain(0, refunded_without_its_tx, &SEARCHES);
+        mock_gate_open_counting(&GATES);
+        mock_refund_rejected_then_accepted(0, NON_FINAL_TEXT, &SENDS);
+        mock_confirmation_waits_counting(&WAITS);
+
+        let (next, events) = block_on(taker_swap.refund_taker_payment_paced(fast_pacing())).unwrap();
+
+        assert!(matches!(next, Some(TakerSwapCommand::Finish)), "{next:?}");
+        match events.as_slice() {
+            [TakerSwapEvent::TakerPaymentRefunded(refund)] => assert_eq!(*refund, TransactionIdentifier::empty()),
+            other => panic!("expected the refund event with the empty identifier, got {other:?}"),
+        }
+        assert_eq!(SEARCHES.load(Ordering::SeqCst), 1);
+        assert_eq!(GATES.load(Ordering::SeqCst), 0, "the refund gate is not reached");
+        assert_eq!(SENDS.load(Ordering::SeqCst), 0, "no refund is built");
+        assert_eq!(published_count(&mut published), 0);
+        // The swap applies the event and ends: no confirmation wait is asked for the empty identifier.
+        taker_swap.apply_event(events[0].clone());
+        assert_eq!(
+            taker_swap.r().taker_payment_refund,
+            Some(TransactionIdentifier::empty())
+        );
+        assert_eq!(
+            WAITS.load(Ordering::SeqCst),
+            0,
+            "no confirmation wait takes the empty identifier"
+        );
+    }
+
+    /// T81 item 7: a saved taker swap whose refund event carries the empty identifier. `my_swap_status` shows the
+    /// event with an empty `tx_hex` and `tx_hash`; the swap is read again as after a restart; `recover_funds_of_swap`
+    /// answers as for a refunded swap and looks up, builds and sends nothing.
+    #[test]
+    fn t81_a_saved_taker_swap_with_the_empty_refund_is_shown_read_again_and_not_recovered() {
+        use crate::mm2::lp_swap::my_swaps_dir;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEARCHES: AtomicUsize = AtomicUsize::new(0);
+        static SENDS: AtomicUsize = AtomicUsize::new(0);
+        static WAITS: AtomicUsize = AtomicUsize::new(0);
+        let dbdir = std::env::temp_dir().join(format!("kdf-t81-taker-{}", Uuid::new_v4()));
+        let ctx = MmCtxBuilder::default()
+            .with_conf(json!({ "netid": 8762, "dbdir": dbdir.to_string_lossy() }))
+            .with_secp256k1_key_pair(key_pair_from_seed(SEED).unwrap())
+            .into_mm_arc();
+        std::fs::create_dir_all(my_swaps_dir(&ctx)).unwrap();
+        let mut saved: TakerSavedSwap = json::from_str(SAVED_WITH_TAKER_COIN_HTLC_PUB).unwrap();
+        let finished = saved.events.pop().unwrap();
+        assert!(matches!(finished.event, TakerSwapEvent::Finished));
+        saved.events.push(TakerSavedEvent {
+            timestamp: finished.timestamp,
+            event: TakerSwapEvent::TakerPaymentRefunded(TransactionIdentifier::empty()),
+        });
+        saved.events.push(finished);
+        let saved = crate::mm2::lp_swap::recorded_by_taker(saved, &ctx);
+        let uuid = saved.uuid;
+        block_on(SavedSwap::Taker(saved).save_to_db(&ctx)).unwrap();
+
+        let answer = block_on(crate::mm2::lp_swap::my_swap_status(
+            ctx.clone(),
+            json!({ "params": { "uuid": uuid } }),
+        ))
+        .unwrap();
+        let body: Json = json::from_slice(answer.body()).unwrap();
+        let refund = body["result"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["event"]["type"] == "TakerPaymentRefunded")
+            .unwrap_or_else(|| panic!("no refund event in {body}"));
+        assert_eq!(refund["event"]["data"], json!({ "tx_hex": "", "tx_hash": "" }));
+
+        TestCoin::ticker.mock_safe(|_| MockResult::Return("ticker"));
+        TestCoin::swap_contract_address.mock_safe(|_| MockResult::Return(None));
+        TestCoin::search_for_swap_tx_spend_my.mock_safe(|_, _, _, _, _, _, _, _| {
+            SEARCHES.fetch_add(1, Ordering::SeqCst);
+            MockResult::Return(Box::pin(futures::future::ready(Ok(None))))
+        });
+        mock_refund_rejected_then_accepted(0, NON_FINAL_TEXT, &SENDS);
+        mock_confirmation_waits_counting(&WAITS);
+        let (swap, _) = block_on(TakerSwap::load_from_db_by_uuid(
+            ctx.clone(),
+            MmCoinEnum::Test(TestCoin::default()),
+            MmCoinEnum::Test(TestCoin::default()),
+            &uuid,
+        ))
+        .unwrap();
+        assert_eq!(swap.r().taker_payment_refund, Some(TransactionIdentifier::empty()));
+
+        let err = block_on(swap.recover_funds()).expect_err("a refunded swap is not recovered");
+        assert!(err.contains("Taker payment is refunded"), "{err}");
+        assert_eq!(SEARCHES.load(Ordering::SeqCst), 0, "nothing is looked up");
+        assert_eq!(SENDS.load(Ordering::SeqCst), 0, "nothing is built or sent");
+        assert_eq!(
+            WAITS.load(Ordering::SeqCst),
+            0,
+            "no confirmation wait takes the empty identifier"
+        );
     }
 
     /// The other servers of an Electrum-backed taker coin (CRD ch.51 R31a, status note of 2026-11-21): the first

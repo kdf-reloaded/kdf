@@ -606,6 +606,16 @@ pub fn undetermined_reason_kind(err: &str) -> Option<&'static str> {
     )
 }
 
+/// The words of the error of an EVM refund that was not sent because a node showed the payment in another state than
+/// sent (`eth_impl`'s refund of a legacy payment): the marker [`is_not_in_sent_state`] matches.
+pub const NOT_IN_SENT_STATE: &str = "state is not PAYMENT_STATE_SENT";
+
+/// Whether the error text of a refund send says that the payment is no longer in the sent state. The text may be
+/// wrapped (`file:line] `) or formatted with `{:?}`. Such a refusal comes from one node and decides nothing on its
+/// own: it only starts the agreed read of the maker's own payment (CRD ch.51, status note of 2026-12-19 after R118,
+/// item 4).
+pub fn is_not_in_sent_state(err: &str) -> bool { err.contains(NOT_IN_SENT_STATE) }
+
 /// The fixed reason of the read after a failed payment send
 /// ([`crate::SwapOps::check_if_my_payment_sent_after_failed_send`]) when no node returns the kept transaction and
 /// its nonce is unused. A coin gives it as the reason of [`undetermined`], without node labels.
@@ -790,6 +800,42 @@ where
         None,
     )
     .await
+    .0
+}
+
+/// [`agree_with_tips`] that also returns the other answers that agreed with the one taken: the answers of the agreeing
+/// pair after the first in node order. It is empty when one answer decides alone (the trusted or own node's, an answer
+/// that proves itself) and when the read is undetermined. An answer of a node asked only for an answer that proves
+/// itself is never among them. A caller whose agreeing answers carry more than their decision takes it from these
+/// (CRD ch.51, status note of 2026-12-19 after R118, item 2: the transaction of a refund log that an agreeing node
+/// returned).
+pub async fn agree_with_tips_and_peers<N, A, K, F, Fut>(
+    policy: &SwapEvidencePolicy,
+    nodes: &[N],
+    label: impl Fn(&N) -> String,
+    ask: F,
+    classify: impl Fn(&A) -> K,
+    proves_itself: impl Fn(&A) -> bool,
+    tip_of: impl Fn(&A) -> Option<u64>,
+    max_gap: u64,
+) -> (Agreement<A, K>, Vec<A>)
+where
+    K: PartialEq + fmt::Debug,
+    F: Fn(&N) -> Fut,
+    Fut: Future<Output = Result<A, String>>,
+{
+    agree_inner(
+        policy,
+        nodes,
+        label,
+        ask,
+        classify,
+        proves_itself,
+        tip_of,
+        max_gap,
+        None,
+    )
+    .await
 }
 
 /// [`agree_with_tips`] for a read of a refund of the node's own payment. `toward_send` is `true` for a decision that
@@ -808,6 +854,39 @@ pub async fn agree_toward_send<N, A, K, F, Fut>(
     max_gap: u64,
     toward_send: impl Fn(&K) -> bool + Sync,
 ) -> Agreement<A, K>
+where
+    K: PartialEq + fmt::Debug,
+    F: Fn(&N) -> Fut,
+    Fut: Future<Output = Result<A, String>>,
+{
+    agree_toward_send_and_peers(
+        policy,
+        nodes,
+        label,
+        ask,
+        classify,
+        proves_itself,
+        tip_of,
+        max_gap,
+        toward_send,
+    )
+    .await
+    .0
+}
+
+/// [`agree_toward_send`] that also returns the other agreeing answers, as [`agree_with_tips_and_peers`] does. A single
+/// answer taken in a relaxing scope has no peers.
+pub(crate) async fn agree_toward_send_and_peers<N, A, K, F, Fut>(
+    policy: &SwapEvidencePolicy,
+    nodes: &[N],
+    label: impl Fn(&N) -> String,
+    ask: F,
+    classify: impl Fn(&A) -> K,
+    proves_itself: impl Fn(&A) -> bool,
+    tip_of: impl Fn(&A) -> Option<u64>,
+    max_gap: u64,
+    toward_send: impl Fn(&K) -> bool + Sync,
+) -> (Agreement<A, K>, Vec<A>)
 where
     K: PartialEq + fmt::Debug,
     F: Fn(&N) -> Fut,
@@ -838,7 +917,7 @@ async fn agree_inner<N, A, K, F, Fut>(
     tip_of: impl Fn(&A) -> Option<u64>,
     max_gap: u64,
     toward_send: Option<&(dyn Fn(&K) -> bool + Sync)>,
-) -> Agreement<A, K>
+) -> (Agreement<A, K>, Vec<A>)
 where
     K: PartialEq + fmt::Debug,
     F: Fn(&N) -> Fut,
@@ -888,10 +967,11 @@ where
     // The candidate indexes in the order they are asked, and how many answers decide.
     let (candidates, needed, silent_reason): (Vec<usize>, usize, UndeterminedReason) = match policy {
         SwapEvidencePolicy::Insufficient { .. } if !relax => {
-            return match proof_from_rest(Vec::new()).await {
+            let agreement = match proof_from_rest(Vec::new()).await {
                 Some((answer, decision)) => Agreement::Agreed { answer, decision },
                 None => finish(UndeterminedReason::TooFewAnswers, per_node),
             };
+            return (agreement, Vec::new());
         },
         // A family that has not adopted R100 reads as today: one routed node, its answer taken.
         SwapEvidencePolicy::OwnDaemon | SwapEvidencePolicy::NotAdopted => {
@@ -952,7 +1032,7 @@ where
                 decision,
             } => {
                 if proves_itself(&answer) {
-                    return Agreement::Agreed { answer, decision };
+                    return (Agreement::Agreed { answer, decision }, Vec::new());
                 }
                 per_node.push((index, labels[index].clone(), format!("{decision:?}")));
                 let tip = tip_of(&answer);
@@ -974,7 +1054,7 @@ where
     if answers.len() < needed {
         let asked: Vec<usize> = per_node.iter().map(|(index, _, _)| *index).collect();
         if let Some((answer, decision)) = proof_from_rest(asked).await {
-            return Agreement::Agreed { answer, decision };
+            return (Agreement::Agreed { answer, decision }, Vec::new());
         }
         let single_toward_send = match (answers.as_slice(), toward_send) {
             ([(_, _, decision, _)], Some(toward_send)) => relax && toward_send(decision),
@@ -982,18 +1062,17 @@ where
         };
         // A node that showed the payment spent answered against the send: the single answer is not taken.
         if single_toward_send && spent_shown {
-            return finish(
-                UndeterminedReason::Disagree,
-                if insufficient { Vec::new() } else { per_node },
-            );
+            let per_node = if insufficient { Vec::new() } else { per_node };
+            return (finish(UndeterminedReason::Disagree, per_node), Vec::new());
         }
         if single_toward_send {
             crate::one_host_refund::note_single_answer();
             let (_, answer, decision, _) = answers.remove(0);
-            return Agreement::Agreed { answer, decision };
+            return (Agreement::Agreed { answer, decision }, Vec::new());
         }
         // An `Insufficient` read ends with the text it has outside the scope, which names no node.
-        return finish(silent_reason, if insufficient { Vec::new() } else { per_node });
+        let per_node = if insufficient { Vec::new() } else { per_node };
+        return (finish(silent_reason, per_node), Vec::new());
     }
     answers.sort_by_key(|(index, _, _, _)| *index);
     // The decisions are compared first: two different decisions are a disagreement, whatever the tips are, so
@@ -1018,27 +1097,30 @@ where
         // counted as a single answer, and otherwise ends as it ends outside the scope.
         if same && tip_gap.is_none() && toward_send.is_some_and(|toward_send| toward_send(&decision)) {
             crate::one_host_refund::note_single_answer();
-            return Agreement::Agreed { answer, decision };
+            return (Agreement::Agreed { answer, decision }, Vec::new());
         }
         let asked: Vec<usize> = per_node.iter().map(|(index, _, _)| *index).collect();
-        return match proof_from_rest(asked).await {
+        let agreement = match proof_from_rest(asked).await {
             Some((answer, decision)) => Agreement::Agreed { answer, decision },
             None => finish(UndeterminedReason::TooFewAnswers, Vec::new()),
         };
+        return (agreement, Vec::new());
     }
     if !same {
-        return finish(UndeterminedReason::Disagree, per_node);
+        return (finish(UndeterminedReason::Disagree, per_node), Vec::new());
     }
     if tip_gap.is_some() {
         // The same answer from nodes whose tips are far apart: undetermined, and the nodes not asked yet may still
         // show a proof.
         let asked: Vec<usize> = per_node.iter().map(|(index, _, _)| *index).collect();
-        return match proof_from_rest(asked).await {
+        let agreement = match proof_from_rest(asked).await {
             Some((answer, decision)) => Agreement::Agreed { answer, decision },
             None => finish(UndeterminedReason::TipGap, per_node),
         };
+        return (agreement, Vec::new());
     }
-    Agreement::Agreed { answer, decision }
+    let peers = answers.into_iter().map(|(_, answer, _, _)| answer).collect();
+    (Agreement::Agreed { answer, decision }, peers)
 }
 
 #[cfg(test)]
@@ -1635,6 +1717,65 @@ mod tests {
             decision: "spent".to_owned()
         });
         assert_eq!(asked, vec!["a:1", "b:1"]);
+    }
+
+    /// Runs `agree_with_tips_and_peers` over scripted nodes, without a tip-gap rule. Returns the outcome and the other
+    /// agreeing answers.
+    fn run_with_peers(
+        policy: SwapEvidencePolicy,
+        script: &Script,
+        proves: &'static [&'static str],
+    ) -> (Agreement<&'static str, String>, Vec<&'static str>) {
+        block_on(agree_with_tips_and_peers(
+            &policy,
+            script,
+            |(label, _)| (*label).to_owned(),
+            |(_, result)| {
+                let result = result.map_err(str::to_owned);
+                async move { result }
+            },
+            |answer: &&'static str| answer.split(':').next().unwrap().to_owned(),
+            |answer| proves.contains(answer),
+            |_| None,
+            0,
+        ))
+    }
+
+    /// The other agreeing answers are the answers of the agreeing pair after the one taken, and only those: never the
+    /// answer of a node asked only for an answer that proves itself, and none when one answer decides alone or the
+    /// read is undetermined (CRD ch.51, status note of 2026-12-19 after R118, item 2).
+    #[test]
+    fn t81_the_peers_are_the_other_agreeing_answers_only() {
+        let proves: &'static [&'static str] = &["secret:s"];
+        // A pair agrees: the second answer of the pair is the peer.
+        let script: Script = vec![("a:1", Ok("spent:1")), ("b:1", Ok("spent:2")), ("c:1", Ok("spent:3"))];
+        let (outcome, peers) = run_with_peers(two(), &script, proves);
+        assert!(
+            matches!(outcome, Agreement::Agreed { answer: "spent:1", .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(peers, vec!["spent:2"]);
+        // The trusted node decides alone: no peer, whatever the other nodes would answer.
+        let trusted = SwapEvidencePolicy::Trusted { node: "a:1".to_owned() };
+        let (outcome, peers) = run_with_peers(trusted.clone(), &script, proves);
+        assert!(
+            matches!(outcome, Agreement::Agreed { answer: "spent:1", .. }),
+            "{outcome:?}"
+        );
+        assert!(peers.is_empty(), "{peers:?}");
+        // The trusted node is silent and another node proves: its answer is taken, and no plain answer is a peer.
+        let script: Script = vec![("a:1", Err("down")), ("b:1", Ok("spent:2")), ("c:1", Ok("secret:s"))];
+        let (outcome, peers) = run_with_peers(trusted, &script, proves);
+        assert!(
+            matches!(outcome, Agreement::Agreed { answer: "secret:s", .. }),
+            "{outcome:?}"
+        );
+        assert!(peers.is_empty(), "{peers:?}");
+        // A disagreement: no peer.
+        let script: Script = vec![("a:1", Ok("spent:1")), ("b:1", Ok("none"))];
+        let (outcome, peers) = run_with_peers(two(), &script, proves);
+        assert!(matches!(outcome, Agreement::Undetermined(_)), "{outcome:?}");
+        assert!(peers.is_empty(), "{peers:?}");
     }
 
     #[test]

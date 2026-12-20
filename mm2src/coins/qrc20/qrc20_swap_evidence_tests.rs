@@ -417,6 +417,7 @@ async fn search(coin: &Qrc20Coin, payment: &UtxoTx) -> Result<Option<(&'static s
     Ok(found.map(|found| match found {
         FoundSwapTxSpend::Spent(tx) => ("claimed", enum_txid(&tx)),
         FoundSwapTxSpend::Refunded(tx) => ("refunded", enum_txid(&tx)),
+        FoundSwapTxSpend::RefundedWithoutTx => ("refunded", String::new()),
     }))
 }
 
