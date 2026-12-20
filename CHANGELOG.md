@@ -24,7 +24,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     address in its `ethereum/TRX` file and in `utils/coins_config.json`, so a client that takes the swap contract
     from there already sends it. A wallet that does not trade TRON can instead use a coins entry with
     `"wallet_only": true`, which accepts and ignores the member.
-  - Detail: PR #NNN; CRD ch.21 R21.B2, status note of 2026-12-20 at R21.B3.
+  - Detail: PR #679; CRD ch.21 R21.B2, status note of 2026-12-20 at R21.B3.
 - **UTXO coins whose nodes have no unconfirmed-chain limit now stop at the same limit as the others.** Every UTXO
   coin now starts no swap and sends no withdraw when the wallet's chain of unconfirmed transactions has no room (see
   "Changed" below). The limit is 25 for every coin and two places are kept free, so also for BCH, its SLP tokens and
@@ -302,7 +302,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   and earlier KDF Reloaded releases keep every TRON coin wallet-only. A TRON claim that the chain no longer has is
   signed again once the nodes agree the payment is unspent and 150 seconds have passed: a TRON transaction expires
   after 60 seconds, and the nodes' solidified state, which the swap reads, trails the newest block by about a minute. The error of an EVM operation refused for a
-  TRON coin now reads "The EVM operation (<name>) is not available for TRON coins". Detail: PR #NNN; CRD ch.21
+  TRON coin now reads "The EVM operation (<name>) is not available for TRON coins". Detail: PR #679; CRD ch.21
   R21.B1 to R21.B3, status notes of 2026-12-20.
 
 #### Start-up and configuration
@@ -1093,7 +1093,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`tron-swap-support`](docs/plans/tron-swap-support.md) — note: the existing public deployments of the V1
   contract are used, no own deployment, in PR #667.
 - [`tron-swap-support`](docs/plans/tron-swap-support.md) — note: TRON V1 swaps are switched on, Reloaded-to-Reloaded
-  only, in PR #NNN.
+  only, in PR #679.
 - [`hd-account-storage-on-path-change`](docs/plans/hd-account-storage-on-path-change.md) — option (B) chosen;
   P1 and P2 built, in PR #666; status in progress, P3 (the lab row) after the merge.
 - [`utxo-header-layouts`](docs/plans/utxo-header-layouts.md) — new (0.6.0): one file per UTXO header layout, in
