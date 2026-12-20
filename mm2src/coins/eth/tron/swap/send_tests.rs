@@ -1451,7 +1451,11 @@ fn the_fee_to_send_no_dex_fee_is_zero() {
             paid_from_trading_vol: false,
         });
     }
-    assert!(node.requests().is_empty());
+    // The activation of a trading coin reads the swap contract's code once (CRD ch.21 R21.B2); nothing else is asked.
+    assert!(node
+        .requests()
+        .iter()
+        .all(|(path, _)| path == "/wallet/getcontractinfo"));
 }
 
 /// A coin without a swap contract cannot trade: its payment and spend figures are refused before any node is
@@ -1521,5 +1525,9 @@ fn the_negotiated_contract_is_the_20_byte_payload() {
             Err(NegotiateSwapContractAddrErr::UnexpectedOtherAddr(_))
         ));
     }
-    assert!(node.requests().is_empty());
+    // The activation of a trading coin reads the swap contract's code once (CRD ch.21 R21.B2); nothing else is asked.
+    assert!(node
+        .requests()
+        .iter()
+        .all(|(path, _)| path == "/wallet/getcontractinfo"));
 }

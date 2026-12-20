@@ -2534,6 +2534,51 @@ members are no longer validated for a TRON coin while
 ignores them and requires none. See the status note of 2026-11-29 at
 R21.B3. With the switch on, the binding is made as this note says.
 
+*Status note (2026-12-19, Reloaded-original), R21.B2 code check.* By the
+maintainer's decision of 2026-12-19, a bound contract is used for new
+swaps only when its runtime code is the reviewed build: the sha256 of
+the code is
+`bc0b35a2c2501f843f6498db6e001153f213e714485f8361b91e17d2e5ceb693`, the
+build of the public source in the status note after the table of F21.B5.
+
+1. At the activation of a coin that binds contracts, the code of the
+   swap contract and of the fallback contract is read with
+   `/wallet/getcontractinfo` from each node of the coin's list on its
+   own. It counts through the agreement of R21.11D.1 under the coin's
+   evidence policy: two distinct hosts that agree, the trusted node, or
+   the one host of a coin relaxed by `swap_evidence_allow_single_host`,
+   which counts as the trusted node. The activation never fails on the
+   outcome; the wallet works whatever it is.
+2. The nodes agree on the reviewed code: the contract is verified. They
+   agree on other code, or on none: the coin's swaps are refused
+   ("<ticker>: swaps are refused: the code of the swap contract
+   <address> is not the reviewed build"). A node fails, the nodes
+   disagree, or too few answer: the contract is not confirmed. Two hosts
+   that return different code are not confirmed; neither outvotes the
+   other.
+3. Verified and refused outcomes are kept for the life of the process,
+   per network (the platform's ticker) and contract address, and are not
+   read again; a platform and its tokens share them. A contract that is
+   not confirmed keeps nothing.
+4. The readiness check of R21.11D.8 asks the outcome after the coin's
+   hosts are ready. A refused contract answers its refusal. A contract
+   that is not confirmed is read again and, until it is verified,
+   answers "<ticker>: not ready: the swap contract <address> is not
+   verified". A coin whose hosts are not ready answers their reason and
+   reads no contract.
+5. Only new orders and swap starts ask that check. A swap already
+   running, also after a restart, keeps claiming and refunding against
+   the contract it stored.
+6. The energy settings that the same answer carries
+   (`consume_user_resource_percent`, `origin_energy_limit`) are logged
+   at the debug level and decide nothing.
+7. An agreed answer of no code is kept as refused like other code, so a
+   contract deployed at that address later is used only after a restart.
+
+A wallet-only coin binds no contract and reads nothing; while
+`TRON_SWAPS_AVAILABLE` is `false` this is every TRON coin, so no code is
+read yet.
+
 **R21.B3 (a wallet-only TRON coin never reaches a swap operation).**
 R-D1 continues to hold for a TRON coin activated with `wallet_only:
 true` or without a swap-contract binding; the refusal MUST remain typed
@@ -3842,3 +3887,9 @@ V3. The address encoding, protobuf transaction/contract formats,
   on chapter 39 R39.11.27, on §21.11C and §21.11D, on the maintainer decisions
   of 2026-11-25/26 and 2026-12-19, on the public TRON node API (§21.9) and on
   this repository's own code. No cleared sentence was edited.
+- *Clean-context addition (2026-12-19, forbidden corpus not consulted):*
+  the status note "R21.B2 code check" of this date is Reloaded-original.
+  It rests on the maintainer's decision of 2026-12-19, on the status
+  note after the table of F21.B5, on R21.11D.1 and R21.11D.8, on the
+  public TRON node API (§21.9) and on this repository's own code. No
+  cleared sentence was edited.
