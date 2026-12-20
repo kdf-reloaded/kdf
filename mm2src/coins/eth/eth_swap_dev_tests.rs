@@ -8,6 +8,7 @@
 //! themselves when `geth` is not on `PATH`, so the default offline suite stays
 //! green; a CI job with geth installed runs them.
 
+use super::eth_swap_evidence::legacy_stored_payment_hash;
 use super::*;
 use common::{block_on, now_ms};
 use mm2_core::mm_ctx::{MmArc, MmCtxBuilder};
@@ -607,4 +608,132 @@ fn withdraw_eth_and_erc20() {
         Token::Uint(bal) => assert_eq!(*bal, U256::from(100u64) * U256::exp10(18), "recipient token balance"),
         other => panic!("unexpected balanceOf output: {:?}", other),
     }
+}
+
+/// The latest block of the dev node.
+fn latest_block_number(node: &GethDev) -> u64 {
+    let number = node.rpc("eth_blockNumber", json!([]));
+    u64::from_str_radix(number.as_str().unwrap().trim_start_matches("0x"), 16).unwrap()
+}
+
+/// The stored payment hash and the state of the payment `id` at the latest block, as the node reports them.
+fn payment_record(node: &GethDev, coin: &EthCoin, swap_addr: Address, id: &[u8]) -> ([u8; 20], U256) {
+    let at = latest_block_number(node);
+    block_on(coin.web3_instances[0].payment_record_at(coin.my_address, swap_addr, id, at)).unwrap()
+}
+
+/// For `coin` and the swap of `secret_hash` (CRD ch.51 T81 item 1): the contract stores the payment hash this node
+/// computes, a refund of the payment by another address (the dev account) is refused and leaves it sent, and the
+/// refund by its sender is taken and keeps the stored hash.
+fn assert_only_the_sender_refunds_and_the_stored_hash_is_computed(
+    node: &GethDev,
+    coin: &EthCoin,
+    swap_addr: Address,
+    secret_hash: [u8; 20],
+) {
+    // A lock time in the past: every refund is open as far as the time goes.
+    let time_lock = (now_ms() / 1000) as u32 - 200;
+    let payment = send_mined_payment(node, coin, time_lock, &secret_hash);
+    let TransactionEnum::SignedEthTx(signed) = &payment else {
+        panic!("an EVM payment is a signed EVM transaction");
+    };
+    let id = coin.etomic_swap_id(time_lock, &secret_hash);
+    let receiver = addr_from_raw_pubkey(test_dex_fee_addr_raw_pubkey()).unwrap();
+    let (token, amount) = match &coin.coin_type {
+        EthCoinType::Erc20 { token_addr, .. } => (*token_addr, U256::exp10(15)),
+        _ => (Address::zero(), U256::exp10(15)),
+    };
+
+    // The stored hash equals the computation, from the swap's values and from the payment transaction.
+    let computed = legacy_stored_payment_hash(receiver, coin.my_address, &secret_hash, token, amount);
+    assert_eq!(coin.own_stored_payment_hash(signed), Ok(Some(computed)));
+    let (stored, state) = payment_record(node, coin, swap_addr, &id);
+    assert_eq!(state, U256::from(PAYMENT_STATE_SENT));
+    assert_eq!(
+        stored, computed,
+        "the contract stores another payment hash than the computed one"
+    );
+
+    // Another address sends the refund with the arguments of the sender's own refund: the contract refuses it.
+    let refund = SWAP_CONTRACT
+        .function("senderRefund")
+        .unwrap()
+        .encode_input(&[
+            Token::FixedBytes(id.clone()),
+            Token::Uint(amount),
+            Token::FixedBytes(secret_hash.to_vec()),
+            Token::Address(token),
+            Token::Address(receiver),
+        ])
+        .unwrap();
+    let by_another = node.rpc(
+        "eth_sendTransaction",
+        json!([{
+            "from": node.dev_account,
+            "to": addr_hex(swap_addr),
+            "data": format!("0x{}", hex::encode(&refund)),
+            "gas": "0x100000",
+        }]),
+    );
+    let receipt = node.wait_receipt(by_another.as_str().unwrap());
+    assert_eq!(
+        receipt["status"].as_str(),
+        Some("0x0"),
+        "the contract took a refund by another address than the payment's sender"
+    );
+    assert_eq!(
+        payment_record(node, coin, swap_addr, &id),
+        (computed, U256::from(PAYMENT_STATE_SENT))
+    );
+
+    // The payment's sender refunds it: the state is refunded and the stored hash stays the computed one.
+    let own_refund = coin
+        .send_maker_refunds_payment(
+            &payment.tx_hex(),
+            time_lock,
+            test_dex_fee_addr_raw_pubkey(),
+            &secret_hash,
+            &[],
+            &coin.swap_contract_address(),
+        )
+        .wait()
+        .unwrap();
+    let receipt = node.wait_receipt(&format!("0x{}", hex::encode(own_refund.tx_hash().0)));
+    assert_eq!(receipt["status"].as_str(), Some("0x1"), "the sender's refund reverted");
+    assert_eq!(
+        payment_record(node, coin, swap_addr, &id),
+        (computed, U256::from(_PAYMENT_STATE_REFUNDED))
+    );
+}
+
+/// CRD ch.51 T81 item 1, the proof the refund without a log rests on (status note of 2026-12-19 after R118, items 1
+/// and 6): against the swap contract the test suite deploys, a refund by an address other than the payment's sender
+/// is refused, and the stored payment hash equals this node's computation, for the coin itself and for a token.
+#[test]
+fn t81_only_the_sender_refunds_and_the_stored_hash_is_the_computed_one() {
+    let node = match GethDev::start() {
+        Some(node) => node,
+        None => {
+            log!("geth binary not available; skipping t81_only_the_sender_refunds_and_the_stored_hash_is_the_computed_one");
+            return;
+        },
+    };
+
+    let test_addr = test_key_pair().address();
+    node.fund_eth(&addr_hex(test_addr), HUNDRED_ETH_WEI);
+    let swap_addr: Address = node.deploy(ETOMIC_SWAP_BYTECODE, "").parse().unwrap();
+
+    let (_eth_ctx, eth_coin) = dev_eth_coin(EthCoinType::Eth, &node, swap_addr);
+    assert_only_the_sender_refunds_and_the_stored_hash_is_computed(&node, &eth_coin, swap_addr, [21u8; 20]);
+
+    let token_addr = deploy_erc20_and_fund(&node, test_addr, U256::from(1000u64) * U256::exp10(18));
+    let (_erc20_ctx, erc20_coin) = dev_eth_coin(
+        EthCoinType::Erc20 {
+            platform: "ETH".to_string(),
+            token_addr,
+        },
+        &node,
+        swap_addr,
+    );
+    assert_only_the_sender_refunds_and_the_stored_hash_is_computed(&node, &erc20_coin, swap_addr, [22u8; 20]);
 }

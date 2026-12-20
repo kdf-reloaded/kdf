@@ -16429,6 +16429,7 @@ mod swap_spend_by_consumed_input_tests {
         match found {
             FoundSwapTxSpend::Spent(_) => "spent",
             FoundSwapTxSpend::Refunded(_) => "refunded",
+            FoundSwapTxSpend::RefundedWithoutTx => "refunded without its transaction",
         }
     }
 
