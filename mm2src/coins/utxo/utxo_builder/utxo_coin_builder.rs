@@ -286,7 +286,7 @@ pub trait UtxoFieldsWithIguanaPrivKeyBuilder: UtxoCoinBuilderCommonOps {
         let tx_cache = self.tx_cache();
         let block_headers_storage = self.block_headers_storage(HeaderReadPolicy::for_conf(&conf))?;
         let (recently_spent_outpoints, spent_record_is_shared, chain_places) =
-            self.recently_spent_record(my_script_pubkey)?;
+            self.recently_spent_record(my_script_pubkey, &conf)?;
 
         let coin = UtxoCoinFields {
             conf,
@@ -432,7 +432,7 @@ pub trait UtxoFieldsWithGlobalHDBuilder: UtxoCoinBuilderCommonOps + UtxoFieldsWi
         let tx_cache = self.tx_cache();
         let block_headers_storage = self.block_headers_storage(HeaderReadPolicy::for_conf(&conf))?;
         let (recently_spent_outpoints, spent_record_is_shared, chain_places) =
-            self.recently_spent_record(my_script_pubkey)?;
+            self.recently_spent_record(my_script_pubkey, &conf)?;
 
         let coin = UtxoCoinFields {
             conf,
@@ -513,7 +513,7 @@ pub trait UtxoFieldsWithHardwareWalletBuilder: UtxoCoinBuilderCommonOps {
         let tx_cache = self.tx_cache();
         let block_headers_storage = self.block_headers_storage(HeaderReadPolicy::for_conf(&conf))?;
         let (recently_spent_outpoints, spent_record_is_shared, chain_places) =
-            self.recently_spent_record(my_script_pubkey)?;
+            self.recently_spent_record(my_script_pubkey, &conf)?;
 
         let coin = UtxoCoinFields {
             conf,
@@ -899,6 +899,13 @@ pub trait UtxoCoinBuilderCommonOps {
     /// `UtxoConfBuilder::with_chain_limit_conf`): `None` for a coin with a chain of its own.
     fn chain_limit_conf(&self) -> Option<Json> { None }
 
+    /// The header read policy of the chain whose recently-spent record an instance of the QTUM family shares, built
+    /// from `own`, the instance's own configuration: QTUM's own policy. A token reads its platform's instead (CRD ch.38
+    /// R38.5B.10 item 5).
+    fn spent_record_read_policy(&self, own: &UtxoCoinConf) -> UtxoCoinBuildResult<HeaderReadPolicy> {
+        Ok(HeaderReadPolicy::for_conf(own))
+    }
+
     /// The swap-evidence policy of the coin being built (CRD ch.51 R100): over the Electrum server list, or
     /// [`SwapEvidencePolicy::OwnDaemon`] for the native mode. A `swap_evidence_node` outside the list is refused;
     /// in the native mode only the daemon's own address is accepted, and it is redundant.
@@ -946,11 +953,13 @@ pub trait UtxoCoinBuilderCommonOps {
     /// the ledger of the places reserved in the chain of unconfirmed transactions, shared the same way.
     ///
     /// An instance of the QTUM family takes the live record of its platform and `my_script_pubkey` from the registry
-    /// of the node's context, or starts it (CRD ch.38 D38.6.4Q.4 status note, items 1 and 2); every other coin gets a
-    /// private record bound to `my_script_pubkey`, as before. This touches the registry's map only, and no lock.
+    /// of the node's context, or starts it with the platform's header read policy (CRD ch.38 D38.6.4Q.4 status note,
+    /// items 1 and 2; R38.5B.10 item 5); every other coin gets a private record bound to `my_script_pubkey`, as
+    /// before. `conf` is the instance's own configuration. This touches the registry's map only, and no lock.
     fn recently_spent_record(
         &self,
         my_script_pubkey: Bytes,
+        conf: &UtxoCoinConf,
     ) -> UtxoCoinBuildResult<(Arc<AsyncMutex<RecentlySpentOutPoints>>, bool, Arc<ChainPlaces>)> {
         let coins_ctx = CoinsContext::from_ctx(self.ctx()).map_to_mm(UtxoCoinBuildError::Internal)?;
         let Some(platform) = self.shared_electrum_platform() else {
@@ -964,8 +973,11 @@ pub trait UtxoCoinBuilderCommonOps {
             coins_ctx
                 .spent_records
                 .chain_places(platform, my_script_pubkey.clone(), &coins_ctx.pending_chain_places);
+        let policy = self.spent_record_read_policy(conf)?;
         Ok((
-            coins_ctx.spent_records.get_or_insert(platform, my_script_pubkey),
+            coins_ctx
+                .spent_records
+                .get_or_insert(platform, my_script_pubkey, policy),
             true,
             chain_places,
         ))

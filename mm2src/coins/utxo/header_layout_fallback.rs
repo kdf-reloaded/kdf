@@ -102,8 +102,37 @@ impl ChainVariant {
 /// its `chain_variant` value, or `"BTC"` when the key is absent (CRD ch.37 R37.5.9e, "Family before
 /// and after D1"). The protocol-type Qtum reader of a keyless QTUM/QRC20 coin is a reader choice, not
 /// a family name.
-pub(crate) fn coin_family(conf: &UtxoCoinConf) -> &'static str {
-    conf.chain_variant.unwrap_or(ChainVariant::Btc).name()
+pub(crate) fn coin_family(conf: &UtxoCoinConf) -> &'static str { family_of(conf.chain_variant) }
+
+/// The family of a coin whose `chain_variant` key is `chain_variant` (see [`coin_family`]).
+fn family_of(chain_variant: Option<ChainVariant>) -> &'static str { chain_variant.unwrap_or(ChainVariant::Btc).name() }
+
+/// The keys of one coin entry that select how the headers of its chain are read, with the node switch
+/// `header_layout_fallback_families` (CRD ch.37 R37.5.1a, R37.5.9a, R37.5.9e).
+pub(crate) struct HeaderKeys<'a> {
+    /// The entry's ticker, named by the fallback's log line.
+    pub(crate) ticker: &'a str,
+    /// The layout the `protocol.header_layout` key pins.
+    pub(crate) header_layout: Option<&'static dyn HeaderLayout>,
+    /// The `protocol.chain_variant` key.
+    pub(crate) chain_variant: Option<ChainVariant>,
+    /// The reader of an entry with neither key, by its protocol type.
+    pub(crate) protocol_header_reader: &'static dyn HeaderLayout,
+    /// The node switch `header_layout_fallback_families`.
+    pub(crate) fallback_families: &'a [String],
+}
+
+impl<'a> HeaderKeys<'a> {
+    /// The keys of a built coin configuration.
+    fn of_conf(conf: &'a UtxoCoinConf) -> Self {
+        HeaderKeys {
+            ticker: &conf.ticker,
+            header_layout: conf.header_layout,
+            chain_variant: conf.chain_variant,
+            protocol_header_reader: conf.protocol_header_reader,
+            fallback_families: &conf.header_layout_fallback_families,
+        }
+    }
 }
 
 /// The right to fall back for one coin, plus the once-per-activation log flag. Exists only for a coin
@@ -118,16 +147,21 @@ impl HeaderLayoutFallback {
     /// `None` when the coin pins its layout with `header_layout` (the fallback is then never
     /// consulted) or when its family is not in `header_layout_fallback_families`.
     pub(crate) fn for_conf(conf: &UtxoCoinConf) -> Option<Self> {
-        if conf.header_layout.is_some() {
+        Self::for_keys(&HeaderKeys::of_conf(conf), conf.header_layout_fallback_logged.clone())
+    }
+
+    /// [`Self::for_conf`] for the keys `keys`, logging through the flag `logged`.
+    fn for_keys(keys: &HeaderKeys<'_>, logged: Arc<AtomicBool>) -> Option<Self> {
+        if keys.header_layout.is_some() {
             return None;
         }
-        let family = coin_family(conf);
-        if !conf.header_layout_fallback_families.iter().any(|f| f == family) {
+        let family = family_of(keys.chain_variant);
+        if !keys.fallback_families.iter().any(|f| f == family) {
             return None;
         }
         Some(HeaderLayoutFallback {
-            ticker: conf.ticker.clone(),
-            logged: conf.header_layout_fallback_logged.clone(),
+            ticker: keys.ticker.to_owned(),
+            logged,
         })
     }
 
@@ -231,15 +265,28 @@ impl HeaderReadPolicy {
     /// reader (Qtum for QTUM and QRC20 coins, a documented divergence from R37.5.1 that the
     /// maintainer keeps); else the standard reader.
     pub(crate) fn for_conf(conf: &UtxoCoinConf) -> Self {
-        let layout = match (conf.header_layout, conf.chain_variant) {
+        Self::for_keys(
+            &HeaderKeys::of_conf(conf),
+            conf.header_layout_fallback_logged.clone(),
+            conf.header_time_only_logged.clone(),
+        )
+    }
+
+    /// [`Self::for_conf`] for the keys `keys`, logging through the flags `fallback_logged` and `time_only_logged`.
+    pub(crate) fn for_keys(
+        keys: &HeaderKeys<'_>,
+        fallback_logged: Arc<AtomicBool>,
+        time_only_logged: Arc<AtomicBool>,
+    ) -> Self {
+        let layout = match (keys.header_layout, keys.chain_variant) {
             (Some(layout), _) => layout,
             (None, Some(family)) => family.reader(),
-            (None, None) => conf.protocol_header_reader,
+            (None, None) => keys.protocol_header_reader,
         };
         HeaderReadPolicy {
             layout,
-            fallback: HeaderLayoutFallback::for_conf(conf),
-            time_only_logged: conf.header_time_only_logged.clone(),
+            fallback: HeaderLayoutFallback::for_keys(keys, fallback_logged),
+            time_only_logged,
         }
     }
 
@@ -257,6 +304,10 @@ impl HeaderReadPolicy {
 
     /// The layout this policy reads first.
     pub(crate) fn layout(&self) -> &'static dyn HeaderLayout { self.layout }
+
+    /// Whether this policy falls back to other layouts when the first does not fit.
+    #[cfg(test)]
+    pub(crate) fn falls_back(&self) -> bool { self.fallback.is_some() }
 
     /// Records that the median-time-past list of `ticker` was read by step 2 or step 3 of CRD ch.37
     /// R37.5.10a; logs once per coin per activation, at `info` and no higher.

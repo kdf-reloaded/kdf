@@ -631,6 +631,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   it by its id. Two warnings of BCH about an output whose transaction cannot be read also name that transaction by
   its id. A script that reads the transaction from such a text needs another source, such as the swap's recovery
   record. Detail: PR #650; CRD ch.51 (status note of 2026-12-17 after R27a).
+- **A withdraw that never confirms no longer hides coins until the coin is disabled.** After a withdraw of a UTXO
+  coin was broadcast, its inputs stayed out of the coin's spendable list, and its change stayed in, until the coin was
+  disabled or the node restarted, even when the transaction left the mempool unconfirmed. Such an entry now expires
+  after three block gaps of the chain, measured over the last eleven blocks: at least 5 minutes, at most 24 hours,
+  and 24 hours while the block times cannot be read. While no new block arrives, the time since the last one counts
+  as the gap, so a stalled chain or server keeps the entry longer. An entry goes only after every later send that
+  spends its change. Swap sends keep their entries as before. With a server that lists no unconfirmed
+  transactions, or after a switch to another server, a withdraw still waiting in the mempool can have its inputs
+  offered again after its entry expires; a second send of them then fails or one of the two sends confirms. Detail:
+  PR #674; CRD ch.38 R38.5B.10.
 
 #### EVM coins and ERC20 tokens
 
@@ -1044,6 +1054,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   refunds its payment when the maker's refund is confirmed and the taker payment is unspent, in PR #659.
 - [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — part 1 built: a
   legacy swap's claim is confirmed at the swap's own count, in PR #665.
+- [`withdraw-entry-expiry-by-block-time`](docs/plans/withdraw-entry-expiry-by-block-time.md) — design §1a added and
+  item 1 built: a withdraw's entry expires after three block gaps, in PR #674.
 
 ### Known limitations
 
