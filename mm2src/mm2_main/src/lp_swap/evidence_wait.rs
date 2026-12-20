@@ -53,6 +53,8 @@ pub(crate) enum Read {
     MakerPaymentConfirmation,
     /// The read of the secret from the spend of the taker payment that was found (the taker, the watcher).
     SpendSecret,
+    /// The read of the secret from a watcher's claim of the maker payment (the taker).
+    ClaimSecret,
 }
 
 impl Read {
@@ -68,6 +70,7 @@ impl Read {
             Read::TakerPaymentConfirmation => "the confirmation of the taker payment",
             Read::MakerPaymentConfirmation => "the confirmation of the maker payment",
             Read::SpendSecret => "the secret in the spend of the taker payment",
+            Read::ClaimSecret => "the secret in the watcher's claim of the maker payment",
         }
     }
 
@@ -83,6 +86,7 @@ impl Read {
             Read::TakerPaymentConfirmation => "the read of the confirmation of the taker payment",
             Read::MakerPaymentConfirmation => "the read of the confirmation of the maker payment",
             Read::SpendSecret => "the read of the secret from the spend of the taker payment",
+            Read::ClaimSecret => "the read of the secret from the watcher's claim of the maker payment",
         }
     }
 
@@ -90,7 +94,7 @@ impl Read {
         match self {
             Read::Look | Read::MakerPaymentLook | Read::TakerFundingSearch => "the search failed or did not finish",
             Read::Gate | Read::TakerPaymentCheck | Read::MakerPaymentCheck => "the check failed",
-            Read::TakerPaymentConfirmation | Read::MakerPaymentConfirmation | Read::SpendSecret => {
+            Read::TakerPaymentConfirmation | Read::MakerPaymentConfirmation | Read::SpendSecret | Read::ClaimSecret => {
                 "the read failed or did not finish"
             },
         }
@@ -229,6 +233,13 @@ pub(crate) fn non_final_retry_text(uuid: &Uuid, ticker: &str, side: &str, retry_
     format!(
         "Swap {uuid}: the {ticker} refund of the {side} payment was rejected as non-final, retrying in {retry_secs} s"
     )
+}
+
+/// The pause after the undetermined read number `round` (counted from 1) of a wait that backs off: `first_secs`,
+/// doubled with each round, and at most `cap_secs`.
+pub(crate) fn doubling_pause_secs(first_secs: f64, round: u32, cap_secs: f64) -> f64 {
+    let doublings = round.saturating_sub(1).min(32) as i32;
+    (first_secs * 2f64.powi(doublings)).min(cap_secs)
 }
 
 /// Logs one situation of a step: the first line at WARN, its repeats at DEBUG.

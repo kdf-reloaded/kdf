@@ -12,7 +12,7 @@
 ///
 /// The watcher carries **precomputed** spend/refund transactions so it never
 /// needs the taker's private key.
-use crate::mm2::lp_swap::evidence_wait::{clock_secs, watcher_secret_limit_text, Read, WaitLog};
+use crate::mm2::lp_swap::evidence_wait::{clock_secs, doubling_pause_secs, watcher_secret_limit_text, Read, WaitLog};
 use crate::mm2::lp_swap::taker_swap::{spend_secret, REOPEN_LOOKBACK_SECS};
 use crate::mm2::lp_swap::SwapsContext;
 use coins::swap_evidence::is_undetermined;
@@ -28,6 +28,7 @@ use mm2_core::mm_ctx::MmArc;
 use mm2_p2p::TopicPrefix;
 use serde::{Deserialize, Serialize};
 use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -140,6 +141,8 @@ pub struct WatcherStateMachineCtx {
     pub maker_coin: MmCoinEnum,
     /// Public key of the watcher node's own P2P identity (from verified message signature).
     pub verified_pub: Vec<u8>,
+    /// The entry that keeps a second watcher of the swap from starting; it is held for the whole run.
+    lock: SwapWatcherLock,
 }
 
 impl WatcherStateMachineCtx {
@@ -163,8 +166,7 @@ fn secret_wait_limit(taker_locktime: u64) -> u64 { taker_locktime.saturating_add
 /// The pause after the undetermined read number `round` (counted from 1) of the secret: `first_secs`, doubled
 /// with each round, and at most [`SECRET_REREAD_CAP_SECS`].
 fn secret_reread_pause_secs(first_secs: f64, round: u32) -> f64 {
-    let doublings = round.saturating_sub(1).min(32) as i32;
-    (first_secs * 2f64.powi(doublings)).min(SECRET_REREAD_CAP_SECS)
+    doubling_pause_secs(first_secs, round, SECRET_REREAD_CAP_SECS)
 }
 
 /// How the watcher's read of the secret of a found spend ended.
@@ -182,7 +184,7 @@ enum SecretWait {
 
 /// The clock and the pauses of [`wait_for_secret`], which a test replaces.
 struct SecretWaitPace {
-    /// The pause after the first undetermined read.
+    /// The pause after the first undetermined read, and the longest step in which a pause is slept.
     first_pause_secs: f64,
     now_secs: fn() -> u64,
     sleep: fn(f64) -> BoxFuture<'static, ()>,
@@ -191,14 +193,16 @@ struct SecretWaitPace {
 /// Reads the secret of a found spend with `read` until it is read, the read fails otherwise, the node is stopping
 /// (`is_stopping`), or `limit_secs` (seconds since the epoch) has passed with the read still undetermined (CRD
 /// ch.51 §51.6G R100 items 3 and 9). The pause between two reads doubles with each round up to
-/// [`SECRET_REREAD_CAP_SECS`], and never runs past the limit. The first undetermined read is logged at WARN, the
-/// later ones at DEBUG.
+/// [`SECRET_REREAD_CAP_SECS`], and never runs past the limit; it is slept in steps of at most the first pause, with
+/// a check for a stop of the node before each step. Before each pause `renew` gets its length, so that the watcher's
+/// entry of the swap outlives it. The first undetermined read is logged at WARN, the later ones at DEBUG.
 async fn wait_for_secret<F, Fut>(
     uuid: &Uuid,
     ticker: &str,
     limit_secs: u64,
     pace: &SecretWaitPace,
     is_stopping: impl Fn() -> bool,
+    renew: impl Fn(f64),
     mut read: F,
 ) -> SecretWait
 where
@@ -229,8 +233,20 @@ where
             ticker,
             reason
         );
-        let pause = secret_reread_pause_secs(pace.first_pause_secs, round).min((limit_secs - now) as f64);
-        (pace.sleep)(pause).await;
+        let mut left = secret_reread_pause_secs(pace.first_pause_secs, round).min((limit_secs - now) as f64);
+        renew(left);
+        while left > 0. {
+            if is_stopping() {
+                return SecretWait::Stopping;
+            }
+            let step = if pace.first_pause_secs > 0. {
+                left.min(pace.first_pause_secs)
+            } else {
+                left
+            };
+            (pace.sleep)(step).await;
+            left -= step;
+        }
     }
 }
 
@@ -436,6 +452,7 @@ impl State for WaitForTakerPaymentSpend {
                         ctx.secret_wait_limit(),
                         &pace,
                         || ctx.ctx.is_stopping(),
+                        |pause| ctx.lock.renew(pause),
                         || spend_secret(&ctx.taker_coin, &ctx.data.secret_hash, &spend_hex),
                     )
                     .await;
@@ -631,36 +648,70 @@ impl LastState for Stopped {
 // ── Watcher Lock ─────────────────────────────────────────────────────
 
 /// Prevents duplicate watchers from running for the same swap.
-/// Uses the taker fee hash as the deduplication key.
+/// Uses the taker fee hash as the deduplication key. The entry holds its expiry; a holder knows the expiry it wrote
+/// last, so it renews and removes only its own entry, never the entry of a later holder that took over an expired
+/// one.
 pub(super) struct SwapWatcherLock {
     swap_ctx: Arc<SwapsContext>,
     fee_hash: Vec<u8>,
+    /// The expiry this holder wrote last, in seconds since the epoch.
+    expiry: AtomicU64,
 }
 
 impl SwapWatcherLock {
     /// Attempt to acquire a watcher lock for the given fee hash.
     /// Returns `None` if a watcher is already running (and not expired) for this swap.
     fn try_lock(swap_ctx: Arc<SwapsContext>, fee_hash: Vec<u8>) -> Option<Self> {
+        Self::try_lock_at(swap_ctx, fee_hash, now_ms() / 1000)
+    }
+
+    /// [`Self::try_lock`] at `now_sec`.
+    fn try_lock_at(swap_ctx: Arc<SwapsContext>, fee_hash: Vec<u8>, now_sec: u64) -> Option<Self> {
+        let expiry = now_sec + TAKER_SWAP_WATCHER_ENTRY_TIMEOUT_SECS;
         {
             let mut watchers = swap_ctx.taker_swap_watchers.lock();
-            let now_sec = now_ms() / 1000;
             // Prune expired entry if present
-            if let Some(&expiry) = watchers.get(&fee_hash) {
-                if expiry > now_sec {
+            if let Some(&held_until) = watchers.get(&fee_hash) {
+                if held_until > now_sec {
                     return None; // still active
                 }
                 watchers.remove(&fee_hash);
             }
-            watchers.insert(fee_hash.clone(), now_sec + TAKER_SWAP_WATCHER_ENTRY_TIMEOUT_SECS);
+            watchers.insert(fee_hash.clone(), expiry);
         } // lock guard dropped before moving swap_ctx
-        Some(SwapWatcherLock { swap_ctx, fee_hash })
+        Some(SwapWatcherLock {
+            swap_ctx,
+            fee_hash,
+            expiry: AtomicU64::new(expiry),
+        })
+    }
+
+    /// Moves the expiry of this holder's entry to at least [`TAKER_SWAP_WATCHER_ENTRY_TIMEOUT_SECS`] and at least
+    /// twice `pause_secs` from now, the pause the watcher is about to make (CRD ch.51 §51.6G R100 items 3 and 9: the
+    /// wait for an undetermined secret may outlast the first expiry). An entry that is not this holder's any more
+    /// is left as it is.
+    fn renew(&self, pause_secs: f64) { self.renew_at(pause_secs, now_ms() / 1000) }
+
+    /// [`Self::renew`] at `now_sec`.
+    fn renew_at(&self, pause_secs: f64, now_sec: u64) {
+        let span = TAKER_SWAP_WATCHER_ENTRY_TIMEOUT_SECS.max((2. * pause_secs).ceil() as u64);
+        let mut watchers = self.swap_ctx.taker_swap_watchers.lock();
+        if let Some(held_until) = watchers.get_mut(&self.fee_hash) {
+            if *held_until == self.expiry.load(Ordering::SeqCst) {
+                *held_until = now_sec + span;
+                self.expiry.store(*held_until, Ordering::SeqCst);
+            }
+        }
     }
 }
 
 impl Drop for SwapWatcherLock {
     fn drop(&mut self) {
         let mut watchers = self.swap_ctx.taker_swap_watchers.lock();
-        watchers.remove(&self.fee_hash);
+        // Only this holder's own entry is removed.
+        if watchers.get(&self.fee_hash) == Some(&self.expiry.load(Ordering::SeqCst)) {
+            watchers.remove(&self.fee_hash);
+        }
     }
 }
 
@@ -745,7 +796,7 @@ async fn spawn_taker_swap_watcher(ctx: MmArc, data: TakerSwapWatcherData, verifi
         },
     };
 
-    let _lock = match SwapWatcherLock::try_lock(swap_ctx, data.taker_fee_hash.clone()) {
+    let lock = match SwapWatcherLock::try_lock(swap_ctx, data.taker_fee_hash.clone()) {
         Some(l) => l,
         None => {
             debug!("Watcher {}: already being watched, skipping", id_for_log(&uuid));
@@ -767,6 +818,7 @@ async fn spawn_taker_swap_watcher(ctx: MmArc, data: TakerSwapWatcherData, verifi
         taker_coin,
         maker_coin,
         verified_pub,
+        lock,
     };
 
     let machine = StateMachine::from_ctx(machine_ctx);
@@ -789,19 +841,17 @@ mod tests {
 
     thread_local! {
         static NOW: Cell<u64> = const { Cell::new(1_000_000) };
-        static PAUSES: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
+        static SLICES: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
     }
 
     fn test_now() -> u64 { NOW.with(Cell::get) }
 
-    /// A pause that moves the test clock on and is noted.
+    /// A step of a pause that moves the test clock on and is noted.
     fn test_sleep(secs: f64) -> BoxFuture<'static, ()> {
         NOW.with(|now| now.set(now.get() + secs as u64));
-        PAUSES.with(|pauses| pauses.borrow_mut().push(secs));
+        SLICES.with(|slices| slices.borrow_mut().push(secs));
         futures::future::ready(()).boxed()
     }
-
-    fn pauses() -> Vec<f64> { PAUSES.with(|pauses| pauses.borrow().clone()) }
 
     const TEST_PACE: SecretWaitPace = SecretWaitPace {
         first_pause_secs: 300.,
@@ -813,27 +863,53 @@ mod tests {
         coins::swap_evidence::undetermined("the nodes differ", &["node-a.test", "node-b.test"])
     }
 
-    /// Runs [`wait_for_secret`] on the test clock with `limit_secs` from now; the read answers `answer(n)` on its
-    /// call number `n` (from 0), and the node is stopping from the read number `stop_from` on. Returns the end and
-    /// the number of reads.
-    fn run_wait(limit_secs: u64, stop_from: u32, answer: impl Fn(u32) -> Result<Vec<u8>, String>) -> (SecretWait, u32) {
-        PAUSES.with(|pauses| pauses.borrow_mut().clear());
-        let reads = Cell::new(0u32);
-        let limit = test_now() + limit_secs;
+    /// What a run of [`wait_for_secret`] on the test clock did.
+    struct WaitRun {
+        end: SecretWait,
+        /// The seconds from the start at each read.
+        read_at: Vec<u64>,
+        /// The pauses handed to the renewal of the watcher's entry, one per round.
+        renewals: Vec<f64>,
+        /// The steps in which the pauses were slept.
+        slices: Vec<f64>,
+        /// The seconds from the start when the wait ended.
+        ended_at: u64,
+    }
+
+    /// Runs [`wait_for_secret`] on the test clock with `limit_secs` from now. The read answers `answer(n)` on its
+    /// call number `n` (from 0); the node is stopping once `stopping(reads so far, seconds from the start)` is true.
+    fn run_wait(
+        limit_secs: u64,
+        stopping: impl Fn(usize, u64) -> bool,
+        answer: impl Fn(usize) -> Result<Vec<u8>, String>,
+    ) -> WaitRun {
+        SLICES.with(|slices| slices.borrow_mut().clear());
+        let start = test_now();
+        let read_at = RefCell::new(Vec::new());
+        let renewals = RefCell::new(Vec::new());
         let end = block_on(wait_for_secret(
             &Uuid::nil(),
             "BTC",
-            limit,
+            start + limit_secs,
             &TEST_PACE,
-            || reads.get() > stop_from,
+            || stopping(read_at.borrow().len(), test_now() - start),
+            |pause| renewals.borrow_mut().push(pause),
             || {
-                let n = reads.get();
-                reads.set(n + 1);
+                let n = read_at.borrow().len();
+                read_at.borrow_mut().push(test_now() - start);
                 futures::future::ready(answer(n))
             },
         ));
-        (end, reads.get())
+        WaitRun {
+            end,
+            read_at: read_at.into_inner(),
+            renewals: renewals.into_inner(),
+            slices: SLICES.with(|slices| slices.borrow().clone()),
+            ended_at: test_now() - start,
+        }
     }
+
+    fn never(_: usize, _: u64) -> bool { false }
 
     /// CRD ch.51 §51.6G R100 items 3 and 9: the pause between two reads of the secret doubles with each round and
     /// holds at [`SECRET_REREAD_CAP_SECS`].
@@ -846,15 +922,17 @@ mod tests {
         assert_eq!(secret_reread_pause_secs(7200., 1), SECRET_REREAD_CAP_SECS);
     }
 
-    /// The watcher reads an undetermined secret again with doubling pauses, never past its limit, and stops at the
-    /// limit with the last error; the stop text names the read, the kind and the fix, and no node.
+    /// The watcher reads an undetermined secret again with doubling pauses, never past its limit, renews its entry
+    /// before each pause, and stops at the limit with the last error; the stop text names the read, the kind and the
+    /// fix, and no node.
     #[test]
     fn r100_an_undetermined_secret_is_read_again_until_the_limit_and_the_watcher_stops_there() {
-        let (end, reads) = run_wait(10_000, u32::MAX, |_| Err(undetermined_read()));
+        let run = run_wait(10_000, never, |_| Err(undetermined_read()));
 
-        assert_eq!(end, SecretWait::AtLimit(undetermined_read()));
-        assert_eq!(pauses(), [300., 600., 1200., 2400., 3600., 1900.]);
-        assert_eq!(reads, 7);
+        assert_eq!(run.end, SecretWait::AtLimit(undetermined_read()));
+        assert_eq!(run.read_at, [0, 300, 900, 2100, 4500, 8100, 10_000]);
+        assert_eq!(run.renewals, [300., 600., 1200., 2400., 3600., 1900.]);
+        assert!(run.slices.iter().all(|slice| *slice <= 300.), "{:?}", run.slices);
 
         let text = watcher_secret_limit_text("BTC", &undetermined_read());
         assert!(
@@ -877,30 +955,108 @@ mod tests {
     /// A secret that becomes readable after some undetermined rounds is used: the watcher goes on to its claim.
     #[test]
     fn r100_a_readable_secret_after_undetermined_rounds_leads_to_the_claim() {
-        let (end, reads) = run_wait(REOPEN_LOOKBACK_SECS, u32::MAX, |n| match n {
+        let run = run_wait(REOPEN_LOOKBACK_SECS, never, |n| match n {
             0..=2 => Err(undetermined_read()),
             _ => Ok(vec![7; 32]),
         });
 
-        assert_eq!(end, SecretWait::Read(vec![7; 32]));
-        assert_eq!(pauses(), [300., 600., 1200.]);
-        assert_eq!(reads, 4);
+        assert_eq!(run.end, SecretWait::Read(vec![7; 32]));
+        assert_eq!(run.read_at, [0, 300, 900, 2100]);
+        assert_eq!(run.renewals, [300., 600., 1200.]);
     }
 
-    /// An error that is not an undetermined read ends the wait at once, as before; a stop of the node ends it
-    /// without a pause.
+    /// An error that is not an undetermined read ends the wait at once, as before; a stop of the node seen after a
+    /// read ends it without a pause.
     #[test]
     fn r100_another_error_ends_the_secret_wait_at_once_and_a_stop_ends_it() {
-        let (end, reads) = run_wait(REOPEN_LOOKBACK_SECS, u32::MAX, |_| {
-            Err("no secret in the spend".to_owned())
-        });
-        assert_eq!(end, SecretWait::Failed("no secret in the spend".to_owned()));
-        assert_eq!((reads, pauses().len()), (1, 0));
+        let run = run_wait(
+            REOPEN_LOOKBACK_SECS,
+            never,
+            |_| Err("no secret in the spend".to_owned()),
+        );
+        assert_eq!(run.end, SecretWait::Failed("no secret in the spend".to_owned()));
+        assert_eq!((run.read_at.len(), run.slices.len()), (1, 0));
 
-        let (end, reads) = run_wait(REOPEN_LOOKBACK_SECS, 1, |_| Err(undetermined_read()));
-        assert_eq!(end, SecretWait::Stopping);
-        assert_eq!(reads, 2);
-        assert_eq!(pauses(), [300.]);
+        let run = run_wait(REOPEN_LOOKBACK_SECS, |reads, _| reads > 1, |_| Err(undetermined_read()));
+        assert_eq!(run.end, SecretWait::Stopping);
+        assert_eq!(run.read_at, [0, 300]);
+        assert_eq!(run.slices, [300.]);
+    }
+
+    /// A stop of the node during a long pause ends the wait at the next step of the pause; the rest of the pause is
+    /// not slept.
+    #[test]
+    fn r100_a_stop_during_a_long_pause_ends_the_secret_wait_without_sleeping_it_out() {
+        let run = run_wait(
+            REOPEN_LOOKBACK_SECS,
+            |_, secs| secs >= 1200,
+            |_| Err(undetermined_read()),
+        );
+
+        assert_eq!(run.end, SecretWait::Stopping);
+        assert_eq!(run.read_at, [0, 300, 900]);
+        // The third pause is 1200 s; the stop comes after its first step.
+        assert_eq!(run.renewals, [300., 600., 1200.]);
+        assert_eq!(run.ended_at, 1200);
+        assert_eq!(run.slices, [300., 300., 300., 300.]);
+    }
+
+    fn test_swaps_ctx() -> Arc<SwapsContext> {
+        let ctx = mm2_core::mm_ctx::MmCtxBuilder::default().into_mm_arc();
+        SwapsContext::from_ctx(&ctx).unwrap()
+    }
+
+    const HOUR: u64 = 3600;
+
+    /// CRD ch.51 §51.6G R100 items 3 and 9: a watcher that is still waiting for the secret after the first expiry
+    /// of its entry has renewed it, so a second watcher of the same swap does not start.
+    #[test]
+    fn r100_a_watcher_still_waiting_after_six_hours_blocks_a_second_watcher() {
+        let swaps = test_swaps_ctx();
+        let t0 = 1_700_000_000;
+        let first = SwapWatcherLock::try_lock_at(swaps.clone(), vec![1], t0).expect("the first watcher starts");
+        assert_eq!(TAKER_SWAP_WATCHER_ENTRY_TIMEOUT_SECS, 6 * HOUR);
+
+        // A round of the wait at 5 h with a pause of 1 h.
+        first.renew_at(3600., t0 + 5 * HOUR);
+        assert!(SwapWatcherLock::try_lock_at(swaps.clone(), vec![1], t0 + 6 * HOUR + 1).is_none());
+        assert!(SwapWatcherLock::try_lock_at(swaps.clone(), vec![1], t0 + 11 * HOUR - 1).is_none());
+
+        // A long pause keeps the entry for twice its length.
+        first.renew_at(4. * 3600., t0 + 10 * HOUR);
+        assert!(SwapWatcherLock::try_lock_at(swaps.clone(), vec![1], t0 + 17 * HOUR).is_none());
+        drop(first);
+        assert!(SwapWatcherLock::try_lock_at(swaps, vec![1], t0 + 10 * HOUR).is_some());
+    }
+
+    /// The drop of an old holder whose entry expired and was taken over removes neither the newer holder's entry
+    /// nor renews it.
+    #[test]
+    fn r100_the_drop_of_an_old_watcher_does_not_remove_a_newer_watchers_entry() {
+        let swaps = test_swaps_ctx();
+        let t0 = 1_700_000_000;
+        let old = SwapWatcherLock::try_lock_at(swaps.clone(), vec![2], t0).expect("the first watcher starts");
+        let newer = SwapWatcherLock::try_lock_at(swaps.clone(), vec![2], t0 + 6 * HOUR).expect("the entry expired");
+        let newer_expiry = t0 + 12 * HOUR;
+        assert_eq!(
+            swaps.taker_swap_watchers.lock().get([2u8].as_slice()),
+            Some(&newer_expiry)
+        );
+
+        old.renew_at(300., t0 + 7 * HOUR);
+        assert_eq!(
+            swaps.taker_swap_watchers.lock().get([2u8].as_slice()),
+            Some(&newer_expiry)
+        );
+        drop(old);
+        assert_eq!(
+            swaps.taker_swap_watchers.lock().get([2u8].as_slice()),
+            Some(&newer_expiry)
+        );
+        assert!(SwapWatcherLock::try_lock_at(swaps.clone(), vec![2], t0 + 7 * HOUR).is_none());
+
+        drop(newer);
+        assert!(swaps.taker_swap_watchers.lock().get([2u8].as_slice()).is_none());
     }
 
     #[test]
