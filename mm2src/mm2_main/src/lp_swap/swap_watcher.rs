@@ -473,7 +473,7 @@ impl State for WaitForTakerPaymentSpend {
                         },
                     };
                 },
-                Ok(Some(coins::FoundSwapTxSpend::Refunded(_))) => {
+                Ok(Some(coins::FoundSwapTxSpend::Refunded(_) | coins::FoundSwapTxSpend::RefundedWithoutTx)) => {
                     info!(
                         "Watcher {}: taker payment already refunded, stopping",
                         id_for_log(&ctx.data.uuid)

@@ -97,7 +97,7 @@ const ALREADY_KNOWN: [&str; 4] = [
 
 /// Whether the text of a failed broadcast says that the node already has the transaction, waiting or mined: such an
 /// answer counts as sent (CRD ch.51 R27).
-pub(crate) fn answer_means_already_known(text: &str) -> bool {
+pub fn answer_means_already_known(text: &str) -> bool {
     let lowered = text.to_ascii_lowercase();
     ALREADY_KNOWN.iter().any(|phrase| lowered.contains(phrase))
 }

@@ -17,6 +17,9 @@ use crypto::secret_hash_algo::SecretHashAlgo;
 #[path = "eth_agreed_spend_scan_tests.rs"] mod agreed_spend_scan;
 // Which nodes of the coin count (CRD ch.51 R100, status note of 2026-12-16), over the fixtures of this file.
 #[path = "eth_evidence_nodes_tests.rs"] mod evidence_nodes;
+// An EVM refund that the contract shows without a log (CRD ch.51 T81), over the fixtures of this file.
+#[path = "eth_refund_without_log_tests.rs"]
+mod refund_without_log;
 
 const A: &str = "http://a.example:8545";
 /// A second port of the host of [`A`].
@@ -72,6 +75,8 @@ struct Node {
     sender_count: U256,
     /// What the node answers when it is sent a transaction. A node without an answer must not be sent one.
     send: Option<SendAnswer>,
+    /// The payment hash the contract stores for the payment, the first value of `payments(id)`.
+    stored_hash: [u8; 20],
 }
 
 /// What a node answers to `eth_sendRawTransaction`.
@@ -262,7 +267,19 @@ fn answer(world: &World, call: &Call) -> Reply {
             } else {
                 3
             };
-            json!(format!("0x{}{:02x}", "00".repeat(32 * words - 1), state))
+            // The stored payment hash of a payment the contract holds, a `bytes20` left-aligned in the first word of
+            // `payments(id)`: all zeros unless a test gives the node one.
+            if words == 3 && state != 0 {
+                json!(format!(
+                    "0x{}{}{}{:02x}",
+                    hex::encode(node.stored_hash),
+                    "00".repeat(12),
+                    "00".repeat(32 * (words - 1) - 1),
+                    state
+                ))
+            } else {
+                json!(format!("0x{}{:02x}", "00".repeat(32 * words - 1), state))
+            }
         },
         "eth_getTransactionByHash" => {
             let asked = params[0].as_str().unwrap();
@@ -421,6 +438,7 @@ impl Fixture {
                 payment_event: None,
                 sender_count: U256::zero(),
                 send: None,
+                stored_hash: [0; 20],
             });
         }
         let failover_world = world.clone();

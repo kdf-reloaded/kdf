@@ -931,8 +931,15 @@ jobs:
           set -euo pipefail
           geth version
           cargo test -p coins --lib eth::eth_swap_dev_tests:: -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/evm-geth.log"
-          # A filter that matches nothing, or tests that skipped, must not pass.
-          grep -q "test result: ok. 5 passed; 0 failed" "$RUNNER_TEMP/evm-geth.log"
+          # A filter that matches nothing, a failed or ignored test, or a test that
+          # skipped must not pass. The floor is the number of tests the module has
+          # today, so a branch that adds a test does not have to change this line;
+          # raise the floor when tests are added.
+          result=$(grep -E "^test result: " "$RUNNER_TEMP/evm-geth.log" | tail -n 1 || true)
+          if ! [[ "$result" =~ ^test\ result:\ ok\.\ ([0-9]+)\ passed\;\ 0\ failed\;\ 0\ ignored\; ]] \
+            || (( BASH_REMATCH[1] < 6 )); then
+            echo "::error::unexpected geth test result: ${result:-none}"; exit 1
+          fi
           if grep -qi "skipping" "$RUNNER_TEMP/evm-geth.log"; then
             echo "::error::a geth test reported skipping"; exit 1
           fi
