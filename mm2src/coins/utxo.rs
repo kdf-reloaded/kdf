@@ -70,7 +70,7 @@ use futures::channel::mpsc;
 use futures::compat::Future01CompatExt;
 use futures::lock::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard};
 use futures01::Future;
-use header_layout_fallback::{ChainVariant, HeaderReadPolicy};
+use header_layout_fallback::{HeaderKeyValue, HeaderReadPolicy};
 pub use kdf_crypto::{dhash160, sha256, ChecksumType};
 use keys::bytes::Bytes;
 pub use keys::{Address, AddressFormat as UtxoAddressFormat, AddressHashEnum, KeyPair, Private, Public, Secret,
@@ -920,12 +920,11 @@ pub struct UtxoCoinConf {
     /// Used in condition where the coin will validate spv proof or not
     pub enable_spv_proof: bool,
     /// Header layout selected by the Reloaded-only `protocol.header_layout` key (CRD ch.37
-    /// R37.5.9), an entry of the layout table. `None` when the key is absent: header reads are then
-    /// unchanged.
+    /// R37.5.9, R37.5.14), an entry of the layout table. `None` when the key is absent.
     pub header_layout: Option<&'static dyn HeaderLayout>,
-    /// The `protocol.chain_variant` key (CRD ch.37 R37.5.1), read and validated at activation even
-    /// when `header_layout` is present. `None` when the key is absent.
-    pub chain_variant: Option<ChainVariant>,
+    /// The `protocol.chain_variant` key (CRD ch.37 R37.5.1, R37.5.14): a name of the layout table, read
+    /// and validated at activation even when `header_layout` is present. `None` when the key is absent.
+    pub chain_variant: Option<HeaderKeyValue>,
     /// The reader of a coin that carries neither key: Qtum for the QTUM and QRC20 protocol types (a
     /// documented divergence from R37.5.1 that the maintainer keeps), the default layout otherwise.
     pub protocol_header_reader: &'static dyn HeaderLayout,
@@ -939,6 +938,10 @@ pub struct UtxoCoinConf {
     /// Set once a median-time-past list of this coin was read by size (CRD ch.37 R37.5.10e), so the
     /// info line is logged once per activation.
     pub header_time_only_logged: Arc<AtomicBool>,
+    /// Set once the median-time-past window of a coin with neither header key was found in a form other
+    /// than the standard 80-byte header (CRD ch.37 R37.5.14d), so the line that names the key to add is
+    /// logged once per activation.
+    pub header_layout_missing_key_logged: Arc<AtomicBool>,
     /// The switch `min_fee_retry` and the raised rate kept after an accepted retry (CRD ch.38 R38.6.6o
     /// items 8 and 9).
     pub min_fee_retry: min_fee_retry::MinFeeRetry,

@@ -1,4 +1,5 @@
-use crate::utxo::header_layout_fallback::{header_layout_from_value, ChainVariant, HeaderKeys, HeaderReadPolicy};
+use crate::utxo::header_layout_fallback::{accepted_layout_names, ChainVariant, HeaderKeyValue, HeaderKeys,
+                                          HeaderReadPolicy, LogFlags};
 use crate::utxo::min_fee_retry::{min_fee_retry_enabled, MinFeeRetry, MIN_FEE_RETRY_KEY};
 use crate::utxo::rpc_clients::EstimateFeeMode;
 use crate::utxo::{parse_hex_encoded_u32, UtxoCoinConf, DEFAULT_DYNAMIC_FEE_VOLATILITY_PERCENT, KMD_MTP_BLOCK_COUNT,
@@ -188,9 +189,10 @@ pub enum UtxoConfError {
     InvalidSpvConf(String),
     InvalidDecimals(String),
     #[display(
-        fmt = "{}: unrecognized 'protocol.header_layout' value {}; expected \"riecoin\" or \"kawpow_auxpow_mixed\"",
+        fmt = "{}: unrecognized 'protocol.header_layout' value {}; expected one of {}",
         ticker,
-        value
+        value,
+        "accepted_layout_names()"
     )]
     InvalidHeaderLayout {
         ticker: String,
@@ -207,23 +209,29 @@ pub enum UtxoConfError {
         fmt = "{}: unrecognized 'protocol.chain_variant' value {}; expected one of {}",
         ticker,
         value,
-        "ChainVariant::names()"
+        "accepted_layout_names()"
     )]
     InvalidChainVariant {
         ticker: String,
         value: String,
     },
-    /// A coin with `chain_variant` `"KRGN"` asks for header verification (CRD ch.37 D37.5.11.2).
+    /// A coin whose selected layout is Kerrigan asks for header verification (CRD ch.37 D37.5.11.2,
+    /// R37.5.14b).
     #[display(
-        fmt = "{}: 'protocol.chain_variant' \"{}\" cannot be combined with {}: header verification (SPV) needs the \
-               chain's block identity hash, which is not supported for this chain; remove {} from the coin entry",
+        fmt = "{}: 'protocol.{}' \"{}\" cannot be combined with {}: header verification (SPV) needs the chain's \
+               block identity hash, which is not supported for this chain; remove {} from the coin entry",
         ticker,
-        "ChainVariant::Krgn.name()",
+        key,
+        value,
         keys,
         keys
     )]
     KerriganWithSpv {
         ticker: String,
+        /// The header key that selected the Kerrigan layout: `header_layout` or `chain_variant`.
+        key: &'static str,
+        /// The key's value, as the entry writes it.
+        value: String,
         /// The key or keys that asked for header verification, quoted and joined with " and ".
         keys: String,
     },
@@ -460,10 +468,10 @@ impl<'a> UtxoConfBuilder<'a> {
         let header_layout = self.header_layout()?;
         let chain_variant = self.chain_variant()?;
         // The callers that read only address-related fields never verify headers, so the refusal is not for them.
-        if chain_variant == Some(ChainVariant::Krgn) && self.unrecognised_enum_policy != UnrecognisedEnumPolicy::NotUsed
-        {
-            self.refuse_kerrigan_spv(enable_spv_proof)?;
+        if self.unrecognised_enum_policy != UnrecognisedEnumPolicy::NotUsed {
+            self.refuse_kerrigan_spv(header_layout, chain_variant, enable_spv_proof)?;
         }
+        let header_layout = header_layout.map(|value| value.layout);
         let protocol_header_reader = self.protocol_header_reader();
         let unconfirmed_chain_limit = crate::utxo::chain_room::unconfirmed_chain_limit_from_conf(
             self.chain_limit_conf.as_ref().unwrap_or(self.conf),
@@ -511,6 +519,7 @@ impl<'a> UtxoConfBuilder<'a> {
             header_layout_fallback_families: self.header_layout_fallback_families.clone(),
             header_layout_fallback_logged: Arc::new(AtomicBool::new(false)),
             header_time_only_logged: Arc::new(AtomicBool::new(false)),
+            header_layout_missing_key_logged: Arc::new(AtomicBool::new(false)),
             min_fee_retry: MinFeeRetry::new(min_fee_retry_enabled(self.conf, self.min_fee_retry_node_switch)),
             unconfirmed_chain_limit,
         };
@@ -747,10 +756,25 @@ impl<'a> UtxoConfBuilder<'a> {
 
     fn enable_spv_proof(&self) -> bool { self.conf["enable_spv_proof"].as_bool().unwrap_or(false) }
 
-    /// Refuses header verification for a `"KRGN"` coin (CRD ch.37 D37.5.11.2): `enable_spv_proof` set to
-    /// true or a non-null `spv_conf`. Header storage, proofs and linkage need the chain's X11 block
-    /// identity hash, which `BlockHeader::hash` does not compute for this layout.
-    fn refuse_kerrigan_spv(&self, enable_spv_proof: bool) -> UtxoConfResult<()> {
+    /// Refuses header verification for a coin whose selected layout is Kerrigan, by either key (CRD ch.37
+    /// D37.5.11.2, R37.5.14b): `enable_spv_proof` set to true or a non-null `spv_conf`. Header storage,
+    /// proofs and linkage need the chain's X11 block identity hash, which `BlockHeader::hash` does not
+    /// compute for this layout. The selected layout is the one of `header_layout` when that key is present
+    /// (R37.5.9a), else the one of `chain_variant`.
+    fn refuse_kerrigan_spv(
+        &self,
+        header_layout: Option<HeaderKeyValue>,
+        chain_variant: Option<HeaderKeyValue>,
+        enable_spv_proof: bool,
+    ) -> UtxoConfResult<()> {
+        let (key, selected) = match (header_layout, chain_variant) {
+            (Some(value), _) => ("header_layout", value),
+            (None, Some(value)) => ("chain_variant", value),
+            (None, None) => return Ok(()),
+        };
+        if selected.layout != header_layouts::KERRIGAN {
+            return Ok(());
+        }
         let mut keys = Vec::new();
         if enable_spv_proof {
             keys.push("'enable_spv_proof'");
@@ -763,24 +787,26 @@ impl<'a> UtxoConfBuilder<'a> {
         }
         MmError::err(UtxoConfError::KerriganWithSpv {
             ticker: self.ticker.to_owned(),
+            key,
+            value: selected.name.to_owned(),
             keys: keys.join(" and "),
         })
     }
 
-    /// Reads the Reloaded-only `protocol.header_layout` key (CRD ch.37 R37.5.9): from the
+    /// Reads the Reloaded-only `protocol.header_layout` key (CRD ch.37 R37.5.9, R37.5.14): from the
     /// raw `protocol` object beside `type`, as a plain case-sensitive string, outside the typed
-    /// protocol descriptor. Absent means no effect; any present value that is not one of the closed
-    /// value set (including a non-string) fails the coin build and falls back to nothing.
+    /// protocol descriptor. Absent means no effect; any present value that is not a name of the layout
+    /// table (including a non-string) fails the coin build and falls back to nothing.
     ///
     /// Precedence (R37.5.9a): the layout read here governs the coin's header reads over the family
     /// `chain_variant` pins; `chain_variant` is still read and validated beside it.
-    fn header_layout(&self) -> UtxoConfResult<Option<&'static dyn HeaderLayout>> {
+    fn header_layout(&self) -> UtxoConfResult<Option<HeaderKeyValue>> {
         let Some(value) = self.conf["protocol"].get("header_layout") else {
             return Ok(None);
         };
         value
             .as_str()
-            .and_then(header_layout_from_value)
+            .and_then(HeaderKeyValue::from_value)
             .map(Some)
             .or_mm_err(|| UtxoConfError::InvalidHeaderLayout {
                 ticker: self.ticker.to_owned(),
@@ -788,17 +814,18 @@ impl<'a> UtxoConfBuilder<'a> {
             })
     }
 
-    /// Reads `protocol.chain_variant` (CRD ch.37 R37.5.1): from the raw `protocol` object beside
-    /// `type`, as a plain string compared exactly and case-sensitively against the nine spellings,
-    /// outside the typed protocol descriptor. Absent means no key; any present value that is not one
-    /// of the nine (including a non-string) fails the coin build.
-    fn chain_variant(&self) -> UtxoConfResult<Option<ChainVariant>> {
+    /// Reads `protocol.chain_variant` (CRD ch.37 R37.5.1, R37.5.14): from the raw `protocol` object
+    /// beside `type`, as a plain string compared exactly and case-sensitively against the names of the
+    /// layout table, the same names `header_layout` accepts, outside the typed protocol descriptor.
+    /// Absent means no key; any present value that is not a name of the table (including a non-string)
+    /// fails the coin build.
+    fn chain_variant(&self) -> UtxoConfResult<Option<HeaderKeyValue>> {
         let Some(value) = self.conf["protocol"].get("chain_variant") else {
             return Ok(None);
         };
         value
             .as_str()
-            .and_then(ChainVariant::from_name)
+            .and_then(HeaderKeyValue::from_value)
             .map(Some)
             .or_mm_err(|| UtxoConfError::InvalidChainVariant {
                 ticker: self.ticker.to_owned(),
@@ -816,16 +843,12 @@ impl<'a> UtxoConfBuilder<'a> {
     pub(crate) fn header_read_policy(&self) -> UtxoConfResult<HeaderReadPolicy> {
         let keys = HeaderKeys {
             ticker: self.ticker,
-            header_layout: self.header_layout()?,
+            header_layout: self.header_layout()?.map(|value| value.layout),
             chain_variant: self.chain_variant()?,
             protocol_header_reader: self.protocol_header_reader(),
             fallback_families: &self.header_layout_fallback_families,
         };
-        Ok(HeaderReadPolicy::for_keys(
-            &keys,
-            Default::default(),
-            Default::default(),
-        ))
+        Ok(HeaderReadPolicy::for_keys(&keys, LogFlags::default()))
     }
 
     /// The reader of a coin with neither header key: Qtum for the QTUM and QRC20 protocol types,
