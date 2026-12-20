@@ -1186,7 +1186,11 @@ impl AtomicSwap for EndsWhenAsked {
 fn the_record_is_read_after_the_mark() {
     for preview in [false, true] {
         let node = Arc::new(node_for_calls(start_clock() + 100 * HOUR));
-        script(Chain::default());
+        // The look of the confirmed claim finds that claim on the chain.
+        script(Chain {
+            then_look: Some(Box::new(|_| Look::Spent(tx(1)))),
+            ..Default::default()
+        });
         let mut record = node.record();
         for event in claimed_by(1) {
             record.events.push(TakerSavedEvent { timestamp: 0, event });
@@ -1295,13 +1299,21 @@ fn the_other_swaps_are_answered_as_before() {
     for (record, text) in cases {
         for runs in [false, true] {
             let node = node_for_calls(start_clock() + 100 * HOUR);
-            script(Chain::default());
+            // Only the finished swap, whose record holds its confirmed claim, looks: it finds that claim.
+            script(Chain {
+                then_look: Some(Box::new(|_| Look::Spent(tx(1)))),
+                ..Default::default()
+            });
             let (swap, _) = start(&node);
             let _registered = runs.then(|| register_running_swap_for_test(&node.ctx, swap));
             block_on(SavedSwap::Taker(record(&node)).save_to_db(&node.ctx)).unwrap();
             assert_eq!(answers(&node), [text.clone(), text.clone()]);
             assert_eq!(node.entries().len(), 1, "the call writes its entry");
-            assert!(ops().is_empty());
+            let looks = match text.contains("its claim is confirmed") {
+                true => vec!["look"; 2],
+                false => Vec::new(),
+            };
+            assert_eq!(ops(), looks, "the call and the preview look once each");
         }
     }
 

@@ -49,21 +49,23 @@ below: part 1 first, because parts 2 and 3 read "confirmed" as part 1 defines it
    - *spent by the swap's claim, not yet at that count*: refuses with a text that the claim is found and not
      confirmed yet; nothing is built;
    - *unspent, agreed*: sends the claim again (`SpentOtherPayment`). On a coin whose claim is a UTXO-based
-     transaction the recorded bytes are broadcast first. A new claim is built only when a node refuses them for
-     their fee or their bytes. A refusal that says the input is spent or in conflict means that another spend
-     exists: the call refuses, builds nothing, and a later call looks again. On an EVM coin a new claim is built
+     transaction the recorded bytes are broadcast first. A new claim is built when a node does not take them for
+     any other reason than a spent input, such as their fee or their bytes. A refusal that says the input is spent
+     or in conflict means that another spend exists: the call refuses, builds nothing, and a later call looks
+     again. On an EVM coin a new claim is built
      and signed through the coin's ordinary send, as R139 does. R114 to R118 apply to the send;
    - *the counterparty's refund, confirmed*: the swap's own payment may be refunded. The maker refunds the maker
-     payment under the rules of R83 item 3. The taker refunds the taker payment when it is unspent, under the
+     payment under the rules of R83 item 1. The taker refunds the taker payment when it is unspent, under the
      rules of the status note of 2026-12-18 about the taker's own refund (PR #659);
    - *the counterparty's refund found, not yet confirmed*: refuses, nothing is built;
    - *undetermined, failed or past its bound*: refuses, nothing is built.
 
-   The look and the send run under the swap lock and the mark of a running recovery (R104), so they do not race
-   the start-up check of finished swaps (PR #658) or a second call. The recovery preview (R116) answers the
+   The look and the send run under the mark of a running recovery (R104), which the start-up check of finished
+   swaps (PR #658) also takes, so they do not race that check or a second call. The recovery preview (R116) answers the
    same. No event is written and the run is unchanged. The flag
    `recoverable` stays false for such a record: the look needs a chain, and the flag is computed from the
    record. Impact: a node whose confirmed claim a reorganization removed can get it back with one call.
+   *Built in PR #676.*
 3. **The fee of a pending claim is raised, EVM (both roles).** In the claim wait (`legacy_claim_wait.rs`, and the
    taker's confirm stage in `taker_claim.rs`), a claim that no agreed read shows mined gets a replacement with a
    higher fee:
