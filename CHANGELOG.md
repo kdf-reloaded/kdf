@@ -269,6 +269,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   through the refund gate. A claim or refund that the nodes agree was mined and failed ends with the error text the
   swap recognizes for such a transaction. A TRC20 token approval and the validation of the DEX fee now wait for a
   solidified receipt. Detail: PR #673; CRD ch.21 R21.11D.10, status note of 2026-12-19 at R21.B5.
+- **A swap waits when the secret cannot yet be read from the maker's spend.** When the taker has found the maker's
+  spend of its payment but the read of the secret from that spend is undetermined, because the nodes disagree or too
+  few answer, the swap no longer ends. It reads the secret again from the same spend, with a pause that doubles from
+  10 seconds up to 10 minutes and no time limit, and claims once the secret is read. Each round also looks at the
+  maker payment: a watcher's claim found there is recorded (`MakerPaymentSpentByWatcher`) and confirmed, and nothing
+  is sent; a final refund by the maker of its own payment ends the swap with `TakerPaymentWaitForSpendFailed`, since
+  no claim can succeed then. A node stop saves no event, and the next start reads again. A watcher reads the secret
+  again with a pause that doubles from its search interval up to one hour, for at most 30 days after the taker
+  payment's lock time, and then stops; it renews its entry meanwhile, so that no second watcher starts for the same
+  swap. Detail: PR #675; CRD ch.51 §51.6G, status note of 2026-12-20 under R100, and the note after R128 item 4.
 
 #### Start-up and configuration
 
@@ -496,6 +506,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   answered when the coin was enabled: a coin with two hosts, one of them down at that moment, started no swap until
   it was enabled again. Now it does as soon as the second host answers. Detail: PR #647; CRD ch.51 R100,
   status note of 2026-12-16.
+- **The event-log reads of swaps learn the limits of slow EVM nodes and leave out nodes that serve no logs.** These
+  reads look for a swap payment's claim or refund in the `eth_getLogs` answers of each node. Three changes:
+  - **A time limit per request.** When one node is asked on its own, each request now has its own limit of 10
+    seconds. Before, one limit of 10 seconds covered all the requests for one range. A node that took longer than
+    that to refuse a range never got a smaller range, so every read failed the same way. A request that reaches
+    the limit now goes on in the background, up to 30 seconds from its start. A refusal of the range that comes in
+    that time sets the size of the node's next request. At most one such request runs per node.
+  - **Nodes that serve no logs.** A node is now marked as not serving logs when it answers `eth_getLogs` with
+    "method not found" (code -32601), or names the method as not found, not supported, disabled or not available.
+    The same applies, as before, to a node that refuses a single block. Such a node is not asked for logs on its
+    own for an hour; then one request of a single block tries it again. Requests that go to the coin's nodes in
+    turn now ask it last for logs, where before they asked it on every read. An answer to a log request makes the
+    node serve logs again. This replaces the ten-minute pause of a node that refused a single block. An answer that
+    says the blocks are pruned or too old, or that the node limits the rate or number of requests ("request rate
+    exceeded", "too many requests"), is a plain failure. It never marks the node and never lowers its request
+    size.
+  - **One warning per node.** A node's first smaller range or its first refusal writes one WARN line in the log.
+    Later changes of the same node are logged at INFO or DEBUG, and a node that serves logs again writes one INFO
+    line. The transport's own line about a refusal of the range or of logs is now at DEBUG. Other errors keep
+    their WARN line.
+
+  This applies to ETH, ERC20 tokens and the other EVM coins, and to the V1 and V2 swap reads. Nothing needs to be
+  done. Detail: PR #671; CRD ch.17, status note of 2026-12-19 after R17.8.2.
 
 #### HD wallets
 
