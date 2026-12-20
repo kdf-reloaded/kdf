@@ -487,7 +487,9 @@ pub trait SwapOps {
     /// is made of values that are new for each swap (for a TRON coin, SHA-256 of the lock time and the secret hash),
     /// so no payment under it can exist unless the swap sent it. The swap layer uses this as it uses
     /// [`SwapOps::htlc_key_is_random_per_swap`]: to skip the already-sent question in a swap this process started a
-    /// moment ago (CRD ch.39 R39.11.27, ch.51 R100, ch.21 §21.11D).
+    /// moment ago (CRD ch.39 R39.11.27, ch.51 R100, ch.21 §21.11D). For the taker the secret hash is the maker's, so
+    /// "new for each swap" rests on the maker; an id reused with an equal lock time can only meet a payment that is
+    /// not this swap's, and the send's dry run refuses that before signing.
     ///
     /// The default is `false`: such a coin keeps asking.
     fn payment_id_is_new_per_swap(&self) -> bool { false }

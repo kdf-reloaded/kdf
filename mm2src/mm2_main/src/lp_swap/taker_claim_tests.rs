@@ -211,12 +211,64 @@ fn own_payment(answer: fn() -> Result<Option<FoundSwapTxSpend>, String>) {
         .mock_safe(move |_, _, _, _, _, _, _, _| MockResult::Return(Box::pin(futures::future::ready(answer()))));
 }
 
+/// One answer of the search of the taker coin for a spend of the taker's own payment.
+type OwnAnswer = fn() -> Result<Option<FoundSwapTxSpend>, String>;
+
+/// The answers of the looks at the taker payment, in order; the last one is given again and again. The answer is the
+/// number of looks so far.
+fn own_payment_in_order(answers: Vec<OwnAnswer>) -> Rc<std::cell::Cell<usize>> {
+    let looks = Rc::new(std::cell::Cell::new(0));
+    let counted = looks.clone();
+    TestCoin::search_for_swap_tx_spend_my.mock_safe(move |_, _, _, _, _, _, _, _| {
+        let made = counted.get();
+        counted.set(made + 1);
+        let answer = answers[made.min(answers.len() - 1)];
+        MockResult::Return(Box::pin(futures::future::ready(answer())))
+    });
+    looks
+}
+
+/// The taker's refund of its payment that the stub coin sends.
+const MY_REFUND: u32 = 72;
+
+/// Each refund of the taker payment is the transaction [`MY_REFUND`]. The answer is the number of refunds sent so far.
+fn refunds_of_the_taker_payment() -> Rc<std::cell::Cell<usize>> {
+    let sends = Rc::new(std::cell::Cell::new(0));
+    let counted = sends.clone();
+    TestCoin::send_taker_refunds_payment.mock_safe(move |_, _, _, _, _, _, _| {
+        counted.set(counted.get() + 1);
+        MockResult::Return(Box::new(futures01::future::ok(tx(MY_REFUND))))
+    });
+    sends
+}
+
+/// The waits of the refund stage in these tests: no wait of note, and the scripted clock.
+fn refund_pace() -> RefundPacing {
+    RefundPacing {
+        non_final_retry_secs: 0.001,
+        max_wait_step_secs: 0.001,
+        min_wait_step_secs: 0.,
+        chain_look_interval_secs: 0.,
+        chain_look_timeout_secs: 5.,
+        now_secs: clock,
+    }
+}
+
 fn utxo_coin() { TestCoin::claim_is_utxo_transaction.mock_safe(|_| MockResult::Return(true)); }
 
 /// Runs the stages from `command` as the run loop does: every event is saved, then applied. The answer is the events
 /// of the run; it ends at the finish, or when the node is stopping.
 fn drive(swap: &TakerSwap, command: TakerSwapCommand, follow: KeptSendPacing) -> Vec<TakerSwapEvent> {
     block_on(drive_at(swap, command, follow, scripted_pace()))
+}
+
+/// What a stage of the run returns.
+type StageAnswer = Result<(Option<TakerSwapCommand>, Vec<TakerSwapEvent>), String>;
+
+/// The refund stage of `swap` with the waits of these tests. Built on the heap in a function of its own, so that the
+/// frame of [`drive_at`], which a test polls on its stack, holds no second refund stage.
+fn refund_stage_of(swap: &TakerSwap) -> futures::future::LocalBoxFuture<'_, StageAnswer> {
+    swap.refund_stage(refund_pace()).boxed_local()
 }
 
 /// [`drive`] with the pace of the stages given.
@@ -234,6 +286,7 @@ async fn drive_at(
                 swap.spend_maker_payment_after_failed_send(pace, follow).await
             },
             TakerSwapCommand::ConfirmMakerPaymentSpend => swap.confirm_maker_payment_spend(pace, follow).await,
+            TakerSwapCommand::RefundTakerPayment => refund_stage_of(swap).await,
             other => swap.handle_command(other).await,
         }
         .unwrap();
@@ -467,40 +520,55 @@ fn the_refund_of_a_coin_that_reads_the_state_of_the_chain_needs_no_further_read(
     }
 }
 
+/// The text of the failure event of a run ended by the maker's refund; a refund stage may follow it.
+fn failure_text(events: &[TakerSwapEvent]) -> String {
+    match events.first() {
+        Some(TakerSwapEvent::MakerPaymentSpendFailed(err))
+        | Some(TakerSwapEvent::MakerPaymentSpendConfirmFailed(err)) => err.error.clone(),
+        other => panic!("the run did not begin with a failure event: {other:?}"),
+    }
+}
+
 /// The text of either stage says when the taker payment is unspent, with the agreement of the taker coin, and names
-/// no call for it; without that agreement it says nothing.
+/// no call for it; without that agreement it says nothing. An unspent payment, and a look without an answer, lead into
+/// the refund stage, whose own look here finds the payment unspent or spent.
 #[test]
 fn the_failure_text_says_when_the_taker_payment_is_unspent() {
-    type Answer = fn() -> Result<Option<FoundSwapTxSpend>, String>;
-    let cases: [(Answer, &str); 3] = [
-        (|| Ok(None), "; the ticker taker payment is unspent"),
-        (|| Ok(Some(FoundSwapTxSpend::Spent(tx(SPENT_BY)))), ""),
-        (|| Err("no answer of node.example:443".to_owned()), ""),
+    let cases: [(Vec<OwnAnswer>, &str); 3] = [
+        (vec![|| Ok(None)], "; the ticker taker payment is unspent"),
+        (vec![|| Ok(Some(FoundSwapTxSpend::Spent(tx(SPENT_BY))))], ""),
+        (
+            vec![|| Err("no answer of node.example:443".to_owned()), || {
+                Ok(Some(FoundSwapTxSpend::Spent(tx(SPENT_BY))))
+            }],
+            "",
+        ),
     ];
-    for (answer, clause) in cases {
+    refunds_of_the_taker_payment();
+    for (answers, clause) in cases {
         let refund = hash_of(&tx(REFUND));
         start_clock();
         let node = Node::new(clock());
-        own_payment(answer);
+        own_payment_in_order(answers.clone());
         script(Chain {
             sends: [Err(no_tx_error())].into(),
             looks: [Look::Refunded(tx(REFUND))].into(),
             ..Default::default()
         });
         assert_eq!(
-            refunded_text(&node.run(followed::QUICK)),
+            failure_text(&node.run(followed::QUICK)),
             format!("The maker refunded its ticker payment in {refund}; the maker payment cannot be claimed{clause}")
         );
 
         let node = Node::new(clock()).after(TakerSwapEvent::MakerPaymentSpent(ident(&tx(1))));
-        own_payment(answer);
+        own_payment_in_order(answers);
         script(Chain {
             reads_last: true,
             looks: [Look::Refunded(tx(REFUND))].into(),
             ..Default::default()
         });
         assert_eq!(
-            refunded_text(&node.run(followed::QUICK)),
+            failure_text(&node.run(followed::QUICK)),
             format!(
                 "Own claim was broadcast but its confirmation could not be read: the ticker claim {} is not confirmed \
                  and the maker refunded its payment in {refund}{clause}",
@@ -2057,5 +2125,504 @@ fn the_tries_of_each_family_end_with_a_confirmed_claim() {
             family.name
         );
         assert_eq!(followed::asked_about(&tx(1)).0 > 0, family.has_read, "{}", family.name);
+    }
+}
+
+// ---- the refund of the taker payment after the maker's refund ----
+
+/// The maker's refund is confirmed and the taker payment is unspent: the maker's spend of it that the record holds
+/// never got into the chain. The run goes on from the failure event into the refund stage, which refunds the taker
+/// payment once, in the send stage and in the confirm stage, for a coin whose claim is a UTXO transaction and for one
+/// that has the read of a kept transaction.
+#[test]
+fn an_unspent_taker_payment_is_refunded_after_the_maker_refund() {
+    for confirm_stage in [false, true] {
+        for utxo in [false, true] {
+            TestCoin::claim_is_utxo_transaction.mock_safe(move |_| MockResult::Return(utxo));
+            start_clock();
+            let node = match confirm_stage {
+                false => Node::new(clock()),
+                true => node_with_claim(clock()),
+            };
+            let looks = own_payment_in_order(vec![|| Ok(None)]);
+            let refunds = refunds_of_the_taker_payment();
+            script(Chain {
+                sends: [Err(no_tx_error())].into(),
+                reads_last: confirm_stage,
+                looks: [Look::Refunded(tx(REFUND))].into(),
+                then_read: confirms(&[REFUND]),
+                ..Default::default()
+            });
+            let events = node.run(followed::QUICK);
+            let case = format!("confirm stage {confirm_stage}, utxo {utxo}");
+            assert_eq!(events.len(), 3, "{case}: {events:?}");
+            assert!(
+                failure_text(&events).ends_with("; the ticker taker payment is unspent"),
+                "{case}"
+            );
+            assert_eq!(
+                events[1..],
+                [
+                    TakerSwapEvent::TakerPaymentRefunded(ident(&tx(MY_REFUND))),
+                    TakerSwapEvent::Finished
+                ],
+                "{case}"
+            );
+            assert_eq!(refunds.get(), 1, "{case}");
+            // The look of the claim stage, the look on entry to the refund stage and the look before the send.
+            assert_eq!(looks.get(), 3, "{case}");
+            let record = node.record();
+            assert_eq!(
+                record.maker_payment_settled.as_ref().map(|settled| settled.result),
+                Some(MakerPaymentSettlement::Refunded),
+                "{case}"
+            );
+            assert_eq!(record.is_success(), Ok(false), "{case}");
+            assert!(!record.is_recoverable(), "{case}");
+            let spends = record
+                .events
+                .iter()
+                .filter(|saved| matches!(saved.event, TakerSwapEvent::TakerPaymentSpent(_)));
+            assert_eq!(spends.count(), 1, "{case}");
+        }
+    }
+}
+
+/// The look at the taker payment at the maker's confirmed refund has no answer: the failure text names nothing, and the
+/// refund stage looks itself and waits while its looks have no answer. A later "unspent" leads to the refund, a later
+/// "spent" to the finish without an event.
+#[test]
+fn a_look_without_an_answer_leaves_the_decision_to_the_refund_stage() {
+    let no_answer: OwnAnswer = || Err("no answer of node.example:443".to_owned());
+    let cases: [(OwnAnswer, bool); 2] = [
+        (|| Ok(None), true),
+        (|| Ok(Some(FoundSwapTxSpend::Spent(tx(SPENT_BY)))), false),
+    ];
+    for (later, refunded) in cases {
+        start_clock();
+        let node = Node::new(clock());
+        let looks = own_payment_in_order(vec![no_answer, no_answer, no_answer, later]);
+        let refunds = refunds_of_the_taker_payment();
+        script(Chain {
+            sends: [Err(no_tx_error())].into(),
+            looks: [Look::Refunded(tx(REFUND))].into(),
+            ..Default::default()
+        });
+        let events = node.run(followed::QUICK);
+        assert_eq!(
+            failure_text(&events),
+            format!(
+                "The maker refunded its ticker payment in {}; the maker payment cannot be claimed",
+                hash_of(&tx(REFUND))
+            )
+        );
+        match refunded {
+            true => {
+                assert_eq!(events[1..], [
+                    TakerSwapEvent::TakerPaymentRefunded(ident(&tx(MY_REFUND))),
+                    TakerSwapEvent::Finished
+                ]);
+                assert_eq!(refunds.get(), 1);
+                assert_eq!(looks.get(), 5);
+            },
+            false => {
+                assert_eq!(events[1..], [TakerSwapEvent::Finished]);
+                assert_eq!(refunds.get(), 0);
+                assert_eq!(looks.get(), 4);
+                assert!(!node.record().is_recoverable());
+            },
+        }
+        // The maker payment is not looked at again, and no claim is sent after the failure event.
+        assert_eq!(times_of("look").len(), 1, "{:?}", ops());
+        assert_eq!(times_of(SEND).len(), 1, "{:?}", ops());
+    }
+}
+
+/// The taker payment is spent at the first look: the events are those of a run before this change, and no refund stage
+/// runs.
+#[test]
+fn a_spent_taker_payment_at_the_first_look_ends_the_swap_as_before() {
+    for confirm_stage in [false, true] {
+        start_clock();
+        let node = match confirm_stage {
+            false => Node::new(clock()),
+            true => node_with_claim(clock()),
+        };
+        let looks = own_payment_in_order(vec![|| Ok(Some(FoundSwapTxSpend::Spent(tx(SPENT_BY))))]);
+        let refunds = refunds_of_the_taker_payment();
+        script(Chain {
+            sends: [Err(no_tx_error())].into(),
+            reads_last: confirm_stage,
+            looks: [Look::Refunded(tx(REFUND))].into(),
+            ..Default::default()
+        });
+        refunded_text(&node.run(followed::QUICK));
+        assert_eq!((looks.get(), refunds.get()), (1, 0), "confirm stage {confirm_stage}");
+        assert!(!node.record().is_recoverable());
+    }
+}
+
+/// CRD ch.51 T81 item 8: a refund that the chain shows without its transaction is a refund in the chain for the look at
+/// the taker payment, as a refund with a transaction is.
+#[test]
+fn t81_a_refund_without_its_transaction_is_a_refund_for_the_look_at_the_taker_payment() {
+    let answers: [OwnAnswer; 2] = [
+        || Ok(Some(FoundSwapTxSpend::Refunded(tx(MY_REFUND)))),
+        || Ok(Some(FoundSwapTxSpend::RefundedWithoutTx)),
+    ];
+    for answer in answers {
+        start_clock();
+        let node = Node::new(clock());
+        own_payment(answer);
+        let (swap, _) = node.load();
+        assert_eq!(
+            block_on(swap.look_at_taker_payment(5.)),
+            super::taker_claim::TakerPaymentLook::Refunded,
+            "{:?}",
+            answer()
+        );
+    }
+}
+
+/// A spend found by the look right before the refund is sent ends the refund stage: no event, nothing sent, and the
+/// swap is not recoverable.
+#[test]
+fn a_spend_found_right_before_the_refund_is_sent_ends_the_swap_without_an_event() {
+    start_clock();
+    let node = Node::new(clock());
+    let looks = own_payment_in_order(vec![|| Ok(None), || Ok(None), || {
+        Ok(Some(FoundSwapTxSpend::Spent(tx(SPENT_BY + 10))))
+    }]);
+    let refunds = refunds_of_the_taker_payment();
+    script(Chain {
+        sends: [Err(no_tx_error())].into(),
+        looks: [Look::Refunded(tx(REFUND))].into(),
+        ..Default::default()
+    });
+    let events = node.run(followed::QUICK);
+    assert!(failure_text(&events).ends_with("; the ticker taker payment is unspent"));
+    assert_eq!(events[1..], [TakerSwapEvent::Finished]);
+    assert_eq!((looks.get(), refunds.get()), (3, 0));
+    let record = node.record();
+    assert!(record.is_finished());
+    assert!(!record.is_recoverable());
+}
+
+/// The refund stage finds a spend of the taker payment whose secret cannot be read: it does not end the stage, which
+/// goes on with the refund as for an unspent payment. The node refuses that refund, so the run ends with
+/// `TakerPaymentRefundFailed`, no second `TakerPaymentSpent` is written, the claim stage does not run again, and the
+/// record is recoverable.
+#[test]
+fn a_spend_whose_secret_cannot_be_read_goes_on_with_the_refund() {
+    start_clock();
+    let node = Node::new(clock());
+    own_payment_in_order(vec![|| Ok(None), || {
+        Ok(Some(FoundSwapTxSpend::Spent(tx(SPENT_BY + 10))))
+    }]);
+    let refunds = Rc::new(std::cell::Cell::new(0));
+    let counted = refunds.clone();
+    TestCoin::send_taker_refunds_payment.mock_safe(move |_, _, _, _, _, _, _| {
+        counted.set(counted.get() + 1);
+        MockResult::Return(Box::new(futures01::future::err(TransactionErr::Plain(
+            "the node refused the refund".to_owned(),
+        ))))
+    });
+    script(Chain {
+        sends: [Err(no_tx_error())].into(),
+        looks: [Look::Refunded(tx(REFUND))].into(),
+        ..Default::default()
+    });
+    TestCoin::extract_secret_from_spend.mock_safe(|_, _, _| {
+        MockResult::Return(Box::pin(futures::future::ready(Err(
+            "no secret in this spend".to_owned()
+        ))))
+    });
+    let events = node.run(followed::QUICK);
+    assert_eq!(events.len(), 3, "{events:?}");
+    match &events[1] {
+        TakerSwapEvent::TakerPaymentRefundFailed(err) => {
+            assert!(err.error.contains("the node refused the refund"), "{}", err.error)
+        },
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(events[2], TakerSwapEvent::Finished);
+    assert_eq!(refunds.get(), 1);
+    let record = node.record();
+    let spends = record
+        .events
+        .iter()
+        .filter(|saved| matches!(saved.event, TakerSwapEvent::TakerPaymentSpent(_)));
+    assert_eq!(spends.count(), 1);
+    assert!(record.is_recoverable());
+    assert_eq!(times_of(SEND).len(), 1, "{:?}", ops());
+    assert_eq!(times_of("look").len(), 1, "{:?}", ops());
+}
+
+/// The refund stage finds a spend of the taker payment whose secret could not be read for an undetermined reason: the
+/// stage waits, and a later look, whose secret proves itself, ends it without an event and without a refund. The
+/// stage does not go on toward the refund meanwhile: the lock time is not asked for.
+#[test]
+fn a_spend_whose_secret_read_is_undetermined_waits_for_a_later_look() {
+    start_clock();
+    let node = Node::new(clock());
+    own_payment_in_order(vec![|| Ok(None), || {
+        Ok(Some(FoundSwapTxSpend::Spent(tx(SPENT_BY + 10))))
+    }]);
+    let refunds = refunds_of_the_taker_payment();
+    script(Chain {
+        sends: [Err(no_tx_error())].into(),
+        looks: [Look::Refunded(tx(REFUND))].into(),
+        ..Default::default()
+    });
+    let reads = Rc::new(std::cell::Cell::new(0));
+    let counted = reads.clone();
+    TestCoin::extract_secret_from_spend.mock_safe(move |_, _, _| {
+        counted.set(counted.get() + 1);
+        let answer = match counted.get() {
+            1 => Err(undetermined("the spend could not be read", &[])),
+            _ => Ok(SECRET.to_vec()),
+        };
+        MockResult::Return(Box::pin(futures::future::ready(answer)))
+    });
+    let gates = Rc::new(std::cell::Cell::new(0));
+    let asked = gates.clone();
+    TestCoin::can_refund_htlc.mock_safe(move |_, _| {
+        asked.set(asked.get() + 1);
+        MockResult::Return(Box::new(futures01::future::ok(coins::CanRefundHtlc::CanRefundNow)))
+    });
+    let events = node.run(followed::QUICK);
+    assert_eq!(events[1..], [TakerSwapEvent::Finished]);
+    assert_eq!((reads.get(), gates.get(), refunds.get()), (2, 0, 0));
+    let record = node.record();
+    assert!(record.is_finished());
+    assert!(!record.is_recoverable());
+}
+
+/// A node that stopped after the failure event of either claim stage: the next start resumes the saved swap at its
+/// refund stage, which refunds, because the saved swap says that the maker's refund is confirmed.
+#[test]
+fn a_resume_after_the_failure_event_refunds() {
+    for confirm_stage in [false, true] {
+        start_clock();
+        let mut node = match confirm_stage {
+            false => Node::new(clock()),
+            true => node_with_claim(clock()),
+        };
+        let swap = node.load().0;
+        let event = match confirm_stage {
+            false => TakerSwapEvent::MakerPaymentSpendFailed("the maker refunded".into()),
+            true => TakerSwapEvent::MakerPaymentSpendConfirmFailed("the maker refunded".into()),
+        };
+        block_on(save_my_taker_swap_event(&node.ctx, &swap, TakerSavedEvent {
+            timestamp: 5,
+            event,
+        }))
+        .unwrap();
+        let looks = own_payment_in_order(vec![|| Ok(None)]);
+        let refunds = refunds_of_the_taker_payment();
+        script(Chain::default());
+        let (_, command) = node.load();
+        assert!(matches!(command, TakerSwapCommand::RefundTakerPayment), "{command:?}");
+        assert_eq!(node.restart(followed::QUICK), [
+            TakerSwapEvent::TakerPaymentRefunded(ident(&tx(MY_REFUND))),
+            TakerSwapEvent::Finished
+        ]);
+        assert_eq!((looks.get(), refunds.get()), (2, 1), "confirm stage {confirm_stage}");
+        assert!(ops().is_empty(), "{:?}", ops());
+    }
+}
+
+/// Without the member `maker_payment_settled` with the result `refunded`, the refund stage hands a record that holds
+/// the maker's spend of the taker payment back to the claim stages, as before: a record with the result `claimed`, and
+/// an older record that ends with a failed claim send and has no member. Nothing is looked at and no refund is built.
+#[test]
+fn without_the_refunded_member_the_refund_stage_hands_the_swap_back_to_the_claim() {
+    type Change = fn(&mut TakerSavedSwap);
+    let cases: [(&str, bool, Change); 4] = [
+        ("claimed, failed send", false, |record| {
+            record.maker_payment_settled = Some(MakerPaymentSettled {
+                result: MakerPaymentSettlement::Claimed,
+                at: 1,
+            })
+        }),
+        ("claimed, failed confirmation", true, |record| {
+            record.maker_payment_settled = Some(MakerPaymentSettled {
+                result: MakerPaymentSettlement::Claimed,
+                at: 1,
+            })
+        }),
+        ("older record, failed send", false, |_| ()),
+        ("older record, failed confirmation", true, |_| ()),
+    ];
+    for (name, confirm_stage, change) in cases {
+        start_clock();
+        let node = match confirm_stage {
+            false => Node::new(clock()).after(TakerSwapEvent::MakerPaymentSpendFailed("the send failed".into())),
+            true => {
+                node_with_claim(clock()).after(TakerSwapEvent::MakerPaymentSpendConfirmFailed("not confirmed".into()))
+            },
+        };
+        let mut record = node.record();
+        change(&mut record);
+        block_on(SavedSwap::Taker(record).save_to_db(&node.ctx)).unwrap();
+        let looks = own_payment_in_order(vec![|| Ok(None)]);
+        let refunds = refunds_of_the_taker_payment();
+        let (swap, command) = node.load();
+        assert!(matches!(command, TakerSwapCommand::RefundTakerPayment), "{name}");
+        let (next, events) = block_on(swap.refund_stage(refund_pace())).unwrap();
+        let handed_over = match confirm_stage {
+            false => matches!(next, Some(TakerSwapCommand::SpendMakerPaymentAfterFailedSend)),
+            true => matches!(next, Some(TakerSwapCommand::ConfirmMakerPaymentSpend)),
+        };
+        assert!(handed_over, "{name}: {next:?}");
+        assert!(events.is_empty(), "{name}");
+        assert_eq!((looks.get(), refunds.get()), (0, 0), "{name}");
+    }
+}
+
+/// The recoverable flag of a record whose saved swap says that the maker payment was refunded: true only after a
+/// failed refund stage without a refund of the taker payment. A record with the result `claimed` stays not
+/// recoverable, and a record without the member keeps its rule.
+#[test]
+fn the_flag_of_a_record_whose_maker_payment_was_refunded() {
+    start_clock();
+    let failed: TakerSwapEvent = TakerSwapEvent::TakerPaymentRefundFailed("the node refused the refund".into());
+    let base = Node::new(clock())
+        .after(TakerSwapEvent::MakerPaymentSpendFailed("the maker refunded".into()))
+        .record();
+    let with = |events: Vec<TakerSwapEvent>, result: Option<MakerPaymentSettlement>| {
+        let mut record: TakerSavedSwap = json::from_value(json::to_value(&base).unwrap()).unwrap();
+        for event in events.into_iter().chain([TakerSwapEvent::Finished]) {
+            record.events.push(TakerSavedEvent { timestamp: 0, event });
+        }
+        record.maker_payment_settled = result.map(|result| MakerPaymentSettled { result, at: 1 });
+        record
+    };
+    let refunded = Some(MakerPaymentSettlement::Refunded);
+    let cases: [(&str, TakerSavedSwap, bool); 7] = [
+        ("refund failed", with(vec![failed.clone()], refunded), true),
+        (
+            "refunded",
+            with(
+                vec![TakerSwapEvent::TakerPaymentRefunded(ident(&tx(MY_REFUND)))],
+                refunded,
+            ),
+            false,
+        ),
+        (
+            "refund failed, then refunded by a watcher",
+            with(
+                vec![
+                    failed.clone(),
+                    TakerSwapEvent::TakerPaymentRefundedByWatcher(ident(&tx(MY_REFUND))),
+                ],
+                refunded,
+            ),
+            false,
+        ),
+        ("ended on a found spend", with(vec![], refunded), false),
+        (
+            "claimed, refund failed",
+            with(vec![failed.clone()], Some(MakerPaymentSettlement::Claimed)),
+            false,
+        ),
+        ("no member, failed send", with(vec![], None), true),
+        ("no member, refund failed", with(vec![failed], None), true),
+    ];
+    for (name, record, recoverable) in cases {
+        assert_eq!(record.is_recoverable(), recoverable, "{name}");
+    }
+}
+
+/// `recover_funds_of_swap` and its preview for a record whose refund stage failed after the maker's refund: the taker
+/// payment is looked at first. Unspent: it is refunded; spent: refused with a text that names the spend, and nothing is
+/// built; refunded already: answered as for any taker refund. The maker payment is never looked at or claimed.
+#[test]
+fn the_recovery_of_a_record_whose_refund_failed_after_the_maker_refund() {
+    start_clock();
+    let node = Node::new(clock());
+    let swap = node.load().0;
+    block_on(save_my_taker_swap_event(&node.ctx, &swap, TakerSavedEvent {
+        timestamp: 5,
+        event: TakerSwapEvent::MakerPaymentSpendFailed("the maker refunded".into()),
+    }))
+    .unwrap();
+    let node = node
+        .after(TakerSwapEvent::TakerPaymentRefundFailed(
+            "the node refused the refund".into(),
+        ))
+        .after(TakerSwapEvent::Finished);
+    assert!(node.record().is_recoverable());
+    // The taker payment pays the script of the node's own key, which the recovery then signs with.
+    let own_key = node.ctx.secp256k1_key_pair().public().to_vec();
+    TestCoin::check_payment_pays_htlc.mock_safe(move |_, _, first, _, _, _| {
+        let check = match first == own_key.as_slice() {
+            true => coins::HtlcPaymentCheck::Pays,
+            false => coins::HtlcPaymentCheck::PaysAnotherScript {
+                payment_id: "abcd".to_owned(),
+            },
+        };
+        MockResult::Return(Box::pin(futures::future::ready(Ok(check))))
+    });
+    let cases: [(OwnAnswer, Result<(), String>); 3] = [
+        (|| Ok(None), Ok(())),
+        (
+            || Ok(Some(FoundSwapTxSpend::Spent(tx(SPENT_BY + 10)))),
+            Err(format!(
+                "The ticker taker payment was spent by tx {}, so it cannot be refunded; the maker's refund of the \
+                 maker payment is confirmed, and nothing was built",
+                hash_of(&tx(SPENT_BY + 10))
+            )),
+        ),
+        (
+            || Ok(Some(FoundSwapTxSpend::Refunded(tx(MY_REFUND)))),
+            Err(format!(
+                "Taker payment has been refunded already by transaction {}",
+                hash_of(&tx(MY_REFUND))
+            )),
+        ),
+    ];
+    for (answer, expected) in cases {
+        script(Chain::default());
+        own_payment_in_order(vec![answer]);
+        let refunds = refunds_of_the_taker_payment();
+        let (swap, _) = node.load_finished();
+
+        let stages = Arc::new(RecoveryStages::preview_only());
+        let preview = block_on(swap.recover_funds_traced(RECOVER_FUNDS_TOTAL_BOUND, stages.clone()));
+        match &expected {
+            Ok(()) => assert_eq!(
+                stages.would_send(),
+                Some((RecoveredSwapAction::RefundedMyPayment, "ticker".to_owned())),
+                "{preview:?}"
+            ),
+            Err(text) => {
+                assert_eq!(stages.would_send(), None);
+                let refusal = preview.unwrap_err();
+                assert!(refusal.contains(text.as_str()), "{refusal}");
+            },
+        }
+        assert_eq!(refunds.get(), 0, "the preview built a refund");
+
+        let answer =
+            block_on(swap.recover_funds_traced(RECOVER_FUNDS_TOTAL_BOUND, Arc::new(RecoveryStages::default())));
+        match expected {
+            Ok(()) => {
+                let recovered = answer.unwrap();
+                assert_eq!(recovered.action, RecoveredSwapAction::RefundedMyPayment);
+                assert_eq!(recovered.coin, "ticker");
+                assert_eq!(refunds.get(), 1);
+            },
+            Err(text) => {
+                let refusal = answer.unwrap_err();
+                assert!(refusal.contains(text.as_str()), "{refusal}");
+                assert_eq!(refunds.get(), 0);
+            },
+        }
+        assert!(
+            ops().is_empty(),
+            "the maker payment was looked at or claimed: {:?}",
+            ops()
+        );
     }
 }

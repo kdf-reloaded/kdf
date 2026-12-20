@@ -1408,7 +1408,7 @@ pub(crate) fn skips_already_sent_question(
         info!(
             "Swap {} ({} payment, {}): skipping the already-sent question, a swap started in this process has \
              sent nothing to this coin's per-swap HTLC script (CRD ch.39 R39.11.27)",
-            swap_uuid,
+            id_for_log(swap_uuid),
             role,
             coin.ticker()
         );
@@ -1418,7 +1418,7 @@ pub(crate) fn skips_already_sent_question(
         info!(
             "Swap {} ({} payment, {}): skipping the already-sent question, a swap started in this process has \
              sent nothing under this coin's per-swap payment id (CRD ch.39 R39.11.27, ch.51 R100)",
-            swap_uuid,
+            id_for_log(swap_uuid),
             role,
             coin.ticker()
         );

@@ -7,6 +7,10 @@
 //! same: a look at the maker payment, then the claim the stage still has (on a coin that has the read of a kept
 //! transaction), then the send. The pauses and the decisions are the functions of `claim_retry.rs`.
 //!
+//! A stage that ends on the maker's confirmed refund looks at the taker payment first. Only a spend of it ends the swap;
+//! otherwise the run goes on into the refund stage of the taker payment, because the maker's spend that the record holds
+//! never got into the chain.
+//!
 //! A call of `recover_funds_of_swap` can ask for a try (`claim_request.rs`): it ends the pause of the send stage, and the
 //! stage itself looks, signs and sends as in every other try. The node's own pauses stay as they are without the call.
 //!
@@ -33,7 +37,7 @@ use crate::mm2::lp_swap::{broadcast_p2p_tx_msg, tx_helper_topic, SavedSwap, Save
 use coins::eth::addr_from_str;
 use coins::swap_evidence::{is_mined_and_failed, is_send_stopped_before_signing, strip_node_names};
 use coins::utxo::min_fee_retry::parse_refusal;
-use coins::{RawTransactionError, RawTransactionRequest, TransactionEnum, TransactionErr};
+use coins::{FoundSwapTxSpend, RawTransactionError, RawTransactionRequest, TransactionEnum, TransactionErr};
 use common::custom_futures::FutureTimerExt;
 use common::log::id_for_log;
 use common::log::log_crate::Level;
@@ -53,6 +57,21 @@ const SHOWN_PAUSE_SECS: u64 = 60;
 
 /// The result of a stage.
 type StageEnd = (Option<TakerSwapCommand>, Vec<TakerSwapEvent>);
+
+/// What one look at the taker payment found, once the maker's spend of it is recorded.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum TakerPaymentLook {
+    /// A spend of the taker payment is in the chain.
+    Spent,
+    /// The taker payment is unspent, with the agreement of the taker coin.
+    Unspent,
+    /// A refund of the taker payment is in the chain.
+    Refunded,
+    /// The look failed, gave no agreed answer or did not end within its bound.
+    NoAnswer,
+    /// The swap holds no taker payment, so there is nothing to look at or to refund.
+    NoPayment,
+}
 
 /// The waits of a stage, which a test shortens.
 #[derive(Clone, Copy)]
@@ -415,12 +434,12 @@ impl TakerSwap {
                     },
                     ClaimLook::Refunded(refund) => {
                         if self.refund_is_confirmed(&refund, pace).await {
-                            let unspent = self.unspent_taker_payment_note(pace).await;
+                            let look = self.look_at_taker_payment(pace.claim.look_bound_secs).await;
+                            let unspent = self.unspent_taker_payment_note(look);
                             let text = refunded_text(ticker, &refund.tx_hash(), unspent.as_str());
                             guard.finish(ClaimStage::Ending, Err(NoClaim::Refunded));
-                            return (Some(TakerSwapCommand::Finish), vec![
-                                TakerSwapEvent::MakerPaymentSpendFailed(text.into()),
-                            ]);
+                            return self
+                                .end_on_confirmed_refund(look, TakerSwapEvent::MakerPaymentSpendFailed(text.into()));
                         }
                         run.counts.unanswered.answered();
                         run.counts.refund_looks = run.counts.refund_looks.saturating_add(1);
@@ -859,14 +878,32 @@ impl TakerSwap {
         pace.report(level, format!("Swap {}: {}", id_for_log(&self.uuid), text));
     }
 
-    /// The clause for a failure text when the taker payment is unspent, with the agreement of the taker coin: the
-    /// maker's spend of it is recorded, so this is the case where that spend never got into the chain. One look is
-    /// made; without its answer, or when the payment is spent, the clause is empty.
-    async fn unspent_taker_payment_note(&self, pace: Pace) -> String {
+    /// The end of a claim stage on the maker's confirmed refund, with its failure event `event`. The taker payment is
+    /// looked at first (`look`): the maker's spend of it is recorded, and when that spend never got into the chain the
+    /// taker can refund its payment at once. A spend ends the swap as before, and so does a swap that holds no taker
+    /// payment; an unspent payment, a look without an answer and a refund that is already in the chain go on into the
+    /// refund stage, whose own look decides.
+    ///
+    /// The fact that the maker's refund is confirmed is kept in memory as well, so that the refund stage is not handed
+    /// back to the claim stages (CRD ch.51 §51.6L R132).
+    fn end_on_confirmed_refund(&self, look: TakerPaymentLook, event: TakerSwapEvent) -> StageEnd {
+        self.maker_payment_refunded.store(true, Ordering::Relaxed);
+        let next = match look {
+            TakerPaymentLook::Spent | TakerPaymentLook::NoPayment => TakerSwapCommand::Finish,
+            TakerPaymentLook::Unspent | TakerPaymentLook::Refunded | TakerPaymentLook::NoAnswer => {
+                TakerSwapCommand::RefundTakerPayment
+            },
+        };
+        (Some(next), vec![event])
+    }
+
+    /// One look at the taker payment, with the agreement of the taker coin and within `bound_secs`: the maker's spend
+    /// of it is recorded, so an unspent payment is the case where that spend never got into the chain.
+    pub(super) async fn look_at_taker_payment(&self, bound_secs: f64) -> TakerPaymentLook {
         let (taker_payment, my_pub, other_pub, secret_hash, time_lock, start_block, contract_address) = {
             let r = self.r();
             let Some(taker_payment) = r.taker_payment.as_ref().map(|tx| tx.tx_hex.0.clone()) else {
-                return String::new();
+                return TakerPaymentLook::NoPayment;
             };
             (
                 taker_payment,
@@ -889,11 +926,28 @@ impl TakerSwap {
                 start_block,
                 &contract_address,
             )
-            .timeout_secs(pace.claim.look_bound_secs)
+            .timeout_secs(bound_secs)
             .await;
         match searched {
-            Ok(Ok(None)) => format!("; the {} taker payment is unspent", self.taker_coin.ticker()),
-            _ => String::new(),
+            Ok(Ok(None)) => TakerPaymentLook::Unspent,
+            Ok(Ok(Some(FoundSwapTxSpend::Spent(_)))) => TakerPaymentLook::Spent,
+            // A refund that the chain shows without its transaction is a refund in the chain as well (CRD ch.51, the
+            // status note of 2026-12-19 after R118, item 5).
+            Ok(Ok(Some(FoundSwapTxSpend::Refunded(_) | FoundSwapTxSpend::RefundedWithoutTx))) => {
+                TakerPaymentLook::Refunded
+            },
+            Ok(Err(_)) | Err(_) => TakerPaymentLook::NoAnswer,
+        }
+    }
+
+    /// The clause of a failure text for the answer `look`: only an unspent taker payment is named.
+    fn unspent_taker_payment_note(&self, look: TakerPaymentLook) -> String {
+        match look {
+            TakerPaymentLook::Unspent => format!("; the {} taker payment is unspent", self.taker_coin.ticker()),
+            TakerPaymentLook::Spent
+            | TakerPaymentLook::Refunded
+            | TakerPaymentLook::NoAnswer
+            | TakerPaymentLook::NoPayment => String::new(),
         }
     }
 
@@ -1138,13 +1192,15 @@ impl TakerSwap {
                 },
                 ClaimLook::Refunded(refund) => {
                     if self.refund_is_confirmed(&refund, pace).await {
-                        let unspent = self.unspent_taker_payment_note(pace).await;
+                        let look = self.look_at_taker_payment(pace.claim.look_bound_secs).await;
+                        let unspent = self.unspent_taker_payment_note(look);
                         let text = refunded_after_claim_text(ticker, &run.claim, &refund.tx_hash(), &unspent);
                         run.stage.finish(ClaimStage::Ending, Err(NoClaim::Refunded));
-                        // R131 item 2: no refund chain follows.
-                        return Some((Some(TakerSwapCommand::Finish), vec![
+                        // R131 item 2: no refund chain follows while the taker payment is spent.
+                        return Some(self.end_on_confirmed_refund(
+                            look,
                             TakerSwapEvent::MakerPaymentSpendConfirmFailed(text.into()),
-                        ]));
+                        ));
                     }
                     run.unanswered.answered();
                     run.refund_looks = run.refund_looks.saturating_add(1);
