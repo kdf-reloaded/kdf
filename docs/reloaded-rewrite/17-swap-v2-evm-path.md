@@ -672,6 +672,14 @@ shrinking would hide that.
 >    "ancient", or the word "history" together with "not available" or
 >    "unavailable". This phrase set is checked before the size phrases of
 >    R17.8.2.
+>
+>    The same holds for an answer whose message says that the node limits
+>    the rate or the number of requests, whatever its code. Such a message
+>    names one of "rate limit", "rate-limit", "ratelimit", "request rate",
+>    "too many requests", "request count", "credits", "quota" or
+>    "throttl". This phrase set is also checked before the size phrases.
+>    A bare "limit exceeded" without one of these phrases stays a refusal of
+>    the size.
 > 5. *Log lines.* All lines are in the form of chapter 35 R35.1.16.
 >    - *One WARN at the first descent.* A node's first descent in the coin
 >      session writes exactly one WARN line. That is the line of its first

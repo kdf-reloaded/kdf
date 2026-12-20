@@ -1207,6 +1207,12 @@ locktime.
 > again by R137 (decision LKP of 2026-12-10). No sentence of R31a is
 > changed.
 
+> **Status note (2026-12-18, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-18).** In a taker swap whose refund stages run by
+> the exception to R132, the looks are made although the record holds
+> `TakerPaymentSpent`, and a spend they find whose secret matches ends the
+> stages: the second status note of 2026-12-18 at the end of §51.6M, item 3.
+
 **R32.** *Taker event set and resume map.* The taker machine MUST use
 exactly the thirty-one event types below with exactly these resume
 stages.
@@ -1674,6 +1680,12 @@ dropped and the taker refunded) is not part of this rule.
 > look of this rule then finds no spend of the taker payment, because a
 > failed claim does not spend it, or it finds the taker's refund, and the
 > refund goes on by item 2 as before. No sentence of R82 is changed.
+
+> **Status note (2026-12-19, Reloaded-original, clean side; maintainer's
+> decision of 2026-12-18).** Item 1 records the spend as confirmed only at
+> the swap's own confirmation count: the status note of 2026-12-19 at the
+> end of §51.6M (the claim's count). A spend with fewer confirmations is
+> held as item 3 states. The refund is held in both cases, as before.
 
 ## 51.6D Bound Manual Refund After a Lost Claim
 
@@ -4677,6 +4689,12 @@ between `MakerPaymentSpendFailed` and `Finished`. A run that ends with
 The table of R32 is not changed: the hand-over is a property of the two
 refund stages.
 
+> **Status note (2026-12-18, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-18).** A swap whose maker payment refund is
+> confirmed, recorded by `maker_payment_settled` with `refunded`, is not
+> handed back to the claim stages: the second status note of 2026-12-18 at
+> the end of §51.6M, item 2. No sentence above is changed.
+
 **R133.** *The maker sends a claim that was mined and failed again before its
 refund wait (Reloaded-own).* In `STAGE-CONFIRM-SPEND` (R19) the maker reads
 the confirmation of its current claim of the taker payment as Reloaded does
@@ -4705,6 +4723,12 @@ coin R138 applies. The stage then ends as follows:
 The record keeps the one `TakerPaymentSpent` of the claim step, so R75, R82
 and R84 are not changed. R83 is not changed except for the exception of
 R139.
+
+> **Status note (2026-12-19, Reloaded-original, clean side; maintainer's
+> decision of 2026-12-18).** The maker reads its claim for the swap's
+> taker-coin confirmation setting, not for one confirmation: the status
+> note of 2026-12-19 at the end of §51.6M (the claim's count). No sentence
+> above is changed.
 
 **R134.** *Agreement of the confirmation reads (Reloaded-own; R100).*
 
@@ -4808,6 +4832,12 @@ R139.
 > `maker_payment_settled` is not recoverable, and a failed swap that got its
 > funds later has the answer member `recovered_later`: the status note of
 > 2026-12-18 at the end of §51.6M, items 7 and 8.
+
+> **Status note (2026-12-18, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-18).** Items 1, 4 and 6 do not hold for a taker swap
+> whose saved swap holds `maker_payment_settled` with `refunded`: its flag
+> and its recovery refund the taker payment, by the second status note of
+> 2026-12-18 at the end of §51.6M, item 5.
 
 **R136.** *Families (Reloaded-own).* Whether a claim can be mined and still
 fail depends on the coin family. A coin MUST give the marker of R128 item 3
@@ -5622,6 +5652,122 @@ without the read of R141, R145 excepted.
 >
 > No message between the two nodes changes and no event type is added. The
 > reference was not checked for this note. Test row T78.
+
+> **Status note (2026-12-18, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-18).** *The taker refunds its payment when the
+> maker's refund is confirmed and the taker payment is unspent.* A legacy
+> taker swap whose record holds `TakerPaymentSpent` can have a taker
+> payment that is still unspent: the maker's spend of it never got into the
+> chain. Once the maker's refund of the maker payment is confirmed, the
+> maker payment cannot be claimed any more, and the taker refunds its own
+> payment.
+>
+> 1. *The end of the claim stages.* Where a claim stage ends on the maker's
+>    confirmed refund (item 5 of the first status note of 2026-12-17), it
+>    looks at the taker payment once. Spent, or a swap that holds no taker
+>    payment: the stage ends as before. Unspent, a refund already on the
+>    chain, or a look without an answer: the same failure event, with the
+>    clause of that item only for unspent, and then `STAGE-REFUND-PREPARE`
+>    in place of `STAGE-FINISH`.
+> 2. *An exception to R132.* A swap whose saved swap holds
+>    `maker_payment_settled` with `refunded` (item 5 of the status note of
+>    2026-12-18 above), or whose claim stage ended by item 1 in the same
+>    run, is not handed back to the claim stages: its refund stages run, in
+>    the running swap and after a resume. The failure events alone never
+>    make the exception. A swap with `claimed`, or without the member, keeps
+>    R132 in full.
+> 3. *The looks of the refund stages* (R31a and its status note of
+>    2026-11-23) are made in such a swap although the record holds
+>    `TakerPaymentSpent`. A spend of the taker payment that a look finds
+>    ends the stages only when the secret read from it matches the swap's
+>    secret hash, whether the coin's own search or the search on every
+>    server found it (R100 item 3): no event is written, one log line names
+>    the spend, and the swap finishes. No second `TakerPaymentSpent` is
+>    written and no claim follows. A spend whose secret cannot be read is
+>    handled as R31a and its status note of 2026-11-23 state for the coin's
+>    own search: the look is undetermined when the read behind it was, and
+>    otherwise the refund goes on. A refund already on the chain, and a look
+>    without an answer, are handled as R31a and its status notes state. The
+>    rest of the refund stages is unchanged.
+> 4. *Finished swaps.* Where the check of item 4 of the status note of
+>    2026-12-18 above finds the maker payment refunded and final, it also
+>    looks at the taker payment. Unspent, or a refund already on the chain:
+>    the saved swap gets `maker_payment_settled` with `refunded` and loses
+>    `Finished` in one write, and the swap resumes into its refund stages by
+>    item 2. The comparison of the claim fee with the payment does not
+>    apply. Spent: the member is saved as before. No answer: nothing is
+>    written, and the swap is checked again after 15 minutes. The line that
+>    names a candidate at the start names both payments.
+> 5. *The flag and the call.* `recoverable` of a taker swap with
+>    `maker_payment_settled` `refunded` is true when the record holds
+>    `TakerPaymentRefundFailed` and no refund of the taker payment, and false
+>    otherwise. For such a swap `recover_funds_of_swap` does not claim. It
+>    looks at the taker payment and refunds it (`RefundedMyPayment`) as for
+>    any taker refund. It refuses on a found spend with a text that names
+>    it. A refund already on the chain gets the error that names it, or the
+>    answer of R117 item 3. The preview of R116 answers the same way. For
+>    these swaps this replaces item 8 and the second known limit of item 10
+>    of the status note of 2026-12-18 above.
+> 6. *Known limits.*
+>    - When the first look said that the taker payment is unspent and the
+>      refund stages later find a spend, the text of the failure event still
+>      says unspent; only the log names the spend.
+>    - In the run whose claim stage ended by item 1, a call of
+>      `recover_funds_of_swap` during the refund stages answers that the
+>      swap is finishing. After a restart it answers as for any swap that is
+>      not finished.
+>
+> No message between the two nodes changes and no event type is added. The
+> reference was not checked for this note. Test row T79.
+
+> **Status note (2026-12-19, Reloaded-original, clean side; maintainer's
+> decision of 2026-12-18).** *A legacy swap's own claim is confirmed at the
+> swap's own count.* A swap records its own claim as confirmed only when
+> the claim has the swap's confirmation setting for the coin it claims: the
+> maker's claim of the taker payment at the taker-coin setting, the taker's
+> claim of the maker payment at the maker-coin setting.
+>
+> 1. *The maker's confirm stage (R133).* The stage reads the current claim
+>    for the taker-coin setting. A setting of zero needs no read, as
+>    before. A read that ends with fewer confirmations, also after a chain
+>    reorganization took some away, is not a failure and leads to no
+>    resend: the stage reads again until its cut-off, and at the cut-off
+>    item 3 of R133 applies. A claim that a look adopted is read for the
+>    same count.
+> 2. *The maker's look after the claim step (R82).* A spend of the taker
+>    payment by the maker's claim is recorded (`TakerPaymentSpent` when the
+>    record does not hold it, then `TakerPaymentSpendConfirmed`) only when
+>    it has the taker-coin setting, and at least one confirmation. With
+>    fewer it is a spend found but not confirmed (R82 item 3): the refund is
+>    held, the look is repeated, and at the deadline the failed-refund text
+>    says that the claim is found but not confirmed.
+> 3. *The taker's confirm stage (R128 item 1).* It already reads for the
+>    maker-coin setting; a test now pins it. Unchanged.
+> 4. *The check of finished swaps at start-up (item 4 of the first status
+>    note of 2026-12-18 above).* A found claim of the maker payment is final
+>    only with the maker-coin setting, and at least one confirmation. With a
+>    setting of one the check reads as before. With a higher setting it
+>    reads the claim's confirmations on every coin family, within the bound
+>    of its other reads. With fewer confirmations, or a read that fails,
+>    nothing is written, and the swap is checked again in the next round. A
+>    found refund is final as before.
+> 5. *Unchanged.* The looks that only decide whether a refund may go ahead
+>    (R31a, R82 for holding the refund, R83, R84) keep their one
+>    confirmation and record nothing as confirmed. No notarization is
+>    required. The rebuild of a maker record from the taker's record
+>    (`recreate_swap_data`) reads no chain and is not changed.
+> 6. *Impact.* A swap ends only when its claim has as many confirmations as
+>    the swap waits for on the payment it claims. On a coin with a setting
+>    above one, a swap shows as running for longer.
+> 7. *Known limit.* When the maker's look of item 2 reaches the refund
+>    deadline while its claim is mined but below the count, the swap ends
+>    with `MakerPaymentRefundFailed`, where before it recorded the claim as
+>    confirmed. Nothing later corrects that record: the maker has no check
+>    of finished swaps at start-up, so the swap stays shown as failed
+>    although its claim is in.
+>
+> No message between the two nodes changes and no event type is added. The
+> reference was not checked for this note. Test row T80.
 
 ## 51.7 Bound Message Contract
 
@@ -7857,6 +8003,51 @@ of 2026-12-18 at the end of §51.6M).* With a scripted coin and clock:
 11. a saved swap with the member, and a recovery record of an older build,
     are read.
 
+**T79.** *The taker refunds its payment when the maker's refund is confirmed
+(the second status note of 2026-12-18 at the end of §51.6M).* With a
+scripted coin and clock:
+
+1. both claim stages, with the maker's refund confirmed and the taker
+   payment unspent, end with the whole list of events up to
+   `TakerPaymentRefunded` and `Finished`, with one refund sent, for a claim
+   of a UTXO and of a non-UTXO coin;
+2. a look without an answer leads to the refund stages, whose own look then
+   decides; a spent taker payment at the first look gives the events of
+   before;
+3. a spend with a matching secret found by the looks of the refund stages,
+   also right before the send, ends the swap without an event and without
+   a claim; a spend whose secret cannot be read lets the refund go on, and
+   a failed refund leaves the swap recoverable;
+4. a resume after the failure event refunds; a swap with `claimed` and an
+   older swap without the member keep R132, with no look and no refund;
+5. the flag is true after `TakerPaymentRefundFailed` only;
+   `recover_funds_of_swap` and the preview refund, refuse on a spend, and
+   answer a refund on the chain;
+6. a finished swap of the check of item 4 is reopened and refunded when its
+   taker payment is unspent, also when its maker payment is worth less than
+   the claim fee; settled when it is spent; left unchanged for the next
+   round without an answer; and named by its start line.
+
+**T80.** *A legacy swap's own claim is confirmed at the swap's own count
+(the status note of 2026-12-19 at the end of §51.6M).* With a scripted coin
+and clock:
+
+1. the maker's confirm stage reads for the taker-coin setting (three, one
+   and zero); a claim that stays below the count is read until the cut-off
+   and ends as R133 item 3 states, without a look, a send, a broadcast or
+   a counted attempt;
+2. the maker's look after the claim step holds the refund for a spend below
+   the count and ends at the deadline with the found-but-not-confirmed
+   text, building no refund; a spend at the count, and a spend at one
+   confirmation with a setting of zero, record `TakerPaymentSpent` and
+   `TakerPaymentSpendConfirmed`;
+3. the taker's confirm stage ends as confirmed only when its read reaches
+   the maker-coin setting;
+4. the check at start-up writes nothing for a claim below the setting, on a
+   UTXO-based coin and on another coin, and writes the entry and the member
+   once the claim reaches it; with a setting of one it makes no
+   confirmation read on a coin that is not UTXO-based.
+
 **T82.** *Hosts that can read the swap history (the status note of
 2026-12-19 after the keep-alives note of 2026-12-18 under R100).* Over
 scripted EVM nodes on three hosts:
@@ -8845,6 +9036,20 @@ reference rows alike.
   record the maintainer's decisions of 2026-12-15 and rest on this
   repository's code. They take no reference input and no forbidden-class
   input and change no sentence of the chapter.
+- *Clean-side addition of 2026-12-18 (PR #659):* the second status note of
+  that date at the end of §51.6M (the taker refunds its payment when the
+  maker's refund is confirmed), the notes of that date after R31a, R132 and
+  R135 that point at it, and the test row T79. Reloaded-original; they
+  record the maintainer's decisions of 2026-12-18 and rest on this
+  repository's code. They take no reference input and no forbidden-class
+  input and change no sentence of the chapter.
+- *Clean-side addition of 2026-12-19 (PR #665):* the status note of that
+  date at the end of §51.6M (a legacy swap's own claim is confirmed at the
+  swap's own count), the notes of that date after R82 and R133 that point
+  at it, and the test row T80. Reloaded-original; they record the
+  maintainer's decision of 2026-12-18 and rest on this repository's code.
+  They take no reference input and no forbidden-class input and change no
+  sentence of the chapter.
 - *Clean-side addition of 2026-12-19:* the status note of that date after the
   keep-alives note of 2026-12-18 under R100 (hosts that can read the swap
   history) and the test row T82. Reloaded-original; it records the

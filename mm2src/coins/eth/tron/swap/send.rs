@@ -10,17 +10,23 @@
 //!   success at the coin's confirmation depth.
 //! - The transaction a payment returns, in a result or in a broadcast error, is the payment call, never an
 //!   approval.
-//! - The own-payment question never answers "not sent" from a failed read.
+//! - The own-payment question never answers "not sent" from a failed read. It answers "not sent" only when the
+//!   nodes of the coin's policy agree that `payments(id)` is uninitialized at their heads, and the agreed head time
+//!   is past the latest expiration a payment transaction of the swap may carry, plus a grace (CRD ch.51 R100,
+//!   ch.21 §21.11D); every answer before that is undetermined and carries the core's marker.
+//! - The send of a payment records the expiration of the transaction in [`SentPaymentBounds`] before it is
+//!   broadcast.
 //! - A token that takes a fee on a transfer is refused when a swap starts and before its payment; a failed read
 //!   of that setting never counts as "no fee".
 //! - Every fee figure is an amount of TRX and is never taken from the traded volume.
 
-use super::contract_abi::{decode_allowance, decode_payments_output, encode_allowance_query, encode_approve,
-                          encode_call, encode_payments_query, PaymentState, TronSwapCall};
+use super::contract_abi::{decode_allowance, encode_allowance_query, encode_approve, encode_call, PaymentState,
+                          TronSwapCall};
 use super::fee_limit::swap_call_fee_limit;
 use super::ids::{require_32_byte_hash, tron_payment_hash, tron_swap_id};
-use super::trigger::{dry_run_energy, read_swap_head, send_trigger};
+use super::trigger::{dry_run_energy, read_swap_head, send_trigger, send_trigger_with};
 use super::tx::{call_of, TronSwapTx};
+use super::watch::evidence::{agreed_head_payment, agreed_receipt, AgreedReceipt};
 use super::TronSwapError;
 use crate::eth::tron::api::{AccountListing, TronApiClient, TronApiError};
 use crate::eth::tron::balance::trc20_balance_units;
@@ -33,6 +39,7 @@ use crate::eth::tron::sign::sign_transaction_raw;
 use crate::eth::tron::tx_builder::{abi_encode_trc20_transfer, build_trigger_smart_contract, build_trx_transfer};
 use crate::eth::tron::{TronAddress, TRX_DECIMALS};
 use crate::eth::{u256_to_big_decimal, wei_from_big_decimal, EthCoin, EthCoinType};
+use crate::swap_evidence::{self, SwapEvidencePolicy};
 use crate::{DexFee, MarketCoinOps, MmCoin, TradeFee, TradePreimageError, TransactionErr};
 use bigdecimal::BigDecimal;
 use common::executor::Timer;
@@ -41,7 +48,9 @@ use ethereum_types::U256;
 use kdf_crypto::keccak256;
 use mm2_err_handle::prelude::*;
 use serde_json::Value as Json;
+use std::collections::HashMap;
 use std::fmt;
+use std::sync::{Mutex, PoisonError};
 
 /// The energy a native `ethPayment` call is estimated to use when it cannot be dry-run. A Reloaded estimate:
 /// the default gas limit of the same call of the EVM V1 swap contract (CRD ch.57 R57.5.2), read as energy
@@ -69,8 +78,12 @@ pub(crate) const TRC20_REFUND_ENERGY_ESTIMATE: u64 = 150_000;
 const RECEIPT_POLL_SEC: f64 = if cfg!(test) { 0.02 } else { 3. };
 /// The most reads of an approval's receipt: with the pause, ten minutes.
 const RECEIPT_POLL_MAX: usize = 200;
-/// How long after its expiry an approval that no node knows is still waited for, in milliseconds of chain time.
+/// How long after its expiry an approval that no node knows is still waited for, in milliseconds of chain time; and
+/// how far past the latest expiration a payment transaction of a swap may carry the agreed head time must be before
+/// the own-payment question answers "not sent" (CRD ch.51 R100, ch.21 §21.11D). Node lag is what it covers.
 const EXPIRY_GRACE_MS: i64 = 30_000;
+/// The lifetime of a TRON transaction, counted from the time of the head block it was built on, in milliseconds.
+const TX_LIFETIME_MS: i64 = DEFAULT_EXPIRATION_SEC as i64 * 1000;
 /// The most pages of the account's transaction listing the own-payment question reads.
 const OWN_PAYMENT_LISTING_PAGES: usize = 5;
 
@@ -98,7 +111,8 @@ pub(crate) enum TronSendError {
     /// The contract holds a payment under the swap id whose stored payment hash is not the one of this swap's
     /// terms.
     OtherPayment,
-    /// The contract holds a payment under the swap id, and its transaction could not be found.
+    /// The contract holds a payment under the swap id, and its transaction could not be found. The text is the
+    /// core's text of an undetermined read ([`crate::swap_evidence::undetermined`]), so the swap engine recognizes it.
     Undetermined(String),
 }
 
@@ -305,49 +319,34 @@ async fn approve_and_wait(
         .map_err(|e: TronSwapError| TronSendError::Approve(e.to_string()))
 }
 
-/// Waits until the receipt of `tx` reports `SUCCESS` and the transaction is at the coin's confirmation depth.
+/// Waits until the receipt of `tx` the nodes of the policy agree on reports `SUCCESS` and the transaction is at the
+/// coin's confirmation depth (CRD ch.51 R100, ch.21 R21.B5: the lower of the agreeing nodes' solidified heads).
 ///
 /// # Errors
 ///
-/// [`TronSwapError::Reverted`] with the receipt's result when it is not `SUCCESS`;
-/// [`TronSwapError::NotYetFinal`] when the transaction expired without entering a block, or did not reach the
-/// depth within the bound of the wait; [`TronSwapError::Node`] for a receipt without an execution result.
+/// [`TronSwapError::Reverted`] with the receipt's result when the nodes agree it is not `SUCCESS`, or that it
+/// carries no execution result, in a block their lower solidified head has reached; [`TronSwapError::NotYetFinal`] when the nodes agree the transaction expired without
+/// entering a block, or it did not reach the depth within the bound of the wait.
 async fn wait_for_success(coin: &EthCoin, tx: &TronSwapTx) -> Result<(), TronSwapError> {
     let api = tron_api(coin)?;
+    let policy = coin.swap_evidence_policy();
     let tx_hash = format!("{:x}", tx.txid());
     let required = coin.required_confirmations();
     for _ in 0..RECEIPT_POLL_MAX {
-        // A failed read is not an outcome of the approval: the next round asks again, within the bound.
-        let info = api.get_transaction_info_by_id(&tx_hash).await.ok();
-        let head = api.get_now_block().await.ok();
-        let included = info.and_then(|info| Some((info.block_number?, info.receipt?.result)));
-        match (included, head) {
-            (Some((block_number, result)), Some(head)) => {
-                match result.as_deref() {
-                    Some("SUCCESS") => {},
-                    Some(other) => {
-                        return Err(TronSwapError::Reverted {
-                            result: other.to_owned(),
-                        })
-                    },
-                    None => {
-                        return Err(TronSwapError::Node(TronApiError::InvalidResponse(
-                            "the receipt of a contract call carries no execution result".to_owned(),
-                        )))
-                    },
-                }
-                let confirmations = head.block_header.raw_data.number.saturating_sub(block_number) + 1;
-                if confirmations >= required {
-                    return Ok(());
-                }
-            },
-            (None, Some(head)) => {
+        // An undetermined read is not an outcome of the approval: the next round asks again, within the bound.
+        match agreed_receipt(api, &policy, &tx_hash, true, required).await {
+            Ok(AgreedReceipt::Deep { .. }) => return Ok(()),
+            Ok(AgreedReceipt::Failed { result }) => return Err(TronSwapError::Reverted { result }),
+            Ok(AgreedReceipt::NotInBlock) => {
                 let expired_at = tx.raw().expiration.saturating_add(EXPIRY_GRACE_MS);
-                if head.block_header.raw_data.timestamp > expired_at {
-                    return Err(TronSwapError::NotYetFinal);
+                if let Ok(head) = api.get_now_block().await {
+                    if head.block_header.raw_data.timestamp > expired_at {
+                        return Err(TronSwapError::NotYetFinal);
+                    }
                 }
             },
-            (_, None) => {},
+            // A failure not yet solidified can still be replaced: it is "not yet", as a shallow success is.
+            Ok(AgreedReceipt::Shallow { .. } | AgreedReceipt::ShallowFailure { .. }) | Err(_) => {},
         }
         Timer::sleep(RECEIPT_POLL_SEC).await;
     }
@@ -390,7 +389,7 @@ pub(crate) async fn send_payment(
                 secret_hash,
                 lock_time: u64::from(time_lock),
             })?;
-            Ok(send_call(coin, contract, data, call_value).await?)
+            Ok(send_payment_call(coin, contract, data, call_value, id).await?)
         },
         EthCoinType::Trc20 { token_addr, .. } => {
             let token = TronAddress::from_evm_address(*token_addr);
@@ -411,10 +410,27 @@ pub(crate) async fn send_payment(
                 secret_hash,
                 lock_time: u64::from(time_lock),
             })?;
-            Ok(send_call(coin, contract, data, 0).await?)
+            Ok(send_payment_call(coin, contract, data, 0, id).await?)
         },
         EthCoinType::Eth | EthCoinType::Erc20 { .. } => Err(TronSwapError::NotTronCoin.into()),
     }
+}
+
+/// [`send_call`] for the payment call of the swap `id`: the expiration of the signed transaction is recorded in the
+/// coin's [`SentPaymentBounds`] before it is broadcast (CRD ch.51 R100, ch.21 §21.11D).
+async fn send_payment_call(
+    coin: &EthCoin,
+    contract: &TronAddress,
+    data: Vec<u8>,
+    call_value: i64,
+    id: [u8; 32],
+) -> Result<TronSwapTx, TronSwapError> {
+    let api = tron_api(coin)?;
+    let (_energy, fee_limit_sun) = swap_call_fee_limit(coin, contract, &data, call_value).await?;
+    send_trigger_with(coin, contract, data, call_value, fee_limit_sun, |tx| {
+        api.sent_payment_bounds().note_built(id, tx.raw().expiration)
+    })
+    .await
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -503,24 +519,71 @@ pub(crate) async fn send_dex_fee(
 // Own payment
 // ---------------------------------------------------------------------------------------------------------------
 
-/// Whether the payment of the swap with `time_lock` and `secret_hash` was sent to `contract` from the coin's
-/// address: one read of `payments(id)` at the head.
+/// What this process knows of the payment transactions of each swap id of a coin, for the already-sent read (CRD
+/// ch.51 R100, ch.21 §21.11D): the latest expiration a payment transaction of the swap may carry, on the chain clock.
 ///
-/// `None` when the contract holds no payment under the id. Otherwise the payment transaction, looked up in the
-/// confirmed transaction listing of the coin's address: a successful payment call of `contract` for the id,
-/// made by the coin's address.
+/// - Within one run of the process: the expiration of the latest payment transaction this process built for the
+///   id, recorded before its broadcast.
+/// - After a restart, while this process has built no payment transaction for the id: the agreed head time of the
+///   first agreed read of the id plus the lifetime of a transaction. Every signing of an earlier run used a head no
+///   later than that one; node lag is what the grace covers.
+///
+/// The bound of an id is the later of the two that apply. The record lives in memory for the life of the coin's node
+/// client and is never saved: a coin activated again starts with an empty record, which is the restart case.
+#[derive(Debug, Default)]
+pub(crate) struct SentPaymentBounds {
+    by_id: Mutex<HashMap<[u8; 32], SentBound>>,
+}
+
+/// The two values of [`SentPaymentBounds`] for one swap id, in milliseconds of chain time.
+#[derive(Clone, Copy, Debug, Default)]
+struct SentBound {
+    /// The latest expiration of a payment transaction this process built for the id.
+    built_ms: Option<i64>,
+    /// The agreed head time of the first agreed read of the id, plus [`TX_LIFETIME_MS`]; recorded only while no
+    /// payment transaction of the id was built in this process.
+    first_read_ms: Option<i64>,
+}
+
+impl SentPaymentBounds {
+    /// Records that this process built a payment transaction of the swap `id` that expires at `expiration_ms`.
+    pub(crate) fn note_built(&self, id: [u8; 32], expiration_ms: i64) {
+        let mut by_id = self.by_id.lock().unwrap_or_else(PoisonError::into_inner);
+        let bound = by_id.entry(id).or_default();
+        bound.built_ms = Some(bound.built_ms.map_or(expiration_ms, |built| built.max(expiration_ms)));
+    }
+
+    /// Records the agreed head time `head_time_ms` of a read of the swap `id`: it sets the bound after a restart when
+    /// it is the first agreed read of the id and no payment transaction of the id was built in this process.
+    fn note_agreed_read(&self, id: [u8; 32], head_time_ms: i64) {
+        let mut by_id = self.by_id.lock().unwrap_or_else(PoisonError::into_inner);
+        let bound = by_id.entry(id).or_default();
+        if bound.built_ms.is_none() && bound.first_read_ms.is_none() {
+            bound.first_read_ms = Some(head_time_ms.saturating_add(TX_LIFETIME_MS));
+        }
+    }
+
+    /// The latest expiration a payment transaction of the swap `id` may carry, `None` before anything is known of it.
+    fn bound_ms(&self, id: &[u8; 32]) -> Option<i64> {
+        let by_id = self.by_id.lock().unwrap_or_else(PoisonError::into_inner);
+        let bound = by_id.get(id)?;
+        match (bound.built_ms, bound.first_read_ms) {
+            (Some(built), Some(first)) => Some(built.max(first)),
+            (one, other) => one.or(other),
+        }
+    }
+}
+
+/// Whether the payment of the swap with `time_lock` and `secret_hash` was sent to `contract` from the coin's
+/// address, under the coin's effective policy (CRD ch.51 R100, ch.21 §21.11D): see [`payment_sent_from`].
 ///
 /// `terms`, when given, are the receiver and the amount of the payment this swap would send. The stored payment
 /// hash is compared with the one of these terms before anything is looked up; another hash is a typed error.
 ///
 /// # Errors
 ///
-/// [`TronSendError::Swap`] for a secret hash that is not 32 bytes and for a failed or unusable read: a failed
-/// read never answers `None`. [`TronSendError::Amount`]. [`TronSendError::OtherPayment`] when the contract
-/// holds a payment under the id and its stored payment hash is not the one of `terms`; nothing is looked up
-/// then. [`TronSendError::Undetermined`] when the contract holds a payment and its
-/// transaction is not found: the node list has no node that serves the listing, the listing fails, or the
-/// transaction is not among the rows read.
+/// [`TronSendError::Swap`] for a secret hash that is not 32 bytes, and as [`payment_sent_from`];
+/// [`TronSendError::Amount`].
 pub(crate) async fn my_payment_sent(
     coin: &EthCoin,
     contract: &TronAddress,
@@ -542,22 +605,51 @@ pub(crate) async fn my_payment_sent(
         },
         None => None,
     };
-    payment_sent_from(tron_api(coin)?, &owner, contract, &id, payment_hash.as_ref()).await
+    let policy = coin.swap_evidence_policy();
+    payment_sent_from(tron_api(coin)?, &policy, &owner, contract, &id, payment_hash.as_ref()).await
 }
 
-/// [`my_payment_sent`] for the payment of the swap `id` from `owner`, asked of `api`. `payment_hash` is the
-/// payment hash of the swap's terms, when they are known.
+/// Whether the payment of the swap `id` from `owner` was sent to `contract`, asked of the nodes of `api` under
+/// `policy` (CRD ch.51 R100, ch.21 §21.11D). `payment_hash` is the payment hash of the swap's terms, when they are
+/// known.
+///
+/// The nodes of the policy read `payments(id)` at their heads and must agree ([`agreed_head_payment`]). `None` ("not
+/// sent") is answered only when they agree that the record is uninitialized and that their head time is past the
+/// latest expiration a payment transaction of the swap may carry ([`SentPaymentBounds`]) plus [`EXPIRY_GRACE_MS`]:
+/// a transaction signed before can no longer enter a block then. The first agreed read of an id after a restart
+/// sets that bound, so it never answers "not sent".
+///
+/// When the contract holds a payment under the id, its transaction is looked up in the confirmed transaction listing
+/// of `owner`: a successful payment call of `contract` for the id, made by `owner`.
+///
+/// # Errors
+///
+/// [`TronSendError::Swap`] with [`TronSwapError::Undetermined`] (the core's marker) when the nodes do not agree, a
+/// read fails, or the head time is not past the bound plus the grace; with the other errors of the shared layer for
+/// an unusable query. [`TronSendError::OtherPayment`] when the contract holds a payment under the id and its stored
+/// payment hash is not `payment_hash`; nothing is looked up then. [`TronSendError::Undetermined`], whose text carries
+/// the core's marker, when the contract holds a payment and its transaction is not found: the node list has no node
+/// that serves the listing, the listing fails, or the transaction is not among the rows read.
 pub(super) async fn payment_sent_from(
     api: &TronApiClient,
+    policy: &SwapEvidencePolicy,
     owner: &TronAddress,
     contract: &TronAddress,
     id: &[u8; 32],
     payment_hash: Option<&[u8; 32]>,
 ) -> Result<Option<TronSwapTx>, TronSendError> {
-    let output = constant_read(api, owner, contract, &encode_payments_query(id)?).await?;
-    let record = decode_payments_output(&output)?;
+    let bounds = api.sent_payment_bounds();
+    let bound_ms = bounds.bound_ms(id);
+    let past_bound =
+        |head_time_ms: i64| bound_ms.is_some_and(|bound| head_time_ms > bound.saturating_add(EXPIRY_GRACE_MS));
+    let read = agreed_head_payment(api, policy, owner, contract, id, &past_bound).await?;
+    bounds.note_agreed_read(*id, read.head_time_ms);
+    let record = read.record;
     if record.state == PaymentState::Uninitialized {
-        return Ok(None);
+        if past_bound(read.head_time_ms) {
+            return Ok(None);
+        }
+        return Err(expiry_not_passed(read.head_time_ms, bound_ms));
     }
     if payment_hash.is_some_and(|expected| *expected != record.payment_hash) {
         return Err(TronSendError::OtherPayment);
@@ -569,9 +661,12 @@ pub(super) async fn payment_sent_from(
             .get_account_listing(owner, AccountListing::Transactions, cursor.as_deref())
             .await
             .map_err(|e| {
-                TronSendError::Undetermined(format!(
-                    "the swap contract reports a payment for this swap, but the transactions of the address \
-                     cannot be listed: {e}"
+                TronSendError::Undetermined(swap_evidence::undetermined(
+                    &format!(
+                        "the swap contract reports a payment for this swap, but the transactions of the address \
+                         cannot be listed: {e}"
+                    ),
+                    &[],
                 ))
             })?;
         if let Some(tx) = page
@@ -586,11 +681,53 @@ pub(super) async fn payment_sent_from(
             break;
         }
     }
-    Err(TronSendError::Undetermined(
-        "the swap contract reports a payment for this swap, but its transaction was not found among the \
-         confirmed transactions of the address"
-            .to_owned(),
-    ))
+    Err(TronSendError::Undetermined(swap_evidence::undetermined(
+        "the swap contract reports a payment for this swap, but its transaction was not found among the confirmed \
+         transactions of the address",
+        &[],
+    )))
+}
+
+/// The undetermined answer of an agreed "uninitialized" read whose head time `head_time_ms` is not past the bound
+/// `bound_ms` plus the grace; `None` is the first agreed read of the id after a restart. The text is the core's
+/// ([`swap_evidence::undetermined`]) and names no node.
+fn expiry_not_passed(head_time_ms: i64, bound_ms: Option<i64>) -> TronSendError {
+    let reason = match bound_ms {
+        Some(bound) => format!(
+            "no payment of this swap at the agreed head time {head_time_ms} ms, but a payment transaction of it may \
+             still enter a block: its latest expiration is {bound} ms, and the head must be past it by {EXPIRY_GRACE_MS} \
+             ms"
+        ),
+        None => format!(
+            "no payment of this swap at the agreed head time {head_time_ms} ms, the first agreed read of it in this \
+             process: a payment transaction an earlier run signed may still enter a block until {} ms",
+            head_time_ms
+                .saturating_add(TX_LIFETIME_MS)
+                .saturating_add(EXPIRY_GRACE_MS)
+        ),
+    };
+    TronSendError::Swap(TronSwapError::Undetermined(swap_evidence::undetermined(&reason, &[])))
+}
+
+/// Whether `tx` is a payment call of the coin's own address to `contract` for the swap `id`: the transaction the
+/// already-sent read after a failed send is asked for (CRD ch.51 R100, ch.21 §21.11D).
+pub(crate) fn is_own_payment_call(coin: &EthCoin, tx: &TronSwapTx, contract: &TronAddress, id: &[u8; 32]) -> bool {
+    is_payment_of(tx, &my_address(coin), contract, id)
+}
+
+/// Whether `tx` is a payment call (`ethPayment` or `erc20Payment`) of `contract` for the swap `id`, made by `owner`.
+fn is_payment_of(tx: &TronSwapTx, owner: &TronAddress, contract: &TronAddress, id: &[u8; 32]) -> bool {
+    if tx.trigger().map_or(true, |trigger| trigger.owner != *owner) {
+        return false;
+    }
+    let Ok((called, _, call)) = call_of(tx) else {
+        return false;
+    };
+    let is_payment = matches!(
+        call,
+        TronSwapCall::EthPayment { .. } | TronSwapCall::Erc20Payment { .. }
+    );
+    called == *contract && is_payment && call.id() == id
 }
 
 /// The transaction of the listing row `row` when it is a successful payment call of `contract` for the swap
@@ -613,15 +750,7 @@ fn payment_of_row(row: &Json, owner: &TronAddress, contract: &TronAddress, id: &
         .collect();
     let bytes = signed_transaction_bytes(raw_data_hex, &signatures).ok()?;
     let tx = TronSwapTx::from_bytes(&bytes).ok()?;
-    if tx.trigger().ok()?.owner != *owner {
-        return None;
-    }
-    let (called, _, call) = call_of(&tx).ok()?;
-    let is_payment = matches!(
-        call,
-        TronSwapCall::EthPayment { .. } | TronSwapCall::Erc20Payment { .. }
-    );
-    (called == *contract && is_payment && call.id() == id).then_some(tx)
+    is_payment_of(&tx, owner, contract, id).then_some(tx)
 }
 
 // ---------------------------------------------------------------------------------------------------------------

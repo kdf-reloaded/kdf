@@ -289,7 +289,8 @@ pub struct MakerSwapMut {
 
 /// What the taker coin's chain says about the taker payment when the maker is about to refund (CRD ch.51 R82).
 enum TakerPaymentOutcome {
-    /// The maker's own claim of the taker payment is on the chain and has at least one confirmation.
+    /// The maker's own claim of the taker payment is on the chain and has the confirmations the look asks for: the
+    /// swap's own taker-coin count, at least one, in the refund step; one in the recovery's look.
     SpentByUs(Box<TransactionEnum>),
     /// A claim of the taker payment is found, but its confirmation could not be established; the reason is the
     /// confirmation check's error text.
@@ -390,12 +391,17 @@ impl OwnClaim for MakerSwap {
     }
 }
 
-/// A spend or refund of the taker payment that was found is accepted only with one confirmation, checked for at
-/// most `bound_secs` (CRD ch.51 R82, R83). The error is the confirmation check's text.
-async fn confirm_found_spend(coin: &MmCoinEnum, tx: &TransactionEnum, bound_secs: u64) -> Result<(), String> {
+/// A spend or refund of the taker payment that was found is accepted only with `confirmations` confirmations,
+/// checked for at most `bound_secs` (CRD ch.51 R82, R83). The error is the confirmation check's text.
+async fn confirm_found_spend(
+    coin: &MmCoinEnum,
+    tx: &TransactionEnum,
+    confirmations: u64,
+    bound_secs: u64,
+) -> Result<(), String> {
     coin.wait_for_confirmations(
         &tx.tx_hex(),
-        1,
+        confirmations,
         false,
         now_ms() / 1000 + bound_secs,
         WAIT_CONFIRM_INTERVAL,
@@ -1760,8 +1766,9 @@ impl MakerSwap {
         &self,
         pacing: ClaimWaitPacing,
     ) -> Result<(Option<MakerSwapCommand>, Vec<MakerSwapEvent>), String> {
-        // we should wait for only one confirmation to make sure our spend transaction is not failed
-        let confirmations = std::cmp::min(1, self.r().data.taker_payment_confirmations);
+        // The claim counts as confirmed only with the swap's own taker-coin confirmation count; a count of zero
+        // asks for no confirmation.
+        let confirmations = self.r().data.taker_payment_confirmations;
         let wait = ClaimWait {
             claim: self.r().taker_payment_spend.clone().unwrap(),
             confirmations,
@@ -1833,10 +1840,11 @@ impl MakerSwap {
 
     /// Searches the taker coin's chain for the spend of the taker payment, with the swap's own keys
     /// (CRD ch.51 R82).
-    /// A spend that is found is accepted only with one confirmation, checked for at most `confirm_wait_secs`.
+    /// A spend that is found is accepted only with the swap's own taker-coin confirmation count, at least one,
+    /// checked for at most `confirm_wait_secs`; with fewer it is [`TakerPaymentOutcome::SpentUnconfirmed`].
     async fn look_at_taker_payment(&self, confirm_wait_secs: u64) -> TakerPaymentOutcome {
         // The guard returned by r() is not Send, so the values are read before the await.
-        let (taker_payment_hex, my_pub, other_pub, start_block, contract_address, secret_hash) = {
+        let (taker_payment_hex, my_pub, other_pub, start_block, contract_address, secret_hash, confirmations) = {
             let r = self.r();
             let secret_hash = r
                 .data
@@ -1854,6 +1862,7 @@ impl MakerSwap {
                 r.data.taker_coin_start_block,
                 r.data.taker_coin_swap_contract_address.clone(),
                 secret_hash,
+                std::cmp::max(1, r.data.taker_payment_confirmations),
             )
         };
         let timelock = self.taker_payment_lock.load(Ordering::Relaxed) as u32;
@@ -1874,7 +1883,7 @@ impl MakerSwap {
             return outcome;
         };
         // A claim that is only in a mempool is not a spend yet: if it drops, the taker can refund.
-        match confirm_found_spend(&self.taker_coin, &tx, confirm_wait_secs).await {
+        match confirm_found_spend(&self.taker_coin, &tx, confirmations, confirm_wait_secs).await {
             Ok(()) => TakerPaymentOutcome::SpentByUs(tx),
             Err(e) => TakerPaymentOutcome::SpentUnconfirmed(e),
         }
@@ -1956,13 +1965,13 @@ impl MakerSwap {
         let confirm_secs = NON_FINAL_REFUND_RETRY_SECS.ceil() as u64;
         match outcome {
             TakerPaymentOutcome::SpentByUs(tx) => {
-                match confirm_found_spend(&self.taker_coin, &tx, confirm_secs).await {
+                match confirm_found_spend(&self.taker_coin, &tx, 1, confirm_secs).await {
                     Ok(()) => TakerPaymentOutcome::SpentByUs(tx),
                     Err(e) => TakerPaymentOutcome::SpentUnconfirmed(e),
                 }
             },
             TakerPaymentOutcome::RefundedByTaker(tx) => {
-                match confirm_found_spend(&self.taker_coin, &tx, confirm_secs).await {
+                match confirm_found_spend(&self.taker_coin, &tx, 1, confirm_secs).await {
                     Ok(()) => TakerPaymentOutcome::RefundedByTaker(tx),
                     Err(e) => TakerPaymentOutcome::Undetermined(format!("the refund is found but not confirmed: {e}")),
                 }
@@ -5521,6 +5530,30 @@ mod maker_swap_tests {
         assert_eq!(searches, 1);
     }
 
+    /// CRD ch.39 R39.11.27 with ch.51 R100 and ch.21 §21.11D, maker: a coin whose payment id is new for each swap (a
+    /// TRON coin) sends the payment of a swap started in this process without the already-sent read, so nothing is
+    /// asked of a node before the first send.
+    #[test]
+    fn fresh_maker_swap_skips_the_already_sent_question_for_a_payment_id_new_per_swap() {
+        TestCoin::payment_id_is_new_per_swap.mock_safe(|_| MockResult::Return(true));
+        let (searches, sends, (command, events)) = run_maker_payment_step(true, false, false);
+        assert_eq!(searches, 0, "the already-sent read must not run");
+        assert_eq!(sends, 1);
+        assert!(matches!(command, Some(MakerSwapCommand::WaitForTakerPayment)));
+        assert!(matches!(events.as_slice(), [MakerSwapEvent::MakerPaymentSent(_)]));
+    }
+
+    /// The same coin asks the already-sent read in a swap restored from its saved log, and in a swap whose log holds
+    /// the payment event: the coin's read then answers under its own rules.
+    #[test]
+    fn maker_swap_restored_or_with_a_payment_event_asks_for_a_payment_id_new_per_swap() {
+        TestCoin::payment_id_is_new_per_swap.mock_safe(|_| MockResult::Return(true));
+        let (searches, sends, _) = run_maker_payment_step(false, false, false);
+        assert_eq!((searches, sends), (1, 1), "a restored swap must ask");
+        let (searches, _, _) = run_maker_payment_step(true, false, true);
+        assert_eq!(searches, 1, "a swap with a payment event must ask");
+    }
+
     /// T39.11.r, maker: a transparent coin asks in a fresh swap and in a restored one.
     #[test]
     fn maker_swap_asks_the_already_sent_question_for_a_transparent_coin() {
@@ -7754,6 +7787,51 @@ mod maker_swap_tests {
         assert_eq!(GATES.load(Ordering::SeqCst), 2, "the retry goes back through the gate");
     }
 
+    /// What a TRON coin does with a refund's error: the classification of the coins crate (CRD ch.51 R100).
+    fn mock_tron_refund_rejection_recognition() {
+        TestCoin::retriable_refund_rejection
+            .mock_safe(|_, text| MockResult::Return(coins::eth::tron::swap::watch::retriable_refund_rejection(text)));
+    }
+
+    /// The error of a TRON refund whose agreed payment state before it was undetermined: the core's text of the
+    /// undetermined read, then the refund's own words.
+    fn tron_refund_state_undetermined_text() -> &'static str {
+        let text = format!(
+            "{}; {}",
+            coins::swap_evidence::undetermined("the nodes disagree", &["node-a.example", "node-b.example"]),
+            coins::eth::tron::swap::watch::REFUND_STATE_UNDETERMINED
+        );
+        Box::leak(text.into_boxed_str())
+    }
+
+    /// CRD ch.51 R100, ch.39 R39.5.13: a TRON maker refund that signed nothing because the agreed payment state before
+    /// it was undetermined goes back through the refund gate, and the next refund that goes through refunds.
+    #[test]
+    fn a_tron_maker_refund_with_an_undetermined_state_read_is_retried_and_the_next_success_refunds() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SENDS: AtomicUsize = AtomicUsize::new(0);
+        static GATES: AtomicUsize = AtomicUsize::new(0);
+        let (maker_swap, mut published) = maker_swap_ready_to_refund(100);
+        mock_tron_refund_rejection_recognition();
+        mock_gate_open_counting(&GATES);
+        mock_refund_rejected_then_accepted(1, tron_refund_state_undetermined_text(), &SENDS);
+
+        let (next, events) = block_on(maker_swap.refund_maker_payment_retrying(0.01)).unwrap();
+
+        assert!(matches!(next, Some(MakerSwapCommand::Finish)));
+        assert!(
+            matches!(events.as_slice(), [MakerSwapEvent::MakerPaymentRefunded(_)]),
+            "{events:?}"
+        );
+        assert_eq!(SENDS.load(Ordering::SeqCst), 2, "one undetermined read and the refund");
+        assert_eq!(
+            published_count(&mut published),
+            1,
+            "only the refund that went through is published"
+        );
+        assert_eq!(GATES.load(Ordering::SeqCst), 2, "the retry goes back through the gate");
+    }
+
     #[test]
     fn a_utxo_family_non_final_rejection_still_given_at_the_refund_deadline_is_terminal() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -8801,6 +8879,99 @@ mod maker_swap_tests {
         );
         assert_eq!(CHECKS.load(Ordering::SeqCst), 1);
         assert_eq!(SENDS.load(Ordering::SeqCst), 0);
+    }
+
+    thread_local! {
+        /// The confirmations of the spend that the refund step's look finds.
+        static SPEND_HAS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        /// The confirmations each check of that spend asked for.
+        static CHECKS_ASKED: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Answers each confirmation check of a found spend from the `has` confirmations the spend has: confirmed when the
+    /// check asks for no more. Each check takes one second on the test clock.
+    fn mock_spend_with_confirmations(has: u64) {
+        SPEND_HAS.with(|c| c.set(has));
+        CHECKS_ASKED.with(|asked| asked.borrow_mut().clear());
+        TestCoin::wait_for_confirmations.mock_safe(|_, _, confirmations, _, _, _| {
+            CHECKS_ASKED.with(|asked| asked.borrow_mut().push(confirmations));
+            advance_test_clock_by(1);
+            let answer = if confirmations <= SPEND_HAS.with(std::cell::Cell::get) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "Waited too long for the transaction to be confirmed {confirmations} times"
+                ))
+            };
+            MockResult::Return(Box::new(futures01::future::result(answer)))
+        });
+    }
+
+    fn checks_asked() -> Vec<u64> { CHECKS_ASKED.with(|asked| asked.borrow().clone()) }
+
+    /// Maintainer decision of 2026-12-18: the refund step's look counts the maker's claim as confirmed only with the
+    /// swap's own taker-coin count. A claim with one confirmation of three holds the refund, is looked at again, writes
+    /// no `TakerPaymentSpendConfirmed`, and ends at the deadline with the failure of a claim found but not confirmed.
+    #[test]
+    fn a_claim_below_the_swaps_count_holds_the_refund_and_is_not_recorded_as_confirmed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SENDS: AtomicUsize = AtomicUsize::new(0);
+        static SEARCHES: AtomicUsize = AtomicUsize::new(0);
+        const ROUNDS_BEFORE_THE_DEADLINE: u64 = 3;
+        let (maker_swap, mut published) = maker_swap_after_the_claim_step(3_701, vec![spend_failed_event()]);
+        maker_swap.w().data.taker_payment_confirmations = 3;
+        let deadline = maker_swap.wait_refund_until();
+        TEST_NOW.with(|c| c.set(deadline - ROUNDS_BEFORE_THE_DEADLINE));
+        mock_gate_open_counting(Box::leak(Box::new(AtomicUsize::new(0))));
+        mock_taker_payment_search(
+            || Ok(Some(FoundSwapTxSpend::Spent(eth_tx_for_test().into()))),
+            &SEARCHES,
+        );
+        mock_spend_with_confirmations(1);
+        mock_refund_counting(&SENDS);
+
+        let (next, events) = block_on(maker_swap.refund_maker_payment_paced(0.01, test_clock)).unwrap();
+
+        assert!(matches!(next, Some(MakerSwapCommand::Finish)));
+        let text = refund_failed_text(&events);
+        assert!(text.contains("is found but not confirmed"), "{text}");
+        assert!(text.contains("manual recovery applies"), "{text}");
+        assert_eq!(checks_asked(), [3, 3, 3]);
+        assert_eq!(SEARCHES.load(Ordering::SeqCst) as u64, ROUNDS_BEFORE_THE_DEADLINE);
+        assert_eq!(SENDS.load(Ordering::SeqCst), 0, "no refund is built");
+        assert_eq!(published_count(&mut published), 0);
+    }
+
+    /// The same claim with the swap's three confirmations is recorded as before: `TakerPaymentSpent`, as the record
+    /// lacks it, and `TakerPaymentSpendConfirmed`. A count of zero still asks for one confirmation.
+    #[test]
+    fn a_claim_at_the_swaps_count_is_recorded_as_confirmed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for (count, has, asked) in [(3, 3, 3), (0, 1, 1)] {
+            let sends: &'static AtomicUsize = Box::leak(Box::new(AtomicUsize::new(0)));
+            let searches: &'static AtomicUsize = Box::leak(Box::new(AtomicUsize::new(0)));
+            let (maker_swap, mut published) = maker_swap_after_the_claim_step(100, vec![spend_failed_event()]);
+            maker_swap.w().data.taker_payment_confirmations = count;
+            mock_gate_open_counting(Box::leak(Box::new(AtomicUsize::new(0))));
+            mock_taker_payment_search(|| Ok(Some(FoundSwapTxSpend::Spent(eth_tx_for_test().into()))), searches);
+            mock_spend_with_confirmations(has);
+            mock_refund_counting(sends);
+
+            let (next, events) = block_on(maker_swap.refund_maker_payment_retrying(0.01)).unwrap();
+
+            assert!(matches!(next, Some(MakerSwapCommand::Finish)));
+            assert!(
+                matches!(events.as_slice(), [
+                    MakerSwapEvent::TakerPaymentSpent(_),
+                    MakerSwapEvent::TakerPaymentSpendConfirmed
+                ]),
+                "count {count}: {events:?}"
+            );
+            assert_eq!(checks_asked(), [asked], "count {count}");
+            assert_eq!(searches.load(Ordering::SeqCst), 1);
+            assert_eq!(sends.load(Ordering::SeqCst), 0, "no refund is built");
+            assert_eq!(published_count(&mut published), 0);
+        }
     }
 
     #[test]
@@ -10209,7 +10380,8 @@ mod maker_swap_tests {
         }
 
         /// T56 items 5 and 6: a claim not confirmed by the cut-off ends as before, with the read's text; the read
-        /// asks for one confirmation, or none when the swap's taker-coin setting is zero.
+        /// asks for the swap's own taker-coin confirmation count, and for none when that setting is zero (maintainer
+        /// decision of 2026-12-18).
         #[test]
         fn t56_5_and_6_the_cut_off_and_the_confirmation_count() {
             start_clock();
@@ -10227,7 +10399,7 @@ mod maker_swap_tests {
             );
             assert_eq!(
                 with_chain(|c| c.read_args[0].clone()),
-                (recorded_claim(&maker_swap), 1, false, wait_until, 15)
+                (recorded_claim(&maker_swap), 2, false, wait_until, 15)
             );
 
             maker_swap.w().data.taker_payment_confirmations = 0;
@@ -10237,6 +10409,65 @@ mod maker_swap_tests {
             });
             confirm(&maker_swap);
             assert_eq!(with_chain(|c| c.read_args[0].1), 0);
+        }
+
+        /// The read of the confirm stage asks for the swap's own taker-coin count: three, one or none (maintainer
+        /// decision of 2026-12-18).
+        #[test]
+        fn the_read_asks_for_the_swaps_own_taker_coin_count() {
+            for count in [3, 1, 0] {
+                start_clock();
+                let maker_swap = maker_swap_in_its_confirm_stage();
+                maker_swap.w().data.taker_payment_confirmations = count;
+                script(Chain {
+                    reads: [Ok(())].into(),
+                    ..Default::default()
+                });
+                let (next, events) = confirm(&maker_swap);
+                assert!(matches!(next, Some(MakerSwapCommand::Finish)), "{next:?}");
+                assert!(
+                    matches!(events.as_slice(), [MakerSwapEvent::TakerPaymentSpendConfirmed]),
+                    "{events:?}"
+                );
+                assert_eq!(with_chain(|c| c.read_args[0].1), count);
+            }
+        }
+
+        /// A claim that stays below the swap's count, as one that a reorganization took confirmations from, is read
+        /// again until the cut-off and ends with `TakerPaymentSpendConfirmFailed` as an unconfirmed claim does: no look,
+        /// no resend and no attempt are made for it.
+        #[test]
+        fn a_claim_below_the_count_is_read_until_the_cut_off_without_a_resend() {
+            use crate::mm2::lp_swap::legacy_claim_wait::scripted::advance;
+            start_clock();
+            let maker_swap = maker_swap_in_its_confirm_stage();
+            maker_swap.w().data.taker_payment_confirmations = 3;
+            let wait_until = maker_swap.wait_refund_until();
+            script(Chain::default());
+            // The claim has one confirmation; a read for more waits at most 3000 s and ends without it.
+            TestCoin::wait_for_confirmations.mock_safe(|_, tx, confirmations, nota, until, every| {
+                with_chain(|c| c.read_args.push((tx.to_vec(), confirmations, nota, until, every)));
+                let answer = if confirmations <= 1 {
+                    Ok(())
+                } else {
+                    advance(until.saturating_sub(clock()).min(3_000));
+                    Err(format!(
+                        "Waited too long until {until} for transaction to be confirmed {confirmations} times"
+                    ))
+                };
+                MockResult::Return(Box::new(futures01::future::result(answer)))
+            });
+            let text = failed_at_once_text(&confirm(&maker_swap), wait_until);
+            assert!(
+                text.contains("!wait for taker payment spend confirmations: Waited too long"),
+                "{text}"
+            );
+            let asked: Vec<u64> = with_chain(|c| c.read_args.iter().map(|args| args.1).collect());
+            assert!(asked.len() > 1, "the claim is read again: {asked:?}");
+            assert!(asked.iter().all(|count| *count == 3), "{asked:?}");
+            assert!(ops().is_empty(), "nothing is looked at, sent or broadcast: {:?}", ops());
+            assert!(sent_steps().is_empty());
+            assert!(clock() >= wait_until);
         }
 
         /// T61, maker: on a UTXO-based taker coin an unconfirmed claim is broadcast again with the same bytes 600 s

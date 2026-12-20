@@ -932,7 +932,11 @@ fn each_answer_without_a_claim_has_its_text() {
         let entered = start_clock();
         let lock = entered + 100 * HOUR;
         let node = node_for_calls(lock);
-        own_payment(|| Err("no answer of node-c.example:443".to_owned()));
+        // The look at the taker payment at the maker's confirmed refund has no answer; the refund stage that follows
+        // finds the taker payment spent and ends the swap.
+        own_payment_in_order(vec![|| Err("no answer of node-c.example:443".to_owned()), || {
+            Ok(Some(FoundSwapTxSpend::Spent(tx(SPENT_BY))))
+        }]);
         let no_read = followed::Coin {
             has_read: false,
             ..followed::COIN

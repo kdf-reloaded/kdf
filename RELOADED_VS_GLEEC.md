@@ -1107,6 +1107,12 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   R6). No message between the peers changes, so no switch exists.
   Detail: PR #658; CRD ch.51, status note of 2026-12-18 at the end of §51.6M.
 
+- **The taker refunds its own payment after the maker's refund when the maker's spend never got into the chain.** A
+  legacy taker swap that saw the maker's spend of the taker payment, and then the maker's confirmed refund of its own
+  payment, refunds the taker payment when it is still unspent; finished swaps of older versions are refunded at
+  start-up. No message between the peers changes, so no switch exists.
+  Detail: PR #659; CRD ch.51, second status note of 2026-12-18 at the end of §51.6M.
+
 - **The nonce of a kept EVM transaction is looked at before the transaction is sent again.** Before a swap or a
   recovery sends the same signed bytes again, KDF Reloaded asks the nodes whether another transaction of the address
   has taken the nonce. If so, nothing is sent. When the nodes do not agree, a fee or a payment is not sent, and a

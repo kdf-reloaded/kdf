@@ -6,7 +6,7 @@ use super::*;
 use crate::answer_stub::{http_response, serve};
 use crate::swap_evidence::{shared_readiness_probes, ProbePurpose, ReadinessProbes, ReadinessSettings, ReadyRun};
 use crate::utxo::rpc_clients::{ElectrumClient, NativeClient, NativeClientImpl};
-use serialization::CoinVariant;
+use chain::header_layouts;
 
 const TIP_REQUEST: &str = "blockchain.headers.subscribe";
 const LIST_REQUEST: &str = "blockchain.block.headers";
@@ -284,7 +284,7 @@ fn coins_over_one_client_share_the_reads_of_their_own_reader_only() {
             "the same reader shares the reads"
         );
 
-        let other_layout = over_the_same_client(&|coin| coin.conf.protocol_header_reader = CoinVariant::Qtum);
+        let other_layout = over_the_same_client(&|coin| coin.conf.protocol_header_reader = header_layouts::QTUM);
         let no_fallback = over_the_same_client(&|coin| coin.conf.header_layout_fallback_families.clear());
         let other_count =
             over_the_same_client(&|coin| coin.conf.mtp_block_count = std::num::NonZeroU64::new(7).unwrap());

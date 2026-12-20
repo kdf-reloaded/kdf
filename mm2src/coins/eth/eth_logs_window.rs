@@ -31,9 +31,10 @@
 //!   the event, the event they were scanned for, the node's receipt block of the payment, the range of its last
 //!   read and the kind of its last failure ([`NodeReadFailure`]). It lives in the [`LogsWindow`] state too.
 //!   [`SpendEvent`] names the event, [`NodeScanState`] is what the progress text reads of one record.
-//! - [`range_refusal`]: classifies a JSON-RPC error as a refusal of the range's size (R17.8.2); `lookback_failure`
-//!   and `logs_refusal` classify the answers that say the blocks are too old and that the node does not serve
-//!   `eth_getLogs` (CRD ch.17, status note of 2026-12-19 after R17.8.2, items 3 and 4).
+//! - [`range_refusal`]: classifies a JSON-RPC error as a refusal of the range's size (R17.8.2); `lookback_failure`,
+//!   `rate_limit_failure` and `logs_refusal` classify the answers that say the blocks are too old, that the node
+//!   limits the rate or the number of requests, and that the node does not serve `eth_getLogs` (CRD ch.17, status
+//!   note of 2026-12-19 after R17.8.2, items 3 and 4).
 //! - `EthCoinImpl::logs_window`, `EthCoinImpl::log_window_end`, `EthCoinImpl::logs_querier`: the current `W`,
 //!   the end of the window that starts at a block, and the owned handle that runs the bounded query
 //!   (`EthCoin::logs_querier_on` over the provider of one node).
@@ -68,7 +69,9 @@
 //!   a time does so. The failover path asks a refused node for logs after every other node; the order of every other
 //!   method is not touched. Any answered log request of the node, on the failover path or the try, makes it serving
 //!   again. A refusal of more than one block never makes a node refused, and neither does an answer that says the
-//!   blocks are pruned or too old: that is an ordinary failure, checked before the size phrases.
+//!   blocks are pruned or too old, or that the node limits the rate or the number of requests (`RATE_LIMIT_PHRASES`,
+//!   whatever the code): each is an ordinary failure, checked before the size phrases, that lowers no size. A bare
+//!   "limit exceeded" stays a refusal of the size.
 //! - A node's first WARN line in the session about its log reads is its only one: the line of its first smaller
 //!   window or the line of its first refusal, whichever comes first. A later refusal is logged at DEBUG, a return to
 //!   serving at INFO.
@@ -150,6 +153,20 @@ const LOGS_REFUSAL_PHRASES: [&str; 6] = [
 /// The phrases of an error message that say that the blocks asked are pruned or too old (the same status note,
 /// item 4), lower case.
 const LOOKBACK_PHRASES: [&str; 5] = ["pruned", "missing trie node", "header not found", "too old", "ancient"];
+
+/// The phrases of an error message that say that the node limits the rate or the number of requests (the same status
+/// note, item 4, second paragraph), lower case. "throttl" covers "throttle", "throttled" and "throttling".
+const RATE_LIMIT_PHRASES: [&str; 9] = [
+    "rate limit",
+    "rate-limit",
+    "ratelimit",
+    "request rate",
+    "too many requests",
+    "request count",
+    "credits",
+    "quota",
+    "throttl",
+];
 
 /// The word that, together with one of [`HISTORY_GONE_PHRASES`], says that the blocks asked are too old.
 const HISTORY_WORD: &str = "history";
@@ -1108,6 +1125,16 @@ pub(crate) fn lookback_failure(message: &str) -> bool {
         || (lower.contains(HISTORY_WORD) && HISTORY_GONE_PHRASES.iter().any(|phrase| lower.contains(phrase)))
 }
 
+/// Whether a JSON-RPC error message says that the node limits the rate or the number of requests (CRD ch.17, status
+/// note of 2026-12-19 after R17.8.2, item 4, second paragraph): it names one of [`RATE_LIMIT_PHRASES`], whatever the
+/// code. Such an answer is an ordinary failure of its request: it neither lowers a size nor makes the node refused. It
+/// is checked before [`range_refusal`], so "request rate exceeded" under -32005 is no refusal of the size, while a
+/// bare "limit exceeded" still is, and before [`logs_refusal`].
+pub(crate) fn rate_limit_failure(message: &str) -> bool {
+    let lower = without_node_suffix(message).to_lowercase();
+    RATE_LIMIT_PHRASES.iter().any(|phrase| lower.contains(phrase))
+}
+
 /// Whether a JSON-RPC error answered to `eth_getLogs` says that the node does not serve that method (CRD ch.17,
 /// status note of 2026-12-19 after R17.8.2, item 3): its code is -32601, or its message names the method together
 /// with "not found", "does not exist", "not supported", "unsupported", "disabled" or "not available".
@@ -1122,6 +1149,8 @@ pub(crate) fn logs_refusal(code: i64, message: &str) -> bool {
 enum LogsError {
     /// The blocks asked are pruned or too old ([`lookback_failure`]): an ordinary failure.
     Lookback,
+    /// The node limits the rate or the number of requests ([`rate_limit_failure`]): an ordinary failure.
+    RateLimited,
     /// A refusal of the request's size ([`range_refusal`]).
     Size(RangeRefusal),
     /// The node does not serve `eth_getLogs` ([`logs_refusal`]).
@@ -1133,6 +1162,9 @@ enum LogsError {
 fn classify_logs_error(code: i64, message: &str) -> LogsError {
     if lookback_failure(message) {
         return LogsError::Lookback;
+    }
+    if rate_limit_failure(message) {
+        return LogsError::RateLimited;
     }
     if let Some(refusal) = range_refusal(code, message) {
         return LogsError::Size(refusal);
@@ -1151,7 +1183,7 @@ impl LogsError {
         match self {
             LogsError::NotServed => true,
             LogsError::Size(_) => covered <= 1,
-            LogsError::Lookback | LogsError::Other => false,
+            LogsError::Lookback | LogsError::RateLimited | LogsError::Other => false,
         }
     }
 }
@@ -1727,7 +1759,7 @@ impl LogsQuerier {
                         return Err(ERRL!("{}", e));
                     };
                     match classify_logs_error(payload.code, &payload.message) {
-                        LogsError::Lookback | LogsError::Other => return Err(ERRL!("{}", e)),
+                        LogsError::Lookback | LogsError::RateLimited | LogsError::Other => return Err(ERRL!("{}", e)),
                         LogsError::NotServed => {
                             // On the failover path the error of a node that does not serve logs says nothing about
                             // the range. The refused nodes are asked last, so it is often the error the transport
@@ -4566,6 +4598,87 @@ mod tests {
             }
         }
 
+        /// T17.8.23, second paragraph of item 4: an answer that says the node limits the rate or the number of
+        /// requests is an ordinary failure under the code of a size refusal too. The node stays serving, and its
+        /// next size, its window and `W` stay as they are; a bare "limit exceeded" still lowers the size.
+        #[test]
+        fn t17_8_23_a_rate_limit_answer_is_an_ordinary_failure() {
+            for (place, message) in ["request rate exceeded", "daily request count exceeded"]
+                .into_iter()
+                .enumerate()
+            {
+                let nodes = self::nodes(&format!("GLT23R{place}"), &[A, B]);
+                // Node A has a window of its own and a next size before it limits its requests.
+                nodes.set(A, |node| node.accepts = 500);
+                nodes.read_on(0, 0, 999).unwrap();
+                assert_eq!(nodes.node_window_of(0), 500);
+                let node = nodes.name_of(0);
+                nodes.window.set_next_size(&node, SmallerTry {
+                    blocks: 250,
+                    answer: "error -32005: limit exceeded".to_owned(),
+                });
+                let rate_limited = |node: &mut Script| {
+                    node.accepts = 0;
+                    node.code = LIMIT_EXCEEDED_CODE;
+                    node.message = message;
+                };
+                nodes.set(A, rate_limited);
+                let unchanged = |what: &str| {
+                    assert!(!nodes.window.is_refusing(&node), "{message}: {what}");
+                    assert_eq!(nodes.next_size_of(0), Some(250), "{message}: {what}");
+                    assert_eq!(nodes.node_window_of(0), 500, "{message}: {what}");
+                    assert_eq!(nodes.window(), CAP, "{message}: {what}");
+                };
+
+                // A request of one block.
+                nodes.forget_asked();
+                let text = nodes.read_on(0, 5_000, 5_000).expect_err("the read fails");
+                assert!(
+                    text.contains(message),
+                    "the node's answer is not in the failure: {text}"
+                );
+                assert!(
+                    !text.contains(SINGLE_BLOCK_REFUSED) && !text.contains(LOGS_NOT_SERVED),
+                    "{text}"
+                );
+                assert_eq!(nodes.ranges(), [(5_000, 5_000)]);
+                unchanged("one block");
+
+                // A larger request, of the next size: no smaller request follows.
+                nodes.forget_asked();
+                nodes.read_on(0, 0, 999).expect_err("the read fails");
+                assert_eq!(nodes.sizes(), [250], "{message}");
+                unchanged("the next size");
+
+                // The node is asked again by the next read: it was not made refused.
+                nodes.forget_asked();
+                nodes.read_on(0, 0, 999).expect_err("the read fails");
+                assert_eq!(nodes.sizes(), [250], "{message}");
+
+                // The failover path, with both nodes limiting their requests: no descent, no refused node, `W` stays.
+                nodes.set(B, rate_limited);
+                for (from, to) in [(5_000, 5_000), (0, 999)] {
+                    nodes.forget_asked();
+                    let text = nodes.read(from, to).expect_err("the read fails");
+                    assert!(
+                        text.contains(message),
+                        "the node's answer is not in the failure: {text}"
+                    );
+                    assert_eq!(nodes.sizes().len(), 2, "{message}: a smaller request followed");
+                    assert!(nodes.sizes().iter().all(|size| *size == to - from + 1), "{message}");
+                    assert!(!nodes.window.is_refusing(&nodes.name_of(1)), "{message}");
+                    unchanged("the failover path");
+                }
+            }
+
+            // A bare "limit exceeded" under -32005 is still a refusal of the size.
+            let nodes = self::nodes("GLT23RB", &[A]);
+            nodes.set(A, |node| node.accepts = 100);
+            nodes.read_on(0, 0, 999).unwrap();
+            assert_eq!(nodes.sizes()[..5], [1000, 500, 250, 125, 62]);
+            assert_eq!(nodes.node_window_of(0), 62);
+        }
+
         /// T17.8.24, first row: a node with a range limit, asked on its own, writes one WARN line, the line of its
         /// window; the transport writes its refusals at DEBUG.
         #[test]
@@ -4681,6 +4794,47 @@ mod tests {
         assert!(!lookback_failure("history"));
         assert!(!lookback_failure("eth_getLogs is not available"));
         assert!(!lookback_failure("pruning is off (node http://pruned.example)"));
+    }
+
+    /// T17.8.23, second paragraph of item 4: the rate-limit phrases, checked before the size phrases and before a
+    /// refusal of logs, whatever the code.
+    #[test]
+    fn t17_8_23_a_rate_limit_answer_is_checked_before_a_size_refusal_and_a_refusal_of_logs() {
+        for message in [
+            "request rate exceeded",
+            "daily request count exceeded",
+            "Rate limit exceeded for this block range",
+            "rate-limited",
+            "RateLimit reached",
+            "Too Many Requests",
+            "out of credits",
+            "monthly quota exceeded",
+            "throttled: more than 10 requests per second",
+            "eth_getLogs throttling is not available",
+        ] {
+            assert!(rate_limit_failure(message), "{message}");
+            for code in [LIMIT_EXCEEDED_CODE, -32602, -32000, METHOD_NOT_FOUND_CODE] {
+                assert_eq!(classify_logs_error(code, message), LogsError::RateLimited, "{message}");
+            }
+            assert!(!LogsError::RateLimited.refuses_node(1));
+        }
+        // A bare "limit exceeded" is a refusal of the size, as is a range phrase without a rate-limit phrase.
+        assert!(!rate_limit_failure("limit exceeded"));
+        assert!(matches!(
+            classify_logs_error(LIMIT_EXCEEDED_CODE, "limit exceeded"),
+            LogsError::Size(_)
+        ));
+        assert!(matches!(
+            classify_logs_error(-32000, "query exceeds max block range 1000"),
+            LogsError::Size(_)
+        ));
+        // The node's name the transport appends takes no part.
+        assert!(!rate_limit_failure("limit exceeded (node http://quota.example)"));
+        // A lookback answer stays one.
+        assert_eq!(
+            classify_logs_error(LIMIT_EXCEEDED_CODE, "header not found, request rate exceeded"),
+            LogsError::Lookback
+        );
     }
 
     #[test]

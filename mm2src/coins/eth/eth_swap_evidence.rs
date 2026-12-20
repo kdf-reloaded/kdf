@@ -114,7 +114,8 @@ impl EthCoin {
     /// ch.64 R64.6 item 4), which it never does of a left-out node; otherwise, and only
     /// while the answering hosts are not enough, it gets the probe of [`Web3Instance::readiness_probe`], in a
     /// series of attempts, at most once per window per host (one probe for a platform and all its tokens). A TRON
-    /// coin, whose swaps are off, is ready. `mode` is who asks ([`crate::swap_evidence::ReadyMode`]).
+    /// coin is judged over its TRON node list ([`Self::tron_evidence_ready`]). `mode` is who asks
+    /// ([`crate::swap_evidence::ReadyMode`]).
     ///
     /// Of the nodes, only those that are able for swap reads count (CRD ch.51, status note of 2026-12-19 on hosts that
     /// can read the swap history; ch.35, status note of 2026-12-19 after T35.56, item 5): a coin listed with two or more
@@ -130,7 +131,7 @@ impl EthCoin {
                                    NotReadyKind, ReadyScope, READY_WINDOW_SECS};
 
         if self.is_tron_family() {
-            return Ok(());
+            return self.tron_evidence_ready(mode).await;
         }
         let policy = self.swap_evidence_policy();
         // Only the hosts with a node that is able for swap reads count (CRD ch.51, status note of 2026-12-19 on hosts
@@ -187,6 +188,66 @@ impl EthCoin {
             },
         )
         .await
+    }
+
+    /// The readiness check before a swap starts of a TRX or TRC20 coin (CRD ch.51 R100, maintainer decision of
+    /// 2026-11-25/26): the coin's TRON node list (a token's is its platform's) under its effective policy: two
+    /// distinct hosts that agree; the trusted node (`swap_evidence_node`); or the one host of a coin relaxed by
+    /// `swap_evidence_allow_single_host`, which counts as the trusted node. Otherwise, with fewer than two distinct
+    /// hosts, the coin is not ready. TRON keeps no record of when a node last answered, so every node is unknown and
+    /// gets the probe of [`crate::eth::tron::swap::watch::solidified_head_answers`]: its solidified head block,
+    /// asked of that node alone and bounded by the probe bound, at most once per
+    /// host. The probes of a platform and its tokens share the scope `tron:<platform ticker>`.
+    ///
+    /// When the hosts are ready, the bound swap contract must be the reviewed build as well
+    /// ([`EthCoin::swap_contract_ready`], CRD ch.21 R21.B2); a coin whose hosts are not ready answers the hosts'
+    /// reason and reads no contract. A coin that binds no contract is not refused by that step.
+    ///
+    /// # Errors
+    ///
+    /// The text of [`crate::swap_evidence::not_ready_text`], which names the coin and the kind only, or the text of
+    /// [`EthCoin::swap_contract_ready`].
+    async fn tron_evidence_ready(&self, mode: crate::swap_evidence::ReadyMode) -> Result<(), String> {
+        use crate::eth::tron::swap::watch::solidified_head_answers;
+        use crate::swap_evidence::{evidence_ready, not_ready_text, shared_readiness_probes, HostReadiness,
+                                   NotReadyKind, ReadyScope};
+
+        let Some(api) = self.tron_api.clone() else {
+            // A TRON coin without a node client has no node to read a swap's evidence from.
+            return Err(not_ready_text(self.ticker(), NotReadyKind::TooFewNodes));
+        };
+        let policy = self.swap_evidence_policy();
+        let scope = format!("tron:{}", self.platform_ticker());
+        let nodes = api.node_urls();
+        // The hosts come first: a coin whose hosts are not ready answers that reason, and reads no contract.
+        evidence_ready(
+            self.ticker(),
+            &policy,
+            &nodes,
+            |url| node_name(url),
+            |_| HostReadiness::Unknown,
+            shared_readiness_probes(),
+            ReadyScope {
+                key: &scope,
+                platform: self.platform_ticker(),
+            },
+            mode,
+            |url| {
+                let index = api.index_of_url(url);
+                let api = api.clone();
+                move |bound| {
+                    let api = api.clone();
+                    assert_send_future(async move {
+                        match index {
+                            Some(index) => solidified_head_answers(&api, index, bound).await,
+                            None => false,
+                        }
+                    })
+                }
+            },
+        )
+        .await?;
+        self.swap_contract_ready().await
     }
 }
 
