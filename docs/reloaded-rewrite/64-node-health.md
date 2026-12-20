@@ -378,7 +378,7 @@ sentences of those chapters it amends is listed in their status notes.
   specifications).
 - *Sibling-allowlist consultations:* none.
 - *Forbidden corpus:* not consulted.
-- *Clean-side addition of 2026-12-19:* the status note after D64.3
+- *Clean-side addition of 2026-12-19 (PR #677):* the status note after D64.3
   (`node_status` for the EVM family) and the test row T64.9.
   Reloaded-original; it records the maintainer's decision of 2026-12-19 and
   rests on chapters 35 and 51 and on this repository's code. The forbidden

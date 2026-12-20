@@ -4202,8 +4202,9 @@ is decided together with this item.
   Reloaded-original; it names the status note of that date in chapter 55 and
   states no behavior of its own. No forbidden-class input; it needs no Dirty
   Gate pass. No cleared sentence was edited.
-- *Clean-side addition of 2026-12-19 -- the status note after T35.56 (what
-  each node can do for a swap) with the test rows T35.57 to T35.61.*
+- *Clean-side addition of 2026-12-19 (PR #677) -- the status note after
+  T35.56 (what each node can do for a swap) with the test rows T35.57 to
+  T35.61.*
   Reloaded-original; it records the maintainer's decisions of 2026-12-19 and
   rests on chapters 17, 51 and 64 and on this repository's code. It takes no
   forbidden-class input, so chapter 01 R38 is not engaged and no gate pass is

@@ -9050,9 +9050,9 @@ reference rows alike.
   maintainer's decision of 2026-12-18 and rest on this repository's code.
   They take no reference input and no forbidden-class input and change no
   sentence of the chapter.
-- *Clean-side addition of 2026-12-19:* the status note of that date after the
-  keep-alives note of 2026-12-18 under R100 (hosts that can read the swap
-  history) and the test row T82. Reloaded-original; it records the
+- *Clean-side addition of 2026-12-19 (PR #677):* the status note of that date
+  after the keep-alives note of 2026-12-18 under R100 (hosts that can read the
+  swap history) and the test row T82. Reloaded-original; it records the
   maintainer's decisions of 2026-12-19 and rests on chapter 35 and on this
   repository's code. It takes no reference input and no forbidden-class input
   and changes no sentence of the chapter.

@@ -18,7 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   swap is refused with "fewer than two hosts can read the swap history" or "the trusted node cannot read the swap
   history". Nodes not checked yet count, and a running swap is not affected.
   - *What to do:* list at least two hosts whose nodes serve event logs back to the swap depth; `node_status` shows which
-    nodes can. Detail: PR #N.
+    nodes can. Detail: PR #677.
 - **UTXO coins whose nodes have no unconfirmed-chain limit now stop at the same limit as the others.** Every UTXO
   coin now starts no swap and sends no withdraw when the wallet's chain of unconfirmed transactions has no room (see
   "Changed" below). The limit is 25 for every coin and two places are kept free, so also for BCH, its SLP tokens and
@@ -529,7 +529,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   new mmrpc 2.0 request `node_status` (param `coin`) answers, per configured node of an EVM coin or token, its name and
   position, hold, log state and window, lookback, contract and fee calls, last check and whether it can read the swap
   history, plus the swap depth and the number of able hosts. It is read-only, sends nothing to a node, and holds no URL
-  path, query, key or node error text; another coin family answers `FamilyNotSupported`. Detail: PR #N; CRD ch.35,
+  path, query, key or node error text; another coin family answers `FamilyNotSupported`. Detail: PR #677; CRD ch.35,
   status note of 2026-12-19 after T35.56; ch.51, status note of 2026-12-19 on hosts that can read the swap history;
   ch.64, status note of 2026-12-19 after D64.3.
 
