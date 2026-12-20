@@ -84,6 +84,12 @@ R3. **Subscription model.** A node shall subscribe to the
     node. This gives operators per-coin opt-out by simply
     declining to activate the coin.
 
+> **Status note (2026-12-20, KDF Spec Reader, watcher round; passed
+> the KDF Dirty Gate on 2026-12-20, measure 0.02; attestation in §9.15).**
+> At the reference rows the subscription
+> of R3 and R21 happens on one activation route only. §9.10A item 12
+> says which one, and what that means for relays.
+
 ## 9.3 Message Envelope
 
 R4. **Versioned envelope.** The watcher payload shall be
@@ -351,6 +357,14 @@ R13. **Conservative timing defaults.** The substrate's
 These are first-party tuning choices; they are not derived
 from outside literature.
 
+> **Status note (2026-12-20, KDF Spec Reader, watcher round; passed
+> the KDF Dirty Gate on 2026-12-20, measure 0.02; attestation in §9.15).**
+> At the reference rows the taker publishes its
+> watcher message once and then every 600 seconds, not every 10 seconds, and
+> it stops when its wait for the spend of the taker payment ends, not at swap
+> end (R20). §9.10A item 18 has the details. The watcher's timing values are
+> operator-settable at the reference; §9.10A item 8 names the keys.
+
 ## 9.8 Per-Node De-duplication
 
 R14. **One state machine per taker-fee hash per node.**
@@ -422,6 +436,13 @@ R17. **Siacoin is the eligible set today.** *(Amended
      > question the 2026-10-30 amendment left open: restoring the three
      > families' opt-in (D3) is parity once their methods exist.
 
+     > **Status note (2026-12-20, KDF Spec Reader, watcher round; passed
+     > the KDF Dirty Gate on 2026-12-20, measure 0.02; attestation in
+     > §9.15).** Two points of the note above do not hold
+     > the same at both rows. §9.10A items 10, 11 and C have the
+     > per-row detail: the key-policy condition on the UTXO-standard opt-in,
+     > and what holds the EVM opt-in back.
+
 R18. **`watcher_reward` field placeholder.** The codebase
      shall carry a `watcher_reward` boolean field on the
      V2-swap refund-argument structures. At the time of
@@ -472,6 +493,14 @@ R23. **A relay's handling of the two swap-helper topics (reference
      behavior -- including a finding that makes it inert there -- is
      recorded under that rule.
 
+     > **Status note (2026-12-20, KDF Spec Reader, watcher round; passed
+     > the KDF Dirty Gate on 2026-12-20, measure 0.02; attestation in
+     > §9.15).** "In every case" has one exception at the
+     > reference rows: a node with `is_watcher` set does not propagate a
+     > watcher-topic message it cannot decode. §9.10A item 20 has the
+     > details, including how this combines with a relay's forwarding on
+     > receipt (chapter 28 R11a).
+
 R24. **The publishing side of the transaction-helper topic (reference
      contract).** *(Spec Reader 2026-11-07, rows `v2.6.0-beta` and
      `v3.0.0-beta` of chapter 02 §2.15A, identical at both; **passed the
@@ -521,6 +550,548 @@ R24. **The publishing side of the transaction-helper topic (reference
 > unlike the reference receiver, unwraps the envelope before broadcasting.
 > R24 records the reference's publishing side so that chapter 51 R50B's
 > "publisher side is parity" has its contract written down.
+
+## 9.10A Reference Answers of the 2026-12-20 Watcher Round
+
+> **Status (2026-12-20; KDF Spec Reader, watcher round).** This is a reference
+> record, read at the rows `v2.6.0-beta` and `v3.0.0-beta` of chapter 02
+> §2.15A. The two rows behave alike in every item below except where an item
+> names a difference. **Gate status: passed the KDF Dirty Gate on
+> 2026-12-20, measure 0.02, no findings (chapter 01 R40).** The candidate it
+> cleared is this section, together with the four status notes of 2026-12-20
+> that point to it (under R3, R13, R17 and R23), the status note of the same
+> date under chapter 51 R30, the addition of the same date to §9.13 and the
+> footer item of the same date in §9.15. The clearance is complete and not
+> pending. The scope attestation is in that footer item.
+>
+> The items record what the reference does. On their own they bind nothing
+> in Reloaded. Where an item disagrees with an earlier sentence of this
+> chapter, the earlier sentence stays as written and item C states the
+> difference. Each item is numbered after the question of the project's
+> watcher question batch that it answers. Two questions are held back from
+> this round and are not answered here: watcher rewards, and the second
+> swap-protocol version. This was a source reading only; nothing was run on
+> a reference node.
+
+**Item 1 — The watcher's check of the taker payment, UTXO families.**
+
+1. *When.* After the fee state of R10b passes, the watcher waits once for the
+   configured `wait_taker_payment` time (item 8; 60 seconds by default). It
+   then fetches the taker payment through the coin's raw-transaction lookup,
+   using the payload's payment identifier (R6b). A failed fetch is not
+   retried. The watcher stops with an error outcome. A later copy of the
+   payload can start a new watcher once this one has ended (R14).
+2. *Confirmations and notarization.* The watcher requires the smaller of two
+   counts: the confirmation count carried in the payload, and one. So it
+   waits for zero confirmations or for one, never more. It requires
+   notarization only when the payload says so; a payload without the value
+   means not required. The confirmation and notarization settings of the
+   watcher's own local coin configuration are not consulted. The wait polls
+   every 15 seconds and gives up at the swap start time plus four fifths of
+   the lock duration. A wait that gives up stops the watcher with an error
+   outcome.
+3. *What is checked.* Once the wait has passed, all of the following must
+   hold:
+   - every input of the taker payment is signed by the key that signed the
+     payload (the input-ownership rule of R10b);
+   - output 0 pays the pay-to-script-hash address of the standard swap HTLC.
+     The watcher builds that HTLC from the taker lock time (swap start plus
+     lock duration), the payload's secret hash, the payload signer's key as
+     the refunding side and the payload's maker key as the claiming side;
+   - the last data push in the first input's scriptSig of the refund
+     template is exactly that redeem script;
+   - when the watcher reads the coin through Electrum, the coin has SPV
+     validation configured locally and the required count is not zero: an
+     SPV proof of the payment.
+4. *What is not checked.* The amount: the payload carries none, and no other
+   source is used. Any output other than output 0. The taker-coin start block,
+   which only sets where the search of item 2 starts. The claim template.
+
+**Item 2 — The search for the spend of the taker payment, UTXO families.**
+
+1. *Cadence and bound.* The watcher searches for a transaction that spends
+   output 0 of the taker payment. It repeats the search every `search_interval`
+   (item 8; 300 seconds by default) until the swap start time plus
+   `refund_start_factor` × lock duration (1.5 by default) has passed. Then
+   it moves to the refund (item 5). A search that fails, or finds nothing,
+   is repeated after the interval.
+2. *How the spend is found.* Each search first checks that output 0 still
+   matches the HTLC of item 1, with the same keys and lock time. It then looks
+   for a spending transaction:
+   - through Electrum, by the history of that output script's hash
+     (`blockchain.scripthash.get_history`), fetching each transaction listed;
+   - through a native node, by the node's `listsinceblock` from the payload's
+     taker-coin start block.
+   A spending input whose third scriptSig element is the `OP_0` branch
+   selector counts as the claim. One whose second element is `OP_1` counts as
+   the refund. Anything else is a search error.
+3. *Refund found.* If the taker has already refunded the payment, the watcher
+   stops with the outcome "refunded by the taker" and broadcasts nothing.
+4. *Claim found.* What the watcher does depends on when it finds the claim:
+   - *Before the taker lock time:* the watcher fetches the maker payment on
+     the maker coin, using the payload's maker-payment identifier (item 9).
+     A failed fetch stops the watcher with an error, and it claims nothing.
+     Otherwise it waits, polling at the search interval, for any spend of the
+     maker payment. The wait lasts until the swap start time plus
+     `wait_maker_payment_spend_factor` × lock duration (1.0 by default, so
+     the taker lock time). If a spend appears, the watcher stops with the
+     outcome "claimed by the taker" and broadcasts nothing.
+   - *At or after the taker lock time, or with no spend by the end of that
+     wait:* the watcher reads the secret from the claim of the taker payment
+     and goes on to claim the maker payment (item 4). If it cannot read the
+     secret, it stops with an error.
+5. *Outcomes.* The reference has four successful outcomes: claimed by the
+   watcher, refunded by the watcher, claimed by the taker, and refunded by the
+   taker. Every other end is an error outcome. R12's "completed normally"
+   covers the last two successful outcomes.
+
+> **Code-quality finding (informative; trigger: apparent while reading).**
+> The native-node search of item 2.2 uses a node call that, by the node's
+> public interface, lists only transactions of the node's own wallet. The
+> watcher does not add the HTLC address to that wallet. So unless the node's
+> wallet already tracks that address, a native-mode reference watcher never
+> finds the claim. It then goes on to the refund, which the chain refuses
+> because the output is already spent. An Electrum-mode watcher has no such
+> gap. A Reloaded watcher that wants native-node support needs a search that
+> does not depend on the wallet: an address-indexed lookup, a block scan, or
+> importing the address before it searches.
+
+**Item 3 — How the taker builds the two UTXO templates.** This item adds to
+R6b.
+
+1. *Both templates.* Each has one input, which spends output 0 of the
+   payment, and one output, which pays the taker's own address on that coin
+   in the coin's standard output script for that address. Under an HD login
+   that address is the coin's activated address (item 6). The output value is
+   the payment output's value minus the fee. The taker signs the template with
+   its HTLC key for that coin, using `SIGHASH_ALL` under the coin's own
+   signature-version and fork-id rules.
+2. *Fee.* The fee is the coin's HTLC-spend fee for a fixed size of 496
+   bytes, at the watcher-template stage. On that stage a dynamic fee rate is
+   raised by the coin's fee-volatility percentage, the same raise as at swap
+   start. A fixed per-kilobyte rate is used unchanged. The fee is never below
+   the coin's minimum relay fee. If the fee is not less than the output's
+   value, the template cannot be built, and no watcher message is published
+   (item 18).
+3. *Claim template.* The taker builds it on the maker coin, and it spends the
+   maker payment. Its HTLC parameters are the maker payment's lock time (the
+   maker lock), the secret hash, the maker's maker-coin HTLC key as the
+   refunding side and the taker's maker-coin HTLC key as the claiming side.
+   Its lock time is the maker lock and its input sequence is final. Its
+   scriptSig is incomplete: it holds a signature push and a redeem-script push
+   only, with no secret and no branch selector.
+4. *Refund template.* The taker builds it on the taker coin, and it spends the
+   taker payment. Its HTLC lock time is the taker payment's lock time. Its
+   transaction lock time is exactly that value; it is not moved to the chain's
+   median time past. Its input sequence is final minus one. Its scriptSig is
+   complete: signature, the `OP_1` branch selector, redeem script.
+
+**Item 4 — Inserting the secret into the claim template.** The watcher
+replaces the scriptSig of the template's first input with four elements: the
+template's first push (the signature), then the secret, then `OP_0`, then the
+template's second push (the redeem script). So the secret goes between the
+signature and the redeem script; it is not appended to the redeem script. Any
+further element of the template's scriptSig is dropped. Nothing else changes:
+outputs, fee, lock time, sequence and signature are the template's own. The
+signature stays valid because the signature hash of a P2SH spend commits to
+the redeem script and not to the scriptSig. The watcher then broadcasts the
+transaction through the coin's backend. If the backend refuses it, the
+watcher publishes the transaction on the transaction-helper topic (R24) and
+stops with an error. It does not retry and does not rebuild the transaction.
+
+**Item 5 — The refund.** The watcher enters the refund at the swap start time
+plus `refund_start_factor` × lock duration (item 2.1). It then repeats the
+taker coin's refundability check for the taker payment's lock time. This is
+the same check the node uses for its own refunds of that coin (chapter 51
+R88): for the UTXO families, the lock time must be strictly below the chain's
+median time past, and KMD has its further condition. The watcher sleeps for
+the time the check names and asks again. A check that fails is repeated every
+30 seconds, with no bound. When the payment is refundable, the watcher
+broadcasts the refund template exactly as it received it. If the backend
+refuses it, the watcher publishes it on the transaction-helper topic and
+stops with an error; it does not retry. If the broadcast succeeds, the
+watcher publishes it on that topic and stops with the outcome "refunded by
+the watcher".
+
+**Item 6 — Which keys are used under HD.**
+
+1. *The taker-coin key.* For the UTXO families the swap's HTLC key is not
+   derived per swap. It is the coin's activated key: the node's key under a
+   single-key login, and under HD the key of the address that the coin's
+   activation selected (chapter 51 R74). The taker's HTLC key for the taker
+   coin does three things:
+   - it signs the payload envelope (the swap's per-swap P2P key and the
+     node key are not used for this);
+   - the gossip message's source identity is derived from it;
+   - the watcher uses it as the taker's key in every check: it must have
+     signed all inputs of the fee transaction (R10b) and of the taker
+     payment (item 1), and it is the refunding side of the taker-payment
+     HTLC.
+2. *The template keys.* The taker's maker-coin HTLC key signs the claim
+   template, and the taker-coin key signs the refund template. Each template
+   pays to the activated address of its own coin. The watcher checks neither
+   template's signing key.
+3. *The maker key.* The payload's maker key is the maker's **maker-coin** HTLC
+   key (R6b). The watcher also uses that key as the maker's key in the
+   taker-coin HTLC (items 1 and 2).
+4. *For a Reloaded HD taker.* A reference watcher accepts the payload when
+   all of the following hold:
+   - the envelope is signed with the taker-coin key that is the refunding
+     side of the taker payment;
+   - that key signed every input of the fee transaction and of the taker
+     payment;
+   - the maker-key field carries the maker's maker-coin HTLC key.
+
+   Chapter 51 R74's compatibility note records that Reloaded's v1 HTLC keys
+   differ from the reference's under HD for some coins. Where they differ,
+   the first two conditions are what decides acceptance.
+
+> **Code-quality finding (informative; trigger: contradiction apparent side
+> by side).** Item 6.3 makes the reference watcher work only when the maker's
+> HTLC keys on the two coins are equal. That holds under a single-key login.
+> Under HD it holds only when the two coins share the same derivation path to
+> the activated key (chapter 51 R74). For an HD maker whose two coin keys
+> differ, the reference watcher's check of the taker payment fails, and it
+> stops without helping. A Reloaded watcher that wants to cover such swaps
+> needs the maker's taker-coin key as well. The legacy payload has no field
+> for it, so this belongs to the Reloaded-original envelope extensions.
+
+**Item 7 — Taker-side events.**
+
+1. *`WatcherMessageSent`.* The taker records it as a success event in
+   `STAGE-SEND-TAKER-PAYMENT`, right after `TakerPaymentSent` and in the same
+   step. It records it only when all of the following hold:
+   - `use_watchers` is on;
+   - both coins opt in (R16);
+   - both templates were built.
+
+   Its data is a two-element array: the claim template's bytes, then the
+   refund template's bytes. Each is a JSON array of byte values, not a hex
+   string, and either can be `null`. The event is recorded once. When the
+   swap is loaded again, the templates are taken from this event's data and
+   are not built again.
+2. *`MakerPaymentSpentByWatcher` and `TakerPaymentRefundedByWatcher`.* The
+   taker records these only while it loads a saved swap at start-up, never
+   while a swap is running. It does so only when the record holds
+   `WatcherMessageSent` and both coins opt in. In release builds it does so
+   only once the swap start time plus one lock duration (the taker lock time)
+   has passed. For the refund stages the bound is the swap start time plus
+   1.5 × lock duration. These factors are the defaults; the operator's
+   `watcher_conf` does not change them. Depending on the stage at which the
+   swap resumes, the taker then looks for a watcher's action:
+   - *At `STAGE-AWAIT-TAKER-PAYMENT-SPEND`.* The taker searches for a spend of
+     its own taker payment.
+     - If it finds a claim, it records `TakerPaymentSpent` with the secret
+       read from that claim. It then looks at the maker payment. A claim of
+       the maker payment whose output 0 pays the taker's own address is
+       recorded as `MakerPaymentSpentByWatcher`, and the swap resumes at
+       `STAGE-CONFIRM-MAKER-PAYMENT-SPEND`. If the maker payment is not
+       claimed, the swap resumes at `STAGE-SPEND-MAKER-PAYMENT`. If the maker
+       payment was refunded, the swap fails to load.
+     - If it finds a refund of the taker payment whose output 0 pays the
+       taker's own address, it records `TakerPaymentRefundedByWatcher` and
+       the swap resumes at `STAGE-FINISH`.
+     - If it finds nothing, the swap resumes as recorded.
+   - *At `STAGE-SPEND-MAKER-PAYMENT`.* The same look at the maker payment.
+   - *At `STAGE-REFUND-PREPARE` or `STAGE-REFUND-EXECUTE`.* If the taker
+     payment was refunded as above, the taker records
+     `TakerPaymentRefundedByWatcher`. If it was claimed, the swap fails to
+     load. If neither is found, the swap resumes as recorded.
+   - *Any other stage:* nothing changes.
+
+   The data of `MakerPaymentSpentByWatcher` is the claim's transaction
+   identifier (`tx_hex`, `tx_hash`). The data of
+   `TakerPaymentRefundedByWatcher` is the refund's identifier, or `null`.
+   Each event is saved at once. A found transaction whose output 0 does not
+   pay the taker's own address makes the swap fail to load. The events record
+   what happened, not who did it: a matching claim or refund is recorded as a
+   watcher's, whoever broadcast it.
+3. *Vocabularies.* The `success_events` array has 14 entries when the swap
+   uses watchers: the 12 watcher-free entries plus `WatcherMessageSent` and
+   `MakerPaymentSpentByWatcher`. The `error_events` array has the same 17
+   entries in both cases, `TakerPaymentRefundedByWatcher` among them. The
+   taker chooses the success list when it first writes the swap's record: the
+   watcher list if `use_watchers` is on and both coins opt in. The list does
+   not depend on whether a watcher message is sent later. This agrees with
+   chapter 51 R32A. The publicly documented 13-entry list matches neither
+   row's output, and the corpus cannot say what that list was taken from.
+
+**Item 8 — Configuration keys.** At neither row does the coins file have a
+watcher key. `MM2.json` has three watcher keys:
+- `is_watcher` (R22);
+- `use_watchers` (R22);
+- `watcher_conf`, an object with four numeric members:
+  - `wait_taker_payment`: seconds, 60 by default (item 1.1);
+  - `wait_maker_payment_spend_factor`: a factor of the lock duration, 1.0 by
+    default (item 2.4);
+  - `refund_start_factor`: a factor of the lock duration, 1.5 by default
+    (items 2.1 and 5);
+  - `search_interval`: seconds, 300 by default (item 2.1).
+
+A missing member takes its default. A member of the wrong type anywhere in the
+object replaces the whole object with the defaults. Unknown members are
+ignored. The object is read each time a watcher starts, and it applies to that
+watcher. The taker's own detection of item 7.2 always uses the defaults. The
+retry budget of the fee validation (R13) and the six-hour entry expiry (R15)
+are fixed and have no keys. No other watcher configuration key exists at
+either row. *This repository (checked 2026-12-20; not corpus-sourced):* it
+reads no `watcher_conf` key.
+
+**Item 9 — The maker-payment field.** The payload's maker-payment identifier
+carries the maker payment's 32-byte identifier, in the orientation of R6b:
+the displayed, reversed transaction id for a UTXO coin, and the Keccak hash in
+natural order for an EVM coin. It is taken from the maker payment that the
+taker recorded. Admission does not check its length. The watcher uses the
+field only in the first case of item 2.4, to fetch the maker payment. There,
+a value the coin's lookup refuses stops the watcher without claiming (the
+UTXO lookup needs exactly 32 bytes), and so does a payment that cannot be
+found. When the claim of the taker payment is found at or after the taker
+lock time, the field is not used.
+
+**Item 10 — The EVM watcher.**
+
+1. *Contract methods.* The watcher always uses the reward form of the swap
+   contract's methods:
+   - it claims with `receiverSpendReward` and refunds with
+     `senderRefundReward`;
+   - it decodes the payment's call input as `ethPaymentReward` for the coin,
+     and as `erc20PaymentReward` for a token.
+
+   Before it sends either call, it reads the payment's state through the
+   contract's `payments` view, and it goes on only while the state is "sent".
+   The call goes to the contract that the payment transaction called. The
+   watcher signs the call with its own account key on that chain, pays the
+   gas, and uses the coin's gas limit for that operation.
+2. *Claim arguments.* In order:
+   - the payment id, from the payment call;
+   - the amount: the transaction value for the coin, or the call's amount
+     for a token;
+   - the secret;
+   - the token address (zero for the coin);
+   - the sender: the payment transaction's sender;
+   - the receiver: the address of the payload signer's key, that is the
+     taker;
+   - the payment call's three reward arguments, copied unchanged.
+3. *Refund arguments.* In order:
+   - the payment id;
+   - the amount, as for the claim;
+   - the secret hash, from the payment call;
+   - the token address;
+   - the sender: the payload signer's address;
+   - the receiver, from the payment call;
+   - the three reward arguments, copied unchanged.
+
+   This record does not cover who pays the reward, how much, or how its
+   recipient is bound. Those are the held-back reward question.
+4. *Opt-in.* At both rows the EVM opt-in is decided at run time. It is on
+   when the process environment variable `USE_WATCHER_REWARD` is set, to any
+   value, and off otherwise. At `v2.6.0-beta` the EVM watcher methods are
+   always compiled in. At `v3.0.0-beta` they are compiled in only by a
+   non-default build feature. Without that feature, the EVM coin carries the
+   trait defaults even when the variable is set.
+5. *Contract interface at `v3.0.0-beta`.* At `v3.0.0-beta` the swap-contract
+   interface bundled with the build no longer has any of the reward-form
+   methods. So even a build that has the feature cannot encode either watcher
+   action. At `v2.6.0-beta` the bundled interface has them.
+
+**Item 11 — Tokens.** QRC20 opts out at both rows: it keeps the trait default
+and implements no watcher method. An ERC-20 token is the same coin
+implementation as its EVM platform coin, so it follows item 10 exactly: the
+same environment variable at both rows, and the same build feature at
+`v3.0.0-beta`. The EVM watcher methods refuse the NFT kinds. SLP opts out, as
+R17's note says, and so do Lightning, the shielded coin, Tendermint and Sia.
+
+**Item 12 — Watcher-topic subscription at relays and seeds.** A reference node
+subscribes to a coin's watcher topic only when both hold:
+- `is_watcher` is set;
+- the coin was activated through the legacy `enable` RPC, the native-daemon
+  route.
+
+Activation through the legacy `electrum` RPC, or through any task-based or v2
+activation method, subscribes to nothing. The same route subscribes to the
+transaction-helper topic, and only for a native-mode UTXO coin. So a reference
+relay or seed without `is_watcher` never subscribes to watcher topics.
+Delivery to it and through it rests on chapter 28 R11a: a relay passes a
+message to its consumer whether or not it is subscribed, and forwards it. A
+non-relay forwards nothing. A relay with `is_watcher` set processes every
+watcher message delivered to it, subscribed or not. The following is an
+inference from the public gossipsub specification and was not checked further
+in this round: a non-relay watcher whose coins were not activated through
+`enable` receives no watcher messages.
+
+Chapter 51 R50B's reference note says that a relay which is not subscribed
+does not forward transaction-helper messages. That sentence and chapter 28
+R11a's delivery to an unsubscribed relay cannot both hold. This round relied
+on R11a and did not settle the conflict for the transaction-helper topic.
+
+**Item 14 — Watcher jobs are not persisted.** A watcher's jobs live in memory
+only: the running watcher and its de-duplication entry (R14, R15). Nothing is
+written to storage, and a restarted watcher has no record of earlier jobs.
+When an online taker publishes its payload again (item 18), the restarted
+watcher treats the copy as a new payload: it admits it again (item 16) and
+runs it from the first state. That works only while the age check of R10b
+still passes, that is while the fee transaction's lock-time field is no older
+than the lock duration. A taker that has gone offline publishes nothing more,
+so a restarted watcher cannot pick up that taker's swap again.
+
+**Item 15 — The maker side.** The maker publishes nothing on a watcher topic.
+It has no handler for watcher messages, and its swap logic reads neither
+`is_watcher` nor `use_watchers`. The node's own watcher skips a payload whose
+swap id is one of the node's own legacy swaps (item 16). The maker's other
+watcher-related surface is reward-related payment arguments. They belong to
+the held-back reward question and are not described here. The maker's
+publications on the transaction-helper topic are those of R24.
+
+**Item 16 — Admission and limits.** At both rows there is no cap on running
+watchers, neither per publisher nor in total, and no per-publisher throttling.
+A node admits a payload only when all of the following hold:
+- `is_watcher` is set;
+- the envelope decodes and its signature verifies (item 20);
+- the lock duration is exactly 7,800, 31,200 or 78,000 seconds: the
+  reference's standard payment lock duration and its fourfold and tenfold
+  multiples, in release builds;
+- the swap id is not one of the node's own legacy swaps;
+- no watcher for the same fee identifier is running on this node (R14, R15);
+- the fee field is 32 bytes (R6a);
+- both coins are enabled locally and opt in (R16).
+
+A payload that fails any of these is dropped. A copy of a payload whose
+watcher is already running is dropped silently. Each admitted fee identifier
+starts its own watcher.
+
+> **Code-quality finding (informative; trigger: the source states the gap).**
+> The reference's own source marks two checks as incomplete: the admission
+> checks before a watcher starts, and the absence of any validation of the
+> maker payment. Two observable consequences follow:
+> - a publisher can start one watcher per fee identifier it makes up, and
+>   each such watcher costs the RPC lookups of the fee-validation retry
+>   budget (R13, R10b) before it stops;
+> - the claim depends on a maker payment the watcher never checked (items 1.4
+>   and 9).
+>
+> A Reloaded watcher should bound admissions per publisher and in total
+> before it accepts envelope extensions. On the wire this is parity-neutral,
+> because a refused payload changes nothing a peer validates.
+
+**Item 18 — When the taker hands off to watchers.**
+
+1. *First message.* The taker publishes one watcher message as soon as the
+   taker payment's broadcast has returned. This happens inside
+   `STAGE-SEND-TAKER-PAYMENT`, before that step's events are saved. The legacy
+   taker never waits for its own payment's confirmations, so this message
+   comes before any confirmation wait. The watcher's own wait of item 1 comes
+   later.
+2. *Repeats.* In `STAGE-AWAIT-TAKER-PAYMENT-SPEND` the taker publishes the
+   message again every 600 seconds. The first repeat comes 600 seconds after
+   the stage begins, not at once.
+3. *End.* Publication stops when that stage ends. It ends when the claim of
+   the taker payment is found, or when the wait reaches the taker payment's
+   lock time and the swap moves to the refund chain. It also stops when the
+   swap or the node stops. Nothing is published in later stages: not during
+   the claim, the refund wait or the refund.
+4. *After a restart.* A swap that resumes in that stage with the templates
+   recorded (item 7.1) publishes again on the 600-second cadence, the first
+   message 600 seconds after the stage begins. There is no immediate single
+   message on resumption.
+5. *Without templates.* A swap without recorded templates publishes nothing.
+   This covers the case where building a template failed (item 3.2).
+
+R13's 10-second interval is Reloaded's own value. The reference interval is
+the one chapter 51 R30 already states.
+
+**Item 19 — The watcher's own transactions on the transaction-helper topic.**
+This confirms R24 item 1 and item 5 for the watcher. The watcher's claim goes
+on the maker coin's topic and its refund on the taker coin's topic. Each is
+published once after the attempt, whether the broadcast succeeded or the
+backend refused a transaction that had been built. The envelope is signed with
+the node's own key, which belongs to no swap, never with the taker's key. The
+transactions themselves are signed as follows. A UTXO transaction carries only
+the taker's signature, and the watcher signs nothing in it. An EVM call is
+signed by the watcher's own account key (item 10.1).
+
+**Item 20 — A payload the watcher cannot decode.**
+
+1. *Encoding.* The envelope and the payload are MessagePack, through the
+   public `rmp-serde` crate at version 0.14.4, which both rows pin. The signed
+   wrapper holds three things: the signer's public key, the signature and the
+   payload bytes. The payload is the message enum, encoded as a map with one
+   entry: the variant's index (0 for the taker payload of R6) maps to the
+   variant's data. The taker payload is a record encoded by position, as an
+   array, in this order:
+   1. swap id;
+   2. secret hash;
+   3. claim template;
+   4. refund template;
+   5. swap start time;
+   6. lock duration;
+   7. taker-coin ticker;
+   8. fee identifier;
+   9. taker-payment identifier;
+   10. taker-coin start block;
+   11. taker-payment confirmations;
+   12. taker-payment notarization flag (nil when absent);
+   13. maker-coin ticker;
+   14. maker key;
+   15. maker-payment identifier;
+   16. maker-coin start block.
+2. *What fails.* Decoding fails on:
+   - a signature that does not verify;
+   - a variant index other than 0;
+   - a variant map with more or fewer than one entry;
+   - a record with fewer positions than these;
+   - a value of the wrong type.
+
+   At these rows the decoder reads the record's declared positions and
+   ignores further trailing positions, so a record with extra trailing
+   elements decodes and the extras are dropped.
+3. *What happens.* A message that fails to decode is dropped with an error
+   line in the log. The publisher is not banned, penalized or scored: no
+   peer scoring is configured at either row. At a node with `is_watcher`
+   set, a message that fails to decode is not passed on by the consumer's
+   propagate call, even when the node is a relay. A relay's forwarding on
+   receipt (chapter 28 R11a) still happens before that call, so a relay
+   forwards such a message once rather than twice. A node without
+   `is_watcher` does not decode watcher messages, and a relay forwards them
+   as R23 says.
+
+So a Reloaded-only variant on the legacy topic is dropped by reference
+watchers, with no penalty to the publisher. A Reloaded-only field appended at
+the end of the record is ignored by them.
+
+**Item 21 — Template outputs.** The reference watcher checks neither
+template's outputs (their count, destinations or values), its fee or its lock
+time. It broadcasts the refund template exactly as it received it, and the
+claim template with only its first input's scriptSig rebuilt (item 4). Its
+only check on a template is the redeem-script push of the refund template
+(item 1.3). Of the claim template it uses only the first two pushes. The
+chain enforces the taker's `SIGHASH_ALL` signature over every output, so any
+output a template carries was signed by the taker. The reference taker's
+detection after restart (item 7.2) checks only that output 0 of a found claim
+or refund pays the taker's own address. It looks at no further output. A
+found transaction whose output 0 is not the taker's makes the swap fail to
+load. So a UTXO template with more outputs after output 0 passes both a
+reference watcher and a reference taker's restart, as long as output 0 stays
+the taker's. An EVM watcher builds its own calls (item 10), so this question
+does not arise there.
+
+**Item C — Where this record differs from earlier text of this chapter.** The
+earlier text stays as written (chapter 01).
+- *R3, R21 and R22:* "subscribes at activation" holds at the reference
+  only for the route that item 12 names.
+- *R12:* the reference has four successful outcomes and one error outcome
+  (item 2.5).
+- *R13 and R20:* the reference cadence is a single message and then a
+  600-second repeat, which ends with the wait for the spend (item 18).
+  Reloaded's 10 seconds is a Reloaded value and not parity.
+- *R17, the reference-position note:* at `v3.0.0-beta` the UTXO-standard
+  opt-in depends on the key policy, as that note says. At `v2.6.0-beta` it is
+  unconditional. The observable result is the same: at `v2.6.0-beta` a UTXO
+  coin whose key policy withholds the private key cannot derive the swap's
+  HTLC key, so it cannot run a swap at all. The note's "build-environment
+  flag" for EVM is precisely the run-time variable of item 10.4, plus, at
+  `v3.0.0-beta` only, a build feature.
+- *R23:* the exception of item 20.3.
+- *R6b, R10b, R22 and R24* otherwise agree with this record.
 
 ## 9.11 Tests
 
@@ -659,6 +1230,18 @@ D6. **Per-node de-duplication keyed on a variable-length field.**
   ([Chapter 20](20-siacoin-integration.md) §20.10 D7), the
   fourth family added to R17's eligible set and the record
   of which coin-trait watcher methods it implements.
+- *Added 2026-12-20 with §9.10A (passed the KDF Dirty Gate on 2026-12-20,
+  measure 0.02, as part of that candidate):*
+  - the MessagePack specification, and the published crate `rmp-serde`
+    version 0.14.4, the version both reference rows pin. The crate's
+    behavior is what item 20 records. Earliest-commit identifier not
+    recorded (chapter 01 R14 gap).
+  - the Electrum protocol method `blockchain.scripthash.get_history`, and
+    the Bitcoin Core RPC `listsinceblock` with its wallet-only scope
+    (item 2).
+  - BIP 113 (median-time-past lock-time rule), through chapter 51 R88
+    (item 5).
+  - the public gossipsub specification, through chapter 28 R11a (item 12).
 
 ## 9.14 Baseline Verifications
 
@@ -905,3 +1488,74 @@ V3. The publish-subscribe overlay the substrate rides on is
   blocks. *Measure:* 0.02, read against the standard that any discretionary
   finding fails a chapter; dictated-interop and public-surface tokens were
   excluded from the measured set.
+- *Scoped addition (2026-12-20, KDF Spec Reader, watcher round) -- §9.10A
+  with its three code-quality findings, the status notes of that
+  date under R3, R13, R17 and R23, the addition of that date to §9.13, and
+  the status note of that date under chapter 51 R30.* **KDF Dirty Gate:
+  PASS on 2026-12-20, measure 0.02, no leak findings (chapter 01 R40).**
+
+  *Dirty Gate clearance (chapter 01 T1, R40).* The clearance covers the
+  candidate this item names. It is complete and not pending. The three
+  elements of the R39 scope attestation, in corpus-free terms:
+  - *Extent.* The watcher subsystem of the legacy (v1) swap protocol:
+    - lifecycle and admission;
+    - the taker's hand-off, publication and restart detection;
+    - for UTXO coins: building the templates, validation, the spend search
+      and inserting the secret;
+    - the EVM watcher's contract surface and its opt-in;
+    - topic subscription and message dispatch;
+    - payload encoding and the pinned encoder version.
+
+    The comparison was at `v3.0.0-beta`, with about 15 files read, and at
+    `v2.6.0-beta`, with a between-row diff of 5 watcher-related files and
+    about 5 more files read. The held-back questions (rewards; the second
+    swap-protocol version) were not compared.
+  - *Method.* Reading, with mechanical cross-checks: row diffs, a
+    tree-identity check, inspection of the contract interface, and pattern
+    scans of the added lines. This repository's gate script was not run,
+    because the candidate has no code blocks.
+  - *Measure.* 0.02, read against the standard that any discretionary
+    finding fails the candidate.
+
+  *Inputs.* The forbidden corpus at the rows `v2.6.0-beta` and `v3.0.0-beta`
+  of chapter 02 §2.15A. The working tree read for the second row has a tree
+  identical to that row's tagged commit. The first row was read from its
+  tagged commit and compared with the second. The corpus was consulted only
+  to establish the following:
+  - what the watcher checks on the taker payment of a UTXO coin, and how it
+    searches for that payment's claim or refund;
+  - the parameters of the two UTXO templates;
+  - how the watcher inserts the secret into the claim template, and how it
+    refunds;
+  - which keys sign which object, single-key and HD;
+  - the taker's watcher events, their data and the start-up detection of a
+    watcher's action, and the two event vocabularies;
+  - the `MM2.json` watcher keys and their defaults;
+  - the maker-payment field;
+  - the EVM watcher's contract methods, its arguments and its opt-in;
+  - the token families' opt-in;
+  - the activation route that subscribes the watcher topic;
+  - that watcher jobs are not persisted;
+  - that the maker has no hand-off;
+  - the admission conditions and the absence of limits;
+  - when the taker publishes;
+  - the watcher's transaction-helper publications;
+  - the decode outcome for a payload that does not parse;
+  - that the watcher does not check template outputs.
+
+  *What crosses.* Behavior; dictated configuration keys (`is_watcher`,
+  `use_watchers`, `watcher_conf` and its four members); the operator-facing
+  environment variable `USE_WATCHER_REWARD`; public RPC and event names;
+  public contract-interface method names; and wire-observable encoding facts.
+  No private identifier, function body, helper decomposition, error, log or
+  comment text was reproduced. The two findings that a source comment
+  prompted are restated as behavior.
+
+  *Other inputs.* The public crate `rmp-serde` 0.14.4 (R5, crates.io). This
+  repository's own code was used for two cross-checks: the watcher message
+  interval constant, and the absence of a `watcher_conf` read. The vendored
+  gossipsub copy was also consulted, for relay delivery to the consumer
+  (chapter 28 R11a). None of these is corpus-sourced.
+
+  *Not covered.* The two held-back questions (rewards; the second
+  swap-protocol version). Nothing was run.
