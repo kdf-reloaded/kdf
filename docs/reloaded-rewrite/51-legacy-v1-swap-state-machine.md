@@ -3098,8 +3098,11 @@ mined and costs its fee.
    - Every read of the counterparty's payment, also inside a refund step.
      One is the maker's look at the taker payment before its refund
      (§51.6A). Another is a read that the counterparty's refund is
-     confirmed. These keep two agreeing hosts. Only the reads of the own
-     refund that follow them may take a single answer.
+     confirmed. Another is the look of `recover_funds_of_swap` at the
+     payment that a confirmed claim spends (the status note of 2026-12-20
+     at the end of §51.6M). These keep two agreeing hosts. Only the reads of
+     the own refund that follow them may take a single answer. A claim that
+     this look sends again is a claim step.
    - The checks at the swap start, and the readiness check.
 4. *No setting.* The route is fixed behavior. No parameter turns it on or off.
    The setting `swap_evidence_allow_single_host` does not change it, since
