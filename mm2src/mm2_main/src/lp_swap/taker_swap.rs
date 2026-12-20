@@ -3968,7 +3968,10 @@ impl TakerSwap {
                     },
                     RecordedClaimSent::BuildAnew(text) => info!(
                         "Swap {}: the recorded claim {:02x} of the {} maker payment was not taken ({}); a new claim is built",
-                        self.uuid, recorded.tx_hash, ticker, text
+                        id_for_log(&self.uuid),
+                        recorded.tx_hash,
+                        ticker,
+                        text
                     ),
                 }
             }

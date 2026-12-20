@@ -581,6 +581,8 @@ mod tests {
     /// recovery looks at the claim (plan `legacy-claim-finality-and-fee-raise`, part 2): found at the swap's count, it
     /// is refused as before; when the look finds the taker payment unspent, the claim is sent again with the secret
     /// that the recorded claim gives.
+    // The scripted chain exists only in the native tests.
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_recreated_maker_record_looks_at_its_claim_and_claims_with_the_recorded_secret() {
         use crate::mm2::lp_swap::legacy_claim_wait::scripted::{ops, script, tx, with_chain, Chain, Look};

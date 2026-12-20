@@ -2657,7 +2657,10 @@ impl MakerSwap {
                     },
                     RecordedClaimSent::BuildAnew(text) => info!(
                         "Swap {}: the recorded claim {:02x} of the {} taker payment was not taken ({}); a new claim is built",
-                        selfi.uuid, recorded.tx_hash, ticker, text
+                        id_for_log(&selfi.uuid),
+                        recorded.tx_hash,
+                        ticker,
+                        text
                     ),
                 }
             }
@@ -2846,7 +2849,7 @@ impl MakerSwap {
                 if taker_refund_shown {
                     info!(
                         "Swap {}: the taker payment on {} was refunded by the taker after the confirmed claim; the maker payment on {} is refunded",
-                        self.uuid,
+                        id_for_log(&self.uuid),
                         self.taker_coin.ticker(),
                         self.maker_coin.ticker()
                     );
