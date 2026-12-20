@@ -6551,6 +6551,15 @@ pairings where the *other* side is a coin family that has no native
 > before this note; the TRON payment path will carry the 32-byte value
 > as R72A requires. The cleared text above is unchanged.
 
+> *Status note (2026-12-20, Reloaded-original), the TRON leg of R72A.*
+> The TRON payment path is built and carries the 32-byte value: the
+> payment send, the validation of the counterparty payment and the spend
+> search take the swap's secret hash as 32 bytes and refuse another width
+> with a typed error, before any transaction is built or any node is
+> asked. TRON swaps are switched on from this date (chapter 21, the status
+> notes of 2026-12-20), so the arm above now selects the secret hash of
+> every new swap with a TRON coin.
+
 **R72A.** *Every leg consumes the one shared value; each coin family's
 own construction decides how.* R71's `secret_hash` is computed once per
 swap and used identically by both legs (R71); it is never renegotiated,
@@ -9097,3 +9106,8 @@ reference rows alike.
   T85. They record the maintainer's decisions of 2026-12-19 and rest on this
   repository's code. Reloaded-original; they take no reference input and no
   forbidden-class input and change no sentence of the chapter.
+- *Clean-side addition of 2026-12-20 (TRON swaps on):* the status note of
+  that date after the note on the TRON arm of R72 (the TRON leg of R72A).
+  It rests on this repository's code and on chapter 21. Reloaded-original;
+  it takes no reference input and no forbidden-class input and changes no
+  sentence of the chapter.

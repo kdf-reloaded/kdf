@@ -187,6 +187,12 @@ pub trait SwapOps {
     /// through [`MarketCoinOps::send_raw_tx_bytes`]. The default is `false`.
     fn claim_is_utxo_transaction(&self) -> bool { false }
 
+    /// For a coin whose claim expires and which has no read of a kept transaction ([`SwapOps::read_kept_transaction`]),
+    /// a TRON coin: the seconds after which a claim sent is no longer waited for: its expiry, the grace for node lag
+    /// and the lag of the solidified state that a look reads. The taker's confirm stage signs a new claim only after
+    /// a look that agrees the payment is unspent, and at least this long after it signed the last claim. `None`, the default, for every other coin.
+    fn claim_expiry_bound_secs(&self) -> Option<u64> { None }
+
     fn send_taker_refunds_payment(
         &self,
         taker_payment_tx: &[u8],

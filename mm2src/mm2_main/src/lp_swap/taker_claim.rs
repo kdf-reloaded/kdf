@@ -235,6 +235,10 @@ struct ConfirmRun<'a> {
     extra: Option<KeptClaim>,
     /// Whether the current claim can never be mined and no new one was sent yet.
     new_claim_due: bool,
+    /// For a coin whose claim expires ([`SwapOps::claim_expiry_bound_secs`]): when this run signed its last claim, or,
+    /// after a restart, when a look first agreed that the payment is unspent. A new claim waits for the bound from here (the expiry of
+    /// the claim, a grace for node lag and the lag of the solidified state a look reads).
+    claim_expiry_from: Option<u64>,
     /// The resends of a claim that was mined and failed, in this run.
     resends: u32,
     next_resend_at: u64,
@@ -993,6 +997,7 @@ impl TakerSwap {
             extra,
             claim,
             new_claim_due: false,
+            claim_expiry_from: None,
             resends: 0,
             next_resend_at: entered_at,
             next_look_at: not_past_the_lead(entered_at, entered_at + interval, lock),
@@ -1193,6 +1198,7 @@ impl TakerSwap {
             run.next_look_at = not_past_the_lead(looked_at, looked_at + interval, lock);
             let is_utxo = coin.claim_is_utxo_transaction();
             let may_send = look_may_be_followed_by_a_send(&look, is_utxo, false);
+            let agreed_unspent = matches!(look, ClaimLook::Nothing);
             match look {
                 ClaimLook::Spent(tx) => {
                     run.unanswered.answered();
@@ -1271,6 +1277,14 @@ impl TakerSwap {
                     false => None,
                 };
             }
+            let expiry_bound = coin.claim_expiry_bound_secs();
+            let expired_claim_is_due = match expiry_bound {
+                Some(bound) if agreed_unspent => {
+                    let from = *run.claim_expiry_from.get_or_insert(looked_at);
+                    looked_at >= from.saturating_add(bound)
+                },
+                _ => false,
+            };
             let reason = match self.ask_about_kept_claim(&mut run.kept, pace).await {
                 BeforeSend::Held(tx) => {
                     if tx.tx_hash() != run.claim.tx_hash {
@@ -1282,8 +1296,15 @@ impl TakerSwap {
                     self.say_claim_is_unread(&mut run.unread_claim_warned, &run.kept, pace);
                     return None;
                 },
-                BeforeSend::NoKeptClaim if !run.new_claim_due => return None,
+                // A claim that expires (TRON) is replaced only in a round whose look agreed the payment is unspent,
+                // and only after the claim can no longer land; no claim is kept for such a coin.
+                BeforeSend::NoKeptClaim if !(expired_claim_is_due || expiry_bound.is_none() && run.new_claim_due) => {
+                    return None
+                },
                 BeforeSend::NoKeptClaim | BeforeSend::Sign => match run.kept.as_ref() {
+                    None if self.maker_coin.claim_expiry_bound_secs().is_some() => {
+                        "the claim was not found on the chain and has expired"
+                    },
                     None => "another transaction used its nonce",
                     Some(kept) if kept.unread => "its state cannot be read",
                     Some(_) => "no node holds it",
@@ -1326,6 +1347,7 @@ impl TakerSwap {
             Ok(tx) => {
                 run.set_claim(identifier(&tx));
                 run.kept = self.claim_to_ask_about(Some(tx));
+                run.claim_expiry_from = Some(now);
                 run.next_look_at = not_past_the_lead(now, now + pace.claim.rebroadcast_interval_secs, lock);
                 None
             },
@@ -1391,6 +1413,7 @@ impl TakerSwap {
                 run.set_claim(identifier(&tx));
                 run.kept = self.claim_to_ask_about(Some(tx));
                 run.new_claim_due = false;
+                run.claim_expiry_from = Some(pace.now());
             },
             Err(err) if is_send_stopped_before_signing(&err.get_plain_text_format()) => {
                 return Some(confirm_stopped());
@@ -1404,6 +1427,7 @@ impl TakerSwap {
                     run.set_claim(identifier(&held));
                 }
                 run.new_claim_due = run.kept.is_none();
+                run.claim_expiry_from = Some(pace.now());
             },
         }
         let now = pace.now();

@@ -3153,8 +3153,9 @@ impl EthCoin {
                         }),
                 )
             },
-            // V1 Ethereum HTLC refund; TRON refund is a separate flow. TRON coins are wallet-only while
-            // `TRON_SWAPS_AVAILABLE` is `false` (CRD ch.21 R-D1, R21.B3), so a swap never reaches this branch.
+            // V1 Ethereum HTLC refund; TRON refund is a separate flow. `send_taker_refunds_payment` and
+            // `send_maker_refunds_payment` hand a TRON coin to `tron_refund` before they get here, so a TRON swap
+            // does not reach this arm; it refuses instead of panicking.
             EthCoinType::Tron | EthCoinType::Trc20 { .. } => Box::new(futures01::future::err(TransactionErr::Plain(
                 ERRL!("a TRON refund is sent by tron::swap::watch before this point"),
             ))),
@@ -3654,9 +3655,9 @@ impl EthCoin {
                         );
                     }
                 },
-                // V1 ETH/ERC20 payment validation; TRON HTLC payments use a
-                // separate validator. TRON coins are wallet-only while
-                // `TRON_SWAPS_AVAILABLE` is `false` (CRD ch.21 R-D1, R21.B3), so a swap never reaches this branch.
+                // V1 ETH/ERC20 payment validation; TRON HTLC payments use a separate validator.
+                // `validate_maker_payment` and `validate_taker_payment` hand a TRON coin to `tron_validate_payment`
+                // before they get here, so a TRON swap does not reach this arm; it refuses instead of panicking.
                 EthCoinType::Tron | EthCoinType::Trc20 { .. } => {
                     return ERR!("a TRON payment is validated by tron::swap::watch before this point");
                 },
@@ -3701,9 +3702,9 @@ impl EthCoin {
         let func_name = match self.coin_type {
             EthCoinType::Eth => "ethPayment",
             EthCoinType::Erc20 { .. } => "erc20Payment",
-            // V1 ETH/ERC20 search; TRON spend search uses TRON HTTP API.
-            // TRON coins are wallet-only while
-            // `TRON_SWAPS_AVAILABLE` is `false` (CRD ch.21 R-D1, R21.B3), so a swap never reaches this branch.
+            // V1 ETH/ERC20 search; TRON spend search uses TRON HTTP API. `search_for_swap_tx_spend_my` and
+            // `search_for_swap_tx_spend_other` hand a TRON coin to `tron_watch::search_for_spend` before they get
+            // here, so a TRON swap does not reach this arm; it refuses instead of panicking.
             EthCoinType::Tron | EthCoinType::Trc20 { .. } => {
                 return ERR!("a TRON spend is searched by tron::swap::watch before this point");
             },

@@ -161,7 +161,7 @@ pub const TAKER_ERROR_EVENTS: [&str; 14] = [
 
 #[path = "reopen_finished.rs"] mod reopen_finished;
 #[path = "taker_claim.rs"] mod taker_claim;
-pub(crate) use reopen_finished::{reopen_candidate, spawn_reopen_checks, REOPEN_LOOKBACK_SECS};
+pub(crate) use reopen_finished::{reopen_candidate, spawn_reopen_checks, ReopenCandidate, REOPEN_LOOKBACK_SECS};
 pub use reopen_finished::{MakerPaymentSettled, MakerPaymentSettlement};
 
 pub fn stats_taker_swap_dir(ctx: &MmArc) -> PathBuf { ctx.dbdir().join("SWAPS").join("STATS").join("TAKER") }
@@ -4546,8 +4546,9 @@ pub struct TradingVolumeResponse {
 pub enum TradingRpcError {
     #[display(fmt = "No such coin: {}", coin)]
     NoSuchCoin { coin: String },
-    /// The coin cannot trade, so it has no taker volume: a TRON coin while `coins::TRON_SWAPS_AVAILABLE` is `false`
-    /// (CRD ch.21 R21.10B.9, status note of 2026-11-29). Only `max_taker_vol` answers it.
+    /// The coin cannot trade, so it has no taker volume: a TRON coin whose coins-config entry says `wallet_only`, or
+    /// any TRON coin while `coins::TRON_SWAPS_AVAILABLE` is `false` (CRD ch.21 R21.10B.9). Only `max_taker_vol`
+    /// answers it.
     #[display(fmt = "Coin {} is wallet only", coin)]
     CoinIsWalletOnly { coin: String },
     #[display(fmt = "Internal error: {}", _0)]
@@ -4579,8 +4580,8 @@ async fn max_taker_vol_v2_impl(
         .await
         .map_to_mm(TradingRpcError::Internal)?
         .or_mm_err(|| TradingRpcError::NoSuchCoin { coin: req.coin.clone() })?;
-    // A TRON coin cannot trade while TRON swaps are off, so it has no taker volume (CRD ch.21 R21.10B.9, status
-    // note of 2026-11-29). Refused with the typed wallet-only answer, as on `max_maker_vol` and `trade_preimage`,
+    // A TRON coin that cannot trade (its entry says `wallet_only`, or TRON swaps are off) has no taker volume (CRD
+    // ch.21 R21.10B.9). Refused with the typed wallet-only answer, as on `max_maker_vol` and `trade_preimage`,
     // before the balance and the fee figure are asked from the coin. `trade_with` is only a ticker for the DEX fee
     // rate: no figure is asked from that coin.
     if is_tron_ticker_without_swaps(&ctx, &req.coin) {
@@ -4630,7 +4631,7 @@ async fn max_taker_vol_impl(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>, 
         Ok(None) => return ERR!("No such coin: {}", req.coin),
         Err(err) => return ERR!("!lp_coinfind({}): {}", req.coin, err),
     };
-    // As in the versioned form: a TRON coin has no taker volume while TRON swaps are off.
+    // As in the versioned form: a TRON coin that cannot trade has no taker volume.
     if is_tron_ticker_without_swaps(&ctx, &req.coin) {
         return ERR!("Coin {} is wallet only", req.coin);
     }

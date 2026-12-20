@@ -4046,18 +4046,20 @@ mod tests {
             }
         }
 
-        /// CRD ch.21 R-D1, R21.B3: while TRON swaps are switched off, an unfinished saved swap whose maker or taker
-        /// coin is a TRON coin (by the coins-config protocol) is not resumed at startup, in the legacy swap files
-        /// and in both v2 storages. Its record stays as it was, unfinished, and its coins are not asked for. An
-        /// unrelated unfinished swap is still kick-started.
+        /// CRD ch.21 R-D1, R21.B3: TRON has V1 swaps only. With TRON swaps on, an unfinished saved legacy swap whose
+        /// maker or taker coin is a TRON coin (by the coins-config protocol) is resumed at startup and its coins
+        /// are asked for, while an unfinished saved version-2 swap that names a TRON coin is not resumed, in either
+        /// v2 storage: its record stays as it was, unfinished, and its coins are not asked for. An unrelated
+        /// unfinished swap is still kick-started.
         #[test]
-        fn saved_swaps_with_a_tron_coin_are_not_resumed_at_startup() {
+        fn saved_v2_swaps_with_a_tron_coin_are_not_resumed_at_startup() {
             use crate::mm2::lp_swap::maker_swap::{MakerSavedSwap, MakerSwapEvent as LegacyMakerEvent};
             use crate::mm2::lp_swap::saved_swap::{SavedSwap, SavedSwapIo};
-            use crate::mm2::lp_swap::{my_swap_file_path, my_swaps_dir, swap_kick_starts, tron_swap_skip_message};
+            use crate::mm2::lp_swap::{my_swaps_dir, swap_kick_starts, tron_swap_skip_message,
+                                      tron_v2_swap_skip_message};
             use std::collections::HashSet;
 
-            const { assert!(!coins::TRON_SWAPS_AVAILABLE) };
+            const { assert!(coins::TRON_SWAPS_AVAILABLE) };
             let dbdir = std::env::temp_dir().join(format!("kdf-tron-saved-swaps-{}", Uuid::new_v4()));
             let ctx = MmCtxBuilder::default()
                 .with_conf(serde_json::json!({
@@ -4098,7 +4100,6 @@ mod tests {
             };
             let legacy_tron = legacy("DOC", "TRX");
             let legacy_plain = legacy("DOC", "MARTY");
-            let legacy_tron_file = std::fs::read(my_swap_file_path(&ctx, &legacy_tron)).unwrap();
 
             let mut maker_storage = MakerSwapStorage::new(ctx.clone());
             let (v2_maker_tron, v2_maker_plain) = (Uuid::new_v4(), Uuid::new_v4());
@@ -4115,17 +4116,17 @@ mod tests {
 
             let needed = block_on(swap_kick_starts(ctx.clone())).unwrap();
 
-            // The coins to enable come from the swaps that are resumed alone: no TRON ticker is among them.
+            // The coins to enable come from the swaps that are resumed: the legacy TRON swap is one of them, and no
+            // coin of a version-2 TRON swap is among them (the plain version-2 swap names DOC and MARTY).
             assert_eq!(
                 needed,
-                ["DOC", "MARTY"].iter().map(|c| c.to_string()).collect::<HashSet<_>>()
+                ["DOC", "MARTY", "TRX"]
+                    .iter()
+                    .map(|c| c.to_string())
+                    .collect::<HashSet<_>>()
             );
 
             // The skipped records are untouched and still unfinished.
-            assert_eq!(
-                std::fs::read(my_swap_file_path(&ctx, &legacy_tron)).unwrap(),
-                legacy_tron_file
-            );
             let unfinished: HashSet<Uuid> = block_on(maker_storage.get_unfinished()).unwrap().into_iter().collect();
             assert!(unfinished.contains(&v2_maker_tron) && unfinished.contains(&v2_maker_plain));
             assert_eq!(
@@ -4134,15 +4135,19 @@ mod tests {
             );
             assert_eq!(block_on(taker_storage.get_unfinished()).unwrap(), vec![v2_taker_tron]);
 
-            // The log line names the swap and the reason; a swap without a TRON coin gets none.
+            // The version-2 gate names the swap and the reason, whatever the switch says; a swap without a TRON coin
+            // gets none.
             assert_eq!(
-                tron_swap_skip_message(&ctx, &legacy_tron, "DOC", "TRX").unwrap(),
+                tron_v2_swap_skip_message(&ctx, &v2_maker_tron, "USDT-TRC20", "MARTY").unwrap(),
                 format!(
-                    "Not resuming saved swap {legacy_tron} (DOC/TRX): TRON swaps are not available in this build; \
-                     the saved swap is kept"
+                    "Not resuming saved swap {v2_maker_tron} (USDT-TRC20/MARTY): TRON has no version-2 swap; the \
+                     saved swap is kept"
                 )
             );
-            assert!(tron_swap_skip_message(&ctx, &v2_maker_tron, "USDT-TRC20", "MARTY").is_some());
+            assert!(tron_v2_swap_skip_message(&ctx, &v2_taker_tron, "DOC", "TRX").is_some());
+            assert!(tron_v2_swap_skip_message(&ctx, &legacy_plain, "DOC", "MARTY").is_none());
+            // The legacy gate lets every legacy swap through while TRON swaps are on.
+            assert!(tron_swap_skip_message(&ctx, &legacy_tron, "DOC", "TRX").is_none());
             assert!(tron_swap_skip_message(&ctx, &legacy_plain, "DOC", "MARTY").is_none());
         }
 

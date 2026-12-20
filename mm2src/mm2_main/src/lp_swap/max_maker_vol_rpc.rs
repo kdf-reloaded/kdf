@@ -68,8 +68,8 @@ pub enum MaxMakerVolRpcError {
     },
     #[display(fmt = "No such coin: {}", coin)]
     NoSuchCoin { coin: String },
-    /// The coin cannot trade, so it has no maker volume: a TRON coin while `coins::TRON_SWAPS_AVAILABLE` is `false`
-    /// (CRD ch.21 R21.10B.9, status note of 2026-11-29).
+    /// The coin cannot trade, so it has no maker volume: a TRON coin whose coins-config entry says `wallet_only`, or
+    /// any TRON coin while `coins::TRON_SWAPS_AVAILABLE` is `false` (CRD ch.21 R21.10B.9).
     #[display(fmt = "Coin {} is wallet only", coin)]
     CoinIsWalletOnly { coin: String },
     #[display(fmt = "Transport error: {}", _0)]

@@ -346,11 +346,17 @@ mod tests {
         key[31] = 1;
 
         let protocols = [
-            ("TRX", json!({}), CoinProtocol::TRX { network: Network::Nile }),
-            ("USDT-TRC20", json!({ "decimals": 6 }), CoinProtocol::TRC20 {
-                platform: "TRX".to_owned(),
-                contract_address: "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t".to_owned(),
+            ("TRX", json!({ "wallet_only": true }), CoinProtocol::TRX {
+                network: Network::Nile,
             }),
+            (
+                "USDT-TRC20",
+                json!({ "decimals": 6, "wallet_only": true }),
+                CoinProtocol::TRC20 {
+                    platform: "TRX".to_owned(),
+                    contract_address: "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t".to_owned(),
+                },
+            ),
         ];
         for (ticker, conf, protocol) in protocols {
             let ctx = MmCtxBuilder::default().into_mm_arc();

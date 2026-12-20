@@ -1593,6 +1593,14 @@ notes of 2026-11-20). The sentences of R55.4.7 and of the "Reloaded status" box
 after R55.4.9 that say TRX and TRC20 are refused in this beta describe the tree
 until this date; the Solana part of R55.4.7 is unchanged.
 
+*Status note (2026-12-20), TRON swaps on (pointer).* The note above
+describes the tree until this date for the swap side. `TRON_SWAPS_AVAILABLE`
+is `true` from this date: a TRON coin is wallet-only only when its
+coins-config entry says `wallet_only`, and a TRON coin that can trade needs
+`swap_contract_address` on every route, the legacy `enable` and `electrum`
+included. Chapter 21, the status notes of 2026-12-20 at R21.B2 and R21.B3,
+govern.
+
 **D55.6** *Re-activation of a passive platform coin.* The reference release
 treats a platform coin that was disabled while dependent tokens stayed active
 (a passive coin) as re-activatable by the platform activation methods
@@ -1889,3 +1897,8 @@ R55.4.5 and the error body of R55.1.10.
   hardware-wallet context state. It rests on this repository's own code and on
   chapter 47's note of the same date; no forbidden-class input, so it needs no
   Dirty Gate pass. No cleared sentence is edited.
+- *Reloaded-original addition (2026-12-20) -- the pointer note of that date
+  after the status note "the suspension ends" of D55.5.* It names the status
+  notes of that date in chapter 21 and states no behavior of its own; no
+  forbidden-class input, so it needs no Dirty Gate pass. No cleared sentence
+  is edited.

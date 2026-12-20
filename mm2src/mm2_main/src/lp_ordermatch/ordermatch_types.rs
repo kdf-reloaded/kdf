@@ -187,8 +187,8 @@ fn is_untradable_coin(coin: &MmCoinEnum) -> bool { matches!(coin, MmCoinEnum::So
 /// Why a coin cannot trade, judged by the coins configuration alone, so the coin does not have to be active:
 /// the family for a Lightning coin, for Solana (the platform coin and both token forms), for Tendermint (platform
 /// coin or token) while [`coins::TENDERMINT_SWAPS_AVAILABLE`] is `false` and for TRON (TRX or TRC20) while
-/// [`coins::TRON_SWAPS_AVAILABLE`] is `false`; "wallet-only" for an entry with `wallet_only` set and for a coin
-/// without an entry. `None` for a coin that can trade (CRD ch.60 R60.6.5).
+/// [`coins::TRON_SWAPS_AVAILABLE`] is `false`; "wallet-only" for an entry with `wallet_only` set (a TRON entry with
+/// it among them) and for a coin without an entry. `None` for a coin that can trade (CRD ch.60 R60.6.5).
 pub(crate) fn untradable_reason_by_conf(ctx: &MmArc, ticker: &str) -> Option<&'static str> {
     let conf = coin_conf(ctx, ticker);
     if conf.is_null() {

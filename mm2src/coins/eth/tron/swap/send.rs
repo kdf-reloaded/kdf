@@ -81,7 +81,15 @@ const RECEIPT_POLL_MAX: usize = 200;
 /// How long after its expiry an approval that no node knows is still waited for, in milliseconds of chain time; and
 /// how far past the latest expiration a payment transaction of a swap may carry the agreed head time must be before
 /// the own-payment question answers "not sent" (CRD ch.51 R100, ch.21 §21.11D). Node lag is what it covers.
-const EXPIRY_GRACE_MS: i64 = 30_000;
+pub(super) const EXPIRY_GRACE_MS: i64 = 30_000;
+/// The solidified blocks trail the head by about 19 blocks of 3 s, rounded up to a whole minute, in seconds.
+pub(crate) const SOLIDIFICATION_LAG_SECS: u64 = 60;
+/// The seconds after which a TRON transaction sent is no longer waited for: its lifetime ([`DEFAULT_EXPIRATION_SEC`],
+/// counted from the head it was built on), plus [`EXPIRY_GRACE_MS`], plus [`SOLIDIFICATION_LAG_SECS`], so that a
+/// claim mined at the end of its window shows in the solidified state a look reads. A claim sent longer ago than this
+/// and not seen is gone.
+pub(crate) const CLAIM_EXPIRY_BOUND_SECS: u64 =
+    DEFAULT_EXPIRATION_SEC + (EXPIRY_GRACE_MS / 1000) as u64 + SOLIDIFICATION_LAG_SECS;
 /// The lifetime of a TRON transaction, counted from the time of the head block it was built on, in milliseconds.
 const TX_LIFETIME_MS: i64 = DEFAULT_EXPIRATION_SEC as i64 * 1000;
 /// The most pages of the account's transaction listing the own-payment question reads.

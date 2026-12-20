@@ -937,6 +937,32 @@ fn the_start_does_not_wait_for_the_coins_of_a_finished_swap() {
     node.ctx.stop().unwrap();
 }
 
+/// With TRON swaps on, a finished legacy taker swap that names a TRON coin is a candidate of the look at the start, as
+/// one without a TRON coin is: the look goes through the spend search and the fee figures of the coin, which a TRON
+/// coin answers from its own reads (tested in the `coins` crate). The candidate is the same, whether the coins
+/// configuration knows the TRON coin or not.
+#[test]
+fn a_finished_swap_with_a_tron_coin_is_a_candidate_of_the_start() {
+    use crate::mm2::lp_swap::reopen_candidate_of_the_start;
+    const { assert!(coins::TRON_SWAPS_AVAILABLE) };
+
+    start_clock();
+    let node = Node::finished(clock() + 100 * HOUR, ReopenEnding::SendFailed, "TRX");
+    let swap = SavedSwap::Taker(node.record());
+    let tron_ctx = MmCtxBuilder::default()
+        .with_conf(serde_json::json!({ "coins": [{ "coin": "TRX", "mm2": 1,
+            "protocol": { "type": "TRX", "protocol_data": { "network": "Nile" } } }] }))
+        .into_mm_arc();
+    let plain_ctx = MmCtxBuilder::default().into_mm_arc();
+    for ctx in [&tron_ctx, &plain_ctx] {
+        assert_eq!(
+            reopen_candidate_of_the_start(ctx, &swap, clock()),
+            Some(node.candidate())
+        );
+    }
+    node.ctx.stop().unwrap();
+}
+
 // ---- the member `maker_payment_settled` of a run that ends on the maker's refund ----
 
 /// A run that ends on the maker's confirmed refund saves the member with its failure event, in the send stage and in
