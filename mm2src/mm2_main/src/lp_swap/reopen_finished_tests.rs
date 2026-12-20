@@ -9,8 +9,8 @@ use super::*;
 use crate::mm2::lp_swap::recovery_record::{record_attempt, record_confirmed_claim, recovered_later_of, RecoveredLater,
                                            RecoveryBroadcast};
 use crate::mm2::lp_swap::swap_v2_common::{RecoveryInFlight, RECOVERY_IN_FLIGHT};
-use crate::mm2::lp_swap::taker_swap::reopen_finished::{check_candidates, reopen_ending, ReopenCandidate, ReopenEnding,
-                                                       ReopenPace, REOPEN_LOOKBACK_SECS};
+use crate::mm2::lp_swap::taker_swap::reopen_finished::{announce_candidates, check_candidates, reopen_ending,
+                                                       ReopenCandidate, ReopenEnding, ReopenPace, REOPEN_LOOKBACK_SECS};
 use crate::mm2::lp_swap::{swap_kick_starts, RecoveredSwapAction, RecoveryStage};
 use coins::{CoinsContext, TradeFee};
 use common::mm_number::MmNumber;
@@ -469,6 +469,90 @@ fn a_claimed_payment_is_settled_and_not_looked_at_again() {
     }
 }
 
+/// Sets the swap's maker-coin confirmation count in the record of `node`.
+fn with_maker_coin_count(node: &Node, count: u64) {
+    let mut record = node.record();
+    match &mut record.events[0].event {
+        TakerSwapEvent::Started(data) => data.maker_payment_confirmations = count,
+        other => panic!("{other:?}"),
+    }
+    block_on(SavedSwap::Taker(record).save_to_db(&node.ctx)).unwrap();
+}
+
+/// The confirmations each read asked for.
+fn counts_asked() -> Vec<u64> { with_chain(|c| c.read_args.iter().map(|args| args.1).collect()) }
+
+/// Maintainer decision of 2026-12-18: a found claim is written as final only with the swap's own maker-coin count,
+/// read on every coin. At a count of three a claim below it writes nothing and is looked at again in the next round;
+/// at three confirmations it is written as before.
+#[test]
+fn a_found_claim_is_final_only_at_the_swaps_maker_coin_count() {
+    for utxo in [false, true] {
+        start_clock();
+        let node = Node::finished(clock() + 100 * HOUR, ReopenEnding::SendFailed, "ticker");
+        if utxo {
+            utxo_coin();
+        }
+        with_maker_coin_count(&node, 3);
+        let before = node.file();
+        stop_at(&node, clock() + ROUND / 2);
+        script(Chain {
+            looks: [Look::Spent(tx(9))].into(),
+            reads: [pending()].into(),
+            ..Default::default()
+        });
+        node.check(vec![node.candidate()]);
+        assert_eq!(
+            node.file(),
+            before,
+            "utxo {utxo}: a claim below the count writes nothing"
+        );
+        assert!(node.entries().is_empty(), "utxo {utxo}");
+        assert_eq!(counts_asked(), [3], "utxo {utxo}");
+
+        let mut node = node;
+        node.ctx = context(&node.dir);
+        let coins_ctx = CoinsContext::from_ctx(&node.ctx).unwrap();
+        block_on(coins_ctx.add_coin(MmCoinEnum::Test(TestCoin::default()))).unwrap();
+        script(Chain {
+            looks: [Look::Spent(tx(9))].into(),
+            reads: [Ok(())].into(),
+            ..Default::default()
+        });
+        node.check(vec![node.candidate()]);
+        assert_eq!(counts_asked(), [3], "utxo {utxo}");
+        let record = node.record();
+        assert_eq!(
+            record.maker_payment_settled.as_ref().map(|settled| settled.result),
+            Some(MakerPaymentSettlement::Claimed),
+            "utxo {utxo}"
+        );
+        let later = node.recovered_later().unwrap();
+        assert_eq!(later.tx_hash, tx(9).tx_hash());
+        assert!(later.confirmed_at.is_some());
+        assert!(handed().is_empty());
+    }
+}
+
+/// At a count of one nothing changes: a coin whose claim is not a UTXO transaction reads nothing, and the found claim
+/// is written at once.
+#[test]
+fn a_found_claim_at_a_count_of_one_is_not_read_on_a_coin_that_is_not_utxo() {
+    start_clock();
+    let node = Node::finished(clock() + 100 * HOUR, ReopenEnding::SendFailed, "ticker");
+    with_maker_coin_count(&node, 1);
+    script(Chain {
+        looks: [Look::Spent(tx(9))].into(),
+        ..Default::default()
+    });
+    node.check(vec![node.candidate()]);
+    assert_eq!(ops(), ["look"]);
+    assert_eq!(
+        node.record().maker_payment_settled.map(|settled| settled.result),
+        Some(MakerPaymentSettlement::Claimed)
+    );
+}
+
 /// A maker payment refunded to the maker, final: the member says so, no claim is written, and the swap is not
 /// recoverable. Without the confirmation of a UTXO refund nothing is written.
 #[test]
@@ -894,12 +978,13 @@ fn a_run_that_ends_on_the_refund_saves_the_member_with_the_failure() {
     }
 }
 
-/// A record whose failure event set the member and whose run goes on (an older record without the finish): the claim
-/// and its confirmation remove the member, and the swap is answered as getting the claim later.
+/// A record whose failure event set the member and that then gets a claim and its confirmation (an older record
+/// without the finish): the claim and its confirmation remove the member when they are saved. A run of such a record
+/// no longer claims: it refunds the taker payment (`a_resume_after_the_failure_event_refunds`).
 #[test]
 fn a_claim_after_the_failure_event_removes_the_member() {
     start_clock();
-    let mut node = Node::new(clock() + 100 * HOUR);
+    let node = Node::new(clock() + 100 * HOUR);
     let swap = node.load().0;
     let failure = TakerSavedEvent {
         timestamp: 5,
@@ -908,17 +993,16 @@ fn a_claim_after_the_failure_event_removes_the_member() {
     block_on(save_my_taker_swap_event(&node.ctx, &swap, failure)).unwrap();
     assert!(node.settled().is_some());
     assert!(!node.record().is_recoverable());
-    script(Chain {
-        sends: [Ok(tx(5))].into(),
-        then_read: confirms(&[5]),
-        ..Default::default()
-    });
-    assert_eq!(node.restart(followed::QUICK), claimed_by(5));
+    for event in [
+        TakerSwapEvent::MakerPaymentSpent(ident(&tx(5))),
+        TakerSwapEvent::MakerPaymentSpendConfirmed,
+    ] {
+        let saved = TakerSavedEvent { timestamp: 6, event };
+        block_on(save_my_taker_swap_event(&node.ctx, &swap, saved)).unwrap();
+        assert_eq!(node.record().maker_payment_settled, None);
+    }
     let record = node.record();
-    assert_eq!(record.maker_payment_settled, None);
     assert!(!record.is_recoverable());
-    let later = node.recovered_later().unwrap();
-    assert_eq!(later.tx_hash, tx(5).tx_hash());
 }
 
 /// `is_recoverable` is false with the member, whatever its result and the ending; without it a record of a failed
@@ -1174,4 +1258,142 @@ fn a_claim_of_another_sender_is_waited_for_while_a_node_knows_it() {
             false => assert_eq!(sends, 1, "{:?}", ops()),
         }
     }
+}
+
+// ---- the taker payment of a swap whose maker payment was refunded ----
+
+/// The line of a candidate at the start names both payments.
+#[test]
+fn the_line_of_a_candidate_names_both_payments() {
+    start_clock();
+    let node = Node::finished(clock() + 100 * HOUR, ReopenEnding::SendFailed, "ticker");
+    script(Chain::default());
+    announce_candidates(&[node.candidate()], pace());
+    assert_eq!(lines_at(Level::Info), [format!(
+        "Swap {} (ticker/ticker) is finished and its maker payment may be unclaimed or its taker payment unrefunded; \
+         it is looked at when both coins are activated",
+        node.uuid
+    )]);
+}
+
+/// The maker payment is refunded to the maker and final, and the taker payment is unspent: the member and the removal
+/// of the finish are one write, the swap goes to the kick-start, and its run refunds the taker payment. A maker payment
+/// worth less than the fee of its claim does not hold this up. Both endings of a record.
+#[test]
+fn a_refunded_maker_payment_with_an_unspent_taker_payment_reopens_the_swap_for_its_refund() {
+    for ending in [ReopenEnding::SendFailed, ReopenEnding::ConfirmFailed] {
+        for small in [false, true] {
+            start_clock();
+            let mut node = Node::finished(clock() + 100 * HOUR, ending, "ticker");
+            if small {
+                // The maker amount of the record is 3.54932734.
+                fee_of_the_claim("3.54922734", "ticker");
+            }
+            let events_before = node.record().events;
+            let looks = own_payment_in_order(vec![|| Ok(None)]);
+            let refunds = refunds_of_the_taker_payment();
+            script(Chain {
+                looks: [Look::Refunded(tx(REFUND))].into(),
+                ..Default::default()
+            });
+            node.check(vec![node.candidate()]);
+            let case = format!("{ending:?}, small {small}");
+            assert_eq!(handed(), [node.uuid], "{case}");
+            assert_eq!(looks.get(), 1, "{case}");
+            let record = node.record();
+            assert!(!record.is_finished(), "{case}");
+            assert_eq!(record.events[..], events_before[..events_before.len() - 1], "{case}");
+            assert_eq!(
+                record.maker_payment_settled.as_ref().map(|settled| settled.result),
+                Some(MakerPaymentSettlement::Refunded),
+                "{case}"
+            );
+            assert_eq!(reopen_ending(&record, clock()), None, "{case}");
+            let info = lines_at(Level::Info);
+            assert!(
+                info.contains(&format!(
+                    "Swap {}: the ticker maker payment was refunded to the maker in {} and the ticker taker payment is \
+                     not spent by the maker; the swap is reopened and resumed at the refund of the taker payment",
+                    node.uuid,
+                    hash_of(&tx(REFUND))
+                )),
+                "{case}: {info:?}"
+            );
+
+            script(Chain::default());
+            assert_eq!(
+                node.restart(followed::QUICK),
+                [
+                    TakerSwapEvent::TakerPaymentRefunded(ident(&tx(MY_REFUND))),
+                    TakerSwapEvent::Finished
+                ],
+                "{case}"
+            );
+            assert_eq!(refunds.get(), 1, "{case}");
+            assert!(ops().is_empty(), "{case}: {:?}", ops());
+            let record = node.record();
+            assert_eq!(record.is_success(), Ok(false), "{case}");
+            assert!(!record.is_recoverable(), "{case}");
+            assert_eq!(reopen_ending(&record, clock()), None, "{case}");
+        }
+    }
+}
+
+/// The maker payment is refunded to the maker and final, and the taker payment is spent: the swap is settled as
+/// before, without a reopen and without a refund.
+#[test]
+fn a_refunded_maker_payment_with_a_spent_taker_payment_is_settled() {
+    start_clock();
+    let node = Node::finished(clock() + 100 * HOUR, ReopenEnding::SendFailed, "ticker");
+    let events = node.record().events;
+    let looks = own_payment_in_order(vec![|| Ok(Some(FoundSwapTxSpend::Spent(tx(SPENT_BY))))]);
+    script(Chain {
+        looks: [Look::Refunded(tx(REFUND))].into(),
+        ..Default::default()
+    });
+    node.check(vec![node.candidate()]);
+    assert_eq!(looks.get(), 1);
+    assert!(handed().is_empty());
+    let record = node.record();
+    assert_eq!(record.events, events);
+    assert_eq!(
+        record.maker_payment_settled.as_ref().map(|settled| settled.result),
+        Some(MakerPaymentSettlement::Refunded)
+    );
+    assert!(!record.is_recoverable());
+}
+
+/// A look at the taker payment without an answer: nothing is written, and the swap is looked at again in the next
+/// round, when the taker payment is found unspent and the swap is reopened for its refund.
+#[test]
+fn a_look_at_the_taker_payment_without_an_answer_writes_nothing() {
+    start_clock();
+    let node = Node::finished(clock() + 100 * HOUR, ReopenEnding::SendFailed, "ticker");
+    let before = node.file();
+    let path = my_swap_file_path(&node.ctx, &node.uuid);
+    let looks = own_payment_in_order(vec![|| Err("no answer of node.example:443".to_owned()), || Ok(None)]);
+    let seen_before_the_second = Rc::new(RefCell::new(None));
+    let seen = seen_before_the_second.clone();
+    let mut made = 0;
+    script(Chain {
+        then_look: Some(Box::new(move |_| {
+            made += 1;
+            if made == 2 {
+                *seen.borrow_mut() = Some(std::fs::read(&path).unwrap());
+            }
+            Look::Refunded(tx(REFUND))
+        })),
+        ..Default::default()
+    });
+    node.check(vec![node.candidate()]);
+    let maker_looks = times_of("look");
+    assert_eq!(maker_looks.len(), 2);
+    assert!(maker_looks[1] - maker_looks[0] >= ROUND, "{maker_looks:?}");
+    assert_eq!(looks.get(), 2);
+    assert_eq!(seen_before_the_second.borrow().as_deref(), Some(before.as_slice()));
+    assert_eq!(handed(), [node.uuid]);
+    assert_eq!(
+        node.settled().map(|settled| settled.result),
+        Some(MakerPaymentSettlement::Refunded)
+    );
 }

@@ -366,6 +366,9 @@ the last error and the time of the next try. To try at once, for example after y
 A taker swap that an older version ended without its claim is looked at again when the node starts and both coins are
 enabled; the log names each such swap. When the maker payment is still unspent, the swap goes on and claims it.
 
+When the maker took its own payment back and your taker payment is still unspent, the swap refunds your payment by
+itself; swaps that older versions ended this way are refunded when the node starts and both coins are enabled.
+
 ## 8. Logs and data
 
 - **Log.** The node logs to its standard output. With `MM_LOG` set to a path that ends in `.log`, it writes the log

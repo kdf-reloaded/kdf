@@ -12,11 +12,15 @@
 //! - it is spent by the claim or refunded to the maker, and that is final: the record keeps its events and gets the
 //!   member `maker_payment_settled`, so that the next start does not look at it again; a claim is written to the
 //!   recovery record as well, so that a wallet is shown the money that came later;
+//! - it is refunded to the maker, that is final, and the taker payment is unspent (the maker's spend of it that the
+//!   record holds never got into the chain): the record gets the member and loses its finish in one write, and the
+//!   kick-start resumes the swap at the refund of the taker payment;
 //! - every other answer: the swap is looked at again in the next round.
 //!
 //! A check holds the swap lock and the mark of a running recovery for itself only, and writes nothing once the lock is
 //! lost.
 
+use super::taker_claim::TakerPaymentLook;
 use super::*;
 use crate::mm2::lp_swap::legacy_claim_wait::identifier;
 use crate::mm2::lp_swap::recovery_record::record_confirmed_claim;
@@ -190,8 +194,8 @@ pub(crate) fn announce_candidates(candidates: &[ReopenCandidate], pace: ReopenPa
         (pace.report)(
             Level::Info,
             format!(
-                "Swap {} ({}/{}) is finished and its maker payment may be unclaimed; it is looked at when both coins \
-                 are activated",
+                "Swap {} ({}/{}) is finished and its maker payment may be unclaimed or its taker payment unrefunded; \
+                 it is looked at when both coins are activated",
                 candidate.uuid, candidate.maker_coin, candidate.taker_coin
             ),
         );
@@ -443,7 +447,7 @@ async fn look_and_settle(
             CheckEnd::Reopened(Box::new(coins))
         },
         ClaimLook::Spent(claim) => {
-            if !swap.spend_of_maker_payment_is_final(&claim, (pace.now_secs)()).await || ctx.is_stopping() {
+            if !swap.claim_of_maker_payment_is_final(&claim, (pace.now_secs)()).await || ctx.is_stopping() {
                 return CheckEnd::Again;
             }
             record_confirmed_claim(ctx, &uuid, &ticker, &identifier(&claim), now_ms()).await;
@@ -455,6 +459,29 @@ async fn look_and_settle(
         ClaimLook::Refunded(refund) => {
             if !swap.spend_of_maker_payment_is_final(&refund, (pace.now_secs)()).await || ctx.is_stopping() {
                 return CheckEnd::Again;
+            }
+            // The maker payment cannot be claimed any more; the taker payment can still be refunded when the maker's
+            // spend of it never got into the chain. The value of the maker payment does not matter for that.
+            match swap.look_at_taker_payment(pace.look_bound_secs).await {
+                TakerPaymentLook::Spent | TakerPaymentLook::NoPayment => (),
+                TakerPaymentLook::Unspent | TakerPaymentLook::Refunded => {
+                    if ctx.is_stopping() {
+                        return CheckEnd::Again;
+                    }
+                    return reopen_for_refund(ctx, uuid, &refund, &ticker, swap.taker_coin.ticker(), coins, pace).await;
+                },
+                TakerPaymentLook::NoAnswer => {
+                    report(
+                        Level::Debug,
+                        format!(
+                            "Swap {}: the look at the {} taker payment gave no answer, so it is looked at in the next \
+                             round",
+                            uuid,
+                            swap.taker_coin.ticker()
+                        ),
+                    );
+                    return CheckEnd::Again;
+                },
             }
             settle(ctx, uuid, MakerPaymentSettlement::Refunded, &refund, &ticker, pace).await
         },
@@ -471,6 +498,47 @@ async fn look_and_settle(
             CheckEnd::Again
         },
     }
+}
+
+/// Saves the member `maker_payment_settled` with the result `refunded` and removes the finish of the record of `uuid`
+/// in one write, and hands the swap to the kick-start: it resumes at the refund of the taker payment. `refund` is the
+/// maker's refund of the maker payment on `maker_ticker`.
+async fn reopen_for_refund(
+    ctx: &MmArc,
+    uuid: Uuid,
+    refund: &TransactionEnum,
+    maker_ticker: &str,
+    taker_ticker: &str,
+    coins: (MmCoinEnum, MmCoinEnum),
+    pace: ReopenPace,
+) -> CheckEnd {
+    let settled = MakerPaymentSettled {
+        result: MakerPaymentSettlement::Refunded,
+        at: now_ms(),
+    };
+    let reopened = change_candidate_record(ctx, uuid, (pace.now_secs)(), |saved| {
+        saved.maker_payment_settled = Some(settled);
+        saved.events.pop();
+    });
+    if let Err(e) = reopened.await {
+        (pace.report)(
+            Level::Error,
+            format!("Swap {}: the finished swap could not be reopened: {}", uuid, e),
+        );
+        return CheckEnd::Again;
+    }
+    (pace.report)(
+        Level::Info,
+        format!(
+            "Swap {}: the {} maker payment was refunded to the maker in {:02x} and the {} taker payment is not spent \
+             by the maker; the swap is reopened and resumed at the refund of the taker payment",
+            uuid,
+            maker_ticker,
+            refund.tx_hash(),
+            taker_ticker
+        ),
+    );
+    CheckEnd::Reopened(Box::new(coins))
 }
 
 /// Saves `result` as the member `maker_payment_settled` of the record of `uuid`; the events stay as they are.
