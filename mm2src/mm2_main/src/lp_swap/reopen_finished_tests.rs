@@ -469,6 +469,90 @@ fn a_claimed_payment_is_settled_and_not_looked_at_again() {
     }
 }
 
+/// Sets the swap's maker-coin confirmation count in the record of `node`.
+fn with_maker_coin_count(node: &Node, count: u64) {
+    let mut record = node.record();
+    match &mut record.events[0].event {
+        TakerSwapEvent::Started(data) => data.maker_payment_confirmations = count,
+        other => panic!("{other:?}"),
+    }
+    block_on(SavedSwap::Taker(record).save_to_db(&node.ctx)).unwrap();
+}
+
+/// The confirmations each read asked for.
+fn counts_asked() -> Vec<u64> { with_chain(|c| c.read_args.iter().map(|args| args.1).collect()) }
+
+/// Maintainer decision of 2026-12-18: a found claim is written as final only with the swap's own maker-coin count,
+/// read on every coin. At a count of three a claim below it writes nothing and is looked at again in the next round;
+/// at three confirmations it is written as before.
+#[test]
+fn a_found_claim_is_final_only_at_the_swaps_maker_coin_count() {
+    for utxo in [false, true] {
+        start_clock();
+        let node = Node::finished(clock() + 100 * HOUR, ReopenEnding::SendFailed, "ticker");
+        if utxo {
+            utxo_coin();
+        }
+        with_maker_coin_count(&node, 3);
+        let before = node.file();
+        stop_at(&node, clock() + ROUND / 2);
+        script(Chain {
+            looks: [Look::Spent(tx(9))].into(),
+            reads: [pending()].into(),
+            ..Default::default()
+        });
+        node.check(vec![node.candidate()]);
+        assert_eq!(
+            node.file(),
+            before,
+            "utxo {utxo}: a claim below the count writes nothing"
+        );
+        assert!(node.entries().is_empty(), "utxo {utxo}");
+        assert_eq!(counts_asked(), [3], "utxo {utxo}");
+
+        let mut node = node;
+        node.ctx = context(&node.dir);
+        let coins_ctx = CoinsContext::from_ctx(&node.ctx).unwrap();
+        block_on(coins_ctx.add_coin(MmCoinEnum::Test(TestCoin::default()))).unwrap();
+        script(Chain {
+            looks: [Look::Spent(tx(9))].into(),
+            reads: [Ok(())].into(),
+            ..Default::default()
+        });
+        node.check(vec![node.candidate()]);
+        assert_eq!(counts_asked(), [3], "utxo {utxo}");
+        let record = node.record();
+        assert_eq!(
+            record.maker_payment_settled.as_ref().map(|settled| settled.result),
+            Some(MakerPaymentSettlement::Claimed),
+            "utxo {utxo}"
+        );
+        let later = node.recovered_later().unwrap();
+        assert_eq!(later.tx_hash, tx(9).tx_hash());
+        assert!(later.confirmed_at.is_some());
+        assert!(handed().is_empty());
+    }
+}
+
+/// At a count of one nothing changes: a coin whose claim is not a UTXO transaction reads nothing, and the found claim
+/// is written at once.
+#[test]
+fn a_found_claim_at_a_count_of_one_is_not_read_on_a_coin_that_is_not_utxo() {
+    start_clock();
+    let node = Node::finished(clock() + 100 * HOUR, ReopenEnding::SendFailed, "ticker");
+    with_maker_coin_count(&node, 1);
+    script(Chain {
+        looks: [Look::Spent(tx(9))].into(),
+        ..Default::default()
+    });
+    node.check(vec![node.candidate()]);
+    assert_eq!(ops(), ["look"]);
+    assert_eq!(
+        node.record().maker_payment_settled.map(|settled| settled.result),
+        Some(MakerPaymentSettlement::Claimed)
+    );
+}
+
 /// A maker payment refunded to the maker, final: the member says so, no claim is written, and the swap is not
 /// recoverable. Without the confirmation of a UTXO refund nothing is written.
 #[test]

@@ -859,6 +859,17 @@ impl SwapOps for EthCoin {
         Box::new(fut.boxed().compat())
     }
 
+    /// A TRON refund that signed nothing because the agreed payment state before it was undetermined goes back
+    /// through the refund gate (CRD ch.51 R100, ch.39 R39.5.13; see
+    /// [`crate::eth::tron::swap::watch::retriable_refund_rejection`]). Every other refund error of the family is
+    /// terminal, as the trait default.
+    fn retriable_refund_rejection(&self, rejection: &str) -> Option<String> {
+        if self.is_tron_family() {
+            return tron_watch::retriable_refund_rejection(rejection);
+        }
+        None
+    }
+
     fn negotiate_swap_contract_addr(
         &self,
         other_side_address: Option<&[u8]>,

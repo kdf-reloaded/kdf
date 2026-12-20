@@ -198,6 +198,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     payment.
 
   Detail: PR #659; CRD ch.51, second status note of 2026-12-18 at the end of §51.6M.
+- **A legacy swap's claim counts as confirmed only at the swap's own confirmation count.** The maker waits for as
+  many confirmations of its claim of the taker payment as the swap's setting for the taker coin asks for, not for
+  one. The taker already waited for the maker-coin setting. The same count applies when the maker finds its claim
+  before a refund, and when the node's check at start-up finds the taker's claim of a swap that ended as failed:
+  a claim below the count is not recorded as confirmed and is looked at again. A swap on a coin with a setting above
+  one shows as running for longer. Detail: PR #665; CRD ch.51, status note of 2026-12-19 at the end of §51.6M.
 - **A failed send in a legacy swap names its transaction in the swap's events.** Six failure events of a legacy swap
   (`MakerPaymentTransactionFailed`, `TakerPaymentTransactionFailed`, `TakerPaymentSpendFailed`,
   `MakerPaymentSpendFailed`, `MakerPaymentRefundFailed`, `TakerPaymentRefundFailed`) gain the optional member
@@ -246,6 +252,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   the process. While the code is not confirmed, because a node fails or the nodes disagree, the coin's new orders
   and swap starts are not ready, and the readiness check reads it again. A swap that is already running is not
   affected. Detail: PR #672; CRD ch.21, status note of 2026-12-19 at R21.B2.
+- **TRON swap steps that lead to a claim or refund read agreeing nodes.** This prepares TRON swaps, which stay off
+  in this release; no order or swap reaches these steps yet. A TRON transaction now counts as confirmed only when
+  the nodes agree on its receipt in the same block and the lower of their solidified heads puts it at the depth
+  asked; one confirmation therefore means solidified. A node that fails or nodes that disagree make the answer
+  undetermined, and the swap waits: when it validates the counterparty's payment, waits for confirmations, reads the
+  secret from the counterparty's claim, or reads the payment state before a refund, which it then tries again
+  through the refund gate. A claim or refund that the nodes agree was mined and failed ends with the error text the
+  swap recognizes for such a transaction. A TRC20 token approval and the validation of the DEX fee now wait for a
+  solidified receipt. Detail: PR #673; CRD ch.21 R21.11D.10, status note of 2026-12-19 at R21.B5.
 
 #### Start-up and configuration
 
@@ -473,6 +488,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   answered when the coin was enabled: a coin with two hosts, one of them down at that moment, started no swap until
   it was enabled again. Now it does as soon as the second host answers. Detail: PR #647; CRD ch.51 R100,
   status note of 2026-12-16.
+- **The event-log reads of swaps learn the limits of slow EVM nodes and leave out nodes that serve no logs.** These
+  reads look for a swap payment's claim or refund in the `eth_getLogs` answers of each node. Three changes:
+  - **A time limit per request.** When one node is asked on its own, each request now has its own limit of 10
+    seconds. Before, one limit of 10 seconds covered all the requests for one range. A node that took longer than
+    that to refuse a range never got a smaller range, so every read failed the same way. A request that reaches
+    the limit now goes on in the background, up to 30 seconds from its start. A refusal of the range that comes in
+    that time sets the size of the node's next request. At most one such request runs per node.
+  - **Nodes that serve no logs.** A node is now marked as not serving logs when it answers `eth_getLogs` with
+    "method not found" (code -32601), or names the method as not found, not supported, disabled or not available.
+    The same applies, as before, to a node that refuses a single block. Such a node is not asked for logs on its
+    own for an hour; then one request of a single block tries it again. Requests that go to the coin's nodes in
+    turn now ask it last for logs, where before they asked it on every read. An answer to a log request makes the
+    node serve logs again. This replaces the ten-minute pause of a node that refused a single block. An answer that
+    says the blocks are pruned or too old, or that the node limits the rate or number of requests ("request rate
+    exceeded", "too many requests"), is a plain failure. It never marks the node and never lowers its request
+    size.
+  - **One warning per node.** A node's first smaller range or its first refusal writes one WARN line in the log.
+    Later changes of the same node are logged at INFO or DEBUG, and a node that serves logs again writes one INFO
+    line. The transport's own line about a refusal of the range or of logs is now at DEBUG. Other errors keep
+    their WARN line.
+
+  This applies to ETH, ERC20 tokens and the other EVM coins, and to the V1 and V2 swap reads. Nothing needs to be
+  done. Detail: PR #671; CRD ch.17, status note of 2026-12-19 after R17.8.2.
 
 #### HD wallets
 
@@ -994,6 +1032,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   which takes over its open steps.
 - [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 17 added and built: the taker
   refunds its payment when the maker's refund is confirmed and the taker payment is unspent, in PR #659.
+- [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — part 1 built: a
+  legacy swap's claim is confirmed at the swap's own count, in PR #665.
 
 ### Known limitations
 
@@ -1008,6 +1048,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **HD accounts set aside after a change of `derivation_path` are kept until their path is configured again.** No
   method lists them or deletes them. They hold only account keys and address counters, no private keys. Detail:
   PR #666.
+- **A maker swap can show as failed although its claim is in.** When the maker reaches its refund deadline while its
+  claim of the taker payment has fewer confirmations than the swap's setting, the swap ends with a failed refund and
+  stays shown as failed after the claim reaches the count. Detail: PR #665.
 
 ## [0.5.3-beta.1] — 2026-12-12
 

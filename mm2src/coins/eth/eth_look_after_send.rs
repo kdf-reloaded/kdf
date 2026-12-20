@@ -280,7 +280,7 @@ pub(crate) async fn look_after_send(
 
 /// The `CoinWork` of `coin` when it is the registered instance of its ticker; `None` for an instance that is not
 /// registered, or no longer, and when the node is gone.
-async fn registered_work(ctx: &MmWeak, coin: &EthCoin) -> Option<Arc<CoinWork>> {
+pub(crate) async fn registered_work(ctx: &MmWeak, coin: &EthCoin) -> Option<Arc<CoinWork>> {
     let ctx = MmArc::from_weak(ctx)?;
     let coins_ctx = CoinsContext::from_ctx(&ctx).ok()?;
     let coins = coins_ctx.coins.lock().await;
