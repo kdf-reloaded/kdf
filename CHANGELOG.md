@@ -43,7 +43,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   Otherwise the coin's orders pause and a new swap is refused with "fewer than two hosts can read the swap history" or
   "the trusted node cannot read the swap history". Nodes not checked yet count, and a running swap is not affected.
   - *What to do:* list at least two hosts whose nodes serve event logs back to the swap depth; `node_status` shows which
-    nodes can. Detail: PR #677, PR #N.
+    nodes can. Detail: PR #677, PR #687.
 - **Activating a TRON coin that can trade now needs `swap_contract_address`.** TRON swaps are on in this release (see
   "Changed" below). A TRX or TRC20 entry of the coins file without `"wallet_only": true` is a coin that can trade.
   `enable_eth_with_tokens`, `task::enable_eth::init` and the legacy `enable` now refuse its activation without
@@ -656,7 +656,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   history once that route has worked. Every log that comes back is checked against the request. A node that loses its
   filters, hands out a filter id that is too short, or returns logs that do not match the request is not read this way
   for an hour. At most one such read runs per node, and a node that serves `eth_getLogs` gets no filter request.
-  `node_status` gains `logs_via` and `filter_logs` per node. Nothing needs to be done. Detail: PR #N; CRD ch.17, status
+  `node_status` gains `logs_via` and `filter_logs` per node. Nothing needs to be done. Detail: PR #687; CRD ch.17, status
   note of 2026-12-21 after R17.8.2; ch.35, status note of 2026-12-21 after T35.61; ch.64, status note of 2026-12-21.
 
 #### HD wallets

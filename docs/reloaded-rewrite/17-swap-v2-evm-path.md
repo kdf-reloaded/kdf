@@ -1814,8 +1814,8 @@ The chapter relies on one baseline-state claim:
   this repository's own code. The reference's behavior on these points was
   not checked. It takes no forbidden-class input, so chapter 01 R38 is not
   engaged and no gate pass is required. No cleared sentence was edited.
-- *Clean-side addition (2026-12-21) -- the status note of 2026-12-21 after
-  R17.8.2 (logs through a filter) and T17.8.26 to T17.8.30.*
+- *Clean-side addition (2026-12-21, PR #687) -- the status note of
+  2026-12-21 after R17.8.2 (logs through a filter) and T17.8.26 to T17.8.30.*
   Reloaded-original. It records the plan of 2026-12-19 for log reads of
   EVM nodes and the public answers of two BNB Smart Chain hosts to the
   filter methods. Written by a session that never read the forbidden

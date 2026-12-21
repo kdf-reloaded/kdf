@@ -402,8 +402,8 @@ sentences of those chapters it amends is listed in their status notes.
   Reloaded-original; it records the maintainer's decision of 2026-12-19 and
   rests on chapters 35 and 51 and on this repository's code. The forbidden
   corpus was not consulted, and no sentence of the chapter was changed.
-- *Clean-side addition of 2026-12-21:* the status note after the note of
-  2026-12-19 after D64.3 (the filter route in `node_status`) and the test
-  row T64.10. Reloaded-original; it rests on chapters 17 and 35 and on this
+- *Clean-side addition of 2026-12-21 (PR #687):* the status note after the
+  note of 2026-12-19 after D64.3 (the filter route in `node_status`) and the
+  test row T64.10. Reloaded-original; it rests on chapters 17 and 35 and on this
   repository's code. The forbidden corpus was not consulted, and no
   sentence of the chapter was changed.

@@ -4260,8 +4260,9 @@ is decided together with this item.
   rests on chapters 17, 51 and 64 and on this repository's code. It takes no
   forbidden-class input, so chapter 01 R38 is not engaged and no gate pass is
   required. No cleared sentence was edited.
-- *Clean-side addition of 2026-12-21 -- the status note after T35.61 (a
-  node that serves logs only through a filter) with the test row T35.62.*
+- *Clean-side addition of 2026-12-21 (PR #687) -- the status note after
+  T35.61 (a node that serves logs only through a filter) with the test row
+  T35.62.*
   Reloaded-original; it rests on chapter 17 (status note of 2026-12-21 after
   R17.8.2) and on this repository's code. It takes no forbidden-class input,
   so chapter 01 R38 is not engaged and no gate pass is required. No cleared
