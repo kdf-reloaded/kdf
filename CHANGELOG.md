@@ -220,6 +220,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   refund of that payment is final, the node's own payment is refunded. Every other finding is refused and nothing
   is built. The recovery preview answers the same; `recoverable` stays false for such a swap.
   Detail: PR #676; CRD ch.51, status note of 2026-12-20 at the end of §51.6M.
+  - Before the claim is sent again, the node reads its own payment once. When that payment is refunded, or the read
+    gives no answer, the call refuses and builds nothing. Detail: PR #682; CRD ch.51, second status note of
+    2026-12-20 at the end of §51.6M.
 - **A failed send in a legacy swap names its transaction in the swap's events.** Six failure events of a legacy swap
   (`MakerPaymentTransactionFailed`, `TakerPaymentTransactionFailed`, `TakerPaymentSpendFailed`,
   `MakerPaymentSpendFailed`, `MakerPaymentRefundFailed`, `TakerPaymentRefundFailed`) gain the optional member
