@@ -1597,6 +1597,80 @@ fn a_claim_that_dropped_out_is_sent_again() {
     }
 }
 
+/// A coin whose claim expires and which has no read of a kept transaction (TRON), with the bound `bound_secs` of the
+/// expiry; the claim `tx(1)` is recorded, and the looks answer with `look` (from the clock after the look).
+/// Returns the times of the sends and the lines of the warn level.
+fn run_expiring_claim(bound_secs: u64, look: impl FnMut(u64) -> Look + 'static) -> (u64, Vec<u64>, Vec<String>) {
+    let entered = start_clock();
+    let node = node_with_claim(entered + 100 * HOUR);
+    TestCoin::claim_expiry_bound_secs.mock_safe(move |_| MockResult::Return(Some(bound_secs)));
+    let no_read = followed::Coin {
+        has_read: false,
+        ..HELD
+    };
+    followed::coin_answers_about(&[(&tx(1), no_read), (&tx(2), no_read)]);
+    let confirmed_at = entered + 3 * HOUR;
+    script(Chain {
+        reads_last: true,
+        then_look: Some(Box::new(look)),
+        then_read: Some(Box::new(move |now, bytes| {
+            match now >= confirmed_at || tx(2).tx_hex() == bytes {
+                true => Ok(()),
+                false => pending(),
+            }
+        })),
+        sends: [Ok(tx(2))].into(),
+        ..Default::default()
+    });
+    assert_eq!(node.run(followed::QUICK), CONFIRMED);
+    (entered, times_of(SEND), lines_at(Level::Warn))
+}
+
+/// The reason text of the replaced TRON claim.
+const EXPIRED_CLAIM_REASON: &str = "the claim was not found on the chain and has expired";
+
+/// A claim that expires on a coin without the read of a kept transaction (a TRON coin) is replaced after a look that
+/// agrees the payment is unspent and the bound of its expiry has passed since the stage first agreed it (a restart has
+/// no instant of the last claim): the first look only sets the instant, the next one, past the bound, sends one claim.
+#[test]
+fn a_claim_that_expires_is_replaced_after_an_agreed_unspent_look_past_its_bound() {
+    let (entered, sends, warns) = run_expiring_claim(90, |_| Look::Nothing);
+    // The looks are 10 minutes apart: the first one sets the instant, the second one is past the bound.
+    assert_eq!(sends.len(), 1, "{sends:?}");
+    assert!(
+        sends[0] >= entered + 2 * 10 * MINUTE && sends[0] < entered + 3 * HOUR,
+        "{sends:?}"
+    );
+    assert!(
+        warns.iter().any(|line| line.contains(&format!(
+            "is replaced, because {EXPIRED_CLAIM_REASON}; sent a new claim {}",
+            hash_of(&tx(2))
+        ))),
+        "{warns:?}"
+    );
+}
+
+/// Looks without an agreed answer sign nothing for a claim that expires, however long the stage waits.
+#[test]
+fn a_claim_that_expires_is_not_replaced_after_a_look_without_an_agreed_answer() {
+    let (_, sends, _) = run_expiring_claim(90, |_| Look::Unanswered);
+    assert!(sends.is_empty(), "{sends:?}");
+}
+
+/// The bound is counted from the first agreed look: with a bound of 25 minutes and looks 10 minutes apart, the looks
+/// at 10 and 20 minutes after it send nothing, and the one at 30 minutes sends the claim.
+#[test]
+fn a_claim_that_expires_is_not_replaced_before_its_bound_has_passed() {
+    let (_, sends, _) = run_expiring_claim(25 * MINUTE, |_| Look::Nothing);
+    let looks = times_of("look");
+    assert_eq!(sends.len(), 1, "{sends:?}");
+    assert!(sends[0] >= looks[3], "{sends:?} {looks:?}");
+    assert!(
+        looks[3] - looks[0] >= 25 * MINUTE && looks[2] - looks[0] < 25 * MINUTE,
+        "{looks:?}"
+    );
+}
+
 /// The state of the recorded claim can never be read: nothing is signed before 30 minutes before the lock time, and one
 /// new claim is sent then. A stage that begins later sends it at its first look.
 #[test]

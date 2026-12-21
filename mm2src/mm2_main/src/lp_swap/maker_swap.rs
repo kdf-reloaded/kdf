@@ -1880,8 +1880,9 @@ impl MakerSwap {
     ///
     /// The exception is tried only on a taker coin whose claim carries a gas limit; on any other coin nothing is
     /// read and the arm refuses as before. Those coins are the families of R136 whose claim can be mined and fail
-    /// and whose swaps are on (EVM and QRC20), so this is enough today; the other families of R136 (TRON,
-    /// Tendermint, Solana) have their swaps off.
+    /// and whose swaps are on (EVM and QRC20), so this is enough today. A TRON claim carries no gas limit, and the
+    /// send of a TRON claim returns only after the claim is mined at its depth, so nothing is read for it; the
+    /// other families of R136 (Tendermint, Solana) have their swaps off.
     async fn recorded_claim_is_mined_and_failed(&self) -> bool {
         if self.taker_coin.legacy_claim_gas_limit(ClaimGasStep::CAP).is_none() {
             return false;

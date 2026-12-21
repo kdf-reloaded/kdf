@@ -72,7 +72,7 @@ async fn trade_preimage_rpc_impl(
     req: TradePreimageRequest,
 ) -> TradePreimageRpcResult<TradePreimageResponse> {
     // A coin whose coins-config entry says `wallet_only`, and a TRON coin while TRON swaps are off, whatever its
-    // entry says (CRD ch.21 R21.10B.9, status note of 2026-11-29): refused before the coins are looked up.
+    // entry says (CRD ch.21 R21.10B.9): refused before the coins are looked up.
     if is_wallet_only_ticker(&ctx, &req.base) || is_tron_ticker_without_swaps(&ctx, &req.base) {
         return MmError::err(TradePreimageRpcError::CoinIsWalletOnly { coin: req.base });
     }

@@ -688,8 +688,8 @@ fn my_balance_of_a_tron_coin_carries_the_gasfree_address_only_with_a_provider() 
     let node_with_coins = |gasfree: Option<GasFreeBinding>| -> (MmArc, String) {
         let ctx = MmCtxBuilder::new()
             .with_conf(json!({ "rpc_password": "pw", "coins": [
-                { "coin": "TRX", "mm2": 1, "protocol": { "type": "TRX", "protocol_data": { "network": "Nile" } } },
-                { "coin": "USDT-TRC20", "mm2": 1, "decimals": 6, "protocol": { "type": "TRC20", "protocol_data": {
+                { "coin": "TRX", "mm2": 1, "wallet_only": true, "protocol": { "type": "TRX", "protocol_data": { "network": "Nile" } } },
+                { "coin": "USDT-TRC20", "mm2": 1, "decimals": 6, "wallet_only": true, "protocol": { "type": "TRC20", "protocol_data": {
                     "platform": "TRX", "contract_address": CONTRACT } } },
             ] }))
             .into_mm_arc();

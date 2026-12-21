@@ -1398,8 +1398,8 @@ fn an_evm_coin_and_an_erc20_token_are_covered_and_a_coin_of_the_tron_family_is_n
     }
 }
 
-/// A coin of the TRON family has no second broadcast: the op answers the unknown outcome with a fixed text and
-/// sends nothing, whatever the bytes are.
+/// A coin of the TRON family has no second broadcast: bytes that are not a TRON transaction get the unknown outcome
+/// with a fixed text, and nothing is sent.
 #[test]
 fn a_coin_of_the_tron_family_broadcasts_no_recorded_bytes() {
     for coin_type in tron_family() {
@@ -1413,13 +1413,68 @@ fn a_coin_of_the_tron_family_broadcasts_no_recorded_bytes() {
             assert_eq!(
                 fx.rebroadcast(&bytes),
                 RecordedRebroadcast::Unknown(
-                    "a coin of the TRON family does not broadcast a recorded transaction".to_owned()
+                    "the recorded TRON transaction cannot be read; nothing was sent".to_owned()
                 )
             );
         }
         assert_eq!(fx.broadcasts(), [0, 0], "bytes were sent to a node");
         assert_eq!(fx.recorded_nonce(), None, "a nonce is recorded");
     }
+}
+
+/// The bytes of a signed TRON transaction that expires at `expiration_ms`.
+fn recorded_tron_bytes(expiration_ms: i64) -> Vec<u8> {
+    use crate::eth::tron::proto::TransactionRaw;
+    use crate::eth::tron::swap::TronSwapTx;
+
+    let raw = TransactionRaw {
+        expiration: expiration_ms,
+        timestamp: expiration_ms - 60_000,
+        ..Default::default()
+    };
+    TronSwapTx::new(raw, vec![7; 65]).to_bytes()
+}
+
+/// A recorded TRON transaction is judged by its own expiration plus the grace and the lag of the solidified state:
+/// one past that can no longer land, and the recovery goes on with a new transaction (a refusal that no server
+/// knows); one within it may still land, and the recovery is told to call again later. Nothing is sent either way.
+#[test]
+fn a_recorded_tron_transaction_is_judged_by_its_expiration() {
+    use crate::broadcast_watch::RecordedRebroadcast;
+    use crate::eth::tron::swap::send::{recorded_transaction_has_lapsed, SOLIDIFICATION_LAG_SECS};
+
+    let now = common::now_ms() as i64;
+    let lag_ms = 30_000 + SOLIDIFICATION_LAG_SECS as i64 * 1000;
+    for coin_type in tron_family() {
+        let mut fx = Fixture::of_two(Kind::Coin, Takes::Accepts);
+        Arc::get_mut(&mut fx.coin.0)
+            .expect("the coin is not shared yet")
+            .coin_type = coin_type;
+
+        // Past the bound: the recovery goes on with a new transaction.
+        assert!(matches!(
+            fx.rebroadcast(&recorded_tron_bytes(now - lag_ms - 1_000)),
+            RecordedRebroadcast::Refused {
+                known_to_server: false,
+                ..
+            }
+        ));
+        // Within it: nothing is sent, and the text says to call again; it does not say that anything was sent.
+        match fx.rebroadcast(&recorded_tron_bytes(now - lag_ms + 60_000)) {
+            RecordedRebroadcast::NotMade(text) => {
+                assert!(text.contains("call the recovery again"), "{text}");
+                assert!(
+                    text.contains("nothing was sent") && !text.contains("was broadcast"),
+                    "{text}"
+                );
+            },
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(fx.broadcasts(), [0, 0], "bytes were sent to a node");
+    }
+    // The edge: the bound is reached at expiration + grace + lag.
+    assert!(!recorded_transaction_has_lapsed(1_000, 1_000 + lag_ms - 1));
+    assert!(recorded_transaction_has_lapsed(1_000, 1_000 + lag_ms));
 }
 
 /// T69 item 6: the bytes of a signed legacy transaction and of a signed type-2 transaction are read back as the

@@ -894,6 +894,7 @@ mod server_tests {
                 "rpcport": port.max(1024),
                 "rpccors": "http://example.test",
                 "rpc_password": password,
+                "netid": 8762,
                 "coins": coins,
             }))
             .into_mm_arc();
@@ -1124,36 +1125,124 @@ mod server_tests {
         }
     }
 
-    /// A server whose node has a real TRX coin, a real TRC20 token and the test coin `TRADE` active. Neither TRON
-    /// entry of the coins configuration says `wallet_only` (the TRX entry says `false`). Building a TRON coin asks
-    /// no node, and nothing listens at the node address the coins are given, so an answer that needed a node would
-    /// be a failure of the node request. `IDLE-TRC20` (a TRC20 token), `IDLE` and `WALLET` (an entry that says
-    /// `wallet_only`) are configured and not active.
-    fn start_server_with_tron_coins() -> (MmArc, SocketAddr) {
+    /// A loopback stand-in for a TRON full node: it answers the reads a swap fee figure and a balance need with fixed
+    /// bodies (a transaction fee of 1000 SUN per bandwidth unit and an energy fee of 420 SUN, a bandwidth quota that
+    /// covers every transaction, an account of 500 TRX, an energy use of 31000 for every dry run), answers HTTP 404 to
+    /// every other endpoint, and records the path of every request it gets.
+    struct TronFeeNode {
+        url: String,
+        paths: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl TronFeeNode {
+        fn start() -> TronFeeNode {
+            use std::net::TcpListener;
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
+            let url = format!("http://{}", listener.local_addr().expect("local address"));
+            let paths: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+            let recorded = paths.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { continue };
+                    let recorded = recorded.clone();
+                    std::thread::spawn(move || {
+                        let mut received = Vec::new();
+                        let mut buf = [0u8; 4096];
+                        let (head_end, content_length) = loop {
+                            let n = stream.read(&mut buf).unwrap_or(0);
+                            if n == 0 {
+                                return;
+                            }
+                            received.extend_from_slice(&buf[..n]);
+                            let text = String::from_utf8_lossy(&received).into_owned();
+                            if let Some(end) = text.find("\r\n\r\n") {
+                                let length = text[..end]
+                                    .lines()
+                                    .find_map(|line| {
+                                        let (name, value) = line.split_once(':')?;
+                                        name.eq_ignore_ascii_case("content-length")
+                                            .then(|| value.trim().parse::<usize>().ok())?
+                                    })
+                                    .unwrap_or(0);
+                                break (end + 4, length);
+                            }
+                        };
+                        while received.len() < head_end + content_length {
+                            let n = stream.read(&mut buf).unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            received.extend_from_slice(&buf[..n]);
+                        }
+                        let text = String::from_utf8_lossy(&received).into_owned();
+                        let path = text.split_whitespace().nth(1).unwrap_or_default().to_owned();
+                        let (status, body) = match path.as_str() {
+                            "/wallet/getchainparameters" => (
+                                200,
+                                r#"{"chainParameter":[{"key":"getTransactionFee","value":1000},{"key":"getEnergyFee","value":420}]}"#,
+                            ),
+                            "/wallet/getaccountresource" => (200, r#"{"freeNetLimit":100000}"#),
+                            "/wallet/getaccount" => (200, r#"{"balance":500000000,"create_time":1700000000000}"#),
+                            "/wallet/triggerconstantcontract" => (
+                                200,
+                                r#"{"result":{"result":true},"energy_used":31000,"constant_result":[""],"transaction":{"ret":[{}]}}"#,
+                            ),
+                            _ => (404, "{}"),
+                        };
+                        recorded.lock().unwrap().push(path);
+                        let reply = format!(
+                            "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(reply.as_bytes());
+                    });
+                }
+            });
+            TronFeeNode { url, paths }
+        }
+
+        fn requests(&self) -> Vec<String> { self.paths.lock().unwrap().clone() }
+    }
+
+    /// A server whose node has the TRON coins `TRX` and `USDT-TRC20` (entries that can trade, bound to the Nile swap
+    /// contract), `TRXW` and `USDTW-TRC20` (entries that say `wallet_only`) and the test coin `TRADE` active, over
+    /// the stand-in node [`TronFeeNode`]. `IDLE-TRC20` (an entry that says `wallet_only`), `IDLE-TRC20-TRADE` (a TRC20
+    /// token that can trade), `IDLE` and `WALLET` (an entry that says `wallet_only`) are configured and not active.
+    /// Building the coins asks no node but the check of the swap contract of a coin that can trade, which the
+    /// stand-in node cannot confirm and which does not fail the activation.
+    fn start_server_with_tron_coins() -> (MmArc, SocketAddr, TronFeeNode) {
         use coins::eth::tron::tron_coin_from_conf_and_request;
         use coins::{CoinProtocol, CoinsContext, MmCoinEnum, TestCoin};
 
+        let token_protocol = json!({ "type": "TRC20", "protocol_data": {
+            "platform": "TRX", "contract_address": "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t" } });
         let coins = json!([
             { "coin": "TRX", "mm2": 1, "wallet_only": false,
               "protocol": { "type": "TRX", "protocol_data": { "network": "Nile" } } },
-            { "coin": "USDT-TRC20", "mm2": 1, "decimals": 6, "protocol": { "type": "TRC20", "protocol_data": {
-                "platform": "TRX", "contract_address": "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t" } } },
+            { "coin": "USDT-TRC20", "mm2": 1, "decimals": 6, "protocol": token_protocol },
+            { "coin": "TRXW", "mm2": 1, "wallet_only": true,
+              "protocol": { "type": "TRX", "protocol_data": { "network": "Nile" } } },
+            { "coin": "USDTW-TRC20", "mm2": 1, "decimals": 6, "wallet_only": true, "protocol": token_protocol },
             { "coin": "TRADE", "mm2": 1 },
-            { "coin": "IDLE-TRC20", "mm2": 1, "decimals": 6, "protocol": { "type": "TRC20", "protocol_data": {
-                "platform": "TRX", "contract_address": "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t" } } },
+            { "coin": "IDLE-TRC20", "mm2": 1, "decimals": 6, "wallet_only": true, "protocol": token_protocol },
+            { "coin": "IDLE-TRC20-TRADE", "mm2": 1, "decimals": 6, "protocol": token_protocol },
             { "coin": "IDLE", "mm2": 1 },
             { "coin": "WALLET", "mm2": 1, "wallet_only": true },
         ]);
+        let node = TronFeeNode::start();
         let (ctx, addr) = start_server_with_coins(coins.clone());
         crypto::CryptoCtx::init_with_iguana_passphrase(ctx.clone(), "tron trade refusal test passphrase")
             .expect("initialize the crypto context");
         let priv_key = *ctx.secp256k1_key_pair().private().secret;
         let coins_ctx = CoinsContext::from_ctx(&ctx).unwrap();
-        for conf in [&coins[0], &coins[1]] {
+        for conf in [&coins[0], &coins[1], &coins[2], &coins[3]] {
             let ticker = conf["coin"].as_str().unwrap();
             let protocol = CoinProtocol::from_conf_json(conf["protocol"].clone()).unwrap();
-            // Nothing listens on port 1 of the loopback interface; building the coin asks no node.
-            let request = json!({ "urls": ["http://127.0.0.1:1"] });
+            // A coin that can trade is bound to a swap contract (the Nile deployment); a wallet-only coin ignores it.
+            let request = json!({
+                "urls": [node.url],
+                "swap_contract_address": "TTTzsLDg81qoUkiEbeHsKbXZ4rWi1uFpo3",
+            });
             let coin = common::block_on(tron_coin_from_conf_and_request(
                 &ctx, ticker, conf, &request, &priv_key, protocol,
             ))
@@ -1161,19 +1250,24 @@ mod server_tests {
             common::block_on(coins_ctx.add_coin(MmCoinEnum::from(coin))).unwrap();
         }
         common::block_on(coins_ctx.add_coin(MmCoinEnum::Test(TestCoin::new("TRADE")))).unwrap();
-        (ctx, addr)
+        (ctx, addr, node)
     }
 
-    /// CRD ch.21 R-D1, R21.10B.9, R21.B3, T21.10B.15: Reloaded has no TRON swap (`coins::TRON_SWAPS_AVAILABLE`), so
-    /// over the wire a real TRX coin and a real TRC20 token are refused by the routes that start a new trade
-    /// (`setprice`, `buy`, `sell` and the v2 `start_swap`), on either side of the pair, with the usual wallet-only
-    /// answer: the legacy error body with HTTP 500, naming the ticker. Neither coin's config says `wallet_only`.
-    /// No order is created.
-    #[test]
-    fn tron_coins_are_refused_by_the_new_trade_routes() {
-        let (_ctx, addr) = start_server_with_tron_coins();
+    /// Whether an answer of a route that starts a trade is the wallet-only refusal.
+    fn is_wallet_only_refusal(body: &Json) -> bool { body.to_string().contains("is wallet only") }
 
-        for tron in ["TRX", "USDT-TRC20"] {
+    /// CRD ch.21 R-D1, R21.10B.9, R21.B3, T21.10B.15: with TRON swaps on (`coins::TRON_SWAPS_AVAILABLE`) a TRON coin
+    /// follows its coins-config entry. Over the wire a real TRX coin and a real TRC20 token whose entry says
+    /// `wallet_only` are refused by the routes that start a new trade (`setprice`, `buy`, `sell` and the v2
+    /// `start_swap`), on either side of the pair, with the usual wallet-only answer: the legacy error body with HTTP
+    /// 500, naming the ticker; no order is created. A pair of TRON coins whose entries can trade is not refused as
+    /// wallet-only by any of the routes.
+    #[test]
+    fn tron_coins_that_say_wallet_only_are_refused_by_the_new_trade_routes() {
+        const { assert!(coins::TRON_SWAPS_AVAILABLE) };
+        let (_ctx, addr, _node) = start_server_with_tron_coins();
+
+        for tron in ["TRXW", "USDTW-TRC20"] {
             for (base, rel, side) in [(tron, "TRADE", "Base"), ("TRADE", tron, "Rel")] {
                 let wallet_only_error = format!("{side} coin {tron} is wallet only");
 
@@ -1221,27 +1315,26 @@ mod server_tests {
         assert_eq!(body["result"]["taker_orders"], json!({}), "{body}");
     }
 
-    /// CRD ch.21 R21.10B.9, status note of 2026-11-29: while Reloaded has no TRON swap
-    /// (`coins::TRON_SWAPS_AVAILABLE`), the methods that ask a swap fee figure refuse a real TRX coin and a real
-    /// TRC20 token with the wallet-only answer, over the wire, although neither coin's config says `wallet_only`:
-    /// `trade_preimage` (for `setprice`, `buy` and `sell`, the TRON coin as base and as rel), `max_maker_vol` and
-    /// the versioned `max_taker_vol` with the typed `CoinIsWalletOnly`, HTTP 400; the legacy `max_taker_vol` and
-    /// `get_trade_fee` with the legacy error body. No node is asked: nothing listens at the node address of the
-    /// coins, and no answer is a failed node request. A coin that is not active, and a coin that is not a TRON
-    /// coin, get the answer they got before.
+    /// CRD ch.21 R21.10B.9: the methods that ask a swap fee figure refuse a real TRX coin and a real TRC20 token whose
+    /// coins-config entry says `wallet_only` with the wallet-only answer, over the wire, as they do while TRON swaps
+    /// are off for every TRON coin: `trade_preimage` (for `setprice`, `buy` and `sell`, the TRON coin as base and as
+    /// rel), `max_maker_vol` and the versioned `max_taker_vol` with the typed `CoinIsWalletOnly`, HTTP 400; the
+    /// legacy `max_taker_vol` and `get_trade_fee` with the legacy error body. No node is asked for a figure. A coin
+    /// that is not active, and a coin that is not a TRON coin, get the answer they got before.
     #[test]
-    fn tron_coins_are_refused_by_the_trade_figure_methods() {
+    fn tron_coins_that_say_wallet_only_are_refused_by_the_trade_figure_methods() {
         fn preimage(base: &str, rel: &str, swap_method: &str) -> Json {
             json!({ "base": base, "rel": rel, "swap_method": swap_method, "price": 1, "volume": 1 })
         }
-        const { assert!(!coins::TRON_SWAPS_AVAILABLE) };
-        let (_ctx, addr) = start_server_with_tron_coins();
+        const { assert!(coins::TRON_SWAPS_AVAILABLE) };
+        let (_ctx, addr, node) = start_server_with_tron_coins();
+        let asked_before = node.requests().len();
         let legacy_error_ends_with = |answer: &(String, Json), text: &str| {
             assert_legacy_error_body(answer);
             answer.1["error"].as_str().is_some_and(|error| error.ends_with(text))
         };
 
-        for tron in ["TRX", "USDT-TRC20"] {
+        for tron in ["TRXW", "USDTW-TRC20"] {
             let wallet_only = format!("Coin {tron} is wallet only");
 
             for (base, rel) in [(tron, "TRADE"), ("TRADE", tron)] {
@@ -1297,9 +1390,15 @@ mod server_tests {
                 "get_trade_fee must answer the wallet-only text"
             );
         }
+        assert_eq!(
+            node.requests().len(),
+            asked_before,
+            "no figure was asked from the node for a wallet-only coin"
+        );
 
         // A TRON coin that is not active: `trade_preimage` judges by the coins configuration, before the coins are
-        // looked up; the other methods answer that there is no such coin, as before.
+        // looked up; the other methods answer that there is no such coin, as before. An entry that says `wallet_only`
+        // is refused; a token that can trade is looked up.
         let answer = post_v2(
             addr,
             "trade_preimage",
@@ -1311,16 +1410,29 @@ mod server_tests {
             answer.1["error_data"] == json!({ "coin": "IDLE-TRC20" }),
             "trade_preimage must name the TRON coin that is not active"
         );
-        let answer = post_v2(addr, "max_maker_vol", Some(json!({ "coin": "IDLE-TRC20" })), 25);
-        assert_typed_refusal(&answer, 404, "NoSuchCoin", Some("object"), 25);
-        let answer = post_v2(addr, "max_taker_vol", Some(json!({ "coin": "IDLE-TRC20" })), 26);
-        assert_typed_refusal(&answer, 400, "NoSuchCoin", Some("object"), 26);
-        for method in ["max_taker_vol", "get_trade_fee"] {
-            let answer = post_legacy(addr, method, json!({ "coin": "IDLE-TRC20" }));
-            assert!(
-                legacy_error_ends_with(&answer, "No such coin: IDLE-TRC20"),
-                "a coin that is not active must be answered as before"
-            );
+        let answer = post_v2(
+            addr,
+            "trade_preimage",
+            Some(preimage("IDLE-TRC20-TRADE", "TRADE", "setprice")),
+            24,
+        );
+        assert_typed_refusal(&answer, 400, "NoSuchCoin", Some("object"), 24);
+        assert!(
+            answer.1["error_data"] == json!({ "coin": "IDLE-TRC20-TRADE" }),
+            "trade_preimage must look up a TRON coin whose entry can trade"
+        );
+        for coin in ["IDLE-TRC20", "IDLE-TRC20-TRADE"] {
+            let answer = post_v2(addr, "max_maker_vol", Some(json!({ "coin": coin })), 25);
+            assert_typed_refusal(&answer, 404, "NoSuchCoin", Some("object"), 25);
+            let answer = post_v2(addr, "max_taker_vol", Some(json!({ "coin": coin })), 26);
+            assert_typed_refusal(&answer, 400, "NoSuchCoin", Some("object"), 26);
+            for method in ["max_taker_vol", "get_trade_fee"] {
+                let answer = post_legacy(addr, method, json!({ "coin": coin }));
+                assert!(
+                    legacy_error_ends_with(&answer, &format!("No such coin: {coin}")),
+                    "a coin that is not active must be answered as before"
+                );
+            }
         }
 
         // A pair without a TRON coin is not caught by the TRON rule: `trade_preimage` goes on to look the coins up,
@@ -1342,6 +1454,172 @@ mod server_tests {
             answer.1["error_data"] == json!({ "coin": "WALLET" }),
             "trade_preimage must keep refusing an entry that says wallet_only"
         );
+    }
+
+    /// CRD ch.21 R21.10B.9: a TRX coin whose entry can trade gets its figures from the TRON path through each of the
+    /// methods that ask a swap fee figure, over the whole server path: the legacy `get_trade_fee` answers the
+    /// coin's `get_trade_fee`, `max_maker_vol` the balance less the coin's sender fee for an upper bound of the
+    /// balance, both forms of `max_taker_vol` the volume of `calc_max_taker_vol`, and `trade_preimage` (`setprice`)
+    /// the coin's sender fee for the volume as its base coin fee. The figures are those of the stand-in node, which
+    /// the coin is also asked directly. A TRC20 token whose entry can trade is not refused as wallet-only either.
+    #[test]
+    fn a_tron_coin_that_can_trade_gets_its_trade_figures() {
+        use coins::{CoinBalance, FeeApproxStage, MmCoin, TestCoin, TradeFee, TradePreimageValue};
+        use common::mm_number::{BigDecimal, MmNumber};
+        use futures::compat::Future01CompatExt as _;
+        use mocktopus::mocking::{MockResult, Mockable};
+        use std::str::FromStr;
+
+        const { assert!(coins::TRON_SWAPS_AVAILABLE) };
+        // The counterpart `TRADE`: a balance of 10 and a fee of 0.1 of the coin itself for every fee figure.
+        let fee_of = |coin: &TestCoin| TradeFee {
+            coin: coins::MarketCoinOps::ticker(coin).to_owned(),
+            amount: MmNumber::from("0.1"),
+            paid_from_trading_vol: false,
+        };
+        <TestCoin as coins::MarketCoinOps>::my_balance
+            .mock_safe(|_| MockResult::Return(Box::new(futures01::future::ok(CoinBalance::new(BigDecimal::from(10))))));
+        <TestCoin as coins::MarketCoinOps>::min_tx_amount.mock_safe(|_| MockResult::Return(BigDecimal::from(0)));
+        TestCoin::get_trade_fee
+            .mock_safe(move |coin| MockResult::Return(Box::new(futures01::future::ok(fee_of(coin)))));
+        TestCoin::get_sender_trade_fee.mock_safe(move |coin, _, _| {
+            let fee = fee_of(coin);
+            MockResult::Return(Box::pin(async move { Ok(fee) }))
+        });
+        TestCoin::get_receiver_trade_fee.mock_safe(move |coin, _| {
+            let fee = fee_of(coin);
+            MockResult::Return(Box::new(futures01::future::ok(fee)))
+        });
+        TestCoin::get_fee_to_send_taker_fee.mock_safe(move |coin, _, _| {
+            let fee = fee_of(coin);
+            MockResult::Return(Box::pin(async move { Ok(fee) }))
+        });
+
+        let (ctx, _addr, node) = start_server_with_tron_coins();
+        let trx = common::block_on(coins::lp_coinfind(&ctx, "TRX"))
+            .unwrap()
+            .expect("TRX is active");
+        let decimal = |text: &Json| BigDecimal::from_str(text.as_str().unwrap_or_else(|| panic!("{text}"))).unwrap();
+
+        // The figures of the TRON path itself.
+        let legacy_fee = common::block_on(async { trx.get_trade_fee().compat().await }).expect("the legacy figure");
+        let sender_fee_of = |value: TradePreimageValue, stage: FeeApproxStage| {
+            common::block_on(trx.get_sender_trade_fee(value, stage))
+                .expect("the sender figure")
+                .amount
+                .to_decimal()
+        };
+        let upper_bound_fee = sender_fee_of(
+            TradePreimageValue::UpperBound(BigDecimal::from(500)),
+            FeeApproxStage::OrderIssue,
+        );
+        let exact_fee = sender_fee_of(
+            TradePreimageValue::Exact(BigDecimal::from(1)),
+            FeeApproxStage::TradePreimage,
+        );
+        assert!(
+            legacy_fee.amount.to_decimal() > BigDecimal::from(0),
+            "the stand-in node prices the call"
+        );
+        assert!(!node.requests().is_empty());
+
+        // The legacy `get_trade_fee`.
+        let (status, body) = call_legacy(&ctx, "get_trade_fee", json!({ "coin": "TRX" }));
+        assert_eq!(status, 200, "get_trade_fee must answer a figure: {body}");
+        assert_eq!(body["result"]["coin"], "TRX", "{body}");
+        assert_eq!(
+            decimal(&body["result"]["amount"]),
+            legacy_fee.amount.to_decimal(),
+            "{body}"
+        );
+
+        // `max_maker_vol`: the balance (500 TRX) less the sender fee of an upper bound.
+        let (status, body) = call_v2(&ctx, "max_maker_vol", json!({ "coin": "TRX" }), 41);
+        assert_eq!(status, 200, "max_maker_vol must answer a figure: {body}");
+        assert_eq!(body["result"]["coin"], "TRX", "{body}");
+        assert_eq!(
+            decimal(&body["result"]["volume"]["decimal"]),
+            BigDecimal::from(500) - upper_bound_fee,
+            "{body}"
+        );
+        assert_eq!(
+            decimal(&body["result"]["balance"]["decimal"]),
+            BigDecimal::from(500),
+            "{body}"
+        );
+
+        // Both forms of `max_taker_vol`: the volume of `calc_max_taker_vol`.
+        let expected_taker_vol = common::block_on(crate::mm2::lp_swap::calc_max_taker_vol(
+            &ctx,
+            &trx,
+            "TRADE",
+            FeeApproxStage::TradePreimage,
+        ))
+        .expect("a taker volume");
+        let (status, body) = call_v2(
+            &ctx,
+            "max_taker_vol",
+            json!({ "coin": "TRX", "trade_with": "TRADE" }),
+            42,
+        );
+        assert_eq!(status, 200, "the versioned max_taker_vol must answer a figure: {body}");
+        assert_eq!(body["result"]["coin"], "TRX", "{body}");
+        assert_eq!(
+            decimal(&body["result"]["amount"]),
+            expected_taker_vol.to_decimal().with_scale(6),
+            "{body}"
+        );
+        let (status, body) = call_legacy(&ctx, "max_taker_vol", json!({ "coin": "TRX", "trade_with": "TRADE" }));
+        assert_eq!(status, 200, "the legacy max_taker_vol must answer a figure: {body}");
+        assert_eq!(body["coin"], "TRX", "{body}");
+        assert_eq!(
+            body["result"],
+            json::to_value(expected_taker_vol.to_fraction()).unwrap(),
+            "{body}"
+        );
+
+        // `trade_preimage` for `setprice`: the base coin fee is the sender fee of the TRON path.
+        let (status, body) = call_v2(
+            &ctx,
+            "trade_preimage",
+            json!({ "base": "TRX", "rel": "TRADE", "swap_method": "setprice", "price": 1, "volume": 1 }),
+            43,
+        );
+        assert_eq!(status, 200, "trade_preimage must answer a figure: {body}");
+        assert_eq!(body["result"]["base_coin_fee"]["coin"], "TRX", "{body}");
+        assert_eq!(decimal(&body["result"]["base_coin_fee"]["amount"]), exact_fee, "{body}");
+
+        // A TRC20 token whose entry can trade is not refused as wallet-only by any of them.
+        // The stand-in node serves no token balance, so a legacy request may end in a transport error.
+        let legacy_error_or_answer = |method: &str| -> String {
+            let request = json!({ "userpass": "pw", "method": method, "coin": "USDT-TRC20" });
+            let client = SocketAddr::from(([127, 0, 0, 1], 4242));
+            match common::block_on(process_single_request(ctx.clone(), request, client)) {
+                Ok(response) => String::from_utf8_lossy(response.body()).into_owned(),
+                Err(error) => error.to_string(),
+            }
+        };
+        // The trade fee of a TRC20 token is paid in TRX, the token's platform coin.
+        let text = legacy_error_or_answer("get_trade_fee");
+        let answer: Json = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}"));
+        assert_eq!(answer["result"]["coin"], "TRX", "{answer}");
+        assert!(decimal(&answer["result"]["amount"]) > BigDecimal::from(0), "{answer}");
+        for method in ["get_trade_fee", "max_taker_vol"] {
+            let text = legacy_error_or_answer(method);
+            assert!(!text.contains("is wallet only"), "{method}: {text}");
+        }
+        for answer in [
+            call_v2(&ctx, "max_maker_vol", json!({ "coin": "USDT-TRC20" }), 44),
+            call_v2(&ctx, "max_taker_vol", json!({ "coin": "USDT-TRC20" }), 45),
+            call_v2(
+                &ctx,
+                "trade_preimage",
+                json!({ "base": "USDT-TRC20", "rel": "TRADE", "swap_method": "setprice", "price": 1, "volume": 1 }),
+                46,
+            ),
+        ] {
+            assert!(!is_wallet_only_refusal(&answer.1), "{}", answer.1);
+        }
     }
 
     /// The other side of [`tron_coins_are_refused_by_the_trade_figure_methods`]: a coin that is not a TRON coin

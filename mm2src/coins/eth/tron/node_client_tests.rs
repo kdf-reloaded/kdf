@@ -313,7 +313,7 @@ fn activate(conf: serde_json::Value, urls: serde_json::Value) -> Result<(), Stri
     block_on(tron_coin_from_conf_and_request(
         &ctx,
         "TRX",
-        &json!({}),
+        &json!({"wallet_only": true}),
         &json!({ "urls": urls }),
         &key,
         CoinProtocol::TRX { network: Network::Nile },

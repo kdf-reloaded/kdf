@@ -793,7 +793,7 @@ pub enum EthAddressFormat {
     MixedCase,
 }
 
-/// Error text for an EVM swap or contract operation that is refused for TRON coins.
+/// Error text for an EVM operation that is refused for TRON coins: the operation named is not available for them.
 pub(crate) fn tron_swaps_unsupported(operation: &str) -> String {
-    format!("TRON swaps are not supported in this version ({operation})")
+    format!("The EVM operation ({operation}) is not available for TRON coins")
 }

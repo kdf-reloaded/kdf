@@ -3226,8 +3226,9 @@ impl EthCoin {
                         }),
                 )
             },
-            // V1 Ethereum HTLC refund; TRON refund is a separate flow. TRON coins are wallet-only while
-            // `TRON_SWAPS_AVAILABLE` is `false` (CRD ch.21 R-D1, R21.B3), so a swap never reaches this branch.
+            // V1 Ethereum HTLC refund; TRON refund is a separate flow. `send_taker_refunds_payment` and
+            // `send_maker_refunds_payment` hand a TRON coin to `tron_refund` before they get here, so a TRON swap
+            // does not reach this arm; it refuses instead of panicking.
             EthCoinType::Tron | EthCoinType::Trc20 { .. } => Box::new(futures01::future::err(TransactionErr::Plain(
                 ERRL!("a TRON refund is sent by tron::swap::watch before this point"),
             ))),
@@ -3727,9 +3728,9 @@ impl EthCoin {
                         );
                     }
                 },
-                // V1 ETH/ERC20 payment validation; TRON HTLC payments use a
-                // separate validator. TRON coins are wallet-only while
-                // `TRON_SWAPS_AVAILABLE` is `false` (CRD ch.21 R-D1, R21.B3), so a swap never reaches this branch.
+                // V1 ETH/ERC20 payment validation; TRON HTLC payments use a separate validator.
+                // `validate_maker_payment` and `validate_taker_payment` hand a TRON coin to `tron_validate_payment`
+                // before they get here, so a TRON swap does not reach this arm; it refuses instead of panicking.
                 EthCoinType::Tron | EthCoinType::Trc20 { .. } => {
                     return ERR!("a TRON payment is validated by tron::swap::watch before this point");
                 },
@@ -3774,9 +3775,9 @@ impl EthCoin {
         let func_name = match self.coin_type {
             EthCoinType::Eth => "ethPayment",
             EthCoinType::Erc20 { .. } => "erc20Payment",
-            // V1 ETH/ERC20 search; TRON spend search uses TRON HTTP API.
-            // TRON coins are wallet-only while
-            // `TRON_SWAPS_AVAILABLE` is `false` (CRD ch.21 R-D1, R21.B3), so a swap never reaches this branch.
+            // V1 ETH/ERC20 search; TRON spend search uses TRON HTTP API. `search_for_swap_tx_spend_my` and
+            // `search_for_swap_tx_spend_other` hand a TRON coin to `tron_watch::search_for_spend` before they get
+            // here, so a TRON swap does not reach this arm; it refuses instead of panicking.
             EthCoinType::Tron | EthCoinType::Trc20 { .. } => {
                 return ERR!("a TRON spend is searched by tron::swap::watch before this point");
             },
@@ -5002,16 +5003,16 @@ impl EthCoin {
     /// A read that shows it mined and succeeded starts no look, and neither does any other end. The answers above
     /// and the record of the nonce are the same with and without the look, and the call does not wait for it.
     ///
-    /// Bytes that are not a signed transaction of this coin's own address, and every call of a coin of the TRON
-    /// family, answer [`RecordedRebroadcast::Unknown`] and send nothing. Every text of an answer is one of the
-    /// fixed texts of this function and carries no text of a node.
+    /// Bytes that are not a signed transaction of this coin's own address answer [`RecordedRebroadcast::Unknown`]
+    /// and send nothing; a coin of the TRON family answers by [`tron_recorded_answer`] and never sends. Every text of
+    /// an answer is one of the fixed texts of this function and carries no text of a node.
     pub(crate) async fn rebroadcast_recorded(&self, tx_hex: &[u8]) -> RecordedRebroadcast {
         use super::eth_swap_evidence::{KeptSend, KeptTransactionRead};
         use crate::swap_evidence::is_failed_send_nonce_unused;
         use crate::{FailedBroadcastKind, KeptTransactionKind, KeptTransactionState, PaymentRebroadcast};
 
         if self.is_tron_family() {
-            return RecordedRebroadcast::Unknown(RECORDED_TX_ON_TRON_FAMILY.to_owned());
+            return tron_recorded_answer(tx_hex, common::now_ms() as i64);
         }
         let Ok(recorded) = signed_eth_tx_from_bytes(tx_hex).map(TransactionEnum::from) else {
             return RecordedRebroadcast::Unknown(RECORDED_TX_NOT_OWN.to_owned());
@@ -5060,9 +5061,36 @@ impl EthCoin {
 pub(crate) const RECORDED_TX_NOT_OWN: &str =
     "the recorded bytes are not a transaction that the address of the coin signed";
 
-/// The text of the answer of [`EthCoin::rebroadcast_recorded`] of a coin of the TRON family.
-pub(crate) const RECORDED_TX_ON_TRON_FAMILY: &str =
-    "a coin of the TRON family does not broadcast a recorded transaction";
+/// The answer of [`EthCoin::rebroadcast_recorded`] of a coin of the TRON family for the recorded bytes `tx_hex` at the
+/// local time `now_ms`. Nothing is built or broadcast. A transaction that cannot be read is
+/// [`RecordedRebroadcast::Unknown`]. One that can still be mined, or that is not yet solidified if it was, is
+/// [`RecordedRebroadcast::NotMade`]: the caller tries again later. One that can no longer land is a refusal that is
+/// not known to a server, so that the recovery goes on with a new transaction after its own look.
+pub(crate) fn tron_recorded_answer(tx_hex: &[u8], now_ms: i64) -> RecordedRebroadcast {
+    use super::tron::swap::send::recorded_transaction_has_lapsed;
+
+    let Ok(recorded) = super::tron::swap::TronSwapTx::from_bytes(tx_hex) else {
+        return RecordedRebroadcast::Unknown(RECORDED_TX_ON_TRON_FAMILY.to_owned());
+    };
+    match recorded_transaction_has_lapsed(recorded.raw().expiration, now_ms) {
+        true => RecordedRebroadcast::Refused {
+            text: RECORDED_TRON_TX_LAPSED.to_owned(),
+            known_to_server: false,
+        },
+        false => RecordedRebroadcast::NotMade(RECORDED_TRON_TX_MAY_STILL_LAND.to_owned()),
+    }
+}
+
+/// The text of the answer of [`EthCoin::rebroadcast_recorded`] of a coin of the TRON family for bytes that are not a
+/// TRON transaction.
+pub(crate) const RECORDED_TX_ON_TRON_FAMILY: &str = "the recorded TRON transaction cannot be read; nothing was sent";
+
+/// The text of the answer of [`tron_recorded_answer`] for a transaction that can no longer land.
+pub(crate) const RECORDED_TRON_TX_LAPSED: &str = "the recorded TRON transaction has expired and can no longer be mined";
+
+/// The text of the answer of [`tron_recorded_answer`] for a transaction that may still land: nothing was sent.
+pub(crate) const RECORDED_TRON_TX_MAY_STILL_LAND: &str =
+    "the recorded TRON transaction may still be mined; nothing was sent, call the recovery again in a few minutes";
 
 /// The text of the answer of [`EthCoin::rebroadcast_recorded`] when every node refused the transaction and the read
 /// of its state could not decide.

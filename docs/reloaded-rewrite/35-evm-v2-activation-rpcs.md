@@ -516,6 +516,13 @@ besides the EVM `0x` form. Chapter 21 §21.4 and R21.10B.2 govern the rest.
 platform and its `TRC20` tokens. A TRON coin is wallet-only while
 `TRON_SWAPS_AVAILABLE` is `false` (chapter 21 D6, R21.B3).
 
+*Status note (2026-12-20), TRON swaps on (pointer).* `TRON_SWAPS_AVAILABLE`
+is `true` from this date. A TRON coin whose coins-config entry does not say
+`wallet_only` can trade, and this route requires `swap_contract_address`
+for it, as for an EVM coin that can trade. `swap_v2_contracts` is never
+required for a TRON platform. Chapter 21, the status notes of 2026-12-20
+at R21.B2 and R21.B3, govern.
+
 ---
 
 ### 35.1.F Multi-node access contract
@@ -4225,3 +4232,7 @@ is decided together with this item.
   rests on chapters 17, 51 and 64 and on this repository's code. It takes no
   forbidden-class input, so chapter 01 R38 is not engaged and no gate pass is
   required. No cleared sentence was edited.
+- *Pointer added 2026-12-20 -- the note after the status note "TRON switched
+  on" of 2026-11-20.* Reloaded-original; it names the status notes of that
+  date in chapter 21 and states no behavior of its own. No forbidden-class
+  input; it needs no Dirty Gate pass. No cleared sentence was edited.

@@ -1217,60 +1217,65 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   target. Reloaded has a Solana and SPL transaction history of its own,
   started by `tx_history: true` at the platform's activation; GLEEC KDF has
   none (CRD ch.40 §40.6C, D40.4).
-- **TRON (TRX, TRC20) coins are wallet-only.** Since 2026-11-20 TRON can be
-  activated again (0.4.0 refused it on every route): on the
-  platform-with-tokens activation, `enable_eth_with_tokens` and the
-  `task::enable_eth::*` family, where GLEEC KDF `v3.0.0-beta` serves it, and on
-  the legacy `enable` / `electrum` methods as a Reloaded extension, which GLEEC
-  KDF refuses for TRON, so a client written for GLEEC never sends such a
-  request (CRD ch.21 §21.4, ch.55 D55.5). Activation, balances, addresses,
-  `withdraw` and the transaction history work. Orders and swaps do not:
-  Reloaded has no TRON swap, and neither has a GLEEC KDF release. `setprice`,
-  `buy`, `sell` and `start_swap` refuse a TRON coin with the usual "… is wallet
-  only" answer, a TRON coin declines to match, an order with a TRON coin
-  saved earlier is kept at startup but never announced or matched, and an
-  unfinished saved swap that names
-  a TRON coin is not resumed at startup (its record is kept, with a line in the
-  log). This holds whatever the coins-file entry says. For an entry with
-  `"wallet_only": true`, which every published TRON entry has, the answer is
-  GLEEC KDF's. For an entry without it GLEEC KDF passes the wallet-only check
-  and refuses the order at its balance-and-fee check, with an answer of the same
-  form and no order; Reloaded refuses one check earlier, and its text names the
-  wallet-only ticker. For the same reason `enable_eth_with_tokens` and
-  `task::enable_eth` need no `swap_contract_address` for a TRON platform while
-  TRON swaps are off, and accept and ignore one that is given; GLEEC KDF
-  requires it for an entry without `"wallet_only": true`. `trade_preimage`,
-  `max_maker_vol`, `max_taker_vol` and the legacy `get_trade_fee` answer that
-  the TRON coin is wallet only, where GLEEC KDF answers `InternalError` from
-  `trade_preimage` for such an entry and has no TRON fee figure in the others
-  (CRD ch.21, the status notes of 2026-11-29 at R21.B3 and after R21.10B.9).
-  No switch exists: the build constant
-  `TRON_SWAPS_AVAILABLE` (`coins/lp_coins_ops.rs`) is `false` (CRD ch.21 R-D1,
-  R21.10B.9, R21.B3). Gasless TRC20 transfers through GasFree are available:
-  the provider setting of the activation, the `gasfree_address` of the
-  reports and the gasless withdraw. The direct `withdraw` returns a signed
-  authorization the node does not hand to the provider; the task form
-  submits it and follows the transfer (CRD ch.63 §63.3.1 to §63.3.6, §63.8A,
-  §63.8B).
+- **TRON (TRX, TRC20) coins can trade, with KDF Reloaded counterparties only.**
+  Since 2026-11-20 TRON can be activated again (0.4.0 refused it on every
+  route): on the platform-with-tokens activation, `enable_eth_with_tokens`
+  and the `task::enable_eth::*` family, where GLEEC KDF `v3.0.0-beta` serves
+  it, and on the legacy `enable` / `electrum` methods as a Reloaded
+  extension, which GLEEC KDF refuses for TRON, so a client written for GLEEC
+  never sends such a request (CRD ch.21 §21.4, ch.55 D55.5). Activation,
+  balances, addresses, `withdraw` and the transaction history work. Since
+  2026-12-20 TRON also has legacy (version-1) swaps, which no GLEEC KDF
+  release has (CRD ch.21 R21.B1). A TRX or TRC20 coin follows its coins-file
+  entry as an EVM coin does:
+  - An entry with `"wallet_only": true`, which every TRON entry of the GLEEC
+    coins file has, cannot trade. `setprice`, `buy`, `sell` and
+    `start_swap` refuse it with the usual "… is wallet only" answer, and
+    `trade_preimage`, `max_maker_vol`, `max_taker_vol` and the legacy
+    `get_trade_fee` answer that the coin is wallet only before they ask it
+    for a figure. For order placement this is GLEEC KDF's answer.
+  - An entry without it, such as TRX and USDT-TRC20 in the netid 8762 coins
+    file, can trade. Its activation needs `swap_contract_address`, as GLEEC
+    KDF requires too, and the contract's code is checked against the
+    reviewed build (CRD ch.21 R21.B2 and its status notes). The fee methods
+    answer with TRON figures in TRX. GLEEC KDF has no TRON swap: for such an
+    entry it passes the wallet-only check and refuses the order at its
+    balance-and-fee check, and it answers `InternalError` from
+    `trade_preimage`, so a GLEEC node does not start a TRON swap with a
+    Reloaded node.
+  TRON has version-1 swaps only: a TRON platform is never asked for
+  `swap_v2_contracts`, a TRON order is matched as a legacy order, and a saved
+  version-2 swap that names a TRON coin is not resumed at startup (its record
+  is kept, with a line in the log). Earlier KDF Reloaded releases keep every
+  TRON coin wallet-only, so the counterparty of a TRON swap runs this
+  release or a later one. No switch exists: nothing can be reproduced, since
+  the reference has no TRON swap (CRD ch.21, the status notes of 2026-12-20).
+  Gasless TRC20 transfers through GasFree are available: the provider
+  setting of the activation, the `gasfree_address` of the reports and the
+  gasless withdraw. The direct `withdraw` returns a signed authorization the
+  node does not hand to the provider; the task form submits it and follows
+  the transfer (CRD ch.63 §63.3.1 to §63.3.6, §63.8A, §63.8B).
 - **A TRON coin answers "not supported" for the EVM-only methods.**
   `get_raw_transaction`, `sign_raw_transaction`,
-  `get_eth_estimated_fee_per_gas`, `stream::fee_estimator::enable`,
-  `get_token_info` for an `ERC20` protocol on a TRON platform, the legacy
-  `get_trade_fee` and `trade_preimage` with a TRON coin on the receiving side
-  have no TRON implementation. Reloaded refuses a TRX or TRC20 coin in each of
-  them with a typed "not supported" error before any request to a node; an
-  EVM coin is unchanged. GLEEC KDF fails five of these methods for a TRON
-  coin as well, without a node request: `trade_preimage` with the same
-  error, the legacy `get_trade_fee` with the same legacy error body and
-  another text, the other three with other error types (for example
-  `Transport`, HTTP 502, from `get_raw_transaction`). With a gas-fee
-  provider it answers
+  `get_eth_estimated_fee_per_gas`, `stream::fee_estimator::enable` and
+  `get_token_info` for an `ERC20` protocol on a TRON platform have no TRON
+  implementation. Reloaded refuses a TRX or TRC20 coin in each of them with
+  a typed "not supported" error before any request to a node; an EVM coin is
+  unchanged. GLEEC KDF fails three of these methods for a TRON coin as well,
+  without a node request, with other error types (for example `Transport`,
+  HTTP 502, from `get_raw_transaction`). With a gas-fee provider it answers
   `get_eth_estimated_fee_per_gas` with Ethereum's fees under the TRON ticker;
   it also accepts `stream::fee_estimator::enable`, and the stream then
   reports errors or Ethereum's fees. Not answering another chain's fees for a
   TRON coin, and not starting a stream that can only report errors, are
-  deliberate. The answers are local and no peer sees them, so no switch
-  exists (CRD ch.21 §21.11 D7, R21.10B.14 to R21.10B.21).
+  deliberate. The legacy `get_trade_fee` and `trade_preimage` answer a TRON
+  coin that can trade with figures in TRX (see the item above); GLEEC KDF
+  fails both for a TRON coin without a node request, `get_trade_fee` with
+  the legacy error body. A TRON coin without a swap contract, such as a token whose platform
+  is wallet-only, is refused by both with "the coin has no swap contract: it
+  cannot trade". The answers are local and no peer sees them, so no switch
+  exists (CRD ch.21 §21.11 D7 and its status notes, R21.10B.14 to
+  R21.10B.21).
 - **A Tendermint activation refuses a hardware key policy.** A request that names the `Trezor` `priv_key_policy`
   fails before any node is contacted, with a `PlatformCoinCreationError` (HTTP 500) that says the hardware key policy
   is not supported for Tendermint coins and to activate with the local key; GLEEC KDF ignores the member and activates

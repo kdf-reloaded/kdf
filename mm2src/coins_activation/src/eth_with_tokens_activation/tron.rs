@@ -9,11 +9,12 @@
 //!
 //! # Invariants
 //!
-//! - A TRON coin activates as a wallet-only coin: while `coins::TRON_SWAPS_AVAILABLE` is `false` it reports
-//!   `wallet_only` whatever its coins-config entry says (CRD ch.21 R-D1, R21.B3), and its swap-contract members are
-//!   accepted and ignored: none is required, and a given one is neither checked nor bound (the status note of
-//!   2026-11-29 at R21.B3). With the switch on, the rule of the coins-config entry applies: a coin that can trade
-//!   needs `swap_contract_address` and is bound to the members (CRD ch.21 F21.B3, R21.B2).
+//! - With `coins::TRON_SWAPS_AVAILABLE` on, the rule of the coins-config entry applies: a coin that can trade needs
+//!   `swap_contract_address` and is bound to the members (CRD ch.21 F21.B3, R21.B2), and a coin whose entry says
+//!   `wallet_only` accepts and ignores them. With the switch off, a TRON coin is wallet-only whatever its entry
+//!   says (CRD ch.21 R-D1, R21.B3), and its members are accepted and ignored: none is required, and a given one is
+//!   neither checked nor bound (the status note of 2026-11-29 at R21.B3).
+//! - TRON has V1 swaps only: a request is never asked for version-2 contracts, whatever `use_trading_proto_v2` says.
 //! - Every refusal of this module comes before any key is read and any node is contacted.
 //! - A node's headers and the API key are secrets: no error of this module renders one. Neither does it render a
 //!   value of the request's `tron_gasless_provider` (CRD ch.63 R9).
@@ -175,10 +176,11 @@ pub(super) fn tron_precheck(request: &EthWithTokensActivationRequest) -> Result<
 
 /// Builds the TRX platform coin of a `enable_eth_with_tokens` or `task::enable_eth` request (CRD ch.21 R-A1,
 /// R21.10B.2): the checks of [`tron_precheck`], the swap-contract rule of F21.B3 and the binding of R21.B2 (neither
-/// applies while `coins::TRON_SWAPS_AVAILABLE` is `false`: the swap-contract members are then accepted and
-/// ignored), the GasFree provider binding of [`tron_gasfree_binding`], the node list, and the coin. The
-/// coin is the HD wallet of the coin's `derivation_path` under a global-HD login (R-A2, R21.10B.4), and the
-/// single-key coin of the node's internal key under an iguana login or for the `IguanaPrivKey` policy. The tokens
+/// applies to a coin whose entry says `wallet_only`, nor while `coins::TRON_SWAPS_AVAILABLE` is `false`: the
+/// swap-contract members are then accepted and ignored), the GasFree provider binding of
+/// [`tron_gasfree_binding`], the node list, and the coin. The coin is the HD wallet of the coin's
+/// `derivation_path` under a global-HD login (R-A2, R21.10B.4), and the single-key coin of the node's internal key
+/// under an iguana login or for the `IguanaPrivKey` policy. The tokens
 /// of the request are enabled afterwards by the shared tail of the activation.
 ///
 /// # Errors
