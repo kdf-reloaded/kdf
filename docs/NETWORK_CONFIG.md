@@ -495,6 +495,42 @@ answers again. Three top-level `MM2.json` keys tune this; absent or `null` means
 
 An invalid value stops the start with an error naming the key. This is a Reloaded addition.
 
+### EVM nodes that can read the swap history
+
+A swap of an EVM coin or an ERC20 token reads the swap contract's event logs back to the swap's payment. After an
+EVM platform is enabled, the node checks in the background what each of its nodes can serve, and checks again once an
+hour. It asks for the newest block and an older one, the swap contract's state, the contract's logs at the tip and
+at the swap depth, and the fee methods. The swap depth is twice the longest default swap lock time, 2 × 31,200
+seconds, counted in the chain's own blocks, plus 12 blocks. Enabling does not wait for this check. The node's ordinary answers keep what it learned up to date.
+
+A node can read the swap history when it serves `eth_getLogs` and does not answer that the blocks within the swap depth
+are pruned or too old. A node not checked yet counts as able. For a new swap only the hosts with such a node count:
+
+- A coin listed with two or more hosts needs two such hosts, whatever `swap_evidence_allow_single_host` says. Until a
+  second one is back, its orders pause and a new swap is refused with "fewer than two hosts can read the swap history".
+- A coin with a trusted node (`swap_evidence_node`, or the one host of a coin listed with one host) needs that node to
+  be able. Otherwise the text is "the trusted node cannot read the swap history".
+
+A running swap is not affected; its reads still ask every node.
+
+The request `node_status` (mmrpc 2.0, param `coin`) shows this for an EVM coin, per configured node:
+- its host-only name and position;
+- its hold;
+- whether it serves logs, and its log window;
+- how deep it was seen to read (`lookback`);
+- whether the swap contract and fee calls work;
+- the time of its last check, and whether it is able.
+
+The answer also gives the swap depth and the number of able hosts. A token answers its platform's nodes. The request
+sends nothing to a node and changes nothing, and its answer holds no URL path, query, key or error text of a node.
+Another coin family answers `FamilyNotSupported`.
+
+> **Compatibility:** a KDF Reloaded addition. GLEEC KDF has no such request. See
+> [GLEEC compatibility](GLEEC_COMPATIBILITY.md).
+
+Read more: CRD chapter 35 (status note of 2026-12-19 after T35.56), chapter 51 (status note of 2026-12-19 on hosts
+that can read the swap history) and chapter 64 (status note of 2026-12-19 after D64.3).
+
 ### Unconfirmed chain limit
 
 Nodes derived from Bitcoin Core refuse a transaction that would have more than 25 unconfirmed transactions in its

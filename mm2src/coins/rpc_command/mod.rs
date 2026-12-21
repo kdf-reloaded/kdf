@@ -13,6 +13,7 @@ pub mod init_create_account;
 pub mod init_get_new_address;
 pub mod init_scan_for_new_addresses;
 pub mod init_withdraw;
+pub mod node_status;
 pub mod swap_gas_fee_policy;
 pub mod tendermint;
 pub mod token_allowance;

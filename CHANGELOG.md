@@ -19,6 +19,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - *What to do:* a coin entry of your own that relied on the recognition by version under one of these values
     needs the key of its layout (see "Changed" below). With `header_layout_fallback_families` set to `[]`, add
     `"header_layout": "kawpow_auxpow_mixed"` to the MEWC entry. Detail: PR #681; CRD ch.37 R37.5.14e.
+- **An EVM coin pauses its orders while fewer than two of its hosts can read the swap history.** A new swap of an EVM
+  coin or ERC20 token now counts only the hosts with a node that serves `eth_getLogs` and is not too short of history
+  within the swap depth (see "Changed" below). A coin listed with two or more hosts needs two such hosts, also with
+  `swap_evidence_allow_single_host`; a trusted node must be such a node. Otherwise the coin's orders pause and a new
+  swap is refused with "fewer than two hosts can read the swap history" or "the trusted node cannot read the swap
+  history". Nodes not checked yet count, and a running swap is not affected.
+  - *What to do:* list at least two hosts whose nodes serve event logs back to the swap depth; `node_status` shows which
+    nodes can. Detail: PR #677.
 - **UTXO coins whose nodes have no unconfirmed-chain limit now stop at the same limit as the others.** Every UTXO
   coin now starts no swap and sends no withdraw when the wallet's chain of unconfirmed transactions has no room (see
   "Changed" below). The limit is 25 for every coin and two places are kept free, so also for BCH, its SLP tokens and
@@ -569,6 +577,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
   This applies to ETH, ERC20 tokens and the other EVM coins, and to the V1 and V2 swap reads. Nothing needs to be
   done. Detail: PR #671; CRD ch.17, status note of 2026-12-19 after R17.8.2.
+
+- **The node checks what each EVM node can do for a swap, and `node_status` shows it.** After an EVM platform is enabled,
+  each of its nodes is asked in the background, and again once an hour, for the newest block and an older one, the swap
+  contract's state, the contract's logs at the tip and at the swap depth, and the fee methods. The swap depth is
+  twice the longest default swap lock time (2 × 31,200 s) in the chain's blocks, plus 12 blocks. Enabling does not
+  wait for it, a node on hold is checked once its hold ends, and the node's ordinary answers keep what was learned
+  current. One warning names a node the first time it cannot read back to the swap depth. The
+  new mmrpc 2.0 request `node_status` (param `coin`) answers, per configured node of an EVM coin or token, its name and
+  position, hold, log state and window, lookback, contract and fee calls, last check and whether it can read the swap
+  history, plus the swap depth and the number of able hosts. It is read-only, sends nothing to a node, and holds no URL
+  path, query, key or node error text; another coin family answers `FamilyNotSupported`. Detail: PR #677; CRD ch.35,
+  status note of 2026-12-19 after T35.56; ch.51, status note of 2026-12-19 on hosts that can read the swap history;
+  ch.64, status note of 2026-12-19 after D64.3.
 
 #### HD wallets
 

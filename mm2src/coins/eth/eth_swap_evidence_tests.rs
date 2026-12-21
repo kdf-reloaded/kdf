@@ -17,6 +17,8 @@ use crypto::secret_hash_algo::SecretHashAlgo;
 #[path = "eth_agreed_spend_scan_tests.rs"] mod agreed_spend_scan;
 // Which nodes of the coin count (CRD ch.51 R100, status note of 2026-12-16), over the fixtures of this file.
 #[path = "eth_evidence_nodes_tests.rs"] mod evidence_nodes;
+// Hosts that can read the swap history (CRD ch.51, status note of 2026-12-19; T82), over the fixtures of this file.
+#[path = "eth_able_hosts_tests.rs"] mod able_hosts;
 // An EVM refund that the contract shows without a log (CRD ch.51 T81), over the fixtures of this file.
 #[path = "eth_refund_without_log_tests.rs"]
 mod refund_without_log;

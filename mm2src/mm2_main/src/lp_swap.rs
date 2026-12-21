@@ -1613,6 +1613,25 @@ impl TransactionIdentifier {
 mod ironwood_freeze_margin_tests {
     use super::*;
 
+    /// The swap depth of an EVM coin (CRD ch.35, status note of 2026-12-19, item 2) is computed in `coins` from the
+    /// longest default lock time: the default payment lock time, which lives here, times 4, the factor the settings
+    /// form gives a pair with a slow coin. This test stops the two drifting.
+    #[cfg(not(feature = "custom-swap-locktime"))]
+    #[test]
+    fn evm_swap_depth_uses_the_longest_default_lock_time() {
+        let settings = SwapConfirmationsSettings {
+            maker_coin_confs: 1,
+            maker_coin_nota: false,
+            taker_coin_confs: 1,
+            taker_coin_nota: false,
+        };
+        assert_eq!(coins::eth::DEFAULT_SWAP_LOCK_S, get_payment_locktime() * 4);
+        assert_eq!(
+            coins::eth::DEFAULT_SWAP_LOCK_S,
+            lp_atomic_locktime_v2("BTC", "ETH", &settings, &settings)
+        );
+    }
+
     /// A shielded coin that cannot yet build Ironwood-era transactions stops
     /// entering new swaps `coins::z_coin::IRONWOOD_SWAP_FREEZE_MARGIN_SECS` before
     /// its upgrade, so that a payment made in the last tradeable second is still
