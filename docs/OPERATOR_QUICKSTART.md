@@ -386,7 +386,10 @@ not replace the files under `SWAPS/MY`, and `import_swaps` skips such a copy.
 
 ## 9. Upgrade and downgrade
 
-1. Let running swaps finish (check `my_recent_swaps`), or note them; then stop the node.
+1. Let all running swaps finish (check `my_recent_swaps`); then stop the node. Do not upgrade with swaps still
+   running: a release can refuse a coin at activation that the old version accepted (for example one whose chain
+   time it cannot read), and a swap of a refused coin cannot be claimed or refunded until the coin is activated
+   again, while its lock times run on.
 2. Back up `dbdir` and `MM2.json`, and keep the old binary.
 3. Read [Breaking changes and upgrade notes](../CHANGELOG.md#breaking-changes-and-upgrade-notes) of every release
    between your version and the new one. Some changes cannot be undone by going back, for example a database that
