@@ -12,7 +12,7 @@ use super::alloy_compat::transport::test_support::{captured_log_lines_of_this_th
                                                    result_body, stub_nodes_of_a_set, Call, Reply, StubNodes};
 use super::alloy_compat::transport::NODE_CUTOFF_S;
 use super::alloy_compat::KdfProvider;
-use super::eth_logs_window::BackgroundOwner;
+use super::eth_logs_window::{BackgroundOwner, REFUSED_RETRY_S};
 use super::eth_node_capability::{AnswerSeen, EntryView, NodeCapabilities, ProbeClock, AFTER_HOLD_DELAY_S, FEE_METHODS,
                                  PROBE_EVERY_S, PROBE_NODE_BOUND_S};
 use super::eth_tests::eth_coin_for_test_with_providers;
@@ -60,6 +60,8 @@ struct Script {
     fees_fail: bool,
     /// Whether the node never answers.
     hangs: bool,
+    /// Whether the node never answers `eth_getLogs`; the other methods are answered.
+    logs_hang: bool,
     /// Whether the node answers only when the test releases it ([`Platform::release`]).
     waits: bool,
     /// Whether the node serves the filter methods (CRD ch.17, status note of 2026-12-21 after R17.8.2); one that does
@@ -79,6 +81,7 @@ impl Default for Script {
             past_state_error: None,
             fees_fail: false,
             hangs: false,
+            logs_hang: false,
             waits: false,
             filters: false,
             holds_uninstall: false,
@@ -115,7 +118,7 @@ fn answer(world: &World, call: &Call) -> Reply {
     // Taken before the script is read, so that a release cannot pass between the two.
     let mut waiting = world.waiting.lock().unwrap();
     let script = script_of(world, &call.host);
-    if script.hangs {
+    if script.hangs || (script.logs_hang && call.method == "eth_getLogs") {
         return Reply::Hang;
     }
     if script.waits || (script.holds_uninstall && call.method == "eth_uninstallFilter") {
@@ -1078,6 +1081,33 @@ fn t17_8_28_a_lookback_answer_on_the_filter_route_sets_the_node_short() {
         FilterLogs::Unknown,
         "a lookback answer changed the route"
     );
+}
+
+/// T17.8.31, last row (ch.17, status note of 2026-12-21 after R17.8.2, item 4): the first log request of the probe is
+/// the hourly try of the refused node, which gets no answer within the bound of the probe's request; the probe then
+/// reads the block at the swap depth through the filter route, without another try.
+#[test]
+fn t17_8_31_the_probe_reaches_the_swap_depth_after_a_try_without_an_answer() {
+    let platform = Platform::new(&[A], &[Script {
+        logs_hang: true,
+        ..serves_filters()
+    }]);
+    platform.refuse_logs(A);
+    let window = &platform.coin.logs_window;
+    window.advance_skip_clock(REFUSED_RETRY_S);
+    // Only the clock of the test ends a request.
+    window.set_request_cutoff(|| Box::pin(futures::future::pending()));
+    let clock = TestClock::new();
+    assert!(platform.start(&clock));
+    wait_until("the try", || !platform.log_ranges(A).is_empty());
+    assert!(clock.fire(|secs| secs == NODE_CUTOFF_S) > 0);
+    wait_for_probes(&clock, 1);
+    assert_eq!(platform.capabilities().depth(), Some(D));
+    assert_eq!(platform.log_ranges(A), vec![(TIP, TIP)], "not one try");
+    assert_eq!(filter_ranges(&platform, A), vec![(TIP - D, TIP - D)]);
+    assert_eq!(filter_state(&platform, A), FilterLogs::Works);
+    assert_eq!(platform.view(A).lookback, Lookback::Reaches { depth: D });
+    assert!(platform.able(A));
 }
 
 /// T17.8.26, last row, with the owners the coin itself gives its reads: the uninstall of a read of one node and that

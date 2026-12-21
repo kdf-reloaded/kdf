@@ -28,6 +28,8 @@
 //! - The three requests of a route go to the one node that installed the filter, never over the failover path.
 //! - At most one route runs per node (item 7): the slot is taken before `eth_newFilter` and freed when the route
 //!   ends, also when its request goes on after its time bound, or when it is dropped. The uninstall does not hold it.
+//! - A route that waited for its turn sends nothing when the route of the node has become not usable meanwhile: it ends
+//!   as an ordinary failure that changes neither the state nor its hour (item 7).
 //! - The whole route, the wait for the slot included, ends at the latest at the bound of one exchange of the transport
 //!   (30 s) after its start (item 2), so no node holds the slot for longer.
 //! - The uninstall is sent after every route that got a filter id of at least [`FILTER_ID_MIN_HEX_DIGITS`], also when
@@ -36,6 +38,8 @@
 //! - A time bound, a failure of the transport and a rate limit never make a route not usable (item 5).
 //! - Only an answer of the kinds of items 3 and 5 makes a route not usable. Within the hour that follows, a later
 //!   answer that works does not undo it; after the hour, one read at a time tries the route again (item 6).
+//! - A refusal of the size of one block, which makes the route not usable, also removes the next size of the node
+//!   (item 5), so the try after the hour asks the window of the node again.
 //! - The lines of the route are INFO lines in the form of CRD ch.35 R35.1.16; it writes no WARN line (item 8).
 
 use super::*;
@@ -113,8 +117,10 @@ pub(crate) struct FilterRoute {
     window: LogsWindow,
     /// The node, under the name the window state knows it by.
     node: String,
-    /// Whether this route is the try of a route that has been not usable for an hour (item 6).
-    retry: bool,
+    /// When this route is the try of a route that has been not usable for an hour (item 6): the time (UNIX seconds)
+    /// since which it was not usable when the try began. A route that became not usable again since then has another
+    /// time, so this try is no longer the one the window state knows.
+    retry: Option<u64>,
     /// Whether the outcome has been told to the window state.
     settled: bool,
     /// Where the uninstall is registered as background work; `None`: it runs unregistered, within its bound.
@@ -133,8 +139,8 @@ impl fmt::Debug for FilterRoute {
 /// A try that is dropped before its outcome leaves the route not usable, and the next read tries again.
 impl Drop for FilterRoute {
     fn drop(&mut self) {
-        if self.retry && !self.settled {
-            self.window.end_filter_try(&self.node);
+        if !self.settled {
+            self.window.end_filter_try(&self.node, self.retry);
         }
     }
 }
@@ -226,7 +232,10 @@ enum ErrorKind {
     /// A refusal of the size of more than one block: an ordinary failure whose descent the read goes on with; the
     /// transport's line is written at DEBUG.
     SizeRefused,
-    /// The route is not usable; the transport's line is written at DEBUG.
+    /// A refusal of the size of one block: the route is not usable, and the node has no next size any more; the
+    /// transport's line is written at DEBUG.
+    OneBlockRefused,
+    /// The route is not usable for another reason; the transport's line is written at DEBUG.
     NotUsable,
 }
 
@@ -236,7 +245,7 @@ fn error_kind(method: &'static str, code: i64, message: &str, covered: u64) -> E
     match classify_logs_error(code, message) {
         LogsError::Lookback | LogsError::RateLimited => ErrorKind::Ordinary,
         LogsError::Size(_) if covered > 1 => ErrorKind::SizeRefused,
-        LogsError::Size(_) => ErrorKind::NotUsable,
+        LogsError::Size(_) => ErrorKind::OneBlockRefused,
         LogsError::NotServed => ErrorKind::NotUsable,
         LogsError::Other if method_not_served(method, code, message) => ErrorKind::NotUsable,
         // Any other error answer of `eth_newFilter` makes the route not usable.
@@ -294,6 +303,12 @@ impl FilterRoute {
                         return self.ordinary(FilterEnd::Failed(text));
                     },
                 };
+            // The route before this one can have made the route of the node not usable while this one waited.
+            if !self.window.filter_route_may_run(&self.node, self.retry) {
+                let text = "the filter route became not usable while the log read waited for its turn".to_owned();
+                debug!("{}: {}", self.node, text);
+                return self.ordinary(FilterEnd::Failed(text));
+            }
             let id = match send("eth_newFilter", params.clone()).await {
                 FilterAnswer::Result(result) => match filter_id(&result) {
                     Some(id) if id.len() - 2 >= FILTER_ID_MIN_HEX_DIGITS => id,
@@ -355,6 +370,10 @@ impl FilterRoute {
         };
         match kind {
             ErrorKind::NotUsable => self.not_usable(end),
+            ErrorKind::OneBlockRefused => {
+                self.window.forget_next_size(&self.node);
+                self.not_usable(end)
+            },
             ErrorKind::Ordinary | ErrorKind::SizeRefused => self.ordinary(end),
         }
     }
@@ -382,9 +401,7 @@ impl FilterRoute {
 
     /// The route ended with `end`, an ordinary failure: the state of the route stays as it is.
     fn ordinary(&mut self, end: FilterEnd) -> FilterEnd {
-        if self.retry {
-            self.window.end_filter_try(&self.node);
-        }
+        self.window.end_filter_try(&self.node, self.retry);
         self.settled = true;
         end
     }
@@ -454,10 +471,10 @@ impl LogsWindow {
         let retry = self.with_filter_states(|states| {
             let state = states.entry(node.to_owned()).or_default();
             match state.not_usable_since {
-                None => Some(false),
+                None => Some(None),
                 Some(since) if !state.trying && now.saturating_sub(since) >= REFUSED_RETRY_S => {
                     state.trying = true;
-                    Some(true)
+                    Some(Some(since))
                 },
                 Some(_) => None,
             }
@@ -483,18 +500,27 @@ impl LogsWindow {
         })
     }
 
+    /// Whether a route of `node` whose turn has come may send its requests (item 7): the route of the node is usable,
+    /// or `retry` names the time since which it is not, so the route is still its try.
+    fn filter_route_may_run(&self, node: &str, retry: Option<u64>) -> bool {
+        self.with_filter_states(|states| {
+            let not_usable_since = states.get(node).and_then(|state| state.not_usable_since);
+            not_usable_since.is_none() || not_usable_since == retry
+        })
+    }
+
     /// The slot of the filter route of `node` (item 7).
     fn filter_slot(&self, node: &str) -> Arc<AsyncMutex<()>> {
         let mut slots = self.0.filter_slots.lock().unwrap_or_else(PoisonError::into_inner);
         slots.entry(node.to_owned()).or_default().clone()
     }
 
-    /// An answer of the route of `node` passed the checks. Within the hour of a route that is not usable only the
-    /// try (`retry`) makes it work again (item 6).
-    fn filter_works(&self, node: &str, retry: bool) {
+    /// An answer of the route of `node` passed the checks. While the route is not usable only its try, the one that
+    /// `retry` names, makes it work again (item 6).
+    fn filter_works(&self, node: &str, retry: Option<u64>) {
         let line = self.with_filter_states(|states| {
             let state = states.entry(node.to_owned()).or_default();
-            if state.not_usable_since.is_some() && !retry {
+            if state.not_usable_since.is_some() && state.not_usable_since != retry {
                 return None;
             }
             let again = state.not_usable_since.take().is_some();
@@ -530,11 +556,15 @@ impl LogsWindow {
         }
     }
 
-    /// Ends the try of the route of `node`; the route stays not usable, and the next read tries it again.
-    fn end_filter_try(&self, node: &str) {
+    /// Ends the try `retry` of the route of `node`; the route stays not usable, and the next read tries it again. A
+    /// route that is no try, or a try from before the route became not usable again, ends no try.
+    fn end_filter_try(&self, node: &str, retry: Option<u64>) {
+        let Some(since) = retry else { return };
         self.with_filter_states(|states| {
             if let Some(state) = states.get_mut(node) {
-                state.trying = false;
+                if state.not_usable_since == Some(since) {
+                    state.trying = false;
+                }
             }
         });
     }
@@ -699,12 +729,70 @@ mod tests {
         }
     }
 
+    /// CRD ch.17 T17.8.29, last row, for the try of a route after its hour: a try that waited for the slot still goes
+    /// ahead; when the hour of the route was started again meanwhile, it sends nothing, leaves the new hour as it is,
+    /// and does not end the try of another read.
+    #[test]
+    fn t17_8_29_a_try_that_waited_goes_ahead_unless_the_hour_was_started_again() {
+        for started_again in [false, true] {
+            let window = LogsWindow::default();
+            window.set_request_cutoff(|| Box::pin(futures::future::pending()));
+            window.filter_not_usable("node", "the filter is lost");
+            window.advance_skip_clock(REFUSED_RETRY_S);
+            let sent: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+            let into = sent.clone();
+            let send: FilterSend = Arc::new(move |method, _| {
+                into.lock().unwrap().push(method);
+                let result = match method {
+                    "eth_newFilter" => json!("0x0123456789abcdef"),
+                    "eth_getFilterLogs" => json!([]),
+                    _ => json!(true),
+                };
+                Box::pin(futures::future::ready(FilterAnswer::Result(result.to_string())))
+            });
+            let turn = common::block_on(window.filter_slot("node").lock_owned());
+            let route = window.begin_filter_route("node", None).expect("the try");
+            let mut run = route.run(json!([{ "fromBlock": "0x1", "toBlock": "0x2" }]), send, 1_000.);
+            common::block_on(futures::future::poll_fn(|cx| {
+                assert!(run.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            }));
+            if !started_again {
+                drop(turn);
+                assert!(matches!(common::block_on(run), FilterEnd::Logs(_)));
+                assert_eq!(sent.lock().unwrap()[..2], ["eth_newFilter", "eth_getFilterLogs"]);
+                assert_eq!(window.filter_logs("node"), FilterLogs::Works);
+                continue;
+            }
+            window.filter_not_usable("node", "the filter is lost again");
+            let not_usable = window.filter_logs("node");
+            window.advance_skip_clock(REFUSED_RETRY_S);
+            let other = window
+                .begin_filter_route("node", None)
+                .expect("the try of another read");
+            drop(turn);
+            assert!(matches!(common::block_on(run), FilterEnd::Failed(_)));
+            assert!(
+                sent.lock().unwrap().is_empty(),
+                "a request of a route that is not usable"
+            );
+            assert_eq!(window.filter_logs("node"), not_usable, "the hour was started again");
+            assert!(
+                window.begin_filter_route("node", None).is_none(),
+                "the try of the other read was ended"
+            );
+            drop(other);
+            assert!(window.begin_filter_route("node", None).is_some());
+        }
+    }
+
     /// CRD ch.17 T17.8.28: the sorting of an error answer of the route (item 5).
     #[test]
     fn t17_8_28_an_error_answer_of_the_route_is_sorted_in_the_order_of_the_note() {
         let kind = |method, code, message: &str, covered| match error_kind(method, code, message, covered) {
             ErrorKind::Ordinary => "ordinary",
             ErrorKind::SizeRefused => "size",
+            ErrorKind::OneBlockRefused => "one block",
             ErrorKind::NotUsable => "not usable",
         };
         for method in ["eth_newFilter", "eth_getFilterLogs"] {
@@ -714,7 +802,7 @@ mod tests {
             );
             assert_eq!(kind(method, -32005, "request rate exceeded", 1), "ordinary");
             assert_eq!(kind(method, -32005, "limit exceeded", 100), "size");
-            assert_eq!(kind(method, -32005, "limit exceeded", 1), "not usable");
+            assert_eq!(kind(method, -32005, "limit exceeded", 1), "one block");
             assert_eq!(kind(method, -32601, "Method not found", 100), "not usable");
             assert_eq!(kind(method, -32000, "Filter not found", 100), "not usable");
         }

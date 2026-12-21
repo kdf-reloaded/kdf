@@ -779,10 +779,16 @@ shrinking would hide that.
 >      of the note above says for a refusal of logs. While the route is not
 >      usable, the node is asked with `eth_getLogs`, as before.
 >    - An answer through the filter route never makes the node serving.
->    - One hour after the refusal, the read that tries the node's first block
->      with `eth_getLogs` (item 3 of the note above) is unchanged. When that
->      try does not make the node serving, the read goes on through the filter
->      route.
+>    - One hour after the refusal, a read still tries the node's first block
+>      with `eth_getLogs` first (item 3 of the note above). When that try does
+>      not make the node serving, the read goes on through the filter route.
+>    - While the filter route is unknown or works, such a try is made at most
+>      once an hour, counted from the start of the last try, however that try
+>      ended: by a refusal, a rate limit, a time bound, a failure of the
+>      transport, or because its read was dropped. In between, the reads go
+>      straight to the filter route. While the route is not usable, the next
+>      read tries again after such an ending, as item 3 of the note above
+>      says.
 > 5. *Errors.* An error answer of any of the three requests is sorted in the
 >    order of the note above: lookback, then rate limit, then size, then not
 >    served, then other.
@@ -793,7 +799,9 @@ shrinking would hide that.
 >    - A refusal of the size of more than one block lowers the node's size by
 >      the descent of the note of 2026-12-11; the filter route reads in the
 >      node's window like `eth_getLogs`. A refusal of the size of one block
->      makes the filter route not usable.
+>      makes the filter route not usable and removes the node's next size, as
+>      it does for `eth_getLogs`. So a later try of the route asks the node's
+>      whole window again.
 >    - A not-served answer, or any other error answer, of `eth_newFilter`
 >      makes the filter route not usable. So does an answer of
 >      `eth_getFilterLogs` whose message names "filter not found", and a
@@ -820,7 +828,10 @@ shrinking would hide that.
 >    - While the node's logs state is serving, the filter state is kept but
 >      not used.
 > 7. *Load.* At most one filter read is in flight per node. Another read on
->    the same node waits for it within its own time bound. The slot is freed
+>    the same node waits for it within its own time bound. When its turn
+>    comes and the route has become not usable meanwhile, the read ends as an
+>    ordinary failure without a request, and the state of the route and its
+>    hour stay as they are. The slot is freed
 >    when the read ends, including a request that goes on after its time
 >    bound (item 2 of the note above). The uninstall does not hold the slot.
 > 8. *Log lines.* All lines are in the form of chapter 35 R35.1.16.
@@ -843,7 +854,7 @@ shrinking would hide that.
 > A log line is not peer-visible, and the filter route sends only public
 > methods to a node that already refuses `eth_getLogs`, so no switch exists.
 > The reference's behavior on these points was not checked. Test rows
-> T17.8.26 to T17.8.30.
+> T17.8.26 to T17.8.31.
 
 **R17.8.3. The wait for a payment's spend.** While a node waits for one of its
 own V1 payments to be spent, it searches forward from a cursor.
@@ -1570,14 +1581,34 @@ block and serves filters:
   after the time bound of its read;
 - a lookback answer sets the node short at that depth;
 - a rate-limit answer, a time bound that ends a request, or a failure of the
-  transport, on any of the three requests, leaves the route as it was.
+  transport, on any of the three requests, leaves the route as it was;
+- a descent on the filter route ends with a refusal of one block. One hour
+  later the `eth_getLogs` try ends with a rate limit and the filter route
+  works: that read asks the node's whole window through the filter, and the
+  node gets no window of its own.
 
 **T17.8.29. One filter read per node** (item 7):
 - two reads on one node at once: the second waits, and no two filters are in
   flight;
 - after a read whose request went on past its time bound, the slot is free
   again when that request ends, and at the latest 30 s after the start of
-  the read, also when the node answers neither request.
+  the read, also when the node answers neither request;
+- a read waits for the slot, and the read before it makes the route not
+  usable: the waiting read fails without a request, and the hour of the
+  route is not started again.
+
+**T17.8.31. The hourly try of a node that is read through a filter** (item 4).
+A refused node whose filter route works does not answer `eth_getLogs`, or
+answers it with a rate limit:
+- one hour after the refusal, one read tries `eth_getLogs` and goes on through
+  the filter route; the next reads within the hour send no `eth_getLogs`
+  request and answer through the filter route;
+- after another hour, one read tries `eth_getLogs` again;
+- the same holds when the read that makes the try is dropped;
+- when the filter route is not usable, the read after such a try makes the try
+  again;
+- the node probe reads the block at the swap depth through the filter route
+  after its first log request was the try that got no answer.
 
 **T17.8.30. Agreement over both routes** (item 4):
 - one node read through a filter and one node read by `eth_getLogs` that
@@ -1815,7 +1846,7 @@ The chapter relies on one baseline-state claim:
   not checked. It takes no forbidden-class input, so chapter 01 R38 is not
   engaged and no gate pass is required. No cleared sentence was edited.
 - *Clean-side addition (2026-12-21, PR #687) -- the status note of
-  2026-12-21 after R17.8.2 (logs through a filter) and T17.8.26 to T17.8.30.*
+  2026-12-21 after R17.8.2 (logs through a filter) and T17.8.26 to T17.8.31.*
   Reloaded-original. It records the plan of 2026-12-19 for log reads of
   EVM nodes and the public answers of two BNB Smart Chain hosts to the
   filter methods. Written by a session that never read the forbidden

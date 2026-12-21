@@ -116,8 +116,11 @@
 //! - A refused node is read through a filter in place of `eth_getLogs` (CRD ch.17, status note of 2026-12-21 after
 //!   R17.8.2, items 1 and 4), unless its filter route is not usable: by a direct read, which fails without a request
 //!   only then; on the failover path, which still asks it last; and by the read that follows a try of one block that
-//!   did not make the node serving. The route reads in the node's window and its descent like `eth_getLogs`; an answer
-//!   through it never makes the node serving, and none of its errors makes the node refused again.
+//!   did not make the node serving. While that route is unknown or works, such a try is made at most once in
+//!   [`REFUSED_RETRY_S`], counted from the start of the last one, however it ended; while it is not usable, a try that
+//!   ended without an answer and without a refusal is made again by the next read. The route reads in the node's
+//!   window and its descent like `eth_getLogs`; an answer through it never makes the node serving, and none of its
+//!   errors makes the node refused again.
 
 use super::alloy_compat::provider::{direct_node_line, provider_for_log_reads};
 use super::alloy_compat::transport::{LogReadNodes, NODE_CUTOFF_S};
@@ -316,6 +319,9 @@ struct NodeLogState {
     ever_refused: bool,
     /// Whether a direct read is making the try of the refused node.
     trying: bool,
+    /// When (UNIX seconds) the last such try started; `None` before the first one (CRD ch.17, status note of 2026-12-21
+    /// after R17.8.2, item 4).
+    last_try_at: Option<u64>,
     /// Whether the node's one WARN line about its log reads has been written: the line of its first smaller window
     /// or of its first refusal.
     warned: bool,
@@ -336,15 +342,18 @@ impl NodeLogsState {
 enum DirectRead {
     /// The node serves logs: the read asks it as usual.
     Ask,
-    /// The node is refused, or another read is trying it: the read fails without a request.
+    /// The node is refused and no try of it is due, or another read is trying it: the read sends no `eth_getLogs`. It
+    /// goes over the node's filter route, and fails without a request when that route is not usable.
     Skip,
-    /// The node has been refused for [`REFUSED_RETRY_S`]: this read tries it with a request of one block.
+    /// The node has been refused for [`REFUSED_RETRY_S`] and a try is due: this read tries it with a request of one
+    /// block.
     Try,
 }
 
 /// The try of a refused node, while its request is under way. When it is dropped without an answer and without
-/// a refusal (the read was cancelled, or its request failed in another way), the node stays refused and the next
-/// direct read tries it.
+/// a refusal (the read was cancelled, or its request failed in another way), the node stays refused. When its filter
+/// route is not usable, the next direct read tries it; otherwise the next try is due [`REFUSED_RETRY_S`] after the
+/// start of this one (CRD ch.17, status note of 2026-12-21 after R17.8.2, item 4).
 struct RefusedTry {
     window: LogsWindow,
     node: String,
@@ -870,18 +879,28 @@ impl LogsWindow {
 
     /// What a direct log read of `node` does first. A read that gets [`DirectRead::Try`] holds the node's try until
     /// it reports the outcome or calls [`Self::end_try`].
+    ///
+    /// A try is due [`REFUSED_RETRY_S`] after the refusal of the node; while the filter route of the node is unknown or
+    /// works, also only that long after the start of the last try, however that try ended (CRD ch.17, status note of
+    /// 2026-12-21 after R17.8.2, item 4).
     fn begin_direct_read(&self, node: &str) -> DirectRead {
         let now = self.skip_clock_s();
+        // Read before the lock of the node states is taken: the two locks are never held together.
+        let filter_not_usable = matches!(self.filter_logs(node), FilterLogs::NotUsable { .. });
+        let within_hour_of = |at: u64| now.saturating_sub(at) < REFUSED_RETRY_S;
         self.with_node_states(|states| match states.get_mut(node) {
             Some(NodeLogState {
                 refused_at: Some(refused_at),
                 trying,
+                last_try_at,
                 ..
             }) => {
-                if *trying || now.saturating_sub(*refused_at) < REFUSED_RETRY_S {
+                let tried_within_hour = !filter_not_usable && last_try_at.is_some_and(within_hour_of);
+                if *trying || within_hour_of(*refused_at) || tried_within_hour {
                     DirectRead::Skip
                 } else {
                     *trying = true;
+                    *last_try_at = Some(now);
                     DirectRead::Try
                 }
             },
@@ -992,7 +1011,7 @@ impl LogsWindow {
 
     /// Gives every request of a direct read the cutoff `cutoff` makes (tests).
     #[cfg(test)]
-    fn set_request_cutoff(&self, cutoff: impl Fn() -> BoxFuture<'static, ()> + Send + Sync + 'static) {
+    pub(crate) fn set_request_cutoff(&self, cutoff: impl Fn() -> BoxFuture<'static, ()> + Send + Sync + 'static) {
         *self.0.request_cutoff.lock().unwrap_or_else(PoisonError::into_inner) = Some(TestCutoff(Arc::new(cutoff)));
     }
 
@@ -1795,8 +1814,10 @@ impl LogsQuerier {
     /// note of 2026-12-21 after R17.8.2, items 1 and 4): a read of the node on its own does so instead of failing
     /// without a request, and the failover path does so when it comes to the node last. The read that tries a refused
     /// node with one block after [`REFUSED_RETRY_S`] goes on through the filter route when the try does not make the
-    /// node serving. The route asks the node's window and goes on with its descent after a refusal of more than one
-    /// block, as `eth_getLogs` does; any other failure of it ends the read, and none makes the node refused again.
+    /// node serving; while that route is unknown or works, one read in [`REFUSED_RETRY_S`] makes such a try, and the
+    /// others go straight to the filter. The route asks the node's window and goes on with its descent after a refusal
+    /// of more than one block, as `eth_getLogs` does; any other failure of it ends the read, and none makes the node
+    /// refused again.
     ///
     /// # Errors
     ///
@@ -2599,6 +2620,8 @@ mod tests {
             hangs: bool,
             /// The exchange with the node fails.
             down: bool,
+            /// The exchange of an `eth_getLogs` request with the node fails; the other methods are answered.
+            logs_down: bool,
             /// Whether the node serves the filter methods (CRD ch.17, status note of 2026-12-21 after R17.8.2); a node
             /// that does not answers them with -32601 "Method not found".
             filters: bool,
@@ -2858,7 +2881,7 @@ mod tests {
             if let Some((_, code, message)) = world.other_error_from.lock().unwrap().filter(|error| place >= error.0) {
                 return Reply::Body(error_body(&call.request, code, message));
             }
-            if script.down {
+            if script.down || script.logs_down {
                 return Reply::Fail("connection refused".to_owned());
             }
             if script.hangs {
@@ -2901,6 +2924,7 @@ mod tests {
                     refuses_after: 0.,
                     hangs: false,
                     down: false,
+                    logs_down: false,
                     filters: false,
                     filter_accepts: ANY_RANGE,
                 });
@@ -3385,6 +3409,8 @@ mod tests {
             nodes.set(A, |node| node.accepts = 0);
             assert_single_block_refusal(nodes.read_on(0, 5_000, 5_099));
             nodes.window.advance_skip_clock(REFUSED_RETRY_S);
+            // While the filter route is usable, the next try is due an hour later (T17.8.31).
+            nodes.filter_not_usable(0);
 
             // The read that makes the try is dropped while the node has not answered.
             nodes.forget_asked();
@@ -5183,7 +5209,7 @@ mod tests {
             assert_eq!(warn_lines_of("GLT24D"), [line]);
         }
 
-        // ---- CRD ch.17, status note of 2026-12-21 after R17.8.2: logs through a filter (T17.8.26 to T17.8.29) ----
+        // ---- CRD ch.17, status note of 2026-12-21 after R17.8.2: logs through a filter (T17.8.26 to T17.8.31) ----
 
         /// A coin over the nodes `urls` whose node A refuses every `eth_getLogs` and serves filters, and is refused.
         fn filter_node(ticker: &str, urls: &[&str]) -> Nodes {
@@ -5534,37 +5560,28 @@ mod tests {
             }
         }
 
-        /// T17.8.27, last row: an answer that works within the hour does not make a route that is not usable work.
-        /// The read that waited for the slot behind the read that lost its filter gets its logs; the route stays not
-        /// usable.
+        /// T17.8.27, last row: an answer that works within the hour does not make a route that is not usable work. The
+        /// route became not usable while the read was under way; the read gets its logs.
         #[test]
         fn t17_8_27_a_later_answer_that_works_does_not_undo_not_usable() {
             let nodes = filter_node("GLF27L", &[A]);
-            let lost = Arc::new(AtomicBool::new(true));
-            let once = lost.clone();
-            nodes.filter_hook(move |call| {
-                (call.method == "eth_getFilterLogs" && once.swap(false, AtomicOrdering::SeqCst))
-                    .then(|| Reply::Body(error_body(&call.request, -32000, "filter not found")))
-            });
             nodes.hold_replies(true);
-            let mut losing = Box::pin(nodes.querier_on(0).get_logs(H256::zero(), Address::zero(), 0, 999));
-            let mut waiting = Box::pin(nodes.querier_on(0).get_logs(H256::zero(), Address::zero(), 0, 999));
+            let mut read = Box::pin(nodes.querier_on(0).get_logs(H256::zero(), Address::zero(), 0, 999));
             block_on(poll_fn(|cx| {
-                assert!(losing.as_mut().poll(cx).is_pending());
-                assert!(waiting.as_mut().poll(cx).is_pending());
+                assert!(read.as_mut().poll(cx).is_pending());
                 Poll::Ready(())
             }));
-            assert_eq!(nodes.filter_reads(), ["eth_newFilter"], "a second filter in flight");
+            assert_eq!(nodes.filter_reads(), ["eth_newFilter"]);
+            nodes.filter_not_usable(0);
+            let not_usable = nodes.filter_state(0);
             nodes.hold_replies(false);
             assert_eq!(nodes.release_held(), [true]);
-            let (lost_read, waited) = block_on(join(losing, waiting));
-            lost_read.expect_err("the filter is lost");
-            let logs = waited.expect("the read that waited gets its logs");
+            let logs = block_on(read).expect("the read that was under way gets its logs");
             assert_eq!(blocks_of(&logs), logged_blocks(0, 999));
-            assert!(
-                matches!(nodes.filter_state(0), FilterLogs::NotUsable { .. }),
-                "an answer within the hour made the route work: {:?}",
-                nodes.filter_state(0)
+            assert_eq!(
+                nodes.filter_state(0),
+                not_usable,
+                "an answer within the hour made the route work"
             );
         }
 
@@ -5857,6 +5874,200 @@ mod tests {
                 nodes.forget_filter_calls();
                 nodes.read_on(0, 0, 999).expect("the smaller range");
                 assert_eq!(nodes.filter_sizes(), [500, 500], "{method}");
+            }
+        }
+
+        /// T17.8.28, last row: a refusal of the size of one block on the filter route removes the node's next size,
+        /// whether it ends a descent, comes after the time bound of its read, or is seen on the failover path. One hour
+        /// later the `eth_getLogs` try ends with a rate limit, and that read asks the whole window of the node through
+        /// the filter; the node gets no window of its own.
+        #[test]
+        fn t17_8_28_a_refusal_of_one_block_on_the_filter_route_removes_the_next_size() {
+            for (place, case) in ["a descent", "a late answer", "the failover path"]
+                .into_iter()
+                .enumerate()
+            {
+                let nodes = filter_node(&format!("GLF28O{place}"), &[A]);
+                nodes.set(A, |node| node.filter_accepts = 0);
+                if case == "a descent" {
+                    nodes.read_on(0, 0, 999).expect_err("no range is accepted");
+                    assert_eq!(nodes.filter_sizes(), DESCENT);
+                } else {
+                    // The node has a next size from a read that ended before a smaller range was answered.
+                    let rate_limited = Arc::new(AtomicBool::new(false));
+                    let hook = rate_limited.clone();
+                    nodes.filter_hook(move |call| {
+                        hook.swap(true, AtomicOrdering::SeqCst)
+                            .then(|| Reply::Body(error_body(&call.request, -32005, "request rate exceeded")))
+                    });
+                    nodes
+                        .read_on(0, 0, 999)
+                        .expect_err("the smaller range meets a rate limit");
+                    assert_eq!(nodes.next_size_of(0), Some(500), "{case}");
+                    nodes.filter_hook(|_| None);
+                    if case == "a late answer" {
+                        let mut ends = nodes.window.background_ends();
+                        nodes.cut_every_open_request();
+                        nodes.hold_replies(true);
+                        nodes.read_on(0, 0, 0).expect_err("the cutoff ends the read");
+                        assert_eq!(nodes.next_size_of(0), Some(500), "{case}");
+                        nodes.hold_replies(false);
+                        assert_eq!(nodes.release_held(), [true]);
+                        assert_eq!(block_on(ends.next()), Some(nodes.name_of(0)));
+                        nodes.cut_no_request();
+                    } else {
+                        nodes.read(0, 0).expect_err("the range of one block is refused");
+                    }
+                }
+                assert!(matches!(nodes.filter_state(0), FilterLogs::NotUsable { .. }), "{case}");
+                assert_eq!(nodes.next_size_of(0), None, "{case}: the next size is kept");
+
+                nodes.window.advance_skip_clock(REFUSED_RETRY_S);
+                nodes.set(A, |node| node.filter_accepts = ANY_RANGE);
+                nodes.answer_with_error_from(0, -32005, "request rate exceeded");
+                nodes.forget_asked();
+                nodes.forget_filter_calls();
+                let logs = nodes.read_on(0, 0, 999).expect("the filter works again");
+                assert_eq!(blocks_of(&logs), logged_blocks(0, 999), "{case}");
+                assert_eq!(nodes.ranges(), [(0, 0)], "{case}");
+                assert_eq!(nodes.filter_sizes(), [CAP], "{case}");
+                assert_eq!(nodes.window.own_node_window(&nodes.name_of(0), CAP), None, "{case}");
+            }
+        }
+
+        /// T17.8.29, last row: a read waits for the slot, and the read before it makes the route not usable. The
+        /// waiting read, of the node on its own or over the failover path, fails without a request and without a WARN
+        /// line, and the hour of the route is not started again.
+        #[test]
+        fn t17_8_29_a_waiting_read_sends_nothing_when_the_route_became_not_usable() {
+            let captured = install_log_capture();
+            for (place, failover) in [false, true].into_iter().enumerate() {
+                let ticker = format!("GLF29W{place}");
+                let nodes = filter_node(&ticker, &[A]);
+                nodes.filter_hook(|call| {
+                    (call.method == "eth_getFilterLogs")
+                        .then(|| Reply::Body(error_body(&call.request, -32000, "filter not found")))
+                });
+                nodes.hold_replies(true);
+                let mut losing = Box::pin(nodes.querier_on(0).get_logs(H256::zero(), Address::zero(), 0, 999));
+                let querier = if failover {
+                    LogsQuerier::failover(nodes.failover.clone(), nodes.window.clone(), CAP, ticker.clone())
+                } else {
+                    nodes.querier_on(0)
+                };
+                let mut waiting = Box::pin(querier.get_logs(H256::zero(), Address::zero(), 0, 999));
+                block_on(poll_fn(|cx| {
+                    assert!(losing.as_mut().poll(cx).is_pending());
+                    assert!(waiting.as_mut().poll(cx).is_pending());
+                    Poll::Ready(())
+                }));
+                nodes.hold_replies(false);
+                assert_eq!(nodes.release_held(), [true]);
+                block_on(losing).expect_err("the filter is lost");
+                let not_usable = nodes.filter_state(0);
+                assert!(matches!(not_usable, FilterLogs::NotUsable { .. }));
+
+                nodes.window.advance_skip_clock(600);
+                let text = block_on(waiting).expect_err("the route is not usable");
+                assert!(text.contains("became not usable"), "{text}");
+                assert_eq!(nodes.filter_reads(), ["eth_newFilter", "eth_getFilterLogs"]);
+                assert_eq!(nodes.asked(), [], "failover: {failover}");
+                assert_eq!(nodes.filter_state(0), not_usable, "the hour was started again");
+                assert!(!nodes.window.filter_slot_taken(&nodes.name_of(0)));
+                if captured {
+                    let warned = warn_lines_of(&ticker);
+                    assert_eq!(warned.len(), 1, "failover: {failover}: {warned:#?}");
+                    assert!(warned[0].contains("does not serve eth_getLogs"), "{warned:#?}");
+                }
+            }
+        }
+
+        /// How the `eth_getLogs` try of a refused node ends in the rows of T17.8.31.
+        const TRY_ENDINGS: [&str; 5] = [
+            "a refusal",
+            "a rate limit",
+            "a time bound",
+            "a transport failure",
+            "a dropped read",
+        ];
+
+        /// A read of the blocks 0 to 999 of the refused node A whose try of `eth_getLogs`, the first request of the
+        /// read, ends as `ending` says. `None` when the read is dropped during the try.
+        fn read_whose_try_ends_with(nodes: &Nodes, ending: &str) -> Option<Result<Vec<Log>, String>> {
+            nodes.forget_asked();
+            nodes.set(A, |node| node.logs_down = ending == "a transport failure");
+            match ending {
+                "a rate limit" => nodes.answer_with_error_from(0, -32005, "request rate exceeded"),
+                "a time bound" => {
+                    *nodes.world.stays_open_from.lock().unwrap() = Some(0);
+                    // The cutoff ends the first request of the read, the try, and no other.
+                    let first = AtomicBool::new(true);
+                    nodes.window.set_request_cutoff(move || {
+                        if first.swap(false, AtomicOrdering::SeqCst) {
+                            Box::pin(futures::future::ready(()))
+                        } else {
+                            Box::pin(futures::future::pending())
+                        }
+                    });
+                },
+                "a dropped read" => return nodes.read_cut_at(0, 0, 999, 1),
+                _ => (),
+            }
+            let read = nodes.read_on(0, 0, 999);
+            nodes.cut_no_request();
+            Some(read)
+        }
+
+        /// T17.8.31, first three rows: while the filter route works, one read in an hour tries `eth_getLogs`, however
+        /// the try ends, and goes on through the filter route; the next reads of the hour go straight to the filter.
+        #[test]
+        fn t17_8_31_one_read_in_an_hour_tries_a_node_that_is_read_through_a_filter() {
+            for (place, ending) in TRY_ENDINGS.into_iter().enumerate() {
+                let nodes = filter_node(&format!("GLF31A{place}"), &[A]);
+                nodes.read_on(0, 0, 999).expect("the read through a filter");
+                assert_eq!(nodes.filter_state(0), FilterLogs::Works);
+                assert_eq!(nodes.asked(), []);
+                nodes.window.advance_skip_clock(REFUSED_RETRY_S);
+                for hour in [1, 2] {
+                    nodes.forget_filter_calls();
+                    match read_whose_try_ends_with(&nodes, ending) {
+                        Some(read) => {
+                            let logs = read.unwrap_or_else(|e| panic!("{ending}, hour {hour}: {e}"));
+                            assert_eq!(blocks_of(&logs), logged_blocks(0, 999), "{ending}, hour {hour}");
+                            assert_eq!(nodes.filter_sizes(), [1000], "{ending}, hour {hour}");
+                        },
+                        None => assert_eq!(nodes.filter_sizes(), Vec::<u64>::new(), "{ending}, hour {hour}"),
+                    }
+                    assert_eq!(nodes.ranges(), [(0, 0)], "{ending}, hour {hour}: not one try");
+
+                    nodes.forget_asked();
+                    for ahead_s in [0, REFUSED_RETRY_S - 600] {
+                        nodes.window.advance_skip_clock(ahead_s);
+                        let logs = nodes.read_on(0, 0, 999).expect("the read through a filter");
+                        assert_eq!(blocks_of(&logs), logged_blocks(0, 999), "{ending}, hour {hour}");
+                        assert_eq!(nodes.asked(), [], "{ending}, hour {hour}: a second try");
+                    }
+                    nodes.window.advance_skip_clock(600);
+                }
+                assert!(nodes.window.is_refusing(&nodes.name_of(0)), "{ending}");
+            }
+        }
+
+        /// T17.8.31, fourth row: when the filter route is not usable, the read after a try that ended without an answer
+        /// and without a refusal makes the try again.
+        #[test]
+        fn t17_8_31_the_next_read_tries_again_while_the_filter_route_is_not_usable() {
+            for (place, ending) in TRY_ENDINGS.into_iter().enumerate().skip(1) {
+                let nodes = filter_node(&format!("GLF31N{place}"), &[A]);
+                nodes.window.advance_skip_clock(REFUSED_RETRY_S);
+                nodes.filter_not_usable(0);
+                for read in [1, 2] {
+                    if let Some(end) = read_whose_try_ends_with(&nodes, ending) {
+                        end.expect_err("neither route answers");
+                    }
+                    assert_eq!(nodes.ranges(), [(0, 0)], "{ending}, read {read}");
+                }
+                assert_eq!(nodes.filter_calls(), [], "{ending}");
             }
         }
 
