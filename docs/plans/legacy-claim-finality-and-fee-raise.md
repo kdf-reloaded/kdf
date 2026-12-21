@@ -103,6 +103,9 @@ below: part 1 first, because parts 2 and 3 read "confirmed" as part 1 defines it
      restart the stage starts from the newest variant of the record.
    - *Families.* EVM coins and their tokens only in this part. A coin without a replaceable pending transaction
      keeps the behavior of today.
+
+   *Built in PR #683.* A token's cap is four times the fee of the claim's first variant (maintainer's decision of
+   2026-12-21); the coin setting `claim_fee_raise_cap` replaces it, and 0 means no raise.
 4. **The fee of a pending claim is raised, UTXO (both roles).** The same rules on UTXO-based coins whose nodes
    accept a replacement:
    - A claim on such a coin is built with an input sequence that signals replaceability (BIP 125). The claim

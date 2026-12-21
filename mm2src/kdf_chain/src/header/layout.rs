@@ -92,6 +92,12 @@ pub trait HeaderLayout: Sync + fmt::Debug {
     /// Whether the driver reads the headers again as plain 80-byte ones when this layout does not
     /// read them exactly and the served bytes are exactly 80 per header (CRD ch.37 R37.5.6).
     fn retries_as_plain(&self) -> bool { false }
+
+    /// Whether [`Self::identity`] can name [`HeaderIdentity::NotKnown`] for some header this layout
+    /// reads. Header verification (SPV) needs the identity of every header, so a coin whose layout says
+    /// so is refused with SPV settings (CRD ch.37 R37.5.15f). A layout whose identity can be "not known"
+    /// for any of its headers must say so here.
+    fn may_name_unknown_identity(&self) -> bool { false }
 }
 
 /// Two layouts are the same entry of the table when they have the same names: each name belongs to

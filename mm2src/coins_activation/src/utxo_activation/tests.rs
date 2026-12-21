@@ -168,23 +168,50 @@ fn unreadable_native_configuration_is_a_coin_creation_error_object() {
     }
 }
 
-/// CRD ch.37 D37.5.11.2, R37.5.14b: header verification asked for a coin whose layout is Kerrigan is refused at
-/// activation, as a configuration error of the coin: `CoinCreationError`, with the coin's ticker and a text that
-/// names the key and the reason.
+/// CRD ch.37 D37.5.11.2, R37.5.14b, R37.5.15f: header verification asked for a coin whose layout can name the block
+/// identity "not known" (Kerrigan, Bitcoin Atom) is refused at activation, as a configuration error of the coin:
+/// `CoinCreationError`, with the coin's ticker and a text that names the key, the layout and the reason.
 #[test]
-fn kerrigan_with_header_verification_is_a_coin_creation_error_naming_the_key() {
-    let build_err = UtxoCoinBuildError::from(UtxoConfError::KerriganWithSpv {
-        ticker: "KRGN".to_owned(),
-        key: "chain_variant",
-        value: "KRGN".to_owned(),
-        keys: "'enable_spv_proof'".to_owned(),
-    });
-    let (wire, status) = wire_of(InitUtxoStandardError::from_build_err(build_err, "KRGN".to_owned()));
-    assert_eq!(wire["error_type"], json!("CoinCreationError"));
-    assert_eq!(wire["error_data"]["ticker"], json!("KRGN"));
-    let text = wire["error_data"]["error"].as_str().expect("the error is a string");
-    assert!(text.contains("KRGN") && text.contains("'enable_spv_proof'"), "{text}");
-    assert!(text.contains("block identity hash"), "{text}");
+fn an_unknown_identity_with_header_verification_is_a_coin_creation_error_naming_the_key() {
+    for (ticker, key, value) in [
+        ("KRGN", "chain_variant", "KRGN"),
+        ("BCA", "header_layout", "bitcoin_atom"),
+    ] {
+        let build_err = UtxoCoinBuildError::from(UtxoConfError::UnknownIdentityWithSpv {
+            ticker: ticker.to_owned(),
+            key,
+            value: value.to_owned(),
+            keys: "'enable_spv_proof'".to_owned(),
+        });
+        let (wire, status) = wire_of(InitUtxoStandardError::from_build_err(build_err, ticker.to_owned()));
+        assert_eq!(wire["error_type"], json!("CoinCreationError"));
+        assert_eq!(wire["error_data"]["ticker"], json!(ticker));
+        let text = wire["error_data"]["error"].as_str().expect("the error is a string");
+        assert_eq!(
+            text,
+            format!(
+                "{ticker}: 'protocol.{key}' \"{value}\" selects a header layout that cannot name the block identity \
+                 hash of every header, so it cannot be combined with 'enable_spv_proof': header verification (SPV) \
+                 needs that hash; remove 'enable_spv_proof' from the coin entry"
+            )
+        );
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+}
+
+/// CRD ch.37 R37.5.15c: the refusal of the activation check of the chain time is a coin creation error, of the class
+/// of an unknown `chain_variant`, with the build error's own text.
+#[test]
+fn an_unreadable_chain_time_is_a_coin_creation_error() {
+    let text = "RIN: the chain time cannot be read".to_owned();
+    let (wire, status) = wire_of(InitUtxoStandardError::from_build_err(
+        UtxoCoinBuildError::ChainTimeUnreadable(text.clone()),
+        "RIN".to_owned(),
+    ));
+    assert_eq!(
+        wire,
+        json!({ "error_type": "CoinCreationError", "error_data": { "ticker": "RIN", "error": text } })
+    );
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 

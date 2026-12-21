@@ -2316,6 +2316,100 @@ Equihash header with version 1 reads as Equihash. (d) The missing-key message:
 once per activation, the value for each form, none for an entry with a key.
 (e) Kerrigan selected by `header_layout` is refused with SPV settings.
 
+### 37.5.15 Activation check of the chain time (clean-room-original)
+
+> **Status (2026-12-21, Reloaded-original, clean side; maintainer decisions of
+> 2026-12-17 recorded in the plan `docs/plans/utxo-header-layouts.md`, step
+> L3).** Written from this repository's code and from §37.5.13 and §37.5.14.
+> The forbidden corpus was not consulted, and the section makes no statement
+> about the reference. It changes no sentence above.
+
+R37.5.15 **What is checked.** When a UTXO coin is activated over Electrum, the
+node reads the chain's current median time past before the coin is
+registered. It uses the read the swaps use (R37.5.10: the window of
+`mtp_block_count` headers at each server's own tip, read with the coin's
+header read policy and, when that fails, by the time-only steps). The check
+runs after the servers were connected and found to agree about the chain
+(chapter 38 R38.6.4o), and asks each connected server once, at the same time.
+It applies to the coins the UTXO builders create with an Electrum client:
+UTXO, BCH and QTUM coins. Tokens (QRC20, SLP) read the chain of their
+platform, which was checked when it was activated, and are not checked again.
+A coin read through its own daemon or through lightwalletd is not checked:
+those connections do not serve header bytes to read.
+
+R37.5.15a **Outcome of one server.** One of three:
+
+- *read*: the server gave a tip and a window, and a median time came out of it,
+  by the coin's layout or by a time-only step;
+- *unreadable*: the server served header bytes for the window, and neither the
+  coin's layout nor any time-only step gave times that pass the range check of
+  R37.5.10d;
+- *no answer*: anything else, including a transport failure, a timeout, a
+  response that is not a header list, and a failure to fetch a single header
+  in the time-only step 3. A server that returns fewer headers than asked
+  reaches step 3 like any other list the layout does not read, so a short list
+  alone is never *unreadable*.
+
+R37.5.15b **Verdict.** The coin is activated when one server read the time. It
+is refused when no server read it and at least one server's outcome was
+*unreadable*. When every outcome was *no answer*, the check gives no verdict
+and activation goes on as before; the swaps' own readiness check (chapter 51
+R100) still reads the time before a swap starts. The check is bounded in time
+like the other activation requests; a server that does not answer within the
+bound counts as *no answer*. The bound is the activation's call budget
+(chapter 38 R38.6.4j), so a connected server that stops answering can delay the
+activation by up to that budget.
+
+R37.5.15c **Refusal.** The refusal is a coin-creation error of the class of an
+unknown `chain_variant` (R37.5.1). Its text names the ticker, the number of
+headers and of bytes the unreadable server served, the layout the coin
+selects and by which key (or that it has neither key), and that the coin
+entry needs the `header_layout` of its chain (§37.5.14). When the times failed
+only the upper bound of the range check (later than the node's clock plus one
+day), the text adds that the node's clock may be behind. It names servers only
+as `host:port` (chapter 38 R38.6.9a).
+
+R37.5.15d **The time-only read counts.** Until the default becomes std-80
+(plan step L5), a time that only a time-only step gave counts as *read*, so a
+coins file without the new values keeps activating its coins. Step L5 makes
+the check strict: the selected layout itself must read the window.
+
+R37.5.15e **Running swaps.** A swap whose coin is refused is not lost. It
+waits, and goes on once the coin is activated, while its lock times run on.
+No other handling exists; the upgrade notes ask operators to finish their
+swaps before they upgrade.
+
+R37.5.15f **SPV and an unknown identity.** The refusal of R37.5.14b widens:
+`enable_spv_proof` and `spv_conf` are refused for every layout that can name
+the identity "not known" for any header it reads (Kerrigan for every header,
+Bitcoin Atom for a proof-of-stake header, R37.5.14a), by either key. The text
+names the ticker, the layout and the key. The error keeps the error type of
+the earlier Kerrigan refusal on the activation RPCs; only its text changes.
+
+R37.5.15g **Release gate.** Before a release that carries this check, the new
+build runs it for every UTXO, BCH and QTUM entry of the current coins file
+that has an answering server. No coin may be refused.
+
+R37.5.15h **Evidence.** The release gate of R37.5.15g was run when the step was
+built (2026-12-21), over the 174 UTXO, BCH and QTUM entries of the coins file
+(173 UTXO, one QTUM, no BCH) and their TCP and SSL servers, each entry built and
+checked as an activation builds and checks it. 156 entries read the time, none
+was refused, and 18 gave no verdict because none of their servers could be
+connected, so their activation fails before the check. Of the 539 connected
+servers of the entries that read, 529 read the time by the coin's layout, six
+(Bitcoin Atom, whose entries carry `chain_variant` `"BTC"`) by time-only step
+2, and four (Primecoin) by time-only step 3; no server was unreadable and none
+gave no answer.
+
+R37.5.15i **Tests.** Against a scripted Electrum server: (a) a window the
+layout reads activates the coin; (b) a window that only a time-only step reads
+activates it; (c) served bytes no step reads refuse it, with the text of
+R37.5.15c, and with the clock clause when only the upper bound failed; (d) a server that does not answer, or fails while step 3 fetches a
+header, gives no verdict and the coin activates; (e) one server reads and
+another is unreadable: the coin activates; (f) a token is not checked; (g) SPV
+settings are refused for `KRGN` and for `bitcoin_atom` under either key and
+accepted for the other layouts.
+
 ## 37.6 Use in swap confirmation & current MTP
 
 R37.6.1 The verified header chain shall back the SPV confirmation path used when
@@ -3753,3 +3847,9 @@ before the wait is deferred.
   repository's code, the survey named in R37.5.13e, and the published header
   definitions of the chains concerned. The forbidden corpus was not consulted.
   No cleared sentence is changed, and it needs no Dirty Gate pass.
+- *Clean-side addition of 2026-12-21:* §37.5.15 (R37.5.15 to R37.5.15i), the
+  activation check of the chain time. Reloaded-original, by the maintainer's
+  decisions of 2026-12-17 recorded in `docs/plans/utxo-header-layouts.md`
+  (step L3). *Inputs:* this repository's code and §37.5.13 and §37.5.14. The
+  forbidden corpus was not consulted. No cleared sentence is changed, and it
+  needs no Dirty Gate pass.

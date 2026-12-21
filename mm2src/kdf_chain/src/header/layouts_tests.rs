@@ -1085,3 +1085,15 @@ fn assigning_a_field_changes_neither_the_bytes_nor_the_hash() {
         assert_ne!(header, read);
     }
 }
+
+/// CRD ch.37 R37.5.15f: the layouts that can name the identity "not known" for a header they read are Kerrigan (every
+/// header) and Bitcoin Atom (a proof-of-stake header); no other layout of the table says so.
+#[test]
+fn only_kerrigan_and_bitcoin_atom_may_name_an_unknown_identity() {
+    let saying_so: Vec<&str> = LAYOUTS
+        .iter()
+        .filter(|layout| layout.may_name_unknown_identity())
+        .map(|layout| layout.names()[0])
+        .collect();
+    assert_eq!(saying_so, vec!["KRGN", "bitcoin_atom"]);
+}

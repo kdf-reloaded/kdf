@@ -273,6 +273,17 @@ impl SwapOps for EthCoin {
         }
     }
 
+    /// An EVM platform coin, and a token whose `claim_fee_raise_cap` is absent or not 0; never TRX or a TRC20 token
+    /// (plan `legacy-claim-finality-and-fee-raise`, part 3).
+    fn raises_pending_claim_fee(&self) -> bool { self.replaces_pending_claim() }
+
+    /// The replacement of a pending legacy claim ([`EthCoin::replace_pending_claim`]).
+    async fn replace_pending_legacy_claim(&self, claim: crate::PendingClaimReplacement<'_>) -> crate::ClaimReplacement {
+        use crate::eth::alloy_compat::assert_send_future;
+
+        assert_send_future(self.replace_pending_claim(claim)).await
+    }
+
     fn send_taker_refunds_payment(
         &self,
         taker_payment_tx: &[u8],

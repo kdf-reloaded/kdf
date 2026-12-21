@@ -11,6 +11,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Breaking changes and upgrade notes
 
+- **A UTXO coin whose chain time cannot be read is refused at activation.** When a UTXO, BCH or QTUM coin is
+  activated over Electrum, the node now reads the chain's median time past, as a claim or refund of the coin needs
+  it. When no server gives that time and a server served headers that give none, activation fails with
+  "<ticker>: the chain time cannot be read: Electrum server <host:port> served <n> headers as <bytes> bytes, ...".
+  The usual cause is a coin entry without the `header_layout` of its chain. No entry of the shared coins file is
+  refused. A coin that was refused cannot claim or refund a running swap until it is activated again, and the lock
+  times of that swap run on in the meantime.
+  - *What to do:* finish all running swaps before you upgrade, and update your coins file. For an entry of your own
+    that is refused, add the `header_layout` value the message and the coin's chain call for (CRD ch.37 §37.5.14).
+    Detail: PR #684; CRD ch.37 §37.5.15.
+- **The refusal of header verification for a layout without a known block hash has a new text.** `enable_spv_proof`
+  or `spv_conf` is now refused for every layout that cannot name the block hash of each header it reads: `KRGN` as
+  before, and `bitcoin_atom` (whose proof-of-stake headers have no known hash), under either key. The error type is
+  unchanged; the text now reads "<ticker>: 'protocol.<key>' "<value>" selects a header layout that cannot name the
+  block identity hash of every header, so it cannot be combined with <keys>: ...".
+  - *What to do:* a client that matches the old text ("... which is not supported for this chain ...") needs the
+    new one. Detail: PR #684; CRD ch.37 R37.5.15f.
 - **The `chain_variant` values `BTC`, `PPC`, `RICK`, `MORTY` and `RVN` read only their own header forms.** `BTC` and
   `PPC` read only 80-byte headers, `RICK` and `MORTY` only Equihash headers, and `RVN` only the KawPoW header of
   version `0x30000000` and 80-byte headers. Before, these values also recognized other forms by the header's
@@ -245,6 +262,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Before the claim is sent again, the node reads its own payment once. When that payment is refunded, or the read
     gives no answer, the call refuses and builds nothing. Detail: PR #682; CRD ch.51, second status note of
     2026-12-20 at the end of §51.6M.
+- **A legacy swap raises the fee of its pending claim on EVM coins.** While the maker's or the taker's claim waits to
+  be mined on an EVM coin, the node signs the same claim again under the same nonce with a higher fee: 10 minutes
+  after the send, then every 10 minutes, and every 3 minutes in the second half of the time before the
+  counterparty can refund. Each raise is at least 10 % and at least the current fee, and follows a look at the
+  payment, so a claim already mined is adopted instead. On the platform coin the fee of a claim never exceeds 10 %
+  of the claimed value; on an ERC20 token it never exceeds four times the fee of the claim's first variant.
+  - A new optional coin setting `claim_fee_raise_cap` replaces a token's cap, in units of the platform coin; 0 means
+    no raise, and a malformed value refuses the token's activation.
+  - Each variant is listed by `my_swap_recovery_status`; the swap's events are unchanged. TRON and the other coin
+    families keep their behavior.
+
+  Detail: PR #683; CRD ch.51, third status note of 2026-12-20 at the end of §51.6M.
 - **A failed send in a legacy swap names its transaction in the swap's events.** Six failure events of a legacy swap
   (`MakerPaymentTransactionFailed`, `TakerPaymentTransactionFailed`, `TakerPaymentSpendFailed`,
   `MakerPaymentSpendFailed`, `MakerPaymentRefundFailed`, `TakerPaymentRefundFailed`) gain the optional member
@@ -450,6 +479,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   and the new readers gave the same result for the public headers of 122 coins. A header now keeps and stores the
   bytes the server sent instead of a re-encoding of them; the two differ only for byte forms that no node produces,
   and headers served in such a form no longer pass the checks. Detail: PR #669; CRD ch.37 §37.5.13.
+- **A UTXO coin's chain time is read when it is activated.** Every connected Electrum server of a UTXO, BCH or QTUM
+  coin is asked once for its tip and the median-time window, at the same time and within the activation's call
+  budget. One server that gives the time is enough. A time that only the size of the headers gives (the time-only
+  read) counts in this release. When no server answers, the coin is activated as before and one `info` line says
+  that the chain time was not checked; it is read again before a swap starts. Tokens (QRC20, SLP) and coins read
+  through their own daemon are not checked. Detail: PR #684; CRD ch.37 §37.5.15.
 - **Both header keys of a coin entry accept the same layout names.** `protocol.chain_variant` and
   `protocol.header_layout` now accept every name of the header layout table, and a name selects the same layout
   under either key: `detect`, `BTC`, `PPC`, `equihash`, `RICK`, `MORTY`, `auxpow`, `firo`, `flux`, `RVN`, `kawpow`,
@@ -1169,6 +1204,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   steps L1 to L5; step L1 built, in PR #669.
 - [`utxo-header-layouts`](docs/plans/utxo-header-layouts.md) — step L2 built: both keys accept every layout name,
   the layouts `kawpow`, `bitcoin_atom` and `primecoin`, and the missing-key line, in PR #681.
+- [`utxo-header-layouts`](docs/plans/utxo-header-layouts.md) — step L3 built: the activation check of the chain
+  time and the wider SPV refusal, in PR #684.
 - [`utxo-header-family-selection`](docs/plans/utxo-header-family-selection.md) — replaced by `utxo-header-layouts`,
   which takes over its open steps.
 - [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 17 added and built: the taker
@@ -1179,6 +1216,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   item 1 built: a withdraw's entry expires after three block gaps, in PR #674.
 - [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — part 2 built: the
   recovery of a finished swap looks at its confirmed claim again, in PR #676.
+- [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — part 3 built: the
+  fee of a pending claim is raised on EVM coins, in PR #683.
 
 ### Known limitations
 

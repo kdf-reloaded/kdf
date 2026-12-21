@@ -98,6 +98,7 @@ pub mod nft_swap_v2 {
 }
 
 mod eth_activation;
+mod eth_claim_fee_raise;
 mod eth_gas_limit;
 mod eth_impl;
 mod eth_logs_window;
@@ -172,6 +173,8 @@ mod eth_node_capability_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod eth_nonce_one_rule_tests;
 // The HTTP tests listen on a loopback socket.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod eth_claim_fee_raise_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod eth_node_health_http_tests;
 #[cfg(test)] mod eth_secret_hash_tests;
