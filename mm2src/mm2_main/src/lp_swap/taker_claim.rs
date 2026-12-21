@@ -49,6 +49,20 @@ use std::sync::atomic::Ordering;
 
 /// How long one read may wait for the first confirmation of the maker's refund, in seconds.
 const REFUND_READ_SECS: u64 = 60;
+
+/// Whether `spend` of a swap payment on `coin`, which a look found (a claim or a refund), is final; `now` is the time
+/// of the look in seconds since the epoch. A look at a UTXO-based coin sees the pool of unconfirmed transactions too,
+/// so there the spend needs one confirmation. The look of every other coin reads the state of the chain, which is the
+/// answer already. The end of the taker's claim stage and the follow-up of a refund sent on one host's answer decide
+/// by this rule.
+pub(crate) async fn spend_is_final(coin: &coins::MmCoinEnum, spend: &TransactionEnum, now: u64) -> bool {
+    if !coin.claim_is_utxo_transaction() {
+        return true;
+    }
+    let read = coin.wait_for_confirmations(&spend.tx_hex(), 1, false, now + REFUND_READ_SECS, WAIT_CONFIRM_INTERVAL);
+    read.compat().await.is_ok()
+}
+
 /// A claim is signed only within this time of the look at the maker payment; after it the payment is looked at again.
 const LOOK_VALID_SECS: u64 = 120;
 /// A kept claim that was asked about within this time is not asked about again before the next send.
@@ -838,17 +852,7 @@ impl TakerSwap {
     /// Whether `spend`, a spend of the maker payment that a look found (a claim or the maker's refund), is final, by
     /// the rule of [`Self::refund_is_confirmed`]; `now` is the time of the look in seconds since the epoch.
     pub(super) async fn spend_of_maker_payment_is_final(&self, spend: &TransactionEnum, now: u64) -> bool {
-        if !self.maker_coin.claim_is_utxo_transaction() {
-            return true;
-        }
-        let read = self.maker_coin.wait_for_confirmations(
-            &spend.tx_hex(),
-            1,
-            false,
-            now + REFUND_READ_SECS,
-            WAIT_CONFIRM_INTERVAL,
-        );
-        read.compat().await.is_ok()
+        spend_is_final(&self.maker_coin, spend, now).await
     }
 
     /// Whether `claim`, a claim of the maker payment that a look found, is final for the swap: it needs the swap's own

@@ -3,7 +3,7 @@ use super::electrum_client_registry::ReleaseNote;
 use super::electrum_pool::{call_budget_of_caller, ContractHistoryLists, ElectrumPoolOptions, ElectrumServersView,
                            PoolShared, ProbeEnd};
 use super::*;
-use crate::swap_evidence::{chain_time_ready_at, evidence_ready, node_name, HostReadiness, ProbePurpose,
+use crate::swap_evidence::{chain_time_ready_at, evidence_ready, node_name, shown_spent, HostReadiness, ProbePurpose,
                            ReadinessProbes, ReadyMode, ReadyRun, ReadyScope, SwapEvidencePolicy};
 use crate::utxo::header_layout_fallback::HeaderReadPolicy;
 use crate::utxo::header_time_only::{read_window_times, window_times, WindowFailure, WindowRead};
@@ -1266,10 +1266,16 @@ impl ElectrumClient {
         if history.len() < 2 {
             return Ok(None);
         }
+        // The history holds a second transaction, so the server shows a spend: an error from here on carries
+        // `SHOWN_SPENT`, as the server answered against the send of a refund and is not silent.
         for item in history.iter() {
-            let transaction = try_s!(self.transaction_get_from(server, &item.tx_hash).compat().await);
-            let maybe_spend_tx: UtxoTx =
-                try_s!(crate::utxo::utxo_common::read_utxo_tx(transaction.as_slice()).map_err(|e| ERRL!("{:?}", e)));
+            let transaction = self
+                .transaction_get_from(server, &item.tx_hash)
+                .compat()
+                .await
+                .map_err(|e| shown_spent(&ERRL!("{}", e)))?;
+            let maybe_spend_tx: UtxoTx = crate::utxo::utxo_common::read_utxo_tx(transaction.as_slice())
+                .map_err(|e| shown_spent(&ERRL!("{:?}", e)))?;
             for (index, input) in maybe_spend_tx.inputs.iter().enumerate() {
                 if input.previous_output.hash == tx_hash && input.previous_output.index == vout as u32 {
                     return Ok(Some(SpentOutputInfo {

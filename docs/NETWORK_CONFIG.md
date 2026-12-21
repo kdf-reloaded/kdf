@@ -472,8 +472,11 @@ the two-host rule while one of them does not answer. The top-level `MM2.json` bo
 until a second host is listed or `swap_evidence_node` is set. The setting covers the bchd servers of
 an SLP token's platform as well: a BCH platform whose `bchd_urls` name exactly one host trusts it
 for the token's reads, its activation answer carries `"swap_evidence_single_bchd_host": true`, and
-one warning names the platform. This is a Reloaded addition; the row in
-[GLEEC_COMPATIBILITY](GLEEC_COMPATIBILITY.md) describes it.
+one warning names the platform. A refund of the node's own payment is sent on one host's answer
+when fewer than two hosts answer, with this setting `true` or `false`; it counts as done only once
+the refund is confirmed by agreed reads (see
+[CRD ch.51 §51.6G](reloaded-rewrite/51-legacy-v1-swap-state-machine.md)). This is a Reloaded
+addition; the row in [GLEEC_COMPATIBILITY](GLEEC_COMPATIBILITY.md) describes it.
 
 ### Swap evidence readiness
 

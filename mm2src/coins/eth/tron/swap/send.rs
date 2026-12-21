@@ -444,7 +444,8 @@ async fn send_payment_call(
     let api = tron_api(coin)?;
     let (_energy, fee_limit_sun) = swap_call_fee_limit(coin, contract, &data, call_value).await?;
     send_trigger_with(coin, contract, data, call_value, fee_limit_sun, |tx| {
-        api.sent_payment_bounds().note_built(id, tx.raw().expiration)
+        api.sent_payment_bounds().note_built(id, tx.raw().expiration);
+        std::future::ready(())
     })
     .await
 }

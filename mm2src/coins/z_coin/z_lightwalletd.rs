@@ -35,7 +35,7 @@ use crate::big_decimal_from_sat_unsigned;
 use crate::node_health::{FailureOutcome, FailureReason, LeftOutCause, NodeFailure, NodeHealthBook, NodeHoldSettings,
                          NodeState};
 use crate::node_url::lightwalletd_endpoint_label;
-use crate::swap_evidence::{agree, agree_with_tips, node_name, Agreement, SwapEvidencePolicy, Undetermined,
+use crate::swap_evidence::{agree_toward_send, agree_with_tips, node_name, Agreement, SwapEvidencePolicy, Undetermined,
                            UndeterminedReason};
 use crate::utxo::rpc_clients::{BlockHashOrHeight, EstimateFeeMethod, EstimateFeeMode, SpentOutputInfo,
                                UnspentConfirmation, UnspentInfo, UnspentMap, UtxoRpcClientOps, UtxoRpcError,
@@ -1784,32 +1784,9 @@ impl LightwalletdBackend {
     }
 
     /// Asks `servers` the same read under the coin's policy and compares the decisions (CRD ch.51 R100). Each
-    /// call asks one pair; no further endpoint is asked to outvote two that differ.
-    pub(crate) async fn agree_on<A, K, F, Fut>(
-        &self,
-        servers: &[String],
-        ask: F,
-        classify: impl Fn(&A) -> K,
-        proves_itself: impl Fn(&A) -> bool,
-    ) -> Agreement<A, K>
-    where
-        K: PartialEq + fmt::Debug,
-        F: Fn(&str) -> Fut,
-        Fut: std::future::Future<Output = Result<A, String>>,
-    {
-        agree(
-            &self.swap_evidence,
-            servers,
-            |server| node_name(server),
-            |server| ask(server),
-            classify,
-            proves_itself,
-        )
-        .await
-    }
-
-    /// [`Self::agree_on`] that also refuses a pair whose tips differ by more than `max_gap` blocks: `tip_of` is the
-    /// tip height the endpoint answered at, so `ask` must read each endpoint at its own tip.
+    /// call asks one pair; no further endpoint is asked to outvote two that differ. It also refuses a pair whose
+    /// tips differ by more than `max_gap` blocks: `tip_of` is the tip height the endpoint answered at, so `ask` must
+    /// read each endpoint at its own tip.
     pub(crate) async fn agree_on_with_tips<A, K, F, Fut>(
         &self,
         servers: &[String],
@@ -1833,6 +1810,38 @@ impl LightwalletdBackend {
             proves_itself,
             tip_of,
             max_gap,
+        )
+        .await
+    }
+
+    /// [`Self::agree_on_with_tips`] for a read of a refund of the node's own payment: `toward_send` is `true` for a
+    /// decision that leads toward the send of the refund (see [`crate::swap_evidence::agree_toward_send`]).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn agree_on_toward_send<A, K, F, Fut>(
+        &self,
+        servers: &[String],
+        ask: F,
+        classify: impl Fn(&A) -> K,
+        proves_itself: impl Fn(&A) -> bool,
+        tip_of: impl Fn(&A) -> Option<u64>,
+        max_gap: u64,
+        toward_send: impl Fn(&K) -> bool + Sync,
+    ) -> Agreement<A, K>
+    where
+        K: PartialEq + fmt::Debug,
+        F: Fn(&str) -> Fut,
+        Fut: std::future::Future<Output = Result<A, String>>,
+    {
+        agree_toward_send(
+            &self.swap_evidence,
+            servers,
+            |server| node_name(server),
+            |server| ask(server),
+            classify,
+            proves_itself,
+            tip_of,
+            max_gap,
+            toward_send,
         )
         .await
     }
@@ -1950,10 +1959,20 @@ impl LightwalletdBackend {
     /// bytes, or as the trusted endpoint answers it (R100 item 1). `Err` is the text of a read that could not be
     /// decided.
     pub(crate) async fn payment_agreed(&self, txid: [u8; 32]) -> Result<RawTx, String> {
+        self.payment_agreed_of(txid, false).await
+    }
+
+    /// [`Self::payment_agreed`] for the node's own payment, found sent: its bytes lead toward the send of its
+    /// refund (see [`crate::swap_evidence::agree_toward_send`]).
+    pub(crate) async fn own_payment_agreed(&self, txid: [u8; 32]) -> Result<RawTx, String> {
+        self.payment_agreed_of(txid, true).await
+    }
+
+    async fn payment_agreed_of(&self, txid: [u8; 32], own_payment: bool) -> Result<RawTx, String> {
         let step = format!("the payment transaction {:?}", txid_internal_to_display(txid));
-        let servers = self.agreement_servers().await.map_err(|e| e.to_string())?;
+        let servers = self.agreement_servers(own_payment).await.map_err(|e| e.to_string())?;
         let agreement = self
-            .agree_on(
+            .agree_on_toward_send(
                 &servers,
                 |server| {
                     let server = server.to_owned();
@@ -1967,6 +1986,9 @@ impl LightwalletdBackend {
                 },
                 |raw| <[u8; 32]>::from(Sha256::digest(&raw.data)),
                 |_| false,
+                |_| None,
+                0,
+                |_| own_payment,
             )
             .await;
         self.settle(&step, agreement)
@@ -1974,9 +1996,12 @@ impl LightwalletdBackend {
             .map_err(|undetermined| undetermined.text)
     }
 
-    /// The admitted endpoints an agreeing read asks: none under `Insufficient`, which asks nothing.
-    async fn agreement_servers(&self) -> Result<Vec<String>, LightwalletdError> {
-        if matches!(self.swap_evidence, SwapEvidencePolicy::Insufficient { .. }) {
+    /// The admitted endpoints an agreeing read asks: none under `Insufficient`, which asks nothing, unless the read
+    /// leads `toward_send` of a refund inside a relaxing scope of [`crate::one_host_refund`].
+    async fn agreement_servers(&self, toward_send: bool) -> Result<Vec<String>, LightwalletdError> {
+        if matches!(self.swap_evidence, SwapEvidencePolicy::Insufficient { .. })
+            && !(toward_send && crate::one_host_refund::relaxes())
+        {
             return Ok(Vec::new());
         }
         self.admitted_ordered().await
@@ -1993,7 +2018,7 @@ impl LightwalletdBackend {
     ) -> Result<ConfirmationDecision, String> {
         let txid = txid_display_to_internal(tx_hash);
         let step = format!("the confirmations of the transaction {:?}", tx_hash);
-        let servers = self.agreement_servers().await.map_err(|e| e.to_string())?;
+        let servers = self.agreement_servers(false).await.map_err(|e| e.to_string())?;
         let agreement = self
             .agree_on_with_tips(
                 &servers,
@@ -2043,7 +2068,7 @@ impl LightwalletdBackend {
     /// past, never as past.
     pub(crate) async fn tip_past_agreed(&self, height: u64) -> Result<bool, String> {
         let step = format!("whether the chain tip is past height {}", height);
-        let servers = self.agreement_servers().await.map_err(|e| e.to_string())?;
+        let servers = self.agreement_servers(false).await.map_err(|e| e.to_string())?;
         let agreement = self
             .agree_on_with_tips(
                 &servers,
@@ -2065,12 +2090,13 @@ impl LightwalletdBackend {
     /// Whether the chain time of the refund gate has passed `locktime`, as two endpoints on distinct hosts agree
     /// on it, or as the trusted endpoint answers it (R100 item 1). Each endpoint computes the median time past
     /// of the last `count` blocks ending at its own tip from its own blocks. Two endpoints that both say "past"
-    /// agree even when their medians differ. The answer is the median of the first agreeing endpoint.
+    /// agree even when their medians differ. The answer is the median of the first agreeing endpoint. A time past
+    /// the lock leads toward the send of the refund (see [`crate::swap_evidence::agree_toward_send`]).
     pub(crate) async fn median_time_past_agreed(&self, count: u64, locktime: u64) -> Result<u32, String> {
         let step = format!("the chain time for the lock time {}", locktime);
-        let servers = self.agreement_servers().await.map_err(|e| e.to_string())?;
+        let servers = self.agreement_servers(true).await.map_err(|e| e.to_string())?;
         let agreement = self
-            .agree_on_with_tips(
+            .agree_on_toward_send(
                 &servers,
                 |server| {
                     let server = server.to_owned();
@@ -2086,6 +2112,7 @@ impl LightwalletdBackend {
                 |_| false,
                 |(_, tip)| Some(*tip),
                 CHAIN_TIME_MAX_TIP_GAP_BLOCKS,
+                |state| *state == LockTimeState::Past,
             )
             .await;
         self.settle(&step, agreement)

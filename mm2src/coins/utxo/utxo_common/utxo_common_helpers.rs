@@ -489,7 +489,9 @@ pub(crate) fn wait_for_output_spend_of(
     let fut = async move {
         loop {
             let found = match &servers {
-                Some(servers) => agreed_spend(tx_hash_algo, &policy, servers, &payment, output_index, None).await,
+                Some(servers) => {
+                    agreed_spend(tx_hash_algo, &policy, servers, &payment, output_index, None, false).await
+                },
                 None => client
                     .find_output_spend(
                         tx_hash,

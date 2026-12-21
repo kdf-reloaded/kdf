@@ -374,6 +374,7 @@ impl SwapOps for ZCoin {
             secret_hash,
             tx,
             search_from_block,
+            true,
         )
         .await
     }
@@ -396,6 +397,7 @@ impl SwapOps for ZCoin {
             secret_hash,
             tx,
             search_from_block,
+            false,
         )
         .await
     }

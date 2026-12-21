@@ -46,7 +46,8 @@ use super::eth_swap_ops::{evm_refund_eligibility, secret_of_claim_call, secret_o
 use super::*;
 use crate::eth::abi::Contract;
 use crate::node_url::{host_only, scrub_node_url, UNNAMED_NODE};
-use crate::swap_evidence::{agree, agree_with_tips_and_peers, node_name, Agreement, Undetermined, UndeterminedReason};
+use crate::swap_evidence::{agree_toward_send, agree_toward_send_and_peers, agree_with_tips_and_peers, node_name,
+                           shown_spent, Agreement, Undetermined, UndeterminedReason};
 use crate::{CanRefundHtlc, FindPaymentSpendError, KeptTransactionState, SwapEvidencePolicy};
 use common::log::{debug, warn};
 use std::future::Future as StdFuture;
@@ -837,7 +838,8 @@ impl<D: fmt::Debug> fmt::Debug for AtHeight<D> {
 /// A request failed; what the node answered before stays recorded. Or the logs hold no event in the whole range
 /// while the state names one; the scanned blocks and the receipt block of the node's record are then cleared, so
 /// the next read reads the receipt again and scans the range again, and the record keeps the range of this read and
-/// that outcome as the kind of its last failure.
+/// that outcome as the kind of its last failure. Every error after a state that names a claim or a refund carries
+/// [`crate::swap_evidence::SHOWN_SPENT`]: the node answered against the send of a refund.
 #[allow(clippy::too_many_arguments)]
 async fn spend_read_on(
     coin: EthCoin,
@@ -951,7 +953,8 @@ async fn spend_read_by_log_on(
             Ok(logs) => logs,
             Err(e) => {
                 failed(NodeReadFailure::LogRequest);
-                return Err(e);
+                // The state named a claim or a refund: the node is not silent (see `SHOWN_SPENT`).
+                return Err(shown_spent(&e));
             },
         };
         if let Some(log) = logs.into_iter().find(|log| log.data.0.get(..32) == Some(id)) {
@@ -975,11 +978,11 @@ async fn spend_read_by_log_on(
         // so the scanned blocks and the receipt block are cleared and the next read reads the receipt and scans
         // the range again; the record stays.
         scans.note_node_range_without_event(&name, &key, floor, upto);
-        return Err(format!(
+        return Err(shown_spent(&format!(
             "the swap contract reports the payment as {} at block {upto}, but no {event} log of it is in blocks \
              {floor} to {upto}",
             if claimed { "claimed" } else { "refunded" }
-        ));
+        )));
     };
     let read = async {
         let Some(spend_hash) = log.transaction_hash else {
@@ -1005,7 +1008,7 @@ async fn spend_read_by_log_on(
         Ok(_) => scans.clear_node_failure(&name, &key),
         Err(_) => failed(NodeReadFailure::EventTransaction),
     }
-    read
+    read.map_err(|e| shown_spent(&e))
 }
 
 /// The progress text of the log search of nodes asked on their own (CRD ch.39, status note of 2026-12-13 after
@@ -1102,14 +1105,16 @@ impl EthCoin {
         R: Fn(Web3Instance, u64) -> Fut,
         Fut: StdFuture<Output = Result<T, String>>,
     {
-        self.agree_at_own_tips_noting(policy, with_rest, read, classify, proves_itself, |_| ())
+        self.agree_at_own_tips_noting(policy, with_rest, read, classify, proves_itself, |_| (), None)
             .await
             .0
     }
 
     /// [`Self::agree_at_own_tips`] for a read that keeps the kind of a node's failure: `tip_not_read` is called
-    /// with each node whose latest block was not read. It also returns the other answers that agreed with the one
-    /// taken ([`agree_with_tips_and_peers`]).
+    /// with each node whose latest block was not read. `toward_send`, when given, is `true` for a decision that
+    /// leads toward the send of a refund of the node's own payment (see [`agree_toward_send_and_peers`]). It also
+    /// returns the other answers that agreed with the one taken ([`agree_with_tips_and_peers`]).
+    #[allow(clippy::too_many_arguments)]
     async fn agree_at_own_tips_noting<T, D, R, Fut>(
         &self,
         policy: &SwapEvidencePolicy,
@@ -1118,6 +1123,7 @@ impl EthCoin {
         classify: impl Fn(&T) -> D,
         proves_itself: impl Fn(&T) -> bool,
         tip_not_read: impl Fn(&Web3Instance),
+        toward_send: Option<&(dyn Fn(&D) -> bool + Sync)>,
     ) -> (Agreement<AtTip<T>, AtHeight<D>>, Vec<AtTip<T>>)
     where
         D: PartialEq + fmt::Debug,
@@ -1127,33 +1133,55 @@ impl EthCoin {
         let instances = self.evidence_instances(policy, with_rest);
         let read = &read;
         let tip_not_read = &tip_not_read;
-        agree_with_tips_and_peers(
-            policy,
-            &instances,
-            |instance| instance.node_name(),
-            |instance| {
-                let instance = instance.clone();
-                async move {
-                    let tip = match instance.latest_block().await {
-                        Ok(tip) => tip,
-                        Err(e) => {
-                            tip_not_read(&instance);
-                            return Err(e);
-                        },
-                    };
-                    let read = read(instance, tip.height).await?;
-                    Ok(AtTip { tip, read })
-                }
+        let ask = |instance: &Web3Instance| {
+            let instance = instance.clone();
+            async move {
+                let tip = match instance.latest_block().await {
+                    Ok(tip) => tip,
+                    Err(e) => {
+                        tip_not_read(&instance);
+                        return Err(e);
+                    },
+                };
+                let read = read(instance, tip.height).await?;
+                Ok(AtTip { tip, read })
+            }
+        };
+        let classify = |answer: &AtTip<T>| AtHeight {
+            decision: classify(&answer.read),
+            height: answer.tip.height,
+        };
+        let proves_itself = |answer: &AtTip<T>| proves_itself(&answer.read);
+        let tip_of = |answer: &AtTip<T>| Some(answer.tip.time);
+        match toward_send {
+            Some(toward_send) => {
+                agree_toward_send_and_peers(
+                    policy,
+                    &instances,
+                    |instance| instance.node_name(),
+                    ask,
+                    classify,
+                    proves_itself,
+                    tip_of,
+                    MAX_TIP_GAP_SECS,
+                    |at: &AtHeight<D>| toward_send(&at.decision),
+                )
+                .await
             },
-            |answer| AtHeight {
-                decision: classify(&answer.read),
-                height: answer.tip.height,
+            None => {
+                agree_with_tips_and_peers(
+                    policy,
+                    &instances,
+                    |instance| instance.node_name(),
+                    ask,
+                    classify,
+                    proves_itself,
+                    tip_of,
+                    MAX_TIP_GAP_SECS,
+                )
+                .await
             },
-            |answer| proves_itself(&answer.read),
-            |answer| Some(answer.tip.time),
-            MAX_TIP_GAP_SECS,
-        )
-        .await
+        }
     }
 
     /// The error text of an undetermined read: the core's text of it ([`Undetermined::to_err_string`], which the
@@ -1334,13 +1362,14 @@ impl EthCoin {
         )))
     }
 
-    /// One attempt of the spend read of payment `id`.
+    /// One attempt of the spend read of payment `id`. For the node's own payment (`own_payment`) "not spent" leads
+    /// toward the send of its refund (see [`agree_toward_send`]).
     ///
     /// For the node's own payment a node whose read ends without an answer while the contract shows the payment as
     /// refunded at the confirmed block, with the stored payment hash of [`Self::own_stored_payment_hash`], answers a
-    /// refund without a log (CRD ch.51, status note of 2026-12-19 after R118, items 1 and 2). When the agreed answer is
-    /// such a refund and another node that agreed with it returned the refund's log, that log's transaction is the
-    /// answer.
+    /// refund without a log (CRD ch.51, status note of 2026-12-19 after R118, items 1 and 2). That answer is not "not
+    /// spent", so beside it a single "not spent" is never taken. When the agreed answer is such a refund and another
+    /// node that agreed with it returned the refund's log, that log's transaction is the answer.
     async fn spend_read_once(
         &self,
         policy: &SwapEvidencePolicy,
@@ -1348,7 +1377,9 @@ impl EthCoin {
         id: &[u8],
         swap_contract_address: Address,
         search_from_block: u64,
+        own_payment: bool,
     ) -> Result<Agreement<AtTip<SpendRead>, AtHeight<SpendDecision>>, String> {
+        let not_spent = |decision: &SpendDecision| *decision == SpendDecision::NotSpent;
         let secret_hash = self.payment_secret_hash_arg(payment_tx)?;
         let coin = self.clone();
         let key: PaymentKey = (swap_contract_address, id.to_vec());
@@ -1389,6 +1420,7 @@ impl EthCoin {
                     let failure = NodeReadFailure::LatestBlock;
                     scans.note_node_failure(&node.scan_name(), &failed_key, search_from_block, failure)
                 },
+                own_payment.then_some(&not_spent as &(dyn Fn(&SpendDecision) -> bool + Sync)),
             )
             .await;
         // A refund without a log agrees with a refund of which a node returned the log; that log's transaction is the
@@ -1437,7 +1469,8 @@ impl EthCoin {
     /// # Errors
     ///
     /// The read is undetermined: the nodes disagree, too few of them answer, or the trusted node is silent. The
-    /// text names what each node said. An undetermined read is never answered as "not spent".
+    /// text names what each node said. An undetermined read is never answered as "not spent", except as
+    /// [`agree_toward_send`] allows for the node's own payment (`own_payment`).
     pub(crate) async fn agreed_swap_tx_spend(
         &self,
         policy: &SwapEvidencePolicy,
@@ -1445,9 +1478,16 @@ impl EthCoin {
         id: &[u8],
         swap_contract_address: Address,
         search_from_block: u64,
+        own_payment: bool,
     ) -> Result<Option<FoundSwapTxSpend>, String> {
-        let attempt =
-            assert_send_future(self.spend_read_once(policy, payment_tx, id, swap_contract_address, search_from_block));
+        let attempt = assert_send_future(self.spend_read_once(
+            policy,
+            payment_tx,
+            id,
+            swap_contract_address,
+            search_from_block,
+            own_payment,
+        ));
         match attempt.await? {
             Agreement::Agreed { answer, .. } => Ok(match answer.read {
                 SpendRead::NotSpent => None,
@@ -1478,8 +1518,14 @@ impl EthCoin {
         poll_every: f64,
     ) -> Result<TransactionEnum, crate::TransactionErr> {
         loop {
-            let attempt =
-                assert_send_future(self.spend_read_once(policy, payment_tx, id, swap_contract_address, from_block));
+            let attempt = assert_send_future(self.spend_read_once(
+                policy,
+                payment_tx,
+                id,
+                swap_contract_address,
+                from_block,
+                false,
+            ));
             // The text of this attempt when it was undetermined.
             let mut undetermined_text = None;
             match attempt.await {
@@ -1534,15 +1580,14 @@ impl EthCoin {
         now: u64,
         locktime: u64,
     ) -> Result<CanRefundHtlc, String> {
-        let outcome = if matches!(policy, SwapEvidencePolicy::Insufficient { .. }) {
+        let relaxed = crate::one_host_refund::relaxes();
+        let outcome = if matches!(policy, SwapEvidencePolicy::Insufficient { .. }) && !relaxed {
             // Nothing can decide this read without two nodes or a trusted one, so no node is asked.
-            Agreement::Undetermined(Undetermined {
-                reason: UndeterminedReason::TooFewAnswers,
-                per_node: Vec::new(),
-            })
+            Self::too_few_nodes()
         } else {
             let instances = self.evidence_instances(policy, false);
-            let reading = agree(
+            // A time past the lock leads toward the send of the refund.
+            let reading = agree_toward_send(
                 policy,
                 &instances,
                 |instance| instance.node_name(),
@@ -1559,6 +1604,9 @@ impl EthCoin {
                     }
                 },
                 |_| false,
+                |_| None,
+                0,
+                |chain_time| *chain_time == ChainTime::PastTheLock,
             );
             assert_send_future(reading).await
         };
@@ -1575,6 +1623,7 @@ impl EthCoin {
 impl EthCoin {
     /// An attempt that no node can decide, for a policy that has too few nodes: no node is asked.
     fn too_few_nodes<T, D>() -> Agreement<T, D> {
+        crate::one_host_refund::note_undetermined(UndeterminedReason::TooFewAnswers);
         Agreement::Undetermined(Undetermined {
             reason: UndeterminedReason::TooFewAnswers,
             per_node: Vec::new(),
@@ -1959,11 +2008,14 @@ impl EthCoin {
                 },
             };
         };
-        let outcome = if matches!(policy, SwapEvidencePolicy::Insufficient { .. }) {
+        let relaxed = crate::one_host_refund::relaxes();
+        let outcome = if matches!(policy, SwapEvidencePolicy::Insufficient { .. }) && !relaxed {
             Self::too_few_nodes()
         } else {
             let (from, payment_id) = (self.my_address, id.to_vec());
-            assert_send_future(self.agree_at_own_tips(
+            // A payment present leads toward the send of its refund.
+            let present = |state: &OwnPaymentState| *state == OwnPaymentState::Present;
+            assert_send_future(self.agree_at_own_tips_noting(
                 &policy,
                 false,
                 move |node: Web3Instance, at: u64| {
@@ -1975,8 +2027,11 @@ impl EthCoin {
                 },
                 own_payment_state_of,
                 |_| false,
+                |_| (),
+                Some(&present),
             ))
             .await
+            .0
         };
         match outcome {
             Agreement::Agreed { decision, .. } => Ok(decision.decision),
@@ -2121,7 +2176,7 @@ impl EthCoin {
     /// trusted node is silent.
     pub(crate) async fn failed_send_left_no_payment(&self, kept: KeptSend) -> Result<(), String> {
         let transaction = format!(" ({:#x})", kept.hash);
-        let fate = self.failed_send_fate(kept, own_payment_undetermined).await?;
+        let fate = self.failed_send_fate(kept, own_payment_undetermined, false).await?;
         match fate {
             FailedSendFate::MinedFailed => Ok(()),
             FailedSendFate::UnknownNonceUsed => {
@@ -2146,25 +2201,36 @@ impl EthCoin {
     /// A read failed, the nodes disagree, too few of them answer, or the trusted node is silent. The text carries
     /// the marker of [`crate::swap_evidence::undetermined`]; `undetermined` builds the text of a failed read of the
     /// failover path from the fixed reason and the transaction.
+    ///
+    /// With `unknown_toward_send`, a transaction that no answering node returns and whose nonce is unused leads
+    /// toward sending its recorded bytes again (see [`agree_toward_send`]): inside a relaxing scope of
+    /// [`crate::one_host_refund`] one answering node is then enough for that fate, also under an `Insufficient`
+    /// policy. Any node that returns the transaction still decides alone.
     async fn failed_send_fate(
         &self,
         kept: KeptSend,
         undetermined: fn(&str, &str) -> String,
+        unknown_toward_send: bool,
     ) -> Result<FailedSendFate, String> {
         let Some(policy) = self.agreed_swap_reads() else {
             return self.failed_send_fate_by_failover(kept, undetermined).await;
         };
-        let outcome = if matches!(policy, SwapEvidencePolicy::Insufficient { .. }) {
+        let relaxed = unknown_toward_send && crate::one_host_refund::relaxes();
+        let outcome = if matches!(policy, SwapEvidencePolicy::Insufficient { .. }) && !relaxed {
             Self::too_few_nodes()
         } else {
-            assert_send_future(self.agree_at_own_tips(
+            let unknown = |fate: &FailedSendFate| *fate == FailedSendFate::UnknownNonceUnused;
+            assert_send_future(self.agree_at_own_tips_noting(
                 &policy,
                 true,
                 move |node: Web3Instance, at: u64| assert_send_future(failed_send_fate_on(node, kept, at)),
                 |fate: &FailedSendFate| *fate,
                 |fate| matches!(fate, FailedSendFate::Pending | FailedSendFate::Mined),
+                |_| (),
+                unknown_toward_send.then_some(&unknown as &(dyn Fn(&FailedSendFate) -> bool + Sync)),
             ))
             .await
+            .0
         };
         match outcome {
             Agreement::Agreed { decision, .. } => Ok(decision.decision),
@@ -2211,7 +2277,8 @@ impl EthCoin {
     /// few of them answer, or the trusted node is silent.
     pub(crate) async fn kept_transaction_read(&self, kept: KeptSend) -> Result<KeptTransactionRead, String> {
         let transaction = format!(" ({:#x})", kept.hash);
-        match self.failed_send_fate(kept, kept_transaction_undetermined).await? {
+        // A transaction no answering node knows leads toward sending its recorded bytes again, which is harmless.
+        match self.failed_send_fate(kept, kept_transaction_undetermined, true).await? {
             FailedSendFate::Pending => Ok(KeptTransactionRead::HeldNotMined),
             FailedSendFate::Mined => Ok(KeptTransactionRead::MinedSucceeded),
             FailedSendFate::MinedFailed => Ok(KeptTransactionRead::MinedFailed),

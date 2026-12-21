@@ -91,7 +91,7 @@ struct CurrentStage {
     detection: Option<HtlcDetectionParams>,
 }
 
-/// What the covered send paths handed an attempt (CRD ch.51 R114, R115).
+/// What the send paths handed an attempt (CRD ch.51 R114, R115).
 #[derive(Clone, Default)]
 pub(crate) struct HandedOver {
     /// The transaction handed over last.
@@ -103,14 +103,14 @@ pub(crate) struct HandedOver {
 }
 
 /// The stage a recovery is in. Shared by the maker and the taker `recover_funds`. It also carries what the recovery
-/// record needs when the attempt ends (CRD ch.51 R101): the last stage, the send that was begun and what a covered
+/// record needs when the attempt ends (CRD ch.51 R101): the last stage, the send that was begun and what a
 /// send path handed over (R115); and the two ways a recovery can run besides the plain one: the recovery preview,
 /// which stops before a send (R116), and the repeated recovery that answers a recorded transaction (R117).
 #[derive(Default)]
 pub(crate) struct RecoveryStages {
     current: Mutex<Option<CurrentStage>>,
     send: Mutex<Option<SendAttempt>>,
-    /// Whether the attempt is of a legacy swap, whose covered send paths hand over (R114).
+    /// Whether the attempt is of a legacy swap, whose send paths hand over (R114).
     watch: bool,
     handed: Mutex<HandedOver>,
     /// Set when the answer is a recorded transaction (R117 items 3 and 4).
@@ -158,7 +158,7 @@ impl RecoveryStages {
 
     pub(crate) fn watches_broadcasts(&self) -> bool { self.watch }
 
-    /// Notes that a covered send path built `tx`, and answers the transactions it replaced: the one handed over before
+    /// Notes that a send path built `tx`, and answers the transactions it replaced: the one handed over before
     /// it in this attempt, if any, with the text of its outcome (R115 item 4).
     pub(crate) fn hand_over_built(&self, tx: TransactionEnum) -> Vec<RefusedTx> {
         let mut handed = self.handed.lock();

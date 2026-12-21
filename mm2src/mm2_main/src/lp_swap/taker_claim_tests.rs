@@ -31,6 +31,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+#[path = "one_host_followup_tests.rs"] mod one_host;
 #[path = "claim_fee_raise_taker_tests.rs"] mod raise;
 #[path = "reopen_finished_tests.rs"] mod reopen;
 #[path = "taker_claim_request_tests.rs"] mod requests;

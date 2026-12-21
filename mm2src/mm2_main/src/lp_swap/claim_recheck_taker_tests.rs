@@ -555,6 +555,86 @@ fn a_record_without_a_confirmed_claim_answers_as_before() {
     std::fs::remove_dir_all(dbdir).ok();
 }
 
+/// The look at the maker payment as the coins read the counterparty's payment: two hosts, of which only the first
+/// answers ("not spent"). Nothing in the read leads toward a send, so one answer decides nothing, also in a relaxing
+/// scope.
+async fn counterparty_look_of_one_host() -> Result<Option<FoundSwapTxSpend>, String> {
+    use coins::swap_evidence::{agree, Agreement, SwapEvidencePolicy};
+    let policy = SwapEvidencePolicy::TwoNodes {
+        hosts: vec!["a.test".to_owned(), "b.test".to_owned()],
+    };
+    let nodes = [("a.test", true), ("b.test", false)];
+    let read = agree(
+        &policy,
+        &nodes,
+        |(label, _)| (*label).to_owned(),
+        |(_, answers)| {
+            let answer = if *answers { Ok(()) } else { Err("no answer".to_owned()) };
+            async move { answer }
+        },
+        |_: &()| (),
+        |_| false,
+    );
+    match read.await {
+        Agreement::Agreed { .. } => Ok(None),
+        Agreement::Undetermined(undetermined) => Err(undetermined.to_err_string()),
+    }
+}
+
+/// The search of the taker's own payment from two hosts of which only the first answers "not spent": a read toward the
+/// send of its refund, which a relaxing scope takes from one host. The refunds of the taker payment are counted.
+fn own_search_of_one_host_and_count_refunds(refunds: &'static AtomicUsize) {
+    use crate::mm2::lp_swap::one_host_followup::read_of_two_hosts;
+    TestCoin::search_for_swap_tx_spend_my.mock_safe(|_, _, _, _, _, _, _, _| {
+        MockResult::Return(Box::pin(async {
+            read_of_two_hosts([Some(true), None]).await.map(|_| None)
+        }))
+    });
+    TestCoin::send_taker_refunds_payment.mock_safe(move |_, _, _, _, _, _, _| {
+        refunds.fetch_add(1, Ordering::SeqCst);
+        MockResult::Return(Box::new(futures01::future::ok(tx(77))))
+    });
+}
+
+/// T83 with T84 (CRD ch.51 §51.6G, status note of 2026-12-19, item 3): inside the relaxing scope of
+/// `recover_funds_of_swap`, the look at the maker payment of a confirmed claim keeps two agreeing hosts. With one host
+/// silent, the other's "not spent" is not taken: the call answers that the state could not be determined, builds
+/// nothing, and its entry has no `sent_on_one_host`. After the maker's final refund, the refund of the taker payment is
+/// the one step that may take one host's answer; it does, and its entry carries the member.
+#[test]
+fn t83_the_look_at_a_confirmed_claim_keeps_two_hosts_and_only_the_own_refund_takes_one() {
+    static REFUNDS: AtomicUsize = AtomicUsize::new(0);
+    let (swap, saved, dbdir) = confirmed_swap();
+    script(Chain::default());
+    TestCoin::search_for_swap_tx_spend_other
+        .mock_safe(|_, _, _, _, _, _, _, _| MockResult::Return(Box::pin(counterparty_look_of_one_host())));
+    own_search_of_one_host_and_count_refunds(&REFUNDS);
+    let (answer, entries) = attempt(&swap);
+    let err = answer.unwrap_err();
+    assert!(err.contains(UNDETERMINED), "{err}");
+    assert!(sent_steps().is_empty() && broadcasts().is_empty(), "a claim was built");
+    assert_eq!(REFUNDS.load(Ordering::SeqCst), 0);
+    assert!(entries.iter().all(|entry| !entry.sent_on_one_host), "{entries:?}");
+    assert_record_unchanged(&swap, &saved, dbdir);
+
+    let (swap, saved, dbdir) = confirmed_swap();
+    script(Chain {
+        looks: [Look::Refunded(tx(9))].into(),
+        ..Default::default()
+    });
+    own_search_of_one_host_and_count_refunds(&REFUNDS);
+    let (answer, entries) = attempt(&swap);
+    let recovered = answer.unwrap();
+    assert_eq!(recovered.action, RecoveredSwapAction::RefundedMyPayment);
+    assert_eq!(recovered.transaction, tx(77));
+    assert_eq!(REFUNDS.load(Ordering::SeqCst), 1);
+    match entries.as_slice() {
+        [entry] => assert!(entry.sent_on_one_host, "{entry:?}"),
+        other => panic!("expected one entry, got {other:?}"),
+    }
+    assert_record_unchanged(&swap, &saved, dbdir);
+}
+
 // ---- the read of the own payment before the claim is sent again (follow-up to part 2) ----
 
 /// Where `op` is among the operations of the script.
@@ -744,4 +824,49 @@ fn rows_other_than_the_claim_sent_again_make_no_own_payment_read() {
     assert_eq!(recovered.action, RecoveredSwapAction::RefundedMyPayment);
     assert_eq!(own_reads(), 1, "the refund path's own read only: {:?}", ops());
     assert_record_unchanged(&swap, &saved, dbdir);
+}
+
+/// The reads of the own taker payment from two hosts of which only the first answers "not spent", as a coin makes
+/// them: a "not spent" leads toward the send of the refund, so a relaxing scope would take it from one host. Each read
+/// is noted as "own" among the operations of the script.
+fn own_reads_of_one_host() {
+    use crate::mm2::lp_swap::one_host_followup::read_of_two_hosts;
+    TestCoin::search_for_swap_tx_spend_my.mock_safe(|_, _, _, _, _, _, _, _| {
+        with_chain(|c| c.ops.push("own".to_owned()));
+        MockResult::Return(Box::pin(async {
+            read_of_two_hosts([Some(true), None]).await.map(|_| None)
+        }))
+    });
+}
+
+/// T83 (CRD ch.51 §51.6M, status note "A refund sent on one host's answer", item 3): inside the relaxing scope of
+/// `recover_funds_of_swap`, the read of the taker payment before the claim is sent again is a read of a claim step and
+/// keeps two agreeing hosts. With one host silent, the other's "not spent" is not taken: the call answers that the
+/// state could not be determined, builds, broadcasts and refunds nothing, and its entry has no `sent_on_one_host`.
+#[test]
+fn t83_the_own_payment_read_before_a_claim_sent_again_keeps_two_hosts() {
+    static REFUNDS: AtomicUsize = AtomicUsize::new(0);
+    for utxo in [false, true] {
+        let (swap, saved, dbdir) = confirmed_swap();
+        TestCoin::claim_is_utxo_transaction.mock_safe(move |_| MockResult::Return(utxo));
+        mock_tx_reading();
+        script(Chain {
+            looks: [Look::Nothing].into(),
+            ..Default::default()
+        });
+        count_refunds(&REFUNDS, None);
+        own_reads_of_one_host();
+        let (answer, entries) = attempt(&swap);
+        let err = answer.unwrap_err();
+        assert!(
+            err.contains("The state of the taker payment on ticker could not be determined"),
+            "{err}"
+        );
+        assert!(err.contains("so no claim is sent; nothing was built"), "{err}");
+        assert_eq!(own_reads(), 1, "{:?}", ops());
+        assert!(sent_steps().is_empty() && broadcasts().is_empty(), "{:?}", ops());
+        assert_eq!(REFUNDS.load(Ordering::SeqCst), 0);
+        assert!(entries.iter().all(|entry| !entry.sent_on_one_host), "{entries:?}");
+        assert_record_unchanged(&swap, &saved, dbdir);
+    }
 }

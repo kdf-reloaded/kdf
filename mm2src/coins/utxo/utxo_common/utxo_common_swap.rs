@@ -1184,6 +1184,7 @@ pub async fn search_for_swap_tx_spend_my(
         tx,
         output_index,
         search_from_block,
+        true,
     )
     .await
 }
@@ -1301,6 +1302,7 @@ pub async fn search_for_swap_tx_spend_other(
         tx,
         output_index,
         search_from_block,
+        false,
     )
     .await
 }
@@ -1496,6 +1498,7 @@ async fn search_for_swap_output_spend(
     tx: &[u8],
     output_index: usize,
     search_from_block: u64,
+    own_payment: bool,
 ) -> Result<Option<FoundSwapTxSpend>, String> {
     let mut tx: UtxoTx = try_s!(read_utxo_tx(tx).map_err(|e| ERRL!("{:?}", e)));
     tx.tx_hash_algo = coin.tx_hash_algo;
@@ -1519,6 +1522,7 @@ async fn search_for_swap_output_spend(
         },
         output_index,
         search_from_block,
+        own_payment,
     )
     .await
 }
@@ -1636,6 +1640,7 @@ pub(crate) async fn search_for_swap_output_spend_of(
     payment: PaymentOutputs,
     output_index: usize,
     search_from_block: u64,
+    own_payment: bool,
 ) -> Result<Option<FoundSwapTxSpend>, String> {
     try_s!(ensure_payment_pays_htlc(
         time_lock,
@@ -1657,6 +1662,7 @@ pub(crate) async fn search_for_swap_output_spend_of(
                 &payment,
                 output_index,
                 Some(secret_hash),
+                own_payment,
             )
             .await?
         },
