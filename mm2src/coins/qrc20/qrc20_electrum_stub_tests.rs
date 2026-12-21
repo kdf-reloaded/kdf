@@ -1484,11 +1484,12 @@ fn t38_6_4q_1_qtum_and_two_tokens_with_the_same_servers_share_one_client_one_ses
         // Let any further session show up.
         Timer::sleep(1.).await;
 
-        // One session to the one server, with one `server.version` and one tip.
+        // One session to the one server, with one `server.version` and one tip subscription. The activation check of
+        // the chain time of QTUM asks the tip once more over it (CRD ch.37 R37.5.15); the tokens are not checked.
         assert_eq!(server.open_connections(), 1);
         assert_eq!(server.accepted(), 1);
         assert_eq!(server.requests(SERVER_VERSION), 1);
-        assert_eq!(server.requests(TIP_METHOD), 1);
+        assert_eq!(server.requests(TIP_METHOD), 2);
         assert_eq!(server.header_subscriptions(), 1);
         let client = qtum_client_of(&qtum);
         assert!(same_client(&client, &electrum_client_of(&token_a)));

@@ -48,4 +48,7 @@ impl HeaderLayout for BitcoinAtom {
             _ => HeaderIdentity::StandardBase,
         }
     }
+
+    /// A proof-of-stake header has the identity "not known" (R37.5.14a).
+    fn may_name_unknown_identity(&self) -> bool { true }
 }

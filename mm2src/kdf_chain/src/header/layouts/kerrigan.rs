@@ -75,4 +75,6 @@ impl HeaderLayout for Kerrigan {
     }
 
     fn identity(&self, _served: &[u8]) -> HeaderIdentity { HeaderIdentity::NotKnown }
+
+    fn may_name_unknown_identity(&self) -> bool { true }
 }
