@@ -4,10 +4,12 @@
 //! covered send paths hand the watcher each transaction they have built, before they ask a server to broadcast it
 //! ([`hand_over_built`]), and the outcome of that broadcast ([`hand_over_outcome`]). They are the HTLC spend of a
 //! shielded coin, the legacy HTLC spend of the common UTXO path, and the send of a transaction that an EVM coin or
-//! an ERC20 token signs (CRD ch.51 §51.6J, status note of 2026-12-14, item 1). With no watcher scoped both calls do
-//! nothing, so the paths behave as before. The scope is a thread-local slot that is set around each poll of the
-//! scoped future: it follows the future from thread to thread, and it needs no runtime, so it works in a browser
-//! build as well.
+//! an ERC20 token signs (CRD ch.51 §51.6J, status note of 2026-12-14, item 1). The refund of a TRON coin hands over
+//! in the same way, although the coin is not a covered one
+//! ([`SwapOps::legacy_htlc_spend_is_covered`](crate::SwapOps::legacy_htlc_spend_is_covered)): its claim hands over
+//! nothing, and its recorded bytes are not broadcast again. With no watcher scoped both calls do nothing, so the
+//! paths behave as before. The scope is a thread-local slot that is set around each poll of the scoped future: it
+//! follows the future from thread to thread, and it needs no runtime, so it works in a browser build as well.
 
 use crate::utxo::rpc_clients::{UtxoRpcClientEnum, UtxoRpcClientOps, UtxoRpcError};
 use crate::TransactionEnum;
@@ -52,7 +54,7 @@ pub enum RecordedRebroadcast {
     NotMade(String),
 }
 
-/// The side of a recovery attempt that the covered send paths hand over to.
+/// The side of a recovery attempt that the send paths hand over to.
 pub trait BroadcastWatcher: Send + Sync {
     /// `tx` was built and signed. The returned future ends before the broadcast is asked for.
     fn built(&self, tx: TransactionEnum) -> BoxFuture<'static, ()>;
@@ -71,7 +73,7 @@ pub struct Watched<F> {
     inner: Pin<Box<F>>,
 }
 
-/// Runs `fut` with `watcher` scoped: the covered send paths that `fut` polls hand their transactions to it.
+/// Runs `fut` with `watcher` scoped: the send paths that hand over and that `fut` polls hand their transactions to it.
 pub fn watch_broadcasts<F: Future>(watcher: Arc<dyn BroadcastWatcher>, fut: F) -> Watched<F> {
     Watched {
         watcher,

@@ -672,7 +672,9 @@ impl SwapOps for EthCoin {
 
     /// CRD ch.51 §51.6J, status note of 2026-12-14, items 3 and 5: the legacy claim and refund of an EVM coin and of
     /// an ERC20 token are sent by a covered send path (`sign_and_send_transaction_priced_impl`). Those of a coin of
-    /// the TRON family are sent by another path, which hands nothing over.
+    /// the TRON family are sent by another path. Its refund hands its transaction to a recovery attempt as well, so
+    /// that the recovery record keeps it, and its claim hands nothing over. The family is not covered all the same:
+    /// a TRON transaction expires, so its recorded bytes are never broadcast again.
     fn legacy_htlc_spend_is_covered(&self) -> bool { !self.is_tron_family() }
 
     /// CRD ch.51, status note of 2026-12-19 after R118, item 4: the swap contract of an EVM coin or an ERC20 token can

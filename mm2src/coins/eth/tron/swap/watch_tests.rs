@@ -1539,6 +1539,148 @@ fn our_refund_goes_to_the_selected_contract_with_our_own_payment() {
     assert!(matches!(call, TronSwapCall::SenderRefund { .. }));
 }
 
+// ---- the hand-over of a refund to a recovery attempt --------------------------------------------------------------
+
+/// The transactions, in hex, that the nodes were asked to broadcast, whether they took them or not.
+fn broadcast_requests(nodes: &[&Node]) -> Vec<String> {
+    nodes
+        .iter()
+        .flat_map(|node| node.stub.requests())
+        .filter(|(path, _)| path == "/wallet/broadcasthex")
+        .map(|(_, body)| {
+            let request: Json = serde_json::from_str(&body).expect("a JSON request");
+            request["transaction"].as_str().expect("a transaction").to_owned()
+        })
+        .collect()
+}
+
+/// What a recovery attempt of the refund of `own` over `nodes` is handed, and how the refund ended. Each built
+/// transaction is noted with the number of broadcasts the nodes had been asked for at that moment. The attempt runs in
+/// a relaxing scope, as `recover_funds_of_swap` runs it.
+fn refund_handed_over(
+    nodes: &Arc<(Node, Node)>,
+    own: &TronSwapTx,
+) -> (Vec<String>, Result<TronSwapTx, super::watch::OwnStepFailure>) {
+    use crate::broadcast_watch::{watch_broadcasts, Recorder};
+    use crate::one_host_refund::{within, OneHostScope};
+
+    let (_ctx, coin) = coin_over(&[&nodes.0, &nodes.1], None, 1);
+    let asked = nodes.clone();
+    let recorder = Arc::new(Recorder {
+        at_built: Some(Box::new(move || {
+            format!("{} broadcasts", broadcast_requests(&[&asked.0, &asked.1]).len())
+        })),
+        ..Recorder::default()
+    });
+    let own = own.to_bytes();
+    let (hash, contract) = (secret_hash(), selected(&contract()));
+    let refund = refund_payment_with(&coin, &own, &hash, &contract, FAST);
+    let result = block_on(watch_broadcasts(
+        recorder.clone(),
+        within(OneHostScope::relaxing(), refund),
+    ));
+    let events = recorder.events.lock().clone();
+    (events, result)
+}
+
+/// T83, CRD ch.51 R114: inside a recovery attempt the refund of the own payment hands over its signed transaction
+/// before a node is asked to broadcast it, and then that a node took it. It does so also when the other host is silent,
+/// so that one host's answer sends the refund and its receipt is never agreed: what is handed over is the transaction
+/// of the broadcast.
+#[test]
+fn t83_a_refund_hands_over_its_transaction_before_the_broadcast_and_then_accepted() {
+    let me = my_address_of_test_coin();
+    let own = own_payment(&me);
+    for other_is_silent in [false, true] {
+        let nodes = Arc::new((own_payment_node(0, &own, 1), own_payment_node(1, &own, 1)));
+        link(&[&nodes.0, &nodes.1]);
+        nodes.1.edit(|w| w.down = other_is_silent);
+
+        let (events, result) = refund_handed_over(&nodes, &own);
+
+        let took = nodes.0.world.lock().unwrap().broadcasts.clone();
+        let took: Vec<_> = took
+            .into_iter()
+            .chain(nodes.1.world.lock().unwrap().broadcasts.clone())
+            .collect();
+        assert_eq!(took.len(), 1, "one refund is broadcast");
+        assert!(
+            events
+                == vec![
+                    format!("built {} (0 broadcasts)", hex::encode(took[0].to_bytes())),
+                    "Accepted".to_owned(),
+                ],
+            "the refund that was broadcast is not handed over before its broadcast"
+        );
+        let kept = match result {
+            Ok(tx) if !other_is_silent => tx,
+            Err(failure) if other_is_silent => failure.tx.expect("the refund is kept"),
+            _ => panic!("the refund did not end as its receipt says"),
+        };
+        assert_eq!(txid(&kept), txid(&took[0]));
+    }
+}
+
+/// T83, CRD ch.51 R114 item 2: a refund that no node took is handed over with an unknown outcome and the text of the
+/// failure, also when every node refused it. Its error and the kept transaction are those of a refund that nobody
+/// watches.
+#[test]
+fn t83_a_refund_that_no_node_took_is_handed_over_with_an_unknown_outcome() {
+    let me = my_address_of_test_coin();
+    let own = own_payment(&me);
+    let nodes = Arc::new((own_payment_node(0, &own, 1), own_payment_node(1, &own, 1)));
+    for node in [&nodes.0, &nodes.1] {
+        node.edit(|w| w.broadcast_refused = true);
+    }
+
+    let (events, result) = refund_handed_over(&nodes, &own);
+
+    let failure = result.expect_err("no node took the refund");
+    let kept = failure.tx.clone().expect("the refund is kept");
+    let kept_hex = hex::encode(kept.to_bytes());
+    let asked = broadcast_requests(&[&nodes.0, &nodes.1]);
+    assert!(
+        !asked.is_empty() && asked.iter().all(|tx| *tx == kept_hex),
+        "the kept refund is not the one of the broadcast"
+    );
+    assert_eq!(events.len(), 2, "not one transaction and one outcome");
+    assert!(
+        events[0] == format!("built {kept_hex} (0 broadcasts)"),
+        "the refund is not handed over before its broadcast"
+    );
+    assert!(events[1].starts_with("Unknown("), "{}", events[1]);
+    assert!(events[1].contains("refused"), "{}", events[1]);
+
+    let (_ctx, coin) = coin_over(&[&nodes.0, &nodes.1], None, 1);
+    let (unwatched, unwatched_kept) = refund_text(&coin, &own);
+    assert_eq!(TransactionErr::from(failure).get_plain_text_format(), unwatched);
+    assert!(unwatched_kept);
+}
+
+/// T83, CRD ch.51 R114: a refund that ends before it is signed, and a claim of either kind, hand over nothing.
+#[test]
+fn t83_a_claim_and_an_unsigned_refund_hand_over_nothing() {
+    use crate::broadcast_watch::{watch_broadcasts, Recorder};
+    let me = my_address_of_test_coin();
+    let own = own_payment(&me);
+    let nodes = Arc::new((own_payment_node(0, &own, 2), own_payment_node(1, &own, 2)));
+    let (events, result) = refund_handed_over(&nodes, &own);
+    assert!(result.is_err());
+    assert!(events.is_empty(), "a refund that was not signed is handed over");
+
+    let payment = good_payment(&me);
+    for kind in [ClaimKind::RevealsSecret, ClaimKind::SecretPublic] {
+        let (a, b) = claim_nodes(&payment, &me);
+        let (_ctx, coin) = coin_over(&[&a, &b], None, 1);
+        let recorder = Arc::new(Recorder::default());
+        let (bytes, contract) = (payment.to_bytes(), selected(&contract()));
+        let claim = spend_payment_with(&coin, &bytes, &SECRET, &contract, kind, FAST);
+        block_on(watch_broadcasts(recorder.clone(), claim)).expect("the claim is confirmed");
+        assert_eq!(broadcast_count(&[&a, &b]), 1, "{kind:?}");
+        assert!(recorder.events.lock().is_empty(), "a claim is handed over: {kind:?}");
+    }
+}
+
 // ---- the claim whose secret is public (taker claims the maker payment) -----------------------------------------
 
 // One node, named as the evidence node, so that its receipt alone confirms the claim (CRD ch.51 R100).

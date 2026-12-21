@@ -38,7 +38,7 @@ pub(super) const MAX_CLAIM_VARIANT_ENTRIES: usize = 40;
 pub(super) enum RecoveryBroadcast {
     /// The attempt built and sent nothing.
     None,
-    /// A covered send path handed over its transaction and the attempt has not ended (R115 item 1).
+    /// A send path handed over its transaction and the attempt has not ended (R115 item 1).
     Sending,
     /// The send returned its transaction: a node accepted the broadcast.
     Accepted,
@@ -122,7 +122,7 @@ fn is_false(value: &bool) -> bool { !*value }
 
 impl RecoveryEntry {
     /// The entry of an attempt that ran from `started_at` to `ended_at` (milliseconds since the epoch), with the
-    /// tracker it ran with and the answer of the call (R101). What a covered send path handed over decides between
+    /// tracker it ran with and the answer of the call (R101). What a send path handed over decides between
     /// `refused` and `unknown`, and gives the transaction when the error kept none (R115 item 3).
     pub(super) fn of_attempt(
         started_at: u64,
@@ -178,7 +178,7 @@ impl RecoveryEntry {
         entry
     }
 
-    /// The entry written when a covered send path hands over `tx` (R115 item 1): `sending`, with the stage and the
+    /// The entry written when a send path hands over `tx` (R115 item 1): `sending`, with the stage and the
     /// send of `stages`, the transactions it replaced, and the time of the write as `ended_at`.
     fn sending(started_at: u64, stages: &RecoveryStages, tx: &TransactionEnum, refused_before: Vec<RefusedTx>) -> Self {
         let send = stages.send_attempt();
@@ -362,7 +362,7 @@ pub(super) async fn record_attempt(ctx: &MmArc, uuid: &Uuid, entry: RecoveryEntr
     write_entry(ctx, uuid, entry, None).await
 }
 
-/// The side of an attempt that the covered send paths hand over to (R114, R115). Each built transaction is written
+/// The side of an attempt that the send paths hand over to (R114, R115). Each built transaction is written
 /// as the attempt's `sending` entry before its broadcast; the entry of the end of the attempt takes its place.
 struct AttemptWatcher {
     ctx: MmArc,
@@ -396,12 +396,12 @@ fn sent_on_one_host(entry: &RecoveryEntry, scope: &OneHostScope) -> bool {
 }
 
 /// Runs one attempt of `recover_funds_of_swap` for `uuid` with the tracker `stages` and writes its entry before the
-/// answer is given (R101). An attempt of a legacy swap is run with its watcher scoped, so that a covered send path
-/// writes the entry before its broadcast (R115), and inside a relaxing scope of [`coins::one_host_refund`]: a read of
-/// the refund of the own payment may take a single host's answer (CRD ch.51 §51.6G, status note of 2026-12-19). The
-/// entry of a refund attempt that took one carries `sent_on_one_host` ([`sent_on_one_host`]), and one warning is
-/// logged for every attempt that took one. The answer is the one
-/// `work` gives, whether or not an entry could be written.
+/// answer is given (R101). An attempt of a legacy swap is run with its watcher scoped, so that a send path that
+/// hands over writes the entry before its broadcast (R115), and inside a relaxing scope of
+/// [`coins::one_host_refund`]: a read of the refund of the own payment may take a single host's answer (CRD ch.51
+/// §51.6G, status note of 2026-12-19). The entry of a refund attempt that took one carries `sent_on_one_host`
+/// ([`sent_on_one_host`]), and one warning is logged for every attempt that took one. The answer is the one `work`
+/// gives, whether or not an entry could be written.
 pub(super) async fn recorded_attempt<F, Fut>(
     ctx: &MmArc,
     uuid: Uuid,

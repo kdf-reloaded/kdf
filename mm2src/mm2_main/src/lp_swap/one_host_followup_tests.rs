@@ -7,9 +7,9 @@
 use super::*;
 use crate::mm2::lp_swap::one_host_followup::{followup_candidate, read_of_two_hosts, FollowUp, FollowUpPace};
 use crate::mm2::lp_swap::recovery_record::{logged_lines_naming, record_run_refund_on_one_host, recorded_attempt,
-                                           recovered_later_of, RecoveryBroadcast};
-use crate::mm2::lp_swap::{RecoveredSwap, RecoveredSwapAction, RecoveryStages};
-use coins::broadcast_watch::RecordedRebroadcast;
+                                           recovered_later_of, unconfirmed_one_host_refunds, RecoveryBroadcast};
+use crate::mm2::lp_swap::{RecoveredSwap, RecoveredSwapAction, RecoveryStage, RecoveryStages};
+use coins::broadcast_watch::{hand_over_built, hand_over_outcome, BroadcastOutcome, RecordedRebroadcast};
 use coins::{CoinsContext, KeptTransactionState};
 use futures::FutureExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -473,6 +473,126 @@ fn t83_a_manual_refund_on_one_hosts_answer_carries_the_member_and_one_warning() 
     let mut follow_up = FollowUp::new(pace(), Vec::new());
     block_on(follow_up.round(&node.ctx));
     assert!(the_refund_entry(&node).confirmed_at.is_some());
+}
+
+/// The refund stage of a manual attempt on one host's answer that hands over the refund [`MY_REFUND`], as the send
+/// path of the coin does before its broadcast.
+async fn refund_handed_over(stages: &RecoveryStages) -> Result<(), String> {
+    read_of_two_hosts([Some(true), None]).await?;
+    let coin = MmCoinEnum::Test(TestCoin::default());
+    stages.enter(RecoveryStage::RefundMyPayment, &coin, None, None);
+    hand_over_built(|| tx(MY_REFUND)).await;
+    Ok(())
+}
+
+fn assert_holds_my_refund(entry: &RecoveryEntry) {
+    assert_eq!(entry.action, Some(RecoveredSwapAction::RefundedMyPayment));
+    assert!(entry.sent_on_one_host);
+    assert_eq!(entry.confirmed_at, None);
+    assert!(
+        entry.tx_hash == Some(tx(MY_REFUND).tx_hash()),
+        "not the hash of the refund"
+    );
+    assert!(
+        entry.tx_hex.as_ref().map(|hex| &hex.0) == Some(&tx(MY_REFUND).tx_hex()),
+        "not the bytes of the refund"
+    );
+    assert_eq!(unconfirmed_one_host_refunds(std::slice::from_ref(entry)).len(), 1);
+}
+
+/// A manual refund on one host's answer whose receipt is never agreed: the bound of the call ends it while the send
+/// waits, so its error keeps no transaction. The entry has the transaction that was handed over, and the follow-up
+/// confirms it on an agreed answer.
+#[test]
+fn t83_a_manual_refund_ended_by_the_bound_keeps_its_transaction_and_is_confirmed_later() {
+    let node = finished(HOUR);
+    let stages = RecoveryStages::for_legacy(Vec::new());
+    let answer = block_on(recorded_attempt(&node.ctx, node.uuid, stages, |stages| async move {
+        refund_handed_over(&stages).await?;
+        hand_over_outcome(|| BroadcastOutcome::Accepted);
+        Err::<RecoveredSwap, String>("the call did not finish within its bound".to_owned())
+    }));
+
+    assert!(answer.is_err());
+    let entry = the_refund_entry(&node);
+    assert_eq!(entry.broadcast, RecoveryBroadcast::Unknown);
+    assert_holds_my_refund(&entry);
+    assert_eq!(recovered_later_of(&node.entries(), false), None);
+
+    own_payment_counted(refunded_by_my_refund);
+    let mut follow_up = FollowUp::new(pace(), Vec::new());
+    block_on(follow_up.round(&node.ctx));
+    let entry = the_refund_entry(&node);
+    assert!(entry.confirmed_at.is_some(), "the refund is not confirmed");
+    assert_eq!(entry.broadcast, RecoveryBroadcast::Found);
+    assert!(recovered_later_of(&node.entries(), false).is_some());
+}
+
+/// A node that stops between the hand-over of a manual refund and its broadcast leaves the entry `sending`. After the
+/// start the follow-up looks at it. While the own payment is not spent and the coin does not send recorded bytes again,
+/// nothing is sent or built, the record stays as it is and no warning is logged.
+#[test]
+fn t83_a_refund_left_before_its_broadcast_changes_nothing_after_a_restart() {
+    let node = finished(HOUR);
+    let (handed_over, stopped) = futures::channel::oneshot::channel::<()>();
+    let stages = RecoveryStages::for_legacy(Vec::new());
+    let attempt = recorded_attempt(&node.ctx, node.uuid, stages, |stages| async move {
+        refund_handed_over(&stages).await?;
+        handed_over.send(()).ok();
+        futures::future::pending::<Result<RecoveredSwap, String>>().await
+    });
+    // The attempt is dropped where it stands, as the stop of the node leaves it.
+    block_on(futures::future::select(Box::pin(attempt), stopped));
+
+    let entry = the_refund_entry(&node);
+    assert_eq!(entry.broadcast, RecoveryBroadcast::Sending);
+    assert_holds_my_refund(&entry);
+
+    let looks = own_payment_counted(not_spent);
+    let rebroadcasts = rebroadcasts_counted(false);
+    let built = refunds_built();
+    let entries = node.entries();
+    let logged = logged_lines_naming(&node.uuid).len();
+    let mut follow_up = FollowUp::new(pace(), vec![node.uuid]);
+    block_on(follow_up.round(&node.ctx));
+    block_on(follow_up.round(&node.ctx));
+
+    assert_eq!(looks.get(), 2);
+    assert_eq!(rebroadcasts.load(Ordering::SeqCst), 0);
+    assert_eq!(built.get(), 0);
+    assert!(node.entries() == entries, "the follow-up changed the record");
+    assert_eq!(logged_lines_naming(&node.uuid).len(), logged);
+}
+
+/// Two refunds of one payment sent on one host's answer, of which the chain has the newer one: the follow-up confirms
+/// that one only. The other keeps its entry without a confirmation, gets one warning and is left alone.
+#[test]
+fn t83_the_followup_confirms_only_the_refund_that_was_mined() {
+    const NOT_MINED: u32 = 73;
+    let node = finished(HOUR);
+    let not_mined = tx(NOT_MINED);
+    block_on(record_run_refund_on_one_host(
+        &node.ctx, &node.uuid, "ticker", &not_mined,
+    ));
+    sent_on_one_host(&node);
+    own_payment_counted(refunded_by_my_refund);
+    let mut follow_up = FollowUp::new(pace(), Vec::new());
+
+    for _ in 0..3 {
+        block_on(follow_up.round(&node.ctx));
+    }
+
+    let confirmed: Vec<(bool, bool)> = node
+        .entries()
+        .iter()
+        .map(|entry| {
+            let mined = entry.tx_hash == Some(tx(MY_REFUND).tx_hash());
+            (mined, entry.confirmed_at.is_some())
+        })
+        .collect();
+    assert_eq!(confirmed, vec![(false, false), (true, true)]);
+    assert_eq!(warnings_with(&node, "not by the refund"), 1);
+    assert!(!follow_up.follows(&node.uuid));
 }
 
 #[test]

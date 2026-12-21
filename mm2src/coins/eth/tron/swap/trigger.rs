@@ -16,6 +16,7 @@ use crate::eth::tron::tx_builder::build_trigger_smart_contract;
 use crate::eth::tron::TronAddress;
 use crate::eth::EthCoin;
 use common::now_ms;
+use std::future::{ready, Future};
 
 /// The lifetime of a sent call: the default expiry of a TRON transaction, counted from the head block's time.
 const LIFETIME_MS: i64 = DEFAULT_EXPIRATION_SEC as i64 * 1000;
@@ -114,22 +115,23 @@ pub async fn send_trigger(
     call_value: i64,
     fee_limit_sun: u64,
 ) -> Result<TronSwapTx, TronSwapError> {
-    send_trigger_with(coin, contract, data, call_value, fee_limit_sun, |_| {}).await
+    send_trigger_with(coin, contract, data, call_value, fee_limit_sun, |_| ready(())).await
 }
 
-/// [`send_trigger`] that hands the signed transaction to `before_broadcast` once, after signing and before the
-/// broadcast: the payment of a swap records its expiration there (CRD ch.51 R100, ch.21 §21.11D).
+/// [`send_trigger`] that hands the signed transaction to `before_broadcast` once, after signing, and broadcasts it
+/// when the returned future has ended: the payment of a swap records its expiration there (CRD ch.51 R100, ch.21
+/// §21.11D), and the refund of a swap hands its transaction to a recovery attempt (ch.51 R114).
 ///
 /// # Errors
 ///
 /// As [`send_trigger`]; `before_broadcast` is not called when the call fails before it is signed.
-pub(super) async fn send_trigger_with(
+pub(super) async fn send_trigger_with<F: Future<Output = ()>>(
     coin: &EthCoin,
     contract: &TronAddress,
     data: Vec<u8>,
     call_value: i64,
     fee_limit_sun: u64,
-    before_broadcast: impl FnOnce(&TronSwapTx),
+    before_broadcast: impl FnOnce(&TronSwapTx) -> F,
 ) -> Result<TronSwapTx, TronSwapError> {
     if coin.signer.local_secret().is_none() {
         return Err(TronSwapError::NoLocalKey);
@@ -167,7 +169,7 @@ pub(super) async fn send_trigger_with(
         let (_, signature) = sign_transaction_raw(secret, &raw).map_err(TronSwapError::Signing)?;
         TronSwapTx::new(raw, signature)
     };
-    before_broadcast(&tx);
+    before_broadcast(&tx).await;
 
     let answer = match api.broadcast_hex(&hex::encode(tx.to_bytes())).await {
         Ok(answer) => answer,

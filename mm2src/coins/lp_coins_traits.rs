@@ -566,10 +566,12 @@ pub trait SwapOps {
     fn payment_id_is_new_per_swap(&self) -> bool { false }
 
     /// Whether this coin's legacy claim and refund are sent by a send path that hands each built transaction and the
-    /// outcome of its broadcast to a recovery attempt ([`crate::broadcast_watch`], CRD ch.51 R114). The default is
+    /// outcome of its broadcast to a recovery attempt ([`crate::broadcast_watch`], CRD ch.51 R114), and their recorded
+    /// bytes can be broadcast again ([`SwapOps::rebroadcast_recorded_spend`]). The default is
     /// `false`; the common UTXO path and the shielded coin's HTLC spend answer `true`, and so do an EVM coin and an
     /// ERC20 token, whose send of a signed transaction is the third covered path (CRD ch.51 §51.6J, status note of
-    /// 2026-12-14, items 1 and 3). A coin of the TRON family answers `false` (item 5 of that note).
+    /// 2026-12-14, items 1 and 3). A coin of the TRON family answers `false` (item 5 of that note): only its refund
+    /// hands its transaction over, and its recorded bytes are not broadcast again.
     fn legacy_htlc_spend_is_covered(&self) -> bool { false }
 
     /// Whether the maker's refund step of a legacy swap reads its own payment with

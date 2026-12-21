@@ -3167,6 +3167,15 @@ mined and costs its fee.
    - The node logs one warning per such attempt. It names the swap, the coin
      and how many hosts answered, and no host.
    - `my_swap_recovery_status` shows the member in `attempts`.
+   - A manual refund of a TRON coin hands its signed transaction to the
+     attempt before the broadcast, and then the outcome, as R114 and R115
+     items 1 and 3 say for a covered path (maintainer's decision of
+     2026-12-21). So the entry keeps the transaction also when the bound of
+     the call ends the wait for the agreed receipt, and the task of item 10
+     can confirm it. The outcome is `accepted` or `unknown`, never
+     `refused`. TRON does not become a covered coin: its claim hands nothing
+     over, its recorded bytes are not broadcast again, and a call with
+     `use_recorded_tx` is refused when the record holds such an entry.
 7. *Manual refund.* The answer of `recover_funds_of_swap` is as before: a
    refund that a server accepted is answered as `RefundedMyPayment`.
 8. *The run.*
@@ -3238,17 +3247,14 @@ mined and costs its fee.
       until a host knows it.
     - TRON is confirmed but not sent again. Its transaction expires 60 seconds
       after the head block it was built on, so its recorded bytes are of no
-      use later. The task logs nothing about a TRON refund that is not mined.
-      A new one needs another call of `recover_funds_of_swap`. That call does
-      not look at the recorded refund: it signs a new one as soon as its read
-      of the payment says "not refunded". The contract accepts one of the two,
-      and the other can cost its fee. With `use_recorded_tx` the call is
-      refused for TRON.
-    - A manual TRON refund waits for its agreed receipt as long as the whole
-      call may last (600 seconds). When a second host stays silent for that
-      time, the call ends first and the entry has no transaction. The task
-      does not look at such an entry, so it stays unconfirmed. An entry of
-      the swap's own run keeps its transaction.
+      use later. The task logs nothing about a TRON refund that is not mined
+      while the payment is unspent. A new one needs another call of
+      `recover_funds_of_swap`. That call does not look at the recorded
+      refund: it signs a new one as soon as its read of the payment says "not
+      refunded". The contract accepts one of the two, and the other can cost
+      its fee. The task confirms the entry of the one that was mined. The
+      entry of the other stays unconfirmed, with the warning of item 10 for a
+      payment spent by another transaction.
     - QRC20 is confirmed but not sent again either, since this record keeps no
       rebroadcast for it.
     - A manual refund that paid the node's persistent key cannot be checked
@@ -3291,10 +3297,14 @@ mined and costs its fee.
   - it sends the bytes again when no host knows them;
   - it leaves a mined and failed EVM refund alone after one warning;
   - it warns once on a payment spent by another transaction;
+  - of two TRON refunds of one payment it confirms the mined one only;
   - it skips an entry past 30 days, and waits for a coin that is not enabled;
   - it finds its entries again after a restart;
   - it never builds a transaction.
 - **EVM:** an EVM coin whose list is too short asks its one host.
+- **TRON:** a manual refund hands its transaction over before the broadcast
+  request, and a claim hands nothing over. A call ended by its bound leaves an
+  `unknown` entry with the transaction, and the task confirms it.
 
 > **Status note (2026-11-27, Reloaded-original, clean side; maintainer
 > decision of 2026-11-27).** The confirmation wait of an EVM coin under
@@ -4067,6 +4077,11 @@ transaction). Outside a recovery attempt the two paths behave as before.
    of the entry as written.
 7. For a send path that is not covered, R101 holds unchanged: one entry at
    the end of the attempt, `accepted` or `unknown`.
+
+> **Status note (2026-12-21, Reloaded-original, clean side; maintainer's
+> decision of 2026-12-21).** The refund of a TRON coin is not a covered path,
+> yet it writes the entry of item 1 before its broadcast: the status note of
+> 2026-12-19 at the end of §51.6G, item 6. No sentence above is changed.
 
 The values of `broadcast` are now `none`, `sending`, `accepted`, `refused`,
 `unknown` and `found` (R117).
@@ -9747,8 +9762,9 @@ reference rows alike.
   and changes no sentence of the chapter.
 - *Clean-side addition of 2026-12-19 (PR #678):* the status note of
   that date at the end of §51.6G (a refund sent on one host's answer), the
-  notes of that date at the end of §51.6D and after R102 that point at it,
-  and the test row T83. Reloaded-original; they record the maintainer's
+  notes of that date at the end of §51.6D and after R102 and the note of
+  2026-12-21 after R115 item 7 that point at it, and the test row T83.
+  Reloaded-original; they record the maintainer's
   decisions of 2026-12-19 to 2026-12-21 and rest on this repository's
   code. They take no reference input and no forbidden-class input and
   change no sentence of the chapter.

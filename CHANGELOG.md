@@ -131,8 +131,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   a refund counts as done only once agreed reads show it confirmed: its entry in `my_swap_recovery_status` carries
   the added member `"sent_on_one_host": true`, and `recovered_later` names it only after that confirmation. A
   background check every 15 minutes looks for the confirmation, sends the recorded transaction again where the coin
-  allows it, and stops 30 days after the payment's lock time. This applies with `swap_evidence_allow_single_host`
-  `true` or `false`. Version-two swaps follow. Detail: PR #678; CRD ch.51 §51.6G, status note of 2026-12-19.
+  allows it, and stops 30 days after the payment's lock time. A manual TRON refund now stands in the recovery record
+  with its transaction before it is broadcast, as on EVM and UTXO coins, also when the call ends before the
+  confirmation; a later call with `use_recorded_tx` is then refused for that coin. This applies with
+  `swap_evidence_allow_single_host` `true` or `false`. Version-two swaps follow. Detail: PR #678; CRD ch.51 §51.6G,
+  status note of 2026-12-19.
 - **A UTXO coin starts a swap only when its chain time can be read.** A claim takes its lock time from the median
   time past of the last blocks, and a refund waits for it. The readiness check before a swap now also reads that
   value, from as many servers as a refund needs: two servers on different hosts, the trusted server, or the own
@@ -1227,15 +1230,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Known limitations
 
 - **A refund sent on one host's answer can stay unconfirmed in the records.** The background check confirms TRON and
-  QRC20 refunds but never sends them again, and it logs nothing about one that is not mined. A TRON transaction
-  expires after 60 seconds; to send a new TRON refund, call `recover_funds_of_swap` again. That call signs a new
-  refund at once when the nodes still show the payment as not refunded, so wait at least three minutes after the
-  last call ended: of two refunds the contract accepts one, and the other can cost its fee. A manual TRON refund
-  that is not confirmed by two nodes within the 10 minutes of the call is recorded without its transaction, and the
-  background check does not look at it. On an EVM chain a refund that the contract refused was mined and failed, and
-  is not sent again. A manual refund paid to the node's persistent key cannot be checked; the node writes one
-  warning after four failed checks in a row. After the confirmation, `my_swap_recovery_status` still shows the swap
-  as `recoverable`. Detail: PR #678.
+  QRC20 refunds but never sends them again, and it logs nothing about one that is not mined while the payment is
+  unspent. A TRON transaction expires after 60 seconds; to send a new TRON refund, call `recover_funds_of_swap`
+  again. That call signs a new refund at once when the nodes still show the payment as not refunded, so wait at least
+  three minutes after the last call ended: of two refunds the contract accepts one, and the other can cost its fee
+  and stays unconfirmed. On an EVM chain a refund that the contract refused was mined and failed, and is not sent
+  again. A manual refund paid to the node's persistent key cannot be checked; the node writes one warning after four
+  failed checks in a row. After the confirmation, `my_swap_recovery_status` still shows the swap as `recoverable`.
+  Detail: PR #678.
 - **A taker swap whose claim can never be sent stays unfinished.** The node keeps trying until the claim is in or the
   maker's refund is confirmed. When neither can happen, for example because the maker coin's network is gone, the
   swap stays in the list of active swaps and its coins count as used by a swap. No method ends such a swap yet.
