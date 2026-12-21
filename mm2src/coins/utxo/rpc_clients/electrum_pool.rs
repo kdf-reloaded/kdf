@@ -1813,6 +1813,16 @@ impl PoolShared {
         self.usable_slots().into_iter().map(|slot| slot.addr.clone()).collect()
     }
 
+    /// The addresses of the usable servers with an open connection now, in priority order (the activation check of
+    /// the chain time, CRD ch.37 R37.5.15).
+    pub(super) fn connected_addrs(&self) -> Vec<String> {
+        self.usable_slots()
+            .into_iter()
+            .filter(|slot| slot.live_session().is_some())
+            .map(|slot| slot.addr.clone())
+            .collect()
+    }
+
     /// The labels of the usable servers by what they have shown of the contract-event history read, each list in
     /// priority order: those that have served it since the client was built, those whose last probe failed (its
     /// request ended without serving the read: an error answer, an answer that could not be read, a timeout or a
