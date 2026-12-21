@@ -1,6 +1,11 @@
 //! The Equihash form (CRD ch.37 R37.5.2), Verus included: version 4, previous hash, Merkle root, final
 //! Sapling root, time, a 32-bit target, a 256-bit nonce and a length-prefixed solution.
+//!
+//! As a layout (`equihash`, `RICK`, `MORTY`; CRD ch.37 R37.5.14) every header is read in this form,
+//! whatever its version value, a genesis header of version 1 included; a Verus version value is read
+//! as under the default (bit 16 cleared). There is no retry as a plain 80-byte header.
 
+use crate::header::layout::{HeaderContext, HeaderIdentity, HeaderLayout};
 use crate::header::{BlockHeaderBits, BlockHeaderNonce, HeaderFields};
 use primitives::hash::H256;
 use serialization::Reader;
@@ -15,6 +20,21 @@ pub(crate) const VERUS_VERSION_BIT: u32 = 0x0001_0000;
 /// this lineage allows a header larger than its block, and a `u8` list of this size is a trivial
 /// allocation. The aim is only to refuse the multi-gigabyte lengths a hostile server can request.
 pub(crate) const MAX_SOLUTION_BYTES: usize = 1 << 20;
+
+/// The Equihash layout.
+#[derive(Debug)]
+pub(crate) struct Equihash;
+
+impl HeaderLayout for Equihash {
+    fn names(&self) -> &'static [&'static str] { &["equihash", "RICK", "MORTY"] }
+
+    fn read(&self, reader: &mut Reader<&[u8]>, _ctx: &HeaderContext) -> Result<HeaderFields, serialization::Error> {
+        let version = unmask_verus(reader.read()?);
+        read_after_version(reader, version)
+    }
+
+    fn identity(&self, _served: &[u8]) -> HeaderIdentity { HeaderIdentity::WholeHeader }
+}
 
 /// The version value a header carries: a served version that equals 4 once bit 16 is toggled is a Verus
 /// header, and its version is 4.

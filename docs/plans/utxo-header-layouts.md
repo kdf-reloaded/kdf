@@ -143,6 +143,16 @@ No change for any coin. Starts after the FLUX median-time fix (branch `fix/flux-
 
 ### L2. Names and keys (v0.6.0)
 
+> **Built (2026-12-20), in PR #681.** CRD ch.37 §37.5.14. On the survey headers of the 22 entries whose `chain_variant` is `BTC`,
+> `PPC` or `RVN`, the old and the new policy read the same headers with the same fields, bytes and hash; only the
+> reason of a refusal changed where both refuse (BCA and SHC, which need their new values, the EVR genesis and two
+> old XNA headers). The new names read every complete survey header of the coins assigned to them, except those EVR
+> and XNA headers under `RVN`. The identity of `bitcoin_atom` is the first 80 bytes and that of `primecoin` the
+> whole header (10 of 10 links each); a Bitcoin Atom proof-of-stake header has the identity "not known", since no
+> such header was available to check. The missing-key line names only the values of R37.5.14d; the default does not
+> read the windows of XPM and SHC, so XPM, which has no key, gets no line, and neither would SHC without its key.
+> The LCN identity stays in *Carried over*.
+
 - Both keys accept every name in the table; the comparison stays exact and case-sensitive. An unknown value still refuses
   the coin, also in `chain_variant` when `header_layout` is present.
 - Existing names stay: the nine `chain_variant` values, `riecoin` and `kawpow_auxpow_mixed`. New names: `auxpow`,
@@ -172,8 +182,8 @@ At activation over Electrum, the node reads the current median time with the sam
   has an answering server. No coin may be refused.
 - The refusal uses the error class of an invalid `chain_variant` (`CoinCreationError`).
 - The readiness check before a swap starts is built with the FLUX fix. Both checks share one function.
-- SPV settings are refused for every layout whose identity is "not known". Today only Kerrigan has this rule. No entry of
-  the coins file sets them.
+- SPV settings are refused for every layout whose identity is "not known", also when only some of its headers have that
+  identity (`bitcoin_atom`). Today only Kerrigan has this rule. No entry of the coins file sets them.
 - Native daemon connections are not checked: they do not parse headers.
 
 ### L4. Coins file (separate repository, gradually after v0.6.0)
@@ -220,7 +230,7 @@ Still open there, and not solved by L1 to L5:
 | Header lists of Electrum protocol 1.6 | servers return each header separately, so a list needs no splitting. Worth adding to the driver later |
 | Header read of the Lightning code | always plain 80 bytes. Correct for Bitcoin; to be changed only if Lightning supports a coin with another layout |
 | Live BCA swap in the lab | one swap finished; the remaining cases wait since the chain stood still on 2026-11-05 |
-| LCN block hash | every block is merged-mined, and its headers link neither by the first-80-bytes hash nor by the whole-header hash. Wallet-only, so no check depends on it. Give it the identity "not known" once L2 has the keys |
+| LCN block hash | every block is merged-mined, and its headers link neither by the first-80-bytes hash nor by the whole-header hash. Wallet-only, so no check depends on it. Stays open (decided 2026-12-20): it gets no layout name of its own for now, so it keeps the `auxpow` identity |
 | Electrum 1.2 headers (JSON form) | defect: the hashes taken from the JSON are not reversed, so the bytes made from such a header, which go into the header stores, carry the previous hash and the Merkle root in the wrong byte order, and its hash is wrong. A Merkle proof or a linkage check against such a stored header would fail. The tests pin today's value and say so |
 | Electrum 1.4 header hash | defect: the hash of a header in the 1.4 form is the first 32 served bytes, not a double SHA-256. It reaches the best-block hash used by Lightning |
 | Server agreement on a block | the comparison of two servers' answers for one block uses the first 80 bytes. For Equihash and proof-of-node headers two blocks that differ only after byte 80 would look the same; comparing the identity hash would be exact |

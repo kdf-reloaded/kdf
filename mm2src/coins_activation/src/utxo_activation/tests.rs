@@ -168,13 +168,15 @@ fn unreadable_native_configuration_is_a_coin_creation_error_object() {
     }
 }
 
-/// CRD ch.37 D37.5.11.2: header verification asked for a coin with `chain_variant` `"KRGN"` is refused at
+/// CRD ch.37 D37.5.11.2, R37.5.14b: header verification asked for a coin whose layout is Kerrigan is refused at
 /// activation, as a configuration error of the coin: `CoinCreationError`, with the coin's ticker and a text that
 /// names the key and the reason.
 #[test]
 fn kerrigan_with_header_verification_is_a_coin_creation_error_naming_the_key() {
     let build_err = UtxoCoinBuildError::from(UtxoConfError::KerriganWithSpv {
         ticker: "KRGN".to_owned(),
+        key: "chain_variant",
+        value: "KRGN".to_owned(),
         keys: "'enable_spv_proof'".to_owned(),
     });
     let (wire, status) = wire_of(InitUtxoStandardError::from_build_err(build_err, "KRGN".to_owned()));

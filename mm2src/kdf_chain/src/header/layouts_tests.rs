@@ -518,22 +518,285 @@ fn special_versions_on_plain_headers_are_read_as_80_bytes() {
     }
 }
 
+// ---- the layouts of the names of CRD ch.37 §37.5.14 -------------------------------------------------
+
+/// A copy of `served`, a header whose version field is the first four bytes, with the version `version`.
+fn with_version(served: &[u8], version: u32) -> Vec<u8> {
+    let mut bytes = served.to_vec();
+    bytes[..4].copy_from_slice(&version.to_le_bytes());
+    bytes
+}
+
+#[test]
+fn btc_and_ppc_read_plain_headers_whatever_their_version() {
+    // R37.5.14g (c): the versions the default would take for another form, and the merged-mining flag.
+    let cases = [
+        (0x3000_0000, 1_700_000_000),
+        (0x2000_1000, 1_600_000_000),
+        (0x2000_1000, 1_700_000_000),
+        (0x0001_0004, 1_700_000_000),
+        (4, 1_700_000_000),
+        (0x2000_0100, 1_700_000_000),
+    ];
+    for name in ["BTC", "PPC"] {
+        let standard = layout(name);
+        assert!(!standard.retries_as_plain(), "{name}");
+        for (version, time) in cases {
+            let lone = standard_header(version, H256::default(), time, 7);
+            let header = read_header(standard, &lone, 500).unwrap();
+            assert_eq!(header.version, version, "{name} {version:#x}");
+            assert_eq!(header.nonce, BlockHeaderNonce::U32(7), "{name} {version:#x}");
+            assert!(read_as_plain(&header), "{name} {version:#x}");
+
+            let mut prev = H256::default();
+            let mut list = Vec::new();
+            for i in 0..11u32 {
+                let header = standard_header(version, prev, time + i, i);
+                prev = dhash256(&header);
+                list.extend(header);
+            }
+            let read = read_served(standard, &list, 11, 500, true).unwrap();
+            for (i, (header, served)) in read.iter().enumerate() {
+                assert_eq!(served.len(), 80, "{name} {version:#x}");
+                assert_eq!(header.nonce, BlockHeaderNonce::U32(i as u32), "{name} {version:#x}");
+                assert_eq!(identity_hash(standard, served), Some(dhash256(served)));
+            }
+        }
+        // Real headers: plain ones, and plain ones with the merged-mining flag.
+        read_window(standard, &fixture(BTC_LIST), 980_566, |_| TIME_AT_68, true);
+        read_window(standard, &fixture(NAV_LIST), 10_970_030, |_| TIME_AT_68, true);
+        // Never another form: a merged-mined, an Equihash and a KawPoW list are not read.
+        for (list, start) in [(DOGE_LIST, 6_502_665), (KMD_LIST, 5_234_056), (RVN_LIST, 4_672_784)] {
+            assert!(read_header_list(standard, &fixture(list), 11, start).is_err(), "{name}");
+        }
+    }
+}
+
+#[test]
+fn rick_and_morty_read_the_equihash_form_whatever_the_version() {
+    // R37.5.14g (c): an Equihash header with version 1, as a genesis header carries it.
+    let kmd = fixture(KMD_LIST);
+    let genesis_like = with_version(&kmd[..1487], 1);
+    for name in ["equihash", "RICK", "MORTY"] {
+        let equihash = layout(name);
+        assert!(!equihash.retries_as_plain(), "{name}");
+        let header = read_lone(equihash, &genesis_like, 0, TIME_AT_100);
+        assert_eq!(header.version, 1, "{name}");
+        assert!(matches!(header.nonce, BlockHeaderNonce::H256(_)), "{name}");
+        read_window(equihash, &kmd, 5_234_056, |_| TIME_AT_100, true);
+        // The Verus version reads as under the default.
+        let vrsc = fixture(VRSC_LONE);
+        assert_eq!(
+            read_lone(equihash, &vrsc, 4_368_849, TIME_AT_100),
+            read_header(layouts::default_layout(), &vrsc, 4_368_849).unwrap()
+        );
+        // A plain header is not read.
+        assert!(read_header(equihash, &fixture(BTC_LONE), 980_576).is_err(), "{name}");
+    }
+    // The default takes version 1 for a plain header, so it does not read this one.
+    assert!(read_header(layouts::default_layout(), &genesis_like, 0).is_err());
+}
+
+#[test]
+fn auxpow_reads_merged_mined_and_plain_headers_as_the_default_does() {
+    let auxpow = layout("auxpow");
+    let detect = layouts::default_layout();
+    for (list, start, links) in [
+        (DOGE_LIST, 6_502_665, true),
+        (NAV_LIST, 10_970_030, true),
+        (BTC_LIST, 980_566, true),
+    ] {
+        let bytes = fixture(list);
+        let read = read_window(auxpow, &bytes, start, |_| TIME_AT_68, links);
+        let by_default = read_served(detect, &bytes, 11, start, true).unwrap();
+        for ((header, served), (default_header, _)) in read.iter().zip(&by_default) {
+            assert_eq!(header, default_header);
+            assert_eq!(header.hash(), default_header.hash());
+            assert_eq!(auxpow.identity(served), detect.identity(served));
+        }
+    }
+    // A merged-mined header served without its proof is read as a plain one.
+    let stripped = fixture(MEWC_MERGED_LONE);
+    assert!(read_as_plain(&read_lone(auxpow, &stripped, 1_955_490, TIME_AT_68)));
+    // Not another form.
+    assert!(read_header_list(auxpow, &fixture(KMD_LIST), 11, 5_234_056).is_err());
+}
+
+#[test]
+fn firo_reads_its_forms_and_plain_headers() {
+    let firo = layout("firo");
+    let list = fixture(FIRO_LIST);
+    let read = read_window(firo, &list, 1_431_129, |_| TIME_AT_68, false);
+    assert!(read.iter().all(|(_, served)| served.len() == 120));
+    let mtp = fixture(FIRO_MTP_LONE);
+    assert_eq!(
+        read_lone(firo, &mtp, 408_896, TIME_AT_68),
+        read_header(layouts::default_layout(), &mtp, 408_896).unwrap()
+    );
+    read_window(firo, &fixture(BTC_LIST), 980_566, |_| TIME_AT_68, true);
+    // The merged-mining flag is not a Firo signal: a merged-mined list is not read.
+    assert!(read_header_list(firo, &fixture(DOGE_LIST), 11, 6_502_665).is_err());
+}
+
+/// FLUX 2019995..=2020005, public chain headers: five version-4 headers, then six of version 100.
+const FLUX_ACROSS: &str = include_str!("../test_data/pon_2019995_x11_v4_to_v100.hex");
+
+#[test]
+fn flux_reads_proof_of_node_and_equihash_headers() {
+    let flux = layout("flux");
+    assert!(!flux.retries_as_plain());
+    for (list, start) in [(FLUX_LIST, 3_221_263), (FLUX_ACROSS, 2_019_995)] {
+        let bytes = fixture(list);
+        let read = read_window(flux, &bytes, start, |_| TIME_AT_100, true);
+        let by_default = read_served(layouts::default_layout(), &bytes, 11, start, true).unwrap();
+        for ((header, _), (default_header, _)) in read.iter().zip(&by_default) {
+            assert_eq!(header, default_header);
+            assert_eq!(header.hash(), default_header.hash());
+        }
+    }
+    read_window(flux, &fixture(KMD_LIST), 5_234_056, |_| TIME_AT_100, true);
+    assert!(read_header(flux, &fixture(BTC_LONE), 980_576).is_err());
+}
+
+/// SHC 88666..=88676, public chain headers, Electrum survey 2026-12-17: the 120-byte KawPoW form with the
+/// version `0x20000000`.
+const SHC_LIST: &str = include_str!("../test_data/survey_2026-12-17/kawpow_shc_88666_x11.hex");
+/// SHC 0, the genesis header, Electrum survey 2026-12-17: the KawPoW form with version 1.
+const SHC_GENESIS: &str = include_str!("../test_data/survey_2026-12-17/kawpow_shc_0_lone.hex");
+
+#[test]
+fn kawpow_reads_the_form_whatever_the_version_and_rvn_only_by_version() {
+    // R37.5.14g (b).
+    let kawpow = layout("kawpow");
+    assert!(!kawpow.retries_as_plain());
+    let bytes = fixture(SHC_LIST);
+    let read = read_window(kawpow, &bytes, 88_666, |_| TIME_AT_68, true);
+    for (i, (header, served)) in read.iter().enumerate() {
+        assert_eq!(served.len(), 120);
+        assert_eq!(header.version, 0x2000_0000);
+        // The chain's own height field after the bits.
+        assert_eq!(time_at(served, 76), 88_666 + i as u32);
+        assert_eq!(header.nonce, BlockHeaderNonce::U32(0));
+        assert_eq!(kawpow.identity(served), HeaderIdentity::WholeHeader);
+    }
+    let genesis = fixture(SHC_GENESIS);
+    assert_eq!(read_lone(kawpow, &genesis, 0, TIME_AT_68).version, 1);
+    // The same headers under `RVN` and under the default: the version is not the KawPoW one.
+    for other in [layout("RVN"), layouts::default_layout()] {
+        assert!(read_header_list(other, &bytes, 11, 88_666).is_err(), "{other:?}");
+        assert!(read_header(other, &genesis, 0).is_err(), "{other:?}");
+    }
+    // The Ravencoin headers read alike under both, and a plain header only under `RVN`.
+    let rvn = fixture(RVN_LIST);
+    assert_eq!(
+        read_header_list(kawpow, &rvn, 11, 4_672_784).unwrap(),
+        read_header_list(layout("RVN"), &rvn, 11, 4_672_784).unwrap()
+    );
+    assert!(read_header(kawpow, &fixture(RVN_PLAIN_LONE), 1_168_198).is_err());
+}
+
+/// BCA 505883..=505893, public chain headers, fetched 2026-12-20 (see the README): five 80-byte headers,
+/// then from the chain's fork height 505888 six 84-byte headers with the flags word.
+const BCA_ACROSS: &str = include_str!("../test_data/bca_505883_x11_80_to_84.hex");
+
+#[test]
+fn bitcoin_atom_reads_by_height_across_the_fork() {
+    // R37.5.14g (b).
+    let atom = layout("bitcoin_atom");
+    assert!(!atom.retries_as_plain());
+    let bytes = fixture(BCA_ACROSS);
+    assert_eq!(bytes.len(), 5 * 80 + 6 * 84);
+    let read = read_window(atom, &bytes, 505_883, |_| TIME_AT_68, true);
+    for (i, (header, served)) in read.iter().enumerate() {
+        let height = 505_883 + i as u64;
+        assert_eq!(served.len(), if height < 505_888 { 80 } else { 84 }, "{height}");
+        assert!(matches!(header.nonce, BlockHeaderNonce::U32(_)));
+        assert_eq!(atom.identity(served), HeaderIdentity::StandardBase, "{height}");
+        assert_eq!(header.hash(), dhash256(&served[..80]), "{height}");
+    }
+    // A single header on each side of the fork.
+    assert_eq!(read_lone(atom, &bytes[320..400], 505_887, TIME_AT_68), read[4].0);
+    assert_eq!(read_lone(atom, &bytes[400..484], 505_888, TIME_AT_68), read[5].0);
+    // The height decides, not the bytes: the same bytes at other heights are not read.
+    assert!(read_header_list(atom, &bytes, 11, 505_884).is_err());
+    assert!(read_header_list(atom, &bytes, 11, 505_882).is_err());
+    assert!(read_header(atom, &bytes[400..484], 505_887).is_err());
+    // A proof-of-stake header (flags bit 0): the chain hashes four bytes that are not served as such.
+    let mut stake = bytes[400..484].to_vec();
+    stake[80] |= 1;
+    assert_eq!(atom.identity(&stake), HeaderIdentity::NotKnown);
+    // The other layouts do not read the list.
+    for other in [layouts::default_layout(), layout("BTC")] {
+        assert!(read_header_list(other, &bytes, 11, 505_883).is_err(), "{other:?}");
+    }
+}
+
+/// XPM 7146503..=7146513, public chain headers, Electrum survey 2026-12-17: 88 to 90 bytes each.
+const XPM_LIST: &str = include_str!("../test_data/survey_2026-12-17/primecoin_xpm_7146503_x11.hex");
+/// XPM 7146513, public chain header, Electrum survey 2026-12-17: 89 bytes.
+const XPM_LONE: &str = include_str!("../test_data/survey_2026-12-17/primecoin_xpm_7146513_lone.hex");
+/// XPM 510465, public chain header, Electrum survey 2026-12-17: 92 bytes, version 2.
+const XPM_OLD_LONE: &str = include_str!("../test_data/survey_2026-12-17/primecoin_xpm_510465_lone.hex");
+
+#[test]
+fn primecoin_reads_headers_of_varying_length() {
+    // R37.5.14g (b).
+    let primecoin = layout("primecoin");
+    assert!(!primecoin.retries_as_plain());
+    let bytes = fixture(XPM_LIST);
+    let read = read_window(primecoin, &bytes, 7_146_503, |_| TIME_AT_68, true);
+    let mut lengths: Vec<usize> = read.iter().map(|(_, served)| served.len()).collect();
+    for (_, served) in &read {
+        // The multiplier's one-byte length, then the multiplier: the rest of the header.
+        assert_eq!(usize::from(served[80]), served.len() - 81);
+        assert_eq!(primecoin.identity(served), HeaderIdentity::WholeHeader);
+    }
+    lengths.sort_unstable();
+    lengths.dedup();
+    assert!(lengths.len() > 1, "the list mixes header lengths");
+    let lone = fixture(XPM_LONE);
+    assert_eq!(read_lone(primecoin, &lone, 7_146_513, TIME_AT_68), read[10].0);
+    let old = fixture(XPM_OLD_LONE);
+    assert_eq!(old.len(), 92);
+    assert_eq!(read_lone(primecoin, &old, 510_465, TIME_AT_68).version, 2);
+    // A multiplier length above the bound is a parse error, never an allocation.
+    let mut oversized = lone[..80].to_vec();
+    oversized.extend_from_slice(&[0xfd, 0x01, 0x01]);
+    oversized.extend_from_slice(&[0x5a; 257]);
+    assert!(read_header(primecoin, &oversized, 7_146_513).is_err());
+    // A cut list and a list with a spare byte are rejected.
+    assert!(read_header_list(primecoin, &bytes[..bytes.len() - 1], 11, 7_146_503).is_err());
+    let mut spare = bytes.clone();
+    spare.push(0);
+    assert!(read_header_list(primecoin, &spare, 11, 7_146_503).is_err());
+    // The default reads 80 bytes per header and does not end at the end of the list.
+    assert!(read_header_list(layouts::default_layout(), &bytes, 11, 7_146_503).is_err());
+}
+
 // ---- the table --------------------------------------------------------------------------------------
 
-/// The selection values that exist today (CRD ch.37 R37.5.1, R37.5.9, R37.5.11) and the table entry
-/// each selects.
-const TODAYS_VALUES: [(&str, &dyn HeaderLayout); 11] = [
-    ("BTC", layouts::DETECT),
+/// Every name of the table (CRD ch.37 R37.5.14) and the entry it selects, in table order, each entry's
+/// preferred name first.
+const TABLE: [(&str, &dyn HeaderLayout); 19] = [
+    ("detect", layouts::DETECT),
+    ("BTC", layouts::BITCOIN),
+    ("PPC", layouts::BITCOIN),
+    ("equihash", layouts::EQUIHASH),
+    ("RICK", layouts::EQUIHASH),
+    ("MORTY", layouts::EQUIHASH),
+    ("auxpow", layouts::AUXPOW),
+    ("firo", layouts::FIRO),
+    ("flux", layouts::FLUX),
+    ("RVN", layouts::KAWPOW_BY_VERSION),
+    ("kawpow", layouts::KAWPOW),
     ("QTUM", layouts::QTUM),
     ("LBC", layouts::LBRY),
-    ("PPC", layouts::DETECT),
-    ("RICK", layouts::DETECT),
-    ("MORTY", layouts::DETECT),
-    ("RVN", layouts::DETECT),
     ("PIVX", layouts::PIVX),
     ("KRGN", layouts::KERRIGAN),
     ("riecoin", layouts::RIECOIN),
     ("kawpow_auxpow_mixed", layouts::KAWPOW_AUXPOW_MIXED),
+    ("bitcoin_atom", layouts::BITCOIN_ATOM),
+    ("primecoin", layouts::PRIMECOIN),
 ];
 
 #[test]
@@ -550,52 +813,69 @@ fn every_name_is_unique_across_the_table() {
 }
 
 #[test]
-fn todays_selection_values_map_to_the_entries_they_map_to_now() {
+fn every_name_selects_its_entry_and_no_other_name_selects_one() {
     // An entry is known by its names, which are unique.
-    for (value, entry) in TODAYS_VALUES {
+    for (value, entry) in TABLE {
         assert_eq!(layout(value).names(), entry.names(), "{value}");
     }
     assert_eq!(layouts::default_layout().names(), layouts::DETECT.names());
-    // Every named entry is in the table, once.
-    let named = [
-        layouts::DETECT,
-        layouts::QTUM,
-        layouts::LBRY,
-        layouts::PIVX,
-        layouts::KERRIGAN,
-        layouts::RIECOIN,
-        layouts::KAWPOW_AUXPOW_MIXED,
-    ];
-    assert_eq!(named.len(), LAYOUTS.len());
-    for entry in named {
-        assert_eq!(
-            LAYOUTS.iter().filter(|layout| layout.names() == entry.names()).count(),
-            1,
-            "{entry:?}"
-        );
-    }
-    // No other name, and the comparison is exact.
-    let mut names: Vec<&str> = LAYOUTS
-        .iter()
-        .flat_map(|layout| layout.names().iter().copied())
-        .collect();
-    names.sort_unstable();
-    let mut todays: Vec<&str> = TODAYS_VALUES.iter().map(|(value, _)| *value).collect();
-    todays.sort_unstable();
-    assert_eq!(names, todays);
-    for unknown in ["btc", "Riecoin", "detect", "auxpow", "equihash", ""] {
+    // The table holds exactly these names, in this order.
+    let listed: Vec<&str> = TABLE.iter().map(|(value, _)| *value).collect();
+    assert_eq!(layouts::names().collect::<Vec<_>>(), listed);
+    // Each entry once, its preferred name first.
+    let preferred: Vec<&str> = LAYOUTS.iter().map(|layout| layout.names()[0]).collect();
+    assert_eq!(preferred, [
+        "detect",
+        "BTC",
+        "equihash",
+        "auxpow",
+        "firo",
+        "flux",
+        "RVN",
+        "kawpow",
+        "QTUM",
+        "LBC",
+        "PIVX",
+        "KRGN",
+        "riecoin",
+        "kawpow_auxpow_mixed",
+        "bitcoin_atom",
+        "primecoin"
+    ]);
+    // The comparison is exact and case-sensitive.
+    for unknown in [
+        "btc",
+        "Riecoin",
+        "Detect",
+        "AUXPOW",
+        "Equihash",
+        "rvn",
+        "KawPoW",
+        "bitcoin-atom",
+        "BCA",
+        "XPM",
+        "",
+    ] {
         assert!(layouts::by_name(unknown).is_none(), "{unknown}");
     }
 }
 
 #[test]
-fn the_retry_as_plain_headers_belongs_to_detect_pivx_and_the_mixed_layout() {
+fn the_retry_as_plain_headers_belongs_to_the_layouts_that_choose_a_form_by_version() {
+    // CRD ch.37 R37.5.14, the table's last column; PIVX and the mixed layout keep theirs.
     let retrying: Vec<&str> = LAYOUTS
         .iter()
         .filter(|layout| layout.retries_as_plain())
         .map(|layout| layout.names()[0])
         .collect();
-    assert_eq!(retrying, ["BTC", "PIVX", "kawpow_auxpow_mixed"]);
+    assert_eq!(retrying, [
+        "detect",
+        "auxpow",
+        "firo",
+        "RVN",
+        "PIVX",
+        "kawpow_auxpow_mixed"
+    ]);
 }
 
 // ---- the driver -------------------------------------------------------------------------------------
