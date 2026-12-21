@@ -652,6 +652,13 @@ impl SwapOps for QtumCoin {
     /// CRD ch.51 §51.6L R138: the claim is a UTXO-based transaction.
     fn claim_is_utxo_transaction(&self) -> bool { true }
 
+    /// Plan `legacy-claim-finality-and-fee-raise`, part 4: only with the coin's `claim_replaceable`.
+    fn raises_pending_claim_fee(&self) -> bool { self.as_ref().conf.claim_replaceable }
+
+    async fn replace_pending_legacy_claim(&self, claim: crate::PendingClaimReplacement<'_>) -> crate::ClaimReplacement {
+        claim_fee_raise::replace_pending_claim(self, claim).await
+    }
+
     fn legacy_htlc_spend_is_covered(&self) -> bool { true }
 
     async fn rebroadcast_recorded_spend(&self, tx_hex: &[u8]) -> crate::broadcast_watch::RecordedRebroadcast {

@@ -102,6 +102,23 @@ pub fn answer_means_already_known(text: &str) -> bool {
     ALREADY_KNOWN.iter().any(|phrase| lowered.contains(phrase))
 }
 
+/// The node answers that refuse a transaction because an input it spends is spent or missing, or because a
+/// conflicting transaction in the node's memory pool spends it.
+const INPUT_SPENT_OR_IN_CONFLICT: [&str; 5] = [
+    "missingorspent",
+    "missing inputs",
+    "already spent",
+    "conflict",
+    "rejecting replacement",
+];
+
+/// Whether `text`, the error of a broadcast, says that an input of the transaction is spent, missing or in conflict on
+/// the node that answered.
+pub fn refused_as_input_spent(text: &str) -> bool {
+    let lowered = text.to_ascii_lowercase();
+    INPUT_SPENT_OR_IN_CONFLICT.iter().any(|phrase| lowered.contains(phrase))
+}
+
 /// The broadcast of a saved transaction (CRD ch.51 R27): `send` broadcasts the bytes; an answer that means the
 /// transaction is already known counts as sent; after any other error the chain is asked once more with `look`
 /// (whether it shows the transaction, mined or waiting), and only if it still does not is the error returned.

@@ -375,7 +375,7 @@ impl EthCoin {
         }
         let cap = match self.claim_fee_cap(claim.claimed_amount, claim.first_variant) {
             Ok(Some(cap)) => cap,
-            Ok(None) => return ClaimReplacement::AtCap,
+            Ok(None) => return ClaimReplacement::AtCap { node_answered: false },
             Err(_) => return not_sent("the cap of the fee could not be computed"),
         };
         let Some(ctx) = MmArc::from_weak(&self.ctx) else {
@@ -453,7 +453,7 @@ impl EthCoin {
             Err(_) => return not_sent("the current fee is not of the form of the pending claim"),
         };
         if worst_case_fee(pending.gas, &fee) > cap {
-            return ClaimReplacement::AtCap;
+            return ClaimReplacement::AtCap { node_answered: false };
         }
         let tx = SwapTx::new(
             fee.clone(),
@@ -466,12 +466,15 @@ impl EthCoin {
         match assert_send_future(sign_and_send_at_nonce(self, records, &nodes, tx)).await {
             Ok(signed) => ClaimReplacement::Sent {
                 tx: signed.into(),
-                nonce: nonce.low_u64(),
+                nonce: Some(nonce.low_u64()),
                 fee: fee_text(&fee),
             },
             Err(AtNonceSendError::NotSigned(_)) => not_sent("the replacement could not be signed"),
             Err(AtNonceSendError::NotTaken { tx, text, .. }) => match refusal_kind(&text) {
-                RefusalKind::Fee => ClaimReplacement::RefusedForFee(tx.into()),
+                RefusalKind::Fee => ClaimReplacement::RefusedForFee {
+                    tx: tx.into(),
+                    named_min_rate: None,
+                },
                 RefusalKind::NonceTooLow => not_sent("the nodes answer that the nonce is too low"),
                 RefusalKind::Other => not_sent("no node took the replacement"),
             },

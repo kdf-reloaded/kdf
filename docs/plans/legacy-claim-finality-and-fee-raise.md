@@ -1,6 +1,6 @@
 # Plan: a legacy swap's claim is final, survives a reorganization and is mined in time
 
-**Status:** planning — **Last reviewed:** 2026-12-19
+**Status:** in progress (all four parts built: PRs #665, #676, #683 and #688) — **Last reviewed:** 2026-12-21
 
 **CRD:** ch.51, new Reloaded-original status notes at the end of §51.6M, one per part, with their test rows. They
 change R75 item 1, R82 item 1, R130 (item 1, the trigger of a resend, and item 5, no event), R133, R135 item 3 and
@@ -121,6 +121,11 @@ below: part 1 first, because parts 2 and 3 read "confirmed" as part 1 defines it
    - A replacement pays its higher fee out of the claimed amount: the claim's output is lower, never below the
      coin's dust limit plus the cap of part 3.
    - Which transaction counts, the trace and the look are as in part 3. R138 broadcasts the newest variant.
+
+   *Built in PR #688.* The setting is `claim_replaceable`; `true` refuses the activation of KMD and of a coin of
+   the BCH protocol type. On such a coin the look also sees a claim that is not mined: it is kept as a variant and
+   the raise goes on until a variant has a confirmation. At the cap one replacement at exactly 10 % is sent where that
+   is enough, and raising goes on (maintainer's decision of 2026-12-21).
 
 ## Decisions
 

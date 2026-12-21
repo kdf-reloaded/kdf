@@ -18,7 +18,7 @@
 //! needs is in the saved swap and in the recovery record.
 
 use super::{TakerSwap, TakerSwapCommand, TakerSwapEvent};
-use crate::mm2::lp_swap::claim_fee_raise::{raise_pending_claim, start_raise, ClaimRaise, RaiseEnd};
+use crate::mm2::lp_swap::claim_fee_raise::{raise_pending_claim, start_raise, ClaimRaise, RaiseAsk, RaiseEnd};
 use crate::mm2::lp_swap::claim_request::{ClaimStage, ClaimStageGuard, NoClaim};
 use crate::mm2::lp_swap::claim_retry::{after_kept_claim, claim_failure_kind, claim_pause_secs, lead_moment,
                                        look_may_be_followed_by_a_send, next_resend_at, next_try, not_past_the_lead,
@@ -998,6 +998,8 @@ impl TakerSwap {
         let lock = self.maker_payment_lock.load(Ordering::Relaxed);
         let interval = pace.claim.rebroadcast_interval_secs;
         let entered_at = pace.now();
+        // Plan part 4: on a UTXO coin a raise that has stopped for the run leaves the looks to R138.
+        let utxo = coin.claim_is_utxo_transaction();
         // Plan `legacy-claim-finality-and-fee-raise`, part 3: on a coin that raises the fee of a pending claim, the
         // stage starts from the newest variant of the recovery record, which takes the place of the claim of the
         // record that is asked about besides the recorded one.
@@ -1036,8 +1038,8 @@ impl TakerSwap {
             // A read is bounded on every coin, so that the stage can look at the maker payment and stop.
             let now = pace.now();
             let mut read_until = run.next_look_at.clamp(now, now + interval);
-            if let Some(raise) = run.raise.as_ref() {
-                read_until = read_until.min(raise.read_until(now));
+            if let Some(until) = run.raise.as_ref().and_then(|raise| raise.read_until_on(now, utxo)) {
+                read_until = read_until.min(until);
             }
             let hex = &run.claim.tx_hex;
             let read = coin.wait_for_confirmations(hex, confirmations, false, read_until, WAIT_CONFIRM_INTERVAL);
@@ -1076,10 +1078,28 @@ impl TakerSwap {
 
             let failed = is_mined_and_failed(&error);
             let claim_read = run.claim.tx_hash.clone();
-            let raise_due = !failed && run.raise.as_ref().is_some_and(|raise| raise.is_due(pace.now()));
+            let raise_due = !failed
+                && run
+                    .raise
+                    .as_ref()
+                    .is_some_and(|raise| raise.is_due_on(pace.now(), utxo));
             if raise_due || pace.now() >= run.look_due_at(failed) {
+                let broadcast_at = run.next_look_at;
                 if let Some(end) = self.look_from_confirm_stage(&mut run, failed, raise_due, pace).await {
                     return Ok(end);
+                }
+                // Plan part 4: on a UTXO coin a raise that is not the last one before the time of R138 and sends nothing
+                // leaves that time as it is, so the raises cannot keep putting the broadcast off.
+                let keeps_time = utxo
+                    && raise_due
+                    && run.claim.tx_hash == claim_read
+                    && run.refund_looks == 0
+                    && run
+                        .raise
+                        .as_ref()
+                        .is_some_and(|raise| !raise.is_the_last_before(broadcast_at));
+                if keeps_time {
+                    run.next_look_at = run.next_look_at.min(broadcast_at);
                 }
             }
             let now = pace.now();
@@ -1222,10 +1242,18 @@ impl TakerSwap {
         let ticker = coin.ticker();
         let lock = self.maker_payment_lock.load(Ordering::Relaxed);
         let interval = pace.claim.rebroadcast_interval_secs;
+        let broadcast_at = run.next_look_at;
         loop {
             if let (true, Some(raise)) = (raise_due, run.raise.as_mut()) {
                 raise.attempted(pace.now(), &pace.claim);
             }
+            // Plan part 4: whether the time of R138 has come too when the look is made for a raise, or comes before the
+            // next raise.
+            let broadcast_due = !raise_due
+                || run
+                    .raise
+                    .as_ref()
+                    .is_some_and(|raise| raise.is_the_last_before(broadcast_at));
             let look = self.look_at_claimed_payment(pace.claim.look_bound_secs).await;
             let looked_at = pace.now();
             run.next_look_at = not_past_the_lead(looked_at, looked_at + interval, lock);
@@ -1241,6 +1269,14 @@ impl TakerSwap {
                         run.kept = self.claim_to_ask_about(Some(tx));
                         run.new_claim_due = false;
                         pace.report(Level::Info, claim_adopted_line(&self.uuid, ticker, &run.claim));
+                    }
+                    // Plan part 4: on a UTXO coin the look also sees a claim that waits in a memory pool; it is held
+                    // as a variant, and a due raise goes on, as the coin answers whether a variant is mined.
+                    if let (true, Some(raise)) = (is_utxo, run.raise.as_mut()) {
+                        raise.hold(&run.claim);
+                        if raise_due {
+                            return Box::pin(self.raise_or_broadcast(run, broadcast_due, pace)).await;
+                        }
                     }
                     return None;
                 },
@@ -1266,7 +1302,7 @@ impl TakerSwap {
                 },
                 ClaimLook::Undetermined(reason) => {
                     let reason = self.without_node_names(&reason);
-                    let sends = may_send && !failed;
+                    let sends = may_send && !failed && broadcast_due;
                     let follows = if sends {
                         "the claim's bytes are broadcast all the same"
                     } else {
@@ -1305,13 +1341,18 @@ impl TakerSwap {
                 };
             }
             if is_utxo {
-                return match may_send {
-                    true => self.broadcast_claim_again(run, pace).await,
+                // Plan part 4: a due raise runs in the place of the broadcast of R138 after a look that agreed the
+                // payment is unspent; without an agreed answer nothing is replaced, and R138 goes on.
+                if raise_due && agreed_unspent {
+                    return Box::pin(self.raise_or_broadcast(run, broadcast_due, pace)).await;
+                }
+                return match may_send && broadcast_due {
+                    true => self.broadcast_claim_again(run, false, pace).await,
                     false => None,
                 };
             }
             if raise_due && agreed_unspent {
-                return Box::pin(self.raise_claim_fee(run, pace)).await;
+                return Box::pin(self.raise_claim_fee(run, RaiseAsk::Due, pace)).await;
             }
             let expiry_bound = coin.claim_expiry_bound_secs();
             let expired_claim_is_due = match expiry_bound {
@@ -1400,11 +1441,22 @@ impl TakerSwap {
     /// Broadcasts the bytes of a UTXO claim again (R138), also after a look without an agreed answer: such a broadcast
     /// costs nothing when the payment is spent already. When the servers refuse them for their fee, a new claim is
     /// built, because these bytes can not get in any more. Every other outcome changes nothing.
-    async fn broadcast_claim_again(&self, run: &mut ConfirmRun<'_>, pace: Pace) -> Option<StageEnd> {
+    ///
+    /// On a coin that raises the fee of a pending claim (plan part 4) the newest variant is broadcast, and a refusal
+    /// for its fee gets a replacement whose fee is derived from the variants held, not a new claim at the current fee,
+    /// which a server that holds the old variant refuses as a conflict. After a raise of the same step (`after_raise`)
+    /// such a refusal only leaves the minimum it names to the next raise.
+    async fn broadcast_claim_again(&self, run: &mut ConfirmRun<'_>, after_raise: bool, pace: Pace) -> Option<StageEnd> {
         let uuid = id_for_log(&self.uuid);
         let ticker = self.maker_coin.ticker();
-        pace.report(Level::Info, rebroadcast_line(&self.uuid, ticker, &run.claim));
-        let refusal = match self.maker_coin.send_raw_tx_bytes(&run.claim.tx_hex).compat().await {
+        let sent = run
+            .raise
+            .as_ref()
+            .and_then(ClaimRaise::newest)
+            .cloned()
+            .unwrap_or_else(|| run.claim.clone());
+        pace.report(Level::Info, rebroadcast_line(&self.uuid, ticker, &sent));
+        let refusal = match self.maker_coin.send_raw_tx_bytes(&sent.tx_hex).compat().await {
             Ok(_) => {
                 pace.report(
                     Level::Debug,
@@ -1424,17 +1476,43 @@ impl TakerSwap {
             ),
         );
         parse_refusal(&refusal)?;
+        if let Some(raise) = run.raise.as_mut() {
+            raise.note_refused_broadcast(&refusal, &sent.tx_hex);
+            if after_raise {
+                return None;
+            }
+            return Box::pin(self.raise_claim_fee(run, RaiseAsk::BroadcastRefused, pace)).await;
+        }
         self.send_new_claim(run, "the servers refuse its fee", pace).await
+    }
+
+    /// A due raise of the pending UTXO claim, which runs in the place of a broadcast of R138. When it broadcast nothing
+    /// and that broadcast is due (`broadcast_due`), the broadcast follows in the same step (plan part 4): a raise is due
+    /// at nearly every look, so the broadcasts would otherwise never come while no raise can send anything.
+    async fn raise_or_broadcast(&self, run: &mut ConfirmRun<'_>, broadcast_due: bool, pace: Pace) -> Option<StageEnd> {
+        let raise = run.raise.as_mut()?;
+        match raise_pending_claim(self, raise, &run.claim, &pace.claim, RaiseAsk::Due).await {
+            RaiseEnd::NothingBroadcast if broadcast_due && !self.ctx.is_stopping() => {
+                self.broadcast_claim_again(run, true, pace).await
+            },
+            end => self.after_raise(run, end, pace).await,
+        }
     }
 
     /// One raise of the fee of the current claim after a look that found the maker payment unspent (plan
     /// `legacy-claim-finality-and-fee-raise`, part 3). A coin that answers that another transaction may hold the
     /// claim's nonce gets a new claim, as a claim that dropped out does ([`Self::send_new_claim`]), and the new claim
     /// goes to the recovery record as a variant.
-    async fn raise_claim_fee(&self, run: &mut ConfirmRun<'_>, pace: Pace) -> Option<StageEnd> {
+    async fn raise_claim_fee(&self, run: &mut ConfirmRun<'_>, ask: RaiseAsk, pace: Pace) -> Option<StageEnd> {
         let raise = run.raise.as_mut()?;
-        match raise_pending_claim(self, raise, &run.claim, &pace.claim).await {
-            RaiseEnd::Unchanged => None,
+        let end = raise_pending_claim(self, raise, &run.claim, &pace.claim, ask).await;
+        self.after_raise(run, end, pace).await
+    }
+
+    /// What the end of a raise changes for the stage.
+    async fn after_raise(&self, run: &mut ConfirmRun<'_>, end: RaiseEnd, pace: Pace) -> Option<StageEnd> {
+        match end {
+            RaiseEnd::Unchanged | RaiseEnd::NothingBroadcast => None,
             RaiseEnd::Claim(claim) => {
                 if claim.tx_hash != run.claim.tx_hash {
                     run.kept = self.claim_to_ask_about(self.maker_coin.tx_enum_from_bytes(&claim.tx_hex).ok());

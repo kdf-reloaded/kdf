@@ -518,6 +518,32 @@ pub async fn p2sh_spending_tx<T: UtxoCommonOps>(
     keypair: &KeyPair,
 ) -> Result<UtxoTx, String> {
     let lock_time = try_s!(coin.p2sh_tx_locktime(lock_time).await);
+    p2sh_spending_tx_at_lock_time(
+        coin,
+        prev_transaction,
+        redeem_script,
+        outputs,
+        script_data,
+        sequence,
+        lock_time,
+        keypair,
+    )
+}
+
+/// [`p2sh_spending_tx`] with the transaction's lock time `lock_time` as given, not raised by
+/// [`UtxoCommonOps::p2sh_tx_locktime`]: the legacy claim that signals BIP 125 replaceability carries the lock time 0
+/// (plan `legacy-claim-finality-and-fee-raise`, part 4).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn p2sh_spending_tx_at_lock_time<T: UtxoCommonOps>(
+    coin: &T,
+    prev_transaction: UtxoTx,
+    redeem_script: Bytes,
+    outputs: Vec<TransactionOutput>,
+    script_data: Script,
+    sequence: u32,
+    lock_time: u32,
+    keypair: &KeyPair,
+) -> Result<UtxoTx, String> {
     let n_time = if coin.as_ref().conf.is_pos {
         Some((now_ms() / 1000) as u32)
     } else {

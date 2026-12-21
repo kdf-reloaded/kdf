@@ -4807,6 +4807,13 @@ maker's `STAGE-CONFIRM-SPEND` (R133).
 > third status note of 2026-12-20 at the end of §51.6M (the fee raise). The
 > resend of this rule is unchanged.
 
+> **Status note (2026-12-21, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-19).** A UTXO-based coin with the setting
+> `claim_replaceable` also gets such replacements, out of the claimed
+> amount: the status note of 2026-12-21 at the end of §51.6M. The resend of
+> this rule is unchanged, and on such a coin it is built replaceable with
+> the lock time 0.
+
 **R131.** *How the taker's stage ends (Reloaded-own).*
 
 1. *Confirmed.* The stage emits `MakerPaymentSpendConfirmed` and goes to
@@ -5164,6 +5171,14 @@ current claim again. Those coins are:
 > decisions of 2026-12-19).** On an EVM coin a claim that is not mined gets
 > replacements with a higher fee under its nonce (the third status note of
 > 2026-12-20 at the end of §51.6M). The UTXO-based coins keep this rule.
+
+> **Status note (2026-12-21, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-19).** On a UTXO-based coin with the setting
+> `claim_replaceable` a raise that is due runs in the place of the
+> broadcast; between raises the broadcast sends the newest variant of the
+> claim, and when a raise sends nothing this rule goes on at its own
+> pace: the status note of 2026-12-21 at the end of §51.6M. The other
+> UTXO-based coins keep this rule as written.
 
 **R139.** *The maker's manual recovery may send again a claim that was mined
 and failed (Reloaded-own; decision LKO).* This rule adds one exception to
@@ -6140,6 +6155,94 @@ without the read of R141, R145 excepted.
 >
 > No message between the two nodes changes and no event type is added. The
 > reference was not checked for this note. Test row T86.
+
+> **Status note (2026-12-21, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-19 and 2026-12-21).** *The fee of a pending claim
+> is raised on UTXO-based coins that are marked for it.* The third status
+> note of 2026-12-20 above applies to such a coin with the following items;
+> on every other UTXO-based coin nothing changes.
+>
+> 1. *Which coins.* A UTXO coin entry may carry the setting
+>    `claim_replaceable`, a JSON boolean; absent or `null` means false, and
+>    any other value refuses the coin's activation. `true` refuses the
+>    activation of KMD, whose claim carries a lock time for its interest,
+>    and of a coin of the BCH protocol type. The setting acts only on the
+>    claims built by the common UTXO claim path (the standard UTXO coins and
+>    QTUM as a UTXO coin); z-coins, SLP tokens and QRC20 tokens build their
+>    claims elsewhere and are not changed. No coins file entry is changed.
+> 2. *The claim.* On a coin with the setting every claim of a legacy swap
+>    (the first one, the resend of R130, a new claim after a refused fee,
+>    the claim of the manual recovery, and every replacement) carries the
+>    input sequence `0xfffffffd`, which signals replaceability (BIP 125),
+>    and the lock time 0. The claim branch of the HTLC script has no time
+>    lock, so the counterparty validates nothing new. Refunds and payments
+>    keep the final sequence and their lock time.
+> 3. *The replacement.* It spends the same payment output with the same
+>    script data, key, sequence and lock time 0, to the same single output
+>    of the node's address; only the output value is lower. Its fee is the
+>    largest of: the base raised by 10 %, rounded up; the base plus the
+>    coin's minimum relay rate (1 base unit per byte where the coin has
+>    none) for the replacement's size (BIP 125 rule 4); the coin's current
+>    fee for that size; and the minimum a node named when it last refused a
+>    replacement or a broadcast of R138 for the fee. The base is the
+>    largest fee among the swap's variants, or the fee of a refused
+>    replacement, whichever is larger. The size is taken with the longest
+>    signature.
+> 4. *The cap.* A replacement never pays more than 10 % of the value of the
+>    payment output, and its output never falls below the coin's dust
+>    limit (maintainer's decision of 2026-12-21). When the fee of item 3 is
+>    above that, one replacement at exactly the cap is sent, if the cap is
+>    enough: it covers a named minimum, and it also covers the base plus
+>    the rule-4 fee, or, while the backend holds no variant, is above the
+>    base. Otherwise nothing is sent and one warning per run names the swap
+>    and the coin. Raising does not end: each later raise computes the fee
+>    anew, without the earlier refusals, so that the claim follows when the
+>    fees fall. The first claim of a swap is built as before; this cap does
+>    not apply to it.
+> 5. *The claim's output spent first.* After the look and before each
+>    raise the output of every variant of this run is checked. When the
+>    node's record of recently spent outputs shows one spent, nothing is
+>    sent and raising ends for the run with one info line: the transaction
+>    that spends it carries the claim. When the backend holds a variant and
+>    does not list its output as unspent, nothing is sent that time; the
+>    two answers can come from different servers, so the next raise checks
+>    again. The absence of the output of a variant that the backend does
+>    not hold proves nothing. An answer that cannot be read sends nothing
+>    that time. The node's record stays locked from its check until the
+>    broadcast is answered, so that no send of the node takes the output in
+>    between.
+> 6. *Answers of the node.* Taken, or already known: sent. A refusal for
+>    the fee that names a higher minimum: one more replacement at once that
+>    pays it, under the same cap, unless the coin's retry for the node's
+>    minimum is off; a second refusal, or one without a minimum, waits for
+>    the next raise. Missing or spent inputs: nothing more is sent, the
+>    next look decides. A pending claim that does not signal
+>    replaceability (sent before the setting was on), or a held spend of
+>    the payment output with this swap's key that is not of the claim's
+>    shape, is not replaced: raising ends for the run with one info line.
+>    Any other answer: nothing more is sent.
+> 7. *The look.* On these coins the look also sees a claim that is not
+>    mined. A spend with the swap's secret that is not mined is kept as a
+>    variant of the claim and the raise goes on; raising stops when a
+>    variant of the claim has a confirmation. A refund ends the stage as
+>    before.
+> 8. *R138 and the raise.* When a raise is due after a look that agreed on
+>    the payment, it runs in the place of the broadcast of R138; between
+>    raises R138 broadcasts the newest variant, and a read ends at the
+>    earlier of the two times. When the raise broadcast nothing, the
+>    broadcast of R138 follows at its own pace. The taker's broadcast also
+>    follows a look without an agreed answer, as R138 has it, and nothing
+>    is replaced then. When the servers refuse the taker's broadcast for
+>    the fee, the claim is replaced as in item 3, not built anew. This
+>    holds also after raising has ended for the run, with one attempt per
+>    refused broadcast and every check above; a broadcast that followed a
+>    raise in the same step only records the minimum the node named.
+>    The maker's refused broadcast also only records that minimum, for the
+>    next raise; after raising has ended the maker sends no replacement.
+>
+> The trace and the restart are those of item 6 of the third status note
+> of 2026-12-20. No message between the two nodes changes and no event type
+> is added. The reference was not checked for this note. Test row T87.
 
 ## 51.7 Bound Message Contract
 
@@ -8547,6 +8650,46 @@ node and clock, for both roles where the stage has the step:
    adopted; the taker's failure limit counts failures only;
 8. a TRON coin and the coins that do not raise behave as before.
 
+**T87.** *The fee of a pending claim is raised on UTXO-based coins that are
+marked for it (the status note of 2026-12-21 at the end of §51.6M).* With a
+scripted coin, backend and clock, for both roles where the stage has the
+step:
+
+1. the setting: absent or false builds the claim final with its lock time
+   and raises nothing; true builds every claim with the sequence
+   `0xfffffffd` and the lock time 0; a value that is not a boolean, and
+   true on KMD or on a coin of the BCH protocol type, refuse the
+   activation; a refund keeps the final sequence and its lock time;
+2. the replacement changes only the output value; its fee is the largest
+   of the step of 10 %, the rule-4 minimum, the current fee and a minimum
+   a node named;
+3. the cap: a higher fee becomes exactly the cap where that is enough, and
+   nothing is sent where it is not, with one warning per run; a later raise
+   goes through when the fees have fallen; no replacement pays more than 10 %
+   or leaves less than the dust limit, the immediate second one included;
+4. the claim's output spent first: spent in the node's record sends nothing
+   and ends raising for the run; absent from the unspent list for any
+   variant the backend holds sends nothing that time; a backend that holds
+   only an older variant, or none, lets the raise go on; an unreadable
+   answer sends nothing that time; a send of the node waits until the
+   replacement is answered;
+5. node answers: taken or already known counts as sent; a named minimum is
+   paid by one immediate second replacement, and a second refusal waits; a
+   named minimum from a refused broadcast reaches the next replacement, in
+   both roles; a pending claim that does not signal replaceability or is of
+   another shape ends raising for the run; missing or spent inputs and any
+   other answer send nothing more; a mined variant ends the replacement;
+6. a look that finds the pending claim goes on to the raise; a due raise
+   runs in the place of the broadcast; a raise that sent nothing leaves the
+   broadcast at R138's pace, for both roles; between raises the newest
+   variant is broadcast; reads end at the earlier of the two times; a taker
+   with only undetermined looks broadcasts and never replaces;
+7. the taker's refusal for the fee replaces the claim on a coin with the
+   setting, also once after raising has ended, and builds a new one on a
+   coin without it; a restart starts from the newest variant;
+8. a coin without the setting and the coins that do not raise behave as
+   before.
+
 ## 51.13 Deferred Work
 
 **D1.** *Migration of the legacy machines onto the chapter-14 runtime.*
@@ -9588,3 +9731,10 @@ reference rows alike.
   decisions of 2026-12-19 and 2026-12-21 and rest on this repository's
   code. They take no reference input and no forbidden-class input and
   change no sentence of the chapter.
+- *Clean-side addition of 2026-12-21 (PR #688):* the status note of that
+  date at the end of §51.6M (the fee of a pending claim is raised on
+  UTXO-based coins that are marked for it), the notes of that date after
+  R130 and R138 that point at it, and the test row T87. Reloaded-original;
+  they record the maintainer's decisions of 2026-12-19 and 2026-12-21 and
+  rest on this repository's code. They take no reference input and no
+  forbidden-class input and change no sentence of the chapter.
