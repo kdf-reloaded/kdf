@@ -119,3 +119,22 @@ list of the same survey is `pon_3221263_x11_v100.hex` above.
 | `kawpow_auxpow_mixed_mewc_1955490_lone.hex` | MEWC 1955490 | `0x30090100`, merged-mined, served as 80 bytes without the proof |
 | `detect_nav_10970030_x11.hex`, `detect_nav_10970040_lone.hex` | NAV 10970030..10970040 | `0x7bf5ffff` (the merged-mining flag set), 80 bytes each |
 | `detect_bch_912006_lone.hex` | BCH 912006 | `0x30000000`, 80 bytes |
+| `kawpow_shc_88666_x11.hex` | SHC 88666..88676 | `0x20000000`, the 120-byte KawPoW form, 1320 bytes |
+| `kawpow_shc_0_lone.hex` | SHC 0 (genesis) | 1, the 120-byte KawPoW form |
+| `primecoin_xpm_7146503_x11.hex`, `primecoin_xpm_7146513_lone.hex` | XPM 7146503..7146513 | `0x20000000`, 88 to 90 bytes each (the length-prefixed multiplier); 978 bytes |
+| `primecoin_xpm_510465_lone.hex` | XPM 510465 | 2, 92 bytes |
+
+The SHC and XPM files were added on 2026-12-20 from the same survey data (the list and tip of each coin,
+and single headers sampled along the chain), for the `kawpow` and `primecoin` layouts (CRD ch.37 R37.5.14).
+
+## Bitcoin Atom fixture (fetched 2026-12-20)
+
+Fetched on 2026-12-20 with `blockchain.block.headers(505883, 11)`, without a checkpoint height, over the
+public Electrum protocol (protocol 1.4.2, TLS with certificate verification) from
+`bca-main.swaps.org:54002` (ElectrumX 1.16.0, tip 1038295), a server of the coins file's `BCA` entry;
+`electrumx.bitcoinatom.io:50002` returned the same bytes. The chain's headers gain a four-byte flags word
+from height 505888 (CRD ch.37 R37.5.10, R37.5.14).
+
+| File | Chain heights | Header versions and sizes |
+|---|---|---|
+| `bca_505883_x11_80_to_84.hex` | 505883..505893 | `0x20000000`; 5 headers of 80 bytes (505883..505887), then 6 of 84 bytes with the flags word `0x80000000`; 904 bytes |

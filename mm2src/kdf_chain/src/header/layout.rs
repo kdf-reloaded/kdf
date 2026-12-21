@@ -27,15 +27,20 @@ pub enum HeaderIdentity {
     WholeHeader,
     /// The 80-byte base of a merged-mined header, without its proof (R37.5.7).
     MergedMiningBase,
+    /// The first 80 bytes, the standard header, without the field a chain appends after it: the flags
+    /// word of a Bitcoin Atom proof-of-work header (CRD ch.37 R37.5.14a).
+    StandardBase,
     /// A proof-of-node header without its block signature, length byte included: the first 144
     /// bytes (R37.5.12c).
     WithoutBlockSignature,
-    /// The chain's identity hash is not implemented for this layout (Kerrigan, R37.5.11).
+    /// The chain's identity hash is not implemented for this layout (Kerrigan, R37.5.11), or for this
+    /// header (a Bitcoin Atom proof-of-stake header, R37.5.14a).
     NotKnown,
 }
 
-/// Bytes of a merged-mined header's base: the standard 80-byte header.
-const MERGED_MINING_BASE_LEN: usize = 80;
+/// Bytes of a merged-mined header's base, and of the standard header a chain appends a field to: the
+/// standard 80-byte header.
+const STANDARD_BASE_LEN: usize = 80;
 /// Bytes of a proof-of-node header before its block signature (R37.5.12c).
 const PROOF_OF_NODE_SIGNED_LEN: usize = 144;
 
@@ -45,7 +50,7 @@ impl HeaderIdentity {
     pub fn hashed_bytes(self, served: &[u8]) -> Option<&[u8]> {
         match self {
             HeaderIdentity::WholeHeader => Some(served),
-            HeaderIdentity::MergedMiningBase => served.get(..MERGED_MINING_BASE_LEN),
+            HeaderIdentity::MergedMiningBase | HeaderIdentity::StandardBase => served.get(..STANDARD_BASE_LEN),
             HeaderIdentity::WithoutBlockSignature => served.get(..PROOF_OF_NODE_SIGNED_LEN),
             HeaderIdentity::NotKnown => None,
         }
@@ -55,10 +60,11 @@ impl HeaderIdentity {
     /// identity names. The one rule behind both [`super::BlockHeader::hash`] and
     /// [`crate::RawBlockHeader::digest`].
     ///
-    /// For [`HeaderIdentity::NotKnown`] (Kerrigan) the hash is taken over the whole header; it is not the
-    /// chain's block identity (CRD ch.37 R37.5.11). When `served` is shorter than the rule needs, the
-    /// whole header is hashed too; a header a layout read is never shorter (a merged-mined header carries
-    /// its proof after the 80 bytes, a proof-of-node header its signature after the 144).
+    /// For [`HeaderIdentity::NotKnown`] (Kerrigan, a Bitcoin Atom proof-of-stake header) the hash is taken
+    /// over the whole header; it is not the chain's block identity (CRD ch.37 R37.5.11, R37.5.14a). When
+    /// `served` is shorter than the rule needs, the whole header is hashed too; a header a layout read is
+    /// never shorter (a merged-mined header carries its proof after the 80 bytes, a proof-of-node header
+    /// its signature after the 144, a Bitcoin Atom header has at least its 80 bytes).
     pub fn hash(self, served: &[u8]) -> H256 { dhash256(self.hashed_bytes(served).unwrap_or(served)) }
 }
 

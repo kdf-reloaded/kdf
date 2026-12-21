@@ -267,6 +267,16 @@ The developer-facing rule (mandatory for AI assistants, strong recommendation fo
   the reference behavior. Nothing a counterparty observes changes, so the
   divergence is the default; the shared registry needs no change. See CRD ch.37
   R37.5.9e and [`docs/GLEEC_COMPATIBILITY.md`](docs/GLEEC_COMPATIBILITY.md).
+- **Header layout names.** Reloaded accepts every name of its header layout table
+  in both `protocol.chain_variant` and `protocol.header_layout` (`detect`,
+  `auxpow`, `equihash`, `firo`, `flux`, `kawpow`, `bitcoin_atom`, `primecoin` and
+  the others), and a name selects the same layout under either key. GLEEC KDF
+  ignores `header_layout`, and its released versions refuse a coin whose
+  `chain_variant` is not one of the nine values they know, so a shared coins
+  file names a new layout with `header_layout` only. Under the nine values,
+  Reloaded reads `"BTC"` and `"PPC"` as 80-byte headers only and `"RICK"` and
+  `"MORTY"` as Equihash headers for every version, as the values are defined.
+  See CRD ch.37 §37.5.14.
 - **Opt-in: a re-pricing replaces the previous orders only after the new order passes
   its checks.** By default `setprice` with `cancel_previous` behaves as in GLEEC KDF: it
   cancels the pair's previous orders first, so a failed balance check or a refused order

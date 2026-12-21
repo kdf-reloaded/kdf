@@ -11,6 +11,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Breaking changes and upgrade notes
 
+- **The `chain_variant` values `BTC`, `PPC`, `RICK`, `MORTY` and `RVN` read only their own header forms.** `BTC` and
+  `PPC` read only 80-byte headers, `RICK` and `MORTY` only Equihash headers, and `RVN` only the KawPoW header of
+  version `0x30000000` and 80-byte headers. Before, these values also recognized other forms by the header's
+  version. No entry of the shared coins file reads differently. MEWC (`chain_variant` `BTC`) now reads its headers
+  only through `header_layout_fallback_families`.
+  - *What to do:* a coin entry of your own that relied on the recognition by version under one of these values
+    needs the key of its layout (see "Changed" below). With `header_layout_fallback_families` set to `[]`, add
+    `"header_layout": "kawpow_auxpow_mixed"` to the MEWC entry. Detail: PR #681; CRD ch.37 R37.5.14e.
 - **An EVM coin pauses its orders while fewer than two of its hosts can read the swap history.** A new swap of an EVM
   coin or ERC20 token now counts only the hosts with a node that serves `eth_getLogs` and is not too short of history
   within the swap depth (see "Changed" below). A coin listed with two or more hosts needs two such hosts, also with
@@ -404,6 +412,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   and the new readers gave the same result for the public headers of 122 coins. A header now keeps and stores the
   bytes the server sent instead of a re-encoding of them; the two differ only for byte forms that no node produces,
   and headers served in such a form no longer pass the checks. Detail: PR #669; CRD ch.37 §37.5.13.
+- **Both header keys of a coin entry accept the same layout names.** `protocol.chain_variant` and
+  `protocol.header_layout` now accept every name of the header layout table, and a name selects the same layout
+  under either key: `detect`, `BTC`, `PPC`, `equihash`, `RICK`, `MORTY`, `auxpow`, `firo`, `flux`, `RVN`, `kawpow`,
+  `QTUM`, `LBC`, `PIVX`, `KRGN`, `riecoin`, `kawpow_auxpow_mixed`, `bitcoin_atom` and `primecoin`. `header_layout`
+  wins when both are present; an unknown value in either key still refuses the coin, and the error lists the
+  accepted names. New layouts: `kawpow` reads the 120-byte KawPoW header whatever its version (Sharecoin),
+  `bitcoin_atom` reads the 80-byte header and, from block 505888, its four-byte flags word, and `primecoin` reads the
+  header with its prime-chain multiplier. `BTC` and `PPC` now read only 80-byte headers, `RICK` and `MORTY` read the
+  Equihash form for every header, and `RVN` reads only the KawPoW form of version `0x30000000` and 80-byte headers
+  (see "Breaking changes"); `RIC` and `MEWC` under `BTC` are read by the fallback, as `RIC` was before. An entry without either key reads as before. A
+  `chain_variant` value other than the nine known before is refused by released GLEEC KDF versions and by earlier
+  Reloaded releases, and a `header_layout` value other than `riecoin` and `kawpow_auxpow_mixed` by earlier Reloaded
+  releases (GLEEC KDF ignores that key). Header verification (`enable_spv_proof`, `spv_conf`) is refused for the Kerrigan layout
+  whichever key selects it. Detail: PR #681; CRD ch.37 §37.5.14.
+- **A coin entry without a header key is told which key to add.** When the median-time read of such a coin finds
+  the newest headers of its chain in a form other than the plain 80-byte header, one `info` line per activation
+  names the coin and the `header_layout` value to add (`auxpow`, `equihash`, `firo`, `flux` or `RVN`), or names the
+  forms when no one value reads them. It changes no read. Detail: PR #681; CRD ch.37 R37.5.14d.
 - **UTXO coins spend confirmed outputs first.** The inputs of a send were chosen by value only, smallest first, so a
   send could spend unconfirmed change while confirmed outputs would have covered it. Each send then added one more
   link to a chain of unconfirmed transactions, and nodes derived from Bitcoin Core refuse a transaction once that
@@ -1092,6 +1118,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   P1 and P2 built, in PR #666; status in progress, P3 (the lab row) after the merge.
 - [`utxo-header-layouts`](docs/plans/utxo-header-layouts.md) — new (0.6.0): one file per UTXO header layout, in
   steps L1 to L5; step L1 built, in PR #669.
+- [`utxo-header-layouts`](docs/plans/utxo-header-layouts.md) — step L2 built: both keys accept every layout name,
+  the layouts `kawpow`, `bitcoin_atom` and `primecoin`, and the missing-key line, in PR #681.
 - [`utxo-header-family-selection`](docs/plans/utxo-header-family-selection.md) — replaced by `utxo-header-layouts`,
   which takes over its open steps.
 - [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 17 added and built: the taker
