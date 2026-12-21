@@ -27,6 +27,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   history". Nodes not checked yet count, and a running swap is not affected.
   - *What to do:* list at least two hosts whose nodes serve event logs back to the swap depth; `node_status` shows which
     nodes can. Detail: PR #677.
+- **Activating a TRON coin that can trade now needs `swap_contract_address`.** TRON swaps are on in this release (see
+  "Changed" below). A TRX or TRC20 entry of the coins file without `"wallet_only": true` is a coin that can trade.
+  `enable_eth_with_tokens`, `task::enable_eth::init` and the legacy `enable` now refuse its activation without
+  `swap_contract_address`, as for an EVM coin that can trade: `InvalidPayload` (HTTP 400) on the first two, the
+  legacy error body on `enable`. Until this release a TRON coin was wallet-only whatever its entry said, and the
+  member was accepted and ignored. The TRX and USDT-TRC20 entries of the netid 8762 coins file are such entries. The
+  TRON entries of the GLEEC coins file say `"wallet_only": true` and are not affected. The reference requires the
+  member for such an entry too (CRD ch.21 F21.B3).
+  - *What to do:* add `"swap_contract_address": "TGXVt3xLM4771cZii7uGMyWkhogSiykTUw"` to the activation request on
+    mainnet, or `"TTTzsLDg81qoUkiEbeHsKbXZ4rWi1uFpo3"` on Nile. The netid 8762 coins repository lists the mainnet
+    address in its `ethereum/TRX` file and in `utils/coins_config.json`, so a client that takes the swap contract
+    from there already sends it. A wallet that does not trade TRON can instead use a coins entry with
+    `"wallet_only": true`, which accepts and ignores the member.
+  - Detail: PR #679; CRD ch.21 R21.B2, status note of 2026-12-20 at R21.B3.
 - **UTXO coins whose nodes have no unconfirmed-chain limit now stop at the same limit as the others.** Every UTXO
   coin now starts no swap and sends no withdraw when the wallet's chain of unconfirmed transactions has no room (see
   "Changed" below). The limit is 25 for every coin and two places are kept free, so also for BCH, its SLP tokens and
@@ -261,8 +275,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   node holds (PR #629), once per transaction; the call does not wait for it. TRON coins are not covered. Without
   the member the call works as before. Detail: PR #630; CRD ch.51 §51.6J (status note of 2026-12-14 and its
   addition).
-- **TRON swap steps read the readiness and the own payment from agreeing nodes.** This prepares TRON swaps, which
-  stay off in this release; no order or swap reaches these steps yet. Before a swap with a TRX coin or a TRC20 token
+- **TRON swap steps read the readiness and the own payment from agreeing nodes.** Part of the TRON swaps of this
+  release (see "TRON coins can trade" below). Before a swap with a TRX coin or a TRC20 token
   starts, the readiness check now asks the solidified head block of each node of the platform, one probe per host
   for a platform and its tokens; the coin is ready when nodes on two different hosts answer, or the trusted node.
   The question whether the own payment was sent reads the contract's record at the head of each node, and the nodes
@@ -271,16 +285,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   read answers and nothing is rebroadcast. A swap that this process started and that has not sent its payment does
   not ask, because its TRON swap id is new for each swap; a restored swap asks. Detail: PR #668; CRD ch.21 R21.11D.8
   and R21.11D.9; ch.39, status note of 2026-12-19 after R39.11.27.
-- **A TRON coin checks the code of its swap contract before it trades.** This prepares TRON swaps, which stay off in
-  this release; no TRON coin binds a contract yet. When a TRX coin or a TRC20 token is activated with
+- **A TRON coin checks the code of its swap contract before it trades.** Part of the TRON swaps of this
+  release. When a TRX coin or a TRC20 token is activated with
   `swap_contract_address` (and `fallback_swap_contract`), the code of each contract is read from two nodes on
   different hosts, or from the trusted node, and must be the reviewed build of the public TRON swap contract. The
   activation never fails on it. Code that the nodes agree is something else refuses the coin's swaps for the life of
   the process. While the code is not confirmed, because a node fails or the nodes disagree, the coin's new orders
   and swap starts are not ready, and the readiness check reads it again. A swap that is already running is not
   affected. Detail: PR #672; CRD ch.21, status note of 2026-12-19 at R21.B2.
-- **TRON swap steps that lead to a claim or refund read agreeing nodes.** This prepares TRON swaps, which stay off
-  in this release; no order or swap reaches these steps yet. A TRON transaction now counts as confirmed only when
+- **TRON swap steps that lead to a claim or refund read agreeing nodes.** Part of the TRON swaps of this
+  release. A TRON transaction now counts as confirmed only when
   the nodes agree on its receipt in the same block and the lower of their solidified heads puts it at the depth
   asked; one confirmation therefore means solidified. A node that fails or nodes that disagree make the answer
   undetermined, and the swap waits: when it validates the counterparty's payment, waits for confirmations, reads the
@@ -298,6 +312,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   again with a pause that doubles from its search interval up to one hour, for at most 30 days after the taker
   payment's lock time, and then stops; it renews its entry meanwhile, so that no second watcher starts for the same
   swap. Detail: PR #675; CRD ch.51 §51.6G, status note of 2026-12-20 under R100, and the note after R128 item 4.
+- **TRON coins can trade: TRX and TRC20 tokens have legacy (version-1) swaps.** A TRX coin or a TRC20 token whose
+  coins entry does not say `"wallet_only": true` can now be traded. `setprice`, `buy` and `sell` accept it, it is
+  matched, and it swaps through the public TRON swap contract bound at activation (see the breaking item above). An
+  order with such a coin that was saved earlier is announced and matched again. `trade_preimage`, `max_maker_vol`,
+  `max_taker_vol` and the legacy `get_trade_fee` answer with the coin's TRON fee figures. A TRON entry that says
+  `wallet_only` is still refused by each of them with the wallet-only answer, as before. TRON has version-1 swaps
+  only:
+  - a platform activated while `use_trading_proto_v2` is on is asked for no `swap_v2_contracts`;
+  - a TRON order is matched as a legacy order;
+  - a saved version-2 swap that names a TRON coin is not resumed at startup, and its record is kept.
+  A saved legacy swap with a TRON coin is resumed, and a finished one is looked at again at startup like any other.
+  Every chain read a TRON swap acts on comes from two nodes on different hosts, or from the trusted node of
+  `swap_evidence_node`. List nodes of two different providers: two endpoints of one provider are one operator, even
+  under two host names. The counterparty must run KDF Reloaded from this release on. GLEEC KDF has no TRON swap,
+  and earlier KDF Reloaded releases keep every TRON coin wallet-only. A TRON claim that the chain no longer has is
+  signed again once the nodes agree the payment is unspent and 150 seconds have passed: a TRON transaction expires
+  after 60 seconds, and the nodes' solidified state, which the swap reads, trails the newest block by about a minute.
+  A recovery that finds a TRON transaction an earlier recovery call recorded sends a new one once the recorded one
+  has expired by the same bound. Before that it answers to call it again later. Nothing is broadcast again. The
+  error of an EVM operation refused for a TRON coin now reads "The EVM operation (<name>) is not available for TRON
+  coins". Detail: PR #679; CRD ch.21 R21.B1 to R21.B3, status notes of 2026-12-20.
 
 #### Start-up and configuration
 
@@ -1117,6 +1152,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   with a mark in the order book (to be discussed).
 - [`tron-swap-support`](docs/plans/tron-swap-support.md) — note: the existing public deployments of the V1
   contract are used, no own deployment, in PR #667.
+- [`tron-swap-support`](docs/plans/tron-swap-support.md) — note: TRON V1 swaps are switched on, Reloaded-to-Reloaded
+  only, in PR #679.
 - [`hd-account-storage-on-path-change`](docs/plans/hd-account-storage-on-path-change.md) — option (B) chosen;
   P1 and P2 built, in PR #666; status in progress, P3 (the lab row) after the merge.
 - [`utxo-header-layouts`](docs/plans/utxo-header-layouts.md) — new (0.6.0): one file per UTXO header layout, in

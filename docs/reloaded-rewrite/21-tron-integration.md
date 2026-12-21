@@ -45,6 +45,16 @@ statement holds "when switched on", "behind the availability constant"
 or "while the constant is `false`", read it with the constant `true`
 from this date.
 
+*Status note (2026-12-20, Reloaded-original), TRON V1 swaps are switched
+on.* The note above describes the swap switch until this date.
+`TRON_SWAPS_AVAILABLE` is now `true`: a TRX or TRC20 coin follows its
+coins-config entry as an EVM coin does, and one whose entry does not say
+`wallet_only` can trade. What changes is recorded in the status notes of
+this date at R21.B2 and R21.B3. Where a sentence of this chapter says that a
+statement holds "when TRON swaps are enabled" or "while
+`TRON_SWAPS_AVAILABLE` is `false`", read it with the swap switch `true`
+from this date.
+
 ## 21.0 Executive Summary
 
 Tron support is a coin-support capability inside the workspace's
@@ -2579,6 +2589,40 @@ A wallet-only coin binds no contract and reads nothing; while
 `TRON_SWAPS_AVAILABLE` is `false` this is every TRON coin, so no code is
 read yet.
 
+*Status note (2026-12-20, Reloaded-original), R21.B2 with TRON swaps
+on.* From this date `TRON_SWAPS_AVAILABLE` is `true`, and R21.B2 applies
+as written on every activation route: the mmrpc 2.0 route
+(`enable_eth_with_tokens`, `task::enable_eth::*`) and the legacy `enable`
+/ `electrum` route.
+
+1. A TRON coin whose coins-config entry does not say `wallet_only` can
+   trade. Its activation is refused without `swap_contract_address`, or
+   with the zero address in it or in `fallback_swap_contract`. The mmrpc
+   2.0 route answers `InvalidPayload` (HTTP 400), as for an EVM coin that
+   can trade; the legacy route answers its error body. A coin that can
+   trade is bound to the contracts it is given, and their code is checked
+   as the note "R21.B2 code check" above says.
+2. A coin whose entry says `wallet_only` accepts and ignores the members
+   and binds nothing, as before.
+3. TRON has V1 swaps only. A TRON platform is never asked for
+   `swap_v2_contracts`, whatever `use_trading_proto_v2` says, and binds
+   none. An EVM platform is unchanged: it still needs them while trading
+   protocol v2 is enabled.
+4. A TRC20 token takes the binding of its platform. A token whose entry
+   can trade, on a platform whose entry says `wallet_only`, has no swap
+   contract, and the negotiation of a swap with it is refused, as for an
+   EVM token in the same position.
+
+The public coins file of netid 8762 carries TRX and USDT-TRC20 entries
+without `wallet_only`, so an activation of these entries without
+`swap_contract_address` that the earlier tree accepted is refused from
+this date. The same repository carries the mainnet deployment of the
+note after the table of F21.B5 as the TRX swap contract (its
+`ethereum/TRX` file and the generated `utils/coins_config.json`, which
+gives it to the TRC20 tokens through their platform), so a client that
+takes the member from there already sends it. The coins file of the
+GLEEC network marks its TRON entries `wallet_only`. The release notes list the change as a breaking one.
+
 **R21.B3 (a wallet-only TRON coin never reaches a swap operation).**
 R-D1 continues to hold for a TRON coin activated with `wallet_only:
 true` or without a swap-contract binding; the refusal MUST remain typed
@@ -2633,6 +2677,77 @@ and `task::enable_erc20::*`) and the legacy `enable` / `electrum` route
 had no swap-contract requirement for a TRON coin in this state and are
 unchanged.
 
+*Status note (2026-12-20, Reloaded-original, clean-side), R21.B3 with
+TRON swaps on.* The notes above describe the tree while
+`TRON_SWAPS_AVAILABLE` was `false`. From this date it is `true`, and
+R21.B3 holds for a TRON coin whose coins-config entry says
+`wallet_only`. A TRON coin whose entry does not say it can trade.
+
+1. A TRON entry that says `wallet_only` is refused by `setprice`, `buy`,
+   `sell` and the other ways to start a trade with the wallet-only
+   answer. It is also refused by `trade_preimage`, `max_maker_vol`,
+   `max_taker_vol` and the legacy `get_trade_fee`, before any figure is
+   asked from the coin (the note of 2026-11-29 after R21.10B.9 still
+   describes the answers). That gate is TRON-only: it adds no
+   `wallet_only` refusal for a coin of another family.
+2. A TRON coin that can trade gets its fee figures from these methods
+   through the TRON fee path, and the legacy `get_trade_fee` answers with
+   the coin's flat trade fee.
+3. A saved order with a TRON coin is announced and matched again when
+   the coin can trade. A saved order with a TRON entry that says
+   `wallet_only` is kept at startup but never announced or matched, as
+   for every wallet-only coin (chapter 60 R60.6.5).
+4. At startup, an unfinished saved legacy swap that names a TRON coin is
+   resumed, and a finished one is looked at again at startup, like any
+   other finished swap whose maker payment may still be unclaimed
+   (chapter 51). An unfinished saved version-2 swap that
+   names a TRON coin is still not resumed, in both version-2 storages,
+   whatever the switch says, because TRON has no version-2 swap. It is
+   skipped with one log line that names its uuid, its record is kept,
+   and its coins are not among those the kick-start asks to be enabled.
+5. Order matching does not read `use_trading_proto_v2` for a TRON coin.
+   A TRON order is matched as a legacy order.
+6. The EVM operations that TRON coins never use refuse a TRON coin with
+   the text "The EVM operation (<name>) is not available for TRON
+   coins". These are the version-2 swap steps, the token approval and
+   allowance reads of the EVM path, and the gas limits. Until this date
+   the text was "TRON swaps are not supported in this version
+   (<name>)".
+7. With the switch `false`, every TRON coin is again wallet-only
+   whatever its entry says, and the notes above apply. The build keeps
+   that form, and its tests run against it.
+8. A TRON transaction expires 60 seconds after the head block it was
+   built on, and a TRON coin has no read of a kept transaction. When the
+   taker's stage that confirms its claim of a TRON maker payment
+   (chapter 51, the claim confirmed at the swap's own count) finds no
+   claim on the chain, it signs a new claim only in a round whose look
+   agrees that the maker payment is unspent, and only once 150 seconds
+   have passed since its last claim, or since the first such look after
+   a restart: the expiration of 60 seconds, a grace of 30 seconds, and 60
+   seconds for the lag of solidified blocks behind the head, because the
+   spend search reads solidified state and a claim mined late in its
+   window reads as unspent for about a minute more. An undetermined look
+   sends nothing. The log names the reason "the claim was not found on
+   the chain and has expired". A claim sent too early only reverts, at
+   the cost of its fee. The maker's wait for its own claim of a TRON taker
+   payment ends at its deadline, as for an EVM coin, and needs no such
+   rule.
+9. A recovery (`recover_funds_of_swap`, and the recheck of a finished
+   swap's claim) that finds a TRON claim or refund an earlier recovery
+   call recorded does not broadcast it again. It reads the
+   transaction's expiration from the recorded bytes. Once the
+   expiration, the grace of 30 seconds and the solidification lag of 60
+   seconds have passed, the recorded transaction can no longer land, and
+   the recovery goes on to its new send after its own agreed look.
+   Before that, the call sends nothing and answers that the recorded
+   transaction may still be mined and to call the recovery again in a
+   few minutes. Bytes that are not a TRON transaction are answered as
+   unknown, with a text that says nothing was sent.
+
+R21.B1 still holds: the counterparty of a TRON swap is a KDF Reloaded
+node of this tree or later. Neither reference release has a TRON swap,
+and earlier Reloaded releases keep every TRON coin wallet-only.
+
 **R21.B4 (orderbook address).** When TRON swaps are enabled, the
 orderbook address derived from an order's public key for a `TRX` or
 `TRC20` coin MUST be the base58check display form of §21.5 -- the form
@@ -2681,6 +2796,13 @@ coin reaches a swap (the note at R21.B3), so no swap that can run today
 changes, and a saved swap keeps the secret hash it was started with.
 The TRON swap operations MUST refuse a secret hash that is not 32
 bytes, and the TRON swap switch is not turned on before they do.
+
+*Status note (2026-12-20, Reloaded-original), R21.B6 second half built.*
+The TRON payment path passes the 32-byte value through: the payment send,
+the validation of the counterparty payment and the spend search take the
+secret hash as 32 bytes and refuse another width with a typed error,
+before any transaction is built or any node is asked. The condition of
+the note above is met, and the TRON swap switch is on from this date.
 
 ### 21.11B.4 Open maintainer decisions
 
@@ -3961,3 +4083,12 @@ V3. The address encoding, protobuf transaction/contract formats,
   maintainer decisions of 2026-11-22 and 2026-12-19, on the public TRON
   node API (§21.9) and on this repository's own code. No cleared
   sentence was edited.
+- *Clean-context addition (2026-12-20, forbidden corpus not consulted):*
+  the status notes of this date after the availability note, at R21.B2
+  ("R21.B2 with TRON swaps on"), at R21.B3 ("R21.B3 with TRON swaps on")
+  and at R21.B6 ("R21.B6 second half built") are Reloaded-original. They rest on the cleared text of R21.B1,
+  R21.B2, R21.B3 and F21.B3, on the earlier status notes at R21.B2,
+  R21.B3 and R21.10B.9, on chapter 60 R60.6.5, on the maintainer
+  decisions of 2026-12-19 on the switch-on, on the public coins files of
+  both networks as read on 2026-12-20, and on this repository's own code.
+  No cleared sentence was edited.

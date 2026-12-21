@@ -230,6 +230,9 @@ impl SwapOps for TestCoin {
     // The trait default, listed so a test can mock it (CRD ch.51 R138).
     fn claim_is_utxo_transaction(&self) -> bool { false }
 
+    // The trait default, listed so a test can mock it.
+    fn claim_expiry_bound_secs(&self) -> Option<u64> { None }
+
     fn send_taker_refunds_payment(
         &self,
         taker_payment_tx: &[u8],

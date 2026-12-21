@@ -2189,7 +2189,8 @@ mod secret_hash_algo_selection_tests {
         fn tron(ctx: &MmArc, ticker: &str, protocol: Json) -> MmCoinEnum {
             let conf = json::json!({ "coin": ticker, "mm2": 1, "decimals": 6, "protocol": protocol });
             let protocol = CoinProtocol::from_conf_json(conf["protocol"].clone()).unwrap();
-            let request = json::json!({ "urls": [NO_NODE] });
+            let request =
+                json::json!({ "urls": [NO_NODE], "swap_contract_address": "TTTzsLDg81qoUkiEbeHsKbXZ4rWi1uFpo3" });
             let coin = block_on(tron_coin_from_conf_and_request(
                 ctx, ticker, &conf, &request, &KEY, protocol,
             ))

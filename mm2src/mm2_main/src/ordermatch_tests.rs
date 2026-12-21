@@ -7926,20 +7926,27 @@ mod tendermint_saved_orders {
     }
 
     /// CRD ch.21 R-D1, R21.B3: the acceptance check that `process_taker_request` and `process_maker_reserved` run
-    /// before a match (`declining_coin_ticker`) declines a pair with a real TRX or TRC20 coin on either side, and
-    /// names that coin, whatever protocol information the counterparty sent. A pair without a TRON coin passes.
+    /// before a match (`declining_coin_ticker`) lets a pair with a real TRX or TRC20 coin on either side through,
+    /// whatever protocol information the counterparty sent, now that TRON swaps are on: a TRON coin is matched on
+    /// the V1 path like an EVM coin. The "off" form of the check, which declines the pair and names the coin, is
+    /// tested on the coin itself (`protocol_supported_with_switch`, in the `coins` crate).
     #[test]
-    fn the_match_handlers_decline_a_pair_with_a_tron_coin() {
+    fn the_match_handlers_accept_a_pair_with_a_tron_coin() {
         use crate::mm2::lp_ordermatch::ordermatch_trading::declining_coin_ticker;
         use coins::eth::tron::tron_coin_from_conf_and_request;
         use coins::CoinProtocol;
 
+        const { assert!(coins::TRON_SWAPS_AVAILABLE) };
         let ctx = MmCtxBuilder::new().into_mm_arc();
         let tron = |ticker: &str, protocol: Json| {
             let conf = json::json!({ "coin": ticker, "mm2": 1, "decimals": 6, "protocol": protocol });
             let protocol = CoinProtocol::from_conf_json(conf["protocol"].clone()).unwrap();
-            // Nothing listens on port 1 of the loopback interface; building the coin asks no node.
-            let request = json::json!({ "urls": ["http://127.0.0.1:1"] });
+            // Nothing listens on port 1 of the loopback interface; the build asks no node that it needs an answer
+            // from. A coin that can trade is bound to a swap contract (the Nile deployment).
+            let request = json::json!({
+                "urls": ["http://127.0.0.1:1"],
+                "swap_contract_address": "TTTzsLDg81qoUkiEbeHsKbXZ4rWi1uFpo3",
+            });
             let coin = block_on(tron_coin_from_conf_and_request(
                 &ctx, ticker, &conf, &request, &[1u8; 32], protocol,
             ))
@@ -7960,11 +7967,56 @@ mod tendermint_saved_orders {
 
         for info in [None, Some(Vec::new()), Some(vec![1u8, 2, 3])] {
             for coin in [&trx, &trc20] {
-                let ticker = coin.ticker().to_owned();
-                assert_eq!(declining_coin_ticker(coin, &plain, &info, &info), Some(ticker.clone()));
-                assert_eq!(declining_coin_ticker(&plain, coin, &info, &info), Some(ticker));
+                assert_eq!(declining_coin_ticker(coin, &plain, &info, &info), None);
+                assert_eq!(declining_coin_ticker(&plain, coin, &info, &info), None);
             }
             assert_eq!(declining_coin_ticker(&plain, &other, &info, &info), None);
+        }
+    }
+
+    /// TRON has V1 swaps only (CRD ch.21 R-D1, R21.B3): with `use_trading_proto_v2` on, an order of a TRON coin that
+    /// can trade is still built for the legacy swap, is not refused as untradable, and its pair is let through by the
+    /// match check. Nothing in the order matching reads `use_trading_proto_v2`: the order carries the swap version
+    /// it is given, and the builders give the legacy one.
+    #[test]
+    fn with_trading_protocol_v2_on_a_tron_order_is_a_legacy_order() {
+        use crate::mm2::lp_ordermatch::ordermatch_trading::declining_coin_ticker;
+        use coins::eth::tron::tron_coin_from_conf_and_request;
+        use coins::CoinProtocol;
+
+        const { assert!(coins::TRON_SWAPS_AVAILABLE) };
+        let ctx = MmCtxBuilder::new()
+            .with_conf(json::json!({ "use_trading_proto_v2": true }))
+            .into_mm_arc();
+        let conf = json::json!({ "coin": "TRX", "mm2": 1, "decimals": 6,
+            "protocol": { "type": "TRX", "protocol_data": { "network": "Nile" } } });
+        let protocol = CoinProtocol::from_conf_json(conf["protocol"].clone()).unwrap();
+        // Nothing listens on port 1 of the loopback interface; the build asks no node it needs an answer from. A
+        // coin that can trade is bound to a swap contract (the Nile deployment), and no version-2 contract is given.
+        let request = json::json!({
+            "urls": ["http://127.0.0.1:1"],
+            "swap_contract_address": "TTTzsLDg81qoUkiEbeHsKbXZ4rWi1uFpo3",
+        });
+        let trx = MmCoinEnum::from(
+            block_on(tron_coin_from_conf_and_request(
+                &ctx, "TRX", &conf, &request, &[1u8; 32], protocol,
+            ))
+            .unwrap_or_else(|e| panic!("cannot build TRX: {e}")),
+        );
+        let plain = MmCoinEnum::Test(TestCoin::new("DOC"));
+        TestCoin::min_trading_vol.mock_safe(|_| MockResult::Return(MmNumber::from("0.0001")));
+
+        assert_eq!(untradable_pair(&ctx, &trx, &plain), None);
+        assert_eq!(declining_coin_ticker(&trx, &plain, &None, &None), None);
+        for (base, rel) in [(&trx, &plain), (&plain, &trx)] {
+            let order = MakerOrderBuilder::new(base, rel)
+                .with_max_base_vol(100.into())
+                .with_price(1.into())
+                .with_conf_settings(OrderConfirmationsSettings::default())
+                .build()
+                .unwrap_or_else(|e| panic!("{e}"));
+            assert!(order.swap_version.is_legacy());
+            assert!(!order.swap_version.is_v2_or_higher());
         }
     }
 
@@ -7989,6 +8041,11 @@ mod tendermint_saved_orders {
                 "platform":"SOL","token_contract_address":"EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
                 "decimals":6}}}),
             json::json!({"coin":"WONLY","asset":"WONLY","mm2":1,"wallet_only":true,"protocol":{"type":"UTXO"}}),
+            json::json!({"coin":"TRXW","mm2":1,"wallet_only":true,
+                "protocol":{"type":"TRX","protocol_data":{"network":"Mainnet"}}}),
+            json::json!({"coin":"USDT-TRC20W","mm2":1,"decimals":6,"wallet_only":true,
+                "protocol":{"type":"TRC20","protocol_data":{
+                "platform":"TRX","contract_address":"TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t"}}}),
         ]);
         coins_conf
     }
@@ -8197,11 +8254,12 @@ mod tendermint_saved_orders {
     }
 
     /// The coins configuration alone names the reason: the family, or "wallet-only" for a flagged entry and for a
-    /// coin without an entry; the Tendermint and TRON answers follow their switches as built. A plain coin gets none.
+    /// coin without an entry; the Tendermint answer follows its switch as built, and a TRON coin is judged by its entry
+    /// like any other coin (TRON swaps are on). A plain coin gets none.
     #[test]
     fn the_coins_configuration_names_the_reason_a_coin_cannot_trade() {
         const { assert!(!coins::TENDERMINT_SWAPS_AVAILABLE) };
-        const { assert!(!coins::TRON_SWAPS_AVAILABLE) };
+        const { assert!(coins::TRON_SWAPS_AVAILABLE) };
         let ctx = MmCtxBuilder::new()
             .with_conf(json::json!({ "coins": conf_with_untradable_families() }))
             .into_mm_arc();
@@ -8214,8 +8272,10 @@ mod tendermint_saved_orders {
             ("USDC-SPL", Some("Solana")),
             ("IRIS", Some("Tendermint")),
             ("IRIS-ATOM", Some("Tendermint")),
-            ("TRX", Some("TRON")),
-            ("USDT-TRC20", Some("TRON")),
+            ("TRX", None),
+            ("USDT-TRC20", None),
+            ("TRXW", Some("wallet-only")),
+            ("USDT-TRC20W", Some("wallet-only")),
             ("WONLY", Some("wallet-only")),
             ("GHOST", Some("wallet-only, it has no coins-file entry")),
         ] {
@@ -8227,9 +8287,14 @@ mod tendermint_saved_orders {
             untradable_pair_by_conf(&ctx, "DOC", "SOL"),
             Some(("SOL".to_owned(), "Solana"))
         );
+        assert_eq!(untradable_pair_by_conf(&ctx, "TRX", "USDT-TRC20"), None);
         assert_eq!(
             untradable_pair_by_conf(&ctx, "TRX", "SOL"),
-            Some(("TRX".to_owned(), "TRON"))
+            Some(("SOL".to_owned(), "Solana"))
+        );
+        assert_eq!(
+            untradable_pair_by_conf(&ctx, "TRX", "TRXW"),
+            Some(("TRXW".to_owned(), "wallet-only"))
         );
         let uuid = Uuid::new_v4();
         assert_eq!(
@@ -8377,16 +8442,43 @@ mod tendermint_saved_orders {
         );
     }
 
-    /// A saved order that names a TRX or TRC20 coin, on either side and whatever `wallet_only` says in its entry, is
-    /// kept at startup while TRON swaps are switched off. It used to be cancelled.
+    /// A saved order that names a TRX or TRC20 coin whose entry says `wallet_only`, on either side, is kept at
+    /// startup. TRON swaps are on, so the entry alone decides.
     #[test]
-    fn saved_orders_with_a_tron_coin_are_kept_at_startup() {
-        const { assert!(!coins::TRON_SWAPS_AVAILABLE) };
+    fn saved_orders_with_a_wallet_only_tron_coin_are_kept_at_startup() {
+        const { assert!(coins::TRON_SWAPS_AVAILABLE) };
         kick_start_keeps(
-            &[&maker("TRX", "DOC"), &maker("DOC", "USDT-TRC20")],
-            &[&taker("MARTY", "TRX"), &taker("USDT-TRC20", "DOC")],
-            "TRON",
+            &[&maker("TRXW", "DOC"), &maker("DOC", "USDT-TRC20W")],
+            &[&taker("MARTY", "TRXW"), &taker("USDT-TRC20W", "DOC")],
+            "wallet-only",
         );
+    }
+
+    /// A saved order that names a TRX or TRC20 coin whose entry can trade is restored like an order of any plain
+    /// coin: not marked as kept, not logged.
+    #[test]
+    fn saved_orders_with_a_tradable_tron_coin_are_restored_like_plain_orders() {
+        const { assert!(coins::TRON_SWAPS_AVAILABLE) };
+        let node = Restart::new(conf_with_untradable_families());
+        let (maker_order, taker_order) = (maker("TRX", "DOC"), taker("USDT-TRC20", "DOC"));
+        node.save(&[&maker_order], &[&taker_order]);
+
+        let coins = block_on(orders_kick_start(&node.ctx)).unwrap();
+
+        assert_eq!(
+            coins,
+            ["TRX", "DOC", "USDT-TRC20"]
+                .iter()
+                .map(|c| c.to_string())
+                .collect::<HashSet<_>>()
+        );
+        let octx = node.octx();
+        for uuid in [maker_order.uuid, taker_order.request.uuid] {
+            assert!(!octx.is_kept_untradable(&uuid));
+            assert_eq!(node.lines_of(&uuid), 0);
+        }
+        assert_eq!(node.maker_uuids(), HashSet::from([maker_order.uuid]));
+        assert_eq!(node.taker_uuids(), HashSet::from([taker_order.request.uuid]));
     }
 
     /// `cancel_order` removes a kept order, maker or taker, from memory and from the storage.
