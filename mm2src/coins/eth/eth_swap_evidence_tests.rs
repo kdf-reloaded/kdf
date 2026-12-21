@@ -108,6 +108,13 @@ struct World {
     /// Answers a request in place of the node's script when it returns a reply; the request is noted in `seen`
     /// first.
     hook: Mutex<Option<AnswerHook>>,
+    /// The hosts that serve the filter methods (CRD ch.17, status note of 2026-12-21 after R17.8.2); the others
+    /// answer them with -32601 "Method not found".
+    serves_filters: Mutex<Vec<String>>,
+    /// The filters the nodes have installed, by id, each with the filter object of its `eth_newFilter`.
+    filters: Mutex<HashMap<String, Json>>,
+    /// The number of the last filter id handed out.
+    last_filter: AtomicU64,
 }
 
 type AnswerHook = Arc<dyn Fn(&Call) -> Option<Reply> + Send + Sync>;
@@ -213,12 +220,61 @@ fn answer(world: &World, call: &Call) -> Reply {
     if let Some(reply) = hook.and_then(|hook| hook(call)) {
         return reply;
     }
-    let node = match world.nodes.lock().unwrap().get(&host) {
+    scripted_answer(world, call, &host, false)
+}
+
+/// What the node `host` answers to `call` by its script; `via_filter`: the log request of a filter, which a node that
+/// refuses `eth_getLogs` serves.
+fn scripted_answer(world: &World, call: &Call, host: &str, via_filter: bool) -> Reply {
+    let params = call.request["params"].clone();
+    let node = match world.nodes.lock().unwrap().get(host) {
         Some(node) => node.clone(),
         None => panic!("no script for the node {}", host),
     };
     if node.down {
         return Reply::Fail("connection refused".to_owned());
+    }
+    if call.method.contains("Filter") {
+        if !world
+            .serves_filters
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|serving| serving == host)
+        {
+            return Reply::Body(error_body(&call.request, -32601, "Method not found"));
+        }
+        let result = match call.method.as_str() {
+            "eth_newFilter" => {
+                let id = format!("{:#034x}", world.last_filter.fetch_add(1, AtomicOrdering::SeqCst) + 1);
+                world.filters.lock().unwrap().insert(id.clone(), params[0].clone());
+                json!(id)
+            },
+            "eth_getFilterLogs" => {
+                let filter = world.filters.lock().unwrap().get(params[0].as_str().unwrap()).cloned();
+                let Some(filter) = filter else {
+                    return Reply::Body(error_body(&call.request, -32000, "filter not found"));
+                };
+                let mut request = call.request.clone();
+                request["method"] = json!("eth_getLogs");
+                request["params"] = json!([filter]);
+                let logs_call = Call {
+                    uri: call.uri.clone(),
+                    host: call.host.clone(),
+                    method: "eth_getLogs".to_owned(),
+                    request,
+                };
+                return scripted_answer(world, &logs_call, host, true);
+            },
+            "eth_uninstallFilter" => json!(world
+                .filters
+                .lock()
+                .unwrap()
+                .remove(params[0].as_str().unwrap())
+                .is_some()),
+            other => panic!("the scripted node does not serve `{other}`"),
+        };
+        return Reply::Body(result_body(&call.request, &result.to_string()));
     }
     let payment = world.payment.lock().unwrap().clone().expect("the payment is set");
     if call.method == "eth_sendRawTransaction" {
@@ -298,7 +354,14 @@ fn answer(world: &World, call: &Call) -> Reply {
             None => Json::Null,
         },
         "eth_getLogs" => {
-            if world.refuses_logs.lock().unwrap().contains(&host) {
+            if !via_filter
+                && world
+                    .refuses_logs
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|refusing| refusing == host)
+            {
                 return Reply::Body(error_body(&call.request, -32005, "limit exceeded"));
             }
             let filter = &params[0];
@@ -1022,6 +1085,89 @@ fn t17_8_25_a_node_refused_during_an_agreed_read_is_skipped_by_the_reads_that_fo
     assert_eq!(fx.log_ranges(C), [(80, 100)]);
     assert_eq!(fx.coin.logs_window(), window);
     fx.assert_failover_unused();
+}
+
+impl Fixture {
+    /// The node `url` refuses every `eth_getLogs`, is refused in the coin's log state, and serves filters.
+    fn read_through_a_filter(&self, url: &str) {
+        self.refuse_logs(url);
+        self.world.serves_filters.lock().unwrap().push(host_of(url));
+        let instance = self.coin.web3_instances.iter().find(|node| node.url == url).unwrap();
+        self.coin.logs_window.refuse_node_for_test(&instance.scan_name());
+    }
+
+    /// The filter methods the node `url` was asked, in arrival order, without the uninstalls, which run in the
+    /// background.
+    fn filter_reads(&self, url: &str) -> Vec<String> {
+        let asked = self.asked(url).into_iter();
+        asked
+            .filter(|method| method.contains("Filter") && method != "eth_uninstallFilter")
+            .collect()
+    }
+}
+
+/// CRD ch.17 T17.8.30, first row: one node read through a filter and one read by `eth_getLogs` that give the same
+/// answer agree.
+#[test]
+fn t17_8_30_a_node_read_through_a_filter_and_one_read_by_get_logs_agree() {
+    let fx = Fixture::eth(&[A, B], listed(&[A, B]));
+    let refund = fx.refund(95);
+    fx.spent_on(A, REFUNDED, &refund);
+    fx.spent_on(B, REFUNDED, &refund);
+    fx.read_through_a_filter(A);
+    assert_eq!(fx.search(), Ok(refunded(&refund)));
+    assert_eq!(fx.log_ranges(A), []);
+    assert_eq!(fx.filter_reads(A), ["eth_newFilter", "eth_getFilterLogs"]);
+    assert_eq!(fx.log_ranges(B), [(80, 100)]);
+    assert_eq!(fx.filter_reads(B), Vec::<String>::new());
+    fx.assert_failover_unused();
+}
+
+/// CRD ch.17 T17.8.30, second row: the same pair with different answers does not agree.
+#[test]
+fn t17_8_30_a_node_read_through_a_filter_and_one_read_by_get_logs_that_differ_do_not_agree() {
+    let fx = Fixture::eth(&[A, B], listed(&[A, B]));
+    let refund = fx.refund(95);
+    fx.spent_on(A, REFUNDED, &refund);
+    fx.read_through_a_filter(A);
+    // Node B shows the payment as not spent.
+    assert_undetermined(&fx.search().unwrap_err(), "the nodes disagree");
+    assert_eq!(fx.filter_reads(A), ["eth_newFilter", "eth_getFilterLogs"]);
+
+    // And the other way round: the node read through a filter shows it as not spent.
+    let fx = Fixture::eth(&[A, B], listed(&[A, B]));
+    fx.spent_on(B, REFUNDED, &refund);
+    fx.read_through_a_filter(A);
+    assert_undetermined(&fx.search().unwrap_err(), "the nodes disagree");
+    fx.assert_failover_unused();
+}
+
+/// CRD ch.17 T17.8.30, last row: a coin with one host, allowed by `swap_evidence_allow_single_host`, gives the same
+/// result through the filter route as through `eth_getLogs`.
+#[test]
+fn t17_8_30_a_coin_with_one_host_gives_the_same_result_through_a_filter() {
+    let single = || crate::swap_evidence::relax_single_host(listed(&[A]), None, &urls_of(&[A]), true).0;
+    assert!(matches!(single(), SwapEvidencePolicy::Trusted { .. }));
+    let outcomes = |through_a_filter: bool| {
+        let fx = Fixture::eth(&[A], single());
+        if through_a_filter {
+            fx.read_through_a_filter(A);
+        }
+        let not_spent = fx.search();
+        let claim = fx.claim(&OTHER_SECRET, 95);
+        fx.spent_on(A, SPENT, &claim);
+        let claimed = fx.search();
+        let reads = fx.filter_reads(A).len();
+        let ranges = fx.log_ranges(A).len();
+        (not_spent, claimed.map(|found| found.is_some()), reads > 0, ranges > 0)
+    };
+    let by_get_logs = outcomes(false);
+    let through_a_filter = outcomes(true);
+    assert_eq!(by_get_logs.0, Ok(None));
+    assert_eq!(by_get_logs.1, Ok(true));
+    assert_eq!((by_get_logs.2, by_get_logs.3), (false, true));
+    assert_eq!((through_a_filter.0, through_a_filter.1), (by_get_logs.0, by_get_logs.1));
+    assert_eq!((through_a_filter.2, through_a_filter.3), (true, false));
 }
 
 #[test]
