@@ -167,7 +167,7 @@ No change for any coin. Starts after the FLUX median-time fix (branch `fix/flux-
 
 ### L3. Activation check (v0.6.0)
 
-> **Built (2026-12-21), in PR #XXX.** CRD ch.37 §37.5.15. Every connected Electrum server of a UTXO, BCH or QTUM
+> **Built (2026-12-21), in PR #684.** CRD ch.37 §37.5.15. Every connected Electrum server of a UTXO, BCH or QTUM
 > coin is asked once at activation; one read activates the coin, and only headers that no step reads, with no read
 > from another server, refuse it. The check of the release gate, run over the 174 such entries of the coins file:
 > 156 read the time, none was refused, and the other 18 have no server that could be connected. BCA reads only by the

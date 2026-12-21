@@ -20,14 +20,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   times of that swap run on in the meantime.
   - *What to do:* finish all running swaps before you upgrade, and update your coins file. For an entry of your own
     that is refused, add the `header_layout` value the message and the coin's chain call for (CRD ch.37 §37.5.14).
-    Detail: PR #XXX; CRD ch.37 §37.5.15.
+    Detail: PR #684; CRD ch.37 §37.5.15.
 - **The refusal of header verification for a layout without a known block hash has a new text.** `enable_spv_proof`
   or `spv_conf` is now refused for every layout that cannot name the block hash of each header it reads: `KRGN` as
   before, and `bitcoin_atom` (whose proof-of-stake headers have no known hash), under either key. The error type is
   unchanged; the text now reads "<ticker>: 'protocol.<key>' "<value>" selects a header layout that cannot name the
   block identity hash of every header, so it cannot be combined with <keys>: ...".
   - *What to do:* a client that matches the old text ("... which is not supported for this chain ...") needs the
-    new one. Detail: PR #XXX; CRD ch.37 R37.5.15f.
+    new one. Detail: PR #684; CRD ch.37 R37.5.15f.
 - **The `chain_variant` values `BTC`, `PPC`, `RICK`, `MORTY` and `RVN` read only their own header forms.** `BTC` and
   `PPC` read only 80-byte headers, `RICK` and `MORTY` only Equihash headers, and `RVN` only the KawPoW header of
   version `0x30000000` and 80-byte headers. Before, these values also recognized other forms by the header's
@@ -426,7 +426,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   budget. One server that gives the time is enough. A time that only the size of the headers gives (the time-only
   read) counts in this release. When no server answers, the coin is activated as before and one `info` line says
   that the chain time was not checked; it is read again before a swap starts. Tokens (QRC20, SLP) and coins read
-  through their own daemon are not checked. Detail: PR #XXX; CRD ch.37 §37.5.15.
+  through their own daemon are not checked. Detail: PR #684; CRD ch.37 §37.5.15.
 - **Both header keys of a coin entry accept the same layout names.** `protocol.chain_variant` and
   `protocol.header_layout` now accept every name of the header layout table, and a name selects the same layout
   under either key: `detect`, `BTC`, `PPC`, `equihash`, `RICK`, `MORTY`, `auxpow`, `firo`, `flux`, `RVN`, `kawpow`,
@@ -1123,7 +1123,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`utxo-header-layouts`](docs/plans/utxo-header-layouts.md) — step L2 built: both keys accept every layout name,
   the layouts `kawpow`, `bitcoin_atom` and `primecoin`, and the missing-key line, in PR #681.
 - [`utxo-header-layouts`](docs/plans/utxo-header-layouts.md) — step L3 built: the activation check of the chain
-  time and the wider SPV refusal, in PR #XXX.
+  time and the wider SPV refusal, in PR #684.
 - [`utxo-header-family-selection`](docs/plans/utxo-header-family-selection.md) — replaced by `utxo-header-layouts`,
   which takes over its open steps.
 - [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 17 added and built: the taker
